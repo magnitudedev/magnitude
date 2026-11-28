@@ -143,13 +143,14 @@ impl Named {
         (self.0 != Self::FREE.0 && self.0 != Self::HELD.0).then_some(self.0)
     }
 
-    /// Whether the slot is free by `read`: no step named its row, or that
-    /// step's read is done.
-    fn free(self, read: &seismic::Timeline<Reached>) -> Result<bool, seismic::ExecutionError> {
+    /// Whether the slot is free given a snapshot `read_now` of `read`
+    /// (`Timeline::current`): no step named its row, or that step's read is done.
+    #[inline]
+    fn free_at(self, read: &seismic::Timeline<Reached>, read_now: u64) -> bool {
         match self.0 {
-            0 => Ok(true),
-            u64::MAX => Ok(false),
-            step => read.reached(step),
+            0 => true,
+            u64::MAX => false,
+            step => read.covers(read_now, step),
         }
     }
 }
@@ -382,6 +383,10 @@ impl StoredSlots {
 struct Slots {
     store: seismic::SlabTensor,
     record_rows: usize,
+    /// Lock-free mirror of `store.is_backed(record)` so clock eviction scans
+    /// never acquire `SlabTensor`'s internal mutex per slot.
+    backed: Vec<bool>,
+    backed_count: usize,
     backing: Backing,
 }
 
@@ -392,11 +397,18 @@ enum Backing {
     Banked(seismic::Pool),
 }
 
+enum ChargeKind {
+    Whole(u64),
+    Banked { granule: u64 },
+}
+
 impl Slots {
     /// `records` records of `record_rows` rows of `width` `resident` values
     /// as `layout` places them, every record held.
     fn new(charges: &seismic::Charges, layout: &StoredSlots, resident: seismic::Element, width: u64) -> Result<Self, seismic::TensorError> {
         let (records, record_rows) = layout.shape();
+        let count = usize::try_from(records)
+            .map_err(|_| seismic::TensorError::SlabLayout("records exceed host domain".into()))?;
         let rows = usize::try_from(record_rows)
             .map_err(|_| seismic::TensorError::SlabLayout("record rows exceed host domain".into()))?;
         let regions = vec![seismic::SlabRegion { element: resident, row_shape: vec![record_rows, width] }];
@@ -406,14 +418,24 @@ impl Slots {
                 // record after record, each record a lent slab.
                 let allocation = seismic::Tensor::shared(charges, resident, &[records, record_rows, width])?;
                 let store = seismic::SlabTensor::in_pool_over(charges, pool, 1, records, &regions, vec![allocation.clone()])?;
-                Ok(Self { store, record_rows: rows, backing: Backing::Whole(allocation) })
+                Ok(Self {
+                    store,
+                    record_rows: rows,
+                    backed: vec![true; count],
+                    backed_count: count,
+                    backing: Backing::Whole(allocation),
+                })
             }
             StoredSlots::Banked { pool, .. } => {
                 let store = seismic::SlabTensor::in_pool(charges, pool, 1, records, &regions)?;
-                let count = usize::try_from(records)
-                    .map_err(|_| seismic::TensorError::SlabLayout("records exceed host domain".into()))?;
                 store.add_slabs(count, seismic::SlabFill::Zeroed)?;
-                Ok(Self { store, record_rows: rows, backing: Backing::Banked(pool.clone()) })
+                Ok(Self {
+                    store,
+                    record_rows: rows,
+                    backed: vec![true; count],
+                    backed_count: count,
+                    backing: Backing::Banked(pool.clone()),
+                })
             }
         }
     }
@@ -422,19 +444,51 @@ impl Slots {
         self.record_rows
     }
 
+    fn backed_records(&self) -> usize {
+        self.backed_count
+    }
+
     /// The records held.
-    fn records(&self) -> impl Iterator<Item = usize> {
-        self.store.backed().into_iter()
+    fn records(&self) -> impl Iterator<Item = usize> + '_ {
+        self.backed
+            .iter()
+            .enumerate()
+            .filter_map(|(record, &held)| held.then_some(record))
     }
 
     /// The slots of the records held.
     fn held(&self) -> usize {
-        self.store.backed_count() * self.record_rows()
+        self.backed_count * self.record_rows()
     }
 
-    /// Whether the record of slot `slot` is held.
-    fn holds(&self, slot: usize) -> bool {
-        self.store.is_backed(slot / self.record_rows())
+    /// When `slot` lies in an unbacked record, returns the number of slots
+    /// moving backward to leave that record; otherwise `0`.
+    #[inline]
+    fn unbacked_skip(&self, slot: usize) -> usize {
+        let record = slot / self.record_rows;
+        if self.backed[record] {
+            0
+        } else {
+            (slot % self.record_rows) + 1
+        }
+    }
+
+    /// Back the store's lowest absent record slab and mirror it in `backed`.
+    fn add_record(&mut self) -> Result<usize, seismic::TensorError> {
+        let slab = self.store.add_slab(seismic::SlabFill::Zeroed)?;
+        if !std::mem::replace(&mut self.backed[slab], true) {
+            self.backed_count += 1;
+        }
+        Ok(slab)
+    }
+
+    /// Free `record`'s slab and mirror it in `backed`.
+    fn free_record(&mut self, record: usize) -> Result<(), seismic::TensorError> {
+        self.store.free_slab(record)?;
+        if std::mem::replace(&mut self.backed[record], false) {
+            self.backed_count -= 1;
+        }
+        Ok(())
     }
 
     /// The resident row of `slot`, of a record held: one slab's view.
@@ -568,6 +622,12 @@ struct Shared {
     /// The last step the filler took, and the last whose gate it opened.
     taken: AtomicU64,
     opened: AtomicU64,
+    /// Lock-free mirror of the number of backed records (`State::slots.backed_records()`),
+    /// so `StoredTable::records()` and `charged_bytes()` never block on
+    /// `stored-table-filler`'s SSD reads or slot scans.
+    backed_records: AtomicU64,
+    /// Fixed byte charge for whole tables, or granule size for banked tables.
+    charge: ChargeKind,
     /// Set once the device is lost or failed to drain: every pending or future
     /// `queue`, `abandon`, and filler wait fails immediately instead of
     /// waiting `SLOT_WAIT` for a dead device to advance `read`.
@@ -659,6 +719,11 @@ impl StoredTable {
         let (entries, fields) = (form.entries(rows, slots), form.fields());
         let slots_store = Slots::new(charges, &layout, resident, width).map_err(|error| failed(&error))?;
         let slots_view = slots_store.store.logical_region(0).map_err(|error| failed(&error))?;
+        let backed_records = AtomicU64::new(slots_store.backed_records() as u64);
+        let charge = match &slots_store.backing {
+            Backing::Whole(allocation) => ChargeKind::Whole(allocation.charged_bytes()),
+            Backing::Banked(pool) => ChargeKind::Banked { granule: pool.granule() },
+        };
         let directory_tensor =
             seismic::Tensor::words(charges, seismic::Element::i32(), &[entries, fields])
                 .map_err(|error| failed(&error))?;
@@ -692,6 +757,8 @@ impl StoredTable {
             waits: Mutex::new(TableWaits::default()),
             taken: AtomicU64::new(0),
             opened: AtomicU64::new(0),
+            backed_records,
+            charge,
             aborted: OnceLock::new(),
             kept,
         });
@@ -777,7 +844,7 @@ impl StoredTable {
 
     /// The records whose slots hold rows now.
     pub fn records(&self) -> u64 {
-        self.shared.state.lock().expect("stored table lock").slots.records().count() as u64
+        self.shared.backed_records.load(Ordering::Acquire)
     }
 
     /// What its decode steps read, by depth ([`RowStack`]).
@@ -792,11 +859,12 @@ impl StoredTable {
     /// life. The slab store's address table, which the slots' logical view
     /// lies in (`Self::slots_tensor`), is not theirs.
     pub fn charged_bytes(&self) -> u64 {
-        let state = self.shared.state.lock().expect("stored table lock");
-        match &state.slots.backing {
-            Backing::Whole(allocation) => allocation.charged_bytes(),
-            Backing::Banked(pool) => crate::planning::BankTable::held_bytes(pool.granule(), state.slots.records().count() as u64)
-                .expect("invariant violated: a table's held records' bytes fit u64"),
+        match self.shared.charge {
+            ChargeKind::Whole(bytes) => bytes,
+            ChargeKind::Banked { granule } => {
+                crate::planning::BankTable::held_bytes(granule, self.records())
+                    .expect("invariant violated: a table's held records' bytes fit u64")
+            }
         }
     }
 
@@ -818,7 +886,7 @@ impl StoredTable {
         let Backing::Banked(_) = &state.slots.backing else {
             return Err("a stored table allocated whole has no resize".into());
         };
-        let (held, extent) = (state.slots.records().count() as u64, state.slots.store.capacity() as u64);
+        let (held, extent) = (state.slots.backed_records() as u64, state.slots.store.capacity() as u64);
         let unread = records < held
             && !self.shared.read.reached(*queued).map_err(|error| format!("a stored table's queued reads: {error}"))?;
         if records == 0 || records > extent || unread {
@@ -835,14 +903,13 @@ impl StoredTable {
         // stay consistent with the abandoned growth claim.
         let mut added = Vec::new();
         for _ in held..records {
-            match state.slots.store.add_slab(seismic::SlabFill::Zeroed) {
+            match state.slots.add_record() {
                 Ok(slab) => added.push(slab),
                 Err(error) => {
                     for slab in &added {
                         state
                             .slots
-                            .store
-                            .free_slab(*slab)
+                            .free_record(*slab)
                             .map_err(|e| format!("a stored table could not roll back slab {slab}: {e}"))?;
                     }
                     if !added.is_empty() {
@@ -854,6 +921,9 @@ impl StoredTable {
                 }
             }
         }
+        self.shared
+            .backed_records
+            .store(state.slots.backed_records() as u64, Ordering::Release);
         Ok(Ok(()))
     }
 
@@ -1087,6 +1157,9 @@ impl Shared {
     fn prefetch(&self, holder: u64, rows: &[u64], reserve: usize) -> bool {
         let mut guard = self.state.lock().expect("stored table lock");
         let state = &mut *guard;
+        let Ok(read_now) = self.read.current() else {
+            return false;
+        };
         let slots = state.slots.held();
         let mut seen = HashSet::with_capacity(rows.len());
         let mut absent = Vec::new();
@@ -1106,7 +1179,7 @@ impl Shared {
                 // Never overwrite an in-flight GPU step's retention tag with
                 // `Named::HELD`, otherwise `release(holder)` could flip the
                 // slot to `Named::FREE` before the device finishes reading it.
-                if state.named[slot].free(&self.read).unwrap_or(false) {
+                if state.named[slot].free_at(&self.read, read_now) {
                     state.named[slot] = Named::HELD;
                     hold(&mut state.holds, row, holder);
                 }
@@ -1119,23 +1192,25 @@ impl Shared {
             absent.push(row);
         }
         let mut taken = Vec::with_capacity(absent.len());
-        let mut claimed = HashSet::with_capacity(absent.len());
+        let mut claimed = (!absent.is_empty()).then(|| BitSet::new(state.named.len()));
         for _ in &absent {
             let (named, read, held) = (&state.named, &self.read, &state.slots);
-            // A slot of a record not held is never taken.
+            // A slot of a record not held is skipped in O(1) per record.
+            let skip = |slot: usize| held.unbacked_skip(slot);
             let kept = |slot: usize| {
-                Ok::<_, seismic::ExecutionError>(claimed.contains(&slot) || !held.holds(slot) || !named[slot].free(read)?)
+                claimed.as_ref().is_some_and(|c| c.get(slot)) || !named[slot].free_at(read, read_now)
             };
-            match state.directory.try_free(kept) {
-                Ok(Some((slot, _))) => {
+            match state.directory.free_skipping(skip, kept) {
+                Some((slot, _)) => {
                     // Free until its row is read in.
                     state.named[slot] = Named::FREE;
-                    claimed.insert(slot);
+                    if let Some(claimed) = &mut claimed {
+                        claimed.set(slot);
+                    }
                     taken.push(slot);
                 }
-                // No slot is free now, or the device cannot say: steps read
-                // the rest.
-                Ok(None) | Err(_) => {
+                // No slot is free now: steps read the rest.
+                None => {
                     more = false;
                     break;
                 }
@@ -1226,7 +1301,18 @@ impl Shared {
         }
         // A free slot for each absent row.
         let mut taken = Vec::with_capacity(absent.len());
-        let mut claimed = std::collections::HashSet::with_capacity(absent.len());
+        // For `step > 0`, taken slots are immediately tagged `Named::by(step)`,
+        // so `named[slot].is_step(step)` protects them without an extra bitset.
+        // Only `step == 0` (`seed`, where `Named::by(0) == Named::FREE`) needs one.
+        let mut claimed = (step == 0 && !absent.is_empty()).then(|| BitSet::new(state.named.len()));
+        let mut read_now = self
+            .read
+            .current()
+            .map_err(|error| format!("the stored table's reads: {error}"))?;
+        // Once a full sweep finds no unheld free slot at `read_now`, later rows
+        // skip straight to reclaiming `Named::HELD` instead of repeating O(active)
+        // scans per absent row. Reset if `read_now` advances.
+        let mut unheld_exhausted = false;
         for _ in &absent {
             let slot = loop {
                 let State {
@@ -1240,34 +1326,50 @@ impl Shared {
                 // A slot is kept while a step that names its row may still
                 // read it: this step, or one whose read is not done, or not
                 // known to be (the device cannot say, which fails the step).
-                // A slot of a record not held is never taken.
-                let kept = |slot: usize| {
-                    Ok(claimed.contains(&slot)
-                        || !held.holds(slot)
-                        || named[slot].is_step(step)
-                        || !named[slot].free(read)?)
-                };
-                let free = directory.try_free(kept).map_err(|error: seismic::ExecutionError| format!("the stored table's reads: {error}"))?;
-                if let Some((slot, _)) = free {
-                    break slot;
+                // A slot of a record not held is skipped in O(1) per record.
+                if !unheld_exhausted {
+                    let skip = |slot: usize| held.unbacked_skip(slot);
+                    let kept = |slot: usize| {
+                        claimed.as_ref().is_some_and(|c| c.get(slot))
+                            || named[slot].is_step(step)
+                            || !named[slot].free_at(read, read_now)
+                    };
+                    if let Some((slot, _)) = directory.free_skipping(skip, kept) {
+                        break slot;
+                    }
+                    // Refresh `read_now` once before evicting `Named::HELD` in case
+                    // the device completed earlier reads during the sweep.
+                    let latest = read
+                        .current()
+                        .map_err(|error| format!("the stored table's reads: {error}"))?;
+                    if latest != read_now {
+                        read_now = latest;
+                        continue;
+                    }
+                    unheld_exhausted = true;
                 }
                 // Speculative prefetch holds (`Named::HELD`) are never read by
                 // an in-flight device step and must never starve a real step
                 // (for example after a table shrink reduces held slots).
+                let skip = |slot: usize| held.unbacked_skip(slot);
                 let kept_live = |slot: usize| {
-                    Ok(claimed.contains(&slot)
-                        || !held.holds(slot)
+                    claimed.as_ref().is_some_and(|c| c.get(slot))
                         || named[slot].is_step(step)
-                        || (!named[slot].is_held() && !named[slot].free(read)?))
+                        || (!named[slot].is_held() && !named[slot].free_at(read, read_now))
                 };
-                let reclaimed = directory
-                    .try_free(kept_live)
-                    .map_err(|error: seismic::ExecutionError| format!("the stored table's reads: {error}"))?;
-                if let Some((slot, evicted_row)) = reclaimed {
+                if let Some((slot, evicted_row)) = directory.free_skipping(skip, kept_live) {
                     if let Some(row) = evicted_row {
                         holds.remove(&row);
                     }
                     break slot;
+                }
+                let latest = read
+                    .current()
+                    .map_err(|error| format!("the stored table's reads: {error}"))?;
+                if latest != read_now {
+                    read_now = latest;
+                    unheld_exhausted = false;
+                    continue;
                 }
                 // Every remaining slot holds a row a step still reads: wait for
                 // the oldest such read.
@@ -1285,9 +1387,16 @@ impl Shared {
                 if !waited {
                     return Err("no slot of the stored table came free".into());
                 }
+                read_now = self
+                    .read
+                    .current()
+                    .map_err(|error| format!("the stored table's reads: {error}"))?;
+                unheld_exhausted = false;
             };
             state.named[slot] = Named::by(step);
-            claimed.insert(slot);
+            if let Some(claimed) = &mut claimed {
+                claimed.set(slot);
+            }
             taken.push(slot);
         }
         // Read the absent rows into their slots, then publish those that
@@ -1448,9 +1557,11 @@ impl Shared {
         holds.retain(|row, _| directory.slot(*row).is_some());
         self.publish(state)?;
         for record in evicted {
-            if let Err(error) = state.slots.store.free_slab(record) {
+            if let Err(error) = state.slots.free_record(record) {
                 return Ok(Err(error));
             }
+            self.backed_records
+                .store(state.slots.backed_records() as u64, Ordering::Release);
         }
         Ok(Ok(()))
     }
@@ -2312,6 +2423,87 @@ mod tests {
         assert_eq!(table.failure(second.value), None);
         assert_eq!(found(&table, 5), Some(slot_row(5)));
         read_done(&second);
+        drop(table);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn shrunk_banked_table_reclaims_held_slots_without_quadratic_scan() {
+        let path = file("shrink-reclaim-fast");
+        let device = device();
+        let charges = seismic::Charges::tally(&device);
+        let record_rows = 128u64;
+        let total_records = 16u64;
+        let kept_records = 4u64;
+        let pool = pool(&device, resident(), WIDTH, record_rows);
+        let granule = pool.granule();
+        let table = banked(&charges, &pool, total_records, record_rows, &path);
+        assert_eq!(table.records(), total_records);
+        assert_eq!(table.charged_bytes(), total_records * granule);
+
+        // Prefetch across the full table so the records that survive the shrink
+        // are packed with `Named::HELD` slots.
+        let prefetched_rows = (0..(total_records * record_rows - 16)).collect::<Vec<_>>();
+        table.prefetch(1, prefetched_rows, 16).unwrap().wait();
+
+        // Shrink 16 -> 4 records (12 records = 1,536 unbacked slots, 512 backed).
+        table.resize(kept_records).unwrap().unwrap();
+        assert_eq!(table.records(), kept_records);
+        assert_eq!(table.charged_bytes(), kept_records * granule);
+
+        // Force every remaining backed slot into `Named::HELD` + `used = true`
+        // (worst case for `bring`: zero unheld slots across 512 backed slots
+        // and 1,536 unbacked slots).
+        {
+            let mut state = table.shared.state.lock().unwrap();
+            let backed_records: Vec<usize> = state.slots.records().collect();
+            assert_eq!(backed_records.len(), kept_records as usize);
+            let mut next_row = 0u64;
+            for record in backed_records {
+                for offset in 0..record_rows as usize {
+                    let slot = record * record_rows as usize + offset;
+                    if state.directory.held(slot).is_none() {
+                        while state.directory.slot(next_row).is_some() {
+                            next_row += 1;
+                        }
+                        state.directory.hold(next_row, slot, true);
+                        hold(&mut state.holds, next_row, 1);
+                    }
+                    state.named[slot] = Named::HELD;
+                }
+            }
+        }
+
+        // Queue a step naming 512 completely absent rows (filling 100% of the
+        // shrunk table's backed slots by reclaiming `Named::HELD`).
+        let absent_rows = (2048..2048 + kept_records * record_rows).collect::<Vec<_>>();
+        let started = std::time::Instant::now();
+        let step = table.queue(StepRows::Known(vec![absent_rows.clone()])).unwrap();
+        assert!(step.gate.wait_signalled(step.value, Duration::from_secs(10)).unwrap());
+        let elapsed = started.elapsed();
+        assert_eq!(table.failure(step.value), None);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shrunk table bring took {elapsed:?} for 512 absent rows"
+        );
+
+        let backed_set: HashSet<usize> = held(&table).into_iter().collect();
+        for &row in &absent_rows {
+            let slot = slot_of(&table, row).expect("row must be held") as usize;
+            assert!(
+                backed_set.contains(&(slot / record_rows as usize)),
+                "row {row} placed in unbacked slot {slot}"
+            );
+            assert_eq!(found(&table, row), Some(slot_row(row)));
+        }
+        assert!(table.shared.state.lock().unwrap().holds.is_empty());
+        read_done(&step);
+
+        // Regrow 4 -> 10 records and verify lock-free `records()` & `charged_bytes()`.
+        table.resize(10).unwrap().unwrap();
+        assert_eq!(table.records(), 10);
+        assert_eq!(table.charged_bytes(), 10 * granule);
+
         drop(table);
         std::fs::remove_file(path).unwrap();
     }

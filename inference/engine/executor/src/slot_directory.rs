@@ -434,10 +434,52 @@ impl SlotDirectory {
     /// [`Self::free`] by a predicate that may fail to say whether a tile is
     /// kept: its first error ends the search, nothing released.
     pub fn try_free<E>(&mut self, kept: impl Fn(usize) -> Result<bool, E>) -> Result<Option<(usize, Option<u64>)>, E> {
+        self.try_free_skipping(|_| 0, kept)
+    }
+
+    /// [`Self::free`] where `skip(slot_tile)` returns the number of contiguous
+    /// ineligible tiles ending at `slot_tile` (moving backward with the clock
+    /// hand) to jump over in O(1) without consulting `kept` or clearing `used`,
+    /// or `0` when `slot_tile` is eligible.
+    pub fn free_skipping(
+        &mut self,
+        skip: impl FnMut(usize) -> usize,
+        mut kept: impl FnMut(usize) -> bool,
+    ) -> Option<(usize, Option<u64>)> {
+        match self.try_free_skipping(skip, |slot_tile| Ok::<_, std::convert::Infallible>(kept(slot_tile))) {
+            Ok(free) => free,
+            Err(never) => match never {},
+        }
+    }
+
+    /// [`Self::try_free`] with O(1) backward range skipping for contiguous
+    /// ineligible tiles (such as unbacked slabs of a shrunk [`crate::stored_table::StoredTable`]).
+    pub fn try_free_skipping<E>(
+        &mut self,
+        mut skip: impl FnMut(usize) -> usize,
+        mut kept: impl FnMut(usize) -> Result<bool, E>,
+    ) -> Result<Option<(usize, Option<u64>)>, E> {
         let tiles = self.active;
-        for _ in 0..2 * tiles {
+        if tiles == 0 {
+            return Ok(None);
+        }
+        let mut remaining = 2 * tiles;
+        while remaining > 0 {
             let slot_tile = self.hand;
+            let jump = skip(slot_tile);
+            if jump > 0 {
+                let jump = jump.min(remaining);
+                let step = jump % tiles;
+                self.hand = if self.hand >= step {
+                    self.hand - step
+                } else {
+                    self.hand + tiles - step
+                };
+                remaining -= jump;
+                continue;
+            }
             self.hand = (self.hand + tiles - 1) % tiles;
+            remaining -= 1;
             if kept(slot_tile)? || self.used.take(slot_tile) {
                 continue;
             }
@@ -657,5 +699,72 @@ mod tests {
         assert_eq!(directory.held(129), None);
         assert_eq!(directory.release(129), None);
         assert_eq!(directory.slot(max_row), None);
+    }
+
+    #[test]
+    fn free_skipping_matches_free_and_skips_unbacked_ranges_in_o1() {
+        let records = 16usize;
+        let record_rows = 32usize;
+        let slots = (records * record_rows) as u64;
+        let backed = [
+            false, true, false, false, false, false, true, false,
+            false, false, false, false, false, true, false, false,
+        ];
+        let mut baseline = SlotDirectory::new(1024, slots, 1, DirectoryForm::Hashed);
+        let mut fast = SlotDirectory::new(1024, slots, 1, DirectoryForm::Hashed);
+        // Populate every backed slot with `used = true` so the clock must make
+        // two passes before reclaiming.
+        for record in 0..records {
+            if backed[record] {
+                for offset in 0..record_rows {
+                    let slot = record * record_rows + offset;
+                    baseline.hold(slot as u64, slot, true);
+                    fast.hold(slot as u64, slot, true);
+                }
+            }
+        }
+        // Start hand inside an unbacked record (`record 15`, middle slot).
+        baseline.hand = 15 * record_rows + 11;
+        fast.hand = 15 * record_rows + 11;
+
+        let skip = |slot: usize| {
+            let record = slot / record_rows;
+            if backed[record] { 0 } else { (slot % record_rows) + 1 }
+        };
+
+        // When all backed slots are kept, `free_skipping` visits each backed
+        // slot twice and never calls `kept` on unbacked slots.
+        let mut fast_calls = 0usize;
+        assert_eq!(
+            fast.free_skipping(skip, |slot| {
+                assert!(backed[slot / record_rows], "kept called on skipped unbacked slot {slot}");
+                fast_calls += 1;
+                true
+            }),
+            None
+        );
+        assert_eq!(
+            baseline.free(|slot| !backed[slot / record_rows] || true),
+            None
+        );
+        assert_eq!(fast.hand, baseline.hand);
+        assert_eq!(fast_calls, 2 * 3 * record_rows);
+
+        // Now free every backed slot and assert exact slot & evicted-row parity.
+        let mut freed = Vec::new();
+        for _ in 0..(3 * record_rows) {
+            let b = baseline.free(|slot| !backed[slot / record_rows]);
+            let mut probes = 0usize;
+            let f = fast.free_skipping(skip, |slot| {
+                assert!(backed[slot / record_rows]);
+                probes += 1;
+                false
+            });
+            assert_eq!(f, b);
+            assert!(probes <= 2 * 3 * record_rows);
+            freed.push(f.expect("backed slot available").0);
+        }
+        assert_eq!(freed.len(), 3 * record_rows);
+        assert_eq!(fast.hand, baseline.hand);
     }
 }

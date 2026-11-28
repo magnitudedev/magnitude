@@ -243,6 +243,13 @@ impl TimelineHost<Reached> {
         self.inner.current()
     }
 
+    /// Whether a reading `current` obtained from [`Self::current`] has reached
+    /// `value`, respecting the backend's timeline width (32-bit wrap on CUDA,
+    /// 64-bit monotonic elsewhere).
+    pub fn covers(&self, current: u64, value: u64) -> bool {
+        self.inner.covers(current, value)
+    }
+
     /// Wait at most `timeout` for the device to raise the timeline to
     /// `value`, after which the host sees every device write before the
     /// signal; whether it did, or the device's loss where it cannot say.
@@ -283,6 +290,13 @@ impl TimelineHost<Parks> {
     /// where it cannot say.
     pub fn current(&self) -> Result<u64, ExecutionError> {
         self.inner.current()
+    }
+
+    /// Whether a reading `current` obtained from [`Self::current`] has reached
+    /// `value`, respecting the backend's timeline width (32-bit wrap on CUDA,
+    /// 64-bit monotonic elsewhere).
+    pub fn covers(&self, current: u64, value: u64) -> bool {
+        self.inner.covers(current, value)
     }
 
     /// Raise what the device raises to `value`, as the device would: a host
