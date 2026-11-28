@@ -38,8 +38,12 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     outputs:
       hosts: ${{ steps.matrix.outputs.hosts }}
+      linuxBuildHosts: ${{ steps.matrix.outputs.linuxBuildHosts }}
+      appleBuildHosts: ${{ steps.matrix.outputs.appleBuildHosts }}
+      windowsBuildHosts: ${{ steps.matrix.outputs.windowsBuildHosts }}
       linuxHosts: ${{ steps.matrix.outputs.linuxHosts }}
       appleHosts: ${{ steps.matrix.outputs.appleHosts }}
+      windowsHosts: ${{ steps.matrix.outputs.windowsHosts }}
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
@@ -70,6 +74,7 @@ jobs:
       - uses: ./.github/actions/build-cache
         with:
           scope: catalog
+          source_commit: ${{ inputs.source_commit }}
       - run: bun install --frozen-lockfile
       - run: bun run icn:catalog:build-bundle
       - uses: actions/upload-artifact@v4
@@ -111,6 +116,7 @@ jobs:
       - uses: ./.github/actions/build-cache
         with:
           scope: kernels-${{ matrix.backend }}
+          source_commit: ${{ inputs.source_commit }}
       - name: Install Linux build tools
         if: runner.os == 'Linux'
         uses: ./.github/actions/linux-build-tools
@@ -134,15 +140,12 @@ jobs:
           path: inference/target/kernel-formation
           key: kernel-formation-${{ matrix.backend }}-${{ github.run_id }}-${{ github.run_attempt }}
 
-  host:
-    permissions:
-      contents: read
-      id-token: write
-    environment: ${{ matrix.id == 'windows-x64-msvc' && inputs.windows_distribution && 'windows-signing' || startsWith(matrix.id, 'darwin-') && inputs.apple_distribution && 'apple-release' || 'release-validation' }}
+  host-linux:
+    environment: release-validation
     needs: [matrix, catalog]
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.matrix.outputs.hosts) }}
+      matrix: ${{ fromJSON(needs.matrix.outputs.linuxBuildHosts) }}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -161,13 +164,123 @@ jobs:
       - uses: ./.github/actions/build-cache
         with:
           scope: ${{ matrix.id }}
+          source_commit: ${{ inputs.source_commit }}
       - name: Install Linux build tools
-        if: runner.os == 'Linux'
         uses: ./.github/actions/linux-build-tools
         with:
-          packages: build-essential fakeroot rpm libarchive-tools libgtk-3-0 libnss3 libasound2 libgbm1 libxss1 libxtst6
+          packages: build-essential lld fakeroot rpm libarchive-tools libgtk-3-0 libnss3 libasound2 libgbm1 libxss1 libxtst6
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: catalog-inputs
+          path: catalog-inputs
+      - name: Build Linux host
+        run: bun run packages/release/scripts/build/host.ts "${{ matrix.id }}" catalog-inputs "release/${{ matrix.id }}"
+      - name: Show compiler cache stats
+        if: always()
+        run: sccache --show-stats || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-${{ matrix.id }}
+          path: release/${{ matrix.id }}/
+          if-no-files-found: error
+
+  host-apple:
+    environment: ${{ inputs.apple_distribution && 'apple-release' || 'release-validation' }}
+    needs: [matrix, catalog]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.appleBuildHosts) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_commit }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.rustTarget }}
+      - uses: ./.github/actions/build-cache
+        with:
+          scope: ${{ matrix.id }}
+          source_commit: ${{ inputs.source_commit }}
+      - name: Install Rosetta for the x64 Mac target
+        if: matrix.id == 'darwin-x64' && runner.arch == 'ARM64'
+        run: /usr/bin/pgrep -q oahd || sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: catalog-inputs
+          path: catalog-inputs
+      - name: Import Apple release credentials
+        if: inputs.apple_distribution
+        run: bash packages/release/scripts/apple/credentials.sh
+        env:
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_NOTARY_API_KEY_P8: ${{ secrets.APPLE_NOTARY_API_KEY_P8 }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+      - name: Build Apple host
+        run: bun run packages/release/scripts/build/host.ts "${{ matrix.id }}" catalog-inputs "release/${{ matrix.id }}" --skip-desktop-lifecycle
+      - name: Show compiler cache stats
+        if: always()
+        run: sccache --show-stats || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-${{ matrix.id }}
+          path: release/${{ matrix.id }}/
+          if-no-files-found: error
+      - name: Retain Apple notarization diagnostics
+        if: always() && inputs.apple_distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-diagnostics-${{ matrix.id }}
+          path: release/${{ matrix.id }}/.apple/*.json
+          include-hidden-files: true
+          retention-days: 14
+          if-no-files-found: ignore
+      - name: Remove temporary Apple credentials
+        if: always() && inputs.apple_distribution
+        run: bash packages/release/scripts/apple/cleanup-credentials.sh
+
+  host-windows:
+    permissions:
+      contents: read
+      id-token: write
+    environment: ${{ inputs.windows_distribution && 'windows-signing' || 'release-validation' }}
+    needs: [matrix, catalog]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.windowsBuildHosts) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_commit }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.rustTarget }}
+      - uses: ./.github/actions/build-cache
+        with:
+          scope: ${{ matrix.id }}
+          source_commit: ${{ inputs.source_commit }}
       - name: Install Windows native build components
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $installerRoot = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
@@ -178,47 +291,28 @@ jobs:
           if ($setup.ExitCode -notin @(0, 3010)) { throw "Visual Studio component installation failed ($($setup.ExitCode))." }
           if (!(Test-Path (Join-Path $installation 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'))) { throw 'Visual Studio CMake installation is incomplete.' }
       - name: Install Windows installer tools
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           choco install nsis --yes --no-progress
           if ($LASTEXITCODE -ne 0) { throw 'NSIS installation failed' }
-      - name: Install Rosetta for the x64 Mac target
-        if: matrix.id == 'darwin-x64' && runner.arch == 'ARM64'
-        run: /usr/bin/pgrep -q oahd || sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
       - run: bun install --frozen-lockfile
       - uses: actions/download-artifact@v4
         with:
           name: catalog-inputs
           path: catalog-inputs
-      - name: Import Apple release credentials
-        if: runner.os == 'macOS' && inputs.apple_distribution
-        run: bash packages/release/scripts/apple/credentials.sh
-        env:
-          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
-          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
-          APPLE_NOTARY_API_KEY_P8: ${{ secrets.APPLE_NOTARY_API_KEY_P8 }}
-          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
-          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
-          APPLE_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
-          APPLE_NOTARY_ISSUER_ID: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
-      - name: Build Unix host
-        if: runner.os != 'Windows'
-        run: bun run packages/release/scripts/build/host.ts "${{ matrix.id }}" catalog-inputs "release/${{ matrix.id }}"
       - name: Install Windows signing runtime
-        if: runner.os == 'Windows' && inputs.windows_distribution
+        if: inputs.windows_distribution
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: '8.0.x'
       - name: Authenticate Windows Artifact Signing
-        if: runner.os == 'Windows' && inputs.windows_distribution
+        if: inputs.windows_distribution
         uses: azure/login@8216e11d8cd9b42fe925c852af8e76311ff067ac # v2
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       - name: Build Windows host
-        if: runner.os == 'Windows'
         shell: pwsh
         run: ./packages/release/scripts/build/windows.ps1 -CatalogDirectory catalog-inputs -OutputDirectory "release/${{ matrix.id }}"
         env:
@@ -232,21 +326,9 @@ jobs:
           name: host-${{ matrix.id }}
           path: release/${{ matrix.id }}/
           if-no-files-found: error
-      - name: Retain Apple notarization diagnostics
-        if: always() && runner.os == 'macOS' && inputs.apple_distribution
-        uses: actions/upload-artifact@v4
-        with:
-          name: apple-diagnostics-${{ matrix.id }}
-          path: release/${{ matrix.id }}/.apple/*.json
-          include-hidden-files: true
-          retention-days: 14
-          if-no-files-found: ignore
-      - name: Remove temporary Apple credentials
-        if: always() && runner.os == 'macOS' && inputs.apple_distribution
-        run: bash packages/release/scripts/apple/cleanup-credentials.sh
 
   linux-consumer:
-    needs: [matrix, host]
+    needs: [matrix, host-linux]
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.matrix.outputs.linuxHosts) }}
@@ -323,7 +405,7 @@ jobs:
           bash packages/release/scripts/acceptance/test-linux-pacman.sh "$1" "$RUNNER_TEMP/magnitude-release-cli" "$RUNNER_TEMP/chromium-seccomp.json"
 
   apple-consumer:
-    needs: [matrix, host]
+    needs: [matrix, host-apple]
     environment: ${{ inputs.apple_distribution && 'apple-release' || 'release-validation' }}
     strategy:
       fail-fast: false
@@ -358,9 +440,12 @@ jobs:
           if-no-files-found: error
 
   windows-consumer:
-    needs: [matrix, host]
+    needs: [matrix, host-windows]
     environment: ${{ inputs.windows_distribution && 'windows-signing' || 'release-validation' }}
-    runs-on: blacksmith-8vcpu-windows-2025
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.windowsHosts) }}
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -399,7 +484,7 @@ jobs:
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   candidate:
-    needs: [matrix, host, linux-consumer, apple-consumer, windows-consumer]
+    needs: [matrix, host-linux, host-apple, host-windows, linux-consumer, apple-consumer, windows-consumer]
     if: inputs.validate_candidate
     runs-on: blacksmith-4vcpu-ubuntu-2204
     steps:

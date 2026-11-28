@@ -1,9 +1,11 @@
 name: Release
 
 on:
-  pull_request_target:
+  push:
     branches: [main]
-    types: [closed]
+    paths:
+      - "packages/launcher/package.json"
+      - "packages/release/release-plan.json"
   workflow_dispatch:
     inputs:
       source_commit:
@@ -26,35 +28,53 @@ env:
 
 jobs:
   preflight:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (
-        github.event.pull_request.merged == true &&
-        github.event.pull_request.head.ref == 'changeset-release/main' &&
-        github.event.pull_request.head.repo.full_name == github.repository
-      )
     runs-on: blacksmith-4vcpu-ubuntu-2404
     outputs:
-      action: ${{ steps.preflight.outputs.action }}
+      action: ${{ steps.source.outputs.is_release == 'true' && steps.preflight.outputs.action || 'skip' }}
       version: ${{ steps.preflight.outputs.version }}
       source_commit: ${{ steps.source.outputs.commit }}
       release_commit: ${{ steps.source.outputs.release_commit }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.event_name == 'push' && github.sha || 'main' }}
           fetch-depth: 0
       - name: Resolve the Changesets release commit
         id: source
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EVENT_COMMIT: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.merge_commit_sha || '' }}
+          EVENT_NAME: ${{ github.event_name }}
           SOURCE_COMMIT_OVERRIDE: ${{ github.event_name == 'workflow_dispatch' && inputs.source_commit || '' }}
         run: |
-          release_commit="$EVENT_COMMIT"
-          if [ -z "$release_commit" ]; then
-            test "$GITHUB_REF" = "refs/heads/main"
+          test "$GITHUB_REF" = "refs/heads/main"
+          if [ "$EVENT_NAME" = "push" ]; then
+            pulls="[]"
+            for attempt in 1 2 3; do
+              pulls="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls")"
+              if [ "$(jq 'length' <<< "$pulls")" -gt 0 ]; then
+                break
+              fi
+              sleep 3
+            done
+            release_commit="$(
+              jq -r \
+                --arg repo "$GITHUB_REPOSITORY" \
+                --arg sha "$GITHUB_SHA" \
+                'map(select(
+                  .merged_at != null and
+                  .base.ref == "main" and
+                  .head.ref == "changeset-release/main" and
+                  .head.repo.full_name == $repo and
+                  .merge_commit_sha == $sha
+                )) | first | .merge_commit_sha // empty' <<< "$pulls"
+            )"
+            if [ -z "$release_commit" ]; then
+              echo "Commit ${GITHUB_SHA} is not a merged changeset-release/main PR; skipping release."
+              echo "is_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
             owner="${GITHUB_REPOSITORY%%/*}"
             release_commit="$(
               gh pr list \
@@ -92,9 +112,11 @@ jobs:
             git show "${release_commit}:packages/launcher/package.json" |
               jq -r '.version // empty'
           )"
+          echo "is_release=true" >> "$GITHUB_OUTPUT"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "release_commit=$release_commit" >> "$GITHUB_OUTPUT"
       - name: Validate the release commit
+        if: steps.source.outputs.is_release == 'true'
         shell: bash
         env:
           RELEASE_COMMIT: ${{ steps.source.outputs.commit }}
@@ -103,21 +125,26 @@ jobs:
           [[ "$RELEASE_COMMIT" =~ ^[a-f0-9]{40}$ ]]
           git fetch origin main
           git merge-base --is-ancestor "$RELEASE_COMMIT" origin/main
-      - uses: oven-sh/setup-bun@v2
+      - if: steps.source.outputs.is_release == 'true'
+        uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
-      - uses: actions/setup-node@v4
+      - if: steps.source.outputs.is_release == 'true'
+        uses: actions/setup-node@v4
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-      - run: bun install --frozen-lockfile
-      - id: preflight
+      - if: steps.source.outputs.is_release == 'true'
+        run: bun install --frozen-lockfile
+      - if: steps.source.outputs.is_release == 'true'
+        id: preflight
         run: bun run packages/release/scripts/preflight.ts
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MAGNITUDE_RELEASE_COMMIT: ${{ steps.source.outputs.release_commit }}
           MAGNITUDE_SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
       - name: Validate the preflight action
+        if: steps.source.outputs.is_release == 'true'
         shell: bash
         env:
           ACTION: ${{ steps.preflight.outputs.action }}
@@ -173,6 +200,7 @@ jobs:
       - uses: ./.github/actions/build-cache
         with:
           scope: inference-clippy
+          source_commit: ${{ needs.preflight.outputs.source_commit }}
       - if: matrix.os == 'linux'
         uses: ./.github/actions/linux-build-tools
         with:

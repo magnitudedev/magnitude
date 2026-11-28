@@ -33,6 +33,7 @@ export interface NvrtcRedistributable {
 export interface ReleaseHost {
   readonly id: HostId
   readonly runner: string
+  readonly consumerRunner: string
   readonly bunTarget: string
   readonly rustTarget: string
   readonly executableExtension: "" | ".exe"
@@ -65,6 +66,7 @@ export const releaseHosts = [
   {
     id: "darwin-arm64",
     runner: "blacksmith-12vcpu-macos-15",
+    consumerRunner: "blacksmith-12vcpu-macos-15",
     bunTarget: "bun-darwin-arm64",
     rustTarget: "aarch64-apple-darwin",
     executableExtension: "",
@@ -72,7 +74,9 @@ export const releaseHosts = [
   },
   {
     id: "darwin-x64",
-    runner: "macos-15-large",
+    // Cross-compile on fast Apple Silicon Blacksmith; run native Intel Electron acceptance on macos-15-large.
+    runner: "blacksmith-12vcpu-macos-15",
+    consumerRunner: "macos-15-large",
     bunTarget: "bun-darwin-x64",
     rustTarget: "x86_64-apple-darwin",
     executableExtension: "",
@@ -81,6 +85,7 @@ export const releaseHosts = [
   {
     id: "linux-arm64-gnu",
     runner: "blacksmith-16vcpu-ubuntu-2204-arm",
+    consumerRunner: "blacksmith-8vcpu-ubuntu-2204-arm",
     bunTarget: "bun-linux-arm64",
     rustTarget: "aarch64-unknown-linux-gnu",
     executableExtension: "",
@@ -90,6 +95,7 @@ export const releaseHosts = [
   {
     id: "linux-x64-gnu",
     runner: "blacksmith-16vcpu-ubuntu-2204",
+    consumerRunner: "blacksmith-8vcpu-ubuntu-2204",
     bunTarget: "bun-linux-x64-baseline",
     rustTarget: "x86_64-unknown-linux-gnu",
     executableExtension: "",
@@ -98,6 +104,7 @@ export const releaseHosts = [
   {
     id: "windows-x64-msvc",
     runner: "blacksmith-16vcpu-windows-2025",
+    consumerRunner: "blacksmith-8vcpu-windows-2025",
     bunTarget: "bun-windows-x64",
     rustTarget: "x86_64-pc-windows-msvc",
     executableExtension: ".exe",

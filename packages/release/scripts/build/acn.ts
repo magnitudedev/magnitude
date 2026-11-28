@@ -14,7 +14,7 @@ import { run, windowsExecutableResources } from "./common"
 import { ACN_EXECUTABLE_NAME } from "../../src/executables"
 import { compileAppleBun, runAppleBuild } from "../apple/compile-bun"
 
-const PROJECT_ROOT = resolve(import.meta.dir, "../../../..")
+const PROJECT_ROOT = resolve(import.meta.dirname, "../../../..")
 const RG_EMBED = resolve(PROJECT_ROOT, "packages/ripgrep/src/rg-embed.ts")
 const WEB_APP_EMBED = resolve(PROJECT_ROOT, "packages/acn/src/web-app-embed.ts")
 const WEB_ROOT = resolve(PROJECT_ROOT, "web")

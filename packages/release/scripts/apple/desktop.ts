@@ -9,7 +9,7 @@ import { ACN_EXECUTABLE_NAME } from "../../src/executables"
 import { appleRequirement } from "../../src/trust"
 import { desktopInstaller, desktopUpdateArchive } from "../../src/targets"
 import * as Command from "@effect/platform/Command"
-import { AppleDistributionFailed, appleCommand, appleSigning } from "./signing"
+import { AppleDistributionFailed, appleCommand, appleSigning, withCodesignLock } from "./signing"
 import { notarizeAppleUnit } from "./distribution"
 import { verifyAppleDeploymentTarget } from "../build/common"
 
@@ -125,7 +125,16 @@ export const packageDesktopDmg = (app: string, output: string) => Effect.scoped(
   yield* retryHdiutilBusy(appleCommand("/usr/bin/hdiutil", "verify", output))
 }))
 
-export const validateDesktopDistribution = (options: { readonly image: string; readonly updateArchive: string; readonly version: string; readonly revision: number; readonly rpcVersion: number; readonly inferenceInstallation: string }) => Effect.scoped(Effect.gen(function* () {
+export const validateDesktopDistribution = (options: {
+  readonly image: string
+  readonly updateArchive: string
+  readonly version: string
+  readonly revision: number
+  readonly rpcVersion: number
+  readonly inferenceInstallation: string
+  /** Skip launching the Electron lifecycle test (e.g. cross-compiling darwin-x64 on Apple Silicon; apple-consumer runs it natively). */
+  readonly skipLifecycle?: boolean
+}) => Effect.scoped(Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
   const signing = yield* appleSigning
   const mount = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-dmg-consumer-" })
@@ -147,13 +156,15 @@ export const validateDesktopDistribution = (options: { readonly image: string; r
     if (signing.mode === "developer-id") yield* appleCommand("/usr/bin/xcrun", "stapler", "validate", app)
     const version = yield* appleCommand(join(app, "Contents/Resources", ACN_EXECUTABLE_NAME), "version")
     if (version.trim() !== options.version) return yield* new AppleDistributionFailed({ message: "Desktop contains a different service release" })
-    const code = yield* Command.make(process.env.MAGNITUDE_TEST_NODE ?? "node", resolve(import.meta.dir, "../../../../desktop/src/fixtures/packaged-lifecycle.mjs")).pipe(
-      Command.env({ MAGNITUDE_TEST_DESKTOP_EXECUTABLE: join(app, "Contents/MacOS/Magnitude"), MAGNITUDE_ICN_PATH: options.inferenceInstallation,
+  }
+  // `diff -qr` above proves the DMG copy and extracted update archive are byte-for-byte identical,
+  // so running the full Electron lifecycle once covers both distributions.
+  if (!options.skipLifecycle) {
+    const code = yield* Command.make(process.env.MAGNITUDE_TEST_NODE ?? "node", resolve(import.meta.dirname, "../../../../desktop/src/fixtures/packaged-lifecycle.mjs")).pipe(
+      Command.env({ MAGNITUDE_TEST_DESKTOP_EXECUTABLE: join(installedApp, "Contents/MacOS/Magnitude"), MAGNITUDE_ICN_PATH: options.inferenceInstallation,
         MAGNITUDE_TEST_EXPECT_VERSION: options.version, MAGNITUDE_TEST_EXPECT_REVISION: String(options.revision), MAGNITUDE_TEST_EXPECT_RPC_VERSION: String(options.rpcVersion),
       }),
       Command.stdout("inherit"), Command.stderr("inherit"), Command.exitCode,
-      // The packaged lifecycle covers several independent process and renderer recoveries
-      // and runs under Rosetta 2 on Apple Silicon runners when validating darwin-x64.
       Effect.timeout("12 minutes"),
     )
     if (code !== 0) return yield* new AppleDistributionFailed({ message: `Desktop lifecycle acceptance exited ${code}` })
@@ -181,7 +192,7 @@ export const buildDesktopUpdateArchive = (options: {
 })
 
 /** Preserve Electron's nested framework layout; its service needs Bun's distinct JIT profile. */
-export const signDesktopApplication = (app: string) => Effect.gen(function* () {
+export const signDesktopApplication = (app: string) => withCodesignLock(Effect.gen(function* () {
   const signing = yield* appleSigning
   const keychain = yield* Config.string("APPLE_RELEASE_KEYCHAIN").pipe(Config.withDefault(""))
   yield* Effect.tryPromise({
@@ -201,7 +212,7 @@ export const signDesktopApplication = (app: string) => Effect.gen(function* () {
     catch: error => new AppleDistributionFailed({ message: `Could not sign desktop application: ${String(error)}` }),
   })
   yield* appleCommand("/usr/bin/codesign", "--verify", "--deep", "--strict", app)
-})
+}))
 
 /** A DMG is an explicit desktop installation, never an engine-acquisition archive. */
 export const buildDesktopDmg = (options: {

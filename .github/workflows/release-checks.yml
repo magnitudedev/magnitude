@@ -13,6 +13,10 @@ on:
         options:
           - 'qwen3.5-4b:gguf:q4'
         default: 'qwen3.5-4b:gguf:q4'
+      apple_distribution:
+        description: Validate Developer ID signed and notarized Apple artifacts without publishing
+        type: boolean
+        default: false
       windows_distribution:
         description: Validate Azure-signed Windows artifacts without publishing
         type: boolean
@@ -95,4 +99,5 @@ jobs:
     with:
       source_commit: ${{ github.sha }}
       validate_candidate: true
+      apple_distribution: ${{ github.event_name == 'workflow_dispatch' && inputs.apple_distribution }}
       windows_distribution: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_distribution }}

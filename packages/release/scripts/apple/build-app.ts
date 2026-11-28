@@ -6,7 +6,7 @@ import { MACOS_APP_NAME, MACOS_BUNDLE_ID } from "../../src/macos-app"
 import { MACOS_DEPLOYMENT_TARGET } from "../../src/targets"
 import { appleCommand, signAppleCode } from "./signing"
 
-const resources = resolve(import.meta.dir, "../../resources/macos")
+const resources = resolve(import.meta.dirname, "../../resources/macos")
 
 const plist = (version: string, revision: number) => `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

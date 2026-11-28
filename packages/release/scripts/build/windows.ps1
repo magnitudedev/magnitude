@@ -34,6 +34,9 @@ try {
   & bun.exe (Join-Path $PSScriptRoot 'host.ts') windows-x64-msvc $CatalogDirectory $OutputDirectory
   if ($LASTEXITCODE -ne 0) { throw "Windows host build failed with exit $LASTEXITCODE." }
 } finally {
+  if (Get-Command sccache -ErrorAction SilentlyContinue) {
+    try { & sccache --show-stats } catch {}
+  }
   $env:MAGNITUDE_NODE_LIBRARY = $previousLibrary
   Remove-Item -LiteralPath $inputDirectory -Recurse -Force
 }
