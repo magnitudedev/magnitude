@@ -374,6 +374,7 @@ struct Attributes {
     max_grid_dim_z: u64,
     l2_cache_size: u64,
     cooperative_launch: bool,
+    fp4_mma: bool,
     max_registers_per_block: u64,
 }
 
@@ -410,6 +411,9 @@ impl seismic_lang::device::cuda::Queries for Attributes {
     }
     fn cooperative_launch(&self) -> Option<bool> {
         Some(self.cooperative_launch)
+    }
+    fn fp4_mma(&self) -> Option<bool> {
+        Some(self.fp4_mma)
     }
     fn max_registers_per_thread(&self) -> Option<u64> {
         Some(MAX_REGISTERS_PER_THREAD)
@@ -629,6 +633,7 @@ pub fn describe(ordinal: u32) -> Result<DeviceDescriptor, TargetError> {
 }
 
 fn read_properties(driver: &Driver, handle: c_int) -> Result<Properties, TargetError> {
+    let compute_capability = read_compute_capability(driver, handle)?;
     let unsigned = |key: c_int| -> Result<u32, TargetError> {
         let value = driver.attribute(key, handle).map_err(unavailable)?;
         u32::try_from(value).map_err(|_| {
@@ -654,6 +659,7 @@ fn read_properties(driver: &Driver, handle: c_int) -> Result<Properties, TargetE
             max_grid_dim_z: u64::from(unsigned(attr::MAX_GRID_DIM_Z)?),
             l2_cache_size: u64::from(unsigned(attr::L2_CACHE_SIZE)?),
             cooperative_launch: unsigned(attr::COOPERATIVE_LAUNCH)? == 1,
+            fp4_mma: compute_capability.major == 12,
             max_registers_per_block: u64::from(unsigned(attr::MAX_REGISTERS_PER_BLOCK)?),
         },
         &Default::default(),

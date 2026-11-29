@@ -337,6 +337,35 @@ __device__ __forceinline__ float row_global(const Pro &pro, const float *factors
     return packets::nvfp4::global_scale<FOUR_OVER_SIX_MAE>(reduce::group_peak(amax, scratch));
 }
 
+// Row m's global scale g, by one warp (32 lanes, Pro::FACTORS == 0, zero SMEM
+// and zero block barriers), bit-for-bit identical to `row_global`.
+template <bool FOUR_OVER_SIX_MAE = false, class Pro>
+__device__ __forceinline__ float row_global_warp(const Pro &pro, u32 m, u64 K, u32 lane) {
+    static_assert(Pro::FACTORS == 0, "row_global_warp requires a factor-free prologue");
+    const float factors[1] = {0.0f};
+    float amax = 0.0f;
+    if (pro_can_vec4(pro, m)) {
+        const u64 k4 = K & ~3ull;
+        for (u64 k = (u64)lane * 4ull; k < k4; k += 128ull) {
+            float v[4];
+            pro_value4(pro, factors, m, k, v);
+            amax = packets::peak_with(amax, v[0]);
+            amax = packets::peak_with(amax, v[1]);
+            amax = packets::peak_with(amax, v[2]);
+            amax = packets::peak_with(amax, v[3]);
+        }
+        for (u64 k = k4 + lane; k < K; k += 32ull)
+            amax = packets::peak_with(amax, pro.value(factors, m, k));
+    } else {
+        for (u64 k = lane; k < K; k += 32ull)
+            amax = packets::peak_with(amax, pro.value(factors, m, k));
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        amax = packets::peak_with(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+    return packets::nvfp4::global_scale<FOUR_OVER_SIX_MAE>(amax);
+}
+
 // The 16-value block `block` of row m under global scale g: its UE4M3
 // scale s and each value's E2M1 code value q, the operand q * g * s; s NaN
 // and every q 0 under a NaN g (the block's own peak need not carry NaN).
@@ -373,13 +402,15 @@ __device__ __forceinline__ void block_operands(const Pro &pro, const float *fact
         const float s4 = packets::nvfp4::block_scale_4(maximum, g);
         const float d6 = __fmul_rn(g, s6);
         const float d4 = __fmul_rn(g, s4);
+        const packets::nvfp4::Thresholds th6 = packets::nvfp4::Thresholds::of(d6);
+        const packets::nvfp4::Thresholds th4 = packets::nvfp4::Thresholds::of(d4);
         float q6[16], q4[16];
         float mae6 = 0.0f, mae4 = 0.0f;
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
             const float xv = q[j];
-            q6[j] = packets::nvfp4::code_value(xv, d6);
-            q4[j] = packets::nvfp4::code_value(xv, d4);
+            q6[j] = th6.code_value(xv);
+            q4[j] = th4.code_value(xv);
             const float r6 = __fmul_rn(q6[j], d6);
             const float r4 = __fmul_rn(q4[j], d4);
             mae6 = seismic_add_rn(mae6, fabsf(seismic_add_rn(r6, -xv)));
@@ -393,31 +424,337 @@ __device__ __forceinline__ void block_operands(const Pro &pro, const float *fact
     } else {
         s = s6;
         const float d = __fmul_rn(g, s);
+        const packets::nvfp4::Thresholds th = packets::nvfp4::Thresholds::of(d);
 #pragma unroll
         for (int j = 0; j < 16; ++j)
-            q[j] = packets::nvfp4::code_value(q[j], d);
+            q[j] = th.code_value(q[j]);
     }
 }
 
-// The packed form of a block's codes (value j in nibble j % 8 of word
-// j / 8).
-__device__ __forceinline__ uint2 packed_codes(const float (&q)[16]) {
-    uint2 codes = make_uint2(0u, 0u);
+// Quantize 16 preloaded values `xv[0..15]` (with `maximum = max |xv|`) under
+// global scale `g` into UE4M3 `scale_field` and packed E2M1 `codes` (uint2).
+// Hoists `Thresholds::fast` out of the 16-element loop and computes the scale-6
+// pass before scale-4 so `th6` and `th4` never overlap in registers, preserving
+// bit-exact sequential j=0..15 IEEE-754 RN MAE and `mae4 < mae6` tie-break.
+template <bool FOUR_OVER_SIX_MAE = false>
+__device__ __forceinline__ void block_packed_codes_from_vals(const float (&xv)[16], float maximum, float g,
+                                                             u8 &scale_field, uint2 &codes) {
+    auto quant_pass = [&](const packets::nvfp4::Thresholds &th, uint2 &out_codes, float &mae) {
+        out_codes = make_uint2(0u, 0u);
+        mae = 0.0f;
+        if (th.fast) {
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        codes.x |= packets::nvfp4::e2m1_code(q[j]) << (4 * j);
-        codes.y |= packets::nvfp4::e2m1_code(q[8 + j]) << (4 * j);
+            for (int j = 0; j < 16; ++j) {
+                const float x = xv[j];
+                const float a = fabsf(x);
+                u32 idx;
+                float m;
+                if (a < th.t3) {
+                    if (a < th.t1) {
+                        const bool z = a <= th.t0;
+                        idx = z ? 0u : 1u;
+                        m = z ? 0.0f : 0.5f;
+                    } else {
+                        const bool o = a <= th.t2;
+                        idx = o ? 2u : 3u;
+                        m = o ? 1.0f : 1.5f;
+                    }
+                } else {
+                    if (a < th.t5) {
+                        const bool w = a <= th.t4;
+                        idx = w ? 4u : 5u;
+                        m = w ? 2.0f : 3.0f;
+                    } else {
+                        const bool f = a <= th.t6;
+                        idx = f ? 6u : 7u;
+                        m = f ? 4.0f : (a > th.t6 ? 6.0f : a);
+                    }
+                }
+                const u32 c = idx | ((x < 0.0f && idx != 0u) ? 8u : 0u);
+                if (j < 8)
+                    out_codes.x |= c << (4 * j);
+                else
+                    out_codes.y |= c << (4 * (j - 8));
+                if constexpr (FOUR_OVER_SIX_MAE) {
+                    const float r_abs = __fmul_rn(m, th.d);
+                    mae = seismic_add_rn(mae, fabsf(seismic_add_rn(r_abs, -a)));
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const float x = xv[j];
+                float q;
+                const u32 c = th.code_and_value(x, q);
+                if (j < 8)
+                    out_codes.x |= c << (4 * j);
+                else
+                    out_codes.y |= c << (4 * (j - 8));
+                if constexpr (FOUR_OVER_SIX_MAE) {
+                    const float r = __fmul_rn(q, th.d);
+                    mae = seismic_add_rn(mae, fabsf(seismic_add_rn(r, -x)));
+                }
+            }
+        }
+    };
+    const float s6 = packets::nvfp4::block_scale(maximum, g);
+    const float d6 = __fmul_rn(g, s6);
+    uint2 codes6;
+    float mae6;
+    quant_pass(packets::nvfp4::Thresholds::of(d6), codes6, mae6);
+    if constexpr (FOUR_OVER_SIX_MAE) {
+        const float s4 = packets::nvfp4::block_scale_4(maximum, g);
+        const float d4 = __fmul_rn(g, s4);
+        uint2 codes4;
+        float mae4;
+        quant_pass(packets::nvfp4::Thresholds::of(d4), codes4, mae4);
+        const bool use4 = mae4 < mae6;
+        scale_field = (u8)packets::nvfp4::ue4m3_field(use4 ? s4 : s6);
+        codes = use4 ? codes4 : codes6;
+    } else {
+        scale_field = (u8)packets::nvfp4::ue4m3_field(s6);
+        codes = codes6;
     }
-    return codes;
+}
+
+// Direct packed form of `block_operands`: packs E2M1 nibbles on the fly into
+// `codes` (uint2) without materializing 32 float candidate registers (`q6[16]`,
+// `q4[16]`), preserving exact sequential j=0..15 IEEE-754 RN MAE and `mae4 < mae6`
+// tie-break.
+template <bool FOUR_OVER_SIX_MAE = false, class Pro>
+__device__ __forceinline__ void block_packed_codes(const Pro &pro, const float *factors, u32 m, u64 block, float g,
+                                                   u8 &scale_field, uint2 &codes) {
+    float xv[16];
+    float maximum = 0.0f;
+    const u64 base = block * 16;
+    if (pro_can_vec4(pro, m)) {
+#pragma unroll
+        for (int j = 0; j < 16; j += 4) {
+            float v[4];
+            pro_value4(pro, factors, m, base + j, v);
+            xv[j + 0] = v[0];
+            xv[j + 1] = v[1];
+            xv[j + 2] = v[2];
+            xv[j + 3] = v[3];
+            maximum = fmaxf(maximum, fabsf(v[0]));
+            maximum = fmaxf(maximum, fabsf(v[1]));
+            maximum = fmaxf(maximum, fabsf(v[2]));
+            maximum = fmaxf(maximum, fabsf(v[3]));
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            xv[j] = pro.value(factors, m, base + j);
+            maximum = fmaxf(maximum, fabsf(xv[j]));
+        }
+    }
+    block_packed_codes_from_vals<FOUR_OVER_SIX_MAE>(xv, maximum, g, scale_field, codes);
+}
+
+// 4-lane-per-16-value-block quantization of a quad's 4 values `v[0..3]` into
+// `out[0..3]` under global scale `g` (must be called converged across all 32
+// lanes of the warp). Uses zero-division thresholds and a 2-shuffle tree MAE
+// reduction with an exact sequential j=0..15 tie-guard whenever `|mae4 - mae6|`
+// is within the 16-element rounding bound, preserving bit-exact parity.
+template <bool FOUR_OVER_SIX_MAE>
+__device__ __forceinline__ void quad_quantize_16(const float (&v)[4], float g, float (&out)[4]) {
+    float maximum = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, 1));
+    maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, 2));
+    const float s6 = packets::nvfp4::block_scale(maximum, g);
+    const float d6 = __fmul_rn(g, s6);
+    const packets::nvfp4::Thresholds th6 = packets::nvfp4::Thresholds::of(d6);
+    float r6[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        r6[j] = __fmul_rn(th6.code_value(v[j]), d6);
+    if constexpr (!FOUR_OVER_SIX_MAE) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            out[j] = r6[j];
+    } else {
+        const float s4 = packets::nvfp4::block_scale_4(maximum, g);
+        const float d4 = __fmul_rn(g, s4);
+        const packets::nvfp4::Thresholds th4 = packets::nvfp4::Thresholds::of(d4);
+        float r4[4], e6[4], e4[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            r4[j] = __fmul_rn(th4.code_value(v[j]), d4);
+            e6[j] = fabsf(seismic_add_rn(r6[j], -v[j]));
+            e4[j] = fabsf(seismic_add_rn(r4[j], -v[j]));
+        }
+        float m6 = seismic_add_rn(seismic_add_rn(e6[0], e6[1]), seismic_add_rn(e6[2], e6[3]));
+        float m4 = seismic_add_rn(seismic_add_rn(e4[0], e4[1]), seismic_add_rn(e4[2], e4[3]));
+        m6 = seismic_add_rn(m6, __shfl_xor_sync(0xffffffffu, m6, 1));
+        m6 = seismic_add_rn(m6, __shfl_xor_sync(0xffffffffu, m6, 2));
+        m4 = seismic_add_rn(m4, __shfl_xor_sync(0xffffffffu, m4, 1));
+        m4 = seismic_add_rn(m4, __shfl_xor_sync(0xffffffffu, m4, 2));
+        bool use4 = m4 < m6;
+        const bool near_tie = fabsf(m4 - m6) <= 4e-6f * fmaxf(m4, m6);
+        if (__any_sync(0xffffffffu, near_tie)) {
+            const u32 base_lane = (threadIdx.x & 31u) & ~3u;
+            float seq6 = 0.0f, seq4 = 0.0f;
+#pragma unroll
+            for (u32 q = 0u; q < 4u; ++q) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float x6 = __shfl_sync(0xffffffffu, e6[j], base_lane + q);
+                    const float x4 = __shfl_sync(0xffffffffu, e4[j], base_lane + q);
+                    seq6 = seismic_add_rn(seq6, x6);
+                    seq4 = seismic_add_rn(seq4, x4);
+                }
+            }
+            const bool exact_use4 = __shfl_sync(0xffffffffu, (int)(seq4 < seq6), base_lane) != 0;
+            if (near_tie)
+                use4 = exact_use4;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            out[j] = use4 ? r4[j] : r6[j];
+    }
+}
+
+// 4-lane-per-16-value-block packed quantization of a quad's 4 values `v[0..3]`
+// under global scale `g` into its UE4M3 `scale_field` and 4 packed E2M1 nibbles
+// `packed4` (must be called converged across all 32 lanes of the warp). Uses
+// zero-division thresholds and a 2-shuffle tree MAE reduction with an exact
+// sequential j=0..15 tie-guard, bit-for-bit identical to `block_packed_codes`.
+template <bool FOUR_OVER_SIX_MAE>
+__device__ __forceinline__ void quad_quantize_16_packed(const float (&v)[4], float g, u8 &scale_field, u16 &packed4) {
+    float maximum = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, 1));
+    maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, 2));
+    const float s6 = packets::nvfp4::block_scale(maximum, g);
+    const float d6 = __fmul_rn(g, s6);
+    u32 c6 = 0u;
+    float e6[4];
+    {
+        const packets::nvfp4::Thresholds th6 = packets::nvfp4::Thresholds::of(d6);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float q6;
+            c6 |= th6.code_and_value(v[j], q6) << (4 * j);
+            if constexpr (FOUR_OVER_SIX_MAE)
+                e6[j] = fabsf(seismic_add_rn(__fmul_rn(q6, d6), -v[j]));
+        }
+    }
+    if constexpr (!FOUR_OVER_SIX_MAE) {
+        scale_field = (u8)packets::nvfp4::ue4m3_field(s6);
+        packed4 = (u16)c6;
+    } else {
+        const float s4 = packets::nvfp4::block_scale_4(maximum, g);
+        const float d4 = __fmul_rn(g, s4);
+        float e4[4];
+        u32 c4 = 0u;
+        {
+            const packets::nvfp4::Thresholds th4 = packets::nvfp4::Thresholds::of(d4);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float q4;
+                c4 |= th4.code_and_value(v[j], q4) << (4 * j);
+                e4[j] = fabsf(seismic_add_rn(__fmul_rn(q4, d4), -v[j]));
+            }
+        }
+        float m6 = seismic_add_rn(seismic_add_rn(e6[0], e6[1]), seismic_add_rn(e6[2], e6[3]));
+        float m4 = seismic_add_rn(seismic_add_rn(e4[0], e4[1]), seismic_add_rn(e4[2], e4[3]));
+        m6 = seismic_add_rn(m6, __shfl_xor_sync(0xffffffffu, m6, 1));
+        m6 = seismic_add_rn(m6, __shfl_xor_sync(0xffffffffu, m6, 2));
+        m4 = seismic_add_rn(m4, __shfl_xor_sync(0xffffffffu, m4, 1));
+        m4 = seismic_add_rn(m4, __shfl_xor_sync(0xffffffffu, m4, 2));
+        bool use4 = m4 < m6;
+        const bool near_tie = (m4 > 0.0f || m6 > 0.0f) && fabsf(m4 - m6) <= 4e-6f * fmaxf(m4, m6);
+        if (__any_sync(0xffffffffu, near_tie)) {
+            const u32 base_lane = (threadIdx.x & 31u) & ~3u;
+            float seq6 = 0.0f, seq4 = 0.0f;
+#pragma unroll
+            for (u32 q = 0u; q < 4u; ++q) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float x6 = __shfl_sync(0xffffffffu, e6[j], base_lane + q);
+                    const float x4 = __shfl_sync(0xffffffffu, e4[j], base_lane + q);
+                    seq6 = seismic_add_rn(seq6, x6);
+                    seq4 = seismic_add_rn(seq4, x4);
+                }
+            }
+            const bool exact_use4 = __shfl_sync(0xffffffffu, (int)(seq4 < seq6), base_lane) != 0;
+            if (near_tie)
+                use4 = exact_use4;
+        }
+        scale_field = (u8)packets::nvfp4::ue4m3_field(use4 ? s4 : s6);
+        packed4 = (u16)(use4 ? c4 : c6);
+    }
 }
 
 } // namespace nvfp4_stage
 
+namespace mxfp8_stage {
+
+// Pack one 32-value block of row `m` into its UE8M0 `scale_field` and 8 `u32`
+// words (32 E4M3FN bytes) in `slot_s8` order (`{2t, 2t+1, 2t+8, 2t+9}` per
+// 16-element half), matching `Packed::mxfp8_half_fragments` with zero shuffles.
+template <class Pro>
+__device__ __forceinline__ void block_packed_codes(const Pro &pro, const float *factors, u32 m, u64 block,
+                                                   u8 &scale_field, uint4 (&codes)[2]) {
+    float vals[32];
+    float amax = 0.0f;
+    const u64 base = block * 32;
+    if (pro_can_vec4(pro, m)) {
+#pragma unroll
+        for (int j = 0; j < 32; j += 4) {
+            float v[4];
+            pro_value4(pro, factors, m, base + j, v);
+            vals[j + 0] = v[0];
+            vals[j + 1] = v[1];
+            vals[j + 2] = v[2];
+            vals[j + 3] = v[3];
+            amax = packets::peak_with(amax, v[0]);
+            amax = packets::peak_with(amax, v[1]);
+            amax = packets::peak_with(amax, v[2]);
+            amax = packets::peak_with(amax, v[3]);
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            vals[j] = pro.value(factors, m, base + j);
+            amax = packets::peak_with(amax, vals[j]);
+        }
+    }
+    const float s = packets::mxfp8::block_scale(amax);
+    scale_field = (u8)packets::mxfp8::scale_field(s);
+    if (s == 0.0f) {
+        codes[0] = make_uint4(0u, 0u, 0u, 0u);
+        codes[1] = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
+    const u32 s_exp = (__float_as_uint(s) >> 23) & 255u;
+    const bool fast_div = (s_exp >= 1u && s_exp <= 253u);
+    const float inv_s = fast_div ? __uint_as_float((254u - s_exp) << 23) : 0.0f;
+    auto scale_val = [&](float x) -> float { return fast_div ? __fmul_rn(x, inv_s) : __fdiv_rn(x, s); };
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int off = h * 16;
+        const u32 w0 = packets::mxfp8::e4m3_pair(scale_val(vals[off + 0]), scale_val(vals[off + 1])) |
+                       (packets::mxfp8::e4m3_pair(scale_val(vals[off + 2]), scale_val(vals[off + 3])) << 16);
+        const u32 w1 = packets::mxfp8::e4m3_pair(scale_val(vals[off + 4]), scale_val(vals[off + 5])) |
+                       (packets::mxfp8::e4m3_pair(scale_val(vals[off + 6]), scale_val(vals[off + 7])) << 16);
+        const u32 w2 = packets::mxfp8::e4m3_pair(scale_val(vals[off + 8]), scale_val(vals[off + 9])) |
+                       (packets::mxfp8::e4m3_pair(scale_val(vals[off + 10]), scale_val(vals[off + 11])) << 16);
+        const u32 w3 = packets::mxfp8::e4m3_pair(scale_val(vals[off + 12]), scale_val(vals[off + 13])) |
+                       (packets::mxfp8::e4m3_pair(scale_val(vals[off + 14]), scale_val(vals[off + 15])) << 16);
+        codes[h] = make_uint4(__byte_perm(w0, w2, 0x5410u), __byte_perm(w0, w2, 0x7632u),
+                              __byte_perm(w1, w3, 0x5410u), __byte_perm(w1, w3, 0x7632u));
+    }
+}
+
+} // namespace mxfp8_stage
+
 // FP4 tensor operations: block-scaled `mma.sync` with E2M1 operands and
 // UE4M3 scales per 16 values, in the sm_12x family's architecture-specific
-// feature set (formations target it from compute capability 9.0). Where a
-// device has them, the rows a GEMM takes as NVFP4 operands are staged packed
-// (`PackedRows`) and multiplied by them (`Fp4GemmOperands`).
+// feature set (Seismic NVRTC compiles sm_120+ with `-arch=sm_120a`/`sm_121a`,
+// where `__CUDA_ARCH__` is guaranteed across all supported CUDA toolkits
+// including CUDA 12.8). Where a device has them, the rows a GEMM takes as
+// NVFP4 operands are staged packed (`PackedRows`) and multiplied by them
+// (`Fp4GemmOperands`).
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ / 100 == 12
 #define PROJECTION_FP4_MMA 1
 #else
@@ -437,6 +774,15 @@ struct PackedRows {
     __device__ static __forceinline__ float global(const u8 *row, u64 K) {
         return *reinterpret_cast<const float *>(row + global(K));
     }
+};
+
+// MXFP8 operand rows packed for SM120 `mxf8f6f4` FP8 tensor operations: a row
+// of K values holds K bytes of E4M3FN codes in `slot_s8` order per 16-value
+// half, then its K / 32 UE8M0 block scale bytes (`mxfp8_stage::block_packed_codes`).
+// K + K / 32 bytes fit the 2 K of a staged 16-bit row, at whose pitch packed
+// rows are staged.
+struct PackedMxfp8Rows {
+    __device__ static __forceinline__ u64 scales(u64 K) { return K; }
 };
 
 // A prologue whose rows a product over NVFP4 weights takes: always staged,
@@ -551,13 +897,417 @@ __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
             return;
         }
     }
-    pro.prepare_row(factors, m, scratch);
-    __syncthreads();
-    if (published != nullptr && threadIdx.x < (unsigned)Pro::FACTORS)
-        published->put(threadIdx.x * step, factors[threadIdx.x]);
+    if constexpr (Pro::FACTORS > 0) {
+        pro.prepare_row(factors, m, scratch);
+        __syncthreads();
+        if (published != nullptr && threadIdx.x < (unsigned)Pro::FACTORS)
+            published->put(threadIdx.x * step, factors[threadIdx.x]);
+    }
     if constexpr (RECIPE == 1 || RECIPE == 2) {
         const float g = nvfp4_stage::row_global<RECIPE == 2>(pro, factors, m, K, scratch);
+        if ((K & 15ull) == 0ull && (blockDim.x & 31u) == 0u && pro_can_vec4(pro, m)) {
+            const u64 step4 = (u64)blockDim.x * 4ull;
+            for (u64 base = 0; base < K; base += step4) {
+                const u64 k = base + (u64)threadIdx.x * 4ull;
+                float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (k < K)
+                    pro_value4(pro, factors, m, k, v);
+                float out4[4];
+                nvfp4_stage::quad_quantize_16<RECIPE == 2>(v, g, out4);
+                if (k < K)
+                    dst.template put_span<4>(row_base + k, out4);
+            }
+            return;
+        }
         for (u64 block = threadIdx.x; block < K / 16; block += blockDim.x) {
+            const u64 base = block * 16;
+            float maximum = 0.0f;
+            for (int j = 0; j < 16; ++j)
+                maximum = fmaxf(maximum, fabsf(pro.value(factors, m, base + j)));
+            const float s6 = packets::nvfp4::block_scale(maximum, g);
+            float d = __fmul_rn(g, s6);
+            if constexpr (RECIPE == 2) {
+                const float s4 = packets::nvfp4::block_scale_4(maximum, g);
+                const float d4 = __fmul_rn(g, s4);
+                const packets::nvfp4::Thresholds th6 = packets::nvfp4::Thresholds::of(d);
+                const packets::nvfp4::Thresholds th4 = packets::nvfp4::Thresholds::of(d4);
+                float mae6 = 0.0f, mae4 = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    const float xv = pro.value(factors, m, base + j);
+                    mae6 = seismic_add_rn(mae6, fabsf(seismic_add_rn(__fmul_rn(th6.code_value(xv), d), -xv)));
+                    mae4 = seismic_add_rn(mae4, fabsf(seismic_add_rn(__fmul_rn(th4.code_value(xv), d4), -xv)));
+                }
+                if (mae4 < mae6)
+                    d = d4;
+            }
+            const packets::nvfp4::Thresholds th = packets::nvfp4::Thresholds::of(d);
+            for (int j = 0; j < 16; ++j)
+                dst.put(row_base + base + j, __fmul_rn(th.code_value(pro.value(factors, m, base + j)), d));
+        }
+    } else if constexpr (RECIPE == 3) {
+        const bool vec4 = pro_can_vec4(pro, m);
+        if ((K & 31ull) == 0ull && (blockDim.x & 31u) == 0u && vec4) {
+            const u64 step4 = (u64)blockDim.x * 4ull;
+            for (u64 base = 0; base < K; base += step4) {
+                const u64 k = base + (u64)threadIdx.x * 4ull;
+                float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float amax = 0.0f;
+                if (k < K) {
+                    pro_value4(pro, factors, m, k, v);
+                    amax = packets::peak_with(amax, v[0]);
+                    amax = packets::peak_with(amax, v[1]);
+                    amax = packets::peak_with(amax, v[2]);
+                    amax = packets::peak_with(amax, v[3]);
+                }
+                amax = packets::peak_with(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                amax = packets::peak_with(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                amax = packets::peak_with(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+                if (k < K) {
+                    const float s = packets::mxfp8::block_scale(amax);
+                    float out4[4];
+                    out4[0] = packets::mxfp8::quantize(v[0], s);
+                    out4[1] = packets::mxfp8::quantize(v[1], s);
+                    out4[2] = packets::mxfp8::quantize(v[2], s);
+                    out4[3] = packets::mxfp8::quantize(v[3], s);
+                    dst.template put_span<4>(row_base + k, out4);
+                }
+            }
+            return;
+        }
+        for (u64 block = threadIdx.x; block < K / 32; block += blockDim.x) {
+            const u64 base = block * 32;
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j)
+                amax = packets::peak_with(amax, pro.value(factors, m, base + j));
+            const float s = packets::mxfp8::block_scale(amax);
+            for (int j = 0; j < 32; ++j)
+                dst.put(row_base + base + j, packets::mxfp8::quantize(pro.value(factors, m, base + j), s));
+        }
+    } else if (pro_can_vec4(pro, m)) {
+        const u64 k4 = K & ~3ull;
+        const u64 step4 = (u64)blockDim.x * 4ull;
+        for (u64 k = (u64)threadIdx.x * 4ull; k < k4; k += step4) {
+            float vals[4];
+            pro_value4(pro, factors, m, k, vals);
+            dst.template put_span<4>(row_base + k, vals);
+        }
+        for (u64 k = k4 + threadIdx.x; k < K; k += blockDim.x)
+            dst.put(row_base + k, pro.value(factors, m, k));
+    } else {
+        for (u64 k = threadIdx.x; k < K; k += blockDim.x)
+            dst.put(row_base + k, pro.value(factors, m, k));
+    }
+}
+
+// The prologue's row m as packed NVFP4 operands (`PackedRows`) at `row`,
+// formed by the whole block as `form_row` forms its values. With BLOCKS
+// > 0 the row may be the prologue's own input (a product formed in place):
+// each thread first forms its at most BLOCKS 16-value blocks, and the block
+// writes once every thread has read.
+template <int BLOCKS = 0, class Pro>
+__device__ __forceinline__ void form_packed_row(const Pro &pro, u32 m, u64 K, u8 *row) {
+    constexpr int RECIPE = operand_recipe_of<Pro>::value;
+    static_assert(RECIPE == 1 || RECIPE == 2, "packed rows are NVFP4 operands");
+    __shared__ float factors[Pro::FACTORS > 0 ? Pro::FACTORS : 1];
+    __shared__ float scratch[32];
+    if constexpr (Pro::FACTORS > 0) {
+        pro.prepare_row(factors, m, scratch);
+        __syncthreads();
+    }
+    if ((K & 15ull) == 0ull && (blockDim.x & 31u) == 0u) {
+        const bool vec4 = pro_can_vec4(pro, m);
+        auto load4 = [&](u64 k, float (&out)[4]) {
+            if (vec4) {
+                pro_value4(pro, factors, m, k, out);
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    out[j] = pro.value(factors, m, k + j);
+            }
+        };
+        const u64 step4 = (u64)blockDim.x * 4ull;
+        if (K <= 4096ull) {
+            // Single-pass coalesced HBM read into bank-conflict-free SMEM
+            // (256 blocks * 9 u32s = 9 KB/CTA), then 1 thread per 16-value block
+            // with 1x block_scale / Thresholds and coalesced uint2 + u8 stores.
+            __shared__ u32 smem[256 * 9];
+            float amax = 0.0f;
+            for (u64 base = 0; base < K; base += step4) {
+                const u64 k = base + (u64)threadIdx.x * 4ull;
+                if (k < K) {
+                    float tmp[4];
+                    load4(k, tmp);
+                    amax = packets::peak_with(amax, tmp[0]);
+                    amax = packets::peak_with(amax, tmp[1]);
+                    amax = packets::peak_with(amax, tmp[2]);
+                    amax = packets::peak_with(amax, tmp[3]);
+                    const u32 blk = (u32)(k >> 4);
+                    const u32 qlane = (u32)((k >> 2) & 3ull);
+                    smem[blk * 9u + qlane * 2u] = Act::pack2(tmp[0], tmp[1]);
+                    smem[blk * 9u + qlane * 2u + 1u] = Act::pack2(tmp[2], tmp[3]);
+                }
+            }
+            const float g = packets::nvfp4::global_scale<RECIPE == 2>(reduce::group_peak(amax, scratch));
+            const u64 nblocks = K / 16;
+            for (u64 blk = threadIdx.x; blk < nblocks; blk += blockDim.x) {
+                float xv[16];
+                float maximum = 0.0f;
+                const u32 base_s = (u32)blk * 9u;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float2 pair = Act::unpack2(smem[base_s + j]);
+                    xv[2 * j] = pair.x;
+                    xv[2 * j + 1] = pair.y;
+                    maximum = fmaxf(maximum, fabsf(pair.x));
+                    maximum = fmaxf(maximum, fabsf(pair.y));
+                }
+                u8 sf;
+                uint2 codes;
+                nvfp4_stage::block_packed_codes_from_vals<RECIPE == 2>(xv, maximum, g, sf, codes);
+                *reinterpret_cast<uint2 *>(row + blk * 8) = codes;
+                row[PackedRows::scales(K) + blk] = sf;
+            }
+            if (threadIdx.x == 0)
+                *reinterpret_cast<float *>(row + PackedRows::global(K)) = g;
+            return;
+        }
+        if constexpr (BLOCKS == 0) {
+            const u64 warp_off = (u64)(threadIdx.x & ~31u) * 4ull;
+            const float g = nvfp4_stage::row_global<RECIPE == 2>(pro, factors, m, K, scratch);
+            for (u64 base = 0; base < K; base += step4) {
+                if (base + warp_off < K) {
+                    const u64 k = base + (u64)threadIdx.x * 4ull;
+                    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    if (k < K)
+                        load4(k, v);
+                    u8 sf;
+                    u16 packed4;
+                    nvfp4_stage::quad_quantize_16_packed<RECIPE == 2>(v, g, sf, packed4);
+                    if (k < K) {
+                        reinterpret_cast<u16 *>(row)[k / 4] = packed4;
+                        if ((threadIdx.x & 3u) == 0u)
+                            row[PackedRows::scales(K) + k / 16] = sf;
+                    }
+                }
+            }
+            if (threadIdx.x == 0)
+                *reinterpret_cast<float *>(row + PackedRows::global(K)) = g;
+            return;
+        }
+    }
+    if constexpr (BLOCKS > 0) {
+        const float g = nvfp4_stage::row_global<RECIPE == 2>(pro, factors, m, K, scratch);
+        uint2 codes[BLOCKS];
+        u8 scale_fields[BLOCKS];
+#pragma unroll
+        for (int i = 0; i < BLOCKS; ++i) {
+            const u64 block = threadIdx.x + (u64)i * blockDim.x;
+            if (block < K / 16)
+                nvfp4_stage::block_packed_codes<RECIPE == 2>(pro, factors, m, block, g, scale_fields[i], codes[i]);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < BLOCKS; ++i) {
+            const u64 block = threadIdx.x + (u64)i * blockDim.x;
+            if (block < K / 16) {
+                *reinterpret_cast<uint2 *>(row + block * 8) = codes[i];
+                row[PackedRows::scales(K) + block] = scale_fields[i];
+            }
+        }
+        if (threadIdx.x == 0)
+            *reinterpret_cast<float *>(row + PackedRows::global(K)) = g;
+    }
+}
+
+// Single-warp quantization of one factor-free row (`Pro::FACTORS == 0`) into
+// packed NVFP4 operands in place (`NBLOCKS = K / 16`, `__syncwarp()` read-before-
+// overwrite barrier), letting a 256-thread CTA (8 warps) process 8 rows in
+// parallel. For `NBLOCKS <= 128` (`K <= 2048`), performs a single coalesced HBM
+// read pass into bank-conflict-free per-warp SMEM (`9 u32s/block`), then 1 lane
+// per 16-value block with coalesced `uint2` + `u8` stores.
+template <int NBLOCKS, class Pro>
+__device__ __forceinline__ void form_packed_row_warp(const Pro &pro, u32 m, u64 K, u8 *row) {
+    constexpr int RECIPE = operand_recipe_of<Pro>::value;
+    static_assert(RECIPE == 1 || RECIPE == 2, "packed rows are NVFP4 operands");
+    static_assert(Pro::FACTORS == 0, "form_packed_row_warp requires a factor-free prologue");
+    const u32 lane = threadIdx.x & 31u;
+    const float factors[1] = {0.0f};
+    const bool vec4 = pro_can_vec4(pro, m);
+    auto load4 = [&](u64 k, float (&out)[4]) {
+        if (vec4) {
+            pro_value4(pro, factors, m, k, out);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                out[j] = pro.value(factors, m, k + j);
+        }
+    };
+    if constexpr (NBLOCKS <= 128) {
+        __shared__ u32 smem[8 * NBLOCKS * 9];
+        u32 *smem_warp = smem + (threadIdx.x >> 5) * (NBLOCKS * 9);
+        const u32 quad = lane >> 2;
+        const u32 qlane = lane & 3u;
+        constexpr int PASSES = (NBLOCKS + 7) / 8;
+        float amax = 0.0f;
+#pragma unroll 1
+        for (int p = 0; p < PASSES; ++p) {
+            const u64 k = (u64)p * 128ull + (u64)lane * 4ull;
+            if (k < K) {
+                float tmp[4];
+                load4(k, tmp);
+                amax = packets::peak_with(amax, tmp[0]);
+                amax = packets::peak_with(amax, tmp[1]);
+                amax = packets::peak_with(amax, tmp[2]);
+                amax = packets::peak_with(amax, tmp[3]);
+                const u32 blk = (u32)p * 8u + quad;
+                smem_warp[blk * 9u + qlane * 2u] = Act::pack2(tmp[0], tmp[1]);
+                smem_warp[blk * 9u + qlane * 2u + 1u] = Act::pack2(tmp[2], tmp[3]);
+            }
+        }
+        const float g = packets::nvfp4::global_scale<RECIPE == 2>(
+            __uint_as_float(seismic_redux_max_u32(__float_as_uint(amax))));
+        __syncwarp();
+#pragma unroll 1
+        for (u32 blk = lane; blk < (u32)NBLOCKS; blk += 32u) {
+            float xv[16];
+            float maximum = 0.0f;
+            const u32 base_s = blk * 9u;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float2 pair = Act::unpack2(smem_warp[base_s + j]);
+                xv[2 * j] = pair.x;
+                xv[2 * j + 1] = pair.y;
+                maximum = fmaxf(maximum, fabsf(pair.x));
+                maximum = fmaxf(maximum, fabsf(pair.y));
+            }
+            u8 sf;
+            uint2 codes;
+            nvfp4_stage::block_packed_codes_from_vals<RECIPE == 2>(xv, maximum, g, sf, codes);
+            *reinterpret_cast<uint2 *>(row + (u64)blk * 8ull) = codes;
+            row[PackedRows::scales(K) + blk] = sf;
+        }
+        if (lane == 0u)
+            *reinterpret_cast<float *>(row + PackedRows::global(K)) = g;
+    } else {
+        constexpr int PASSES = (NBLOCKS + 7) / 8;
+        const float g = nvfp4_stage::row_global_warp<RECIPE == 2>(pro, m, K, lane);
+        u16 packed[PASSES];
+        u8 scale_fields[PASSES];
+#pragma unroll
+        for (int p = 0; p < PASSES; ++p) {
+            const u64 k = (u64)p * 128ull + (u64)lane * 4ull;
+            float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (k < K)
+                load4(k, v);
+            nvfp4_stage::quad_quantize_16_packed<RECIPE == 2>(v, g, scale_fields[p], packed[p]);
+        }
+        __syncwarp();
+#pragma unroll
+        for (int p = 0; p < PASSES; ++p) {
+            const u64 k = (u64)p * 128ull + (u64)lane * 4ull;
+            if (k < K) {
+                reinterpret_cast<u16 *>(row)[k / 4] = packed[p];
+                if ((lane & 3u) == 0u)
+                    row[PackedRows::scales(K) + k / 16] = scale_fields[p];
+            }
+        }
+        if (lane == 0u)
+            *reinterpret_cast<float *>(row + PackedRows::global(K)) = g;
+    }
+}
+
+// The prologue's row m as packed MXFP8 operands (`PackedMxfp8Rows`) at `row`,
+// formed by the whole block. With BLOCKS > 0 the row may be the prologue's own
+// input (in place): each thread forms its at most BLOCKS 32-value blocks, and
+// the block writes once every thread has read.
+template <int BLOCKS = 0, class Pro>
+__device__ __forceinline__ void form_packed_mxfp8_row(const Pro &pro, u32 m, u64 K, u8 *row) {
+    constexpr int RECIPE = operand_recipe_of<Pro>::value;
+    static_assert(RECIPE == 3, "packed MXFP8 rows require MXFP8 operand recipe");
+    __shared__ float factors[Pro::FACTORS > 0 ? Pro::FACTORS : 1];
+    __shared__ float scratch[32];
+    if constexpr (Pro::FACTORS > 0) {
+        pro.prepare_row(factors, m, scratch);
+        __syncthreads();
+    }
+    auto put = [&](u64 block, const uint4 (&codes)[2], u8 scale_field) {
+        uint4 *dst = reinterpret_cast<uint4 *>(row + block * 32);
+        dst[0] = codes[0];
+        dst[1] = codes[1];
+        row[PackedMxfp8Rows::scales(K) + block] = scale_field;
+    };
+    if constexpr (BLOCKS == 0) {
+        for (u64 block = threadIdx.x; block < K / 32; block += blockDim.x) {
+            u8 sf;
+            uint4 codes[2];
+            mxfp8_stage::block_packed_codes(pro, factors, m, block, sf, codes);
+            put(block, codes, sf);
+        }
+    } else {
+        uint4 codes[BLOCKS][2];
+        u8 scale_fields[BLOCKS];
+#pragma unroll
+        for (int i = 0; i < BLOCKS; ++i) {
+            const u64 block = threadIdx.x + (u64)i * blockDim.x;
+            if (block < K / 32)
+                mxfp8_stage::block_packed_codes(pro, factors, m, block, scale_fields[i], codes[i]);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < BLOCKS; ++i) {
+            const u64 block = threadIdx.x + (u64)i * blockDim.x;
+            if (block < K / 32)
+                put(block, codes[i], scale_fields[i]);
+        }
+    }
+}
+
+// Single-warp quantization of one factor-free row (`Pro::FACTORS == 0`) into
+// packed MXFP8 operands in place (`BLOCKS > 0`, `__syncwarp()` read-before-
+// overwrite barrier), letting a 256-thread CTA process 8 rows in parallel.
+template <int BLOCKS, class Pro>
+__device__ __forceinline__ void form_packed_mxfp8_row_warp(const Pro &pro, u32 m, u64 K, u8 *row) {
+    constexpr int RECIPE = operand_recipe_of<Pro>::value;
+    static_assert(RECIPE == 3, "packed MXFP8 rows require MXFP8 operand recipe");
+    static_assert(Pro::FACTORS == 0, "form_packed_mxfp8_row_warp requires a factor-free prologue");
+    const u32 lane = threadIdx.x & 31u;
+    const float factors[1] = {0.0f};
+    uint4 codes[BLOCKS][2];
+    u8 scale_fields[BLOCKS];
+#pragma unroll
+    for (int i = 0; i < BLOCKS; ++i) {
+        const u64 block = (u64)lane + (u64)i * 32ull;
+        if (block < K / 32)
+            mxfp8_stage::block_packed_codes(pro, factors, m, block, scale_fields[i], codes[i]);
+    }
+    __syncwarp();
+#pragma unroll
+    for (int i = 0; i < BLOCKS; ++i) {
+        const u64 block = (u64)lane + (u64)i * 32ull;
+        if (block < K / 32) {
+            uint4 *dst = reinterpret_cast<uint4 *>(row + block * 32);
+            dst[0] = codes[i][0];
+            dst[1] = codes[i][1];
+            row[PackedMxfp8Rows::scales(K) + block] = scale_fields[i];
+        }
+    }
+}
+
+// Single-warp 16-bit operand formation of one factor-free row (`Pro::FACTORS == 0`)
+// for non-FP4-MMA targets (NVFP4 recipes 1/2 and MXFP8 recipe 3), bit-for-bit
+// identical to `form_row`.
+template <class Storage = Act, class Pro>
+__device__ __forceinline__ void form_row_warp(const Pro &pro, u32 m, u64 K, u8 *out) {
+    static_assert(Storage::bytes == 2, "projection physical operands are 16-bit");
+    static_assert(Pro::FACTORS == 0, "form_row_warp requires a factor-free prologue");
+    constexpr int RECIPE = operand_recipe_of<Pro>::value;
+    const u32 lane = threadIdx.x & 31u;
+    const float factors[1] = {0.0f};
+    const element::Out<Storage> dst = element::out_over_scratch<Storage>(out);
+    const u64 row_base = (u64)m * K;
+    if constexpr (RECIPE == 1 || RECIPE == 2) {
+        const float g = nvfp4_stage::row_global_warp<RECIPE == 2>(pro, m, K, lane);
+        for (u64 block = lane; block < K / 16; block += 32ull) {
             float s, q[16];
             nvfp4_stage::block_operands<RECIPE == 2>(pro, factors, m, block, g, s, q);
             const float d = __fmul_rn(g, s);
@@ -568,7 +1318,7 @@ __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
         }
     } else if constexpr (RECIPE == 3) {
         const bool vec4 = pro_can_vec4(pro, m);
-        for (u64 block = threadIdx.x; block < K / 32; block += blockDim.x) {
+        for (u64 block = lane; block < K / 32; block += 32ull) {
             float vals[32];
             float amax = 0.0f;
             const u64 base = block * 32;
@@ -603,68 +1353,7 @@ __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
             dst.template put_span<16>(row_base + base, lo);
             dst.template put_span<16>(row_base + base + 16, hi);
         }
-    } else if (pro_can_vec4(pro, m)) {
-        const u64 k4 = K & ~3ull;
-        const u64 step4 = (u64)blockDim.x * 4ull;
-        for (u64 k = (u64)threadIdx.x * 4ull; k < k4; k += step4) {
-            float vals[4];
-            pro_value4(pro, factors, m, k, vals);
-            dst.template put_span<4>(row_base + k, vals);
-        }
-        for (u64 k = k4 + threadIdx.x; k < K; k += blockDim.x)
-            dst.put(row_base + k, pro.value(factors, m, k));
-    } else {
-        for (u64 k = threadIdx.x; k < K; k += blockDim.x)
-            dst.put(row_base + k, pro.value(factors, m, k));
     }
-}
-
-// The prologue's row m as packed NVFP4 operands (`PackedRows`) at `row`,
-// formed by the whole block as `form_row` forms its values. With BLOCKS
-// > 0 the row may be the prologue's own input (a product formed in place):
-// each thread first forms its at most BLOCKS 16-value blocks, and the block
-// writes once every thread has read.
-template <int BLOCKS = 0, class Pro>
-__device__ __forceinline__ void form_packed_row(const Pro &pro, u32 m, u64 K, u8 *row) {
-    constexpr int RECIPE = operand_recipe_of<Pro>::value;
-    static_assert(RECIPE == 1 || RECIPE == 2, "packed rows are NVFP4 operands");
-    __shared__ float factors[Pro::FACTORS > 0 ? Pro::FACTORS : 1];
-    __shared__ float scratch[32];
-    pro.prepare_row(factors, m, scratch);
-    __syncthreads();
-    const float g = nvfp4_stage::row_global<RECIPE == 2>(pro, factors, m, K, scratch);
-    auto put = [&](u64 block, uint2 codes, float s) {
-        *reinterpret_cast<uint2 *>(row + block * 8) = codes;
-        row[PackedRows::scales(K) + block] = (u8)packets::nvfp4::ue4m3_field(s);
-    };
-    if constexpr (BLOCKS == 0) {
-        for (u64 block = threadIdx.x; block < K / 16; block += blockDim.x) {
-            float s, q[16];
-            nvfp4_stage::block_operands<RECIPE == 2>(pro, factors, m, block, g, s, q);
-            put(block, nvfp4_stage::packed_codes(q), s);
-        }
-    } else {
-        uint2 codes[BLOCKS];
-        float scales[BLOCKS];
-#pragma unroll
-        for (int i = 0; i < BLOCKS; ++i) {
-            const u64 block = threadIdx.x + (u64)i * blockDim.x;
-            if (block < K / 16) {
-                float q[16];
-                nvfp4_stage::block_operands<RECIPE == 2>(pro, factors, m, block, g, scales[i], q);
-                codes[i] = nvfp4_stage::packed_codes(q);
-            }
-        }
-        __syncthreads();
-#pragma unroll
-        for (int i = 0; i < BLOCKS; ++i) {
-            const u64 block = threadIdx.x + (u64)i * blockDim.x;
-            if (block < K / 16)
-                put(block, codes[i], scales[i]);
-        }
-    }
-    if (threadIdx.x == 0)
-        *reinterpret_cast<float *>(row + PackedRows::global(K)) = g;
 }
 
 // int8 activations (the GEMM's INT8 candidate): rows quantized per 32-code

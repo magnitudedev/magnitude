@@ -1007,7 +1007,14 @@ fn render_source_with(
     }
     prefix.push_str(asset.text);
     if let (Dialect::Cuda(_), Some(ordinal)) = (dialect, written) {
-        written_grid_loop(&mut prefix, schema, implementation, ordinal, buffer);
+        written_grid_loop(
+            &mut prefix,
+            schema,
+            implementation,
+            ordinal,
+            buffer,
+            asset.text.contains("WRITTEN_GRID_LAUNCH_BOUNDS"),
+        );
     }
     prefix
 }
@@ -1069,6 +1076,7 @@ fn written_grid_loop(
     implementation: &NativeImplementation,
     ordinal: usize,
     buffers: usize,
+    has_launch_bounds: bool,
 ) {
     let launch = &implementation.launches[ordinal];
     let grid = launch.grid.as_ref().expect("a written-grid launch");
@@ -1077,16 +1085,26 @@ fn written_grid_loop(
         .iter()
         .filter(|bound| **bound)
         .count();
-    let (header, instance) = match implementation.code_parameters(ordinal).is_empty() {
-        true => ("", ""),
-        false => ("template <auto... SEISMIC_CODE>\n", "<SEISMIC_CODE...>"),
+    let (header, instance, bounds_args) = match implementation.code_parameters(ordinal).is_empty() {
+        true => ("", "", ""),
+        false => ("template <auto... SEISMIC_CODE>\n", "<SEISMIC_CODE...>", "SEISMIC_CODE..."),
     };
     let arguments = (0..buffers)
         .map(|index| format!("seismic_buffer_{index}, "))
         .collect::<String>();
+    let signature = if has_launch_bounds {
+        format!(
+            "#ifdef WRITTEN_GRID_LAUNCH_BOUNDS\n{header}WRITTEN_GRID_LAUNCH_BOUNDS({bounds_args}) __global__ void {kernel}(SEISMIC_KERNEL_PARAMS) {{\n#else\n{header}__global__ void {kernel}(SEISMIC_KERNEL_PARAMS) {{\n#endif",
+            kernel = launch.kernel,
+        )
+    } else {
+        format!(
+            "{header}__global__ void {kernel}(SEISMIC_KERNEL_PARAMS) {{",
+            kernel = launch.kernel,
+        )
+    };
     out.push_str(&format!(
-        "\n#undef blockIdx\n#undef gridDim\n{header}__global__ void {kernel}(SEISMIC_KERNEL_PARAMS) {{\n    seismic_dependency_wait();\n    const int *grid = reinterpret_cast<const int *>(seismic_buffer_{argument});\n    const unsigned x = unsigned(grid[0]), y = unsigned(grid[1]), z = unsigned(grid[2]);\n    const unsigned long long blocks = (unsigned long long)x * y * z;\n    for (unsigned long long block = blockIdx.x; block < blocks; block += gridDim.x) {{\n        if (threadIdx.x + threadIdx.y + threadIdx.z == 0) {{\n            seismic_written_block.x = unsigned(block % x);\n            seismic_written_block.y = unsigned(block / x % y);\n            seismic_written_block.z = unsigned(block / x / y);\n            seismic_written_grid.x = x;\n            seismic_written_grid.y = y;\n            seismic_written_grid.z = z;\n        }}\n        __syncthreads();\n        {block}{instance}({arguments}seismic_words_value, seismic_scalar_results);\n        __syncthreads();\n    }}\n}}\n",
-        kernel = launch.kernel,
+        "\n#undef blockIdx\n#undef gridDim\n{signature}\n    seismic_dependency_wait();\n    const int *grid = reinterpret_cast<const int *>(seismic_buffer_{argument});\n    const unsigned x = unsigned(grid[0]), y = unsigned(grid[1]), z = unsigned(grid[2]);\n    const unsigned long long blocks = (unsigned long long)x * y * z;\n    for (unsigned long long block = blockIdx.x; block < blocks; block += gridDim.x) {{\n        if (threadIdx.x + threadIdx.y + threadIdx.z == 0) {{\n            seismic_written_block.x = unsigned(block % x);\n            seismic_written_block.y = unsigned(block / x % y);\n            seismic_written_block.z = unsigned(block / x / y);\n            seismic_written_grid.x = x;\n            seismic_written_grid.y = y;\n            seismic_written_grid.z = z;\n        }}\n        __syncthreads();\n        {block}{instance}({arguments}seismic_words_value, seismic_scalar_results);\n        __syncthreads();\n    }}\n}}\n",
         block = registry::written_grid_block(&launch.kernel),
     ));
 }

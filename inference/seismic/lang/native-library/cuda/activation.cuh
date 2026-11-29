@@ -31,8 +31,10 @@ __device__ __forceinline__ float min_nan(float a, float b) {
 // quantum 2^-9), saturating at 448; NaN stays NaN.
 __device__ __forceinline__ float ue4m3(float v) {
     const u32 exponent = max((__float_as_uint(v) >> 23) & 255u, 121u);
-    const float quantum = __uint_as_float((exponent - 3u) << 23);
-    return min_nan(__fmul_rn(rintf(__fdiv_rn(v, quantum)), quantum), 448.0f);
+    const u32 q_exp = exponent - 3u;
+    const float quantum = __uint_as_float(q_exp << 23);
+    const float inv_quantum = __uint_as_float((254u - q_exp) << 23);
+    return min_nan(__fmul_rn(rintf(__fmul_rn(v, inv_quantum)), quantum), 448.0f);
 }
 
 // v onto E2M1's magnitudes 0, 0.5, 1, 1.5, 2, 3, 4 and 6 with v's sign,
@@ -142,9 +144,13 @@ __device__ __forceinline__ float block_scale(float maximum, float g) {
 }
 
 // The UE4M3 scale s_4 = ue4m3(maximum / (4 * g)) for four-over-six MAE
-// selection; NaN under a NaN g.
+// selection; NaN under a NaN g. Since g is a power of two, 4 * g is a power of
+// two and dividing by it is an exact multiply for normal g <= 2^124.
 __device__ __forceinline__ float block_scale_4(float maximum, float g) {
-    return detail::ue4m3(__fdiv_rn(maximum, __fmul_rn(4.0f, g)));
+    const u32 g_exp = (__float_as_uint(g) >> 23) & 255u;
+    const float q = (g_exp >= 1u && g_exp <= 251u) ? __fmul_rn(maximum, __uint_as_float((252u - g_exp) << 23))
+                                                   : __fdiv_rn(maximum, __fmul_rn(4.0f, g));
+    return detail::ue4m3(q);
 }
 
 // The E2M1 code value q of x under the block's operand scale d = g * s:
@@ -152,6 +158,77 @@ __device__ __forceinline__ float block_scale_4(float maximum, float g) {
 __device__ __forceinline__ float code_value(float x, float d) {
     return d > 0.0f ? detail::e2m1(__fdiv_rn(x, d)) : 0.0f;
 }
+
+// Precomputed exact E2M1 decision thresholds T * d for a block scale d = g * s
+// (where g is a power of two and s is UE4M3, so T * d has at most 7
+// significant bits and is exact in F32 for normal d in (1e-35, 1e35)). For any
+// BF16 or F16 input x, comparing |x| against T * d is bit-for-bit identical to
+// comparing |x| / d against T, eliminating 16-32 per-block F32 divisions.
+struct Thresholds {
+    float d;
+    float t0, t1, t2, t3, t4, t5, t6;
+    bool fast;
+
+    __device__ static __forceinline__ Thresholds of(float d) {
+        Thresholds t;
+        t.d = d;
+        t.fast = (d > 1e-35f && d < 1e35f);
+        t.t0 = __fmul_rn(0.25f, d);
+        t.t1 = __fmul_rn(0.75f, d);
+        t.t2 = __fmul_rn(1.25f, d);
+        t.t3 = __fmul_rn(1.75f, d);
+        t.t4 = __fmul_rn(2.5f, d);
+        t.t5 = __fmul_rn(3.5f, d);
+        t.t6 = __fmul_rn(5.0f, d);
+        return t;
+    }
+
+    __device__ __forceinline__ float code_value(float x) const {
+        if (!fast)
+            return nvfp4::code_value(x, d);
+        const float a = fabsf(x);
+        const float lo = (a < t1) ? (a <= t0 ? 0.0f : 0.5f) : (a <= t2 ? 1.0f : 1.5f);
+        const float hi = (a < t5) ? (a <= t4 ? 2.0f : 3.0f) : (a <= t6 ? 4.0f : (a > t6 ? 6.0f : a));
+        const float m = (a < t3) ? lo : hi;
+        return x < 0.0f ? -m : m;
+    }
+
+    __device__ __forceinline__ u32 code_and_value(float x, float &q) const {
+        if (!fast) {
+            q = nvfp4::code_value(x, d);
+            const float a = fabsf(q);
+            const u32 idx = a < 2.0f ? (u32)__fmul_rn(a, 2.0f) : a < 4.0f ? 2u + (u32)a : a < 6.0f ? 6u : 7u;
+            return idx | (q < 0.0f ? 8u : 0u);
+        }
+        const float a = fabsf(x);
+        const bool is_lo = a < t3;
+        u32 idx;
+        float m;
+        if (is_lo) {
+            if (a < t1) {
+                const bool z = a <= t0;
+                idx = z ? 0u : 1u;
+                m = z ? 0.0f : 0.5f;
+            } else {
+                const bool o = a <= t2;
+                idx = o ? 2u : 3u;
+                m = o ? 1.0f : 1.5f;
+            }
+        } else {
+            if (a < t5) {
+                const bool w = a <= t4;
+                idx = w ? 4u : 5u;
+                m = w ? 2.0f : 3.0f;
+            } else {
+                const bool f = a <= t6;
+                idx = f ? 6u : 7u;
+                m = f ? 4.0f : (a > t6 ? 6.0f : a);
+            }
+        }
+        q = x < 0.0f ? -m : m;
+        return idx | ((x < 0.0f && idx != 0u) ? 8u : 0u);
+    }
+};
 
 // The field of s, a UE4M3 value (`block_scale`'s): exponent bias 7 above the
 // subnormal quantum 2^-9; a normal s's F32 exponent and three mantissa bits
@@ -193,12 +270,45 @@ __device__ __forceinline__ float block_scale(float amax) {
 __device__ __forceinline__ float quantize(float x, float s) {
     if (s == 0.0f)
         return 0.0f;
-    const float v = __fdiv_rn(x, s);
+    const u32 s_exp = (__float_as_uint(s) >> 23) & 255u;
+    const float v = (s_exp >= 1u && s_exp <= 253u) ? __fmul_rn(x, __uint_as_float((254u - s_exp) << 23))
+                                                   : __fdiv_rn(x, s);
     if (v != v)
         return v;
     const float a = fabsf(v);
     const float m = a >= 448.0f ? 448.0f : detail::ue4m3(a);
     return __fmul_rn(v < 0.0f ? -m : m, s);
+}
+
+// UE8M0 scale byte for `block_scale`'s `s`: 0x7F (1.0) for an all-zero block
+// (whose codes are all 0x00), 0xFF (NaN) for a non-finite block, and the exact
+// F32 exponent field (bias 127, matching UE8M0) for every positive power of two.
+__device__ __forceinline__ u32 scale_field(float s) {
+    if (s == 0.0f)
+        return 0x7Fu;
+    if (s != s)
+        return 0xFFu;
+    return (__float_as_uint(s) >> 23) & 0xFFu;
+}
+
+// Convert two scaled values (v0, v1) to a packed little-endian pair of E4M3FN
+// bytes (byte 0 = e4m3(v0), byte 1 = e4m3(v1)), round-to-nearest-even,
+// saturating finite values at +-448 and preserving NaN as 0x7F.
+__device__ __forceinline__ u32 e4m3_pair(float v0, float v1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    unsigned short packed;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(v1), "f"(v0));
+    return (u32)packed;
+#else
+    auto one = [](float v) -> u32 {
+        if (v != v)
+            return 0x7Fu;
+        const float a = fabsf(v);
+        const float m = a >= 448.0f ? 448.0f : detail::ue4m3(a);
+        return nvfp4::ue4m3_field(m) | (v < 0.0f ? 0x80u : 0x00u);
+    };
+    return one(v0) | (one(v1) << 8);
+#endif
 }
 
 } // namespace mxfp8
