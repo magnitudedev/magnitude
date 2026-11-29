@@ -1599,6 +1599,126 @@ inline float value_at(thread const typename W::packet &k, uint i) {
     return W::pair_values(k, i >> 3, (i & 7u) >> 1)[i & 1u];
 }
 
+// Direct 4-bit half-packet loader (16 elements: 8 bytes of codes + 1 scale)
+// for direct-coefficient unbiased 4-bit formats (nvfp4g16, nvfp4g16a4,
+// mxfp4g32, q4g32s, q4g64). Loads half `half_index` (0 or 1) of packet `p`
+// without touching the other half, and decodes its two 8-element steps (`0`
+// and `1`) with the exact arithmetic of `W::values`.
+template <typename W>
+struct HalfPacket {
+    static constant constexpr bool supported = false;
+    static constant constexpr bool direct_half = false;
+    struct half_packet {};
+};
+
+template <typename C, typename S, uint GROUP, uint STORAGE, int EXPONENT, typename F>
+struct HalfPacket<Packet<detail::Planes<4, 0>, C, detail::Direct<S, GROUP, false, STORAGE, EXPONENT>, F>> {
+    static constant constexpr bool supported = true;
+    static constant constexpr bool direct_half = false;
+    struct half_packet {
+        uint2 codes;
+        float scale;
+    };
+    static half_packet load(thread const Located &at, uint p, uint half_index) {
+        half_packet out;
+        out.codes = *slab::as<uint2>(
+            at.geometry.at(at.row, at.geometry.codes, 16ul, p) + 8ul * half_index);
+        const uint g = GROUP < 32u ? (p * (32u / GROUP) + half_index) : (p / (GROUP / 32u));
+        out.scale = detail::ScalesTimes<S, EXPONENT>::read(at.geometry.super_at(at.row, ulong(g) * S::bytes));
+        return out;
+    }
+    static void values(thread const half_packet &h, uint step, thread float4 &even, thread float4 &odd) {
+        typename detail::Planes<4, 0>::words w;
+        w.low = uint4(h.codes.x, h.codes.y, 0u, 0u);
+        C::template codes<detail::Planes<4, 0>>(w, step, even, odd);
+        const float s = h.scale;
+        const float bias = C::zero != 0 ? -(float(C::zero) * s) : 0.0f;
+        even = metal::fma(float4(s), even, float4(bias));
+        odd = metal::fma(float4(s), odd, float4(bias));
+    }
+};
+
+// Branchless FP16 E2M1 + UE4M3 group-16 decode for NVFP4 (`nvfp4g16`,
+// `nvfp4g16a4`, `nvfp4_e2m1_block16`): every finite E2M1 * UE4M3 product has
+// at most 6 significand bits and magnitude in [2^-10, 2688], so FP16 is
+// bit-for-bit exact with zero LUT lookups and zero F32 conversions.
+template <uint STORAGE, typename F>
+struct HalfPacket<Packet<detail::Planes<4, 0>, detail::Table<SEISMIC_CODEBOOK_MXFP4>,
+    detail::Direct<detail::UE4M3Scale, 16u, false, STORAGE, -1>, F>> {
+    static constant constexpr bool supported = true;
+    static constant constexpr bool direct_half = true;
+    struct half_packet {
+        uint2 codes;
+        half scale;
+    };
+    static half scale_of(uint raw) {
+        const uint placed = (raw & 0x7fu) << 7;
+        const uint bits = placed | ((placed + 0x0080u) & 0x4000u);
+        return as_type<half>(ushort(bits)) * 128.0h;
+    }
+    static half_packet load(thread const Located &at, uint p, uint half_index) {
+        half_packet out;
+        out.codes = *slab::as<uint2>(
+            at.geometry.at(at.row, at.geometry.codes, 16ul, p) + 8ul * half_index);
+        const uint g = p * 2u + half_index;
+        out.scale = scale_of(at.geometry.super_at(at.row, ulong(g))[0]);
+        return out;
+    }
+    static void values_half4(thread const half_packet &h, uint step, thread half4 &lo, thread half4 &hi) {
+        uint word = step == 0u ? h.codes.x : h.codes.y;
+        const uint nz = ((word & 0x77777777u) + 0x77777777u) & 0x88888888u;
+        word &= (nz | 0x77777777u);
+        const half2 s = half2(h.scale);
+        const half2 k = half2(32768.0h);
+        const uint r04 = ((word << 9) & 0x0e000e00u) | ((word << 12) & 0x80008000u);
+        const uint r15 = ((word << 5) & 0x0e000e00u) | ((word << 8) & 0x80008000u);
+        const uint r26 = ((word << 1) & 0x0e000e00u) | ((word << 4) & 0x80008000u);
+        const uint r37 = ((word >> 3) & 0x0e000e00u) | (word & 0x80008000u);
+        const half2 v04 = metal::fma(as_type<half2>(r04) * k, s, half2(0.0h));
+        const half2 v15 = metal::fma(as_type<half2>(r15) * k, s, half2(0.0h));
+        const half2 v26 = metal::fma(as_type<half2>(r26) * k, s, half2(0.0h));
+        const half2 v37 = metal::fma(as_type<half2>(r37) * k, s, half2(0.0h));
+        lo = half4(v04.x, v15.x, v26.x, v37.x);
+        hi = half4(v04.y, v15.y, v26.y, v37.y);
+    }
+    static void values(thread const half_packet &h, uint step, thread float4 &even, thread float4 &odd) {
+        half4 lo, hi;
+        values_half4(h, step, lo, hi);
+        even = float4(float(lo.x), float(lo.z), float(hi.x), float(hi.z));
+        odd = float4(float(lo.y), float(lo.w), float(hi.y), float(hi.w));
+    }
+};
+
+// Direct 8-bit half-packet loader (16 elements: 16 bytes of codes + 1 scale)
+// for direct-coefficient unbiased 8-bit formats (mxfp8g32, q8g32).
+template <typename C, typename S, uint GROUP, uint STORAGE, int EXPONENT, typename F>
+struct HalfPacket<Packet<detail::Planes<8, 0>, C, detail::Direct<S, GROUP, false, STORAGE, EXPONENT>, F>> {
+    static constant constexpr bool supported = true;
+    static constant constexpr bool direct_half = false;
+    struct half_packet {
+        uint4 codes;
+        float scale;
+    };
+    static half_packet load(thread const Located &at, uint p, uint half_index) {
+        half_packet out;
+        out.codes = *slab::as<uint4>(
+            at.geometry.at(at.row, at.geometry.codes, 32ul, p) + 16ul * half_index);
+        const uint g = GROUP < 32u ? (p * (32u / GROUP) + half_index) : (p / (GROUP / 32u));
+        out.scale = detail::ScalesTimes<S, EXPONENT>::read(at.geometry.super_at(at.row, ulong(g) * S::bytes));
+        return out;
+    }
+    static void values(thread const half_packet &h, uint step, thread float4 &even, thread float4 &odd) {
+        typename detail::Planes<8, 0>::words w;
+        w.low.first = h.codes;
+        w.low.second = uint4(0u);
+        C::template codes<detail::Planes<8, 0>>(w, step, even, odd);
+        const float s = h.scale;
+        const float bias = C::zero != 0 ? -(float(C::zero) * s) : 0.0f;
+        even = metal::fma(float4(s), even, float4(bias));
+        odd = metal::fma(float4(s), odd, float4(bias));
+    }
+};
+
 // The rows of one weight tensor of decoder W (`k` logical values a row) in
 // the bound weights' space: its bytes (`base`) and geometry (`layout`, a
 // slot's `KERNEL_Wn_LAYOUT(k)`), addressed by stored row. A kernel maps its
