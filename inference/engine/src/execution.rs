@@ -904,10 +904,11 @@ fn import_target(
     // taken now (after `seal_graphs` dropped its workers and shapes).
     startup.ledgers = startup.ledgers.shaped(Arc::new(LoadShape::of(&execution_plan)));
     startup.reading = startup.reader.settled_read(&startup.ledgers);
+    let scratch_demand = plan.scratch_demand().map_err(internal)?;
     let mut scratch = startup.claim_as(
         "graph scratch",
         CommittedKind::Arena,
-        ClaimDemand { device: plan.bytes().scratch, ..ClaimDemand::default() },
+        scratch_demand,
     )?;
     let resources = scratch
         .allocate(&device, |charges| {

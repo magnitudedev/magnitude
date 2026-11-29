@@ -198,6 +198,10 @@ driver! {
         graph_exec_destroy: unsafe extern "system" fn(Handle) -> ResultCode => "cuGraphExecDestroy",
         graph_destroy: unsafe extern "system" fn(Handle) -> ResultCode => "cuGraphDestroy",
         graph_exec_kernel_node_set_params: unsafe extern "system" fn(Handle, Handle, *const KernelNodeParams) -> ResultCode => "cuGraphExecKernelNodeSetParams_v2",
+        // Driver API 10.0+: a node that performs a host/device memcpy, and its
+        // parameters updated on an executable graph.
+        graph_add_memcpy_node: unsafe extern "system" fn(*mut Handle, Handle, *const Handle, usize, *const Memcpy3DParams, Handle) -> ResultCode => "cuGraphAddMemcpyNode",
+        graph_exec_memcpy_node_set_params: unsafe extern "system" fn(Handle, Handle, *const Memcpy3DParams, Handle) -> ResultCode => "cuGraphExecMemcpyNodeSetParams",
         // Driver API 11.1+: a node that records an event, and that event set
         // on an executable graph.
         graph_add_event_record_node: unsafe extern "system" fn(*mut Handle, Handle, *const Handle, usize, Handle) -> ResultCode => "cuGraphAddEventRecordNode",
@@ -1679,6 +1683,73 @@ pub(crate) fn download(
     })
 }
 
+/// `CUDA_MEMCPY3D_v2` (200 bytes on 64-bit targets).
+#[repr(C)]
+pub(crate) struct Memcpy3DParams {
+    src_x_in_bytes: usize,
+    src_y: usize,
+    src_z: usize,
+    src_lod: usize,
+    src_memory_type: c_uint,
+    src_host: *const c_void,
+    src_device: u64,
+    src_array: Handle,
+    reserved0: *mut c_void,
+    src_pitch: usize,
+    src_height: usize,
+    dst_x_in_bytes: usize,
+    dst_y: usize,
+    dst_z: usize,
+    dst_lod: usize,
+    dst_memory_type: c_uint,
+    dst_host: *mut c_void,
+    dst_device: u64,
+    dst_array: Handle,
+    reserved1: *mut c_void,
+    dst_pitch: usize,
+    dst_height: usize,
+    width_in_bytes: usize,
+    height: usize,
+    depth: usize,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Memcpy3DParams>() == 200);
+
+impl Memcpy3DParams {
+    /// 1D host-to-device copy of `bytes` bytes (`CU_MEMORYTYPE_HOST = 1` ->
+    /// `CU_MEMORYTYPE_DEVICE = 2`).
+    pub(crate) fn host_to_device(dst_device: u64, src_host: *const u8, bytes: usize) -> Self {
+        Self {
+            src_x_in_bytes: 0,
+            src_y: 0,
+            src_z: 0,
+            src_lod: 0,
+            src_memory_type: 1,
+            src_host: src_host.cast(),
+            src_device: 0,
+            src_array: std::ptr::null_mut(),
+            reserved0: std::ptr::null_mut(),
+            src_pitch: 0,
+            src_height: 0,
+            dst_x_in_bytes: 0,
+            dst_y: 0,
+            dst_z: 0,
+            dst_lod: 0,
+            dst_memory_type: 2,
+            dst_host: std::ptr::null_mut(),
+            dst_device,
+            dst_array: std::ptr::null_mut(),
+            reserved1: std::ptr::null_mut(),
+            dst_pitch: 0,
+            dst_height: 0,
+            width_in_bytes: bytes,
+            height: 1,
+            depth: 1,
+        }
+    }
+}
+
 /// `CUDA_KERNEL_NODE_PARAMS_v2`.
 #[repr(C)]
 pub(crate) struct KernelNodeParams {
@@ -1851,6 +1922,8 @@ impl GraphFrontier {
 /// them, each after every current sink of the DAG.
 pub(crate) struct Graph {
     raw: Handle,
+    /// Leading host-to-device upload-mirror memcpy node, where present.
+    upload: Option<Handle>,
     /// Every kernel node, in order of addition.
     nodes: Vec<Handle>,
     /// Every event-record node of a mark ([`Self::push_mark`]), in order of
@@ -1874,12 +1947,34 @@ impl Graph {
         }
         Ok(Self {
             raw,
+            upload: None,
             nodes: Vec::new(),
             marks: Vec::new(),
             operations: Vec::new(),
             dag: GraphFrontier::new(),
             context: context.clone(),
         })
+    }
+
+    /// Add the leading host-to-device memcpy node mirroring pinned host upload
+    /// storage into device VRAM, ordered before every subsequent node in the
+    /// graph's DAG.
+    pub fn push_upload(&mut self, dst_device: u64, src_host: *const u8, bytes: usize) -> Result<(), DriverError> {
+        assert!(self.upload.is_none(), "a graph holds at most one upload mirror node");
+        let add = graph_symbol(self.context.driver.graph_add_memcpy_node)?;
+        let _current = self.context.enter()?;
+        let mut raw = std::ptr::null_mut();
+        let dependencies = self.dag.barrier_dependencies();
+        let params = Memcpy3DParams::host_to_device(dst_device, src_host, bytes);
+        unsafe {
+            self.context.driver.check(
+                add(&mut raw, self.raw, dependencies.as_ptr(), dependencies.len(), &params, self.context.raw),
+                "kernel graph memcpy node",
+            )?;
+        }
+        self.upload = Some(raw);
+        self.dag.commit_barrier(raw, false);
+        Ok(())
     }
 
     /// Add an event-record node of a mark, recording `event` once every
@@ -1991,6 +2086,11 @@ impl Graph {
         Ok(())
     }
 
+    /// Leading upload-mirror memcpy node, where present.
+    pub fn upload_node(&self) -> Option<Handle> {
+        self.upload
+    }
+
     /// Kernel node `index`, by order of addition.
     pub fn node(&self, index: usize) -> Handle {
         self.nodes[index]
@@ -2081,6 +2181,20 @@ impl GraphExec {
             self.context
                 .driver
                 .check(set(self.raw, node, params), "kernel graph node parameter update")
+        }
+    }
+
+    /// Set the parameters of `node`, a host-to-device memcpy node of the graph
+    /// this executable was instantiated from, for every launch after this call.
+    pub fn set_upload(&self, node: Handle, dst_device: u64, src_host: *const u8, bytes: usize) -> Result<(), DriverError> {
+        let set = graph_symbol(self.context.driver.graph_exec_memcpy_node_set_params)?;
+        let _current = self.context.enter()?;
+        let params = Memcpy3DParams::host_to_device(dst_device, src_host, bytes);
+        unsafe {
+            self.context.driver.check(
+                set(self.raw, node, &params, self.context.raw),
+                "kernel graph memcpy node parameter update",
+            )
         }
     }
 

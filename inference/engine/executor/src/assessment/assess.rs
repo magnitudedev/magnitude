@@ -913,6 +913,18 @@ impl StructuralCharge {
             .map_err(AssessmentError::Plan)
     }
 
+    pub(crate) fn idle_class_demand(
+        &self,
+        pass: crate::PassLaunches,
+        limits: crate::ResourceLimits,
+        fronts: bool,
+        mirrors_upload: bool,
+    ) -> Result<ClaimDemand, AssessmentError> {
+        self.graph
+            .idle_class_demand(pass, limits, fronts, mirrors_upload)
+            .map_err(AssessmentError::Plan)
+    }
+
     pub fn at_pass(&self, definition: &ModelDefinition, draft: &ExecutionPlanDraft) -> Result<Self, AssessmentError> {
         let _scope =
             crate::programs::graph::sizing::SizingScope::enter_with_device(draft.device().properties());

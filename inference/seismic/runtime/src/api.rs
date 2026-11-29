@@ -950,6 +950,18 @@ pub mod device {
                 OpenedKind::Vulkan(_) => false,
             }
         }
+        /// Whether `Region::Upload` and shared slot uploads are mirrored from
+        /// pinned host memory into device-local VRAM before GPU kernels read
+        /// them. Discrete CUDA GPUs map `Contract::Upload` over PCIe
+        /// (`CU_MEMHOSTALLOC_DEVICEMAP`), which is uncached in GPU L1/L2;
+        /// unified-memory devices (Apple Silicon Metal, CPU, integrated/NUMA
+        /// CUDA such as GB10) read host memory directly through cache.
+        pub fn mirrors_upload_to_device(&self) -> bool {
+            match &self.kind {
+                OpenedKind::Cuda(opened) => !opened.service().memory_is_host(),
+                _ => false,
+            }
+        }
         /// Charges of this device, each store's entry the one `entry_in`
         /// names for it, called once with the identity of each store the
         /// device reaches: how the embedder's ledger mints what its holdings
@@ -1166,6 +1178,13 @@ pub mod tensor {
             /// store's slot, and its granule where it is a pool's
             /// (`crate::pool::SlabHold`).
             hold: Option<Arc<SlabHold>>,
+        },
+        /// Shared input handed out by `NativeGraphFamilySlot::upload`:
+        /// structurally immutable ("written once") across views, carrying the
+        /// paired pinned host allocation (`host_mirror`) when `allocation` is
+        /// its device-local VRAM mirror.
+        Upload {
+            host_mirror: Option<Arc<Allocation>>,
         },
         Slabs {
             view: SlabView,
@@ -1438,16 +1457,25 @@ pub mod tensor {
             other_span: std::ops::Range<u64>,
         ) -> bool {
             match (&self.tensor.backing, &other.tensor.backing) {
-                (TensorBacking::Plain { .. }, TensorBacking::Plain { .. }) => {
+                (
+                    TensorBacking::Plain { .. } | TensorBacking::Upload { .. },
+                    TensorBacking::Plain { .. } | TensorBacking::Upload { .. },
+                ) => {
                     let (identity, range) = self.tensor.plain_bytes(span);
                     let (other_identity, other_range) = other.tensor.plain_bytes(other_span);
                     identity == other_identity && meet(&range, &other_range)
                 }
-                (TensorBacking::Slabs { view, .. }, TensorBacking::Plain { hold }) => {
+                (TensorBacking::Slabs { view, .. }, TensorBacking::Plain { hold, .. }) => {
                     self.meets_plain(view, span, other.tensor, hold.as_ref(), other_span)
                 }
-                (TensorBacking::Plain { hold }, TensorBacking::Slabs { view, .. }) => {
+                (TensorBacking::Slabs { view, .. }, TensorBacking::Upload { .. }) => {
+                    self.meets_plain(view, span, other.tensor, None, other_span)
+                }
+                (TensorBacking::Plain { hold, .. }, TensorBacking::Slabs { view, .. }) => {
                     other.meets_plain(view, other_span, self.tensor, hold.as_ref(), span)
+                }
+                (TensorBacking::Upload { .. }, TensorBacking::Slabs { view, .. }) => {
+                    other.meets_plain(view, other_span, self.tensor, None, span)
                 }
                 (
                     TensorBacking::Slabs { view, .. },
@@ -1740,7 +1768,7 @@ pub mod tensor {
             hold: Option<Arc<SlabHold>>,
         ) -> Result<Self, TensorError> {
             let layout = layout::canonical(representation, extents)?;
-            Ok(Self::new_plain(
+            Ok(Self::new_with_backing(
                 device.clone(),
                 allocation,
                 offset,
@@ -1748,7 +1776,7 @@ pub mod tensor {
                 representation,
                 extents.to_vec(),
                 layout.strides,
-                hold,
+                TensorBacking::Plain { hold },
             ))
         }
 
@@ -1758,7 +1786,7 @@ pub mod tensor {
         /// view's lent slabs' storage.
         pub(crate) fn bound_allocations(&self) -> impl Iterator<Item = Arc<Allocation>> + '_ {
             let lenders = match &self.backing {
-                TensorBacking::Plain { .. } => None,
+                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => None,
                 TensorBacking::Slabs { view, .. } => Some(view.slots.lenders().cloned()),
             };
             std::iter::once(self.allocation.clone()).chain(lenders.into_iter().flatten())
@@ -1768,7 +1796,7 @@ pub mod tensor {
         /// not its elements.
         pub(crate) fn is_slab_view(&self) -> bool {
             match &self.backing {
-                TensorBacking::Plain { .. } => false,
+                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => false,
                 TensorBacking::Slabs { .. } => true,
             }
         }
@@ -1793,7 +1821,7 @@ pub mod tensor {
         /// other view.
         pub(crate) fn slab_reach(&self) -> Option<Arc<SlabReach>> {
             match &self.backing {
-                TensorBacking::Plain { .. } => None,
+                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => None,
                 TensorBacking::Slabs { view, .. } => Some(view.reach()),
             }
         }
@@ -1803,8 +1831,40 @@ pub mod tensor {
         pub(crate) fn slab_hold(&self) -> Option<&Arc<SlabHold>> {
             match &self.backing {
                 TensorBacking::Plain { hold } => hold.as_ref(),
-                TensorBacking::Slabs { .. } => None,
+                TensorBacking::Upload { .. } | TensorBacking::Slabs { .. } => None,
             }
+        }
+
+        /// Storage the host reads launch conditions (`HostWord::Port`) from:
+        /// the paired pinned host allocation for a mirrored upload view,
+        /// otherwise `self.allocation`.
+        pub(crate) fn condition_allocation(&self) -> &Arc<Allocation> {
+            match &self.backing {
+                TensorBacking::Upload {
+                    host_mirror: Some(host),
+                } => host,
+                _ => &self.allocation,
+            }
+        }
+
+        /// Non-slab backing cloned for subviews (`slice_leading`, `reshape`,
+        /// `carried_records`, `region_as`, `record_region`).
+        fn derived_backing(&self) -> Result<TensorBacking, TensorError> {
+            match &self.backing {
+                TensorBacking::Plain { hold } => Ok(TensorBacking::Plain { hold: hold.clone() }),
+                TensorBacking::Upload { host_mirror } => Ok(TensorBacking::Upload {
+                    host_mirror: host_mirror.clone(),
+                }),
+                TensorBacking::Slabs { .. } => Err(TensorError::Region(RegionError::NotContiguous)),
+            }
+        }
+
+        /// Whether writes through this view are forbidden — either its
+        /// underlying storage is read-only or it is a `TensorBacking::Upload`
+        /// shared input view ("written once").
+        pub(crate) fn is_read_only(&self) -> bool {
+            self.allocation.storage().read_only()
+                || matches!(&self.backing, TensorBacking::Upload { .. })
         }
 
         /// Wait for any pending slab-adoption copy (`Slots::adopt`) populating
@@ -1837,7 +1897,7 @@ pub mod tensor {
         /// backed slabs, otherwise its byte length.
         pub(crate) fn occupied_bytes(&self) -> u64 {
             match &self.backing {
-                TensorBacking::Plain { .. } => self.byte_len,
+                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => self.byte_len,
                 TensorBacking::Slabs { view, .. } => {
                     view.reach().backed_count() as u64 * view.slab_bytes
                 }
@@ -1849,7 +1909,9 @@ pub mod tensor {
         /// each backed slab's region of a slab view.
         pub(crate) fn image(&self) -> Result<TensorImage, TensorError> {
             match &self.backing {
-                TensorBacking::Plain { .. } => Ok(TensorImage::Whole(self.read_to_host()?)),
+                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => {
+                    Ok(TensorImage::Whole(self.read_to_host()?))
+                }
                 TensorBacking::Slabs { view, .. } => Ok(TensorImage::Slabs(
                     view.regions(self.representation)?
                         .iter()
@@ -1870,14 +1932,19 @@ pub mod tensor {
         pub(crate) fn copy_of(&self, charges: &Charges, image: &TensorImage) -> Result<Self, TensorError> {
             let device = charges;
             match (image, &self.backing) {
-                (TensorImage::Whole(bytes), TensorBacking::Plain { .. }) => match self.host_address() {
-                    Some(_) => {
-                        let copy = Self::shared(device, self.representation, &self.extents)?;
-                        copy.write_from_host(bytes)?;
-                        Ok(copy)
+                (
+                    TensorImage::Whole(bytes),
+                    TensorBacking::Plain { .. } | TensorBacking::Upload { .. },
+                ) => {
+                    match self.condition_allocation().storage().host_address() {
+                        Some(_) => {
+                            let copy = Self::shared(device, self.representation, &self.extents)?;
+                            copy.write_from_host(bytes)?;
+                            Ok(copy)
+                        }
+                        None => Self::from_host(device, self.representation, &self.extents, bytes),
                     }
-                    None => Self::from_host(device, self.representation, &self.extents, bytes),
-                },
+                }
                 (TensorImage::Slabs(images), TensorBacking::Slabs { view: slabs, .. })
                     if images.len() == slabs.count =>
                 {
@@ -1978,9 +2045,7 @@ pub mod tensor {
                     to: to.name,
                 }));
             }
-            let TensorBacking::Plain { hold } = &self.backing else {
-                return Err(TensorError::Region(RegionError::NotContiguous));
-            };
+            let backing = self.derived_backing()?;
             if layout::canonical(self.representation, &self.extents)?.strides != self.strides {
                 return Err(TensorError::Region(RegionError::NotContiguous));
             }
@@ -2013,7 +2078,7 @@ pub mod tensor {
                     alignment: layout.alignment,
                 }));
             }
-            let mut inner = Self::new_plain(
+            let mut inner = Self::new_with_backing(
                 self.device.clone(),
                 self.allocation.clone(),
                 self.byte_offset,
@@ -2021,7 +2086,7 @@ pub mod tensor {
                 representation,
                 extents.to_vec(),
                 layout.strides,
-                hold.clone(),
+                backing,
             );
             inner.record_stride = Some(slot_bytes);
             Ok(inner)
@@ -2052,9 +2117,7 @@ pub mod tensor {
                     to: to.name,
                 }));
             }
-            let TensorBacking::Plain { hold } = &self.backing else {
-                return Err(TensorError::Region(RegionError::NotContiguous));
-            };
+            let backing = self.derived_backing()?;
             if layout::canonical(self.representation, &self.extents)?.strides != self.strides {
                 return Err(TensorError::Region(RegionError::NotContiguous));
             }
@@ -2073,7 +2136,7 @@ pub mod tensor {
                     alignment: layout.alignment,
                 }));
             }
-            Ok(Self::new_plain(
+            Ok(Self::new_with_backing(
                 self.device.clone(),
                 self.allocation.clone(),
                 start,
@@ -2081,7 +2144,7 @@ pub mod tensor {
                 representation,
                 extents.to_vec(),
                 layout.strides,
-                hold.clone(),
+                backing,
             ))
         }
 
@@ -2093,9 +2156,7 @@ pub mod tensor {
             let placement = self
                 .record_placement()
                 .ok_or(TensorError::Region(RegionError::Unrecorded { offset: self.byte_offset }))?;
-            let TensorBacking::Plain { hold } = &self.backing else {
-                return Err(TensorError::Region(RegionError::NotContiguous));
-            };
+            let backing = self.derived_backing()?;
             if layout::canonical(self.representation, &self.extents)?.strides != self.strides {
                 return Err(TensorError::Region(RegionError::NotContiguous));
             }
@@ -2107,7 +2168,7 @@ pub mod tensor {
                 .chain(self.extents[1..].iter().copied())
                 .collect::<Vec<_>>();
             let layout = layout::canonical(self.representation, &extents)?;
-            Ok(Self::new_plain(
+            Ok(Self::new_with_backing(
                 self.device.clone(),
                 self.allocation.clone(),
                 placement.at(start),
@@ -2115,7 +2176,7 @@ pub mod tensor {
                 self.representation,
                 extents,
                 layout.strides,
-                hold.clone(),
+                backing,
             ))
         }
 
@@ -2184,7 +2245,7 @@ pub mod tensor {
                         "a record port binds a slab view of one row a slab".into(),
                     ))
                 }
-                TensorBacking::Plain { .. } => {
+                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => {
                     let stride = self.record_stride.unwrap_or(record);
                     let (table, table_offset) = self.record_table(stride, charges)?;
                     Records {
@@ -2207,7 +2268,7 @@ pub mod tensor {
             if layout::canonical(self.representation, &self.extents)?.strides != self.strides {
                 return Err(TensorError::Region(RegionError::NotContiguous));
             }
-            if self.allocation.storage().read_only() {
+            if self.is_read_only() {
                 return Err(TensorError::HostRegion(
                     "a record port's records cannot lie in a read-only host mapping".into(),
                 ));
@@ -2283,7 +2344,7 @@ pub mod tensor {
                 .alignment
                 .max(1u64 << slot_bytes.trailing_zeros().min(8));
             let allocation = charges.allocate_mapped_zeroed(Contract::Shared, total_bytes, alloc_align)?;
-            let mut inner = Self::new_plain(
+            let mut inner = Self::new_with_backing(
                 device.clone(),
                 allocation,
                 0,
@@ -2291,7 +2352,7 @@ pub mod tensor {
                 representation,
                 extents.to_vec(),
                 layout.strides,
-                None,
+                TensorBacking::Plain { hold: None },
             );
             inner.record_stride = Some(slot_bytes);
             Ok(inner)
@@ -2342,6 +2403,9 @@ pub mod tensor {
         /// The tensor was made by [`Self::shared`] (or is a view of one),
         /// and no device work in flight reads or writes these bytes.
         pub unsafe fn write_shared(&self, offset: u64, bytes: &[u8]) -> Result<(), TensorError> {
+            if self.is_read_only() {
+                return Err(TensorError::HostRegion("mapped tensor is read-only".into()));
+            }
             offset
                 .checked_add(bytes.len() as u64)
                 .filter(|end| *end <= self.byte_len)
@@ -2390,9 +2454,8 @@ pub mod tensor {
         /// floating values read out to a caller leave through `read_with` or
         /// `canonicalize_in_place` so NaN bits are never exposed.
         pub fn host_address(&self) -> Option<std::ptr::NonNull<u8>> {
-            match &self.backing {
-                TensorBacking::Slabs { .. } => return None,
-                TensorBacking::Plain { .. } => {}
+            if self.is_slab_view() || self.is_read_only() {
+                return None;
             }
             let base = self.allocation.storage().host_address()?;
             // In bounds: a backed view's bytes lie inside its allocation.
@@ -2441,6 +2504,9 @@ pub mod tensor {
         /// publishes a 32-bit one: no reader assembles a value the host never
         /// held. The word 8-byte aligned.
         pub fn store_release_u64(&self, offset: u64, value: u64) -> Result<(), TensorError> {
+            if self.is_read_only() {
+                return Err(TensorError::HostRegion("mapped tensor is read-only".into()));
+            }
             self.shared_word::<AtomicU64>(offset)?.store(value, Ordering::Release);
             fence(Ordering::SeqCst);
             Ok(())
@@ -2455,6 +2521,9 @@ pub mod tensor {
             offset: u64,
             update: impl FnMut(u64) -> Option<u64>,
         ) -> Result<bool, TensorError> {
+            if self.is_read_only() {
+                return Err(TensorError::HostRegion("mapped tensor is read-only".into()));
+            }
             let published =
                 self.shared_word::<AtomicU64>(offset)?.fetch_update(Ordering::Release, Ordering::Acquire, update).is_ok();
             fence(Ordering::SeqCst);
@@ -2479,6 +2548,9 @@ pub mod tensor {
         /// follows, so the store is ordered before every later host load.
         /// It neither waits for nor excludes submitted device work.
         pub fn store_release(&self, offset: u64, value: u32) -> Result<(), TensorError> {
+            if self.is_read_only() {
+                return Err(TensorError::HostRegion("mapped tensor is read-only".into()));
+            }
             self.shared_word::<AtomicU32>(offset)?.store(value, Ordering::Release);
             fence(Ordering::SeqCst);
             Ok(())
@@ -2492,6 +2564,9 @@ pub mod tensor {
                 return Err(TensorError::FloatingSharedRead {
                     representation: info.name,
                 });
+            }
+            if self.is_read_only() {
+                return Err(TensorError::HostRegion("mapped tensor is read-only".into()));
             }
             let words = usize::try_from(self.byte_len / 4).expect("a host-addressed view fits the host");
             if words == 0 {
@@ -2619,7 +2694,7 @@ pub mod tensor {
             extents: Vec<u64>,
             strides: Vec<u64>,
         ) -> Self {
-            Self::new_plain(
+            Self::new_with_backing(
                 device,
                 allocation,
                 byte_offset,
@@ -2627,12 +2702,35 @@ pub mod tensor {
                 representation,
                 extents,
                 strides,
-                None,
+                TensorBacking::Plain { hold: None },
             )
         }
 
         #[allow(clippy::too_many_arguments)]
-        fn new_plain(
+        pub(crate) fn new_upload_view(
+            device: Arc<DeviceInner>,
+            allocation: Arc<Allocation>,
+            host_mirror: Option<Arc<Allocation>>,
+            byte_offset: u64,
+            byte_len: u64,
+            representation: RepresentationId,
+            extents: Vec<u64>,
+            strides: Vec<u64>,
+        ) -> Self {
+            Self::new_with_backing(
+                device,
+                allocation,
+                byte_offset,
+                byte_len,
+                representation,
+                extents,
+                strides,
+                TensorBacking::Upload { host_mirror },
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn new_with_backing(
             device: Arc<DeviceInner>,
             allocation: Arc<Allocation>,
             byte_offset: u64,
@@ -2640,7 +2738,7 @@ pub mod tensor {
             representation: RepresentationId,
             extents: Vec<u64>,
             strides: Vec<u64>,
-            hold: Option<Arc<SlabHold>>,
+            backing: TensorBacking,
         ) -> Self {
             assert_eq!(
                 extents.len(),
@@ -2654,6 +2752,15 @@ pub mod tensor {
                 end <= allocation.bytes(),
                 "TensorInner view exceeds its physical allocation"
             );
+            if let TensorBacking::Upload {
+                host_mirror: Some(host),
+            } = &backing
+            {
+                assert!(
+                    end <= host.bytes(),
+                    "TensorInner mirrored host view exceeds its physical allocation"
+                );
+            }
             Self {
                 device,
                 allocation,
@@ -2662,7 +2769,7 @@ pub mod tensor {
                 representation,
                 extents,
                 strides,
-                backing: TensorBacking::Plain { hold },
+                backing,
                 record_stride: None,
                 records: OnceLock::new(),
             }
@@ -2689,7 +2796,7 @@ pub mod tensor {
                     }
                     Ok(bytes)
                 }
-                TensorBacking::Plain { .. } => {
+                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => {
                     self.wait_adopted()?;
                     let access = self.allocation.acquire(false)?;
                     self.read_with(&access)
@@ -2764,7 +2871,7 @@ pub mod tensor {
                     }
                     Ok(())
                 }
-                TensorBacking::Plain { .. } => self.write_whole(bytes, false),
+                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => self.write_whole(bytes, false),
             }
         }
 
@@ -2779,7 +2886,7 @@ pub mod tensor {
         /// Write `bytes` into an unslabbed view, waiting for every device use
         /// of its storage unless `idle` holds none can be in flight.
         fn write_whole(&self, bytes: &[u8], idle: bool) -> Result<(), TensorError> {
-            if self.allocation.storage().read_only() {
+            if self.is_read_only() {
                 return Err(TensorError::HostRegion("mapped tensor is read-only".into()));
             }
             let canonical = crate::layout::canonical(self.representation, &self.extents)?;
@@ -2831,9 +2938,9 @@ pub mod tensor {
                         "a chunked upload requires one contiguous allocation".into(),
                     ));
                 }
-                TensorBacking::Plain { .. } => {}
+                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => {}
             }
-            if self.allocation.storage().read_only() {
+            if self.is_read_only() {
                 return Err(TensorError::HostRegion("mapped tensor is read-only".into()));
             }
             let canonical = crate::layout::canonical(self.representation, &self.extents)?;
@@ -2888,7 +2995,7 @@ pub mod tensor {
         }
         pub(crate) fn alias_identity(&self) -> u64 {
             match &self.backing {
-                TensorBacking::Plain { .. } => self.allocation.identity(),
+                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => self.allocation.identity(),
                 TensorBacking::Slabs { alias_identity, .. } => *alias_identity,
             }
         }
@@ -3088,7 +3195,7 @@ pub mod tensor {
                     let local_start = start % slabs.rows_per_slab;
                     region.slice_leading(local_start, local_start + end - start)
                 }
-                TensorBacking::Plain { hold } => {
+                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => {
                     if let Some(stride) = self.record_stride {
                         let extent = *self
                             .extents
@@ -3110,7 +3217,7 @@ pub mod tensor {
                         let byte_len = (end - start)
                             .checked_mul(stride)
                             .ok_or_else(|| TensorError::SlabLayout("strided slice byte_len overflowed".into()))?;
-                        let mut inner = Self::new_plain(
+                        let mut inner = Self::new_with_backing(
                             self.device.clone(),
                             self.allocation.clone(),
                             byte_offset,
@@ -3118,14 +3225,14 @@ pub mod tensor {
                             self.representation,
                             extents,
                             self.strides.clone(),
-                            hold.clone(),
+                            self.derived_backing()?,
                         );
                         inner.record_stride = Some(stride);
                         return Ok(inner);
                     }
                     self.view(
                         &crate::api::kernel::ViewOperation::LeadingSlice { start, end },
-                        hold.clone(),
+                        self.derived_backing()?,
                     )
                 }
             }
@@ -3180,11 +3287,11 @@ pub mod tensor {
                         records: OnceLock::new(),
                     })
                 }
-                TensorBacking::Plain { hold } => self.view(
+                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => self.view(
                     &crate::api::kernel::ViewOperation::Reshape {
                         extents: extents.to_vec(),
                     },
-                    hold.clone(),
+                    self.derived_backing()?,
                 ),
             }
         }
@@ -3192,7 +3299,7 @@ pub mod tensor {
         fn view(
             &self,
             operation: &crate::api::kernel::ViewOperation,
-            hold: Option<Arc<SlabHold>>,
+            backing: TensorBacking,
         ) -> Result<Self, TensorError> {
             let view = layout::apply_view(
                 self.representation,
@@ -3204,7 +3311,7 @@ pub mod tensor {
                 },
                 operation,
             )?;
-            Ok(Self::new_plain(
+            Ok(Self::new_with_backing(
                 self.device.clone(),
                 self.allocation.clone(),
                 view.byte_offset,
@@ -3212,7 +3319,7 @@ pub mod tensor {
                 self.representation,
                 view.extents,
                 view.strides,
-                hold,
+                backing,
             ))
         }
         /// The view's range in its alias space. A slab view's alias space is
@@ -3221,7 +3328,9 @@ pub mod tensor {
         /// table's entries lie, what it binds, not where its elements do.
         pub fn descriptor(&self) -> TensorDescriptor {
             let (allocation, byte_offset) = match &self.backing {
-                TensorBacking::Plain { .. } => (self.allocation.identity(), self.byte_offset),
+                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => {
+                    (self.allocation.identity(), self.byte_offset)
+                }
                 TensorBacking::Slabs {
                     view,
                     alias_identity,

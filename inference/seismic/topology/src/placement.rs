@@ -136,3 +136,24 @@ pub fn place(
     });
     placed.into_iter().map(|kind| kind.id).collect()
 }
+
+/// Whether `executor` on `topology` mirrors `Region::Upload` from pinned host
+/// memory into device-local VRAM (`Contract::DeviceOnly`) before GPU kernels
+/// read it: discrete CUDA GPUs (`BackendName::Cuda` whose `DeviceOnly` storage
+/// lies outside `HostRam`).
+pub fn mirrors_upload_to_device(
+    topology: &crate::DeviceTopology,
+    executor: &crate::Executor,
+) -> bool {
+    if executor.backend() != seismic_lang::registry::BackendName::Cuda {
+        return false;
+    }
+    let host_ram = topology.host_ram().id();
+    !executor.paths(Contract::DeviceOnly).iter().any(|id| {
+        topology
+            .access_path(*id)
+            .expect("placement belongs to its topology")
+            .store()
+            == host_ram
+    })
+}

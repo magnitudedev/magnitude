@@ -272,6 +272,40 @@ pub(super) fn encode_fill_copies(
         .map_err(|error| EncodeFailure::uncommitted(CallError::Execution(error)))
 }
 
+/// Encode a single host-to-device upload mirror copy (`cuMemcpyHtoDAsync`) on
+/// `NativeStream::Compute`, ordered after `after`.
+pub(super) fn encode_upload_mirror(
+    device: &seismic_cuda::Device,
+    after: &[Arc<dyn DeviceCompletion>],
+    host: &Allocation,
+    device_alloc: &Allocation,
+    bytes: u64,
+) -> Result<Committed, EncodeFailure> {
+    let src_host = host
+        .storage()
+        .host_address()
+        .expect("upload mirror source is pinned host memory")
+        .as_ptr()
+        .cast_const();
+    let dst_ptr = typed_buffer::<Cuda, Executor>(device_alloc).pointer();
+    let mut batch = DirectBatch::unobserved(device, NativeStream::Compute)
+        .map_err(|error| EncodeFailure::uncommitted(CallError::Execution(error)))?;
+    follow_fences(&mut batch, after)
+        .map_err(|error| EncodeFailure::uncommitted(CallError::Execution(error)))?;
+    // SAFETY: caller fences `host` and `device_alloc` until this submission completes.
+    if let Err(error) = unsafe { batch.upload(dst_ptr, src_host, bytes) } {
+        let error = CallError::Execution(error);
+        return Err(match batch.abandon() {
+            Ok(fenced) => EncodeFailure { error, committed: fenced.map(Committed::Cuda) },
+            Err(fence) => EncodeFailure::uncommitted(CallError::Unfenced { issue: Box::new(error), fence }),
+        });
+    }
+    batch
+        .commit()
+        .map(Committed::Cuda)
+        .map_err(|error| EncodeFailure::uncommitted(CallError::Execution(error)))
+}
+
 /// One segment of a sealed-plan submission: its work (if any) and the
 /// boundary after it whose stamps and timelines follow.
 struct Segment<'l> {
@@ -468,6 +502,23 @@ fn bind_launches(
     calls: &Range<usize>,
     encoded: &[Vec<bool>],
 ) -> Result<(), CallError> {
+    if keys.run(calls).mirrors_upload && !calls.is_empty() {
+        match list.upload_mirror(calls.start) {
+            Some((host, device_alloc, bytes)) => {
+                let src_host = host
+                    .storage()
+                    .host_address()
+                    .expect("upload mirror source is pinned host memory")
+                    .as_ptr()
+                    .cast_const();
+                let dst_device = typed_buffer::<Cuda, Executor>(device_alloc).pointer();
+                graph
+                    .bind_upload(dst_device, src_host, bytes)
+                    .map_err(CallError::Execution)?;
+            }
+            None => graph.disable_upload().map_err(CallError::Execution)?,
+        }
+    }
     let form = keys.form(calls);
     let mut node = 0;
     each_launch(list, calls.clone(), encoded, |index, ordinal, launch, runs| {
@@ -553,16 +604,35 @@ fn launch_direct_segment(
 }
 
 /// Launch the calls `calls` of `list` on `batch`'s stream one by one, each
-/// launch where `encoded`.
+/// launch where `encoded`, emitting any run's leading host-to-device upload
+/// mirror copy before its first call.
 fn launch(batch: &mut DirectBatch, list: &impl DispatchList, calls: Range<usize>, encoded: &[Vec<bool>]) -> Result<(), CallError> {
-    each_launch(list, calls, encoded, |_, _, launch, runs| match launch.filter(|_| runs) {
-        Some(launch) => batch.launch(launch),
-        None => {
-            batch.skip();
-            Ok(())
+    let (mut buffers, mut typed) = (Vec::new(), Vec::new());
+    for index in calls {
+        if let Some((host, device_alloc, bytes)) = list.upload_mirror(index) {
+            let src_host = host
+                .storage()
+                .host_address()
+                .expect("upload mirror source is pinned host memory")
+                .as_ptr()
+                .cast_const();
+            let dst_device = typed_buffer::<Cuda, Executor>(device_alloc).pointer();
+            // SAFETY: caller retains `host` and `device_alloc` until submission completes.
+            unsafe { batch.upload(dst_device, src_host, bytes) }.map_err(CallError::Execution)?;
         }
-    })
-    .map_err(CallError::Execution)
+        call_launches(list, index, &mut buffers, &mut typed, |ordinal, launch| {
+            let runs = launch.is_some_and(|launch| encoded[index][ordinal] && !launch.is_empty());
+            match launch.filter(|_| runs) {
+                Some(launch) => batch.launch(launch),
+                None => {
+                    batch.skip();
+                    Ok(())
+                }
+            }
+        })
+        .map_err(CallError::Execution)?;
+    }
+    Ok(())
 }
 
 /// The graph of the segment `calls` of `list`'s run: keyed by its run's
@@ -574,6 +644,20 @@ fn launch(batch: &mut DirectBatch, list: &impl DispatchList, calls: Range<usize>
 /// (`words`, [`held_operations`]).
 fn shaped(list: &impl DispatchList, keys: &ReplayKeys<'_>, calls: &Range<usize>, encoded: &[Vec<bool>], words: &[(&HostWord, u32)]) -> Shaped {
     let mut launch_bound = vec![keys.plan(calls)];
+    if keys.run(calls).mirrors_upload && !calls.is_empty() {
+        let (src_host, dst_device, bytes) = match list.upload_mirror(calls.start) {
+            Some((host, device_alloc, bytes)) => (
+                host.storage()
+                    .host_address()
+                    .expect("upload mirror source is pinned host memory")
+                    .as_ptr() as usize as u64,
+                typed_buffer::<Cuda, Executor>(device_alloc).pointer(),
+                bytes,
+            ),
+            None => (0, 0, 0),
+        };
+        launch_bound.extend([src_host, dst_device, bytes]);
+    }
     launch_bound.extend(super::encoded_words(encoded, calls.clone()));
     launch_bound.extend(addresses(list, calls.clone()));
     launch_bound.push(keys.stamps(list, calls).first().map_or(0, |stamp| cuda_stamps(stamp).identity()));
@@ -609,9 +693,13 @@ fn record<L: DispatchList>(
     marks: &[usize],
     timelines: &[(usize, TimelineNode)],
     placeholder: &HostWord,
+    upload_placeholder_device: Option<u64>,
 ) -> Result<DirectGraph, ExecutionError> {
     let encoded = lists[0].encoded();
     let mut builder = DirectGraphBuilder::new(device)?;
+    if let Some(dst_device) = upload_placeholder_device {
+        builder.upload(dst_device, placeholder.host_pointer(), 4)?;
+    }
     let mut dag = super::hazard::DagOrder::default();
     let mut buffers = Vec::new();
     let mut reaches = Vec::new();
@@ -699,17 +787,33 @@ fn record<L: DispatchList>(
 /// `NativeGraphFamily::record_decode`), so no native submission is queued
 /// between the drain and the recording; other work on the device's native
 /// streams there would break the invariant this asserts.
-pub(super) fn record_run<L: DispatchList>(device: &seismic_cuda::Device, lists: &[L]) -> Result<(Vec<u64>, DirectGraph), ExecutionError> {
+pub(super) fn record_run<L: DispatchList>(
+    device: &seismic_cuda::Device,
+    lists: &[L],
+    placeholder: &Allocation,
+) -> Result<(Vec<u64>, DirectGraph), ExecutionError> {
     assert!(device.idle()?, "a graph is recorded only with no device work queued");
     let list = &lists[0];
     let runs = list.runs().expect("a recorded graph is a sealed plan's");
     let form = runs[0].graph.form.clone();
+    let mirrors_upload = runs[0].mirrors_upload;
     let keys = ReplayKeys { runs, encoded: None };
     let calls = 0..list.count();
     let key = run_key(lists);
     let marks = keys.marks(&calls).collect::<Vec<_>>();
     let timelines = keys.run(&calls).held_timelines(&calls).collect::<Vec<_>>();
-    let graph = record(device, lists, calls, &form, &marks, &timelines, device.placeholder_word())?;
+    let upload_placeholder_device = (mirrors_upload && !calls.is_empty())
+        .then(|| typed_buffer::<Cuda, Executor>(placeholder).pointer());
+    let graph = record(
+        device,
+        lists,
+        calls,
+        &form,
+        &marks,
+        &timelines,
+        device.placeholder_word(),
+        upload_placeholder_device,
+    )?;
     Ok((key, graph))
 }
 

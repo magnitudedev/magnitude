@@ -437,12 +437,12 @@ pub use seismic_runtime::native::{
     GraphPending, GraphPoint, GraphTiming, KernelPoint, NativeSpans, Point, PointPending,
 };
 pub use seismic_topology::{
-    AccessPath, AccessPathId, AllocationLimit, Availability, CacheSize, Contract, DeviceMemory,
-    DeviceTopology, Diagnostic, DiagnosticSource, Executor, ExecutorId, ExecutorKind,
-    ExecutorSelector, Grant, GrantKind, Host, HostReads, Identity, Kind, KindId, KindMemory,
-    Limits, NativeKind, PhysicalDevice, PhysicalDeviceId, PhysicalIdentity, Reach, Reported,
-    ReportedBy, Revision, Store, StoreId, StoreIdentity, StoreKind, TransferPath, TransferPathId,
-    VolumeId,
+    mirrors_upload_to_device, AccessPath, AccessPathId, AllocationLimit, Availability, CacheSize,
+    Contract, DeviceMemory, DeviceTopology, Diagnostic, DiagnosticSource, Executor, ExecutorId,
+    ExecutorKind, ExecutorSelector, Grant, GrantKind, Host, HostReads, Identity, Kind, KindId,
+    KindMemory, Limits, NativeKind, PhysicalDevice, PhysicalDeviceId, PhysicalIdentity, Reach,
+    Reported, ReportedBy, Revision, Store, StoreId, StoreIdentity, StoreKind, TransferPath,
+    TransferPathId, VolumeId,
 };
 mod measurer;
 pub use measurer::{KernelIdentity, Measurer, PointKey, PointSubject};
@@ -799,6 +799,11 @@ impl Device {
     /// Whether this opened device runs fill/transfer DMA beside compute.
     pub fn fills_beside_compute(&self) -> bool {
         self.inner.fills_beside_compute()
+    }
+    /// Whether this device mirrors graph upload regions from pinned host
+    /// memory (`Contract::Upload`) into device-local VRAM (`Contract::DeviceOnly`).
+    pub fn mirrors_upload_to_device(&self) -> bool {
+        self.inner.mirrors_upload_to_device()
     }
     /// Live headroom for additional host-tier pool blocks on a discrete
     /// device's non-device-local (GTT) heap (Vulkan), keeping
@@ -3187,7 +3192,9 @@ impl fmt::Display for KernelDomainViolation {
 
 impl std::error::Error for NativeGraphMetadataError {}
 
-pub use seismic_runtime::native::graph::{GraphFamilyCensus, HostHeap, NativeGraphStorageBytes};
+pub use seismic_runtime::native::graph::{
+    GraphFamilyCensus, HostHeap, NativeGraphStorageBytes, UploadRegionFootprint,
+};
 
 #[derive(Clone)]
 pub struct NativeGraphLayout {
@@ -4718,6 +4725,16 @@ impl NativeGraphFamily {
     /// The most input bytes one of the family's runs writes.
     pub fn upload_bytes(&self) -> u64 {
         self.inner.upload_bytes()
+    }
+    /// Whether this family's device mirrors upload regions from pinned host
+    /// storage into device-local VRAM.
+    pub fn mirrors_upload(&self) -> bool {
+        self.inner.mirrors_upload()
+    }
+    /// Per-contract runtime footprint of allocating `regions` for one slot of
+    /// this family (`UploadRegionFootprint::of`).
+    pub fn upload_footprint(&self, regions: &[u64]) -> Option<UploadRegionFootprint> {
+        self.inner.upload_footprint(regions)
     }
     /// A slot of outputs, allocated through `charges`.
     pub fn new_output_slot(&self, charges: &Charges) -> Result<NativeGraphFamilyOutputSlot, TensorError> {

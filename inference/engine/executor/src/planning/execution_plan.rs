@@ -1451,21 +1451,25 @@ impl ExecutionPlanDraft {
         let mut chosen: Option<(PassLaunches, u64, f64)> = None;
         for pass in super::pass_ladder(*places) {
             let mandatory = whole.resized(points[0], *ceiling, pass)?;
-            let (charge, idle_class) = match pass == PassLaunches::FLOOR {
-                true => (floor_charge.clone(), 0u64),
+            let mirrors = seismic::mirrors_upload_to_device(
+                mandatory.device.topology(),
+                mandatory.device.executor(),
+            );
+            let (charge, idle_demand) = match pass == PassLaunches::FLOOR {
+                true => (floor_charge.clone(), crate::memory::ClaimDemand::default()),
                 false => {
                     let pass_structure = structure.at_pass(definition, &mandatory).map_err(charge_error)?;
                     let charge = pass_structure.charge(definition, &mandatory).map_err(charge_error)?;
                     let idle = pass_structure
-                        .idle_class_bytes(pass, mandatory.policy().limits(), mandatory.load().chains_front())
+                        .idle_class_demand(pass, mandatory.policy().limits(), mandatory.load().chains_front(), mirrors)
                         .map_err(charge_error)?;
                     (charge, idle)
                 }
             };
-            let mandatory_bytes = charge
+            let demands = charge
                 .store_demands(mandatory.device.topology(), mandatory.device.executor())
-                .map_err(PlanError::ResourcePlanning)?
-                .allocation_bytes();
+                .map_err(PlanError::ResourcePlanning)?;
+            let mandatory_bytes = demands.allocation_bytes();
             // A larger pass leaves no more room.
             if mandatory_bytes > fits_within {
                 break;
@@ -1481,10 +1485,25 @@ impl ExecutionPlanDraft {
             // prompt group claims `idle_class` additional `GraphSlots` beyond
             // the 1-place startup slots. Even if the expert bank shrinks to its
             // floor, a `pass` that cannot fit its own prompt-group slots in
-            // `serving_room` would over-commit unified memory on cold prefill
-            // or alternating prefill/decode requests.
-            if idle_class > serving_room {
+            // `serving_room` would over-commit memory on cold prefill or
+            // alternating prefill/decode requests.
+            let idle_demands = crate::StoreDemands::from_claim_demand(
+                mandatory.device.topology(),
+                mandatory.device.executor(),
+                idle_demand,
+            )
+            .map_err(PlanError::ResourcePlanning)?;
+            if idle_demands.allocation_bytes() > serving_room {
                 break;
+            }
+            if let Some(host_budget) = budget.host {
+                let total_host = demands
+                    .host_store_bytes()
+                    .unwrap_or(0)
+                    .checked_add(idle_demands.host_store_bytes().unwrap_or(0));
+                if total_host.is_none_or(|need| need > host_budget.available) {
+                    break;
+                }
             }
             // Steady-state decode pricing: idle prompt-group `GraphSlots`
             // (`IdleClass`) are reclaimable cache that yields to

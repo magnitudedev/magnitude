@@ -546,6 +546,7 @@ pub struct NativeGraphCharge {
     pub sync_bytes: u64,
     pub output_bytes: u64,
     pub upload_regions: Vec<u64>,
+    pub mirrors_upload: bool,
     pub activations: usize,
     pub output_slots: usize,
     pub committed_bytes: u64,
@@ -553,14 +554,15 @@ pub struct NativeGraphCharge {
 }
 
 /// A family's per-slot storage: scratch, sync region and output arena
-/// bytes, the bytes of each upload region of an activation, and what its
-/// launches' graphs hold.
+/// bytes, the bytes of each upload region of an activation, whether upload
+/// regions mirror to device-local VRAM, and what its launches' graphs hold.
 #[derive(Clone, Debug)]
 struct FamilyFootprint {
     workspace_bytes: u64,
     sync_bytes: u64,
     output_bytes: u64,
     upload_regions: Vec<u64>,
+    mirrors_upload: bool,
     graphs: seismic::LaunchGraphs,
 }
 
@@ -578,6 +580,7 @@ impl FamilyFootprint {
             sync_bytes: family.sync_bytes(),
             output_bytes: family.output_bytes(),
             upload_regions: serial_upload_regions(family.upload_bytes()),
+            mirrors_upload: family.mirrors_upload(),
             graphs: family.graphs(),
         }
     }
@@ -609,6 +612,7 @@ impl NativeGraphCharge {
                 sync_bytes: storage.sync,
                 output_bytes: storage.output,
                 upload_regions,
+                mirrors_upload: false,
                 graphs,
             },
             slots,
@@ -622,15 +626,45 @@ impl NativeGraphCharge {
                 sync_bytes: graphs.family().sync_bytes(),
                 output_bytes: graphs.output_bytes(),
                 upload_regions: graphs.upload_regions().to_vec(),
+                mirrors_upload: graphs.family().mirrors_upload(),
                 graphs: graphs.family().graphs(),
             },
             slots,
         )
     }
 
-    /// Bytes of one activation's sync region and upload regions.
+    /// Runtime footprint of one activation's upload regions under
+    /// `self.mirrors_upload` (`seismic::UploadRegionFootprint`).
+    pub fn upload_footprint(&self) -> Result<seismic::UploadRegionFootprint, String> {
+        seismic::UploadRegionFootprint::of(&self.upload_regions, self.mirrors_upload)
+            .ok_or_else(|| "graph upload footprint overflows".to_owned())
+    }
+
+    /// Per-contract claim demand of one activation's sync region and upload
+    /// regions, matching runtime `UploadRegion` allocation.
+    pub fn activation_demand(&self) -> Result<crate::memory::ClaimDemand, String> {
+        let footprint = self.upload_footprint()?;
+        let device = self
+            .sync_bytes
+            .checked_add(footprint.device)
+            .ok_or("graph activation byte count overflows")?;
+        Ok(crate::memory::ClaimDemand {
+            device,
+            upload: footprint.upload,
+            ..Default::default()
+        })
+    }
+
+    /// Bytes of one activation's sync region and upload regions (including
+    /// mirrored VRAM copies when `self.mirrors_upload` is true).
     pub fn activation_bytes(&self) -> u64 {
-        self.sync_bytes + self.upload_regions.iter().sum::<u64>()
+        self.activation_demand()
+            .and_then(|demand| {
+                demand
+                    .checked_bytes()
+                    .ok_or_else(|| "graph activation byte count overflows".to_owned())
+            })
+            .expect("checked graph activation demand fits u64")
     }
 
     fn from_footprint(footprint: FamilyFootprint, slots: GraphSlots) -> Result<Self, String> {
@@ -639,10 +673,12 @@ impl NativeGraphCharge {
             output: output_slots,
         } = slots;
         let count = |value: usize| u64::try_from(value).map_err(|_| "slot count exceeds u64");
+        let upload = seismic::UploadRegionFootprint::of(&footprint.upload_regions, footprint.mirrors_upload)
+            .and_then(seismic::UploadRegionFootprint::checked_total)
+            .ok_or("graph activation byte count overflows")?;
         let per_activation = footprint
-            .upload_regions
-            .iter()
-            .try_fold(footprint.sync_bytes, |bytes, region| bytes.checked_add(*region))
+            .sync_bytes
+            .checked_add(upload)
             .ok_or("graph activation byte count overflows")?;
         let committed_bytes = per_activation
             .checked_mul(count(activations)?)
@@ -658,6 +694,7 @@ impl NativeGraphCharge {
             sync_bytes: footprint.sync_bytes,
             output_bytes: footprint.output_bytes,
             upload_regions: footprint.upload_regions,
+            mirrors_upload: footprint.mirrors_upload,
             activations,
             output_slots,
             committed_bytes,
@@ -667,19 +704,50 @@ impl NativeGraphCharge {
 }
 
 impl NativeGraphCharge {
-    /// What growing the family's slots from `from` to `to` allocates
-    /// ([`class_bytes`] of the slots beyond `from`) and adds to the device's
-    /// graph budget: its hold at `to`'s activations beyond its hold at
-    /// `from`'s, each a launch in flight (`seismic::LaunchGraphs::held`).
-    /// What a pool of it allocates and records as it grows
-    /// (`NativeGraphPool::hold_bytes`, `hold_graphs`).
-    pub(crate) fn growth(&self, from: GraphSlots, to: GraphSlots) -> Result<(u64, seismic::GraphCensus), String> {
-        let bytes = class_bytes(
-            self.activation_bytes(),
-            to.activations.saturating_sub(from.activations),
-            self.output_bytes,
-            to.output.saturating_sub(from.output),
-        )?;
+    /// Return a copy of this charge evaluated under `mirrors_upload` from the
+    /// single runtime footprint authority.
+    pub(crate) fn with_mirrors_upload(&self, mirrors_upload: bool) -> Result<Self, String> {
+        Self::from_footprint(
+            FamilyFootprint {
+                workspace_bytes: self.workspace_bytes,
+                sync_bytes: self.sync_bytes,
+                output_bytes: self.output_bytes,
+                upload_regions: self.upload_regions.clone(),
+                mirrors_upload,
+                graphs: self.graphs.clone(),
+            },
+            GraphSlots {
+                activations: self.activations,
+                output: self.output_slots,
+            },
+        )
+    }
+
+    /// Per-contract claim demand of growing the family's slots from `from` to
+    /// `to`, paired with the added graphs in the device's graph budget.
+    pub(crate) fn growth_demand(
+        &self,
+        from: GraphSlots,
+        to: GraphSlots,
+    ) -> Result<(crate::memory::ClaimDemand, seismic::GraphCensus), String> {
+        let count = |value: usize| u64::try_from(value).map_err(|_| "a graph pool's bytes overflow");
+        let added_activations = count(to.activations.saturating_sub(from.activations))?;
+        let added_outputs = count(to.output.saturating_sub(from.output))?;
+        let per_activation = self.activation_demand()?;
+        let device = per_activation
+            .device
+            .checked_mul(added_activations)
+            .and_then(|acts| self.output_bytes.checked_mul(added_outputs)?.checked_add(acts))
+            .ok_or("a graph pool's bytes overflow")?;
+        let upload = per_activation
+            .upload
+            .checked_mul(added_activations)
+            .ok_or("a graph pool's bytes overflow")?;
+        let demand = crate::memory::ClaimDemand {
+            device,
+            upload,
+            ..Default::default()
+        };
         let decode = u64::try_from(self.activations).ok();
         let held = |activations: usize| {
             u64::try_from(activations)
@@ -691,6 +759,20 @@ impl NativeGraphCharge {
             .zip(held(from.activations))
             .and_then(|(grown, held)| grown.minus(held))
             .ok_or("a graph family's hold overflows")?;
+        Ok((demand, graphs))
+    }
+
+    /// What growing the family's slots from `from` to `to` allocates
+    /// ([`class_bytes`] of the slots beyond `from`) and adds to the device's
+    /// graph budget: its hold at `to`'s activations beyond its hold at
+    /// `from`'s, each a launch in flight (`seismic::LaunchGraphs::held`).
+    /// What a pool of it allocates and records as it grows
+    /// (`NativeGraphPool::hold_bytes`, `hold_graphs`).
+    pub(crate) fn growth(&self, from: GraphSlots, to: GraphSlots) -> Result<(u64, seismic::GraphCensus), String> {
+        let (demand, graphs) = self.growth_demand(from, to)?;
+        let bytes = demand
+            .checked_bytes()
+            .ok_or("a graph pool's bytes overflow")?;
         Ok((bytes, graphs))
     }
 }
@@ -1354,6 +1436,33 @@ impl ResourcePlan {
         arena_bytes(&self.graph_charges())
     }
 
+    /// Per-contract claim demand for every startup graph scratch allocation
+    /// (`self.bytes().scratch`), separating pinned `Contract::Upload` regions
+    /// (`upload`) from `Contract::DeviceOnly` storage (`device`, including
+    /// mirrored upload VRAM copies on discrete CUDA).
+    pub fn scratch_demand(&self) -> Result<crate::memory::ClaimDemand, String> {
+        let mut total = crate::memory::ClaimDemand {
+            device: self.arena_bytes(),
+            ..Default::default()
+        };
+        for charge in self.graph_charges() {
+            let (growth, _) = charge.growth_demand(
+                GraphSlots {
+                    activations: 0,
+                    output: 0,
+                },
+                GraphSlots {
+                    activations: charge.activations,
+                    output: charge.output_slots,
+                },
+            )?;
+            total = total
+                .checked_plus(growth)
+                .ok_or_else(|| "graph scratch byte count overflows".to_owned())?;
+        }
+        Ok(total)
+    }
+
     /// Startup recorded-graph demand on a device of `graph_cost`: the device
     /// and upload storage that `ExecutorDomain::new` and initial warm-up
     /// launches record for the startup activations' graphs, matching
@@ -1378,7 +1487,9 @@ impl ResourcePlan {
     /// it is made (the engine's startup admissions), whose refusal is the typed memory shortage: the plan
     /// decides neither.
     pub(super) fn validate(self) -> Result<Self, String> {
-        if self.bytes.scratch != graph_scratch_bytes(&self.graph_charges())? {
+        if self.bytes.scratch != graph_scratch_bytes(&self.graph_charges())?
+            || self.scratch_demand()?.checked_bytes() != Some(self.bytes.scratch)
+        {
             return Err(
                 "resource plan pooled byte charge differs from admitted Seismic footprints".into(),
             );
@@ -2775,6 +2886,7 @@ mod slab_plan_tests {
             sync_bytes: 0,
             output_bytes: 0,
             upload_regions: Vec::new(),
+            mirrors_upload: false,
             activations: 1,
             output_slots: 1,
             committed_bytes: 0,
@@ -2957,6 +3069,7 @@ mod slab_plan_tests {
             sync_bytes: 0,
             committed_bytes: 0,
             upload_regions: vec![],
+            mirrors_upload: false,
             output_bytes: 0,
             activations: 1,
             output_slots: 1,
@@ -3098,6 +3211,118 @@ mod slab_plan_tests {
         assert_eq!(planned.capacity.retention_entries, usize::try_from(domain_bytes / bank_bytes).unwrap());
         let bank_layout = ts.bank_slab_layout().unwrap().unwrap();
         assert!(bank_layout.address_table_bytes < 1 << 20);
+    }
+
+    #[test]
+    fn native_graph_charge_and_scratch_demand_track_upload_mirroring() {
+        let regions = vec![512 * 1024, 256 * 1024];
+        let sync_bytes = 64 * 1024;
+        let workspace_bytes = 128 * 1024;
+        let output_bytes = 32 * 1024;
+
+        let base_charge = NativeGraphCharge::from_footprint(
+            FamilyFootprint {
+                workspace_bytes,
+                sync_bytes,
+                output_bytes,
+                upload_regions: regions.clone(),
+                mirrors_upload: false,
+                graphs: seismic::LaunchGraphs::default(),
+            },
+            GraphSlots {
+                activations: 1,
+                output: 1,
+            },
+        )
+        .unwrap();
+
+        for mirrors in [false, true] {
+            let footprint = seismic::UploadRegionFootprint::of(&regions, mirrors).unwrap();
+            let charge = base_charge.with_mirrors_upload(mirrors).unwrap();
+            assert_eq!(charge.upload_footprint().unwrap(), footprint);
+            assert_eq!(
+                charge.activation_demand().unwrap(),
+                crate::memory::ClaimDemand {
+                    device: sync_bytes + footprint.device,
+                    upload: footprint.upload,
+                    ..Default::default()
+                }
+            );
+            assert_eq!(
+                charge.activation_bytes(),
+                sync_bytes + footprint.checked_total().unwrap()
+            );
+
+            let floor = GraphSlots { activations: 1, output: 1 };
+            let grown = GraphSlots { activations: 3, output: 3 };
+            let (growth, _) = charge.growth_demand(floor, grown).unwrap();
+            assert_eq!(
+                growth,
+                crate::memory::ClaimDemand {
+                    device: 2 * (sync_bytes + footprint.device) + 2 * output_bytes,
+                    upload: 2 * footprint.upload,
+                    ..Default::default()
+                }
+            );
+
+            let planned_state = ResourcePlanner::plan_state_from_layout(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                1024,
+                PlannedMethod::Plain,
+                crate::planning::fixtures::LIMITS,
+                ResourceCapacity {
+                    domain_bytes: 1 << 30,
+                    tensor_operations: TensorOperations::Absent,
+                    allocations: seismic::NativeAllocations::EXACT,
+                },
+                None,
+            )
+            .unwrap();
+            let empty = NativeGraphCharge {
+                workspace_bytes: 0,
+                sync_bytes: 0,
+                output_bytes: 0,
+                upload_regions: Vec::new(),
+                mirrors_upload: mirrors,
+                activations: 0,
+                output_slots: 0,
+                committed_bytes: 0,
+                graphs: seismic::LaunchGraphs::default(),
+            };
+            let plan = ResourcePlan {
+                domain_capacity_bytes: 1 << 30,
+                capacity: planned_state.capacity,
+                target_state: planned_state.target_state,
+                head_state: None,
+                retained_entry_bytes: 0,
+                request_slot_bytes: 0,
+                bytes: ResourceBytes {
+                    target_weights: 0,
+                    head_weights: 0,
+                    vision_weights: 0,
+                    history: 0,
+                    recurrent_banks: 0,
+                    prepared_programs: 0,
+                    scratch: workspace_bytes + charge.committed_bytes,
+                },
+                target_graph: charge.clone(),
+                target_readout_graph: empty.clone(),
+                target_readout_chunk_graph: empty.clone(),
+                head_graph: None,
+                vision_graph: None,
+                state_graph: empty,
+            };
+            assert_eq!(
+                plan.scratch_demand().unwrap(),
+                crate::memory::ClaimDemand {
+                    device: workspace_bytes + sync_bytes + output_bytes + footprint.device,
+                    upload: footprint.upload,
+                    ..Default::default()
+                }
+            );
+        }
     }
 }
 

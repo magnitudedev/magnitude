@@ -66,6 +66,11 @@ pub struct AssessmentMemoryBounds {
     /// Every graph pool and bound constant
     /// (`AssessmentGraphResourceBounds::total_bytes`).
     pub graph_bytes: u64,
+    /// Startup graph upload region bytes across all families
+    /// (`AssessmentGraphResourceBounds::startup_upload_bytes`), counted once
+    /// inside `graph_bytes` and decomposed per-store / per-mirror in
+    /// [`AssessmentMemoryCharge::store_demands`].
+    pub graph_upload_bytes: u64,
     /// What the startup graphs (`AssessmentGraphResourceBounds::recorded_graphs`)
     /// hold on the planned device, in its device and upload storage.
     pub recorded_graph_bytes: u64,
@@ -669,6 +674,48 @@ impl StoreDemands {
             Self::Split { host, .. } => Some(host),
         }
     }
+
+    /// Place a per-contract `ClaimDemand` into per-store demands through
+    /// `executor`'s paths in `topology`.
+    ///
+    /// On unified topologies (`DomainRole::Allocation` for `host_ram`), every
+    /// contract lies in the single store (`Unified { device, host: 0 }`).
+    /// On split topologies, each contract whose path lands in `host_ram` goes
+    /// to `host` (`Host`, `HostShared`, and non-ReBAR `Upload`), and all others
+    /// go to `device`.
+    pub(crate) fn from_claim_demand(
+        topology: &DeviceTopology,
+        executor: &Executor,
+        demand: ClaimDemand,
+    ) -> Result<Self, String> {
+        let host_ram = topology.host_ram().id();
+        if DomainRole::of(topology, executor, host_ram) == DomainRole::Allocation {
+            let device = demand
+                .checked_bytes()
+                .ok_or_else(|| "unified claim demand overflows".to_owned())?;
+            return Ok(Self::Unified { device, host: 0 });
+        }
+        let mut device = 0u64;
+        let mut host = 0u64;
+        for kind in crate::memory::CLAIMED {
+            let bytes = demand
+                .storage_bytes(kind)
+                .ok_or_else(|| "claim demand overflows".to_owned())?;
+            if bytes == 0 {
+                continue;
+            }
+            let in_host = executor
+                .paths(kind)
+                .first()
+                .and_then(|path| topology.access_path(*path))
+                .is_some_and(|path| path.store() == host_ram);
+            let target = if in_host { &mut host } else { &mut device };
+            *target = target
+                .checked_add(bytes)
+                .ok_or_else(|| "split claim demand overflows".to_owned())?;
+        }
+        Ok(Self::Split { device, host })
+    }
 }
 
 /// A complete fit result: every domain the load touches, and whether the
@@ -807,6 +854,66 @@ pub struct AssessmentGraphResourceBounds {
 }
 
 impl AssessmentGraphResourceBounds {
+    /// Startup upload region bytes across every family's startup activations
+    /// (one copy per non-zero region, matching `total_bytes`).
+    pub fn startup_upload_bytes(&self) -> Result<u64, String> {
+        let charges = [
+            Some(&self.target.charge),
+            Some(&self.readout),
+            self.head.as_ref(),
+            self.vision.as_ref(),
+            Some(&self.state),
+        ];
+        charges.into_iter().flatten().try_fold(0u64, |total, charge| {
+            let activations = u64::try_from(charge.activations)
+                .map_err(|_| "graph activation count exceeds u64".to_owned())?;
+            let per_activation = charge.upload_footprint()?.upload;
+            per_activation
+                .checked_mul(activations)
+                .and_then(|bytes| total.checked_add(bytes))
+                .ok_or_else(|| "startup upload region byte count overflows".to_owned())
+        })
+    }
+
+    /// Per-contract claim demand held warm in `IdleClass` (`CacheKind::GraphSlots`)
+    /// after a prompt group of `pass` places closes, evaluated under `mirrors_upload`
+    /// from the single runtime footprint authority.
+    pub fn idle_class_demand(
+        &self,
+        pass: super::PassLaunches,
+        limits: super::ResourceLimits,
+        fronts: bool,
+        mirrors_upload: bool,
+    ) -> Result<ClaimDemand, String> {
+        let places = pass.get();
+        if places <= 1 {
+            return Ok(ClaimDemand::default());
+        }
+        let floor = limits.class_slots(1, fronts);
+        let grown = limits.class_slots(places, fronts);
+        let delta = |charge: &NativeGraphCharge, lo: crate::GraphSlots, hi: crate::GraphSlots| {
+            let (demand, _) = charge
+                .with_mirrors_upload(mirrors_upload)?
+                .growth_demand(lo, hi)?;
+            Ok::<_, String>(demand)
+        };
+        let target = delta(&self.target.charge, floor.target, grown.target)?;
+        let readout = delta(&self.readout, floor.readout, grown.readout)?;
+        let head = self
+            .head
+            .as_ref()
+            .map_or(Ok(ClaimDemand::default()), |charge| delta(charge, floor.head, grown.head))?;
+        let group = ClaimDemand {
+            device: *self.target.group_bytes.at(pass),
+            ..Default::default()
+        };
+        target
+            .checked_plus(readout)
+            .and_then(|demand| demand.checked_plus(head))
+            .and_then(|demand| demand.checked_plus(group))
+            .ok_or_else(|| "idle class byte count overflows".to_owned())
+    }
+
     /// Additional device bytes held warm in `IdleClass` (`CacheKind::GraphSlots`)
     /// after a prompt group of `pass` places closes: the extra activations and
     /// output slots beyond the 1-place floor across target, readout, and head
@@ -818,32 +925,8 @@ impl AssessmentGraphResourceBounds {
         limits: super::ResourceLimits,
         fronts: bool,
     ) -> Result<u64, String> {
-        let places = pass.get();
-        if places <= 1 {
-            return Ok(0);
-        }
-        let floor = limits.class_slots(1, fronts);
-        let grown = limits.class_slots(places, fronts);
-        let delta = |charge: &NativeGraphCharge, lo: crate::GraphSlots, hi: crate::GraphSlots| {
-            super::class_bytes(
-                charge.activation_bytes(),
-                hi.activations.saturating_sub(lo.activations),
-                charge.output_bytes,
-                hi.output.saturating_sub(lo.output),
-            )
-            .map_err(str::to_owned)
-        };
-        let target = delta(&self.target.charge, floor.target, grown.target)?;
-        let readout = delta(&self.readout, floor.readout, grown.readout)?;
-        let head = self
-            .head
-            .as_ref()
-            .map_or(Ok(0), |charge| delta(charge, floor.head, grown.head))?;
-        let group = *self.target.group_bytes.at(pass);
-        target
-            .checked_add(readout)
-            .and_then(|bytes| bytes.checked_add(head))
-            .and_then(|bytes| bytes.checked_add(group))
+        self.idle_class_demand(pass, limits, fronts, false)?
+            .checked_bytes()
             .ok_or_else(|| "idle class byte count overflows".to_owned())
     }
 
@@ -1650,6 +1733,7 @@ impl AssessmentHeaderBounds {
             .ok_or("the startup graphs' memory overflows")?;
         Ok(AssessmentMemoryBounds {
             graph_bytes: graph.total_bytes,
+            graph_upload_bytes: graph.startup_upload_bytes()?,
             recorded_graph_bytes: recorded
                 .device
                 .checked_add(recorded.upload)
@@ -1972,25 +2056,41 @@ impl AssessmentMemoryCharge {
         topology: &DeviceTopology,
         executor: &Executor,
     ) -> Result<u64, String> {
-        let host_ram = topology.host_ram().id();
-        let mut host_weights = 0u64;
-        for kind in crate::memory::CLAIMED {
-            let store = executor
-                .paths(kind)
-                .first()
-                .and_then(|path| topology.access_path(*path))
-                .map(|path| path.store());
-            if store == Some(host_ram) {
-                let bytes = self
-                    .weight_demand
-                    .storage_bytes(kind)
-                    .ok_or_else(|| "host weight demand overflows".to_owned())?;
-                host_weights = host_weights
-                    .checked_add(bytes)
-                    .ok_or_else(|| "host weight demand overflows".to_owned())?;
-            }
+        Ok(StoreDemands::from_claim_demand(topology, executor, self.weight_demand)?
+            .host_store_bytes()
+            .unwrap_or(0))
+    }
+
+    /// Decompose `bounds.graph_upload_bytes` on a split topology through the
+    /// single runtime footprint authority (`seismic::UploadRegionFootprint`) and
+    /// `StoreDemands::from_claim_demand`, returning
+    /// `(device_reduction_from_single_count, host_addition)`.
+    fn split_graph_upload_adjustment(
+        &self,
+        topology: &DeviceTopology,
+        executor: &Executor,
+    ) -> Result<(u64, u64), String> {
+        if self.bounds.graph_upload_bytes == 0 {
+            return Ok((0, 0));
         }
-        Ok(host_weights)
+        let mirrors = seismic::mirrors_upload_to_device(topology, executor);
+        let footprint = seismic::UploadRegionFootprint::of(&[self.bounds.graph_upload_bytes], mirrors)
+            .ok_or_else(|| "graph upload footprint overflows".to_owned())?;
+        let placed = StoreDemands::from_claim_demand(
+            topology,
+            executor,
+            ClaimDemand {
+                device: footprint.device,
+                upload: footprint.upload,
+                ..Default::default()
+            },
+        )?;
+        let device_reduction = self
+            .bounds
+            .graph_upload_bytes
+            .checked_sub(placed.device_bytes())
+            .ok_or_else(|| "device graph upload exceeds planned graph upload".to_owned())?;
+        Ok((device_reduction, placed.host_store_bytes().unwrap_or(0)))
     }
 
     /// Per-store memory demand decomposed once from [`Self::weight_demand`] and
@@ -2023,13 +2123,17 @@ impl AssessmentMemoryCharge {
             })
         } else {
             let host_weights = self.split_host_weight_bytes(topology, executor)?;
+            let (graph_device_reduction, graph_host_addition) =
+                self.split_graph_upload_adjustment(topology, executor)?;
             let phase_b_device = self
                 .phase_b_allocation_bytes
                 .checked_sub(host_weights)
+                .and_then(|bytes| bytes.checked_sub(graph_device_reduction))
                 .ok_or_else(|| "host weight storage exceeds allocation charge".to_owned())?;
             let device = self.bounds.qualification_phase_bytes()?.max(phase_b_device);
             let host = host_bytes
                 .checked_add(host_weights)
+                .and_then(|bytes| bytes.checked_add(graph_host_addition))
                 .and_then(|bytes| bytes.checked_add(self.staging_bytes))
                 .ok_or_else(|| "host charge overflows".to_owned())?;
             Ok(StoreDemands::Split { device, host })
@@ -2069,8 +2173,11 @@ impl AssessmentMemoryCharge {
                 .ok_or_else(|| "unified serving peak overflows".to_owned())?
         } else {
             let host_weights = self.split_host_weight_bytes(topology, executor)?;
+            let (graph_device_reduction, _) =
+                self.split_graph_upload_adjustment(topology, executor)?;
             growing_peak
                 .checked_sub(host_weights)
+                .and_then(|bytes| bytes.checked_sub(graph_device_reduction))
                 .ok_or_else(|| "host weight storage exceeds serving peak".to_owned())?
         };
         let peak_allocation = self.store_demands(topology, executor)?.allocation_bytes();
@@ -2122,12 +2229,16 @@ impl AssessmentMemoryCharge {
             })
         } else {
             let host_weights = self.split_host_weight_bytes(topology, executor)?;
+            let (graph_device_reduction, graph_host_addition) =
+                self.split_graph_upload_adjustment(topology, executor)?;
             let phase_b_device = phase_b_startup
                 .checked_sub(host_weights)
+                .and_then(|bytes| bytes.checked_sub(graph_device_reduction))
                 .ok_or_else(|| "host weight storage exceeds startup charge".to_owned())?;
             let device = qualification.max(phase_b_device);
             let host = host_bytes
                 .checked_add(host_weights)
+                .and_then(|bytes| bytes.checked_add(graph_host_addition))
                 .and_then(|bytes| bytes.checked_add(self.staging_bytes))
                 .ok_or_else(|| "host startup charge overflows".to_owned())?;
             Ok(StoreDemands::Split { device, host })

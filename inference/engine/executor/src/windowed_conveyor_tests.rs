@@ -221,7 +221,7 @@ fn open_domain(
     let programs = Rc::new(programs);
     let ledgers = crate::domain::fixtures::fixture_ledgers(&device, &execution, &seismic::Devices::discover(&[]).unwrap());
     let mut recorded = crate::memory::ledger::Recorded::default();
-    let scratch = crate::memory::ClaimDemand { device: execution.resources().bytes().scratch, ..Default::default() };
+    let scratch = execution.resources().scratch_demand().unwrap();
     let resources = crate::domain::fixtures::fixture_charged(
         &device,
         &ledgers,

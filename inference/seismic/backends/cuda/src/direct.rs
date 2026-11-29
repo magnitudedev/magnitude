@@ -426,11 +426,22 @@ impl GraphMarks {
     }
 }
 
+/// Leading host-to-device upload-mirror memcpy node of a [`DirectGraph`].
+#[derive(PartialEq, Eq)]
+struct UploadNode {
+    dst_device: u64,
+    src_host: usize,
+    bytes: usize,
+    enabled: bool,
+}
+
 /// Forms a [`DirectGraph`]: the launches of one submission, each after the
 /// earlier ones it depends on.
 pub struct DirectGraphBuilder {
     device: Device,
     graph: driver::Graph,
+    /// Leading upload-mirror memcpy node, where present.
+    upload: Option<UploadNode>,
     /// Each kernel node as formed, in order of addition.
     nodes: Vec<GraphNode>,
     /// What its marks record until a sampled run sets its own
@@ -476,11 +487,34 @@ impl DirectGraphBuilder {
         Ok(Self {
             device: device.clone(),
             graph: driver::Graph::new(device.context()).map_err(submission)?,
+            upload: None,
             nodes: Vec::new(),
             rest: None,
             words: Vec::new(),
             launches: GraphCensus::default(),
         })
+    }
+
+    /// Add the leading host-to-device memcpy node mirroring pinned host upload
+    /// storage (`src_host`) into device VRAM (`dst_device`) for `bytes` bytes,
+    /// ordered before every subsequent node in the graph. A replay binds its
+    /// run's actual upload addresses and byte length ([`DirectGraph::bind_upload`]).
+    /// It counts as a launch of the graph's memory.
+    pub fn upload(&mut self, dst_device: u64, src_host: *const u8, bytes: u64) -> Result<(), ExecutionError> {
+        let count = usize::try_from(bytes).map_err(|_| {
+            ExecutionError::SubmissionFailed("a graph upload mirror exceeds the host's address space".into())
+        })?;
+        assert!(count > 0, "a graph upload mirror placeholder must copy at least one byte");
+        self.graph
+            .push_upload(dst_device, src_host, count)
+            .map_err(|error| self.driver_error(0, error))?;
+        self.upload = Some(UploadNode {
+            dst_device,
+            src_host: src_host as usize,
+            bytes: count,
+            enabled: true,
+        });
+        self.count_launch()
     }
 
     /// One launch more of the graph's memory.
@@ -605,6 +639,7 @@ impl DirectGraphBuilder {
             launched,
             marks: self.rest.map(GraphMarks::new),
             graph: self.graph,
+            upload: self.upload,
             nodes: self.nodes,
             words: self.words,
             census,
@@ -626,6 +661,8 @@ pub struct DirectGraph {
     /// The graph `exec` was instantiated from, whose nodes name the
     /// launches a parameter update sets ([`Self::bind`]).
     graph: driver::Graph,
+    /// Leading upload-mirror memcpy node as the executable binds it now.
+    upload: Option<UploadNode>,
     /// Each kernel node as the executable binds it now.
     nodes: Vec<GraphNode>,
     /// Each word-operation node as the executable binds it now.
@@ -740,6 +777,61 @@ impl DirectGraph {
             }
         }
         self.set_enabled(node, enabled)
+    }
+
+    /// Bind the leading host-to-device upload-mirror memcpy node to copy
+    /// `bytes` bytes from pinned host `src_host` to device VRAM `dst_device`
+    /// on every subsequent launch of this graph. Passing `bytes == 0` disables
+    /// the node without changing its parameters.
+    pub fn bind_upload(&mut self, dst_device: u64, src_host: *const u8, bytes: u64) -> Result<(), ExecutionError> {
+        let Some(current) = &mut self.upload else {
+            panic!("DirectGraph::bind_upload: graph has no upload mirror node");
+        };
+        let handle = self
+            .graph
+            .upload_node()
+            .expect("upload mirror handle matches DirectGraph::upload");
+        if bytes == 0 {
+            if current.enabled {
+                self.exec.set_enabled(handle, false).map_err(submission)?;
+                current.enabled = false;
+            }
+            return Ok(());
+        }
+        let count = usize::try_from(bytes).map_err(|_| {
+            ExecutionError::SubmissionFailed("a graph upload mirror exceeds the host's address space".into())
+        })?;
+        let src_addr = src_host as usize;
+        if (current.dst_device, current.src_host, current.bytes) != (dst_device, src_addr, count) {
+            self.exec
+                .set_upload(handle, dst_device, src_host, count)
+                .map_err(submission)?;
+            current.dst_device = dst_device;
+            current.src_host = src_addr;
+            current.bytes = count;
+        }
+        if !current.enabled {
+            self.exec.set_enabled(handle, true).map_err(submission)?;
+            current.enabled = true;
+        }
+        Ok(())
+    }
+
+    /// Disable the leading upload-mirror memcpy node for a run that has no
+    /// upload bytes.
+    pub fn disable_upload(&mut self) -> Result<(), ExecutionError> {
+        let Some(current) = &mut self.upload else {
+            return Ok(());
+        };
+        if current.enabled {
+            let handle = self
+                .graph
+                .upload_node()
+                .expect("upload mirror handle matches DirectGraph::upload");
+            self.exec.set_enabled(handle, false).map_err(submission)?;
+            current.enabled = false;
+        }
+        Ok(())
     }
 
     /// Disable node `node` (by order of addition) for every launch of the
@@ -948,6 +1040,11 @@ impl HostWord {
     /// The address device work writes and waits on the word at.
     pub fn device_address(&self) -> u64 {
         self.mapped.device
+    }
+
+    /// The host pointer of the pinned 4-byte word.
+    pub fn host_pointer(&self) -> *const u8 {
+        self.mapped.host().cast_const()
     }
 }
 
@@ -1738,5 +1835,137 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
             },
         );
         assert!(matches!(other, ExecutionError::SubmissionFailed(_)));
+    }
+
+    /// A `DirectGraph` with a leading host-to-device upload-mirror memcpy node
+    /// copies mutated pinned host bytes into device VRAM on every replay,
+    /// without rebinding or rebuilding the graph, so kernels reading the VRAM
+    /// mirror observe each step's newly written inputs.
+    #[test]
+    fn graph_upload_mirror_copies_mutated_host_bytes_on_every_replay() {
+        const SOURCE: &str = r#"
+            struct Words { unsigned long long pad; };
+            extern "C" __global__ void copy_u32(
+                const unsigned int* __restrict__ src_vram,
+                unsigned int* __restrict__ dst_out,
+                Words,
+                unsigned int*
+            ) {
+                dst_out[0] = src_vram[0] + 100u;
+                dst_out[1] = src_vram[1] + 200u;
+            }
+        "#;
+        let Ok(device) = Device::open(0, crate::test_stores()) else {
+            return;
+        };
+        let capability = crate::describe(0).unwrap().compute_capability;
+        let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
+        let cubin = crate::nvrtc::compile_cubin_named(SOURCE, "upload_mirror.cu", architecture, &["copy_u32"])
+            .unwrap();
+        let module = DirectModule::load(&device, &cubin.image, &[cubin.lowered_names[0].as_str()]).unwrap();
+        let entry = crate::test_entry();
+
+        let host_a = device.allocate_mapped(8, &entry).unwrap();
+        let dev_a = device.allocate_device(8, 64, &entry).unwrap();
+        let out_a = device.allocate_mapped(8, &entry).unwrap();
+        let host_b = device.allocate_mapped(8, &entry).unwrap();
+        let dev_b = device.allocate_device(8, 64, &entry).unwrap();
+        let out_b = device.allocate_mapped(8, &entry).unwrap();
+        let scalars = device.allocate_mapped(4, &entry).unwrap();
+        let host_a_ptr = host_a.host_address().unwrap().as_ptr();
+        let out_a_ptr = out_a.host_address().unwrap().cast::<u32>().as_ptr();
+        let host_b_ptr = host_b.host_address().unwrap().as_ptr();
+        let out_b_ptr = out_b.host_address().unwrap().cast::<u32>().as_ptr();
+
+        // Record over placeholder upload, then bind slot A once.
+        let buffers_a = [(&dev_a, 0), (&out_a, 0)];
+        let buffers_b = [(&dev_b, 0), (&out_b, 0)];
+        let words = 0u64.to_le_bytes();
+        let launch_a = DirectLaunch {
+            module: &module,
+            function: 0,
+            buffers: &buffers_a,
+            words: &words,
+            scalar_results: Some((&scalars, 0)),
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared_bytes: 0,
+        };
+        let launch_b = DirectLaunch {
+            module: &module,
+            function: 0,
+            buffers: &buffers_b,
+            words: &words,
+            scalar_results: Some((&scalars, 0)),
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared_bytes: 0,
+        };
+        let mut builder = DirectGraphBuilder::new(&device).unwrap();
+        builder
+            .upload(dev_a.pointer(), device.placeholder_word().host_pointer(), 4)
+            .unwrap();
+        builder.launch(&launch_a, &[], true).unwrap();
+        let mut graph = builder.instantiate().unwrap();
+        graph.bind_upload(dev_a.pointer(), host_a_ptr.cast_const(), 8).unwrap();
+
+        // 1) Alternating distinctive payloads on slot A with ZERO graph rebinds.
+        for (a, b) in [
+            (0x1111_2222u32, 0x3333_4444u32),
+            (0xDEAD_BEEFu32, 0xCAFE_BABEu32),
+            (0x5555_AAAAu32, 0x9999_6666u32),
+        ] {
+            // SAFETY: `host_a` maps 8 bytes and no replay is in flight.
+            unsafe {
+                host_a_ptr.cast::<u32>().write(a);
+                host_a_ptr.cast::<u32>().add(1).write(b);
+            }
+            let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute).unwrap();
+            batch.replay(&graph).unwrap();
+            batch.commit().unwrap().finish().unwrap();
+            // SAFETY: replay finished and wrote `out_a`.
+            let observed = unsafe { [out_a_ptr.read_volatile(), out_a_ptr.add(1).read_volatile()] };
+            assert_eq!(observed, [a.wrapping_add(100), b.wrapping_add(200)]);
+        }
+
+        // 2) Rebind the same graph to slot B, replay, then switch back to slot A
+        //    with fresh payloads (proving graph/sequence reuse across slots).
+        graph.bind_upload(dev_b.pointer(), host_b_ptr.cast_const(), 8).unwrap();
+        graph.bind(&device, 0, &launch_b, true).unwrap();
+        unsafe {
+            host_b_ptr.cast::<u32>().write(0x0123_4567);
+            host_b_ptr.cast::<u32>().add(1).write(0x89AB_CDEF);
+        }
+        let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute).unwrap();
+        batch.replay(&graph).unwrap();
+        batch.commit().unwrap().finish().unwrap();
+        let observed_b = unsafe { [out_b_ptr.read_volatile(), out_b_ptr.add(1).read_volatile()] };
+        assert_eq!(observed_b, [0x0123_4567u32.wrapping_add(100), 0x89AB_CDEFu32.wrapping_add(200)]);
+
+        // 3) Back-to-back overlapping replays on two independent graphs (slot A +
+        //    slot B) queued without host sync in between.
+        let mut builder_b = DirectGraphBuilder::new(&device).unwrap();
+        builder_b
+            .upload(dev_b.pointer(), host_b_ptr.cast_const(), 8)
+            .unwrap();
+        builder_b.launch(&launch_b, &[], true).unwrap();
+        let graph_b = builder_b.instantiate().unwrap();
+
+        graph.bind_upload(dev_a.pointer(), host_a_ptr.cast_const(), 8).unwrap();
+        graph.bind(&device, 0, &launch_a, true).unwrap();
+        unsafe {
+            host_a_ptr.cast::<u32>().write(0xAAAA_0001);
+            host_a_ptr.cast::<u32>().add(1).write(0xAAAA_0002);
+            host_b_ptr.cast::<u32>().write(0xBBBB_0003);
+            host_b_ptr.cast::<u32>().add(1).write(0xBBBB_0004);
+        }
+        let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute).unwrap();
+        batch.replay(&graph).unwrap();
+        batch.replay(&graph_b).unwrap();
+        batch.commit().unwrap().finish().unwrap();
+        let observed_a = unsafe { [out_a_ptr.read_volatile(), out_a_ptr.add(1).read_volatile()] };
+        let observed_b = unsafe { [out_b_ptr.read_volatile(), out_b_ptr.add(1).read_volatile()] };
+        assert_eq!(observed_a, [0xAAAA_0001u32.wrapping_add(100), 0xAAAA_0002u32.wrapping_add(200)]);
+        assert_eq!(observed_b, [0xBBBB_0003u32.wrapping_add(100), 0xBBBB_0004u32.wrapping_add(200)]);
     }
 }
