@@ -276,84 +276,152 @@ __device__ __forceinline__ void write_grid(u8 *grid, u64 x, u64 y, u64 z) {
 }
 
 // The grids of an expert pass over rows[0] grouped rows and used[0] blocks
-// of `tile_rows` rows (`routed_experts`): a stage block per row, a quantize
-// block per 8 rows (INT8, 1 warp/row) or per row (NVFP4 in-place), and the
-// expand's and down's column blocks by the coalesced super-blocks (`tiles_out`:
-// uint2(first_block, live_rows)). Executed by a 256-thread block so all
-// `block_rows` binary searches run in parallel across 256-block chunks.
-template <u32 TILE_M, u32 INT8>
+// of `tile_rows` rows (`routed_experts`, `routed_experts_up`): a stage block
+// per row, a quantize block per 8 rows (Q_WARP) or per row, and the expand's
+// and down's column blocks by their coalesced super-blocks (`tiles_out`:
+// `[0..max_blocks)` for expand coalesced up to `EXPAND_BM`, and
+// `[max_blocks..2*max_blocks)` for down coalesced up to `DOWN_BM`, each
+// uint2(first_block, live_rows)). Dual-packed lists avoid empty `blockIdx.y`
+// subtiles when `DOWN_BM > EXPAND_BM`, keeping persistent CTA load balanced
+// on skewed/short routes. Executed by a 256-thread block so all `block_rows`
+// binary searches run in parallel across 256-block chunks.
+struct TileCoalescer {
+    u64 groups;
+    bool has_open;
+    int open_expert;
+    u64 open_b0;
+    u32 open_live;
+    u32 open_last;
+    __device__ __forceinline__ void push(u64 b, int expert, u32 live, u32 tile_rows, u32 limit, uint2 *buf,
+                                         u32 &buf_n) {
+        if (has_open && open_last == tile_rows && expert == open_expert && open_live + tile_rows <= limit) {
+            open_live += live;
+            open_last = live;
+        } else {
+            if (has_open && open_live > 0u) {
+                buf[buf_n++] = make_uint2((u32)open_b0, open_live);
+                ++groups;
+            }
+            has_open = true;
+            open_expert = expert;
+            open_b0 = b;
+            open_live = live;
+            open_last = live;
+        }
+    }
+    __device__ __forceinline__ u64 finish(uint2 *out) {
+        if (has_open && open_live > 0u)
+            out[groups++] = make_uint2((u32)open_b0, open_live);
+        return groups;
+    }
+};
+
+template <u32 EXPAND_BM, u32 DOWN_BM, u32 Q_WARP>
 __device__ __forceinline__ void expert_grids(const u8 *rows, const u8 *used_ptr, const int *blocks,
                                              u64 blocks_stride, const int *order, u64 order_stride_0,
-                                             u64 order_stride_1, u64 tile_rows, u64 expand_columns,
+                                             u64 order_stride_1, u64 tile_rows, u64 max_blocks, u64 expand_columns,
                                              u64 down_columns, u8 *tiles_out, u8 *stage, u8 *expand, u8 *quantize,
                                              u8 *down) {
+    static_assert(DOWN_BM >= EXPAND_BM && (DOWN_BM % EXPAND_BM) == 0,
+                  "DOWN_BM must be a positive multiple of EXPAND_BM");
     const u64 grouped = (u64)*reinterpret_cast<const int *>(rows);
     const u64 used = (u64)*reinterpret_cast<const int *>(used_ptr);
-    uint2 *descriptors = reinterpret_cast<uint2 *>(tiles_out);
+    uint2 *expand_desc = reinterpret_cast<uint2 *>(tiles_out);
+    uint2 *down_desc = expand_desc + max_blocks;
     const u32 tid = threadIdx.x;
-    if (tile_rows <= TILE_M) {
+    const bool coalesce_expand = tile_rows <= EXPAND_BM;
+    const bool coalesce_down = tile_rows <= DOWN_BM;
+    if (coalesce_expand || coalesce_down) {
         __shared__ int s_expert[256];
         __shared__ u32 s_live[256];
-        u64 groups = 0;
-        bool has_open = false;
-        int open_expert = 0;
-        u64 open_b0 = 0;
-        u32 open_live = 0;
-        u32 open_last = 0;
+        __shared__ uint2 s_exp[256];
+        __shared__ uint2 s_down[256];
+        __shared__ u64 s_exp_base;
+        __shared__ u64 s_down_base;
+        __shared__ u32 s_exp_n;
+        __shared__ u32 s_down_n;
+        TileCoalescer exp_c{0, false, 0, 0, 0, 0};
+        TileCoalescer down_c{0, false, 0, 0, 0, 0};
         for (u64 base = 0; base < used; base += 256) {
             const u64 b = base + tid;
             if (b < used) {
+                const u32 live = block_rows(order + b * order_stride_0, order_stride_1, (u32)tile_rows);
                 s_expert[tid] = blocks[b * blocks_stride];
-                s_live[tid] = block_rows(order + b * order_stride_0, order_stride_1, (u32)tile_rows);
+                s_live[tid] = live;
+                if (!coalesce_expand)
+                    expand_desc[b] = make_uint2((u32)b, live);
             }
             __syncthreads();
+            const u64 count = (used - base) < 256 ? (used - base) : 256;
             if (tid == 0) {
-                const u64 count = (used - base) < 256 ? (used - base) : 256;
-                for (u64 i = 0; i < count; ++i) {
-                    const int expert = s_expert[i];
-                    const u32 live = s_live[i];
-                    if (has_open && open_last == (u32)tile_rows && expert == open_expert &&
-                        open_live + (u32)tile_rows <= TILE_M) {
-                        open_live += live;
-                        open_last = live;
-                    } else {
-                        if (has_open && open_live > 0u) {
-                            descriptors[groups] = make_uint2((u32)open_b0, open_live);
-                            ++groups;
-                        }
-                        has_open = true;
-                        open_expert = expert;
-                        open_b0 = base + i;
-                        open_live = live;
-                        open_last = live;
-                    }
+                u32 n = 0;
+                const u64 base_g = exp_c.groups;
+                if (coalesce_expand) {
+                    for (u64 i = 0; i < count; ++i)
+                        exp_c.push(base + i, s_expert[i], s_live[i], (u32)tile_rows, EXPAND_BM, s_exp, n);
                 }
+                s_exp_base = base_g;
+                s_exp_n = n;
+            }
+            if constexpr (DOWN_BM != EXPAND_BM) {
+                if (tid == 32) {
+                    u32 n = 0;
+                    const u64 base_g = down_c.groups;
+                    if (coalesce_down) {
+                        for (u64 i = 0; i < count; ++i)
+                            down_c.push(base + i, s_expert[i], s_live[i], (u32)tile_rows, DOWN_BM, s_down, n);
+                    }
+                    s_down_base = base_g;
+                    s_down_n = n;
+                }
+            }
+            __syncthreads();
+            if (tid < s_exp_n) {
+                const uint2 desc = s_exp[tid];
+                expand_desc[s_exp_base + tid] = desc;
+                if constexpr (DOWN_BM == EXPAND_BM)
+                    down_desc[s_exp_base + tid] = desc;
+            }
+            if constexpr (DOWN_BM != EXPAND_BM) {
+                if (tid < s_down_n)
+                    down_desc[s_down_base + tid] = s_down[tid];
             }
             __syncthreads();
         }
         if (tid == 0) {
-            if (has_open && open_live > 0u) {
-                descriptors[groups] = make_uint2((u32)open_b0, open_live);
-                ++groups;
+            if (coalesce_expand) {
+                const u64 last_idx = exp_c.groups;
+                const u64 groups = exp_c.finish(expand_desc);
+                if constexpr (DOWN_BM == EXPAND_BM) {
+                    if (groups > last_idx)
+                        down_desc[last_idx] = expand_desc[last_idx];
+                    write_grid(down, down_columns, 1, groups);
+                }
+                write_grid(expand, expand_columns, 1, groups);
+            } else {
+                write_grid(expand, expand_columns, (tile_rows + EXPAND_BM - 1) / EXPAND_BM, used);
             }
-            write_grid(expand, expand_columns, 1, groups);
-            write_grid(down, down_columns, 1, groups);
+        }
+        if constexpr (DOWN_BM != EXPAND_BM) {
+            if (tid == 32)
+                write_grid(down, down_columns, 1, down_c.finish(down_desc));
         }
     } else {
         for (u64 b = tid; b < used; b += 256) {
             const u32 live = block_rows(order + b * order_stride_0, order_stride_1, (u32)tile_rows);
-            descriptors[b] = make_uint2((u32)b, live);
+            const uint2 desc = make_uint2((u32)b, live);
+            expand_desc[b] = desc;
+            down_desc[b] = desc;
         }
         if (tid == 0) {
-            const u64 row_tiles = (tile_rows + TILE_M - 1) / TILE_M;
-            write_grid(expand, expand_columns, row_tiles, used);
-            write_grid(down, down_columns, row_tiles, used);
+            write_grid(expand, expand_columns, (tile_rows + EXPAND_BM - 1) / EXPAND_BM, used);
+            write_grid(down, down_columns, (tile_rows + DOWN_BM - 1) / DOWN_BM, used);
         }
     }
     if (tid == 0) {
         write_grid(stage, grouped, 1, 1);
         const u64 q_rows = used * tile_rows;
-        const u64 q_blocks = INT8 ? (q_rows + 7) / 8 : q_rows;
+        const u64 q_blocks = Q_WARP ? (q_rows + 7) / 8 : q_rows;
         write_grid(quantize, q_blocks, 1, 1);
     }
 }

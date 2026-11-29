@@ -4071,6 +4071,9 @@ mod tests {
         fn cooperative_launch(&self) -> Option<bool> {
             Some(self.cooperative_launch)
         }
+        fn fp4_mma(&self) -> Option<bool> {
+            Some(false)
+        }
         fn max_registers_per_thread(&self) -> Option<u64> {
             Some(255)
         }

@@ -84,6 +84,7 @@ struct SemanticGemmOperands {
     static constexpr bool EXACT_CODES = true;
     static constexpr bool MATERIALIZE = false;
     static constexpr bool FP4 = false;
+    static constexpr bool MXFP8 = false;
 };
 struct F16GemmOperands {
     using Storage = Act;
@@ -91,6 +92,7 @@ struct F16GemmOperands {
     static constexpr bool EXACT_CODES = false;
     static constexpr bool MATERIALIZE = false;
     static constexpr bool FP4 = false;
+    static constexpr bool MXFP8 = false;
 };
 // NVFP4 operand rows staged packed (`PackedRows`) and multiplied with NVFP4
 // weights on FP4 tensor operations (`FP4_MMA`, `gemm_multiply_fp4`). Every
@@ -100,6 +102,16 @@ struct Fp4GemmOperands {
     using Storage = Act;
     static constexpr bool MATERIALIZE = true;
     static constexpr bool FP4 = true;
+    static constexpr bool MXFP8 = false;
+};
+// MXFP8 operand rows staged packed (`PackedMxfp8Rows`) and multiplied with
+// MXFP8 weights on SM120 `mxf8f6f4` FP8 tensor operations (`FP4_MMA`,
+// `gemm_multiply_mxfp8`).
+struct Mxfp8GemmOperands {
+    using Storage = Act;
+    static constexpr bool MATERIALIZE = true;
+    static constexpr bool FP4 = false;
+    static constexpr bool MXFP8 = true;
 };
 template <unsigned Representation> struct GemmOperands;
 template <> struct GemmOperands<0> { using type = SemanticGemmOperands; };
@@ -169,12 +181,14 @@ template <int N> __device__ __forceinline__ int locate_segment(u64 &index, const
 
 #include "stage.cuh"
 
-// The operands of a GEMM over weights W: FP4 tensor operations where the
-// weights take NVFP4 operand rows and the device has them, else
+// The operands of a GEMM over weights W: FP4 or MXFP8 tensor operations where
+// the weights take NVFP4 or MXFP8 operand rows and the device has them, else
 // `OPERAND`'s.
 template <unsigned OPERAND, class... W>
-using GemmOperandsOf = typename Pick<FP4_MMA && (packets::nvfp4_operands<W>::value && ...), Fp4GemmOperands,
-                                     typename GemmOperands<OPERAND>::type>::Type;
+using GemmOperandsOf =
+    typename Pick<FP4_MMA && (packets::nvfp4_operands<W>::value && ...), Fp4GemmOperands,
+                  typename Pick<FP4_MMA && (packets::mxfp8_operands<W>::value && ...), Mxfp8GemmOperands,
+                                typename GemmOperands<OPERAND>::type>::Type>::Type;
 
 // ---------------------------------------------------------------------------
 // Epilogues: called once per (m, n) with the F32 projection (and, paired, the
@@ -1979,25 +1993,30 @@ struct GemmShape {
     static constexpr int NJ = 8 / WN;       // weight tiles per warp
     static_assert(MI * 16 * WM == BM && NJ * WN == 8, "warp tiling covers the block tile");
     static_assert(STAGES >= 2 && STAGES <= 5, "a record buffer is reloaded only after its superblock's k-blocks");
-    template <bool S8, bool SWIZZLE_A = false>
-    static constexpr int A_PITCH = S8 ? 80 : (SWIZZLE_A ? 128 : 144);
-    // Activation bytes per row per stage (s8 rows carry their groups;
+    template <bool S8, bool FP4 = false, bool MXFP8 = false, bool SWIZZLE_A = false>
+    static constexpr int A_PITCH = S8 ? 80 : (FP4 ? 48 : (MXFP8 ? 80 : (SWIZZLE_A ? 128 : 144)));
+    // Activation bytes per row per stage (s8 rows carry their groups; FP4 rows
+    // pack 32 code bytes + 4 scale bytes into 48 bytes; MXFP8 rows pack 64 code
+    // bytes + 2 scale bytes into 80 bytes for bank-conflict-free ldmatrix.x4;
     // STAGE_DENSE uses 128-byte XOR-swizzled rows matching B).
-    template <bool S8, bool SWIZZLE_A = false>
-    static constexpr int A_ROW = S8 ? 96 : (SWIZZLE_A ? 128 : 144);
+    template <bool S8, bool FP4 = false, bool MXFP8 = false, bool SWIZZLE_A = false>
+    static constexpr int A_ROW = S8 ? 96 : (FP4 ? 48 : (MXFP8 ? 80 : (SWIZZLE_A ? 128 : 144)));
     template <class W> static constexpr int TILE = W::CHUNKS * W::CHUNK_BYTES;
-    template <class W> static constexpr int RECORD = (W::SUPER_WORDS * 4 + 15) / 16 * 16;
+    template <class W> static constexpr int RECORD = (W::SUPER_WORDS * 4 + 7) / 8 * 8;
     // A warp's coefficient area per stream: its NJ * 16 rows' k-block
     // coefficients (`coefficient_words` a group), each row's padded to whole
     // 16 B, the larger of WA's and WB's. COEF_WARP is 16 B a row.
     static constexpr int COEF_WARP = NJ * 16 * 16;
-    template <class W, bool S8>
-    static constexpr int COEF_ROW = (W::DENSE || Same<W, NoWeight>::value || (!S8 && direct_operand_scale<W>()))
-                                        ? 0
-                                        : (W::GROUPS * coefficient_words<W, S8>() * 4 + 15) / 16 * 16;
-    template <class WA, class WB, bool S8>
+    template <class W, bool S8, bool BLOCK_SCALED = false>
+    static constexpr int COEF_ROW =
+        (W::DENSE || Same<W, NoWeight>::value || BLOCK_SCALED || (!S8 && direct_operand_scale<W>()))
+            ? 0
+            : (W::GROUPS * coefficient_words<W, S8>() * 4 + 15) / 16 * 16;
+    template <class WA, class WB, bool S8, bool BLOCK_SCALED = false>
     static constexpr int COEF_AREA =
-        NJ * 16 * (COEF_ROW<WA, S8> > COEF_ROW<WB, S8> ? COEF_ROW<WA, S8> : COEF_ROW<WB, S8>);
+        NJ * 16 *
+        (COEF_ROW<WA, S8, BLOCK_SCALED> > COEF_ROW<WB, S8, BLOCK_SCALED> ? COEF_ROW<WA, S8, BLOCK_SCALED>
+                                                                         : COEF_ROW<WB, S8, BLOCK_SCALED>);
     // Single-stream 16-bit dense weights (`WA::DENSE && WA::WORDS == 1`) stage
     // their 128 x 64 k-block cooperatively in SMEM at 128-byte XOR-swizzled
     // pitch (bank-conflict-free for both `cp.async.16` and `ldmatrix.x4`,
@@ -2005,15 +2024,16 @@ struct GemmShape {
     static constexpr int DENSE_PITCH = 128;
     template <class WA, class WB, bool S8>
     static constexpr bool STAGE_DENSE = !S8 && Same<WB, NoWeight>::value && IsDense16<WA>::value;
-    template <class WA, class WB, bool S8>
+    template <class WA, class WB, bool S8, bool FP4 = false, bool MXFP8 = false>
     static constexpr int STAGE_BYTES =
-        BM * A_ROW<S8, STAGE_DENSE<WA, WB, S8>> +
+        BM * A_ROW<S8, FP4, MXFP8, STAGE_DENSE<WA, WB, S8>> +
         (STAGE_DENSE<WA, WB, S8> ? 128 * DENSE_PITCH : 8 * (TILE<WA> + TILE<WB>));
     // One record buffer: both streams' 128 rows.
     template <class WA, class WB> static constexpr int RECORDS = 128 * (RECORD<WA> + RECORD<WB>);
-    template <class WA, class WB, bool S8>
-    static constexpr int LAYOUT_BYTES = STAGES * STAGE_BYTES<WA, WB, S8> + 2 * RECORDS<WA, WB> +
-                                        (Same<WB, NoWeight>::value ? 1 : 2) * WARPS * COEF_AREA<WA, WB, S8>;
+    template <class WA, class WB, bool S8, bool FP4 = false, bool MXFP8 = false>
+    static constexpr int LAYOUT_BYTES =
+        STAGES * STAGE_BYTES<WA, WB, S8, FP4, MXFP8> + 2 * RECORDS<WA, WB> +
+        (Same<WB, NoWeight>::value ? 1 : 2) * WARPS * COEF_AREA<WA, WB, S8, FP4 || MXFP8>;
     // Shared bytes (the declared `shared_bytes` of a GEMM launch), a bound on
     // every representation's layout:
     //   STAGES * (BM * 144 + STREAMS * 10240) + STREAMS * WARPS * NJ * 256
@@ -2385,16 +2405,18 @@ __device__ __forceinline__ void gemm_publish(const float (&acc)[2][NJ][MI][2][4]
     const u32 g = lane / 4;
     const u32 t = lane % 4;
 #pragma unroll
-    for (int j = 0; j < NJ; ++j)
+    for (int mi = 0; mi < MI; ++mi)
 #pragma unroll
-        for (int mi = 0; mi < MI; ++mi)
+        for (int r = 0; r < 2; ++r) {
+            const u64 m = m0 + mi * 16 + g + 8 * r;
+            if (m >= M)
+                continue;
 #pragma unroll
-            for (int h = 0; h < 2; ++h)
+            for (int j = 0; j < NJ; ++j)
 #pragma unroll
-                for (int r = 0; r < 2; ++r) {
-                    const u64 m = m0 + mi * 16 + g + 8 * r;
+                for (int h = 0; h < 2; ++h) {
                     const u64 n = (tile0 + j) * 16 + h * 8 + 2 * t;
-                    if (m >= M || n >= rows)
+                    if (n >= rows)
                         continue;
                     if (n + 1 < rows)
                         epilogue_pair(epi, (u32)m, n, acc[0][j][mi][h][2 * r], acc[0][j][mi][h][2 * r + 1],
@@ -2402,6 +2424,7 @@ __device__ __forceinline__ void gemm_publish(const float (&acc)[2][NJ][MI][2][4]
                     else
                         epi((u32)m, n, acc[0][j][mi][h][2 * r], acc[1][j][mi][h][2 * r]);
                 }
+        }
 }
 
 // acc[mi][h] += x . w over the 32-code half `half` (k16 steps 2 * half,
@@ -2429,7 +2452,7 @@ __device__ __forceinline__ void mma_f16_acc(u32 (&d)[2], const u32 (&a)[4], cons
 // Whether a GEMM operand policy reads non-F16 storage (BF16) and converts A
 // tiles in registers to F16 after ldmatrix for OpF16 MMAs.
 template <class Operands> __host__ __device__ constexpr bool gemm_convert_a_to_f16() {
-    if constexpr (Operands::FP4)
+    if constexpr (Operands::FP4 || Operands::MXFP8)
         return false;
     else
         return Same<typename Operands::Operand, packets::OpF16>::value &&
@@ -2440,7 +2463,7 @@ template <class Operands> __host__ __device__ constexpr bool gemm_convert_a_to_f
 // registers (`mma_f16_acc`, SM 80+).
 template <class Operands> __host__ __device__ constexpr bool gemm_use_f16_acc() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    if constexpr (Operands::FP4)
+    if constexpr (Operands::FP4 || Operands::MXFP8)
         return false;
     else
         return Same<typename Operands::Operand, packets::OpF16>::value;
@@ -2631,23 +2654,23 @@ struct ActivationRows {
 // superblock's records when it starts one or the share) by threads `first`,
 // `first + STRIDE`, ...; `decode` forms the warp's coefficients of the share's
 // k-block `index` from its record buffer.
-template <class Shape, class WA, class WB, bool S8> struct GemmWeights {
+template <class Shape, class WA, class WB, bool S8, bool FP4 = false, bool MXFP8 = false> struct GemmWeights {
     static constexpr bool PAIR = !Same<WB, NoWeight>::value;
     static constexpr bool STAGE_DENSE = Shape::template STAGE_DENSE<WA, WB, S8>;
     static constexpr int STREAMS = PAIR ? 2 : 1;
-    static constexpr int ROWS = Shape::BM * Shape::template A_ROW<S8, STAGE_DENSE>;
+    static constexpr int ROWS = Shape::BM * Shape::template A_ROW<S8, FP4, MXFP8, STAGE_DENSE>;
     static constexpr int TILE_A = STAGE_DENSE ? 16 * Shape::DENSE_PITCH : Shape::template TILE<WA>;
     static constexpr int TILE_B = Shape::template TILE<WB>;
     static constexpr int RECORD_A = Shape::template RECORD<WA>;
     static constexpr int RECORD_B = Shape::template RECORD<WB>;
-    static constexpr int STAGE = Shape::template STAGE_BYTES<WA, WB, S8>;
+    static constexpr int STAGE = Shape::template STAGE_BYTES<WA, WB, S8, FP4, MXFP8>;
     static constexpr int BUFFER = Shape::template RECORDS<WA, WB>;
     static constexpr int RECORDS = Shape::STAGES * STAGE;
     static constexpr int AREAS = RECORDS + 2 * BUFFER;
-    static_assert(Shape::template LAYOUT_BYTES<WA, WB, S8> ==
-                      AREAS + STREAMS * Shape::WARPS * Shape::template COEF_AREA<WA, WB, S8>,
+    static_assert(Shape::template LAYOUT_BYTES<WA, WB, S8, FP4, MXFP8> ==
+                      AREAS + STREAMS * Shape::WARPS * Shape::template COEF_AREA<WA, WB, S8, FP4 || MXFP8>,
                   "the layout of GemmShape");
-    static_assert(Shape::template LAYOUT_BYTES<WA, WB, S8> <= Shape::template SHARED_BYTES<STREAMS>,
+    static_assert(Shape::template LAYOUT_BYTES<WA, WB, S8, FP4, MXFP8> <= Shape::template SHARED_BYTES<STREAMS>,
                   "the declared shared bytes bound every representation's layout");
 
     u8 *shared;
@@ -2663,8 +2686,8 @@ template <class Shape, class WA, class WB, bool S8> struct GemmWeights {
         return shared + RECORDS + (kb / 4) % 2 * BUFFER + (stream == 0 ? 0 : 128 * RECORD_A);
     }
     __device__ __forceinline__ float *area(u32 warp, int stream) const {
-        return reinterpret_cast<float *>(shared + AREAS +
-                                         (warp * STREAMS + stream) * Shape::template COEF_AREA<WA, WB, S8>);
+        return reinterpret_cast<float *>(
+            shared + AREAS + (warp * STREAMS + stream) * Shape::template COEF_AREA<WA, WB, S8, FP4 || MXFP8>);
     }
     // A loader thread's copies of both weights (`GemmStreamLoader`), copy
     // c = first, first + STRIDE, ... of each stage and record buffer, the
@@ -2854,31 +2877,14 @@ __device__ __forceinline__ void mma_fp4(float (&d)[4], const u32 (&a)[4], const 
 #endif
 }
 
-// acc[mi][h] += x . w over a staged k-block of NVFP4 weight tile `chunk` of
-// weights W (rows row0 .. row0 + 15 of the block tile, their scale records
-// at `records`, RECORD bytes a row) on FP4 tensor operations: each 8-row
-// half h's B fragment and scales (`W::fp4_fragments`) times every A fragment.
-template <class Shape, class W, int RECORD>
-__device__ __forceinline__ void gemm_tile_fp4(float acc[Shape::MI][2][4], const u8 *chunk, const u8 *records, u32 row0,
-                                              u64 kblock, const u32 (&a)[Shape::MI][4], const u32 (&sa)[Shape::MI],
-                                              u32 live_tiles) {
-    u32 b[2][2], sb[2];
-    W::template fp4_fragments<RECORD>(chunk, records, row0, kblock, threadIdx.x % 32, b, sb);
-#pragma unroll
-    for (int h = 0; h < 2; ++h)
-#pragma unroll
-        for (int mi = 0; mi < Shape::MI; ++mi) {
-            if (mi > 0 && (u32)mi >= live_tiles)
-                continue;
-            mma_fp4(acc[mi][h], a[mi], b[h], sa[mi], sb[h]);
-        }
-}
-
 // One warp's multiply of the share's staged k-block `index` (in stage
-// `stage`) on FP4 tensor operations: the A fragments and row scales of its
-// packed activation rows (`gemm_segment` stages a row's 32 code bytes and 4
-// scale fields of a k-block at its 16-bit row's place), then each weight
-// tile's halves (`gemm_tile_fp4`).
+// `stage`) on FP4 tensor operations: decode each weight tile's B fragments
+// once (`W::fp4_fragments`), then stream each live A tile via bank-conflict-
+// free `ldmatrix.x4` (at 48-byte row pitch) and issue its FP4 MMAs across
+// both 8-row halves (and both streams when paired). Streaming A one tile at a
+// time cuts fragment register pressure from 5*MI (40 regs at BM=128) to 5 regs,
+// eliminating spills in paired BM=128 and enabling 2 CTAs/SM in down (BM=128)
+// and expand (BM=64).
 template <class Shape, class Weights>
 __device__ __forceinline__ void gemm_multiply_fp4(float (&acc)[2][Shape::NJ][Shape::MI][2][4],
                                                   const Weights &weights, int stage, u64 index, u32 warp, u32 lane,
@@ -2886,35 +2892,153 @@ __device__ __forceinline__ void gemm_multiply_fp4(float (&acc)[2][Shape::NJ][Sha
     static_assert(packets::nvfp4_operands<decltype(weights.wa)>::value &&
                       (!Weights::PAIR || packets::nvfp4_operands<decltype(weights.wb)>::value),
                   "FP4 tensor operations multiply W4A4 NVFP4 weights");
-    constexpr int PITCH = Shape::template A_PITCH<false>;
+    constexpr int PITCH = Shape::template A_PITCH<false, true>;
     constexpr int MI = Shape::MI;
     constexpr int NJ = Shape::NJ;
     const u32 wm = warp % Shape::WM;
     const u32 wn = warp / Shape::WM;
     const u32 g = lane / 4, t = lane % 4;
     const u8 *base = weights.stage(stage);
+    const u8 *a_base = base + (wm * (MI * 16) + (lane & 15u)) * PITCH + (lane >> 4) * 16;
+    const u8 *sa_base = base + (wm * (MI * 16) + g + (t == 1 ? 8u : 0u)) * PITCH + 32;
     const u64 kb = weights.kbegin + index;
-    u32 a[MI][4], sa[MI];
-#pragma unroll
-    for (int mi = 0; mi < MI; ++mi) {
-        if (mi > 0 && (u32)mi >= live_tiles)
-            continue;
-        const u8 *row = base + (wm * (MI * 16) + mi * 16 + g) * PITCH;
-        const u8 *row8 = row + 8 * PITCH;
-        a[mi][0] = *reinterpret_cast<const u32 *>(row + 4 * t);
-        a[mi][1] = *reinterpret_cast<const u32 *>(row8 + 4 * t);
-        a[mi][2] = *reinterpret_cast<const u32 *>(row + 16 + 4 * t);
-        a[mi][3] = *reinterpret_cast<const u32 *>(row8 + 16 + 4 * t);
-        sa[mi] = *reinterpret_cast<const u32 *>((t == 1 ? row8 : row) + 32);
-    }
+    const bool full_tiles = live_tiles >= (u32)MI;
 #pragma unroll
     for (int j = 0; j < NJ; ++j) {
         const u32 row0 = (wn * NJ + j) * 16;
-        gemm_tile_fp4<Shape, decltype(weights.wa), Weights::RECORD_A>(
-            acc[0][j], weights.codes(stage, 0, wn * NJ + j), weights.records(kb, 0), row0, kb, a, sa, live_tiles);
+        u32 ba[2][2], sba[2];
+        decltype(weights.wa)::template fp4_fragments<Weights::RECORD_A>(
+            weights.codes(stage, 0, wn * NJ + j), weights.records(kb, 0), row0, kb, lane, ba, sba);
+        u32 bb[2][2], sbb[2];
         if constexpr (Weights::PAIR)
-            gemm_tile_fp4<Shape, decltype(weights.wb), Weights::RECORD_B>(
-                acc[1][j], weights.codes(stage, 1, wn * NJ + j), weights.records(kb, 1), row0, kb, a, sa, live_tiles);
+            decltype(weights.wb)::template fp4_fragments<Weights::RECORD_B>(
+                weights.codes(stage, 1, wn * NJ + j), weights.records(kb, 1), row0, kb, lane, bb, sbb);
+        if (full_tiles) {
+#pragma unroll
+            for (int mi = 0; mi < MI; ++mi) {
+                u32 a[4];
+                seismic_ldmatrix_x4(a, a_base + mi * (16 * PITCH));
+                const u32 sa = *reinterpret_cast<const u32 *>(sa_base + mi * (16 * PITCH));
+                mma_fp4(acc[0][j][mi][0], a, ba[0], sa, sba[0]);
+                mma_fp4(acc[0][j][mi][1], a, ba[1], sa, sba[1]);
+                if constexpr (Weights::PAIR) {
+                    mma_fp4(acc[1][j][mi][0], a, bb[0], sa, sbb[0]);
+                    mma_fp4(acc[1][j][mi][1], a, bb[1], sa, sbb[1]);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int mi = 0; mi < MI; ++mi) {
+                if (mi > 0 && (u32)mi >= live_tiles)
+                    break;
+                u32 a[4];
+                seismic_ldmatrix_x4(a, a_base + mi * (16 * PITCH));
+                const u32 sa = *reinterpret_cast<const u32 *>(sa_base + mi * (16 * PITCH));
+                mma_fp4(acc[0][j][mi][0], a, ba[0], sa, sba[0]);
+                mma_fp4(acc[0][j][mi][1], a, ba[1], sa, sba[1]);
+                if constexpr (Weights::PAIR) {
+                    mma_fp4(acc[1][j][mi][0], a, bb[0], sa, sbb[0]);
+                    mma_fp4(acc[1][j][mi][1], a, bb[1], sa, sbb[1]);
+                }
+            }
+        }
+    }
+}
+
+// D += A B over one 32-value half on SM120 MXFP8 tensor operations
+// (`mxf8f6f4`, `scale_vec::1X`, `ue8m0`): `BID` (0 or 1) selects byte 0
+// (k 0..31) or byte 1 (k 32..63) of the UE8M0 scale words `sa` (row g on
+// lane t = 0, row g + 8 on t = 1) and `sb` (column g on lane t = 0).
+template <int BID>
+__device__ __forceinline__ void mma_mxfp8(float (&d)[4], const u32 (&a)[4], const u32 (&b)[2], u32 sa, u32 sb) {
+#if PROJECTION_FP4_MMA
+    if constexpr (BID == 0) {
+        asm volatile("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32."
+                     "ue8m0 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(sa), "r"(sb));
+    } else {
+        asm volatile("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32."
+                     "ue8m0 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {1, 0}, %11, {1, 0};"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(sa), "r"(sb));
+    }
+#endif
+}
+
+// One warp's multiply of the share's staged k-block `index` (in stage `stage`)
+// on SM120 MXFP8 tensor operations: loads each tile's UE8M0 scale pair once,
+// then processes each 32-value half (`h = 0, 1`) by decoding B fragments with
+// zero shuffles (`mxfp8_half_fragments`) and streaming live A tiles via
+// bank-conflict-free `ldmatrix.x4` at 80-byte pitch.
+template <class Shape, class Weights>
+__device__ __forceinline__ void gemm_multiply_mxfp8(float (&acc)[2][Shape::NJ][Shape::MI][2][4],
+                                                    const Weights &weights, int stage, u64 index, u32 warp, u32 lane,
+                                                    u32 live_tiles) {
+    static_assert(packets::mxfp8_operands<decltype(weights.wa)>::value &&
+                      (!Weights::PAIR || packets::mxfp8_operands<decltype(weights.wb)>::value),
+                  "MXFP8 tensor operations multiply W8A8 MXFP8 weights");
+    constexpr int PITCH = Shape::template A_PITCH<false, false, true>;
+    constexpr int MI = Shape::MI;
+    constexpr int NJ = Shape::NJ;
+    const u32 wm = warp % Shape::WM;
+    const u32 wn = warp / Shape::WM;
+    const u32 g = lane / 4, t = lane % 4;
+    const u8 *base = weights.stage(stage);
+    const u8 *a_base = base + (wm * (MI * 16) + (lane & 15u)) * PITCH + (lane >> 4) * 16;
+    const u8 *sa_base = base + (wm * (MI * 16) + g + (t == 1 ? 8u : 0u)) * PITCH + 64;
+    const u64 kb = weights.kbegin + index;
+    const bool full_tiles = live_tiles >= (u32)MI;
+#pragma unroll
+    for (int j = 0; j < NJ; ++j) {
+        const u32 row0 = (wn * NJ + j) * 16;
+        u32 sba[2];
+        weights.wa.template mxfp8_scales<Weights::RECORD_A>(weights.records(kb, 0), row0, kb, lane, sba);
+        u32 sbb[2];
+        if constexpr (Weights::PAIR)
+            weights.wb.template mxfp8_scales<Weights::RECORD_B>(weights.records(kb, 1), row0, kb, lane, sbb);
+        const u8 *chunk_a = weights.codes(stage, 0, wn * NJ + j);
+        const u8 *chunk_b = Weights::PAIR ? weights.codes(stage, 1, wn * NJ + j) : nullptr;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            u32 ba[2][2];
+            decltype(weights.wa)::mxfp8_half_fragments(chunk_a, h, lane, ba);
+            u32 bb[2][2];
+            if constexpr (Weights::PAIR)
+                decltype(weights.wb)::mxfp8_half_fragments(chunk_b, h, lane, bb);
+            auto step_mi = [&](int mi) {
+                u32 a[4];
+                seismic_ldmatrix_x4(a, a_base + mi * (16 * PITCH) + h * 32);
+                const u32 sa = (u32)*reinterpret_cast<const u16 *>(sa_base + mi * (16 * PITCH));
+                if (h == 0) {
+                    mma_mxfp8<0>(acc[0][j][mi][0], a, ba[0], sa, sba[0]);
+                    mma_mxfp8<0>(acc[0][j][mi][1], a, ba[1], sa, sba[1]);
+                    if constexpr (Weights::PAIR) {
+                        mma_mxfp8<0>(acc[1][j][mi][0], a, bb[0], sa, sbb[0]);
+                        mma_mxfp8<0>(acc[1][j][mi][1], a, bb[1], sa, sbb[1]);
+                    }
+                } else {
+                    mma_mxfp8<1>(acc[0][j][mi][0], a, ba[0], sa, sba[0]);
+                    mma_mxfp8<1>(acc[0][j][mi][1], a, ba[1], sa, sba[1]);
+                    if constexpr (Weights::PAIR) {
+                        mma_mxfp8<1>(acc[1][j][mi][0], a, bb[0], sa, sbb[0]);
+                        mma_mxfp8<1>(acc[1][j][mi][1], a, bb[1], sa, sbb[1]);
+                    }
+                }
+            };
+            if (full_tiles) {
+#pragma unroll
+                for (int mi = 0; mi < MI; ++mi)
+                    step_mi(mi);
+            } else {
+#pragma unroll
+                for (int mi = 0; mi < MI; ++mi) {
+                    if (mi > 0 && (u32)mi >= live_tiles)
+                        break;
+                    step_mi(mi);
+                }
+            }
+        }
     }
 }
 
@@ -2945,9 +3069,9 @@ template <class Shape, class Operands = SemanticGemmOperands, class Rows, class 
 __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32 M, u64 K, u64 nblock, u64 rows,
                                              const WA &wa, const WB &wb, const Epi &epi, u64 part = 0,
                                              u64 parts = 1) {
-    using Weights = GemmWeights<Shape, WA, WB, false>;
+    using Weights = GemmWeights<Shape, WA, WB, false, Operands::FP4, Operands::MXFP8>;
     constexpr int LOADERS = Shape::LOADERS;
-    constexpr int PITCH = Shape::template A_PITCH<false, Weights::STAGE_DENSE>;
+    constexpr int PITCH = Shape::template A_PITCH<false, Operands::FP4, Operands::MXFP8, Weights::STAGE_DENSE>;
     constexpr int MI = Shape::MI;
     constexpr int NJ = Shape::NJ;
     const u32 lane = threadIdx.x % 32;
@@ -2976,12 +3100,13 @@ __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32
     // under `STAGE_DENSE`, walk from one base pointer + constant row step
     // (matching `load_dense_b`) so `ROTATE=2` keeps <= 128 regs with 0 spills.
     constexpr bool STRIDED_DENSE_A = Same<Rows, ActivationRows>::value && Weights::STAGE_DENSE;
+    constexpr bool NEEDS_ACT_CHUNKS = !STRIDED_DENSE_A && !Operands::FP4 && !Operands::MXFP8;
     constexpr int CHUNKS = Shape::BM * 8 / LOADERS;
-    constexpr int A_ARRAY_LEN = STRIDED_DENSE_A ? 1 : CHUNKS;
+    constexpr int A_ARRAY_LEN = NEEDS_ACT_CHUNKS ? CHUNKS : 1;
     const u8 *chunk[A_ARRAY_LEN];
     bool valid[A_ARRAY_LEN];
     bool needed[A_ARRAY_LEN];
-    if constexpr (!STRIDED_DENSE_A) {
+    if constexpr (NEEDS_ACT_CHUNKS) {
 #pragma unroll
         for (int i = 0; i < CHUNKS; ++i) {
             const int c = (int)loader + i * LOADERS;
@@ -2993,38 +3118,103 @@ __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32
         }
     }
     // Packed NVFP4 operand rows (`Fp4GemmOperands`) stage a row's 32 code
-    // bytes of a k-block (two pieces) and its 4 scale fields (a third) at the
-    // 16-bit row's place; a loader's pieces too keep their rows.
-    constexpr int PIECES = Operands::FP4 ? (Shape::BM * 3 + LOADERS - 1) / LOADERS : 1;
-    const u8 *piece[PIECES];
-    int place[PIECES];
-    bool present[PIECES];
-    bool piece_needed[PIECES];
+    // bytes (2 x 16 B chunks) and 4 scale bytes (at +32) into a compact
+    // 48-byte SMEM row without modulo/div-by-3 indexing.
+    constexpr int FP4_CODES = Operands::FP4 ? (Shape::BM * 2 + LOADERS - 1) / LOADERS : 1;
+    constexpr int FP4_SCALES = Operands::FP4 ? (Shape::BM + LOADERS - 1) / LOADERS : 1;
+    const u8 *fp4_code_ptr[FP4_CODES];
+    bool fp4_code_present[FP4_CODES];
+    bool fp4_code_needed[FP4_CODES];
+    const u8 *fp4_scale_ptr[FP4_SCALES];
+    bool fp4_scale_present[FP4_SCALES];
+    bool fp4_scale_needed[FP4_SCALES];
+    if constexpr (Operands::FP4) {
 #pragma unroll
-    for (int i = 0; i < PIECES; ++i) {
-        const int c = (int)loader + i * LOADERS;
-        const u32 local_row = (u32)(c / 3);
-        const u64 row = m0 + local_row;
-        present[i] = Operands::FP4 && c < Shape::BM * 3 && row < M;
-        piece_needed[i] = Operands::FP4 && c < Shape::BM * 3 && local_row < block_live_padded;
-        piece[i] = source.row(present[i] ? row : 0) + (c % 3 < 2 ? 16 * (c % 3) : PackedRows::scales(K));
-        place[i] = (c / 3) * PITCH + 16 * (c % 3);
+        for (int i = 0; i < FP4_CODES; ++i) {
+            const int c = (int)loader + i * LOADERS;
+            const u32 local_row = (u32)(c >> 1);
+            const u64 row = m0 + local_row;
+            fp4_code_present[i] = c < Shape::BM * 2 && row < M;
+            fp4_code_needed[i] = c < Shape::BM * 2 && local_row < block_live_padded;
+            fp4_code_ptr[i] = source.row(fp4_code_present[i] ? row : 0) + (c & 1) * 16;
+        }
+#pragma unroll
+        for (int i = 0; i < FP4_SCALES; ++i) {
+            const int c = (int)loader + i * LOADERS;
+            const u64 row = m0 + (u32)c;
+            fp4_scale_present[i] = c < Shape::BM && row < M;
+            fp4_scale_needed[i] = c < Shape::BM && (u32)c < block_live_padded;
+            fp4_scale_ptr[i] = source.row(fp4_scale_present[i] ? row : 0) + PackedRows::scales(K);
+        }
     }
-    // Packed NVFP4 operand rows are owned staging, aligned as `form_row` lays
-    // them out; the activation rows are a view, whose alignment is read once.
-    const bool wide = Operands::FP4 || source.wide();
+    // Packed MXFP8 operand rows (`Mxfp8GemmOperands`) stage a row's 64 code
+    // bytes (4 x 16 B chunks) and 2 UE8M0 scale bytes (at +64) into a compact
+    // 80-byte SMEM row (bank-conflict-free for `ldmatrix.x4`).
+    constexpr int MXFP8_CODES = Operands::MXFP8 ? (Shape::BM * 4 + LOADERS - 1) / LOADERS : 1;
+    constexpr int MXFP8_SCALES = Operands::MXFP8 ? (Shape::BM + LOADERS - 1) / LOADERS : 1;
+    const u8 *mxfp8_code_ptr[MXFP8_CODES];
+    bool mxfp8_code_present[MXFP8_CODES];
+    bool mxfp8_code_needed[MXFP8_CODES];
+    const u8 *mxfp8_scale_ptr[MXFP8_SCALES];
+    bool mxfp8_scale_present[MXFP8_SCALES];
+    bool mxfp8_scale_needed[MXFP8_SCALES];
+    if constexpr (Operands::MXFP8) {
+#pragma unroll
+        for (int i = 0; i < MXFP8_CODES; ++i) {
+            const int c = (int)loader + i * LOADERS;
+            const u32 local_row = (u32)(c >> 2);
+            const u64 row = m0 + local_row;
+            mxfp8_code_present[i] = c < Shape::BM * 4 && row < M;
+            mxfp8_code_needed[i] = c < Shape::BM * 4 && local_row < block_live_padded;
+            mxfp8_code_ptr[i] = source.row(mxfp8_code_present[i] ? row : 0) + (c & 3) * 16;
+        }
+#pragma unroll
+        for (int i = 0; i < MXFP8_SCALES; ++i) {
+            const int c = (int)loader + i * LOADERS;
+            const u64 row = m0 + (u32)c;
+            mxfp8_scale_present[i] = c < Shape::BM && row < M;
+            mxfp8_scale_needed[i] = c < Shape::BM && (u32)c < block_live_padded;
+            mxfp8_scale_ptr[i] = source.row(mxfp8_scale_present[i] ? row : 0) + PackedMxfp8Rows::scales(K);
+        }
+    }
+    // Packed NVFP4 / MXFP8 operand rows are owned staging, aligned as `form_row`
+    // lays them out; the activation rows are a view, whose alignment is read once.
+    const bool wide = Operands::FP4 || Operands::MXFP8 || source.wide();
     // Stage k-block `kb`'s activation rows into stage `base`.
     auto load_rows = [&](u8 *base, u64 kb) {
         if constexpr (Operands::FP4) {
 #pragma unroll
-            for (int i = 0; i < PIECES; ++i) {
-                const int c = (int)loader + i * LOADERS;
-                if (!piece_needed[i])
+            for (int i = 0; i < FP4_CODES; ++i) {
+                if (!fp4_code_needed[i])
                     continue;
-                if (c % 3 < 2)
-                    seismic_cp_async_16_zfill(base + place[i], piece[i] + kb * 32, present[i] ? 16u : 0u);
-                else
-                    cp_async_4_zfill(base + place[i], piece[i] + kb * 4, present[i] ? 4u : 0u);
+                const int c = (int)loader + i * LOADERS;
+                seismic_cp_async_16_zfill(base + (c >> 1) * PITCH + (c & 1) * 16, fp4_code_ptr[i] + kb * 32,
+                                          fp4_code_present[i] ? 16u : 0u);
+            }
+#pragma unroll
+            for (int i = 0; i < FP4_SCALES; ++i) {
+                if (!fp4_scale_needed[i])
+                    continue;
+                const int c = (int)loader + i * LOADERS;
+                cp_async_4_zfill(base + c * PITCH + 32, fp4_scale_ptr[i] + kb * 4,
+                                 fp4_scale_present[i] ? 4u : 0u);
+            }
+        } else if constexpr (Operands::MXFP8) {
+#pragma unroll
+            for (int i = 0; i < MXFP8_CODES; ++i) {
+                if (!mxfp8_code_needed[i])
+                    continue;
+                const int c = (int)loader + i * LOADERS;
+                seismic_cp_async_16_zfill(base + (c >> 2) * PITCH + (c & 3) * 16, mxfp8_code_ptr[i] + kb * 64,
+                                          mxfp8_code_present[i] ? 16u : 0u);
+            }
+#pragma unroll
+            for (int i = 0; i < MXFP8_SCALES; ++i) {
+                if (!mxfp8_scale_needed[i])
+                    continue;
+                const int c = (int)loader + i * LOADERS;
+                *reinterpret_cast<u16 *>(base + c * PITCH + 64) =
+                    mxfp8_scale_present[i] ? *reinterpret_cast<const u16 *>(mxfp8_scale_ptr[i] + kb * 2) : (u16)0x7F7Fu;
             }
         } else if constexpr (STRIDED_DENSE_A) {
             const u32 a_local_row0 = loader / 8;
@@ -3160,6 +3350,8 @@ __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32
     auto multiply = [&](float (&acc)[2][NJ][MI][2][4], int stage, u64 index) {
         if constexpr (Operands::FP4)
             gemm_multiply_fp4<Shape>(acc, weights, stage, index, warp, lane, live_tiles);
+        else if constexpr (Operands::MXFP8)
+            gemm_multiply_mxfp8<Shape>(acc, weights, stage, index, warp, lane, live_tiles);
         else
             gemm_multiply<Shape, Operands>(acc, weights, stage, index, warp, lane, live_tiles);
     };
@@ -3193,15 +3385,21 @@ __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32
                 load(s, s);
             seismic_cp_async_commit();
         }
+        int stage = 0;
+        int next_stage = Shape::STAGES - 1;
         for (u64 kb = 0; kb < kblocks; ++kb) {
             seismic_cp_async_wait<Shape::STAGES - 2>();
             __syncthreads();
             const u64 next = kb + Shape::STAGES - 1;
             if (next < kblocks)
-                load((int)(next % Shape::STAGES), next);
+                load(next_stage, next);
             seismic_cp_async_commit();
             if (active)
-                multiply(acc, (int)(kb % Shape::STAGES), kb);
+                multiply(acc, stage, kb);
+            if (++stage == Shape::STAGES)
+                stage = 0;
+            if (++next_stage == Shape::STAGES)
+                next_stage = 0;
         }
     } else {
         // Spans of SPAN k-blocks rotate through STAGES / SPAN span slots: the
@@ -3660,13 +3858,15 @@ template <class Operands, class Pro>
 __device__ __forceinline__ void materialize_operand_row(const Pro &pro, u32 m, u64 K, u8 *staged) {
     if constexpr (Operands::FP4)
         form_packed_row(pro, m, K, staged + m * K * 2);
+    else if constexpr (Operands::MXFP8)
+        form_packed_mxfp8_row(pro, m, K, staged + m * K * 2);
     else
         form_row<typename Operands::Storage>(pro, m, K, staged);
 }
 
 // Row m of the K-wide rows of element E at `rows` as quantized operands of
 // recipe `RECIPE` in place (a product the next GEMM takes as `Operands`), by
-// THREADS threads: packed NVFP4 for FP4 tensor operations, else as
+// THREADS threads: packed NVFP4 / MXFP8 for SM120 tensor operations, else as
 // `Operands::Storage` values, each 16-value (NVFP4) or 32-value (MXFP8) block
 // read by the thread that rewrites it.
 template <class Operands, int RECIPE, class E, u64 K, int THREADS>
@@ -3675,8 +3875,24 @@ __device__ __forceinline__ void form_operands_in_place(u8 *rows, u32 m) {
     const projection::Operands<RECIPE, Raw> pro{Raw{rows, K, AllRows{}}};
     if constexpr (Operands::FP4)
         form_packed_row<(K / 16 + THREADS - 1) / THREADS>(pro, m, K, rows + m * K * 2);
+    else if constexpr (Operands::MXFP8)
+        form_packed_mxfp8_row<(K / 32 + THREADS - 1) / THREADS>(pro, m, K, rows + m * K * 2);
     else
         form_row<typename Operands::Storage>(pro, m, K, rows);
+}
+
+// Single-warp in-place operand formation (1 warp per row, 8 rows per 256-thread
+// CTA), used when K <= 8192 so all 256 threads stay active with zero block barriers.
+template <class Operands, int RECIPE, class E, u64 K>
+__device__ __forceinline__ void form_operands_in_place_warp(u8 *rows, u32 m) {
+    using Raw = Plain<E, AllRows>;
+    const projection::Operands<RECIPE, Raw> pro{Raw{rows, K, AllRows{}}};
+    if constexpr (Operands::FP4)
+        form_packed_row_warp<K / 16>(pro, m, K, rows + (u64)m * K * 2);
+    else if constexpr (Operands::MXFP8)
+        form_packed_mxfp8_row_warp<(K / 32 + 31) / 32>(pro, m, K, rows + (u64)m * K * 2);
+    else
+        form_row_warp<typename Operands::Storage>(pro, m, K, rows);
 }
 
 // One producer contract for every row schedule. Under S8 both bands read
@@ -3769,14 +3985,24 @@ __device__ __forceinline__ void gemm_rows(u8 *shared, const Rows &source, u32 M,
                   "quantized activation GEMM requires the semantic operand policy");
     constexpr bool RETILE_DENSE = Shape::template STAGE_DENSE<WA, WB, S8> && Shape::WARPS == 8 && Shape::BM >= 32;
     constexpr int DENSE_BM = (RETILE_DENSE && Shape::DENSE_MODE == 2) ? 64 : Shape::BM;
+    constexpr bool RETILE_FP4 = !S8 && Operands::FP4 && Shape::WARPS == 8 && Shape::SPAN == 1;
+    constexpr bool RETILE_MXFP8 = !S8 && Operands::MXFP8 && Shape::WARPS == 8 && Shape::SPAN == 1;
+    constexpr int FP4_STAGES = Shape::BM >= 128 ? 4 : 3;
+    constexpr int MXFP8_STAGES = Shape::STAGES;
     using ActiveShape = typename SelectType<
         RETILE_DENSE,
         GemmShape<DENSE_BM, 2, 4, Shape::STAGES, Shape::ORDERED, Shape::ROTATE, Shape::SPAN>,
-        Shape>::type;
+        typename SelectType<
+            RETILE_FP4,
+            GemmShape<Shape::BM, Shape::WM, Shape::WN, FP4_STAGES, Shape::ORDERED, 1, 1>,
+            typename SelectType<
+                RETILE_MXFP8,
+                GemmShape<Shape::BM, Shape::WM, Shape::WN, MXFP8_STAGES, Shape::ORDERED, 1, 1>,
+                Shape>::type>::type>::type;
     // The launch declares at least this layout's bytes: the 16-bit bound, or
     // with two blocks an SM the weights' int8 layout bound
     // (`dense.seismic`'s INT8_LAYOUT, under BLOCKS).
-    require_dynamic_shared(ActiveShape::template LAYOUT_BYTES<WA, WB, S8>);
+    require_dynamic_shared(ActiveShape::template LAYOUT_BYTES<WA, WB, S8, Operands::FP4, Operands::MXFP8>);
     if constexpr (S8)
         gemm_segment_s8<ActiveShape>(shared, source, M, K, nblock, rows, wa, wb, epi, part, parts);
     else

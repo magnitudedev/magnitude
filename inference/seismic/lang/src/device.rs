@@ -600,6 +600,7 @@ properties! {
         max_grid_dim_z: Count,
         l2_cache_size: Count,
         cooperative_launch: Support,
+        fp4_mma: Support,
         max_registers_per_thread: Count,
         max_registers_per_block: Count,
     }
@@ -618,6 +619,8 @@ properties! {
         threads_per_unit: Count = query(max_threads_per_multiprocessor);
         l2_bytes: Count = query(l2_cache_size);
         cooperative_launch: Support = query(cooperative_launch);
+        // SM 12x native FP4/MXFP8 block-scaled tensor operations (`PROJECTION_FP4_MMA`).
+        fp4_mma: Support = query(fp4_mma);
         // Registers one thread may use: the documented ceiling of every
         // compute capability the backend serves, which no attribute reports.
         registers_per_thread: Count = query(max_registers_per_thread);
@@ -782,6 +785,7 @@ impl DeviceValues for BackendFloor {
             (BackendName::Cuda, "threads_per_unit") => 1536,
             (BackendName::Cuda, "l2_bytes") => 6 * 1024 * 1024,
             (BackendName::Cuda, "cooperative_launch") => 1,
+            (BackendName::Cuda, "fp4_mma") => 0,
             (BackendName::Cuda, "registers_per_thread") => 255,
             (BackendName::Cuda, "registers_per_group") => 65536,
             (BackendName::Vulkan, "units") => 16,

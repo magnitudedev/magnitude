@@ -1793,6 +1793,7 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
     static constexpr bool SCALED_GEMM = SCALED;
     static constexpr int OPERAND_RECIPE = OPERAND_RECIPE_;
     static constexpr bool NVFP4_OPERANDS = (OPERAND_RECIPE_ == 1 || OPERAND_RECIPE_ == 2);
+    static constexpr bool MXFP8_OPERANDS = (OPERAND_RECIPE_ == 3);
     static constexpr bool DIRECT_OPERAND_SCALE = !SCALED && P::BITS == 4 && DirectOperandScaleOf<K>::value;
     template <class O>
     __device__ static __forceinline__ u32 staged_scale_pair(const u32 *words, u64 kblock, int half) {
@@ -1922,24 +1923,68 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
         static_assert(NVFP4_OPERANDS && P::BITS == 4 && P::CHUNK_BYTES == 16 && SUPER_WORDS == 4,
                       "FP4 fragments are NVFP4 weights' 4-bit codes under a UE4M3 scale word a k-block");
         const u32 g = lane / 4, t = lane % 4;
-        u32 words[2][4];
+        // One bank-conflict-free 128-bit load per lane (lane = g * 4 + t owns
+        // its 16-byte chunk across the four k16 steps), then a 4-lane quad
+        // butterfly gathers all four chunks of step 2*r + t/2 and __byte_perm
+        // + SWAR nibble packing forms both 8-row halves simultaneously.
+        const uint4 v = *reinterpret_cast<const uint4 *>(chunk + lane * 16);
+        const u32 sel = (t & 1u) ? 0x7351u : 0x6240u;
 #pragma unroll
-        for (int r = 0; r < 2; ++r)
+        for (int r = 0; r < 2; ++r) {
+            const u32 s0 = r == 0 ? v.x : v.z;
+            const u32 s1 = r == 0 ? v.y : v.w;
+            const u32 mine = (t & 2u) ? s1 : s0;
+            const u32 give = (t & 2u) ? s0 : s1;
+            const u32 peer = __shfl_xor_sync(0xffffffffu, give, 2);
+            const u32 e0 = (t & 2u) ? peer : mine;
+            const u32 e2 = (t & 2u) ? mine : peer;
+            const u32 o0 = __shfl_xor_sync(0xffffffffu, e0, 1);
+            const u32 o2 = __shfl_xor_sync(0xffffffffu, e2, 1);
+            const u32 w0 = (t & 1u) ? o0 : e0;
+            const u32 w1 = (t & 1u) ? e0 : o0;
+            const u32 w2 = (t & 1u) ? o2 : e2;
+            const u32 w3 = (t & 1u) ? e2 : o2;
+            const u32 u01 = __byte_perm(w0, w1, sel);
+            const u32 u23 = __byte_perm(w2, w3, sel);
+            const u32 lo = __byte_perm(u01, u23, 0x5410u);
+            const u32 hi = __byte_perm(u01, u23, 0x7632u);
+            b[0][r] = (lo & 0x0F0F0F0Fu) | ((hi << 4) & 0xF0F0F0F0u);
+            b[1][r] = ((lo >> 4) & 0x0F0F0F0Fu) | (hi & 0xF0F0F0F0u);
+        }
 #pragma unroll
-            for (int tt = 0; tt < 4; ++tt)
-                words[r][tt] = *reinterpret_cast<const u32 *>(chunk + (g * 4 + tt) * 16 + 4 * (2 * r + t / 2));
+        for (int h = 0; h < 2; ++h)
+            sb[h] = *reinterpret_cast<const u32 *>(records + (row0 + h * 8 + g) * RECORD + (kblock % 4) * 4);
+    }
+    // MXFP8 tensor operations over MXFP8 weights: the B fragments of one
+    // 32-value half `half` (0: k 0..31, 1: k 32..63) of a staged k-block for
+    // both 8-row halves `h_row` (0: rows g, 1: rows g + 8) in slot order
+    // (`slot_s8`, zero warp shuffles), and each 8-row half's two UE8M0 scale
+    // bytes packed in the low 16 bits of `sb[h_row]` (byte 0 = half 0, byte 1
+    // = half 1).
+    template <int RECORD>
+    __device__ __forceinline__ void mxfp8_scales(const u8 *records, u32 row0, u64 kblock, u32 lane,
+                                                 u32 (&sb)[2]) const {
+        static_assert(MXFP8_OPERANDS && P::BITS == 8 && P::CHUNK_BYTES == 16 && SUPER_WORDS == 2,
+                      "MXFP8 scales are UE8M0 pairs per k-block");
+        const u32 g = lane / 4;
+        const u32 rb = K::sb_row_bytes(this->supers_bytes, kblock / 4);
+        const u64 q_off = (kblock % 4) * 2;
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            const u32 p = 4 * (2 * (t % 2) + h);
-            b[h][0] = 0u;
-            b[h][1] = 0u;
-#pragma unroll
-            for (int r = 0; r < 2; ++r)
-#pragma unroll
-                for (int tt = 0; tt < 4; ++tt)
-                    b[h][r] |= (((words[r][tt] >> p) & 0xFu) | ((words[r][tt] >> (p + 12)) & 0xF0u)) << (8 * tt);
-            sb[h] = *reinterpret_cast<const u32 *>(records + (row0 + h * 8 + g) * RECORD + (kblock % 4) * 4);
+            const u32 phase = (record_factor_place((u32)(h * 8 + g)) * rb) & 3u;
+            sb[h] = (u32)*reinterpret_cast<const u16 *>(records + (row0 + h * 8 + g) * RECORD + phase + q_off);
         }
+    }
+    __device__ static __forceinline__ void mxfp8_half_fragments(const u8 *chunk, int half, u32 lane, u32 (&b)[2][2]) {
+        static_assert(MXFP8_OPERANDS && P::BITS == 8 && P::CHUNK_BYTES == 16 && SUPER_WORDS == 2,
+                      "MXFP8 fragments are MXFP8 weights' 8-bit E4M3 codes");
+        const uint4 v = *reinterpret_cast<const uint4 *>(chunk + lane * 32 + half * 16);
+        const S8Pair s0 = slot_s8(v.x, v.y);
+        const S8Pair s1 = slot_s8(v.z, v.w);
+        b[0][0] = s0.row_g;
+        b[0][1] = s1.row_g;
+        b[1][0] = s0.row_g8;
+        b[1][1] = s1.row_g8;
     }
 };
 
@@ -1960,6 +2005,14 @@ template <class W, class = void> struct nvfp4_operands {
 };
 template <class W> struct nvfp4_operands<W, decltype(void(W::NVFP4_OPERANDS))> {
     static constexpr bool value = W::NVFP4_OPERANDS;
+};
+
+// Whether products over weights W take MXFP8 operand rows.
+template <class W, class = void> struct mxfp8_operands {
+    static constexpr bool value = false;
+};
+template <class W> struct mxfp8_operands<W, decltype(void(W::MXFP8_OPERANDS))> {
+    static constexpr bool value = W::MXFP8_OPERANDS;
 };
 
 namespace detail {
