@@ -101,3 +101,4 @@ jobs:
       validate_candidate: true
       apple_distribution: ${{ github.event_name == 'workflow_dispatch' && inputs.apple_distribution }}
       windows_distribution: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_distribution }}
+    secrets: inherit
