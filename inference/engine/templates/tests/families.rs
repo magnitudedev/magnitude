@@ -744,6 +744,17 @@ fn inkling2_supports_reasoning_tools_disabled_thinking_and_media_markers() {
         disabled_prepared.description().generation_prefix,
         "<|message_model|><|content_text|>"
     );
+    assert!(disabled_prepared
+        .description()
+        .additional_stops
+        .contains(&"<|end_message|>".to_string()));
+    assert_eq!(
+        parse(&disabled_prepared, "Hi!").unwrap(),
+        Transcript {
+            content: "Hi!".into(),
+            ..Default::default()
+        }
+    );
     assert_eq!(
         parse(&disabled_prepared, "Hi!<|end_message|><|content_model_end_sampling|>").unwrap(),
         Transcript {

@@ -132,6 +132,7 @@ common_chat_params common_chat_params_init_inkling2(const common_chat_template &
     } else if (reasoning_disabled && !include_grammar) {
         data.generation_prompt = MODEL_ROLE + TEXT;
         data.prompt           += data.generation_prompt;
+        data.additional_stops.push_back(END_MSG);
     }
 
     common_chat_apply_cached_parser(tmpl, inputs, "", data, [&](common_chat_params & data) {
@@ -193,11 +194,11 @@ common_chat_params common_chat_params_init_inkling2(const common_chat_template &
                 return p.zero_or_more(thinking) + ((tool_calls + end_turn) | text_and_opt_calls);
             }
 
-            auto closed_final = p.one_or_more(final_msg + p.optional(p.literal(END_MSG))) + end_turn;
+            auto any_msg = thinking | (final_msg + p.optional(p.literal(END_MSG)));
             if (extract_reasoning) {
-                return p.zero_or_more(thinking) + (closed_final | unclosed_thinking);
+                return p.zero_or_more(any_msg) + (end_turn | unclosed_thinking);
             }
-            return p.zero_or_more(thinking) + closed_final;
+            return p.one_or_more(any_msg) + end_turn;
         });
 
         data.parser = parser.save();
