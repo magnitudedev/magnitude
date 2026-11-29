@@ -3,10 +3,20 @@
 //! shapes and model geometry, and builds every argument set from real
 //! resident weights of distinct layers plus case-owned activations.
 
-use super::{EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, row_points};
+use super::{EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, UnitWork, row_points};
 use magnitude_family_contracts::{GluLimit, WeightKind, WeightScope};
 use magnitude_kernels::{dense_expand, dense_output, dense_up};
 use seismic::{Element, Tensor};
+use std::collections::BTreeMap;
+
+fn dense_ffn_work(statics: &BTreeMap<String, u64>, weights: Vec<Element>) -> UnitWork {
+    UnitWork::Dense {
+        rows: statics.get("H").copied().unwrap_or(1).max(1),
+        cols: statics.get("F").copied().unwrap_or(1).max(1),
+        groups: 1,
+        weights,
+    }
+}
 
 /// The static dimensions `[rows, columns]` a projection weight fixes, checked
 /// to agree across every layer that shares the specialization.
@@ -193,6 +203,10 @@ impl EntryTuning for DenseExpandTuning {
         Ok(statics)
     }
 
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        dense_ffn_work(statics, vec![self.gate, self.up])
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         row_points(limits)
     }
@@ -306,6 +320,10 @@ impl EntryTuning for DenseUpTuning {
         ])
     }
 
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        dense_ffn_work(statics, vec![self.up])
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         row_points(limits)
     }
@@ -414,6 +432,10 @@ impl EntryTuning for DenseOutputTuning {
             &[("DB", Some(self.down_kind))],
         )?);
         Ok(statics)
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        dense_ffn_work(statics, vec![self.down])
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {

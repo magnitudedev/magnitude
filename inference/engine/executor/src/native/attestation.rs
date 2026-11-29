@@ -58,6 +58,16 @@ pub(crate) struct AttestedTarget {
     pub taps: Option<TapKernels>,
     /// The per-layer entry, when the model has per-layer inputs.
     pub per_layer: Option<PerLayerEntryKernels>,
+    /// The tuned `attention_rel_bias` kernel for `ResidualForm::BlockAttention`
+    /// decoders (`PreparedBlockAttnRes`).
+    pub attention_rel_bias: Option<NativeKernel<magnitude_kernels::attention_rel_bias::Entry>>,
+    /// The tuned ranged `project_rows` kernels for `ResidualForm::BlockAttention`
+    /// decoders (`PreparedBlockAttnRes`).
+    pub block_attn_res_projects: HashMap<ProjectRowsKey, RangedKernels<project_rows::Entry>>,
+    /// The tuned ranged `project_segments` kernels for `ResidualForm::BlockAttention`
+    /// decoders (`PreparedBlockAttnRes`).
+    pub block_attn_res_segments:
+        HashMap<ProjectSegmentsKey, RangedKernels<magnitude_kernels::project_segments::Entry>>,
 }
 
 #[derive(Clone)]
@@ -842,6 +852,7 @@ impl AttestedPrograms {
             tuning,
             room,
             selection_limits,
+            method,
             graph_demand: crate::programs::invocation_demand::GraphInvocationDemand::new(
                 method,
                 super::tuning::workload::terms(
@@ -1177,6 +1188,31 @@ impl AttestedPrograms {
                         .ok_or_else(|| missing("per_layer_entry_stages", binding))
                 })
                 .transpose()?,
+            attention_rel_bias: if is_block_attn_res
+                && target_plan
+                    .blocks()
+                    .iter()
+                    .any(|b| matches!(b.mixer(), MixerProgramSlot::Attention(_)))
+            {
+                Some(
+                    prepared
+                        .attention_rel_bias
+                        .clone()
+                        .ok_or_else(|| missing("attention_rel_bias", "block_attn_res"))?,
+                )
+            } else {
+                None
+            },
+            block_attn_res_projects: if is_block_attn_res {
+                prepared.block_attn_res_projects.clone()
+            } else {
+                HashMap::new()
+            },
+            block_attn_res_segments: if is_block_attn_res {
+                prepared.block_attn_res_segments.clone()
+            } else {
+                HashMap::new()
+            },
         };
         let drafter = match (topology.drafter(), prepared.drafter.as_ref()) {
             (None, None) => None,

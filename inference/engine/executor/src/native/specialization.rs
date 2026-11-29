@@ -7,7 +7,7 @@
 //! can have: the kernels crate's build proves it, so preparation never meets
 //! a missing one.
 
-use super::tuning::ranged::{Ranged, row_cuts, row_ranges};
+use super::tuning::ranged::{Ranged, row_cuts, row_ranges, union_range};
 use super::tuning::{EntryTuning, ModelInputs, Tuner};
 use super::{CatalogFailure, RangedKernels};
 use seismic::{
@@ -100,6 +100,9 @@ pub(crate) struct InvocationDemand {
         super::tuning::DemandKey,
         crate::programs::invocation_demand::InvocationCounts,
     >,
+    /// The union of reachable row-count ranges across all call sites sharing
+    /// a base (unranged) tuning key `(entry, bindings, statics)`.
+    pub served_rows: std::collections::HashMap<super::tuning::DemandKey, Range<u64>>,
     pub objective: super::tuning::Objective,
 }
 
@@ -108,6 +111,13 @@ pub(super) enum Tuning<'a> {
     Tuner(Tuner<'a>),
     /// A listing's model: its entries' static values, and nothing to tune.
     Listing(ModelInputs<'a>),
+    /// Metadata-only pass that collects the union of reachable served row
+    /// ranges per base tuning key before demand collection partitions ranged
+    /// units.
+    ServedRanges {
+        model: ModelInputs<'a>,
+        served_rows: std::collections::HashMap<super::tuning::DemandKey, Range<u64>>,
+    },
     /// Metadata-only call-site collection, before any search is opened. It
     /// walks the same preparation as the tuner, under the same settings, so
     /// every key it records is the key the tuner later looks up.
@@ -121,20 +131,53 @@ pub(super) enum Tuning<'a> {
 }
 
 impl<'a> Tuning<'a> {
+    pub fn served_ranges(model: ModelInputs<'a>) -> Self {
+        Self::ServedRanges {
+            model,
+            served_rows: Default::default(),
+        }
+    }
+
+    pub fn into_served_rows(
+        self,
+    ) -> std::collections::HashMap<super::tuning::DemandKey, Range<u64>> {
+        match self {
+            Self::ServedRanges { served_rows, .. } => served_rows,
+            _ => panic!("only a served-range walk collects served rows"),
+        }
+    }
+
     pub fn demand(
         model: ModelInputs<'a>,
         device: &'a Device,
         objective: super::tuning::Objective,
+        served_rows: std::collections::HashMap<super::tuning::DemandKey, Range<u64>>,
     ) -> Self {
         Self::Demand {
             model,
             device,
             invocations: InvocationDemand {
                 units: Default::default(),
+                served_rows,
                 objective,
             },
             current: Default::default(),
             repeat_case: true,
+        }
+    }
+
+    pub fn effective_served(
+        &self,
+        base_key: &super::tuning::DemandKey,
+        served: Range<u64>,
+    ) -> Range<u64> {
+        match self {
+            Self::Tuner(tuner) => tuner.effective_served(base_key, served),
+            Self::Demand { invocations, .. } => match invocations.served_rows.get(base_key) {
+                Some(unioned) => union_range(unioned.clone(), served),
+                None => served,
+            },
+            Self::Listing(_) | Self::ServedRanges { .. } => served,
         }
     }
     pub fn set_invocations(
@@ -236,7 +279,7 @@ impl<'a> Tuning<'a> {
                 );
                 Ok(fixed)
             }
-            Self::Listing(_) => Ok(fixed),
+            Self::Listing(_) | Self::ServedRanges { .. } => Ok(fixed),
         }
     }
 
@@ -244,21 +287,23 @@ impl<'a> Tuning<'a> {
         match self {
             Self::Tuner(tuner) => Some(tuner.device()),
             Self::Demand { device, .. } => Some((*device).clone()),
-            Self::Listing(_) => None,
+            Self::Listing(_) | Self::ServedRanges { .. } => None,
         }
     }
 
     pub fn model(&self) -> ModelInputs<'a> {
         match self {
             Self::Tuner(tuner) => tuner.model(),
-            Self::Listing(model) | Self::Demand { model, .. } => *model,
+            Self::Listing(model) | Self::ServedRanges { model, .. } | Self::Demand { model, .. } => *model,
         }
     }
 
     pub fn into_tuner(self) -> Tuner<'a> {
         match self {
             Self::Tuner(tuner) => tuner,
-            Self::Listing(_) | Self::Demand { .. } => panic!("a metadata walk has no tuner"),
+            Self::Listing(_) | Self::ServedRanges { .. } | Self::Demand { .. } => {
+                panic!("a metadata walk has no tuner")
+            }
         }
     }
 }
@@ -548,6 +593,30 @@ impl<'a> Specializer<'a> {
         self.chosen(tuning, case, implementation.implementation(), fixed)
     }
 
+    fn record_served_range<T: EntryTuning>(
+        &self,
+        model: &ModelInputs<'_>,
+        served_rows: &mut std::collections::HashMap<super::tuning::DemandKey, Range<u64>>,
+        served: Range<u64>,
+        case: &T,
+    ) -> Result<(), CatalogFailure> {
+        let implementation = self.implementation(&case.entry(), &case.bindings())?;
+        if !implementation.implementation().has_tuning_parameters() {
+            return Ok(());
+        }
+        let statics = case_statics(model, case, &implementation)?;
+        let base_key = (
+            <T::Entry as Entry>::NAME,
+            case.bindings(),
+            statics.statics().clone(),
+        );
+        served_rows
+            .entry(base_key)
+            .and_modify(|existing| *existing = union_range(existing.clone(), served.clone()))
+            .or_insert(served);
+        Ok(())
+    }
+
     /// [`Self::tuned`] of `case` at each range of the rows `served` that it
     /// is tuned by ([`Self::partition`]), each range a unit of its own
     /// ([`Ranged`]), and the kernels bound by rows, one for each run of
@@ -559,6 +628,10 @@ impl<'a> Specializer<'a> {
         served: Range<u64>,
         case: T,
     ) -> Result<Option<RangedKernels<T::Entry>>, CatalogFailure> {
+        if let Tuning::ServedRanges { model, served_rows } = tuning {
+            self.record_served_range(model, served_rows, served, &case)?;
+            return Ok(None);
+        }
         let ranges = self.partition(tuning, served, &case)?;
         self.by_range(&case, ranges, |this, unit| this.specialization(&mut *tuning, unit))
     }
@@ -576,6 +649,11 @@ impl<'a> Specializer<'a> {
         case: T,
         prerequisite: P,
     ) -> Result<Option<RangedKernels<T::Entry>>, CatalogFailure> {
+        if let Tuning::ServedRanges { model, served_rows } = tuning {
+            self.record_served_range(model, served_rows, served.clone(), &case)?;
+            self.record_served_range(model, served_rows, served, &prerequisite)?;
+            return Ok(None);
+        }
         if !self
             .implementation(&case.entry(), &case.bindings())?
             .implementation()
@@ -612,11 +690,22 @@ impl<'a> Specializer<'a> {
         }
         let model = tuning.model();
         let statics = case_statics(&model, case, &implementation)?;
+        let base_key = (
+            <T::Entry as Entry>::NAME,
+            case.bindings(),
+            statics.statics().clone(),
+        );
+        let effective = tuning.effective_served(&base_key, served.clone());
         let points = case
             .points(model.limits)
             .into_iter()
             .map(|point| point.rows)
             .collect::<Vec<_>>();
+        let served = if points.iter().any(|point| effective.contains(point)) {
+            effective
+        } else {
+            served
+        };
         let mut cuts = row_cuts(
             &implementation,
             &statics,
@@ -723,7 +812,7 @@ impl<'a> Specializer<'a> {
                 );
                 fixed
             }
-            Tuning::Tuner(_) | Tuning::Listing(_) => fixed,
+            Tuning::Tuner(_) | Tuning::Listing(_) | Tuning::ServedRanges { .. } => fixed,
         })
     }
 }

@@ -271,9 +271,10 @@ pub(crate) trait Unit {
     /// formed.
     type Forming;
     type Formed;
-    /// Recompute the shared served-work objective from current evidence:
-    /// the units of the objective are those `members` marks, and every one
-    /// of them is discovered. Refresh performs no device work.
+    /// Recompute the shared served-work objective from current evidence over
+    /// active units (`members`): discovered units contribute measured baseline
+    /// times while undiscovered units contribute calibrated estimates. Refresh
+    /// performs no device work.
     fn refresh(_units: &mut [Self], _members: &[bool], _context: &mut Self::Context)
     where
         Self: Sized,
@@ -287,14 +288,10 @@ pub(crate) trait Unit {
     fn prerequisites(&self) -> Vec<usize> {
         Vec::new()
     }
-    /// The unit's share of expected step time at its defaults: measured
-    /// once baseline discovery is complete; unknown before then.
+    /// The unit's share of expected step time at its defaults: seeded from
+    /// physics-based estimates at t=0 and updated as units complete baseline
+    /// discovery.
     fn share(&self) -> f64;
-    /// Prior weight for ordering baseline discovery (`Stage::Discovery`)
-    /// before measured shares are available. Higher weight discovers earlier.
-    fn discovery_weight(&self) -> f64 {
-        1.0
-    }
     /// The kind of unit: units of one kind check the same untimed points
     /// in their conversions ([`Unpriced`]).
     fn kind(&self) -> &'static str {
@@ -1025,17 +1022,12 @@ pub(crate) fn allocate<U: Unit>(
     let mut compile_excess = Duration::ZERO;
     let began = clock.now();
     report.ending.began = began;
-    // Cap baseline discovery to 1/3 of the optional search budget so large
-    // models do not spend 100% of the budget on Stage::Discovery; once this
-    // cutoff is reached and at least one non-departed unit is discovered
-    // with post-discovery work, remaining undiscovered units depart so the
-    // objective freezes and discovered high-demand units proceed to tuning.
-    let discovery_budget = total.saturating_sub(began) / 3;
-    let discovery_cutoff = began.saturating_add(discovery_budget);
-    // When the objective first becomes ready for post-discovery search:
-    // used to compute each unit's proportional search budget share so no
-    // heavy unit can monopolize the budget while under-budget peers wait.
-    let mut search_began = None::<Duration>;
+    // Full optional search budget used to compute each unit's soft
+    // proportional allowance under its unified workload share.
+    let optional_budget = total.saturating_sub(began);
+    // Refresh the workload objective at t=0 (seeding shares from physics-based
+    // estimates) and whenever a unit finishes discovery or departs.
+    let mut needs_refresh = true;
     let outcome = loop {
         let opening = clock.now();
         if let Some(opened) = opened {
@@ -1066,45 +1058,15 @@ pub(crate) fn allocate<U: Unit>(
             break Err(failure);
         }
         let flying = |unit: usize| flights.iter().any(|flight| flight.unit == unit);
-        // Once the discovery phase reaches its cutoff and at least one
-        // non-departed unit is discovered with post-discovery work, depart
-        // remaining undiscovered units so the objective freezes and the
-        // remaining budget tunes the discovered high-demand units.
-        let mut objective_ready =
-            (0..units.len()).all(|unit| departed[unit] || units[unit].discovered());
-        if !objective_ready
-            && opening >= discovery_cutoff
-            && (0..units.len()).any(|unit| {
-                !departed[unit] && units[unit].discovered() && units[unit].next().is_some()
-            })
-        {
-            let leaving = (0..units.len())
-                .filter(|unit| !departed[*unit] && !units[*unit].discovered() && !flying(*unit))
+        // The objective includes every active unit plus any unit that left
+        // after completing discovery: discovered units contribute measured
+        // times and undiscovered units contribute calibrated estimates.
+        if needs_refresh {
+            let active = (0..units.len())
+                .map(|unit| !departed[unit] || units[unit].discovered())
                 .collect::<Vec<_>>();
-            if !leaving.is_empty() {
-                let standing = leaving
-                    .iter()
-                    .filter_map(|unit| units[*unit].next().map(|work| (*unit, work)))
-                    .collect();
-                let no_barred = vec![false; units.len()];
-                report
-                    .refused
-                    .extend(refuse(units, context, standing, &starved, &no_barred));
-                for unit in leaving {
-                    departed[unit] = true;
-                }
-                objective_ready =
-                    (0..units.len()).all(|unit| departed[unit] || units[unit].discovered());
-            }
-        }
-        // The objective is every unit still of the work and every unit that
-        // left it discovered; it is measured once each of them is.
-        let objective = (0..units.len())
-            .map(|unit| !departed[unit] || units[unit].discovered())
-            .collect::<Vec<_>>();
-        if objective_ready {
-            search_began.get_or_insert(opening);
-            U::refresh(units, &objective, context);
+            U::refresh(units, &active, context);
+            needs_refresh = false;
         }
         let offers = units
             .iter()
@@ -1342,10 +1304,10 @@ pub(crate) fn allocate<U: Unit>(
             .min();
         let fitting = fitting
             .into_iter()
-            .filter(|(_, work)| work.stage == Stage::Discovery || objective_ready)
             .filter(|(unit, work)| !ahead(work) || (!crowded[*unit] && due(*unit, work) <= now))
             .filter(|(unit, _)| !alone[*unit])
             .collect::<Vec<_>>();
+        const DISCOVERY_OPPORTUNITY: f64 = 1.0;
         let priority = |(unit, work): &(usize, Work)| {
             let price = expected.expected_work(
                 work,
@@ -1353,74 +1315,90 @@ pub(crate) fn allocate<U: Unit>(
                 longest,
                 compiled,
             );
+            let share = units[*unit].share();
             if work.stage == Stage::Discovery {
-                let weight = units[*unit].discovery_weight();
-                return if weight > 0. {
+                let opportunity = share * DISCOVERY_OPPORTUNITY;
+                return if opportunity > 0. {
                     discovery_effort[*unit]
                         .saturating_add(price)
                         .max(Duration::from_nanos(1))
                         .as_secs_f64()
-                        / weight
+                        / opportunity
                 } else {
                     f64::INFINITY
                 };
             }
-            let opportunity = units[*unit].share() * work.opportunity;
+            let opportunity = share * work.opportunity;
             if opportunity > 0. {
-                effort[*unit].saturating_add(price).as_secs_f64() / opportunity
+                // Conversions (`Promote` / `Confirm`) cash in an already-measured
+                // lead; rank them by marginal seconds to full publication per
+                // unit of realizable exposed service gain rather than penalizing
+                // them for sunk exploration effort.
+                let numerator = if matches!(work.stage, Stage::Promote | Stage::Confirm) {
+                    price
+                } else {
+                    effort[*unit].saturating_add(price)
+                };
+                numerator.max(Duration::from_nanos(1)).as_secs_f64() / opportunity
             } else {
                 f64::INFINITY
             }
         };
-        let total_discovery_weight: f64 = (0..units.len())
-            .filter(|unit| !departed[*unit])
-            .map(|unit| units[unit].discovery_weight().max(0.))
-            .sum();
         let active_share: f64 = (0..units.len())
             .filter(|unit| !departed[*unit])
             .map(|unit| units[unit].share().max(0.))
             .sum();
-        let search_budget = total.saturating_sub(search_began.unwrap_or(began));
-        // Soft proportional per-unit budget cap: once a unit has already run
-        // at least one piece in its phase and its next piece would push it
-        // past its proportional share of that phase's budget, it yields to any
-        // peer still within its proportional share (or awaiting its first
-        // piece). Once all remaining peers are over allowance, over-allowance
-        // units resume normally so zero budget goes unused.
+        // Soft proportional per-unit budget cap over the full optional budget:
+        // once a unit has run at least one piece in its stage and its next
+        // piece would push it past its unified proportional share of the
+        // budget, it yields to any peer still within allowance (or awaiting
+        // its first piece). Once all remaining peers are over allowance,
+        // over-allowance units resume normally so zero budget goes unused.
+        // Conversions (`Promote` / `Confirm`) are never gated by allowance so
+        // an already-measured winner is never discarded at budget expiry.
         let over_allowance = |&(unit, ref work): &(usize, Work)| {
+            if matches!(work.stage, Stage::Promote | Stage::Confirm) {
+                return false;
+            }
+            let share = units[unit].share();
+            if share <= 0. {
+                return true;
+            }
+            if active_share <= 0. {
+                return false;
+            }
+            let spent_in_stage = if work.stage == Stage::Discovery {
+                discovery_effort[unit]
+            } else {
+                effort[unit]
+            };
+            if spent_in_stage.is_zero() {
+                return false;
+            }
+            let total_spent = discovery_effort[unit].saturating_add(effort[unit]);
             let price = expected.expected_work(
                 work,
                 units[unit].kind(),
                 longest,
                 compiled,
             );
-            if work.stage == Stage::Discovery {
-                if discovery_effort[unit].is_zero() || total_discovery_weight <= 0. {
-                    return false;
-                }
-                let share = units[unit].discovery_weight().max(0.) / total_discovery_weight;
-                let allowance = Duration::try_from_secs_f64(
-                    discovery_budget.as_secs_f64() * share,
-                )
-                .unwrap_or(Duration::MAX);
-                discovery_effort[unit].saturating_add(price) > allowance
-            } else {
-                if effort[unit].is_zero() || active_share <= 0. {
-                    return false;
-                }
-                let share = units[unit].share().max(0.) / active_share;
-                let allowance = Duration::try_from_secs_f64(
-                    search_budget.as_secs_f64() * share,
-                )
-                .unwrap_or(Duration::MAX);
-                effort[unit].saturating_add(price) > allowance
-            }
+            let allowance = Duration::try_from_secs_f64(
+                optional_budget.as_secs_f64() * (share / active_share),
+            )
+            .unwrap_or(Duration::MAX);
+            total_spent.saturating_add(price) > allowance
         };
         let value = |offer: &(usize, Work)| -priority(offer);
-        let promoting = fitting.iter().any(|(_, work)| work.stage == Stage::Promote);
+        let converting = fitting.iter().any(|offer| {
+            matches!(offer.1.stage, Stage::Promote | Stage::Confirm)
+                && priority(offer).is_finite()
+        });
         let eligible = fitting
             .iter()
-            .filter(|(_, work)| !promoting || work.stage == Stage::Promote);
+            .filter(|offer| priority(offer).is_finite())
+            .filter(|(_, work)| {
+                !converting || matches!(work.stage, Stage::Promote | Stage::Confirm)
+            });
         let any_within_allowance = eligible.clone().any(|offer| !over_allowance(offer));
         let choice = eligible
             .filter(|offer| !any_within_allowance || !over_allowance(offer))
@@ -1746,6 +1724,7 @@ pub(crate) fn allocate<U: Unit>(
                     for unit in leaving {
                         departed[unit] = true;
                     }
+                    needs_refresh = true;
                     continue;
                 }
                 report.refused.extend(refuse(units, context, refused, &starved, &barred));
@@ -1780,9 +1759,13 @@ pub(crate) fn allocate<U: Unit>(
         };
         let held = ending[unit];
         let performing = clock.now();
+        let discovered_before = units[unit].discovered();
         // Preserve the original cutoff and terminal obligations even when
         // admitted work waits behind an underestimated piece.
         let performed = units[unit].perform(context, total.saturating_sub(owed[unit]));
+        if !discovered_before && units[unit].discovered() {
+            needs_refresh = true;
+        }
         starved.fill(None);
         alone.fill(false);
         published[unit] = false;
@@ -2154,7 +2137,6 @@ mod tests {
         name: usize,
         clock: Fake,
         share: f64,
-        discovery_weight: f64,
         refreshed: usize,
         points: usize,
         discovery: Duration,
@@ -2308,7 +2290,6 @@ mod tests {
                 name,
                 clock: clock.clone(),
                 share,
-                discovery_weight: 1.,
                 refreshed: 0,
                 points: 1,
                 discovery: SECOND,
@@ -2469,10 +2450,6 @@ mod tests {
 
         fn share(&self) -> f64 {
             self.share
-        }
-
-        fn discovery_weight(&self) -> f64 {
-            self.discovery_weight
         }
 
         fn refused_for_bytes(&mut self, _: &mut Log) {
@@ -3475,8 +3452,10 @@ mod tests {
     }
 
 
-    /// No candidate receives an objective built from incomplete baseline
-    /// measurements. Unknown units share discovery effort in stable order.
+    /// Unified seeded-objective scheduling: high-share units discover and
+    /// advance directly to candidate search without waiting behind low-share
+    /// units, while every unit still completes its own discovery before any
+    /// of its candidates run.
     #[test]
     fn discovery_completes_before_candidates_are_ranked() {
         let clock = Fake::default();
@@ -3490,17 +3469,35 @@ mod tests {
             .collect::<Vec<_>>();
         let (log, _) = run(&mut units, &clock, 60);
         let log = stages(&log);
-        assert_eq!(
-            &log[..4],
-            &[
-                (0, Stage::Discovery),
-                (1, Stage::Discovery),
-                (2, Stage::Discovery),
-                (3, Stage::Discovery)
-            ]
+        // Highest-share unit (1, share=0.5) discovers first, followed by unit 3
+        // (share=0.3); each unit's own discovery precedes its first measure.
+        assert_eq!(log[0], (1, Stage::Discovery));
+        assert_eq!(log[1], (3, Stage::Discovery));
+        for unit in 0..units.len() {
+            let last_disc = log
+                .iter()
+                .rposition(|&(u, s)| u == unit && s == Stage::Discovery);
+            let first_meas = log
+                .iter()
+                .position(|&(u, s)| u == unit && s == Stage::Measure);
+            if let (Some(d), Some(m)) = (last_disc, first_meas) {
+                assert!(d < m, "unit {unit} measured before finishing discovery: {log:?}");
+            }
+        }
+        // High-share unit 1 starts measuring before tiny unit 0 (share=0.05)
+        // even starts discovery.
+        let unit1_first_measure = log
+            .iter()
+            .position(|&(u, s)| u == 1 && s == Stage::Measure)
+            .expect("unit 1 measured");
+        let unit0_first_discovery = log
+            .iter()
+            .position(|&(u, s)| u == 0 && s == Stage::Discovery)
+            .expect("unit 0 discovered");
+        assert!(
+            unit1_first_measure < unit0_first_discovery,
+            "high-share unit 1 should tune before tiny unit 0 discovers: {log:?}"
         );
-        assert!(log[..8].iter().all(|(_, stage)| *stage == Stage::Discovery));
-        assert!(log[8..].iter().all(|(_, stage)| *stage != Stage::Discovery));
     }
 
     /// Challengers go where a second of their price recovers most: by
@@ -3608,12 +3605,10 @@ mod tests {
         let mut units = [
             Synthetic {
                 share: 0.9,
-                discovery_weight: 0.9,
                 ..unit(&clock, 0, &[])
             },
             Synthetic {
                 share: 0.1,
-                discovery_weight: 0.1,
                 ..unit(&clock, 1, &[])
             },
         ];
@@ -4649,7 +4644,7 @@ mod tests {
             },
             Synthetic {
                 inputs: 2440,
-                ..unit(4, 0.2)
+                ..unit(4, 0.05)
             },
         ];
         let (memory, report) = bounded(&mut units, &clock, 600, 3512);
@@ -4781,7 +4776,7 @@ mod tests {
         });
         let unit = |name, share, shared: &[usize]| Synthetic {
             shared: shared.to_vec(),
-            ..Synthetic::new(name, &clock, share, &[1.])
+            ..Synthetic::new(name, &clock, share, &[1.; 50])
         };
         let mut units = [
             unit(0, 0.3, &[0]),
@@ -4799,7 +4794,7 @@ mod tests {
                 inputs: 264,
                 later: 483,
                 points: 2,
-                ..unit(5, 0.2, &[0, 1])
+                ..unit(5, 0.05, &[0, 1])
             },
         ];
         let (memory, report) = bounded(&mut units, &clock, 600, 3512);
@@ -4922,7 +4917,7 @@ mod tests {
             let mut units = (0..3)
                 .map(|name| Synthetic {
                     inputs: 1000,
-                    rebuild: SECOND * 10,
+                    rebuild: SECOND * 19,
                     ..Synthetic::new(name, &clock, 0.3, &[0.5])
                 })
                 .collect::<Vec<_>>();
@@ -4997,24 +4992,21 @@ mod tests {
         );
     }
 
-    /// Units with higher `discovery_weight` complete baseline discovery ahead
-    /// of lower-weight units, matching virtual finish time.
+    /// Units with higher unified `share` complete baseline discovery ahead
+    /// of lower-share units, matching virtual finish time.
     #[test]
-    fn higher_discovery_weight_units_discover_first() {
+    fn higher_share_units_discover_first() {
         let clock = Fake::default();
         let mut units = [
             Synthetic {
-                discovery_weight: 1.,
                 points: 2,
                 ..Synthetic::new(0, &clock, 0.05, &[0.8])
             },
             Synthetic {
-                discovery_weight: 48.,
                 points: 2,
                 ..Synthetic::new(1, &clock, 0.70, &[0.8])
             },
             Synthetic {
-                discovery_weight: 12.,
                 points: 2,
                 ..Synthetic::new(2, &clock, 0.25, &[0.8])
             },
@@ -5025,46 +5017,43 @@ mod tests {
             .filter(|(_, stage)| *stage == Stage::Discovery)
             .map(|(unit, _)| unit)
             .collect::<Vec<_>>();
-        // Unit 1 (weight 48) finishes both points first: virtual finish
-        // 1/48 < 2/48 < 1/12 < 2/12 < 1/1 < 2/1.
+        // Unit 1 (share 0.70) finishes both points first, then unit 2 (0.25),
+        // then unit 0 (0.05).
         assert_eq!(discoveries, [1, 1, 2, 2, 0, 0]);
     }
 
-    /// When discovery reaches the 1/3 budget cutoff with high-weight units
-    /// already discovered, remaining undiscovered units depart cleanly,
-    /// `U::refresh` runs over the discovered set, and discovered units advance
-    /// to `Stage::Form` / `Stage::Measure` instead of spending 100% of the
-    /// budget on `Stage::Discovery`.
+    /// Without an irreversible discovery cutoff, high-share units discover and
+    /// advance directly to tuning (`Stage::Form` / `Stage::Measure` /
+    /// `Stage::Promote`), while lower-share units are never prematurely
+    /// departed at 1/3 budget and still discover with remaining budget once
+    /// higher-share units complete.
     #[test]
-    fn discovery_cutoff_departs_undiscovered_units_and_advances_to_tuning() {
+    fn unified_allocator_tunes_high_share_without_departing_low_share_at_cutoff() {
         let clock = Fake::default();
-        // 15 units each taking 2 s to discover (30 s total > 10 s cutoff of a
-        // 30 s budget). Units 0..3 have high discovery_weight and discover
-        // first within the 10 s discovery window; units 5..15 depart at the
-        // cutoff so units 0..5 refresh and spend the remaining ~20 s on Form
-        // and Measure.
+        // 15 units each taking 2 s to discover. Units 0..5 have high share
+        // (0.18 each) and 2 challengers; units 5..15 have low share (0.01 each).
+        // Under the unified allocator, units 0..5 discover, form, measure, and
+        // promote first, and remaining budget still discovers low-share units
+        // instead of murdering them at t = 1/3 budget.
         let mut units = (0..15)
             .map(|name| Synthetic {
                 discovery: SECOND * 2,
-                discovery_weight: if name < 5 { 48. } else { 1. },
                 forms: 1,
-                ..Synthetic::new(name, &clock, if name < 5 { 0.2 } else { 0.01 }, &[0.5, 0.4])
+                ..Synthetic::new(name, &clock, if name < 5 { 0.18 } else { 0.01 }, &[0.5, 0.4])
             })
             .collect::<Vec<_>>();
-        let (log, report) = run(&mut units, &clock, 30);
+        let (log, report) = run(&mut units, &clock, 45);
         let log = stages(&log);
-        // The 5 high-weight units completed discovery within the 10 s cutoff.
         for unit in 0..5 {
-            assert_eq!(units[unit].discovered, 1, "high-weight unit {unit} discovered");
+            assert_eq!(units[unit].discovered, 1, "high-share unit {unit} discovered");
             assert!(
                 units[unit].refreshed > 0,
-                "high-weight unit {unit} received U::refresh"
+                "high-share unit {unit} received U::refresh"
             );
-        }
-        // Low-weight units departed at the cutoff without running discovery.
-        for unit in 5..15 {
-            assert_eq!(units[unit].discovered, 0, "low-weight unit {unit} departed");
-            assert_eq!(units[unit].refreshed, 0, "departed unit {unit} excluded from refresh");
+            assert!(
+                units[unit].served < 1.0,
+                "high-share unit {unit} promoted a faster challenger"
+            );
         }
         assert!(
             log.iter().any(|(_, stage)| *stage == Stage::Form),
@@ -5078,15 +5067,17 @@ mod tests {
             log.iter().any(|(_, stage)| *stage == Stage::Promote),
             "discovered units advanced to Stage::Promote: {log:?}"
         );
+        // Low-share units were NOT murdered at 1/3 budget: some discovered
+        // with the remaining budget after high-share units finished.
+        let low_discovered = (5..15).filter(|&u| units[u].discovered == 1).count();
         assert!(
-            report
-                .refused
-                .iter()
-                .filter(|r| r.stage == Stage::Discovery && r.refusal == Refusal::Seconds)
-                .count()
-                == 10,
-            "the 10 departing undiscovered units were recorded as refused: {:?}",
-            report.refused
+            low_discovered > 0,
+            "low-share units must not be departed at 1/3 budget while budget remains: {log:?}"
+        );
+        assert!(
+            report.unused() <= SECOND * 2,
+            "budget should be used instead of leaving unused gap: unused={:?}",
+            report.unused()
         );
     }
 
@@ -5152,43 +5143,51 @@ mod tests {
         }
     }
 
-    /// Decode units (weighted 8x higher in discovery and 3x higher in objective
-    /// share) complete discovery and enter Stage::Measure ahead of heavy
-    /// prefill units even when discovery_cutoff departs slow undiscovered units.
+    /// Decode units (3x objective share from workload.rs) complete discovery
+    /// and enter Stage::Measure ahead of heavy prefill units.
     #[test]
     fn decode_units_schedule_ahead_of_heavy_prefill_units() {
         let clock = Fake::default();
         let mut units = [
-            // Unit 0: heavy prefill unit (lower discovery_weight, lower share).
+            // Unit 0: heavy prefill unit (lower share).
             Synthetic {
-                discovery_weight: 1.,
                 points: 3,
                 ..Synthetic::new(0, &clock, 0.25, &[0.8])
             },
-            // Units 1, 2: decode-hot units (8x discovery priority, 3x objective share).
+            // Units 1, 2: decode-hot units (higher objective share).
             Synthetic {
-                discovery_weight: 24.,
                 points: 2,
                 ..Synthetic::new(1, &clock, 0.375, &[0.8])
             },
             Synthetic {
-                discovery_weight: 24.,
                 points: 2,
                 ..Synthetic::new(2, &clock, 0.375, &[0.8])
             },
         ];
         let (log, _) = run(&mut units, &clock, 30);
         let stage_log = stages(&log);
-        let first_four_discoveries: Vec<usize> = stage_log
-            .iter()
-            .filter(|(_, stage)| *stage == Stage::Discovery)
-            .take(4)
-            .map(|(unit, _)| *unit)
-            .collect();
-        assert!(
-            first_four_discoveries.iter().all(|&u| u == 1 || u == 2),
-            "decode units (1, 2) must complete discovery before heavy prefill unit (0): {stage_log:?}"
+        // Decode units (1, 2) start discovery first, complete discovery before
+        // heavy prefill unit (0) completes discovery, and enter Stage::Measure
+        // before heavy prefill.
+        assert_eq!(
+            &stage_log[..2],
+            &[(1, Stage::Discovery), (2, Stage::Discovery)],
+            "decode units (1, 2) must start discovery ahead of heavy prefill unit (0): {stage_log:?}"
         );
+        let prefill_done = stage_log
+            .iter()
+            .rposition(|&(u, s)| u == 0 && s == Stage::Discovery)
+            .expect("prefill completed discovery");
+        for decode in [1, 2] {
+            let decode_done = stage_log
+                .iter()
+                .rposition(|&(u, s)| u == decode && s == Stage::Discovery)
+                .expect("decode completed discovery");
+            assert!(
+                decode_done < prefill_done,
+                "decode unit {decode} must complete discovery before heavy prefill unit 0: {stage_log:?}"
+            );
+        }
         let first_measure = stage_log
             .iter()
             .find(|(_, stage)| *stage == Stage::Measure)
@@ -5297,27 +5296,22 @@ mod tests {
     }
 
     /// A slow multi-point unit in `Stage::Discovery` yields once past its
-    /// proportional discovery allowance so fast decode units complete
-    /// discovery before `discovery_cutoff` instead of departing undiscovered.
+    /// proportional allowance so fast decode units complete discovery and tune.
     #[test]
     fn proportional_discovery_allowance_prevents_slow_unit_starving_discovery() {
         let clock = Fake::default();
-        // 60s budget -> 20s discovery_cutoff.
-        // Unit 0: slow 6-point unit (4s/point = 24s total) with weight 0.25
-        // (allowance 5s). Units 1..6: fast 1-point decode units (1s/point)
-        // with weight 0.15 each (allowance 3s).
-        // Unit 0 runs 1 point (4s), then its 2nd point (8s > 5s) yields to
-        // units 1..6 so all 5 decode units finish discovery before 20s.
+        // 60s budget.
+        // Unit 0: slow 6-point unit (4s/point = 24s total) with share 0.25
+        // (allowance 15s). Units 1..6: fast 1-point decode units (1s/point)
+        // with share 0.15 each (allowance 9s).
         let mut units = vec![Synthetic {
             discovery: SECOND * 4,
-            discovery_weight: 0.25,
             points: 6,
             ..Synthetic::new(0, &clock, 0.25, &[0.9])
         }];
         for name in 1..6 {
             units.push(Synthetic {
                 discovery: SECOND,
-                discovery_weight: 0.15,
                 points: 1,
                 ..Synthetic::new(name, &clock, 0.15, &[0.7])
             });
@@ -5326,11 +5320,298 @@ mod tests {
         for unit in 1..6 {
             assert_eq!(
                 units[unit].discovered, 1,
-                "decode unit {unit} must finish discovery before cutoff"
+                "decode unit {unit} must finish discovery"
             );
             assert!(
                 !units[unit].measured.is_empty(),
                 "decode unit {unit} must be tuned after discovery"
+            );
+        }
+    }
+
+    /// Deterministic replay of DGX Spark `25a162` (cold cache, 60s budget):
+    /// slow-compile decode `project_segments` + `routed_gate_up`, high-value
+    /// prefill `routed_experts M=1025..` & `project_segments M=65..`, and tiny
+    /// `0.11%`-share `project_rows N=32` units, tested across multiple
+    /// registration orders (including tiny units first and prefill last).
+    #[test]
+    fn dgx_spark_25a162_replay_tunes_prefill_and_decode_regardless_of_order() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Kind {
+            DecodeSegments,
+            DecodeRouted,
+            PrefillExperts,
+            PrefillSegments,
+            TinyN32,
+        }
+        struct Spec {
+            kind: Kind,
+            share: f64,
+            discovery_ms: u64,
+            compile_ms: u64,
+            measure_ms: u64,
+            promotion_ms: u64,
+        }
+        let base_specs = [
+            // 2 decode project_segments M=1..9 (slow compile)
+            Spec { kind: Kind::DecodeSegments, share: 0.14, discovery_ms: 1000, compile_ms: 4000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::DecodeSegments, share: 0.14, discovery_ms: 1000, compile_ms: 4000, measure_ms: 800, promotion_ms: 500 },
+            // 2 decode routed_gate_up M=2..17
+            Spec { kind: Kind::DecodeRouted, share: 0.14, discovery_ms: 1000, compile_ms: 2000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::DecodeRouted, share: 0.14, discovery_ms: 1000, compile_ms: 2000, measure_ms: 800, promotion_ms: 500 },
+            // 2 high-value prefill routed_experts M=1025..
+            Spec { kind: Kind::PrefillExperts, share: 0.16, discovery_ms: 1500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::PrefillExperts, share: 0.16, discovery_ms: 1500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            // 2 high-value prefill project_segments M=65..
+            Spec { kind: Kind::PrefillSegments, share: 0.055, discovery_ms: 1200, compile_ms: 2500, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::PrefillSegments, share: 0.055, discovery_ms: 1200, compile_ms: 2500, measure_ms: 800, promotion_ms: 500 },
+            // 10 tiny 0.11%-share project_rows N=32 units
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+        ];
+        // Test 3 registration orders: canonical, reversed (tiny first, prefill
+        // middle, decode last), and interleaved/shuffled.
+        let orders: [Vec<usize>; 3] = [
+            (0..base_specs.len()).collect(),
+            (0..base_specs.len()).rev().collect(),
+            vec![8, 9, 10, 4, 11, 0, 12, 6, 13, 2, 14, 5, 15, 1, 16, 7, 17, 3],
+        ];
+        for (order_idx, order) in orders.iter().enumerate() {
+            let clock = Fake::default();
+            let mut units: Vec<Synthetic> = order
+                .iter()
+                .enumerate()
+                .map(|(slot, &spec_idx)| {
+                    let s = &base_specs[spec_idx];
+                    Synthetic {
+                        discovery: Duration::from_millis(s.discovery_ms),
+                        compile: Duration::from_millis(s.compile_ms),
+                        measurement: Duration::from_millis(s.measure_ms),
+                        promotion: Duration::from_millis(s.promotion_ms),
+                        forms: 1,
+                        ..Synthetic::new(slot, &clock, s.share, &[0.7, 0.65])
+                    }
+                })
+                .collect();
+            let mut log = Log::default();
+            let mut workers = Overlapping::new(&clock, 4);
+            let (report, outcome) = allocate(
+                &mut units,
+                &mut log,
+                &clock,
+                &mut workers,
+                SECOND * 60,
+                Duration::ZERO,
+                Duration::ZERO,
+            );
+            assert!(outcome.is_ok(), "order {order_idx}: allocation failed: {outcome:?}");
+            // 1. Every high-value decode AND prefill unit discovers and qualifies
+            //    (measures & promotes a faster candidate) under 60s.
+            let mut high_value_slots = Vec::new();
+            let mut tiny_slots = Vec::new();
+            for (slot, &spec_idx) in order.iter().enumerate() {
+                let kind = base_specs[spec_idx].kind;
+                if kind == Kind::TinyN32 {
+                    tiny_slots.push(slot);
+                } else {
+                    high_value_slots.push((slot, kind));
+                    assert_eq!(
+                        units[slot].discovered, 1,
+                        "order {order_idx}: high-value {kind:?} (slot {slot}) must discover"
+                    );
+                    assert!(
+                        units[slot].served < 1.0,
+                        "order {order_idx}: high-value {kind:?} (slot {slot}) must qualify/promote (served={})",
+                        units[slot].served
+                    );
+                }
+            }
+            // 2. Tiny 0.11%-share N=32 units never starve high-value units:
+            //    all 8 high-value units discover before any tiny N=32 unit discovers.
+            let stage_log = stages(&log.borrow());
+            let last_high_discovery = high_value_slots
+                .iter()
+                .map(|&(slot, _)| {
+                    stage_log
+                        .iter()
+                        .position(|&(u, s)| u == slot && s == Stage::Discovery)
+                        .expect("high-value unit discovered")
+                })
+                .max()
+                .unwrap();
+            if let Some(first_tiny_discovery) = stage_log
+                .iter()
+                .position(|&(u, s)| tiny_slots.contains(&u) && s == Stage::Discovery)
+            {
+                assert!(
+                    last_high_discovery < first_tiny_discovery,
+                    "order {order_idx}: tiny N=32 discovered at {first_tiny_discovery} before all high-value units finished discovery at {last_high_discovery}"
+                );
+            }
+            // 3. No high-value unit was refused for seconds while budget remained,
+            //    and budget is well utilized (not 14.8s unused).
+            assert!(
+                report.unused() <= SECOND * 5,
+                "order {order_idx}: excessive unused budget: {:?}",
+                report.unused()
+            );
+        }
+    }
+
+    /// Replay of DGX Spark `61dc3a`: a heavy prefill unit (`routed_experts`
+    /// `nvfp4g16`, share ~0.095, 4.7s compile, 1.5s measure, 0.7s promote) that
+    /// already spent >allowance discovering a 0.888x winner must still convert
+    /// and publish its winner (`Stage::Promote` / `Stage::Confirm`) under 60s
+    /// across shuffled registration orders, while verify/draft/prefill peers
+    /// also capture value and every incumbent remains valid across expiry.
+    #[test]
+    fn dgx_spark_61dc3a_conversion_beats_sunk_effort_and_allowance() {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum Role {
+            PrefillRoutedNvfp4,
+            PrefillSegments,
+            VerifyRouted,
+            DraftProj,
+            TailLowShare,
+        }
+        struct Spec {
+            role: Role,
+            share: f64,
+            discovery_ms: u64,
+            compile_ms: u64,
+            measure_ms: u64,
+            promotion_ms: u64,
+            costs: &'static [f64],
+        }
+        let specs = [
+            Spec {
+                role: Role::PrefillRoutedNvfp4,
+                share: 0.095,
+                discovery_ms: 1500,
+                compile_ms: 4700,
+                measure_ms: 1500,
+                promotion_ms: 700,
+                costs: &[1.07, 0.96, 0.888],
+            },
+            Spec {
+                role: Role::PrefillSegments,
+                share: 0.12,
+                discovery_ms: 1200,
+                compile_ms: 3500,
+                measure_ms: 900,
+                promotion_ms: 600,
+                costs: &[0.86],
+            },
+            Spec {
+                role: Role::PrefillSegments,
+                share: 0.10,
+                discovery_ms: 1200,
+                compile_ms: 3500,
+                measure_ms: 900,
+                promotion_ms: 600,
+                costs: &[0.88],
+            },
+            Spec {
+                role: Role::VerifyRouted,
+                share: 0.18,
+                discovery_ms: 1000,
+                compile_ms: 2500,
+                measure_ms: 800,
+                promotion_ms: 500,
+                costs: &[0.76],
+            },
+            Spec {
+                role: Role::VerifyRouted,
+                share: 0.14,
+                discovery_ms: 1000,
+                compile_ms: 2500,
+                measure_ms: 800,
+                promotion_ms: 500,
+                costs: &[0.82],
+            },
+            Spec {
+                role: Role::DraftProj,
+                share: 0.08,
+                discovery_ms: 900,
+                compile_ms: 3000,
+                measure_ms: 700,
+                promotion_ms: 500,
+                costs: &[0.85],
+            },
+            Spec { role: Role::TailLowShare, share: 0.015, discovery_ms: 800, compile_ms: 3000, measure_ms: 700, promotion_ms: 500, costs: &[0.95] },
+            Spec { role: Role::TailLowShare, share: 0.015, discovery_ms: 800, compile_ms: 3000, measure_ms: 700, promotion_ms: 500, costs: &[0.95] },
+            Spec { role: Role::TailLowShare, share: 0.015, discovery_ms: 800, compile_ms: 3000, measure_ms: 700, promotion_ms: 500, costs: &[0.95] },
+            Spec { role: Role::TailLowShare, share: 0.015, discovery_ms: 800, compile_ms: 3000, measure_ms: 700, promotion_ms: 500, costs: &[0.95] },
+            Spec { role: Role::TailLowShare, share: 0.015, discovery_ms: 800, compile_ms: 3000, measure_ms: 700, promotion_ms: 500, costs: &[0.95] },
+            Spec { role: Role::TailLowShare, share: 0.015, discovery_ms: 800, compile_ms: 3000, measure_ms: 700, promotion_ms: 500, costs: &[0.95] },
+        ];
+        let orders: [Vec<usize>; 3] = [
+            (0..specs.len()).collect(),
+            (0..specs.len()).rev().collect(),
+            vec![6, 7, 5, 8, 0, 9, 3, 10, 1, 11, 4, 2],
+        ];
+        for (order_idx, order) in orders.iter().enumerate() {
+            let clock = Fake::default();
+            let mut units: Vec<Synthetic> = order
+                .iter()
+                .enumerate()
+                .map(|(slot, &idx)| {
+                    let s = &specs[idx];
+                    Synthetic {
+                        discovery: Duration::from_millis(s.discovery_ms),
+                        compile: Duration::from_millis(s.compile_ms),
+                        measurement: Duration::from_millis(s.measure_ms),
+                        promotion: Duration::from_millis(s.promotion_ms),
+                        forms: 1,
+                        ..Synthetic::new(slot, &clock, s.share, s.costs)
+                    }
+                })
+                .collect();
+            let mut log = Log::default();
+            let mut workers = Overlapping::new(&clock, 4);
+            let (_, outcome) = allocate(
+                &mut units,
+                &mut log,
+                &clock,
+                &mut workers,
+                SECOND * 60,
+                Duration::ZERO,
+                Duration::ZERO,
+            );
+            assert!(outcome.is_ok(), "order {order_idx}: allocation failed: {outcome:?}");
+            let mut prefill_won = false;
+            let mut verify_won = false;
+            let mut draft_won = false;
+            for (slot, &idx) in order.iter().enumerate() {
+                assert!(
+                    units[slot].served <= 1.0,
+                    "order {order_idx}: slot {slot} incumbent regressed above canonical"
+                );
+                match specs[idx].role {
+                    Role::PrefillRoutedNvfp4 => {
+                        assert!(
+                            units[slot].served < 1.0,
+                            "order {order_idx}: heavy prefill routed_experts nvfp4 must convert its winner instead of expiring (served={})",
+                            units[slot].served
+                        );
+                        prefill_won = true;
+                    }
+                    Role::VerifyRouted if units[slot].served < 1.0 => verify_won = true,
+                    Role::DraftProj if units[slot].served < 1.0 => draft_won = true,
+                    _ => {}
+                }
+            }
+            assert!(
+                prefill_won && verify_won && draft_won,
+                "order {order_idx}: expected value captured across prefill ({prefill_won}), verify ({verify_won}), and draft ({draft_won})"
             );
         }
     }

@@ -29,6 +29,7 @@ fn fixture_invocations<T: EntryTuning>(
     let terms = workload::terms(limits, &[], false);
     let mut demand = super::super::specialization::InvocationDemand {
         units: HashMap::new(),
+        served_rows: HashMap::new(),
         objective: Objective::new(terms),
     };
     fixture_add(&mut demand, case, statics, limits);
@@ -996,6 +997,14 @@ impl EntryTuning for FakeCase {
     }
     fn statics(&self, _inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         Ok(vec![("H", 8), ("F", 16), ("DS", 0), ("DB", 0)])
+    }
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Dense {
+            rows: 8,
+            cols: 16,
+            groups: 1,
+            weights: vec![Element::bf16()],
+        }
     }
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         row_points(limits)
@@ -4518,4 +4527,675 @@ fn tuning_limits_rounds_non_power_of_two_context_up_to_covering_pass_row_class()
     };
     definition.decoder.context_limit = 4052;
     assert_eq!(TuningLimits::of(four_places, &load, &definition).max_pass_rows, 2048);
+}
+
+/// Narrow-only bindings must not partition, compile, or tune unreachable
+/// prefill row ranges (`M >= 65`), while a shared wide caller on the same
+/// base tuning key must retain full wide coverage, and a narrow cache hit
+/// must never suppress later wider coverage.
+#[test]
+fn served_row_ranges_exclude_unreachable_prefill_union_shared_callers_and_stay_cache_safe() {
+    use crate::native::specialization::{Specializer, Tuning};
+    use super::ranged::EVERY_ROW;
+
+    let device = crate::test_support::open_backend(
+        &seismic::Devices::discover(&[]).unwrap(),
+        BackendName::Cpu,
+    )
+    .unwrap();
+    let charges = seismic::Charges::tally(&device);
+    let (definition, load) = fixture_load();
+    let import = ImportKernels {
+        import_dense: HashMap::new(),
+        repack_weight: HashMap::new(),
+        packing_bound: HashMap::new(),
+    };
+    let implementation = dense_output_implementation(&device);
+    let statics = implementation
+        .statics
+        .iter()
+        .fold(NativeSpecialization::new(), |spec, name| {
+            spec.with_static(
+                name.clone(),
+                if name == "DS" || name == "DB" {
+                    0
+                } else if name == "H" {
+                    8
+                } else {
+                    16
+                },
+            )
+        });
+    let limits = LIMITS; // max_rows = 512
+
+    // Helper: run ServedRanges -> Demand -> Count -> Census -> Search over a
+    // sequence of `(served_range, case)` call sites against an optional cache.
+    let run_walk = |callers: &[(Range<u64>, FakeCase)],
+                    cache: Option<&KernelCache>|
+     -> Vec<TunedEntry> {
+        let model = ModelInputs {
+            definition: &definition,
+            limits,
+            load: &load,
+        };
+        let mut served_tuning = Tuning::served_ranges(model);
+        let mut served_spec = Specializer::count(&device);
+        for (served, case) in callers {
+            served_spec
+                .tuned_ranges(&mut served_tuning, served.clone(), case.clone())
+                .unwrap();
+        }
+        let served_rows = served_tuning.into_served_rows();
+
+        let terms = workload::terms(limits, &[], false);
+        let graph = crate::programs::invocation_demand::GraphInvocationDemand::new(
+            crate::PlannedMethod::Plain,
+            terms.clone(),
+            None,
+            limits.max_rows,
+            limits.max_pass_rows,
+        );
+        let mut demand_tuning =
+            Tuning::demand(model, &device, Objective::new(terms), served_rows);
+        demand_tuning.set_invocations(graph.target.clone(), true);
+        let mut demand_spec = Specializer::count(&device);
+        for (served, case) in callers {
+            demand_spec
+                .tuned_ranges(&mut demand_tuning, served.clone(), case.clone())
+                .unwrap();
+        }
+        let invocations = demand_tuning.into_invocations();
+
+        let context = TuningContext {
+            definition: &definition,
+            weights: &ZeroTuningWeights,
+            observer: &UnreportedTuning,
+            cache,
+            numerical_profile: super::precision::ResolvedNumericalProfile::standard(),
+            settings: TuningSettings::STANDARD,
+        };
+        let tuner = Tuner::count(
+            &charges,
+            context,
+            limits,
+            TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
+            invocations,
+        );
+        let mut count_tuning = Tuning::Tuner(tuner);
+        let mut count_spec = Specializer::count(&device);
+        for (served, case) in callers {
+            count_spec
+                .tuned_ranges(&mut count_tuning, served.clone(), case.clone())
+                .unwrap();
+        }
+        let tuner = count_tuning
+            .into_tuner()
+            .census(UntunedEntries::default())
+            .unwrap();
+        let mut census_tuning = Tuning::Tuner(tuner);
+        let mut census_spec = Specializer::count(&device);
+        for (served, case) in callers {
+            census_spec
+                .tuned_ranges(&mut census_tuning, served.clone(), case.clone())
+                .unwrap();
+        }
+        let tuner = census_tuning.into_tuner().search().unwrap();
+        tuner.conclude()
+    };
+
+    let make_case = |bindings: &str| {
+        let mut case = FakeCase::new(&implementation, &statics, bindings);
+        case.bindings = bindings.to_owned();
+        case.unqualified = true;
+        case
+    };
+
+    // 1. Narrow-only binding (`1..9`): zero tuning units or compiles for M >= 65
+    //    (in fact zero for M >= 9).
+    let narrow_only = make_case("draft-narrow-only");
+    let narrow_entries = run_walk(&[(1..9, narrow_only.clone())], None);
+    let mut narrow_bindings: Vec<&str> = narrow_entries
+        .iter()
+        .map(|entry| entry.bindings.as_str())
+        .collect();
+    narrow_bindings.sort();
+    assert_eq!(
+        narrow_bindings,
+        vec![
+            "draft-narrow-only,M=1..2",
+            "draft-narrow-only,M=2..3",
+            "draft-narrow-only,M=3..5",
+            "draft-narrow-only,M=5..9",
+        ],
+        "narrow-only binding must only tune reachable ranges inside 1..9"
+    );
+    assert!(
+        narrow_bindings
+            .iter()
+            .all(|b| !b.contains("M=65..") && !b.contains("M=129..") && !b.contains("M=257..")),
+        "unreachable M >= 65 ranges must produce zero tuning units: {narrow_bindings:?}"
+    );
+    assert_eq!(
+        narrow_only.formations.get(),
+        4,
+        "only the 4 reachable narrow units should be formed"
+    );
+    assert!(
+        narrow_only
+            .seen
+            .borrow()
+            .iter()
+            .all(|(label, _, _)| matches!(label.as_str(), "m1" | "m2" | "m4" | "m8")),
+        "no unreachable M >= 16 point may be built or timed: {:?}",
+        *narrow_only.seen.borrow()
+    );
+
+    // 2. Shared wide caller on the same tuning key: union retains full wide coverage.
+    let shared_narrow = make_case("shared-key");
+    let shared_wide = make_case("shared-key");
+    let shared_entries = run_walk(
+        &[(1..9, shared_narrow.clone()), (EVERY_ROW, shared_wide.clone())],
+        None,
+    );
+    let shared_bindings: Vec<&str> = shared_entries
+        .iter()
+        .map(|entry| entry.bindings.as_str())
+        .collect();
+    assert!(
+        shared_bindings.contains(&"shared-key,M=65..129")
+            && shared_bindings.contains(&"shared-key,M=129..257")
+            && shared_bindings.contains(&"shared-key,M=257.."),
+        "shared wide caller must retain full wide coverage: {shared_bindings:?}"
+    );
+    assert_eq!(
+        shared_entries.len(),
+        10,
+        "full 1..=512 CPU partition has 10 ranges without duplicate narrow splits: {shared_bindings:?}"
+    );
+
+    // 3. Cache-hit safety: a cache hit under a narrow domain (1..9) must NOT
+    //    suppress later wider coverage (EVERY_ROW) on the same base tuning key.
+    let root = std::env::temp_dir().join(format!(
+        "magnitude-tuning-served-range-cache-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let cache = KernelCache::open(root.clone(), crate::DEFAULT_KERNEL_CACHE_BYTES).unwrap();
+
+    let first_narrow = make_case("cache-safety");
+    let first_entries = run_walk(&[(1..9, first_narrow)], Some(&cache));
+    assert_eq!(first_entries.len(), 4);
+    assert!(first_entries.iter().all(|e| e.origin == TuningOrigin::Searched));
+
+    let later_wide = make_case("cache-safety");
+    let wide_entries = run_walk(&[(EVERY_ROW, later_wide)], Some(&cache));
+    assert_eq!(
+        wide_entries.len(),
+        10,
+        "wide caller after narrow cache hit must still cover all 10 ranges"
+    );
+    let mut stored_ranges: Vec<&str> = wide_entries
+        .iter()
+        .filter(|e| e.origin == TuningOrigin::Stored)
+        .map(|e| e.bindings.as_str())
+        .collect();
+    stored_ranges.sort();
+    let searched_ranges: Vec<&str> = wide_entries
+        .iter()
+        .filter(|e| e.origin == TuningOrigin::Searched)
+        .map(|e| e.bindings.as_str())
+        .collect();
+    assert_eq!(
+        stored_ranges,
+        vec![
+            "cache-safety,M=1..2",
+            "cache-safety,M=2..3",
+            "cache-safety,M=3..5",
+            "cache-safety,M=5..9",
+        ],
+        "narrow ranges may reuse their cached records"
+    );
+    assert!(
+        searched_ranges.contains(&"cache-safety,M=9..17")
+            && searched_ranges.contains(&"cache-safety,M=65..129")
+            && searched_ranges.contains(&"cache-safety,M=129..257")
+            && searched_ranges.contains(&"cache-safety,M=257.."),
+        "wider ranges must miss the narrow cache and be tuned: {searched_ranges:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Proves that when multiple same-shape callers with different `WeightKind`s
+/// share one physical `project_rows` or `project_segments` key:
+/// 1. `rotation()` emits real-weight cases across ALL served caller classes
+///    (even at prefill `rows > STREAMING_ROWS` where single-caller rotation
+///    picks one layer).
+/// 2. Runtime row-stacked callers (`kinds.len() > 1`, e.g. `SplitQkv` `G = 3`
+///    controllers) concatenate the actual resident weights via `stack_weights`
+///    rather than synthesizing dummy activations.
+/// 3. When a second caller sharing the key has an outlier-heavy weight that
+///    fails `alpha`, an approximate candidate is rejected for the shared key
+///    both during search and under warm-cache reuse (`Tuner::serve`).
+#[test]
+fn shared_project_rows_and_segments_qualify_all_callers_and_stack_real_weights() {
+    use super::post_norm::{
+        ProjectRowsCaller, ProjectRowsTuning, ProjectSegmentsCaller, ProjectSegmentsTuning,
+    };
+    use magnitude_family_contracts::{SublayerIndex, WeightKind, WeightRole, WeightScope};
+
+    let catalog = seismic::Devices::discover(&[]).unwrap();
+    let backend = if crate::test_support::available(&catalog, BackendName::Cuda) {
+        BackendName::Cuda
+    } else {
+        BackendName::Cpu
+    };
+    let device =
+        crate::test_support::open_backend(&catalog, backend).expect("available backend opens");
+    let charges = seismic::Charges::tally(&device);
+    let definition = fixture_definition();
+    let manifest = fixture_manifest(&definition);
+    let load = ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        ComponentSelection {
+            head: false,
+            vision: false,
+        },
+        crate::resident_layout(crate::ExecutionPath::Native, backend),
+        crate::PlannedMethod::Plain,
+        crate::planning::fixtures::LIMITS,
+    )
+    .unwrap();
+    let scope = WeightScope::TargetSublayer(SublayerIndex {
+        block: 0,
+        sublayer: 1,
+    });
+    let gate_plan = load
+        .weight_by_role(WeightRole {
+            scope,
+            kind: WeightKind::DenseGate,
+        })
+        .expect("fixture has DenseGate");
+    let up_plan = load
+        .weight_by_role(WeightRole {
+            scope,
+            kind: WeightKind::DenseUp,
+        })
+        .expect("fixture has DenseUp");
+    assert_eq!(gate_plan.shape, up_plan.shape);
+    assert_eq!(gate_plan.resident, up_plan.resident);
+    assert_eq!(gate_plan.scale_extent(), up_plan.scale_extent());
+    assert_eq!(gate_plan.bound, up_plan.bound);
+
+    // Distinct weight bytes per `WeightKind`: clean uniform values for DenseGate,
+    // extreme dynamic-range outliers for DenseUp (breaks per-row/tensor INT8).
+    struct OutlierWeightSource;
+    impl OutlierWeightSource {
+        fn fill(weight: &crate::WeightPlan) -> Result<Vec<u8>, String> {
+            let count = crate::planning::elements(&weight.shape)
+                .ok_or_else(|| "overflow".to_owned())? as usize;
+            let is_outlier = weight.role.kind == WeightKind::DenseUp;
+            match weight.upload.dtype() {
+                Some(seismic::DType::BF16) => {
+                    let cols = *weight.shape.last().unwrap_or(&1) as usize;
+                    let mut out = Vec::with_capacity(count * 2);
+                    for idx in 0..count {
+                        let val: f32 = if is_outlier {
+                            if idx % cols == 0 { 1024.0 } else { 0.001953125 }
+                        } else {
+                            0.25
+                        };
+                        let bits = (val.to_bits() >> 16) as u16;
+                        out.extend_from_slice(&bits.to_le_bytes());
+                    }
+                    Ok(out)
+                }
+                Some(seismic::DType::F32) => {
+                    let cols = *weight.shape.last().unwrap_or(&1) as usize;
+                    let mut out = Vec::with_capacity(count * 4);
+                    for idx in 0..count {
+                        let val: f32 = if is_outlier {
+                            if idx % cols == 0 { 1024.0 } else { 0.001953125 }
+                        } else {
+                            0.25
+                        };
+                        out.extend_from_slice(&val.to_le_bytes());
+                    }
+                    Ok(out)
+                }
+                _ => {
+                    let len = weight
+                        .upload
+                        .canonical_byte_len(&[count as u64])
+                        .map_err(|e| e.to_string())? as usize;
+                    let byte = if is_outlier { 0x7Eu8 } else { 0x11u8 };
+                    Ok(vec![byte; len])
+                }
+            }
+        }
+    }
+    impl TuningWeightSource for OutlierWeightSource {
+        fn source_bytes(&self, weight: &crate::WeightPlan, _leading: bool) -> Result<Vec<u8>, String> {
+            Self::fill(weight)
+        }
+        fn import_source(
+            &self,
+            charges: &seismic::Charges,
+            weight: &crate::WeightPlan,
+            _leading: bool,
+        ) -> Result<Tensor, BuildError> {
+            let count = crate::planning::elements(&weight.shape)
+                .ok_or_else(|| BuildError::Failed("overflow".into()))?;
+            let bytes = Self::fill(weight).map_err(BuildError::Failed)?;
+            Ok(Tensor::from_host(charges, weight.upload, &[count], &bytes)?)
+        }
+    }
+
+    let mut spec = super::super::specialization::Specializer::new(&device);
+    let mut import = ImportKernels {
+        import_dense: HashMap::new(),
+        repack_weight: HashMap::new(),
+        packing_bound: HashMap::new(),
+    };
+    for wp in [gate_plan, up_plan] {
+        if let Some(slot) = crate::ImportProgramSlot::required_for(wp) {
+            match slot {
+                crate::ImportProgramSlot::Dense { source, resident } => {
+                    if !import.import_dense.contains_key(&(source, resident)) {
+                        if let Some(k) = spec
+                            .fixed(
+                                &format!("{source:?}->{resident:?}"),
+                                &[],
+                                magnitude_kernels::import_dense::native_entry_with(
+                                    magnitude_kernels::import_dense::Elements {
+                                        E: Element::dense(source),
+                                        U: Element::dense(resident),
+                                    },
+                                ),
+                            )
+                            .unwrap()
+                        {
+                            import.import_dense.insert((source, resident), k);
+                        }
+                    }
+                }
+                crate::ImportProgramSlot::Repack { source, resident } => {
+                    if !import.repack_weight.contains_key(&(source, resident)) {
+                        if let Some(k) = spec
+                            .fixed(
+                                &format!("{source:?}->{resident:?}"),
+                                &[],
+                                magnitude_kernels::repack_weight::native_entry_with(
+                                    magnitude_kernels::repack_weight::Elements {
+                                        E: source,
+                                        U: resident,
+                                    },
+                                ),
+                            )
+                            .unwrap()
+                        {
+                            import.repack_weight.insert((source, resident), k);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let source = OutlierWeightSource;
+    let mut weights = TuningWeights::new(&charges, &load, &source, &import);
+    let mut shared_tensors = HashMap::new();
+    let noise = Noise::default();
+    let mut inputs = TuningInputs {
+        model: ModelInputs {
+            definition: &definition,
+            limits: LIMITS,
+            load: &load,
+        },
+        charges: &charges,
+        weights: &mut weights,
+        noise: &noise,
+        shared: &mut shared_tensors,
+    };
+
+    let activation = Element::dense(crate::planning::activation_dtype(
+        definition.decoder.activation_dtype,
+    ));
+    let prefill_point = PointShape {
+        label: "M=64".into(),
+        rows: 64,
+        sequences: 1,
+        context: None,
+        weight: 1.0,
+        terms: Vec::new(),
+        class: Some("prefill".into()),
+    };
+
+    // 1. Multi-caller `ProjectRowsTuning` includes BOTH `DenseGate` and `DenseUp`
+    //    even at prefill rows (`M = 64 > STREAMING_ROWS`).
+    let shared_rows = ProjectRowsTuning {
+        weight: gate_plan.resident,
+        activation,
+        groups: 1,
+        output: Element::f32(),
+        callers: vec![
+            ProjectRowsCaller::single(WeightKind::DenseGate, vec![scope]),
+            ProjectRowsCaller::single(WeightKind::DenseUp, vec![scope]),
+        ],
+    };
+    let mut row_cases = shared_rows
+        .rotation(&mut inputs, &prefill_point)
+        .expect("multi-caller project_rows rotation builds");
+    assert_eq!(
+        row_cases.len(),
+        2,
+        "shared project_rows key must qualify every served caller class"
+    );
+    let gate_bytes = inputs
+        .weight(scope, WeightKind::DenseGate)
+        .unwrap()
+        .read_to_host()
+        .unwrap();
+    let up_bytes = inputs
+        .weight(scope, WeightKind::DenseUp)
+        .unwrap()
+        .read_to_host()
+        .unwrap();
+    assert_ne!(gate_bytes, up_bytes, "fixture callers must have distinct weights");
+    assert_eq!(
+        ProjectRowsTuning::args(&mut row_cases[0])
+            .weight
+            .read_to_host()
+            .unwrap(),
+        gate_bytes
+    );
+    assert_eq!(
+        ProjectRowsTuning::args(&mut row_cases[1])
+            .weight
+            .read_to_host()
+            .unwrap(),
+        up_bytes
+    );
+
+    // 2. Runtime-stacked caller (`kinds.len() > 1`) concatenates the actual
+    //    resident weight tensors in order (no synthetic noise).
+    if gate_plan.resident.logical_group().is_none()
+        && gate_plan.scale_extent() == 0
+        && gate_plan.bound == 0
+    {
+        let stacked_rows = ProjectRowsTuning {
+            weight: gate_plan.resident,
+            activation,
+            groups: 2,
+            output: Element::f32(),
+            callers: vec![ProjectRowsCaller {
+                kinds: vec![WeightKind::DenseGate, WeightKind::DenseUp],
+                scopes: vec![scope],
+            }],
+        };
+        let mut stacked_cases = stacked_rows
+            .rotation(&mut inputs, &prefill_point)
+            .expect("stacked project_rows rotation builds");
+        assert_eq!(stacked_cases.len(), 1);
+        let mut expected_stacked = gate_bytes.clone();
+        expected_stacked.extend_from_slice(&up_bytes);
+        assert_eq!(
+            ProjectRowsTuning::args(&mut stacked_cases[0])
+                .weight
+                .read_to_host()
+                .unwrap(),
+            expected_stacked,
+            "stacked caller must concatenate actual resident weight bytes"
+        );
+    }
+
+    // 3. Multi-caller `ProjectSegmentsTuning` includes BOTH caller classes.
+    let shared_segments = ProjectSegmentsTuning {
+        weights: [
+            gate_plan.resident,
+            up_plan.resident,
+            gate_plan.resident,
+            gate_plan.resident,
+        ],
+        activation,
+        output: Element::f32(),
+        callers: vec![
+            ProjectSegmentsCaller {
+                kinds: [Some(WeightKind::DenseGate), Some(WeightKind::DenseUp), None, None],
+                scopes: vec![scope],
+            },
+            ProjectSegmentsCaller {
+                kinds: [Some(WeightKind::DenseUp), Some(WeightKind::DenseGate), None, None],
+                scopes: vec![scope],
+            },
+        ],
+    };
+    let mut seg_cases = shared_segments
+        .rotation(&mut inputs, &prefill_point)
+        .expect("multi-caller project_segments rotation builds");
+    assert_eq!(
+        seg_cases.len(),
+        2,
+        "shared project_segments key must qualify every served caller class"
+    );
+    assert_eq!(
+        ProjectSegmentsTuning::args(&mut seg_cases[0])
+            .w0
+            .read_to_host()
+            .unwrap(),
+        gate_bytes
+    );
+    assert_eq!(
+        ProjectSegmentsTuning::args(&mut seg_cases[1])
+            .w0
+            .read_to_host()
+            .unwrap(),
+        up_bytes
+    );
+
+    // 4. Real Tuner search + warm-cache reuse (`Tuner::serve`) on the shared
+    //    `ProjectRowsTuning` key with `OutlierWeightSource`:
+    //    - Searches and publishes a real record qualified across BOTH callers
+    //      (`DenseGate` clean + `DenseUp` outlier-heavy).
+    //    - On CUDA (where `INT8=1` exists), `INT8=1` MUST be rejected under
+    //      standard `alpha` due to caller 2's outlier weight, and MUST remain
+    //      rejected on warm-cache reuse (`Tuner::serve`).
+    //    - On all backends, warm-cache `Tuner::serve` hits the stored record
+    //      and returns the exact same qualified specialization.
+    drop(inputs);
+    let model_inputs = ModelInputs {
+        definition: &definition,
+        limits: LIMITS,
+        load: &load,
+    };
+    let statics_list = shared_rows
+        .statics(&model_inputs)
+        .expect("shared_rows statics resolve");
+    let implementation = seismic::generated::native_implementation::<
+        magnitude_kernels::project_rows::Entry,
+    >(&device)
+    .expect("implementation queries")
+    .expect("project_rows has implementation");
+    let statics = statics_list
+        .into_iter()
+        .filter(|(name, _)| implementation.statics.iter().any(|s| s == name))
+        .fold(NativeSpecialization::new(), |acc, (k, v)| acc.with_static(k, v));
+    let root = std::env::temp_dir().join(format!(
+        "magnitude-shared-proj-warm-cache-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let cache = KernelCache::open(root.clone(), crate::DEFAULT_KERNEL_CACHE_BYTES).unwrap();
+    let profile = super::precision::NumericalProfile {
+        alpha: seismic::Limit::new(8.0).unwrap(),
+        cpu_sites: true,
+    }
+    .resolve()
+    .unwrap();
+    let recorder = Recorder::default();
+    let context = TuningContext {
+        definition: &definition,
+        weights: &source,
+        observer: &recorder,
+        cache: Some(&cache),
+        numerical_profile: &profile,
+        settings: TuningSettings::STANDARD,
+    };
+    let search_limits = TuningLimits {
+        max_rows: 64,
+        max_pass_rows: 64,
+        max_projected_rows: 8,
+        context_tokens: 256,
+        image_cells: 0,
+    };
+    let mut tuner = Tuner::count(
+        &charges,
+        context,
+        search_limits,
+        TuningWeights::new(&charges, &load, &source, &import),
+        fixture_invocations(&shared_rows, &statics, search_limits),
+    );
+    tuner.tune(&shared_rows, &implementation, &statics).unwrap();
+    let mut tuner = tuner.census(UntunedEntries::default()).unwrap();
+    tuner.tune(&shared_rows, &implementation, &statics).unwrap();
+    let mut tuner = tuner.search().unwrap();
+    let searched_spec = tuner.tune(&shared_rows, &implementation, &statics).unwrap();
+    let searched_entries = tuner.conclude();
+    assert_eq!(searched_entries.len(), 1);
+    assert_eq!(searched_entries[0].origin, TuningOrigin::Searched);
+    if backend == BackendName::Cuda {
+        assert_ne!(
+            searched_spec.params().get("INT8"),
+            Some(&1),
+            "outlier weight in second caller must reject INT8=1 during search"
+        );
+    }
+
+    // Warm-cache reuse via `Tuner::serve`: must hit the stored record and
+    // preserve the exact rejection/choice without re-searching.
+    let mut warm_tuner = Tuner::serve(
+        &charges,
+        context,
+        search_limits,
+        TuningWeights::new(&charges, &load, &source, &import),
+        fixture_invocations(&shared_rows, &statics, search_limits),
+        UnpreparedUnits::ServeDefaults,
+    );
+    let warm_spec = warm_tuner
+        .tune(&shared_rows, &implementation, &statics)
+        .unwrap();
+    let warm_entries = warm_tuner.conclude();
+    assert_eq!(warm_entries.len(), 1);
+    assert_eq!(warm_entries[0].origin, TuningOrigin::Stored);
+    assert_eq!(
+        warm_spec, searched_spec,
+        "warm-cache reuse must serve the exact multi-caller qualified specialization"
+    );
+    if backend == BackendName::Cuda {
+        assert_ne!(
+            warm_spec.params().get("INT8"),
+            Some(&1),
+            "outlier weight in second caller must stay rejected under warm-cache reuse"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
