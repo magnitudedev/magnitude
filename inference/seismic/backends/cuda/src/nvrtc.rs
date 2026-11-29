@@ -323,23 +323,17 @@ fn architecture_specific(architecture: u32) -> bool {
     architecture >= 90
 }
 
-/// The macros the device compilation of `sm_<architecture>`'s target
-/// predefines, with their values: `__CUDA_ARCH__`, and for an
-/// architecture-specific target also `__CUDA_ARCH_SPECIFIC__` and
-/// `__CUDA_ARCH_FAMILY_SPECIFIC__`, each the same value.
-pub const ARCHITECTURE_MACROS: [&str; 3] = [
-    "__CUDA_ARCH__",
-    "__CUDA_ARCH_SPECIFIC__",
-    "__CUDA_ARCH_FAMILY_SPECIFIC__",
-];
+/// The macros device compilation guarantees across supported CUDA toolkits
+/// (including CUDA 12.8, which does not predefine CUDA 12.9's
+/// `__CUDA_ARCH_SPECIFIC__` / `__CUDA_ARCH_FAMILY_SPECIFIC__` for `sm_*a`):
+/// only `__CUDA_ARCH__`. Keeping this list to guaranteed macros lets native
+/// coverage reject version-specific macros that would silently evaluate to 0
+/// on older toolkits.
+pub const ARCHITECTURE_MACROS: [&str; 1] = ["__CUDA_ARCH__"];
 
 /// [`ARCHITECTURE_MACROS`] as `sm_<architecture>`'s target defines them.
 pub fn architecture_macros(architecture: u32) -> Vec<(&'static str, u32)> {
-    let defined = if architecture_specific(architecture) { 3 } else { 1 };
-    ARCHITECTURE_MACROS[..defined]
-        .iter()
-        .map(|&name| (name, architecture * 10))
-        .collect()
+    vec![("__CUDA_ARCH__", architecture * 10)]
 }
 
 /// A CUBIN and the formation that produced it.
@@ -540,22 +534,15 @@ mod tests {
         std::env::temp_dir().join("seismic-nvrtc-installation")
     }
 
-    /// An architecture-specific target also predefines the specific and
-    /// family macros, each `__CUDA_ARCH__`'s value (as `nvcc -arch=sm_121a`
-    /// compiles device code); an earlier architecture's only `__CUDA_ARCH__`.
+    /// Formation targets `sm_<arch>` (and `sm_<arch>a` from 90 up), while the
+    /// guaranteed architecture macro across supported toolkits (including CUDA
+    /// 12.8) is `__CUDA_ARCH__`.
     #[test]
     fn the_architecture_macros_are_those_of_the_formation_target() {
         assert_eq!(target(86), "sm_86");
         assert_eq!(architecture_macros(86), [("__CUDA_ARCH__", 860)]);
         assert_eq!(target(121), "sm_121a");
-        assert_eq!(
-            architecture_macros(121),
-            [
-                ("__CUDA_ARCH__", 1210),
-                ("__CUDA_ARCH_SPECIFIC__", 1210),
-                ("__CUDA_ARCH_FAMILY_SPECIFIC__", 1210),
-            ]
-        );
+        assert_eq!(architecture_macros(121), [("__CUDA_ARCH__", 1210)]);
     }
 
     #[test]
