@@ -52,6 +52,31 @@ __device__ __forceinline__ float gated_column(float attended, float g, int gate_
     return attended / (1.0f + expf(-g));
 }
 
+// 16-byte KV / history-KV alignment (8 x 2-byte elements) required by `cp.async.16`
+// and 16-byte vector loads in the BF16/F16 fast and Tensor-Core paths.
+__device__ __forceinline__ bool kv_unit_aligned(
+    const u8 *key, const u8 *value,
+    const seismic_words_t &seismic_words_value) {
+    return (reinterpret_cast<u64>(key) & 15u) == 0u
+        && (reinterpret_cast<u64>(value) & 15u) == 0u
+        && SEISMIC_HISTORY_KEY_STRIDE_2 == 1u && SEISMIC_HISTORY_VALUE_STRIDE_2 == 1u
+        && SEISMIC_KEY_STRIDE_2 == 1u && SEISMIC_VALUE_STRIDE_2 == 1u
+        && (SEISMIC_HISTORY_KEY_STRIDE_0 & 7u) == 0u && (SEISMIC_HISTORY_KEY_STRIDE_1 & 7u) == 0u
+        && (SEISMIC_HISTORY_VALUE_STRIDE_0 & 7u) == 0u && (SEISMIC_HISTORY_VALUE_STRIDE_1 & 7u) == 0u
+        && (SEISMIC_KEY_STRIDE_0 & 7u) == 0u && (SEISMIC_KEY_STRIDE_1 & 7u) == 0u
+        && (SEISMIC_VALUE_STRIDE_0 & 7u) == 0u && (SEISMIC_VALUE_STRIDE_1 & 7u) == 0u;
+}
+
+// 4-byte query alignment (2 x 2-byte elements) required by `u32` loads in the
+// BF16/F16 Tensor-Core paths.
+__device__ __forceinline__ bool query_unit_aligned(
+    const u8 *query,
+    const seismic_words_t &seismic_words_value) {
+    return (reinterpret_cast<u64>(query) & 3u) == 0u
+        && SEISMIC_QUERY_STRIDE_2 == 1u
+        && (SEISMIC_QUERY_STRIDE_0 & 1u) == 0u && (SEISMIC_QUERY_STRIDE_1 & 1u) == 0u;
+}
+
 __device__ __forceinline__ long long count_total_keys(
     const int *visible, const int *fresh, u64 row, u64 R, u64 M,
     const seismic_words_t &seismic_words_value) {
@@ -108,7 +133,10 @@ __device__ __forceinline__ float eval_rel_bias_cached(
         const u64 rp_s1 = SEISMIC_REL_PROJ_STRIDE_1;
         float rb = 0.0f;
         if (rq_cached) {
-            if (DR == 16u && rp_s1 == 1u) {
+            constexpr u64 rp_span_align = static_cast<u64>(4u * activation::Act::bytes) - 1u;
+            if (DR == 16u && rp_s1 == 1u
+                && (reinterpret_cast<u64>(rel_proj) & rp_span_align) == 0u
+                && (SEISMIC_REL_PROJ_STRIDE_0 & 3u) == 0u) {
                 float p0[4], p1[4], p2[4], p3[4];
 #if ELEMENT_KIND(KERNEL_A) == ELEMENT_BF16 || ELEMENT_KIND(KERNEL_A) == ELEMENT_F16
                 if ((SEISMIC_REL_PROJ_STRIDE_0 & 7u) == 0u
@@ -213,7 +241,9 @@ __device__ __forceinline__ void scan_range_warp(
             const u64 hv_s0 = SEISMIC_HISTORY_VALUE_STRIDE_0;
             const u64 hv_s1 = SEISMIC_HISTORY_VALUE_STRIDE_1;
             const u64 hv_s2 = SEISMIC_HISTORY_VALUE_STRIDE_2;
-            const bool fast128 = (W == 128u && hk_s2 == 1u && hv_s2 == 1u);
+            const bool fast128 = (W == 128u && hk_s2 == 1u && hv_s2 == 1u
+                && (hk_s0 & 3u) == 0u && (hk_s1 & 3u) == 0u
+                && (hv_s0 & 3u) == 0u && (hv_s1 & 3u) == 0u);
             const u64 tok0 = static_cast<u64>(lo + start);
             u64 slab_idx = tok0 / slab_rows;
             u64 in_slab = tok0 % slab_rows;
@@ -284,9 +314,13 @@ __device__ __forceinline__ void scan_range_warp(
         const long long span_len = fhi - flo;
         const long long start = max(0LL, lo_k - ordinal);
         const long long end = min(span_len, hi_k - ordinal);
-        const bool fast128 = (W == 128u && SEISMIC_HISTORY_KEY_STRIDE_2 == 1u && SEISMIC_HISTORY_VALUE_STRIDE_2 == 1u);
-        const bool fast128_fresh_k = fast128 && (SEISMIC_KEY_STRIDE_2 == 1u);
-        const bool fast128_fresh_v = fast128 && (SEISMIC_VALUE_STRIDE_2 == 1u);
+        const bool fast128 = (W == 128u && SEISMIC_HISTORY_KEY_STRIDE_2 == 1u && SEISMIC_HISTORY_VALUE_STRIDE_2 == 1u
+            && (SEISMIC_HISTORY_KEY_STRIDE_0 & 3u) == 0u && (SEISMIC_HISTORY_KEY_STRIDE_1 & 3u) == 0u
+            && (SEISMIC_HISTORY_VALUE_STRIDE_0 & 3u) == 0u && (SEISMIC_HISTORY_VALUE_STRIDE_1 & 3u) == 0u);
+        const bool fast128_fresh_k = fast128 && (SEISMIC_KEY_STRIDE_2 == 1u)
+            && (SEISMIC_KEY_STRIDE_0 & 3u) == 0u && (SEISMIC_KEY_STRIDE_1 & 3u) == 0u;
+        const bool fast128_fresh_v = fast128 && (SEISMIC_VALUE_STRIDE_2 == 1u)
+            && (SEISMIC_VALUE_STRIDE_0 & 3u) == 0u && (SEISMIC_VALUE_STRIDE_1 & 3u) == 0u;
         const u64 c_base = static_cast<u64>(lane) * 4u;
         for (long long idx = start; idx < end; ++idx) {
             const u64 tok = static_cast<u64>(flo + idx);
@@ -400,7 +434,8 @@ __device__ __forceinline__ void grouped_partial_128_fast(
     const u64 hv_s1 = SEISMIC_HISTORY_VALUE_STRIDE_1;
     const u64 rp_s0 = SEISMIC_REL_PROJ_STRIDE_0;
     const u64 rp_s1 = SEISMIC_REL_PROJ_STRIDE_1;
-    const bool q_vec4 = (SEISMIC_QUERY_STRIDE_2 == 1u
+    const bool q_vec4 = ((reinterpret_cast<u64>(query) & 7u) == 0u
+        && SEISMIC_QUERY_STRIDE_2 == 1u
         && (SEISMIC_QUERY_STRIDE_0 & 3u) == 0u && (SEISMIC_QUERY_STRIDE_1 & 3u) == 0u);
     const u64 c_base = static_cast<u64>(lane) * 4u;
 
@@ -2022,16 +2057,8 @@ extern "C" __launch_bounds__(128) __global__ void attention_rel_bias_partial_ver
 
     extern __shared__ __align__(16) u8 smem_raw[];
 #if ELEMENT_KIND(KERNEL_A) == ELEMENT_BF16 || ELEMENT_KIND(KERNEL_A) == ELEMENT_F16
-    const bool fast_kv = (W == 128u
-        && SEISMIC_HISTORY_KEY_STRIDE_2 == 1u && SEISMIC_HISTORY_VALUE_STRIDE_2 == 1u
-        && SEISMIC_KEY_STRIDE_2 == 1u && SEISMIC_VALUE_STRIDE_2 == 1u
-        && (SEISMIC_HISTORY_KEY_STRIDE_0 & 7u) == 0u && (SEISMIC_HISTORY_KEY_STRIDE_1 & 7u) == 0u
-        && (SEISMIC_HISTORY_VALUE_STRIDE_0 & 7u) == 0u && (SEISMIC_HISTORY_VALUE_STRIDE_1 & 7u) == 0u
-        && (SEISMIC_KEY_STRIDE_0 & 7u) == 0u && (SEISMIC_KEY_STRIDE_1 & 7u) == 0u
-        && (SEISMIC_VALUE_STRIDE_0 & 7u) == 0u && (SEISMIC_VALUE_STRIDE_1 & 7u) == 0u);
-    const bool fast_tc = fast_kv
-        && SEISMIC_QUERY_STRIDE_2 == 1u
-        && (SEISMIC_QUERY_STRIDE_0 & 1u) == 0u && (SEISMIC_QUERY_STRIDE_1 & 1u) == 0u;
+    const bool fast_kv = (W == 128u && rel_bias_attn::kv_unit_aligned(key, value, seismic_words_value));
+    const bool fast_tc = fast_kv && rel_bias_attn::query_unit_aligned(query, seismic_words_value);
     if (fast_tc) {
         // Verify every non-empty history span across r in row_first..=row_last overlaps
         // (max_lo <= min_hi), guaranteeing [ulo, uhi) has no unallocated slab gaps.
@@ -2136,13 +2163,7 @@ extern "C" __launch_bounds__(128) __global__ void attention_rel_bias_partial(SEI
 
     extern __shared__ __align__(16) u8 smem_raw[];
 #if ELEMENT_KIND(KERNEL_A) == ELEMENT_BF16 || ELEMENT_KIND(KERNEL_A) == ELEMENT_F16
-    const bool fast128 = (W == 128u
-        && SEISMIC_HISTORY_KEY_STRIDE_2 == 1u && SEISMIC_HISTORY_VALUE_STRIDE_2 == 1u
-        && SEISMIC_KEY_STRIDE_2 == 1u && SEISMIC_VALUE_STRIDE_2 == 1u
-        && (SEISMIC_HISTORY_KEY_STRIDE_0 & 7u) == 0u && (SEISMIC_HISTORY_KEY_STRIDE_1 & 7u) == 0u
-        && (SEISMIC_HISTORY_VALUE_STRIDE_0 & 7u) == 0u && (SEISMIC_HISTORY_VALUE_STRIDE_1 & 7u) == 0u
-        && (SEISMIC_KEY_STRIDE_0 & 7u) == 0u && (SEISMIC_KEY_STRIDE_1 & 7u) == 0u
-        && (SEISMIC_VALUE_STRIDE_0 & 7u) == 0u && (SEISMIC_VALUE_STRIDE_1 & 7u) == 0u);
+    const bool fast128 = (W == 128u && rel_bias_attn::kv_unit_aligned(key, value, seismic_words_value));
     if (fast128) {
         rel_bias_attn::grouped_partial_128_fast<4>(
             query, key, value, rel_bias, rel_query, rel_proj, visible, fresh,
@@ -2292,10 +2313,9 @@ __launch_bounds__(128, 2) __global__ void attention_rel_bias_prefill_tc128(SEISM
         }
 
 #if ELEMENT_KIND(KERNEL_A) == ELEMENT_BF16 || ELEMENT_KIND(KERNEL_A) == ELEMENT_F16
-        const bool unit_strides = (SEISMIC_QUERY_STRIDE_2 == 1u && SEISMIC_KEY_STRIDE_2 == 1u
-            && SEISMIC_VALUE_STRIDE_2 == 1u && SEISMIC_HISTORY_KEY_STRIDE_2 == 1u
-            && SEISMIC_HISTORY_VALUE_STRIDE_2 == 1u);
-        if (unit_strides) {
+        const bool tc_aligned = rel_bias_attn::kv_unit_aligned(key, value, seismic_words_value)
+            && rel_bias_attn::query_unit_aligned(query, seismic_words_value);
+        if (tc_aligned) {
             rel_bias_attn::tc_prefill_impl<128, ACC_F16>(
                 query, gate, key, value, rel_bias, rel_query, rel_proj, sinks,
                 visible, fresh, history_key, history_value, SEISMIC_RESULT_0_OUT, shared_raw,
@@ -2306,7 +2326,9 @@ __launch_bounds__(128, 2) __global__ void attention_rel_bias_prefill_tc128(SEISM
 #endif
 
         // Exact 4-warp F32 / strided fallback for W == 128 (zero local-memory arrays).
-        const bool fast128 = (SEISMIC_HISTORY_KEY_STRIDE_2 == 1u && SEISMIC_HISTORY_VALUE_STRIDE_2 == 1u);
+        const bool fast128 = (SEISMIC_HISTORY_KEY_STRIDE_2 == 1u && SEISMIC_HISTORY_VALUE_STRIDE_2 == 1u
+            && (SEISMIC_HISTORY_KEY_STRIDE_0 & 3u) == 0u && (SEISMIC_HISTORY_KEY_STRIDE_1 & 3u) == 0u
+            && (SEISMIC_HISTORY_VALUE_STRIDE_0 & 3u) == 0u && (SEISMIC_HISTORY_VALUE_STRIDE_1 & 3u) == 0u);
         const u64 c_base = static_cast<u64>(lane) * 4u;
         const u64 slab_rows = SEISMIC_PARAM_SLAB_ROWS;
         for (u64 row = tile_row0 + static_cast<u64>(warp); row < tile_end; row += 4u) {
@@ -2468,10 +2490,9 @@ __launch_bounds__(128) __global__ void attention_rel_bias_prefill(SEISMIC_KERNEL
         }
 
 #if ELEMENT_KIND(KERNEL_A) == ELEMENT_BF16 || ELEMENT_KIND(KERNEL_A) == ELEMENT_F16
-        const bool unit_strides = (SEISMIC_QUERY_STRIDE_2 == 1u && SEISMIC_KEY_STRIDE_2 == 1u
-            && SEISMIC_VALUE_STRIDE_2 == 1u && SEISMIC_HISTORY_KEY_STRIDE_2 == 1u
-            && SEISMIC_HISTORY_VALUE_STRIDE_2 == 1u);
-        if (unit_strides && W == 64u) {
+        const bool tc_aligned = rel_bias_attn::kv_unit_aligned(key, value, seismic_words_value)
+            && rel_bias_attn::query_unit_aligned(query, seismic_words_value);
+        if (tc_aligned && W == 64u) {
             rel_bias_attn::tc_prefill_impl<64, ACC_F16>(
                 query, gate, key, value, rel_bias, rel_query, rel_proj, sinks,
                 visible, fresh, history_key, history_value, SEISMIC_RESULT_0_OUT, shared_raw,

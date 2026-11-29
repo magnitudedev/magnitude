@@ -2137,6 +2137,10 @@ constexpr u32 SMALL_GEMM_ROWS = 64;
 using SmallGemm = GemmShape<64, 1, 8, 3, true>;
 template <unsigned ROTATE, unsigned BLOCKS = 0>
 using LargeGemm = GemmShape<128, 1, 8, 2, true, ROTATE, 1, (int)BLOCKS>;
+// Strip `DENSE_MODE` unless the launch's grid.y was sized for BM = 64.
+template <class Shape, bool ENABLE_DENSE64>
+using DenseModeShape = GemmShape<Shape::BM, Shape::WM, Shape::WN, Shape::STAGES, Shape::ORDERED,
+                                 Shape::ROTATE, Shape::SPAN, ENABLE_DENSE64 ? Shape::DENSE_MODE : 0>;
 // Entries with few output columns split their GEMM over K into SPLIT shares
 // up to SPLIT_ROWS rows (the declarations' grid z `1 + min(1, 128 / rows)`,
 // partials scratch and finalize launch): their block columns alone leave most
@@ -2513,7 +2517,7 @@ template <class Operands> __host__ __device__ constexpr bool gemm_use_f16_acc() 
     if constexpr (Operands::FP4 || Operands::MXFP8)
         return false;
     else
-        return Same<typename Operands::Operand, packets::OpF16>::value;
+        return !Operands::EXACT_CODES && Same<typename Operands::Operand, packets::OpF16>::value;
 #else
     return false;
 #endif

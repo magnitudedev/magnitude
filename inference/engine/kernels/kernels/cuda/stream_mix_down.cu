@@ -141,7 +141,8 @@ __global__ void stream_mix_down_gemm_small(SEISMIC_KERNEL_PARAMS) {
 #ifdef SEISMIC_FORMING_STREAM_MIX_DOWN_GEMM
 template <unsigned INT8, unsigned OPERAND, unsigned GEMM_SPLIT, unsigned ROTATE, unsigned BLOCKS>
 __launch_bounds__(256, BLOCKS) __global__ void stream_mix_down_gemm(SEISMIC_KERNEL_PARAMS) {
-    mix_gemm<projection::LargeGemm<ROTATE, BLOCKS>>(STAGED_ROWS, PARTIALS, (unsigned)SEISMIC_DIM_M, SEGMENTS);
+    mix_gemm<projection::DenseModeShape<projection::LargeGemm<ROTATE, BLOCKS>, (INT8 == 0)>>(
+        STAGED_ROWS, PARTIALS, (unsigned)SEISMIC_DIM_M, SEGMENTS);
 }
 #endif
 
