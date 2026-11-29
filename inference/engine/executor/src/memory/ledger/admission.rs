@@ -301,6 +301,12 @@ pub(super) struct AdmitPolicy<F> {
     pub(super) at: Option<Read>,
     pub(super) kind: CommittedKind,
     pub(super) bytes: u64,
+    /// Minimum physical allocation (`allocatable >= min_alloc`) that must be
+    /// free before admission completes, even when `bytes` (the logical holding
+    /// shortfall) is smaller because existing pooled holdings already cover
+    /// part of the physical pool block(s). Zero when `bytes` itself bounds the
+    /// physical allocation.
+    pub(super) min_alloc: u64,
     /// Which cache kinds may yield to this claim.
     pub(super) of: F,
     /// Whether admission is bounded by the store's boundary cap B.
@@ -385,6 +391,23 @@ impl State {
         bytes
     }
 
+    /// Exact logical shortfall `State::entry_take` will check on `class`'s
+    /// pool entry for an allocation of `alloc_bytes` (already a sum of whole
+    /// physical block charges).
+    pub(super) fn pool_shortfall_for_alloc(&self, class: PoolClass, alloc_bytes: u64) -> u64 {
+        if alloc_bytes == 0 {
+            return 0;
+        }
+        match self.pool(class) {
+            Some(pool) => {
+                let entry = self.held[&pool.entry];
+                let allocated = entry.allocated.checked_add(alloc_bytes).expect("a store's bytes fit u64");
+                self.spare_at(class, allocated) - entry.bytes
+            }
+            None => self.spare_at(class, alloc_bytes),
+        }
+    }
+
     /// One lock-held admission attempt for `policy`: either admits `policy.bytes`
     /// (when physical `allocatable >= alloc_needed` and free/unbacked room cover
     /// it), requests a synchronous reclaim outside the lock, or refuses with
@@ -419,7 +442,8 @@ impl State {
                 None => external,
             },
             _ => external,
-        };
+        }
+        .max(policy.min_alloc);
         let budget = estimate.budget();
         let held_now = estimate.held_now();
         let free = estimate.free();
@@ -438,7 +462,15 @@ impl State {
         // (or fails fast with `Short`) instead of looping one slot at a time.
         let need_alloc = estimate.allocated().saturating_add(estimate.credited()).saturating_add(alloc_needed).saturating_sub(budget);
         let need_budget_ext = held_now.saturating_add(external).saturating_sub(budget);
-        let need_budget_alloc = held_now.saturating_add(alloc_needed).saturating_sub(budget);
+        // When `min_alloc > 0`, `external` is already the exact whole-block
+        // holding shortfall (`pool_shortfall_for_alloc`); the rest of
+        // `alloc_needed` is already held in `held_now` (e.g. `RequestSlot`),
+        // so adding `alloc_needed` to `held_now` would double-count it.
+        let need_budget_alloc = if policy.min_alloc > 0 {
+            need_budget_ext
+        } else {
+            held_now.saturating_add(alloc_needed).saturating_sub(budget)
+        };
         let need_cap = if policy.within_boundary {
             estimate.cap().map_or(0, |cap| held_now.saturating_add(external).saturating_sub(cap))
         } else {
@@ -567,6 +599,53 @@ impl Ledger {
         })
     }
 
+    /// Ensure `class`'s pool has both logical pooled coverage (`lacks == 0`,
+    /// holding any shortfall as `CommittedKind::Backing(class)`) and physical
+    /// `allocatable >= alloc_bytes`, synchronously reclaiming backed cache
+    /// outside the ledger mutex even when existing pooled holdings already
+    /// cover part or all of `alloc_bytes`.
+    pub(super) fn reserve_pool_alloc(&self, class: PoolClass, alloc_bytes: u64) -> Result<Option<EntryId>, Short> {
+        let kind = CommittedKind::Backing(class);
+        self.reclaim_until(ReliefBoundary::Idle, |state, exhausted, reclaimed, boundary| {
+            let shortfall = state.pool_shortfall_for_alloc(class, alloc_bytes);
+            if shortfall > 0 {
+                let policy = AdmitPolicy {
+                    at: None,
+                    kind,
+                    bytes: shortfall,
+                    min_alloc: alloc_bytes,
+                    of: |_| true,
+                    within_boundary: false,
+                    allow_guarantee: true,
+                };
+                return match state.try_admit(&self.store.identity, &policy, exhausted, reclaimed, boundary) {
+                    ReclaimStep::Done(Ok(id)) => ReclaimStep::Done(Ok(Some(id))),
+                    ReclaimStep::Done(Err(short)) => ReclaimStep::Done(Err(short)),
+                    ReclaimStep::Reclaim { id, reclaimer, need } => ReclaimStep::Reclaim { id, reclaimer, need },
+                };
+            }
+            let read = state.reading(&self.store.identity, None);
+            let estimate = state.estimate_at(read);
+            let need_alloc = estimate
+                .allocated()
+                .saturating_add(estimate.credited())
+                .saturating_add(alloc_bytes)
+                .saturating_sub(estimate.budget());
+            if need_alloc == 0 {
+                return ReclaimStep::Done(Ok(None));
+            }
+            let candidates = state.reclaim_candidates(Some(class), &|_| true, true, exhausted, boundary);
+            if let Some((id, reclaimer)) = candidates.into_iter().find_map(|c| match c.reclaim {
+                CandidateReclaim::Backed(reclaimer) => Some((c.id, reclaimer)),
+                CandidateReclaim::Unbacked => None,
+            }) {
+                return ReclaimStep::Reclaim { id, reclaimer, need: need_alloc };
+            }
+            state.waiting = true;
+            ReclaimStep::Done(Err(Over { bytes: need_alloc }.of(&self.store.identity, alloc_bytes)))
+        })
+    }
+
     /// Synchronously reclaim up to `need` bytes of backed `Spare` / `Bank`
     /// cache outside the ledger mutex (e.g. when a physical device allocation
     /// hits a capacity refusal despite the ledger's last reading). Returns the
@@ -661,6 +740,7 @@ impl Ledger {
                     at: None,
                     kind,
                     bytes: rem,
+                    min_alloc: 0,
                     of: |ck: CacheKind| !ck.valued(),
                     within_boundary: true,
                     allow_guarantee: false,

@@ -40,6 +40,13 @@ impl ImportProgramSlot {
         Self::between(weight.upload, weight.resident)
     }
 
+    /// The import slot required to make `weight` resident, or `None` when
+    /// `weight` is placed on the host or stored in slots and needs no import
+    /// entry. Single owner of import eligibility across planning and retention.
+    pub fn required_for(weight: &WeightPlan) -> Option<Self> {
+        (!weight.placed_on_host() && !weight.stored_in_slots()).then(|| Self::of(weight))
+    }
+
     /// The import that makes a weight resident as `resident` from its
     /// upload as `upload`.
     pub fn between(upload: Element, resident: Element) -> Self {
@@ -786,9 +793,7 @@ pub(super) fn derive_program_plan(
         .iter()
         .chain(head.unwrap_or_default())
         .chain(vision.unwrap_or_default())
-        // A host-placed weight needs no import entry.
-        .filter(|weight| !weight.placed_on_host() && !weight.stored_in_slots())
-        .map(ImportProgramSlot::of)
+        .filter_map(ImportProgramSlot::required_for)
     {
         if seen_imports.insert(slot) {
             imports.push(slot);

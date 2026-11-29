@@ -3502,3 +3502,212 @@ fn wired_host_blocks_keep_budget_invariant_under_grow_and_shrink() {
     assert_eq!(e_empty.budget(), 20 * GB);
     assert_eq!(e_empty.others(), others);
 }
+
+#[test]
+fn pool_shortfall_accounts_for_whole_pool_block_growth() {
+    const MB: u64 = 1 << 20;
+    let mut clock = Clock::new();
+    let block = 40 * MB;
+    let granule = 2 * MB;
+    let scope = Ledgers::new();
+    let ledger = scope.ledger(
+        seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([1; 16])),
+        shape(),
+    );
+    let state_pool = ledger
+        .pool_block(PoolClass::State, NonZeroU64::new(block).unwrap())
+        .blocks;
+    ledger.read(ledger.sampled(clock.next()), device(24 * GB, 24 * GB));
+
+    // Hold 122 MiB in `RequestSlot` (3 whole 40 MiB blocks + 2 MiB) and
+    // allocate 3 whole 40 MiB blocks (120 MiB) into the state pool.
+    let _slot = slot(&ledger, 3 * block + granule);
+    ledger
+        .change(|_| state_pool.take(&state_pool.change(), 3 * block, Pageable))
+        .expect("three 40 MiB blocks fit");
+
+    // Zero bytes requires zero shortfall.
+    assert_eq!(ledger.pool_shortfall(PoolClass::State, 0), 0);
+
+    // Growing by 1 granule (2 MiB) may allocate a full 40 MiB block on the
+    // pool entry, taking allocated from 120 MiB to 160 MiB against 122 MiB
+    // held: shortfall must be 38 MiB (not 0), so `StateSlabs::reserve` invokes
+    // `Ledger::backing` and reclaims cache before `Pool::allocate` hits
+    // `entry_take(40 MiB)`.
+    assert_eq!(ledger.pool_shortfall(PoolClass::State, granule), block - granule);
+
+    // Once the remaining 38 MiB is held (160 MiB = 4 whole blocks), growing by
+    // 1 granule has zero shortfall.
+    let _extra = ledger
+        .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::State, block - granule))
+        .expect("38 MiB backing fits");
+    assert_eq!(ledger.pool_shortfall(PoolClass::State, granule), 0);
+}
+
+#[test]
+fn reserve_pool_backing_reclaims_bank_when_shortfall_is_zero_or_partial() {
+    use std::sync::{Arc, Mutex};
+    const MIB: u64 = 1 << 20;
+    const BLOCK: u64 = 40 * MIB; // 41,943,040 B (exact RTX 3090 state pool block)
+    const BUDGET: u64 = 1000 * MIB;
+    const BANK_SLOT: u64 = 400 * MIB;
+    const LEFTOVER: u64 = 3_997_696; // exact 61efad available remainder
+
+    struct TestBankReclaimer {
+        ledger: Ledger,
+        records_pool: Arc<dyn seismic::memory::Entry>,
+        bank: Mutex<Option<Cached>>,
+        reclaimed: Mutex<u64>,
+    }
+    impl super::CacheReclaimer for TestBankReclaimer {
+        fn reclaim(&self, need: u64) -> Result<u64, super::ReclaimError> {
+            let mut guard = self.bank.lock().unwrap();
+            let Some(bank) = guard.take() else {
+                return Err(super::ReclaimError::AtFloor);
+            };
+            let freed = bank.bytes();
+            self.ledger.change(|_| {
+                drop(bank);
+                self.records_pool
+                    .freed(&self.records_pool.change(), freed, Pageable);
+            });
+            *self.reclaimed.lock().unwrap() += freed;
+            assert!(freed >= need);
+            Ok(freed)
+        }
+    }
+
+    // Case 1: `pool_shortfall == 0` (RequestSlot already covers the 40 MiB
+    // block) while `allocatable == 3,997,696 < 40 MiB` (e.g. after budget
+    // tightened or releasing/driver bytes consumed allocatable room).
+    // `reserve_pool_backing` must synchronously reclaim `CacheKind::Bank` so
+    // `state_pool.take(40 MiB)` succeeds instead of refusing with 41943040 / 3997696.
+    {
+        let mut clock = Clock::new();
+        let scope = Ledgers::new();
+        let ledger = scope.ledger(
+            seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([2; 16])),
+            shape(),
+        );
+        let state_pool = ledger
+            .pool_block(PoolClass::State, NonZeroU64::new(BLOCK).unwrap())
+            .blocks;
+        let records_pool = ledger
+            .pool_block(PoolClass::Records, NonZeroU64::new(BANK_SLOT).unwrap())
+            .blocks;
+        ledger.read(ledger.sampled(clock.next()), device(BUDGET, BUDGET));
+
+        // Hold 160 MiB in `RequestSlot` (4 blocks) and physically allocate 3 blocks (120 MiB).
+        let _slot = slot(&ledger, 4 * BLOCK);
+        ledger
+            .change(|_| state_pool.take(&state_pool.change(), 3 * BLOCK, Pageable))
+            .expect("3 initial blocks fit");
+
+        // Hold 400 MiB of `CacheKind::Bank` with a live `Reclaim::Backed` reclaimer.
+        let bank_holder = Arc::new(TestBankReclaimer {
+            ledger: ledger.clone(),
+            records_pool: records_pool.clone(),
+            bank: Mutex::new(None),
+            reclaimed: Mutex::new(0),
+        });
+        let bank_cache = ledger
+            .cache(
+                CacheKind::Bank,
+                BANK_SLOT,
+                super::Reclaim::Backed(Arc::downgrade(&bank_holder) as _),
+            )
+            .expect("bank fits");
+        ledger
+            .change(|_| records_pool.take(&records_pool.change(), BANK_SLOT, Pageable))
+            .expect("bank block allocates");
+        *bank_holder.bank.lock().unwrap() = Some(bank_cache);
+
+        // Fill remaining free room with resident weights, then simulate driver
+        // overhead tightening the reading so `allocatable == LEFTOVER` while
+        // `RequestSlot` still covers the 4th block (`pool_shortfall == 0`).
+        let other = BUDGET - (4 * BLOCK) - BANK_SLOT;
+        let _weights = commit(&ledger, other);
+        assert_eq!(ledger.estimate().free(), 0);
+        assert_eq!(ledger.estimate().allocatable(), BLOCK);
+        use seismic::memory::Store as _;
+        let allocated_now = ledger.allocated();
+        let tightened_budget = allocated_now + LEFTOVER;
+        ledger.read(
+            ledger.sampled(clock.next()),
+            device(BUDGET, tightened_budget - allocated_now),
+        );
+        assert_eq!(ledger.estimate().allocatable(), LEFTOVER);
+        assert_eq!(ledger.pool_shortfall(PoolClass::State, BLOCK), 0);
+
+        let backing = ledger
+            .change(|keeping| ledger.reserve_pool_backing(&keeping.claims(), PoolClass::State, BLOCK))
+            .expect("reserve_pool_backing must reclaim bank when allocatable < BLOCK");
+        assert!(backing.is_none(), "no extra Backing claim needed when RequestSlot covers BLOCK");
+        assert_eq!(*bank_holder.reclaimed.lock().unwrap(), BANK_SLOT);
+        ledger
+            .change(|_| state_pool.take(&state_pool.change(), BLOCK, Pageable))
+            .expect("40 MiB state block now allocates cleanly");
+    }
+
+    // Case 2: Multi-block growth (`alloc_bytes = 80 MiB` = 2 blocks) where
+    // `RequestSlot` covers 40 MiB (`shortfall = 40 MiB`) and `allocatable =
+    // 40 MiB + LEFTOVER`: `reserve_pool_backing` must reclaim bank so BOTH
+    // 40 MiB blocks allocate cleanly.
+    {
+        let mut clock = Clock::new();
+        let scope = Ledgers::new();
+        let ledger = scope.ledger(
+            seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([3; 16])),
+            shape(),
+        );
+        let state_pool = ledger
+            .pool_block(PoolClass::State, NonZeroU64::new(BLOCK).unwrap())
+            .blocks;
+        let records_pool = ledger
+            .pool_block(PoolClass::Records, NonZeroU64::new(BANK_SLOT).unwrap())
+            .blocks;
+        ledger.read(ledger.sampled(clock.next()), device(BUDGET, BUDGET));
+
+        let _slot = slot(&ledger, 4 * BLOCK);
+        ledger
+            .change(|_| state_pool.take(&state_pool.change(), 3 * BLOCK, Pageable))
+            .expect("3 initial blocks fit");
+
+        let bank_holder = Arc::new(TestBankReclaimer {
+            ledger: ledger.clone(),
+            records_pool: records_pool.clone(),
+            bank: Mutex::new(None),
+            reclaimed: Mutex::new(0),
+        });
+        let bank_cache = ledger
+            .cache(
+                CacheKind::Bank,
+                BANK_SLOT,
+                super::Reclaim::Backed(Arc::downgrade(&bank_holder) as _),
+            )
+            .expect("bank fits");
+        ledger
+            .change(|_| records_pool.take(&records_pool.change(), BANK_SLOT, Pageable))
+            .expect("bank block allocates");
+        *bank_holder.bank.lock().unwrap() = Some(bank_cache);
+
+        // Leave `free == LEFTOVER` and `allocatable == BLOCK + LEFTOVER`
+        // (enough for Block 1, short for Block 2).
+        let other = BUDGET - (4 * BLOCK) - BANK_SLOT - LEFTOVER;
+        let _weights = commit(&ledger, other);
+        assert_eq!(ledger.estimate().allocatable(), BLOCK + LEFTOVER);
+        assert_eq!(ledger.pool_shortfall(PoolClass::State, 2 * BLOCK), BLOCK);
+
+        let backing = ledger
+            .change(|keeping| ledger.reserve_pool_backing(&keeping.claims(), PoolClass::State, 2 * BLOCK))
+            .expect("reserve_pool_backing must reclaim bank for full 2-block alloc_bytes");
+        assert_eq!(backing.as_ref().map(Claim::bytes), Some(BLOCK));
+        assert_eq!(*bank_holder.reclaimed.lock().unwrap(), BANK_SLOT);
+        ledger
+            .change(|_| {
+                state_pool.take(&state_pool.change(), BLOCK, Pageable)?;
+                state_pool.take(&state_pool.change(), BLOCK, Pageable)
+            })
+            .expect("both 40 MiB state blocks allocate cleanly");
+    }
+}

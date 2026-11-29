@@ -1952,25 +1952,26 @@ impl AttestedPrograms {
 
     /// Release import-only kernels (`import_dense`, `repack_weight`,
     /// `packing_bound`) no longer needed after target weight import completes.
-    /// When lazy components (`head` or `vision`) remain to be bound, retains
-    /// only the slots required by their non-target weights.
-    pub fn release_target_imports(&self, load: &crate::ModelLoadPlan, keep_lazy_components: bool) {
+    /// Retains the exact slots required to import or re-import any enabled
+    /// evictable optional component (`head` or `vision`), since either may be
+    /// unloaded under memory pressure and reloaded on a later request.
+    pub fn release_target_imports(
+        &self,
+        load: &crate::ModelLoadPlan,
+        keep_head: bool,
+        keep_vision: bool,
+    ) {
         let mut imports = self.imports.borrow_mut();
-        if !keep_lazy_components {
+        if !keep_head && !keep_vision {
             *imports = Vec::new();
             return;
         }
-        let needed: std::collections::HashSet<ImportProgramSlot> = load
-            .weights()
-            .filter(|weight| {
-                !matches!(
-                    weight.role.scope,
-                    WeightScope::Target
-                        | WeightScope::TargetSublayer(_)
-                        | WeightScope::TargetBranch { .. }
-                )
-            })
-            .map(ImportProgramSlot::of)
+        let head_weights = if keep_head { load.head().unwrap_or(&[]) } else { &[] };
+        let vision_weights = if keep_vision { load.vision().unwrap_or(&[]) } else { &[] };
+        let needed: std::collections::HashSet<ImportProgramSlot> = head_weights
+            .iter()
+            .chain(vision_weights.iter())
+            .filter_map(ImportProgramSlot::required_for)
             .collect();
         imports.retain(|(slot, _)| needed.contains(slot));
         if imports.is_empty() {
