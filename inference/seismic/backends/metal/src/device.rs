@@ -21,7 +21,9 @@ use seismic_compiler::errors::{ExecutionError, TargetError};
 use seismic_compiler::executable::DeviceService;
 use std::fmt;
 use seismic_memory::entry::{Backed, DropInChange, Entry, ScopedDrop, Store, Wiring};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use std::{any::Any, ptr::NonNull};
 
 /// A retained `MTLDevice`. `MTLDevice` is `Send + Sync`; identity is the
@@ -153,6 +155,16 @@ impl fmt::Debug for DeviceHandle {
     }
 }
 
+/// macOS lets a residency set's explicit `requestResidency()` lapse about 1 s
+/// after its last request, leaving allocations wired only opportunistically
+/// through queue attachment. Under display / WindowServer memory contention
+/// near `iogpu.wired_limit_mb` (macOS 27, #318), an un-renewed residency set
+/// can be un-wired mid-session, forcing a ~1 s synchronous re-wire stall on
+/// the next GPU command buffer. Renewing ten times inside that second keeps
+/// allocations explicitly wired through every gap; stopping wakes the renewer
+/// at once, so the interval adds no latency to an unload or exit.
+const RESIDENCY_RENEWAL: Duration = Duration::from_millis(100);
+
 /// What keeps every buffer the device allocates resident while the
 /// process holds it: a residency set, which wires it, or, on a GPU that
 /// cannot create one, the buffers themselves, declared to every compute
@@ -163,22 +175,16 @@ impl fmt::Debug for DeviceHandle {
 /// [`Residency::before_reading`] on declared buffers, [`Residency::wiring`])
 /// take no lock.
 ///
-/// A set's residency may lapse, macOS un-wiring its allocations until the
-/// next request or GPU work wires them again; the GPU work wires the set
-/// itself (the queue has it attached), so the set's residency is requested
-/// only where a host reading needs it wired, and never on a timer:
-/// - each change of the set (a buffer added or freed);
-/// - a reading of the host's wired count
-///   ([`MetalDevice::request_residency`], which the embedder's reading runs
-///   before it reads the count).
-///
-/// A change holds the set lock across its commit; a reading never waits on it:
-/// where a change holds it, that change's own request, made after its
-/// commit, wires the set again.
+/// While a residency set holds any allocation, one background thread renews
+/// `requestResidency()` every [`RESIDENCY_RENEWAL`]; releasing the last
+/// allocation stops and joins that thread immediately. Changes to the set
+/// commit and request residency synchronously on the calling thread, and host
+/// wired-count readings ([`MetalDevice::request_residency`]) request without
+/// waiting if a change or renewal already holds the lock.
 enum Residency {
     /// A residency set the queue carries, so command buffers inherit it
     /// without per-encoder declarations.
-    Set(Mutex<SetState>),
+    Set(SetResidency),
     /// A GPU that cannot create a residency set (an Intel Mac's
     /// `MTLIGAccelDevice`, Intel UHD Graphics 630 on macOS 15.8.2: "The
     /// operation couldn't be completed"): the buffers held, each declared
@@ -189,12 +195,21 @@ enum Residency {
     Declared(Mutex<DeclaredBuffers>),
 }
 
+struct SetResidency {
+    state: Mutex<SetState>,
+    stop: Condvar,
+}
+
 struct SetState {
     set: Retained<ProtocolObject<dyn MTLResidencySet>>,
-    /// The residency requests made: one per event that asks for one while
-    /// the set holds anything.
+    renewer: Option<JoinHandle<()>>,
+    generation: u64,
+    /// Explicit residency requests made on changes and host readings.
     #[cfg(test)]
     requests: u64,
+    /// Periodic residency renewals performed by the background renewer.
+    #[cfg(test)]
+    renewals: u64,
 }
 
 // The residency set is used only under its mutex, on whichever thread holds it.
@@ -207,11 +222,18 @@ unsafe impl Send for DeclaredBuffers {}
 
 impl Residency {
     fn set(set: Retained<ProtocolObject<dyn MTLResidencySet>>) -> Arc<Self> {
-        Arc::new(Self::Set(Mutex::new(SetState {
-            set,
-            #[cfg(test)]
-            requests: 0,
-        })))
+        Arc::new(Self::Set(SetResidency {
+            state: Mutex::new(SetState {
+                set,
+                renewer: None,
+                generation: 0,
+                #[cfg(test)]
+                requests: 0,
+                #[cfg(test)]
+                renewals: 0,
+            }),
+            stop: Condvar::new(),
+        }))
     }
 
     fn declared() -> Arc<Self> {
@@ -231,8 +253,8 @@ impl Residency {
 
     /// Attach the residency set to `queue`, where a set is used.
     fn attach(&self, queue: &ProtocolObject<dyn MTLCommandQueue>) {
-        if let Self::Set(state) = self {
-            let state = state.lock().expect("Metal residency lock poisoned");
+        if let Self::Set(set_residency) = self {
+            let state = set_residency.state.lock().expect("Metal residency lock poisoned");
             queue.addResidencySet(&state.set);
         }
     }
@@ -243,12 +265,21 @@ impl Residency {
     /// it, on the thread submitting that work (a 20 GiB buffer: +142 ms
     /// before its first read, M4 Pro, 2026-10-25), which an allocation is
     /// made away from.
-    fn add(&self, buffer: &ProtocolObject<dyn MTLBuffer>) {
-        match self {
-            Self::Set(state) => {
-                let mut state = state.lock().expect("Metal residency lock poisoned");
+    fn add(self: &Arc<Self>, buffer: &ProtocolObject<dyn MTLBuffer>) {
+        match self.as_ref() {
+            Self::Set(set_residency) => {
+                let mut state = set_residency.state.lock().expect("Metal residency lock poisoned");
                 crate::pooled(|| state.set.addAllocation(ProtocolObject::from_ref(buffer)));
                 state.changed();
+                if state.renewer.is_none() {
+                    let residency = Arc::clone(self);
+                    let generation = state.generation;
+                    let renewer = std::thread::Builder::new()
+                        .name("metal-residency".into())
+                        .spawn(move || residency.renew(generation))
+                        .expect("could not start the Metal residency renewer");
+                    state.renewer = Some(renewer);
+                }
             }
             Self::Declared(buffers) => {
                 buffers
@@ -263,10 +294,22 @@ impl Residency {
     /// Keep `buffer` resident no longer.
     fn remove(&self, buffer: &ProtocolObject<dyn MTLBuffer>) {
         match self {
-            Self::Set(state) => {
-                let mut state = state.lock().expect("Metal residency lock poisoned");
-                crate::pooled(|| state.set.removeAllocation(ProtocolObject::from_ref(buffer)));
-                state.changed();
+            Self::Set(set_residency) => {
+                let renewer = {
+                    let mut state = set_residency.state.lock().expect("Metal residency lock poisoned");
+                    crate::pooled(|| state.set.removeAllocation(ProtocolObject::from_ref(buffer)));
+                    state.changed();
+                    if state.set.allocationCount() > 0 {
+                        None
+                    } else {
+                        state.generation += 1;
+                        state.renewer.take()
+                    }
+                };
+                if let Some(renewer) = renewer {
+                    set_residency.stop.notify_all();
+                    renewer.join().expect("the Metal residency renewer panicked");
+                }
             }
             Self::Declared(buffers) => {
                 buffers
@@ -278,14 +321,43 @@ impl Residency {
         }
     }
 
+    /// Renews residency every [`RESIDENCY_RENEWAL`] until `generation` is
+    /// stopped. The initial request was already made synchronously by
+    /// [`Self::add`], so the first wait precedes the first background renewal.
+    fn renew(&self, generation: u64) {
+        let Self::Set(set_residency) = self else { return };
+        let mut state = set_residency.state.lock().expect("Metal residency lock poisoned");
+        let mut next = Instant::now() + RESIDENCY_RENEWAL;
+        while state.generation == generation {
+            let now = Instant::now();
+            if now < next {
+                let (guard, _) = set_residency
+                    .stop
+                    .wait_timeout(state, next - now)
+                    .expect("Metal residency lock poisoned");
+                state = guard;
+                continue;
+            }
+            crate::pooled(|| {
+                if state.set.allocationCount() > 0 {
+                    state.set.requestResidency();
+                    #[cfg(test)]
+                    {
+                        state.renewals += 1;
+                    }
+                }
+            });
+            next = Instant::now() + RESIDENCY_RENEWAL;
+        }
+    }
+
     /// A reading of the wired count: request the set's residency, without
-    /// waiting. A change holding the lock requests it itself once its
-    /// commit is made ([`SetState::changed`]), so that request stands for
-    /// this one. Declared buffers have no residency to request between
-    /// encoders.
+    /// waiting. A change or renewal holding the lock requests it itself, so
+    /// that request stands for this one. Declared buffers have no residency
+    /// to request between encoders.
     fn before_reading(&self) {
-        let Self::Set(state) = self else { return };
-        match state.try_lock() {
+        let Self::Set(set_residency) = self else { return };
+        match set_residency.state.try_lock() {
             Ok(mut state) => state.request(),
             Err(std::sync::TryLockError::WouldBlock) => {}
             Err(std::sync::TryLockError::Poisoned(_)) => panic!("Metal residency lock poisoned"),
@@ -310,7 +382,8 @@ impl Residency {
     #[cfg(test)]
     fn count(&self) -> usize {
         match self {
-            Self::Set(state) => state
+            Self::Set(set_residency) => set_residency
+                .state
                 .lock()
                 .expect("Metal residency lock poisoned")
                 .set
@@ -325,16 +398,20 @@ impl Residency {
 
     #[cfg(test)]
     fn lock_set(&self) -> std::sync::MutexGuard<'_, SetState> {
-        let Self::Set(state) = self else {
+        let Self::Set(set_residency) = self else {
             panic!("this GPU keeps a residency set");
         };
-        state.lock().expect("Metal residency lock poisoned")
+        set_residency.state.lock().expect("Metal residency lock poisoned")
     }
 
     #[cfg(test)]
     fn requests(&self) -> u64 {
         match self {
-            Self::Set(state) => state.lock().expect("Metal residency lock poisoned").requests,
+            Self::Set(set_residency) => set_residency
+                .state
+                .lock()
+                .expect("Metal residency lock poisoned")
+                .requests,
             Self::Declared(_) => 0,
         }
     }
@@ -1539,9 +1616,8 @@ mod mapped_tests {
     }
 
     /// The set's residency is requested on each change while it holds
-    /// anything, and on a reading of the wired count; nothing requests
-    /// between our own events, however long the device idles, and a command
-    /// buffer requests nothing.
+    /// anything, and on a reading of the wired count; a command buffer
+    /// requests nothing directly.
     #[test]
     fn residency_is_requested_on_changes_and_readings() {
         let Ok(handle) = DeviceHandle::system_default() else {
@@ -1568,6 +1644,57 @@ mod mapped_tests {
         drop(second);
         assert_eq!(requests(), 4, "an empty set requests nothing");
         assert_eq!(device.residency.count(), 0);
+    }
+
+    #[test]
+    fn residency_is_renewed_while_the_set_holds_an_allocation() {
+        let Ok(handle) = DeviceHandle::system_default() else {
+            return;
+        };
+        let device = MetalDevice::open(handle, crate::test_support::store()).unwrap();
+        let renewing = || {
+            let state = device.residency.lock_set();
+            (state.renewer.is_some(), state.renewals)
+        };
+        assert_eq!(renewing(), (false, 0));
+
+        let first = device.allocate_bytes(1 << 16, &crate::test_support::entry()).unwrap();
+        let second = device.allocate_bytes(1 << 16, &crate::test_support::entry()).unwrap();
+        std::thread::sleep(RESIDENCY_RENEWAL * 3 + RESIDENCY_RENEWAL / 2);
+        let (running, renewals) = renewing();
+        assert!(running);
+        assert!((2..=5).contains(&renewals), "{renewals} renewals");
+
+        drop(first);
+        assert!(renewing().0);
+        drop(second);
+        let (running, stopped_at) = renewing();
+        assert!(!running);
+        std::thread::sleep(RESIDENCY_RENEWAL * 2);
+        assert_eq!(renewing(), (false, stopped_at));
+
+        let third = device.allocate_bytes(1 << 16, &crate::test_support::entry()).unwrap();
+        std::thread::sleep(RESIDENCY_RENEWAL + RESIDENCY_RENEWAL / 2);
+        let (running, after) = renewing();
+        assert!(running);
+        assert!(after >= stopped_at + 1, "expected renewal after re-allocation: {after} vs {stopped_at}");
+        drop(third);
+        assert!(!renewing().0);
+    }
+
+    #[test]
+    fn stopping_the_renewer_does_not_wait_for_its_interval() {
+        let Ok(handle) = DeviceHandle::system_default() else {
+            return;
+        };
+        let device = MetalDevice::open(handle, crate::test_support::store()).unwrap();
+        for _ in 0..20 {
+            let buffer = device.allocate_bytes(1 << 12, &crate::test_support::entry()).unwrap();
+            let started = std::time::Instant::now();
+            drop(buffer);
+            assert!(started.elapsed() < RESIDENCY_RENEWAL / 2);
+        }
+        assert_eq!(device.residency.lock_set().generation, 20);
     }
 
     /// A reading of the wired count while a change of the set holds its lock
