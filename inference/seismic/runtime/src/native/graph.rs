@@ -5289,25 +5289,59 @@ impl NativeGraphPlan {
     /// because the recorded layout DAG assumes distinct external ports do not
     /// alias).
     fn has_cross_port_alias(&self, bindings: &NativeGraphBindings) -> bool {
+        if self.topology.written_external_ports.is_empty() {
+            return false;
+        }
+        // Group written external ports by backing allocation identity in O(W)
+        // with inline singleton buckets (zero per-group Vec allocation in the
+        // common 1-writer-per-allocation case), then scan all bound inputs
+        // once in O(P) and only construct `Reaching` when an input shares a
+        // backing allocation with a written port.
+        enum WriterBucket {
+            One(usize),
+            Many(Vec<usize>),
+        }
+        let mut by_group: std::collections::HashMap<usize, WriterBucket> =
+            std::collections::HashMap::with_capacity(self.topology.written_external_ports.len());
         for &written_port in &self.topology.written_external_ports {
             let Some(written_bound) = bindings.inputs[written_port].as_ref() else {
                 continue;
             };
-            let written_group = written_bound.tensor.allocation().access_identity();
-            let mut written_reaching = None;
-            for (other_port, other_bound) in bindings.inputs.iter().enumerate() {
+            let group = written_bound.tensor.allocation().access_identity();
+            by_group
+                .entry(group)
+                .and_modify(|bucket| match bucket {
+                    WriterBucket::One(first) => *bucket = WriterBucket::Many(vec![*first, written_port]),
+                    WriterBucket::Many(ports) => ports.push(written_port),
+                })
+                .or_insert(WriterBucket::One(written_port));
+        }
+        if by_group.is_empty() {
+            return false;
+        }
+        for (other_port, other_bound) in bindings.inputs.iter().enumerate() {
+            let Some(other_bound) = other_bound.as_ref() else {
+                continue;
+            };
+            let group = other_bound.tensor.allocation().access_identity();
+            let Some(bucket) = by_group.get(&group) else {
+                continue;
+            };
+            let written_slice: &[usize] = match bucket {
+                WriterBucket::One(port) => std::slice::from_ref(port),
+                WriterBucket::Many(ports) => ports.as_slice(),
+            };
+            let mut other_reaching = None;
+            for &written_port in written_slice {
                 if other_port == written_port {
                     continue;
                 }
-                let Some(other_bound) = other_bound.as_ref() else {
-                    continue;
-                };
-                if other_bound.tensor.allocation().access_identity() != written_group {
-                    continue;
-                }
-                let w = written_reaching.get_or_insert_with(|| Reaching::new(&written_bound.tensor));
-                let o = Reaching::new(&other_bound.tensor);
-                if w.meets(0..written_bound.tensor.byte_len(), &o, 0..other_bound.tensor.byte_len()) {
+                let written_bound = bindings.inputs[written_port]
+                    .as_ref()
+                    .expect("written port was bound when grouped");
+                let o = other_reaching.get_or_insert_with(|| Reaching::new(&other_bound.tensor));
+                let w = Reaching::new(&written_bound.tensor);
+                if w.meets(0..written_bound.tensor.byte_len(), o, 0..other_bound.tensor.byte_len()) {
                     return true;
                 }
             }
