@@ -202,6 +202,15 @@ __device__ void routed_experts_quantize_block(SEISMIC_KERNEL_PARAMS) {
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_DOWN
 template <unsigned INT8, unsigned OPERAND, unsigned BM, unsigned DOWN_BM>
+__host__ __device__ constexpr int routed_experts_down_min_blocks() {
+    using Operands = projection::GemmOperandsOf<OPERAND, packets::W2>;
+    return (!GROUPED_S8 && DOWN_BM <= 128 && (Operands::FP4 || Operands::MXFP8)) ? 2 : 1;
+}
+#undef WRITTEN_GRID_LAUNCH_BOUNDS
+#define WRITTEN_GRID_LAUNCH_BOUNDS(...)                                                                    \
+    __launch_bounds__(256, routed_experts_down_min_blocks<__VA_ARGS__>())
+
+template <unsigned INT8, unsigned OPERAND, unsigned BM, unsigned DOWN_BM>
 __device__ void routed_experts_down_block(SEISMIC_KERNEL_PARAMS) {
     constexpr bool S8 = GROUPED_S8;
     using Operands = projection::GemmOperandsOf<OPERAND, packets::W2>;

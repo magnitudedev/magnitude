@@ -347,6 +347,11 @@ template <class E> struct Out {
             to[i] = source[i];
         }
     }
+    // Moves 16 bytes (`16 / E::bytes` elements) from 16-byte aligned `from` to 16-byte aligned `index`.
+    __device__ __forceinline__ void move_stored_aligned16(u64 index, Stored<E> from) const {
+        *reinterpret_cast<uint4 *>(reinterpret_cast<typename E::storage *>(base) + index) =
+            *reinterpret_cast<const uint4 *>(from.data);
+    }
     __device__ __forceinline__ void move_stored(u64 index, const Out &from, u64 from_index, u64 count) const {
         move_stored(index, from.view(from_index), count);
     }
