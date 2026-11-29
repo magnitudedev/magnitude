@@ -392,7 +392,7 @@ __device__ __forceinline__ uint2 packed_codes(const float (&q)[16]) {
 // feature set (formations target it from compute capability 9.0). Where a
 // device has them, the rows a GEMM takes as NVFP4 operands are staged packed
 // (`PackedRows`) and multiplied by them (`Fp4GemmOperands`).
-#if defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ / 100 == 12
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ / 100 == 12
 #define PROJECTION_FP4_MMA 1
 #else
 #define PROJECTION_FP4_MMA 0
