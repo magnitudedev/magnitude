@@ -1056,8 +1056,11 @@ fn import_target(
         .map_err(|error| import_refused(&error, &device, &startup.ledgers))
     })?;
     residency.release_upload();
-    let keep_lazy_components = head_enabled || manifest.definition.vision.is_some();
-    programs.release_target_imports(execution_plan.load(), keep_lazy_components);
+    programs.release_target_imports(
+        execution_plan.load(),
+        head_enabled,
+        manifest.definition.vision.is_some(),
+    );
     device.release_formation_cache();
     let trimmed = seismic::return_freed_pages();
     if trimmed > 0 {
@@ -1263,7 +1266,6 @@ fn assemble_domain(
         })
         .transpose()
         .map_err(|error| internal(error.to_string()))?;
-    let programs_for_release = programs.clone();
     let (mut domain, mut bindings) = ExecutorDomain::new(
         Rc::new(execution_plan),
         definition,
@@ -1301,17 +1303,12 @@ fn assemble_domain(
         domain
             .bind_head()
             .map_err(|error| domain_refused(error, &startup.ledgers))?;
-        programs_for_release.release_target_imports(
-            planned.load(),
-            manifest.definition.vision.is_some(),
-        );
         device.release_formation_cache();
         let trimmed = seismic::return_freed_pages();
         if trimmed > 0 {
             tracing::info!("returned {trimmed} freed host bytes after head import");
         }
     }
-    drop(programs_for_release);
     domain
         .settle_bank_after_startup()
         .map_err(|error| domain_refused(error, &startup.ledgers))?;

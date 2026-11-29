@@ -1994,6 +1994,42 @@ impl StateStore {
             .any(|history| history.rows != 0)
     }
 
+    /// Exact new pool blocks `provision_with_growth` will allocate from the
+    /// history pool and (when distinct) the recurrent pool for `demands`,
+    /// `queued`, and `banks` under `choice`, accounting for claimable free
+    /// granules already held in each pool (`Pool::free_granules`).
+    pub fn growth_pool_blocks(
+        &self,
+        demands: &[RowDemand],
+        queued: &[RowDemand],
+        banks: usize,
+        choice: GrowthChoice,
+    ) -> Result<(u64, u64), Error> {
+        let all = [demands, queued].concat();
+        let plans = self.history_growth_plans(&all, choice)?;
+        let history_slabs: usize = plans.iter().copied().sum();
+        let bank_slabs = self.bank_growth_slabs(banks)?;
+        let new_blocks = |pool: &Pool, slabs: usize| -> u64 {
+            let needed = slabs.saturating_sub(pool.free_granules());
+            if needed == 0 {
+                return 0;
+            }
+            let per_block = usize::try_from((pool.block_bytes() / pool.granule()).max(1))
+                .unwrap_or(usize::MAX);
+            needed.div_ceil(per_block) as u64
+        };
+        match self.recurrent_pool() {
+            Some(recurrent) => Ok((
+                new_blocks(&self.pool, history_slabs),
+                new_blocks(recurrent, bank_slabs),
+            )),
+            None => Ok((
+                new_blocks(&self.pool, history_slabs.saturating_add(bank_slabs)),
+                0,
+            )),
+        }
+    }
+
     /// A read-only claim for the slabs a launch must add for its `demands`
     /// and the rows `queued` behind it. Minimum and preferred are equal
     /// while growth follows exact slab demand.

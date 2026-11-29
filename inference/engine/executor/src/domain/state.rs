@@ -664,19 +664,38 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             self.change_state(|_, _| store.provision_with_growth(demands, queued, banks, GrowthChoice::Minimum))?;
             return Ok(());
         }
+        let granularity = self.domain.device().native_allocations().granularity.max(1);
+        let history_block_held = store
+            .pool()
+            .block_bytes()
+            .checked_next_multiple_of(granularity)
+            .expect("invariant violated: history pool block size overflows");
+        let recurrent_block_held = store
+            .recurrent_pool()
+            .map(|pool| {
+                pool.block_bytes()
+                    .checked_next_multiple_of(granularity)
+                    .expect("invariant violated: recurrent pool block size overflows")
+            })
+            .unwrap_or(0);
         for choice in [GrowthChoice::Preferred, GrowthChoice::Minimum] {
-            let claim = store.growth_claim(demands, queued, banks)?;
-            let required = match choice {
-                GrowthChoice::Preferred => claim.preferred_bytes,
-                GrowthChoice::Minimum => claim.minimum_bytes,
-            };
-            // What the slabs add past the rows the sequences claimed is held
-            // before the store performs its fallible physical operation;
-            // the preferred growth falls back to the minimum where it is
-            // not.
+            let (history_blocks, recurrent_blocks) =
+                store.growth_pool_blocks(demands, queued, banks, choice)?;
+            let alloc_bytes = history_blocks
+                .checked_mul(history_block_held)
+                .and_then(|history| {
+                    recurrent_blocks
+                        .checked_mul(recurrent_block_held)
+                        .and_then(|recurrent| history.checked_add(recurrent))
+                })
+                .expect("invariant violated: state pool block growth overflows");
+            // Ensure both logical pooled coverage (`lacks == 0`) and physical
+            // allocatable room (`allocatable >= alloc_bytes`) hold before the
+            // store allocates its new pool block(s); preferred growth falls
+            // back to minimum where it does not.
             let changes = self.resources.ledgers().changes().clone();
             let ledger = self.resources.ledgers().device();
-            if let Err(short) = changes.change(|keeping| self.state_slabs.reserve(&keeping.claims(), ledger, required)) {
+            if let Err(short) = changes.change(|keeping| self.state_slabs.reserve(&keeping.claims(), ledger, alloc_bytes)) {
                 if choice == GrowthChoice::Preferred {
                     continue;
                 }
@@ -1717,24 +1736,23 @@ impl Default for StateSlabs {
 }
 
 impl StateSlabs {
-    /// Hold, before the stores allocate a growth of `bytes`, what the state
-    /// pool actually lacks in pooled holdings (`Ledger::pool_shortfall`), as a
-    /// pooled claim in `claiming` ([`Self::settle`] makes it spare). Refused,
-    /// as its store refuses it, where free room and reclaimable cache lack it;
-    /// nothing is held then. A request's rows within its reservation add
-    /// nothing.
+    /// Prepare the state pool before the stores allocate `alloc_bytes` of new
+    /// physical pool blocks: ensures both logical pooled coverage (holding any
+    /// shortfall as a pooled `Backing` claim in `claiming`, which
+    /// [`Self::settle`] turns spare) and physical `allocatable >= alloc_bytes`
+    /// via synchronous cache reclaim. Refused where free room and reclaimable
+    /// cache lack it; nothing is held then.
     pub(super) fn reserve(
         &mut self,
         claiming: &crate::memory::ledger::Claiming,
         ledger: &crate::memory::ledger::Ledger,
-        bytes: u64,
+        alloc_bytes: u64,
     ) -> Result<(), crate::memory::ledger::Short> {
-        let required = ledger.pool_shortfall(crate::memory::ledger::PoolClass::State, bytes);
-        if required == 0 {
+        if alloc_bytes == 0 {
             return Ok(());
         }
         assert!(self.pending.is_none(), "invariant violated: a state growth is reserved while another waits to settle");
-        self.pending = Some(ledger.backing(claiming, crate::memory::ledger::PoolClass::State, required)?);
+        self.pending = ledger.reserve_pool_backing(claiming, crate::memory::ledger::PoolClass::State, alloc_bytes)?;
         Ok(())
     }
 

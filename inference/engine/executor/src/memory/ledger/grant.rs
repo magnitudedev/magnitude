@@ -70,6 +70,7 @@ impl Ledger {
             at: None,
             kind,
             bytes,
+            min_alloc: 0,
             of: |_| true,
             within_boundary: true,
             allow_guarantee: false,

@@ -137,6 +137,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn import_program_slot_required_for_excludes_host_and_slot_backed_weights() {
+        let role = WeightRole {
+            scope: WeightScope::Draft,
+            kind: WeightKind::OutputNorm,
+        };
+        let whole = weight(role, "head.norm");
+        assert_eq!(
+            ImportProgramSlot::required_for(&whole),
+            Some(ImportProgramSlot::Dense {
+                source: DType::F16,
+                resident: DType::F16,
+            })
+        );
+
+        let mut host = weight(role, "head.host");
+        host.descriptor.transforms = vec![magnitude_family_contracts::ImportTransform::Progressive {
+            plane: magnitude_family_contracts::ProgressivePlane::ALL[0],
+            depth: magnitude_family_contracts::ProgressiveCodeDepth::Eight,
+        }];
+        assert!(host.placed_on_host());
+        assert_eq!(ImportProgramSlot::required_for(&host), None);
+
+        let mut stored = weight(role, "head.stored");
+        stored.holding = Holding::Streamed(super::weights::StreamedRows {
+            table_rows: 1024,
+            staging_rows: 1,
+            landing_rows: 0,
+            directory: DirectoryForm::Dense,
+            fill: super::weights::TableFill::Stored,
+        });
+        assert_eq!(ImportProgramSlot::required_for(&stored), None);
+
+        let flights = super::weights::TableFlights {
+            flights: crate::planning::fixtures::LIMITS.flights(),
+            lanes: 1,
+            fronts: false,
+        };
+        let mut imported = weight(role, "head.imported");
+        imported.holding = Holding::Streamed(super::weights::StreamedRows {
+            table_rows: 1024,
+            staging_rows: 1,
+            landing_rows: 0,
+            directory: DirectoryForm::Dense,
+            fill: super::weights::TableFill::Imported(flights),
+        });
+        assert_eq!(
+            ImportProgramSlot::required_for(&imported),
+            Some(ImportProgramSlot::Dense {
+                source: DType::F16,
+                resident: DType::F16,
+            })
+        );
+    }
+
+    #[test]
     fn streamed_extents_do_not_enlarge_the_import_schedule() {
         let role = WeightRole {
             scope: WeightScope::Target,
