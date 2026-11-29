@@ -100,6 +100,19 @@ struct Weights {
     // rows' accumulators that costs more than the arithmetic (M4 Pro,
     // `dense_expand` over Q8_0 at four rows: 118.5 against 114.9 µs).
     located locate(uint n) const { return matrix.locate(stored(n)); }
+    struct located_row {
+        packets::weight_bytes row;
+        uint r;
+    };
+    located_row locate_row(uint n) const {
+        const ulong s = stored(n);
+        return located_row{matrix.layout.base_of(matrix.base, s), uint(s % matrix.layout.tile)};
+    }
+    located at_row(located_row ref) const {
+        packets::Rows16 geom = matrix.layout;
+        geom.r = ref.r;
+        return located{ref.row, geom};
+    }
     typename W::packet packet(uint n, uint p) const { return matrix.packet(locate(n), p); }
     // Row n's coefficient run positioned at packet p, and the packet a run
     // is positioned at (`packets::Block`).
@@ -874,12 +887,66 @@ struct gemm_buffer {
     }
 };
 
+// Pre-resolved activation row access for the GEMM K-loop: avoids repeating
+// gather (`order[]` / `rows.at(m)`) and 64-bit row stride arithmetic on every
+// K-step. Default delegates to `in.words8(m, k)`.
+template <typename In>
+struct gemm_row_access {
+    typedef uint handle;
+    static handle locate(thread const In &, uint m) { return m; }
+    static uint4 words8(thread const In &in, handle h, uint k) { return in.words8(h, k); }
+};
+
+template <typename A, typename Rows>
+struct gemm_row_access<Plain<A, Rows>> {
+    typedef device const typename A::storage *handle;
+    static handle locate(thread const Plain<A, Rows> &in, uint m) {
+        return reinterpret_cast<device const typename A::storage *>(in.x) + ulong(in.rows.at(m)) * in.stride0;
+    }
+    static uint4 words8(thread const Plain<A, Rows> &in, handle row, uint k) {
+        return words8_storage<A>(row, in.stride1, k, in.columns, in.stride1 == 1 && (in.stride0 & 7u) == 0);
+    }
+};
+
 // Activation words one thread stages per step: item i is columns
-// 8 * (i % 4) .. of the tile's row i / 4, as the operand's `words8`.
+// 8 * (i % (gemm_k / 8)) .. of the tile's row i / (gemm_k / 8), as the
+// operand's `words8`.
 template <uint ITEMS>
 struct gemm_a_registers {
     uint4 words[ITEMS];
 };
+
+template <uint TM, uint THREADS, uint ITEMS, typename In>
+struct gemm_a_rows {
+    typedef typename gemm_row_access<In>::handle handle;
+    handle row[ITEMS];
+    bool valid[ITEMS];
+    static gemm_a_rows prepare(thread const In &in, uint m0, uint m_rows, uint thread_index) {
+        constexpr uint parts = gemm_k / 8u;
+        gemm_a_rows out;
+        PROJECTION_UNROLL
+        for (uint j = 0; j < ITEMS; ++j) {
+            uint item = thread_index + j * THREADS;
+            uint r = item / parts;
+            out.valid[j] = (ITEMS * THREADS == TM * parts || r < TM) && m0 + r < m_rows;
+            if (out.valid[j])
+                out.row[j] = gemm_row_access<In>::locate(in, m0 + r);
+        }
+        return out;
+    }
+};
+
+template <uint TM, uint THREADS, uint ITEMS, typename In>
+inline void gemm_load_a(thread const In &in, thread const gemm_a_rows<TM, THREADS, ITEMS, In> &rows, uint k0, uint k,
+    uint thread_index, thread gemm_a_registers<ITEMS> &regs) {
+    constexpr uint parts = gemm_k / 8u;
+    PROJECTION_UNROLL
+    for (uint j = 0; j < ITEMS; ++j) {
+        uint item = thread_index + j * THREADS;
+        uint column = k0 + 8u * (item % parts);
+        regs.words[j] = (rows.valid[j] && column < k) ? gemm_row_access<In>::words8(in, rows.row[j], column) : uint4(0);
+    }
+}
 
 template <uint TM, uint THREADS, uint ITEMS, typename In>
 inline void gemm_load_a(thread const In &in, uint m0, uint m_rows, uint k0, uint k, uint thread_index,
@@ -956,44 +1023,62 @@ constexpr bool gemm_runs() {
     return SEISMIC_HAS_TENSOR_OPS || (TM >= 64 && !PAIRED);
 }
 
+// Pre-resolved weight row locations for the GEMM K-loop: avoids repeating
+// `stored(n)` (row table lookup) and 64-bit `Rows16` tile modulo/stride math
+// on every K-step.
+template <typename W, uint THREADS, uint COUNT>
+struct gemm_b_rows {
+    typename Weights<W>::located_row row[COUNT];
+    bool valid[COUNT];
+    static gemm_b_rows prepare(thread const Weights<W> &w, uint first, uint count, uint rows, uint thread_index) {
+        gemm_b_rows out;
+        PROJECTION_UNROLL
+        for (uint j = 0; j < COUNT; ++j) {
+            uint item = thread_index + j * THREADS;
+            uint local = gemm_b_mode<W>() == 0u ? item : (item / gemm_step_halves);
+            out.valid[j] = local < count;
+            if (out.valid[j])
+                out.row[j] = w.locate_row(min(first + local, rows - 1u));
+        }
+        return out;
+    }
+};
+
 // Loads the step at column k0. Mode 0: one thread per full 32-element packet
 // (zero duplicate loads). With RUNS, `fresh` on a tile's first step opens its
 // coefficient runs wherever in a run it starts, and later steps open a run as
 // they enter it.
 template <typename W, uint THREADS, uint COUNT, bool RUNS>
-inline void gemm_load_b(thread const Weights<W> &w, uint first, uint count, uint rows, uint k0,
-    uint k, uint thread_index, bool fresh, thread gemm_b_registers<W, COUNT, 0u> &regs) {
+inline void gemm_load_b(thread const Weights<W> &w, thread const gemm_b_rows<W, THREADS, COUNT> &b_rows, uint k0,
+    uint k, uint, bool fresh, thread gemm_b_registers<W, COUNT, 0u> &regs) {
     uint p = k0 / 32u;
     PROJECTION_UNROLL
     for (uint j = 0; j < COUNT; ++j) {
-        uint local = thread_index + j * THREADS;
-        regs.valid[j] = local < count && 32u * p < k;
+        regs.valid[j] = b_rows.valid[j] && 32u * p < k;
         if (regs.valid[j]) {
-            uint n = min(first + local, rows - 1u);
+            const auto loc = w.at_row(b_rows.row[j]);
             if (RUNS) {
                 if (fresh || p % packets::Block<W>::packets == 0)
-                    regs.run[j] = w.run(n, p);
-                regs.packet[j] = w.packet(n, p, regs.run[j]);
+                    regs.run[j] = w.run(loc, p);
+                regs.packet[j] = w.packet(loc, p, regs.run[j]);
             } else {
-                regs.packet[j] = w.packet(n, p);
+                regs.packet[j] = w.packet(loc, p);
             }
         }
     }
 }
 
 template <typename W, uint THREADS, uint COUNT, bool RUNS>
-inline void gemm_load_b(thread const Weights<W> &w, uint first, uint count, uint rows, uint k0,
+inline void gemm_load_b(thread const Weights<W> &w, thread const gemm_b_rows<W, THREADS, COUNT> &b_rows, uint k0,
     uint k, uint thread_index, bool, thread gemm_b_registers<W, COUNT, 1u> &regs) {
     typedef typename gemm_dense16<W>::elem WE;
     PROJECTION_UNROLL
     for (uint j = 0; j < COUNT; ++j) {
         uint item = thread_index + j * THREADS;
-        uint local = item / gemm_step_halves;
         uint half_index = item % gemm_step_halves;
         uint col = k0 + 16u * half_index;
-        if (local < count && col < k) {
-            uint n = min(first + local, rows - 1u);
-            const packets::weight_bytes ptr = packets::Dense<WE>::row_values(w.locate(n)) + ulong(col) * 2u;
+        if (b_rows.valid[j] && col < k) {
+            const packets::weight_bytes ptr = packets::Dense<WE>::row_values(w.at_row(b_rows.row[j])) + ulong(col) * 2u;
             if (col + 16u <= k) {
                 const auto v = slab::as<uint4>(ptr);
                 regs.words[j][0] = v[0];
@@ -1015,19 +1100,16 @@ inline void gemm_load_b(thread const Weights<W> &w, uint first, uint count, uint
 }
 
 template <typename W, uint THREADS, uint COUNT, bool RUNS>
-inline void gemm_load_b(thread const Weights<W> &w, uint first, uint count, uint rows, uint k0,
+inline void gemm_load_b(thread const Weights<W> &w, thread const gemm_b_rows<W, THREADS, COUNT> &b_rows, uint k0,
     uint k, uint thread_index, bool, thread gemm_b_registers<W, COUNT, 2u> &regs) {
     uint p = k0 / 32u;
     PROJECTION_UNROLL
     for (uint j = 0; j < COUNT; ++j) {
         uint item = thread_index + j * THREADS;
-        uint local = item / gemm_step_halves;
         uint half_index = item % gemm_step_halves;
-        regs.valid[j] = local < count && (k0 + 16u * half_index) < k;
-        if (regs.valid[j]) {
-            uint n = min(first + local, rows - 1u);
-            regs.half_pkt[j] = packets::HalfPacket<W>::load(w.locate(n), p, half_index);
-        }
+        regs.valid[j] = b_rows.valid[j] && (k0 + 16u * half_index) < k;
+        if (regs.valid[j])
+            regs.half_pkt[j] = packets::HalfPacket<W>::load(w.at_row(b_rows.row[j]), p, half_index);
     }
 }
 
@@ -1601,15 +1683,20 @@ inline void gemm_accumulate(thread const In &in, thread const Weights<W> &w,
     gemm_buffer<TM, TN, E, B> buffer = gemm_buffer<TM, TN, E, B>::at(shared);
     if (step_begin >= step_end)
         return;
+    const auto a_rows = gemm_a_rows<TM, tile::threads, tile::a_items, In>::prepare(in, m0, m_rows, thread_index);
+    const auto w_rows = !is_u ? gemm_b_rows<W, b_threads, w_items>::prepare(w, first, count, rows, b_tid)
+                              : gemm_b_rows<W, b_threads, w_items>{};
+    const auto u_rows = is_u ? gemm_b_rows<U, b_threads, u_items>::prepare(u, first, count, rows, b_tid)
+                             : gemm_b_rows<U, b_threads, u_items>{};
     gemm_a_registers<tile::a_items> a_regs;
     gemm_b_registers<W, w_items> w_regs;
     gemm_b_registers<U, u_items> u_regs;
     uint k0 = step_begin * gemm_k;
-    gemm_load_a<TM, tile::threads, tile::a_items>(in, m0, m_rows, k0, k, thread_index, a_regs);
+    gemm_load_a<TM, tile::threads, tile::a_items>(in, a_rows, k0, k, thread_index, a_regs);
     if (!is_u)
-        gemm_load_b<W, b_threads, w_items, gemm_runs<TM, PAIRED>()>(w, first, count, rows, k0, k, b_tid, true, w_regs);
+        gemm_load_b<W, b_threads, w_items, gemm_runs<TM, PAIRED>()>(w, w_rows, k0, k, b_tid, true, w_regs);
     else
-        gemm_load_b<U, b_threads, u_items, gemm_runs<TM, PAIRED>()>(u, first, count, rows, k0, k, b_tid, true, u_regs);
+        gemm_load_b<U, b_threads, u_items, gemm_runs<TM, PAIRED>()>(u, u_rows, k0, k, b_tid, true, u_regs);
     gemm_store_a<TM, tile::threads, tile::a_items>(a_regs, buffer.a, thread_index);
     if (!is_u)
         gemm_store_b<W, b_threads, w_items>(w_regs, count, 0u, spacing, buffer.b, b_tid);
@@ -1620,11 +1707,11 @@ inline void gemm_accumulate(thread const In &in, thread const Weights<W> &w,
         bool more = t + 1 < step_end;
         uint k1 = (t + 1) * gemm_k;
         if (more) {
-            gemm_load_a<TM, tile::threads, tile::a_items>(in, m0, m_rows, k1, k, thread_index, a_regs);
+            gemm_load_a<TM, tile::threads, tile::a_items>(in, a_rows, k1, k, thread_index, a_regs);
             if (!is_u)
-                gemm_load_b<W, b_threads, w_items, gemm_runs<TM, PAIRED>()>(w, first, count, rows, k1, k, b_tid, false, w_regs);
+                gemm_load_b<W, b_threads, w_items, gemm_runs<TM, PAIRED>()>(w, w_rows, k1, k, b_tid, false, w_regs);
             else
-                gemm_load_b<U, b_threads, u_items, gemm_runs<TM, PAIRED>()>(u, first, count, rows, k1, k, b_tid, false, u_regs);
+                gemm_load_b<U, b_threads, u_items, gemm_runs<TM, PAIRED>()>(u, u_rows, k1, k, b_tid, false, u_regs);
         }
         gemm_step(buffer, acc...);
         threadgroup_barrier(mem_flags::mem_threadgroup);

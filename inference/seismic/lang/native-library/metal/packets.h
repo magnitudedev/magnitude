@@ -1719,6 +1719,45 @@ struct HalfPacket<Packet<detail::Planes<8, 0>, C, detail::Direct<S, GROUP, false
     }
 };
 
+// Native FP16 decode for unbiased E4M3 + E8M0 (mxfp8g32): preserves the
+// full F32 E8M0 exponent through the exact product before rounding once to
+// half4, avoiding float4 even/odd interleaving and FMA bias overhead.
+template <uint GROUP, uint STORAGE, int EXPONENT, typename F>
+struct HalfPacket<Packet<detail::Planes<8, 0>, detail::E4M3Codes,
+    detail::Direct<detail::E8M0Scale, GROUP, false, STORAGE, EXPONENT>, F>> {
+    static constant constexpr bool supported = true;
+    static constant constexpr bool direct_half = true;
+    struct half_packet {
+        uint4 codes;
+        float scale;
+    };
+    static half_packet load(thread const Located &at, uint p, uint half_index) {
+        half_packet out;
+        out.codes = *slab::as<uint4>(
+            at.geometry.at(at.row, at.geometry.codes, 32ul, p) + 16ul * half_index);
+        const uint g = GROUP < 32u ? (p * (32u / GROUP) + half_index) : (p / (GROUP / 32u));
+        out.scale = detail::ScalesTimes<detail::E8M0Scale, EXPONENT>::read(at.geometry.super_at(at.row, ulong(g)));
+        return out;
+    }
+    static void values_half4(thread const half_packet &h, uint step, thread half4 &lo, thread half4 &hi) {
+        const uint word0 = (step == 0u) ? h.codes.x : h.codes.z;
+        const uint word1 = (step == 0u) ? h.codes.y : h.codes.w;
+        const float s = h.scale;
+        const float2 p0 = detail::E4M3Codes::pair_of((word0 & 0xffu) | ((word0 & 0xff00u) << 8)) * s;
+        const float2 p1 = detail::E4M3Codes::pair_of(((word0 >> 16) & 0xffu) | ((word0 >> 8) & 0xff0000u)) * s;
+        const float2 p2 = detail::E4M3Codes::pair_of((word1 & 0xffu) | ((word1 & 0xff00u) << 8)) * s;
+        const float2 p3 = detail::E4M3Codes::pair_of(((word1 >> 16) & 0xffu) | ((word1 >> 8) & 0xff0000u)) * s;
+        lo = half4(half2(p0), half2(p1));
+        hi = half4(half2(p2), half2(p3));
+    }
+    static void values(thread const half_packet &h, uint step, thread float4 &even, thread float4 &odd) {
+        half4 lo, hi;
+        values_half4(h, step, lo, hi);
+        even = float4(float(lo.x), float(lo.z), float(hi.x), float(hi.z));
+        odd = float4(float(lo.y), float(lo.w), float(hi.y), float(hi.w));
+    }
+};
+
 // The rows of one weight tensor of decoder W (`k` logical values a row) in
 // the bound weights' space: its bytes (`base`) and geometry (`layout`, a
 // slot's `KERNEL_Wn_LAYOUT(k)`), addressed by stored row. A kernel maps its

@@ -479,3 +479,127 @@ fn e4m3_gemv_products_match_the_reference_on(device: &Device, scales: Vec<Scale>
         );
     }
 }
+
+/// MXFP8 (`mxfp8g32`) GEMM and Tall-GEMM weight staging (`HalfPacket<E8M0>`)
+/// from raw bytes: preserves the full E8M0 exponent through multiplication and
+/// rounds once to `half`, avoiding premature `half(scale)` overflow/underflow.
+#[test]
+fn e4m3_half_packet_gemm_preserves_full_e8m0_exponent() {
+    use seismic_lang::registry::f16_bits;
+
+    let f16_round = |v: f32| -> f32 {
+        let bits = f16_bits(v);
+        let sign = if bits >> 15 != 0 { -1.0f32 } else { 1.0f32 };
+        let exp = i32::from((bits >> 10) & 0x1f);
+        let mant = f32::from(bits & 0x3ff);
+        if exp == 31 {
+            if mant == 0.0 { sign * f32::INFINITY } else { f32::NAN }
+        } else if exp == 0 {
+            sign * mant * 2f32.powi(-24)
+        } else {
+            sign * (1.0 + mant / 1024.0) * 2f32.powi(exp - 15)
+        }
+    };
+
+    // (scale_byte, e4m3_code_byte, expected_half_as_f32)
+    let cases: &[(u8, u8, f32)] = &[
+        // Scale 143 = 2^16 overflows half(scale) -> inf, but 2^16 * 2^-9 = 128 fits in half.
+        (143, 0x01, 128.0),
+        (143, 0x81, -128.0),
+        // Scale 102 = 2^-25 underflows half(scale) -> 0, but 2^-25 * 448 is a half subnormal.
+        (102, 0x7e, f16_round(448.0 * 2f32.powi(-25))),
+        (102, 0xfe, f16_round(-448.0 * 2f32.powi(-25))),
+        // Scale 151 = 2^24 with min subnormal 2^-9 -> 32768.
+        (151, 0x01, 32768.0),
+        // Standard normal & negative codes at scale 127 = 2^0.
+        (127, 0x38, 1.0),
+        (127, 0xb8, -1.0),
+        (127, 0x42, 2.5),
+        (127, 0xc2, -2.5),
+        (127, 0x08, 2f32.powi(-6)),
+        // Scale 254 = 2^127 with +/-0 must yield 0, not NaN.
+        (254, 0x00, 0.0),
+        (254, 0x80, 0.0),
+        // Scale 143 * 448 overflows half to +/-inf.
+        (143, 0x7e, f32::INFINITY),
+        (143, 0xfe, f32::NEG_INFINITY),
+    ];
+
+    let rows: Vec<(Scale, [u8; K])> = cases
+        .iter()
+        .enumerate()
+        .map(|(idx, &(scale, code, _))| {
+            let mut codes = [0x00u8; K];
+            codes[idx] = code;
+            (Scale::E8m0(scale), codes)
+        })
+        .collect();
+    let n = rows.len();
+    let table = Table::new(rows);
+
+    for device in seismic_native_tests::every_device() {
+        if device.backend() != BackendName::Metal {
+            continue;
+        }
+        let charges = seismic::Charges::tally(&device);
+        let (element, bytes) = table.resident(device.backend().resident_layout());
+        let weight = Tensor::from_host(&charges, element, &table.shape(), &bytes).unwrap();
+        let entries = || project_rows::Elements {
+            A: Element::f16(),
+            W: element,
+            Y: Element::f32(),
+        };
+        let entry = project_rows::native_entry_with(entries());
+        let statics = project_rows::native_implementation(&device)
+            .unwrap()
+            .unwrap()
+            .statics
+            .clone();
+
+        // M=17 with TALL=0, SMALL=0 tests gemm_accumulate -> gemm_store_b -> HalfPacket::values_half4.
+        // M=65 with TALL=1 on Metal 3 also tests gemm_tall_stage_item -> HalfPacket::values_half4.
+        let mut modes: Vec<(usize, u64)> = vec![(17, 0)];
+        let tall_spec = defaults(&device, &entry, &statics, &[("G", 1), ("K", K as u64), ("N", n as u64), ("WS", 0), ("WB", 0)])
+            .with_param("TALL", 1);
+        if entry.prepare(&device, &tall_spec).is_ok() {
+            modes.push((65, 1));
+        }
+
+        for (m, tall) in modes {
+            let spec = defaults(&device, &entry, &statics, &[("G", 1), ("K", K as u64), ("N", n as u64), ("WS", 0), ("WB", 0)])
+                .with_param("TALL", tall)
+                .with_param("SMALL", 0)
+                .with_param("INT8", 0)
+                .with_param("PACK", 0);
+            let kernel = declared::prepared(&device, &entry, &spec).unwrap();
+            let one_f16 = 0x3c00u16;
+            let mut source_bytes = vec![0u8; m * K * 2];
+            for r in 0..cases.len() {
+                let off = (r * K + r) * 2;
+                source_bytes[off..off + 2].copy_from_slice(&one_f16.to_le_bytes());
+            }
+            let out = kernel
+                .call(&charges, project_rows::Args {
+                    source: &Tensor::from_host(&charges, Element::f16(), &[m as u64, K as u64], &source_bytes).unwrap(),
+                    weight: &weight,
+                    weight_scale: &f32_tensor(&device, &[0], &[]),
+                    weight_bound: &f32_tensor(&device, &[0], &[]),
+                })
+                .unwrap()
+                .value;
+            let actual = read_f32(&out);
+            for (idx, &(_, _, expected)) in cases.iter().enumerate() {
+                let got = actual[idx * n + idx];
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "Metal TALL={tall} M={m} case {idx} (scale={}, code=0x{:02x}): got {got} ({:#010x}), expected {expected} ({:#010x})",
+                    cases[idx].0,
+                    cases[idx].1,
+                    got.to_bits(),
+                    expected.to_bits(),
+                );
+            }
+        }
+    }
+}
