@@ -791,6 +791,11 @@ impl Device {
     pub fn forms_tensor_operations(&self) -> bool {
         self.inner.forms_tensor_operations()
     }
+    /// Whether large compute-heavy prefill runs should bypass CUDA graph
+    /// replay and execute as direct stream launches (`sm_121` / GB10).
+    pub fn prefers_direct_prefill(&self) -> bool {
+        self.inner.prefers_direct_prefill()
+    }
     /// Whether this opened device exposes a distinct side queue for async
     /// transfers / fill DMA beside compute.
     pub fn has_side_queue(&self) -> bool {

@@ -193,6 +193,30 @@ impl ComputeCapability {
         major: 10,
         minor: 0,
     };
+
+    /// Unified-memory Blackwell (`sm_121`, e.g. NVIDIA GB10).
+    pub const SM121: Self = Self {
+        major: 12,
+        minor: 1,
+    };
+}
+
+/// Whether a CUDA device prefers direct stream-ordered launches over CUDA
+/// graph replay for large compute-heavy prefill runs, while keeping small
+/// decode/verify and short-prompt runs graphed.
+///
+/// On unified-memory Blackwell (`sm_121`, GB10), `cuGraphLaunch` replay of
+/// large prefill graphs serializes/throttles execution compared to direct
+/// stream launches (+42% slowdown measured on Inkling 2 Mini 4K prefill),
+/// whereas discrete Blackwell (`sm_120`, RTX 5090) and earlier GPUs keep
+/// prefill graphed.
+pub const fn prefers_direct_prefill(
+    compute_capability: ComputeCapability,
+    memory_is_host: bool,
+) -> bool {
+    compute_capability.major == ComputeCapability::SM121.major
+        && compute_capability.minor == ComputeCapability::SM121.minor
+        && memory_is_host
 }
 
 impl fmt::Display for ComputeCapability {
@@ -516,6 +540,12 @@ impl DeviceDescriptor {
     /// or one the OS manages as a NUMA node.
     pub fn memory_is_host(&self) -> bool {
         self.integrated || self.numa_node
+    }
+
+    /// Whether this device prefers direct stream launches over CUDA graph
+    /// replay for large prefill runs ([`prefers_direct_prefill`]).
+    pub fn prefers_direct_prefill(&self) -> bool {
+        prefers_direct_prefill(self.compute_capability, self.memory_is_host())
     }
 }
 
@@ -2651,5 +2681,16 @@ mod floor_tests {
 
         let mut empty: [std::ffi::c_char; 0] = [];
         assert_eq!(decode_device_name(&mut empty), "");
+    }
+
+    #[test]
+    fn prefers_direct_prefill_matches_unified_sm121_only() {
+        let sm120 = ComputeCapability { major: 12, minor: 0 };
+        assert!(prefers_direct_prefill(ComputeCapability::SM121, true));
+        assert!(!prefers_direct_prefill(ComputeCapability::SM121, false));
+        assert!(!prefers_direct_prefill(sm120, false));
+        assert!(!prefers_direct_prefill(sm120, true));
+        assert!(!prefers_direct_prefill(ComputeCapability::SM100, true));
+        assert!(!prefers_direct_prefill(ComputeCapability::SM80, false));
     }
 }

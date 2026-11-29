@@ -61,7 +61,12 @@ impl<'a> PerLayerEntryGraphSource<'a> {
         }
     }
 
-    pub(super) fn prepare(&self, device: &Device, rows: u64) -> Result<PreparedPerLayerEntryGraph, String> {
+    pub(super) fn prepare(
+        &self,
+        device: &Device,
+        rows: u64,
+        submission: crate::programs::graph::SubmissionMode,
+    ) -> Result<PreparedPerLayerEntryGraph, String> {
         let mut graph = device.native_graph_with_layout(self.layout);
         let (topology, numbers) = split_entry(&self.binding, self.entry);
         let topology = crate::programs::graph::facts::constant_reals(topology);
@@ -75,7 +80,8 @@ impl<'a> PerLayerEntryGraphSource<'a> {
             &seismic::Dim::from(rows),
         )
         .map_err(|error| format!("per-layer entry graph rows {rows}: {error}"))?;
-        let plan = GraphDraft::seal(graph).map_err(|error| error.to_string())?;
+        let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
+            .map_err(|error| error.to_string())?;
         // It writes the bound per-layer rows and exports nothing.
         if plan.output_bytes() != 0 {
             return Err(format!("per-layer entry graph rows {rows} exports outputs"));
@@ -155,6 +161,7 @@ impl PreparedTargetEntryGraph {
         geometry: &Decoder,
         rows: u64,
         source: EntryTokens,
+        submission: crate::programs::graph::SubmissionMode,
         layout: Option<&NativeGraphLayout>,
     ) -> Result<Self, String> {
         let entry_norm_view = match &geometry.entry.norm {
@@ -187,7 +194,8 @@ impl PreparedTargetEntryGraph {
         )
         .map_err(|error| error.to_string())?;
         Ok(Self {
-            plan: GraphDraft::seal(draft.graph).map_err(|error| error.to_string())?,
+            plan: crate::programs::graph::seal_plan_with_mode(draft.graph, submission)
+                .map_err(|error| error.to_string())?,
             table: draft.table,
             directory: draft.directory,
             tokens: draft.tokens,

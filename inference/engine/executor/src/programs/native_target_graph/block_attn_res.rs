@@ -184,6 +184,8 @@ pub(crate) struct BlockAttnResBankRun<'a> {
 pub(crate) struct PreparedBlockAttnRes {
     pub(super) hidden: u64,
     pub(super) activation: Element,
+    prefill_submission: crate::programs::graph::PrefillSubmission,
+    limits: crate::ResourceLimits,
     pub(crate) plan: BlockAttnResPlan,
     pub(super) schedule: super::block_attn_res_graph::BarSchedule,
     pub(crate) tap_points: Vec<TapPoint>,
@@ -446,6 +448,7 @@ struct WeightMeta {
 fn prepare_non_streamed_routed_block(
     device: &Device,
     load: &ModelLoadPlan,
+    limits: crate::ResourceLimits,
     ffn_scope: WeightScope,
     hidden: u64,
     ffn_eps: f32,
@@ -492,7 +495,11 @@ fn prepare_non_streamed_routed_block(
         graph
             .store(&output, &out_port)
             .map_err(|e| GraphError::from(e.to_string()))?;
-        let plan = graph.seal().map_err(|e| GraphError::from(e.to_string()))?;
+        let plan = crate::programs::graph::seal_plan_with_mode(
+            graph,
+            load.target_prefill_submission(m, limits),
+        )
+        .map_err(|e| GraphError::from(e.to_string()))?;
         decode_map.insert(
             m,
             PreparedStreamedStage {
@@ -649,6 +656,7 @@ fn prepare_streamed_decode_stage<'a>(
 fn prepare_streamed_routed_blocks(
     device: &Device,
     load: &ModelLoadPlan,
+    limits: crate::ResourceLimits,
     decoder: &Decoder,
     handles: &AttestedTarget,
     row_classes: &[u64],
@@ -705,6 +713,7 @@ fn prepare_streamed_routed_blocks(
             let built = prepare_non_streamed_routed_block(
                 device,
                 load,
+                limits,
                 ffn_scope,
                 hidden,
                 ffn_eps,
@@ -725,6 +734,7 @@ fn prepare_streamed_routed_blocks(
             prepare_non_streamed_routed_block(
                 device,
                 load,
+                limits,
                 ffn_scope,
                 hidden,
                 ffn_eps,
@@ -796,6 +806,7 @@ fn prepare_streamed_routed_blocks(
                 )?;
                 decode_map.insert(m, stage);
             } else {
+                let submission = load.target_prefill_submission(m, limits);
                 // Front
                 let front = {
                     let mut graph = device.native_graph();
@@ -834,7 +845,8 @@ fn prepare_streamed_routed_blocks(
                         Argument::from(ffn_eps),
                         Some(split_build.split()),
                     )?;
-                    let plan = graph.seal().map_err(|e| GraphError::from(e.to_string()))?;
+                    let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
+                        .map_err(|e| GraphError::from(e.to_string()))?;
                     PreparedStreamedStage {
                         plan,
                         residual: Some(residual),
@@ -883,7 +895,8 @@ fn prepare_streamed_routed_blocks(
                         &blocks_dim,
                         &rows_dim,
                     )?;
-                    let plan = graph.seal().map_err(|e| GraphError::from(e.to_string()))?;
+                    let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
+                        .map_err(|e| GraphError::from(e.to_string()))?;
                     PreparedStreamedStage {
                         plan,
                         residual: None,
@@ -949,7 +962,8 @@ fn prepare_streamed_routed_blocks(
                         Some(split_build.split()),
                     )?;
                     GraphDraft::store(&mut graph, &output, &out_port)?;
-                    let plan = graph.seal().map_err(|e| GraphError::from(e.to_string()))?;
+                    let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
+                        .map_err(|e| GraphError::from(e.to_string()))?;
                     PreparedStreamedStage {
                         plan,
                         residual: residual_port,
@@ -986,13 +1000,14 @@ impl PreparedBlockAttnRes {
     pub(crate) fn prepare_from_load(
         device: &Device,
         load: &ModelLoadPlan,
+        limits: crate::ResourceLimits,
         decoder: &Decoder,
         handles: &AttestedTarget,
         row_classes: &[u64],
         tap_points: Vec<TapPoint>,
     ) -> Result<Self, String> {
         let streamed_routed =
-            prepare_streamed_routed_blocks(device, load, decoder, handles, row_classes)
+            prepare_streamed_routed_blocks(device, load, limits, decoder, handles, row_classes)
                 .map_err(|e| e.to_string())?;
         let meta = |role: WeightRole| -> Result<WeightMeta, String> {
             if let Some(wp) = load.weight_by_role(role) {
@@ -1058,6 +1073,8 @@ impl PreparedBlockAttnRes {
         };
         Self::prepare_with(
             device,
+            load.prefill_submission(),
+            limits,
             decoder,
             &meta,
             streamed_routed,
@@ -1066,6 +1083,23 @@ impl PreparedBlockAttnRes {
             Some(&handles.block_attn_res_projects),
             Some(&handles.block_attn_res_segments),
         )
+    }
+
+    #[cfg(test)]
+    fn test_limits() -> crate::ResourceLimits {
+        crate::ResourceLimits {
+            max_launch_rows: 1,
+            max_prefill_rows: 1,
+            max_launch_slots: 1,
+            max_selected_rows: 1,
+            max_drafting_slots: 1,
+            exported_logits_rows: 0,
+            max_images_per_request: 1,
+            max_image_cells: 0,
+            lookahead: false,
+            chain_capacity: std::num::NonZeroUsize::MIN,
+            conversations: std::num::NonZeroUsize::MIN,
+        }
     }
 
     #[cfg(test)]
@@ -1097,6 +1131,8 @@ impl PreparedBlockAttnRes {
         };
         Self::prepare_with(
             device,
+            crate::programs::graph::PrefillSubmission::Graphed,
+            Self::test_limits(),
             decoder,
             &meta,
             BTreeMap::new(),
@@ -1110,6 +1146,8 @@ impl PreparedBlockAttnRes {
     #[allow(clippy::too_many_arguments)]
     fn prepare_with(
         device: &Device,
+        prefill_submission: crate::programs::graph::PrefillSubmission,
+        limits: crate::ResourceLimits,
         decoder: &Decoder,
         weight_meta: &dyn Fn(WeightRole) -> Result<WeightMeta, String>,
         streamed_routed: BTreeMap<usize, PreparedStreamedRoutedBlock>,
@@ -1587,6 +1625,8 @@ impl PreparedBlockAttnRes {
         Ok(Self {
             hidden: decoder.hidden,
             activation,
+            prefill_submission,
+            limits,
             plan,
             schedule,
             tap_points,
@@ -1614,6 +1654,13 @@ impl PreparedBlockAttnRes {
             streamed_routed,
             split_shapes,
         })
+    }
+
+    /// Stored target-prefill submission mode for `m` rows under the load's
+    /// limits.
+    pub(super) fn prefill_submission_for(&self, m: u64) -> crate::programs::graph::SubmissionMode {
+        self.prefill_submission
+            .mode_for_target_prefill(m, self.limits)
     }
 
     /// Build a `NativeGraphFamily` covering all sealed entry + streamed-routed
@@ -3474,6 +3521,8 @@ mod tests {
         }
         let prepared_admitted = PreparedBlockAttnRes::prepare_with(
             &device,
+            crate::programs::graph::PrefillSubmission::Graphed,
+            PreparedBlockAttnRes::test_limits(),
             &decoder,
             &meta,
             BTreeMap::new(),
@@ -3496,6 +3545,8 @@ mod tests {
             .expect("attention_rel_bias has a default specialization");
         let prepared_default = PreparedBlockAttnRes::prepare_with(
             &device,
+            crate::programs::graph::PrefillSubmission::Graphed,
+            PreparedBlockAttnRes::test_limits(),
             &decoder,
             &meta,
             BTreeMap::new(),
@@ -3557,6 +3608,8 @@ mod tests {
         //    (`1..17` vs `17..u64::MAX`).
         let baseline = PreparedBlockAttnRes::prepare_with(
             &device,
+            crate::programs::graph::PrefillSubmission::Graphed,
+            PreparedBlockAttnRes::test_limits(),
             &decoder,
             &meta,
             BTreeMap::new(),
@@ -3628,6 +3681,8 @@ mod tests {
 
         let prepared = PreparedBlockAttnRes::prepare_with(
             &device,
+            crate::programs::graph::PrefillSubmission::Graphed,
+            PreparedBlockAttnRes::test_limits(),
             &decoder,
             &meta,
             BTreeMap::new(),
@@ -3658,6 +3713,8 @@ mod tests {
         let empty_projects = HashMap::new();
         let err = PreparedBlockAttnRes::prepare_with(
             &device,
+            crate::programs::graph::PrefillSubmission::Graphed,
+            PreparedBlockAttnRes::test_limits(),
             &decoder,
             &meta,
             BTreeMap::new(),

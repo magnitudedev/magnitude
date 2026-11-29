@@ -74,6 +74,12 @@ impl PlannedDevice {
         self.tensor_operations
     }
 
+    /// Whether large compute-heavy prefill runs bypass CUDA graph replay
+    /// (`Executor::prefers_direct_prefill`).
+    pub fn prefers_direct_prefill(&self) -> bool {
+        self.executor.prefers_direct_prefill()
+    }
+
     /// How its host tier is held, where it has one
     /// (`SelectedDevice::host_tier`).
     pub fn host_tier(&self) -> Option<HostTier> {
@@ -3321,6 +3327,11 @@ impl ExecutionPlanner {
             codec,
             limits,
         )?;
+        let load = load.with_prefill_submission(
+            crate::programs::graph::PrefillSubmission::for_device(
+                device.info.prefers_direct_prefill(),
+            ),
+        );
         Ok(ExecutionPlanDraft {
             device: Box::new(PlannedDevice {
                 selector: device.info.selector(),

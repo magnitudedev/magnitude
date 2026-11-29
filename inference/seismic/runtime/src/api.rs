@@ -928,6 +928,14 @@ pub mod device {
         pub fn forms_tensor_operations(&self) -> bool {
             self.info().forms_tensor_operations()
         }
+        /// Whether large compute-heavy prefill runs should bypass CUDA graph
+        /// replay and execute as direct stream launches (`sm_121` / GB10).
+        pub fn prefers_direct_prefill(&self) -> bool {
+            match &self.kind {
+                OpenedKind::Cuda(opened) => opened.service().prefers_direct_prefill(),
+                _ => false,
+            }
+        }
         pub(crate) fn supports_representation(
             &self,
             representation: seismic_lang::ids::RepresentationId,

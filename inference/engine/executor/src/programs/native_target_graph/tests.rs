@@ -1819,4 +1819,145 @@ mod sinkhorn_graph_tests {
             );
         }
     }
+
+    #[test]
+    fn direct_prefill_policy_keeps_decode_and_short_prompts_graphed() {
+        use crate::planning::fixtures::LIMITS;
+        use crate::programs::graph::{DIRECT_PREFILL_MIN_ROWS, PrefillSubmission, SubmissionMode};
+
+        assert_eq!(DIRECT_PREFILL_MIN_ROWS, 512);
+        let direct = PrefillSubmission::for_device(true);
+        let graphed = PrefillSubmission::for_device(false);
+        assert_eq!(graphed, PrefillSubmission::Graphed);
+
+        for rows in [1, 2, 16, 32, 64, 128, 256, 448] {
+            assert_eq!(direct.mode_for_target_prefill(rows, LIMITS), SubmissionMode::Graphed, "rows={rows}");
+            assert_eq!(graphed.mode_for_target_prefill(rows, LIMITS), SubmissionMode::Graphed, "rows={rows}");
+        }
+        for rows in [512, 1024, 2048, 4096] {
+            assert_eq!(direct.mode_for_target_prefill(rows, LIMITS), SubmissionMode::Direct, "rows={rows}");
+            assert_eq!(graphed.mode_for_target_prefill(rows, LIMITS), SubmissionMode::Graphed, "rows={rows}");
+        }
+
+        // High-concurrency decode (row_class(max_selected_rows) >= 512) must remain graphed.
+        let wide_decode = ResourceLimits {
+            max_launch_rows: 1024,
+            max_launch_slots: 1024,
+            max_selected_rows: 512,
+            ..LIMITS
+        };
+        assert_eq!(direct.mode_for_target_prefill(512, wide_decode), SubmissionMode::Graphed);
+        assert_eq!(direct.mode_for_target_prefill(1024, wide_decode), SubmissionMode::Direct);
+
+        // Unaligned selection ceiling rounds up to its serving row class (`449 -> 512`, `513 -> 576`).
+        let unaligned_decode = ResourceLimits {
+            max_launch_rows: 1024,
+            max_launch_slots: 1024,
+            max_selected_rows: 449,
+            ..LIMITS
+        };
+        assert_eq!(direct.mode_for_target_prefill(512, unaligned_decode), SubmissionMode::Graphed);
+        assert_eq!(direct.mode_for_target_prefill(576, unaligned_decode), SubmissionMode::Direct);
+
+        let next_class_decode = ResourceLimits {
+            max_launch_rows: 1024,
+            max_launch_slots: 1024,
+            max_selected_rows: 513,
+            ..LIMITS
+        };
+        assert_eq!(direct.mode_for_target_prefill(576, next_class_decode), SubmissionMode::Graphed);
+        assert_eq!(direct.mode_for_target_prefill(640, next_class_decode), SubmissionMode::Direct);
+    }
+
+    #[test]
+    fn direct_prefill_policy_preserves_decode_graphs_and_drops_prefill_budget() {
+        use crate::planning::fixtures::{LIMITS, qwen4exp_fixture_definition_of, streamed_experts_manifest};
+        use crate::programs::graph::PrefillSubmission;
+        let limits = ResourceLimits {
+            chain_capacity: std::num::NonZeroUsize::new(4).unwrap(),
+            ..LIMITS
+        };
+        let definition = qwen4exp_fixture_definition_of(4, 32);
+        let manifest = streamed_experts_manifest(&definition);
+        let graphed_load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            resident_layout(ExecutionPath::Native, BackendName::Cuda),
+            PlannedMethod::Plain,
+            limits,
+        )
+        .unwrap();
+        let direct_load = graphed_load
+            .clone()
+            .with_prefill_submission(PrefillSubmission::for_device(true));
+        let capacity = ResourceCapacity {
+            domain_bytes: 64 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        let state =
+            ResourcePlanner::state_plan(&definition, &graphed_load, PlannedMethod::Plain, KvCodec::Dense, limits, capacity)
+                .unwrap();
+        let plan = graphed_load.program_plan(&definition, KvCodec::Dense).unwrap();
+
+        let graphed_all = certify_target_family::<seismic::NativeGraphLayout>(
+            BackendName::Cuda,
+            &graphed_load,
+            &definition.decoder,
+            &state,
+            plan.target(),
+            limits,
+            crate::PassLaunches::whole_chain(limits),
+        )
+        .unwrap();
+        let direct_prefill = certify_target_family::<seismic::NativeGraphLayout>(
+            BackendName::Cuda,
+            &direct_load,
+            &definition.decoder,
+            &state,
+            plan.target(),
+            limits,
+            crate::PassLaunches::whole_chain(limits),
+        )
+        .unwrap();
+
+        assert_eq!(direct_prefill.graphs.pinned, graphed_all.graphs.pinned);
+        assert_eq!(direct_prefill.graphs.chained, graphed_all.graphs.chained);
+        assert_eq!(direct_prefill.sealed, graphed_all.sealed);
+
+        // When `max_launch_slots = 4096` (`decode_rows() == 4096`), target family
+        // certification must still exclude `>= 512` classes from pinned decode
+        // graphs under direct prefill.
+        let wide_slots = ResourceLimits {
+            max_launch_rows: 4096,
+            max_launch_slots: 4096,
+            ..limits
+        };
+        let wide_state =
+            ResourcePlanner::state_plan(&definition, &graphed_load, PlannedMethod::Plain, KvCodec::Dense, wide_slots, capacity)
+                .unwrap();
+        let wide_graphed_all = certify_target_family::<seismic::NativeGraphLayout>(
+            BackendName::Cuda,
+            &graphed_load,
+            &definition.decoder,
+            &wide_state,
+            plan.target(),
+            wide_slots,
+            crate::PassLaunches::whole_chain(wide_slots),
+        )
+        .unwrap();
+        let wide_cert = certify_target_family::<seismic::NativeGraphLayout>(
+            BackendName::Cuda,
+            &direct_load,
+            &definition.decoder,
+            &wide_state,
+            plan.target(),
+            wide_slots,
+            crate::PassLaunches::whole_chain(wide_slots),
+        )
+        .unwrap();
+        assert_eq!(wide_cert.sealed, wide_graphed_all.sealed);
+        assert!(wide_cert.graphs.pinned.within(wide_graphed_all.graphs.pinned));
+    }
 }
