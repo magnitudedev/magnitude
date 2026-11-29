@@ -3,16 +3,19 @@
 #define KERNEL_A SEISMIC_ELEMENT_A
 #include "lib/core/activation.cuh"
 
+SEISMIC_PROGRAMMATIC_DEPENDENCY
+
 using element::u64;
 
 extern "C" __global__ void rnn_markov_gate(SEISMIC_KERNEL_PARAMS) {
+    seismic_dependency_start();
     const u64 index = static_cast<u64>(blockIdx.x) * blockDim.x + threadIdx.x;
     const u64 s_dim = SEISMIC_DIM_S;
     const u64 r_dim = SEISMIC_DIM_R;
     if (index >= s_dim * r_dim)
         return;
-    const u64 s = index / r_dim;
-    const u64 r = index % r_dim;
+    const u64 s = (s_dim == 1u) ? 0ull : (index / r_dim);
+    const u64 r = (s_dim == 1u) ? index : (index % r_dim);
     const u64 r1 = r + r_dim;
     const u64 r2 = r + 2ull * r_dim;
 

@@ -63,9 +63,9 @@ native block_attn_res_mix for metal from "metal/block_attn_res_mix.metal":
 
 native block_attn_res_mix for cuda from "cuda/block_attn_res_mix.cu":
     launch block_attn_res_mix:
-        threadgroups (M, Q, 1)
+        threadgroups (M, ceil_div(Q, 4), 1)
         threads_per_threadgroup (256, 1, 1)
-        shared_bytes (S * 17 * 4)
+        shared_bytes (min(S * (8 + min(Q, 4) * 9) * 4 + 16 + S * H * 4, 49152))
 
 native block_attn_res_mix for vulkan from "vulkan/block_attn_res_mix.comp":
     launch block_attn_res_mix:
@@ -382,8 +382,8 @@ native inkling_head_prep for metal from "metal/inkling_head_prep.metal":
 
 native inkling_head_prep for cuda from "cuda/inkling_head_prep.cu":
     launch inkling_head_prep:
-        threadgroups (HQ + HK + HV + HR, min(M, 65535), 1)
-        threads_per_threadgroup (64, 1, 1)
+        threadgroups (HQ + HK + HV + HR, min(ceil_div(M, 4), 65535), 1)
+        threads_per_threadgroup (128, 1, 1)
 
 native inkling_head_prep for vulkan from "vulkan/inkling_head_prep.comp":
     launch inkling_head_prep:

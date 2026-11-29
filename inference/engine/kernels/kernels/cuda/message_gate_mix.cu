@@ -1,15 +1,18 @@
 // message_gate_mix: `(1 - tanh(forget)) * dest + tanh(gain) * msg`, F32.
 #include "lib/core/activation.cuh"
 
+SEISMIC_PROGRAMMATIC_DEPENDENCY
+
 using element::u64;
 
 extern "C" __global__ void message_gate_mix(SEISMIC_KERNEL_PARAMS) {
+    seismic_dependency_start();
     const u64 index = static_cast<u64>(blockIdx.x) * blockDim.x + threadIdx.x;
     const u64 total = SEISMIC_DIM_M * SEISMIC_DIM_H;
     if (index >= total)
         return;
-    const u64 row = index / SEISMIC_DIM_H;
-    const u64 col = index % SEISMIC_DIM_H;
+    const u64 row = (SEISMIC_DIM_M == 1u) ? 0ull : (index / SEISMIC_DIM_H);
+    const u64 col = (SEISMIC_DIM_M == 1u) ? index : (index % SEISMIC_DIM_H);
     const float *dest = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_DEST));
     const float *msg = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_MSG));
     const float *gain = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_GAIN));

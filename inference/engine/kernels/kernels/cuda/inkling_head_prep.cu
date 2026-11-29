@@ -1,6 +1,8 @@
 // inkling_head_prep: fused Q head_l2_clip, K head_l2_clip (tau=1),
 // V unweighted per-head RMSNorm, and optional R head_l2_clip.
-// One 64-thread block per (head_slot, row) across HQ + HK + HV + HR.
+// One 128-thread block (4 warps) per (head_slot, row_tile_of_4): each warp
+// independently processes one (head_slot, row) with zero shared memory,
+// zero __syncthreads(), and vectorized 4-element loads/stores for W == 128.
 #include "lib/core/activation.cuh"
 #include "lib/core/reduce.cuh"
 
@@ -12,7 +14,6 @@ using element::u8;
 extern "C" __global__ void inkling_head_prep(SEISMIC_KERNEL_PARAMS) {
     using InElem = ELEMENT_OF(SEISMIC_Q);
     using OutElem = ELEMENT_OF(SEISMIC_RESULT_0);
-    __shared__ float partials[32];
 
     const u64 gid = blockIdx.x;
     const u64 HQ = SEISMIC_DIM_HQ;
@@ -101,54 +102,117 @@ extern "C" __global__ void inkling_head_prep(SEISMIC_KERNEL_PARAMS) {
     }
 
     const int *coordinates = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_COORDINATES));
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
 
-    const bool cache_dim = dim <= 256u;
-    float s_reg[4];
+    const bool fast128 = (dim == 128u) && (in_s2 == 1u) && (out_s2 == 1u);
+    const bool cache128 = !fast128 && (dim <= 128u);
+    const u64 c_base = static_cast<u64>(lane) * 4u;
+
+    float s_reg[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     // Static channel scale weights: overlap loads with predecessor tail before PDL wait.
-    if (cache_dim && has_scale) {
+    if (has_scale) {
+        if (fast128) {
+            if (scale_s1 == 1u) {
+                activation::load4_f32_aligned(scale_ptr + scale_base + c_base, s_reg);
+            } else {
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const u64 c = static_cast<u64>(threadIdx.x) + static_cast<u64>(k) * 64u;
-            if (c < dim)
-                s_reg[k] = scale_ptr[scale_base + c * scale_s1];
+                for (int k = 0; k < 4; ++k)
+                    s_reg[k] = scale_ptr[scale_base + (c_base + static_cast<u64>(k)) * scale_s1];
+            }
+        } else if (cache128) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const u64 c = static_cast<u64>(lane) + static_cast<u64>(k) * 32u;
+                if (c < dim)
+                    s_reg[k] = scale_ptr[scale_base + c * scale_s1];
+            }
         }
     }
+
     seismic_dependency_start();
 
-    for (u64 row = blockIdx.y; row < SEISMIC_DIM_M; row += gridDim.y) {
+    const u64 row_stride = static_cast<u64>(gridDim.y) * 4u;
+    for (u64 row = static_cast<u64>(blockIdx.y) * 4u + static_cast<u64>(warp);
+         row < SEISMIC_DIM_M; row += row_stride) {
         const u64 in_base = row * in_s0 + head * in_s1;
         const auto result = out_base.offset(row * out_s0 + head * out_s1);
 
+        if (fast128) {
+            float v_reg[4];
+            element::span<InElem, 4, false>(in_ptr, in_base + c_base, v_reg);
+            if (is_v) {
+                float sq = 0.0f;
+                sq = seismic_fma_rn(v_reg[0], v_reg[0], sq);
+                sq = seismic_fma_rn(v_reg[1], v_reg[1], sq);
+                sq = seismic_fma_rn(v_reg[2], v_reg[2], sq);
+                sq = seismic_fma_rn(v_reg[3], v_reg[3], sq);
+                const float total_sq = seismic_warp_sum_f32(sq);
+                const float inv = rsqrtf(total_sq * (1.0f / 128.0f) + eps);
+                v_reg[0] *= inv;
+                v_reg[1] *= inv;
+                v_reg[2] *= inv;
+                v_reg[3] *= inv;
+                activation::put4_aligned(result, c_base, v_reg);
+            } else {
+                float tau = 1.0f;
+                if (use_tau) {
+                    const float pos = (float)coordinates[row * SEISMIC_COORDINATES_STRIDE_0];
+                    const float ratio = (pos + 1.0f) / log_floor;
+                    tau = 1.0f + log_alpha * logf(fmaxf(1.0f, ratio));
+                }
+                if (has_scale) {
+                    v_reg[0] *= s_reg[0];
+                    v_reg[1] *= s_reg[1];
+                    v_reg[2] *= s_reg[2];
+                    v_reg[3] *= s_reg[3];
+                }
+                float sq = 0.0f;
+                sq = seismic_fma_rn(v_reg[0], v_reg[0], sq);
+                sq = seismic_fma_rn(v_reg[1], v_reg[1], sq);
+                sq = seismic_fma_rn(v_reg[2], v_reg[2], sq);
+                sq = seismic_fma_rn(v_reg[3], v_reg[3], sq);
+                const float total_sq = seismic_warp_sum_f32(sq);
+                const float factor = fminf(1.0f, threshold / (sqrtf(total_sq) + eps)) * tau;
+                v_reg[0] *= factor;
+                v_reg[1] *= factor;
+                v_reg[2] *= factor;
+                v_reg[3] *= factor;
+                activation::put4_aligned(result, c_base, v_reg);
+            }
+            continue;
+        }
+
         if (is_v) {
-            if (cache_dim) {
+            if (cache128) {
                 float v_reg[4];
                 float sq = 0.0f;
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    const u64 c = static_cast<u64>(threadIdx.x) + static_cast<u64>(k) * 64u;
+                    const u64 c = static_cast<u64>(lane) + static_cast<u64>(k) * 32u;
                     if (c < dim) {
                         const float val = element::at<InElem>(in_ptr, in_base + c * in_s2);
                         v_reg[k] = val;
                         sq = seismic_fma_rn(val, val, sq);
                     }
                 }
-                const float total_sq = reduce::group_sum(sq, partials);
+                const float total_sq = seismic_warp_sum_f32(sq);
                 const float inv = rsqrtf(total_sq / static_cast<float>(dim) + eps);
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    const u64 c = static_cast<u64>(threadIdx.x) + static_cast<u64>(k) * 64u;
+                    const u64 c = static_cast<u64>(lane) + static_cast<u64>(k) * 32u;
                     if (c < dim)
                         result.put(c * out_s2, v_reg[k] * inv);
                 }
             } else {
                 float sq = 0.0f;
-                for (u64 c = threadIdx.x; c < dim; c += blockDim.x) {
+                for (u64 c = lane; c < dim; c += 32u) {
                     const float val = element::at<InElem>(in_ptr, in_base + c * in_s2);
                     sq = seismic_fma_rn(val, val, sq);
                 }
-                const float total_sq = reduce::group_sum(sq, partials);
+                const float total_sq = seismic_warp_sum_f32(sq);
                 const float inv = rsqrtf(total_sq / static_cast<float>(dim) + eps);
-                for (u64 c = threadIdx.x; c < dim; c += blockDim.x) {
+                for (u64 c = lane; c < dim; c += 32u) {
                     const float val = element::at<InElem>(in_ptr, in_base + c * in_s2);
                     result.put(c * out_s2, val * inv);
                 }
@@ -160,13 +224,12 @@ extern "C" __global__ void inkling_head_prep(SEISMIC_KERNEL_PARAMS) {
                 const float ratio = (pos + 1.0f) / log_floor;
                 tau = 1.0f + log_alpha * logf(fmaxf(1.0f, ratio));
             }
-
-            if (cache_dim) {
+            if (cache128) {
                 float v_reg[4];
                 float sq = 0.0f;
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    const u64 c = static_cast<u64>(threadIdx.x) + static_cast<u64>(k) * 64u;
+                    const u64 c = static_cast<u64>(lane) + static_cast<u64>(k) * 32u;
                     if (c < dim) {
                         float val = element::at<InElem>(in_ptr, in_base + c * in_s2);
                         if (has_scale)
@@ -175,27 +238,25 @@ extern "C" __global__ void inkling_head_prep(SEISMIC_KERNEL_PARAMS) {
                         sq = seismic_fma_rn(val, val, sq);
                     }
                 }
-                const float total_sq = reduce::group_sum(sq, partials);
-                const float clip = fminf(1.0f, threshold / (sqrtf(total_sq) + eps));
-                const float factor = clip * tau;
+                const float total_sq = seismic_warp_sum_f32(sq);
+                const float factor = fminf(1.0f, threshold / (sqrtf(total_sq) + eps)) * tau;
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    const u64 c = static_cast<u64>(threadIdx.x) + static_cast<u64>(k) * 64u;
+                    const u64 c = static_cast<u64>(lane) + static_cast<u64>(k) * 32u;
                     if (c < dim)
                         result.put(c * out_s2, v_reg[k] * factor);
                 }
             } else {
                 float sq = 0.0f;
-                for (u64 c = threadIdx.x; c < dim; c += blockDim.x) {
+                for (u64 c = lane; c < dim; c += 32u) {
                     float val = element::at<InElem>(in_ptr, in_base + c * in_s2);
                     if (has_scale)
                         val *= scale_ptr[scale_base + c * scale_s1];
                     sq = seismic_fma_rn(val, val, sq);
                 }
-                const float total_sq = reduce::group_sum(sq, partials);
-                const float clip = fminf(1.0f, threshold / (sqrtf(total_sq) + eps));
-                const float factor = clip * tau;
-                for (u64 c = threadIdx.x; c < dim; c += blockDim.x) {
+                const float total_sq = seismic_warp_sum_f32(sq);
+                const float factor = fminf(1.0f, threshold / (sqrtf(total_sq) + eps)) * tau;
+                for (u64 c = lane; c < dim; c += 32u) {
                     float val = element::at<InElem>(in_ptr, in_base + c * in_s2);
                     if (has_scale)
                         val *= scale_ptr[scale_base + c * scale_s1];
