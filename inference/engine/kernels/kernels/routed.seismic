@@ -864,7 +864,7 @@ native routed_route_shared for vulkan from "vulkan/routed_route_shared.comp":
     project dense segmented (router, shared_router, (shared_gate, shared_up)) rows rms publishes (result 0) ordered (router, shared_router)
     scratch logits bytes (M * (E + 1) * 4)
     launch routed_route_select:
-        threadgroups (1, 1, 1)
+        threadgroups (ceil_div(M, 8), 1, 1)
         threads_per_threadgroup (256, 1, 1)
 
 
