@@ -886,8 +886,19 @@ impl Memory {
             }
         };
         for candidate in &pool.passable {
-            let heap = budgets[candidate.heap as usize];
-            let room = heap.budget.saturating_sub(heap.usage);
+            let heap_index = candidate.heap as usize;
+            let heap = budgets[heap_index];
+            let room = if self.layout.heaps[heap_index].device_local {
+                heap.budget.saturating_sub(heap.usage)
+            } else {
+                let tracked = self.heap_blocks[heap_index].load(Ordering::SeqCst);
+                non_device_local_block_room(
+                    self.layout.heaps[heap_index].bytes,
+                    heap.budget,
+                    heap.usage,
+                    tracked,
+                )
+            };
             if least > room {
                 continue;
             }
@@ -908,13 +919,14 @@ impl Memory {
         create_block(self, device, pool.last, dedicated, shader_addressable, holding)
     }
 
-    /// Live headroom for additional dedicated pool blocks on a discrete
-    /// device's non-device-local (GTT) heap, keeping command-submission
-    /// headroom free. `None` for device-local heaps or unified devices whose
-    /// heaps are all in `device_heaps`.
+    /// Live headroom for additional dedicated pool blocks on any
+    /// non-device-local (GTT / Windows shared) heap — on both discrete and
+    /// integrated devices — keeping command-submission headroom free so pool
+    /// slabs never exhaust the shared heap required by `vkQueueSubmit2` (#322).
+    /// `None` for device-local heaps.
     fn non_device_local_block_room(&self, heap: u32) -> Option<u64> {
         let heap_index = heap as usize;
-        if self.device_heaps.contains(&heap) || self.layout.heaps[heap_index].device_local {
+        if self.layout.heaps[heap_index].device_local {
             return None;
         }
         let budgets = crate::device::heap_budgets(&self.instance, self.physical);

@@ -343,12 +343,18 @@ impl BankTier {
     }
 
     /// The contract of the tier where shared ranges lie in the device's
-    /// memory or not (`unified`): a bank the host writes in place is `Shared`,
-    /// one across a link `DeviceOnly`; a host tier is `Shared`.
+    /// memory or not (`unified`): a bank the host writes in place and the
+    /// device reads is `Upload` (so unified devices with a large device-local
+    /// host-visible heap and a smaller host-cached shared heap, such as Strix
+    /// Halo on Windows with a BIOS VGM carve-out, place the bank in the
+    /// device-local heap first instead of exhausting the shared heap), one
+    /// across a link `DeviceOnly`; a host tier is `Shared` (host-read by CPU
+    /// sites).
     pub const fn contract_where(self, unified: bool) -> seismic::Contract {
         match (self, unified) {
             (Self::Bank, false) => seismic::Contract::DeviceOnly,
-            (Self::Bank, true) | (Self::Host, _) => seismic::Contract::Shared,
+            (Self::Bank, true) => seismic::Contract::Upload,
+            (Self::Host, _) => seismic::Contract::Shared,
         }
     }
 
@@ -473,6 +479,7 @@ impl BankAllocation {
                 match (*tier, host.contract(*tier)) {
                     (BankTier::Host, _) => ClaimDemand { host: bytes, ..ClaimDemand::default() },
                     (_, seismic::Contract::DeviceOnly) => ClaimDemand { device: bytes, ..ClaimDemand::default() },
+                    (_, seismic::Contract::Upload) => ClaimDemand { upload: bytes, ..ClaimDemand::default() },
                     _ => ClaimDemand { shared: bytes, ..ClaimDemand::default() },
                 }
             }

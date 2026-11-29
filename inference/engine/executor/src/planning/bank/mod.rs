@@ -1466,6 +1466,7 @@ impl ExpertBankPlan {
         }
         let lent = match self.host().contract(BankTier::Bank) {
             seismic::Contract::DeviceOnly => &mut demand.device,
+            seismic::Contract::Upload => &mut demand.upload,
             _ => &mut demand.shared,
         };
         *lent = lent.checked_sub(records - pooled).ok_or("a bank holds less than its banked records charge")?;

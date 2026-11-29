@@ -139,6 +139,7 @@ impl ExpertBank {
                 BankAllocation::Device { element, extents } => held(seismic::Contract::DeviceOnly, Tensor::zeros(charges, *element, extents)),
                 BankAllocation::Lent { tier, element, extents, .. } => match plan.host().contract(*tier) {
                     seismic::Contract::DeviceOnly => held(seismic::Contract::DeviceOnly, Tensor::zeros(charges, *element, extents)),
+                    seismic::Contract::Upload => held(seismic::Contract::Upload, Tensor::upload(charges, *element, extents)),
                     contract => held(contract, Tensor::shared(charges, *element, extents)),
                 },
                 BankAllocation::Records { .. } => Ok((allocation.clone(), None)),
