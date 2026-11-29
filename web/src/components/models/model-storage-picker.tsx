@@ -28,7 +28,8 @@ export function ModelStorageInline({ freeDiskBytes }: { freeDiskBytes: number | 
   const saving = useAtomValue(client.Configuration.SetModelStorage)
   const [open, setOpen] = useState(false)
   const [choosing, setChoosing] = useState(false)
-  const container = useRef<HTMLDivElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const menu = useRef<HTMLDivElement>(null)
   const native = useNativeOpenPath()
 
   const current = Result.isSuccess(settings) ? settings.value : null
@@ -42,17 +43,25 @@ export function ModelStorageInline({ freeDiskBytes }: { freeDiskBytes: number | 
 
   useEffect(() => {
     if (!open) return
-    const onPointerDown = (event: MouseEvent) => {
-      if (container.current && !container.current.contains(event.target as Node)) setOpen(false)
+    const onPointerDown = (event: Event) => {
+      const target = event.target as Node | null
+      if (!target) return
+      if (trigger.current?.contains(target) || menu.current?.contains(target)) return
+      setOpen(false)
     }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false)
+      if (event.key !== "Escape") return
+      event.preventDefault()
+      event.stopPropagation()
+      setOpen(false)
     }
-    document.addEventListener("mousedown", onPointerDown)
-    document.addEventListener("keydown", onKeyDown)
+    document.addEventListener("pointerdown", onPointerDown, true)
+    document.addEventListener("mousedown", onPointerDown, true)
+    document.addEventListener("keydown", onKeyDown, true)
     return () => {
-      document.removeEventListener("mousedown", onPointerDown)
-      document.removeEventListener("keydown", onKeyDown)
+      document.removeEventListener("pointerdown", onPointerDown, true)
+      document.removeEventListener("mousedown", onPointerDown, true)
+      document.removeEventListener("keydown", onKeyDown, true)
     }
   }, [open])
 
@@ -61,20 +70,25 @@ export function ModelStorageInline({ freeDiskBytes }: { freeDiskBytes: number | 
     save({ path: next })
   }
 
-  const chooseFolder = choosePath(
+  const openFolderChooser = choosePath(
     native,
     { title: "Choose a folder for downloaded models", defaultPath: current ? Option.some(current.path) : Option.none() },
     path => applyPath(Option.some(path)),
-    () => { setOpen(false); setChoosing(true) },
+    () => setChoosing(true),
   )
+
+  const chooseFolder = () => {
+    setOpen(false)
+    openFolderChooser()
+  }
 
   if (!current) return null
 
-  return <div ref={container} className="relative min-w-0">
+  return <div className="relative inline-flex max-w-full flex-col items-start">
     <FolderPicker open={choosing} onOpenChange={setChoosing} initialPath={Option.some(current.path)}
       title="Choose a folder for downloaded models" description="Folders on the computer running Magnitude." confirmLabel="Use this folder"
       onChoose={path => applyPath(Option.some(path))} />
-    <button type="button" disabled={busy} aria-expanded={open} aria-haspopup="menu" onClick={() => setOpen(value => !value)}
+    <button ref={trigger} type="button" disabled={busy} aria-expanded={open} aria-haspopup="menu" onClick={() => setOpen(value => !value)}
       title={`Download location: ${current.path}`}
       className="group inline-flex max-w-full items-center gap-1.5 text-left text-xs text-slate-500 transition-colors hover:text-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 disabled:opacity-60 dark:text-slate-400 dark:hover:text-slate-200">
       {busy
@@ -85,7 +99,7 @@ export function ModelStorageInline({ freeDiskBytes }: { freeDiskBytes: number | 
       {!busy && <CaretDownIcon aria-hidden="true" className={cn("size-3 shrink-0 text-slate-400 transition-transform group-hover:text-slate-600 dark:group-hover:text-slate-300", open && "rotate-180")} />}
     </button>
     {errorText && <p role="alert" className="mt-1 max-w-md truncate text-[11px] text-red-600 dark:text-red-400" title={errorText}>{errorText}</p>}
-    {open && <div role="menu" className="absolute bottom-full left-0 z-30 mb-2 w-80 max-w-[calc(100vw-3rem)] rounded-xl border border-slate-200 bg-white p-2 shadow-lg dark:border-slate-700 dark:bg-slate-850">
+    {open && <div ref={menu} role="menu" className="absolute bottom-full left-0 z-30 mb-2 w-80 max-w-[calc(100vw-3rem)] rounded-xl border border-slate-200 bg-white p-2 shadow-lg dark:border-slate-700 dark:bg-slate-850">
       <div className="px-2 py-1.5">
         <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-slate-500 dark:text-slate-400">
           <span>Model storage</span>
