@@ -187,6 +187,9 @@ pub struct RowGeometry {
     pub placement: Placement,
     /// Whether the code plane holds grid entries (`RowPlaneContent::Grids`).
     pub grids: bool,
+    /// Whether `mma16` code planes use native SM120 `m16n8k64` B-fragment order
+    /// (`PackedRowLayout::fp4_mma`).
+    pub fp4_mma: bool,
     /// Row addressing of the bound tensor. Zero base is used for unbound geometry.
     pub base: usize,
     pub matrix_rows: usize,
@@ -211,6 +214,7 @@ impl RowGeometry {
             first_group: 0,
             placement: Placement::Rows,
             grids: false,
+            fp4_mma: false,
             base: 0,
             matrix_rows: 0,
             mma16_units: [0; 2],
@@ -234,6 +238,7 @@ impl RowGeometry {
                     }
                 }
                 geometry.group_packets = rows.group() as usize / PACKET;
+                geometry.fp4_mma = rows.fp4_mma;
                 let records = rows.planes.iter().find_map(|plane| match &plane.content {
                     RowPlaneContent::Records {
                         carried,
@@ -491,6 +496,8 @@ struct Mma16Row {
     /// For `Direct` `TileFactors` with `group_packets < 8` (`storage_group < 256`):
     /// `(factors_plane_start, group_bytes, row_groups)`.
     tile_factors: Option<(*const u8, usize, usize)>,
+    /// Whether the code planes use native SM120 `m16n8k64` B-fragment order.
+    fp4_mma: bool,
 }
 
 /// One contiguous code plane of an `mma16` tile (`Mma16Row`).
@@ -530,6 +537,7 @@ impl Mma16Row {
             group_packets: geometry.group_packets,
             planes: [plane(0), plane(1)],
             tile_factors,
+            fp4_mma: geometry.fp4_mma,
         }
     }
 }
@@ -616,7 +624,7 @@ impl Row {
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     fn lanes_whole(&self) -> bool {
-        self.mma16.as_ref().is_some_and(|mma16| !mma16.planes[0].grid)
+        self.mma16.as_ref().is_some_and(|mma16| !mma16.planes[0].grid && !mma16.fp4_mma)
     }
 
     /// Whether sixteen rows are rows 0..16 of one `mma16` tile whose code
@@ -624,7 +632,12 @@ impl Row {
     /// code bytes (`Codes::neon_partners`).
     #[inline(always)]
     fn partners<const R: usize>(rows: &[Row; R]) -> bool {
-        let tile = |row: &Row| row.mma16.as_ref().filter(|mma16| !mma16.planes[0].grid).map(|mma16| (mma16.planes[0].start, mma16.row));
+        let tile = |row: &Row| {
+            row.mma16
+                .as_ref()
+                .filter(|mma16| !mma16.planes[0].grid && !mma16.fp4_mma)
+                .map(|mma16| (mma16.planes[0].start, mma16.row))
+        };
         R == 16
             && tile(&rows[0]).is_some_and(|(start, row)| {
                 row == 0 && (1..R).all(|r| tile(&rows[r]) == Some((start, r)))
@@ -953,6 +966,8 @@ struct Lanes {
     half: usize,
     /// Whether the row is its pair's second (`g + 8`).
     upper: bool,
+    /// Whether the `mma16` code plane uses native SM120 `m16n8k64` order.
+    fp4_mma: bool,
 }
 
 impl Lanes {
@@ -1059,6 +1074,7 @@ impl<'a> At<'a> {
             unit: plane.unit,
             half,
             upper: mma16.row >= 8,
+            fp4_mma: mma16.fp4_mma,
         };
         [lanes(low), lanes(high)]
     }
@@ -1558,8 +1574,20 @@ const fn lane_slot(k: usize) -> (usize, usize) {
 /// codes plane, in element order.
 #[inline(always)]
 unsafe fn lane_codes(lanes: Lanes, bits: usize) -> [u8; PACKET] {
-    let mask = ((1u16 << bits) - 1) as u8;
     let mut codes = [0u8; PACKET];
+    if lanes.fp4_mma {
+        debug_assert_eq!(bits, 4);
+        for t in 0..4 {
+            let ptr = unsafe { lanes.lane(t).add(lanes.upper as usize * 4) };
+            for j in 0..4 {
+                let byte = unsafe { *ptr.add(j) };
+                codes[8 * t + 2 * j] = byte & 0x0F;
+                codes[8 * t + 2 * j + 1] = byte >> 4;
+            }
+        }
+        return codes;
+    }
+    let mask = ((1u16 << bits) - 1) as u8;
     for (c, code) in codes.iter_mut().enumerate() {
         let (step, (t, b)) = (c / 16, lane_slot(c % 16));
         let bit = bits * (2 * b + lanes.upper as usize);
@@ -1691,6 +1719,13 @@ impl<const LOW: u32, const HIGH: u32, I, const LEAST: i32, const GREATEST: i32>
         };
         if at.in_lanes() {
             let [low, high] = at.lanes_and_high();
+            if low.fp4_mma {
+                let raw = unsafe { lane_codes(low, LOW as usize) };
+                return unsafe {
+                    use std::arch::aarch64::*;
+                    [vld1q_s8(raw.as_ptr().cast()), vld1q_s8(raw.as_ptr().add(16).cast())]
+                };
+            }
             let codes = unsafe { packed_neon::lane_codes::<LOW>(low) };
             return match HIGH {
                 0 => codes,
@@ -1731,6 +1766,10 @@ impl<const LOW: u32, const HIGH: u32, I, const LEAST: i32, const GREATEST: i32>
         };
         if at.in_lanes() {
             let [low, high] = at.lanes_and_high();
+            if low.fp4_mma {
+                let raw = unsafe { lane_codes(low, LOW as usize) };
+                return unsafe { std::arch::x86_64::_mm256_loadu_si256(raw.as_ptr().cast()) };
+            }
             let codes = unsafe { packed_x86::lane_codes::<LOW>(low) };
             return match HIGH {
                 0 => codes,
@@ -1763,7 +1802,7 @@ impl<const LOW: u32, const HIGH: u32, I, const LEAST: i32, const GREATEST: i32>
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     unsafe fn raw_neon_pair(at: At) -> [[std::arch::aarch64::int8x16_t; 2]; 2] {
-        if !at.in_lanes() || LOW != 4 {
+        if !at.in_lanes() || LOW != 4 || at.row.mma16.is_some_and(|m| m.fp4_mma) {
             return unsafe { [Self::raw_neon(at), Self::raw_neon(at.packet(at.packet + 1))] };
         }
         let [low, high] = at.lanes_and_high();
@@ -1784,7 +1823,7 @@ impl<const LOW: u32, const HIGH: u32, I, const LEAST: i32, const GREATEST: i32>
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     unsafe fn raw_x86_pair(at: At) -> [std::arch::x86_64::__m256i; 2] {
-        if !at.in_lanes() || (LOW != 4 && LOW != 2) {
+        if !at.in_lanes() || (LOW != 4 && LOW != 2) || at.row.mma16.is_some_and(|m| m.fp4_mma) {
             return unsafe { [Self::raw_x86(at), Self::raw_x86(at.packet(at.packet + 1))] };
         }
         let [low, high] = at.lanes_and_high();
@@ -1809,7 +1848,7 @@ impl<const LOW: u32, const HIGH: u32, I, const LEAST: i32, const GREATEST: i32>
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     unsafe fn raw_neon_partners(g: At, partner: At) -> [[[std::arch::aarch64::int8x16_t; 2]; 2]; 2] {
-        if !g.in_lanes() || LOW != 4 {
+        if !g.in_lanes() || LOW != 4 || g.row.mma16.is_some_and(|m| m.fp4_mma) {
             return unsafe { [Self::raw_neon_pair(g), Self::raw_neon_pair(partner)] };
         }
         let [low, high] = g.lanes_and_high();
@@ -1839,7 +1878,7 @@ impl<const LOW: u32, const HIGH: u32, I, const LEAST: i32, const GREATEST: i32>
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     unsafe fn raw_x86_partners(g: At, partner: At) -> [[std::arch::x86_64::__m256i; 2]; 2] {
-        if !g.in_lanes() || (LOW != 4 && LOW != 2) {
+        if !g.in_lanes() || (LOW != 4 && LOW != 2) || g.row.mma16.is_some_and(|m| m.fp4_mma) {
             return unsafe { [Self::raw_x86_pair(g), Self::raw_x86_pair(partner)] };
         }
         let [low, high] = g.lanes_and_high();

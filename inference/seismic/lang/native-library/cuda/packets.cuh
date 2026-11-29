@@ -1860,7 +1860,20 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
         return K::unpack_block(*this, sb, tile, superblock, lane);
     }
     __device__ __forceinline__ Raw fetch_rows(u64 a, u64 b, u64 kblock, u32 t) const {
-        return P::fetch_rows(*this, a, b, kblock, t);
+        if constexpr (NVFP4_OPERANDS) {
+            const Raw x = fetch(a / 16, kblock, row_lane(a, t));
+            const Raw y = fetch(b / 16, kblock, row_lane(b, t));
+            const u32 ua = row_half(a), ub = row_half(b);
+            Raw raw;
+            raw.low.x = ua ? x.low.y : x.low.x;
+            raw.low.y = ub ? y.low.y : y.low.x;
+            raw.low.z = ua ? x.low.w : x.low.z;
+            raw.low.w = ub ? y.low.w : y.low.z;
+            raw.high = 0;
+            return raw;
+        } else {
+            return P::fetch_rows(*this, a, b, kblock, t);
+        }
     }
     __device__ __forceinline__ Block block_rows(u64 a, u64 b, u64 superblock) const {
         return K::block_rows(*this, a, b, superblock);
@@ -1899,7 +1912,53 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
     __device__ __forceinline__ const u8 *chunk_source(u64 tile, u64 kblock, u32 chunk) const {
         return P::chunk_source(*this, tile, kblock, chunk);
     }
-    __device__ __forceinline__ Raw from_shared(const u8 *staged, u32 lane) const { return P::from_shared(staged, lane); }
+    __device__ __forceinline__ Raw from_shared(const u8 *staged, u32 lane) const {
+        if constexpr (NVFP4_OPERANDS) {
+            // Non-SM120 W4A16 prefill fallback: unpack native m16n8k64 SMEM
+            // chunks into m16n8k16 A-fragment slot order.
+            const u32 g = lane / 4, t = lane % 4;
+            u32 words[4];
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const u32 half = (u32)(s / 2), sub = (u32)(s % 2);
+                const u32 lo_g = staged[(4 * g + 2 * sub + 0) * 16 + (2 * half + 0) * 4 + t];
+                const u32 lo_g8 = staged[(4 * g + 2 * sub + 0) * 16 + (2 * half + 1) * 4 + t];
+                const u32 hi_g = staged[(4 * g + 2 * sub + 1) * 16 + (2 * half + 0) * 4 + t];
+                const u32 hi_g8 = staged[(4 * g + 2 * sub + 1) * 16 + (2 * half + 1) * 4 + t];
+                words[s] = (lo_g & 0xFu) | ((lo_g8 & 0xFu) << 4) | ((hi_g & 0xFu) << 8) | ((hi_g8 & 0xFu) << 12) |
+                           ((lo_g >> 4) << 16) | ((lo_g8 >> 4) << 20) | ((hi_g >> 4) << 24) | ((hi_g8 >> 4) << 28);
+            }
+            Raw raw;
+            raw.low = make_uint4(words[0], words[1], words[2], words[3]);
+            raw.high = 0;
+            return raw;
+        } else {
+            return P::from_shared(staged, lane);
+        }
+    }
+    // Decode one 16-col step (`half` in 0..1, `local` in 0..1) of a native
+    // m16n8k64 NVFP4 lane chunk for m16n8k16 GEMV: pairs nibbles (i, i+4)
+    // of row g (`wg`) and row g+8 (`wg8`) directly into 16-bit operands
+    // without warp shuffles.
+    template <class O>
+    __device__ __forceinline__ void decode_fp4_gemv(const Raw &raw, int half, int local, u32 (&a)[4]) const {
+        static_assert(NVFP4_OPERANDS && P::BITS == 4, "FP4 GEMV decode is for NVFP4 W4A4 weights");
+        constexpr int P_SHIFT = O::MANTISSA - 1;
+        constexpr u32 MAGNITUDE = (7u << P_SHIFT) * 0x00010001u;
+        const u32 wg = half == 0 ? raw.low.x : raw.low.z;
+        const u32 wg8 = half == 0 ? raw.low.y : raw.low.w;
+        auto pair = [&](u32 word, int i) -> u32 {
+            const u32 magnitude =
+                (P_SHIFT >= 4 * i ? word << (P_SHIFT - 4 * i) : word >> (4 * i - P_SHIFT)) & MAGNITUDE;
+            const u32 sign = (word << (12 - 4 * i)) & 0x80008000u;
+            return O::scale(magnitude | sign, O::BIAS_POWER * 0x00010001u);
+        };
+        const int i0 = 2 * local;
+        a[0] = pair(wg, i0);
+        a[1] = pair(wg8, i0);
+        a[2] = pair(wg, i0 + 1);
+        a[3] = pair(wg8, i0 + 1);
+    }
     // The decoder with its tiles renumbered from `tile`: the start of tile
     // `tile` becomes its start of tile 0, so a code chunk or coefficient word
     // of tile 0 of the result, at any row within it, is that of tile `tile`.
@@ -1909,48 +1968,26 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
         return at;
     }
     // FP4 tensor operations over NVFP4 weights: the B fragments `b[h]` of a
-    // staged k-block's 8-row halves h of a tile (column g = lane / 4 of the
-    // half, register r values 8t .. 8t + 7 of 32r .. 32r + 31 for t = lane %
-    // 4: half t % 2 of k16 step s = 2r + t / 2, whose byte tt is lane (g, tt)'s
-    // step-s word's nibbles 2 (t % 2) + h and 2 (t % 2) + h + 4) and their
-    // UE4M3 scale words `sb[h]` (column g's four, the k-block's word of the
-    // row's staged record), from one load of each staged word the lane reads:
-    // `chunk` the tile's staged chunks (`from_shared`'s), `records` the staged
-    // records, RECORD bytes a row, of its rows from row0.
+    // staged k-block's 8-row halves h of a tile (`PackedRowLayout::fp4_mma`:
+    // lane = 4g + t holds `[b[0][0], b[1][0], b[0][1], b[1][1]]` contiguously
+    // in its 16-byte chunk) and their UE4M3 scale words `sb[h]` (column g's
+    // four, the k-block's word of the row's staged record): `chunk` the tile's
+    // staged chunks (`from_shared`'s), `records` the staged records, RECORD
+    // bytes a row, of its rows from row0.
     template <int RECORD>
     __device__ static __forceinline__ void fp4_fragments(const u8 *chunk, const u8 *records, u32 row0, u64 kblock,
                                                          u32 lane, u32 (&b)[2][2], u32 (&sb)[2]) {
         static_assert(NVFP4_OPERANDS && P::BITS == 4 && P::CHUNK_BYTES == 16 && SUPER_WORDS == 4,
                       "FP4 fragments are NVFP4 weights' 4-bit codes under a UE4M3 scale word a k-block");
-        const u32 g = lane / 4, t = lane % 4;
-        // One bank-conflict-free 128-bit load per lane (lane = g * 4 + t owns
-        // its 16-byte chunk across the four k16 steps), then a 4-lane quad
-        // butterfly gathers all four chunks of step 2*r + t/2 and __byte_perm
-        // + SWAR nibble packing forms both 8-row halves simultaneously.
+        const u32 g = lane / 4;
+        // Native SM120 m16n8k64 B-fragment order (`PackedRowLayout::fp4_mma`):
+        // one bank-conflict-free 128-bit load per lane, zero warp shuffles,
+        // zero __byte_perm, zero SWAR repacking.
         const uint4 v = *reinterpret_cast<const uint4 *>(chunk + lane * 16);
-        const u32 sel = (t & 1u) ? 0x7351u : 0x6240u;
-#pragma unroll
-        for (int r = 0; r < 2; ++r) {
-            const u32 s0 = r == 0 ? v.x : v.z;
-            const u32 s1 = r == 0 ? v.y : v.w;
-            const u32 mine = (t & 2u) ? s1 : s0;
-            const u32 give = (t & 2u) ? s0 : s1;
-            const u32 peer = __shfl_xor_sync(0xffffffffu, give, 2);
-            const u32 e0 = (t & 2u) ? peer : mine;
-            const u32 e2 = (t & 2u) ? mine : peer;
-            const u32 o0 = __shfl_xor_sync(0xffffffffu, e0, 1);
-            const u32 o2 = __shfl_xor_sync(0xffffffffu, e2, 1);
-            const u32 w0 = (t & 1u) ? o0 : e0;
-            const u32 w1 = (t & 1u) ? e0 : o0;
-            const u32 w2 = (t & 1u) ? o2 : e2;
-            const u32 w3 = (t & 1u) ? e2 : o2;
-            const u32 u01 = __byte_perm(w0, w1, sel);
-            const u32 u23 = __byte_perm(w2, w3, sel);
-            const u32 lo = __byte_perm(u01, u23, 0x5410u);
-            const u32 hi = __byte_perm(u01, u23, 0x7632u);
-            b[0][r] = (lo & 0x0F0F0F0Fu) | ((hi << 4) & 0xF0F0F0F0u);
-            b[1][r] = ((lo >> 4) & 0x0F0F0F0Fu) | (hi & 0xF0F0F0F0u);
-        }
+        b[0][0] = v.x;
+        b[1][0] = v.y;
+        b[0][1] = v.z;
+        b[1][1] = v.w;
 #pragma unroll
         for (int h = 0; h < 2; ++h)
             sb[h] = *reinterpret_cast<const u32 *>(records + (row0 + h * 8 + g) * RECORD + (kblock % 4) * 4);
@@ -3793,7 +3830,29 @@ template <class... Ws> __device__ __forceinline__ void stage_points() {
 template <class W> __device__ __forceinline__ void row_values16(const W &w, u64 row, u64 kb, u32 t, float (&v)[16]) {
     const u32 local = (u32)(row % 16);
     const u32 upper = local / 8;
-    const typename W::Raw raw = w.fetch(row / 16, kb, 4 * (local % 8) + t);
+    const u32 g = local % 8;
+    if constexpr (nvfp4_operands<W>::value) {
+        const u64 tile = row / 16;
+        const u32 offsets[4] = {2 * t, 2 * t + 1, 2 * t + 8, 2 * t + 9};
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const u32 half = (u32)(s / 2), sub = (u32)(s % 2);
+            const u32 lo = *w.low.chunk(w.base, w.stride, tile,
+                                        kb * 512 + (4 * g + 2 * sub + 0) * 16 + (2 * half + upper) * 4 + t);
+            const u32 hi = *w.low.chunk(w.base, w.stride, tile,
+                                        kb * 512 + (4 * g + 2 * sub + 1) * 16 + (2 * half + upper) * 4 + t);
+            const u32 codes[4] = {lo & 0xFu, lo >> 4, hi & 0xFu, hi >> 4};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float scale;
+                float bias;
+                w.coefficient(row, kb, (int)((16 * s + offsets[j]) / W::GROUP), scale, bias);
+                v[4 * s + j] = W::apply(codes[j], scale, bias);
+            }
+        }
+        return;
+    }
+    const typename W::Raw raw = w.fetch(row / 16, kb, 4 * g + t);
     const u32 slots[4] = {upper, upper + 4, upper + 2, upper + 6};
     const u32 offsets[4] = {2 * t, 2 * t + 1, 2 * t + 8, 2 * t + 9};
 #pragma unroll
@@ -3855,11 +3914,25 @@ __device__ __forceinline__ void row_packet8(const W &w, u64 row, u64 rows, u64 p
         }
         const u64 kb = packet / 2;
         const int half = (int)(packet & 1u);
-        const u32 t = u >> 1;
-        const u32 par = u & 1u;
         const u32 local = (u32)(row % 16);
         const u32 upper = local / 8;
-        const typename W::Raw raw = w.fetch(row / 16, kb, 4 * (local % 8) + t);
+        const u32 g = local % 8;
+        if constexpr (nvfp4_operands<W>::value) {
+            const u64 tile = row / 16;
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const u32 byte = *w.low.chunk(w.base, w.stride, tile,
+                                              kb * 512 + (4 * g + (u32)s) * 16 + (2 * (u32)half + upper) * 4 + (u >> 1));
+                const u32 code = (u & 1u) ? (byte >> 4) : (byte & 0xFu);
+                float sc, bi;
+                w.coefficient(row, kb, (int)((32 * half + 8 * s + (int)u) / W::GROUP), sc, bi);
+                out[s] = W::apply(code, sc, bi);
+            }
+            return;
+        }
+        const u32 t = u >> 1;
+        const u32 par = u & 1u;
+        const typename W::Raw raw = w.fetch(row / 16, kb, 4 * g + t);
         const u32 slot0 = upper + 4 * par;
         const u32 slot8 = upper + 2 + 4 * par;
         const u32 off0 = 2 * t + par;

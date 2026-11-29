@@ -700,6 +700,35 @@ __device__ __forceinline__ void gemv_accumulate(float (&acc)[NB][4], const typen
     if constexpr (direct_operand_scale<W>()) {
         static_assert(W::GROUPS == 4 && W::GROUP == 16 && !W::BIAS,
                       "direct operand scale expects 4 unbiased group-16 scales");
+        if constexpr (packets::nvfp4_operands<W>::value) {
+            const u32 t = (threadIdx.x % 32) % 4;
+            const u32 sel = (t & 2u) ? 0x3232u : 0x1010u;
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const u32 scales_low = W::template staged_scale_pair<Op>(block.words[0], (u64)q, half);
+                const u32 scales_high = W::template staged_scale_pair<Op>(block.words[1], (u64)q, half);
+                u32 sl, sh;
+                asm("prmt.b32 %0, %1, %1, %2;" : "=r"(sl) : "r"(scales_low), "r"(sel));
+                asm("prmt.b32 %0, %1, %1, %2;" : "=r"(sh) : "r"(scales_high), "r"(sel));
+#pragma unroll
+                for (int local = 0; local < 2; ++local) {
+                    const int step = 2 * half + local;
+                    u32 a[4];
+                    w.template decode_fp4_gemv<Op>(raw, half, local, a);
+                    a[0] = Op::scale(a[0], sl);
+                    a[2] = Op::scale(a[2], sl);
+                    a[1] = Op::scale(a[1], sh);
+                    a[3] = Op::scale(a[3], sh);
+#pragma unroll
+                    for (int nb = 0; nb < NB; ++nb) {
+                        if (nb > 0 && 8u * (u32)nb >= M)
+                            continue;
+                        Op::mma(acc[nb], a, b[nb][step]);
+                    }
+                }
+            }
+            return;
+        }
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
             const u32 scales_low = W::template staged_scale_pair<Op>(block.words[0], (u64)q, half);
@@ -1011,6 +1040,9 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
     constexpr bool PAIR = !Same<WB, NoWeight>::value;
     // Both weights read permuted, or neither: the activations follow one order.
     constexpr bool PERMUTED = GemvPermuted<WA>::value && (!PAIR || GemvPermuted<WB>::value);
+    constexpr bool FP4_MMA = packets::nvfp4_operands<WA>::value || (PAIR && packets::nvfp4_operands<WB>::value);
+    static_assert(!FP4_MMA || (packets::nvfp4_operands<WA>::value && (!PAIR || packets::nvfp4_operands<WB>::value)),
+                  "paired GEMV streams must agree on native FP4 MMA weight layout");
     // The operand sums each stream's biases take, formed once where both
     // take the same.
     constexpr int SUMS_A = bias_group<WA>, SUMS_B = bias_group<WB>;
@@ -1201,14 +1233,29 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
                     continue;
                 const u32 m = 8 * nb + g;
                 const bool feeds = ROW || m < M;
+                if constexpr (FP4_MMA) {
 #pragma unroll
-                for (int s = 0; s < 4; ++s) {
-                    // The B fragment's columns 2t, 2t + 1 and 2t + 8, 2t + 9 of
-                    // step s, or their permuted places (`GemvPermuted`).
-                    const u64 low = PERMUTED ? 16 * t + 4 * s : 16 * s + 2 * t;
-                    const u64 high = PERMUTED ? low + 2 : low + 8;
-                    b[nb][s][0] = feeds ? pro.pair(factors, m, k0 + low) : 0u;
-                    b[nb][s][1] = feeds ? pro.pair(factors, m, k0 + high) : 0u;
+                    for (int half = 0; half < 2; ++half) {
+                        const u64 kbase = k0 + 32 * half + 8 * t;
+                        const u32 p0 = feeds ? pro.pair(factors, m, kbase + 0) : 0u;
+                        const u32 p1 = feeds ? pro.pair(factors, m, kbase + 2) : 0u;
+                        const u32 p2 = feeds ? pro.pair(factors, m, kbase + 4) : 0u;
+                        const u32 p3 = feeds ? pro.pair(factors, m, kbase + 6) : 0u;
+                        asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(b[nb][2 * half + 0][0]) : "r"(p0), "r"(p2));
+                        asm("prmt.b32 %0, %1, %2, 0x7632;" : "=r"(b[nb][2 * half + 0][1]) : "r"(p0), "r"(p2));
+                        asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(b[nb][2 * half + 1][0]) : "r"(p1), "r"(p3));
+                        asm("prmt.b32 %0, %1, %2, 0x7632;" : "=r"(b[nb][2 * half + 1][1]) : "r"(p1), "r"(p3));
+                    }
+                } else {
+#pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        // The B fragment's columns 2t, 2t + 1 and 2t + 8, 2t + 9 of
+                        // step s, or their permuted places (`GemvPermuted`).
+                        const u64 low = PERMUTED ? 16 * t + 4 * s : 16 * s + 2 * t;
+                        const u64 high = PERMUTED ? low + 2 : low + 8;
+                        b[nb][s][0] = feeds ? pro.pair(factors, m, k0 + low) : 0u;
+                        b[nb][s][1] = feeds ? pro.pair(factors, m, k0 + high) : 0u;
+                    }
                 }
             }
             GroupSums<NB, SUMS_A != 0 ? SUMS_A : SUMS_B> sums;

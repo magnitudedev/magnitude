@@ -1758,6 +1758,7 @@ mod internals {
                         "ROW_ALIGNMENT",
                         "TILE_ROWS",
                         "MMA_KBLOCK",
+                        "MMA_FP4",
                         "MMA_LANES",
                         "MMA_STEP",
                         "MMA_STEP_SLOTS",

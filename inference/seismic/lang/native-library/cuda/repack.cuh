@@ -743,8 +743,10 @@ struct Place {
             for (u32 half_step = 0; half_step < 2; ++half_step)
     #pragma unroll
                 for (u32 slot = 0; slot < B::step_slots(); ++slot) {
-                    const u32 row = tile_row + B::fragment_row(lane, slot);
-                    const u32 column = B::step_columns() * half_step + B::fragment_column(lane, slot);
+                    const u32 row =
+                        tile_row + (B::fp4_mma() ? (lane / 4u + 8u * half_step) : B::fragment_row(lane, slot));
+                    const u32 column = B::fp4_mma() ? (8u * (lane % 4u) + slot)
+                                                    : (B::step_columns() * half_step + B::fragment_column(lane, slot));
                     const u32 code = (staged[row * S::UNIT_WORDS + at + column * bits / 32] >> (column * bits % 32)) &
                                      ((1u << bits) - 1u);
                     const u32 bit = (B::step_slots() * half_step + slot) * bits;
@@ -981,6 +983,7 @@ __device__ __forceinline__ void convert_tile(const A &source, u8 *destination,
         __host__ __device__ static constexpr bool packet() { return ELEMENT_HAS(D, _LAYOUT_PACKET); } \
         __host__ __device__ static constexpr bool rows16() { return ELEMENT_HAS(D, _LAYOUT_ROWS16); } \
         __host__ __device__ static constexpr bool mma16() { return ELEMENT_HAS(D, _LAYOUT_MMA16); } \
+        __host__ __device__ static constexpr bool fp4_mma() { return ELEMENT_HAS(D, _MMA_FP4); } \
         __host__ __device__ static constexpr bool grids() { return ELEMENT_HAS(D, _PLANE_GRIDS); } \
         __host__ __device__ static constexpr bool records() { return ELEMENT_HAS(D, _PLANE_RECORDS); } \
         __host__ __device__ static constexpr repack::u32 group() {                                          \
