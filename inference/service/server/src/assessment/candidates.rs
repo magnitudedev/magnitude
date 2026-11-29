@@ -5328,7 +5328,10 @@ fn is_model_wide_refusal(
             | KnownUnsupportedReason::Backend { .. }
             | KnownUnsupportedReason::TiedOutputHead
             | KnownUnsupportedReason::DraftArchitecture { .. } => true,
-            KnownUnsupportedReason::WeightTypes { .. }
+            // A legacy archive layout belongs to the files, not the model; a converted
+            // version of the same model loads.
+            KnownUnsupportedReason::ArtifactLayout { .. }
+            | KnownUnsupportedReason::WeightTypes { .. }
             | KnownUnsupportedReason::KernelDomain { .. }
             | KnownUnsupportedReason::TargetMismatch { .. }
             | KnownUnsupportedReason::Unreadable
