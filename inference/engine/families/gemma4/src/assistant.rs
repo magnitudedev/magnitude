@@ -96,7 +96,7 @@ pub fn inspect_assistant(draft: &Directory, target: &ModelDefinition) -> Result<
     // attend one another does not bear on it.
     let window = window_geometry(&m, MediaRowAttention::Causal)?;
 
-    let mut b = Tensors::new(draft);
+    let mut b = Tensors::new(&m)?;
     let _ = m.vocab_size(decoder.vocabulary)?;
     let table = b.bind("token_embd.weight", &[decoder.vocabulary, width])?;
     let policy = match m.optional_integer("output.cluster_count")? {

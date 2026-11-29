@@ -16,9 +16,9 @@
 
 typedef activation::Act activation_element;
 typedef ELEMENT_OF(SEISMIC_ELEMENT_Y) published;
-constant constexpr bool NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4, packets::W1_OPERANDS_NVFP4,
-    packets::W2_OPERANDS_NVFP4, packets::W3_OPERANDS_NVFP4>::NVFP4;
-typedef projection::operands<NVFP4> Operands;
+constant constexpr int OPERAND_RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE,
+    packets::W2_OPERAND_RECIPE, packets::W3_OPERAND_RECIPE>::RECIPE;
+typedef projection::operands<OPERAND_RECIPE> Operands;
 
 #define PROJECTION_ARGUMENTS                                                            \
     device const uchar *source [[buffer(SEISMIC_BUFFER_SOURCE)]],                       \
@@ -61,7 +61,7 @@ typedef projection::operands<NVFP4> Operands;
     const uint m = uint(SEISMIC_DIM_M), k = uint(SEISMIC_DIM_K);                        \
     const projection::Plain<activation_element, projection::AllRows> raw{source,        \
         SEISMIC_SOURCE_STRIDE_0, SEISMIC_SOURCE_STRIDE_1, k, {}};                       \
-    const projection::Plain<activation_element, projection::AllRows> in = NVFP4         \
+    const projection::Plain<activation_element, projection::AllRows> in = (OPERAND_RECIPE != 0) \
         ? projection::Plain<activation_element, projection::AllRows>{staged, k, 1, k, {}} \
         : raw;                                                                          \
     projection::Weights<packets::W0> w0{{w0_buf, KERNEL_W0_LAYOUT(k), k}};              \
@@ -97,7 +97,7 @@ kernel void project_segments_stage(PROJECTION_ARGUMENTS,
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(maxima);
     PROJECTION_OPERANDS;
-    projection::operands<true>::form<256>(raw, item, staged, k, maxima, thread_index);
+    projection::operands<OPERAND_RECIPE>::form<256>(raw, item, staged, k, maxima, thread_index);
 }
 #endif
 

@@ -103,7 +103,8 @@ fn only_the_architecture_namespace_is_read_strictly() {
 #[test]
 fn every_unbound_tensor_is_named() {
     let header = directory(&[], &["bound.weight", "extra.weight", "rope_freqs.weight"]);
-    let mut tensors = Tensors::new(&header);
+    let m = Metadata::new(&header, "arch");
+    let mut tensors = Tensors::new(&m).unwrap();
     tensors.bind("bound.weight", &[32]).unwrap();
     let error = tensors.finish().unwrap_err();
     assert_eq!(

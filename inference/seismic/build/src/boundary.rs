@@ -55,7 +55,7 @@ pub(crate) const TENSOR_FAMILIES: &[(&str, Visibility)] = &[
     ("_KIND_", Visibility::Surface),
     ("_DECODED_", Visibility::Surface),
     ("_REPRESENTATION", Visibility::Library),
-    ("_OPERANDS_", Visibility::Library),
+    ("_OPERAND_", Visibility::Library),
     ("_LAYOUT_", Visibility::Library),
     ("_PACKET_", Visibility::Library),
     ("_ROW_", Visibility::Library),
@@ -583,7 +583,7 @@ mod tests {
         for suffix in [
             "_REPRESENTATION",
             "_REPRESENTATION_F32",
-            "_OPERANDS_NVFP4",
+            "_OPERAND_RECIPE",
             "_LAYOUT_ROWS16",
             "_PACKET_SIZE",
             "_ROW_STRIDE_BYTES",

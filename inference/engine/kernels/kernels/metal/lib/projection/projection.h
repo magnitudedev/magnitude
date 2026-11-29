@@ -623,12 +623,12 @@ inline SharedNorm<In> shared_norm(In in, threadgroup const float *squares) {
 // (`device_normalize`, one norm group per row): the row's largest magnitude
 // under its inverse, reduced across the threadgroup through `partials`,
 // then the row formed.
-#define PROJECTION_OPERANDS_SHARED(name, NVFP4) threadgroup float name[(NVFP4) ? 16 : 1]
+#define PROJECTION_OPERANDS_SHARED(name, RECIPE) threadgroup float name[((RECIPE) == 1 || (RECIPE) == 2) ? 16 : 1]
 
-template <bool NVFP4>
+template <int RECIPE>
 struct operands;
 template <>
-struct operands<false> {
+struct operands<0> {
     template <typename In>
     static In rows(In in, uint, uint, threadgroup float *, uint, uint, uint) {
         return in;
@@ -648,11 +648,11 @@ struct operands<false> {
         normalize<THREADS, RowOrder<typename In::activation>>(in, item, x, columns, partials, thread_index);
     }
 };
-template <>
-struct operands<true> {
+template <bool FOUR_OVER_SIX_MAE>
+struct nvfp4_operands_impl {
     template <typename In>
-    static Nvfp4Rows<In, RowGlobals> rows(In in, uint m_rows, uint columns, threadgroup float *globals,
-        uint simdgroups, uint sg, uint lane) {
+    static Nvfp4Rows<In, RowGlobals, FOUR_OVER_SIX_MAE> rows(In in, uint m_rows, uint columns,
+        threadgroup float *globals, uint simdgroups, uint sg, uint lane) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint m = sg; m < m_rows; m += simdgroups) {
             uint amax = 0u;
@@ -663,22 +663,22 @@ struct operands<true> {
             }
             amax = simd_max(amax);
             if (lane == 0)
-                globals[m] = packets::nvfp4::global_scale(as_type<float>(amax));
+                globals[m] = packets::nvfp4::global_scale<FOUR_OVER_SIX_MAE>(as_type<float>(amax));
         }
-        return Nvfp4Rows<In, RowGlobals>{in, {globals}};
+        return Nvfp4Rows<In, RowGlobals, FOUR_OVER_SIX_MAE>{in, {globals}};
     }
     // Row 0 of `in` (`columns` values) as one simdgroup forms it alone: its
     // largest magnitude reduced across the simdgroup, without a barrier
     // (the decode down projections, `routed::project_channels`).
     template <typename In>
-    static Nvfp4Rows<In, OneGlobal> lone_row(In in, uint columns, uint lane) {
+    static Nvfp4Rows<In, OneGlobal, FOUR_OVER_SIX_MAE> lone_row(In in, uint columns, uint lane) {
         uint amax = 0u;
         for (uint k = 8u * lane; k < columns; k += 256u) {
             float4 even, odd;
             in.load8(0, k, 0.0f, even, odd);
             amax = packets::magnitude_peak(amax, even, odd);
         }
-        return Nvfp4Rows<In, OneGlobal>{in, {packets::nvfp4::global_scale(as_type<float>(simd_max(amax)))}};
+        return Nvfp4Rows<In, OneGlobal, FOUR_OVER_SIX_MAE>{in, {packets::nvfp4::global_scale<FOUR_OVER_SIX_MAE>(as_type<float>(simd_max(amax)))}};
     }
     template <uint THREADS, typename In>
     static void normalize(thread const In &in, uint item, device uchar *x, uint columns,
@@ -705,7 +705,7 @@ struct operands<true> {
     static void form_in_place(device uchar *row, uint columns, threadgroup float *partials, uint thread_index) {
         const Plain<A, AllRows> in{row, 0, 1, columns, {}};
         const float amax = row_maximum<THREADS>(in, 0, 0.0f, partials, thread_index);
-        const Nvfp4Rows<Plain<A, AllRows>, OneGlobal> formed{in, {packets::nvfp4::global_scale(amax)}};
+        const Nvfp4Rows<Plain<A, AllRows>, OneGlobal, FOUR_OVER_SIX_MAE> formed{in, {packets::nvfp4::global_scale<FOUR_OVER_SIX_MAE>(amax)}};
         device typename A::storage *values = reinterpret_cast<device typename A::storage *>(row);
         for (uint block = 16u * thread_index; block < columns; block += 16u * THREADS) {
             float4 even[2], odd[2];
@@ -717,10 +717,6 @@ struct operands<true> {
     }
 
 private:
-    // Row m's largest magnitude under its norm inverse (NaN wins:
-    // `magnitude_peak`), reduced across the threadgroup through `partials`
-    // (whose previous contents every thread has read: a normalization's
-    // square sums).
     template <uint THREADS, typename In>
     static float row_maximum(thread const In &in, uint m, float inverse, threadgroup float *partials,
         uint thread_index) {
@@ -740,13 +736,65 @@ private:
             amax = metal::max(amax, as_type<uint>(partials[s]));
         return as_type<float>(amax);
     }
-    // Row m under its norm inverse, formed into x.
     template <uint THREADS, typename Order, typename In>
     static void form_row(thread const In &in, uint m, float inverse, device uchar *x, uint columns,
         threadgroup float *partials, uint thread_index) {
         const float amax = row_maximum<THREADS>(in, m, inverse, partials, thread_index);
-        const Nvfp4Rows<In, OneGlobal> formed{in, {packets::nvfp4::global_scale(amax)}};
+        const Nvfp4Rows<In, OneGlobal, FOUR_OVER_SIX_MAE> formed{in, {packets::nvfp4::global_scale<FOUR_OVER_SIX_MAE>(amax)}};
         device_normalize_with<THREADS, Order>(formed, m, 0, inverse, x, columns, thread_index);
+    }
+};
+template <>
+struct operands<1> : nvfp4_operands_impl<false> {};
+template <>
+struct operands<2> : nvfp4_operands_impl<true> {};
+template <>
+struct operands<3> {
+    template <typename In>
+    static Mxfp8Rows<In> rows(In in, uint, uint, threadgroup float *, uint, uint, uint) {
+        return Mxfp8Rows<In>{in};
+    }
+    template <typename In>
+    static Mxfp8Rows<In> lone_row(In in, uint, uint) {
+        return Mxfp8Rows<In>{in};
+    }
+    template <uint THREADS, typename In>
+    static void normalize(thread const In &in, uint item, device uchar *x, uint columns,
+        threadgroup float *partials, uint thread_index) {
+        normalize<THREADS, RowOrder<typename In::activation>>(in, item, x, columns, partials, thread_index);
+    }
+    template <uint THREADS, typename Order, typename In>
+    static void normalize(thread const In &in, uint item, device uchar *x, uint columns,
+        threadgroup float *partials, uint thread_index) {
+        const float inverse = normalization_inverse<THREADS>(in, item, 0, partials, thread_index);
+        const Mxfp8Rows<In> formed{in};
+        device_normalize_with<THREADS, Order>(formed, item, 0, inverse, x, columns, thread_index);
+    }
+    template <uint THREADS, typename In>
+    static void form(thread const In &in, uint m, device uchar *x, uint columns, threadgroup float *,
+        uint thread_index) {
+        const Mxfp8Rows<In> formed{in};
+        device_normalize_with<THREADS, RowOrder<typename In::activation>>(formed, m, 0, 0.0f, x, columns, thread_index);
+    }
+    template <uint THREADS, typename A>
+    static void form_in_place(device uchar *row, uint columns, threadgroup float *, uint thread_index) {
+        const Plain<A, AllRows> in{row, 0, 1, columns, {}};
+        device typename A::storage *values = reinterpret_cast<device typename A::storage *>(row);
+        for (uint block = 32u * thread_index; block < columns; block += 32u * THREADS) {
+            float4 e[4], o[4];
+            uint amax = 0u;
+            for (uint q = 0u; q < 4u; ++q) {
+                in.load8(0, block + q * 8u, 0.0f, e[q], o[q]);
+                amax = packets::magnitude_peak(amax, e[q], o[q]);
+            }
+            const float s = packets::mxfp8::block_scale(amax);
+            for (uint q = 0u; q < 4u; ++q) {
+                const float4 qe = packets::mxfp8::values(e[q], s);
+                const float4 qo = packets::mxfp8::values(o[q], s);
+                for (uint j = 0u; j < 8u && block + q * 8u + j < columns; ++j)
+                    values[block + q * 8u + j] = A::store((j & 1u) ? qo[j >> 1] : qe[j >> 1]);
+            }
+        }
     }
 };
 

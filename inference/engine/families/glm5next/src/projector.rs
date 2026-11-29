@@ -21,7 +21,7 @@
 //! states.
 
 use magnitude_artifacts::gguf::Directory;
-use magnitude_family_common::{ProjectorMetadata, projector_type, Tensors};
+use magnitude_family_common::{ProjectorMetadata, projector_type};
 use magnitude_family_contracts::{
     checked_product, ActivationDType, CellReduction, FamilyError, ImportTransform, MergerStage,
     RmsNorm, VisionActivation, VisionAttention, VisionAttentionScale,
@@ -78,7 +78,7 @@ pub fn describe_projector(
     }
     let width = hidden / heads;
 
-    let mut tensors = Tensors::new(directory);
+    let mut tensors = meta.tensors()?;
     let mut tensor = |name: &str, shape: &[u64]| tensors.bind(name, shape);
     let rms = |weight: WeightDescriptor| VisionNorm::Rms {
         weight: Some(weight),

@@ -2,20 +2,21 @@ use super::super::core::{activation, reduce};
 use seismic::cpu::quant;
 use seismic::cpu::slab::Records;
 use seismic::cpu::{Dense, Weights};
+use seismic::OperandRecipe;
 use std::ops::Range;
 
-/// An operand a staged row's products read, by its NVFP4 operand recipe and
+/// An operand a staged row's products read, by its operand recipe and
 /// tiled int8 kernel: weights, or a record port's records of them, which
 /// share one.
 pub trait Recipe {
-    fn nvfp4_operands(&self) -> bool;
+    fn operand_recipe(&self) -> OperandRecipe;
     fn tiled(&self) -> bool;
 }
 
 impl Recipe for Weights<'_> {
     #[inline(always)]
-    fn nvfp4_operands(&self) -> bool {
-        Weights::nvfp4_operands(self)
+    fn operand_recipe(&self) -> OperandRecipe {
+        Weights::operand_recipe(self)
     }
     #[inline(always)]
     fn tiled(&self) -> bool {
@@ -25,8 +26,8 @@ impl Recipe for Weights<'_> {
 
 impl Recipe for Records<Weights<'_>> {
     #[inline(always)]
-    fn nvfp4_operands(&self) -> bool {
-        Records::nvfp4_operands(self)
+    fn operand_recipe(&self) -> OperandRecipe {
+        Records::operand_recipe(self)
     }
     #[inline(always)]
     fn tiled(&self) -> bool {
@@ -138,12 +139,10 @@ pub fn stage<A: Dense>(row: &[A::Storage], out: &mut [f32]) {
 /// (`quant::nvfp4::row`), else as it is.
 #[inline(always)]
 pub fn operand_row<W: Recipe + ?Sized>(weights: &[&W], row: &mut [f32]) {
-    let nvfp4 = weights[0].nvfp4_operands();
+    let recipe = weights[0].operand_recipe();
     assert!(
-        weights.iter().all(|weights| weights.nvfp4_operands() == nvfp4),
+        weights.iter().all(|weights| weights.operand_recipe() == recipe),
         "weights that share rows share their operand recipe"
     );
-    if nvfp4 {
-        quant::nvfp4::row(row)
-    }
+    quant::nvfp4::apply_recipe(recipe, row);
 }

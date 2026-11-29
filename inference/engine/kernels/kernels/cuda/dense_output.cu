@@ -9,7 +9,7 @@ SEISMIC_PROGRAMMATIC_DEPENDENCY
 // The product rows, read in place unless the down weight takes them as
 // NVFP4 operands, which the GEMV forms at M = 1 and the stage launch above.
 using Raw = projection::Plain<ELEMENT_OF(SEISMIC_ELEMENT_A), projection::AllRows>;
-using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4, Raw>;
+using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw>;
 using Scaling = projection::scaling<(SEISMIC_DIM_DS != 0)>;
 
 #define PROJECTION_G 1

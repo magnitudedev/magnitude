@@ -968,7 +968,7 @@ struct RowOffsetOut {
     void store_pair(uint m, uint n, float gate, float up) const { base_out.store_pair(row_offset + m, n, gate, up); }
 };
 
-template <typename W0, typename W1, bool PAIRED, uint ROWS, uint MAXM, uint LANES, bool NVFP4, uint SIMDGROUPS,
+template <typename W0, typename W1, bool PAIRED, uint ROWS, uint MAXM, uint LANES, int RECIPE, uint SIMDGROUPS,
     typename RawIn, typename Out>
 __attribute__((noinline))
 static void unordered_from_ordered_maxm_run(thread const RawIn &raw, thread const Out &out,
@@ -976,7 +976,7 @@ static void unordered_from_ordered_maxm_run(thread const RawIn &raw, thread cons
     threadgroup uchar *shared, threadgroup float *inv_smem, threadgroup float *globals_smem, uint sg, uint lane) {
     static_assert(!(MAXM > 8u && gemv_recipe<W0>::value), "gemv_recipe_rows supports at most 8 rows");
     constexpr bool USE_BATCH = (MAXM > 8u) && !gemv_recipe<W0>::value;
-    if constexpr (!NVFP4 && !gemv_recipe<W0>::value) {
+    if constexpr (RECIPE == 0 && !gemv_recipe<W0>::value) {
         if constexpr (MAXM == 1u) {
             if (m == 1u && k > 0u && (k & 31u) == 0u && (k >> 5u) <= mixed_gemv_stage_packet_rows) {
                 gemv_prestaged_one<W0, W1, PAIRED, ROWS, LANES, SIMDGROUPS>(
@@ -1021,13 +1021,26 @@ static void unordered_from_ordered_maxm_run(thread const RawIn &raw, thread cons
             inv_smem[lane] = (lane < m) ? smem[lane] : 0.0f;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         SharedOrderedNorm<RawIn> input{raw, inv_smem};
-        if constexpr (NVFP4) {
-            operands<true>::rows(input, m, k, smem, SIMDGROUPS, sg, lane);
+        if constexpr (RECIPE == 1 || RECIPE == 2) {
+            operands<RECIPE>::rows(input, m, k, smem, SIMDGROUPS, sg, lane);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (sg == 0u && lane < MAXM)
                 globals_smem[lane] = (lane < m) ? smem[lane] : 0.0f;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            const Nvfp4Rows<SharedOrderedNorm<RawIn>, SharedGlobals> x{input, SharedGlobals{globals_smem}};
+            const Nvfp4Rows<SharedOrderedNorm<RawIn>, SharedGlobals, RECIPE == 2> x{input, SharedGlobals{globals_smem}};
+            if constexpr (gemv_recipe<W0>::value) {
+                gemv_recipe_rows<W0, ROWS, LANES, mixed_gemv_stage_packet_rows>(x, out, w0, m, n, k, tile, shared,
+                    SIMDGROUPS, sg, lane);
+            } else if constexpr (USE_BATCH) {
+                constexpr uint NB = (MAXM <= 8u) ? 1u : 2u;
+                unordered_gemv_batch_run<W0, W1, PAIRED, NB>(
+                    x, out, w0, w1, m, n, k, tile, shared, SIMDGROUPS, sg, lane);
+            } else {
+                gemv_body<W0, W1, PAIRED, ROWS, MAXM, LANES, false, false, mixed_gemv_stage_packet_rows>(
+                    x, out, w0, w1, m, n, k, tile, shared, SIMDGROUPS, sg, lane);
+            }
+        } else if constexpr (RECIPE == 3) {
+            const Mxfp8Rows<SharedOrderedNorm<RawIn>> x{input};
             if constexpr (gemv_recipe<W0>::value) {
                 gemv_recipe_rows<W0, ROWS, LANES, mixed_gemv_stage_packet_rows>(x, out, w0, m, n, k, tile, shared,
                     SIMDGROUPS, sg, lane);

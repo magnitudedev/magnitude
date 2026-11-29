@@ -424,7 +424,7 @@ pub fn inspect_components(
     // declare it.
     let dense_intermediate = m.optional_integer("feed_forward_length")?;
 
-    let mut tensors = Tensors::new(directory);
+    let mut tensors = Tensors::new(&m)?;
     let vocabulary = m.vocab_size(tensors.rows("token_embd.weight")?)?;
 
     let rms = |weight: WeightDescriptor| RmsNorm { weight, epsilon };

@@ -56,9 +56,9 @@ inline void down_project(device const uchar *product, device const int *routes, 
         SEISMIC_PRODUCT_STRIDE_2, uint(SEISMIC_DIM_F));
     const auto down = expert_matrix<packets::W0>(Experts{expert_down, tier_down}, source,
         KERNEL_W0_LAYOUT(SEISMIC_DIM_F), SEISMIC_DIM_F);
-    // The down weight's operand row (the product row, or NVFP4 operands),
+    // The down weight's operand row (the product row, or quantized operands),
     // which this choice's simdgroup forms alone.
-    const auto x = projection::operands<projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4>::lone_row(
+    const auto x = projection::operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE>::lone_row(
         in, uint(SEISMIC_DIM_F), lane);
     project_channels<packets::W0, ROWS, LANES, uint(SEISMIC_DIM_F), down_stage<LANES>()>(x, down, first,
         uint(SEISMIC_DIM_H), uint(SEISMIC_DIM_F), projected, lane);
@@ -78,9 +78,9 @@ inline void down_project_gathered(device const uchar *product, device const Work
     constexpr uint H = uint(SEISMIC_DIM_H);
     constexpr uint TILE = down_tile<ROWS, LANES>();
     const uint sg_first = group_first + sg * TILE;
-    constexpr bool NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4;
+    constexpr int RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
     const uint idx = ONE ? u : (worklist->capacity - 1u - u);
-    project_gathered_expert<packets::W0, ROWS, LANES, K, uint(SEISMIC_DIM_F), H, NVFP4, ONE, MATRIX>(
+    project_gathered_expert<packets::W0, ROWS, LANES, K, uint(SEISMIC_DIM_F), H, RECIPE, ONE, MATRIX>(
         product, SEISMIC_PRODUCT_STRIDE_0, SEISMIC_PRODUCT_STRIDE_1, SEISMIC_PRODUCT_STRIDE_2, worklist->entries[idx],
         expert_down, tier_down, KERNEL_W0_LAYOUT(SEISMIC_DIM_F), sg_first, tile, tid, sg, lane, tg, shared,
         published);

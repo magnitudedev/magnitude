@@ -43,7 +43,7 @@ from .inkling2 import (
     map_text_tensor_name,
     map_vision_tensor_name,
 )
-from .native import ALIGNMENT, Native, scale_name
+from .native import ALIGNMENT, Native, check_operand_recipes, scale_name
 
 logger = logging.getLogger(__name__)
 
@@ -534,6 +534,9 @@ def check(model: Model, first_shard: Path, only: frozenset[int] | None = None) -
             file_type = gguf.LlamaFileType.MOSTLY_NVFP4
         if field(gguf.Keys.General.FILE_TYPE) != file_type:
             raise ValueError(f"general.file_type is {field(gguf.Keys.General.FILE_TYPE)}, {file_type!r} expected")
+
+    if (arch := field(gguf.Keys.General.ARCHITECTURE)) is not None:
+        check_operand_recipes(field, arch, getattr(model, "operand_recipes", ()))
 
     if only is not None and not only <= set(range(1, len(readers) + 1)):
         raise ValueError(f"shards {sorted(only)}: the file has {len(readers)}")

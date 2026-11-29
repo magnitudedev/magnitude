@@ -16,8 +16,8 @@
 typedef activation::Act activation_element;
 typedef ELEMENT_OF(SEISMIC_NORM) norm_element;
 // The weight's operand rows (the normalized rows, or NVFP4 operands).
-constant constexpr bool NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4;
-typedef projection::operands<NVFP4> Operands;
+constant constexpr int OPERAND_RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
+typedef projection::operands<OPERAND_RECIPE> Operands;
 
 #define PROJECTION_ARGUMENTS                                                            \
     device const float *hidden [[buffer(SEISMIC_BUFFER_HIDDEN)]],                       \

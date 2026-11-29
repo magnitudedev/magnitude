@@ -925,7 +925,7 @@ pub(super) fn carried_forms(
         }
         _ => return Err(format!("{reader} projects no input")),
     };
-    Ok(OperandForms { quantized, nvfp4: weight.operand_recipe() == OperandRecipe::Nvfp4Rows })
+    Ok(OperandForms { quantized, nvfp4: weight.operand_recipe() != OperandRecipe::Rounded })
 }
 
 /// The INT8 form of `project`'s kernel at the carried rows.

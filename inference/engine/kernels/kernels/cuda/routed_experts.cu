@@ -41,10 +41,10 @@
 
 using activation::Act;
 
-// Whether the gate and up weights take their rows as NVFP4 operands (the
-// down weight's are formed by the quantize launch).
-constexpr bool EXPAND_NVFP4 =
-    projection::OperandRecipe<packets::W0_OPERANDS_NVFP4, packets::W1_OPERANDS_NVFP4>::NVFP4;
+// The operand recipes of the gate/up expansion and the down projection.
+constexpr int EXPAND_RECIPE =
+    projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE>::RECIPE;
+constexpr int DOWN_RECIPE = projection::OperandRecipe<packets::W2_OPERAND_RECIPE>::RECIPE;
 // Whether both GEMMs run on the int8 path (INT8 = 1, which the declaration
 // admits where every weight is admitted to it).
 #define GROUPED_S8                                                                                         \
@@ -79,7 +79,7 @@ template <unsigned INT8, unsigned OPERAND>
 __device__ void routed_experts_stage_block(SEISMIC_KERNEL_PARAMS) {
     using Operands = projection::GemmOperandsOf<OPERAND, packets::W0, packets::W1>;
     using Raw = projection::Plain<Act, projection::AllRows>;
-    const projection::Operands<EXPAND_NVFP4, Raw> source{
+    const projection::Operands<EXPAND_RECIPE, Raw> source{
         Raw{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED), SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}}};
     const unsigned first = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_FIRST))[0];
     if constexpr (GROUPED_S8)
@@ -125,7 +125,7 @@ __device__ void routed_experts_expand_block(SEISMIC_KERNEL_PARAMS) {
                                  (projection::u64)expert),
         projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0,
                                  (projection::u64)expert));
-    constexpr bool STAGED = S8 || EXPAND_NVFP4;
+    constexpr bool STAGED = S8 || (EXPAND_RECIPE != 0);
     const auto source = routed::grouped_rows(
         projection::gemm_source<S8, EXPAND_ENTRIES>(STAGED ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED) : SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
                                     STAGED ? SEISMIC_DIM_H : SEISMIC_NORMALIZED_STRIDE_0,
@@ -169,7 +169,7 @@ __device__ void routed_experts_quantize_block(SEISMIC_KERNEL_PARAMS) {
         if (ROUTED_BLOCK_ORDER(block)[lane * SEISMIC_ORDER_STRIDE_1] < 0 ||
             EXPERT_SLOT(ROUTED_BLOCK_EXPERT(block)) == -1)
             return;
-        projection::form_operands_in_place<projection::GemmOperandsOf<OPERAND, packets::W2>,
+        projection::form_operands_in_place<projection::GemmOperandsOf<OPERAND, packets::W2>, DOWN_RECIPE,
                                            typename projection::GemmOperandsOf<OPERAND, packets::W0, packets::W1>::Storage,
                                            SEISMIC_DIM_F, 256>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT), blockIdx.x);
     }

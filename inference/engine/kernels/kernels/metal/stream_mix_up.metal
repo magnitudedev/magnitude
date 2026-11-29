@@ -14,8 +14,8 @@ typedef activation::Act activation_element;
 typedef ELEMENT_OF(SEISMIC_NORM) norm_element;
 // The up weight takes no NVFP4 operands (the entry's contract): every form
 // reads the rows as given.
-constant constexpr bool NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4;
-typedef projection::operands<NVFP4> Operands;
+constant constexpr int OPERAND_RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
+typedef projection::operands<OPERAND_RECIPE> Operands;
 
 #define PROJECTION_ARGUMENTS                                                            \
     device const uchar *low [[buffer(SEISMIC_BUFFER_LOW)]],                             \

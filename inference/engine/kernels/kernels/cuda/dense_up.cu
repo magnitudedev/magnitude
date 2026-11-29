@@ -7,7 +7,7 @@
 SEISMIC_PROGRAMMATIC_DEPENDENCY
 
 using Raw = projection::Rms<ELEMENT_OF(SEISMIC_NORM), projection::SelectedRows>;
-using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4, Raw>;
+using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw>;
 using Scaling = projection::scaling<(SEISMIC_DIM_US != 0)>;
 
 #define PROJECTION_G 1

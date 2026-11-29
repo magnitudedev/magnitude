@@ -1723,9 +1723,7 @@ mod internals {
         for representation in representations {
             symbols.tensor(prefix, &format!("_REPRESENTATION_{}", native_macro(representation.representation)));
             symbols.tensor(prefix, &format!("_DECODED_{}", native_macro(representation.decoded.name())));
-            if representation.operands == registry::OperandRecipe::Nvfp4Rows {
-                symbols.tensor(prefix, &format!("_OPERANDS_NVFP4"));
-            }
+            symbols.tensor(prefix, "_OPERAND_RECIPE");
             symbols.tensor(prefix, "_PACKET_SIZE");
             symbols.tensor(prefix, "_PACKET_ALIGNMENT");
             symbols.tensor(prefix, "_LOGICAL_GROUP");
@@ -4137,7 +4135,7 @@ mod internals {
                 ("SEISMIC_WEIGHT_KIND_PACKED", Visibility::Surface),
                 ("SEISMIC_WEIGHT_DECODED_F32", Visibility::Surface),
                 ("SEISMIC_WEIGHT_REPRESENTATION", Visibility::Library),
-                ("SEISMIC_WEIGHT_OPERANDS_NVFP4", Visibility::Library),
+                ("SEISMIC_WEIGHT_OPERAND_RECIPE", Visibility::Library),
                 ("SEISMIC_WEIGHT_LAYOUT_ROWS16", Visibility::Library),
                 ("SEISMIC_WEIGHT_PACKET_SIZE", Visibility::Library),
                 ("SEISMIC_WEIGHT_ROW_STRIDE_BYTES", Visibility::Library),

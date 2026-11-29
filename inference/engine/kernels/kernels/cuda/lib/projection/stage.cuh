@@ -314,7 +314,7 @@ __device__ __forceinline__ void pro_value4(const Pro &pro, const float *factors,
 namespace nvfp4_stage {
 
 // Row m's global scale g, by the whole block.
-template <class Pro>
+template <bool FOUR_OVER_SIX_MAE = false, class Pro>
 __device__ __forceinline__ float row_global(const Pro &pro, const float *factors, u32 m, u64 K, float *scratch) {
     float amax = 0.0f;
     if (pro_can_vec4(pro, m)) {
@@ -334,13 +334,15 @@ __device__ __forceinline__ float row_global(const Pro &pro, const float *factors
         for (u64 k = threadIdx.x; k < K; k += blockDim.x)
             amax = packets::peak_with(amax, pro.value(factors, m, k));
     }
-    return packets::nvfp4::global_scale(reduce::group_peak(amax, scratch));
+    return packets::nvfp4::global_scale<FOUR_OVER_SIX_MAE>(reduce::group_peak(amax, scratch));
 }
 
 // The 16-value block `block` of row m under global scale g: its UE4M3
 // scale s and each value's E2M1 code value q, the operand q * g * s; s NaN
 // and every q 0 under a NaN g (the block's own peak need not carry NaN).
-template <class Pro>
+// With FOUR_OVER_SIX_MAE, selects s_4 = ue4m3(amax/(4g)) iff MAE(4) < MAE(6)
+// (ties keep s_6), matching `operand_rows.seismic` and `native-cpu` bit for bit.
+template <bool FOUR_OVER_SIX_MAE = false, class Pro>
 __device__ __forceinline__ void block_operands(const Pro &pro, const float *factors, u32 m, u64 block, float g,
                                                float &s, float (&q)[16]) {
     float maximum = 0.0f;
@@ -366,11 +368,35 @@ __device__ __forceinline__ void block_operands(const Pro &pro, const float *fact
             maximum = fmaxf(maximum, fabsf(q[j]));
         }
     }
-    s = packets::nvfp4::block_scale(maximum, g);
-    const float d = __fmul_rn(g, s);
+    const float s6 = packets::nvfp4::block_scale(maximum, g);
+    if constexpr (FOUR_OVER_SIX_MAE) {
+        const float s4 = packets::nvfp4::block_scale_4(maximum, g);
+        const float d6 = __fmul_rn(g, s6);
+        const float d4 = __fmul_rn(g, s4);
+        float q6[16], q4[16];
+        float mae6 = 0.0f, mae4 = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 16; ++j)
-        q[j] = packets::nvfp4::code_value(q[j], d);
+        for (int j = 0; j < 16; ++j) {
+            const float xv = q[j];
+            q6[j] = packets::nvfp4::code_value(xv, d6);
+            q4[j] = packets::nvfp4::code_value(xv, d4);
+            const float r6 = __fmul_rn(q6[j], d6);
+            const float r4 = __fmul_rn(q4[j], d4);
+            mae6 = seismic_add_rn(mae6, fabsf(seismic_add_rn(r6, -xv)));
+            mae4 = seismic_add_rn(mae4, fabsf(seismic_add_rn(r4, -xv)));
+        }
+        const bool use4 = mae4 < mae6;
+        s = use4 ? s4 : s6;
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+            q[j] = use4 ? q4[j] : q6[j];
+    } else {
+        s = s6;
+        const float d = __fmul_rn(g, s);
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+            q[j] = packets::nvfp4::code_value(q[j], d);
+    }
 }
 
 // The packed form of a block's codes (value j in nibble j % 8 of word
@@ -414,50 +440,80 @@ struct PackedRows {
 };
 
 // A prologue whose rows a product over NVFP4 weights takes: always staged,
-// as NVFP4 operands (`form_row`).
-template <class Pro> struct Nvfp4Rows : Pro {
+// as NVFP4 operands (`form_row` / `form_packed_row`).
+template <class Pro, bool FOUR_OVER_SIX_MAE_ = false> struct Nvfp4Rows : Pro {
     static constexpr bool STAGED = true;
+    static constexpr int OPERAND_RECIPE = FOUR_OVER_SIX_MAE_ ? 2 : 1;
     static constexpr bool NVFP4 = true;
+    static constexpr bool FOUR_OVER_SIX_MAE = FOUR_OVER_SIX_MAE_;
 };
 
-template <class Pro, class = void> struct nvfp4_rows {
-    static constexpr bool value = false;
+// A prologue whose rows a product over MXFP8 weights takes: always staged,
+// as OCP MXFP8 operands (`form_row`, per-32 UE8M0 + E4M3FN).
+template <class Pro> struct Mxfp8Rows : Pro {
+    static constexpr bool STAGED = true;
+    static constexpr int OPERAND_RECIPE = 3;
+    static constexpr bool NVFP4 = false;
+    static constexpr bool FOUR_OVER_SIX_MAE = false;
 };
-template <class Pro> struct nvfp4_rows<Pro, decltype(void(Pro::NVFP4))> {
-    static constexpr bool value = Pro::NVFP4;
+
+template <class Pro, class = void> struct operand_recipe_of {
+    static constexpr int value = 0;
+};
+template <class Pro> struct operand_recipe_of<Pro, decltype(void(Pro::OPERAND_RECIPE))> {
+    static constexpr int value = Pro::OPERAND_RECIPE;
+};
+
+template <class Pro> struct nvfp4_rows {
+    static constexpr bool value = (operand_recipe_of<Pro>::value == 1 || operand_recipe_of<Pro>::value == 2);
 };
 
 // The operand recipe of a product over the weights whose `operands(W)` are
-// `RECIPES`, which the rows they share all take: NVFP4 (1) or rounded A (0).
-template <bool... RECIPES> struct OperandRecipe {
-    static constexpr bool NVFP4 = (RECIPES || ...);
-    static_assert(NVFP4 == (RECIPES && ...), "weights that share rows share their operand recipe");
+// `RECIPES`, which the rows they share all take:
+//   0 = rounded A, 1 = NVFP4 amax/6, 2 = NVFP4 four-over-six MAE, 3 = MXFP8.
+template <int FIRST, int... REST> struct OperandRecipe {
+    static constexpr int RECIPE = FIRST;
+    static_assert(((REST == FIRST) && ...), "weights that share rows share their operand recipe");
+    static_assert(RECIPE >= 0 && RECIPE <= 3, "unknown operand recipe");
+    static constexpr bool NVFP4 = (RECIPE == 1 || RECIPE == 2);
+    static constexpr bool FOUR_OVER_SIX_MAE = (RECIPE == 2);
+    static constexpr bool MXFP8 = (RECIPE == 3);
+    static constexpr bool STAGED = (RECIPE != 0);
 };
 
-// The prologue of rows a product of operand recipe NVFP4 takes.
-template <bool NVFP4, class Pro> struct OperandsOf {
+// The prologue of rows a product of operand recipe `RECIPE` takes.
+template <int RECIPE, class Pro> struct OperandsOf;
+template <class Pro> struct OperandsOf<0, Pro> {
     using type = Pro;
 };
-template <class Pro> struct OperandsOf<true, Pro> {
-    using type = Nvfp4Rows<Pro>;
+template <class Pro> struct OperandsOf<1, Pro> {
+    using type = Nvfp4Rows<Pro, false>;
 };
-template <bool NVFP4, class Pro> using Operands = typename OperandsOf<NVFP4, Pro>::type;
+template <class Pro> struct OperandsOf<2, Pro> {
+    using type = Nvfp4Rows<Pro, true>;
+};
+template <class Pro> struct OperandsOf<3, Pro> {
+    using type = Mxfp8Rows<Pro>;
+};
+template <int RECIPE, class Pro> using Operands = typename OperandsOf<RECIPE, Pro>::type;
 
 // The prologue's row m as A into out[m * K .. m * K + K), formed by the whole
 // block: the staging launch (one block per row, global scratch) and a GEMV
 // block at M = 1 (its shared memory, `shared_row`) both form rows with it. A
-// row of NVFP4 operands is formed per 16-value block (K a multiple of 16).
+// row of NVFP4 operands is formed per 16-value block (K a multiple of 16); a
+// row of MXFP8 operands is formed per 32-value block (K a multiple of 32).
 // With `published` given, the row's FACTORS factors (a group prologue's
 // per-stream inverses) are also published to published[f * step].
 template <class Storage = Act, class Pro>
 __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
                                          const element::Out<element::F32> *published = nullptr, u64 step = 1) {
     static_assert(Storage::bytes == 2, "projection physical operands are 16-bit");
+    constexpr int RECIPE = operand_recipe_of<Pro>::value;
     __shared__ float factors[Pro::FACTORS > 0 ? Pro::FACTORS : 1];
     __shared__ float scratch[32];
     const element::Out<Storage> dst = element::out_over_scratch<Storage>(out);
     const u64 row_base = (u64)m * K;
-    if constexpr (has_single_pass_rms<Pro>::value && !nvfp4_rows<Pro>::value) {
+    if constexpr (has_single_pass_rms<Pro>::value && RECIPE == 0) {
         constexpr unsigned REG_VECS = 4u;
         const u64 step4 = (u64)blockDim.x * 4ull;
         if ((K & 3ull) == 0ull && K == pro.width && K <= (u64)REG_VECS * step4 && pro.can_vec4(m)) {
@@ -499,16 +555,53 @@ __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
     __syncthreads();
     if (published != nullptr && threadIdx.x < (unsigned)Pro::FACTORS)
         published->put(threadIdx.x * step, factors[threadIdx.x]);
-    if constexpr (nvfp4_rows<Pro>::value) {
-        const float g = nvfp4_stage::row_global(pro, factors, m, K, scratch);
+    if constexpr (RECIPE == 1 || RECIPE == 2) {
+        const float g = nvfp4_stage::row_global<RECIPE == 2>(pro, factors, m, K, scratch);
         for (u64 block = threadIdx.x; block < K / 16; block += blockDim.x) {
             float s, q[16];
-            nvfp4_stage::block_operands(pro, factors, m, block, g, s, q);
+            nvfp4_stage::block_operands<RECIPE == 2>(pro, factors, m, block, g, s, q);
             const float d = __fmul_rn(g, s);
 #pragma unroll
             for (int j = 0; j < 16; ++j)
                 q[j] = __fmul_rn(q[j], d);
             dst.template put_span<16>(row_base + block * 16, q);
+        }
+    } else if constexpr (RECIPE == 3) {
+        const bool vec4 = pro_can_vec4(pro, m);
+        for (u64 block = threadIdx.x; block < K / 32; block += blockDim.x) {
+            float vals[32];
+            float amax = 0.0f;
+            const u64 base = block * 32;
+            if (vec4) {
+#pragma unroll
+                for (int j = 0; j < 32; j += 4) {
+                    float v[4];
+                    pro_value4(pro, factors, m, base + j, v);
+                    vals[j + 0] = v[0];
+                    vals[j + 1] = v[1];
+                    vals[j + 2] = v[2];
+                    vals[j + 3] = v[3];
+                    amax = packets::peak_with(amax, v[0]);
+                    amax = packets::peak_with(amax, v[1]);
+                    amax = packets::peak_with(amax, v[2]);
+                    amax = packets::peak_with(amax, v[3]);
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 32; ++j) {
+                    vals[j] = pro.value(factors, m, base + j);
+                    amax = packets::peak_with(amax, vals[j]);
+                }
+            }
+            const float s = packets::mxfp8::block_scale(amax);
+            float lo[16], hi[16];
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                lo[j] = packets::mxfp8::quantize(vals[j], s);
+                hi[j] = packets::mxfp8::quantize(vals[16 + j], s);
+            }
+            dst.template put_span<16>(row_base + base, lo);
+            dst.template put_span<16>(row_base + base + 16, hi);
         }
     } else if (pro_can_vec4(pro, m)) {
         const u64 k4 = K & ~3ull;
@@ -533,12 +626,13 @@ __device__ __forceinline__ void form_row(const Pro &pro, u32 m, u64 K, u8 *out,
 // writes once every thread has read.
 template <int BLOCKS = 0, class Pro>
 __device__ __forceinline__ void form_packed_row(const Pro &pro, u32 m, u64 K, u8 *row) {
-    static_assert(nvfp4_rows<Pro>::value, "packed rows are NVFP4 operands");
+    constexpr int RECIPE = operand_recipe_of<Pro>::value;
+    static_assert(RECIPE == 1 || RECIPE == 2, "packed rows are NVFP4 operands");
     __shared__ float factors[Pro::FACTORS > 0 ? Pro::FACTORS : 1];
     __shared__ float scratch[32];
     pro.prepare_row(factors, m, scratch);
     __syncthreads();
-    const float g = nvfp4_stage::row_global(pro, factors, m, K, scratch);
+    const float g = nvfp4_stage::row_global<RECIPE == 2>(pro, factors, m, K, scratch);
     auto put = [&](u64 block, uint2 codes, float s) {
         *reinterpret_cast<uint2 *>(row + block * 8) = codes;
         row[PackedRows::scales(K) + block] = (u8)packets::nvfp4::ue4m3_field(s);
@@ -546,7 +640,7 @@ __device__ __forceinline__ void form_packed_row(const Pro &pro, u32 m, u64 K, u8
     if constexpr (BLOCKS == 0) {
         for (u64 block = threadIdx.x; block < K / 16; block += blockDim.x) {
             float s, q[16];
-            nvfp4_stage::block_operands(pro, factors, m, block, g, s, q);
+            nvfp4_stage::block_operands<RECIPE == 2>(pro, factors, m, block, g, s, q);
             put(block, nvfp4_stage::packed_codes(q), s);
         }
     } else {
@@ -557,7 +651,7 @@ __device__ __forceinline__ void form_packed_row(const Pro &pro, u32 m, u64 K, u8
             const u64 block = threadIdx.x + (u64)i * blockDim.x;
             if (block < K / 16) {
                 float q[16];
-                nvfp4_stage::block_operands(pro, factors, m, block, g, scales[i], q);
+                nvfp4_stage::block_operands<RECIPE == 2>(pro, factors, m, block, g, scales[i], q);
                 codes[i] = nvfp4_stage::packed_codes(q);
             }
         }

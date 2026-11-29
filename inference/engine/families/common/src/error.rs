@@ -47,6 +47,12 @@ pub enum HeaderError {
         key: String,
         detail: String,
     },
+    /// An invalid, duplicate, unbound, conflicting, or incompatible
+    /// `<arch>.operand_recipe.*` declaration.
+    OperandRecipe {
+        tensor: String,
+        detail: String,
+    },
 }
 
 impl fmt::Display for HeaderError {
@@ -92,6 +98,9 @@ impl fmt::Display for HeaderError {
             Self::Yarn => formatter.write_str("invalid YaRN scaling"),
             Self::Definition(error) => error.fmt(formatter),
             Self::Payload { key, detail } => write!(formatter, "metadata {key}: {detail}"),
+            Self::OperandRecipe { tensor, detail } => {
+                write!(formatter, "operand recipe for {tensor:?}: {detail}")
+            }
         }
     }
 }
@@ -121,7 +130,8 @@ impl HeaderError {
                 .collect(),
             Self::WeightShape { name, .. }
             | Self::NotMatrix { name, .. }
-            | Self::CompanionScale { name, .. } => {
+            | Self::CompanionScale { name, .. }
+            | Self::OperandRecipe { tensor: name, .. } => {
                 vec![UnsupportedReason::UnrecognizedTensor { name: name.clone() }]
             }
             Self::RopeScaling(kind) => vec![UnsupportedReason::RopeScaling {

@@ -1,13 +1,13 @@
 use magnitude_artifacts::{
-    gguf::{Directory, Scalar, Value},
+    gguf::{Directory, Encoding, Scalar, Strings, Value},
     ArtifactIdentity, PackageIdentity,
 };
 use magnitude_family_common::headers::{self, add_tensor, set as set_metadata};
 use magnitude_family_contracts::{
     ActivationFunction, AttentionGate, FeedForwardUp, HeadNorm, HistoryReads, HistoryRows,
-    HistorySource, ImportTransform, InputNorm, ModelDefinition, ProjectedRows, RowProducer,
-    TokenDomain, ModelFamily, Operator, OutputForm, OutputProjection,
-    QueryProjection, Rotary,
+    HistorySource, ImportTransform, InputNorm, ModelDefinition, ModelFamily, Operator, OutputForm,
+    OutputProjection, ProjectedRows, QueryProjection, Rotary, RowProducer, ScaleCodes,
+    ScaledActivations, TokenDomain,
 };
 use magnitude_artifacts::UnsupportedReason;
 use magnitude_family_contracts::FamilyError;
@@ -330,4 +330,182 @@ fn absent_head_widths_are_the_embedding_width_per_head() {
         )
     });
     assert_eq!(inspect(&absent).unwrap(), stated);
+}
+
+#[test]
+fn llama_operand_recipes_bind_legacy_marked_and_refuse_unresolved() {
+    use magnitude_artifacts::gguf::{ByteOrder, Metadata, TensorDescriptor};
+
+    let synthetic_llama = || {
+        let meta = |name: &str, value: Value| Metadata {
+            name: name.into(),
+            value,
+        };
+        let tensor = |name: &str, shape: &[u64], encoding: Encoding| TensorDescriptor {
+            name: name.into(),
+            shape: shape.to_vec(),
+            encoding,
+            offset: 0,
+            nbytes: 0,
+        };
+        Directory {
+            version: 3,
+            byte_order: ByteOrder::Little,
+            alignment: 32,
+            data_offset: 0,
+            metadata: vec![
+                meta("general.architecture", Value::Scalar(Scalar::String("llama".into()))),
+                meta("llama.block_count", Value::Scalar(Scalar::Unsigned(1))),
+                meta("llama.embedding_length", Value::Scalar(Scalar::Unsigned(256))),
+                meta("llama.feed_forward_length", Value::Scalar(Scalar::Unsigned(512))),
+                meta("llama.attention.head_count", Value::Scalar(Scalar::Unsigned(4))),
+                meta("llama.attention.head_count_kv", Value::Scalar(Scalar::Unsigned(2))),
+                meta("llama.attention.key_length", Value::Scalar(Scalar::Unsigned(64))),
+                meta("llama.attention.value_length", Value::Scalar(Scalar::Unsigned(64))),
+                meta("llama.context_length", Value::Scalar(Scalar::Unsigned(2048))),
+                meta("llama.rope.dimension_count", Value::Scalar(Scalar::Unsigned(64))),
+                meta("llama.rope.freq_base", Value::Scalar(Scalar::Float(500_000.0))),
+                meta(
+                    "llama.attention.layer_norm_rms_epsilon",
+                    Value::Scalar(Scalar::Float(1e-6)),
+                ),
+            ],
+            tensors: vec![
+                tensor("token_embd.weight", &[1024, 256], Encoding::BF16),
+                tensor("output_norm.weight", &[256], Encoding::F32),
+                tensor("output.weight", &[1024, 256], Encoding::BF16),
+                tensor("blk.0.attn_norm.weight", &[256], Encoding::F32),
+                tensor("blk.0.attn_q.weight", &[256, 256], Encoding::BF16),
+                tensor("blk.0.attn_k.weight", &[128, 256], Encoding::BF16),
+                tensor("blk.0.attn_v.weight", &[128, 256], Encoding::BF16),
+                tensor("blk.0.attn_output.weight", &[256, 256], Encoding::BF16),
+                tensor("blk.0.ffn_norm.weight", &[256], Encoding::F32),
+                tensor("blk.0.ffn_gate.weight", &[512, 256], Encoding::BF16),
+                tensor("blk.0.ffn_up.weight", &[512, 256], Encoding::BF16),
+                tensor("blk.0.ffn_down.weight", &[256, 512], Encoding::BF16),
+            ],
+        }
+    };
+    let ffn_of = |model: &ModelDefinition| {
+        let [_, feed_forward] = model.decoder.blocks[0].sublayers.as_slice() else {
+            panic!("llama block 0 is [attention, feed-forward]");
+        };
+        let Operator::DenseFfn(ffn) = &feed_forward.op else {
+            panic!("sublayer 1 is dense FFN");
+        };
+        let FeedForwardUp::Gated { gate, up, .. } = &ffn.up else {
+            panic!("llama FFN is gated");
+        };
+        (gate.clone(), up.clone(), ffn.down.clone())
+    };
+    let set_encoding = |dir: &mut Directory, name: &str, encoding: Encoding| {
+        dir.tensors
+            .iter_mut()
+            .find(|t| t.name == name)
+            .expect("fixture tensor exists")
+            .encoding = encoding;
+    };
+    let add_typed_tensor = |dir: &mut Directory, name: &str, shape: &[u64], encoding: Encoding| {
+        add_tensor(dir, name, shape);
+        set_encoding(dir, name, encoding);
+    };
+    let str_arr = |items: &[&str]| Value::Array(Strings::from_iter(items.iter().copied()).into());
+
+    // (a) Unmarked legacy artifact: `.input_scale` binds `Nvfp4`, plain NVFP4 binds `Rounded`.
+    let mut legacy = synthetic_llama();
+    set_encoding(&mut legacy, "blk.0.ffn_gate.weight", Encoding::Nvfp4);
+    add_typed_tensor(&mut legacy, "blk.0.ffn_gate.scale", &[1], Encoding::F32);
+    add_typed_tensor(&mut legacy, "blk.0.ffn_gate.input_scale", &[1], Encoding::F32);
+    set_encoding(&mut legacy, "blk.0.ffn_up.weight", Encoding::Nvfp4);
+    add_typed_tensor(&mut legacy, "blk.0.ffn_up.scale", &[1], Encoding::F32);
+
+    let (gate, up, _) = ffn_of(&inspect(&legacy).unwrap());
+    assert_eq!(
+        gate.transforms,
+        [ImportTransform::ScaleByTensor {
+            tensor: "blk.0.ffn_gate.scale".into(),
+            activations: ScaledActivations::Nvfp4,
+        }]
+    );
+    assert_eq!(
+        up.transforms,
+        [ImportTransform::ScaleByTensor {
+            tensor: "blk.0.ffn_up.scale".into(),
+            activations: ScaledActivations::Rounded,
+        }]
+    );
+
+    // (b) Marked `llama.operand_recipe.*` artifact binds Nvfp4FourOverSixMae and Mxfp8
+    // through Llama's real inspect path, while unmarked weights stay Rounded.
+    let mut marked = synthetic_llama();
+    set_encoding(&mut marked, "blk.0.ffn_gate.weight", Encoding::Nvfp4);
+    add_typed_tensor(&mut marked, "blk.0.ffn_gate.scale", &[1], Encoding::F32);
+    set_encoding(&mut marked, "blk.0.ffn_up.weight", Encoding::Nvfp4);
+    add_typed_tensor(&mut marked, "blk.0.ffn_up.scale", &[1], Encoding::F32);
+    set_encoding(&mut marked, "blk.0.ffn_down.weight", Encoding::F8E4M3);
+    add_typed_tensor(&mut marked, "blk.0.ffn_down.scale", &[256, 512 / 32], Encoding::I8);
+    set_metadata(
+        &mut marked,
+        "llama.operand_recipe.version",
+        Value::Scalar(Scalar::Unsigned(1)),
+    );
+    set_metadata(
+        &mut marked,
+        "llama.operand_recipe.tensors",
+        str_arr(&["blk.0.ffn_gate.weight", "blk.0.ffn_down.weight"]),
+    );
+    set_metadata(
+        &mut marked,
+        "llama.operand_recipe.recipes",
+        str_arr(&[
+            ScaledActivations::V1_NVFP4_FOUROVERSIX_MAE,
+            ScaledActivations::V1_MXFP8_UE8M0,
+        ]),
+    );
+
+    let (gate, up, down) = ffn_of(&inspect(&marked).unwrap());
+    assert_eq!(
+        gate.transforms,
+        [ImportTransform::ScaleByTensor {
+            tensor: "blk.0.ffn_gate.scale".into(),
+            activations: ScaledActivations::Nvfp4FourOverSixMae,
+        }]
+    );
+    assert_eq!(
+        up.transforms,
+        [ImportTransform::ScaleByTensor {
+            tensor: "blk.0.ffn_up.scale".into(),
+            activations: ScaledActivations::Rounded,
+        }]
+    );
+    assert_eq!(
+        down.transforms,
+        [ImportTransform::ScaleBlocks {
+            tensor: "blk.0.ffn_down.scale".into(),
+            tile: [1, 32],
+            codes: ScaleCodes::Ue8m0,
+            activations: ScaledActivations::Mxfp8,
+        }]
+    );
+
+    // (c) Unresolved / nonexistent tensor name in `llama.operand_recipe.tensors` is refused.
+    let mut unresolved = marked;
+    set_metadata(
+        &mut unresolved,
+        "llama.operand_recipe.tensors",
+        str_arr(&["blk.0.ffn_gate.weight", "blk.999.missing.weight"]),
+    );
+    set_metadata(
+        &mut unresolved,
+        "llama.operand_recipe.recipes",
+        str_arr(&[
+            ScaledActivations::V1_NVFP4_FOUROVERSIX_MAE,
+            ScaledActivations::V1_NVFP4_FOUROVERSIX_MAE,
+        ]),
+    );
+    let err = inspect(&unresolved).unwrap_err();
+    assert!(
+        err.to_string().contains("blk.999.missing.weight"),
+        "expected unresolved operand recipe error naming the tensor, got: {err}"
+    );
 }

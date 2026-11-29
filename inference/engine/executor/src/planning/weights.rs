@@ -5072,6 +5072,8 @@ pub(crate) fn resident_storage(
     let operands = match activations {
         ScaledActivations::Rounded => OperandRecipe::Rounded,
         ScaledActivations::Nvfp4 => OperandRecipe::Nvfp4Rows,
+        ScaledActivations::Nvfp4FourOverSixMae => OperandRecipe::Nvfp4FourOverSixMae,
+        ScaledActivations::Mxfp8 => OperandRecipe::Mxfp8Rows,
     };
     source.converted(layout, operands)
 }
@@ -5086,7 +5088,12 @@ pub fn resident_elements(layout: Layout) -> Vec<Element> {
     for scales in GgufScales::ALL {
         for dense in [DType::BF16, DType::F16, DType::F32] {
             for encoding in Encoding::ALL {
-                for activations in [ScaledActivations::Rounded, ScaledActivations::Nvfp4] {
+                for activations in [
+                    ScaledActivations::Rounded,
+                    ScaledActivations::Nvfp4,
+                    ScaledActivations::Nvfp4FourOverSixMae,
+                    ScaledActivations::Mxfp8,
+                ] {
                     for width in [256, 32] {
                         let resident = held_storage(
                             encoding,
@@ -5491,7 +5498,12 @@ mod stored_table_tests {
         let descriptor = |tile| WeightDescriptor {
             name: WEIGHT.into(),
             shape: vec![ROWS, 256],
-            transforms: vec![ImportTransform::ScaleBlocks { tensor: SCALE.into(), tile, codes: ScaleCodes::Ue8m0 }],
+            transforms: vec![ImportTransform::ScaleBlocks {
+                tensor: SCALE.into(),
+                tile,
+                codes: ScaleCodes::Ue8m0,
+                activations: ScaledActivations::Rounded,
+            }],
         };
         let component = ArtifactComponent { kind: ArtifactComponentKind::Target, identity: ArtifactIdentity([0; 32]) };
         let plan = |inventory: &[TensorDescriptor], tile| {
@@ -5746,7 +5758,9 @@ mod scale_grid_tests {
     /// decodes the upload.
     fn import(path: &std::path::Path, layout: Layout, weight: &Gridded) -> Result<(WeightPlan, Vec<f32>), String> {
         let artifact = GgufArtifact::open(path).unwrap();
-        let descriptor = magnitude_family_common::Tensors::new(artifact.directory())
+        let metadata = magnitude_family_common::Metadata::new(artifact.directory(), "arch");
+        let descriptor = magnitude_family_common::Tensors::new(&metadata)
+            .unwrap()
             .bind(&format!("{}.weight", weight.stem), weight.shape)
             .unwrap();
         let plan = plan(&artifact.directory().tensors, &descriptor, layout).unwrap();
@@ -5786,6 +5800,7 @@ mod scale_grid_tests {
                 tensor: SCALE.into(),
                 tile,
                 codes: ScaleCodes::Ue8m0,
+                activations: ScaledActivations::Rounded,
             }],
         };
         let weight = TensorDescriptor {
@@ -6062,7 +6077,8 @@ mod scale_grid_tests {
         let path = std::env::temp_dir().join(format!("magnitude-row-parts-{}.gguf", std::process::id()));
         std::fs::write(&path, &bytes).unwrap();
         let artifact = GgufArtifact::open(&path).unwrap();
-        let mut tensors = magnitude_family_common::Tensors::new(artifact.directory());
+        let metadata = magnitude_family_common::Metadata::new(artifact.directory(), "arch");
+        let mut tensors = magnitude_family_common::Tensors::new(&metadata).unwrap();
         let descriptor = tensors
             .bind_rows(
                 (PARTS[0].0, &PARTS[0].2[..]),
@@ -6149,7 +6165,8 @@ mod scale_grid_tests {
             file.set_len(data + end).unwrap();
         }
         let artifact = GgufArtifact::open(&path).unwrap();
-        let mut tensors = magnitude_family_common::Tensors::new(artifact.directory());
+        let metadata = magnitude_family_common::Metadata::new(artifact.directory(), "arch");
+        let mut tensors = magnitude_family_common::Tensors::new(&metadata).unwrap();
         let rows = [4096u64, 4096];
         let descriptor = tensors
             .bind_rows((PARTS[0].0, &rows[..]), &[(PARTS[1].0, &rows[..]), (PARTS[2].0, &rows[..])], false)
@@ -6195,7 +6212,9 @@ mod scale_grid_tests {
         let path = std::env::temp_dir().join(format!("magnitude-conv-planes-{}.gguf", std::process::id()));
         std::fs::write(&path, &bytes).unwrap();
         let artifact = GgufArtifact::open(&path).unwrap();
-        let descriptor = magnitude_family_common::Tensors::new(artifact.directory())
+        let metadata = magnitude_family_common::Metadata::new(artifact.directory(), "arch");
+        let descriptor = magnitude_family_common::Tensors::new(&metadata)
+            .unwrap()
             .bind_rows(
                 (PLANES[0], &STORED[..]),
                 &[(PLANES[1], &STORED[..]), (PLANES[2], &STORED[..])],
@@ -6241,7 +6260,8 @@ mod scale_grid_tests {
         let path = std::env::temp_dir().join(format!("magnitude-head-stacks-{}.gguf", std::process::id()));
         std::fs::write(&path, &bytes).unwrap();
         let artifact = GgufArtifact::open(&path).unwrap();
-        let mut tensors = magnitude_family_common::Tensors::new(artifact.directory());
+        let metadata = magnitude_family_common::Metadata::new(artifact.directory(), "arch");
+        let mut tensors = magnitude_family_common::Tensors::new(&metadata).unwrap();
         for (index, (name, stored)) in STACKS.iter().enumerate() {
             let descriptor = tensors
                 .bind_transformed(name, stored, vec![ImportTransform::MergeLeadingAxes])

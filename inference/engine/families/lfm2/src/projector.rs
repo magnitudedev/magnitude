@@ -6,7 +6,7 @@
 
 use crate::Error;
 use magnitude_artifacts::gguf::Directory;
-use magnitude_family_common::{ProjectorMetadata, projector_type, Tensors};
+use magnitude_family_common::{ProjectorMetadata, projector_type};
 use magnitude_family_contracts::{
     checked_product, ActivationDType, CellReduction, MergerStage, RmsNorm,
     VisionActivation, VisionAttention, VisionAttentionScale, VisionAttentionSpan,
@@ -62,6 +62,7 @@ pub fn describe_projector(
     let epsilon = meta.positive_number("clip.vision.attention.layer_norm_epsilon")?;
     let mean = meta.f64_array("clip.vision.image_mean")?;
     let std = meta.f64_array("clip.vision.image_std")?;
+    let mut tensors = meta.tensors()?;
     meta.finish()?;
     if hidden % heads != 0 || heads % kv_heads != 0 {
         return Err(invalid("projector heads do not group over the tower width"));
@@ -71,7 +72,6 @@ pub fn describe_projector(
         checked_product(dimensions).map_err(|error| invalid(error.to_string()))
     };
 
-    let mut tensors = Tensors::new(directory);
     let mut tensor = |name: &str, shape: &[u64]| tensors.bind(name, shape);
     let rms = |weight: WeightDescriptor| VisionNorm::Rms {
         weight: Some(weight),

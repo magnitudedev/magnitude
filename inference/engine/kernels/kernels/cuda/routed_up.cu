@@ -20,7 +20,8 @@
 // A block's one row, as the experts take it (NVFP4 operands or A), which the
 // block forms in its shared memory (`shared_row`).
 using Raw = projection::Plain<ELEMENT_OF(SEISMIC_ELEMENT_A), projection::AllRows>;
-using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4, Raw>;
+constexpr int RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
+using Pro = projection::Operands<RECIPE, Raw>;
 using Epi = projection::Activated<ELEMENT_OF(SEISMIC_ELEMENT_A)>;
 
 // Where choice (m, k) of `expert` reads its up weights: a bank record, or
@@ -69,16 +70,16 @@ __global__ void routed_up_choice(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 // The rows the gathered GEMV reads: the normalized rows, or where the experts
-// take NVFP4 operands the rows `routed_up_stage` formed.
-constexpr bool NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4;
-#define GATHERED_ROWS (NVFP4 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS) : SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED))
-#define GATHERED_STRIDE (NVFP4 ? SEISMIC_DIM_H : SEISMIC_NORMALIZED_STRIDE_0)
+// take quantized operands the rows `routed_up_stage` formed.
+constexpr bool STAGED_OPERANDS = RECIPE != 0;
+#define GATHERED_ROWS (STAGED_OPERANDS ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS) : SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED))
+#define GATHERED_STRIDE (STAGED_OPERANDS ? SEISMIC_DIM_H : SEISMIC_NORMALIZED_STRIDE_0)
 
 #ifdef SEISMIC_FORMING_ROUTED_UP_STAGE
-// Each normalized row as NVFP4 operands, once for every expert.
+// Each normalized row as quantized operands, once for every expert.
 __global__ void routed_up_stage(SEISMIC_KERNEL_PARAMS) {
-    projection::form_row(projection::Nvfp4Rows<Raw>{Raw{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
-                                                        SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}}},
+    projection::form_row(Pro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
+                                 SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}}},
                          blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS));
 }
 #endif

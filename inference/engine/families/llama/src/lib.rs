@@ -215,6 +215,7 @@ impl From<HeaderError> for Error {
             HeaderError::RopeScaling(kind) => Self::Unadmitted(vec![Feature::RopeScaling(kind)]),
             error @ (HeaderError::NotMatrix { .. }
             | HeaderError::CompanionScale { .. }
+            | HeaderError::OperandRecipe { .. }
             | HeaderError::Rotary { .. }
             | HeaderError::Yarn) => Self::Geometry(error.to_string()),
             error @ HeaderError::Payload { .. } => Self::Payload(error.to_string()),
@@ -283,7 +284,7 @@ pub fn inspect_components(
     // GGUF stores the query and key rows of each head in adjacent pairs.
     let half_split = rotary::half_split_rows(width, width);
 
-    let mut tensors = Tensors::new(directory);
+    let mut tensors = Tensors::new(&m)?;
     let vocabulary = m.vocab_size(tensors.rows("token_embd.weight")?)?;
     if !tensors.contains("output.weight") {
         return Err(Error::Unadmitted(vec![Feature::TiedOutput]));

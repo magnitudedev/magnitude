@@ -254,7 +254,7 @@ pub fn inspect_components(
 
     let window = window_geometry(&m, window_media_rows(per_layer_width > 0))?;
 
-    let mut b = Tensors::new(directory);
+    let mut b = Tensors::new(&m)?;
     let vocabulary = m.vocab_size(b.rows("token_embd.weight")?)?;
     let embedding = b.bind("token_embd.weight", &[vocabulary, hidden])?;
     let output_norm = b.bind("output_norm.weight", &[hidden])?;

@@ -5,10 +5,18 @@ fn operand_rows[M, K](x: &tensor[M, K] T, recipe: i32, y: &mut tensor[M, K] V):
     parallel for row in 0..M:
         operand_row(x[row], recipe, y[row])
 
-# One row of `operand_rows`.
+# One row of `operand_rows`:
+#   0 = rounded (identity)
+#   1 = NVFP4 rows (per-token pow2 global scale, per-16 UE4M3 block scale amax/6, E2M1)
+#   2 = NVFP4 four-over-six MAE (per-token pow2 global scale, per-16 UE4M3 choosing amax/6 vs amax/4 by lower MAE, E2M1)
+#   3 = MXFP8 rows (per-32 UE8M0 power-of-two scale 2^ceil(log2(amax/448)), nearest-to-even E4M3)
 fn operand_row[K](x: &tensor[K] T, recipe: i32, y: &mut tensor[K] V):
     if recipe == 1:
         nvfp4_row(x, y)
+    else if recipe == 2:
+        nvfp4_fouroversix_mae_row(x, y)
+    else if recipe == 3:
+        mxfp8_row(x, y)
     else:
         parallel for k in 0..K:
             y[k] = x[k]
@@ -37,12 +45,77 @@ fn nvfp4_row[K](x: &tensor[K] T, y: &mut tensor[K] V):
         let d = g * ue4m3(block / (6.0 * g))
         y[k] = select(d == 0.0, 0.0, e2m1(f32(x[k]) / d) * d)
 
+# A row x as NVFP4 four-over-six MAE operands: per-token power-of-two global scale g is
+# the least power of two at or above amax(|x|) / (6 * 256) (E4M3_MAX_FOUROVERSIX = 256,
+# so even on the peak block amax_blk / (4 * g) <= 384 <= 448 never saturates UE4M3), then
+# per 16-value block choosing s_6 = ue4m3(amax_blk / (6 * g)) vs s_4 = ue4m3(amax_blk / (4 * g))
+# by strictly lower MAE sum |q * g * s - x| (ties keep s_6; zero block -> zero; non-finite
+# row -> NaN).
+fn nvfp4_fouroversix_mae_row[K](x: &tensor[K] T, y: &mut tensor[K] V):
+    let mut amax = u32(0)
+    for k in 0..K:
+        amax = max(amax, bitcast_u32(f32(x[k])) & 2147483647)
+    let g = nvfp4_global_for(bitcast_f32(amax), 1536.0)
+    parallel for k in 0..K:
+        let first = k - k % 16
+        let mut block = f32(0.0)
+        for i in 0..16:
+            if first + i < K:
+                block = max(block, abs(f32(x[first + i])))
+        let d6 = g * ue4m3(block / (6.0 * g))
+        let d4 = g * ue4m3(block / (4.0 * g))
+        let mut mae6 = f32(0.0)
+        let mut mae4 = f32(0.0)
+        for i in 0..16:
+            if first + i < K:
+                let xv = f32(x[first + i])
+                let q6 = select(d6 == 0.0, 0.0, e2m1(xv / d6) * d6)
+                let q4 = select(d4 == 0.0, 0.0, e2m1(xv / d4) * d4)
+                mae6 = mae6 + abs(q6 - xv)
+                mae4 = mae4 + abs(q4 - xv)
+        let d = select(mae4 < mae6, d4, d6)
+        y[k] = select(d == 0.0, 0.0, e2m1(f32(x[k]) / d) * d)
+
+# A row x as OCP MXFP8 operands: per 32-value block, UE8M0 power-of-two scale
+# s = 2^ceil(log2(amax(|block|) / 448)) clamped to normal F32 binades (zero for all-zero
+# block, NaN for any non-finite value in the block), and each element rounded to nearest
+# even onto signed E4M3FN times s.
+fn mxfp8_row[K](x: &tensor[K] T, y: &mut tensor[K] V):
+    parallel for k in 0..K:
+        let first = k - k % 32
+        let mut block_bits = u32(0)
+        for i in 0..32:
+            if first + i < K:
+                block_bits = max(block_bits, bitcast_u32(f32(x[first + i])) & 2147483647)
+        let s = mxfp8_scale(block_bits)
+        y[k] = select(s == 0.0, 0.0, e4m3(f32(x[k]) / s) * s)
+
+# Least power of two at or above amax / 448 within normal F32 binades; 0 for amax == 0;
+# NaN where amax is NaN or +Inf.
+fn mxfp8_scale(amax_bits: u32) -> f32:
+    let amax = bitcast_f32(amax_bits)
+    let bits = bitcast_u32(amax / 448.0)
+    let exponent = (bits >> 23) + select((bits & 8388607) != 0, 1, 0)
+    let normal = bitcast_f32(min(max(exponent, 1), 254) << 23)
+    return select(amax_bits == 0, 0.0, select(amax_bits >= 2139095040, bitcast_f32(u32(2143289344)), normal))
+
+# v rounded to nearest even onto signed E4M3FN (saturating at +-448), preserving NaN.
+fn e4m3(v: f32) -> f32:
+    let a = abs(v)
+    let m = select(a >= 448.0, 448.0, ue4m3(a))
+    return select(v != v, v, select(v < 0.0, -m, m))
+
+# The least power of two at or above amax / max_range, within F32's normal binades; NaN where
+# amax is NaN or +Inf.
+fn nvfp4_global_for(amax: f32, max_range: f32) -> f32:
+    let bits = bitcast_u32(amax / max_range)
+    let exponent = (bits >> 23) + select((bits & 8388607) != 0, 1, 0)
+    return select(bitcast_u32(amax) >= 2139095040, bitcast_f32(u32(2143289344)), bitcast_f32(min(max(exponent, 1), 254) << 23))
+
 # The least power of two at or above amax / 2688, within F32's normal binades; NaN where amax
 # is NaN or +Inf.
 fn nvfp4_global(amax: f32) -> f32:
-    let bits = bitcast_u32(amax / 2688.0)
-    let exponent = (bits >> 23) + select((bits & 8388607) != 0, 1, 0)
-    return select(bitcast_u32(amax) >= 2139095040, bitcast_f32(u32(2143289344)), bitcast_f32(min(max(exponent, 1), 254) << 23))
+    return nvfp4_global_for(amax, 2688.0)
 
 # v >= 0 rounded to nearest even onto UE4M3 (E4M3 without its sign: exponent bias 7, three
 # mantissa bits, subnormal quantum 2^-9), saturating at 448.

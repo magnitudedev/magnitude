@@ -79,17 +79,20 @@ namespace nvfp4 {
 inline float power(uint e) { return as_type<float>(e << 23); }
 
 // The global scale of a row whose largest magnitude is amax: the binade of
-// an approximate amax / 2688, corrected by one exact comparison. A finite
-// row's g is at most 2^117, so its inverse is normal; a NaN or +Inf amax
-// gives NaN.
+// an approximate amax / MAX_RANGE (2688 = 6 * 448 for recipe 1; 1536 = 6 * 256
+// for FOUR_OVER_SIX_MAE recipe 2 so peak-block amax / (4 * g) <= 384 <= 448
+// never saturates UE4M3), corrected by one exact comparison. A finite row's g
+// is at most 2^118, so its inverse is normal; a NaN or +Inf amax gives NaN.
+template <bool FOUR_OVER_SIX_MAE = false>
 inline float global_scale(float amax) {
     if (!(amax < INFINITY))
         return NAN;
-    const uint bits = as_type<uint>(amax * (1.0f / 2688.0f));
+    constexpr float MAX_RANGE = FOUR_OVER_SIX_MAE ? 1536.0f : 2688.0f;
+    const uint bits = as_type<uint>(amax * (1.0f / MAX_RANGE));
     const uint near = metal::clamp((bits >> 23) + ((bits & 0x7fffffu) != 0u ? 1u : 0u), 1u, 254u);
-    if (near > 1u && 2688.0f * power(near - 1u) >= amax)
+    if (near > 1u && MAX_RANGE * power(near - 1u) >= amax)
         return power(near - 1u);
-    if (near < 254u && 2688.0f * power(near) < amax)
+    if (near < 254u && MAX_RANGE * power(near) < amax)
         return power(near + 1u);
     return power(near);
 }
@@ -113,6 +116,18 @@ inline float scale(float block_max, float g) {
         : (t < below || (t == below && odd))             ? near - 1
                                                          : near;
     return g * (float(index) * power(exponent - 3u));
+}
+
+// g * s_4 for four-over-six MAE: s_4 = ue4m3(block_max / (4 * g)).
+// Since 4 * g is a power of two, v = (block_max / g) * 0.25 is exact in F32,
+// and multiplying by 1 / quantum (also a power of two) rounds without division.
+inline float scale_4(float block_max, float g) {
+    const float v = block_max * power(254u - (as_type<uint>(g) >> 23)) * 0.25f;
+    if (v >= 448.0f)
+        return g * 448.0f;
+    const uint exponent = metal::max((as_type<uint>(v) >> 23) & 255u, 121u);
+    const float s = metal::rint(v * power(257u - exponent)) * power(exponent - 3u);
+    return g * s;
 }
 
 // x's E2M1 code nearest x / d, saturating at 6, times d: each threshold
@@ -145,6 +160,56 @@ inline float magnitude(float4 even, float4 odd) {
 }
 
 } // namespace nvfp4
+
+// ---------------------------------------------------------------------------
+// OCP MXFP8 operands (recipe 3; portable `mxfp8_row`): per 32-value block,
+// UE8M0 power-of-two scale s = 2^ceil(log2(amax(|block|) / 448)) clamped to
+// normal F32 binades (0 for an all-zero block, NaN for any non-finite value in
+// the block), and each element rounded to nearest even onto signed E4M3FN
+// (saturating at +-448) times s. Every scaling and rounding step uses exact
+// power-of-two multiplies rather than Metal's non-correctly-rounded division.
+namespace mxfp8 {
+
+inline float block_scale(uint amax_bits) {
+    if (amax_bits == 0u)
+        return 0.0f;
+    if (amax_bits >= 0x7f800000u)
+        return NAN;
+    const float amax = as_type<float>(amax_bits);
+    const uint bits = as_type<uint>(amax * (1.0f / 448.0f));
+    const uint near = metal::clamp((bits >> 23) + ((bits & 0x7fffffu) != 0u ? 1u : 0u), 1u, 254u);
+    if (near > 1u && 448.0f * nvfp4::power(near - 1u) >= amax)
+        return nvfp4::power(near - 1u);
+    if (near < 254u && 448.0f * nvfp4::power(near) < amax)
+        return nvfp4::power(near + 1u);
+    return nvfp4::power(near);
+}
+
+inline float value(float x, float s) {
+    if (s == 0.0f)
+        return 0.0f;
+    if (!(s == s))
+        return NAN;
+    const uint se = as_type<uint>(s) >> 23;
+    const float v = (se == 254u) ? (x * 0.5f) * nvfp4::power(1u) : x * nvfp4::power(254u - se);
+    if (!(v == v))
+        return v;
+    const float a = metal::abs(v);
+    float m;
+    if (a >= 448.0f) {
+        m = 448.0f;
+    } else {
+        const uint exponent = metal::max((as_type<uint>(a) >> 23) & 255u, 121u);
+        m = metal::rint(a * nvfp4::power(257u - exponent)) * nvfp4::power(exponent - 3u);
+    }
+    return (v < 0.0f ? -m : m) * s;
+}
+
+inline float4 values(float4 x, float s) {
+    return float4(value(x.x, s), value(x.y, s), value(x.z, s), value(x.w, s));
+}
+
+} // namespace mxfp8
 
 // ---------------------------------------------------------------------------
 // The packed form's lane scales: each token of an element (a lane, by the

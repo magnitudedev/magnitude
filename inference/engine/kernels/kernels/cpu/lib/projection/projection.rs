@@ -22,6 +22,7 @@
 use super::super::core::{activation, reduce};
 use seismic::cpu::quant::{self, Q8Block, Q8Tile};
 use seismic::cpu::{Dense, Scratch, Tensor, Weights};
+use seismic::OperandRecipe;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -154,6 +155,27 @@ pub unsafe fn emit(
     arrived: usize,
     form: impl FnOnce(&mut [f32]),
 ) {
+    let recipe = if nvfp4 { OperandRecipe::Nvfp4Rows } else { OperandRecipe::Rounded };
+    unsafe { emit_recipe(rows, quantized, recipe, arrivals, width, row, arrived, form) }
+}
+
+/// Like [`emit`], applying any [`OperandRecipe`] in place once the row's last
+/// column arrives.
+///
+/// # Safety
+/// Same invariants as [`emit`].
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn emit_recipe(
+    rows: Scratch<'_>,
+    quantized: Option<Scratch<'_>>,
+    recipe: OperandRecipe,
+    arrivals: Scratch<'_>,
+    width: usize,
+    row: usize,
+    arrived: usize,
+    form: impl FnOnce(&mut [f32]),
+) {
     // SAFETY: the caller's: a live, aligned word of the launch's sync
     // scratch, which every column of the row counts once.
     let counter = unsafe { AtomicU32::from_ptr(arrivals.pointer::<u32>(4 * row)) };
@@ -170,9 +192,7 @@ pub unsafe fn emit(
     if let Some(quantized) = quantized {
         unsafe { quantize_row(formed, row, false, quantized, 0) };
     }
-    if nvfp4 {
-        quant::nvfp4::row(formed);
-    }
+    quant::nvfp4::apply_recipe(recipe, formed);
 }
 
 /// The stored values of row `row` of `rows` (`[ROWS, HEADS, WIDTH]`), the
@@ -250,8 +270,20 @@ pub unsafe fn form<W: Recipe + ?Sized>(
     if !operand.window.contains(&row) {
         return;
     }
-    let nvfp4 = operand.weights.iter().filter(|weights| weights.nvfp4_operands()).count();
-    let columns = match nvfp4 {
+    let mut transformed = 0usize;
+    let mut active_recipe = OperandRecipe::Rounded;
+    for weights in operand.weights {
+        let recipe = weights.operand_recipe();
+        if recipe.transforms_rows() {
+            assert!(
+                transformed == 0 || active_recipe == recipe,
+                "weights sharing a formed operand must not mix distinct non-rounded recipes"
+            );
+            active_recipe = recipe;
+            transformed += 1;
+        }
+    }
+    let columns = match transformed {
         0 if !operand.whole => match part_columns(item[1], width, total) {
             Some(columns) => columns,
             None => return,
@@ -267,27 +299,27 @@ pub unsafe fn form<W: Recipe + ?Sized>(
         // SAFETY: the columns' blocks of the row are this item's alone.
         unsafe { quantize_columns(staged, row % m, columns.start, width, operand.tiles, quantized, row / m * quantized_bytes(m, width)) };
     }
-    if nvfp4 == operand.weights.len() {
-        quant::nvfp4::row(staged);
-    } else if nvfp4 > 0 {
+    if transformed == operand.weights.len() {
+        quant::nvfp4::apply_recipe(active_recipe, staged);
+    } else if transformed > 0 {
         // SAFETY: the copy of row `row` is this item's alone.
         let apart = unsafe { operand.staged.slice_mut::<f32>(4 * (operand.rows + row) * width, width) };
         apart.copy_from_slice(staged);
-        quant::nvfp4::row(apart);
+        quant::nvfp4::apply_recipe(active_recipe, apart);
     }
 }
 
 /// The rows `weights` take of an operand's `rows` rows of `width` values
-/// in `staged` ([`Formed`]): its NVFP4 copy where these weights take NVFP4
-/// operands and not every weight of the operand (`all`) does, else the
-/// formed rows.
+/// in `staged` ([`Formed`]): its transformed copy where these weights take
+/// a non-rounded operand recipe and not every weight of the operand (`all`)
+/// does, else the formed rows.
 ///
 /// # Safety
 /// The formation, or the producer the graph pairs with it, wrote them
 /// before this launch.
 #[inline(always)]
 pub unsafe fn operand_rows<'a, W: Recipe + ?Sized>(staged: Scratch<'a>, rows: usize, width: usize, weights: &impl Recipe, all: &[&W]) -> &'a [f32] {
-    let apart = weights.nvfp4_operands() && !all.iter().all(|weights| weights.nvfp4_operands());
+    let apart = weights.operand_recipe().transforms_rows() && !all.iter().all(|weights| weights.operand_recipe().transforms_rows());
     unsafe { staged.slice::<f32>(if apart { 4 * rows * width } else { 0 }, rows * width) }
 }
 

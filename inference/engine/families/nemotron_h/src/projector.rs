@@ -127,9 +127,10 @@ pub fn describe_projector(
         .map_err(Error::ProjectorIdentity)?;
     let meta = ProjectorMetadata::open(directory);
     let epsilon = meta.positive_number("clip.vision.attention.layer_norm_epsilon")?;
+    let tensors = meta.tensors()?;
     let mut r = Reader {
         meta,
-        tensors: Tensors::new(directory),
+        tensors,
         epsilon,
     };
     // The released tower's feed-forward is the erf GELU.

@@ -35,7 +35,16 @@ import torch
 from conversion.base import TextModel, gguf
 from safetensors import safe_open
 
-from .native import add_file_metadata, check_ue8m0, scale_name, streamed
+from .native import (
+    RECIPE_MXFP8_UE8M0,
+    RECIPE_NVFP4_AMAX6,
+    RECIPE_NVFP4_FOUROVERSIX_MAE,
+    OperandRecipes,
+    add_file_metadata,
+    check_ue8m0,
+    scale_name,
+    streamed,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -395,6 +404,51 @@ def _merge_text_config(raw: dict[str, Any]) -> dict[str, Any]:
     return dict(raw)
 
 
+def _parse_required_activation_quantization(name: str, compute_dtype: str | None, raw: Any) -> str | None:
+    """Strictly validates `required_activation_quantization` and maps it to a typed v1 operand recipe ID."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"Inkling2: {name}: required_activation_quantization must be a dict, got {type(raw).__name__}")
+    fmt = raw.get("format")
+    if fmt == "nvfp4_e2m1":
+        if compute_dtype != "nvfp4":
+            raise ValueError(f"Inkling2: {name}: nvfp4_e2m1 activation quantization requires compute_dtype='nvfp4', got {compute_dtype!r}")
+        allowed = {"format", "block_size", "scale_dtype", "rounding", "amax_type", "scale_selection_rule"}
+        if extra := sorted(set(raw) - allowed):
+            raise ValueError(f"Inkling2: {name}: unsupported required_activation_quantization fields {extra}")
+        block_size = raw.get("block_size")
+        if type(block_size) is not int or block_size != 16:
+            raise ValueError(f"Inkling2: {name}: nvfp4_e2m1 requires block_size=16, got {block_size!r}")
+        if raw.get("scale_dtype") != "float8_e4m3fn":
+            raise ValueError(f"Inkling2: {name}: nvfp4_e2m1 requires scale_dtype='float8_e4m3fn', got {raw.get('scale_dtype')!r}")
+        if raw.get("rounding") != "nearest":
+            raise ValueError(f"Inkling2: {name}: nvfp4_e2m1 requires rounding='nearest', got {raw.get('rounding')!r}")
+        if raw.get("amax_type") != "per_token":
+            raise ValueError(f"Inkling2: {name}: nvfp4_e2m1 requires amax_type='per_token', got {raw.get('amax_type')!r}")
+        rule = raw.get("scale_selection_rule")
+        if rule == "fouroversix_mae":
+            return RECIPE_NVFP4_FOUROVERSIX_MAE
+        if rule in ("pow2_amax6", "amax6"):
+            return RECIPE_NVFP4_AMAX6
+        raise ValueError(f"Inkling2: {name}: unsupported nvfp4_e2m1 scale_selection_rule {rule!r}")
+    if fmt == "mxfp8_e4m3":
+        if compute_dtype != "mxfp8":
+            raise ValueError(f"Inkling2: {name}: mxfp8_e4m3 activation quantization requires compute_dtype='mxfp8', got {compute_dtype!r}")
+        allowed = {"format", "block_size", "scale_dtype", "rounding"}
+        if extra := sorted(set(raw) - allowed):
+            raise ValueError(f"Inkling2: {name}: unsupported required_activation_quantization fields {extra}")
+        block_size = raw.get("block_size")
+        if type(block_size) is not int or block_size != 32:
+            raise ValueError(f"Inkling2: {name}: mxfp8_e4m3 requires block_size=32, got {block_size!r}")
+        if raw.get("scale_dtype") != "ue8m0":
+            raise ValueError(f"Inkling2: {name}: mxfp8_e4m3 requires scale_dtype='ue8m0', got {raw.get('scale_dtype')!r}")
+        if raw.get("rounding") != "nearest":
+            raise ValueError(f"Inkling2: {name}: mxfp8_e4m3 requires rounding='nearest', got {raw.get('rounding')!r}")
+        return RECIPE_MXFP8_UE8M0
+    raise ValueError(f"Inkling2: {name}: unsupported required_activation_quantization format {fmt!r}")
+
+
 def _load_expert_quant_config(dir_model: Path) -> dict[str, dict[str, Any]]:
     """Loads `hf_quant_config.json` expert quantization schemes keyed by normalized tensor name."""
     quant_path = dir_model / "hf_quant_config.json"
@@ -407,12 +461,21 @@ def _load_expert_quant_config(dir_model: Path) -> dict[str, dict[str, Any]]:
         compute = group.get("compute_dtype")
         if compute not in (None, "float32", "bfloat16", "mxfp8", "nvfp4"):
             raise ValueError(f"Inkling2: unsupported compute_dtype {compute!r}")
+        act_quant = group.get("required_activation_quantization")
         for raw_name in group.get("tensors", []):
             norm = _normalize_text_name(raw_name)
-            if norm is not None and norm.endswith((".w13_weight", ".w2_weight")):
+            if norm is None:
+                continue
+            if norm.endswith((".w13_weight", ".w2_weight")):
                 if norm in expert_quant:
                     raise ValueError(f"Inkling2: duplicate hf_quant_config.json scheme for {norm}")
+                # Validate activation quantization eagerly so malformed entries never pass silently.
+                _parse_required_activation_quantization(norm, compute, act_quant)
                 expert_quant[norm] = group
+            elif act_quant is not None:
+                raise ValueError(
+                    f"Inkling2: unsupported required_activation_quantization on non-expert tensor {norm!r}"
+                )
     return expert_quant
 
 
@@ -581,8 +644,19 @@ class Inkling2Text(_WriterBase):
         self.nvfp4_experts: dict[str, _Nvfp4ExpertSpec] = {}
         self.mxfp8_experts: dict[str, _Mxfp8ExpertSpec] = {}
         self.dense_tensors: dict[str, TensorRef] = {}
+        self._operand_recipes = OperandRecipes()
 
         self._index_and_classify()
+
+    @property
+    def operand_recipes(self) -> list[tuple[str, str]]:
+        return self._operand_recipes.entries
+
+    def record_operand_recipe(self, gguf_name: str, recipe: str) -> None:
+        self._operand_recipes.record(gguf_name, recipe)
+
+    def write_operand_recipes(self, writer: gguf.GGUFWriter, arch: str) -> None:
+        self._operand_recipes.write(writer, arch)
 
     def _index_and_classify(self) -> None:
         raw_refs = _index_safetensors(self.dir_model)
@@ -609,6 +683,10 @@ class Inkling2Text(_WriterBase):
             if ref.dtype in _RAW_DTYPE:
                 if any(c in self.tensors for c in companions):
                     raise ValueError(f"Inkling2: floating-point {name} has packed quantization companions")
+                if self._expert_quant.get(name, {}).get("required_activation_quantization") is not None:
+                    raise ValueError(
+                        f"Inkling2: floating-point {name} declares required_activation_quantization"
+                    )
                 continue
 
             config = self._expert_quant.get(name, {})
@@ -616,12 +694,17 @@ class Inkling2Text(_WriterBase):
             if scheme not in ("nvfp4_nearest", "mxfp8_nearest"):
                 raise ValueError(f"Inkling2: {name}: missing or unsupported hf_quant_config.json scheme {scheme!r}")
             nvfp4 = scheme == "nvfp4_nearest"
+            recipe = _parse_required_activation_quantization(
+                name, config.get("compute_dtype"), config.get("required_activation_quantization")
+            )
             w13 = name.endswith(".w13_weight")
             rows, cols = (2 * inter, hidden) if w13 else (hidden, inter)
             logical_shape = (experts, rows, cols)
             gguf_name, _ = map_text_tensor_name(name)
 
             if nvfp4:
+                if recipe is not None and recipe not in (RECIPE_NVFP4_AMAX6, RECIPE_NVFP4_FOUROVERSIX_MAE):
+                    raise ValueError(f"Inkling2: {name}: incompatible NVFP4 activation recipe {recipe!r}")
                 if config.get("weight_scale_format") != "amax_denominator":
                     raise ValueError(f"Inkling2: {name}: expected NVFP4 amax_denominator scale format")
                 if config.get("weight_block_shape") != [1, 16]:
@@ -656,9 +739,13 @@ class Inkling2Text(_WriterBase):
                 self.nvfp4_experts[name] = _Nvfp4ExpertSpec(
                     name, gguf_name, w13, logical_shape, ref, scale_ref, amax_ref, denom_ref
                 )
+                if recipe is not None:
+                    self.record_operand_recipe(gguf_name, recipe)
                 consumed.add(name)
                 consumed.update(companions)
             else:
+                if recipe is not None and recipe != RECIPE_MXFP8_UE8M0:
+                    raise ValueError(f"Inkling2: {name}: incompatible MXFP8 activation recipe {recipe!r}")
                 if companions[0] not in self.tensors:
                     raise ValueError(f"Inkling2: {name}: missing companion {companions[0]}")
                 if any(c in self.tensors for c in companions[1:]):
@@ -682,8 +769,20 @@ class Inkling2Text(_WriterBase):
                 self.mxfp8_experts[name] = _Mxfp8ExpertSpec(
                     name, gguf_name, w13, logical_shape, expected_scale_shape, ref, scale_ref
                 )
+                if recipe is not None:
+                    self.record_operand_recipe(gguf_name, recipe)
                 consumed.add(name)
                 consumed.add(companions[0])
+
+        declared_recipes = {
+            n for n, cfg in self._expert_quant.items() if cfg.get("required_activation_quantization") is not None
+        }
+        mapped_quantized = set(self.nvfp4_experts) | set(self.mxfp8_experts)
+        if missing_declared := sorted(declared_recipes - mapped_quantized):
+            raise ValueError(
+                f"Inkling2: hf_quant_config.json declares required_activation_quantization for "
+                f"missing or unquantized tensors {missing_declared}"
+            )
 
         for name, ref in self.tensors.items():
             if name in consumed:
@@ -766,6 +865,8 @@ class Inkling2Text(_WriterBase):
             w.add_uint32(f"{arch}.loop.gate_rank", int(self.loop["gate_rank"]))
             if self.is_varloop:
                 w.add_bool(f"{arch}.loop.is_varloop", True)
+
+        self.write_operand_recipes(w, arch)
 
         _write_inkling2_vocab(w, self.dir_model, hp)
         add_file_metadata(w, self._source_repo_url, self._shards)

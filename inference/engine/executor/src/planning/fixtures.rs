@@ -664,6 +664,7 @@ pub fn glm_slice_b_fixture() -> (ModelDefinition, PackageManifest) {
             tensor: name(&format!("{part}.scale")),
             tile: [TILE, TILE],
             codes: ScaleCodes::F32,
+            activations: magnitude_family_contracts::ScaledActivations::Rounded,
         }],
         ..weight(part, shape)
     };

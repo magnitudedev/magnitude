@@ -125,10 +125,11 @@ pub fn describe_projector(
     meta.invariant_flag("clip.use_gelu", true, "true (GELU feed-forward)")?;
     // Declared, and the target's (`projector_type`).
     meta.integer("clip.vision.projection_dim")?;
+    let tensors = meta.tensors()?;
     let mut reader = Reader {
         directory,
         meta,
-        tensors: Tensors::new(directory),
+        tensors,
     };
     let description = match form {
         Form::Encoder => encoder(&mut reader, output_hidden)?,

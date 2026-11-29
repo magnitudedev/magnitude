@@ -2,7 +2,7 @@
 
 use crate::{Error, product};
 use magnitude_artifacts::gguf::Directory;
-use magnitude_family_common::{ProjectorMetadata, projector_type, Tensors};
+use magnitude_family_common::{ProjectorMetadata, projector_type};
 use magnitude_family_contracts::{
     ActivationDType, CellReduction, MergerStage, PositionSampling,
     VisionActivation, VisionAttention, VisionAttentionScale, VisionAttentionSpan, VisionBlock,
@@ -47,9 +47,8 @@ pub fn describe_projector(
     {
         return Err(invalid("deepstack projector layers are unsupported"));
     }
+    let mut tensors = meta.tensors()?;
     meta.finish()?;
-
-    let mut tensors = Tensors::new(directory);
     let (table_rows, table_cols) = tensors.matrix_or_batched_shape("v.position_embd.weight")?;
     if table_cols != hidden {
         return Err(invalid("invalid projector position embedding shape"));

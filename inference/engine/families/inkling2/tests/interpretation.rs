@@ -715,3 +715,149 @@ fn image_markers_use_official_inkling2_tokens_with_shared_end() {
             .unwrap()
     );
 }
+
+#[test]
+fn inkling2_mini_operand_recipes_bind_nvfp4_fouroversix_and_mxfp8() {
+    use magnitude_artifacts::gguf::Strings;
+    use magnitude_family_contracts::ScaledActivations;
+
+    let mut dir = build_inkling2_directory(&SyntheticSpec {
+        phys_layers: 24,
+        block_size: 6,
+        hidden: 2304,
+        heads: 24,
+        kv_heads: 8,
+        head_dim: 128,
+        experts: 128,
+        selected: 8,
+        inter: 1152,
+        mxfp8_start: 20,
+        loop_cfg: Some((6, 18, 3, 64)),
+    });
+
+    // Legacy unmarked Inkling 2 Mini keeps Rounded on all expert tensors.
+    let legacy = inspect_components(&dir, None, identity()).expect("legacy unmarked validates");
+    for block in &legacy.decoder.blocks {
+        let Operator::RoutedFfn(moe) = &block.sublayers[1].op else {
+            panic!("expected RoutedFfn");
+        };
+        assert!(matches!(
+            moe.expert_down.transforms.as_slice(),
+            [ImportTransform::ScaleByTensor {
+                activations: ScaledActivations::Rounded,
+                ..
+            }] | [ImportTransform::ScaleBlocks {
+                activations: ScaledActivations::Rounded,
+                ..
+            }]
+        ));
+    }
+
+    // Annotated Inkling 2 Mini: 40 NVFP4 (layers 0..20) + 8 MXFP8 (layers 20..24) expert tensors.
+    let mut tensor_names = Vec::new();
+    let mut recipe_ids = Vec::new();
+    for ip in 0..24 {
+        let recipe = if ip < 20 {
+            ScaledActivations::V1_NVFP4_FOUROVERSIX_MAE
+        } else {
+            ScaledActivations::V1_MXFP8_UE8M0
+        };
+        for suffix in ["ffn_gate_up_exps.weight", "ffn_down_exps.weight"] {
+            tensor_names.push(format!("blk.{ip}.{suffix}"));
+            recipe_ids.push(recipe.to_owned());
+        }
+    }
+    assert_eq!(tensor_names.len(), 48);
+    dir.metadata.push(Metadata {
+        name: "inkling2.operand_recipe.version".into(),
+        value: Value::Scalar(Scalar::Unsigned(1)),
+    });
+    dir.metadata.push(Metadata {
+        name: "inkling2.operand_recipe.tensors".into(),
+        value: Value::Array(Strings::from_iter(tensor_names.iter().map(String::as_str)).into()),
+    });
+    dir.metadata.push(Metadata {
+        name: "inkling2.operand_recipe.recipes".into(),
+        value: Value::Array(Strings::from_iter(recipe_ids.iter().map(String::as_str)).into()),
+    });
+
+    let def = inspect_components(&dir, None, identity()).expect("annotated Inkling 2 Mini validates");
+    assert_eq!(def.decoder.blocks.len(), 48);
+    for (visit, block) in def.decoder.blocks.iter().enumerate() {
+        let Operator::RoutedFfn(moe) = &block.sublayers[1].op else {
+            panic!("expected RoutedFfn");
+        };
+        let FeedForwardUp::Gated { gate, up, .. } = &moe.expert_up else {
+            panic!("expected Gated FFN");
+        };
+        // Visits 0..44 hit physical layers 0..20 (NVFP4); visits 44..48 hit physical layers 20..24 (MXFP8).
+        if visit < 44 {
+            assert!(matches!(
+                moe.expert_down.transforms.as_slice(),
+                [ImportTransform::ScaleByTensor {
+                    activations: ScaledActivations::Nvfp4FourOverSixMae,
+                    ..
+                }]
+            ));
+            assert!(matches!(
+                gate.transforms.as_slice(),
+                [
+                    ImportTransform::ScaleByTensor {
+                        activations: ScaledActivations::Nvfp4FourOverSixMae,
+                        ..
+                    },
+                    ImportTransform::Rows(_),
+                ]
+            ));
+            assert!(matches!(
+                up.transforms.as_slice(),
+                [
+                    ImportTransform::ScaleByTensor {
+                        activations: ScaledActivations::Nvfp4FourOverSixMae,
+                        ..
+                    },
+                    ImportTransform::Rows(_),
+                ]
+            ));
+        } else {
+            assert!(matches!(
+                moe.expert_down.transforms.as_slice(),
+                [ImportTransform::ScaleBlocks {
+                    codes: ScaleCodes::Ue8m0,
+                    tile: [1, 32],
+                    activations: ScaledActivations::Mxfp8,
+                    ..
+                }]
+            ));
+            assert!(matches!(
+                gate.transforms.as_slice(),
+                [
+                    ImportTransform::ScaleBlocks {
+                        codes: ScaleCodes::Ue8m0,
+                        tile: [1, 32],
+                        activations: ScaledActivations::Mxfp8,
+                        ..
+                    },
+                    ImportTransform::Rows(_),
+                ]
+            ));
+        }
+    }
+
+    // Malformed declaration (wrong recipe on a BF16 dense weight) fails loudly.
+    let mut bad = dir.clone();
+    bad.metadata.retain(|m| !m.name.starts_with("inkling2.operand_recipe."));
+    bad.metadata.push(Metadata {
+        name: "inkling2.operand_recipe.version".into(),
+        value: Value::Scalar(Scalar::Unsigned(1)),
+    });
+    bad.metadata.push(Metadata {
+        name: "inkling2.operand_recipe.tensors".into(),
+        value: Value::Array(Strings::from_iter(["blk.0.attn_q.weight"]).into()),
+    });
+    bad.metadata.push(Metadata {
+        name: "inkling2.operand_recipe.recipes".into(),
+        value: Value::Array(Strings::from_iter([ScaledActivations::V1_NVFP4_FOUROVERSIX_MAE]).into()),
+    });
+    assert!(inspect_components(&bad, None, identity()).is_err());
+}

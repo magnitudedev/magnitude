@@ -17,8 +17,8 @@
 
 typedef activation::Act Act;
 typedef ELEMENT_OF(SEISMIC_NORM) Norm;
-constant constexpr bool NVFP4_SHARED = projection::OperandRecipe<
-    packets::W2_OPERANDS_NVFP4, packets::W3_OPERANDS_NVFP4>::NVFP4;
+constant constexpr int SHARED_RECIPE = projection::OperandRecipe<
+    packets::W2_OPERAND_RECIPE, packets::W3_OPERAND_RECIPE>::RECIPE;
 
 #define PROJECTION_ARGUMENTS                                                                \
     device const float *residual [[buffer(SEISMIC_BUFFER_RESIDUAL)]],                       \
@@ -57,7 +57,7 @@ constant constexpr bool NVFP4_SHARED = projection::OperandRecipe<
     const projection::SiluMul<Act> out2{element::Out<Act>(shared_product_cells),            \
         SEISMIC_RESULT_2_STRIDE_0, SEISMIC_RESULT_2_STRIDE_1}
 
-#define PROJECTION_SEGMENT_NVFP4(s) ((s) == 2 ? NVFP4_SHARED : false)
+#define PROJECTION_SEGMENT_RECIPE(s) ((s) == 2 ? SHARED_RECIPE : 0)
 #define PROJECTION_SEGMENT_INPUT(s, name) const auto name = raw
 
 #define PROJECTION_ORDERED_EPILOGUE(ordered_tiles)                                          \

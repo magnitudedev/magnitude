@@ -349,7 +349,7 @@ constexpr uint gathered_summed_chunk() {
 // `LANES`, preserving `project_channels`' exact per-lane packet order so every
 // row keeps its one-row bits) into `staged`, and each active simdgroup
 // (`first < H`) publishing its channels directly to `published_rows[m]`.
-template <typename W, uint ROWS, uint LANES, uint MAXM, uint COLUMNS, uint H, bool NVFP4, typename In,
+template <typename W, uint ROWS, uint LANES, uint MAXM, uint COLUMNS, uint H, int RECIPE, typename In,
     typename Published>
 inline void project_channels_published(thread const In &raw, thread const projection::Weights<W> &w, uint m_rows,
     threadgroup const uint *published_rows, uint first, uint rows, uint extent, threadgroup uint4 *staged,
@@ -364,9 +364,9 @@ inline void project_channels_published(thread const In &raw, thread const projec
     const uint P = min(COLUMN_PACKETS, (extent + 31u) / 32u);
     const uint g = lane / LANES, sub = lane % LANES;
     const bool active_sg = first < H;
-    const auto in = projection::operands<NVFP4>::rows(
+    const auto in = projection::operands<RECIPE>::rows(
         raw, m_rows, COLUMNS, globals_tg, GATHERED_SUMMED_SIMDGROUPS, tid >> 5u, lane);
-    if constexpr (NVFP4)
+    if constexpr (RECIPE == 1 || RECIPE == 2)
         threadgroup_barrier(mem_flags::mem_threadgroup);
     typename projection::Weights<W>::located at[ROWS];
     PROJECTION_UNROLL
@@ -424,23 +424,23 @@ inline void project_channels_published(thread const In &raw, thread const projec
 
 // Dispatch one gathered chunk (`<= gathered_summed_chunk<ROWS, LANES>()`) to
 // the tightest power-of-two `MAXM` instantiation (`2, 4, 8, ...`).
-template <typename W, uint ROWS, uint LANES, uint COLUMNS, uint H, bool NVFP4, typename In, typename Published>
+template <typename W, uint ROWS, uint LANES, uint COLUMNS, uint H, int RECIPE, typename In, typename Published>
 inline void project_channels_published_chunk(thread const In &raw, thread const projection::Weights<W> &w, uint chunk,
     threadgroup const uint *published_rows, uint first, uint rows, uint extent, threadgroup uint4 *staged,
     threadgroup float *globals_tg, Published published, uint tid, uint lane) {
     constexpr uint MAX_CHUNK = gathered_summed_chunk<ROWS, LANES>();
     if (chunk <= 2u) {
-        project_channels_published<W, ROWS, LANES, 2u, COLUMNS, H, NVFP4>(
+        project_channels_published<W, ROWS, LANES, 2u, COLUMNS, H, RECIPE>(
             raw, w, chunk, published_rows, first, rows, extent, staged, globals_tg, published, tid, lane);
     } else if (chunk <= 4u) {
-        project_channels_published<W, ROWS, LANES, 4u, COLUMNS, H, NVFP4>(
+        project_channels_published<W, ROWS, LANES, 4u, COLUMNS, H, RECIPE>(
             raw, w, chunk, published_rows, first, rows, extent, staged, globals_tg, published, tid, lane);
     } else if constexpr (MAX_CHUNK > 4u) {
         if (chunk <= 8u) {
-            project_channels_published<W, ROWS, LANES, 8u, COLUMNS, H, NVFP4>(
+            project_channels_published<W, ROWS, LANES, 8u, COLUMNS, H, RECIPE>(
                 raw, w, chunk, published_rows, first, rows, extent, staged, globals_tg, published, tid, lane);
         } else if constexpr (MAX_CHUNK > 8u) {
-            project_channels_published<W, ROWS, LANES, MAX_CHUNK, COLUMNS, H, NVFP4>(
+            project_channels_published<W, ROWS, LANES, MAX_CHUNK, COLUMNS, H, RECIPE>(
                 raw, w, chunk, published_rows, first, rows, extent, staged, globals_tg, published, tid, lane);
         }
     }
@@ -461,7 +461,7 @@ struct PublishedOut {
 // project every choice of it in one weight pass over this simdgroup's channel
 // slice `[first, first + TILE)`, publishing each choice's slot directly into
 // `published`.
-template <typename W, uint ROWS, uint LANES, uint SLOTS, uint COLUMNS, uint H, bool NVFP4, bool ONE = false,
+template <typename W, uint ROWS, uint LANES, uint SLOTS, uint COLUMNS, uint H, int RECIPE, bool ONE = false,
     bool MATRIX = false, typename Published>
 inline void project_gathered_expert(device const uchar *product, ulong p0, ulong p1, ulong p2,
     device const WorkEntry &entry, device const ulong *expert_down, device const ulong *tier_down,
@@ -484,7 +484,7 @@ inline void project_gathered_expert(device const uchar *product, ulong p0, ulong
         const bool aligned = p2 == 1ul && (p0 & 7ul) == 0ul && (p1 & 7ul) == 0ul;
         const auto down = expert_matrix<W>(Experts{expert_down, tier_down}, source, layout, COLUMNS);
         const SingleProduct in{product, ulong(m) * p0 + ulong(k) * p1, p2, COLUMNS, aligned};
-        project_channels_published<W, ROWS, LANES, 1u, COLUMNS, H, NVFP4>(
+        project_channels_published<W, ROWS, LANES, 1u, COLUMNS, H, RECIPE>(
             in, down, 1u, tg.products, first, H, COLUMNS, tg.staged, tg.globals, published, tid, lane);
         return;
     }
@@ -509,7 +509,7 @@ inline void project_gathered_expert(device const uchar *product, ulong p0, ulong
     if constexpr (MATRIX) {
         constexpr uint MATRIX_R = (TILE == 16u) ? 2u : 1u;
         const GatheredProduct in{product, tg.offsets, p2, COLUMNS, aligned};
-        const auto x = projection::operands<NVFP4>::rows(
+        const auto x = projection::operands<RECIPE>::rows(
             in, m_rows, COLUMNS, tg.globals, GATHERED_SUMMED_SIMDGROUPS, sg, lane);
         const PublishedOut<H, Published> out{published, tg.products};
         projection::gemv_batch_runtime<W, MATRIX_R>(x, out, down, m_rows, H, COLUMNS, tile, shared,
@@ -521,7 +521,7 @@ inline void project_gathered_expert(device const uchar *product, ulong p0, ulong
             if (base > 0u)
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             const GatheredProduct in{product, tg.offsets + base, p2, COLUMNS, aligned};
-            project_channels_published_chunk<W, ROWS, LANES, COLUMNS, H, NVFP4>(
+            project_channels_published_chunk<W, ROWS, LANES, COLUMNS, H, RECIPE>(
                 in, down, chunk, tg.products + base, first, H, COLUMNS, tg.staged, tg.globals, published, tid, lane);
         }
     }

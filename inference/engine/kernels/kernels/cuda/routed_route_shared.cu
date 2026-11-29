@@ -12,9 +12,9 @@
 SEISMIC_PROGRAMMATIC_DEPENDENCY
 
 using Raw = projection::OrderedInput<ELEMENT_OF(SEISMIC_NORM), projection::AllRows, SEISMIC_DIM_NM, SEISMIC_DIM_PT>;
-constexpr bool NVFP4_SHARED =
-    projection::OperandRecipe<packets::W2_OPERANDS_NVFP4, packets::W3_OPERANDS_NVFP4>::NVFP4;
-using UnordPro = projection::Operands<NVFP4_SHARED, Raw>;
+constexpr int SHARED_RECIPE =
+    projection::OperandRecipe<packets::W2_OPERAND_RECIPE, packets::W3_OPERAND_RECIPE>::RECIPE;
+using UnordPro = projection::Operands<SHARED_RECIPE, Raw>;
 using LogitStore = projection::Store<element::F32>;
 using SharedEpi = projection::SiluMul<activation::Act>;
 using Segments = projection::op::SegmentSet<0, projection::op::Types<packets::W0, packets::W1, packets::W2, packets::W3>,

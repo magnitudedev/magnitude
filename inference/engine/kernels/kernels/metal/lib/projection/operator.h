@@ -132,7 +132,7 @@
     const uint tile = position.x;                                                                               \
     PROJECTION_OPERANDS(PROJECTION_GROUP(position.z));                                                          \
     PROJECTION_GEMV_INPUT(input);                                                                               \
-    PROJECTION_OPERANDS_SHARED(globals, NVFP4);                                                                 \
+    PROJECTION_OPERANDS_SHARED(globals, OPERAND_RECIPE);                                                        \
     const auto x = Operands::rows(input, m, k, globals, simdgroups, sg, lane);                                  \
     PROJECTION_GEMV(packets::W0, packets::W0, false, ROWS, LANES, TILED, COUNT, x, out, w, w, m, n, k)
 
@@ -304,7 +304,7 @@
     const uint tile = position.x;                                                                               \
     PROJECTION_OPERANDS;                                                                                        \
     PROJECTION_GEMV_INPUT(input);                                                                               \
-    PROJECTION_OPERANDS_SHARED(globals, NVFP4);                                                                 \
+    PROJECTION_OPERANDS_SHARED(globals, OPERAND_RECIPE);                                                        \
     const auto x = Operands::rows(input, m, k, globals, simdgroups, sg, lane);                                  \
     PROJECTION_GEMV(packets::W0, packets::W1, true, ROWS, LANES, TILED, COUNT, x, out, w0, w1, m, n, k)
 
@@ -768,7 +768,7 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
     PROJECTION_SEGMENT_FIND(position.x, per);                                                                   \
     PROJECTION_SEGMENTED_ZEROS(0u, m, per, simdgroups * 32u);                                                   \
     PROJECTION_GEMV_INPUT(input);                                                                               \
-    PROJECTION_OPERANDS_SHARED(globals, NVFP4);                                                                 \
+    PROJECTION_OPERANDS_SHARED(globals, OPERAND_RECIPE);                                                        \
     const auto x = Operands::rows(input, m, k, globals, simdgroups, sg, lane);                                  \
     PROJECTION_SEGMENT_CHAIN                                                                                    \
     PROJECTION_EACH_SEGMENT(PROJECTION_SEGMENT_GEMV, COUNT, TILED, per)
@@ -2294,8 +2294,8 @@ inline void ordered_gemm_run(thread const In &in, thread const Out &out, thread 
 #ifndef PROJECTION_SEGMENT_INPUT
 #define PROJECTION_SEGMENT_INPUT(s, name) PROJECTION_GEMV_INPUT(name)
 #endif
-#ifndef PROJECTION_SEGMENT_NVFP4
-#define PROJECTION_SEGMENT_NVFP4(s) NVFP4
+#ifndef PROJECTION_SEGMENT_RECIPE
+#define PROJECTION_SEGMENT_RECIPE(s) OPERAND_RECIPE
 #endif
 
 #define PROJECTION_ORDERED_ADD_TILES(s, ORD_PER)                                                                \
@@ -2351,7 +2351,7 @@ inline void ordered_gemm_run(thread const In &in, thread const Out &out, thread 
             } else {                                                                                            \
                 PROJECTION_SEGMENT_INPUT(s, input_##s);                                                         \
                 projection::unordered_from_ordered_maxm_run<PROJECTION_PACKET(s), PROJECTION_PARTNER_PACKET(s), \
-                    PROJECTION_PAIRED(s), ROWS, (MAXM), LANES, PROJECTION_SEGMENT_NVFP4(s), simdgroups>(        \
+                    PROJECTION_PAIRED(s), ROWS, (MAXM), LANES, PROJECTION_SEGMENT_RECIPE(s), simdgroups>(       \
                     input_##s, out##s, w##s, PROJECTION_PARTNER(s), m, uint(PROJECTION_N##s), k, local, shared, \
                     ordered_inv_smem, ordered_globals_smem, sg, lane);                                          \
             }                                                                                                   \

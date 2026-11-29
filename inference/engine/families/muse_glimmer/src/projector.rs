@@ -50,7 +50,7 @@ pub fn describe_projector(
     }
     let width = hidden / heads;
 
-    let mut t = Tensors::new(directory);
+    let mut t = meta.tensors()?;
     // The window side is the position table's side: llama.cpp and the
     // released model both tie them.
     let (table_rows, table_cols) = t.matrix_or_batched_shape("v.position_embd.weight")?;

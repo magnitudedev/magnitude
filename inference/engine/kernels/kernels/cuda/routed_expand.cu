@@ -27,20 +27,26 @@ using Pro = projection::Plain<ELEMENT_OF(SEISMIC_ELEMENT_A), projection::AllRows
 using Epi = projection::SiluMul<ELEMENT_OF(SEISMIC_ELEMENT_A)>;
 
 // The rows the routed and the shared experts read: the normalized rows, or
-// where their weights take NVFP4 operands the rows the stage launch formed.
-constexpr bool ROUTED_NVFP4 =
-    projection::OperandRecipe<packets::W0_OPERANDS_NVFP4, packets::W1_OPERANDS_NVFP4>::NVFP4;
-constexpr bool SHARED_NVFP4 =
-    projection::OperandRecipe<packets::W2_OPERANDS_NVFP4, packets::W3_OPERANDS_NVFP4>::NVFP4;
-#define ROWS_OF(NVFP4) ((NVFP4) ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS) : SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED))
-#define STRIDE_OF(NVFP4) ((NVFP4) ? SEISMIC_DIM_H : SEISMIC_NORMALIZED_STRIDE_0)
+// where their weights take quantized operands the rows the stage launch formed.
+constexpr int ROUTED_RECIPE =
+    projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE>::RECIPE;
+constexpr int SHARED_RECIPE =
+    projection::OperandRecipe<packets::W2_OPERAND_RECIPE, packets::W3_OPERAND_RECIPE>::RECIPE;
+static_assert(ROUTED_RECIPE == 0 || SHARED_RECIPE == 0 || ROUTED_RECIPE == SHARED_RECIPE,
+              "routed and shared experts with non-default operand recipes must share the same recipe");
+constexpr bool ROUTED_NVFP4 = ROUTED_RECIPE != 0;
+constexpr bool SHARED_NVFP4 = SHARED_RECIPE != 0;
+constexpr int STAGE_RECIPE = ROUTED_RECIPE != 0 ? ROUTED_RECIPE : SHARED_RECIPE;
+#define ROWS_OF(STAGED) ((STAGED) ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS) : SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED))
+#define STRIDE_OF(STAGED) ((STAGED) ? SEISMIC_DIM_H : SEISMIC_NORMALIZED_STRIDE_0)
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPAND_STAGE
-// Each normalized row as NVFP4 operands, once for every expert.
+// Each normalized row as quantized operands, once for every expert.
 __global__ void routed_expand_stage(SEISMIC_KERNEL_PARAMS) {
     seismic_dependency_start();
-    projection::form_row(projection::Nvfp4Rows<Pro>{Pro{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
-                                                        SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}}},
+    projection::form_row(projection::Operands<STAGE_RECIPE, Pro>{Pro{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
+                                                                     SEISMIC_NORMALIZED_STRIDE_0,
+                                                                     projection::AllRows{}}},
                          blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS));
 }
 #endif

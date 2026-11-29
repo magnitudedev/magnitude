@@ -310,7 +310,7 @@ pub fn inspect_components(
     let geometry = Geometry::read(&m, true)?;
     let hidden = geometry.hidden;
     let context_limit = m.integer("context_length")?;
-    let mut tensors = Tensors::new(directory);
+    let mut tensors = Tensors::new(&m)?;
     let vocabulary = m.vocab_size(tensors.rows("token_embd.weight")?)?;
     let table_rows = tensors.rows("per_layer_token_embd.weight")?;
     // A weight stored with an NVFP4 second-level scale is scaled by it.

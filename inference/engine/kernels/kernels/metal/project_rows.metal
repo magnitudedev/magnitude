@@ -17,8 +17,8 @@ typedef ELEMENT_OF(SEISMIC_ELEMENT_Y) published;
 // The weight's operand rows (the source rows, or NVFP4 operands): the GEMV
 // row classes form them while staging, the stage launch into the scratch
 // every other form reads.
-constant constexpr bool NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4;
-typedef projection::operands<NVFP4> Operands;
+constant constexpr int OPERAND_RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
+typedef projection::operands<OPERAND_RECIPE> Operands;
 
 #define PROJECTION_ARGUMENTS                                                            \
     device const uchar *source [[buffer(SEISMIC_BUFFER_SOURCE)]],                       \
@@ -52,7 +52,7 @@ typedef projection::operands<NVFP4> Operands;
     const projection::Plain<activation_element, projection::AllRows> raw{source         \
         + ulong(group) * k * SEISMIC_SOURCE_STRIDE_1 * sizeof(typename activation_element::storage), \
         SEISMIC_SOURCE_STRIDE_0, SEISMIC_SOURCE_STRIDE_1, k, {}};                       \
-    const projection::Plain<activation_element, projection::AllRows> in = NVFP4         \
+    const projection::Plain<activation_element, projection::AllRows> in = (OPERAND_RECIPE != 0) \
         ? projection::Plain<activation_element, projection::AllRows>{staged, k, 1, k, {}}       \
         : raw;                                                                          \
     const auto out = projection::scaling<(SEISMIC_DIM_WS != 0)>::wrap(                  \
@@ -78,7 +78,7 @@ kernel void project_rows_stage(PROJECTION_ARGUMENTS,
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(maxima);
     PROJECTION_OPERANDS(0u);
-    projection::operands<true>::form<256>(raw, item, staged, k, maxima, thread_index);
+    projection::operands<OPERAND_RECIPE>::form<256>(raw, item, staged, k, maxima, thread_index);
 }
 #endif
 

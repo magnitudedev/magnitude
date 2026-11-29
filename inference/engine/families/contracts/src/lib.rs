@@ -233,15 +233,26 @@ impl WeightDescriptor {
                     };
                     shape = vec![rows, checked_product(rest)?];
                 }
-                ImportTransform::ScaleByTensor { tensor, .. } => {
+                ImportTransform::ScaleByTensor { tensor, activations } => {
                     if tensor.is_empty() || *tensor == self.name {
                         return Err(DefinitionError::new(format!(
                             "scale tensor of {:?} must name another stored tensor",
                             self.name
                         )));
                     }
+                    if matches!(activations, ScaledActivations::Mxfp8) {
+                        return Err(DefinitionError::new(format!(
+                            "scale tensor of {:?} cannot take MXFP8 activations",
+                            self.name
+                        )));
+                    }
                 }
-                ImportTransform::ScaleBlocks { tensor, tile, .. } => {
+                ImportTransform::ScaleBlocks {
+                    tensor,
+                    tile,
+                    codes,
+                    activations,
+                } => {
                     if tensor.is_empty() || *tensor == self.name {
                         return Err(DefinitionError::new(format!(
                             "scale grid of {:?} must name another stored tensor",
@@ -254,6 +265,18 @@ impl WeightDescriptor {
                              power-of-two {tile:?} tiles",
                             self.name
                         )));
+                    }
+                    match activations {
+                        ScaledActivations::Rounded => {}
+                        ScaledActivations::Mxfp8
+                            if *codes == ScaleCodes::Ue8m0 && tile[1] == 32 => {}
+                        _ => {
+                            return Err(DefinitionError::new(format!(
+                                "scale grid of {:?} ({codes:?} {tile:?}) is incompatible with \
+                                 {activations:?} activations",
+                                self.name
+                            )));
+                        }
                     }
                 }
                 ImportTransform::AppendRows { parts } => {
@@ -411,6 +434,8 @@ pub enum ImportTransform {
         tensor: String,
         tile: [u64; 2],
         codes: ScaleCodes,
+        #[serde(default)]
+        activations: ScaledActivations,
     },
     /// Append the rows of further stored tensors, in order, after the
     /// stored tensor's own: one weight stored in parts (a projection whose
@@ -582,16 +607,52 @@ impl ProgressiveCodeDepth {
     }
 }
 
-/// The activations a second-level-scaled (NVFP4) weight's products take, as
-/// its producer calibrated them: NVIDIA's `W4A16_NVFP4` stores the weight
-/// and its scale, its `NVFP4` (W4A4) also the activation scale
-/// `<stem>.input_scale` (docs/precision.md, "NVFP4 operands").
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The activations a quantized weight's products take, as its producer
+/// calibrated them (docs/precision.md, "NVFP4 operands"; `<arch>.operand_recipe.*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScaledActivations {
-    /// The activation as it is rounded (W4A16).
+    /// The activation as it is rounded (W4A16 / W8A16).
+    #[default]
     Rounded,
-    /// The activation's rows as NVFP4 operands (W4A4).
+    /// The activation's rows as NVFP4 operands with amax/6 block scales (W4A4).
     Nvfp4,
+    /// The activation's rows as NVFP4 operands choosing per 16-value block
+    /// between amax/6 and amax/4 by lower MAE (W4A4).
+    Nvfp4FourOverSixMae,
+    /// The activation's rows as OCP MXFP8 operands: E4M3 codes with per-32
+    /// UE8M0 power-of-two block scales, nearest-to-even (W8A8).
+    Mxfp8,
+}
+
+impl ScaledActivations {
+    /// Typed v1 `<arch>.operand_recipe.recipes` identifier for [`Self::Nvfp4`].
+    pub const V1_NVFP4_AMAX6: &'static str = "nvfp4_e2m1_b16_ue4m3_per_token_pow2_amax6";
+    /// Typed v1 `<arch>.operand_recipe.recipes` identifier for [`Self::Nvfp4FourOverSixMae`].
+    pub const V1_NVFP4_FOUROVERSIX_MAE: &'static str =
+        "nvfp4_e2m1_b16_ue4m3_per_token_fouroversix_mae";
+    /// Typed v1 `<arch>.operand_recipe.recipes` identifier for [`Self::Mxfp8`].
+    pub const V1_MXFP8_UE8M0: &'static str = "mxfp8_e4m3_b32_ue8m0_nearest";
+
+    /// Parses a version-1 `<arch>.operand_recipe.recipes` entry.
+    pub fn from_v1_recipe(id: &str) -> Option<Self> {
+        match id {
+            Self::V1_NVFP4_AMAX6 => Some(Self::Nvfp4),
+            Self::V1_NVFP4_FOUROVERSIX_MAE => Some(Self::Nvfp4FourOverSixMae),
+            Self::V1_MXFP8_UE8M0 => Some(Self::Mxfp8),
+            _ => None,
+        }
+    }
+
+    /// The version-1 `<arch>.operand_recipe.recipes` identifier, or `None` for
+    /// [`Self::Rounded`].
+    pub const fn v1_recipe(self) -> Option<&'static str> {
+        match self {
+            Self::Rounded => None,
+            Self::Nvfp4 => Some(Self::V1_NVFP4_AMAX6),
+            Self::Nvfp4FourOverSixMae => Some(Self::V1_NVFP4_FOUROVERSIX_MAE),
+            Self::Mxfp8 => Some(Self::V1_MXFP8_UE8M0),
+        }
+    }
 }
 
 /// The progressive placement of a matrix `[rows, columns]`: its
@@ -663,10 +724,12 @@ impl std::hash::Hash for ImportTransform {
                 tensor,
                 tile,
                 codes,
+                activations,
             } => {
                 tensor.hash(state);
                 tile.hash(state);
                 codes.hash(state);
+                activations.hash(state);
             }
             Self::AppendRows { parts } => parts.hash(state),
             Self::Progressive { plane, depth } => {
@@ -2645,6 +2708,7 @@ mod tests {
             tensor: "attn_q.scale".into(),
             tile: [128, 128],
             codes: ScaleCodes::F32,
+            activations: ScaledActivations::Rounded,
         };
         let qkv = descriptor(vec![
             grid(),
@@ -2714,6 +2778,7 @@ mod tests {
                 tensor: "w.scale".into(),
                 tile,
                 codes: ScaleCodes::Ue8m0,
+                activations: ScaledActivations::Rounded,
             }],
         };
         assert_eq!(tiled([32, 32]).transformed_shape(&[64, 256]).unwrap(), [64, 256]);

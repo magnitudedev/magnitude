@@ -37,7 +37,7 @@
 //! guard alone (`dense.seismic`).
 
 use crate::ids::RepresentationId;
-use crate::registry::{self, BackendName, CodeInterpretation, OperandRecipe, RepresentationInfo, ValueCodes};
+use crate::registry::{self, BackendName, CodeInterpretation, OperandRecipe, RepresentationInfo, ScaleEncoding, ValueCodes};
 use crate::producers::{self, Weight};
 use crate::registry::profile::{Bias, Domain, LocalScale, Profile, Upper, ValueMap};
 use crate::types::DType;
@@ -403,6 +403,20 @@ fn cuda_forms(rows: &registry::PackedRowLayout, weight: &Weight, operands: Opera
     ]
 }
 
+/// Whether `code * scale` (unbiased) is represented bit-for-bit exactly in
+/// both BF16 and F16: E2M1 codes (2-bit significand, [0.5, 6], stored as
+/// doubled table values with `code_exponent == -1`) under UE4M3 scales
+/// (4-bit significand, [2^-9, 448]) produce <= 6-bit significands in
+/// [2^-10, 2688], exact normal values in both BF16 and F16.
+fn exact_in_half_operand(axes: &registry::DecodeAxes, profile: &Profile) -> bool {
+    profile.map == ValueMap::Table
+        && axes.low == 4
+        && axes.high == 0
+        && profile.code_exponent == -1
+        && profile.local.bias == Bias::None
+        && matches!(profile.local.scale, LocalScale::Stored(ScaleEncoding::UE4M3))
+}
+
 /// Whether CUDA's GEMM multiplies the weight's exact codes and applies each
 /// group's coefficients to its F32 partial (`fold`), rather than rounding
 /// each value to the operand type first.
@@ -410,15 +424,18 @@ fn cuda_forms(rows: &registry::PackedRowLayout, weight: &Weight, operands: Opera
 /// The fold recipe requires groups that split a 32-code half (16 or 32
 /// codes) and codes its producer reads as exact operand integers (`q` of at
 /// most 8 bits, which BF16 and F16 hold). Of the weights it admits, the fold
-/// is chosen for grid codes and for linear codes below 8 bits under direct
-/// coefficients.
+/// is chosen for grid codes and for linear/table codes below 8 bits under
+/// direct coefficients whose scaled weights would otherwise round in BF16 or
+/// F16 (excluding `E2M1 × UE4M3`, which fits bit-for-bit in both).
 fn cuda_gemm_fold(axes: &registry::DecodeAxes) -> bool {
     let profile = axes.profile();
     let admitted = integer_product(&profile, CUDA_FOLD);
     let chosen = match profile.map {
         ValueMap::Grid => true,
         ValueMap::Linear | ValueMap::Table => {
-            matches!(profile.local.scale, LocalScale::Stored(_)) && axes.low != 8
+            matches!(profile.local.scale, LocalScale::Stored(_))
+                && axes.low != 8
+                && !exact_in_half_operand(axes, &profile)
         }
         // Floating codes are no operand integers of 8 bits.
         ValueMap::Float => false,
@@ -447,7 +464,7 @@ pub fn cuda_gemm_fold_of(id: RepresentationId) -> bool {
 /// Its producer delivers every packed-rows weight's codes as s8
 /// (`packets::Packed::s8`, `packets::Records::s8`).
 fn cuda_int8(axes: &registry::DecodeAxes, operands: OperandRecipe) -> bool {
-    integer_product(&axes.profile(), CUDA_MMA) && operands != OperandRecipe::Nvfp4Rows
+    integer_product(&axes.profile(), CUDA_MMA) && operands == OperandRecipe::Rounded
 }
 
 /// Whether CUDA's int8 GEMM multiplies the weight's local scale codes into
@@ -746,7 +763,7 @@ fn cpu_int8_amx(info: &RepresentationInfo) -> bool {
 
 /// [`cpu_int8_of`]'s rule over the representation's registry record.
 fn cpu_int8(info: &RepresentationInfo) -> bool {
-    if info.operands == OperandRecipe::Nvfp4Rows {
+    if info.operands != OperandRecipe::Rounded {
         return false;
     }
     match &info.kind {
@@ -919,10 +936,16 @@ mod tests {
         fn cuda_gemm_fold(axes: &registry::DecodeAxes) -> bool {
             let profile = axes.profile();
             let admitted = matches!(profile.local.group, 16 | 32) && profile.codes.fits_i8();
+            let exact_half = profile.map == ValueMap::Table
+                && axes.low == 4
+                && axes.high == 0
+                && profile.code_exponent == -1
+                && profile.local.bias == Bias::None
+                && matches!(profile.local.scale, LocalScale::Stored(ScaleEncoding::UE4M3));
             let chosen = match profile.map {
                 ValueMap::Grid => true,
                 ValueMap::Linear | ValueMap::Table => {
-                    matches!(profile.local.scale, LocalScale::Stored(_)) && axes.low != 8
+                    matches!(profile.local.scale, LocalScale::Stored(_)) && axes.low != 8 && !exact_half
                 }
                 ValueMap::Float => false,
             };
@@ -932,7 +955,7 @@ mod tests {
         fn cuda_int8(axes: &registry::DecodeAxes, operands: OperandRecipe) -> bool {
             let profile = axes.profile();
             let group = profile.local.group;
-            profile.codes.fits_i8() && (group == 16 || group >= 32) && operands != OperandRecipe::Nvfp4Rows
+            profile.codes.fits_i8() && (group == 16 || group >= 32) && operands == OperandRecipe::Rounded
         }
 
         fn cuda_int8_local(weight: &Weight, operands: OperandRecipe) -> Option<bool> {
@@ -1074,7 +1097,7 @@ mod tests {
         }
 
         fn cpu_int8(info: &RepresentationInfo) -> bool {
-            if info.operands == OperandRecipe::Nvfp4Rows {
+            if info.operands != OperandRecipe::Rounded {
                 return false;
             }
             match (&info.kind, registry::decode_axes(info.id)) {
@@ -1232,7 +1255,12 @@ mod tests {
             "iq3s@rows16",
             "q4k@rows8",
         ];
-        let excluded = ["nvfp4g16a4@rows16", "mxfp8g32@rows16"];
+        let excluded = [
+            "nvfp4g16a4@rows16",
+            "nvfp4g16a4f@rows16",
+            "mxfp8g32@rows16",
+            "mxfp8g32a8@rows16",
+        ];
         let int8 = Form::named(BackendName::Cpu, "INT8").unwrap();
         let expected = admitted.map(|name| (name, 1)).into_iter().chain(excluded.map(|name| (name, 0)));
         for (name, value) in expected {
@@ -1243,7 +1271,7 @@ mod tests {
             let main = match info.kind {
                 registry::RepresentationKind::Dense(dtype) => matches!(dtype, DType::F32 | DType::BF16 | DType::F16),
                 registry::RepresentationKind::PackedRows(_) => {
-                    info.operands != OperandRecipe::Nvfp4Rows && codes_fit_i8(info.id)
+                    info.operands == OperandRecipe::Rounded && codes_fit_i8(info.id)
                 }
                 _ => false,
             };

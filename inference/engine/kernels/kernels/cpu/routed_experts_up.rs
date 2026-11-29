@@ -51,10 +51,10 @@ fn routed_experts_up_expand<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, gro
     let blocks = seismic::cpu::quant::blocks(h);
     let quantized = (cx.param_int8() == 1)
         .then(|| unsafe { cx.scratch_quantized().slice::<seismic::cpu::quant::Q8Block>(0, m * blocks) });
-    let (products, down_q8, nvfp4) = (
+    let (products, down_q8, recipe) = (
         cx.scratch_edw_rows(),
         (cx.param_int8() == 1).then(|| cx.scratch_edw_quantized()),
-        cx.arg_expert_down().nvfp4_operands(),
+        cx.arg_expert_down().operand_recipe(),
     );
     let live = routed::block_rows(order);
     for step in 0..live {
@@ -70,7 +70,7 @@ fn routed_experts_up_expand<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, gro
         }
         // SAFETY: the grids launch cleared the row's counter; these
         // features are this item's, stored above.
-        unsafe { routed::product_arrival(products, down_q8, nvfp4, cx.scratch_product_arrivals(), f, row, rows.len()) };
+        unsafe { routed::product_arrival(products, down_q8, recipe, cx.scratch_product_arrivals(), f, row, rows.len()) };
     }
 }
 

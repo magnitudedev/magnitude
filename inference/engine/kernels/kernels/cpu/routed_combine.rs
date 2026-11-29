@@ -37,10 +37,10 @@ fn routed_combine_shared<L: Isa, E: Elements>(
         cx.scratch_quantized()
             .slice::<seismic::cpu::quant::Q8Block>(0, m * blocks)
     });
-    let (products, down_q8, nvfp4) = (
+    let (products, down_q8, recipe) = (
         cx.scratch_sdw_rows(),
         (cx.param_int8() == 1).then(|| cx.scratch_sdw_quantized()),
-        cx.arg_shared_down().nvfp4_operands(),
+        cx.arg_shared_down().operand_recipe(),
     );
     for step in 0..m {
         let row = (group[0] as usize + step) % m;
@@ -61,7 +61,7 @@ fn routed_combine_shared<L: Isa, E: Elements>(
         );
         // SAFETY: the counters are sync scratch, zero between calls; these
         // features are this item's, stored above.
-        unsafe { routed::product_arrival(products, down_q8, nvfp4, cx.scratch_product_arrivals(), s, row, rows.len()) };
+        unsafe { routed::product_arrival(products, down_q8, recipe, cx.scratch_product_arrivals(), s, row, rows.len()) };
     }
 }
 

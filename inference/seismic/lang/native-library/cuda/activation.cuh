@@ -120,12 +120,16 @@ __device__ __forceinline__ int int8_code_of(float x, float d) {
 // is NaN (UE4M3's NaN, 0x7F) and every code 0.
 namespace nvfp4 {
 
-// The global scale of a row whose peak is `amax` (`peak_with`'s): NaN where
-// amax is NaN or +Inf.
+// The global scale of a row whose peak is `amax` (`peak_with`'s): least power
+// of two at or above amax / (6 * 448 = 2688) for recipe 1, or amax / (6 * 256 =
+// 1536) for FOUR_OVER_SIX_MAE (recipe 2, keeping peak-block amax / (4 * g) <=
+// 384 <= 448 so UE4M3 never saturates); NaN where amax is NaN or +Inf.
+template <bool FOUR_OVER_SIX_MAE = false>
 __device__ __forceinline__ float global_scale(float amax) {
     if (!(amax < __int_as_float(0x7f800000)))
         return __int_as_float(0x7fffffff);
-    const u32 bits = __float_as_uint(__fdiv_rn(amax, 2688.0f));
+    constexpr float MAX_RANGE = FOUR_OVER_SIX_MAE ? 1536.0f : 2688.0f;
+    const u32 bits = __float_as_uint(__fdiv_rn(amax, MAX_RANGE));
     const u32 exponent = (bits >> 23) + ((bits & 0x7fffffu) != 0u ? 1u : 0u);
     return __uint_as_float(min(max(exponent, 1u), 254u) << 23);
 }
@@ -135,6 +139,12 @@ __device__ __forceinline__ float global_scale(float amax) {
 // carry NaN).
 __device__ __forceinline__ float block_scale(float maximum, float g) {
     return detail::ue4m3(__fdiv_rn(maximum, __fmul_rn(6.0f, g)));
+}
+
+// The UE4M3 scale s_4 = ue4m3(maximum / (4 * g)) for four-over-six MAE
+// selection; NaN under a NaN g.
+__device__ __forceinline__ float block_scale_4(float maximum, float g) {
+    return detail::ue4m3(__fdiv_rn(maximum, __fmul_rn(4.0f, g)));
 }
 
 // The E2M1 code value q of x under the block's operand scale d = g * s:
@@ -160,5 +170,37 @@ __device__ __forceinline__ u32 e2m1_code(float q) {
 }
 
 } // namespace nvfp4
+
+// ---------------------------------------------------------------------------
+// OCP MXFP8 operand rows (recipe 3; portable `mxfp8_row`): per 32-value block,
+// UE8M0 power-of-two scale s = 2^ceil(log2(amax(|block|) / 448)) clamped to
+// normal F32 binades (0 for an all-zero block, NaN for any non-finite value in
+// the block), and each element rounded to nearest even onto signed E4M3FN
+// (saturating at +-448) times s.
+namespace mxfp8 {
+
+__device__ __forceinline__ float block_scale(float amax) {
+    const u32 amax_bits = __float_as_uint(amax) & 0x7fffffffu;
+    if (amax_bits == 0u)
+        return 0.0f;
+    if (amax_bits >= 0x7f800000u)
+        return __uint_as_float(0x7fc00000u);
+    const u32 bits = __float_as_uint(__fdiv_rn(amax, 448.0f));
+    const u32 exponent = (bits >> 23) + ((bits & 0x7fffffu) != 0u ? 1u : 0u);
+    return __uint_as_float(min(max(exponent, 1u), 254u) << 23);
+}
+
+__device__ __forceinline__ float quantize(float x, float s) {
+    if (s == 0.0f)
+        return 0.0f;
+    const float v = __fdiv_rn(x, s);
+    if (v != v)
+        return v;
+    const float a = fabsf(v);
+    const float m = a >= 448.0f ? 448.0f : detail::ue4m3(a);
+    return __fmul_rn(v < 0.0f ? -m : m, s);
+}
+
+} // namespace mxfp8
 
 } // namespace packets

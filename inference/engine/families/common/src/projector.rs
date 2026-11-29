@@ -183,6 +183,12 @@ impl<'a> ProjectorMetadata<'a> {
         self.inner.finish()
     }
 
+    /// Opens a strict tensor binder over this projector's directory, reading and
+    /// accounting for any `clip.operand_recipe.*` declarations.
+    pub fn tensors(&self) -> Result<crate::Tensors<'a>, HeaderError> {
+        crate::Tensors::new(&self.inner)
+    }
+
     pub fn value(&self, key: &str) -> Option<&'a Value> {
         self.inner.value(Self::strip(key))
     }

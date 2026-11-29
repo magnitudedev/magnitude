@@ -1750,7 +1750,11 @@ pub(crate) const REPRS: &[Repr] = &[
                 packet_group: 16,
             },
         },
-        operands: &[OperandRecipe::Rounded, OperandRecipe::Nvfp4Rows],
+        operands: &[
+            OperandRecipe::Rounded,
+            OperandRecipe::Nvfp4Rows,
+            OperandRecipe::Nvfp4FourOverSixMae,
+        ],
     },
     // GGUF Q4_0: codes offset by 8, one f16 scale per 32.
     Repr {
@@ -1817,7 +1821,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 packet_group: 32,
             },
         },
-        operands: &[OperandRecipe::Rounded],
+        operands: &[OperandRecipe::Rounded, OperandRecipe::Mxfp8Rows],
     },
     // E4M3 codes under one stored F32 scale per 128: a GGUF F8_E4M3
     // weight imports as it under its companion grid of F32 tile scales (an
@@ -1851,7 +1855,11 @@ pub(crate) const REPRS: &[Repr] = &[
                 packet_group: 64,
             },
         },
-        operands: &[OperandRecipe::Rounded, OperandRecipe::Nvfp4Rows],
+        operands: &[
+            OperandRecipe::Rounded,
+            OperandRecipe::Nvfp4Rows,
+            OperandRecipe::Nvfp4FourOverSixMae,
+        ],
     },
     // GGUF Q5_0: 5-bit codes offset by 16, one f16 scale per 32.
     Repr {
@@ -2263,30 +2271,53 @@ pub enum OperandRecipe {
     /// The activation element as it is rounded to `A`.
     Rounded,
     /// Each row in 16-value blocks of E2M1 codes with UE4M3 block scales
-    /// under the row's power-of-two global scale.
+    /// under the row's power-of-two global scale (amax / 6).
     Nvfp4Rows,
+    /// Each row in 16-value blocks of E2M1 codes with UE4M3 block scales
+    /// under the row's power-of-two global scale, choosing per 16-value block
+    /// between amax / 6 and amax / 4 by lower MAE.
+    Nvfp4FourOverSixMae,
+    /// Each row in 32-value blocks of E4M3 codes with UE8M0 power-of-two
+    /// block scales (`2^ceil(log2(amax / 448))`), nearest-to-even.
+    Mxfp8Rows,
 }
 
 impl OperandRecipe {
     /// Every recipe, in order of its code.
-    pub const ALL: [Self; 2] = [Self::Rounded, Self::Nvfp4Rows];
+    pub const ALL: [Self; 4] = [
+        Self::Rounded,
+        Self::Nvfp4Rows,
+        Self::Nvfp4FourOverSixMae,
+        Self::Mxfp8Rows,
+    ];
 
-    /// The recipe as native declarations and sources read it
-    /// (`operands(W)`): 0 rounded, 1 NVFP4 rows.
+    /// The recipe as native declarations and sources read it (`operands(W)`):
+    /// 0 rounded, 1 NVFP4 rows (amax6), 2 NVFP4 four-over-six MAE, 3 MXFP8 rows.
     pub const fn code(self) -> u64 {
         match self {
             Self::Rounded => 0,
             Self::Nvfp4Rows => 1,
+            Self::Nvfp4FourOverSixMae => 2,
+            Self::Mxfp8Rows => 3,
         }
     }
 
     /// What names an element of this recipe after its storage: nothing for
-    /// the rounded activation, `a4` for NVFP4 rows (`nvfp4g16a4`).
+    /// the rounded activation, `a4` for NVFP4 amax6 (`nvfp4g16a4`), `a4f`
+    /// for NVFP4 four-over-six MAE (`nvfp4g16a4f`), `a8` for MXFP8 rows
+    /// (`mxfp8g32a8`).
     pub const fn suffix(self) -> &'static str {
         match self {
             Self::Rounded => "",
             Self::Nvfp4Rows => "a4",
+            Self::Nvfp4FourOverSixMae => "a4f",
+            Self::Mxfp8Rows => "a8",
         }
+    }
+
+    /// Whether this recipe transforms activation rows (i.e. is not `Rounded`).
+    pub const fn transforms_rows(self) -> bool {
+        !matches!(self, Self::Rounded)
     }
 }
 

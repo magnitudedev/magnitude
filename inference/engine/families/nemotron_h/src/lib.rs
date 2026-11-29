@@ -150,7 +150,9 @@ impl From<HeaderError> for Error {
             )),
             HeaderError::UnboundWeights(names) => Self::UnboundWeights(names),
             HeaderError::Definition(error) => error.into(),
-            error @ (HeaderError::NotMatrix { .. } | HeaderError::CompanionScale { .. }) => {
+            error @ (HeaderError::NotMatrix { .. }
+            | HeaderError::CompanionScale { .. }
+            | HeaderError::OperandRecipe { .. }) => {
                 Self::Weight(error.to_string())
             }
             error @ (HeaderError::MetadataType { .. }
@@ -592,7 +594,7 @@ pub fn inspect_components(
         experts,
     };
 
-    let mut binder = Tensors::new(directory);
+    let mut binder = Tensors::new(&m)?;
     let vocabulary = m.vocab_size(binder.rows("token_embd.weight")?)?;
     let embedding = binder.bind("token_embd.weight", &[vocabulary, hidden])?;
     let output_name = if binder.contains("output.weight") {

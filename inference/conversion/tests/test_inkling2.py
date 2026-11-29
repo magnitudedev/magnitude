@@ -525,6 +525,17 @@ def test_inkling2_small_nvfp4_mxfp8_bf16_and_metadata(tmp_path: Path) -> None:
     assert fields["inkling2.attention.log_scale_alpha"] == pytest.approx(0.25)
     assert fields["inkling2.rope.dimension_count"] == 0
     assert "inkling2.num_loops" not in fields
+    assert fields["inkling2.operand_recipe.version"] == 1
+    assert dict(
+        zip(fields["inkling2.operand_recipe.tensors"], fields["inkling2.operand_recipe.recipes"], strict=True)
+    ) == {
+        "blk.0.ffn_gate_up_exps.weight": inkling2.RECIPE_NVFP4_FOUROVERSIX_MAE,
+        "blk.0.ffn_down_exps.weight": inkling2.RECIPE_NVFP4_FOUROVERSIX_MAE,
+        "blk.1.ffn_gate_up_exps.weight": inkling2.RECIPE_MXFP8_UE8M0,
+        "blk.1.ffn_down_exps.weight": inkling2.RECIPE_MXFP8_UE8M0,
+        "blk.3.ffn_gate_up_exps.weight": inkling2.RECIPE_NVFP4_FOUROVERSIX_MAE,
+        "blk.3.ffn_down_exps.weight": inkling2.RECIPE_NVFP4_FOUROVERSIX_MAE,
+    }
 
     ts = _read_tensors(out)
     # Layer 0: NVFP4 experts
@@ -763,6 +774,54 @@ def test_inkling2_refuses_invalid_inputs(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="unrecognized BPE pre-tokenizer"):
         inkling2.build("text", bad_tok_dir, bad_tok_out, source_repo_url=URL).write()
     assert not bad_tok_out.exists()
+
+    # 4. Unknown field in required_activation_quantization rejected
+    bad_field_dir, _ = _build_checkpoint(tmp_path / "bad_recipe_field", n_layers=2, layer_quant={0: "nvfp4", 1: "mxfp8"})
+    qpath = bad_field_dir / "hf_quant_config.json"
+    qdata = json.loads(qpath.read_text(encoding="utf-8"))
+    qdata["model"]["parameter_groups"][0]["required_activation_quantization"]["extra_flag"] = True
+    qpath.write_text(json.dumps(qdata))
+    with pytest.raises(ValueError, match="unsupported required_activation_quantization fields"):
+        inkling2.build("text", bad_field_dir, tmp_path / "bad_field.gguf", source_repo_url=URL)
+
+    # 5. Unknown scale_selection_rule rejected
+    bad_rule_dir, _ = _build_checkpoint(tmp_path / "bad_recipe_rule", n_layers=2, layer_quant={0: "nvfp4", 1: "bf16"})
+    qpath = bad_rule_dir / "hf_quant_config.json"
+    qdata = json.loads(qpath.read_text(encoding="utf-8"))
+    qdata["model"]["parameter_groups"][0]["required_activation_quantization"]["scale_selection_rule"] = "mystery"
+    qpath.write_text(json.dumps(qdata))
+    with pytest.raises(ValueError, match="unsupported nvfp4_e2m1 scale_selection_rule"):
+        inkling2.build("text", bad_rule_dir, tmp_path / "bad_rule.gguf", source_repo_url=URL)
+
+    # 6. required_activation_quantization on a non-expert tensor rejected (never silently dropped)
+    bad_nonexp_dir, _ = _build_checkpoint(tmp_path / "bad_nonexp", n_layers=2, layer_quant={0: "bf16", 1: "bf16"})
+    (bad_nonexp_dir / "hf_quant_config.json").write_text(json.dumps({
+        "model": {
+            "parameter_groups": [{
+                "tensors": ["model.llm.layers.0.attn.wq_du.weight"],
+                "compute_dtype": "mxfp8",
+                "required_activation_quantization": {
+                    "format": "mxfp8_e4m3",
+                    "block_size": 32,
+                    "scale_dtype": "ue8m0",
+                    "rounding": "nearest",
+                },
+            }]
+        }
+    }))
+    with pytest.raises(ValueError, match="unsupported required_activation_quantization on non-expert tensor"):
+        inkling2.build("text", bad_nonexp_dir, tmp_path / "bad_nonexp.gguf", source_repo_url=URL)
+
+    # 7. All-BF16 checkpoint with no activation quantization emits no operand_recipe metadata
+    bf16_dir, _ = _build_checkpoint(tmp_path / "all_bf16", n_layers=2, layer_quant={0: "bf16", 1: "bf16"})
+    bf16_out = tmp_path / "all_bf16.gguf"
+    with torch.inference_mode():
+        inkling2.build("text", bf16_dir, bf16_out, source_repo_url=URL).write()
+        check.check(inkling2.build("text", bf16_dir, bf16_out, source_repo_url=URL), bf16_out)
+    bf16_fields = _read_fields(bf16_out)
+    assert "inkling2.operand_recipe.version" not in bf16_fields
+    assert "inkling2.operand_recipe.tensors" not in bf16_fields
+    assert "inkling2.operand_recipe.recipes" not in bf16_fields
 
 
 def test_cli_dispatches_inkling2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
