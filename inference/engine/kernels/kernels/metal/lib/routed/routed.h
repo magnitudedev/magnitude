@@ -514,6 +514,27 @@ struct Grouped {
     }
 };
 
+} // namespace routed
+
+namespace projection {
+template <>
+struct gemm_row_access<routed::Grouped> {
+    typedef device const typename routed::Act::storage *handle;
+    static handle locate(thread const routed::Grouped &in, uint m) {
+        int row = in.source(m);
+        return row < 0 ? nullptr
+            : reinterpret_cast<device const typename routed::Act::storage *>(in.x) + ulong(row) * in.stride0;
+    }
+    static uint4 words8(thread const routed::Grouped &in, handle row, uint k) {
+        return row ? words8_storage<routed::Act>(row, in.stride1, k, in.columns,
+                         in.stride1 == 1 && (in.stride0 & 7u) == 0)
+                   : uint4(0);
+    }
+};
+} // namespace projection
+
+namespace routed {
+
 // The products of the grouped rows (`product`, a row a position) as the down
 // GEMM's forms over every block read them: padding positions (`order` -1)
 // read zeros, as dense pads its rows, whatever the expansion left there.
