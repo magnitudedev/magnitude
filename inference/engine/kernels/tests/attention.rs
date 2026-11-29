@@ -1359,3 +1359,458 @@ fn cpu_prefill_timing_at_shape() {
         }
     }
 }
+
+/// CUDA `attention_rel_bias_prefill_tc128` (`attention_rel_bias#3`) isolated
+/// timing benchmark at real Inkling 2 Mini `code:4k` chunked prefill shapes:
+/// `M=2048, past=0` and `M=2048, past=2048`, `KV=8, G=3 (H_q=24), W=128,
+/// DR=16, RE=1024, U=128, SK=M`, real causal masks, real strides, real softmax,
+/// for both `ACC_F16=0` and `ACC_F16=1`.
+#[test]
+#[ignore = "CUDA timing at Inkling 2 Mini prefill shape; run on quiet GPU"]
+fn attention_rel_bias_prefill_tc128_bench() {
+    use magnitude_kernels::attention_rel_bias;
+    use seismic::measure::{Pending, Work};
+
+    let device = seismic::Devices::discover(&[])
+        .unwrap()
+        .open_backend(BackendName::Cuda)
+        .unwrap();
+    let charges = seismic::Charges::tally(&device);
+    let entry = attention_rel_bias::native_entry_with(attention_rel_bias::Elements {
+        A: Element::bf16(),
+    });
+
+    let kv = 8u64;
+    let g = 3u64;
+    let h = kv * g;
+    let w = 128u64;
+    let dr = 16u64;
+    let re = 1024u64;
+    let u = w;
+    let m = 2048u64;
+    let slab_rows = 256u64;
+    let scale = 1.0f32 / (w as f32).sqrt();
+
+    let fill_bf16 = |len: usize, seed: u32, amp: f32| -> Vec<u8> {
+        let mut s = seed.wrapping_mul(2654435761) | 1;
+        let mut out = Vec::with_capacity(len * 2);
+        for _ in 0..len {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            let v = (((s >> 16) as i16) as f32 / 32768.0) * amp;
+            out.extend_from_slice(&bf16_bits(v).to_le_bytes());
+        }
+        out
+    };
+    let fill_f32 = |len: usize, seed: u32, amp: f32| -> Vec<u8> {
+        let mut s = seed.wrapping_mul(2654435761) | 1;
+        let mut out = Vec::with_capacity(len * 4);
+        for _ in 0..len {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            let v = (((s >> 16) as i16) as f32 / 32768.0) * amp;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+
+    let q_t = Tensor::from_host(&charges, Element::bf16(), &[m, h, w], &fill_bf16((m * h * w) as usize, 11, 0.7)).unwrap();
+    let g_t = Tensor::from_host(&charges, Element::bf16(), &[m, h, u], &fill_bf16((m * h * u) as usize, 13, 1.0)).unwrap();
+    let k_t = Tensor::from_host(&charges, Element::bf16(), &[m, kv, w], &fill_bf16((m * kv * w) as usize, 17, 0.7)).unwrap();
+    let v_t = Tensor::from_host(&charges, Element::bf16(), &[m, kv, w], &fill_bf16((m * kv * w) as usize, 19, 0.7)).unwrap();
+    let rb_t = Tensor::zeros(&charges, Element::f32(), &[m, h, 0]).unwrap();
+    let rq_t = Tensor::from_host(&charges, Element::bf16(), &[m, h, dr], &fill_bf16((m * h * dr) as usize, 23, 0.5)).unwrap();
+    let rp_t = Tensor::from_host(&charges, Element::bf16(), &[re, dr], &fill_bf16((re * dr) as usize, 29, 0.4)).unwrap();
+    let sk_t = Tensor::from_host(&charges, Element::f32(), &[m, h], &fill_f32((m * h) as usize, 31, 0.5)).unwrap();
+
+    for acc_f16 in [0u64, 1u64] {
+        let spec = declared::declared_at(
+            &device,
+            &entry,
+            &NativeSpecialization::new().with_param("ACC_F16", acc_f16),
+        )
+        .unwrap();
+        let kernel = entry.prepare(&device, &spec).unwrap();
+        let lp3 = &kernel.launch_programs()[3];
+        eprintln!("attention_rel_bias#3 (ACC_F16={acc_f16}) launch_programs[3]: {lp3:?}");
+
+        let mut chunk_us = [0.0f64; 2];
+        for (ci, &past) in [0u64, 2048u64].iter().enumerate() {
+            let t_cap = (past + m).next_multiple_of(slab_rows);
+            let mut vis_bytes = Vec::with_capacity((m * 2 * 4) as usize);
+            let mut fr_bytes = Vec::with_capacity((m * 2 * 4) as usize);
+            let mut dst_bytes = Vec::with_capacity((m * 4) as usize);
+            for r in 0..m as i32 {
+                vis_bytes.extend_from_slice(&0i32.to_le_bytes());
+                vis_bytes.extend_from_slice(&(past as i32).to_le_bytes());
+                fr_bytes.extend_from_slice(&0i32.to_le_bytes());
+                fr_bytes.extend_from_slice(&(r + 1).to_le_bytes());
+                dst_bytes.extend_from_slice(&(past as i32 + r).to_le_bytes());
+            }
+            let vis_t = Tensor::from_host(&charges, Element::i32(), &[m, 1, 2], &vis_bytes).unwrap();
+            let fr_t = Tensor::from_host(&charges, Element::i32(), &[m, 2], &fr_bytes).unwrap();
+            let dst_t = Tensor::from_host(&charges, Element::i32(), &[m], &dst_bytes).unwrap();
+
+            let hk_slabs = crate::common::slab_tensor(
+                &device,
+                slab_rows,
+                t_cap,
+                &[SlabRegion { element: Element::bf16(), row_shape: vec![kv, w] }],
+            );
+            let hv_slabs = crate::common::slab_tensor(
+                &device,
+                slab_rows,
+                t_cap,
+                &[SlabRegion { element: Element::bf16(), row_shape: vec![kv, w] }],
+            );
+            for s in 0..(t_cap / slab_rows) {
+                hk_slabs.add_slab(seismic::SlabFill::Zeroed).unwrap();
+                hv_slabs.add_slab(seismic::SlabFill::Zeroed).unwrap();
+                if s * slab_rows < past {
+                    let n = slab_rows.min(past - s * slab_rows);
+                    let hk_data = fill_bf16((n * kv * w) as usize, 41 + s as u32, 0.7);
+                    let hv_data = fill_bf16((n * kv * w) as usize, 71 + s as u32, 0.7);
+                    hk_slabs.region_rows(0, s * slab_rows, n).unwrap().write_from_host(&hk_data).unwrap();
+                    hv_slabs.region_rows(0, s * slab_rows, n).unwrap().write_from_host(&hv_data).unwrap();
+                }
+            }
+            let mut hk_t = hk_slabs.logical_region(0).unwrap();
+            let mut hv_t = hv_slabs.logical_region(0).unwrap();
+
+            let point = kernel
+                .point(
+                    &charges,
+                    vec![attention_rel_bias::Args {
+                        query: &q_t,
+                        gate: &g_t,
+                        key: &k_t,
+                        value: &v_t,
+                        rel_bias: &rb_t,
+                        rel_query: &rq_t,
+                        rel_proj: &rp_t,
+                        sinks: &sk_t,
+                        visible: &vis_t,
+                        fresh: &fr_t,
+                        destinations: &dst_t,
+                        history_key: &mut hk_t,
+                        history_value: &mut hv_t,
+                        scale,
+                        gate_function: 0,
+                        slab_rows: slab_rows as u32,
+                    }],
+                )
+                .unwrap();
+
+            const CALLS: usize = 20;
+            point.submit(5).unwrap().wait().unwrap();
+            let mut samples = (0..7)
+                .map(|_| point.submit(CALLS).unwrap().seconds().unwrap() * 1e6 / (CALLS as f64))
+                .collect::<Vec<_>>();
+            samples.sort_by(f64::total_cmp);
+            chunk_us[ci] = samples[3];
+            eprintln!(
+                "ACC_F16={acc_f16} M={m} past={past} (KV={kv}, G={g}, W={w}, DR={dr}, RE={re}): median={:.1} us (min={:.1}, max={:.1})",
+                samples[3], samples[0], samples[6]
+            );
+        }
+        let sum_us = chunk_us[0] + chunk_us[1];
+        eprintln!(
+            "ACC_F16={acc_f16} 2-chunk sum={:.1} us, 24-layer (48 calls) projected={:.2} ms",
+            sum_us,
+            sum_us * 24.0 / 1000.0
+        );
+    }
+}
+
+/// Adversarial CUDA parity test for tiled Tensor-Core relative-position bias in
+/// `attention_rel_bias_prefill_tc128`: covers contiguous causal (`past=0`),
+/// history + fresh (`past > 0` across slab boundaries), out-of-range `d >= RE`
+/// and `d < 0`, ragged `M` (partial last warp), SWA windowing, non-contiguous
+/// varying per-row spans (scalar fallback), and both `ACC_F16=0` & `ACC_F16=1`.
+#[test]
+fn attention_rel_bias_prefill_tc128_adversarial_parity() {
+    use magnitude_kernels::attention_rel_bias;
+
+    let Some(device) = seismic_native_tests::fresh_device(BackendName::Cuda) else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let entry = attention_rel_bias::native_entry_with(attention_rel_bias::Elements {
+        A: Element::bf16(),
+    });
+
+    let kv = 2usize;
+    let g = 3usize;
+    let h = kv * g;
+    let w = 128usize;
+    let dr = 16usize;
+    let slab_rows = 32u64;
+    let scale = 1.0f32 / (w as f32).sqrt();
+
+    let gen_bf16 = |len: usize, seed: u32, amp: f32| -> (Vec<f32>, Vec<u8>) {
+        let mut s = seed.wrapping_mul(2654435761) | 1;
+        let mut vals = Vec::with_capacity(len);
+        let mut bytes = Vec::with_capacity(len * 2);
+        for _ in 0..len {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            let v = (((s >> 16) as i16) as f32 / 32768.0) * amp;
+            let bits = bf16_bits(v);
+            vals.push(f32::from_bits(u32::from(bits) << 16));
+            bytes.extend_from_slice(&bits.to_le_bytes());
+        }
+        (vals, bytes)
+    };
+    let gen_f32 = |len: usize, seed: u32, amp: f32| -> (Vec<f32>, Vec<u8>) {
+        let mut s = seed.wrapping_mul(2654435761) | 1;
+        let mut vals = Vec::with_capacity(len);
+        let mut bytes = Vec::with_capacity(len * 4);
+        for _ in 0..len {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            let v = (((s >> 16) as i16) as f32 / 32768.0) * amp;
+            vals.push(v);
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        (vals, bytes)
+    };
+
+    // (label, m, past, re, swa_win, non_contig_vis)
+    let cases: &[(&str, usize, usize, usize, usize, bool)] = &[
+        ("causal_past0_ragged", 131, 0, 64, 0, false),
+        ("causal_past73_ragged", 131, 73, 64, 0, false),
+        ("swa48_past64_ragged", 129, 64, 48, 48, false),
+        ("non_contig_fallback", 70, 96, 64, 0, true),
+    ];
+
+    for acc_f16 in [0u64, 1u64] {
+        let spec = declared::declared_at(
+            &device,
+            &entry,
+            &NativeSpecialization::new().with_param("ACC_F16", acc_f16),
+        )
+        .unwrap();
+        let kernel = entry.prepare(&device, &spec).unwrap();
+        let lps = kernel.launch_programs();
+        let lp3 = lps[3].as_ref().expect("tc128 launch formed");
+        let local_bytes = lp3
+            .statistics
+            .iter()
+            .find(|s| s.name == "local bytes")
+            .and_then(|s| match s.value {
+                seismic::StatisticValue::Uint(v) => Some(v),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(local_bytes, 0, "ACC_F16={acc_f16} spilled {local_bytes} B to local memory");
+
+        for &(label, m, past, re, swa_win, non_contig) in cases {
+            let t_cap = (past + m).next_multiple_of(slab_rows as usize);
+            let (q_v, q_b) = gen_bf16(m * h * w, 101, 0.7);
+            let (g_v, g_b) = gen_bf16(m * h * w, 103, 1.0);
+            let (k_v, k_b) = gen_bf16(m * kv * w, 107, 0.7);
+            let (v_v, v_b) = gen_bf16(m * kv * w, 109, 0.7);
+            let (rq_v, rq_b) = gen_bf16(m * h * dr, 113, 0.6);
+            let (rp_v, rp_b) = gen_bf16(re * dr, 127, 0.5);
+            let (sk_v, sk_b) = gen_f32(m * h, 131, 0.5);
+            let (hk_v, hk_b) = gen_bf16(past * kv * w, 137, 0.7);
+            let (hv_v, hv_b) = gen_bf16(past * kv * w, 139, 0.7);
+
+            let mut vis = vec![0i32; m * 2];
+            let mut fr = vec![0i32; m * 2];
+            let mut dst = vec![0i32; m];
+            for r in 0..m {
+                if non_contig {
+                    // Vary per-row visible start/end so warp_contig_d is false.
+                    let v_lo = (r * 7) % (past / 2 + 1);
+                    let v_hi = past - ((r * 3) % (past / 4 + 1));
+                    vis[r * 2] = v_lo as i32;
+                    vis[r * 2 + 1] = v_hi.max(v_lo) as i32;
+                    fr[r * 2] = 0;
+                    fr[r * 2 + 1] = (r + 1) as i32;
+                } else {
+                    let abs_pos = past + r;
+                    let win_start = if swa_win > 0 {
+                        abs_pos.saturating_sub(swa_win - 1)
+                    } else {
+                        0
+                    };
+                    if win_start < past {
+                        vis[r * 2] = win_start as i32;
+                        vis[r * 2 + 1] = past as i32;
+                    }
+                    fr[r * 2] = win_start.saturating_sub(past) as i32;
+                    fr[r * 2 + 1] = (r + 1) as i32;
+                }
+                dst[r] = (past + r) as i32;
+            }
+
+            // Exact F64 reference.
+            let mut expected = vec![0.0f32; m * h * w];
+            for row in 0..m {
+                let v_lo = vis[row * 2] as usize;
+                let v_hi = vis[row * 2 + 1] as usize;
+                let f_lo = fr[row * 2] as usize;
+                let f_hi = fr[row * 2 + 1] as usize;
+                let h_cnt = v_hi.saturating_sub(v_lo);
+                let f_cnt = f_hi.saturating_sub(f_lo);
+                let total_keys = h_cnt + f_cnt;
+                for kvh in 0..kv {
+                    for head in 0..g {
+                        let qh = kvh * g + head;
+                        let q_s = &q_v[(row * h + qh) * w..(row * h + qh + 1) * w];
+                        let rq_s = &rq_v[(row * h + qh) * dr..(row * h + qh + 1) * dr];
+                        let mut scores = Vec::with_capacity(total_keys);
+                        let mut max_s = f64::NEG_INFINITY;
+                        for o in 0..total_keys {
+                            let ks = if o < h_cnt {
+                                let tok = v_lo + o;
+                                &hk_v[(tok * kv + kvh) * w..(tok * kv + kvh + 1) * w]
+                            } else {
+                                let tok = f_lo + (o - h_cnt);
+                                &k_v[(tok * kv + kvh) * w..(tok * kv + kvh + 1) * w]
+                            };
+                            let dot: f64 = q_s.iter().zip(ks).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+                            let mut s = dot * f64::from(scale);
+                            let d = (total_keys - 1) - o;
+                            if d < re {
+                                let rb: f64 = rq_s
+                                    .iter()
+                                    .zip(&rp_v[d * dr..(d + 1) * dr])
+                                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                                    .sum();
+                                s += rb;
+                            }
+                            max_s = max_s.max(s);
+                            scores.push(s);
+                        }
+                        let exps: Vec<f64> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+                        let sink = f64::from(sk_v[row * h + qh]);
+                        let denom = exps.iter().sum::<f64>() + (sink - max_s).exp();
+                        let inv = 1.0 / denom.max(1e-30);
+                        for c in 0..w {
+                            let mut acc = 0.0f64;
+                            for o in 0..total_keys {
+                                let vv = if o < h_cnt {
+                                    let tok = v_lo + o;
+                                    hv_v[(tok * kv + kvh) * w + c]
+                                } else {
+                                    let tok = f_lo + (o - h_cnt);
+                                    v_v[(tok * kv + kvh) * w + c]
+                                };
+                                acc += exps[o] * f64::from(vv);
+                            }
+                            let gv = f64::from(g_v[(row * h + qh) * w + c]);
+                            let out_v = (acc * inv) / (1.0 + (-gv).exp());
+                            expected[(row * h + qh) * w + c] = out_v as f32;
+                        }
+                    }
+                }
+            }
+
+            let q_t = Tensor::from_host(&charges, Element::bf16(), &[m as u64, h as u64, w as u64], &q_b).unwrap();
+            let g_t = Tensor::from_host(&charges, Element::bf16(), &[m as u64, h as u64, w as u64], &g_b).unwrap();
+            let k_t = Tensor::from_host(&charges, Element::bf16(), &[m as u64, kv as u64, w as u64], &k_b).unwrap();
+            let v_t = Tensor::from_host(&charges, Element::bf16(), &[m as u64, kv as u64, w as u64], &v_b).unwrap();
+            let rb_t = Tensor::zeros(&charges, Element::f32(), &[m as u64, h as u64, 0]).unwrap();
+            let rq_t = Tensor::from_host(&charges, Element::bf16(), &[m as u64, h as u64, dr as u64], &rq_b).unwrap();
+            let rp_t = Tensor::from_host(&charges, Element::bf16(), &[re as u64, dr as u64], &rp_b).unwrap();
+            let sk_t = Tensor::from_host(&charges, Element::f32(), &[m as u64, h as u64], &sk_b).unwrap();
+            let vis_b: Vec<u8> = vis.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let fr_b: Vec<u8> = fr.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let dst_b: Vec<u8> = dst.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let vis_t = Tensor::from_host(&charges, Element::i32(), &[m as u64, 1, 2], &vis_b).unwrap();
+            let fr_t = Tensor::from_host(&charges, Element::i32(), &[m as u64, 2], &fr_b).unwrap();
+            let dst_t = Tensor::from_host(&charges, Element::i32(), &[m as u64], &dst_b).unwrap();
+
+            let hk_slabs = crate::common::slab_tensor(
+                &device,
+                slab_rows,
+                t_cap as u64,
+                &[SlabRegion { element: Element::bf16(), row_shape: vec![kv as u64, w as u64] }],
+            );
+            let hv_slabs = crate::common::slab_tensor(
+                &device,
+                slab_rows,
+                t_cap as u64,
+                &[SlabRegion { element: Element::bf16(), row_shape: vec![kv as u64, w as u64] }],
+            );
+            let row_bytes = kv * w * 2;
+            for s in 0..(t_cap as u64 / slab_rows) {
+                hk_slabs.add_slab(seismic::SlabFill::Zeroed).unwrap();
+                hv_slabs.add_slab(seismic::SlabFill::Zeroed).unwrap();
+                let start = (s * slab_rows) as usize;
+                if start < past {
+                    let count = (slab_rows as usize).min(past - start);
+                    hk_slabs
+                        .region_rows(0, start as u64, count as u64)
+                        .unwrap()
+                        .write_from_host(&hk_b[start * row_bytes..(start + count) * row_bytes])
+                        .unwrap();
+                    hv_slabs
+                        .region_rows(0, start as u64, count as u64)
+                        .unwrap()
+                        .write_from_host(&hv_b[start * row_bytes..(start + count) * row_bytes])
+                        .unwrap();
+                }
+            }
+            let mut hk_t = hk_slabs.logical_region(0).unwrap();
+            let mut hv_t = hv_slabs.logical_region(0).unwrap();
+
+            let out = kernel
+                .call(
+                    &charges,
+                    attention_rel_bias::Args {
+                        query: &q_t,
+                        gate: &g_t,
+                        key: &k_t,
+                        value: &v_t,
+                        rel_bias: &rb_t,
+                        rel_query: &rq_t,
+                        rel_proj: &rp_t,
+                        sinks: &sk_t,
+                        visible: &vis_t,
+                        fresh: &fr_t,
+                        destinations: &dst_t,
+                        history_key: &mut hk_t,
+                        history_value: &mut hv_t,
+                        scale,
+                        gate_function: 0,
+                        slab_rows: slab_rows as u32,
+                    },
+                )
+                .unwrap()
+                .value;
+
+            let raw = out.read_to_host().unwrap();
+            let got: Vec<f32> = raw
+                .chunks_exact(2)
+                .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+                .collect();
+            assert_eq!(got.len(), expected.len());
+            let mut non_finite = 0usize;
+            let mut max_abs = 0.0f64;
+            let mut err_pow = 0.0f64;
+            let mut step_pow = 0.0f64;
+            for (&g_val, &e_val) in got.iter().zip(&expected) {
+                if !g_val.is_finite() {
+                    non_finite += 1;
+                }
+                let diff = (f64::from(g_val) - f64::from(e_val)).abs();
+                max_abs = max_abs.max(diff);
+                err_pow += diff * diff;
+                let ulp = f64::from(e_val.abs()).max(1e-6) * (1.0 / 128.0);
+                step_pow += ulp * ulp;
+            }
+            let rms_ratio = (err_pow / step_pow.max(1e-30)).sqrt();
+            eprintln!(
+                "parity ACC_F16={acc_f16} {label}: non_finite={non_finite}, max_abs={max_abs:.6}, rms_over_bf16_step={rms_ratio:.3}"
+            );
+            assert_eq!(non_finite, 0, "ACC_F16={acc_f16} {label} produced non-finite output");
+            assert!(
+                max_abs < 0.015,
+                "ACC_F16={acc_f16} {label} max_abs={max_abs:.6} exceeds 0.015"
+            );
+            assert!(
+                rms_ratio < 2.5,
+                "ACC_F16={acc_f16} {label} rms_over_bf16_step={rms_ratio:.3} exceeds 2.5"
+            );
+        }
+    }
+}

@@ -12,9 +12,9 @@ mod declared;
 mod versions_common;
 
 use magnitude_kernels::{
-    attention_rel_bias, block_attn_res_mix, causal_short_conv, dense_expand, head_l2_clip,
-    inkling_head_prep, message_gate_mix, message_gate_mix_norm, project_rows, project_segments,
-    rms_concat, rnn_markov_gate, situ_limit_word, vision_norm,
+    attention_decode, attention_rel_bias, block_attn_res_mix, causal_short_conv, dense_expand,
+    head_l2_clip, inkling_head_prep, message_gate_mix, message_gate_mix_norm, project_rows,
+    project_segments, rms_concat, rnn_markov_gate, situ_limit_word, vision_norm,
 };
 use seismic::{BackendName, Charges, Device, Element, NativeSpecialization, Tensor};
 use versions_common::{slab_arenas, Arena};
@@ -83,6 +83,17 @@ fn block_attn_res_mix_parity() {
             (5usize, 1usize, 128usize, 1usize, 1i32),
             (4, 3, 256, 3, 1),
             (3, 2, 128, 2, 0),
+            // Wave 9A: 1-CTA-per-row shared-Q + SMEM 1-pass / 2-pass fallback coverage
+            (1, 1, 64, 1, 0),
+            (1, 8, 2304, 3, 1),
+            (4, 8, 64, 4, 1),
+            (8, 8, 2304, 3, 0),
+            (8, 16, 2304, 4, 1),
+            (12, 8, 64, 4, 0),
+            (12, 1, 2304, 4, 1),
+            // General fallback path: unaligned H and Q > 4
+            (4, 2, 65, 3, 1),
+            (4, 2, 64, 5, 0),
         ] {
             let eps = 1e-6f32;
             let scale = 1.0f32 / (h as f32).sqrt();
@@ -2322,6 +2333,1162 @@ fn message_gate_mix_norm_parity() {
                 2e-2,
                 2e-2,
             );
+        }
+    }
+}
+
+/// Wave 11B: Per-32 W8A8 `s8` IMMA (`m16n8k32.s32.s8.s8.s32`) for `Dense<BF16>`
+/// prefill (`project_rows` + `project_segments`) at an actual Inkling 2 shape
+/// (`K = 2304, N = 2304`, `M = 48 / 1024`) plus `M = 1 / 8` decode/verify
+/// bit-exactness check, all-zero blocks/rows, and extreme BF16 scales.
+#[test]
+fn cuda_dense_bf16_int8_imma_prefill() {
+    for device in devices() {
+        if device.backend() != BackendName::Cuda {
+            continue;
+        }
+        let charges = Charges::tally(&device);
+        let (k, n) = (2304usize, 2304usize);
+        let empty_f = f32_tensor(&device, &[0], &[]);
+
+        // Build BF16 weight [N, K] with normal values, all-zero rows, all-zero
+        // 32-col blocks, tiny BF16 values (testing `amax <= 1e-35` guard), and
+        // large BF16 values (testing per-32 rescaling without overflow).
+        let mut w_vals = pattern(n * k, 701, 0.5);
+        // All-zero rows: 0..16, 128..144, and last 4 rows
+        for r in (0..16).chain(128..144).chain((n - 4)..n) {
+            for c in 0..k {
+                w_vals[r * k + c] = 0.0;
+            }
+        }
+        // All-zero 32-col blocks inside nonzero rows
+        for r in 16..64 {
+            for c in (0..32).chain(64..96) {
+                w_vals[r * k + c] = 0.0;
+            }
+        }
+        // Extreme scales: tiny normal BF16 (~1e-36 and ~1e-20) and large BF16 (~64.0)
+        for r in 64..96 {
+            for c in 0..32 {
+                w_vals[r * k + c] = if c % 2 == 0 { 1e-36 } else { -1e-36 };
+            }
+            for c in 32..64 {
+                w_vals[r * k + c] = if c % 2 == 0 { 1e-20 } else { -1e-20 };
+            }
+            for c in 64..96 {
+                w_vals[r * k + c] = if c % 2 == 0 { 64.0 } else { -32.0 };
+            }
+        }
+        let w_t = bf16_tensor(&device, &[n as u64, k as u64], &w_vals);
+
+        let row_spec_ref = NativeSpecialization::new()
+            .with_static("G", 1)
+            .with_static("K", k as u64)
+            .with_static("N", n as u64)
+            .with_static("WS", 0)
+            .with_static("WB", 0)
+            .with_param("INT8", 0);
+        let row_spec_s8 = row_spec_ref.clone().with_param("INT8", 1);
+
+        let row_entry = project_rows::native_entry_with(project_rows::Elements {
+            A: Element::bf16(),
+            W: Element::bf16(),
+            Y: Element::f32(),
+        });
+        let row_k_ref = declared::prepared(&device, &row_entry, &row_spec_ref).unwrap();
+        let row_k_s8 = declared::prepared(&device, &row_entry, &row_spec_s8).unwrap();
+
+        for &m in &[1usize, 8, 48, 1024] {
+            let mut x_vals = pattern(m * k, 809 + m as u32, 0.7);
+            if m >= 48 {
+                // All-zero activation row 0 and zero 32-col block on row 1
+                for c in 0..k {
+                    x_vals[c] = 0.0;
+                }
+                for c in 0..32 {
+                    x_vals[k + c] = 0.0;
+                }
+            }
+            let x_t = bf16_tensor(&device, &[m as u64, k as u64], &x_vals);
+            let make_args = || project_rows::Args {
+                source: &x_t,
+                weight: &w_t,
+                weight_scale: &empty_f,
+                weight_bound: &empty_f,
+            };
+            let ref_out = read_f32(&row_k_ref.call(&charges, make_args()).unwrap().value);
+            let s8_out = read_f32(&row_k_s8.call(&charges, make_args()).unwrap().value);
+            assert_eq!(s8_out.len(), ref_out.len());
+
+            if m <= 16 {
+                // M <= VERIFY_ROWS: decode/verify GEMV path must be bit-for-bit untouched.
+                for (i, (&a, &e)) in s8_out.iter().zip(ref_out.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        e.to_bits(),
+                        "project_rows M={m} decode/verify bit mismatch at {i}: s8={a} ref={e}"
+                    );
+                }
+                continue;
+            }
+
+            // Compute exact per-row/col L2 norms for Seismic's `r = eps / b <= alpha = 8` check
+            // (b_ij = ||x_i||_2 * ||w_j||_2 * u_bf16 / sqrt(3) where u_bf16 = 2^-8 = 1/256;
+            // using standard per-element BF16 step bound ||x_i||_2 * ||w_j||_2 * 2^-8).
+            let mut x_norm2 = vec![0.0f64; m];
+            for r in 0..m {
+                let mut s = 0.0f64;
+                for c in 0..k {
+                    let v = bf16_round(x_vals[r * k + c]) as f64;
+                    s += v * v;
+                }
+                x_norm2[r] = s.sqrt();
+            }
+            let mut w_norm2 = vec![0.0f64; n];
+            for r in 0..n {
+                let mut s = 0.0f64;
+                for c in 0..k {
+                    let v = bf16_round(w_vals[r * k + c]) as f64;
+                    s += v * v;
+                }
+                w_norm2[r] = s.sqrt();
+            }
+
+            let mut sum_sq_err = 0.0f64;
+            let mut sum_sq_ref = 0.0f64;
+            let mut max_abs_err = 0.0f32;
+            let mut max_alpha_ratio = 0.0f64;
+            let u_bf16 = 1.0f64 / 256.0f64;
+            for r in 0..m {
+                for c in 0..n {
+                    let idx = r * n + c;
+                    let a = s8_out[idx];
+                    let e = ref_out[idx];
+                    assert!(a.is_finite(), "project_rows M={m} non-finite at ({r},{c}): {a}");
+                    if r == 0 || c < 16 || (128..144).contains(&c) || c >= n - 4 {
+                        assert_eq!(a, 0.0, "project_rows M={m} zero row/col ({r},{c}) got {a}");
+                    }
+                    let diff = (a - e).abs();
+                    if diff > max_abs_err {
+                        max_abs_err = diff;
+                    }
+                    let b = x_norm2[r] * w_norm2[c] * u_bf16;
+                    if b > 1e-12 {
+                        let ratio = (diff as f64) / b;
+                        if ratio > max_alpha_ratio {
+                            max_alpha_ratio = ratio;
+                        }
+                    }
+                    sum_sq_err += (diff as f64) * (diff as f64);
+                    sum_sq_ref += (e as f64) * (e as f64);
+                }
+            }
+            let rms_rel = (sum_sq_err / sum_sq_ref.max(1e-12)).sqrt();
+            assert!(
+                rms_rel < 0.015,
+                "project_rows(M={m}, K={k}, N={n}) W8A8 RMS rel err {rms_rel:.5} >= 0.015 (max_abs={max_abs_err:.4}, max_r={max_alpha_ratio:.2})"
+            );
+            assert!(
+                max_alpha_ratio <= 8.0,
+                "project_rows(M={m}, K={k}, N={n}) W8A8 max r={max_alpha_ratio:.2} > alpha=8.0"
+            );
+
+            // End-to-end timing comparison (full stage + GEMM + epilogue) at M=1024
+            if m == 1024 {
+                let iters = 10usize;
+                for _ in 0..3 {
+                    let _ = row_k_ref.call(&charges, make_args()).unwrap();
+                    let _ = row_k_s8.call(&charges, make_args()).unwrap();
+                }
+                let _ = read_f32(&row_k_ref.call(&charges, make_args()).unwrap().value);
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let _ = row_k_ref.call(&charges, make_args()).unwrap();
+                }
+                let _ = read_f32(&row_k_ref.call(&charges, make_args()).unwrap().value);
+                let ref_ms = t0.elapsed().as_secs_f64() * 1e3 / (iters + 1) as f64;
+
+                let t1 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let _ = row_k_s8.call(&charges, make_args()).unwrap();
+                }
+                let _ = read_f32(&row_k_s8.call(&charges, make_args()).unwrap().value);
+                let s8_ms = t1.elapsed().as_secs_f64() * 1e3 / (iters + 1) as f64;
+                eprintln!(
+                    "Wave11B project_rows(M={m}, K={k}, N={n}) BF16={ref_ms:.3}ms vs W8A8_s8={s8_ms:.3}ms ({:.2}x) rms_rel={rms_rel:.5} max_r={max_alpha_ratio:.2}",
+                    ref_ms / s8_ms
+                );
+            }
+        }
+
+        // Segmented prefill (`project_segments`, 2-way BF16 at M=8 verify and M=1024 prefill)
+        let w1_vals = pattern(n * k, 709, 0.5);
+        let w1_t = bf16_tensor(&device, &[n as u64, k as u64], &w1_vals);
+        let empty_w = bf16_tensor(&device, &[0, k as u64], &[]);
+        let seg_spec_ref = NativeSpecialization::new()
+            .with_static("K", k as u64)
+            .with_static("N0", n as u64)
+            .with_static("N1", n as u64)
+            .with_static("N2", 0)
+            .with_static("N3", 0)
+            .with_static("WS0", 0)
+            .with_static("WS1", 0)
+            .with_static("WS2", 0)
+            .with_static("WS3", 0)
+            .with_static("WB0", 0)
+            .with_static("WB1", 0)
+            .with_static("WB2", 0)
+            .with_static("WB3", 0)
+            .with_param("INT8", 0);
+        let seg_spec_s8 = seg_spec_ref.clone().with_param("INT8", 1);
+        let seg_entry = project_segments::native_entry_with(project_segments::Elements {
+            A: Element::bf16(),
+            W0: Element::bf16(),
+            W1: Element::bf16(),
+            W2: Element::bf16(),
+            W3: Element::bf16(),
+            Y: Element::f32(),
+        });
+        let seg_k_ref = declared::prepared(&device, &seg_entry, &seg_spec_ref).unwrap();
+        let seg_k_s8 = declared::prepared(&device, &seg_entry, &seg_spec_s8).unwrap();
+
+        for &m in &[8usize, 1024] {
+            let x_vals = pattern(m * k, 911 + m as u32, 0.7);
+            let x_t = bf16_tensor(&device, &[m as u64, k as u64], &x_vals);
+            let make_seg_args = || project_segments::Args {
+                source: &x_t,
+                w0: &w_t,
+                w1: &w1_t,
+                w2: &empty_w,
+                w3: &empty_w,
+                w0_scale: &empty_f,
+                w1_scale: &empty_f,
+                w2_scale: &empty_f,
+                w3_scale: &empty_f,
+                w0_bound: &empty_f,
+                w1_bound: &empty_f,
+                w2_bound: &empty_f,
+                w3_bound: &empty_f,
+            };
+            let ref_out = seg_k_ref.call(&charges, make_seg_args()).unwrap();
+            let s8_out = seg_k_s8.call(&charges, make_seg_args()).unwrap();
+            for (seg_idx, (got_t, exp_t)) in
+                [(&s8_out.r0, &ref_out.r0), (&s8_out.r1, &ref_out.r1)].into_iter().enumerate()
+            {
+                let got = read_f32(got_t);
+                let exp = read_f32(exp_t);
+                if m <= 16 {
+                    for (i, (&a, &e)) in got.iter().zip(exp.iter()).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            e.to_bits(),
+                            "project_segments.seg{seg_idx} M={m} decode/verify bit mismatch at {i}"
+                        );
+                    }
+                    continue;
+                }
+                let mut sum_sq_err = 0.0f64;
+                let mut sum_sq_ref = 0.0f64;
+                for (i, (&a, &e)) in got.iter().zip(exp.iter()).enumerate() {
+                    assert!(a.is_finite(), "project_segments.seg{seg_idx} M={m} non-finite at {i}: {a}");
+                    let d = (a - e) as f64;
+                    sum_sq_err += d * d;
+                    sum_sq_ref += (e as f64) * (e as f64);
+                }
+                let rms_rel = (sum_sq_err / sum_sq_ref.max(1e-12)).sqrt();
+                assert!(
+                    rms_rel < 0.015,
+                    "project_segments.seg{seg_idx}(M={m}, K={k}, N={n}) W8A8 RMS rel err {rms_rel:.5} >= 0.015"
+                );
+            }
+        }
+    }
+}
+
+/// Focused Metal parity test for Inkling 2's `Q+Gate+RelQuery` segmented BF16 projection
+/// (`K=2304, N0=3072, N1=3072, N2=384, N3=0`) across the `MATRIX_FROM=5` boundary (`M=4, 5, 8`),
+/// comparing `MATRIX_FROM=5, BATCH_SIMDGROUPS=8, BATCH_ROWS=1, BATCH_PARTS=2` against `MATRIX_FROM=9`
+/// over 5 consecutive calls to catch non-determinism or races.
+#[test]
+fn metal_project_segments_matrix_from_5_parity() {
+    use seismic_lang::{lattice::RoundingCells, types::DType};
+
+    let cells = RoundingCells::of(DType::BF16).unwrap();
+    let (k, n0, n1, n2, n3) = (2304usize, 3072usize, 3072usize, 384usize, 0usize);
+
+    for device in devices() {
+        if device.backend() != BackendName::Metal {
+            continue;
+        }
+        let charges = Charges::tally(&device);
+        let entry = project_segments::native_entry_with(project_segments::Elements {
+            A: Element::bf16(),
+            W0: Element::bf16(),
+            W1: Element::bf16(),
+            W2: Element::bf16(),
+            W3: Element::bf16(),
+            Y: Element::bf16(),
+        });
+        let base_spec = NativeSpecialization::new()
+            .with_static("K", k as u64)
+            .with_static("N0", n0 as u64)
+            .with_static("N1", n1 as u64)
+            .with_static("N2", n2 as u64)
+            .with_static("N3", n3 as u64)
+            .with_static("WS0", 0)
+            .with_static("WS1", 0)
+            .with_static("WS2", 0)
+            .with_static("WS3", 0)
+            .with_static("WB0", 0)
+            .with_static("WB1", 0)
+            .with_static("WB2", 0)
+            .with_static("WB3", 0);
+
+        let ref_spec = base_spec.clone().with_param("MATRIX_FROM", 9);
+        let cand_spec = base_spec.with_param("MATRIX_FROM", 5);
+
+        let k_ref = declared::prepared(&device, &entry, &ref_spec).unwrap();
+        let k_cand = declared::prepared(&device, &entry, &cand_spec).unwrap();
+
+        let w0_t = bf16_tensor(&device, &[n0 as u64, k as u64], &pattern(n0 * k, 301, 0.5));
+        let w1_t = bf16_tensor(&device, &[n1 as u64, k as u64], &pattern(n1 * k, 307, 0.5));
+        let w2_t = bf16_tensor(&device, &[n2 as u64, k as u64], &pattern(n2 * k, 311, 0.5));
+        let w3_t = bf16_tensor(&device, &[0, k as u64], &[]);
+        let empty_f = f32_tensor(&device, &[0], &[]);
+
+        for &m in &[4usize, 5, 8] {
+            let src_t = bf16_tensor(&device, &[m as u64, k as u64], &pattern(m * k, 401 + m as u32, 1.0));
+            let make_args = || project_segments::Args {
+                source: &src_t,
+                w0: &w0_t,
+                w1: &w1_t,
+                w2: &w2_t,
+                w3: &w3_t,
+                w0_scale: &empty_f,
+                w1_scale: &empty_f,
+                w2_scale: &empty_f,
+                w3_scale: &empty_f,
+                w0_bound: &empty_f,
+                w1_bound: &empty_f,
+                w2_bound: &empty_f,
+                w3_bound: &empty_f,
+            };
+
+            let ref_out = k_ref.call(&charges, make_args()).unwrap();
+            let ref_bytes: [Vec<u8>; 3] = [
+                ref_out.r0.read_to_host().unwrap(),
+                ref_out.r1.read_to_host().unwrap(),
+                ref_out.r2.read_to_host().unwrap(),
+            ];
+            let seg_ns = [n0, n1, n2];
+            for (seg_idx, (bytes, &n)) in ref_bytes.iter().zip(seg_ns.iter()).enumerate() {
+                assert_eq!(bytes.len(), m * n * 2, "M={m} seg{seg_idx} ref byte len mismatch");
+            }
+
+            let mut worst_max_abs = [0.0f64; 3];
+            let mut worst_r_bf16 = [0.0f64; 3];
+            for rep in 0..5usize {
+                let cand_out = k_cand.call(&charges, make_args()).unwrap();
+                let cand_bytes: [Vec<u8>; 3] = [
+                    cand_out.r0.read_to_host().unwrap(),
+                    cand_out.r1.read_to_host().unwrap(),
+                    cand_out.r2.read_to_host().unwrap(),
+                ];
+
+                for seg_idx in 0..3 {
+                    let n = seg_ns[seg_idx];
+                    assert_eq!(
+                        cand_bytes[seg_idx].len(),
+                        m * n * 2,
+                        "M={m} rep={rep} seg{seg_idx} cand byte len mismatch"
+                    );
+                    let mut error_power = 0.0f64;
+                    let mut step_power = 0.0f64;
+                    let mut max_abs_err = 0.0f64;
+
+                    for (elem_idx, (cb, rb)) in cand_bytes[seg_idx]
+                        .chunks_exact(2)
+                        .zip(ref_bytes[seg_idx].chunks_exact(2))
+                        .enumerate()
+                    {
+                        let c_u16 = u16::from_le_bytes([cb[0], cb[1]]);
+                        let r_u16 = u16::from_le_bytes([rb[0], rb[1]]);
+                        let c_val = f32::from_bits(u32::from(c_u16) << 16);
+                        let r_val = f32::from_bits(u32::from(r_u16) << 16);
+                        assert!(
+                            r_val.is_finite(),
+                            "M={m} rep={rep} seg{seg_idx} elem={elem_idx} (row={}, col={}) ref non-finite: {r_val} (bits=0x{r_u16:04x})",
+                            elem_idx / n,
+                            elem_idx % n
+                        );
+                        assert!(
+                            c_val.is_finite(),
+                            "M={m} rep={rep} seg{seg_idx} elem={elem_idx} (row={}, col={}) cand non-finite: {c_val} (bits=0x{c_u16:04x}, ref={r_val})",
+                            elem_idx / n,
+                            elem_idx % n
+                        );
+                        let diff = (f64::from(c_val) - f64::from(r_val)).abs();
+                        if diff > max_abs_err {
+                            max_abs_err = diff;
+                        }
+                        error_power += diff * diff;
+                        let w = cells
+                            .width(u32::from(r_u16))
+                            .expect("finite bf16 has rounding cell width");
+                        step_power += w * w / 12.0;
+                    }
+
+                    let r_bf16 = if error_power == 0.0 {
+                        0.0
+                    } else {
+                        (error_power / step_power.max(f64::MIN_POSITIVE)).sqrt()
+                    };
+                    if max_abs_err > worst_max_abs[seg_idx] {
+                        worst_max_abs[seg_idx] = max_abs_err;
+                    }
+                    if r_bf16 > worst_r_bf16[seg_idx] {
+                        worst_r_bf16[seg_idx] = r_bf16;
+                    }
+                    assert!(
+                        r_bf16 <= 8.0,
+                        "metal_project_segments_matrix_from_5_parity M={m} rep={rep} seg{seg_idx}: r_bf16={r_bf16:.4} > 8.0 (max_abs_err={max_abs_err:.6})"
+                    );
+                }
+            }
+
+            for seg_idx in 0..3 {
+                eprintln!(
+                    "metal_project_segments_matrix_from_5_parity M={m} seg{seg_idx} (N={}): worst_max_abs={:.6}, worst_r_bf16={:.4} (5 reps)",
+                    seg_ns[seg_idx], worst_max_abs[seg_idx], worst_r_bf16[seg_idx]
+                );
+            }
+        }
+    }
+}
+
+/// Focused Metal parity test for Inkling 2 DFlash 2 `attention_decode` (`F=1`, bidirectional
+/// `visible` + `fresh` spans) with exact statics
+/// `KV=8, G=4, P=64, S=0, I=0, U=0, F=1, NQ=1, N=1, NV=0, SK=0, RA=0, RT=0, RO=0, VK=0, KR=0, AB=0, KS=0`,
+/// comparing `MATRIX=1` (`SPAN=32, SIMDS=4, SLICES=1, PARTS=8, KEYS=16, TOKENS=1, HEADS=4`)
+/// against `MATRIX=0` across `M=1, 8` and 5 consecutive calls.
+#[test]
+fn metal_attention_decode_f1_matrix_1_parity() {
+    use seismic_lang::{lattice::RoundingCells, types::DType};
+
+    let cells = RoundingCells::of(DType::BF16).unwrap();
+    let (kv, g, p, s) = (8usize, 4usize, 64usize, 0usize);
+    let w = 2 * p + s; // 128
+    let q_heads = kv * g; // 32
+    let slab_rows = 64u64;
+    let eps = 1e-6f32;
+    let scale = 1.0f32 / (w as f32).sqrt();
+
+    for device in devices() {
+        if device.backend() != BackendName::Metal {
+            continue;
+        }
+        let charges = Charges::tally(&device);
+        let entry = attention_decode::native_entry_with(attention_decode::Elements {
+            A: Element::bf16(),
+        });
+        let base_spec = NativeSpecialization::new()
+            .with_static("KV", kv as u64)
+            .with_static("G", g as u64)
+            .with_static("P", p as u64)
+            .with_static("S", s as u64)
+            .with_static("I", 0)
+            .with_static("U", 0)
+            .with_static("F", 1)
+            .with_static("NQ", 1)
+            .with_static("N", 1)
+            .with_static("NV", 0)
+            .with_static("SK", 0)
+            .with_static("RA", 0)
+            .with_static("RT", 0)
+            .with_static("RO", 0)
+            .with_static("VK", 0)
+            .with_static("KR", 0)
+            .with_static("AB", 0)
+            .with_static("KS", 0)
+            .with_param("SPAN", 32)
+            .with_param("SIMDS", 4)
+            .with_param("SLICES", 1)
+            .with_param("PARTS", 8)
+            .with_param("KEYS", 16)
+            .with_param("TOKENS", 1)
+            .with_param("HEADS", 4);
+
+        let ref_spec = base_spec.clone().with_param("MATRIX", 0);
+        let cand_spec = base_spec.with_param("MATRIX", 1);
+
+        let k_ref = declared::prepared(&device, &entry, &ref_spec).unwrap();
+        let k_cand = declared::prepared(&device, &entry, &cand_spec).unwrap();
+
+        let q_norm_t = f32_tensor(&device, &[1, w as u64], &pattern(w, 501, 1.2));
+        let k_norm_t = f32_tensor(&device, &[1, w as u64], &pattern(w, 503, 1.2));
+        let empty_v_norm = f32_tensor(&device, &[0, w as u64], &[]);
+        let empty_sinks = f32_tensor(&device, &[0, q_heads as u64], &[]);
+        let rot_comp_t = i32_tensor(&device, &[p as u64], &vec![0i32; p]);
+        let rot_freq_vals: Vec<f32> = (0..p)
+            .map(|i| 1.0f32 / 10000.0f32.powf((2 * i) as f32 / w as f32))
+            .collect();
+        let rot_freq_t = f32_tensor(&device, &[p as u64], &rot_freq_vals);
+        let rot_amp_t = f32_tensor(&device, &[p as u64], &vec![1.0f32; p]);
+        let form_t = Tensor::from_host(&charges, Element::i32(), &[0, 0, 0, 0, 0, 0, 0], &[]).unwrap();
+        let selected_t = bf16_tensor(&device, &[0, kv as u64, w as u64], &[]);
+
+        // Includes the 1-slab boundary case `(M=8, t_cap=64, visible=[58, 64], fresh=[0, 8])`:
+        // the mixed tile starts at row 58 of a single 64-row slab, so trailing fresh-only
+        // stripes (`simd >= 3`) have `stripe_history == 0` with `held.first + offset >= 64`
+        // (past the 1-slab table), exercising zero-access empty-history tile loading.
+        for &(m, t_cap, vis_lo, vis_hi, do_append) in &[
+            (1usize, 256usize, 0usize, 73usize, true),
+            (8, 256, 0, 0, true),
+            (8, 256, 0, 73, true),
+            (8, 64, 58, 64, false),
+        ] {
+            let seed_tag = (m + vis_lo + vis_hi) as u32;
+            let query_t = bf16_tensor(
+                &device,
+                &[m as u64, q_heads as u64, w as u64],
+                &pattern(m * q_heads * w, 601 + seed_tag, 0.8),
+            );
+            let gate_t = bf16_tensor(&device, &[m as u64, q_heads as u64, 0], &[]);
+            let key_t = bf16_tensor(
+                &device,
+                &[1, m as u64, (kv * w) as u64],
+                &pattern(m * kv * w, 613 + seed_tag, 0.8),
+            );
+            let val_t = bf16_tensor(
+                &device,
+                &[1, m as u64, (kv * w) as u64],
+                &pattern(m * kv * w, 617 + seed_tag, 0.8),
+            );
+
+            let mut coords = vec![0i32; m * 4];
+            let mut visible = vec![0i32; m * 1 * 2];
+            let mut fresh = vec![0i32; m * 2];
+            let mut destinations = vec![0i32; m];
+            for row in 0..m {
+                coords[row * 4] = (vis_hi + row) as i32;
+                visible[row * 2] = vis_lo as i32;
+                visible[row * 2 + 1] = vis_hi as i32;
+                // Bidirectional DFlash 2 attention over all M fresh tokens.
+                fresh[row * 2] = 0;
+                fresh[row * 2 + 1] = m as i32;
+                destinations[row] = if do_append { (vis_hi + row) as i32 } else { -1 };
+            }
+            let coords_t = i32_tensor(&device, &[m as u64, 4], &coords);
+            let visible_t = i32_tensor(&device, &[m as u64, 1, 2], &visible);
+            let fresh_t = i32_tensor(&device, &[m as u64, 2], &fresh);
+            let dest_t = i32_tensor(&device, &[m as u64], &destinations);
+            let sel_rows_t = i32_tensor(&device, &[m as u64, 0], &[]);
+
+            let mut h_key_init = vec![0.0f32; t_cap * kv * w];
+            let mut h_val_init = vec![0.0f32; t_cap * kv * w];
+            if vis_hi > vis_lo {
+                let len = (vis_hi - vis_lo) * kv * w;
+                h_key_init[vis_lo * kv * w..vis_hi * kv * w]
+                    .copy_from_slice(&pattern(len, 701, 0.8));
+                h_val_init[vis_lo * kv * w..vis_hi * kv * w]
+                    .copy_from_slice(&pattern(len, 709, 0.8));
+            }
+
+            let (_slabs_ref, mut arenas_ref) = slab_arenas(
+                &device,
+                t_cap,
+                slab_rows,
+                &[
+                    Arena {
+                        element: Element::bf16(),
+                        bank_shape: vec![kv as u64, w as u64],
+                        values: &h_key_init,
+                    },
+                    Arena {
+                        element: Element::bf16(),
+                        bank_shape: vec![kv as u64, w as u64],
+                        values: &h_val_init,
+                    },
+                ],
+                false,
+            );
+            let mut hk_ref = arenas_ref.remove(0);
+            let mut hv_ref = arenas_ref.remove(0);
+
+            let ref_out = k_ref
+                .call(
+                    &charges,
+                    attention_decode::Args {
+                        query: &query_t,
+                        gate: &gate_t,
+                        key: &key_t,
+                        value: &val_t,
+                        query_norm: &q_norm_t,
+                        key_norm: &k_norm_t,
+                        value_norm: &empty_v_norm,
+                        sinks: &empty_sinks,
+                        rotary_components: &rot_comp_t,
+                        rotary_frequencies: &rot_freq_t,
+                        rotary_amplitudes: &rot_amp_t,
+                        coordinates: &coords_t,
+                        visible: &visible_t,
+                        fresh: &fresh_t,
+                        destinations: &dest_t,
+                        selected_rows: &sel_rows_t,
+                        selected: &selected_t,
+                        history_key: &mut hk_ref,
+                        history_value: &mut hv_ref,
+                        form: &form_t,
+                        epsilon: eps,
+                        scale,
+                        gate_function: 0,
+                        slab_rows: slab_rows as u32,
+                        selected_slab_rows: 1,
+                        key_block: 0,
+                        key_element: 0,
+                        key_scale: 0,
+                        key_amax_floor: 0.0,
+                    },
+                )
+                .unwrap()
+                .value;
+            let ref_bytes = ref_out.read_to_host().unwrap();
+            assert_eq!(ref_bytes.len(), m * q_heads * w * 2);
+
+            let (_slabs_cand, mut arenas_cand) = slab_arenas(
+                &device,
+                t_cap,
+                slab_rows,
+                &[
+                    Arena {
+                        element: Element::bf16(),
+                        bank_shape: vec![kv as u64, w as u64],
+                        values: &h_key_init,
+                    },
+                    Arena {
+                        element: Element::bf16(),
+                        bank_shape: vec![kv as u64, w as u64],
+                        values: &h_val_init,
+                    },
+                ],
+                false,
+            );
+            let mut hk_cand = arenas_cand.remove(0);
+            let mut hv_cand = arenas_cand.remove(0);
+
+            let mut worst_max_abs = 0.0f64;
+            let mut worst_r_bf16 = 0.0f64;
+            for rep in 0..5usize {
+                let cand_out = k_cand
+                    .call(
+                        &charges,
+                        attention_decode::Args {
+                            query: &query_t,
+                            gate: &gate_t,
+                            key: &key_t,
+                            value: &val_t,
+                            query_norm: &q_norm_t,
+                            key_norm: &k_norm_t,
+                            value_norm: &empty_v_norm,
+                            sinks: &empty_sinks,
+                            rotary_components: &rot_comp_t,
+                            rotary_frequencies: &rot_freq_t,
+                            rotary_amplitudes: &rot_amp_t,
+                            coordinates: &coords_t,
+                            visible: &visible_t,
+                            fresh: &fresh_t,
+                            destinations: &dest_t,
+                            selected_rows: &sel_rows_t,
+                            selected: &selected_t,
+                            history_key: &mut hk_cand,
+                            history_value: &mut hv_cand,
+                            form: &form_t,
+                            epsilon: eps,
+                            scale,
+                            gate_function: 0,
+                            slab_rows: slab_rows as u32,
+                            selected_slab_rows: 1,
+                            key_block: 0,
+                            key_element: 0,
+                            key_scale: 0,
+                            key_amax_floor: 0.0,
+                        },
+                    )
+                    .unwrap()
+                    .value;
+                let cand_bytes = cand_out.read_to_host().unwrap();
+                assert_eq!(cand_bytes.len(), m * q_heads * w * 2);
+
+                let mut error_power = 0.0f64;
+                let mut step_power = 0.0f64;
+                let mut max_abs_err = 0.0f64;
+                for (elem_idx, (cb, rb)) in cand_bytes
+                    .chunks_exact(2)
+                    .zip(ref_bytes.chunks_exact(2))
+                    .enumerate()
+                {
+                    let c_u16 = u16::from_le_bytes([cb[0], cb[1]]);
+                    let r_u16 = u16::from_le_bytes([rb[0], rb[1]]);
+                    let c_val = f32::from_bits(u32::from(c_u16) << 16);
+                    let r_val = f32::from_bits(u32::from(r_u16) << 16);
+                    assert!(
+                        r_val.is_finite(),
+                        "attention_decode M={m} T={t_cap} vis=[{vis_lo},{vis_hi}] rep={rep} elem={elem_idx} ref non-finite: {r_val} (bits=0x{r_u16:04x})"
+                    );
+                    assert!(
+                        c_val.is_finite(),
+                        "attention_decode M={m} T={t_cap} vis=[{vis_lo},{vis_hi}] rep={rep} elem={elem_idx} cand non-finite: {c_val} (bits=0x{c_u16:04x}, ref={r_val})"
+                    );
+                    let diff = (f64::from(c_val) - f64::from(r_val)).abs();
+                    if diff > max_abs_err {
+                        max_abs_err = diff;
+                    }
+                    error_power += diff * diff;
+                    let cw = cells
+                        .width(u32::from(r_u16))
+                        .expect("finite bf16 has rounding cell width");
+                    step_power += cw * cw / 12.0;
+                }
+                let r_bf16 = if error_power == 0.0 {
+                    0.0
+                } else {
+                    (error_power / step_power.max(f64::MIN_POSITIVE)).sqrt()
+                };
+                if max_abs_err > worst_max_abs {
+                    worst_max_abs = max_abs_err;
+                }
+                if r_bf16 > worst_r_bf16 {
+                    worst_r_bf16 = r_bf16;
+                }
+                assert!(
+                    r_bf16 <= 8.0,
+                    "metal_attention_decode_f1_matrix_1_parity M={m} T={t_cap} vis=[{vis_lo},{vis_hi}] rep={rep}: r_bf16={r_bf16:.4} > 8.0 (max_abs_err={max_abs_err:.6})"
+                );
+            }
+
+            eprintln!(
+                "metal_attention_decode_f1_matrix_1_parity M={m} T={t_cap} vis=[{vis_lo},{vis_hi}]: worst_max_abs={worst_max_abs:.6}, worst_r_bf16={worst_r_bf16:.4} (5 reps)"
+            );
+        }
+    }
+}
+
+/// Adversarial parity test on Apple M5 Pro Metal for every non-default
+/// `project_rows` and `project_segments` specialization selected by Wave 14 in
+/// `aff8ad` / `e0f647` (grouped `G=3` `MATRIX_FROM=9`/`2`, `TILED=1`/`2`,
+/// `LANES=8` on `N=200058`, and `project_segments` `MATRIX_FROM=2`/`5`,
+/// `TILED=1`), checked against `default_specialization` across 5 repetitions
+/// under production `RoundingCells(BF16)` (`r_bf16 <= 8.0`, zero NaN/Inf).
+#[test]
+fn metal_wave14_block_attn_res_winners_parity() {
+    use seismic_lang::{lattice::RoundingCells, types::DType};
+    let cells = RoundingCells::of(DType::BF16).unwrap();
+
+    for device in devices() {
+        if device.backend() != BackendName::Metal {
+            continue;
+        }
+        let charges = Charges::tally(&device);
+        let empty_f32 = f32_tensor(&device, &[0], &[]);
+
+        // (label, g, k, n, y_elem, m, param_overrides)
+        let row_cases: Vec<(&str, u64, u64, u64, Element, usize, Vec<(&str, u64)>)> = vec![
+            ("G3_down_MF9_M8", 3, 4608, 64, Element::bf16(), 8, vec![("MATRIX_FROM", 9)]),
+            ("G3_gf_MF2_M8", 3, 64, 4608, Element::f32(), 8, vec![("MATRIX_FROM", 2)]),
+            ("G1_lm_MF9_L8_M8", 1, 2304, 200058, Element::f32(), 8, vec![("MATRIX_FROM", 9), ("LANES", 8)]),
+            ("G1_lm_TILED2_M1", 1, 2304, 200058, Element::f32(), 1, vec![("TILED", 2)]),
+            ("G1_o_TILED1_M1", 1, 3072, 2304, Element::bf16(), 1, vec![("TILED", 1)]),
+            ("G1_sink_TILED1_M8", 1, 2304, 24, Element::f32(), 8, vec![("TILED", 1)]),
+            ("G1_sink_STAGE1_M1", 1, 2304, 24, Element::f32(), 1, vec![("STAGE", 1)]),
+            ("G1_kv_MF9_M8", 1, 2304, 1024, Element::bf16(), 8, vec![("MATRIX_FROM", 9)]),
+            // Regression for Metal `PROJECTION_FOR_SEVERAL_ROWS` TGEM OOB when MATRIX_FROM=9 at M=3..4
+            ("G1_kv_MF9_M3", 1, 2304, 1024, Element::bf16(), 3, vec![("MATRIX_FROM", 9)]),
+            ("G1_kv_MF9_M4", 1, 2304, 1024, Element::bf16(), 4, vec![("MATRIX_FROM", 9)]),
+            ("G1_kv_MF9_L8_M4", 1, 2304, 1024, Element::bf16(), 4, vec![("MATRIX_FROM", 9), ("LANES", 8)]),
+            ("G1_sink_MF9_M3", 1, 2304, 24, Element::f32(), 3, vec![("MATRIX_FROM", 9)]),
+            ("G1_sink_MF9_M4", 1, 2304, 24, Element::f32(), 4, vec![("MATRIX_FROM", 9), ("STAGE", 1)]),
+            ("G1_down_MF9_M4", 1, 4608, 64, Element::bf16(), 4, vec![("MATRIX_FROM", 9)]),
+            ("G1_down_MF9_M8", 1, 4608, 64, Element::bf16(), 8, vec![("MATRIX_FROM", 9)]),
+        ];
+
+        for (label, g, k, n, y_elem, m, overrides) in row_cases {
+            let entry = project_rows::native_entry_with(project_rows::Elements {
+                A: Element::bf16(),
+                W: Element::bf16(),
+                Y: y_elem,
+            });
+            let imp = entry.offered(&device).unwrap().expect("metal project_rows");
+            let base_statics = NativeSpecialization::new()
+                .with_static("G", g)
+                .with_static("K", k)
+                .with_static("N", n)
+                .with_static("WS", 0)
+                .with_static("WB", 0);
+            let ref_spec = imp.default_specialization(&base_statics).unwrap();
+            let mut cand_spec = ref_spec.clone();
+            for &(pname, pval) in &overrides {
+                cand_spec = cand_spec.with_param(pname, pval);
+            }
+            let k_ref = entry.prepare(&device, &ref_spec).unwrap();
+            let k_cand = entry.prepare(&device, &cand_spec).unwrap();
+
+            let src_t = bf16_tensor(
+                &device,
+                &[m as u64, g * k],
+                &pattern(m * (g * k) as usize, 311, 1.0),
+            );
+            let w_t = bf16_tensor(
+                &device,
+                &[g * n, k],
+                &pattern((g * n * k) as usize, 313, 0.5),
+            );
+            let ref_out = k_ref
+                .call(
+                    &charges,
+                    project_rows::Args {
+                        source: &src_t,
+                        weight: &w_t,
+                        weight_scale: &empty_f32,
+                        weight_bound: &empty_f32,
+                    },
+                )
+                .unwrap()
+                .value;
+            let ref_vals = read_bf16_or_f32(&ref_out);
+
+            let mut worst_r = 0.0f64;
+            let mut worst_abs = 0.0f64;
+            for rep in 0..5usize {
+                let cand_out = k_cand
+                    .call(
+                        &charges,
+                        project_rows::Args {
+                            source: &src_t,
+                            weight: &w_t,
+                            weight_scale: &empty_f32,
+                            weight_bound: &empty_f32,
+                        },
+                    )
+                    .unwrap()
+                    .value;
+                let cand_vals = read_bf16_or_f32(&cand_out);
+                assert_eq!(cand_vals.len(), ref_vals.len());
+                let mut err_pow = 0.0f64;
+                let mut step_pow = 0.0f64;
+                for (i, (&c, &r)) in cand_vals.iter().zip(ref_vals.iter()).enumerate() {
+                    assert!(r.is_finite(), "{label} rep={rep} idx={i} ref non-finite: {r}");
+                    assert!(c.is_finite(), "{label} rep={rep} idx={i} cand non-finite: {c} (ref={r})");
+                    let d = (f64::from(c) - f64::from(r)).abs();
+                    if d > worst_abs {
+                        worst_abs = d;
+                    }
+                    err_pow += d * d;
+                    let r_bits = (bf16_round(r).to_bits() >> 16) & 0xffff;
+                    let cw = cells.width(r_bits).unwrap();
+                    step_pow += cw * cw / 12.0;
+                }
+                let r_bf16 = if err_pow == 0.0 {
+                    0.0
+                } else {
+                    (err_pow / step_pow.max(f64::MIN_POSITIVE)).sqrt()
+                };
+                if r_bf16 > worst_r {
+                    worst_r = r_bf16;
+                }
+                assert!(
+                    r_bf16 <= 8.0,
+                    "metal_wave14_block_attn_res_winners_parity {label} rep={rep}: r_bf16={r_bf16:.4} > 8.0 (max_abs={worst_abs:.6})"
+                );
+            }
+            eprintln!("metal_wave14_winners {label}: worst_abs={worst_abs:.6}, worst_r_bf16={worst_r:.4}");
+        }
+
+        // Segmented cases: gf (K=64, N0=2304, N1=2304) MF=2 M=8 and QGR TILED=1 M=1
+        let seg_cases: Vec<(&str, u64, [u64; 4], Element, usize, Vec<(&str, u64)>)> = vec![
+            ("seg_gf_MF2_M8", 64, [2304, 2304, 0, 0], Element::f32(), 8, vec![("MATRIX_FROM", 2)]),
+            ("seg_qgr_TILED1_M1", 2304, [3072, 3072, 384, 0], Element::bf16(), 1, vec![("TILED", 1)]),
+            ("seg_kv_TILED1_M8", 2304, [1024, 1024, 0, 0], Element::bf16(), 8, vec![("TILED", 1)]),
+        ];
+        for (label, k, ns, y_elem, m, overrides) in seg_cases {
+            let entry = project_segments::native_entry_with(project_segments::Elements {
+                A: Element::bf16(),
+                W0: Element::bf16(),
+                W1: Element::bf16(),
+                W2: Element::bf16(),
+                W3: Element::bf16(),
+                Y: y_elem,
+            });
+            let imp = entry.offered(&device).unwrap().expect("metal project_segments");
+            let base_statics = NativeSpecialization::new()
+                .with_static("K", k)
+                .with_static("N0", ns[0])
+                .with_static("N1", ns[1])
+                .with_static("N2", ns[2])
+                .with_static("N3", ns[3])
+                .with_static("WS0", 0)
+                .with_static("WS1", 0)
+                .with_static("WS2", 0)
+                .with_static("WS3", 0)
+                .with_static("WB0", 0)
+                .with_static("WB1", 0)
+                .with_static("WB2", 0)
+                .with_static("WB3", 0);
+            let ref_spec = imp.default_specialization(&base_statics).unwrap();
+            let mut cand_spec = ref_spec.clone();
+            for &(pname, pval) in &overrides {
+                cand_spec = cand_spec.with_param(pname, pval);
+            }
+            let k_ref = entry.prepare(&device, &ref_spec).unwrap();
+            let k_cand = entry.prepare(&device, &cand_spec).unwrap();
+
+            let src_t = bf16_tensor(&device, &[m as u64, k], &pattern(m * k as usize, 401, 1.0));
+            let w0_t = bf16_tensor(&device, &[ns[0], k], &pattern((ns[0] * k) as usize, 403, 0.5));
+            let w1_t = bf16_tensor(&device, &[ns[1], k], &pattern((ns[1] * k) as usize, 405, 0.5));
+            let w2_t = bf16_tensor(&device, &[ns[2], k], &pattern((ns[2] * k) as usize, 407, 0.5));
+            let w3_t = bf16_tensor(&device, &[ns[3], k], &pattern((ns[3] * k) as usize, 409, 0.5));
+
+            let ref_out = k_ref
+                .call(
+                    &charges,
+                    project_segments::Args {
+                        source: &src_t,
+                        w0: &w0_t,
+                        w1: &w1_t,
+                        w2: &w2_t,
+                        w3: &w3_t,
+                        w0_scale: &empty_f32,
+                        w1_scale: &empty_f32,
+                        w2_scale: &empty_f32,
+                        w3_scale: &empty_f32,
+                        w0_bound: &empty_f32,
+                        w1_bound: &empty_f32,
+                        w2_bound: &empty_f32,
+                        w3_bound: &empty_f32,
+                    },
+                )
+                .unwrap();
+            let ref_segs = [
+                read_bf16_or_f32(&ref_out.r0),
+                read_bf16_or_f32(&ref_out.r1),
+                read_bf16_or_f32(&ref_out.r2),
+                read_bf16_or_f32(&ref_out.r3),
+            ];
+            let mut worst_r = 0.0f64;
+            let mut worst_abs = 0.0f64;
+            for rep in 0..5usize {
+                let cand_out = k_cand
+                    .call(
+                        &charges,
+                        project_segments::Args {
+                            source: &src_t,
+                            w0: &w0_t,
+                            w1: &w1_t,
+                            w2: &w2_t,
+                            w3: &w3_t,
+                            w0_scale: &empty_f32,
+                            w1_scale: &empty_f32,
+                            w2_scale: &empty_f32,
+                            w3_scale: &empty_f32,
+                            w0_bound: &empty_f32,
+                            w1_bound: &empty_f32,
+                            w2_bound: &empty_f32,
+                            w3_bound: &empty_f32,
+                        },
+                    )
+                    .unwrap();
+                let cand_segs = [
+                    read_bf16_or_f32(&cand_out.r0),
+                    read_bf16_or_f32(&cand_out.r1),
+                    read_bf16_or_f32(&cand_out.r2),
+                    read_bf16_or_f32(&cand_out.r3),
+                ];
+                for s in 0..4 {
+                    if ns[s] == 0 {
+                        continue;
+                    }
+                    let mut err_pow = 0.0f64;
+                    let mut step_pow = 0.0f64;
+                    for (i, (&c, &r)) in cand_segs[s].iter().zip(ref_segs[s].iter()).enumerate() {
+                        assert!(r.is_finite(), "{label}.s{s} rep={rep} idx={i} ref non-finite: {r}");
+                        assert!(c.is_finite(), "{label}.s{s} rep={rep} idx={i} cand non-finite: {c} (ref={r})");
+                        let d = (f64::from(c) - f64::from(r)).abs();
+                        if d > worst_abs {
+                            worst_abs = d;
+                        }
+                        err_pow += d * d;
+                        let r_bits = (bf16_round(r).to_bits() >> 16) & 0xffff;
+                        let cw = cells.width(r_bits).unwrap();
+                        step_pow += cw * cw / 12.0;
+                    }
+                    let r_bf16 = if err_pow == 0.0 {
+                        0.0
+                    } else {
+                        (err_pow / step_pow.max(f64::MIN_POSITIVE)).sqrt()
+                    };
+                    if r_bf16 > worst_r {
+                        worst_r = r_bf16;
+                    }
+                    assert!(
+                        r_bf16 <= 8.0,
+                        "metal_wave14_block_attn_res_winners_parity {label}.s{s} rep={rep}: r_bf16={r_bf16:.4} > 8.0 (max_abs={worst_abs:.6})"
+                    );
+                }
+            }
+            eprintln!("metal_wave14_winners {label}: worst_abs={worst_abs:.6}, worst_r_bf16={worst_r:.4}");
+        }
+    }
+}
+
+/// Gate 2 adversarial precision check for CUDA 2x-rate FP16-accumulate MMA
+/// (`OPERAND=1` in `projection.cuh`) vs `OPERAND=0` (BF16 F32-acc) on real
+/// Inkling 2 Mini prefill shapes (`project_rows` and `project_segments`)
+/// under production `RoundingCells(BF16)` (`r_bf16 <= 8.0`).
+#[test]
+fn cuda_operand1_f16_acc_mma_parity() {
+    use seismic_lang::lattice::RoundingCells;
+    use seismic_lang::types::DType;
+
+    let cells = RoundingCells::of(DType::BF16).unwrap();
+    for device in devices() {
+        if device.backend() != BackendName::Cuda {
+            continue;
+        }
+        let charges = Charges::tally(&device);
+        let empty_f32 = f32_tensor(&device, &[0], &[]);
+
+        // 1. project_rows at normal and large adversarial activation scale
+        for (label, m, k, n, x_scale, w_scale) in [
+            ("rows_normal_M128", 128usize, 2304u64, 1024u64, 1.0f32, 0.25f32),
+            ("rows_large_M128", 128usize, 2304u64, 1024u64, 10.0f32, 0.5f32),
+            ("rows_wide_M256", 256usize, 3072u64, 2304u64, 2.0f32, 0.25f32),
+        ] {
+            let entry = project_rows::native_entry_with(project_rows::Elements {
+                A: Element::bf16(),
+                W: Element::bf16(),
+                Y: Element::bf16(),
+            });
+            let imp = entry.offered(&device).unwrap().expect("cuda project_rows");
+            let base_statics = NativeSpecialization::new()
+                .with_static("G", 1)
+                .with_static("K", k)
+                .with_static("N", n)
+                .with_static("WS", 0);
+            let ref_spec = imp.default_specialization(&base_statics).unwrap().with_param("OPERAND", 0);
+            let cand_spec = imp.default_specialization(&base_statics).unwrap().with_param("OPERAND", 1);
+            let k_ref = entry.prepare(&device, &ref_spec).unwrap();
+            let k_cand = entry.prepare(&device, &cand_spec).unwrap();
+
+            let src_t = bf16_tensor(&device, &[m as u64, k], &pattern(m * k as usize, 401, x_scale));
+            let w_t = bf16_tensor(&device, &[n, k], &pattern((n * k) as usize, 403, w_scale));
+            let ref_vals = read_bf16_or_f32(
+                &k_ref
+                    .call(&charges, project_rows::Args {
+                        source: &src_t,
+                        weight: &w_t,
+                        weight_scale: &empty_f32,
+                        weight_bound: &empty_f32,
+                    })
+                    .unwrap()
+                    .value,
+            );
+            let cand_vals = read_bf16_or_f32(
+                &k_cand
+                    .call(&charges, project_rows::Args {
+                        source: &src_t,
+                        weight: &w_t,
+                        weight_scale: &empty_f32,
+                        weight_bound: &empty_f32,
+                    })
+                    .unwrap()
+                    .value,
+            );
+            let mut err_pow = 0.0f64;
+            let mut step_pow = 0.0f64;
+            let mut worst_abs = 0.0f64;
+            for (i, (&c, &r)) in cand_vals.iter().zip(ref_vals.iter()).enumerate() {
+                assert!(r.is_finite() && c.is_finite(), "{label} idx={i} non-finite c={c} r={r}");
+                let d = (f64::from(c) - f64::from(r)).abs();
+                worst_abs = worst_abs.max(d);
+                err_pow += d * d;
+                let r_bits = (bf16_round(r).to_bits() >> 16) & 0xffff;
+                let cw = cells.width(r_bits).unwrap();
+                step_pow += cw * cw / 12.0;
+            }
+            let r_bf16 = if err_pow == 0.0 {
+                0.0
+            } else {
+                (err_pow / step_pow.max(f64::MIN_POSITIVE)).sqrt()
+            };
+            eprintln!("cuda_op1_f16acc {label}: worst_abs={worst_abs:.6}, r_bf16={r_bf16:.4}");
+            assert!(r_bf16 <= 8.0, "{label}: r_bf16={r_bf16:.4} > 8.0");
+        }
+
+        // 2. project_segments (Inkling 2 Mini QKV [3072, 1024, 1024])
+        {
+            let (m, k, ns) = (128usize, 2304u64, [3072u64, 1024, 1024, 0]);
+            let entry = project_segments::native_entry_with(project_segments::Elements {
+                A: Element::bf16(),
+                W0: Element::bf16(),
+                W1: Element::bf16(),
+                W2: Element::bf16(),
+                W3: Element::bf16(),
+                Y: Element::bf16(),
+            });
+            let imp = entry.offered(&device).unwrap().expect("cuda project_segments");
+            let base_statics = NativeSpecialization::new()
+                .with_static("K", k)
+                .with_static("N0", ns[0])
+                .with_static("N1", ns[1])
+                .with_static("N2", ns[2])
+                .with_static("N3", ns[3])
+                .with_static("WS0", 0)
+                .with_static("WS1", 0)
+                .with_static("WS2", 0)
+                .with_static("WS3", 0);
+            let k_ref = entry.prepare(&device, &imp.default_specialization(&base_statics).unwrap().with_param("OPERAND", 0)).unwrap();
+            let k_cand = entry.prepare(&device, &imp.default_specialization(&base_statics).unwrap().with_param("OPERAND", 1)).unwrap();
+
+            let src_t = bf16_tensor(&device, &[m as u64, k], &pattern(m * k as usize, 411, 2.0));
+            let w0_t = bf16_tensor(&device, &[ns[0], k], &pattern((ns[0] * k) as usize, 413, 0.25));
+            let w1_t = bf16_tensor(&device, &[ns[1], k], &pattern((ns[1] * k) as usize, 415, 0.25));
+            let w2_t = bf16_tensor(&device, &[ns[2], k], &pattern((ns[2] * k) as usize, 417, 0.25));
+            let w3_t = bf16_tensor(&device, &[0, k], &[]);
+            let call_args = || project_segments::Args {
+                source: &src_t,
+                w0: &w0_t,
+                w1: &w1_t,
+                w2: &w2_t,
+                w3: &w3_t,
+                w0_scale: &empty_f32,
+                w1_scale: &empty_f32,
+                w2_scale: &empty_f32,
+                w3_scale: &empty_f32,
+                w0_bound: &empty_f32,
+                w1_bound: &empty_f32,
+                w2_bound: &empty_f32,
+                w3_bound: &empty_f32,
+            };
+            let ref_out = k_ref.call(&charges, call_args()).unwrap();
+            let cand_out = k_cand.call(&charges, call_args()).unwrap();
+            let ref_segs = [read_bf16_or_f32(&ref_out.r0), read_bf16_or_f32(&ref_out.r1), read_bf16_or_f32(&ref_out.r2)];
+            let cand_segs = [read_bf16_or_f32(&cand_out.r0), read_bf16_or_f32(&cand_out.r1), read_bf16_or_f32(&cand_out.r2)];
+            for s in 0..3 {
+                let mut err_pow = 0.0f64;
+                let mut step_pow = 0.0f64;
+                let mut worst_abs = 0.0f64;
+                for (i, (&c, &r)) in cand_segs[s].iter().zip(ref_segs[s].iter()).enumerate() {
+                    assert!(r.is_finite() && c.is_finite(), "seg.s{s} idx={i} non-finite c={c} r={r}");
+                    let d = (f64::from(c) - f64::from(r)).abs();
+                    worst_abs = worst_abs.max(d);
+                    err_pow += d * d;
+                    let r_bits = (bf16_round(r).to_bits() >> 16) & 0xffff;
+                    let cw = cells.width(r_bits).unwrap();
+                    step_pow += cw * cw / 12.0;
+                }
+                let r_bf16 = if err_pow == 0.0 { 0.0 } else { (err_pow / step_pow.max(f64::MIN_POSITIVE)).sqrt() };
+                eprintln!("cuda_op1_f16acc seg_qkv.s{s}: worst_abs={worst_abs:.6}, r_bf16={r_bf16:.4}");
+                assert!(r_bf16 <= 8.0, "seg_qkv.s{s}: r_bf16={r_bf16:.4} > 8.0");
+            }
         }
     }
 }

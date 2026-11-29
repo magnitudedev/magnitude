@@ -242,8 +242,11 @@ native causal_short_conv for metal from "metal/causal_short_conv.metal":
         threads_per_threadgroup (256, 1, 1)
 
 native causal_short_conv for cuda from "cuda/causal_short_conv.cu":
-    launch causal_short_conv:
-        threadgroups (ceil_div(CH, 256), min(M + B, 65535), 1)
+    launch causal_short_conv_small when M <= VERIFY_ROWS:
+        threadgroups (ceil_div(CH, 128), 1, 1)
+        threads_per_threadgroup (128, 1, 1)
+    launch causal_short_conv when M > VERIFY_ROWS:
+        threadgroups (ceil_div(CH, 256), min(ceil_div(M, 32) + B, 65535), 1)
         threads_per_threadgroup (256, 1, 1)
 
 native causal_short_conv for vulkan from "vulkan/causal_short_conv.comp":

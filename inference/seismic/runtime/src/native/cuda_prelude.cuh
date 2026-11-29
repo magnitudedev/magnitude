@@ -371,6 +371,19 @@ __device__ __forceinline__ void seismic_mma_m16n8k16_f16(float (&acc)[4], const 
         : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
+#if __CUDA_ARCH__ >= 800
+// m16n8k16 F16 MMA with F16 accumulator: acc[0] = packed f16x2 {row g, cols 2t..2t+1},
+// acc[1] = packed f16x2 {row g+8, cols 2t..2t+1}.
+__device__ __forceinline__ void seismic_mma_m16n8k16_f16_acc16(unsigned (&acc)[2],
+                                                               const unsigned (&a)[4],
+                                                               const unsigned (&b)[2]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3, %4, %5}, "
+        "{%6, %7}, {%0, %1};"
+        : "+r"(acc[0]), "+r"(acc[1])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+#endif
 __device__ __forceinline__ void seismic_mma_m16n8k16_bf16(float (&acc)[4], const unsigned (&a)[4],
                                                           const unsigned (&b)[2]) {
     asm volatile(
