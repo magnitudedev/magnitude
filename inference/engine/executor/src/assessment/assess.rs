@@ -1872,7 +1872,7 @@ pub fn launch_prices(
         None => None,
     };
     let target = TargetCensus::of(decode_demand(definition, resident)?.census(), streamed);
-    let draft = draft_demand(definition, resident)?.map(|demand| demand.census());
+    let draft = draft_demand(definition, planned)?.map(|demand| demand.census());
     let mut censuses = target.censuses();
     if let Some(draft) = &draft {
         censuses.extend(draft.censuses());

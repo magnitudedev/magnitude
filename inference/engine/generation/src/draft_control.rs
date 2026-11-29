@@ -664,7 +664,11 @@ impl<'a> RoundCosts<'a> {
 
     fn draft_seconds_from_table(&self, size: usize) -> f64 {
         let own = self.own_draft();
-        let is_live = |generated: usize, d: &Durations| !self.unproven_superseded(d, generated.max(1) as f64);
+        let banked_draft = self.draft_regime_epoch.is_some();
+        let is_live = |generated: usize, d: &Durations| {
+            (!banked_draft || d.is_fresh(self.round))
+                && !self.unproven_superseded(d, generated.max(1) as f64)
+        };
         let unproven = match own.and_then(|own| own.get(&size)).filter(|d| is_live(size, d)) {
             Some(durations) if durations.proven() => return durations.cost(),
             Some(durations) => durations.cost(),
@@ -677,12 +681,12 @@ impl<'a> RoundCosts<'a> {
         let larger = own
             .into_iter()
             .flat_map(|own| own.range(size + 1..))
-            .filter(|(_, larger)| larger.proven())
+            .filter(|(_, larger)| larger.proven() && (!banked_draft || larger.is_fresh(self.round)))
             .map(|(_, larger)| larger.cost());
         let shorter = self.shorter_draft().filter_map(|(ratio, measured)| {
             measured
                 .get(&size)
-                .filter(|durations| durations.proven())
+                .filter(|durations| durations.proven() && (!banked_draft || durations.is_fresh(self.round)))
                 .map(|durations| ratio * durations.cost())
         });
         larger.chain(shorter).fold(unproven, f64::min)
@@ -692,22 +696,24 @@ impl<'a> RoundCosts<'a> {
         let own = self.own_target().map(|t| &t.verify);
         let plain_rows = self.sequences.max(1);
         let is_non_plain = size > plain_rows;
-        let not_superseded = |rows: usize, durations: &Durations| {
+        let streamed = self.target_regime_epoch.is_some();
+        let is_live = |rows: usize, durations: &Durations| {
             rows <= plain_rows
-                || !self.unproven_superseded(durations, rows as f64 / plain_rows as f64)
+                || ((!streamed || durations.is_fresh(self.round))
+                    && !self.unproven_superseded(durations, rows as f64 / plain_rows as f64))
         };
         let unproven = match own
             .and_then(|own| own.get(&size))
-            .filter(|d| (!is_non_plain || d.is_fresh(self.round)) && not_superseded(size, d))
+            .filter(|d| (!is_non_plain || d.is_fresh(self.round)) && is_live(size, d))
         {
             Some(durations) if durations.proven() => return durations.cost(),
             Some(durations) => durations.cost(),
             None => own
                 .into_iter()
-                .map(|own| Self::at_least_live(own, size, not_superseded))
+                .map(|own| Self::at_least_live(own, size, is_live))
                 .chain(
                     self.lesser_target()
-                        .map(|measured| Self::at_least_live(&measured.verify, size, not_superseded)),
+                        .map(|measured| Self::at_least_live(&measured.verify, size, is_live)),
                 )
                 .fold(0.0, f64::max),
         };
@@ -730,25 +736,50 @@ impl<'a> RoundCosts<'a> {
         if generated == 0 {
             return 0.0;
         }
+        let prior = self
+            .launch_prices
+            .filter(|prices| self.verify_prior.is_some() || !prices.is_banked())
+            .and_then(|prices| {
+                prices
+                    .draft_seconds(
+                        self.sequences.max(1) as u32,
+                        generated.min(usize::from(u8::MAX)) as u8,
+                        self.context_class as u32,
+                    )
+                    .ok()
+                    .flatten()
+            });
+        let plain_rows = self.sequences.max(1);
+        let banked_draft = self.draft_regime_epoch.is_some();
         let has_live_draft = self.own_draft().is_some_and(|own| {
-            own.get(&generated)
-                .is_some_and(|d| !self.unproven_superseded(d, generated as f64))
+            own.get(&generated).is_some_and(|d| {
+                if (banked_draft && !d.is_fresh(self.round))
+                    || self.unproven_superseded(d, generated as f64)
+                {
+                    return false;
+                }
+                // On a banked drafter, if cold-bank draft samples were proven before
+                // plain decode warmed up, expire them once `reprobe_interval()` elapses
+                // (with exponential backoff via `stale_probes` if confirmed slow) so
+                // cold DSpark rounds cannot lock out drafting until `STALE_ROUNDS`.
+                if banked_draft
+                    && d.proven()
+                    && self.round.saturating_sub(d.latest()) >= d.reprobe_interval()
+                {
+                    let plain_warmed = self.own_target().is_some_and(|own_target| {
+                        own_target.verify.get(&plain_rows).is_some_and(|plain| {
+                            plain.proven() && plain.is_fresh(self.round) && plain.latest() > d.latest()
+                        })
+                    });
+                    if plain_warmed && prior.is_none_or(|p| p < d.cost()) {
+                        return false;
+                    }
+                }
+                true
+            })
         });
         if !has_live_draft {
-            if let Some(prior) = self
-                .launch_prices
-                .filter(|prices| self.verify_prior.is_some() || !prices.is_banked())
-                .and_then(|prices| {
-                    prices
-                        .draft_seconds(
-                            self.sequences.max(1) as u32,
-                            generated.min(usize::from(u8::MAX)) as u8,
-                            self.context_class as u32,
-                        )
-                        .ok()
-                        .flatten()
-                })
-            {
+            if let Some(prior) = prior {
                 return prior;
             }
         }
@@ -933,12 +964,17 @@ impl<'a> RoundCosts<'a> {
     /// measured at no longer a context (it enters pairs and restarts a
     /// pipeline, not attention).
     fn switch(&self, switch: Switch) -> Option<f64> {
-        if let Some(own) = self.own_target().map(|own| own.switch(switch)).filter(|durations| durations.measured()) {
+        let streamed = self.target_regime_epoch.is_some();
+        if let Some(own) = self
+            .own_target()
+            .map(|own| own.switch(switch))
+            .filter(|durations| durations.measured() && (!streamed || durations.is_fresh(self.round)))
+        {
             return Some(own.cost());
         }
         self.lesser_target()
             .map(|costs| costs.switch(switch))
-            .filter(|durations| durations.measured())
+            .filter(|durations| durations.measured() && (!streamed || durations.is_fresh(self.round)))
             .map(Durations::cost)
             .reduce(f64::max)
     }
@@ -1903,13 +1939,19 @@ impl DraftController {
         // always 0 and `LOOK_SHARE = 0.01` can starve recovery for 100+ rounds
         // after a cold burst or transfer-regime shift. Permit a bounded
         // neighboring-width trial with exponential backoff (`4 -> 8 -> 16 ->
-        // 32 -> 64 -> 100` rounds) whenever a wider width has positive
-        // plausible gain, while still letting `M = 1` win when genuinely faster.
+        // 32 -> 64 -> 100` rounds) whenever drafting is legal at `limit`
+        // (including when stale/cold draft or verify costs temporarily leave
+        // `look == None`), while still letting `M = 1` win when genuinely faster.
+        let escape_width = look.map(|(g, _, _)| g).or_else(|| {
+            (fastest == 0 && kept == 0 && costs.draft_regime_epoch.is_some())
+                .then(|| self.widths(limit).filter(|&g| g > 0).min())
+                .flatten()
+        });
         let plain_escape_trial = if fastest > 0 {
             state.plain_streak = 0;
             state.plain_trial_backoff = 0;
             false
-        } else if costs.verify_prior.is_some() && look.is_some() {
+        } else if costs.verify_prior.is_some() && escape_width.is_some() {
             state.plain_streak = state.plain_streak.saturating_add(1);
             let interval =
                 (WARMUP_DRIFT_ROUNDS << state.plain_trial_backoff.min(5)).min(STALE_ROUNDS);
@@ -1939,11 +1981,17 @@ impl DraftController {
                 }
             }
             // Nothing wider to look at this round (the fastest pair is the
-            // widest, or the request's last tokens leave no room): the time
-            // set aside so far is kept for the next round that has one.
+            // widest, the request's last tokens leave no room, or cold measured
+            // costs suppressed `gain`): still allow bounded streamed escape
+            // trials to re-measure the narrowest legal width.
             None => {
                 self.run_look = false;
-                kept
+                if plain_escape_trial {
+                    state.look_seconds = 0.0;
+                    escape_width.unwrap_or(kept)
+                } else {
+                    kept
+                }
             }
         };
         // A plain decode not measured here costs at least what it measured
@@ -1978,7 +2026,6 @@ impl DraftController {
                 due
             }
         };
-        drop(load);
         // A plain decode taken to measure it changes no choice (see
         // [`Self::costs`]).
         let measuring = plain_unsettled || plain_look;
@@ -1987,7 +2034,38 @@ impl DraftController {
         } else {
             knee_probe.unwrap_or(generated)
         };
+        let debug_transition = if !measuring && self.chosen != Some(generated > 0) {
+            Some((
+                costs.verify(costs.sequences.max(1)),
+                costs.draft(generated.max(escape_width.unwrap_or(0))),
+                costs.verify(costs.sequences.max(1) + verified),
+                costs.draft_regime_epoch.is_some(),
+                costs.target_regime_epoch,
+            ))
+        } else {
+            None
+        };
+        drop(load);
         if !measuring {
+            if let Some((plain_s, draft_s, verify_s, draft_banked, regime_epoch)) = debug_transition {
+                tracing::debug!(
+                    context_class = self.context_class,
+                    position,
+                    drafting = generated > 0,
+                    fastest,
+                    kept,
+                    generated,
+                    verified,
+                    rate,
+                    plain_s,
+                    draft_s,
+                    verify_s,
+                    plain_escape_trial,
+                    draft_banked,
+                    regime_epoch,
+                    "draft controller toggled drafting"
+                );
+            }
             self.chosen = Some(generated > 0);
         }
         let choice = RoundChoice {

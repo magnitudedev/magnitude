@@ -865,6 +865,7 @@ pub struct DraftDemand {
     pub method: DraftMethod,
     pub widths: Vec<DraftWidthDemand>,
     pub max_proposals: u8,
+    pub banked: bool,
 }
 
 impl DraftDemand {
@@ -882,6 +883,7 @@ impl DraftDemand {
                 })
                 .collect(),
             max_proposals: self.max_proposals,
+            banked: self.banked,
         }
     }
 
@@ -948,10 +950,14 @@ impl DraftDemand {
         if widths.is_empty() {
             return Ok(None);
         }
+        let banked = load
+            .expert_bank()
+            .is_some_and(|bank| bank.layers().iter().any(|layer| layer.is_draft()));
         Ok(Some(Self {
             method: draft_method,
             widths,
             max_proposals: method.widest(),
+            banked,
         }))
     }
 }
