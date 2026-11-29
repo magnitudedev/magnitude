@@ -202,7 +202,9 @@ REPACK_INLINE device uchar *row_base(device uchar *destination, constant ulong *
 // Rows of one stored row tile: `rows32` interleaves every plane across 32
 // rows; `rows16` rows stand alone.
 template <class B> constexpr ulong stored_tile() {
-    return B::layout() == Layout::rows32 ? B::stored_tile_rows() : 1ul;
+    return B::layout() == Layout::rows32 ? B::stored_tile_rows()
+         : B::layout() == Layout::mma16  ? 16ul
+                                         : 1ul;
 }
 
 // Unit `unit` (of `unit_bytes` bytes) of stored row `n` in the code plane at
@@ -244,12 +246,13 @@ REPACK_INLINE void zero_tail(device uchar *destination, constant ulong *seismic_
                length);
 }
 
-// Destination of byte `position` of a tile's code-plane sequence V: the
-// rows' plane payloads (`row_bytes` each) concatenated in row order.
+// Destination of byte `position` of a tile's code-plane sequence V: each
+// `mma16` tile holds all 16 rows of a plane contiguously at `offset * 16`.
 template <class B>
 REPACK_INLINE device uchar *tile_plane_byte(device uchar *destination, constant ulong *seismic_words, ulong b,
                                             ulong row0, ulong position, ulong row_bytes, ulong offset) {
-    return row_base<B>(destination, seismic_words, b, row0 + position / row_bytes) + offset + position % row_bytes;
+    (void)row_bytes;
+    return row_base<B>(destination, seismic_words, b, row0) + offset * stored_tile<B>() + position;
 }
 
 // A code plane of an mma16 tile, `bits` a column (a constant), lane
@@ -269,8 +272,9 @@ REPACK_INLINE void place_fragments(device uchar *destination, constant ulong *se
     uint value[4] = {0u, 0u, 0u, 0u};
     for (uint half_step = 0; half_step < 2; ++half_step)
         for (uint slot = 0; slot < B::step_slots(); ++slot) {
-            const uint row = B::fragment_row(lane, slot);
-            const uint column = B::step_columns() * half_step + B::fragment_column(lane, slot);
+            const uint row = B::fp4_mma() ? (lane / 4u + 8u * half_step) : B::fragment_row(lane, slot);
+            const uint column = B::fp4_mma() ? (8u * (lane % 4u) + slot)
+                                             : (B::step_columns() * half_step + B::fragment_column(lane, slot));
             const uint code = (staged[row * bits + column * bits / 32] >> (column * bits % 32)) & ((1u << bits) - 1u);
             const uint bit = (B::step_slots() * half_step + slot) * bits;
             value[bit / 32] |= code << (bit % 32);
@@ -402,12 +406,28 @@ REPACK_INLINE void row_tile(In source, device uchar *destination, constant ulong
         } else {
             for (uint word = 0; word < B::words(); ++word) words[word] = 0;
         }
-        store(plane_group<B>(destination, seismic_words, b, n, B::out_scales(seismic_words),
-                             B::out_scales_bytes(seismic_words), B::scales_bytes(), group_index),
-              words + B::scales_word(), B::scales_bytes(), B::scales_alignment());
-        store(plane_group<B>(destination, seismic_words, b, n, B::out_supers(seismic_words),
-                             B::out_supers_bytes(seismic_words), B::supers_bytes(), group_index),
-              words + B::supers_word(), B::supers_bytes(), B::supers_alignment());
+        if constexpr (B::layout() == Layout::mma16) {
+            constexpr uint PACKETS_PER_SB = 256u / group;
+            constexpr uint GROUP_BYTES = B::supers_bytes();
+            const ulong row_groups = B::out_row_groups(seismic_words);
+            const ulong sb = group_index / PACKETS_PER_SB;
+            const ulong within_sb = group_index % PACKETS_PER_SB;
+            const ulong rem = row_groups - sb * PACKETS_PER_SB;
+            const ulong sb_packets = rem < PACKETS_PER_SB ? rem : PACKETS_PER_SB;
+            const uint r = lane % TILE_ROWS;
+            device uchar *mma = row_base<B>(destination, seismic_words, b, row0);
+            device uchar *dst = mma + B::out_supers(seismic_words) * TILE_ROWS +
+                                sb * PACKETS_PER_SB * GROUP_BYTES * TILE_ROWS +
+                                ulong(B::record_factor(r)) * (sb_packets * GROUP_BYTES) + within_sb * GROUP_BYTES;
+            store(dst, words + B::supers_word(), GROUP_BYTES, B::supers_alignment());
+        } else {
+            store(plane_group<B>(destination, seismic_words, b, n, B::out_scales(seismic_words),
+                                 B::out_scales_bytes(seismic_words), B::scales_bytes(), group_index),
+                  words + B::scales_word(), B::scales_bytes(), B::scales_alignment());
+            store(plane_group<B>(destination, seismic_words, b, n, B::out_supers(seismic_words),
+                                 B::out_supers_bytes(seismic_words), B::supers_bytes(), group_index),
+                  words + B::supers_word(), B::supers_bytes(), B::supers_alignment());
+        }
     }
 
     // Alignment tails of every plane, from its end to the next plane's start
@@ -503,6 +523,7 @@ REPACK_INLINE void repack_tile(In source, device uchar *destination, constant ul
                                                     : repack::Layout::other;                                \
         }                                                                                                   \
         static constexpr bool grids() { return ELEMENT_HAS(D, _PLANE_GRIDS); }                              \
+        static constexpr bool fp4_mma() { return ELEMENT_HAS(D, _MMA_FP4); }                                \
         /* A rows32 tile's rows; mma16's facts and placement rules (`PackedRowLayout`), 1 or 0 in */        \
         /* another layout, whose branches never reach them. */                                              \
         static constexpr ulong stored_tile_rows() {                                                         \
@@ -525,6 +546,9 @@ REPACK_INLINE void repack_tile(In source, device uchar *destination, constant ul
         }                                                                                                   \
         static REPACK_INLINE ulong fragment_byte(ulong block, ulong lane, ulong bits, ulong step) {         \
             return ELEMENT_WHEN(D, _LAYOUT_MMA16, ELEMENT_CAT(D, _MMA_FRAGMENT_BYTE)(block, lane, bits, step), 0ul); \
+        }                                                                                                   \
+        static REPACK_INLINE uint record_factor(uint r) {                                                   \
+            return ELEMENT_WHEN(D, _LAYOUT_MMA16, ELEMENT_CAT(D, _RECORD_FACTOR)(r), 0u);                   \
         }                                                                                                   \
         static constexpr bool records() { return ELEMENT_HAS(D, _PLANE_RECORDS); }                          \
         static constexpr uint packet_size() {                                                               \

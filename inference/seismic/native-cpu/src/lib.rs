@@ -90,11 +90,12 @@ impl WeightOperand {
     /// The weight operand of element `element` on `tier`, or `None` when
     /// `element` is no weight element the components read.
     pub fn of(tier: Tier, element: RepresentationId) -> Option<Self> {
+        let info = registry::representation_info(element);
         let storage = registry::representation_info(registry::storage_of(element));
         Some(Self {
             kernels: components::resolve(tier, storage.id)?,
-            storage,
-            operand_recipe: registry::representation_info(element).operands,
+            storage: info,
+            operand_recipe: info.operands,
             quantized: seismic_lang::forms::cpu_int8_of(element),
         })
     }

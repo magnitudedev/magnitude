@@ -1563,6 +1563,9 @@ fn render_representation(
                     registry::MMA_STEP,
                     registry::MMA_STEP_SLOTS,
                 ));
+                if rows.fp4_mma {
+                    out.push_str(&format!("#define {prefix}_MMA_FP4 1\n"));
+                }
                 use registry::PackedRowLayout as Rows;
                 for (name, rule) in [
                     ("MMA_FRAGMENT_ROW", Rows::MMA_FRAGMENT_ROW_RULE),

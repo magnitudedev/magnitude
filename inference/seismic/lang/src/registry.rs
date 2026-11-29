@@ -1303,6 +1303,12 @@ pub struct PackedRowLayout {
     /// stores whole 64-column k-blocks, and whole 16-byte chunks of every
     /// code plane).
     pub group_multiple: u32,
+    /// `mma16` NVFP4 W4A4 (`nvfp4g16a4`, `nvfp4g16a4f`, and `nvfp4_e2m1_block16*`):
+    /// code-plane k-blocks are stored in native SM120 `m16n8k64` B-fragment
+    /// order (`lane = 4*(r%8) + (c%32)/8`, `word = 2*(c/32) + r/8`,
+    /// `nibble = c%8`), so `fp4_fragments` is a single bank-conflict-free
+    /// 128-bit load per lane with zero shuffles or byte permutations.
+    pub fp4_mma: bool,
 }
 
 /// A part of a storage group's record in a `records` tile
@@ -1699,6 +1705,11 @@ impl PackedRowLayout {
                 let (block, c) = (column / MMA_KBLOCK, column % MMA_KBLOCK);
                 let bit = if grids {
                     ((block * MMA_TILE_ROWS + r) * (MMA_KBLOCK / unit) + c / unit) * bits
+                } else if self.fp4_mma {
+                    let lane = 4 * (r % 8) + (c % 32) / 8;
+                    let word = 2 * (c / 32) + r / 8;
+                    let nib = c % 8;
+                    Self::mma_fragment_byte(block, lane, bits, word) * 8 + bits * nib
                 } else {
                     let (step, k) = (c / MMA_STEP, c % MMA_STEP);
                     let lane = 4 * (r % 8) + (k % 8) / 2;
@@ -3717,7 +3728,7 @@ pub(crate) mod internals {
                         name,
                         representation: repr.name,
                         layout,
-                        kind: RepresentationKind::PackedRows(row_layout(repr, layout)),
+                        kind: RepresentationKind::PackedRows(row_layout(repr, layout, operands)),
                         decoded: DType::F32,
                         access: RepresentationAccess::ReadOnly,
                         operands,
@@ -4030,7 +4041,7 @@ pub(crate) mod internals {
     /// `mma16` of a carried representation of whole-byte entries is one
     /// `records` plane holding the entries, their carried codes and the
     /// supers.
-    fn row_layout(repr: &Repr, layout: Layout) -> PackedRowLayout {
+    fn row_layout(repr: &Repr, layout: Layout, operands: OperandRecipe) -> PackedRowLayout {
         let packet = packed_layout(repr);
         let words = &packet.planes[0];
         assert_eq!(words.name, "words", "packet plane 0 holds the codes");
@@ -4298,11 +4309,17 @@ pub(crate) mod internals {
             }
             Layout::Packet => unreachable!("a row layout is never `packet`"),
         };
+        let fp4_mma = layout == Layout::Mma16
+            && matches!(
+                operands,
+                OperandRecipe::Nvfp4Rows | OperandRecipe::Nvfp4FourOverSixMae
+            );
         PackedRowLayout {
             layout,
             packet,
             planes,
             group_multiple,
+            fp4_mma,
         }
     }
 
@@ -4862,6 +4879,41 @@ mod tests {
                 assert_eq!(PackedRowLayout::mma_fragment_column(lane, slot), k);
             }
         }
+    }
+
+    /// Native SM120 `m16n8k64` NVFP4 W4A4 code placement: bijection over every
+    /// `(row, col)` of a 16x64 k-block into `[lane = 4g+t][word = 2*half+h][nib]`,
+    /// with zero extra resident bytes vs W4A16 `nvfp4g16@mma16`.
+    #[test]
+    fn fp4_mma_code_placement_matches_m16n8k64_and_adds_zero_bytes() {
+        let w4a16 = row_layout("nvfp4g16@mma16");
+        let w4a4 = row_layout("nvfp4g16a4@mma16");
+        let w4a4f = row_layout("nvfp4g16a4f@mma16");
+        assert!(!w4a16.fp4_mma);
+        assert!(w4a4.fp4_mma);
+        assert!(w4a4f.fp4_mma);
+        assert_eq!(w4a16.bytes(&[64, 2304]), w4a4.bytes(&[64, 2304]));
+        assert_eq!(w4a16.bytes(&[64, 2304]), w4a4f.bytes(&[64, 2304]));
+        let geom = w4a4f.geometry(64).unwrap();
+        let mut seen = [false; 1024];
+        for r in 0..MMA_TILE_ROWS {
+            for c in 0..MMA_KBLOCK {
+                let bit = w4a4f.code_bit(&geom, 0, r, c);
+                assert_eq!(bit % 4, 0);
+                let idx = (bit / 4) as usize;
+                assert!(idx < 1024 && !seen[idx], "duplicate or out-of-range nibble {idx}");
+                seen[idx] = true;
+                // Decode back: lane = 4g + t, word = 2*half + h, nib = 0..7
+                let lane = (idx / 32) as u64;
+                let word = ((idx % 32) / 8) as u64;
+                let nib = (idx % 8) as u64;
+                let (g, t) = (lane / 4, lane % 4);
+                let (half, h) = (word / 2, word % 2);
+                assert_eq!(g + 8 * h, r);
+                assert_eq!(32 * half + 8 * t + nib, c);
+            }
+        }
+        assert!(seen.iter().all(|&x| x));
     }
 
     use super::*;
