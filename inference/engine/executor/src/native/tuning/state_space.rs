@@ -13,9 +13,10 @@
 
 use super::cases::{packing_statics, projection_shape, scale_extent};
 use super::{
-    CaseState, EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, row_points,
-    served_row_points,
+    CaseState, EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, UnitWork,
+    row_points, served_row_points,
 };
+use std::collections::BTreeMap;
 use crate::operators::InputForm;
 use crate::operators::gated_delta::graph::CHUNKED_ROWS;
 use crate::{StateSpaceBinding, StateSpaceShape};
@@ -122,6 +123,16 @@ impl EntryTuning for StateSpaceProjectTuning {
         )?);
         statics.extend(InputForm::SINGLE.dimensions(shape.hidden));
         Ok(statics)
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        let shape = self.binding.shape;
+        UnitWork::Dense {
+            rows: shape.projection_width(),
+            cols: shape.hidden,
+            groups: 1,
+            weights: vec![self.binding.projection],
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -238,6 +249,16 @@ impl EntryTuning for StateSpaceOutputTuning {
             &[("OB", Some(WeightKind::RecurrentOutput))],
         )?);
         Ok(statics)
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        let shape = self.binding.shape;
+        UnitWork::Dense {
+            rows: shape.hidden,
+            cols: shape.inner(),
+            groups: 1,
+            weights: vec![self.binding.output],
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -416,6 +437,12 @@ macro_rules! state_entry {
                 _inputs: &ModelInputs<'_>,
             ) -> Result<Vec<(&'static str, u64)>, String> {
                 Ok(self.0.shape.state_statics().to_vec())
+            }
+
+            fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+                UnitWork::Elementwise {
+                    width: self.0.shape.projection_width(),
+                }
             }
 
             fn points(&self, limits: TuningLimits) -> Vec<PointShape> {

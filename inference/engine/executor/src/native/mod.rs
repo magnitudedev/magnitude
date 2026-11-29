@@ -47,7 +47,7 @@ pub(crate) use target::{
     PostNormKernels, ProgressiveReadoutKernels, ReadoutHeadKernels, ReadoutKernels,
     KimiKernels, RecurrentFormKernels, RecurrentKernels, RecurrentStepKernels, RoutedDecodeKernels,
     RoutedKernels,
-    CandidateKernels, IndexerKernels, LowRankQueryKernels, PickedKernels, PoolKernel, PooledKernels, RangedKernels,
+    CandidateKernels, IndexerKernels, LowRankQueryKernels, PickedKernels, PoolKernel, PooledKernels, ProjectRowsKey, ProjectSegmentsKey, RangedKernels,
     SelectedPrefillKernel, SelectionKernels, SelectionKeyKernels,
     MixingKernels, ShortConvKernels, SinkhornKernels, StateSpaceKernels, StreamsEntryKernels,
     StreamsKernels,

@@ -7,7 +7,8 @@
 //! `expert_scale`) and `ExpertBank` (both whole-home and streamed with Lane B's
 //! decoupled `physical_stack` vs `visit_layer`).
 
-use crate::native::{AttestedFeedForward, AttestedTarget};
+use crate::native::{AttestedFeedForward, AttestedTarget, RangedKernels};
+pub(super) use crate::native::{ProjectRowsKey, ProjectSegmentsKey};
 #[cfg(test)]
 use crate::operators;
 use crate::operators::{
@@ -35,8 +36,8 @@ use crate::{ModelLoadPlan, ResidentTarget, ResidentWeight};
 #[cfg(test)]
 use magnitude_family_contracts::ExitNorm;
 use magnitude_family_contracts::{
-    BlockAttentionStream, CrossPassInput, Decoder, EntryNorm, InputNorm, Operator, SublayerIndex,
-    TapPoint, WeightKind, WeightRole, WeightScope,
+    AttentionSinks, BlockAttentionStream, CrossPassInput, Decoder, EntryNorm, InputNorm, Operator,
+    SublayerIndex, TapPoint, WeightKind, WeightRole, WeightScope,
 };
 use magnitude_kernels::{
     attention_rel_bias, block_attn_res_mix, causal_short_conv, embedding_rows, feature_copy,
@@ -177,16 +178,6 @@ pub(crate) struct BlockAttnResBankRun<'a> {
     pub all_whole: bool,
 }
 
-/// Lookup key for a prepared `project_segments` kernel (2-way, 3-way, or 4-way
-/// segmented plain projection sharing one entry; unused segments have `n = 0`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct ProjectSegmentsKey {
-    pub activation: Element,
-    pub output: Element,
-    pub k: u64,
-    pub segments: [(Element, u64, u64, u64); 4],
-}
-
 /// Prepared kernels for live execution of a `ResidualForm::BlockAttention`
 /// decoder on any Seismic device (Metal, CUDA, Vulkan, CPU).
 #[derive(Clone)]
@@ -215,13 +206,11 @@ pub(crate) struct PreparedBlockAttnRes {
     pub(super) tap_rows: HashMap<Element, NativeKernel<tap_rows::Entry>>,
     pub(super) rel_bias_projects: HashMap<(Element, Element), NativeKernel<rel_bias_project::Entry>>,
     pub(super) v_norms: HashMap<(u64, u64), NativeKernel<vision_norm::Entry>>,
-    /// Keyed by `(A, W, Y, G, K, N, WS, WB)`.
-    pub(super) projects: HashMap<
-        (Element, Element, Element, u64, u64, u64, u64, u64),
-        NativeKernel<project_rows::Entry>,
-    >,
-    /// Segmented projections (`gain + forget`, `Q + G + R`, `K + V`) for all M and encodings.
-    pub(super) project_segments: HashMap<ProjectSegmentsKey, NativeKernel<project_segments::Entry>>,
+    /// Tuned ranged `project_rows` kernels keyed by `(A, W, Y, G, K, N, WS, WB)`.
+    pub(super) projects: HashMap<ProjectRowsKey, RangedKernels<project_rows::Entry>>,
+    /// Tuned ranged segmented projections (`gain + forget`, `Q + G + R`, `K + V`).
+    pub(super) project_segments:
+        HashMap<ProjectSegmentsKey, RangedKernels<project_segments::Entry>>,
     /// Sealed streamed-`ExpertBank` routed FFN graphs, keyed by target block index.
     pub(super) streamed_routed: BTreeMap<usize, PreparedStreamedRoutedBlock>,
     /// Unique `(SplitLayer, SplitForm)` pairs across banked routed blocks, used
@@ -1052,7 +1041,31 @@ impl PreparedBlockAttnRes {
             }
             Err(format!("missing planned weight {role:?}"))
         };
-        Self::prepare_with(device, decoder, &meta, streamed_routed, tap_points)
+        let has_attention = decoder.blocks.iter().any(|b| {
+            b.sublayers
+                .first()
+                .is_some_and(|s| matches!(s.op, Operator::Attention(_)))
+        });
+        let attested_rel_bias = if has_attention {
+            Some(
+                handles
+                    .attention_rel_bias
+                    .clone()
+                    .ok_or_else(|| "missing attested attention_rel_bias kernel".to_owned())?,
+            )
+        } else {
+            handles.attention_rel_bias.clone()
+        };
+        Self::prepare_with(
+            device,
+            decoder,
+            &meta,
+            streamed_routed,
+            tap_points,
+            attested_rel_bias,
+            Some(&handles.block_attn_res_projects),
+            Some(&handles.block_attn_res_segments),
+        )
     }
 
     #[cfg(test)]
@@ -1082,15 +1095,30 @@ impl PreparedBlockAttnRes {
                 })
                 .ok_or_else(|| format!("missing weight {role:?}"))
         };
-        Self::prepare_with(device, decoder, &meta, BTreeMap::new(), tap_points)
+        Self::prepare_with(
+            device,
+            decoder,
+            &meta,
+            BTreeMap::new(),
+            tap_points,
+            None,
+            None,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_with(
         device: &Device,
         decoder: &Decoder,
         weight_meta: &dyn Fn(WeightRole) -> Result<WeightMeta, String>,
         streamed_routed: BTreeMap<usize, PreparedStreamedRoutedBlock>,
         tap_points: Vec<TapPoint>,
+        attested_rel_bias: Option<NativeKernel<attention_rel_bias::Entry>>,
+        attested_projects: Option<&HashMap<ProjectRowsKey, RangedKernels<project_rows::Entry>>>,
+        attested_segments: Option<
+            &HashMap<ProjectSegmentsKey, RangedKernels<project_segments::Entry>>,
+        >,
     ) -> Result<Self, String> {
         let plan = BlockAttnResPlan::of(decoder).map_err(|e| e.to_string())?;
         let schedule = super::block_attn_res_graph::BarSchedule::of(decoder, &plan)?;
@@ -1167,11 +1195,16 @@ impl PreparedBlockAttnRes {
             }),
             &[],
         )?;
-        let attention_rel_bias = prepare_kernel(
-            device,
-            attention_rel_bias::native_entry_with(attention_rel_bias::Elements { A: activation }),
-            &[],
-        )?;
+        let attention_rel_bias = match attested_rel_bias {
+            Some(kernel) => kernel,
+            None => prepare_kernel(
+                device,
+                attention_rel_bias::native_entry_with(attention_rel_bias::Elements {
+                    A: activation,
+                }),
+                &[],
+            )?,
+        };
         let stream_join = prepare_kernel(
             device,
             stream_join::native_entry(),
@@ -1235,83 +1268,119 @@ impl PreparedBlockAttnRes {
         let mut rel_bias_projects = HashMap::new();
 
         let mut v_norms = HashMap::new();
-        let mut projects = HashMap::new();
-        let mut project_segments_map = HashMap::new();
+        let mut projects: HashMap<ProjectRowsKey, RangedKernels<project_rows::Entry>> =
+            HashMap::new();
+        let mut project_segments_map: HashMap<
+            ProjectSegmentsKey,
+            RangedKernels<project_segments::Entry>,
+        > = HashMap::new();
 
         let mut ensure_project_g =
             |a: Element, w: WeightMeta, y: Element, g: u64| -> Result<(), String> {
-                let key = (a, w.element, y, g, w.k, w.n, w.scale_extent, w.bound_extent);
-                if !projects.contains_key(&key) {
-                    let k = prepare_kernel(
-                        device,
-                        project_rows::native_entry_with(project_rows::Elements {
-                            A: a,
-                            W: w.element,
-                            Y: y,
-                        }),
-                        &[
-                            ("G", g),
-                            ("K", w.k),
-                            ("N", w.n),
-                            ("WS", w.scale_extent),
-                            ("WB", w.bound_extent),
-                        ],
-                    )?;
-                    projects.insert(key, k);
+                let key = ProjectRowsKey {
+                    activation: a,
+                    weight: w.element,
+                    output: y,
+                    groups: g,
+                    k: w.k,
+                    n: w.n,
+                    scale_extent: w.scale_extent,
+                    bound_extent: w.bound_extent,
+                };
+                if projects.contains_key(&key) {
+                    return Ok(());
+                }
+                let ranged = match attested_projects {
+                    Some(map) => map
+                        .get(&key)
+                        .cloned()
+                        .ok_or_else(|| format!("missing attested project_rows kernel for {key:?}"))?,
+                    None => RangedKernels::new(vec![(
+                        1..u64::MAX,
+                        prepare_kernel(
+                            device,
+                            project_rows::native_entry_with(project_rows::Elements {
+                                A: a,
+                                W: w.element,
+                                Y: y,
+                            }),
+                            &[
+                                ("G", g),
+                                ("K", w.k),
+                                ("N", w.n),
+                                ("WS", w.scale_extent),
+                                ("WB", w.bound_extent),
+                            ],
+                        )?,
+                    )]),
+                };
+                projects.insert(key, ranged);
+                Ok(())
+            };
+        let mut ensure_project_segments =
+            |a: Element, segs: &[WeightMeta], y: Element| -> Result<(), String> {
+                if segs.len() < 2 || segs.len() > 4 {
+                    return Ok(());
+                }
+                let k_dim = segs[0].k;
+                if !segs.iter().all(|w| w.k == k_dim && w.n > 0) {
+                    return Ok(());
+                }
+                let pad_elem = segs[0].element;
+                let mut slot = [(pad_elem, 0u64, 0u64, 0u64); 4];
+                for (i, w) in segs.iter().enumerate() {
+                    slot[i] = (w.element, w.n, w.scale_extent, w.bound_extent);
+                }
+                let key = ProjectSegmentsKey {
+                    activation: a,
+                    output: y,
+                    k: k_dim,
+                    segments: slot,
+                };
+                if project_segments_map.contains_key(&key) {
+                    return Ok(());
+                }
+                match attested_segments {
+                    Some(map) => {
+                        let ranged = map.get(&key).cloned().ok_or_else(|| {
+                            format!("missing attested project_segments kernel for {key:?}")
+                        })?;
+                        project_segments_map.insert(key, ranged);
+                    }
+                    None => {
+                        if let Ok(kernel) = prepare_kernel(
+                            device,
+                            project_segments::native_entry_with(project_segments::Elements {
+                                A: a,
+                                W0: slot[0].0,
+                                W1: slot[1].0,
+                                W2: slot[2].0,
+                                W3: slot[3].0,
+                                Y: y,
+                            }),
+                            &[
+                                ("K", k_dim),
+                                ("N0", slot[0].1),
+                                ("N1", slot[1].1),
+                                ("N2", slot[2].1),
+                                ("N3", slot[3].1),
+                                ("WS0", slot[0].2),
+                                ("WS1", slot[1].2),
+                                ("WS2", slot[2].2),
+                                ("WS3", slot[3].2),
+                                ("WB0", slot[0].3),
+                                ("WB1", slot[1].3),
+                                ("WB2", slot[2].3),
+                                ("WB3", slot[3].3),
+                            ],
+                        ) {
+                            project_segments_map
+                                .insert(key, RangedKernels::new(vec![(1..u64::MAX, kernel)]));
+                        }
+                    }
                 }
                 Ok(())
             };
-        let mut ensure_project_segments = |a: Element, segs: &[WeightMeta], y: Element| {
-            if segs.len() < 2 || segs.len() > 4 {
-                return;
-            }
-            let k_dim = segs[0].k;
-            if !segs.iter().all(|w| w.k == k_dim && w.n > 0) {
-                return;
-            }
-            let pad_elem = segs[0].element;
-            let mut slot = [(pad_elem, 0u64, 0u64, 0u64); 4];
-            for (i, w) in segs.iter().enumerate() {
-                slot[i] = (w.element, w.n, w.scale_extent, w.bound_extent);
-            }
-            let key = ProjectSegmentsKey {
-                activation: a,
-                output: y,
-                k: k_dim,
-                segments: slot,
-            };
-            if project_segments_map.contains_key(&key) {
-                return;
-            }
-            if let Ok(kernel) = prepare_kernel(
-                device,
-                project_segments::native_entry_with(project_segments::Elements {
-                    A: a,
-                    W0: slot[0].0,
-                    W1: slot[1].0,
-                    W2: slot[2].0,
-                    W3: slot[3].0,
-                    Y: y,
-                }),
-                &[
-                    ("K", k_dim),
-                    ("N0", slot[0].1),
-                    ("N1", slot[1].1),
-                    ("N2", slot[2].1),
-                    ("N3", slot[3].1),
-                    ("WS0", slot[0].2),
-                    ("WS1", slot[1].2),
-                    ("WS2", slot[2].2),
-                    ("WS3", slot[3].2),
-                    ("WB0", slot[0].3),
-                    ("WB1", slot[1].3),
-                    ("WB2", slot[2].3),
-                    ("WB3", slot[3].3),
-                ],
-            ) {
-                project_segments_map.insert(key, kernel);
-            }
-        };
         ensure_project_g(activation, out_meta, Element::f32(), 1)?;
 
         for (b_idx, block) in decoder.blocks.iter().enumerate() {
@@ -1359,7 +1428,7 @@ impl PreparedBlockAttnRes {
                         ensure_project_g(activation, down_w, activation, 1)?;
                         ensure_project_g(activation, gain_w, Element::f32(), 1)?;
                         ensure_project_g(activation, forget_w, Element::f32(), 1)?;
-                        ensure_project_segments(activation, &[gain_w, forget_w], Element::f32());
+                        ensure_project_segments(activation, &[gain_w, forget_w], Element::f32())?;
                         split_metas.push((down_w, gain_w, forget_w));
                     }
                     // Prepare `G = 3` grouped `project_rows` kernels for `SplitQkv` cross-pass
@@ -1378,7 +1447,7 @@ impl PreparedBlockAttnRes {
                                     && d.bound_extent == 0
                             })
                         {
-                            let _ = ensure_project_g(activation, d0, activation, 3);
+                            ensure_project_g(activation, d0, activation, 3)?;
                         }
                         let g0 = split_metas[0].1;
                         if g0.element.logical_group().is_none()
@@ -1398,7 +1467,7 @@ impl PreparedBlockAttnRes {
                             })
                         {
                             let gf_meta = WeightMeta { n: g0.n * 2, ..g0 };
-                            let _ = ensure_project_g(activation, gf_meta, Element::f32(), 3);
+                            ensure_project_g(activation, gf_meta, Element::f32(), 3)?;
                         }
                     }
                 }
@@ -1428,12 +1497,22 @@ impl PreparedBlockAttnRes {
                             WeightKind::Key,
                             WeightKind::Value,
                             WeightKind::AttentionGate,
-                            WeightKind::AttentionOutput,
                             WeightKind::RelativeQuery,
                         ] {
                             if let Ok(w) = weight_meta(WeightRole { scope, kind }) {
                                 ensure_project_g(activation, w, activation, 1)?;
                             }
+                        }
+                        if let Ok(w) = weight_meta(WeightRole {
+                            scope,
+                            kind: WeightKind::AttentionOutput,
+                        }) {
+                            let out_elem = if sublayer.post_conv.is_some() {
+                                activation
+                            } else {
+                                Element::f32()
+                            };
+                            ensure_project_g(activation, w, out_elem, 1)?;
                         }
                         // Prepare segmented attention input projections (`Q + Gate + RelQuery`
                         // reused across all passes, plus `Key + Value` on Pass 1) for all M and
@@ -1443,16 +1522,23 @@ impl PreparedBlockAttnRes {
                             weight_meta(WeightRole { scope, kind: WeightKind::AttentionGate }),
                             weight_meta(WeightRole { scope, kind: WeightKind::RelativeQuery }),
                         ) {
-                            ensure_project_segments(activation, &[wq, wg, wr], activation);
+                            ensure_project_segments(activation, &[wq, wg, wr], activation)?;
                         }
                         if let (Ok(wk), Ok(wv)) = (
                             weight_meta(WeightRole { scope, kind: WeightKind::Key }),
                             weight_meta(WeightRole { scope, kind: WeightKind::Value }),
                         ) {
-                            ensure_project_segments(activation, &[wk, wv], activation);
+                            ensure_project_segments(activation, &[wk, wv], activation)?;
+                        }
+                        if matches!(attn.sinks, AttentionSinks::Dynamic(_)) {
+                            if let Ok(w) = weight_meta(WeightRole {
+                                scope,
+                                kind: WeightKind::AttentionSinks,
+                            }) {
+                                ensure_project_g(activation, w, Element::f32(), 1)?;
+                            }
                         }
                         for kind in [
-                            WeightKind::AttentionSinks,
                             WeightKind::KeyShortConvDynamic,
                             WeightKind::ValueShortConvDynamic,
                         ] {
@@ -1476,7 +1562,9 @@ impl PreparedBlockAttnRes {
                                 )?;
                                 rel_bias_projects.insert(rb_key, k);
                             }
-                            let _ = ensure_project_g(activation, w, Element::f32(), 1);
+                            if attested_projects.is_none() {
+                                let _ = ensure_project_g(activation, w, Element::f32(), 1);
+                            }
                         }
                     }
                     _ => {}
@@ -1613,8 +1701,18 @@ impl PreparedBlockAttnRes {
             [n, k] => [*n, *k],
             other => return Err(format!("project_rows weight expects 2D shape, got {other:?}")),
         };
-        let key = (source.element(), weight.element(), output, 1, k, n, ws, wb);
-        if let Some(kernel) = self.projects.get(&key) {
+        let key = ProjectRowsKey {
+            activation: source.element(),
+            weight: weight.element(),
+            output,
+            groups: 1,
+            k,
+            n,
+            scale_extent: ws,
+            bound_extent: wb,
+        };
+        if let Some(ranged) = self.projects.get(&key) {
+            let kernel = ranged.for_static_rows(source.extents()[0]);
             let empty_scale = f32_tensor(charges, &[0], &[])?;
             let empty_bound = f32_tensor(charges, &[0], &[])?;
             let scale_t = weight.scale.as_ref().unwrap_or(&empty_scale);
@@ -2161,19 +2259,26 @@ mod tests {
     }
 
     fn make_synthetic_inkling2(looped: bool) -> (Decoder, HashMap<WeightRole, Vec<f32>>) {
-        let hidden = 32u64;
+        make_synthetic_inkling2_sized(looped, false)
+    }
+
+    fn make_synthetic_inkling2_sized(
+        looped: bool,
+        cuda_aligned: bool,
+    ) -> (Decoder, HashMap<WeightRole, Vec<f32>>) {
+        let hidden = if cuda_aligned { 64u64 } else { 32u64 };
         let heads = 4u64;
         let kv_heads = 2u64;
-        let head_dim = 8u64;
-        let d_rel = 4u64;
-        let swa_window = 8u64;
-        let rel_extent = 8u64;
+        let head_dim = if cuda_aligned { 64u64 } else { 8u64 };
+        let d_rel = if cuda_aligned { 16u64 } else { 4u64 };
+        let swa_window = if cuda_aligned { 64u64 } else { 8u64 };
+        let rel_extent = if cuda_aligned { 64u64 } else { 8u64 };
         let conv_k = 4u64;
         let experts = 4u64;
         let selected = 2u64;
-        let inter = 16u64;
-        let vocab_padded = 24u64;
-        let vocab_unpadded = 20u64;
+        let inter = if cuda_aligned { 128u64 } else { 16u64 };
+        let vocab_padded = if cuda_aligned { 64u64 } else { 24u64 };
+        let vocab_unpadded = if cuda_aligned { 64u64 } else { 20u64 };
         let eps = 1e-6f64;
         let qk_clip = 22.627417f64;
         let rel_clip = 8.0f64;
@@ -3308,5 +3413,264 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Proves that `PreparedBlockAttnRes` carries an admitted tuned
+    /// `attention_rel_bias` specialization into its served kernel (rather than
+    /// bypassing the tuner with `prepare_kernel(..., &[])`), and falls back to
+    /// the canonical default when no choice is admitted.
+    #[test]
+    fn prepared_block_attn_res_carries_admitted_attention_rel_bias_choice() {
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let backend = if crate::test_support::available(&catalog, BackendName::Cuda) {
+            BackendName::Cuda
+        } else {
+            BackendName::Cpu
+        };
+        let device = crate::test_support::open_backend(&catalog, backend)
+            .expect("available backend opens");
+        let (decoder, host_w) = make_synthetic_inkling2_sized(false, true);
+        let weights = upload_weights(&device, &decoder, &host_w);
+        let activation = Element::dense(crate::planning::activation_dtype(decoder.activation_dtype));
+        let meta = |role: WeightRole| -> Result<WeightMeta, String> {
+            weights
+                .get(&role)
+                .map(|t| {
+                    let (n, k) = match t.extents() {
+                        [rows, cols] => (*rows, *cols),
+                        [_, rows, cols] => (*rows, *cols),
+                        [len] => (*len, 1),
+                        _ => (0, 0),
+                    };
+                    WeightMeta {
+                        element: t.element(),
+                        n,
+                        k,
+                        scale_extent: 0,
+                        bound_extent: 0,
+                    }
+                })
+                .ok_or_else(|| format!("missing weight {role:?}"))
+        };
+
+        let entry =
+            attention_rel_bias::native_entry_with(attention_rel_bias::Elements { A: activation });
+        // 1. Admitted tuner choice (ACC_F16=1 on CUDA; canonical on CPU) is carried into served kernel.
+        let admitted_spec = if backend == BackendName::Cuda {
+            NativeSpecialization::new().with_param("ACC_F16", 1)
+        } else {
+            NativeSpecialization::new()
+        };
+        let admitted_kernel = entry
+            .prepare(&device, &admitted_spec)
+            .expect("admitted attention_rel_bias prepares");
+        let expected_admitted_spec = admitted_kernel.specialization().clone();
+        if backend == BackendName::Cuda {
+            assert_eq!(
+                expected_admitted_spec.params().get("ACC_F16"),
+                Some(&1),
+                "CUDA admitted specialization must bind ACC_F16=1"
+            );
+        }
+        let prepared_admitted = PreparedBlockAttnRes::prepare_with(
+            &device,
+            &decoder,
+            &meta,
+            BTreeMap::new(),
+            vec![],
+            Some(admitted_kernel),
+            None,
+            None,
+        )
+        .expect("prepare_with carries admitted kernel");
+        assert_eq!(
+            prepared_admitted.attention_rel_bias.specialization(),
+            &expected_admitted_spec,
+            "served attention_rel_bias must retain the admitted tuner specialization"
+        );
+
+        // 2. Canonical fallback when no choice is admitted (test-only `None` path).
+        let canonical_spec = entry
+            .default_specialization(&device, &NativeSpecialization::new())
+            .expect("default specialization resolves")
+            .expect("attention_rel_bias has a default specialization");
+        let prepared_default = PreparedBlockAttnRes::prepare_with(
+            &device,
+            &decoder,
+            &meta,
+            BTreeMap::new(),
+            vec![],
+            None,
+            None,
+            None,
+        )
+        .expect("prepare_with falls back to canonical default");
+        assert_eq!(
+            prepared_default.attention_rel_bias.specialization(),
+            &canonical_spec,
+            "canonical fallback must match the entry's declared default specialization"
+        );
+    }
+
+    /// Proves that `PreparedBlockAttnRes` consumes attested ranged `project_rows`
+    /// and `project_segments` specializations (e.g. `INT8=0` for decode/verify
+    /// `M <= 16` and `INT8=1` for prefill `M >= 17` on CUDA), dispatches each
+    /// row count `M` to its admitted range via `for_static_rows(M)`, and rejects
+    /// missing attested kernels in production rather than silently bypassing the
+    /// tuner.
+    #[test]
+    fn prepared_block_attn_res_carries_admitted_ranged_projections() {
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let backend = if crate::test_support::available(&catalog, BackendName::Cuda) {
+            BackendName::Cuda
+        } else {
+            BackendName::Cpu
+        };
+        let device = crate::test_support::open_backend(&catalog, backend)
+            .expect("available backend opens");
+        let (decoder, host_w) = make_synthetic_inkling2_sized(false, true);
+        let weights = upload_weights(&device, &decoder, &host_w);
+        let meta = |role: WeightRole| -> Result<WeightMeta, String> {
+            weights
+                .get(&role)
+                .map(|t| {
+                    let (n, k) = match t.extents() {
+                        [rows, cols] => (*rows, *cols),
+                        [_, rows, cols] => (*rows, *cols),
+                        [len] => (*len, 1),
+                        _ => (0, 0),
+                    };
+                    WeightMeta {
+                        element: t.element(),
+                        n,
+                        k,
+                        scale_extent: 0,
+                        bound_extent: 0,
+                    }
+                })
+                .ok_or_else(|| format!("missing weight {role:?}"))
+        };
+
+        // 1. Seed baseline canonical maps from test-only path, then replace a
+        //    representative `project_rows` (AttentionOutput) and `project_segments`
+        //    (`Q + Gate + RelQuery`) entry with a two-range specialization
+        //    (`1..17` vs `17..u64::MAX`).
+        let baseline = PreparedBlockAttnRes::prepare_with(
+            &device,
+            &decoder,
+            &meta,
+            BTreeMap::new(),
+            vec![],
+            None,
+            None,
+            None,
+        )
+        .expect("baseline prepares");
+        let mut attested_projects = baseline.projects.clone();
+        let mut attested_segments = baseline.project_segments.clone();
+
+        let (pr_key, pr_base) = attested_projects
+            .iter()
+            .find(|(k, _)| k.groups == 1 && k.output == baseline.activation)
+            .map(|(k, v)| (*k, v.first().clone()))
+            .expect("has at least one activation project_rows key");
+        let pr_entry = project_rows::native_entry_with(project_rows::Elements {
+            A: pr_key.activation,
+            W: pr_key.weight,
+            Y: pr_key.output,
+        });
+        let pr_decode_spec = pr_base.specialization().clone();
+        let pr_prefill_kernel = if backend == BackendName::Cuda {
+            let spec = pr_decode_spec.clone().with_param("INT8", 1);
+            pr_entry
+                .prepare(&device, &spec)
+                .expect("CUDA INT8=1 project_rows prepares")
+        } else {
+            pr_base.clone()
+        };
+        let pr_prefill_spec = pr_prefill_kernel.specialization().clone();
+        if backend == BackendName::Cuda {
+            assert_eq!(pr_prefill_spec.params().get("INT8"), Some(&1));
+            assert_ne!(pr_decode_spec.params().get("INT8"), Some(&1));
+        }
+        attested_projects.insert(
+            pr_key,
+            RangedKernels::new(vec![(1..17, pr_base), (17..u64::MAX, pr_prefill_kernel)]),
+        );
+
+        let (ps_key, ps_base) = attested_segments
+            .iter()
+            .next()
+            .map(|(k, v)| (*k, v.first().clone()))
+            .expect("has at least one project_segments key");
+        let ps_entry = project_segments::native_entry_with(project_segments::Elements {
+            A: ps_key.activation,
+            W0: ps_key.segments[0].0,
+            W1: ps_key.segments[1].0,
+            W2: ps_key.segments[2].0,
+            W3: ps_key.segments[3].0,
+            Y: ps_key.output,
+        });
+        let ps_decode_spec = ps_base.specialization().clone();
+        let ps_prefill_kernel = if backend == BackendName::Cuda {
+            let spec = ps_decode_spec.clone().with_param("INT8", 1);
+            ps_entry
+                .prepare(&device, &spec)
+                .expect("CUDA INT8=1 project_segments prepares")
+        } else {
+            ps_base.clone()
+        };
+        let ps_prefill_spec = ps_prefill_kernel.specialization().clone();
+        attested_segments.insert(
+            ps_key,
+            RangedKernels::new(vec![(1..17, ps_base), (17..u64::MAX, ps_prefill_kernel)]),
+        );
+
+        let prepared = PreparedBlockAttnRes::prepare_with(
+            &device,
+            &decoder,
+            &meta,
+            BTreeMap::new(),
+            vec![],
+            None,
+            Some(&attested_projects),
+            Some(&attested_segments),
+        )
+        .expect("prepare_with carries attested ranged projections");
+
+        let served_pr = prepared.projects.get(&pr_key).expect("served project_rows present");
+        assert_eq!(served_pr.for_static_rows(1).specialization(), &pr_decode_spec);
+        assert_eq!(served_pr.for_static_rows(16).specialization(), &pr_decode_spec);
+        assert_eq!(served_pr.for_static_rows(17).specialization(), &pr_prefill_spec);
+        assert_eq!(served_pr.for_static_rows(256).specialization(), &pr_prefill_spec);
+
+        let served_ps = prepared
+            .project_segments
+            .get(&ps_key)
+            .expect("served project_segments present");
+        assert_eq!(served_ps.for_static_rows(1).specialization(), &ps_decode_spec);
+        assert_eq!(served_ps.for_static_rows(16).specialization(), &ps_decode_spec);
+        assert_eq!(served_ps.for_static_rows(17).specialization(), &ps_prefill_spec);
+        assert_eq!(served_ps.for_static_rows(256).specialization(), &ps_prefill_spec);
+
+        // 2. Production path (`Some(empty)`) fails loudly instead of silently
+        //    bypassing the tuner with canonical defaults.
+        let empty_projects = HashMap::new();
+        let err = PreparedBlockAttnRes::prepare_with(
+            &device,
+            &decoder,
+            &meta,
+            BTreeMap::new(),
+            vec![],
+            None,
+            Some(&empty_projects),
+            Some(&attested_segments),
+        )
+        .err()
+        .expect("missing attested project_rows must fail in production");
+        assert!(
+            err.contains("missing attested project_rows"),
+            "unexpected error: {err}"
+        );
     }
 }

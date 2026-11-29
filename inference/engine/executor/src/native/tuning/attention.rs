@@ -17,7 +17,7 @@
 use super::cases::{packing_statics, projection_shape, scale_extent, scale_statics};
 use super::{
     CaseState, EntryTuning, ModelInputs, PointShape, SlabView, TuningInputs, TuningLimits,
-    across_sequences, history_placement, row_points, served_row_points, with_contexts,
+    UnitWork, across_sequences, history_placement, row_points, served_row_points, with_contexts,
 };
 use crate::operators;
 use crate::operators::attention::graph::{
@@ -29,13 +29,14 @@ use magnitude_kernels::constants::VERIFY_ROWS;
 use crate::operators::attention::{FreshRows, PickedSource, fresh_rows, picked_source, shared_rows};
 use crate::{AttentionBinding, AttentionShape, LowRankQueryBinding, SelectionBinding};
 use magnitude_family_contracts::{
-    Attention, HeadHistory, HistoryDomain, Operator, WeightKind, WeightScope,
+    Attention, AttentionGate, AttentionSinks, GateFunction, HeadHistory, HistoryDomain, Operator,
+    RelativeBias, WeightKind, WeightScope,
 };
 use magnitude_kernels::{
     attention_decode, attention_decode_k8v4, attention_output, attention_prefill,
-    attention_prefill_k8v4, attention_project,
+    attention_prefill_k8v4, attention_project, attention_rel_bias,
 };
-use seismic::{BuildError, Device, Element, Tensor};
+use seismic::{BuildError, Element, Tensor};
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -203,6 +204,29 @@ impl EntryTuning for AttentionProjectTuning {
         Ok(statics)
     }
 
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        let b = self.binding;
+        let k = b.shape.widths.hidden;
+        let segments = [
+            ("Q", b.query_segment()),
+            ("GR", b.gate_segment()),
+            ("K", b.key_segment()),
+            ("V", b.value_segment()),
+            ("IQ", b.indexer_query_segment()),
+            ("IK", b.indexer_key_segment()),
+        ]
+        .into_iter()
+        .filter_map(|(key, weight)| {
+            statics
+                .get(key)
+                .copied()
+                .filter(|&n| n > 0)
+                .map(|n| (n, weight))
+        })
+        .collect();
+        UnitWork::Segments { k, g: 1, segments }
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         row_points(limits)
     }
@@ -368,6 +392,15 @@ impl EntryTuning for LowRankQueryProjectTuning {
             &[("QB", query), ("GB", gate), ("KB", key), ("VB", value)],
         )?);
         Ok(statics)
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Dense {
+            rows: self.low_rank.rank,
+            cols: self.binding.query_rows(),
+            groups: 1,
+            weights: vec![self.binding.query],
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -580,6 +613,21 @@ impl EntryTuning for PooledProjectTuning {
         Ok(statics)
     }
 
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        let k = statics.get("D").copied().unwrap_or(1).max(1);
+        let segments = [("Q", self.element("QW")), ("GR", self.element("GW"))]
+            .into_iter()
+            .filter_map(|(key, weight)| {
+                statics
+                    .get(key)
+                    .copied()
+                    .filter(|&n| n > 0)
+                    .map(|n| (n, weight))
+            })
+            .collect();
+        UnitWork::Segments { k, g: 1, segments }
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         row_points(limits)
     }
@@ -698,6 +746,15 @@ impl EntryTuning for AttentionOutputTuning {
         let (streams, inject) = inputs.join(&self.scopes)?;
         statics.extend([("SN", streams), ("IN", inject)]);
         Ok(statics)
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Dense {
+            rows: self.shape.widths.hidden,
+            cols: self.input.0 * self.input.1,
+            groups: 1,
+            weights: vec![self.output],
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -1693,6 +1750,14 @@ macro_rules! mix_entry {
                 Ok(self.0.statics().into_iter().chain(extra).collect())
             }
 
+            fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+                UnitWork::AttentionCache {
+                    kv_heads: self.0.shape.widths.kv_heads,
+                    group_size: self.0.shape.widths.group,
+                    head_dim: self.0.shape.widths.width,
+                }
+            }
+
             fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
                 self.served(limits)
             }
@@ -1861,6 +1926,281 @@ mix_entry!(
         history_value_coefficients: case.history.value_coefficients.tensor_mut(),
     }
 );
+
+/// `attention_rel_bias`: Block-Attention-Residual (NoPE relative-position bias)
+/// attention, tuned over its prefill rows (`M > VERIFY_ROWS`, where CUDA's
+/// `ACC_F16` parameter applies). On backends whose `attention_rel_bias` declares
+/// no tuning parameters, `Specializer::tuned` prepares the entry directly at
+/// zero search cost.
+#[derive(Clone)]
+pub(crate) struct AttentionRelBiasTuning {
+    pub activation: Element,
+    pub scopes: Vec<WeightScope>,
+    pub window: Option<u64>,
+    pub kv_heads: u64,
+    pub group: u64,
+    pub head_dim: u64,
+}
+
+pub(crate) struct AttentionRelBiasCase {
+    query: Tensor,
+    gate: Tensor,
+    key: Tensor,
+    value: Tensor,
+    rel_bias: Tensor,
+    rel_query: Tensor,
+    rel_proj: Tensor,
+    sinks: Tensor,
+    visible: Tensor,
+    fresh: Tensor,
+    destinations: Tensor,
+    history_key: CaseState,
+    history_value: CaseState,
+    scale: f32,
+    gate_function: i32,
+    slab_rows: u32,
+}
+
+impl AttentionRelBiasTuning {
+    fn served(&self, limits: TuningLimits) -> Vec<PointShape> {
+        let rows = served_row_points(limits, |rows| rows > VERIFY_ROWS);
+        with_contexts(limits, self.window, rows)
+    }
+}
+
+impl EntryTuning for AttentionRelBiasTuning {
+    type Entry = attention_rel_bias::Entry;
+    type Case = AttentionRelBiasCase;
+
+    fn launches(&self) -> usize {
+        self.scopes.len()
+    }
+
+    fn bindings(&self) -> String {
+        format!("A={}", self.activation.name())
+    }
+
+    fn statics(&self, _inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
+        Ok(Vec::new())
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::AttentionCache {
+            kv_heads: self.kv_heads,
+            group_size: self.group,
+            head_dim: self.head_dim,
+        }
+    }
+
+    fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
+        self.served(limits)
+    }
+
+    fn invocation_rows(&self, launch: &Launch, representatives: &[u64]) -> Option<u64> {
+        let rows = launch.rows;
+        if rows <= VERIFY_ROWS {
+            return None;
+        }
+        representatives.iter().copied().filter(|at| *at >= rows).min()
+    }
+
+    fn workload(&self, _cases: usize) -> seismic::WorkloadRotation {
+        seismic::WorkloadRotation::Selected(vec![0])
+    }
+
+    fn rotation(
+        &self,
+        inputs: &mut TuningInputs<'_, '_>,
+        point: &PointShape,
+    ) -> Result<Vec<Self::Case>, BuildError> {
+        let points = self.served(inputs.limits);
+        let rows = point.rows;
+        let context = point
+            .context
+            .ok_or("attention_rel_bias tuning points carry a history length")?;
+        let placement = history_placement(
+            inputs,
+            magnitude_state::KvCodec::Dense,
+            self.window,
+            point,
+        )?;
+        let histories = placement.extent;
+        let view = histories + rows;
+        let history_rows =
+            AttentionMix::history_rows(&points, context, point.sequences, histories);
+        let tables = inputs.batch(rows, context, &placement.sequences, histories)?;
+        let segments = tables.class.segments() as u64;
+        let history_tables = &tables.histories[0];
+        let visible_flat = history_tables
+            .visible
+            .iter()
+            .flatten()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        let fresh_flat = history_tables
+            .fresh
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        let slab_rows =
+            u32::try_from(view).map_err(|_| "tuning history rows exceed u32")?;
+
+        TuningInputs::rotation_scopes(&self.scopes, point)
+            .into_iter()
+            .enumerate()
+            .map(|(index, scope)| {
+                let seed = 8 * index as u64;
+                let (heads, kv_heads, width, scale, gate_spec, rel_bias_spec, sinks_kind) = {
+                    let attention = operator(inputs, &[scope])?;
+                    let gate_spec = match &attention.gate {
+                        AttentionGate::None | AttentionGate::Interleaved { .. } => None,
+                        AttentionGate::Separate { function, .. } => Some(match function {
+                            GateFunction::Sigmoid => 0i32,
+                            GateFunction::Softplus => 1i32,
+                            GateFunction::Silu => 0i32,
+                        }),
+                    };
+                    let rel_bias_spec = attention
+                        .relative_bias
+                        .as_ref()
+                        .map(|RelativeBias { d_rel, extent, .. }| (*d_rel, *extent));
+                    let sinks_kind = match &attention.sinks {
+                        AttentionSinks::None => 0u8,
+                        AttentionSinks::Static(_) => 1u8,
+                        AttentionSinks::Dynamic(_) => 2u8,
+                    };
+                    (
+                        attention.heads,
+                        attention.kv_heads,
+                        attention.width,
+                        attention.scale as f32,
+                        gate_spec,
+                        rel_bias_spec,
+                        sinks_kind,
+                    )
+                };
+
+                let mut plane = |name: &str, plane_seed: u64| -> Result<CaseState, BuildError> {
+                    let extents = [history_rows, kv_heads, width];
+                    let tensor = inputs.shared(
+                        format!("{name}-{}-{extents:?}", self.activation.name()),
+                        |inputs| inputs.activation(self.activation, &extents, plane_seed),
+                    )?;
+                    inputs.slab_state(tensor, view, histories..view)
+                };
+                let history_key = plane("rel_bias_history_key", 0x6b)?;
+                let history_value = plane("rel_bias_history_value", 0x76)?;
+
+                let (gate, gate_function) = match gate_spec {
+                    None => (
+                        inputs.activation(self.activation, &[rows, heads, 0], seed + 4)?,
+                        0i32,
+                    ),
+                    Some(code) => (
+                        inputs.activation(self.activation, &[rows, heads, width], seed + 4)?,
+                        code,
+                    ),
+                };
+
+                let (rel_bias, rel_query, rel_proj) = match rel_bias_spec {
+                    Some((d_rel, extent)) => {
+                        let w_rb = inputs.weight(scope, WeightKind::RelativeBiasProjection)?;
+                        if w_rb.element() == self.activation {
+                            (
+                                inputs.f32s(&[rows, heads, 0], &[])?,
+                                inputs.activation(
+                                    self.activation,
+                                    &[rows, heads, d_rel],
+                                    seed + 5,
+                                )?,
+                                w_rb,
+                            )
+                        } else {
+                            (
+                                inputs.activation(
+                                    Element::f32(),
+                                    &[rows, heads, extent],
+                                    seed + 5,
+                                )?,
+                                inputs.activation(self.activation, &[rows, heads, 0], seed + 6)?,
+                                inputs.activation(self.activation, &[0, 0], seed + 7)?,
+                            )
+                        }
+                    }
+                    None => (
+                        inputs.f32s(&[rows, heads, 0], &[])?,
+                        inputs.activation(self.activation, &[rows, heads, 0], seed + 5)?,
+                        inputs.activation(self.activation, &[0, 0], seed + 6)?,
+                    ),
+                };
+
+                let sinks = match sinks_kind {
+                    0 => inputs.f32s(&[0, heads], &[])?,
+                    1 => inputs
+                        .weight(scope, WeightKind::AttentionSinks)?
+                        .reshape(&[1, heads])
+                        .map_err(BuildError::from)?,
+                    _ => inputs.activation(Element::f32(), &[rows, heads], seed + 8)?,
+                };
+
+                Ok(AttentionRelBiasCase {
+                    query: inputs.activation(self.activation, &[rows, heads, width], seed + 1)?,
+                    gate,
+                    key: inputs.activation(self.activation, &[rows, kv_heads, width], seed + 2)?,
+                    value: inputs.activation(
+                        self.activation,
+                        &[rows, kv_heads, width],
+                        seed + 3,
+                    )?,
+                    rel_bias,
+                    rel_query,
+                    rel_proj,
+                    sinks,
+                    visible: inputs.i32s(&[rows, segments, 2], &visible_flat)?,
+                    fresh: inputs.i32s(&[rows, 2], &fresh_flat)?,
+                    destinations: inputs.i32s(&[rows], &history_tables.destinations)?,
+                    history_key,
+                    history_value,
+                    scale,
+                    gate_function,
+                    slab_rows,
+                })
+            })
+            .collect()
+    }
+
+    fn args<'a>(case: &'a mut Self::Case) -> attention_rel_bias::Args<'a> {
+        attention_rel_bias::Args {
+            query: &case.query,
+            gate: &case.gate,
+            key: &case.key,
+            value: &case.value,
+            rel_bias: &case.rel_bias,
+            rel_query: &case.rel_query,
+            rel_proj: &case.rel_proj,
+            sinks: &case.sinks,
+            visible: &case.visible,
+            fresh: &case.fresh,
+            destinations: &case.destinations,
+            history_key: case.history_key.tensor_mut(),
+            history_value: case.history_value.tensor_mut(),
+            scale: case.scale,
+            gate_function: case.gate_function,
+            slab_rows: case.slab_rows,
+        }
+    }
+
+    fn state(case: &Self::Case) -> Vec<(&'static str, &CaseState)> {
+        vec![
+            ("history_key", &case.history_key),
+            ("history_value", &case.history_value),
+        ]
+    }
+
+    generated_entry!(attention_rel_bias, this => attention_rel_bias::Elements { A: this.activation });
+}
 
 #[cfg(test)]
 mod tests {
@@ -2371,5 +2711,407 @@ mod tests {
         // Consecutive rows with the same complete / top select identical complete units.
         let shared = (0..row_keys[1] / block).all(|u| is_set(1, u) == is_set(2, u));
         assert!(shared, "consecutive rows in a tile should share selected blocks");
+    }
+
+    /// `AttentionRelBiasTuning` serves prefill rows (`M > VERIFY_ROWS`), where
+    /// CUDA's `ACC_F16` parameter applies, and carries zero decode demand.
+    #[test]
+    fn attention_rel_bias_tuning_serves_prefill_rows() {
+        let tuning = AttentionRelBiasTuning {
+            activation: Element::bf16(),
+            scopes: vec![WeightScope::TargetSublayer(
+                magnitude_family_contracts::SublayerIndex { block: 0, sublayer: 0 },
+            )],
+            window: None,
+            kv_heads: 8,
+            group: 3,
+            head_dim: 128,
+        };
+        let limits = TuningLimits {
+            max_rows: 4096,
+            max_pass_rows: 4096,
+            max_projected_rows: 4096,
+            context_tokens: 4096,
+            image_cells: 0,
+        };
+        let points = tuning.points(limits);
+        let rows = points
+            .iter()
+            .map(|point| point.rows)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(rows.iter().all(|&r| r > VERIFY_ROWS));
+        assert!(rows.contains(&1024));
+        assert!(rows.contains(&4096));
+        assert_eq!(tuning.bindings(), "A=bf16");
+        let reps: Vec<u64> = rows.into_iter().collect();
+        let launch = |r| Launch {
+            term: 0,
+            rows: r,
+            sequences: 1,
+            history: 0,
+            projected: r,
+        };
+        assert_eq!(tuning.invocation_rows(&launch(1), &reps), None);
+        assert_eq!(tuning.invocation_rows(&launch(VERIFY_ROWS), &reps), None);
+        assert_eq!(tuning.invocation_rows(&launch(1024), &reps), Some(1024));
+        assert_eq!(tuning.invocation_rows(&launch(4096), &reps), Some(4096));
+    }
+
+    /// Adversarial CUDA precision test for `attention_rel_bias_prefill`:
+    /// validates BOTH `ACC_F16 = 0` and `ACC_F16 = 1` against the exact FP32
+    /// reference across:
+    /// (a) all-far tiles (`d >= RE`, `warp_need_rb == false`),
+    /// (b) mixed near/far tiles (`d` straddling `RE` within a 32-key tile),
+    /// (c) ragged multi-span visible history + causal fresh rows + padded rows,
+    /// (d) extreme logits (validating scale-folded FP16 MMA dynamic range + FP32 softmax).
+    #[test]
+    fn attention_rel_bias_acc_f16_matches_f32_causal_long_context_and_extreme_scores() {
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        if !crate::test_support::available(&catalog, seismic::BackendName::Cuda) {
+            return;
+        }
+        let device = crate::test_support::open_backend(&catalog, seismic::BackendName::Cuda)
+            .expect("available CUDA device opens");
+        let charges = seismic::Charges::tally(&device);
+        let entry = attention_rel_bias::native_entry_with(attention_rel_bias::Elements {
+            A: Element::bf16(),
+        });
+        let k_f32 = entry
+            .prepare(&device, &seismic::NativeSpecialization::new().with_param("ACC_F16", 0))
+            .expect("ACC_F16=0 prepares");
+        let k_f16 = entry
+            .prepare(&device, &seismic::NativeSpecialization::new().with_param("ACC_F16", 1))
+            .expect("ACC_F16=1 prepares");
+
+        // Ragged geometry: 118 real rows + 10 padded rows = 128 (> VERIFY_ROWS),
+        // two non-tile-aligned visible spans ([0..513), [513..1539)) + causal fresh,
+        // and RE = 140 so early tiles are all-far, mid tiles straddle RE (mixed near/far),
+        // and late tiles are all-near.
+        let m = 128u64;
+        let real_rows = 118u64;
+        let span0_end = 513u64;
+        let context = 1539u64;
+        let t_total = context + m;
+        let kv = 2u64;
+        let g = 4u64;
+        let heads = kv * g;
+        let w = 128u64;
+        let dr = 16u64;
+        let re = 140u64;
+        let scale = 1.0f32 / (w as f32).sqrt();
+
+        let quant_bf16 = |v: f32| -> f32 { f32::from_bits(v.to_bits() & 0xffff_0000) };
+        let bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter()
+                .flat_map(|&v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+                .collect()
+        };
+        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let i32_bytes = |vals: &[i32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let read_bf16 = |t: &Tensor| -> Vec<f32> {
+            t.read_to_host()
+                .unwrap()
+                .chunks_exact(2)
+                .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+                .collect()
+        };
+
+        let gen = |len: usize, seed: u64, amp: f32| -> Vec<f32> {
+            let mut s = seed;
+            (0..len)
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let u = ((s >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+                    quant_bf16(u * amp)
+                })
+                .collect()
+        };
+
+        let mut q_vals = gen((m * heads * w) as usize, 1, 1.0);
+        // Inject extreme-magnitude queries on rows 0..16 so Q@K^T*scale spans ~[-40, +40].
+        for v in &mut q_vals[..(16 * heads * w) as usize] {
+            *v = quant_bf16(*v * 6.0);
+        }
+        let k_vals = gen((m * kv * w) as usize, 2, 1.0);
+        let v_vals = gen((m * kv * w) as usize, 3, 1.0);
+        let gate_vals = gen((m * heads * w) as usize, 4, 1.5);
+        let rq_vals = gen((m * heads * dr) as usize, 5, 0.5);
+        let rp_vals = gen((re * dr) as usize, 6, 0.5);
+        let sink_vals = gen(heads as usize, 7, 1.0);
+        let hk_vals = gen((t_total * kv * w) as usize, 8, 1.0);
+        let hv_vals = gen((t_total * kv * w) as usize, 9, 1.0);
+
+        let query = Tensor::from_host(&charges, Element::bf16(), &[m, heads, w], &bf16_bytes(&q_vals)).unwrap();
+        let key = Tensor::from_host(&charges, Element::bf16(), &[m, kv, w], &bf16_bytes(&k_vals)).unwrap();
+        let value = Tensor::from_host(&charges, Element::bf16(), &[m, kv, w], &bf16_bytes(&v_vals)).unwrap();
+        let gate = Tensor::from_host(&charges, Element::bf16(), &[m, heads, w], &bf16_bytes(&gate_vals)).unwrap();
+        let rel_bias = Tensor::from_host(&charges, Element::f32(), &[m, heads, 0], &[]).unwrap();
+        let rel_query = Tensor::from_host(&charges, Element::bf16(), &[m, heads, dr], &bf16_bytes(&rq_vals)).unwrap();
+        let rel_proj = Tensor::from_host(&charges, Element::bf16(), &[re, dr], &bf16_bytes(&rp_vals)).unwrap();
+        let sinks = Tensor::from_host(&charges, Element::f32(), &[1, heads], &f32_bytes(&sink_vals)).unwrap();
+
+        // Ragged two-span visible history + causal fresh rows + padded tail rows.
+        let mut vis = Vec::with_capacity((m * 2 * 2) as usize);
+        let mut fr = Vec::with_capacity((m * 2) as usize);
+        let mut dest = Vec::with_capacity(m as usize);
+        for row in 0..m {
+            if row < real_rows {
+                // Vary second span end slightly per-row to test ragged visible spans.
+                let s1_hi = (context - (row % 5)) as i32;
+                vis.extend_from_slice(&[0i32, span0_end as i32, span0_end as i32, s1_hi]);
+                fr.extend_from_slice(&[0i32, (row + 1) as i32]);
+                dest.push((context + row) as i32);
+            } else {
+                vis.extend_from_slice(&[0i32, 0, 0, 0]);
+                fr.extend_from_slice(&[0i32, 0]);
+                dest.push(-1);
+            }
+        }
+        let visible = Tensor::from_host(&charges, Element::i32(), &[m, 2, 2], &i32_bytes(&vis)).unwrap();
+        let fresh = Tensor::from_host(&charges, Element::i32(), &[m, 2], &i32_bytes(&fr)).unwrap();
+        let destinations = Tensor::from_host(&charges, Element::i32(), &[m], &i32_bytes(&dest)).unwrap();
+
+        // Exact FP32 reference for sampled rows covering all regimes:
+        // row 0 & 15 (extreme logits, mixed near/far), row 63 (normal, ragged),
+        // row 117 (last real row), row 120 (padded empty row).
+        let ref_rows = [0usize, 15, 63, 117, 120];
+        let mut exact_ref: BTreeMap<(usize, usize), Vec<f32>> = BTreeMap::new();
+        for &row in &ref_rows {
+            let s0_lo = vis[row * 4] as usize;
+            let s0_hi = vis[row * 4 + 1] as usize;
+            let s1_lo = vis[row * 4 + 2] as usize;
+            let s1_hi = vis[row * 4 + 3] as usize;
+            let f_lo = fr[row * 2] as usize;
+            let f_hi = fr[row * 2 + 1] as usize;
+            let total_keys = (s0_hi - s0_lo) + (s1_hi - s1_lo) + (f_hi - f_lo);
+            for h in 0..heads as usize {
+                let kvh = h / g as usize;
+                let q_off = (row * heads as usize + h) * w as usize;
+                let rq_off = (row * heads as usize + h) * dr as usize;
+                let g_off = (row * heads as usize + h) * w as usize;
+                let mut scores = Vec::with_capacity(total_keys);
+                let mut val_ptrs: Vec<(&[f32], usize)> = Vec::with_capacity(total_keys);
+                let mut ord = 0usize;
+                for (lo, hi, is_fresh) in [
+                    (s0_lo, s0_hi, false),
+                    (s1_lo, s1_hi, false),
+                    (f_lo, f_hi, true),
+                ] {
+                    for tok in lo..hi {
+                        let k_src = if is_fresh { &k_vals } else { &hk_vals };
+                        let v_src = if is_fresh { &v_vals } else { &hv_vals };
+                        let kv_off = (tok * kv as usize + kvh) * w as usize;
+                        let mut dot = 0.0f32;
+                        for c in 0..w as usize {
+                            dot = q_vals[q_off + c].mul_add(k_src[kv_off + c], dot);
+                        }
+                        let mut s = dot * scale;
+                        let d = (total_keys - 1) - ord;
+                        if d < re as usize {
+                            let rp_off = d * dr as usize;
+                            let mut rb = 0.0f32;
+                            for k in 0..dr as usize {
+                                rb = rq_vals[rq_off + k].mul_add(rp_vals[rp_off + k], rb);
+                            }
+                            s += rb;
+                        }
+                        scores.push(s);
+                        val_ptrs.push((v_src, kv_off));
+                        ord += 1;
+                    }
+                }
+                let mut max_s = f32::NEG_INFINITY;
+                for &s in &scores {
+                    max_s = max_s.max(s);
+                }
+                let mut acc = vec![0.0f32; w as usize];
+                let mut denom = 0.0f32;
+                if max_s.is_finite() {
+                    for (&s, &(v_src, kv_off)) in scores.iter().zip(val_ptrs.iter()) {
+                        let p = (s - max_s).exp();
+                        denom += p;
+                        for c in 0..w as usize {
+                            acc[c] = p.mul_add(v_src[kv_off + c], acc[c]);
+                        }
+                    }
+                    denom += (sink_vals[h] - max_s).exp();
+                }
+                let denom = denom.max(1e-30);
+                for c in 0..w as usize {
+                    let sig = 1.0 / (1.0 + (-gate_vals[g_off + c]).exp());
+                    acc[c] = (acc[c] / denom) * sig;
+                }
+                exact_ref.insert((row, h), acc);
+            }
+        }
+
+        let pool = seismic::Pool::open(
+            &seismic::PoolCharges::one(&charges),
+            seismic::Contract::DeviceOnly,
+            16 << 20,
+            256 << 20,
+        )
+        .expect("pool opens");
+        let kv_regions = [
+            seismic::SlabRegion {
+                element: Element::bf16(),
+                row_shape: vec![kv, w],
+            },
+            seismic::SlabRegion {
+                element: Element::bf16(),
+                row_shape: vec![kv, w],
+            },
+        ];
+        let hk_bytes = bf16_bytes(&hk_vals);
+        let hv_bytes = bf16_bytes(&hv_vals);
+        let run = |kernel: &seismic::NativeKernel<attention_rel_bias::Entry>| -> Vec<f32> {
+            let kv_slab =
+                seismic::SlabTensor::in_pool(&charges, &pool, t_total, t_total, &kv_regions)
+                    .expect("kv slab allocates");
+            kv_slab
+                .add_slab(seismic::SlabFill::Zeroed)
+                .expect("kv slab adds");
+            let mut hk = kv_slab.logical_region(0).expect("hk region");
+            let mut hv = kv_slab.logical_region(1).expect("hv region");
+            hk.write_from_host(&hk_bytes).expect("hk writes");
+            hv.write_from_host(&hv_bytes).expect("hv writes");
+            let out = kernel
+                .call(
+                    &charges,
+                    attention_rel_bias::Args {
+                        query: &query,
+                        gate: &gate,
+                        key: &key,
+                        value: &value,
+                        rel_bias: &rel_bias,
+                        rel_query: &rel_query,
+                        rel_proj: &rel_proj,
+                        sinks: &sinks,
+                        visible: &visible,
+                        fresh: &fresh,
+                        destinations: &destinations,
+                        history_key: &mut hk,
+                        history_value: &mut hv,
+                        scale,
+                        gate_function: 0,
+                        slab_rows: t_total as u32,
+                    },
+                )
+                .expect("attention_rel_bias executes")
+                .value;
+            read_bf16(&out)
+        };
+
+        let out_f32 = run(&k_f32);
+        let out_f16 = run(&k_f16);
+        assert_eq!(out_f32.len(), out_f16.len());
+
+        // Check both ACC_F16=0 and ACC_F16=1 against the exact FP32 reference.
+        for (label, got, tol) in [
+            ("ACC_F16=0 vs ref", &out_f32, 0.02f32),
+            ("ACC_F16=1 vs ref", &out_f16, 0.05f32),
+        ] {
+            let mut max_err = 0.0f32;
+            for (&(row, h), expected) in &exact_ref {
+                let base = (row * heads as usize + h) * w as usize;
+                for c in 0..w as usize {
+                    let g_val = got[base + c];
+                    assert!(g_val.is_finite(), "{label}: non-finite at row={row} h={h} c={c}");
+                    max_err = max_err.max((g_val - expected[c]).abs());
+                }
+            }
+            assert!(max_err <= tol, "{label} max_err={max_err} > {tol}");
+        }
+
+        // Check full-tensor agreement between ACC_F16=0 and ACC_F16=1 across all 128 rows.
+        let mut max_abs = 0.0f32;
+        for (i, (&a, &b)) in out_f32.iter().zip(out_f16.iter()).enumerate() {
+            assert!(a.is_finite() && b.is_finite(), "non-finite output at {i}: f32={a} f16={b}");
+            max_abs = max_abs.max((a - b).abs());
+        }
+        assert!(
+            max_abs <= 0.05,
+            "ACC_F16=1 diverged from ACC_F16=0: max_abs={max_abs}"
+        );
+
+        // Timed entry-level comparison on realistic Inkling 2 prefill geometry
+        // (M=1024, H=24, KV=4, W=128, DR=16, RE=128, causal fresh).
+        let bm = 1024u64;
+        let bkv = 4u64;
+        let bh = 24u64;
+        let bw = 128u64;
+        let bdr = 16u64;
+        let bre = 128u64;
+        let b_q = Tensor::zeros(&charges, Element::bf16(), &[bm, bh, bw]).unwrap();
+        let b_k = Tensor::zeros(&charges, Element::bf16(), &[bm, bkv, bw]).unwrap();
+        let b_v = Tensor::zeros(&charges, Element::bf16(), &[bm, bkv, bw]).unwrap();
+        let b_g = Tensor::zeros(&charges, Element::bf16(), &[bm, bh, bw]).unwrap();
+        let b_rb = Tensor::zeros(&charges, Element::f32(), &[bm, bh, 0]).unwrap();
+        let b_rq = Tensor::zeros(&charges, Element::bf16(), &[bm, bh, bdr]).unwrap();
+        let b_rp = Tensor::zeros(&charges, Element::bf16(), &[bre, bdr]).unwrap();
+        let b_sk = Tensor::zeros(&charges, Element::f32(), &[1, bh]).unwrap();
+        let b_vis = Tensor::zeros(&charges, Element::i32(), &[bm, 1, 2]).unwrap();
+        let b_fr_data: Vec<i32> = (0..bm as i32).flat_map(|r| [0, r + 1]).collect();
+        let b_fr = Tensor::from_host(&charges, Element::i32(), &[bm, 2], &i32_bytes(&b_fr_data)).unwrap();
+        let b_dest_data: Vec<i32> = (0..bm as i32).collect();
+        let b_dest = Tensor::from_host(&charges, Element::i32(), &[bm], &i32_bytes(&b_dest_data)).unwrap();
+        let b_regions = [
+            seismic::SlabRegion { element: Element::bf16(), row_shape: vec![bkv, bw] },
+            seismic::SlabRegion { element: Element::bf16(), row_shape: vec![bkv, bw] },
+        ];
+        let b_slab = seismic::SlabTensor::in_pool(&charges, &pool, bm, bm, &b_regions).unwrap();
+        b_slab.add_slab(seismic::SlabFill::Zeroed).unwrap();
+        let mut b_hk = b_slab.logical_region(0).unwrap();
+        let mut b_hv = b_slab.logical_region(1).unwrap();
+
+        let mut time_kernel = |kernel: &seismic::NativeKernel<attention_rel_bias::Entry>| -> f64 {
+            let mut invoke = || {
+                let out = kernel
+                    .call(
+                        &charges,
+                        attention_rel_bias::Args {
+                            query: &b_q,
+                            gate: &b_g,
+                            key: &b_k,
+                            value: &b_v,
+                            rel_bias: &b_rb,
+                            rel_query: &b_rq,
+                            rel_proj: &b_rp,
+                            sinks: &b_sk,
+                            visible: &b_vis,
+                            fresh: &b_fr,
+                            destinations: &b_dest,
+                            history_key: &mut b_hk,
+                            history_value: &mut b_hv,
+                            scale: 1.0 / (bw as f32).sqrt(),
+                            gate_function: 0,
+                            slab_rows: bm as u32,
+                        },
+                    )
+                    .expect("timed attention_rel_bias executes")
+                    .value;
+                let _ = out.slice_leading(0, 1).unwrap().read_to_host().unwrap();
+            };
+            for _ in 0..2 {
+                invoke();
+            }
+            let iters = 5;
+            let start = std::time::Instant::now();
+            for _ in 0..iters {
+                invoke();
+            }
+            start.elapsed().as_secs_f64() * 1e3 / (iters as f64)
+        };
+        let ms_f32 = time_kernel(&k_f32);
+        let ms_f16 = time_kernel(&k_f16);
+        eprintln!(
+            "attention_rel_bias prefill (M={bm}, H={bh}, KV={bkv}, W={bw}, DR={bdr}, RE={bre}): \
+             ACC_F16=0 {ms_f32:.3} ms, ACC_F16=1 {ms_f16:.3} ms ({:.2}x)",
+            ms_f32 / ms_f16
+        );
     }
 }

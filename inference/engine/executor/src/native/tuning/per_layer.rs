@@ -3,7 +3,10 @@
 //! product with the layer's slice of the per-layer inputs.
 
 use super::cases::{projection_shape, scale_extent};
-use super::{EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, row_points};
+use super::{
+    EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, UnitWork, row_points,
+};
+use std::collections::BTreeMap;
 use crate::PerLayerBinding;
 use magnitude_family_contracts::{Operator, WeightKind, WeightScope};
 use magnitude_kernels::per_layer_gate;
@@ -66,6 +69,15 @@ impl EntryTuning for PerLayerGateTuning {
                 scale_extent(inputs, &self.scopes, WeightKind::PerLayerGate)?,
             ),
         ])
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Dense {
+            rows: self.binding.width,
+            cols: self.binding.hidden,
+            groups: 1,
+            weights: vec![self.binding.gate],
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {

@@ -3,7 +3,10 @@
 //! inject values) or the exit site (without), and `stream_mix_up` at every
 //! site. The widening (`repeat_rows`) has no tuning parameters.
 
-use super::{EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, row_points};
+use super::{
+    EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, UnitWork, row_points,
+};
+use std::collections::BTreeMap;
 use crate::operators::streams::{LowRankGeometry, MixDownBinding, MixUpBinding, StreamsGeometry};
 use magnitude_family_contracts::{WeightKind, WeightScope};
 use magnitude_kernels::{stream_mix_down, stream_mix_up};
@@ -92,6 +95,18 @@ impl EntryTuning for StreamMixDownTuning {
             ("LR", geometry.rank),
             ("C", u64::from(self.binding.injected())),
         ])
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        let h = statics.get("H").copied().unwrap_or(1).max(1);
+        let s = statics.get("S").copied().unwrap_or(1).max(1);
+        let lr = statics.get("LR").copied().unwrap_or(1).max(1);
+        UnitWork::Dense {
+            rows: h,
+            cols: s * lr,
+            groups: 1,
+            weights: vec![self.binding.down],
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -193,6 +208,18 @@ impl EntryTuning for StreamMixUpTuning {
             ("S", geometry.streams),
             ("LR", geometry.rank),
         ])
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        let h = statics.get("H").copied().unwrap_or(1).max(1);
+        let s = statics.get("S").copied().unwrap_or(1).max(1);
+        let lr = statics.get("LR").copied().unwrap_or(1).max(1);
+        UnitWork::Dense {
+            rows: s * h,
+            cols: lr,
+            groups: 1,
+            weights: vec![self.binding.up],
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {

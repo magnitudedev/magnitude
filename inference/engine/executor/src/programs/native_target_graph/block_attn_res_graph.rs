@@ -17,7 +17,7 @@
 
 use super::block_attn_res::{
     BlockAttnResBankRun, BlockAttnResLayerState, BoundBlockAttnRes, BoundWeight,
-    PreparedBlockAttnRes, ProjectSegmentsKey,
+    PreparedBlockAttnRes, ProjectRowsKey, ProjectSegmentsKey,
 };
 use crate::operators::routed::{
     fused_graph::decodes,
@@ -813,10 +813,12 @@ impl<'a, 'b> StaticCollector<'a, 'b> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enqueue_project(
     prepared: &PreparedBlockAttnRes,
     graph: &mut NativeGraph,
     sc: &mut StaticCollector<'_, '_>,
+    m: u64,
     source: WorkflowTensorRef<'_>,
     source_elem: Element,
     weight: &BoundWeight,
@@ -828,11 +830,21 @@ fn enqueue_project(
         [n, k] => [*n, *k],
         other => return Err(format!("project_rows weight expects 2D shape, got {other:?}")),
     };
-    let key = (source_elem, weight.element(), output, 1, k, n, ws, wb);
+    let key = ProjectRowsKey {
+        activation: source_elem,
+        weight: weight.element(),
+        output,
+        groups: 1,
+        k,
+        n,
+        scale_extent: ws,
+        bound_extent: wb,
+    };
     let kernel = prepared
         .projects
         .get(&key)
-        .ok_or_else(|| format!("missing project_rows kernel for {key:?}"))?;
+        .ok_or_else(|| format!("missing project_rows kernel for {key:?}"))?
+        .for_static_rows(m);
     let w_port = sc.bind_tensor(graph, &weight.tensor)?;
     let scale_port = match &weight.scale {
         Some(s) => sc.bind_tensor(graph, s)?,
@@ -861,6 +873,7 @@ fn try_enqueue_project_segments(
     prepared: &PreparedBlockAttnRes,
     graph: &mut NativeGraph,
     sc: &mut StaticCollector<'_, '_>,
+    m: u64,
     source: WorkflowTensorRef<'_>,
     source_elem: Element,
     weights: &[&BoundWeight],
@@ -888,9 +901,10 @@ fn try_enqueue_project_segments(
         k: k_dim,
         segments: slot,
     };
-    let Some(kernel) = prepared.project_segments.get(&key) else {
+    let Some(ranged) = prepared.project_segments.get(&key) else {
         return Ok(None);
     };
+    let kernel = ranged.for_static_rows(m);
     let mut w_ports = Vec::with_capacity(4);
     let mut s_ports = Vec::with_capacity(4);
     let mut b_ports = Vec::with_capacity(4);
@@ -995,6 +1009,7 @@ fn enqueue_cross_pass_one(
         prepared,
         graph,
         sc,
+        m,
         (&cat).into(),
         prepared.activation,
         down,
@@ -1046,6 +1061,7 @@ fn enqueue_cross_pass_one(
         prepared,
         graph,
         sc,
+        m,
         (&low).into(),
         prepared.activation,
         &[gain_w, forget_w],
@@ -1057,6 +1073,7 @@ fn enqueue_cross_pass_one(
         prepared,
         graph,
         sc,
+        m,
         (&low).into(),
         prepared.activation,
         gain_w,
@@ -1066,6 +1083,7 @@ fn enqueue_cross_pass_one(
         prepared,
         graph,
         sc,
+        m,
         (&low).into(),
         prepared.activation,
         forget_w,
@@ -1190,21 +1208,32 @@ fn enqueue_cross_pass_split_qkv(
         if down_compat && gf_compat && norm_compat {
             let [r, k_down] = [d0_shape[0], d0_shape[1]];
             let [n_gf_one, k_gf] = [g0_shape[0], g0_shape[1]];
-            let down_key = (prepared.activation, d0_elem, prepared.activation, 3, k_down, r, 0, 0);
-            let gf_key = (
-                prepared.activation,
-                g0_elem,
-                Element::f32(),
-                3,
-                k_gf,
-                n_gf_one * 2,
-                0,
-                0,
-            );
-            if let (Some(down_k), Some(gf_k)) = (
+            let down_key = ProjectRowsKey {
+                activation: prepared.activation,
+                weight: d0_elem,
+                output: prepared.activation,
+                groups: 3,
+                k: k_down,
+                n: r,
+                scale_extent: 0,
+                bound_extent: 0,
+            };
+            let gf_key = ProjectRowsKey {
+                activation: prepared.activation,
+                weight: g0_elem,
+                output: Element::f32(),
+                groups: 3,
+                k: k_gf,
+                n: n_gf_one * 2,
+                scale_extent: 0,
+                bound_extent: 0,
+            };
+            if let (Some(down_ranged), Some(gf_ranged)) = (
                 prepared.projects.get(&down_key),
                 prepared.projects.get(&gf_key),
             ) {
+                let down_k = down_ranged.for_static_rows(m);
+                let gf_k = gf_ranged.for_static_rows(m);
                 let d3 = x_q.reshape(&[3, m, h]);
                 let m3 = msg3.reshape(&[3, m, h]);
                 let cat_g3 = graph
@@ -2855,6 +2884,7 @@ fn build_bound_attn_and_mix(
                         prepared,
                         &mut graph,
                         &mut sc,
+                        m,
                         (&xq_norm).into(),
                         prepared.activation,
                         &[w_q, w_g, w_r],
@@ -2881,6 +2911,7 @@ fn build_bound_attn_and_mix(
                         prepared,
                         &mut graph,
                         &mut sc,
+                        m,
                         (&xk_norm).into(),
                         prepared.activation,
                         &[w_k, w_v],
@@ -2893,17 +2924,17 @@ fn build_bound_attn_and_mix(
 
             let q_raw_v: seismic::WorkflowTensorView = match &fused_qgr {
                 Some((qv, _, _)) => qv.clone(),
-                None => enqueue_project(prepared, &mut graph, &mut sc, (&xq_norm).into(), prepared.activation, w_q, prepared.activation)?
+                None => enqueue_project(prepared, &mut graph, &mut sc, m, (&xq_norm).into(), prepared.activation, w_q, prepared.activation)?
                     .reshape(&[m, attn.heads * attn.width]),
             };
             let mut k_raw_v: seismic::WorkflowTensorView = match &fused_kv {
                 Some((kv, _)) => kv.clone(),
-                None => enqueue_project(prepared, &mut graph, &mut sc, (&xk_norm).into(), prepared.activation, w_k, prepared.activation)?
+                None => enqueue_project(prepared, &mut graph, &mut sc, m, (&xk_norm).into(), prepared.activation, w_k, prepared.activation)?
                     .reshape(&[m, attn.kv_heads * attn.width]),
             };
             let v_raw_v: seismic::WorkflowTensorView = match &fused_kv {
                 Some((_, vv)) => vv.clone(),
-                None => enqueue_project(prepared, &mut graph, &mut sc, (&xv_norm).into(), prepared.activation, w_v, prepared.activation)?
+                None => enqueue_project(prepared, &mut graph, &mut sc, m, (&xv_norm).into(), prepared.activation, w_v, prepared.activation)?
                     .reshape(&[m, attn.kv_heads * attn.width]),
             };
             let fused_g_v: Option<seismic::WorkflowTensorView> =
@@ -2920,7 +2951,7 @@ fn build_bound_attn_and_mix(
                     let dw = weights
                         .get(&WeightRole { scope: attn_scope, kind: WeightKind::KeyShortConvDynamic })
                         .ok_or("missing KeyShortConvDynamic")?;
-                    let r = enqueue_project(prepared, &mut graph, &mut sc, (&xk_norm).into(), prepared.activation, dw, Element::f32())?;
+                    let r = enqueue_project(prepared, &mut graph, &mut sc, m, (&xk_norm).into(), prepared.activation, dw, Element::f32())?;
                     Some(r.reshape(&[m, dyn_cfg.heads, k_conv.kernel_size]))
                 } else {
                     None
@@ -2976,7 +3007,7 @@ fn build_bound_attn_and_mix(
                     let dw = weights
                         .get(&WeightRole { scope: attn_scope, kind: WeightKind::ValueShortConvDynamic })
                         .ok_or("missing ValueShortConvDynamic")?;
-                    let r = enqueue_project(prepared, &mut graph, &mut sc, (&xv_norm).into(), prepared.activation, dw, Element::f32())?;
+                    let r = enqueue_project(prepared, &mut graph, &mut sc, m, (&xv_norm).into(), prepared.activation, dw, Element::f32())?;
                     Some(r.reshape(&[m, dyn_cfg.heads, v_conv.kernel_size]))
                 } else {
                     None
@@ -3082,6 +3113,7 @@ fn build_bound_attn_and_mix(
                                     prepared,
                                     &mut graph,
                                     &mut sc,
+                                    m,
                                     (&xq_norm).into(),
                                     prepared.activation,
                                     w_r,
@@ -3298,6 +3330,7 @@ fn build_bound_attn_and_mix(
                             prepared,
                             &mut graph,
                             &mut sc,
+                            m,
                             (&xq_norm).into(),
                             prepared.activation,
                             w_r,
@@ -3433,6 +3466,7 @@ fn build_bound_attn_and_mix(
                         prepared,
                         &mut graph,
                         &mut sc,
+                        m,
                         (&xq_norm).into(),
                         prepared.activation,
                         w_sink,
@@ -3458,6 +3492,7 @@ fn build_bound_attn_and_mix(
                                 prepared,
                                 &mut graph,
                                 &mut sc,
+                                m,
                                 (&xq_norm).into(),
                                 prepared.activation,
                                 w_g,
@@ -3546,6 +3581,7 @@ fn build_bound_attn_and_mix(
                     prepared,
                     &mut graph,
                     &mut sc,
+                    m,
                     (&attn_flat).into(),
                     prepared.activation,
                     w_o,
@@ -3603,6 +3639,7 @@ fn build_bound_attn_and_mix(
                     prepared,
                     &mut graph,
                     &mut sc,
+                    m,
                     (&attn_flat).into(),
                     prepared.activation,
                     w_o,

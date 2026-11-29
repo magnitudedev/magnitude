@@ -6,7 +6,8 @@
 //! table, residual and gate rows, clamp bounds) are generated: they do not
 //! bear on a configuration's timing or agreement.
 
-use super::{EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, points_at};
+use super::{EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, UnitWork, points_at};
+use std::collections::BTreeMap;
 use crate::native::vision::element;
 use crate::operators::vision::{VisionGeometry, VisionProjection, VisionRows};
 use crate::{CatalogFailure, VisionKernel};
@@ -125,6 +126,18 @@ impl EntryTuning for VisionPatchStemTuning {
 
     fn statics(&self, _inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         Ok(self.kernel.statics.clone())
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        let c = statics.get("C").copied().unwrap_or(1).max(1);
+        let p = statics.get("P").copied().unwrap_or(1).max(1);
+        let h = statics.get("H").copied().unwrap_or(1).max(1);
+        UnitWork::Dense {
+            rows: h,
+            cols: c * p * p,
+            groups: 1,
+            weights: vec![self.first],
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -270,6 +283,15 @@ impl EntryTuning for VisionLinearTuning {
 
     fn statics(&self, _inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         Ok(self.kernel.statics.clone())
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Dense {
+            rows: statics.get("N").copied().unwrap_or(1).max(1),
+            cols: statics.get("K").copied().unwrap_or(1).max(1),
+            groups: 1,
+            weights: vec![self.weight],
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {

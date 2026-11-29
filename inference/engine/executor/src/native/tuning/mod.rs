@@ -1125,6 +1125,63 @@ impl<E: seismic::Entry> EntrySearch<E> for seismic::NativeSearch<'static, E> {
     }
 }
 
+/// Typed routed work of a tuning unit for physics-based service time
+/// estimation before baseline measurements exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RoutedWork {
+    /// Experts in the weight stack (`E`) read by the unit.
+    pub experts: u64,
+    /// Experts selected per token (`K`).
+    pub selected: u64,
+    /// Weight projections applied per routed token-expert pair (`P`):
+    /// `3` for gated gate+up+down (`routed_experts`), `2` for gated
+    /// gate+up (`routed_expand`, `routed_gate_up`, `routed_experts_up`),
+    /// `1` for down, up-only, or router projections.
+    pub projections: u64,
+    /// Input hidden width (`H`).
+    pub hidden: u64,
+    /// Expert intermediate width (`F`), or output width for router ops.
+    pub features: u64,
+}
+
+/// Typed work description of a tuning unit for physics-based service time
+/// estimation before baseline measurements exist, derived from typed geometry
+/// and bound [`Element`]s without parsing entry names or binding strings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UnitWork {
+    /// Routed MoE or router projection.
+    Routed {
+        work: RoutedWork,
+        /// Weight `Element`s read per active expert/projection (empty for
+        /// weightless scatter/combine).
+        weights: Vec<Element>,
+    },
+    /// Attention KV-cache scan/decode/prefill kernel whose work scales with
+    /// context length (`point.context`).
+    AttentionCache {
+        kv_heads: u64,
+        group_size: u64,
+        head_dim: u64,
+    },
+    /// Multi-segment dense projection (`project_segments`) with per-segment
+    /// `(output_width, weight_element)`.
+    Segments {
+        k: u64,
+        g: u64,
+        segments: Vec<(u64, Element)>,
+    },
+    /// Dense matrix projection(s) of shape `(rows, cols)` repeated `groups`
+    /// times across `weights` projections.
+    Dense {
+        rows: u64,
+        cols: u64,
+        groups: u64,
+        weights: Vec<Element>,
+    },
+    /// Weightless elementwise / state / index kernel over `width` elements per row.
+    Elementwise { width: u64 },
+}
+
 /// Entry-specific tuning knowledge. One implementation exists per native
 /// entry that declares tuning parameters. A unit's search keeps its case
 /// from its census to its conclusion.
@@ -1142,6 +1199,15 @@ pub(crate) trait EntryTuning: Clone + 'static {
     fn launches(&self) -> usize;
     /// The value of every dimension the model fixes.
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String>;
+    /// Typed routed work for physics-based service time estimation before
+    /// baseline measurements exist, avoiding entry-name heuristics.
+    fn routed_work(&self) -> Option<RoutedWork> {
+        None
+    }
+    /// Typed work description for physics-based service time estimation before
+    /// baseline measurements exist, derived from typed geometry and bound
+    /// [`Element`]s without entry-name or role-name string matching.
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork;
     fn points(&self, limits: TuningLimits) -> Vec<PointShape>;
 
     /// The rows of `launch` this entry's call takes, which its points' rows
@@ -2490,6 +2556,69 @@ impl TuningInputs<'_, '_> {
         self.weights.weight(scope, kind)
     }
 
+    /// Concatenate one or more dense 2D resident weights of `scope` along rows
+    /// in order (`kinds` non-empty, all sharing element and column width),
+    /// matching runtime fused weight stacking (e.g. `SplitQkv` `G = 3`
+    /// controllers).
+    pub fn stack_weights(
+        &mut self,
+        scope: WeightScope,
+        kinds: &[WeightKind],
+    ) -> Result<Tensor, BuildError> {
+        let mut iter = kinds.iter();
+        let first_kind = *iter
+            .next()
+            .ok_or_else(|| BuildError::Failed("stack_weights requires at least one kind".into()))?;
+        let first = self.weight(scope, first_kind)?;
+        if kinds.len() == 1 {
+            return Ok(first);
+        }
+        let element = first.element();
+        let [first_rows, width] = match first.extents() {
+            [rows, cols] => [*rows, *cols],
+            other => {
+                return Err(BuildError::Failed(format!(
+                    "stack_weights expects 2D weight, got {other:?}"
+                )));
+            }
+        };
+        let mut total_rows = first_rows;
+        let mut bytes = first.read_to_host()?;
+        for &kind in iter {
+            let next = self.weight(scope, kind)?;
+            if next.element() != element {
+                return Err(BuildError::Failed(format!(
+                    "stack_weights element mismatch: {} vs {}",
+                    element.name(),
+                    next.element().name()
+                )));
+            }
+            let [rows, cols] = match next.extents() {
+                [rows, cols] => [*rows, *cols],
+                other => {
+                    return Err(BuildError::Failed(format!(
+                        "stack_weights expects 2D weight, got {other:?}"
+                    )));
+                }
+            };
+            if cols != width {
+                return Err(BuildError::Failed(format!(
+                    "stack_weights width mismatch: {width} vs {cols}"
+                )));
+            }
+            total_rows = total_rows
+                .checked_add(rows)
+                .ok_or_else(|| BuildError::Failed("stack_weights rows overflow".into()))?;
+            bytes.extend_from_slice(&next.read_to_host()?);
+        }
+        Ok(Tensor::from_host(
+            self.charges,
+            element,
+            &[total_rows, width],
+            &bytes,
+        )?)
+    }
+
     /// The resident weight of one role as a decode launch of `scope` reads
     /// it ([`TuningWeights::decode_weight`]): a banked layer's stack of the
     /// bank's slots.
@@ -2914,11 +3043,12 @@ trait SearchedUnit<'a> {
     /// The unit's time in each of the objective's `terms` at its defaults,
     /// as its census measured it ([`term_times`]).
     fn times(&self, terms: usize) -> Vec<f64>;
+    /// Physics-based estimated service time in each of the objective's `terms`
+    /// from already-known statics, element bindings, and point shapes, used to
+    /// seed the workload objective before baseline discovery completes.
+    fn estimated_times(&self, terms: usize) -> Vec<f64>;
     /// The unit's launch counts in each of the objective's `terms`.
     fn launches(&self, terms: usize) -> Vec<f64>;
-    /// Prior weight for ordering baseline discovery before measured shares exist.
-    fn discovery_weight(&self) -> f64;
-    fn set_discovery_weight(&mut self, weight: f64);
     /// Weigh the unit's points again under `objective`, whose terms' times
     /// now stand on measurements, once its discovery is complete and
     /// before anything of its search is measured against those weights.
@@ -3004,37 +3134,62 @@ impl<'a> allocation::Unit for Box<dyn SearchedUnit<'a> + 'a> {
         (**self).discovered()
     }
 
-    /// Freeze the objective over its units once each has measured its
-    /// baseline. A unit that left the objective undiscovered is not in it:
-    /// missing measurements never become zero-cost service.
+    /// Recompute the shared served-work objective over active units. Discovered
+    /// units contribute their measured baseline times; undiscovered units
+    /// contribute their physics-based estimates calibrated to the measured
+    /// units' timescale so discovered and undiscovered units compete on a
+    /// single continuous scale from t=0.
     fn refresh(units: &mut [Self], members: &[bool], tuner: &mut Tuner<'a>) {
-        assert!(
-            units
-                .iter()
-                .zip(members)
-                .all(|(unit, member)| !member || unit.discovered()),
-            "the objective is refreshed only once its units are discovered"
-        );
         let objective = &mut tuner.invocations.objective;
         let terms = objective.terms.len();
+        if terms == 0 {
+            return;
+        }
+        // Calibrate estimated times to this device's measured timescale using
+        // the geometric mean of (measured / estimated) across discovered units.
+        let mut log_ratio_sum = 0.0_f64;
+        let mut calibrated_count = 0usize;
+        for (unit, &member) in units.iter().zip(members) {
+            if !member || !unit.discovered() {
+                continue;
+            }
+            let measured: f64 = unit.times(terms).into_iter().sum();
+            let estimated: f64 = unit.estimated_times(terms).into_iter().sum();
+            if measured > 0.0 && estimated > 0.0 {
+                log_ratio_sum += (measured / estimated).ln();
+                calibrated_count += 1;
+            }
+        }
+        let scale = if calibrated_count > 0 {
+            (log_ratio_sum / calibrated_count as f64).exp()
+        } else {
+            1.0
+        };
         let times = units
             .iter()
             .zip(members)
             .filter(|(_, member)| **member)
-            .map(|(unit, _)| unit.times(terms))
+            .map(|(unit, _)| {
+                if unit.discovered() {
+                    unit.times(terms)
+                } else {
+                    unit.estimated_times(terms)
+                        .into_iter()
+                        .map(|t| t * scale)
+                        .collect()
+                }
+            })
             .collect::<Vec<_>>();
-        // Scale each term's weight by its discovered launch coverage so a
-        // partially discovered term (e.g. prefill after heavy `routed_experts`
-        // units departed undiscovered) never inflates its remaining discovered
-        // units' shares above fully-discovered decode/verify routed units.
-        let mut discovered_launches = vec![0.0_f64; terms];
+        // Scale each term's weight by its active launch coverage so a term
+        // missing a unit that departed for bytes never inflates its survivors.
+        let mut active_launches = vec![0.0_f64; terms];
         let mut total_launches = vec![0.0_f64; terms];
         for (unit, &member) in units.iter().zip(members) {
             let counts = unit.launches(terms);
             for term in 0..terms {
                 total_launches[term] += counts[term];
                 if member {
-                    discovered_launches[term] += counts[term];
+                    active_launches[term] += counts[term];
                 }
             }
         }
@@ -3044,7 +3199,7 @@ impl<'a> allocation::Unit for Box<dyn SearchedUnit<'a> + 'a> {
             .enumerate()
             .map(|(idx, term)| {
                 let coverage = if total_launches[idx] > 0.0 {
-                    discovered_launches[idx] / total_launches[idx]
+                    active_launches[idx] / total_launches[idx]
                 } else {
                     1.0
                 };
@@ -3074,10 +3229,6 @@ impl<'a> allocation::Unit for Box<dyn SearchedUnit<'a> + 'a> {
 
     fn share(&self) -> f64 {
         (**self).share()
-    }
-
-    fn discovery_weight(&self) -> f64 {
-        (**self).discovery_weight()
     }
 
     fn next(&self) -> Option<seismic::Work> {
@@ -3323,7 +3474,6 @@ struct CaseUnit<'a, T: EntryTuning> {
     cases: UnitCases<T::Case>,
     search: Box<dyn EntrySearch<T::Entry>>,
     share: f64,
-    discovery_weight: f64,
     /// The wall time of the unit's work so far, its mandatory work
     /// included.
     spent: Duration,
@@ -3376,16 +3526,15 @@ impl<'a, T: EntryTuning> SearchedUnit<'a> for CaseUnit<'a, T> {
         })
     }
 
+    fn estimated_times(&self, terms: usize) -> Vec<f64> {
+        let work = self.case.unit_work(&self.key.2.statics);
+        term_times(&self.shapes, terms, |shape| {
+            Some(estimated_point_seconds(&work, shape))
+        })
+    }
+
     fn launches(&self, terms: usize) -> Vec<f64> {
         term_times(&self.shapes, terms, |_| Some(1.))
-    }
-
-    fn discovery_weight(&self) -> f64 {
-        self.discovery_weight
-    }
-
-    fn set_discovery_weight(&mut self, weight: f64) {
-        self.discovery_weight = weight;
     }
 
     /// Freeze this unit's objective after the load's complete baseline
@@ -3658,6 +3807,133 @@ impl<'a, T: EntryTuning> SearchedUnit<'a> for CaseUnit<'a, T> {
         tuner.finish(self.key.clone(), tuned);
         Ok(())
     }
+}
+
+/// Reference constants for physics-based per-launch service time estimates
+/// before baseline measurements exist. Within each objective term, the
+/// absolute scale cancels out in [`shares`], and once any unit is discovered
+/// the estimates are calibrated to the device's measured timescale.
+const LAUNCH_FLOOR_SECONDS: f64 = 10e-6;
+const REF_BANDWIDTH_BPS: f64 = 1e11;
+const REF_COMPUTE_FLOPS: f64 = 1e13;
+
+/// Exact amortized stored bytes per logical element of `element`, derived from
+/// its packed/dense representation geometry (including companion scale/min
+/// planes and tiled row layouts).
+fn element_bytes_per_element(element: Element) -> f64 {
+    const PROBE_ROWS: u64 = 32;
+    const PROBE_COLS: u64 = 2048;
+    element
+        .canonical_byte_len(&[PROBE_ROWS, PROBE_COLS])
+        .map(|bytes| bytes as f64 / (PROBE_ROWS * PROBE_COLS) as f64)
+        .unwrap_or_else(|_| {
+            element
+                .dtype()
+                .map(|dt| f64::from(dt.bytes()))
+                .unwrap_or(1.0)
+        })
+}
+
+fn mean_element_bytes_per_element(elements: &[Element]) -> f64 {
+    if elements.is_empty() {
+        1.0
+    } else {
+        elements
+            .iter()
+            .map(|&element| element_bytes_per_element(element))
+            .sum::<f64>()
+            / elements.len() as f64
+    }
+}
+
+/// Estimated `(bytes, flops)` of one launch at `point` from its typed [`UnitWork`].
+fn estimated_point_work(work: &UnitWork, point: &PointShape) -> (f64, f64) {
+    let m = point.rows.max(1) as f64;
+    match work {
+        UnitWork::Routed { work, weights } => {
+            let e = work.experts as f64;
+            let k = work.selected as f64;
+            let p = work.projections as f64;
+            let h = work.hidden as f64;
+            let f = work.features as f64;
+            let w_bpe = mean_element_bytes_per_element(weights);
+            let active = if work.experts == 0 || work.selected == 0 {
+                0.0
+            } else {
+                let prob = (k / e).min(1.0);
+                let expected = if prob >= 1.0 {
+                    e
+                } else {
+                    e * (1.0 - (1.0 - prob).powf(m))
+                };
+                expected.clamp(k.min(e), (m * k).min(e))
+            };
+            let bytes = p * active * h * f * w_bpe + m * k * (h + f) * 2.0;
+            let flops = 2.0 * p * m * k * h * f;
+            (bytes, flops)
+        }
+        UnitWork::AttentionCache {
+            kv_heads,
+            group_size,
+            head_dim,
+        } => {
+            let ctx = point.context.unwrap_or(0) as f64;
+            let kv = (*kv_heads).max(1) as f64;
+            let g = (*group_size).max(1) as f64;
+            let d = (*head_dim).max(1) as f64;
+            let heads = kv * g;
+            let effective_ctx = ctx + 0.5 * m;
+            let kv_bytes = kv * effective_ctx * d * 4.0;
+            let q_bytes = m * heads * d * 2.0;
+            let flops = 4.0 * m * heads * effective_ctx * d;
+            (kv_bytes + q_bytes, flops)
+        }
+        UnitWork::Segments { k, g, segments } => {
+            let k = (*k).max(1) as f64;
+            let g = (*g).max(1) as f64;
+            let n_total = segments.iter().map(|(n, _)| *n).sum::<u64>().max(1) as f64;
+            let weight_bytes: f64 = segments
+                .iter()
+                .map(|&(n, w)| (n as f64) * k * element_bytes_per_element(w))
+                .sum();
+            let bytes = g * weight_bytes + m * g * (k + n_total) * 2.0;
+            let flops = 2.0 * m * g * k * n_total;
+            (bytes, flops)
+        }
+        UnitWork::Dense {
+            rows,
+            cols,
+            groups,
+            weights,
+        } => {
+            let r = (*rows).max(1) as f64;
+            let c = (*cols).max(1) as f64;
+            let g = (*groups).max(1) as f64;
+            let p = weights.len().max(1) as f64;
+            let weight_bytes: f64 = if weights.is_empty() {
+                r * c
+            } else {
+                weights
+                    .iter()
+                    .map(|&w| r * c * element_bytes_per_element(w))
+                    .sum()
+            };
+            let bytes = g * weight_bytes + m * g * (r + c) * 2.0;
+            let flops = 2.0 * p * m * g * r * c;
+            (bytes, flops)
+        }
+        UnitWork::Elementwise { width } => {
+            let d = (*width).max(1) as f64;
+            (m * d * 4.0, 4.0 * m * d)
+        }
+    }
+}
+
+/// Physics-based per-launch service time estimate from typed [`UnitWork`] and
+/// point shape.
+fn estimated_point_seconds(work: &UnitWork, point: &PointShape) -> f64 {
+    let (bytes, flops) = estimated_point_work(work, point);
+    LAUNCH_FLOOR_SECONDS + bytes / REF_BANDWIDTH_BPS + flops / REF_COMPUTE_FLOPS
 }
 
 /// A unit's time in each of the objective's `terms` at its defaults: at
@@ -4014,6 +4290,17 @@ impl<'a> Tuner<'a> {
 
     pub(super) fn device(&self) -> Device {
         self.charges.device()
+    }
+
+    /// The effective served row range for a base (unranged) tuning key: the
+    /// union of every caller sharing `base_key` collected during the
+    /// served-range walk, unioned with `served` so a caller's own reachable
+    /// domain is never shrunk.
+    pub(super) fn effective_served(&self, base_key: &DemandKey, served: Range<u64>) -> Range<u64> {
+        match self.invocations.served_rows.get(base_key) {
+            Some(unioned) => ranged::union_range(unioned.clone(), served),
+            None => served,
+        }
     }
     fn budget(&self) -> Duration {
         self.context.settings.budget
@@ -4554,32 +4841,6 @@ impl<'a> Tuner<'a> {
                 "cyclic canonical prerequisites",
             ));
         }
-        // Rank baseline discovery by each unit's scale-invariant launch
-        // fraction across objective terms so decode-hot multi-layer units
-        // discover ahead of rare single-layer variants.
-        let terms = self.invocations.objective.terms.len();
-        if terms > 0 {
-            let launch_counts = units
-                .iter()
-                .map(|unit| unit.launches(terms))
-                .collect::<Vec<_>>();
-            let term_weights = self
-                .invocations
-                .objective
-                .terms
-                .iter()
-                .map(|term| match term.metric.phase {
-                    workload::Phase::Decode => term.weight * 8.0,
-                    workload::Phase::Prefill | workload::Phase::Vision => term.weight,
-                })
-                .collect::<Vec<_>>();
-            let priors = shares(&launch_counts, &term_weights);
-            if priors.iter().any(|&weight| weight > 0.) {
-                for (unit, weight) in units.iter_mut().zip(priors) {
-                    unit.set_discovery_weight(weight);
-                }
-            }
-        }
         let longest = self.longest;
         let longest_compile = self.longest_compile;
         // The pieces' compiles run on the load's worker threads while the
@@ -4985,7 +5246,6 @@ impl<'a> Tuner<'a> {
             cases,
             search,
             share: 0.,
-            discovery_weight: 1.,
             spent: mandatory,
             stages: 0,
             resident_footprint: None,
@@ -5637,6 +5897,509 @@ pub(super) fn host_room() -> u64 {
 pub(super) fn compile_wave_price(before: u64, lowest: Option<u64>, threads: usize) -> Option<u64> {
     let fell = before.checked_sub(lowest?).filter(|fell| *fell > 0)?;
     Some(fell / threads.max(1) as u64)
+}
+
+#[cfg(test)]
+mod estimated_times_tests {
+    use super::*;
+
+    fn shape(rows: u64) -> PointShape {
+        PointShape {
+            label: format!("m{rows}"),
+            weight: 1.0,
+            terms: vec![(0, 1.0)],
+            rows,
+            sequences: 1,
+            context: None,
+            class: None,
+        }
+    }
+
+    #[test]
+    fn physics_estimator_ranks_heavy_prefill_and_decode_ahead_of_tiny_n32() {
+        let nvfp4 = Element::named("nvfp4g16").unwrap();
+        let bf16 = Element::bf16();
+        let routed_experts = estimated_point_seconds(
+            &UnitWork::Routed {
+                work: RoutedWork {
+                    experts: 128,
+                    selected: 8,
+                    projections: 3,
+                    hidden: 2304,
+                    features: 1152,
+                },
+                weights: vec![nvfp4, nvfp4, nvfp4],
+            },
+            &shape(2048),
+        );
+        let prefill_segments = estimated_point_seconds(
+            &UnitWork::Segments {
+                k: 2304,
+                g: 1,
+                segments: vec![(2304, nvfp4), (2304, nvfp4), (2304, nvfp4)],
+            },
+            &shape(2048),
+        );
+        let decode_routed = estimated_point_seconds(
+            &UnitWork::Routed {
+                work: RoutedWork {
+                    experts: 128,
+                    selected: 8,
+                    projections: 2,
+                    hidden: 2304,
+                    features: 1152,
+                },
+                weights: vec![nvfp4, nvfp4],
+            },
+            &shape(2),
+        );
+        let decode_segments = estimated_point_seconds(
+            &UnitWork::Segments {
+                k: 2304,
+                g: 1,
+                segments: vec![(2304, nvfp4), (2304, nvfp4), (2304, nvfp4)],
+            },
+            &shape(1),
+        );
+        let tiny_n32 = estimated_point_seconds(
+            &UnitWork::Dense {
+                rows: 2304,
+                cols: 32,
+                groups: 1,
+                weights: vec![bf16],
+            },
+            &shape(1),
+        );
+        assert!(
+            routed_experts > prefill_segments
+                && prefill_segments > decode_routed
+                && decode_routed > decode_segments
+                && decode_segments > tiny_n32 * 5.0,
+            "unexpected ordering: routed_experts={routed_experts:.6}, prefill_segments={prefill_segments:.6}, decode_routed={decode_routed:.6}, decode_segments={decode_segments:.6}, tiny_n32={tiny_n32:.6}"
+        );
+    }
+
+    #[test]
+    fn routed_experts_top8_computes_typed_flops_distinct_bytes_and_roi_ranking() {
+        let shape_cfg = routed::RoutedShape {
+            hidden: 2304,
+            experts: 128,
+            selected: 8,
+            features: 1152,
+            shared: 0,
+        };
+        let nvfp4 = Element::named("nvfp4g16").unwrap();
+        let bf16 = Element::bf16();
+        let experts_tuning = routed::RoutedExpertsTuning {
+            expert_gate: nvfp4,
+            expert_up: nvfp4,
+            expert_down: nvfp4,
+            activation: bf16,
+            shape: shape_cfg,
+            scopes: Vec::new(),
+        };
+        let expand_tuning = routed::RoutedExpandTuning {
+            expert_gate: nvfp4,
+            expert_up: nvfp4,
+            shared_gate: bf16,
+            shared_up: bf16,
+            activation: bf16,
+            shape: shape_cfg,
+            scopes: Vec::new(),
+            experts: 128,
+        };
+        let output_tuning = routed::RoutedOutputTuning {
+            expert_down: nvfp4,
+            shared_down: bf16,
+            norm: bf16,
+            activation: bf16,
+            shape: shape_cfg,
+            scopes: Vec::new(),
+            experts: 128,
+        };
+        let route_tuning = routed::RoutedRouteTuning {
+            norm: bf16,
+            router: bf16,
+            activation: bf16,
+            shape: shape_cfg,
+            scopes: Vec::new(),
+            epsilon: 1e-6,
+            decode: true,
+        };
+
+        let work = experts_tuning
+            .routed_work()
+            .expect("RoutedExpertsTuning declares typed routed work");
+        assert_eq!(
+            work,
+            RoutedWork {
+                experts: 128,
+                selected: 8,
+                projections: 3,
+                hidden: 2304,
+                features: 1152,
+            }
+        );
+        assert_eq!(expand_tuning.routed_work().unwrap().projections, 2);
+        assert_eq!(output_tuning.routed_work().unwrap().projections, 1);
+        assert_eq!(
+            route_tuning.routed_work().unwrap(),
+            RoutedWork {
+                experts: 1,
+                selected: 1,
+                projections: 1,
+                hidden: 2304,
+                features: 128,
+            }
+        );
+
+        let statics = BTreeMap::from([("H".into(), 2304), ("F".into(), 1152), ("T".into(), 64)]);
+        let experts_unit_work = experts_tuning.unit_work(&statics);
+        // nvfp4g16: 4-bit codes (0.5 B/elem) + 1 UE4M3 scale byte per 16 (0.0625 B/elem) = 0.5625 B/elem.
+        let nvfp4_bpe = element_bytes_per_element(nvfp4);
+        assert!((nvfp4_bpe - 36.0 / 64.0).abs() < 1e-12);
+        for rows in [1_u64, 8, 64, 512, 2048] {
+            let m = rows as f64;
+            let point = shape(rows);
+            let (bytes, flops) = estimated_point_work(&experts_unit_work, &point);
+            let old_flops = 4.0 * m * 2304.0 * 1152.0;
+            let expected_flops = 2.0 * 3.0 * m * 8.0 * 2304.0 * 1152.0;
+            assert!((flops - expected_flops).abs() < 1.0);
+            assert!((flops / old_flops - 12.0).abs() < 1e-9);
+
+            let expected_active = (128.0 * (1.0 - (1.0 - 8.0 / 128.0_f64).powf(m)))
+                .clamp(8.0, (8.0 * m).min(128.0));
+            let expected_bytes = 3.0 * expected_active * 2304.0 * 1152.0 * nvfp4_bpe
+                + m * 8.0 * (2304.0 + 1152.0) * 2.0;
+            assert!(
+                (bytes - expected_bytes).abs() < 1e-3,
+                "M={rows}: bytes={bytes} vs expected={expected_bytes}"
+            );
+        }
+
+        // Priority/ROI share ranking: prefill routed_experts (M=2048) must outrank
+        // dense prefill project_segments (M=2048) and decode units.
+        let routed_prefill = estimated_point_seconds(&experts_unit_work, &shape(2048));
+        let dense_prefill = estimated_point_seconds(
+            &UnitWork::Segments {
+                k: 2304,
+                g: 1,
+                segments: vec![(2304, nvfp4), (2304, nvfp4), (2304, nvfp4)],
+            },
+            &shape(2048),
+        );
+        let decode_expand = estimated_point_seconds(
+            &expand_tuning.unit_work(&BTreeMap::from([
+                ("H".into(), 2304),
+                ("F".into(), 1152),
+                ("K".into(), 8),
+            ])),
+            &shape(1),
+        );
+        let decode_down = estimated_point_seconds(
+            &output_tuning.unit_work(&BTreeMap::from([
+                ("H".into(), 2304),
+                ("F".into(), 1152),
+                ("K".into(), 8),
+            ])),
+            &shape(1),
+        );
+        let ranked = shares(
+            &[
+                vec![routed_prefill],
+                vec![dense_prefill],
+                vec![decode_expand],
+                vec![decode_down],
+            ],
+            &[1.0],
+        );
+        assert!(
+            ranked[0] > ranked[1] && ranked[1] > ranked[2] && ranked[2] > ranked[3],
+            "unexpected share ranking: routed_prefill={:.4}, dense_prefill={:.4}, decode_expand={:.4}, decode_down={:.4}",
+            ranked[0],
+            ranked[1],
+            ranked[2],
+            ranked[3]
+        );
+    }
+
+    #[derive(Clone)]
+    struct MisleadingStringsWrapper<T>(T);
+
+    impl<T: EntryTuning> EntryTuning for MisleadingStringsWrapper<T> {
+        type Entry = T::Entry;
+        type Case = T::Case;
+
+        fn bindings(&self) -> String {
+            "W=f32,GW=f32,UW=f32,DW=f32,not_routed".into()
+        }
+        fn launches(&self) -> usize {
+            self.0.launches()
+        }
+        fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
+            self.0.statics(inputs)
+        }
+        fn routed_work(&self) -> Option<RoutedWork> {
+            self.0.routed_work()
+        }
+        fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+            self.0.unit_work(statics)
+        }
+        fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
+            self.0.points(limits)
+        }
+        fn rotation(
+            &self,
+            inputs: &mut TuningInputs<'_, '_>,
+            point: &PointShape,
+        ) -> Result<Vec<Self::Case>, BuildError> {
+            self.0.rotation(inputs, point)
+        }
+        fn args<'a>(case: &'a mut Self::Case) -> <Self::Entry as seismic::Entry>::Args<'a> {
+            T::args(case)
+        }
+        fn open(
+            &self,
+            charges: &seismic::Charges,
+            statics: &NativeSpecialization,
+            validation: seismic::NumericalRequirement,
+        ) -> Result<Box<dyn EntrySearch<Self::Entry>>, TuneError> {
+            self.0.open(charges, statics, validation)
+        }
+        fn digest(
+            &self,
+            device: &Device,
+            statics: &NativeSpecialization,
+        ) -> Result<String, TuneError> {
+            self.0.digest(device, statics)
+        }
+        fn entry(&self) -> seismic::BoundEntry<Self::Entry> {
+            self.0.entry()
+        }
+        #[cfg(feature = "tuning-survey")]
+        fn tune(
+            &self,
+            charges: &seismic::Charges,
+            statics: &NativeSpecialization,
+            points: &mut dyn seismic::PointSource<'_, Self::Entry>,
+            validation: seismic::NumericalRequirement,
+            strategy: Strategy,
+        ) -> Result<TuningResult, TuneError> {
+            self.0
+                .tune(charges, statics, points, validation, strategy)
+        }
+    }
+
+    #[test]
+    fn work_estimator_ignores_entry_and_bindings_strings_and_uses_packed_element_geometry() {
+        let nvfp4 = Element::named("nvfp4g16").unwrap();
+        let mxfp8 = Element::named("mxfp8g32").unwrap();
+        let q4_0 = Element::named("gguf_q4_0").unwrap();
+        let bf16 = Element::bf16();
+
+        assert!((element_bytes_per_element(bf16) - 2.0).abs() < 1e-12);
+        assert!((element_bytes_per_element(q4_0) - 18.0 / 32.0).abs() < 1e-12);
+        assert!((element_bytes_per_element(nvfp4) - 36.0 / 64.0).abs() < 1e-12);
+        assert!((element_bytes_per_element(mxfp8) - 33.0 / 32.0).abs() < 1e-12);
+
+        let shape_cfg = routed::RoutedShape {
+            hidden: 2304,
+            experts: 128,
+            selected: 8,
+            features: 1152,
+            shared: 0,
+        };
+        let make_experts = |el: Element| routed::RoutedExpertsTuning {
+            expert_gate: el,
+            expert_up: el,
+            expert_down: el,
+            activation: bf16,
+            shape: shape_cfg,
+            scopes: Vec::new(),
+        };
+
+        let statics = BTreeMap::from([("H".into(), 2304), ("F".into(), 1152)]);
+        let point = shape(2048);
+
+        // 1. Changing bindings string / entry name wrapper with identical typed workload
+        //    must produce the exact same work estimate.
+        let base = make_experts(nvfp4);
+        let wrapped = MisleadingStringsWrapper(base.clone());
+        assert_ne!(base.bindings(), wrapped.bindings());
+        assert_eq!(base.unit_work(&statics), wrapped.unit_work(&statics));
+        assert_eq!(
+            estimated_point_work(&base.unit_work(&statics), &point),
+            estimated_point_work(&wrapped.unit_work(&statics), &point)
+        );
+        assert_eq!(
+            estimated_point_seconds(&base.unit_work(&statics), &point),
+            estimated_point_seconds(&wrapped.unit_work(&statics), &point)
+        );
+
+        // Dense expand / up / output also declare typed projections without entry-name checks.
+        let dense_expand = cases::DenseExpandTuning {
+            norm: bf16,
+            gate: nvfp4,
+            up: nvfp4,
+            activation: bf16,
+            gate_kind: magnitude_family_contracts::WeightKind::DenseGate,
+            up_kind: magnitude_family_contracts::WeightKind::DenseUp,
+            limit: None,
+            function: 0,
+            scopes: Vec::new(),
+            epsilon: 1e-6,
+        };
+        let dense_up = cases::DenseUpTuning {
+            norm: bf16,
+            up: nvfp4,
+            activation: bf16,
+            up_kind: magnitude_family_contracts::WeightKind::DenseUp,
+            function: 0,
+            scopes: Vec::new(),
+            epsilon: 1e-6,
+        };
+        let (expand_bytes, expand_flops) =
+            estimated_point_work(&dense_expand.unit_work(&statics), &point);
+        let (up_bytes, up_flops) = estimated_point_work(&dense_up.unit_work(&statics), &point);
+        assert!((expand_flops - 2.0 * up_flops).abs() < 1.0);
+        assert!(expand_bytes > up_bytes);
+
+        // 2. Changing ONLY the bound Element representation changes bytes per actual
+        //    packed block geometry (including scale planes) while keeping FLOPs identical.
+        let (bytes_nvfp4, flops_nvfp4) =
+            estimated_point_work(&make_experts(nvfp4).unit_work(&statics), &point);
+        let (bytes_mxfp8, flops_mxfp8) =
+            estimated_point_work(&make_experts(mxfp8).unit_work(&statics), &point);
+        let (bytes_bf16, flops_bf16) =
+            estimated_point_work(&make_experts(bf16).unit_work(&statics), &point);
+        assert_eq!(flops_nvfp4, flops_mxfp8);
+        assert_eq!(flops_mxfp8, flops_bf16);
+
+        let act_bytes = 2048.0 * 8.0 * (2304.0 + 1152.0) * 2.0;
+        let elems = 3.0 * 128.0 * 2304.0 * 1152.0;
+        assert!((bytes_nvfp4 - (elems * (36.0 / 64.0) + act_bytes)).abs() < 1e-3);
+        assert!((bytes_mxfp8 - (elems * (33.0 / 32.0) + act_bytes)).abs() < 1e-3);
+        assert!((bytes_bf16 - (elems * 2.0 + act_bytes)).abs() < 1e-3);
+        assert!(bytes_bf16 > bytes_mxfp8 && bytes_mxfp8 > bytes_nvfp4);
+    }
+
+    #[test]
+    fn attention_rel_bias_and_output_declare_typed_work_invariant_to_role_names() {
+        let nvfp4 = Element::named("nvfp4g16").unwrap();
+        let bf16 = Element::bf16();
+
+        // 1. AttentionRelBiasTuning with 8x3 heads (even with empty statics) prices
+        //    all 24 query heads, not KV=1/G=1 (24x too low).
+        let rel_bias_8x3 = attention::AttentionRelBiasTuning {
+            activation: bf16,
+            scopes: Vec::new(),
+            window: None,
+            kv_heads: 8,
+            group: 3,
+            head_dim: 128,
+        };
+        let rel_bias_1x1 = attention::AttentionRelBiasTuning {
+            kv_heads: 1,
+            group: 1,
+            ..rel_bias_8x3.clone()
+        };
+        let empty_statics = BTreeMap::new();
+        let rel_point = PointShape {
+            label: "m512_c1024".into(),
+            weight: 1.0,
+            terms: vec![(0, 1.0)],
+            rows: 512,
+            sequences: 1,
+            context: Some(1024),
+            class: None,
+        };
+        let (bytes_8x3, flops_8x3) =
+            estimated_point_work(&rel_bias_8x3.unit_work(&empty_statics), &rel_point);
+        let (bytes_1x1, flops_1x1) =
+            estimated_point_work(&rel_bias_1x1.unit_work(&empty_statics), &rel_point);
+        let eff_ctx = 1024.0 + 0.5 * 512.0;
+        let expected_kv_8x3 = 8.0 * eff_ctx * 128.0 * 4.0;
+        let expected_q_8x3 = 512.0 * 24.0 * 128.0 * 2.0;
+        let expected_flops_8x3 = 4.0 * 512.0 * 24.0 * eff_ctx * 128.0;
+        assert!((bytes_8x3 - (expected_kv_8x3 + expected_q_8x3)).abs() < 1e-3);
+        assert!((flops_8x3 - expected_flops_8x3).abs() < 1.0);
+        assert!((flops_8x3 / flops_1x1 - 24.0).abs() < 1e-9);
+        assert!(bytes_8x3 > bytes_1x1 * 8.0);
+
+        // 2. AttentionOutputTuning with D=4096, Q=32, W=128, M=1 prices 16,777,216 weights
+        //    and 33,554,432 contraction FLOPs (never Elementwise).
+        let attn_shape = crate::AttentionShape {
+            form: crate::planning::AttentionForm {
+                gate: crate::planning::GateSpec::None,
+                key_value: crate::planning::KeyValueSpec::Fresh {
+                    key: (),
+                    value: crate::planning::ValueSpec::Projected(()),
+                },
+                query_norm: true,
+                key_norm: true,
+                value_norm: false,
+                sinks: false,
+                rotary_adjacent: false,
+                rotary_trailing: false,
+                output_rotary: false,
+                absorbed: None,
+            },
+            widths: crate::planning::AttentionWidths {
+                hidden: 4096,
+                kv_heads: 8,
+                group: 4,
+                rotary_pairs: 64,
+                width: 128,
+                picks: 0,
+            },
+            key_rounding: crate::planning::RoundingArgs::NONE,
+        };
+        let attn_output = attention::AttentionOutputTuning {
+            output: nvfp4,
+            activation: bf16,
+            shape: attn_shape,
+            input: (32, 128),
+            scopes: Vec::new(),
+        };
+        let out_statics = BTreeMap::from([
+            ("D".into(), 4096),
+            ("Q".into(), 32),
+            ("W".into(), 128),
+            ("OS".into(), 0),
+            ("OB".into(), 0),
+            ("SN".into(), 1),
+            ("IN".into(), 0),
+        ]);
+        let work = attn_output.unit_work(&out_statics);
+        assert_eq!(
+            work,
+            UnitWork::Dense {
+                rows: 4096,
+                cols: 4096,
+                groups: 1,
+                weights: vec![nvfp4],
+            }
+        );
+        let (out_bytes, out_flops) = estimated_point_work(&work, &shape(1));
+        assert!((out_flops - 33_554_432.0).abs() < 1e-6);
+        let expected_out_bytes = 16_777_216.0 * (36.0 / 64.0) + 1.0 * (4096.0 + 4096.0) * 2.0;
+        assert!((out_bytes - expected_out_bytes).abs() < 1e-3);
+
+        // 3. Binding-role / string rename invariance for AttentionOutputTuning and
+        //    AttentionRelBiasTuning (confirming no dependence on W / NW / OW role strings).
+        let wrapped_output = MisleadingStringsWrapper(attn_output.clone());
+        let wrapped_rel_bias = MisleadingStringsWrapper(rel_bias_8x3.clone());
+        assert_ne!(attn_output.bindings(), wrapped_output.bindings());
+        assert_ne!(rel_bias_8x3.bindings(), wrapped_rel_bias.bindings());
+        assert_eq!(
+            estimated_point_work(&attn_output.unit_work(&out_statics), &shape(1)),
+            estimated_point_work(&wrapped_output.unit_work(&out_statics), &shape(1))
+        );
+        assert_eq!(
+            estimated_point_work(&rel_bias_8x3.unit_work(&empty_statics), &rel_point),
+            estimated_point_work(&wrapped_rel_bias.unit_work(&empty_statics), &rel_point)
+        );
+    }
 }
 
 #[cfg(test)]

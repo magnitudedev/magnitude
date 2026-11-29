@@ -16,9 +16,10 @@
 use super::attention::{segment_bounds, segment_scales};
 use super::cases::{packing_statics, projection_shape, scale_extent, scale_statics};
 use super::{
-    CaseState, EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, row_points,
-    served_row_points,
+    CaseState, EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, UnitWork,
+    row_points, served_row_points,
 };
+use std::collections::BTreeMap;
 use crate::operators::gated_delta::{self, graph::CHUNKED_ROWS};
 use magnitude_family_contracts::{Operator, RecurrentHeadMapping, WeightKind, WeightScope};
 use magnitude_kernels::{
@@ -156,6 +157,21 @@ impl EntryTuning for RecurrentProjectTuning {
         Ok(statics)
     }
 
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        let shape = &self.shape;
+        let k = statics.get("H").copied().unwrap_or(1).max(1);
+        UnitWork::Segments {
+            k,
+            g: 1,
+            segments: vec![
+                (shape.channels(), self.qkv),
+                (shape.value_heads * shape.width, self.gate),
+                (shape.value_heads, self.alpha),
+                (shape.value_heads, self.beta),
+            ],
+        }
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         row_points(limits)
     }
@@ -271,6 +287,15 @@ impl EntryTuning for RecurrentOutputTuning {
             &[("OB", Some(WeightKind::RecurrentOutput))],
         )?);
         Ok(statics)
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Dense {
+            rows: statics.get("D").copied().unwrap_or(1).max(1),
+            cols: self.shape.value_heads * self.shape.width,
+            groups: 1,
+            weights: vec![self.output],
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -551,6 +576,12 @@ macro_rules! state_entry {
                 Ok(self.0.shape.state_statics())
             }
 
+            fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+                UnitWork::Elementwise {
+                    width: self.0.shape.projection_width(),
+                }
+            }
+
             fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
                 served_row_points(limits, $serves)
             }
@@ -637,6 +668,10 @@ impl EntryTuning for RecurrentProjectConvolvedTuning {
         let mut statics = self.0.shape.projection_statics(inputs)?;
         statics.push(("C", self.0.shape.convolution_width));
         Ok(statics)
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        self.0.unit_work(statics)
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -740,6 +775,12 @@ impl EntryTuning for RecurrentStepConvolvedTuning {
             ("NV", shape.value_heads),
             ("W", shape.width),
         ])
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Elementwise {
+            width: self.0.shape.projection_width(),
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -930,6 +971,20 @@ impl EntryTuning for KimiProjectTuning {
             &[("QB", query), ("GB", gate), ("KB", key), ("VB", value)],
         )?);
         Ok(statics)
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        let k = statics.get("D").copied().unwrap_or(1).max(1);
+        UnitWork::Segments {
+            k,
+            g: 1,
+            segments: vec![
+                (self.shape.channels(), self.qkv),
+                (self.ranks[0], self.gate),
+                (self.ranks[1], self.alpha),
+                (self.shape.value_heads, self.beta),
+            ],
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -1124,6 +1179,12 @@ macro_rules! kimi_state_entry {
                 _inputs: &ModelInputs<'_>,
             ) -> Result<Vec<(&'static str, u64)>, String> {
                 Ok(self.0.0.shape.state_statics())
+            }
+
+            fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+                UnitWork::Elementwise {
+                    width: self.0.0.shape.channels(),
+                }
             }
 
             fn points(&self, limits: TuningLimits) -> Vec<PointShape> {

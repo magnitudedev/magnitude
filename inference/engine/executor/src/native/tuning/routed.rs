@@ -15,9 +15,10 @@
 
 use super::cases::scale_extent;
 use super::{
-    CaseState, EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, experts_text, row_points,
-    served_row_points, served_row_points_up_to,
+    CaseState, EntryTuning, ModelInputs, PointShape, RoutedWork, TuningInputs, TuningLimits,
+    UnitWork, experts_text, row_points, served_row_points, served_row_points_up_to,
 };
+use std::collections::BTreeMap;
 use crate::operators::routed::fused_graph::{TILE_ROWS, grouped_blocks};
 use crate::planning::{BankBinding, RoutedBinding};
 use magnitude_family_contracts::{GluLimit, Operator, RouteNormalization, WeightKind, WeightScope};
@@ -51,6 +52,16 @@ impl RoutedShape {
             selected: binding.selected,
             features: binding.features,
             shared: binding.shared,
+        }
+    }
+
+    pub(crate) fn routed_work(&self, experts: u64, projections: u64) -> RoutedWork {
+        RoutedWork {
+            experts,
+            selected: self.selected,
+            projections,
+            hidden: self.hidden,
+            features: self.features,
         }
     }
 }
@@ -270,6 +281,23 @@ impl EntryTuning for RoutedRouteTuning {
         ])
     }
 
+    fn routed_work(&self) -> Option<RoutedWork> {
+        Some(RoutedWork {
+            experts: 1,
+            selected: 1,
+            projections: 1,
+            hidden: self.shape.hidden,
+            features: self.shape.experts,
+        })
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Routed {
+            work: self.routed_work().expect("RoutedRouteTuning defines routed work"),
+            weights: vec![self.router],
+        }
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         if self.decode {
             row_points(limits)
@@ -381,6 +409,24 @@ impl EntryTuning for RoutedRouteSharedTuning {
             ("NM", norm),
             ("ES", scale_extent(inputs, &self.route.scopes, WeightKind::ExpertDown)?),
         ])
+    }
+
+    fn routed_work(&self) -> Option<RoutedWork> {
+        let shape = self.route.shape;
+        Some(RoutedWork {
+            experts: 1,
+            selected: 1,
+            projections: 1,
+            hidden: shape.hidden,
+            features: shape.experts + 2 * shape.shared,
+        })
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Routed {
+            work: self.routed_work().expect("RoutedRouteSharedTuning defines routed work"),
+            weights: vec![self.route.router, self.shared_gate, self.shared_up],
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -606,6 +652,14 @@ impl EntryTuning for RoutedRouteStreamedTuning {
         Ok(statics)
     }
 
+    fn routed_work(&self) -> Option<RoutedWork> {
+        self.resident.routed_work()
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        self.resident.unit_work(statics)
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         decode_points(limits)
     }
@@ -718,6 +772,12 @@ impl EntryTuning for RoutedGroupTuning {
 
     fn statics(&self, _: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         Ok(vec![("E", self.shape.experts), ("K", self.shape.selected)])
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Elementwise {
+            width: self.shape.experts.max(self.shape.selected),
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -921,6 +981,17 @@ impl EntryTuning for RoutedExpandTuning {
         Ok(statics)
     }
 
+    fn routed_work(&self) -> Option<RoutedWork> {
+        Some(self.shape.routed_work(self.experts, 2))
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Routed {
+            work: self.shape.routed_work(self.experts, 2),
+            weights: vec![self.expert_gate, self.expert_up],
+        }
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         decode_points(limits)
     }
@@ -1039,6 +1110,17 @@ impl EntryTuning for RoutedChoicesTuning {
         ];
         statics.extend(ExpansionScales::statics(inputs, &self.scopes, true)?);
         Ok(statics)
+    }
+
+    fn routed_work(&self) -> Option<RoutedWork> {
+        Some(self.shape.routed_work(self.experts, 2))
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Routed {
+            work: self.shape.routed_work(self.experts, 2),
+            weights: vec![self.expert_gate, self.expert_up],
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -1191,6 +1273,17 @@ impl EntryTuning for RoutedOutputTuning {
         ])
     }
 
+    fn routed_work(&self) -> Option<RoutedWork> {
+        Some(self.shape.routed_work(self.experts, 1))
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Routed {
+            work: self.shape.routed_work(self.experts, 1),
+            weights: vec![self.expert_down],
+        }
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         decode_points(limits)
     }
@@ -1308,6 +1401,14 @@ impl EntryTuning for RoutedOutputProjectTuning {
         Ok(self.resident.statics(inputs)?.into_iter().filter(|(name, _)| !matches!(*name, "SN" | "IN")).collect())
     }
 
+    fn routed_work(&self) -> Option<RoutedWork> {
+        self.resident.routed_work()
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        self.resident.unit_work(statics)
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         decode_points(limits)
     }
@@ -1383,6 +1484,14 @@ impl EntryTuning for RoutedOutputStreamedTuning {
 
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         self.resident.statics(inputs)
+    }
+
+    fn routed_work(&self) -> Option<RoutedWork> {
+        self.resident.routed_work()
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        self.resident.unit_work(statics)
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -1504,6 +1613,14 @@ impl<R: ResidentGateUp> EntryTuning for RoutedGateUpPartTuning<R> {
 
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         self.resident.statics(inputs)
+    }
+
+    fn routed_work(&self) -> Option<RoutedWork> {
+        self.resident.routed_work()
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        self.resident.unit_work(statics)
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -1647,6 +1764,17 @@ impl EntryTuning for RoutedExpertsTuning {
         Ok(statics)
     }
 
+    fn routed_work(&self) -> Option<RoutedWork> {
+        Some(self.shape.routed_work(self.shape.experts, 3))
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Routed {
+            work: self.shape.routed_work(self.shape.experts, 3),
+            weights: vec![self.expert_gate, self.expert_up, self.expert_down],
+        }
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         grouped_pass_points(limits)
     }
@@ -1776,6 +1904,38 @@ impl EntryTuning for RoutedCombineTuning {
             ("SN", streams),
             ("IN", inject),
         ])
+    }
+
+    fn routed_work(&self) -> Option<RoutedWork> {
+        let shape = self.shape;
+        Some(if shape.shared > 0 {
+            RoutedWork {
+                experts: 1,
+                selected: 1,
+                projections: 3,
+                hidden: shape.hidden,
+                features: shape.shared,
+            }
+        } else {
+            RoutedWork {
+                experts: 1,
+                selected: shape.selected,
+                projections: 0,
+                hidden: shape.hidden,
+                features: 0,
+            }
+        })
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Routed {
+            work: self.routed_work().expect("RoutedCombineTuning defines routed work"),
+            weights: if self.shape.shared > 0 {
+                vec![self.shared_gate, self.shared_up, self.shared_down]
+            } else {
+                Vec::new()
+            },
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {

@@ -5,18 +5,20 @@ use super::tuning::{
     EntryTuning, ModelInputs, TunedEntry, Tuner, TuningLimits, TuningWeights, decode_experts,
     attention::{
         AttentionDecodeK8V4Tuning, AttentionDecodeTuning, AttentionMix, AttentionOutputTuning,
-        AttentionPrefillK8V4Tuning, AttentionPrefillTuning, AttentionProjectTuning, PrefillRows,
-        LowRankQueryProjectTuning, PooledProjectInput,
-        PooledProjectTuning, PrefillListing, history_window, picked_rows,
+        AttentionPrefillK8V4Tuning, AttentionPrefillTuning, AttentionProjectTuning,
+        AttentionRelBiasTuning, LowRankQueryProjectTuning, PooledProjectInput,
+        PooledProjectTuning, PrefillListing, PrefillRows, history_window, picked_rows,
     },
     cases::{DenseExpandTuning, DenseOutputTuning, DenseUpTuning},
-    ranged::EVERY_ROW,
+    ranged::{EVERY_ROW, narrow_served, union_range},
     general_routed::{
         RoutedDownProjectTuning, RoutedDownTuning, RoutedExpandDecodeTuning, RoutedExpertTilesTuning, RoutedGateUpTuning,
         RoutedGatedTilesTuning, RoutedScatterTuning, RoutedSelectStreamedTuning,
         RoutedSelectTuning, RoutedUpTilesTuning, RoutedUpTuning, routing_shape,
     },
-    post_norm::{ProjectRowsTuning, ProjectSegmentsTuning},
+    post_norm::{
+        ProjectRowsCaller, ProjectRowsTuning, ProjectSegmentsCaller, ProjectSegmentsTuning,
+    },
     readout::{
         DraftRowsTuning, HeadRowsTuning, PreparedProjectionTuning, SampleRowsTuning,
         SelectedRowsTuning, ShapeRowsTuning,
@@ -53,7 +55,8 @@ use magnitude_family_contracts::{
     ModelDefinition, SublayerIndex, WeightKind, WeightScope,
 };
 use magnitude_kernels::{
-    attention_append_dense, candidate_blocks, candidate_rows, cluster_token_rows,
+    attention_append_dense, attention_rel_bias, candidate_blocks, candidate_rows,
+    cluster_token_rows,
     conditioning_overlay, corrector_attention,
     corrector_factors, corrector_features, corrector_nodes, corrector_path, corrector_rows,
     draft_convolve_input,
@@ -89,6 +92,11 @@ pub(super) struct NativePreparationCache {
     pub(super) import: ImportKernels,
     pub(super) glue: GlueKernels,
     pub(super) target: TargetKernels,
+    pub(super) attention_rel_bias: Option<NativeKernel<attention_rel_bias::Entry>>,
+    pub(super) block_attn_res_projects:
+        HashMap<ProjectRowsKey, RangedKernels<project_rows::Entry>>,
+    pub(super) block_attn_res_segments:
+        HashMap<ProjectSegmentsKey, RangedKernels<magnitude_kernels::project_segments::Entry>>,
     pub(super) drafter: Option<PreparedDrafter>,
     pub(super) vision: Option<VisionKernels>,
     pub(super) tuned: Vec<TunedEntry>,
@@ -111,6 +119,7 @@ pub(super) struct PreparationInputs<'a> {
     /// has none.
     pub room: Option<&'a dyn super::tuning::TuningRoom>,
     pub selection_limits: crate::ResourceLimits,
+    pub method: crate::PlannedMethod,
     pub graph_demand: GraphInvocationDemand,
 }
 
@@ -201,6 +210,7 @@ impl NativePreparationCache {
             tuning,
             room: _,
             selection_limits,
+            method,
             graph_demand,
         } = inputs;
         let device = &charges.device();
@@ -219,12 +229,24 @@ impl NativePreparationCache {
             epsilon: epsilon(tuning.definition)?,
             recipe_states: ReadoutRecipeStates::default(),
             selection_limits: Some(selection_limits),
+            method: Some(method),
             graph_demand: Some(Rc::new(graph_demand)),
         };
         let invocations = invocation_demand(&walks, device, load, objective)?;
         let demanded = began.elapsed();
         let forming = device.programs_formed();
-        let (glue, target, drafter, vision, tuned, unprepared, readout_choices) = {
+        let (
+            glue,
+            target,
+            attention_rel_bias,
+            block_attn_res_projects,
+            block_attn_res_segments,
+            drafter,
+            vision,
+            tuned,
+            unprepared,
+            readout_choices,
+        ) = {
             let mut preparation = walks.preparation(
                 spec,
                 Tuning::Tuner(Tuner::serve(
@@ -240,6 +262,9 @@ impl NativePreparationCache {
             let Preparation {
                 tuning,
                 target,
+                attention_rel_bias,
+                block_attn_res_projects,
+                block_attn_res_segments,
                 drafter,
                 vision,
                 readout_choices,
@@ -250,6 +275,9 @@ impl NativePreparationCache {
             (
                 glue,
                 target,
+                attention_rel_bias,
+                block_attn_res_projects,
+                block_attn_res_segments,
                 drafter,
                 vision,
                 tuner.conclude(),
@@ -276,6 +304,9 @@ impl NativePreparationCache {
             import,
             glue,
             target,
+            attention_rel_bias,
+            block_attn_res_projects,
+            block_attn_res_segments,
             drafter,
             vision,
             tuned,
@@ -309,6 +340,7 @@ impl NativePreparationCache {
             tuning,
             room,
             selection_limits,
+            method,
             graph_demand,
         } = inputs;
         let device = &charges.device();
@@ -326,6 +358,7 @@ impl NativePreparationCache {
             epsilon: epsilon(tuning.definition)?,
             recipe_states: ReadoutRecipeStates::default(),
             selection_limits: Some(selection_limits),
+            method: Some(method),
             graph_demand: Some(Rc::new(graph_demand)),
         };
         let invocations = invocation_demand(&walks, device, load, objective)?;
@@ -384,9 +417,14 @@ fn invocation_demand(
         limits: walks.limits,
         load,
     };
+    let (_, served) = walks.walk(
+        Specializer::count(device),
+        Tuning::served_ranges(model),
+        None,
+    )?;
     let (_, demand) = walks.walk(
         Specializer::count(device),
-        Tuning::demand(model, device, objective),
+        Tuning::demand(model, device, objective, served.into_served_rows()),
         None,
     )?;
     Ok(demand.into_invocations())
@@ -411,6 +449,7 @@ pub(crate) fn kernel_requests(
         epsilon: epsilon(definition)?,
         recipe_states: ReadoutRecipeStates::default(),
         selection_limits: None,
+        method: None,
         graph_demand: None,
     };
     let (spec, _) = walks.walk(
@@ -526,6 +565,7 @@ struct Walks<'p> {
     epsilon: f32,
     recipe_states: ReadoutRecipeStates,
     selection_limits: Option<crate::ResourceLimits>,
+    method: Option<crate::PlannedMethod>,
     /// None for a listing, which weighs nothing.
     graph_demand: Option<Rc<GraphInvocationDemand>>,
 }
@@ -540,6 +580,7 @@ impl Walks<'_> {
             tuning,
             recipe_states: self.recipe_states.clone(),
             selection_limits: self.selection_limits,
+            method: self.method,
             readout_choices: Vec::new(),
             readout_packed: HashSet::new(),
             epsilon: self.epsilon,
@@ -550,6 +591,9 @@ impl Walks<'_> {
                 magnitude_family_contracts::ResidualForm::BlockAttention { .. }
             ),
             target: TargetKernels::default(),
+            attention_rel_bias: None,
+            block_attn_res_projects: HashMap::new(),
+            block_attn_res_segments: HashMap::new(),
             resident_routes: HashMap::new(),
             resident_selects: HashMap::new(),
             resident_outputs: HashMap::new(),
@@ -563,6 +607,7 @@ impl Walks<'_> {
             }),
             vision: self.plan.vision().map(|_| VisionKernels::default()),
             search: None,
+            served_rows: EVERY_ROW,
         }
     }
 
@@ -669,6 +714,7 @@ struct Preparation<'a> {
     tuning: Tuning<'a>,
     recipe_states: ReadoutRecipeStates,
     selection_limits: Option<crate::ResourceLimits>,
+    method: Option<crate::PlannedMethod>,
     readout_choices: Vec<crate::ReadoutClassChoice>,
     /// Candidate scopes a reader's recipe left packed: no reader of them
     /// may store them as planes.
@@ -680,6 +726,10 @@ struct Preparation<'a> {
     vocabulary: u64,
     block_attn_res: bool,
     target: TargetKernels,
+    attention_rel_bias: Option<NativeKernel<attention_rel_bias::Entry>>,
+    block_attn_res_projects: HashMap<ProjectRowsKey, RangedKernels<project_rows::Entry>>,
+    block_attn_res_segments:
+        HashMap<ProjectSegmentsKey, RangedKernels<magnitude_kernels::project_segments::Entry>>,
     /// The tuning case of each fused binding's resident decode route over
     /// every row it serves, whose ranges a streamed layer's route follows
     /// (`Self::bank_route`).
@@ -704,6 +754,20 @@ struct Preparation<'a> {
     /// The search whose units the walk prepares; none for a walk of every
     /// entry (a load's, a demand walk or a listing).
     search: Option<Search>,
+    /// The reachable row-count range of the graph call site currently being
+    /// prepared, derived from its shape contracts.
+    served_rows: Range<u64>,
+}
+
+/// Reachable row-count ranges of a separate draft's non-injection passes,
+/// derived from `draft_graph_classes` shape contracts.
+#[derive(Clone, Debug)]
+struct DraftServedBounds {
+    block: Range<u64>,
+    outputs: Range<u64>,
+    mask_outputs: Range<u64>,
+    slots: Range<u64>,
+    max_mask_outputs: u64,
 }
 
 /// One search of the units of a load. The vision projections tune by an
@@ -1089,85 +1153,148 @@ impl<'a> Preparation<'a> {
         // and a walk that tunes nothing (the count, the census) must not
         // meet it again at each of them, or its launches per step would be
         // counted once per layer.
+        let shared_head_served = self.shared_head_served_rows();
         let is_block_attn_res = self.block_attn_res;
         let mut mixers = HashSet::new();
         let mut feeds = HashSet::new();
-        for block in target.blocks().iter().chain(head_blocks) {
-            if let Some(calls) = mixer_demand.get(&block.mixer()) {
-                self.tuning.set_invocations(calls.clone(), false);
-            }
-            match Some(block.mixer()).filter(|slot| mixers.insert(*slot)) {
-                Some(MixerProgramSlot::Attention(_)) if is_block_attn_res => {}
-                Some(MixerProgramSlot::Attention(b)) if !self.target.attention.contains_key(&b) => {
-                    if let Some(kernels) = self.attention(b, attention_layers.scopes(b))? {
-                        self.target.attention.insert(b, kernels);
-                    }
+        for (block, block_served) in target
+            .blocks()
+            .iter()
+            .map(|block| (block, EVERY_ROW))
+            .chain(
+                head_blocks
+                    .iter()
+                    .map(|block| (block, shared_head_served.clone())),
+            )
+        {
+            self.with_served_rows(block_served, |this| {
+                if let Some(calls) = mixer_demand.get(&block.mixer()) {
+                    this.tuning.set_invocations(calls.clone(), false);
                 }
-                Some(MixerProgramSlot::Recurrent(b)) if !self.target.recurrent.contains_key(&b) => {
-                    if let Some(kernels) = self.recurrent(b, recurrent_layers.scopes(b))? {
-                        self.target.recurrent.insert(b, kernels);
-                    }
-                }
-                Some(MixerProgramSlot::StateSpace(b))
-                    if !self.target.state_space.contains_key(&b) =>
-                {
-                    if let Some(kernels) = self.state_space(b, state_space_layers.scopes(b))? {
-                        self.target.state_space.insert(b, kernels);
-                    }
-                }
-                Some(MixerProgramSlot::ShortConv(b))
-                    if !self.target.short_conv.contains_key(&b) =>
-                {
-                    if let Some(kernels) = self.short_conv(b, short_conv_layers.scopes(b))? {
-                        self.target.short_conv.insert(b, kernels);
-                    }
-                }
-                Some(
-                    MixerProgramSlot::Attention(_)
-                    | MixerProgramSlot::Recurrent(_)
-                    | MixerProgramSlot::StateSpace(_)
-                    | MixerProgramSlot::ShortConv(_),
-                )
-                | None => {}
-            }
-            if let Some(calls) = block.feed_forward().and_then(|feed| feed_demand.get(&feed)) {
-                self.tuning.set_invocations(calls.clone(), false);
-            }
-            match block.feed_forward().filter(|slot| feeds.insert(*slot)) {
-                Some(FeedForwardProgramSlot::Dense(b)) if !self.target.dense.contains_key(&b) => {
-                    if let Some(kernels) = self.dense(b, dense_layers.scopes(b))? {
-                        self.target.dense.insert(b, kernels);
-                    }
-                }
-                Some(FeedForwardProgramSlot::Routed(b)) if !self.target.routed.contains_key(&b) => {
-                    if let Some(kernels) = self.routed(b, routed_layers.scopes(b))? {
-                        self.target.routed.insert(b, kernels);
-                    }
-                }
-                Some(FeedForwardProgramSlot::GeneralRouted(b))
-                    if !self.target.general_routed.contains_key(&b) =>
-                {
-                    if let Some(kernels) =
-                        self.general_routed(b, general_routed_layers.scopes(b))?
+                match Some(block.mixer()).filter(|slot| mixers.insert(*slot)) {
+                    Some(MixerProgramSlot::Attention(_)) if is_block_attn_res => {}
+                    Some(MixerProgramSlot::Attention(b))
+                        if !this.target.attention.contains_key(&b) =>
                     {
-                        self.target.general_routed.insert(b, kernels);
+                        if let Some(kernels) = this.attention(b, attention_layers.scopes(b))? {
+                            this.target.attention.insert(b, kernels);
+                        }
+                    }
+                    Some(MixerProgramSlot::Recurrent(b))
+                        if !this.target.recurrent.contains_key(&b) =>
+                    {
+                        if let Some(kernels) = this.recurrent(b, recurrent_layers.scopes(b))? {
+                            this.target.recurrent.insert(b, kernels);
+                        }
+                    }
+                    Some(MixerProgramSlot::StateSpace(b))
+                        if !this.target.state_space.contains_key(&b) =>
+                    {
+                        if let Some(kernels) =
+                            this.state_space(b, state_space_layers.scopes(b))?
+                        {
+                            this.target.state_space.insert(b, kernels);
+                        }
+                    }
+                    Some(MixerProgramSlot::ShortConv(b))
+                        if !this.target.short_conv.contains_key(&b) =>
+                    {
+                        if let Some(kernels) = this.short_conv(b, short_conv_layers.scopes(b))? {
+                            this.target.short_conv.insert(b, kernels);
+                        }
+                    }
+                    Some(
+                        MixerProgramSlot::Attention(_)
+                        | MixerProgramSlot::Recurrent(_)
+                        | MixerProgramSlot::StateSpace(_)
+                        | MixerProgramSlot::ShortConv(_),
+                    )
+                    | None => {}
+                }
+                if let Some(calls) = block.feed_forward().and_then(|feed| feed_demand.get(&feed)) {
+                    this.tuning.set_invocations(calls.clone(), false);
+                }
+                match block.feed_forward().filter(|slot| feeds.insert(*slot)) {
+                    Some(FeedForwardProgramSlot::Dense(b))
+                        if !this.target.dense.contains_key(&b) =>
+                    {
+                        if let Some(kernels) = this.dense(b, dense_layers.scopes(b))? {
+                            this.target.dense.insert(b, kernels);
+                        }
+                    }
+                    Some(FeedForwardProgramSlot::Routed(b))
+                        if !this.target.routed.contains_key(&b) =>
+                    {
+                        if let Some(kernels) = this.routed(b, routed_layers.scopes(b))? {
+                            this.target.routed.insert(b, kernels);
+                        }
+                    }
+                    Some(FeedForwardProgramSlot::GeneralRouted(b))
+                        if !this.target.general_routed.contains_key(&b) =>
+                    {
+                        if let Some(kernels) =
+                            this.general_routed(b, general_routed_layers.scopes(b))?
+                        {
+                            this.target.general_routed.insert(b, kernels);
+                        }
+                    }
+                    Some(FeedForwardProgramSlot::Parallel(b))
+                        if !this.target.parallel.contains_key(&b) =>
+                    {
+                        if let Some(kernels) = this.parallel(b, parallel_layers.scopes(b))? {
+                            this.target.parallel.insert(b, kernels);
+                        }
+                    }
+                    Some(
+                        FeedForwardProgramSlot::Dense(_)
+                        | FeedForwardProgramSlot::Routed(_)
+                        | FeedForwardProgramSlot::GeneralRouted(_)
+                        | FeedForwardProgramSlot::Parallel(_),
+                    )
+                    | None => {}
+                }
+                Ok::<_, CatalogFailure>(())
+            })?;
+        }
+        if is_block_attn_res {
+            let mut rel_bias_scopes = Vec::new();
+            let mut rel_bias_activation = None;
+            let mut rel_bias_widths = None;
+            let mut rel_bias_demand = InvocationCounts::default();
+            for (index, block) in target.blocks().iter().enumerate() {
+                if let MixerProgramSlot::Attention(binding) = block.mixer() {
+                    rel_bias_scopes.push(sublayer_scope(index, 0));
+                    rel_bias_activation.get_or_insert(binding.activation);
+                    rel_bias_widths.get_or_insert(binding.shape.widths);
+                    if let Some(demand) = &self.graph_demand {
+                        rel_bias_demand.add(&demand.target);
                     }
                 }
-                Some(FeedForwardProgramSlot::Parallel(b))
-                    if !self.target.parallel.contains_key(&b) =>
-                {
-                    if let Some(kernels) = self.parallel(b, parallel_layers.scopes(b))? {
-                        self.target.parallel.insert(b, kernels);
-                    }
-                }
-                Some(
-                    FeedForwardProgramSlot::Dense(_)
-                    | FeedForwardProgramSlot::Routed(_)
-                    | FeedForwardProgramSlot::GeneralRouted(_)
-                    | FeedForwardProgramSlot::Parallel(_),
-                )
-                | None => {}
             }
+            if let Some(activation) = rel_bias_activation {
+                let window = history_window(&self.tuning.model(), &rel_bias_scopes).map_err(
+                    |outcome| CatalogFailure::Preparation {
+                        entry: "attention_rel_bias",
+                        bindings: format!("A={}", activation.name()),
+                        outcome,
+                    },
+                )?;
+                self.tuning.set_invocations(rel_bias_demand, false);
+                if let Some(kernel) = self.spec.tuned(
+                    &mut self.tuning,
+                    &AttentionRelBiasTuning {
+                        activation,
+                        scopes: rel_bias_scopes,
+                        window,
+                        kv_heads: rel_bias_widths.map_or(1, |w| w.kv_heads),
+                        group: rel_bias_widths.map_or(1, |w| w.group),
+                        head_dim: rel_bias_widths.map_or(128, |w| w.width),
+                    },
+                )? {
+                    self.attention_rel_bias = Some(kernel);
+                }
+            }
+            self.block_attn_res_projections()?;
         }
         if let Some(demand) = &self.graph_demand {
             self.tuning.set_invocations(demand.target.clone(), true);
@@ -1341,14 +1468,14 @@ impl<'a> Preparation<'a> {
                 )?
                 .map(Some),
         };
-        let fusion = self.projection(ProjectRowsTuning {
-            weight: taps.fusion,
+        let fusion = self.projection(ProjectRowsTuning::single(
+            taps.fusion,
             activation,
-            kind: WeightKind::DraftFusion,
-            groups: 1,
-            output: Element::f32(),
-            scopes: vec![WeightScope::Draft],
-        })?;
+            WeightKind::DraftFusion,
+            1,
+            Element::f32(),
+            vec![WeightScope::Draft],
+        ))?;
         let features = fixed!(
             self.spec,
             feature_rows,
@@ -1460,12 +1587,13 @@ impl<'a> Preparation<'a> {
                 outcome,
             }
         })?;
+        let epsilon = self.epsilon;
         let mix = || AttentionMix {
             codec: binding.history,
             activation,
             shape: shape.unit(),
             scopes: scopes.clone(),
-            epsilon: self.epsilon,
+            epsilon,
             listing: PrefillListing::Every,
             window,
             selection: binding.selection,
@@ -1530,8 +1658,7 @@ impl<'a> Preparation<'a> {
                 // Ranged across decode rows (`1..2` vs `2..VERIFY_ROWS+1`) so
                 // multi-row verify selects `attention_decode_k8v4_partial_multi`
                 // without affecting `M = 1` decode.
-                let decode = self.spec.tuned_ranges(
-                    &mut self.tuning,
+                let decode = self.served_projection(
                     DECODE_SERVED,
                     AttentionDecodeK8V4Tuning(mix()),
                 )?;
@@ -1624,14 +1751,14 @@ impl<'a> Preparation<'a> {
         let grouped = match binding.grouped {
             None => Some(None),
             Some(grouped) => self
-                .projection(ProjectRowsTuning {
-                    weight: grouped.element,
+                .projection(ProjectRowsTuning::single(
+                    grouped.element,
                     activation,
-                    kind: WeightKind::AttentionOutputGrouped,
-                    groups: grouped.shape.groups,
-                    output: activation,
-                    scopes: scopes.clone(),
-                })?
+                    WeightKind::AttentionOutputGrouped,
+                    grouped.shape.groups,
+                    activation,
+                    scopes.clone(),
+                ))?
                 .map(Some),
         };
         // An absorbed query's per-head products publish the activation
@@ -1639,14 +1766,14 @@ impl<'a> Preparation<'a> {
         let absorbed = match binding.absorbed() {
             None => Some(None),
             Some(absorbed) => self
-                .projection(ProjectRowsTuning {
-                    weight: absorbed.element,
+                .projection(ProjectRowsTuning::single(
+                    absorbed.element,
                     activation,
-                    kind: WeightKind::QueryKeys,
-                    groups: absorbed.shape.heads,
-                    output: activation,
-                    scopes: scopes.clone(),
-                })?
+                    WeightKind::QueryKeys,
+                    absorbed.shape.heads,
+                    activation,
+                    scopes.clone(),
+                ))?
                 .map(Some),
         };
         let output = match binding.tail {
@@ -2183,14 +2310,14 @@ impl<'a> Preparation<'a> {
             epsilon: self.epsilon,
         })?;
         let mut up = |weight, kind| {
-            self.projection(ProjectRowsTuning {
+            self.projection(ProjectRowsTuning::single(
                 weight,
-                activation: b.activation,
+                b.activation,
                 kind,
-                groups: 1,
-                output: b.activation,
-                scopes: shape.scopes.clone(),
-            })
+                1,
+                b.activation,
+                shape.scopes.clone(),
+            ))
         };
         let gate_up = up(gate_up, WeightKind::RecurrentGateUp)?;
         let alpha_up = up(alpha_up, WeightKind::RecurrentAlphaUp)?;
@@ -2293,16 +2420,18 @@ impl<'a> Preparation<'a> {
         binding: crate::NGramBinding,
         scopes: Vec<WeightScope>,
     ) -> Result<Option<NGramKernels>, CatalogFailure> {
-        let projection = |kind| ProjectRowsTuning {
-            weight: match kind {
-                WeightKind::NGramKey => binding.key,
-                _ => binding.value,
-            },
-            activation: binding.activation,
-            kind,
-            groups: 1,
-            output: Element::f32(),
-            scopes: scopes.clone(),
+        let projection = |kind| {
+            ProjectRowsTuning::single(
+                match kind {
+                    WeightKind::NGramKey => binding.key,
+                    _ => binding.value,
+                },
+                binding.activation,
+                kind,
+                1,
+                Element::f32(),
+                scopes.clone(),
+            )
         };
         let key = self.projection(projection(WeightKind::NGramKey))?;
         let value = self.projection(projection(WeightKind::NGramValue))?;
@@ -2449,14 +2578,14 @@ impl<'a> Preparation<'a> {
         &mut self,
         binding: crate::PerLayerEntryBinding,
     ) -> Result<Option<PerLayerEntryKernels>, CatalogFailure> {
-        let project = self.projection(ProjectRowsTuning {
-            weight: binding.projection,
-            activation: binding.activation,
-            kind: WeightKind::PerLayerModelProjection,
-            groups: 1,
-            output: Element::f32(),
-            scopes: vec![WeightScope::Target],
-        })?;
+        let project = self.projection(ProjectRowsTuning::single(
+            binding.projection,
+            binding.activation,
+            WeightKind::PerLayerModelProjection,
+            1,
+            Element::f32(),
+            vec![WeightScope::Target],
+        ))?;
         let spec = &mut self.spec;
         let activation = binding
             .activation
@@ -2556,14 +2685,14 @@ impl<'a> Preparation<'a> {
             scopes: dense_scopes.clone(),
             epsilon: self.epsilon,
         })?;
-        let down = self.projection(ProjectRowsTuning {
-            weight: dense.down,
-            activation: dense.activation,
-            kind: WeightKind::DenseDown,
-            groups: 1,
-            output: Element::f32(),
-            scopes: dense_scopes,
-        })?;
+        let down = self.projection(ProjectRowsTuning::single(
+            dense.down,
+            dense.activation,
+            WeightKind::DenseDown,
+            1,
+            Element::f32(),
+            dense_scopes,
+        ))?;
         let routed = self.general_routed(binding.routed, routed_scopes)?;
         let tail = fixed!(
             self.spec,
@@ -2582,6 +2711,140 @@ impl<'a> Preparation<'a> {
         })
     }
 
+    /// Execute `f` with `self.served_rows` set to `served`, restoring the
+    /// prior range afterwards.
+    fn with_served_rows<R>(&mut self, served: Range<u64>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let previous = std::mem::replace(&mut self.served_rows, served);
+        let result = f(self);
+        self.served_rows = previous;
+        result
+    }
+
+    /// Reachable row-count range of a shared draft head reading target
+    /// history (`shared_head_graph_classes`): every pass runs one row per
+    /// active drafting slot.
+    fn shared_head_served_rows(&self) -> Range<u64> {
+        let Some(limits) = self.selection_limits else {
+            return EVERY_ROW;
+        };
+        let slot_bound = limits
+            .max_launch_slots
+            .min(limits.max_launch_rows)
+            .min(limits.max_drafting_slots);
+        let max_slots = magnitude_batching::row_classes(slot_bound)
+            .last()
+            .copied()
+            .unwrap_or(0) as u64;
+        if max_slots == 0 {
+            EVERY_ROW
+        } else {
+            1..(max_slots + 1)
+        }
+    }
+
+    /// Reachable row-count ranges of a causal draft head's drafting and
+    /// readout passes (`head_graph_classes`). Priming/causal-only passes
+    /// still run up to `max_launch_rows` (`EVERY_ROW`).
+    fn head_served_bounds(&self, head_plan: &HeadProgramPlan) -> Option<(Range<u64>, Range<u64>)> {
+        let limits = self.selection_limits?;
+        let row_classes = magnitude_batching::row_classes(limits.max_launch_rows);
+        let max_rows = (*row_classes.last()?) as u64;
+        let slot_bound = limits.max_launch_slots.min(limits.max_launch_rows);
+        let slot_classes = magnitude_batching::row_classes(slot_bound);
+        let method = self.method?;
+        let model = self.tuning.model();
+        let proposals = method.draft_rows();
+        let fronts = model.load.chains_front();
+        let draft_row_bound = if head_plan.has_bank() {
+            max_rows.min(magnitude_kernels::constants::VERIFY_ROWS)
+        } else {
+            max_rows
+        };
+        let front_max = if fronts {
+            row_classes
+                .iter()
+                .map(|&rows| rows as u64)
+                .filter(|&rows| rows <= magnitude_kernels::constants::VERIFY_ROWS)
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut max_draft_slots = 0u64;
+        let mut max_draft_rows = front_max;
+        for slots in slot_classes
+            .iter()
+            .map(|&slots| slots as u64)
+            .filter(|&slots| slots <= (limits.max_drafting_slots as u64).min(draft_row_bound))
+        {
+            max_draft_slots = max_draft_slots.max(slots);
+            let raw = (slots as usize)
+                .saturating_mul(proposals + 1)
+                .min(draft_row_bound as usize);
+            if let Some(entry_bound) = magnitude_batching::row_class(raw) {
+                if let Some(entry_max) = row_classes
+                    .iter()
+                    .map(|&rows| rows as u64)
+                    .filter(|&rows| rows >= slots && rows <= entry_bound as u64)
+                    .max()
+                {
+                    max_draft_rows = max_draft_rows.max(entry_max);
+                }
+            }
+        }
+        if max_draft_rows == 0 {
+            return None;
+        }
+        let max_readout_rows = max_draft_slots.max(front_max).max(1);
+        Some((1..(max_draft_rows + 1), 1..(max_readout_rows + 1)))
+    }
+
+    /// Reachable row-count ranges of a separate draft's block, readout,
+    /// selector, markov, and corrector passes (`draft_graph_classes`).
+    /// Context injection runs at `entry_rows` up to `max_launch_rows`
+    /// (`EVERY_ROW`).
+    fn draft_served_bounds(&self, draft_plan: &DraftProgramPlan) -> Option<DraftServedBounds> {
+        let limits = self.selection_limits?;
+        let model = self.tuning.model();
+        let draft = model.definition.draft.as_ref()?;
+        let row_classes = magnitude_batching::row_classes(limits.max_launch_rows);
+        let max_rows = (*row_classes.last()?) as u64;
+        let block_row_bound = if draft_plan.has_bank() {
+            max_rows.min(magnitude_kernels::constants::VERIFY_ROWS)
+        } else {
+            max_rows
+        };
+        let slot_classes = magnitude_batching::row_classes(limits.max_drafting_slots);
+        let generated = self.method?.block_widths();
+        let mut max_block_rows = 0u64;
+        let mut max_output_rows = 0u64;
+        let mut max_mask_outputs = 0u64;
+        let mut max_slots = 0u64;
+        for &g in &generated {
+            let block = draft.block_rows(g as u64);
+            let mask_rows = block.saturating_sub(1);
+            for &slots in &slot_classes {
+                let slots = slots as u64;
+                if slots * block <= block_row_bound {
+                    max_slots = max_slots.max(slots);
+                    max_block_rows = max_block_rows.max(slots * block);
+                    max_output_rows = max_output_rows.max(slots * (g as u64));
+                    max_mask_outputs = max_mask_outputs.max(slots * mask_rows);
+                }
+            }
+        }
+        if max_block_rows == 0 {
+            return None;
+        }
+        Some(DraftServedBounds {
+            block: 1..(max_block_rows + 1),
+            outputs: 1..(max_output_rows.max(1) + 1),
+            mask_outputs: 1..(max_mask_outputs.max(1) + 1),
+            slots: 1..(max_slots.max(1) + 1),
+            max_mask_outputs,
+        })
+    }
+
     /// A projecting entry's kernels: `case` tuned at each range of its rows
     /// ([`Specializer::tuned_ranges`]), each range its own unit, which a
     /// graph node binds by its rows.
@@ -2594,12 +2857,14 @@ impl<'a> Preparation<'a> {
 
     /// [`Self::projection`] of an entry whose launches take the rows of
     /// `served` alone (a routed form's decode or grouped rows): its
-    /// partition's ranges of them.
+    /// partition's ranges of them, intersected with the active graph call
+    /// site's reachable row range (`self.served_rows`).
     fn served_projection<T: EntryTuning>(
         &mut self,
         served: Range<u64>,
         case: T,
     ) -> Result<Option<RangedKernels<T::Entry>>, CatalogFailure> {
+        let served = narrow_served(served, self.served_rows.clone());
         self.spec.tuned_ranges(&mut self.tuning, served, case)
     }
 
@@ -2642,8 +2907,577 @@ impl<'a> Preparation<'a> {
         case: T,
         prerequisite: P,
     ) -> Result<Option<RangedKernels<T::Entry>>, CatalogFailure> {
+        let served = narrow_served(served, self.served_rows.clone());
         self.spec
             .tuned_ranges_following(&mut self.tuning, served, case, prerequisite)
+    }
+
+    /// Tune and prepare every `project_rows` and `project_segments` kernel
+    /// executed by `PreparedBlockAttnRes` (target `ResidualForm::BlockAttention`
+    /// decoders) as `RangedKernels` over `EVERY_ROW`, weighted by their live
+    /// per-step invocation counts.
+    fn block_attn_res_projections(&mut self) -> Result<(), CatalogFailure> {
+        use magnitude_family_contracts::{
+            AttentionGate, AttentionSinks, BlockAttentionStream, CrossPassInput, InputNorm,
+            MessageControllerPart, Operator, WeightRole,
+        };
+
+        #[derive(Clone, Copy)]
+        struct Meta {
+            element: Element,
+            n: u64,
+            k: u64,
+            scale_extent: u64,
+            bound_extent: u64,
+        }
+
+        struct RowJob {
+            key: ProjectRowsKey,
+            callers: Vec<ProjectRowsCaller>,
+            calls: usize,
+            served: Range<u64>,
+        }
+
+        struct SegJob {
+            key: ProjectSegmentsKey,
+            callers: Vec<ProjectSegmentsCaller>,
+            calls: usize,
+        }
+
+        let output_served = DECODE_SERVED;
+
+        let (row_jobs, seg_jobs) = {
+            let model = self.tuning.model();
+            let decoder = &model.definition.decoder;
+            let load = model.load;
+            let activation =
+                Element::dense(crate::planning::activation_dtype(decoder.activation_dtype));
+
+            let weight_meta = |role: WeightRole| -> Option<Meta> {
+                let wp = load.weight_by_role(role)?;
+                let [n, k] = match wp.shape.as_slice() {
+                    [rows, cols] if *rows > 0 && *cols > 0 => [*rows, *cols],
+                    _ => return None,
+                };
+                Some(Meta {
+                    element: wp.resident,
+                    n,
+                    k,
+                    scale_extent: wp.scale_extent(),
+                    bound_extent: wp.bound,
+                })
+            };
+
+            let mut row_jobs: Vec<RowJob> = Vec::new();
+            let mut row_index: HashMap<ProjectRowsKey, usize> = HashMap::new();
+            let mut record_row = |a: Element,
+                                  w: Meta,
+                                  y: Element,
+                                  g: u64,
+                                  kinds: &[WeightKind],
+                                  scope: WeightScope,
+                                  calls: usize| {
+                let stacked = kinds.len() > 1;
+                let key = ProjectRowsKey {
+                    activation: a,
+                    weight: w.element,
+                    output: y,
+                    groups: g,
+                    k: w.k,
+                    n: w.n,
+                    scale_extent: if stacked { 0 } else { w.scale_extent },
+                    bound_extent: if stacked { 0 } else { w.bound_extent },
+                };
+                if let Some(&idx) = row_index.get(&key) {
+                    let job = &mut row_jobs[idx];
+                    if let Some(caller) = job.callers.iter_mut().find(|c| c.kinds == kinds) {
+                        if !caller.scopes.contains(&scope) {
+                            caller.scopes.push(scope);
+                        }
+                    } else {
+                        job.callers.push(ProjectRowsCaller {
+                            kinds: kinds.to_vec(),
+                            scopes: vec![scope],
+                        });
+                    }
+                    job.calls += calls;
+                    let caller_served = if kinds == [WeightKind::Output] {
+                        output_served.clone()
+                    } else {
+                        EVERY_ROW
+                    };
+                    job.served = super::tuning::ranged::union_range(job.served.clone(), caller_served);
+                } else {
+                    let idx = row_jobs.len();
+                    row_index.insert(key, idx);
+                    let caller_served = if kinds == [WeightKind::Output] {
+                        output_served.clone()
+                    } else {
+                        EVERY_ROW
+                    };
+                    row_jobs.push(RowJob {
+                        key,
+                        callers: vec![ProjectRowsCaller {
+                            kinds: kinds.to_vec(),
+                            scopes: vec![scope],
+                        }],
+                        calls,
+                        served: caller_served,
+                    });
+                }
+            };
+
+            let mut seg_jobs: Vec<SegJob> = Vec::new();
+            let mut seg_index: HashMap<ProjectSegmentsKey, usize> = HashMap::new();
+            let mut record_seg = |a: Element,
+                                  segs: &[(WeightKind, Meta)],
+                                  y: Element,
+                                  scope: WeightScope,
+                                  calls: usize| {
+                if segs.len() < 2 || segs.len() > 4 {
+                    return;
+                }
+                let k_dim = segs[0].1.k;
+                if !segs.iter().all(|(_, w)| w.k == k_dim && w.n > 0) {
+                    return;
+                }
+                let pad_elem = segs[0].1.element;
+                let mut slot = [(pad_elem, 0u64, 0u64, 0u64); 4];
+                let mut kinds = [None; 4];
+                for (i, (kind, w)) in segs.iter().enumerate() {
+                    slot[i] = (w.element, w.n, w.scale_extent, w.bound_extent);
+                    kinds[i] = Some(*kind);
+                }
+                let key = ProjectSegmentsKey {
+                    activation: a,
+                    output: y,
+                    k: k_dim,
+                    segments: slot,
+                };
+                if let Some(&idx) = seg_index.get(&key) {
+                    let job = &mut seg_jobs[idx];
+                    if let Some(caller) = job.callers.iter_mut().find(|c| c.kinds == kinds) {
+                        if !caller.scopes.contains(&scope) {
+                            caller.scopes.push(scope);
+                        }
+                    } else {
+                        job.callers.push(ProjectSegmentsCaller {
+                            kinds,
+                            scopes: vec![scope],
+                        });
+                    }
+                    job.calls += calls;
+                } else {
+                    let idx = seg_jobs.len();
+                    seg_index.insert(key, idx);
+                    seg_jobs.push(SegJob {
+                        key,
+                        callers: vec![ProjectSegmentsCaller {
+                            kinds,
+                            scopes: vec![scope],
+                        }],
+                        calls,
+                    });
+                }
+            };
+
+            if let Some(out_meta) = weight_meta(WeightRole {
+                scope: WeightScope::Target,
+                kind: WeightKind::Output,
+            }) {
+                // Live graphed serving runs `readout_head_rows` for the target
+                // LM head; `PreparedBlockAttnRes::projects[Output]` is only
+                // reached by ungraphed fallback/test calls, so give it zero
+                // live demand instead of burning tuning budget on N=vocab.
+                record_row(
+                    activation,
+                    out_meta,
+                    Element::f32(),
+                    1,
+                    &[WeightKind::Output],
+                    WeightScope::Target,
+                    0,
+                );
+            }
+
+            for (b_idx, block) in decoder.blocks.iter().enumerate() {
+                for (s_idx, sublayer) in block.sublayers.iter().enumerate() {
+                    let scope = sublayer_scope(b_idx, s_idx as u32);
+                    if let InputNorm::BlockAttention(input) = &sublayer.input {
+                        let streams: &[BlockAttentionStream] = match &input.cross_pass {
+                            CrossPassInput::None => &[],
+                            CrossPassInput::Single(_) => &[BlockAttentionStream::Shared],
+                            CrossPassInput::SplitQkv { .. } => &[
+                                BlockAttentionStream::Query,
+                                BlockAttentionStream::Key,
+                                BlockAttentionStream::Value,
+                            ],
+                        };
+                        let mut split_metas: Vec<(BlockAttentionStream, Meta, Meta, Meta)> =
+                            Vec::with_capacity(streams.len());
+                        for &stream in streams {
+                            let down_kind = WeightKind::MessageController {
+                                stream,
+                                part: MessageControllerPart::Down,
+                            };
+                            let gain_kind = WeightKind::MessageController {
+                                stream,
+                                part: MessageControllerPart::Gain,
+                            };
+                            let forget_kind = WeightKind::MessageController {
+                                stream,
+                                part: MessageControllerPart::Forget,
+                            };
+                            if let (Some(down_w), Some(gain_w), Some(forget_w)) = (
+                                weight_meta(WeightRole { scope, kind: down_kind }),
+                                weight_meta(WeightRole { scope, kind: gain_kind }),
+                                weight_meta(WeightRole { scope, kind: forget_kind }),
+                            ) {
+                                split_metas.push((stream, down_w, gain_w, forget_w));
+                            }
+                        }
+                        let down_g3 = split_metas.len() == 3 && {
+                            let d0 = split_metas[0].1;
+                            d0.element.logical_group().is_none()
+                                && d0.scale_extent == 0
+                                && d0.bound_extent == 0
+                                && split_metas.iter().all(|(_, d, _, _)| {
+                                    d.element == d0.element
+                                        && d.k == d0.k
+                                        && d.n == d0.n
+                                        && d.scale_extent == 0
+                                        && d.bound_extent == 0
+                                })
+                        };
+                        let gf_g3 = split_metas.len() == 3 && {
+                            let g0 = split_metas[0].2;
+                            g0.element.logical_group().is_none()
+                                && g0.scale_extent == 0
+                                && g0.bound_extent == 0
+                                && split_metas.iter().all(|(_, _, g, f)| {
+                                    g.element == g0.element
+                                        && g.k == g0.k
+                                        && g.n == g0.n
+                                        && g.scale_extent == 0
+                                        && g.bound_extent == 0
+                                        && f.element == g0.element
+                                        && f.k == g0.k
+                                        && f.n == g0.n
+                                        && f.scale_extent == 0
+                                        && f.bound_extent == 0
+                                })
+                        };
+                        let grouped_fast = down_g3 && gf_g3;
+                        if down_g3 {
+                            let d0 = split_metas[0].1;
+                            let down_kinds = [
+                                WeightKind::MessageController {
+                                    stream: split_metas[0].0,
+                                    part: MessageControllerPart::Down,
+                                },
+                                WeightKind::MessageController {
+                                    stream: split_metas[1].0,
+                                    part: MessageControllerPart::Down,
+                                },
+                                WeightKind::MessageController {
+                                    stream: split_metas[2].0,
+                                    part: MessageControllerPart::Down,
+                                },
+                            ];
+                            record_row(
+                                activation,
+                                d0,
+                                activation,
+                                3,
+                                &down_kinds,
+                                scope,
+                                usize::from(grouped_fast),
+                            );
+                        }
+                        if gf_g3 {
+                            let g0 = split_metas[0].2;
+                            let gf_meta = Meta { n: g0.n * 2, ..g0 };
+                            let gf_kinds = [
+                                WeightKind::MessageController {
+                                    stream: split_metas[0].0,
+                                    part: MessageControllerPart::Gain,
+                                },
+                                WeightKind::MessageController {
+                                    stream: split_metas[0].0,
+                                    part: MessageControllerPart::Forget,
+                                },
+                                WeightKind::MessageController {
+                                    stream: split_metas[1].0,
+                                    part: MessageControllerPart::Gain,
+                                },
+                                WeightKind::MessageController {
+                                    stream: split_metas[1].0,
+                                    part: MessageControllerPart::Forget,
+                                },
+                                WeightKind::MessageController {
+                                    stream: split_metas[2].0,
+                                    part: MessageControllerPart::Gain,
+                                },
+                                WeightKind::MessageController {
+                                    stream: split_metas[2].0,
+                                    part: MessageControllerPart::Forget,
+                                },
+                            ];
+                            record_row(
+                                activation,
+                                gf_meta,
+                                Element::f32(),
+                                3,
+                                &gf_kinds,
+                                scope,
+                                usize::from(grouped_fast),
+                            );
+                        }
+                        let single_calls = usize::from(!grouped_fast);
+                        for &(stream, down_w, gain_w, forget_w) in &split_metas {
+                            let down_kind = WeightKind::MessageController {
+                                stream,
+                                part: MessageControllerPart::Down,
+                            };
+                            let gain_kind = WeightKind::MessageController {
+                                stream,
+                                part: MessageControllerPart::Gain,
+                            };
+                            let forget_kind = WeightKind::MessageController {
+                                stream,
+                                part: MessageControllerPart::Forget,
+                            };
+                            record_row(
+                                activation,
+                                down_w,
+                                activation,
+                                1,
+                                &[down_kind],
+                                scope,
+                                single_calls,
+                            );
+                            record_row(
+                                activation,
+                                gain_w,
+                                Element::f32(),
+                                1,
+                                &[gain_kind],
+                                scope,
+                                0,
+                            );
+                            record_row(
+                                activation,
+                                forget_w,
+                                Element::f32(),
+                                1,
+                                &[forget_kind],
+                                scope,
+                                0,
+                            );
+                            record_seg(
+                                activation,
+                                &[(gain_kind, gain_w), (forget_kind, forget_w)],
+                                Element::f32(),
+                                scope,
+                                single_calls,
+                            );
+                        }
+                    }
+
+                    if let Operator::Attention(attn) = &sublayer.op {
+                        let wq = weight_meta(WeightRole { scope, kind: WeightKind::Query });
+                        let wk = weight_meta(WeightRole { scope, kind: WeightKind::Key });
+                        let wv = weight_meta(WeightRole { scope, kind: WeightKind::Value });
+                        let wg = weight_meta(WeightRole { scope, kind: WeightKind::AttentionGate });
+                        let wr = weight_meta(WeightRole { scope, kind: WeightKind::RelativeQuery });
+                        let wo =
+                            weight_meta(WeightRole { scope, kind: WeightKind::AttentionOutput });
+
+                        let split_streams = matches!(
+                            &sublayer.input,
+                            InputNorm::BlockAttention(i)
+                                if matches!(i.cross_pass, CrossPassInput::SplitQkv { .. })
+                        );
+                        let fused_qgr = matches!(attn.gate, AttentionGate::Separate { .. })
+                            && attn.relative_bias.is_some()
+                            && wq.is_some()
+                            && wg.is_some()
+                            && wr.is_some();
+                        let fused_kv = !split_streams && wk.is_some() && wv.is_some();
+
+                        if let Some(w) = wq {
+                            record_row(
+                                activation,
+                                w,
+                                activation,
+                                1,
+                                &[WeightKind::Query],
+                                scope,
+                                usize::from(!fused_qgr),
+                            );
+                        }
+                        if let Some(w) = wk {
+                            record_row(
+                                activation,
+                                w,
+                                activation,
+                                1,
+                                &[WeightKind::Key],
+                                scope,
+                                usize::from(!fused_kv),
+                            );
+                        }
+                        if let Some(w) = wv {
+                            record_row(
+                                activation,
+                                w,
+                                activation,
+                                1,
+                                &[WeightKind::Value],
+                                scope,
+                                usize::from(!fused_kv),
+                            );
+                        }
+                        if let Some(w) = wg {
+                            record_row(
+                                activation,
+                                w,
+                                activation,
+                                1,
+                                &[WeightKind::AttentionGate],
+                                scope,
+                                usize::from(!fused_qgr),
+                            );
+                        }
+                        if let Some(w) = wr {
+                            record_row(
+                                activation,
+                                w,
+                                activation,
+                                1,
+                                &[WeightKind::RelativeQuery],
+                                scope,
+                                usize::from(!fused_qgr),
+                            );
+                        }
+                        if let Some(w) = wo {
+                            let out_elem = if sublayer.post_conv.is_some() {
+                                activation
+                            } else {
+                                Element::f32()
+                            };
+                            record_row(
+                                activation,
+                                w,
+                                out_elem,
+                                1,
+                                &[WeightKind::AttentionOutput],
+                                scope,
+                                1,
+                            );
+                        }
+                        if let (Some(wq), Some(wg), Some(wr)) = (wq, wg, wr) {
+                            record_seg(
+                                activation,
+                                &[
+                                    (WeightKind::Query, wq),
+                                    (WeightKind::AttentionGate, wg),
+                                    (WeightKind::RelativeQuery, wr),
+                                ],
+                                activation,
+                                scope,
+                                usize::from(fused_qgr),
+                            );
+                        }
+                        if let (Some(wk), Some(wv)) = (wk, wv) {
+                            record_seg(
+                                activation,
+                                &[(WeightKind::Key, wk), (WeightKind::Value, wv)],
+                                activation,
+                                scope,
+                                usize::from(fused_kv),
+                            );
+                        }
+                        if matches!(attn.sinks, AttentionSinks::Dynamic(_)) {
+                            if let Some(w) =
+                                weight_meta(WeightRole { scope, kind: WeightKind::AttentionSinks })
+                            {
+                                record_row(
+                                    activation,
+                                    w,
+                                    Element::f32(),
+                                    1,
+                                    &[WeightKind::AttentionSinks],
+                                    scope,
+                                    1,
+                                );
+                            }
+                        }
+                        for kind in [
+                            WeightKind::KeyShortConvDynamic,
+                            WeightKind::ValueShortConvDynamic,
+                        ] {
+                            if let Some(w) = weight_meta(WeightRole { scope, kind }) {
+                                record_row(
+                                    activation,
+                                    w,
+                                    Element::f32(),
+                                    1,
+                                    &[kind],
+                                    scope,
+                                    1,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            (row_jobs, seg_jobs)
+        };
+
+        for job in row_jobs {
+            if let Some(demand) = &self.graph_demand {
+                let counts = if job.calls == 0 {
+                    InvocationCounts::default()
+                } else {
+                    demand.target.scaled(job.calls)
+                };
+                self.tuning.set_invocations(counts, false);
+            }
+            if let Some(ranged) = self.served_projection(
+                job.served,
+                ProjectRowsTuning {
+                    weight: job.key.weight,
+                    activation: job.key.activation,
+                    groups: job.key.groups,
+                    output: job.key.output,
+                    callers: job.callers,
+                },
+            )? {
+                self.block_attn_res_projects.insert(job.key, ranged);
+            }
+        }
+
+        for job in seg_jobs {
+            if let Some(demand) = &self.graph_demand {
+                let counts = if job.calls == 0 {
+                    InvocationCounts::default()
+                } else {
+                    demand.target.scaled(job.calls)
+                };
+                self.tuning.set_invocations(counts, false);
+            }
+            if let Some(ranged) = self.projection(ProjectSegmentsTuning {
+                weights: job.key.segments.map(|s| s.0),
+                activation: job.key.activation,
+                output: job.key.output,
+                callers: job.callers,
+            })? {
+                self.block_attn_res_segments.insert(job.key, ranged);
+            }
+        }
+
+        Ok(())
     }
 
     /// A post-norm tail: the output projection `kind` into F32 rows, then the
@@ -2656,14 +3490,14 @@ impl<'a> Preparation<'a> {
         norm: Element,
         scopes: Vec<WeightScope>,
     ) -> Result<Option<PostNormKernels>, CatalogFailure> {
-        let project = self.projection(ProjectRowsTuning {
+        let project = self.projection(ProjectRowsTuning::single(
             weight,
             activation,
             kind,
-            groups: 1,
-            output: Element::f32(),
+            1,
+            Element::f32(),
             scopes,
-        })?;
+        ))?;
         let residual = fixed!(
             self.spec,
             post_norm_residual,
@@ -2800,14 +3634,14 @@ impl<'a> Preparation<'a> {
         };
         let latent = match binding.latent {
             Some((down, up)) => {
-                let project = self.projection(ProjectRowsTuning {
-                    weight: down,
+                let project = self.projection(ProjectRowsTuning::single(
+                    down,
                     activation,
-                    kind: WeightKind::LatentDown,
-                    groups: 1,
-                    output: activation,
-                    scopes: scopes.clone(),
-                })?;
+                    WeightKind::LatentDown,
+                    1,
+                    activation,
+                    scopes.clone(),
+                ))?;
                 let output = self.projection(DenseOutputTuning {
                     down: up,
                     activation,
@@ -3350,6 +4184,9 @@ impl<'a> Preparation<'a> {
                     .map(|(index, binding)| (*binding, scope(index))),
             )
         };
+        let (head_draft_served, head_readout_served) = self
+            .head_served_bounds(head_plan)
+            .unwrap_or((EVERY_ROW, EVERY_ROW));
         let layers = scoped(head_scope);
         let attention_layers = scoped(|index| head_sublayer_scope(index, 0));
         let feed_forward_layers = scoped(|index| head_sublayer_scope(index, 1));
@@ -3413,7 +4250,9 @@ impl<'a> Preparation<'a> {
                 self.tuning.set_invocations(demand.head.clone(), true);
             }
             // The draft head's history is always dense (its binding says so).
-            let attention = self.attention(b.attention, attention_layers.scopes(b))?;
+            let attention = self.with_served_rows(head_draft_served.clone(), |this| {
+                this.attention(b.attention, attention_layers.scopes(b))
+            })?;
             if let Some(demand) = &self.graph_demand {
                 self.tuning
                     .set_invocations(demand.head_prefix.clone(), true);
@@ -3426,29 +4265,31 @@ impl<'a> Preparation<'a> {
             if let Some(demand) = &self.graph_demand {
                 self.tuning.set_invocations(demand.head.clone(), true);
             }
-            let feed_forward = match b.feed_forward {
-                FeedForwardProgramSlot::Dense(binding) => self
-                    .dense(binding, feed_forward_layers.scopes(b))?
-                    .map(AttestedFeedForward::Dense),
-                FeedForwardProgramSlot::Routed(binding) => self
-                    .routed(binding, feed_forward_layers.scopes(b))?
-                    .map(AttestedFeedForward::Routed),
-                FeedForwardProgramSlot::GeneralRouted(binding) => self
-                    .general_routed(binding, feed_forward_layers.scopes(b))?
-                    .map(AttestedFeedForward::GeneralRouted),
-                // `operators::admit` refuses a draft head's parallel form.
-                FeedForwardProgramSlot::Parallel(_) => {
-                    return Err(CatalogFailure::Preparation {
+            let feed_forward = self.with_served_rows(head_draft_served.clone(), |this| {
+                match b.feed_forward {
+                    FeedForwardProgramSlot::Dense(binding) => this
+                        .dense(binding, feed_forward_layers.scopes(b))
+                        .map(|kernels| kernels.map(AttestedFeedForward::Dense)),
+                    FeedForwardProgramSlot::Routed(binding) => this
+                        .routed(binding, feed_forward_layers.scopes(b))
+                        .map(|kernels| kernels.map(AttestedFeedForward::Routed)),
+                    FeedForwardProgramSlot::GeneralRouted(binding) => this
+                        .general_routed(binding, feed_forward_layers.scopes(b))
+                        .map(|kernels| kernels.map(AttestedFeedForward::GeneralRouted)),
+                    // `operators::admit` refuses a draft head's parallel form.
+                    FeedForwardProgramSlot::Parallel(_) => Err(CatalogFailure::Preparation {
                         entry: "routed_select",
                         bindings: format!("{b:?}"),
                         outcome: "draft heads run no parallel feed-forward form".into(),
-                    });
+                    }),
                 }
-            };
+            })?;
             let bank = match head_plan.bank(head_index) {
                 Some((slot, bank)) if !self.head_kernels().banks.contains_key(&(slot, bank)) => {
-                    self.bank(slot, bank, &feed_forward_layers.scopes(b))?
-                        .map(|kernels| ((slot, bank), kernels))
+                    self.with_served_rows(head_draft_served.clone(), |this| {
+                        this.bank(slot, bank, &feed_forward_layers.scopes(b))
+                    })?
+                    .map(|kernels| ((slot, bank), kernels))
                 }
                 _ => None,
             };
@@ -3465,20 +4306,23 @@ impl<'a> Preparation<'a> {
             let features =
                 self.features_at(&bindings, b.output_norm, b.activation, self.hidden, form)?;
             let shortlist_columns = b.shortlist.map(|_| crate::shortlist::SHORTLIST_K);
-            let logits = match b.projection {
-                ReadoutHead::Packed { weight, .. } | ReadoutHead::Qualified { weight, .. } => self
-                    .projection(PreparedProjectionTuning {
-                        scope: WeightScope::Target,
-                        kind: WeightKind::Output,
-                        weight,
-                        activation: b.activation,
-                        rows: None,
-                        columns: shortlist_columns,
-                        indexed: shortlist_columns.is_some(),
-                        softcap: 0.0,
-                    })?
-                    .map(ProjectionKernels::PreparedPacked),
-            };
+            let logits = self.with_served_rows(head_readout_served.clone(), |this| {
+                match b.projection {
+                    ReadoutHead::Packed { weight, .. } | ReadoutHead::Qualified { weight, .. } => {
+                        this.projection(PreparedProjectionTuning {
+                            scope: WeightScope::Target,
+                            kind: WeightKind::Output,
+                            weight,
+                            activation: b.activation,
+                            rows: None,
+                            columns: shortlist_columns,
+                            indexed: shortlist_columns.is_some(),
+                            softcap: 0.0,
+                        })
+                        .map(|kernels| kernels.map(ProjectionKernels::PreparedPacked))
+                    }
+                }
+            })?;
             let qualified = if shortlist_columns.is_none() {
                 self.qualified_readout(
                     WeightScope::Target,
@@ -3497,15 +4341,17 @@ impl<'a> Preparation<'a> {
             let logits = qualified.or(logits);
             let shortlist = match b.shortlist {
                 Some(coarse_weight) => {
-                    let coarse = self.projection(PreparedProjectionTuning {
-                        scope: head_scope(head_index),
-                        kind: WeightKind::DraftOutput,
-                        weight: coarse_weight,
-                        activation: b.activation,
-                        rows: None,
-                        columns: None,
-                        indexed: false,
-                        softcap: 0.0,
+                    let coarse = self.with_served_rows(head_readout_served.clone(), |this| {
+                        this.projection(PreparedProjectionTuning {
+                            scope: head_scope(head_index),
+                            kind: WeightKind::DraftOutput,
+                            weight: coarse_weight,
+                            activation: b.activation,
+                            rows: None,
+                            columns: None,
+                            indexed: false,
+                            softcap: 0.0,
+                        })
                     })?;
                     let selection = fixed!(self.spec, draft_top_k, "head shortlist");
                     let rows = fixed!(self.spec, shortlist_token_rows, "head shortlist");
@@ -3610,6 +4456,11 @@ impl<'a> Preparation<'a> {
     /// projections into and out of its width, its normalized output and its
     /// own vocabulary table.
     fn shared_head(&mut self, head: &SharedHeadProgramPlan) -> Result<(), CatalogFailure> {
+        let served = self.shared_head_served_rows();
+        self.with_served_rows(served, |this| this.shared_head_body(head))
+    }
+
+    fn shared_head_body(&mut self, head: &SharedHeadProgramPlan) -> Result<(), CatalogFailure> {
         if let Some(demand) = &self.graph_demand {
             self.tuning.set_invocations(demand.head.clone(), true);
         }
@@ -3625,14 +4476,14 @@ impl<'a> Preparation<'a> {
         // Both projections publish F32 rows: the residual the blocks read,
         // and the hidden row the next step joins.
         let project = |this: &mut Self, weight: Element, kind: WeightKind| {
-            this.projection(ProjectRowsTuning {
+            this.projection(ProjectRowsTuning::single(
                 weight,
                 activation,
                 kind,
-                groups: 1,
-                output: Element::f32(),
-                scopes: scopes.clone(),
-            })
+                1,
+                Element::f32(),
+                scopes.clone(),
+            ))
         };
         let input = project(self, head.input.element, WeightKind::HeadInputProjection)?;
         let chain = project(self, head.chain.element, WeightKind::HeadChainProjection)?;
@@ -3770,6 +4621,29 @@ impl<'a> Preparation<'a> {
                 .enumerate()
                 .filter_map(|(index, b)| b.bank().map(|bank| (bank, draft_scope(index, 1)))),
         );
+        let draft_bounds = self.draft_served_bounds(draft_plan);
+        let block_served = draft_bounds
+            .as_ref()
+            .map_or(EVERY_ROW, |bounds| bounds.block.clone());
+        let readout_served = draft_bounds.as_ref().map_or(EVERY_ROW, |bounds| {
+            1..bounds.outputs.end.max(bounds.mask_outputs.end)
+        });
+        let markov_served = draft_bounds
+            .as_ref()
+            .map_or(EVERY_ROW, |bounds| bounds.outputs.clone());
+        let mut attention_served: HashMap<AttentionBinding, Range<u64>> = HashMap::new();
+        for b in draft_plan.blocks() {
+            attention_served
+                .entry(b.attention)
+                .and_modify(|existing| {
+                    *existing = union_range(existing.clone(), block_served.clone())
+                })
+                .or_insert_with(|| block_served.clone());
+            attention_served
+                .entry(b.injection)
+                .and_modify(|existing| *existing = union_range(existing.clone(), EVERY_ROW))
+                .or_insert(EVERY_ROW);
+        }
         let mut registered_attention = HashSet::new();
         let mut registered_dense = HashSet::new();
         let mut registered_routed = HashSet::new();
@@ -3782,67 +4656,76 @@ impl<'a> Preparation<'a> {
                 {
                     continue;
                 }
-                if let Some(kernels) =
-                    self.attention(attention, attention_layers.scopes(attention))?
-                {
+                let served = attention_served
+                    .get(&attention)
+                    .cloned()
+                    .unwrap_or(EVERY_ROW);
+                if let Some(kernels) = self.with_served_rows(served, |this| {
+                    this.attention(attention, attention_layers.scopes(attention))
+                })? {
                     self.draft_kernels().attention.insert(attention, kernels);
                 }
             }
-            match b.feed_forward {
-                FeedForwardProgramSlot::Dense(dense) => {
-                    if registered_dense.insert(dense)
-                        && !self.draft_kernels().dense.contains_key(&dense)
-                    {
-                        if let Some(kernels) = self.dense(dense, dense_layers.scopes(dense))? {
-                            self.draft_kernels().dense.insert(dense, kernels);
+            self.with_served_rows(block_served.clone(), |this| {
+                match b.feed_forward {
+                    FeedForwardProgramSlot::Dense(dense) => {
+                        if registered_dense.insert(dense)
+                            && !this.draft_kernels().dense.contains_key(&dense)
+                        {
+                            if let Some(kernels) = this.dense(dense, dense_layers.scopes(dense))? {
+                                this.draft_kernels().dense.insert(dense, kernels);
+                            }
                         }
                     }
+                    FeedForwardProgramSlot::Routed(routed) => {
+                        if registered_routed.insert(routed)
+                            && !this.draft_kernels().routed.contains_key(&routed)
+                        {
+                            if let Some(kernels) =
+                                this.routed(routed, routed_layers.scopes(routed))?
+                            {
+                                this.draft_kernels().routed.insert(routed, kernels);
+                            }
+                        }
+                    }
+                    FeedForwardProgramSlot::GeneralRouted(routed) => {
+                        if registered_general_routed.insert(routed)
+                            && !this.draft_kernels().general_routed.contains_key(&routed)
+                        {
+                            if let Some(kernels) = this
+                                .general_routed(routed, general_routed_layers.scopes(routed))?
+                            {
+                                this.draft_kernels().general_routed.insert(routed, kernels);
+                            }
+                        }
+                    }
+                    FeedForwardProgramSlot::Parallel(_) => {
+                        return Err(CatalogFailure::Preparation {
+                            entry: "draft_feed_forward",
+                            bindings: format!("{:?}", b.feed_forward),
+                            outcome: "draft layers run no parallel feed-forward form".into(),
+                        });
+                    }
                 }
-                FeedForwardProgramSlot::Routed(routed) => {
-                    if registered_routed.insert(routed)
-                        && !self.draft_kernels().routed.contains_key(&routed)
+                if let Some((slot, bank)) = b.bank() {
+                    if registered_banks.insert((slot, bank))
+                        && !this.draft_kernels().banks.contains_key(&(slot, bank))
                     {
                         if let Some(kernels) =
-                            self.routed(routed, routed_layers.scopes(routed))?
+                            this.bank(slot, bank, &bank_layers.scopes((slot, bank)))?
                         {
-                            self.draft_kernels().routed.insert(routed, kernels);
+                            this.draft_kernels().banks.insert((slot, bank), kernels);
                         }
                     }
                 }
-                FeedForwardProgramSlot::GeneralRouted(routed) => {
-                    if registered_general_routed.insert(routed)
-                        && !self.draft_kernels().general_routed.contains_key(&routed)
-                    {
-                        if let Some(kernels) = self
-                            .general_routed(routed, general_routed_layers.scopes(routed))?
-                        {
-                            self.draft_kernels().general_routed.insert(routed, kernels);
-                        }
-                    }
-                }
-                FeedForwardProgramSlot::Parallel(_) => {
-                    return Err(CatalogFailure::Preparation {
-                        entry: "draft_feed_forward",
-                        bindings: format!("{:?}", b.feed_forward),
-                        outcome: "draft layers run no parallel feed-forward form".into(),
-                    });
-                }
-            }
-            if let Some((slot, bank)) = b.bank() {
-                if registered_banks.insert((slot, bank))
-                    && !self.draft_kernels().banks.contains_key(&(slot, bank))
-                {
-                    if let Some(kernels) =
-                        self.bank(slot, bank, &bank_layers.scopes((slot, bank)))?
-                    {
-                        self.draft_kernels().banks.insert((slot, bank), kernels);
-                    }
-                }
-            }
+                Ok::<_, CatalogFailure>(())
+            })?;
         }
         if let Some(binding) = draft_plan.streams() {
             let mut streams = std::mem::take(&mut self.draft_kernels().streams);
-            let result = self.streams(&mut streams, &[], &[binding]);
+            let result = self.with_served_rows(block_served.clone(), |this| {
+                this.streams(&mut streams, &[], &[binding])
+            });
             self.draft_kernels().streams = streams;
             result?;
         }
@@ -3876,30 +4759,34 @@ impl<'a> Preparation<'a> {
                     self.hidden,
                     (1, self.hidden),
                 )?;
-                let head = match draft_plan.projection() {
-                    ReadoutHead::Packed { weight, .. } | ReadoutHead::Qualified { weight, .. } => {
-                        self.projection(PreparedProjectionTuning {
-                            scope: draft_plan.projection_scope(),
-                            kind: WeightKind::Output,
-                            weight,
-                            activation: draft_plan.activation(),
-                            rows: Some(self.vocabulary),
-                            columns: Some(crate::shortlist::SHORTLIST_K),
-                            indexed: true,
-                            softcap: 0.0,
-                        })?
-                        .map(ProjectionKernels::PreparedPacked)
+                let head = self.with_served_rows(readout_served.clone(), |this| {
+                    match draft_plan.projection() {
+                        ReadoutHead::Packed { weight, .. }
+                        | ReadoutHead::Qualified { weight, .. } => this
+                            .projection(PreparedProjectionTuning {
+                                scope: draft_plan.projection_scope(),
+                                kind: WeightKind::Output,
+                                weight,
+                                activation: draft_plan.activation(),
+                                rows: Some(this.vocabulary),
+                                columns: Some(crate::shortlist::SHORTLIST_K),
+                                indexed: true,
+                                softcap: 0.0,
+                            })
+                            .map(|kernels| kernels.map(ProjectionKernels::PreparedPacked)),
                     }
-                };
-                let coarse = self.projection(PreparedProjectionTuning {
-                    scope: WeightScope::Draft,
-                    kind: WeightKind::DraftOutput,
-                    weight: coarse_weight,
-                    activation: draft_plan.activation(),
-                    rows: Some(self.vocabulary),
-                    columns: None,
-                    indexed: false,
-                    softcap: 0.0,
+                })?;
+                let coarse = self.with_served_rows(readout_served.clone(), |this| {
+                    this.projection(PreparedProjectionTuning {
+                        scope: WeightScope::Draft,
+                        kind: WeightKind::DraftOutput,
+                        weight: coarse_weight,
+                        activation: draft_plan.activation(),
+                        rows: Some(this.vocabulary),
+                        columns: None,
+                        indexed: false,
+                        softcap: 0.0,
+                    })
                 })?;
                 let selection = fixed!(self.spec, draft_top_k, "draft shortlist");
                 let rows = fixed!(self.spec, shortlist_token_rows, "draft shortlist");
@@ -3924,20 +4811,22 @@ impl<'a> Preparation<'a> {
                 (head, shortlist_features, shortlist)
             }
             None => {
-                let head = match draft_plan.projection() {
-                    ReadoutHead::Packed { weight, .. } | ReadoutHead::Qualified { weight, .. } => {
-                        self.projection(HeadRowsTuning {
-                            projection_scope: draft_plan.projection_scope(),
-                            norm_scope: WeightScope::Draft,
-                            norm: draft_plan.output_norm(),
-                            weight,
-                            activation: draft_plan.activation(),
-                            epsilon: self.epsilon,
-                            rows: Some(self.vocabulary),
-                        })?
-                        .map(ProjectionKernels::RawPacked)
+                let head = self.with_served_rows(readout_served.clone(), |this| {
+                    match draft_plan.projection() {
+                        ReadoutHead::Packed { weight, .. }
+                        | ReadoutHead::Qualified { weight, .. } => this
+                            .projection(HeadRowsTuning {
+                                projection_scope: draft_plan.projection_scope(),
+                                norm_scope: WeightScope::Draft,
+                                norm: draft_plan.output_norm(),
+                                weight,
+                                activation: draft_plan.activation(),
+                                epsilon: this.epsilon,
+                                rows: Some(this.vocabulary),
+                            })
+                            .map(|kernels| kernels.map(ProjectionKernels::RawPacked)),
                     }
-                };
+                })?;
                 // A draft through the target's projection reads it as it is stored:
                 // its planes, through their full pass, when the scope is stored as
                 // them. The draft certifies no class of its own: its proposals'
@@ -3993,11 +4882,13 @@ impl<'a> Preparation<'a> {
                         A: activation,
                     }),
                 )?;
-                let projection = self.projection(DenseOutputTuning {
-                    down: markov.projection,
-                    activation,
-                    down_kind: markov.projection_kind,
-                    scopes: vec![WeightScope::Draft],
+                let projection = self.with_served_rows(markov_served, |this| {
+                    this.projection(DenseOutputTuning {
+                        down: markov.projection,
+                        activation,
+                        down_kind: markov.projection_kind,
+                        scopes: vec![WeightScope::Draft],
+                    })
                 })?;
                 match (embedding, projection) {
                     (Some(embedding), Some(projection)) => Some(MarkovKernels {
@@ -4008,7 +4899,7 @@ impl<'a> Preparation<'a> {
                 }
             }
         };
-        self.draft_stages(draft_plan)?;
+        self.draft_stages(draft_plan, draft_bounds.as_ref())?;
         let draft = self.draft_kernels();
         draft.embedding = embedding;
         draft.entry_norm = entry_norm;
@@ -4028,30 +4919,65 @@ impl<'a> Preparation<'a> {
     /// backbone's convolution halves and gated product, DFlash2's top-k,
     /// codebook gathers and path step, and LiLiCorr's corrector entries.
     /// Leaves a stage absent during a tuning count.
-    fn draft_stages(&mut self, plan: &crate::DraftProgramPlan) -> Result<(), CatalogFailure> {
+    fn draft_stages(
+        &mut self,
+        plan: &crate::DraftProgramPlan,
+        bounds: Option<&DraftServedBounds>,
+    ) -> Result<(), CatalogFailure> {
         let activation = plan.activation();
         let (projections, segments, norm_keys) = super::draft::stage_entries(plan);
+        let stage_served = |kind: WeightKind| -> Range<u64> {
+            let Some(bounds) = bounds else {
+                return EVERY_ROW;
+            };
+            match kind {
+                WeightKind::SelectorHidden => bounds.outputs.clone(),
+                WeightKind::Corrector(
+                    magnitude_family_contracts::CorrectorWeight::Affine { site, .. },
+                ) => match site {
+                    magnitude_family_contracts::CorrectorSite::Context
+                    | magnitude_family_contracts::CorrectorSite::Anchor => bounds.slots.clone(),
+                    magnitude_family_contracts::CorrectorSite::Pass => bounds.mask_outputs.clone(),
+                    _ => plan
+                        .corrector()
+                        .and_then(|corrector| {
+                            bounds
+                                .max_mask_outputs
+                                .checked_mul(corrector.top_k)
+                                .filter(|&rows| rows > 0)
+                                .map(|rows| 1..(rows + 1))
+                        })
+                        .unwrap_or(EVERY_ROW),
+                },
+                _ => bounds.block.clone(),
+            }
+        };
         for ((kind, weight, output), scopes) in projections {
-            if let Some(kernel) = self.projection(ProjectRowsTuning {
-                weight,
-                activation,
-                kind,
-                groups: 1,
-                output,
-                scopes,
+            let served = stage_served(kind);
+            if let Some(kernel) = self.with_served_rows(served, |this| {
+                this.projection(ProjectRowsTuning::single(
+                    weight,
+                    activation,
+                    kind,
+                    1,
+                    output,
+                    scopes,
+                ))
             })? {
                 self.draft_kernels()
                     .projections
                     .insert((kind, weight, output), kernel);
             }
         }
+        let segment_served = bounds.map_or(EVERY_ROW, |bounds| bounds.block.clone());
         for ((kinds, weights, output), scopes) in segments {
-            if let Some(kernel) = self.projection(ProjectSegmentsTuning {
-                weights,
-                activation,
-                kinds,
-                output,
-                scopes,
+            if let Some(kernel) = self.with_served_rows(segment_served.clone(), |this| {
+                this.projection(ProjectSegmentsTuning {
+                    weights,
+                    activation,
+                    output,
+                    callers: vec![ProjectSegmentsCaller { kinds, scopes }],
+                })
             })? {
                 self.draft_kernels()
                     .segments
