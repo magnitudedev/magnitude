@@ -65,15 +65,21 @@ template <class E> struct BlockStore {
     u64 block_stride;
     u64 row_stride;
     u32 tile_rows;
+    using TargetElement = E;
+    __device__ __forceinline__ bool is_aligned16() const {
+        return ((reinterpret_cast<u64>(out.stored(0)) | (block_stride * E::bytes) | (row_stride * E::bytes)) & 15u) == 0u;
+    }
+    __device__ __forceinline__ element::Out<E> row_out(u32 m) const {
+        const u32 block = m / tile_rows;
+        const u32 lane = m % tile_rows;
+        return out.offset((u64)block * block_stride + (u64)lane * row_stride);
+    }
+    __device__ static __forceinline__ float eval(float value, float) { return value; }
     __device__ __forceinline__ void operator()(u32 m, u64 n, float value, float) const {
-        const u64 block = m / tile_rows;
-        const u64 lane = m % tile_rows;
-        out.put(block * block_stride + lane * row_stride + n, value);
+        row_out(m).put(n, value);
     }
     __device__ __forceinline__ void pair(u32 m, u64 n, float first, float second, float, float) const {
-        const u64 block = m / tile_rows;
-        const u64 lane = m % tile_rows;
-        out.put2(block * block_stride + lane * row_stride + n, first, second);
+        row_out(m).put2(n, first, second);
     }
 };
 

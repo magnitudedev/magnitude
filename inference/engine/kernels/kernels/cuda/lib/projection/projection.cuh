@@ -200,11 +200,17 @@ template <class E> struct Store {
     element::Out<E> out;
     u64 stride;
     u64 offset;
+    using TargetElement = E;
+    __device__ __forceinline__ bool is_aligned16() const {
+        return ((reinterpret_cast<u64>(out.stored(offset)) | (stride * E::bytes)) & 15u) == 0u;
+    }
+    __device__ __forceinline__ element::Out<E> row_out(u32 m) const { return out.offset((u64)m * stride + offset); }
+    __device__ static __forceinline__ float eval(float value, float) { return value; }
     __device__ __forceinline__ void operator()(u32 m, u64 n, float value, float) const {
-        out.put(m * stride + offset + n, value);
+        row_out(m).put(n, value);
     }
     __device__ __forceinline__ void pair(u32 m, u64 n, float first, float second, float, float) const {
-        out.put2(m * stride + offset + n, first, second);
+        row_out(m).put2(n, first, second);
     }
 };
 
@@ -212,14 +218,20 @@ template <class E> struct Store {
 template <class E> struct SiluMul {
     element::Out<E> out;
     u64 stride;
+    using TargetElement = E;
+    __device__ __forceinline__ bool is_aligned16() const {
+        return ((reinterpret_cast<u64>(out.stored(0)) | (stride * E::bytes)) & 15u) == 0u;
+    }
+    __device__ __forceinline__ element::Out<E> row_out(u32 m) const { return out.offset((u64)m * stride); }
     __device__ static __forceinline__ float value(float gate, float up) {
         return Act::round(silu(Act::round(gate))) * Act::round(up);
     }
+    __device__ static __forceinline__ float eval(float gate, float up) { return value(gate, up); }
     __device__ __forceinline__ void operator()(u32 m, u64 n, float gate, float up) const {
-        out.put(m * stride + n, value(gate, up));
+        row_out(m).put(n, value(gate, up));
     }
     __device__ __forceinline__ void pair(u32 m, u64 n, float gate0, float gate1, float up0, float up1) const {
-        out.put2(m * stride + n, value(gate0, up0), value(gate1, up1));
+        row_out(m).put2(n, value(gate0, up0), value(gate1, up1));
     }
 };
 
@@ -234,6 +246,11 @@ template <class E, class Publication = E> struct Glu {
     element::Out<E> out;
     u64 stride;
     int function;
+    using TargetElement = E;
+    __device__ __forceinline__ bool is_aligned16() const {
+        return ((reinterpret_cast<u64>(out.stored(0)) | (stride * E::bytes)) & 15u) == 0u;
+    }
+    __device__ __forceinline__ element::Out<E> row_out(u32 m) const { return out.offset((u64)m * stride); }
     __device__ __forceinline__ float value(float gate, float up) const {
 #if defined(PROJECTION_GLU_LIMIT)
         gate = Act::round(gate);
@@ -259,11 +276,12 @@ template <class E, class Publication = E> struct Glu {
         else
             return Publication::round(product);
     }
+    __device__ __forceinline__ float eval(float gate, float up) const { return value(gate, up); }
     __device__ __forceinline__ void operator()(u32 m, u64 n, float gate, float up) const {
-        out.put(m * stride + n, value(gate, up));
+        row_out(m).put(n, value(gate, up));
     }
     __device__ __forceinline__ void pair(u32 m, u64 n, float gate0, float gate1, float up0, float up1) const {
-        out.put2(m * stride + n, value(gate0, up0), value(gate1, up1));
+        row_out(m).put2(n, value(gate0, up0), value(gate1, up1));
     }
 };
 
@@ -273,6 +291,11 @@ template <class E, class Publication = E> struct Activated {
     element::Out<E> out;
     u64 stride;
     int function;
+    using TargetElement = E;
+    __device__ __forceinline__ bool is_aligned16() const {
+        return ((reinterpret_cast<u64>(out.stored(0)) | (stride * E::bytes)) & 15u) == 0u;
+    }
+    __device__ __forceinline__ element::Out<E> row_out(u32 m) const { return out.offset((u64)m * stride); }
     __device__ __forceinline__ float value(float projected) const {
         const float activated = functions::activate(function, Act::round(projected));
         if constexpr (Same<E, Publication>::value)
@@ -280,11 +303,12 @@ template <class E, class Publication = E> struct Activated {
         else
             return Publication::round(activated);
     }
+    __device__ __forceinline__ float eval(float projected, float) const { return value(projected); }
     __device__ __forceinline__ void operator()(u32 m, u64 n, float projected, float) const {
-        out.put(m * stride + n, value(projected));
+        row_out(m).put(n, value(projected));
     }
     __device__ __forceinline__ void pair(u32 m, u64 n, float first, float second, float, float) const {
-        out.put2(m * stride + n, value(first), value(second));
+        row_out(m).put2(n, value(first), value(second));
     }
 };
 
@@ -2447,6 +2471,95 @@ __device__ __forceinline__ float scale_factor(const u8 *scale, u64 extent, u64 s
     return extent == 0 ? 1.0f : reinterpret_cast<const float *>(scale)[index * stride];
 }
 
+template <bool C, class T = void> struct EnableIf {};
+template <class T> struct EnableIf<true, T> { using type = T; };
+
+// Epilogue trait for 16-bit row-wise output epilogues eligible for
+// SMEM-coalesced 128-bit global stores (`gemm_publish_coalesced`).
+template <class Epi, class = void> struct CoalescedEpi {
+    static constexpr bool SUPPORTED = false;
+};
+template <class Epi>
+struct CoalescedEpi<Epi, decltype(void(sizeof(typename Epi::TargetElement)))> {
+    using E = typename Epi::TargetElement;
+    static constexpr bool SUPPORTED = (E::bytes == 2);
+    __device__ static __forceinline__ bool is_aligned16(const Epi &epi) { return epi.is_aligned16(); }
+    __device__ static __forceinline__ float eval(const Epi &epi, float a, float b) { return epi.eval(a, b); }
+    __device__ static __forceinline__ element::Out<E> row_out(const Epi &epi, u32 m) { return epi.row_out(m); }
+};
+template <class Epi>
+struct CoalescedEpi<Scaled<Epi>, typename EnableIf<CoalescedEpi<Epi>::SUPPORTED>::type> {
+    using Inner = CoalescedEpi<Epi>;
+    using E = typename Inner::E;
+    static constexpr bool SUPPORTED = true;
+    __device__ static __forceinline__ bool is_aligned16(const Scaled<Epi> &s) { return Inner::is_aligned16(s.epi); }
+    __device__ static __forceinline__ float eval(const Scaled<Epi> &s, float a, float b) {
+        return Inner::eval(s.epi, a * s.first, b * s.second);
+    }
+    __device__ static __forceinline__ element::Out<E> row_out(const Scaled<Epi> &s, u32 m) {
+        return Inner::row_out(s.epi, m);
+    }
+};
+
+// An epilogue over the sums of packed NVFP4 operand rows: each row's sums
+// times its global scale (exact, a power of two), then `epi`.
+template <class Rows, class Epi> struct RowGlobal {
+    Rows rows;
+    u64 K;
+    Epi epi;
+    __device__ __forceinline__ float global(u32 m) const { return PackedRows::global(rows.row(m), K); }
+    __device__ __forceinline__ void operator()(u32 m, u64 n, float a, float b) const {
+        const float g = global(m);
+        epi(m, n, __fmul_rn(a, g), __fmul_rn(b, g));
+    }
+    __device__ __forceinline__ void pair(u32 m, u64 n, float a0, float a1, float b0, float b1) const {
+        const float g = global(m);
+        epilogue_pair(epi, m, n, __fmul_rn(a0, g), __fmul_rn(a1, g), __fmul_rn(b0, g), __fmul_rn(b1, g), 0);
+    }
+};
+
+// `RowGlobal` backed by pre-staged per-row global scales in SMEM (`s_row_global[m - m0]`).
+template <class Epi> struct SmemRowGlobal {
+    const float *row_scales;
+    u32 m0;
+    Epi epi;
+    __device__ __forceinline__ float global(u32 m) const { return row_scales[m - m0]; }
+    __device__ __forceinline__ void operator()(u32 m, u64 n, float a, float b) const {
+        const float g = global(m);
+        epi(m, n, __fmul_rn(a, g), __fmul_rn(b, g));
+    }
+    __device__ __forceinline__ void pair(u32 m, u64 n, float a0, float a1, float b0, float b1) const {
+        const float g = global(m);
+        epilogue_pair(epi, m, n, __fmul_rn(a0, g), __fmul_rn(a1, g), __fmul_rn(b0, g), __fmul_rn(b1, g), 0);
+    }
+};
+
+// Row-bound wrapper hoisting `RowGlobal::global(m)` once per row `(mi, r)`
+// in the direct `gemm_publish` path using explicit `__fmul_rn`.
+template <class Epi> struct FixedScale {
+    Epi epi;
+    float g;
+    __device__ __forceinline__ void operator()(u32 m, u64 n, float a, float b) const {
+        epi(m, n, __fmul_rn(a, g), __fmul_rn(b, g));
+    }
+    __device__ __forceinline__ void pair(u32 m, u64 n, float a0, float a1, float b0, float b1) const {
+        epilogue_pair(epi, m, n, __fmul_rn(a0, g), __fmul_rn(a1, g), __fmul_rn(b0, g), __fmul_rn(b1, g), 0);
+    }
+};
+template <class Epi> struct RowBoundEpi {
+    __device__ static __forceinline__ const Epi &bind(const Epi &epi, u32) { return epi; }
+};
+template <class Rows, class Epi> struct RowBoundEpi<RowGlobal<Rows, Epi>> {
+    __device__ static __forceinline__ FixedScale<Epi> bind(const RowGlobal<Rows, Epi> &rg, u32 m) {
+        return FixedScale<Epi>{rg.epi, rg.global(m)};
+    }
+};
+template <class Epi> struct RowBoundEpi<SmemRowGlobal<Epi>> {
+    __device__ static __forceinline__ FixedScale<Epi> bind(const SmemRowGlobal<Epi> &rg, u32 m) {
+        return FixedScale<Epi>{rg.epi, rg.global(m)};
+    }
+};
+
 // The C fragment of one warp tile: acc[j][mi][h][e] is row m0 + mi * 16 + g +
 // 8 * (e / 2), column (tile0 + j) * 16 + h * 8 + 2 * t + e % 2.
 template <int NJ, int MI, class Epi>
@@ -2462,6 +2575,7 @@ __device__ __forceinline__ void gemm_publish(const float (&acc)[2][NJ][MI][2][4]
             const u64 m = m0 + mi * 16 + g + 8 * r;
             if (m >= M)
                 continue;
+            const auto row_epi = RowBoundEpi<Epi>::bind(epi, (u32)m);
 #pragma unroll
             for (int j = 0; j < NJ; ++j)
 #pragma unroll
@@ -2470,12 +2584,161 @@ __device__ __forceinline__ void gemm_publish(const float (&acc)[2][NJ][MI][2][4]
                     if (n >= rows)
                         continue;
                     if (n + 1 < rows)
-                        epilogue_pair(epi, (u32)m, n, acc[0][j][mi][h][2 * r], acc[0][j][mi][h][2 * r + 1],
+                        epilogue_pair(row_epi, (u32)m, n, acc[0][j][mi][h][2 * r], acc[0][j][mi][h][2 * r + 1],
                                       acc[1][j][mi][h][2 * r], acc[1][j][mi][h][2 * r + 1], 0);
                     else
-                        epi((u32)m, n, acc[0][j][mi][h][2 * r], acc[1][j][mi][h][2 * r]);
+                        row_epi((u32)m, n, acc[0][j][mi][h][2 * r], acc[1][j][mi][h][2 * r]);
                 }
         }
+}
+
+// Coalesced SMEM-staged 16-bit epilogue publication: each warp converts and
+// stores its fragment pairs into a bank-conflict-free XOR-swizzled `BM x 128`
+// SMEM buffer (`256 B/row`, `chunk ^ (local_m & 7)`), then after one barrier
+// all threads write contiguous rows out via 128-bit (`uint4`) `move_stored`.
+template <class Shape, bool HAS_ROW_GLOBAL, class Epi>
+__device__ __forceinline__ void gemm_publish_coalesced(u8 *s_out, const float *s_row_global,
+                                                       const float (&acc)[2][Shape::NJ][Shape::MI][2][4], u64 m0,
+                                                       u64 tile0, u32 M, u64 rows, u32 block_live_rows,
+                                                       const Epi &epi) {
+    using Trait = CoalescedEpi<Epi>;
+    using E = typename Trait::E;
+    static_assert(Trait::SUPPORTED && E::bytes == 2 && Shape::THREADS % 16 == 0,
+                  "coalesced SMEM publish requires 16-bit target element and multiple-of-16 threads");
+    const u64 n0 = tile0 * 16;
+    const u32 live_cols = n0 < rows ? (u32)min((u64)128, rows - n0) : 0u;
+    if (block_live_rows == 0u || live_cols == 0u)
+        return;
+
+    constexpr int MI = Shape::MI;
+    constexpr int NJ = Shape::NJ;
+    const u32 lane = threadIdx.x % 32;
+    const u32 warp = threadIdx.x / 32;
+    const u32 wm = warp % Shape::WM;
+    const u32 wn = warp / Shape::WM;
+    const u32 g = lane / 4;
+    const u32 t = lane % 4;
+
+#pragma unroll
+    for (int mi = 0; mi < MI; ++mi) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const u32 local_m = wm * (MI * 16) + mi * 16 + g + 8 * r;
+            if (local_m >= block_live_rows)
+                continue;
+            float row_g = 1.0f;
+            if constexpr (HAS_ROW_GLOBAL)
+                row_g = s_row_global[local_m];
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) {
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const u32 local_n = (wn * NJ + j) * 16 + h * 8 + 2 * t;
+                    if (local_n >= live_cols)
+                        continue;
+                    const u32 chunk = (local_n >> 3) ^ (local_m & 7u);
+                    const u32 smem_off = local_m * 256u + chunk * 16u + t * 4u;
+                    float a0 = acc[0][j][mi][h][2 * r];
+                    float b0 = acc[1][j][mi][h][2 * r];
+                    if constexpr (HAS_ROW_GLOBAL) {
+                        a0 = __fmul_rn(a0, row_g);
+                        b0 = __fmul_rn(b0, row_g);
+                    }
+                    if (local_n + 1u < live_cols) {
+                        float a1 = acc[0][j][mi][h][2 * r + 1];
+                        float b1 = acc[1][j][mi][h][2 * r + 1];
+                        if constexpr (HAS_ROW_GLOBAL) {
+                            a1 = __fmul_rn(a1, row_g);
+                            b1 = __fmul_rn(b1, row_g);
+                        }
+                        const float v0 = Trait::eval(epi, a0, b0);
+                        const float v1 = Trait::eval(epi, a1, b1);
+                        *reinterpret_cast<u32 *>(s_out + smem_off) = E::pack2(v0, v1);
+                    } else {
+                        const float v0 = Trait::eval(epi, a0, b0);
+                        *reinterpret_cast<u16 *>(s_out + smem_off) = E::store(v0);
+                    }
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+
+    constexpr u32 ROWS_PER_STEP = Shape::THREADS / 16;
+    const u32 col_chunk = threadIdx.x & 15u;
+    const u32 col_elem = col_chunk * 8u;
+    if (col_elem < live_cols) {
+        const u32 local_m0 = threadIdx.x >> 4;
+        // Caller verified Trait::is_aligned16(epi), so every full 8-element chunk is 16-byte aligned.
+        if ((col_elem + 8u) <= live_cols) {
+#pragma unroll 1
+            for (u32 local_m = local_m0; local_m < (u32)Shape::BM; local_m += ROWS_PER_STEP) {
+                if (local_m >= block_live_rows)
+                    break;
+                const u32 swiz_chunk = col_chunk ^ (local_m & 7u);
+                const element::Stored<E> src = element::stored<E>(s_out + local_m * 256u + swiz_chunk * 16u);
+                Trait::row_out(epi, (u32)(m0 + local_m)).move_stored_aligned16(n0 + col_elem, src);
+            }
+        } else {
+            const u32 n_rem = min(8u, live_cols - col_elem);
+#pragma unroll 1
+            for (u32 local_m = local_m0; local_m < (u32)Shape::BM; local_m += ROWS_PER_STEP) {
+                if (local_m >= block_live_rows)
+                    break;
+                const u32 swiz_chunk = col_chunk ^ (local_m & 7u);
+                const element::Stored<E> src = element::stored<E>(s_out + local_m * 256u + swiz_chunk * 16u);
+                const element::Out<E> row_out = Trait::row_out(epi, (u32)(m0 + local_m));
+#pragma unroll 1
+                for (u32 c = 0; c < n_rem; ++c)
+                    row_out.put_stored(n0 + col_elem + c, src.item(c));
+            }
+        }
+    }
+}
+
+template <class Shape, int LAYOUT_BYTES, bool HAS_ROW_GLOBAL, class Epi>
+__device__ __forceinline__ void gemm_publish_block(u8 *shared, float fp4_row_global, u32 block_live_rows,
+                                                   const float (&acc)[2][Shape::NJ][Shape::MI][2][4], u64 m0,
+                                                   u64 tile0, u32 M, u64 rows, const Epi &epi) {
+    const u32 warp = threadIdx.x / 32;
+    const u32 wm = warp % Shape::WM;
+    const u32 wn = warp / Shape::WM;
+    constexpr int SMEM_GLOBAL_BYTES = HAS_ROW_GLOBAL ? Shape::BM * 4 : 0;
+    constexpr bool USE_COALESCED =
+        CoalescedEpi<Epi>::SUPPORTED && (Shape::THREADS % 16 == 0) && (SMEM_GLOBAL_BYTES + Shape::BM * 256 <= LAYOUT_BYTES);
+    const bool coalesced_aligned = [&] {
+        if constexpr (USE_COALESCED)
+            return CoalescedEpi<Epi>::is_aligned16(epi);
+        else
+            return false;
+    }();
+    if constexpr (HAS_ROW_GLOBAL) {
+        __syncthreads();
+    } else if constexpr (USE_COALESCED) {
+        if (coalesced_aligned)
+            __syncthreads();
+    }
+    float *s_row_global = nullptr;
+    if constexpr (HAS_ROW_GLOBAL) {
+        s_row_global = reinterpret_cast<float *>(shared);
+        if (threadIdx.x < block_live_rows)
+            s_row_global[threadIdx.x] = fp4_row_global;
+        __syncthreads();
+    }
+    if constexpr (USE_COALESCED) {
+        if (coalesced_aligned) {
+            gemm_publish_coalesced<Shape, HAS_ROW_GLOBAL>(shared + SMEM_GLOBAL_BYTES, s_row_global, acc, m0, tile0, M,
+                                                          rows, block_live_rows, epi);
+            return;
+        }
+    }
+    if constexpr (HAS_ROW_GLOBAL) {
+        gemm_publish(acc, m0 + wm * (Shape::MI * 16), tile0 + wn * Shape::NJ, M, rows,
+                     SmemRowGlobal<Epi>{s_row_global, (u32)m0, epi});
+    } else {
+        gemm_publish(acc, m0 + wm * (Shape::MI * 16), tile0 + wn * Shape::NJ, M, rows, epi);
+    }
 }
 
 // acc[mi][h] += x . w over the 32-code half `half` (k16 steps 2 * half,
@@ -3093,23 +3356,6 @@ __device__ __forceinline__ void gemm_multiply_mxfp8(float (&acc)[2][Shape::NJ][S
     }
 }
 
-// An epilogue over the sums of packed NVFP4 operand rows: each row's sums
-// times its global scale (exact, a power of two), then `epi`.
-template <class Rows, class Epi> struct RowGlobal {
-    Rows rows;
-    u64 K;
-    Epi epi;
-    __device__ __forceinline__ float global(u32 m) const { return PackedRows::global(rows.row(m), K); }
-    __device__ __forceinline__ void operator()(u32 m, u64 n, float a, float b) const {
-        const float g = global(m);
-        epi(m, n, __fmul_rn(a, g), __fmul_rn(b, g));
-    }
-    __device__ __forceinline__ void pair(u32 m, u64 n, float a0, float a1, float b0, float b1) const {
-        const float g = global(m);
-        epilogue_pair(epi, m, n, __fmul_rn(a0, g), __fmul_rn(a1, g), __fmul_rn(b0, g), __fmul_rn(b1, g), 0);
-    }
-};
-
 // One GEMM block over segment-local block column `nblock` (tiles
 // [8 * nblock, 8 * nblock + 8)), activation rows [BM * gemm_band(), ...) of
 // `source` (the A-typed input [M, K], staged or in place) and K share `part`
@@ -3198,6 +3444,9 @@ __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32
             fp4_scale_ptr[i] = source.row(fp4_scale_present[i] ? row : 0) + PackedRows::scales(K);
         }
     }
+    constexpr int LAYOUT_BYTES = Shape::template LAYOUT_BYTES<WA, WB, false, Operands::FP4, Operands::MXFP8>;
+    constexpr bool HOIST_ROW_GLOBAL_SMEM =
+        Operands::FP4 && Shape::BM <= Shape::THREADS && Shape::BM * 4 <= LAYOUT_BYTES;
     // Packed MXFP8 operand rows (`Mxfp8GemmOperands`) stage a row's 64 code
     // bytes (4 x 16 B chunks) and 2 UE8M0 scale bytes (at +64) into a compact
     // 80-byte SMEM row (bank-conflict-free for `ldmatrix.x4`).
@@ -3490,10 +3739,22 @@ __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32
         }
     }
     seismic_cp_async_wait<0>();
-    if constexpr (Operands::FP4)
+    if constexpr (Operands::FP4 && !HOIST_ROW_GLOBAL_SMEM) {
         gemm_publish(acc, m0 + wm * (MI * 16), tile0 + wn * NJ, M, rows, RowGlobal<Rows, Epi>{source, K, epi});
-    else
-        gemm_publish(acc, m0 + wm * (MI * 16), tile0 + wn * NJ, M, rows, epi);
+    } else {
+        float fp4_row_global = 1.0f;
+        if constexpr (HOIST_ROW_GLOBAL_SMEM) {
+            if constexpr (FP4_SCALES == 1 && LOADERS == Shape::THREADS) {
+                if (fp4_scale_present[0])
+                    fp4_row_global = *reinterpret_cast<const float *>(fp4_scale_ptr[0] + K / 16);
+            } else {
+                if (threadIdx.x < block_live_rows)
+                    fp4_row_global = PackedRows::global(source.row(m0 + threadIdx.x), K);
+            }
+        }
+        gemm_publish_block<Shape, LAYOUT_BYTES, HOIST_ROW_GLOBAL_SMEM>(shared, fp4_row_global, block_live_rows, acc, m0,
+                                                                       tile0, M, rows, epi);
+    }
 }
 
 // Whether the int8 GEMM's weights W fold a bias per 16-code group: its
@@ -3874,7 +4135,8 @@ __device__ __forceinline__ void gemm_segment_s8(u8 *shared, const Rows &source, 
         }
     }
     seismic_cp_async_wait<0>();
-    gemm_publish(acc, m0 + wm * (MI * 16), tile0 + wn * NJ, M, rows, epi);
+    constexpr int LAYOUT_BYTES = Shape::template LAYOUT_BYTES<WA, WB, true, false, false>;
+    gemm_publish_block<Shape, LAYOUT_BYTES, false>(shared, 1.0f, block_live_rows, acc, m0, tile0, M, rows, epi);
 }
 
 // ---------------------------------------------------------------------------
