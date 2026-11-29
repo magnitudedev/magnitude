@@ -341,6 +341,7 @@ impl SealedBlockGraph {
         slot: TargetBlockProgramSlot,
         inputs: BlockGraphInputs<'_>,
         forms: impl FnMut(u32) -> Result<OperandForms, String>,
+        submission: crate::programs::graph::SubmissionMode,
         layout: &NativeGraphLayout,
         family: &FamilyConstants,
     ) -> Result<Self, String> {
@@ -402,7 +403,12 @@ impl SealedBlockGraph {
         if let Some(residual) = &parts.residual {
             graph.export(residual).map_err(|error| error.to_string())?;
         }
-        let plan = graph.seal().map_err(|error| error.to_string())?;
+        let mode = match stage {
+            Stage::Run(_) => submission,
+            Stage::Once(_) => crate::programs::graph::SubmissionMode::Graphed,
+        };
+        let plan = crate::programs::graph::seal_plan_with_mode(graph, mode)
+            .map_err(|error| error.to_string())?;
         // The graph's constants are the family's values, and its vectors
         // hold exactly their elements: what it owns then follows from its
         // topology (`owned_vectors_heap`).

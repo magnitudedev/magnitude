@@ -78,6 +78,7 @@ pub fn describe(diagnostics: &mut Vec<Diagnostic>) -> Vec<(CudaReport, Option<Pc
                 max_allocation: crate::max_allocation_bytes(descriptor.total_memory_bytes),
                 allocation_granularity: descriptor.allocation_granularity,
                 integrated: descriptor.integrated,
+                prefers_direct_prefill: descriptor.prefers_direct_prefill(),
                 l2: (descriptor.l2_cache_bytes > 0).then_some(descriptor.l2_cache_bytes),
                 host_node: HostNode::Any,
                 memory,

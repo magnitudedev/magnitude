@@ -402,6 +402,71 @@ fn the_device_states_its_graph_cost() {
     }
 }
 
+/// Mixing a graphed decode plan (`seal`) and a direct prefill plan
+/// (`seal_launched`) of one layout inside a `NativeGraphFamily` keeps
+/// decode graphed and isolates prefill from the graphed layout's launches
+/// on CUDA, while producing exact results for every run.
+#[test]
+fn family_mixes_graphed_decode_and_launched_prefill_on_one_layout() {
+    let classes = [1u64, 512];
+    for device in seismic_native_tests::every_device() {
+        let charges = seismic::Charges::tally(&device);
+        let backend = device.backend();
+        let layout = NativeGraphMetadata::certify_group(classes.into_iter().map(|n| {
+            let mut draft = device.native_graph_metadata();
+            let input = draft.port(Element::f32(), &[n]).unwrap();
+            let sum = draft
+                .enqueue::<gated_sum::Entry>(&[], &[("N", n)], gated_sum::WorkflowArgs { x: input.tensor().into() })
+                .unwrap()
+                .value;
+            draft.export(&sum).unwrap();
+            draft
+        }))
+        .unwrap();
+        let kernel = gated_sum::native_for_device(&device, &NativeSpecialization::new().with_param("SMALL", 64)).unwrap();
+        let seal_one = |n: u64, direct: bool| {
+            let mut graph = device.native_graph_with_layout(&layout);
+            let input = graph.port(Element::f32(), &[n]).unwrap();
+            let sum = graph.enqueue(&kernel, gated_sum::WorkflowArgs { x: input.tensor().into() }).unwrap().value;
+            graph.export(&sum).unwrap();
+            let plan = if direct { graph.seal_launched().unwrap() } else { graph.seal().unwrap() };
+            (plan, input, sum)
+        };
+        let decode = seal_one(classes[0], false);
+        let prefill = seal_one(classes[1], true);
+        let plans = vec![decode.0.clone(), prefill.0.clone()];
+        let family = NativeGraphFamily::with_launches(
+            &plans,
+            &[vec![decode.0.clone()], vec![prefill.0.clone()]],
+            1,
+            &[],
+        )
+        .unwrap();
+        let mut slot = family.new_slot(&charges, &[family.upload_bytes()]).unwrap();
+        let before = device.graph_replays();
+        for (entry, n) in [(&prefill, classes[1]), (&decode, classes[0]), (&prefill, classes[1]), (&decode, classes[0])] {
+            let (plan, input, sum) = entry;
+            let values = (0..n).map(|i| (i % 13) as f32).collect::<Vec<_>>();
+            let source = Tensor::from_host(&charges, Element::f32(), &[n], &f32_bytes(&values)).unwrap();
+            let mut bindings = plan.bindings();
+            bindings.set(&charges, input, &source).unwrap();
+            let outputs = family.new_output_slot(&charges).unwrap().activate(plan).unwrap();
+            let mut sequence = device.native_sequence(seismic::NativeQueue::Compute);
+            let outputs = slot.activate(plan).unwrap().attach(bindings, outputs).unwrap().queue(&mut sequence).unwrap();
+            sequence.submit().unwrap().wait().unwrap();
+            let expected = values.iter().sum::<f32>();
+            assert_eq!(read_f32(&outputs.exported(sum).unwrap()), [expected], "{backend:?}: N={n}");
+        }
+        let served = device.graph_replays().since(before);
+        if backend == BackendName::Cuda {
+            assert_eq!(family.graphs().pinned.graphs, 1, "decode graph remains pinned");
+            assert_eq!(family.graphs().pinned.launches, 1, "graphed layout is not bloated by direct prefill launch");
+            assert_eq!(family.graphs().union, family.graphs().pinned, "direct prefill adds zero graph budget");
+            assert_eq!(served.recorded, 1, "only decode records one CUDA graph across alternating runs");
+        }
+    }
+}
+
 /// A graph with a Seismic-owned upload input (`input_for` -> `Region::Upload`)
 /// mirrors pinned host storage into VRAM on discrete CUDA via a leading
 /// `cuGraphAddMemcpyNode` (`DirectGraphBuilder::upload`). Both the family's

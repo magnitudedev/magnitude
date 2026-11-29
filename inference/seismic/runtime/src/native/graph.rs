@@ -5721,8 +5721,8 @@ impl NativeGraphFamily {
         let first = plans.first().ok_or(WorkflowError::Empty)?;
         assert!(decodes <= launches.len(), "a family's decode launches are among its launches");
         assert!(
-            plans.iter().all(|plan| !plan.launched),
-            "a launched plan's slots hold no graph, so it is never a family's"
+            launches[..decodes].iter().flatten().all(|plan| plan.graphed()),
+            "a family's decode launches always replay graphs"
         );
         if plans
             .iter()
@@ -5785,6 +5785,7 @@ impl NativeGraphFamily {
             );
 
             struct SubGroup {
+                graphed: bool,
                 plans: Vec<Arc<NativeGraphPlan>>,
                 form: Vec<u64>,
                 counts: Vec<u64>,
@@ -5793,18 +5794,22 @@ impl NativeGraphFamily {
             }
 
             let mut groups = Vec::<SubGroup>::new();
-            let mut by_structure = std::collections::HashMap::<&[u64], usize>::new();
+            let mut by_structure = std::collections::HashMap::<(bool, &[u64]), usize>::new();
             for plan in &layout_plans {
-                let gi = *by_structure.entry(plan.shape.structure.as_slice()).or_insert_with(|| {
-                    groups.push(SubGroup {
-                        plans: Vec::new(),
-                        form: plan.shape.structure.clone(),
-                        counts: vec![0; launches.len()],
-                        pinned_runs: 0,
-                        runs: 0,
+                let graphed = plan.graphed();
+                let gi = *by_structure
+                    .entry((graphed, plan.shape.structure.as_slice()))
+                    .or_insert_with(|| {
+                        groups.push(SubGroup {
+                            graphed,
+                            plans: Vec::new(),
+                            form: plan.shape.structure.clone(),
+                            counts: vec![0; launches.len()],
+                            pinned_runs: 0,
+                            runs: 0,
+                        });
+                        groups.len() - 1
                     });
-                    groups.len() - 1
-                });
                 groups[gi].plans.push(plan.clone());
             }
 
@@ -5839,7 +5844,13 @@ impl NativeGraphFamily {
                     // breaking ties by smallest dead-node bloat.
                     let mut best: Option<(usize, usize, u64, u64)> = None;
                     for a in 0..groups.len() {
+                        if !groups[a].graphed {
+                            continue;
+                        }
                         for b in (a + 1)..groups.len() {
+                            if !groups[b].graphed {
+                                continue;
+                            }
                             let mut merged_pinned = 0u64;
                             let mut merged_runs = 0u64;
                             for (idx, (&ca, &cb)) in groups[a].counts.iter().zip(&groups[b].counts).enumerate() {

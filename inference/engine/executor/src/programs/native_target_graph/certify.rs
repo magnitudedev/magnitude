@@ -2447,7 +2447,9 @@ impl TargetFamilyComposition {
         let mut sigs: FxHashSet<(bool, bool, bool, u64, bool)> = fx_set();
 
         for &rows in row_classes {
-            let is_decode_launch = decode_launch((rows, 1, 1, 0, 0), limits);
+            let direct_launch = load.target_prefill_submission(rows, limits)
+                == crate::programs::graph::SubmissionMode::Direct;
+            let is_decode_launch = decode_launch((rows, 1, 1, 0, 0), limits) && !direct_launch;
             let is_decode_rows = crate::operators::attention::graph::decodes(rows);
             let form = RowForm::of(rows);
 
@@ -2480,8 +2482,10 @@ impl TargetFamilyComposition {
 
             for &(first_seg, max_seg, first_slot, listed, scored) in &sigs {
                 runs.fill(0);
-                for &id in &entry_ids {
-                    runs[id as usize] += 1;
+                if !direct_launch {
+                    for &id in &entry_ids {
+                        runs[id as usize] += 1;
+                    }
                 }
                 for g in &block_groups {
                     if g.served.stages(rows).contains(&RunStage::Front) {
@@ -2510,19 +2514,21 @@ impl TargetFamilyComposition {
                     if !matches {
                         continue;
                     }
-                    for &stage in g.served.sealed_stages(rows) {
-                        let axes = stage_axes.of(g.first, form, stage);
-                        let topo = (form, listed > 0 && axes.listed, scored && axes.segments, Stage::Run(stage), 0);
-                        let id = graphed_ids[&Graphed::Block(g.first, topo)];
-                        runs[id as usize] += g.count;
-                        if has_untapped_graph(g.u_holder.is_some(), rows, untapped_rows) {
-                            if let Some(uh) = g.u_holder {
-                                let u_graphed = match uh {
-                                    Holder::Block(block) => Graphed::Block(outline.first_of_shape(block), topo),
-                                    Holder::Untapped(first_u) => Graphed::Untapped(first_u, topo),
-                                };
-                                let u_id = graphed_ids[&u_graphed];
-                                runs[u_id as usize] += g.count;
+                    if !direct_launch {
+                        for &stage in g.served.sealed_stages(rows) {
+                            let axes = stage_axes.of(g.first, form, stage);
+                            let topo = (form, listed > 0 && axes.listed, scored && axes.segments, Stage::Run(stage), 0);
+                            let id = graphed_ids[&Graphed::Block(g.first, topo)];
+                            runs[id as usize] += g.count;
+                            if has_untapped_graph(g.u_holder.is_some(), rows, untapped_rows) {
+                                if let Some(uh) = g.u_holder {
+                                    let u_graphed = match uh {
+                                        Holder::Block(block) => Graphed::Block(outline.first_of_shape(block), topo),
+                                        Holder::Untapped(first_u) => Graphed::Untapped(first_u, topo),
+                                    };
+                                    let u_id = graphed_ids[&u_graphed];
+                                    runs[u_id as usize] += g.count;
+                                }
                             }
                         }
                     }
@@ -2837,14 +2843,27 @@ fn verify_composition_against_enumeration<L: Certified>(
     let mut decode = vec![0u64; k];
     let mut runs = vec![0u64; k];
     for &class in &enumeration.launch_classes {
+        let direct_launch = load.target_prefill_submission(class.0, limits)
+            == crate::programs::graph::SubmissionMode::Direct;
         runs.fill(0);
-        for &id in &entry_ids {
-            runs[id as usize] += 1;
+        if !direct_launch {
+            for &id in &entry_ids {
+                runs[id as usize] += 1;
+            }
         }
         for &id in launch_runs.of_class(class, passes, windows) {
-            runs[id as usize] += 1;
+            let launch_graphed = match graphed_table[id as usize] {
+                Graphed::Block(_, (_, _, _, Stage::Once(_), _)) => true,
+                Graphed::Entry(_)
+                | Graphed::PerLayer
+                | Graphed::Block(..)
+                | Graphed::Untapped(..) => !direct_launch,
+            };
+            if launch_graphed {
+                runs[id as usize] += 1;
+            }
         }
-        let is_decode = decode_launch(class, limits);
+        let is_decode = decode_launch(class, limits) && !direct_launch;
         for i in 0..k {
             let count = runs[i];
             if count > most[i] {

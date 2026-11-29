@@ -110,6 +110,9 @@ pub struct CudaReport {
     pub allocation_granularity: u64,
     /// `CU_DEVICE_ATTRIBUTE_INTEGRATED`, which describes the device.
     pub integrated: bool,
+    /// Whether large compute-heavy prefill runs should bypass CUDA graph
+    /// replay and execute as direct stream launches (`sm_121` / GB10).
+    pub prefers_direct_prefill: bool,
     /// `CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE`; none where it reads zero.
     pub l2: Option<u64>,
     /// The host NUMA memory node this device is attached to.
@@ -435,6 +438,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                 allocations: Ok(NativeAllocations { least: 0, granularity: reports.page }),
             },
             tensor_operations: false,
+            prefers_direct_prefill: false,
             has_side_queue: false,
             properties: reports.cpu.properties,
         });
@@ -480,6 +484,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                 allocations: Ok(NativeAllocations { least: 0, granularity: reports.page }),
             },
             tensor_operations: metal.tensor_operations,
+            prefers_direct_prefill: false,
             has_side_queue: false,
             properties: metal.properties,
         });
@@ -547,6 +552,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                 allocations: Ok(NativeAllocations { least: 0, granularity: cuda.allocation_granularity }),
             },
             tensor_operations: false,
+            prefers_direct_prefill: cuda.prefers_direct_prefill,
             has_side_queue: true,
             properties: cuda.properties,
         });
@@ -631,6 +637,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                 allocations: vulkan.least_object.clone().map(|least| NativeAllocations { least, granularity: 1 }),
             },
             tensor_operations: false,
+            prefers_direct_prefill: false,
             has_side_queue: vulkan.has_side_queue,
             properties: vulkan.properties,
         });

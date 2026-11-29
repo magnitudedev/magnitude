@@ -1565,7 +1565,11 @@ fn build_bound_entry(
             },
         )
         .map_err(|e| format!("enqueue entry feature_copy: {e}"))?;
-    let plan = graph.seal().map_err(|e| format!("seal entry: {e}"))?;
+    let plan = crate::programs::graph::seal_plan_with_mode(
+        graph,
+        bound_bar.prepared.prefill_submission_for(m),
+    )
+    .map_err(|e| format!("seal entry: {e}"))?;
     let bound = sc.finish_bind(&plan, "entry")?;
     all_plans.push(plan.clone());
     Ok(BoundBarEntry {
@@ -1844,7 +1848,11 @@ fn build_bound_exit(
     } else {
         None
     };
-    let plan = graph.seal().map_err(|e| format!("seal exit: {e}"))?;
+    let plan = crate::programs::graph::seal_plan_with_mode(
+        graph,
+        bound_bar.prepared.prefill_submission_for(m),
+    )
+    .map_err(|e| format!("seal exit: {e}"))?;
     let bound = sc.finish_bind(&plan, "exit")?;
     all_plans.push(plan.clone());
     Ok(BoundBarExit {
@@ -3704,9 +3712,11 @@ fn build_bound_attn_and_mix(
             };
 
             let _ = (&mut key_conv_window, &mut value_conv_window, &mut attn_post_conv_window);
-            let plan = graph
-                .seal()
-                .map_err(|e| format!("seal block {b_idx} attn_and_mix: {e}"))?;
+            let plan = crate::programs::graph::seal_plan_with_mode(
+                graph,
+                bound_bar.prepared.prefill_submission_for(m),
+            )
+            .map_err(|e| format!("seal block {b_idx} attn_and_mix: {e}"))?;
             let bound = sc.finish_bind(&plan, &format!("block {b_idx} attn_and_mix"))?;
             all_plans.push(plan.clone());
             Ok(BoundBarAttnAndMix {

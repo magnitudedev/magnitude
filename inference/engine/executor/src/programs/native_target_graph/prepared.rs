@@ -1176,6 +1176,15 @@ impl PreparedTargetGraphs {
                 },
             ));
         }
+        let expected_submission =
+            crate::programs::graph::PrefillSubmission::for_device(device.prefers_direct_prefill());
+        if load.prefill_submission() != expected_submission {
+            return Err(format!(
+                "the plan holds prefill submission {:?}, and the opened device expects {:?}",
+                load.prefill_submission(),
+                expected_submission,
+            ));
+        }
         let _sizing = crate::programs::graph::sizing::SizingScope::enter_with_device(Some(
             *device.properties(),
         ));
@@ -1195,6 +1204,7 @@ impl PreparedTargetGraphs {
             let prepared_bar = super::block_attn_res::PreparedBlockAttnRes::prepare_from_load(
                 device,
                 load,
+                limits,
                 geometry,
                 handles,
                 &row_classes,
@@ -1244,6 +1254,7 @@ impl PreparedTargetGraphs {
             };
             let mut entries = BTreeMap::new();
             for &rows in &row_classes {
+                let submission = load.target_prefill_submission(rows, limits);
                 for source in [EntryTokens::Uploaded, EntryTokens::Selected] {
                     let entry = PreparedTargetEntryGraph::prepare(
                         device,
@@ -1255,6 +1266,7 @@ impl PreparedTargetGraphs {
                         geometry,
                         rows,
                         source,
+                        submission,
                         None,
                     )?;
                     entries.insert((rows, source), entry);
@@ -1394,6 +1406,7 @@ impl PreparedTargetGraphs {
             false => None,
         };
         for &rows in &outline.row_classes {
+            let submission = load.target_prefill_submission(rows, limits);
             for source in [EntryTokens::Uploaded, EntryTokens::Selected] {
                 let layout = &certificate.entries[&source];
                 let entry = PreparedTargetEntryGraph::prepare(
@@ -1406,6 +1419,7 @@ impl PreparedTargetGraphs {
                     geometry,
                     rows,
                     source,
+                    submission,
                     Some(layout),
                 )?;
                 sealed_graphs += 1;
@@ -1417,7 +1431,7 @@ impl PreparedTargetGraphs {
                 entries.insert((rows, source), entry);
             }
             if let Some(per_layer) = &per_layer {
-                let entry = per_layer.prepare(device, rows)?;
+                let entry = per_layer.prepare(device, rows, submission)?;
                 sealed_graphs += 1;
                 held.seal(&entry.plan, per_layer.layout, || {
                     format!("per-layer entry graph of row class {rows}")
@@ -1486,6 +1500,7 @@ impl PreparedTargetGraphs {
                     ..BlockGraphInputs::of_class(load, geometry, state, index, staged, capacity, outline.carries[index], outline.served(index))
                 },
                 |reader| carried_forms(handles, plan, index + reader as usize),
+                load.target_prefill_submission(rows, limits),
                 &certified_of(index, staged, untapped)?.layout,
                 &constants,
             )
@@ -1750,10 +1765,15 @@ impl PreparedTargetGraphs {
         // (`TargetFamilyCertificate::graphs`), which the assessment charged
         // before any plan was sealed, holds it.
         // The launch classes ascend by rows, so those a decode step may take
-        // lead them.
-        let decodes = launch_classes.iter().take_while(|&&class| decode_launch(class, limits)).count();
+        // (excluding classes redirected to direct prefill) lead them.
+        let is_graphed_decode = |class| {
+            decode_launch(class, limits)
+                && load.target_prefill_submission(class.0, limits)
+                    == crate::programs::graph::SubmissionMode::Graphed
+        };
+        let decodes = launch_classes.iter().take_while(|&&class| is_graphed_decode(class)).count();
         assert!(
-            launch_classes.iter().skip(decodes).all(|&class| !decode_launch(class, limits)),
+            launch_classes.iter().skip(decodes).all(|&class| !is_graphed_decode(class)),
             "a family's decode launch classes lead its launch classes"
         );
         let family = NativeGraphFamily::with_launches(&plans, &launches, decodes, &chains).map_err(|error| error.to_string())?;

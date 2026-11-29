@@ -109,6 +109,9 @@ pub struct Device {
     /// Whether the device shares host memory (integrated or NUMA host-backed,
     /// e.g. GB10) rather than having discrete VRAM across PCIe.
     memory_is_host: bool,
+    /// Whether this device prefers direct stream-ordered launches over CUDA
+    /// graph replay for large compute-heavy prefill runs.
+    prefers_direct_prefill: bool,
 }
 
 /// One `cuMemGetInfo` sample.
@@ -166,7 +169,9 @@ impl Device {
         let graphs = Arc::new(crate::graph_cost::GraphPool::new(stores.device.own(), context.clone()));
         let events = Arc::new(EventPool::new());
         let launch_limits = crate::profile::DeviceLaunchLimits::query(&context.driver, context.ordinal())?;
-        let memory_is_host = crate::profile::describe(context.ordinal() as u32)?.memory_is_host();
+        let descriptor = crate::profile::describe(context.ordinal() as u32)?;
+        let memory_is_host = descriptor.memory_is_host();
+        let prefers_direct_prefill = descriptor.prefers_direct_prefill();
         context.charge_own_to(stores.device.own());
         Ok(Self {
             context,
@@ -179,6 +184,7 @@ impl Device {
             placeholder,
             launch_limits,
             memory_is_host,
+            prefers_direct_prefill,
         })
     }
 
@@ -186,6 +192,12 @@ impl Device {
     /// rather than having discrete VRAM across PCIe.
     pub fn memory_is_host(&self) -> bool {
         self.memory_is_host
+    }
+
+    /// Whether this device prefers direct stream-ordered launches over CUDA
+    /// graph replay for large compute-heavy prefill runs (`sm_121` / GB10).
+    pub fn prefers_direct_prefill(&self) -> bool {
+        self.prefers_direct_prefill
     }
 
     pub(crate) fn event_pool(&self) -> &Arc<EventPool> {

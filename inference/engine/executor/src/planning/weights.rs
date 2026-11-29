@@ -2085,6 +2085,9 @@ pub struct ModelLoadPlan {
     /// records so a multi-step MTP head group never exceeds the bank's flight
     /// ring even when prompt `places` is smaller.
     pub(super) head_steps: u64,
+    /// Target-prefill graph submission policy bound once from device capability
+    /// (`ExecutionPlanDraft::prepare`).
+    pub(super) prefill_submission: crate::programs::graph::PrefillSubmission,
     /// O(1) role lookup over `target`, `head`, and `vision` in `weights()`
     /// order; rebuilt whenever those vectors change shape or roles.
     role_index: FxHashMap<WeightRole, WeightSlot>,
@@ -2117,6 +2120,7 @@ impl ModelLoadPlan {
             recorded_routes: false,
             decode_rows: magnitude_kernels::constants::VERIFY_ROWS,
             head_steps: 1,
+            prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
             role_index: FxHashMap::default(),
             bank_table_index: FxHashMap::default(),
         };
@@ -2635,6 +2639,7 @@ impl ModelLoadPlan {
             recorded_routes: false,
             decode_rows: magnitude_kernels::constants::VERIFY_ROWS,
             head_steps: 1,
+            prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
             role_index: fx_map(),
             bank_table_index: fx_map(),
         };
@@ -3104,6 +3109,7 @@ impl ModelLoadPlan {
             recorded_routes: false,
             decode_rows: magnitude_kernels::constants::VERIFY_ROWS,
             head_steps: method.head_steps(),
+            prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
             role_index,
             bank_table_index: fx_map(),
         };
@@ -3132,6 +3138,31 @@ impl ModelLoadPlan {
     pub(crate) fn with_head_steps(mut self, head_steps: u64) -> Self {
         self.head_steps = head_steps.max(1);
         self
+    }
+
+    /// The stored target-prefill submission policy for this load.
+    pub fn prefill_submission(&self) -> crate::programs::graph::PrefillSubmission {
+        self.prefill_submission
+    }
+
+    /// Bind the target-prefill submission policy once from the target device's
+    /// capabilities ([`ExecutionPlanDraft::prepare`]).
+    pub fn with_prefill_submission(
+        mut self,
+        prefill_submission: crate::programs::graph::PrefillSubmission,
+    ) -> Self {
+        self.prefill_submission = prefill_submission;
+        self
+    }
+
+    /// Resolve how target-prefill launches of `rows` rows submit under `limits`
+    /// using this load's single stored [`PrefillSubmission`] decision.
+    pub fn target_prefill_submission(
+        &self,
+        rows: u64,
+        limits: crate::ResourceLimits,
+    ) -> crate::programs::graph::SubmissionMode {
+        self.prefill_submission.mode_for_target_prefill(rows, limits)
     }
 
     /// Every byte `weight`, one of this load's, holds: its allocations
