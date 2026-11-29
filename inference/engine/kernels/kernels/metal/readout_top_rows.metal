@@ -26,8 +26,8 @@ PACKETS_BIND(W0, readout::ProgressiveTop)
 
 typedef progressive::activation activation_element;
 typedef ELEMENT_OF(SEISMIC_NORM) norm_element;
-constant constexpr bool NVFP4 = false;
-typedef projection::operands<NVFP4> Operands;
+constant constexpr int OPERAND_RECIPE = 0;
+typedef projection::operands<OPERAND_RECIPE> Operands;
 
 // The view logits to `logits`; each competing row's lower-bound score into
 // `lowest`. A lane loads the selection side of the output it emits with its

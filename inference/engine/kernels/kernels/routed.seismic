@@ -194,7 +194,7 @@ projection routed for metal:
     scratch worklist bytes (16 + M * K * (16 + VERIFY_ROWS * 4)) when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS for summed
     scratch gather_grid bytes (12) for summed
     scratch gather_one_grid bytes (12) for summed
-    scratch staged bytes (M * WIDTH * 2) when STACKED == 1 and any(W, FIRST == 1 and operands(W) == 1) for grouped
+    scratch staged bytes (M * WIDTH * 2) when STACKED == 1 and any(W, FIRST == 1 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)) for grouped
     scratch product bytes (STACKED * B * T * N * 2 + (1 - STACKED) * M * N * 2) for grouped
     scratch stage_grid bytes (12) when STACKED == 1 for grouped
     scratch expand_grid bytes (12) when STACKED == 1 for grouped
@@ -322,7 +322,7 @@ projection routed for metal:
         reads (TILE_M, TILE_N, TALL, INT8, PACK, DOWN_INT8, DOWN_PACK)
         threadgroups (1, 1, 1)
         threads_per_threadgroup (1, 1, 1)
-    launch stage for grouped when STACKED == 1 and any(W, FIRST == 1 and operands(W) == 1):
+    launch stage for grouped when STACKED == 1 and any(W, FIRST == 1 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)):
         staging
         threadgroups (M, 1, 1)
         grid (stage_grid)
@@ -386,7 +386,7 @@ projection routed for metal:
         threadgroups (ceil_div(N * SERVED, 128), B * (T / 32), 1)
         grid (tile_grid)
         threads_per_threadgroup (128, 1, 1)
-    launch quantize for grouped when STACKED == 1 and any(W, FIRST == 0 and operands(W) == 1):
+    launch quantize for grouped when STACKED == 1 and any(W, FIRST == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)):
         threadgroups (B * T, 1, 1)
         grid (quantize_grid)
         threads_per_threadgroup (256, 1, 1)
@@ -521,11 +521,11 @@ projection routed for cuda:
     where max(EXPAND_SHARED, DOWN_SHARED) <= device.shared_bytes_per_group for grouped
     where (OPERAND == 0 or INT8 == 0) for grouped
     where (INT8 == 0 or each(W, form(W, INT8) == 1)) for grouped
-    scratch operands bytes (M * WIDTH * 2) when (SHARED == 1 or ((GATHERED == 1 or M >= 4) and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0)) and any(W, operands(W) == 1) for choice
+    scratch operands bytes (M * WIDTH * 2) when (SHARED == 1 or ((GATHERED == 1 or M >= 4) and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0)) and any(W, (operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for choice
     each W:
-        scratch operands bytes (M * K * WIDTH * 2) when STACKED == 1 and (SHARED == 1 or M > 1) and operands(W) == 1 for summed
-        scratch operands bytes (M * WIDTH * 2) when STACKED == 0 and operands(W) == 1 for summed
-    scratch staged bytes (M * WIDTH * (2 - INT8)) when (STACKED == 0 and OPERAND == 1) or INT8 == 1 or any(W, FIRST == 1 and operands(W) == 1) for grouped
+        scratch operands bytes (M * K * WIDTH * 2) when STACKED == 1 and (SHARED == 1 or M > 1) and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for summed
+        scratch operands bytes (M * WIDTH * 2) when STACKED == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for summed
+    scratch staged bytes (M * WIDTH * (2 - INT8)) when (STACKED == 0 and OPERAND == 1) or INT8 == 1 or any(W, FIRST == 1 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)) for grouped
     scratch groups bytes (M * WIDTH / 4) when INT8 == 1 for grouped
     scratch product bytes (STACKED * B * T * N * 2 + (1 - STACKED) * M * N * 2) for grouped
     scratch expand_partials bytes (SPLIT * 2 * M * N * 4) when STACKED == 0 and SPLIT > 1 for grouped
@@ -536,7 +536,7 @@ projection routed for cuda:
     scratch expand_grid bytes (12) when STACKED == 1 for grouped
     scratch quantize_grid bytes (12) when STACKED == 1 for grouped
     scratch down_grid bytes (12) when STACKED == 1 for grouped
-    launch stage for choice when (SHARED == 1 or ((GATHERED == 1 or M >= 4) and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0)) and any(W, operands(W) == 1):
+    launch stage for choice when (SHARED == 1 or ((GATHERED == 1 or M >= 4) and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0)) and any(W, (operands(W) == 1 or operands(W) == 2) or operands(W) == 3):
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
@@ -554,7 +554,7 @@ projection routed for cuda:
         alike (gathered)
         threadgroups (GATHER_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (128, 1, 1)
-    launch stage for summed when (SHARED == 1 or M > 1) and any(W, operands(W) == 1):
+    launch stage for summed when (SHARED == 1 or M > 1) and any(W, (operands(W) == 1 or operands(W) == 2) or operands(W) == 3):
         staging
         threadgroups (M * (K + SHARED), 1, 1)
         threads_per_threadgroup (256, 1, 1)
@@ -576,7 +576,7 @@ projection routed for cuda:
         reads (INT8, BM)
         threadgroups (1, 1, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch stage for grouped when ((STACKED == 0 and OPERAND == 1) or INT8 == 1 or any(W, FIRST == 1 and operands(W) == 1)):
+    launch stage for grouped when ((STACKED == 0 and OPERAND == 1) or INT8 == 1 or any(W, FIRST == 1 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3))):
         reads (INT8, OPERAND)
         staging
         threadgroups (M, 1, 1)
@@ -597,7 +597,7 @@ projection routed for cuda:
         reads (INT8, OPERAND, SPLIT)
         threadgroups (ceil_div(M * N, 256), 1, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch quantize for grouped when INT8 == 1 or (STACKED == 1 and any(W, FIRST == 0 and operands(W) == 1)):
+    launch quantize for grouped when INT8 == 1 or (STACKED == 1 and any(W, FIRST == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3))):
         reads (INT8, OPERAND)
         threadgroups (ceil_div(PRODUCT_ROWS, 1 + 7 * INT8), 1, 1)
         grid (quantize_grid)
@@ -653,11 +653,12 @@ projection routed for vulkan:
     where TILE_M * TILE_N >= 2 * SUB_M * SUB_N for grouped
     where TILE_M * TILE_N * 32 / (SUB_M * SUB_N) <= device.max_group_threads for grouped
     where each(W, form(W, DECODED) == 1)
+    where each(W, operands(W) <= 1)
     scratch worklist bytes (16 + M * K * (16 + 2 * VERIFY_ROWS * 4)) when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0 for choice
     scratch gather_grid bytes (12) when PER_ROW == 0 for choice
     scratch worklist bytes (16 + M * K * (16 + 2 * VERIFY_ROWS * 4)) when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS for summed
     scratch gather_grid bytes (12) for summed
-    scratch staged bytes (M * WIDTH * 2) when STACKED == 1 and any(W, FIRST == 1 and operands(W) == 1) for grouped
+    scratch staged bytes (M * WIDTH * 2) when STACKED == 1 and any(W, FIRST == 1 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)) for grouped
     scratch product bytes (STACKED * B * T * N * 2 + (1 - STACKED) * M * N * 2) for grouped
     scratch stage_grid bytes (12) when STACKED == 1 for grouped
     scratch expand_grid bytes (12) when STACKED == 1 for grouped
@@ -735,7 +736,7 @@ projection routed for vulkan:
     launch grids for grouped when STACKED == 1:
         threadgroups (1, 1, 1)
         threads_per_threadgroup (1, 1, 1)
-    launch stage for grouped when STACKED == 1 and any(W, FIRST == 1 and operands(W) == 1):
+    launch stage for grouped when STACKED == 1 and any(W, FIRST == 1 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)):
         staging
         threadgroups (M, 1, 1)
         grid (stage_grid)
@@ -746,7 +747,7 @@ projection routed for vulkan:
         grid (expand_grid)
         threads_per_threadgroup (GEMM_THREADS, 1, 1)
         shared_bytes (GEMM_HELD)
-    launch quantize for grouped when STACKED == 1 and any(W, FIRST == 0 and operands(W) == 1):
+    launch quantize for grouped when STACKED == 1 and any(W, FIRST == 0 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)):
         threadgroups (T, B, 1)
         grid (quantize_grid)
         threads_per_threadgroup (256, 1, 1)

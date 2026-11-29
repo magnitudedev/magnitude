@@ -232,6 +232,11 @@ impl<E: Dense, const RANK: usize> SlabTensor<'_, E, RANK> {
 impl Records<crate::Weights<'_>> {
     /// Whether products over these records take their activation rows as
     /// NVFP4 operands: the port's operand recipe, every record's
+    /// (`Weights::operand_recipe`).
+    pub fn operand_recipe(&self) -> seismic_lang::registry::OperandRecipe {
+        self.view.operand_recipe()
+    }
+
     /// (`Weights::nvfp4_operands`).
     pub fn nvfp4_operands(&self) -> bool {
         self.view.nvfp4_operands()

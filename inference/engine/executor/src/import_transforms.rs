@@ -531,6 +531,7 @@ pub(crate) fn grid(descriptor: &WeightDescriptor) -> Option<(&str, Grid)> {
                 tensor,
                 tile,
                 codes,
+                ..
             } => Some((tensor.as_str(), scale_grid(*codes, *tile))),
             _ => None,
         })
@@ -604,14 +605,15 @@ pub(crate) fn scale_tensor(descriptor: &WeightDescriptor) -> Option<&str> {
         })
 }
 
-/// The activations `descriptor`'s products take: its second-level scale's,
-/// the rounded activation without one.
+/// The activations `descriptor`'s products take: its companion scale's
+/// (`ScaleByTensor` or `ScaleBlocks`), or the rounded activation without one.
 pub(crate) fn scaled_activations(descriptor: &WeightDescriptor) -> ScaledActivations {
     descriptor
         .transforms
         .iter()
         .find_map(|transform| match transform {
-            ImportTransform::ScaleByTensor { activations, .. } => Some(*activations),
+            ImportTransform::ScaleByTensor { activations, .. }
+            | ImportTransform::ScaleBlocks { activations, .. } => Some(*activations),
             _ => None,
         })
         .unwrap_or(ScaledActivations::Rounded)
@@ -878,7 +880,12 @@ mod tests {
     /// tiles, and so starts and ends on tile rows, or is refused.
     #[test]
     fn a_gridded_weight_is_planar_and_its_row_ranges_take_whole_tile_rows() {
-        let grid = |tile| ImportTransform::ScaleBlocks { tensor: "w.scale".into(), tile, codes: ScaleCodes::Ue8m0 };
+        let grid = |tile| ImportTransform::ScaleBlocks {
+            tensor: "w.scale".into(),
+            tile,
+            codes: ScaleCodes::Ue8m0,
+            activations: ScaledActivations::Rounded,
+        };
         // Two [2, 64] matrices under [1, 32] tiles: each row's codes its
         // index, each tile's scale its own.
         let stack = descriptor(&[2, 2, 64], vec![grid([1, 32])]);
@@ -910,7 +917,12 @@ mod tests {
     #[test]
     fn appended_parts_under_grids_stay_planar_and_whole_tiles() {
         let part = |tensor: &str, rows| RowPart { tensor: tensor.into(), rows, grid: Some(format!("{tensor}.scale")) };
-        let grid = ImportTransform::ScaleBlocks { tensor: "q.scale".into(), tile: [32, 32], codes: ScaleCodes::Ue8m0 };
+        let grid = ImportTransform::ScaleBlocks {
+            tensor: "q.scale".into(),
+            tile: [32, 32],
+            codes: ScaleCodes::Ue8m0,
+            activations: ScaledActivations::Rounded,
+        };
         let source = Element::named("gguf_f8_e4m3_e8m0_32x32").unwrap();
         let weight = |rows, parts| {
             descriptor(&[rows, 32], vec![grid.clone(), ImportTransform::AppendRows { parts }])
@@ -1144,6 +1156,7 @@ mod tests {
                         tensor: "w.scale".into(),
                         tile: [1, 32],
                         codes: ScaleCodes::Ue8m0,
+                        activations: ScaledActivations::Rounded,
                     },
                     ImportTransform::Shortlist,
                 ],

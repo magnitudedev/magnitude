@@ -17,8 +17,8 @@ PACKETS_BIND(W0, readout::ProgressiveExact)
 
 typedef progressive::activation activation_element;
 typedef ELEMENT_OF(SEISMIC_NORM) norm_element;
-constant constexpr bool NVFP4 = false;
-typedef projection::operands<NVFP4> Operands;
+constant constexpr int OPERAND_RECIPE = 0;
+typedef projection::operands<OPERAND_RECIPE> Operands;
 
 #define PROJECTION_ARGUMENTS                                                            \
     device const float *hidden [[buffer(SEISMIC_BUFFER_HIDDEN)]],                       \

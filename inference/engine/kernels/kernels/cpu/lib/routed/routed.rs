@@ -237,15 +237,15 @@ pub fn expert_grids(
 pub unsafe fn product_arrival(
     rows: Scratch<'_>,
     quantized: Option<Scratch<'_>>,
-    nvfp4: bool,
+    recipe: seismic::OperandRecipe,
     arrivals: Scratch<'_>,
     width: usize,
     row: usize,
     arrived: usize,
 ) {
-    if (quantized.is_some() || nvfp4) && arrived > 0 {
+    if (quantized.is_some() || recipe.transforms_rows()) && arrived > 0 {
         // SAFETY: the caller's.
-        unsafe { projection::emit(rows, quantized, nvfp4, arrivals, width, row, arrived, |_| {}) };
+        unsafe { projection::emit_recipe(rows, quantized, recipe, arrivals, width, row, arrived, |_| {}) };
     }
 }
 

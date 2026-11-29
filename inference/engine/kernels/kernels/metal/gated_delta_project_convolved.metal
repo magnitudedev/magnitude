@@ -23,9 +23,9 @@
 typedef activation::Act activation_element;
 typedef ELEMENT_OF(SEISMIC_INPUT_NORM) norm_element;
 // The rows every weight takes (the normalized rows, or NVFP4 operands).
-constant constexpr bool NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4, packets::W1_OPERANDS_NVFP4,
-    packets::W2_OPERANDS_NVFP4, packets::W3_OPERANDS_NVFP4>::NVFP4;
-typedef projection::operands<NVFP4> Operands;
+constant constexpr int OPERAND_RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE,
+    packets::W2_OPERAND_RECIPE, packets::W3_OPERAND_RECIPE>::RECIPE;
+typedef projection::operands<OPERAND_RECIPE> Operands;
 
 // The slot of each row, resolved once per threadgroup before the projection
 // so the epilogue's window reads do not wait on the slot tables: `lo` < 0 on

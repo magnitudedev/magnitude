@@ -152,7 +152,7 @@ pub fn inspect_components(
     let geometry = Geometry::read(&m, architecture.is_routed())?;
     let hidden = geometry.hidden;
     let context_limit = m.integer("context_length")?;
-    let mut tensors = Tensors::new(directory);
+    let mut tensors = Tensors::new(&m)?;
     let vocabulary = m.vocab_size(tensors.rows("token_embd.weight")?)?;
     let embedding = tensors.bind("token_embd.weight", &[vocabulary, hidden])?;
     let output_norm = tensors.bind("output_norm.weight", &[hidden])?;

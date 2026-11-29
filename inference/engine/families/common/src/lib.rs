@@ -16,6 +16,7 @@ mod tensors;
 
 pub use error::{CompanionForm, HeaderError};
 pub use inputs::TextInput;
+pub(crate) use metadata::OperandRecipes;
 pub use metadata::{Metadata, architecture_keys, array_elements};
 pub use projector::{ProjectorIdentityError, ProjectorMetadata, projector_type};
 pub use tensors::{Tensors, is_companion_scale};

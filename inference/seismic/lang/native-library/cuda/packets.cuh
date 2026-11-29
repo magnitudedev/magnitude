@@ -1779,7 +1779,7 @@ template <class K> struct DirectOperandScaleOf<K, decltype(void(K::DIRECT_OPERAN
 // E2M1 codes in 16-value groups under UE4M3 scales).
 // Biased coefficients take the fragment-order GEMV, whose operand sums fold
 // their biases: P's GEMV order (`OrderOf`) is for unbiased ones.
-template <class P, class C, class K, bool SCALED, bool OPERANDS = false, int LOCAL = 0>
+template <class P, class C, class K, bool SCALED, int OPERAND_RECIPE_ = 0, int LOCAL = 0>
 struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>::type {
     typedef P planes;
     static_assert(C::template READS<P::BITS>, "the interpretation reads codes of the planes' width (Linear: below "
@@ -1791,7 +1791,8 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
     static constexpr bool BIAS = K::BIAS;
     static constexpr bool DENSE = false;
     static constexpr bool SCALED_GEMM = SCALED;
-    static constexpr bool NVFP4_OPERANDS = OPERANDS;
+    static constexpr int OPERAND_RECIPE = OPERAND_RECIPE_;
+    static constexpr bool NVFP4_OPERANDS = (OPERAND_RECIPE_ == 1 || OPERAND_RECIPE_ == 2);
     static constexpr bool DIRECT_OPERAND_SCALE = !SCALED && P::BITS == 4 && DirectOperandScaleOf<K>::value;
     template <class O>
     __device__ static __forceinline__ u32 staged_scale_pair(const u32 *words, u64 kblock, int half) {
@@ -1918,7 +1919,7 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
     template <int RECORD>
     __device__ static __forceinline__ void fp4_fragments(const u8 *chunk, const u8 *records, u32 row0, u64 kblock,
                                                          u32 lane, u32 (&b)[2][2], u32 (&sb)[2]) {
-        static_assert(OPERANDS && P::BITS == 4 && P::CHUNK_BYTES == 16 && SUPER_WORDS == 4,
+        static_assert(NVFP4_OPERANDS && P::BITS == 4 && P::CHUNK_BYTES == 16 && SUPER_WORDS == 4,
                       "FP4 fragments are NVFP4 weights' 4-bit codes under a UE4M3 scale word a k-block");
         const u32 g = lane / 4, t = lane % 4;
         u32 words[2][4];
@@ -3658,12 +3659,12 @@ struct CoefficientsOf<SEISMIC_COEFF_HIER, SCALE, BIAS, BIAS_SIGN, GROUP, STORAGE
 // (`_FORM_S8_ENTRIES`), which its producer's own (`S8_ENTRIES`) must be.
 template <u32 CODES, u32 LOW, u32 HIGH, int OFFSET, u32 TABLE, u32 GRID, u32 INDEX_BITS, u32 LANES, u32 SIGNS,
           u32 DELTA, u32 DELTA_EXPONENT, u32 SIGN_BIT, u32 SIGN_BITS, u32 DELTA_BIT, class K, bool RECORDS,
-          bool OPERANDS, bool FOLD, int LOCAL, bool S8_ENTRIES>
+          int OPERAND_RECIPE, bool FOLD, int LOCAL, bool S8_ENTRIES>
 struct Decoder {
     static_assert(!RECORDS, "only grid codes are held in records");
     static_assert(!S8_ENTRIES, "only grid codes' int8 codes are in entry order");
     typedef Packed<Planes<(int)LOW, (int)HIGH, K::WHOLE>, typename CodesOf<CODES, OFFSET, TABLE>::type, K, FOLD,
-                   OPERANDS, LOCAL>
+                   OPERAND_RECIPE, LOCAL>
         type;
 };
 // A grid code under its coefficients: with carried coefficient codes of
@@ -3671,18 +3672,18 @@ struct Decoder {
 // high plane, carrying such codes past the entries' whole bytes:
 // `CarriedPlanes`), all multiplied through the scaled GEMM.
 template <u32 LOW, u32 HIGH, int OFFSET, u32 TABLE, u32 GRID, u32 INDEX_BITS, u32 LANES, u32 SIGNS, u32 DELTA,
-          u32 DELTA_EXPONENT, u32 SIGN_BIT, u32 SIGN_BITS, u32 DELTA_BIT, class K, bool RECORDS, bool OPERANDS,
+          u32 DELTA_EXPONENT, u32 SIGN_BIT, u32 SIGN_BITS, u32 DELTA_BIT, class K, bool RECORDS, int OPERAND_RECIPE,
           bool FOLD, int LOCAL, bool S8_ENTRIES>
 struct Decoder<SEISMIC_CODES_GRID, LOW, HIGH, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA, DELTA_EXPONENT,
-               SIGN_BIT, SIGN_BITS, DELTA_BIT, K, RECORDS, OPERANDS, FOLD, LOCAL, S8_ENTRIES> {
-    static_assert(!OPERANDS, "grid codes have no NVFP4 operands");
+               SIGN_BIT, SIGN_BITS, DELTA_BIT, K, RECORDS, OPERAND_RECIPE, FOLD, LOCAL, S8_ENTRIES> {
+    static_assert(OPERAND_RECIPE == 0, "grid codes have no quantized operand recipe");
     static_assert(FOLD, "grid codes are admitted to the scaled GEMM only");
     static_assert(S8_ENTRIES, "grid codes' int8 codes are in entry order (`GridPlanes::s8_half`)");
     typedef typename GridCodesOf<LOW, HIGH, GRID, INDEX_BITS, LANES, SIGNS, DELTA, DELTA_EXPONENT, SIGN_BIT,
                                  SIGN_BITS, DELTA_BIT>::type Codes;
     typedef GridPlanes<Codes> P;
     typedef typename Select<IsCarried<K>::value && !RECORDS, CarriedPlanes<K, P>, K>::type PK;
-    typedef typename Select<RECORDS, Records<Codes, K>, Packed<P, Twos, PK, FOLD, false, LOCAL>>::type type;
+    typedef typename Select<RECORDS, Records<Codes, K>, Packed<P, Twos, PK, FOLD, 0, LOCAL>>::type type;
 };
 
 // The grid whose points weights W decode (`GridPlanes`, `Records`), 0 for
@@ -3846,7 +3847,7 @@ __device__ __forceinline__ void row_packet8(const W &w, u64 row, u64 rows, u64 p
                      ELEMENT_CAT(P, _CODES_GRID_DELTA_EXPONENT), ELEMENT_CAT(P, _CODES_GRID_SIGN_BIT),            \
                      ELEMENT_CAT(P, _CODES_GRID_SIGN_BITS), ELEMENT_CAT(P, _CODES_GRID_DELTA_BIT),               \
                      PACKETS_COEFFICIENTS(P), ELEMENT_CAT(P, _FORM_GEMV_RECORDS) != 0,                           \
-                     ELEMENT_HAS(P, _OPERANDS_NVFP4) != 0, ELEMENT_CAT(P, _FORM_GEMM_FOLD) != 0,                 \
+                     ELEMENT_CAT(P, _OPERAND_RECIPE), ELEMENT_CAT(P, _FORM_GEMM_FOLD) != 0,                      \
                      ELEMENT_CAT(P, _FORM_INT8_LOCAL) * (1 - 2 * ELEMENT_CAT(P, _FORM_INT8_LOCAL_NEGATED)),     \
                      ELEMENT_CAT(P, _FORM_S8_ENTRIES) != 0>::type
 #define PACKETS_MAKE(TYPE, P, pointer)                                                                   \
@@ -3940,9 +3941,9 @@ namespace packets { typedef PACKETS_DECODER(KERNEL_W0) W0; }
 #define KERNEL_W0_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W0)
 #define KERNEL_W0_ROW_BYTES PACKETS_PACKED_ROW_BYTES(KERNEL_W0)
 #endif
-// The slot's operand recipe (`operands(W)`): whether products over it take
-// NVFP4 operand rows.
-namespace packets { constexpr bool W0_OPERANDS_NVFP4 = ELEMENT_HAS(KERNEL_W0, _OPERANDS_NVFP4); }
+// The slot's operand recipe (`operands(W)`): 0 = rounded, 1 = NVFP4 amax/6,
+// 2 = NVFP4 four-over-six MAE, 3 = MXFP8.
+namespace packets { constexpr int W0_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W0, _OPERAND_RECIPE); }
 #endif
 
 #if defined(KERNEL_W1)
@@ -3968,7 +3969,7 @@ namespace packets { typedef PACKETS_DECODER(KERNEL_W1) W1; }
 #define KERNEL_W1_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W1)
 #define KERNEL_W1_ROW_BYTES PACKETS_PACKED_ROW_BYTES(KERNEL_W1)
 #endif
-namespace packets { constexpr bool W1_OPERANDS_NVFP4 = ELEMENT_HAS(KERNEL_W1, _OPERANDS_NVFP4); }
+namespace packets { constexpr int W1_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W1, _OPERAND_RECIPE); }
 #endif
 
 #if defined(KERNEL_W2)
@@ -3994,7 +3995,7 @@ namespace packets { typedef PACKETS_DECODER(KERNEL_W2) W2; }
 #define KERNEL_W2_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W2)
 #define KERNEL_W2_ROW_BYTES PACKETS_PACKED_ROW_BYTES(KERNEL_W2)
 #endif
-namespace packets { constexpr bool W2_OPERANDS_NVFP4 = ELEMENT_HAS(KERNEL_W2, _OPERANDS_NVFP4); }
+namespace packets { constexpr int W2_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W2, _OPERAND_RECIPE); }
 #endif
 
 #if defined(KERNEL_W3)
@@ -4020,7 +4021,7 @@ namespace packets { typedef PACKETS_DECODER(KERNEL_W3) W3; }
 #define KERNEL_W3_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W3)
 #define KERNEL_W3_ROW_BYTES PACKETS_PACKED_ROW_BYTES(KERNEL_W3)
 #endif
-namespace packets { constexpr bool W3_OPERANDS_NVFP4 = ELEMENT_HAS(KERNEL_W3, _OPERANDS_NVFP4); }
+namespace packets { constexpr int W3_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W3, _OPERAND_RECIPE); }
 #endif
 
 #if defined(KERNEL_W4)
@@ -4046,7 +4047,7 @@ namespace packets { typedef PACKETS_DECODER(KERNEL_W4) W4; }
 #define KERNEL_W4_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W4)
 #define KERNEL_W4_ROW_BYTES PACKETS_PACKED_ROW_BYTES(KERNEL_W4)
 #endif
-namespace packets { constexpr bool W4_OPERANDS_NVFP4 = ELEMENT_HAS(KERNEL_W4, _OPERANDS_NVFP4); }
+namespace packets { constexpr int W4_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W4, _OPERAND_RECIPE); }
 #endif
 
 #if defined(KERNEL_W5)
@@ -4072,7 +4073,7 @@ namespace packets { typedef PACKETS_DECODER(KERNEL_W5) W5; }
 #define KERNEL_W5_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W5)
 #define KERNEL_W5_ROW_BYTES PACKETS_PACKED_ROW_BYTES(KERNEL_W5)
 #endif
-namespace packets { constexpr bool W5_OPERANDS_NVFP4 = ELEMENT_HAS(KERNEL_W5, _OPERANDS_NVFP4); }
+namespace packets { constexpr int W5_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W5, _OPERAND_RECIPE); }
 #endif
 
 #if defined(KERNEL_W6)
@@ -4098,7 +4099,7 @@ namespace packets { typedef PACKETS_DECODER(KERNEL_W6) W6; }
 #define KERNEL_W6_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W6)
 #define KERNEL_W6_ROW_BYTES PACKETS_PACKED_ROW_BYTES(KERNEL_W6)
 #endif
-namespace packets { constexpr bool W6_OPERANDS_NVFP4 = ELEMENT_HAS(KERNEL_W6, _OPERANDS_NVFP4); }
+namespace packets { constexpr int W6_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W6, _OPERAND_RECIPE); }
 #endif
 
 #if defined(KERNEL_W7)
@@ -4124,5 +4125,5 @@ namespace packets { typedef PACKETS_DECODER(KERNEL_W7) W7; }
 #define KERNEL_W7_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W7)
 #define KERNEL_W7_ROW_BYTES PACKETS_PACKED_ROW_BYTES(KERNEL_W7)
 #endif
-namespace packets { constexpr bool W7_OPERANDS_NVFP4 = ELEMENT_HAS(KERNEL_W7, _OPERANDS_NVFP4); }
+namespace packets { constexpr int W7_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W7, _OPERAND_RECIPE); }
 #endif

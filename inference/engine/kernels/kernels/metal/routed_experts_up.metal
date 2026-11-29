@@ -33,7 +33,9 @@ inline int routed_expert_slot(device const int *map, device const int *step, int
 // `routed_experts_up_stage` forms into `staged`), and the product rows the
 // down weights take (NVFP4 operands `routed_experts_up_quantize` forms in
 // place).
-constant constexpr bool EXPANSION_NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4;
+constant constexpr int EXPANSION_RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
+constant constexpr int DOWN_RECIPE = projection::OperandRecipe<packets::W1_OPERAND_RECIPE>::RECIPE;
+constant constexpr bool EXPANSION_STAGED = EXPANSION_RECIPE != 0;
 
 // A block's 32-row tiles and 64-row tall tiles (T static, a multiple of 32
 // where a form takes them).
@@ -88,8 +90,8 @@ constant constexpr uint TALL_TILES = (uint(SEISMIC_DIM_T) + 63u) / 64u;
 // The grouped rows the up weights take, of the blocks from `order` entry
 // `at` (a block's own: its entry; every block's positions: 0).
 #define EXPERTS_UP_ROWS(at)                                                                                     \
-    routed::Grouped{EXPANSION_NVFP4 ? staged : normalized,                                                      \
-        EXPANSION_NVFP4 ? SEISMIC_DIM_H : SEISMIC_NORMALIZED_STRIDE_0, EXPANSION_NVFP4 ? 1 : SEISMIC_NORMALIZED_STRIDE_1, \
+    routed::Grouped{EXPANSION_STAGED ? staged : normalized,                                                     \
+        EXPANSION_STAGED ? SEISMIC_DIM_H : SEISMIC_NORMALIZED_STRIDE_0, EXPANSION_STAGED ? 1 : SEISMIC_NORMALIZED_STRIDE_1, \
         uint(SEISMIC_DIM_H), order + (at), SEISMIC_ORDER_STRIDE_1, SEISMIC_ORDER_STRIDE_0, uint(SEISMIC_DIM_T)}
 #define EXPERTS_UP_BLOCK_ROWS(block) EXPERTS_UP_ROWS(ulong(block) * SEISMIC_ORDER_STRIDE_0)
 
@@ -176,7 +178,7 @@ kernel void routed_experts_up_stage(EXPERTS_UP_ARGUMENTS,
     uint item [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(maxima);
-    projection::operands<true>::form<256>(routed::activation(normalized, SEISMIC_NORMALIZED_STRIDE_0,
+    projection::operands<EXPANSION_RECIPE>::form<256>(routed::activation(normalized, SEISMIC_NORMALIZED_STRIDE_0,
         SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H)), uint(first[0]) + item, staged, uint(SEISMIC_DIM_H), maxima,
         thread_index);
 }
@@ -416,7 +418,7 @@ kernel void routed_experts_up_quantize(EXPERTS_UP_ARGUMENTS,
     if (routed_expert_slot(map, step, blocks[block * SEISMIC_BLOCKS_STRIDE_0], seismic_words) == -1)
         return;
     PROJECTION_NORMALIZE_SHARED(maxima);
-    projection::operands<true>::form_in_place<256, routed::Act>(
+    projection::operands<DOWN_RECIPE>::form_in_place<256, routed::Act>(
         product + ulong(item) * SEISMIC_DIM_F * routed::Act::bytes, uint(SEISMIC_DIM_F), maxima, thread_index);
 }
 #endif

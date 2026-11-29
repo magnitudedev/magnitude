@@ -19,8 +19,9 @@
 // A block's one row, as the experts take it (NVFP4 operands or A), which the
 // block forms in its shared memory (`shared_row`).
 using Raw = projection::Plain<ELEMENT_OF(SEISMIC_ELEMENT_A), projection::AllRows>;
-using Pro = projection::Operands<
-    projection::OperandRecipe<packets::W0_OPERANDS_NVFP4, packets::W1_OPERANDS_NVFP4>::NVFP4, Raw>;
+constexpr int RECIPE =
+    projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE>::RECIPE;
+using Pro = projection::Operands<RECIPE, Raw>;
 using Epi = projection::Glu<ELEMENT_OF(SEISMIC_ELEMENT_A)>;
 
 // Where choice (m, k) of `expert` reads its gate and up weights: a bank
@@ -40,10 +41,10 @@ struct Weights {
                           SEISMIC_PTR(SEISMIC_BUFFER_TIER_UP)}.matrix(source)}
 
 // The rows the gathered GEMV reads: the normalized rows, or where the experts
-// take NVFP4 operands the rows `routed_gate_up_stage` formed.
-constexpr bool NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4, packets::W1_OPERANDS_NVFP4>::NVFP4;
-#define GATHERED_ROWS (NVFP4 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS) : SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED))
-#define GATHERED_STRIDE (NVFP4 ? SEISMIC_DIM_H : SEISMIC_NORMALIZED_STRIDE_0)
+// take quantized operands the rows `routed_gate_up_stage` formed.
+constexpr bool STAGED_OPERANDS = RECIPE != 0;
+#define GATHERED_ROWS (STAGED_OPERANDS ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS) : SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED))
+#define GATHERED_STRIDE (STAGED_OPERANDS ? SEISMIC_DIM_H : SEISMIC_NORMALIZED_STRIDE_0)
 
 #define ROUTED_GATE_UP_CHOICE_BODY                                                                              \
     using Shape = routed::DecodeShape<TPW, KSPLIT>;                                                             \
@@ -87,8 +88,8 @@ constexpr bool NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4, pac
                                     PACKETS_MATRIX(KERNEL_W1, weights.up), epi);
 
 #define ROUTED_GATE_UP_STAGE_BODY                                                                               \
-    projection::form_row(projection::Nvfp4Rows<Raw>{Raw{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),                 \
-                                                        SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}}},   \
+    projection::form_row(Pro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),                                        \
+                                 SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}}},                          \
                          blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS));
 
 #define ROUTED_GATE_UP_GATHERED_BODY(NB)                                                                        \

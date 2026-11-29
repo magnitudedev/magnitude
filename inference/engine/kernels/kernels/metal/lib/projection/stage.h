@@ -347,11 +347,17 @@ struct GroupRms {
 };
 
 // The operand recipe of a product over the weights whose `operands(W)` are
-// `RECIPES`, which the rows they share all take: NVFP4 (1) or rounded A (0).
-template <bool... RECIPES>
+// `RECIPES`, which the rows they share all take:
+//   0 = rounded A, 1 = NVFP4 amax/6, 2 = NVFP4 four-over-six MAE, 3 = MXFP8.
+template <int FIRST, int... REST>
 struct OperandRecipe {
-    static constant constexpr bool NVFP4 = (RECIPES || ...);
-    static_assert(NVFP4 == (RECIPES && ...), "weights that share rows share their operand recipe");
+    static constant constexpr int RECIPE = FIRST;
+    static_assert(((REST == FIRST) && ...), "weights that share rows share their operand recipe");
+    static_assert(RECIPE >= 0 && RECIPE <= 3, "unknown operand recipe");
+    static constant constexpr bool NVFP4 = (RECIPE == 1 || RECIPE == 2);
+    static constant constexpr bool FOUR_OVER_SIX_MAE = (RECIPE == 2);
+    static constant constexpr bool MXFP8 = (RECIPE == 3);
+    static constant constexpr bool STAGED = (RECIPE != 0);
 };
 
 // Row m's global scale g from threadgroup memory (`globals[m]`, the GEMV
@@ -367,8 +373,9 @@ struct OneGlobal {
 
 // The rows of prologue `In` as NVFP4 operands: `load8` forms the 16-value
 // block that holds k (K's tail past `columns` is zero, as `In` loads it)
-// under its row's global scale.
-template <typename In, typename G>
+// under its row's global scale. With FOUR_OVER_SIX_MAE, selects s_4 iff
+// MAE(4) < MAE(6) in exact sequential element order.
+template <typename In, typename G, bool FOUR_OVER_SIX_MAE = false>
 struct Nvfp4Rows {
     typedef typename In::activation activation;
     In in;
@@ -379,13 +386,58 @@ struct Nvfp4Rows {
         float4 e0, o0, e1, o1;
         in.load8(m, block, inverse, e0, o0);
         in.load8(m, block + 8u, inverse, e1, o1);
-        const float d = packets::nvfp4::scale(
-            metal::max(packets::nvfp4::magnitude(e0, o0), packets::nvfp4::magnitude(e1, o1)), globals.at(m));
+        const float amax = metal::max(packets::nvfp4::magnitude(e0, o0), packets::nvfp4::magnitude(e1, o1));
+        const float g = globals.at(m);
+        float d = packets::nvfp4::scale(amax, g);
+        if constexpr (FOUR_OVER_SIX_MAE) {
+            const float d4 = packets::nvfp4::scale_4(amax, g);
+            const float xs[16] = {
+                e0.x, o0.x, e0.y, o0.y, e0.z, o0.z, e0.w, o0.w,
+                e1.x, o1.x, e1.y, o1.y, e1.z, o1.z, e1.w, o1.w,
+            };
+            float mae6 = 0.0f, mae4 = 0.0f;
+            for (uint j = 0u; j < 16u; ++j) {
+                const float q6 = packets::nvfp4::value(xs[j], d);
+                const float q4 = packets::nvfp4::value(xs[j], d4);
+                mae6 += metal::abs(q6 - xs[j]);
+                mae4 += metal::abs(q4 - xs[j]);
+            }
+            if (mae4 < mae6)
+                d = d4;
+        }
         const bool upper = (k & 8u) != 0u;
         even = packets::nvfp4::values(upper ? e1 : e0, d);
         odd = packets::nvfp4::values(upper ? o1 : o0, d);
     }
     // `load8`'s values as A storage words (exact: q g s fits A).
+    uint4 words8_full(uint m, uint k) const { return words8(m, k); }
+    uint4 words8(uint m, uint k) const {
+        float4 even, odd;
+        load8(m, k, 0.0f, even, odd);
+        return activation::pack8(even, odd);
+    }
+};
+
+// The rows of prologue `In` as OCP MXFP8 operands: `load8` forms the 32-value
+// block that holds k (per-32 UE8M0 power-of-two scale + nearest-to-even E4M3FN).
+template <typename In>
+struct Mxfp8Rows {
+    typedef typename In::activation activation;
+    In in;
+    uint width() const { return in.width(); }
+    void load8(uint m, uint k, float inverse, thread float4 &even, thread float4 &odd) const {
+        const uint block = k & ~31u;
+        float4 e[4], o[4];
+        uint amax = 0u;
+        for (uint q = 0u; q < 4u; ++q) {
+            in.load8(m, block + q * 8u, inverse, e[q], o[q]);
+            amax = packets::magnitude_peak(amax, e[q], o[q]);
+        }
+        const float s = packets::mxfp8::block_scale(amax);
+        const uint slot = (k >> 3u) & 3u;
+        even = packets::mxfp8::values(e[slot], s);
+        odd = packets::mxfp8::values(o[slot], s);
+    }
     uint4 words8_full(uint m, uint k) const { return words8(m, k); }
     uint4 words8(uint m, uint k) const {
         float4 even, odd;

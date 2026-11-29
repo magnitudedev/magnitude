@@ -44,7 +44,7 @@ pub fn describe_projector(
     meta.ignore("clip.vision.wa_layer_indexes");
     let epsilon = meta.positive_number("clip.vision.attention.layer_norm_epsilon")?;
     let mut r = Reader {
-        tensors: Tensors::new(directory),
+        tensors: meta.tensors()?,
         epsilon,
     };
     if meta.integer("clip.vision.projector.scale_factor")? != 2 {

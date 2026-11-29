@@ -909,7 +909,7 @@ pub fn inspect_components(
     let static_conv_scale = 1.0 / ((conv_k + 1) as f64).sqrt();
     let dynamic_conv_scale = 1.0 / ((2 * conv_k + 1) as f64).sqrt();
 
-    let mut tensors = Tensors::new(directory);
+    let mut tensors = Tensors::new(&m)?;
     let embedding = tensors.bind("token_embd.weight", &[vocab_padded, hidden])?;
     let embed_norm = rms(tensors.bind("token_embd_norm.weight", &[hidden])?);
     let output = tensors.bind("output.weight", &[vocab_padded, hidden])?;

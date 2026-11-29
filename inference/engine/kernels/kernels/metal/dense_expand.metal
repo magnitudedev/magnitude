@@ -21,9 +21,9 @@ typedef ELEMENT_OF(SEISMIC_NORM) norm_element;
 // The rows both weights take (the normalized rows, or NVFP4 operands): the
 // GEMV row classes form them while staging, the normalize launches into
 // the scratch every other form reads.
-constant constexpr bool NVFP4 =
-    projection::OperandRecipe<packets::W0_OPERANDS_NVFP4, packets::W1_OPERANDS_NVFP4>::NVFP4;
-typedef projection::operands<NVFP4> Operands;
+constant constexpr int OPERAND_RECIPE =
+    projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE>::RECIPE;
+typedef projection::operands<OPERAND_RECIPE> Operands;
 
 #define PROJECTION_ARGUMENTS                                                            \
     device const float *residual [[buffer(SEISMIC_BUFFER_RESIDUAL)]],                   \

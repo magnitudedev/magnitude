@@ -26,10 +26,10 @@ typedef ELEMENT_OF(SEISMIC_ELEMENT_Y) published;
 typedef ELEMENT_OF(SEISMIC_ELEMENT_IY) published_ik;
 typedef ELEMENT_OF(SEISMIC_INPUT_NORM) norm_element;
 // The rows every weight takes (the normalized rows, or NVFP4 operands).
-constant constexpr bool NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4, packets::W1_OPERANDS_NVFP4,
-    packets::W2_OPERANDS_NVFP4, packets::W3_OPERANDS_NVFP4, packets::W4_OPERANDS_NVFP4,
-    packets::W5_OPERANDS_NVFP4>::NVFP4;
-typedef projection::operands<NVFP4> Operands;
+constant constexpr int OPERAND_RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE,
+    packets::W2_OPERAND_RECIPE, packets::W3_OPERAND_RECIPE, packets::W4_OPERAND_RECIPE,
+    packets::W5_OPERAND_RECIPE>::RECIPE;
+typedef projection::operands<OPERAND_RECIPE> Operands;
 
 #define PROJECTION_ARGUMENTS                                                            \
     device const float *hidden [[buffer(SEISMIC_BUFFER_HIDDEN)]],                       \

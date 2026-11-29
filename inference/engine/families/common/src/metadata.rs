@@ -4,8 +4,33 @@
 
 use crate::HeaderError;
 use magnitude_artifacts::gguf::{self, Directory, Element, Scalar, Value};
+use magnitude_family_contracts::ScaledActivations;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+/// Version-1 `<arch>.operand_recipe.*` schema parsed from GGUF metadata,
+/// mapping exact final GGUF tensor names to their dynamic activation recipes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OperandRecipes {
+    by_tensor: HashMap<String, ScaledActivations>,
+    /// Declared tensor names in header order for deterministic diagnostics.
+    order: Vec<String>,
+}
+
+impl OperandRecipes {
+    /// An empty table (legacy unmarked artifact).
+    pub(crate) fn empty() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn get(&self, tensor: &str) -> Option<ScaledActivations> {
+        self.by_tensor.get(tensor).copied()
+    }
+
+    pub(crate) fn tensors(&self) -> impl Iterator<Item = &str> {
+        self.order.iter().map(String::as_str)
+    }
+}
 
 /// Every metadata entry in `architecture`'s own namespace, with its name
 /// within that namespace.
@@ -59,6 +84,10 @@ impl<'a> Metadata<'a> {
             accounted: RefCell::new(HashSet::new()),
             ignored_prefixes: RefCell::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn directory(&self) -> &'a Directory {
+        self.directory
     }
 
     /// Explicitly accounts for a known non-semantic or provenance key in
@@ -412,6 +441,70 @@ impl<'a> Metadata<'a> {
         let value = self.array(key, expected, Some(N as u64), element_number)?;
         let parsed = self.required(key, value)?;
         <[f64; N]>::try_from(parsed).map_err(|_| self.malformed(key, expected))
+    }
+
+    /// Reads and validates the optional `<arch>.operand_recipe.{version,tensors,recipes}`
+    /// schema. Absent keys return [`OperandRecipes::empty`] (legacy unmarked artifact).
+    /// Partial, duplicate, unsupported-version, mismatched-length, or unknown-recipe
+    /// declarations are rejected.
+    pub(crate) fn operand_recipes(&self) -> Result<OperandRecipes, HeaderError> {
+        const VERSION: &str = "operand_recipe.version";
+        const TENSORS: &str = "operand_recipe.tensors";
+        const RECIPES: &str = "operand_recipe.recipes";
+
+        let has_version = self.value(VERSION).is_some();
+        let has_tensors = self.value(TENSORS).is_some();
+        let has_recipes = self.value(RECIPES).is_some();
+        if !has_version && !has_tensors && !has_recipes {
+            return Ok(OperandRecipes::empty());
+        }
+        if !has_version {
+            return Err(HeaderError::MissingMetadata(self.key(VERSION)));
+        }
+        if !has_tensors {
+            return Err(HeaderError::MissingMetadata(self.key(TENSORS)));
+        }
+        if !has_recipes {
+            return Err(HeaderError::MissingMetadata(self.key(RECIPES)));
+        }
+
+        self.invariant_count(VERSION, 1, "operand recipe schema version 1")?;
+
+        let tensors = self
+            .array(
+                TENSORS,
+                "an array of non-empty tensor names",
+                None,
+                |element| match element {
+                    Element::String(s) if !s.is_empty() => Some(s.to_owned()),
+                    _ => None,
+                },
+            )?
+            .expect("presence checked above");
+        let recipes = self
+            .array(
+                RECIPES,
+                "an array of supported v1 operand recipe IDs with one entry per tensor",
+                Some(tensors.len() as u64),
+                |element| match element {
+                    Element::String(s) => ScaledActivations::from_v1_recipe(s),
+                    _ => None,
+                },
+            )?
+            .expect("presence checked above");
+
+        let mut by_tensor = HashMap::with_capacity(tensors.len());
+        let mut order = Vec::with_capacity(tensors.len());
+        for (tensor, recipe) in tensors.into_iter().zip(recipes) {
+            if by_tensor.insert(tensor.clone(), recipe).is_some() {
+                return Err(HeaderError::OperandRecipe {
+                    tensor,
+                    detail: "duplicate operand recipe declaration".into(),
+                });
+            }
+            order.push(tensor);
+        }
+        Ok(OperandRecipes { by_tensor, order })
     }
 }
 

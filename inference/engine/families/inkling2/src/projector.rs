@@ -98,7 +98,7 @@ pub fn describe_projector(
     }
     let max_patches = product(&[side, side])?;
 
-    let mut tensors = Tensors::new(directory);
+    let mut tensors = meta.tensors()?;
     let layer_norm = |tensors: &mut Tensors, stem: &str| -> Result<VisionNorm, FamilyError> {
         Ok(VisionNorm::Layer {
             weight: tensors.bind(&format!("{stem}.weight"), &[hidden])?,

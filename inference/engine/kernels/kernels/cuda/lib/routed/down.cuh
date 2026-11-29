@@ -16,7 +16,8 @@ SEISMIC_PROGRAMMATIC_DEPENDENCY
 #endif
 
 using Raw = projection::Plain<ELEMENT_OF(SEISMIC_ELEMENT_A), projection::AllRows>;
-using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4, Raw>;
+constexpr int RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
+using Pro = projection::Operands<RECIPE, Raw>;
 
 // Where choice (m, k) of `expert` reads its down weights: a bank record, or
 // its tier record in place. In the kernel's own scope, where its ports are.
@@ -35,7 +36,7 @@ struct ProjectedEpi {
     }
 };
 
-constexpr bool NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4;
+constexpr bool NVFP4 = RECIPE != 0;
 
 struct ChoiceProjectedEpi {
     element::Out<activation::Act> projected;
@@ -103,7 +104,7 @@ struct ChoiceProjectedEpi {
     const Raw row{SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT) +                                                            \
                       (m * SEISMIC_PRODUCT_STRIDE_0 + k * SEISMIC_PRODUCT_STRIDE_1) * 2,                           \
                   0, projection::AllRows{}};                                                                       \
-    projection::form_row(projection::Nvfp4Rows<Raw>{row}, 0u, SEISMIC_DIM_F,                                       \
+    projection::form_row(Pro{row}, 0u, SEISMIC_DIM_F,                                                              \
                          SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPERT_DOWN_OPERANDS) + blockIdx.x * SEISMIC_DIM_F * 2);
 
 #ifndef ROUTED_DOWN_ARRIVED

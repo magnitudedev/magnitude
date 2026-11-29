@@ -741,6 +741,7 @@ projection dense for vulkan:
     where TILE_M * TILE_N * 32 / (SUB_M * SUB_N) <= device.max_group_threads
     where (G == 1 or OPERANDS == 0)
     where each(W, form(W, DECODED) == 1)
+    where each(W, operands(W) <= 1)
     scratch partials bytes (SPLIT * G * M * N * 4) when ORDERED_ANY == 0 and M > PROJECTION_GEMV_MAX_M and SPLIT > 1 for single
     scratch partials bytes (M * P * sum(W, N) * 4) when ORDERED_ANY == 0 and M <= PROJECTION_GEMV_MAX_M and PARTED == 1 for segmented
     scratch staged bytes (M * K * 2) when ORDERED_ALL == 1 and PUBLISHED == 0 and M > VERIFY_ROWS for rms
@@ -907,7 +908,7 @@ projection quantized for cpu:
     let FORM_ROWS = G * M + sum(W, (OWN - EMITTED) * M) for tiled | rows
     let FORM_WIDTH = most(W, (1 - EMITTED) * K) for tiled | rows
     let SHARED = sum(W, 1 - OWN) for tiled | rows
-    let RECIPES = sum(W, (1 - OWN) * operands(W)) for tiled | rows
+    let RECIPES = sum(W, (1 - OWN) * min(1, operands(W))) for tiled | rows
     params (ROWS in [8, 16, 4, 2, 1] default 8, arithmetic form INT8 in [0, 1] default greatest where INT8 == 0 or any(W, form(W, INT8) == 1) reference 0 for tiled | rows)
     where (INT8 == 0 or any(W, form(W, INT8) == 1)) for tiled | rows
     where (ROWS < 16 or (INT8 == 1 and any(W, form(W, INT8_AMX) == 1))) for tiled | rows
@@ -919,7 +920,7 @@ projection quantized for cpu:
     scratch arrivals bytes (M * 4) sync for emits
     each W:
         scratch quantized bytes (M * ceil_div(K, Q8_VALUES) * Q8_BYTES) operand formed (INT8 == 1) for tiled | rows
-        scratch rows bytes (M * K * 4) operand rows nvfp4 (operands(W) == 1) for tiled | rows
+        scratch rows bytes (M * K * 4) operand rows nvfp4 ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for tiled | rows
     launch form for tiled | rows:
         staging
         threadgroups (FORM_ROWS, ceil_div(FORM_WIDTH, Q8_VALUES * FORM_ROWS), 1)
@@ -960,8 +961,8 @@ native project_rows for metal from "metal/project_rows.metal":
     static (G, K, N, WS, WB)
     where WS <= 1
     project dense single (weight) groups G
-    scratch staged bytes (M * K * 2) when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and operands(W) == 1
-    launch project_rows_stage before batch when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and operands(W) == 1:
+    scratch staged bytes (M * K * 2) when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)
+    launch project_rows_stage before batch when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3):
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
@@ -1035,9 +1036,9 @@ native project_segments for metal from "metal/project_segments.metal":
     static (K, N0, N1, N2, N3, WS0, WS1, WS2, WS3, WB0, WB1, WB2, WB3)
     where WS0 <= 1 and WS1 <= 1 and WS2 <= 1 and WS3 <= 1
     project dense segmented (w0, w1, w2, w3)
-    scratch staged bytes (M * K * 2) when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and operands(W0) == 1
+    scratch staged bytes (M * K * 2) when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and ((operands(W0) == 1 or operands(W0) == 2) or operands(W0) == 3)
     scratch fragments bytes (ceil_div(M, 64) * 64 * K * 2) when M > 64 and TALL == 1 and PACK == 0
-    launch project_segments_stage before batch when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and operands(W0) == 1:
+    launch project_segments_stage before batch when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and ((operands(W0) == 1 or operands(W0) == 2) or operands(W0) == 3):
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)

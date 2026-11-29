@@ -22,8 +22,8 @@ typedef activation::Act activation_element;
 // The weight's operand rows (the feature rows, or NVFP4 operands): the GEMV
 // row classes form them while staging, the stage launch into the scratch
 // every other form reads.
-constant constexpr bool NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4;
-typedef projection::operands<NVFP4> Operands;
+constant constexpr int OPERAND_RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
+typedef projection::operands<OPERAND_RECIPE> Operands;
 
 #define PROJECTION_ARGUMENTS                                                            \
     device const uchar *features [[buffer(SEISMIC_BUFFER_FEATURES)]],                   \
@@ -60,7 +60,7 @@ typedef projection::operands<NVFP4> Operands;
     const uint m = uint(SEISMIC_DIM_O), n = uint(SEISMIC_DIM_S), k = uint(SEISMIC_DIM_D); \
     const projection::Plain<activation_element, projection::AllRows> raw{features, SEISMIC_FEATURES_STRIDE_0, \
         SEISMIC_FEATURES_STRIDE_1, k, {}};                                              \
-    const projection::Plain<activation_element, projection::AllRows> in = NVFP4         \
+    const projection::Plain<activation_element, projection::AllRows> in = (OPERAND_RECIPE != 0) \
         ? projection::Plain<activation_element, projection::AllRows>{staged, k, 1, k, {}}       \
         : raw;                                                                          \
     const auto out = READOUT_LOGITS(element::Out<element::F32>(logits_cells));         \
@@ -85,7 +85,7 @@ kernel void readout_project_rows_stage(PROJECTION_ARGUMENTS,
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(maxima);
     PROJECTION_OPERANDS(0u);
-    projection::operands<true>::form<256>(raw, item, staged, k, maxima, thread_index);
+    projection::operands<OPERAND_RECIPE>::form<256>(raw, item, staged, k, maxima, thread_index);
 }
 #endif
 
@@ -133,7 +133,7 @@ kernel void readout_project_rows_gather_choice(PROJECTION_ARGUMENTS,
     const element::Out<element::F32> row = element::Out<element::F32>(logits_cells).offset(m * SEISMIC_RESULT_0_STRIDE_0);
     const SelectedLogits out{READOUT_LOGITS(row), selected, SEISMIC_TOKEN_ROWS_STRIDE_2, SEISMIC_DIM_V, row,
         SEISMIC_RESULT_0_STRIDE_1};
-    PROJECTION_OPERANDS_SHARED(globals, NVFP4);
+    PROJECTION_OPERANDS_SHARED(globals, OPERAND_RECIPE);
     const auto x = Operands::rows(in, 1u, d, globals, simdgroups, sg, lane);
     projection::gemv_runtime<packets::W0, GATHER_ROWS, 1, GATHER_LANES>(
         x, out, w, 1u, s, d, tile, shared, simdgroups, sg, lane);

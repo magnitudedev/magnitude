@@ -15,8 +15,10 @@ SEISMIC_PROGRAMMATIC_DEPENDENCY
 
 using Pro = projection::Plain<ELEMENT_OF(SEISMIC_ELEMENT_A), projection::AllRows>;
 
-constexpr bool EXPERT_NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4;
-constexpr bool SHARED_NVFP4 = projection::OperandRecipe<packets::W1_OPERANDS_NVFP4>::NVFP4;
+constexpr int EXPERT_RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
+constexpr int SHARED_RECIPE = projection::OperandRecipe<packets::W1_OPERAND_RECIPE>::RECIPE;
+constexpr bool EXPERT_NVFP4 = EXPERT_RECIPE != 0;
+constexpr bool SHARED_NVFP4 = SHARED_RECIPE != 0;
 #define EXPERT_ROWS \
     (EXPERT_NVFP4 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPERT_DOWN_OPERANDS) : SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_PRODUCT))
 #define EXPERT_STRIDE_0 (EXPERT_NVFP4 ? SEISMIC_DIM_K * SEISMIC_DIM_F : SEISMIC_EXPERT_PRODUCT_STRIDE_0)
@@ -69,14 +71,14 @@ struct SharedPublishEpi {
             const Pro row{SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_PRODUCT) +                                             \
                               (m * SEISMIC_EXPERT_PRODUCT_STRIDE_0 + k * SEISMIC_EXPERT_PRODUCT_STRIDE_1) * 2,     \
                           0, projection::AllRows{}};                                                               \
-            projection::form_row(projection::Nvfp4Rows<Pro>{row}, 0, SEISMIC_DIM_F,                                \
+            projection::form_row(projection::Operands<EXPERT_RECIPE, Pro>{row}, 0, SEISMIC_DIM_F,                  \
                                  SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPERT_DOWN_OPERANDS) + b * SEISMIC_DIM_F * 2); \
         }                                                                                                          \
     } else if constexpr (SHARED_NVFP4) {                                                                           \
         const projection::u64 m = b - SEISMIC_DIM_M * K;                                                           \
         const Pro row{SEISMIC_PTR(SEISMIC_BUFFER_SHARED_PRODUCT) + m * SEISMIC_SHARED_PRODUCT_STRIDE_0 * 2, 0,     \
                       projection::AllRows{}};                                                                      \
-        projection::form_row(projection::Nvfp4Rows<Pro>{row}, 0, SEISMIC_DIM_S,                                    \
+        projection::form_row(projection::Operands<SHARED_RECIPE, Pro>{row}, 0, SEISMIC_DIM_S,                      \
                              SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_SHARED_DOWN_OPERANDS) + m * SEISMIC_DIM_S * 2);    \
     }
 

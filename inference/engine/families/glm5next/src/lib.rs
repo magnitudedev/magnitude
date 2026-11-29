@@ -566,7 +566,7 @@ pub fn inspect_components(
     let mixers = mixers(&m, blocks, trunk)?;
     let geometry = Geometry::read(&m, blocks)?;
     let hidden = geometry.hidden;
-    let mut tensors = Tensors::new(directory);
+    let mut tensors = Tensors::new(&m)?;
     let vocabulary = m.vocab_size(tensors.rows("token_embd.weight")?)?;
     let embedding = tensors.bind("token_embd.weight", &[vocabulary, hidden])?;
     let output = tensors.bind("output.weight", &[vocabulary, hidden])?;

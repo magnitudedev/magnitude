@@ -667,6 +667,7 @@ fn the_nvfp4_files_forms_bind_every_tensor() {
         tensor: tensor.into(),
         tile,
         codes,
+        activations: ScaledActivations::Rounded,
     };
     let nvfp4 = |tensor: &str, activations: ScaledActivations| ImportTransform::ScaleByTensor {
         tensor: tensor.into(),

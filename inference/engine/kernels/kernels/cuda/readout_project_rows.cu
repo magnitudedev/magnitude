@@ -16,7 +16,7 @@
 // operands, which the GEMV forms at M = 1 and the stage launch above.
 using Element = ELEMENT_OF(SEISMIC_ELEMENT_A);
 using Raw = projection::Plain<Element, projection::AllRows>;
-using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4, Raw>;
+using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw>;
 using Scaling = projection::scaling<(SEISMIC_DIM_WS != 0)>;
 using Epi = Scaling::type<projection::Logits>;
 

@@ -3664,14 +3664,15 @@ __device__ __forceinline__ void materialize_operand_row(const Pro &pro, u32 m, u
         form_row<typename Operands::Storage>(pro, m, K, staged);
 }
 
-// Row m of the K-wide rows of element E at `rows` as NVFP4 operands in place
-// (a product the next GEMM takes as `Operands`), by THREADS threads: packed
-// for FP4 tensor operations, else as `Operands::Storage` values, each
-// 16-value block read by the thread that rewrites it.
-template <class Operands, class E, u64 K, int THREADS>
+// Row m of the K-wide rows of element E at `rows` as quantized operands of
+// recipe `RECIPE` in place (a product the next GEMM takes as `Operands`), by
+// THREADS threads: packed NVFP4 for FP4 tensor operations, else as
+// `Operands::Storage` values, each 16-value (NVFP4) or 32-value (MXFP8) block
+// read by the thread that rewrites it.
+template <class Operands, int RECIPE, class E, u64 K, int THREADS>
 __device__ __forceinline__ void form_operands_in_place(u8 *rows, u32 m) {
     using Raw = Plain<E, AllRows>;
-    const Nvfp4Rows<Raw> pro{Raw{rows, K, AllRows{}}};
+    const projection::Operands<RECIPE, Raw> pro{Raw{rows, K, AllRows{}}};
     if constexpr (Operands::FP4)
         form_packed_row<(K / 16 + THREADS - 1) / THREADS>(pro, m, K, rows + m * K * 2);
     else

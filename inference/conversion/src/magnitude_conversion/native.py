@@ -51,6 +51,12 @@ ALIGNMENT = 4096
 MAX_UE8M0 = 246  # the largest byte whose E4M3 products are exact in F32 (`inference/docs/precision.md`)
 MIN_F32_SCALE = 2.0**-117  # the smallest magnitude s for which s * 2^-9 is a normal F32
 
+OPERAND_RECIPE_VERSION = 1
+RECIPE_NVFP4_AMAX6 = "nvfp4_e2m1_b16_ue4m3_per_token_pow2_amax6"
+RECIPE_NVFP4_FOUROVERSIX_MAE = "nvfp4_e2m1_b16_ue4m3_per_token_fouroversix_mae"
+RECIPE_MXFP8_UE8M0 = "mxfp8_e4m3_b32_ue8m0_nearest"
+OPERAND_RECIPES = frozenset({RECIPE_NVFP4_AMAX6, RECIPE_NVFP4_FOUROVERSIX_MAE, RECIPE_MXFP8_UE8M0})
+
 
 def scale_name(weight_name: str) -> str:
     return weight_name.removesuffix(".weight") + ".scale"
@@ -247,6 +253,86 @@ def add_file_metadata(writer: gguf.GGUFWriter, source_repo_url: str, shards: fro
     writer.add_key_value(gguf.Keys.General.SOURCE_REPO_URL, source_repo_url, gguf.GGUFValueType.STRING)
 
 
+class OperandRecipes:
+    """Validated per-tensor `<arch>.operand_recipe.{version,tensors,recipes}` table for a GGUF file."""
+
+    def __init__(self) -> None:
+        self._entries: list[tuple[str, str]] = []
+        self._seen: set[str] = set()
+
+    @property
+    def entries(self) -> list[tuple[str, str]]:
+        return list(self._entries)
+
+    def __bool__(self) -> bool:
+        return bool(self._entries)
+
+    def record(self, gguf_name: str, recipe: str) -> None:
+        if not gguf_name:
+            raise ValueError("operand recipe tensor name must be non-empty")
+        if recipe not in OPERAND_RECIPES:
+            raise ValueError(f"{gguf_name}: unsupported v1 operand recipe {recipe!r}")
+        if gguf_name in self._seen:
+            raise ValueError(f"{gguf_name}: duplicate operand recipe declaration")
+        self._seen.add(gguf_name)
+        self._entries.append((gguf_name, recipe))
+
+    def write(self, writer: gguf.GGUFWriter, arch: str) -> None:
+        write_operand_recipes(writer, arch, self._entries)
+
+
+def write_operand_recipes(
+    writer: gguf.GGUFWriter,
+    arch: str,
+    recipes: Iterable[tuple[str, str]],
+) -> None:
+    """Writes `<arch>.operand_recipe.{version,tensors,recipes}` when `recipes` is non-empty."""
+    entries = list(recipes)
+    if not entries:
+        return
+    seen: set[str] = set()
+    tensors: list[str] = []
+    recipe_ids: list[str] = []
+    for gguf_name, recipe in entries:
+        if not gguf_name:
+            raise ValueError("operand recipe tensor name must be non-empty")
+        if recipe not in OPERAND_RECIPES:
+            raise ValueError(f"{gguf_name}: unsupported v1 operand recipe {recipe!r}")
+        if gguf_name in seen:
+            raise ValueError(f"{gguf_name}: duplicate operand recipe declaration")
+        seen.add(gguf_name)
+        tensors.append(gguf_name)
+        recipe_ids.append(recipe)
+    writer.add_uint32(f"{arch}.operand_recipe.version", OPERAND_RECIPE_VERSION)
+    writer.add_array(f"{arch}.operand_recipe.tensors", tensors)
+    writer.add_array(f"{arch}.operand_recipe.recipes", recipe_ids)
+
+
+def check_operand_recipes(
+    field: Callable[[str], Any],
+    arch: str,
+    recipes: Iterable[tuple[str, str]],
+) -> None:
+    """Verifies `<arch>.operand_recipe.*` in a written GGUF matches `recipes` (or is absent when empty)."""
+    entries = list(recipes)
+    if entries:
+        version = field(f"{arch}.operand_recipe.version")
+        if version != OPERAND_RECIPE_VERSION:
+            raise ValueError(
+                f"{arch}.operand_recipe.version is {version!r}, {OPERAND_RECIPE_VERSION} expected"
+            )
+        exp_tensors = [name for name, _ in entries]
+        exp_recipes = [recipe for _, recipe in entries]
+        if field(f"{arch}.operand_recipe.tensors") != exp_tensors:
+            raise ValueError(f"{arch}.operand_recipe.tensors mismatch")
+        if field(f"{arch}.operand_recipe.recipes") != exp_recipes:
+            raise ValueError(f"{arch}.operand_recipe.recipes mismatch")
+    else:
+        for suffix in ("version", "tensors", "recipes"):
+            if field(f"{arch}.operand_recipe.{suffix}") is not None:
+                raise ValueError(f"unexpected {arch}.operand_recipe.{suffix} in unmarked file")
+
+
 class KeepBf16:
     """Writes a BF16 tensor the base would widen as BF16: a vector or a norm (which the base casts to F32 before any
     type choice), or a tensor the base forces to F32 or F16 (the router and the drafter's confidence projection,
@@ -389,9 +475,20 @@ class Native(KeepBf16):
     def __init__(self, *args, source_repo_url: str, shards: frozenset[int] | None = None, **kwargs):
         self._fp8: dict[str, Fp8Weight] = {}
         self._nvfp4: dict[str, Nvfp4Weight] = {}
+        self._operand_recipes = OperandRecipes()
         self._source_repo_url = source_repo_url
         self._shards = shards
         super().__init__(*args, **kwargs)
+
+    @property
+    def operand_recipes(self) -> list[tuple[str, str]]:
+        return self._operand_recipes.entries
+
+    def record_operand_recipe(self, gguf_name: str, recipe: str) -> None:
+        self._operand_recipes.record(gguf_name, recipe)
+
+    def write_operand_recipes(self, writer: gguf.GGUFWriter, arch: str) -> None:
+        self._operand_recipes.write(writer, arch)
 
     def _format(self, module: str) -> Format | None:
         """The format of the quantized weight `<module>.weight`, or None if the checkpoint stores it unquantized."""
@@ -404,6 +501,8 @@ class Native(KeepBf16):
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()  # type: ignore[misc]
+        if self._operand_recipes:
+            self.write_operand_recipes(self.gguf_writer, gguf.MODEL_ARCH_NAMES[self.model_arch])  # type: ignore[attr-defined]
         add_file_metadata(self.gguf_writer, self._source_repo_url, self._shards)
 
     def _take(self, name: str, of: str) -> Callable[[], torch.Tensor]:

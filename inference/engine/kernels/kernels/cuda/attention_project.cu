@@ -15,8 +15,8 @@ SEISMIC_PROGRAMMATIC_DEPENDENCY
 
 using Raw = projection::Input<ELEMENT_OF(SEISMIC_INPUT_NORM), projection::AllRows, SEISMIC_DIM_NM, SEISMIC_DIM_PT>;
 using Pro = projection::Operands<
-    projection::OperandRecipe<packets::W0_OPERANDS_NVFP4, packets::W1_OPERANDS_NVFP4, packets::W2_OPERANDS_NVFP4,
-                              packets::W3_OPERANDS_NVFP4, packets::W4_OPERANDS_NVFP4, packets::W5_OPERANDS_NVFP4>::NVFP4,
+    projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE, packets::W2_OPERAND_RECIPE,
+                              packets::W3_OPERAND_RECIPE, packets::W4_OPERAND_RECIPE, packets::W5_OPERAND_RECIPE>::RECIPE,
     Raw>;
 // A segment's result, after its weight's second-level scale where any
 // segment has a scale port (an absent port's factor is 1), published in Y

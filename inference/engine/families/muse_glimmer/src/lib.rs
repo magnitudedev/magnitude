@@ -124,7 +124,7 @@ pub fn inspect_components(
         .optional_number("final_logit_softcapping")?
         .filter(|cap| *cap != 0.0);
 
-    let mut tensors = Tensors::new(directory);
+    let mut tensors = Tensors::new(&m)?;
     let vocabulary = m.vocab_size(tensors.rows("token_embd.weight")?)?;
     let embedding = tensors.bind("token_embd.weight", &[vocabulary, hidden])?;
     // `W·(RMS(y)·w)·s = W·(RMS(y)·(s·w))`: the scale folds into the norm.

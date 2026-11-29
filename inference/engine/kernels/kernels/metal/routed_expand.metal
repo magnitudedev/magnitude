@@ -24,10 +24,10 @@
 // The rows the experts' and the shared expert's weights take (the
 // normalized rows, or NVFP4 operands), each pair's own, formed while its
 // GEMV stages them.
-constant constexpr bool EXPERT_NVFP4 =
-    projection::OperandRecipe<packets::W0_OPERANDS_NVFP4, packets::W1_OPERANDS_NVFP4>::NVFP4;
-constant constexpr bool SHARED_NVFP4 =
-    projection::OperandRecipe<packets::W2_OPERANDS_NVFP4, packets::W3_OPERANDS_NVFP4>::NVFP4;
+constant constexpr int EXPERT_RECIPE =
+    projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE>::RECIPE;
+constant constexpr int SHARED_RECIPE =
+    projection::OperandRecipe<packets::W2_OPERAND_RECIPE, packets::W3_OPERAND_RECIPE>::RECIPE;
 
 #define ROUTED_EXPAND_PORTS                                                                         \
     device const uchar *normalized [[buffer(SEISMIC_BUFFER_NORMALIZED)]],                           \
@@ -61,7 +61,7 @@ constant constexpr bool SHARED_NVFP4 =
     const auto up = routed::weights<packets::W3>(shared_up, KERNEL_W3_LAYOUT(SEISMIC_DIM_H), 0,         \
         SEISMIC_DIM_H);                                                                                 \
     const uint rows = uint(SEISMIC_DIM_M);                                                              \
-    PROJECTION_OPERANDS_SHARED(globals, SHARED_NVFP4);                                                  \
+    PROJECTION_OPERANDS_SHARED(globals, SHARED_RECIPE);                                                  \
     for (uint base = 0u; base < rows; base += 8u) {                                                     \
         const uint chunk = min(8u, rows - base);                                                        \
         if (base > 0u)                                                                                  \
@@ -70,7 +70,7 @@ constant constexpr bool SHARED_NVFP4 =
             SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H));             \
         const projection::SiluMul<A> out{shared_product.offset(ulong(base) * SEISMIC_RESULT_1_STRIDE_0), \
             SEISMIC_RESULT_1_STRIDE_0, SEISMIC_RESULT_1_STRIDE_1};                                      \
-        const auto x = projection::operands<SHARED_NVFP4>::rows(in, chunk, uint(SEISMIC_DIM_H), globals, \
+        const auto x = projection::operands<SHARED_RECIPE>::rows(in, chunk, uint(SEISMIC_DIM_H), globals, \
             simdgroups, sg, lane);                                                                      \
         FOR_ROWS(chunk,                                                                                 \
             (projection::gemv_paired_runtime<packets::W2, packets::W3, R, MAXM, L, 256u>(x, out, gate,  \
@@ -101,8 +101,8 @@ kernel void routed_expand_choice(ROUTED_EXPAND_PORTS) {
                 SEISMIC_RESULT_0_STRIDE_2},
             projection::scale_factor(gate_scale, SEISMIC_DIM_GS, SEISMIC_GATE_SCALE_STRIDE_0, ulong(expert)),
             projection::scale_factor(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0, ulong(expert)));
-        PROJECTION_OPERANDS_SHARED(globals, EXPERT_NVFP4);
-        const auto x = projection::operands<EXPERT_NVFP4>::rows(in, 1u, uint(SEISMIC_DIM_H), globals, simdgroups,
+        PROJECTION_OPERANDS_SHARED(globals, EXPERT_RECIPE);
+        const auto x = projection::operands<EXPERT_RECIPE>::rows(in, 1u, uint(SEISMIC_DIM_H), globals, simdgroups,
             sg, lane);
         projection::gemv_paired_runtime<packets::W0, packets::W1, R, 1, L>(x, out, gate, up, 1,
             SEISMIC_DIM_F, SEISMIC_DIM_H, tile, shared, simdgroups, sg, lane);
@@ -160,8 +160,8 @@ kernel void routed_expand_gathered_one(
             SEISMIC_RESULT_0_STRIDE_2},
         projection::scale_factor(gate_scale, SEISMIC_DIM_GS, SEISMIC_GATE_SCALE_STRIDE_0, ulong(expert)),
         projection::scale_factor(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0, ulong(expert)));
-    PROJECTION_OPERANDS_SHARED(globals, EXPERT_NVFP4);
-    const auto x = projection::operands<EXPERT_NVFP4>::rows(in, 1u, uint(SEISMIC_DIM_H), globals, simdgroups, sg, lane);
+    PROJECTION_OPERANDS_SHARED(globals, EXPERT_RECIPE);
+    const auto x = projection::operands<EXPERT_RECIPE>::rows(in, 1u, uint(SEISMIC_DIM_H), globals, simdgroups, sg, lane);
     projection::gemv_paired_runtime<packets::W0, packets::W1, R, 1, L>(x, out, gate, up, 1,
         SEISMIC_DIM_F, SEISMIC_DIM_H, tile, shared, simdgroups, sg, lane);
 }
@@ -195,7 +195,7 @@ kernel void routed_expand_gathered(
         const float up_sc = projection::scale_factor(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0,
             ulong(chosen.expert));
         const uint rows = chosen.count;
-        PROJECTION_OPERANDS_SHARED(globals, EXPERT_NVFP4);
+        PROJECTION_OPERANDS_SHARED(globals, EXPERT_RECIPE);
         if constexpr (MATRIX != 0) {
             const projection::Plain<A, routed::Listed> in{normalized, SEISMIC_NORMALIZED_STRIDE_0,
                 SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H), routed::Listed{chosen.rows}};
@@ -203,7 +203,7 @@ kernel void routed_expand_gathered(
                 routed::ChoiceRows<projection::SiluMul<A>>{
                     projection::SiluMul<A>{expert_product, 1, SEISMIC_RESULT_0_STRIDE_2}, chosen.products},
                 gate_sc, up_sc);
-            const auto x = projection::operands<EXPERT_NVFP4>::rows(in, rows, uint(SEISMIC_DIM_H), globals,
+            const auto x = projection::operands<EXPERT_RECIPE>::rows(in, rows, uint(SEISMIC_DIM_H), globals,
                 simdgroups, sg, lane);
             projection::gemv_batch_paired_runtime<packets::W0, packets::W1, 1u>(x, out, gate, up, rows,
                 SEISMIC_DIM_F, SEISMIC_DIM_H, tile, shared, simdgroups, sg, lane);
@@ -218,7 +218,7 @@ kernel void routed_expand_gathered(
                     routed::ChoiceRows<projection::SiluMul<A>>{
                         projection::SiluMul<A>{expert_product, 1, SEISMIC_RESULT_0_STRIDE_2}, chosen.products + base},
                     gate_sc, up_sc);
-                const auto x = projection::operands<EXPERT_NVFP4>::rows(in, chunk, uint(SEISMIC_DIM_H), globals,
+                const auto x = projection::operands<EXPERT_RECIPE>::rows(in, chunk, uint(SEISMIC_DIM_H), globals,
                     simdgroups, sg, lane);
                 PROJECTION_FOR_ROWS_24(chunk,
                     (projection::gemv_paired_runtime<packets::W0, packets::W1, R, MAXM, L, 256u>(x, out, gate, up,
@@ -234,11 +234,11 @@ kernel void routed_expand_gathered(
         const auto up = routed::weights<packets::W3>(shared_up, KERNEL_W3_LAYOUT(SEISMIC_DIM_H), 0,
             SEISMIC_DIM_H);
         const uint rows = uint(SEISMIC_DIM_M);
-        PROJECTION_OPERANDS_SHARED(globals, SHARED_NVFP4);
+        PROJECTION_OPERANDS_SHARED(globals, SHARED_RECIPE);
         const auto in = routed::activation(normalized, SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1,
             uint(SEISMIC_DIM_H));
         const projection::SiluMul<A> out{shared_product, SEISMIC_RESULT_1_STRIDE_0, SEISMIC_RESULT_1_STRIDE_1};
-        const auto x = projection::operands<SHARED_NVFP4>::rows(in, rows, uint(SEISMIC_DIM_H), globals, simdgroups,
+        const auto x = projection::operands<SHARED_RECIPE>::rows(in, rows, uint(SEISMIC_DIM_H), globals, simdgroups,
             sg, lane);
         projection::gemv_batch_paired_runtime<packets::W2, packets::W3, 1u>(x, out, gate, up, rows, SEISMIC_DIM_S,
             SEISMIC_DIM_H, tile, shared, simdgroups, sg, lane);

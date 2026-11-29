@@ -117,8 +117,8 @@ native dense_output for metal from "metal/dense_output.metal":
     static (H, F, DS, DB)
     where DS <= 1
     project dense single (down_weight)
-    scratch staged bytes (O * F * 2) when (O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM) and operands(DW) == 1
-    launch dense_output_stage before batch when (O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM) and operands(DW) == 1:
+    scratch staged bytes (O * F * 2) when (O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM) and ((operands(DW) == 1 or operands(DW) == 2) or operands(DW) == 3)
+    launch dense_output_stage before batch when (O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM) and ((operands(DW) == 1 or operands(DW) == 2) or operands(DW) == 3):
         staging
         threadgroups (O, 1, 1)
         threads_per_threadgroup (256, 1, 1)

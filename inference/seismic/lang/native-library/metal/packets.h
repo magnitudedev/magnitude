@@ -1965,9 +1965,9 @@ PACKETS_BIND(W0, PACKETS_DENSE(KERNEL_W0))
 PACKETS_BIND(W0, PACKETS_DECODER(KERNEL_W0))
 #define KERNEL_W0_LAYOUT(k) PACKETS_ROWS(KERNEL_W0)
 #endif
-// The slot's operand recipe (`operands(W)`): whether products over it take
-// NVFP4 operand rows.
-namespace packets { constant constexpr bool W0_OPERANDS_NVFP4 = ELEMENT_HAS(KERNEL_W0, _OPERANDS_NVFP4); }
+// The slot's operand recipe (`operands(W)`): 0 = rounded, 1 = NVFP4 amax/6,
+// 2 = NVFP4 four-over-six MAE, 3 = MXFP8.
+namespace packets { constant constexpr int W0_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W0, _OPERAND_RECIPE); }
 #endif
 
 #if defined(KERNEL_W1)
@@ -1980,7 +1980,7 @@ PACKETS_BIND(W1, PACKETS_DENSE(KERNEL_W1))
 PACKETS_BIND(W1, PACKETS_DECODER(KERNEL_W1))
 #define KERNEL_W1_LAYOUT(k) PACKETS_ROWS(KERNEL_W1)
 #endif
-namespace packets { constant constexpr bool W1_OPERANDS_NVFP4 = ELEMENT_HAS(KERNEL_W1, _OPERANDS_NVFP4); }
+namespace packets { constant constexpr int W1_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W1, _OPERAND_RECIPE); }
 #endif
 
 #if defined(KERNEL_W2)
@@ -1993,7 +1993,7 @@ PACKETS_BIND(W2, PACKETS_DENSE(KERNEL_W2))
 PACKETS_BIND(W2, PACKETS_DECODER(KERNEL_W2))
 #define KERNEL_W2_LAYOUT(k) PACKETS_ROWS(KERNEL_W2)
 #endif
-namespace packets { constant constexpr bool W2_OPERANDS_NVFP4 = ELEMENT_HAS(KERNEL_W2, _OPERANDS_NVFP4); }
+namespace packets { constant constexpr int W2_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W2, _OPERAND_RECIPE); }
 #endif
 
 #if defined(KERNEL_W3)
@@ -2006,7 +2006,7 @@ PACKETS_BIND(W3, PACKETS_DENSE(KERNEL_W3))
 PACKETS_BIND(W3, PACKETS_DECODER(KERNEL_W3))
 #define KERNEL_W3_LAYOUT(k) PACKETS_ROWS(KERNEL_W3)
 #endif
-namespace packets { constant constexpr bool W3_OPERANDS_NVFP4 = ELEMENT_HAS(KERNEL_W3, _OPERANDS_NVFP4); }
+namespace packets { constant constexpr int W3_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W3, _OPERAND_RECIPE); }
 #endif
 
 #if defined(KERNEL_W4)
@@ -2019,7 +2019,7 @@ PACKETS_BIND(W4, PACKETS_DENSE(KERNEL_W4))
 PACKETS_BIND(W4, PACKETS_DECODER(KERNEL_W4))
 #define KERNEL_W4_LAYOUT(k) PACKETS_ROWS(KERNEL_W4)
 #endif
-namespace packets { constant constexpr bool W4_OPERANDS_NVFP4 = ELEMENT_HAS(KERNEL_W4, _OPERANDS_NVFP4); }
+namespace packets { constant constexpr int W4_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W4, _OPERAND_RECIPE); }
 #endif
 
 #if defined(KERNEL_W5)
@@ -2032,7 +2032,7 @@ PACKETS_BIND(W5, PACKETS_DENSE(KERNEL_W5))
 PACKETS_BIND(W5, PACKETS_DECODER(KERNEL_W5))
 #define KERNEL_W5_LAYOUT(k) PACKETS_ROWS(KERNEL_W5)
 #endif
-namespace packets { constant constexpr bool W5_OPERANDS_NVFP4 = ELEMENT_HAS(KERNEL_W5, _OPERANDS_NVFP4); }
+namespace packets { constant constexpr int W5_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W5, _OPERAND_RECIPE); }
 #endif
 
 #if defined(KERNEL_W6)
@@ -2045,7 +2045,7 @@ PACKETS_BIND(W6, PACKETS_DENSE(KERNEL_W6))
 PACKETS_BIND(W6, PACKETS_DECODER(KERNEL_W6))
 #define KERNEL_W6_LAYOUT(k) PACKETS_ROWS(KERNEL_W6)
 #endif
-namespace packets { constant constexpr bool W6_OPERANDS_NVFP4 = ELEMENT_HAS(KERNEL_W6, _OPERANDS_NVFP4); }
+namespace packets { constant constexpr int W6_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W6, _OPERAND_RECIPE); }
 #endif
 
 #if defined(KERNEL_W7)
@@ -2058,5 +2058,5 @@ PACKETS_BIND(W7, PACKETS_DENSE(KERNEL_W7))
 PACKETS_BIND(W7, PACKETS_DECODER(KERNEL_W7))
 #define KERNEL_W7_LAYOUT(k) PACKETS_ROWS(KERNEL_W7)
 #endif
-namespace packets { constant constexpr bool W7_OPERANDS_NVFP4 = ELEMENT_HAS(KERNEL_W7, _OPERANDS_NVFP4); }
+namespace packets { constant constexpr int W7_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W7, _OPERAND_RECIPE); }
 #endif

@@ -13,8 +13,8 @@ typedef activation::Act activation_element;
 // The output weight's operand rows (the gated rows, or NVFP4 operands): the
 // GEMV row classes form them while staging, the stage launch into the
 // scratch every other form reads.
-constant constexpr bool NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4;
-typedef projection::operands<NVFP4> Operands;
+constant constexpr int OPERAND_RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
+typedef projection::operands<OPERAND_RECIPE> Operands;
 
 #define PROJECTION_ARGUMENTS                                                            \
     device const float *hidden [[buffer(SEISMIC_BUFFER_HIDDEN)]],                       \
@@ -46,7 +46,7 @@ typedef projection::operands<NVFP4> Operands;
     const uint m = uint(SEISMIC_DIM_M), n = uint(SEISMIC_DIM_D), k = uint(SEISMIC_DIM_Q * SEISMIC_DIM_W); \
     const projection::Plain<activation_element, projection::AllRows> raw{gated, SEISMIC_GATED_STRIDE_0, \
         SEISMIC_GATED_STRIDE_2, k, {}};                                                 \
-    const projection::Plain<activation_element, projection::AllRows> in = NVFP4         \
+    const projection::Plain<activation_element, projection::AllRows> in = (OPERAND_RECIPE != 0) \
         ? projection::Plain<activation_element, projection::AllRows>{staged, k, 1, k, {}}       \
         : raw;                                                                          \
     ATTENTION_OUTPUT_EPILOGUE;                                                          \
@@ -73,7 +73,7 @@ kernel void attention_output_stage(PROJECTION_ARGUMENTS,
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(maxima);
     PROJECTION_OPERANDS(0u);
-    projection::operands<true>::form<256>(raw, item, staged, k, maxima, thread_index);
+    projection::operands<OPERAND_RECIPE>::form<256>(raw, item, staged, k, maxima, thread_index);
 }
 #endif
 

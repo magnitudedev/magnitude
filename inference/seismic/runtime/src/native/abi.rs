@@ -1516,10 +1516,9 @@ fn render_representation(
         native_macro(info.decoded.name())
     ));
     // The operand recipe of products over the representation, as
-    // `operands(W)` gives it to declarations.
-    if info.operands == registry::OperandRecipe::Nvfp4Rows {
-        out.push_str(&format!("#define {prefix}_OPERANDS_NVFP4 1\n"));
-    }
+    // `operands(W)` gives it to declarations (0 = rounded, 1 = NVFP4 amax/6,
+    // 2 = NVFP4 four-over-six MAE, 3 = MXFP8).
+    out.push_str(&format!("#define {prefix}_OPERAND_RECIPE {}\n", info.operands.code()));
     match &info.kind {
         registry::RepresentationKind::Dense(dtype) => {
             out.push_str(&format!("#define {prefix}_KIND_DENSE 1\n"));

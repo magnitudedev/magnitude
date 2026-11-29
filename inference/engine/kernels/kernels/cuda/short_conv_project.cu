@@ -10,8 +10,8 @@
 
 
 using Raw = projection::Rms<ELEMENT_OF(SEISMIC_NORM), projection::AllRows>;
-using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERANDS_NVFP4, packets::W1_OPERANDS_NVFP4,
-                                                           packets::W2_OPERANDS_NVFP4>::NVFP4,
+using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE,
+                                                           packets::W2_OPERAND_RECIPE>::RECIPE,
                                  Raw>;
 using Product = projection::Mul;
 using Gate = projection::Store<element::F32>;

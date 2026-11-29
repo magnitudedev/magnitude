@@ -71,7 +71,7 @@ inline void output_project(device const uchar *expert_product, device const ucha
             KERNEL_W0_LAYOUT(SEISMIC_DIM_F), SEISMIC_DIM_F);
         // The down weights' operand rows (the product rows, or NVFP4
         // operands), which each simdgroup forms alone.
-        const auto x = projection::operands<projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4>::lone_row(
+        const auto x = projection::operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE>::lone_row(
             in, uint(SEISMIC_DIM_F), lane);
         project_channels<packets::W0, ROWS, LANES, uint(SEISMIC_DIM_F), output_stage<LANES>()>(x, down, first, rows,
             uint(SEISMIC_DIM_F), projected, lane);
@@ -80,7 +80,7 @@ inline void output_project(device const uchar *expert_product, device const ucha
     const auto in = activation(shared_product + m * SEISMIC_SHARED_PRODUCT_STRIDE_0 * Act::bytes, 0,
         SEISMIC_SHARED_PRODUCT_STRIDE_1, uint(SEISMIC_DIM_S));
     const auto down = weights<packets::W1>(shared_down, KERNEL_W1_LAYOUT(SEISMIC_DIM_S), 0, SEISMIC_DIM_S);
-    const auto x = projection::operands<projection::OperandRecipe<packets::W1_OPERANDS_NVFP4>::NVFP4>::lone_row(
+    const auto x = projection::operands<projection::OperandRecipe<packets::W1_OPERAND_RECIPE>::RECIPE>::lone_row(
         in, uint(SEISMIC_DIM_S), lane);
     project_channels<packets::W1, ROWS, LANES, uint(SEISMIC_DIM_S), output_stage<LANES>()>(x, down, first, rows,
         uint(SEISMIC_DIM_S), projected, lane);
@@ -104,8 +104,8 @@ inline void output_project_gathered(device const uchar *expert_product, device c
     constexpr uint TILE = output_tile<ROWS, LANES>();
     const uint sg_first = group_first + sg * TILE;
     if constexpr (ONE) {
-        constexpr bool NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4;
-        project_gathered_expert<packets::W0, ROWS, LANES, SLOTS, uint(SEISMIC_DIM_F), H, NVFP4, true, false>(
+        constexpr int RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
+        project_gathered_expert<packets::W0, ROWS, LANES, SLOTS, uint(SEISMIC_DIM_F), H, RECIPE, true, false>(
             expert_product, SEISMIC_EXPERT_PRODUCT_STRIDE_0, SEISMIC_EXPERT_PRODUCT_STRIDE_1,
             SEISMIC_EXPERT_PRODUCT_STRIDE_2, worklist->entries[u], expert_down, tier_down,
             KERNEL_W0_LAYOUT(SEISMIC_DIM_F), sg_first, tile, tid, sg, lane, tg, shared, published);
@@ -113,8 +113,8 @@ inline void output_project_gathered(device const uchar *expert_product, device c
     } else {
         const uint multi_count = worklist->multi_count;
         if (u < multi_count) {
-            constexpr bool NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4;
-            project_gathered_expert<packets::W0, ROWS, LANES, SLOTS, uint(SEISMIC_DIM_F), H, NVFP4, false, MATRIX>(
+            constexpr int RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
+            project_gathered_expert<packets::W0, ROWS, LANES, SLOTS, uint(SEISMIC_DIM_F), H, RECIPE, false, MATRIX>(
                 expert_product, SEISMIC_EXPERT_PRODUCT_STRIDE_0, SEISMIC_EXPERT_PRODUCT_STRIDE_1,
                 SEISMIC_EXPERT_PRODUCT_STRIDE_2, worklist->entries[worklist->capacity - 1u - u], expert_down,
                 tier_down, KERNEL_W0_LAYOUT(SEISMIC_DIM_F), sg_first, tile, tid, sg, lane, tg, shared, published);
@@ -125,12 +125,12 @@ inline void output_project_gathered(device const uchar *expert_product, device c
                 tg.products[tid] = tid * SLOTS + K;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const auto down = weights<packets::W1>(shared_down, KERNEL_W1_LAYOUT(SEISMIC_DIM_S), 0, SEISMIC_DIM_S);
-            constexpr bool NVFP4 = projection::OperandRecipe<packets::W1_OPERANDS_NVFP4>::NVFP4;
+            constexpr int RECIPE = projection::OperandRecipe<packets::W1_OPERAND_RECIPE>::RECIPE;
             if constexpr (MATRIX) {
                 constexpr uint MATRIX_R = (TILE == 16u) ? 2u : 1u;
                 const auto in = activation(shared_product, SEISMIC_SHARED_PRODUCT_STRIDE_0,
                     SEISMIC_SHARED_PRODUCT_STRIDE_1, uint(SEISMIC_DIM_S));
-                const auto x = projection::operands<NVFP4>::rows(in, m_rows,
+                const auto x = projection::operands<RECIPE>::rows(in, m_rows,
                     uint(SEISMIC_DIM_S), tg.globals, GATHERED_SUMMED_SIMDGROUPS, sg, lane);
                 const PublishedOut<H, Published> out{published, tg.products};
                 projection::gemv_batch_runtime<packets::W1, MATRIX_R>(x, out, down, m_rows, H, uint(SEISMIC_DIM_S),
@@ -143,7 +143,7 @@ inline void output_project_gathered(device const uchar *expert_product, device c
                         threadgroup_barrier(mem_flags::mem_threadgroup);
                     const auto in = activation(shared_product + ulong(base) * SEISMIC_SHARED_PRODUCT_STRIDE_0 * Act::bytes,
                         SEISMIC_SHARED_PRODUCT_STRIDE_0, SEISMIC_SHARED_PRODUCT_STRIDE_1, uint(SEISMIC_DIM_S));
-                    project_channels_published_chunk<packets::W1, ROWS, LANES, uint(SEISMIC_DIM_S), H, NVFP4>(
+                    project_channels_published_chunk<packets::W1, ROWS, LANES, uint(SEISMIC_DIM_S), H, RECIPE>(
                         in, down, chunk, tg.products + base, sg_first, H, uint(SEISMIC_DIM_S), tg.staged, tg.globals,
                         published, tid, lane);
                 }

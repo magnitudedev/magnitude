@@ -1885,7 +1885,12 @@ mod tests {
         let descriptor = WeightDescriptor {
             name: "codes".into(),
             shape: vec![ROWS, WIDTH],
-            transforms: vec![ImportTransform::ScaleBlocks { tensor: "scales".into(), tile: [1, 32], codes: ScaleCodes::Ue8m0 }],
+            transforms: vec![ImportTransform::ScaleBlocks {
+                tensor: "scales".into(),
+                tile: [1, 32],
+                codes: ScaleCodes::Ue8m0,
+                activations: magnitude_family_contracts::ScaledActivations::Rounded,
+            }],
         };
         let resident = Element::named("mxfp8g32@rows16").unwrap();
         let devices = seismic::Devices::discover(&[]).unwrap();

@@ -210,6 +210,7 @@ impl From<HeaderError> for Error {
             HeaderError::RopeScaling(kind) => Self::RopeScaling(kind),
             error @ (HeaderError::NotMatrix { .. }
             | HeaderError::CompanionScale { .. }
+            | HeaderError::OperandRecipe { .. }
             | HeaderError::Rotary { .. }
             | HeaderError::Yarn) => Self::Geometry(error.to_string()),
             error @ HeaderError::Payload { .. } => Self::Payload(error.to_string()),
@@ -367,7 +368,7 @@ pub fn inspect(
 
     // Projections and tables carry their NVFP4 second-level scale (`X.scale`
     // beside `X.weight`, `[1]` F32) when the file stores one.
-    let mut binder = Tensors::new(directory);
+    let mut binder = Tensors::new(&m)?;
     let mask = if binder.contains("mask_embd.weight") {
         DraftMask::Learned(binder.bind("mask_embd.weight", &[hidden])?)
     } else {

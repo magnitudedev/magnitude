@@ -39,7 +39,7 @@ using Epi = projection::ActivatedMul<ELEMENT_OF(SEISMIC_ELEMENT_A)>;
 template <unsigned INT8, unsigned OPERAND>
 __global__ void per_layer_gate_stage(SEISMIC_KERNEL_PARAMS) {
     using Raw = projection::Strided<element::F32, projection::AllRows>;
-    const projection::Operands<projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4, Raw> source{
+    const projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw> source{
         Raw{SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN), SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_1, projection::AllRows{}}};
     PROJECTION_STAGE_OF(source);
 }

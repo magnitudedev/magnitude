@@ -13,8 +13,8 @@ typedef activation::Act activation_element;
 // The down weight's operand rows (the product rows, or NVFP4 operands): the
 // GEMV row classes form them while staging, the stage launch into the
 // scratch every other form reads.
-constant constexpr bool NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4;
-typedef projection::operands<NVFP4> Operands;
+constant constexpr int OPERAND_RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
+typedef projection::operands<OPERAND_RECIPE> Operands;
 
 #define PROJECTION_ARGUMENTS                                                            \
     device const float *residual [[buffer(SEISMIC_BUFFER_RESIDUAL)]],                   \
@@ -45,7 +45,7 @@ typedef projection::operands<NVFP4> Operands;
     const uint m = uint(SEISMIC_DIM_O), n = uint(SEISMIC_DIM_H), k = uint(SEISMIC_DIM_F); \
     const projection::Plain<activation_element, projection::AllRows> raw{product, SEISMIC_PRODUCT_STRIDE_0, \
         SEISMIC_PRODUCT_STRIDE_1, uint(SEISMIC_DIM_F), {}};                             \
-    const projection::Plain<activation_element, projection::AllRows> in = NVFP4         \
+    const projection::Plain<activation_element, projection::AllRows> in = (OPERAND_RECIPE != 0) \
         ? projection::Plain<activation_element, projection::AllRows>{staged, SEISMIC_DIM_F, 1, uint(SEISMIC_DIM_F), {}} \
         : raw;                                                                          \
     const auto out = projection::scaling<(SEISMIC_DIM_DS != 0)>::wrap(                  \
@@ -63,7 +63,7 @@ kernel void dense_output_stage(PROJECTION_ARGUMENTS,
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(maxima);
     PROJECTION_OPERANDS(0u);
-    projection::operands<true>::form<256>(raw, item, staged, uint(SEISMIC_DIM_F), maxima, thread_index);
+    projection::operands<OPERAND_RECIPE>::form<256>(raw, item, staged, uint(SEISMIC_DIM_F), maxima, thread_index);
 }
 #endif
 

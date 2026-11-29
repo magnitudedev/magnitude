@@ -237,14 +237,11 @@ impl Declarations {
 /// `operands(W)`, so the recipe is what makes an entry's prepared
 /// specializations launch differently.
 pub fn operand_recipe(elements: impl IntoIterator<Item = Element>) -> OperandRecipe {
-    if elements
+    elements
         .into_iter()
-        .any(|element| element.operand_recipe() == OperandRecipe::Nvfp4Rows)
-    {
-        OperandRecipe::Nvfp4Rows
-    } else {
-        OperandRecipe::Rounded
-    }
+        .map(|element| element.operand_recipe())
+        .find(|recipe| *recipe != OperandRecipe::Rounded)
+        .unwrap_or(OperandRecipe::Rounded)
 }
 
 #[derive(Clone)]

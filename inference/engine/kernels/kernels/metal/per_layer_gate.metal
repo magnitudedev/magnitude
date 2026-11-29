@@ -13,8 +13,8 @@
 typedef activation::Act activation_element;
 // The gate weight's operand rows (the rounded rows, or NVFP4 operands),
 // which `stage` writes and every other launch reads.
-constant constexpr bool NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4;
-typedef projection::operands<NVFP4> Operands;
+constant constexpr int OPERAND_RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
+typedef projection::operands<OPERAND_RECIPE> Operands;
 
 #define PROJECTION_ARGUMENTS                                                            \
     device const float *hidden [[buffer(SEISMIC_BUFFER_HIDDEN)]],                       \
@@ -65,12 +65,12 @@ typedef projection::operands<NVFP4> Operands;
 kernel void per_layer_gate_stage(PROJECTION_ARGUMENTS,
     uint item [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]]) {
-    if constexpr (NVFP4) {
+    if constexpr (OPERAND_RECIPE != 0) {
         PROJECTION_NORMALIZE_SHARED(maxima);
         // The hidden rows rounded to A (one part, no norm).
         const projection::Summed<activation_element, activation_element, projection::AllRows, 1> source{hidden,
             SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_1, nullptr, 0, 0.0f, uint(SEISMIC_DIM_D), {}};
-        projection::operands<true>::form<256>(source, item, rounded, uint(SEISMIC_DIM_D), maxima, thread_index);
+        projection::operands<OPERAND_RECIPE>::form<256>(source, item, rounded, uint(SEISMIC_DIM_D), maxima, thread_index);
         return;
     }
     const uint width = uint(SEISMIC_DIM_D);

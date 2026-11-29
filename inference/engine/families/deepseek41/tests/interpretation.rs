@@ -551,6 +551,7 @@ fn slice_b_binds_its_engram_layer_from_its_header() {
             tensor: "per_layer_token_embd.scale".into(),
             tile: [1, 32],
             codes: ScaleCodes::Ue8m0,
+            ..
         }]
     );
     let wide = streams * hidden;
@@ -567,6 +568,7 @@ fn slice_b_binds_its_engram_layer_from_its_header() {
                     tensor: "blk.1.engram_kv.scale".into(),
                     tile: [32, 32],
                     codes: ScaleCodes::Ue8m0,
+                    ..
                 },
                 ImportTransform::Rows(RowRange { start, rows: count }),
             ]

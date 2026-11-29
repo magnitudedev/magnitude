@@ -13,8 +13,8 @@ SEISMIC_PROGRAMMATIC_DEPENDENCY
 using SourceElement = ELEMENT_OF(SEISMIC_ELEMENT_A);
 using Raw = projection::Plain<SourceElement, projection::AllRows>;
 using Pro = projection::Operands<
-    projection::OperandRecipe<packets::W0_OPERANDS_NVFP4, packets::W1_OPERANDS_NVFP4, packets::W2_OPERANDS_NVFP4,
-                              packets::W3_OPERANDS_NVFP4>::NVFP4,
+    projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE, packets::W2_OPERAND_RECIPE,
+                              packets::W3_OPERAND_RECIPE>::RECIPE,
     Raw>;
 using Store = projection::Store<ELEMENT_OF(SEISMIC_ELEMENT_Y)>;
 using Scaling = projection::scaling<(SEISMIC_DIM_WS0 != 0 || SEISMIC_DIM_WS1 != 0 || SEISMIC_DIM_WS2 != 0 ||

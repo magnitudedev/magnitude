@@ -118,8 +118,8 @@ native attention_output for metal from "metal/attention_output.metal":
     static (D, SN, IN, Q, W, OS, OB)
     where Q * W > 0
     project dense single (output_weight)
-    scratch staged bytes (M * Q * W * 2) when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and operands(OW) == 1
-    launch attention_output_stage before batch when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and operands(OW) == 1:
+    scratch staged bytes (M * Q * W * 2) when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and ((operands(OW) == 1 or operands(OW) == 2) or operands(OW) == 3)
+    launch attention_output_stage before batch when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and ((operands(OW) == 1 or operands(OW) == 2) or operands(OW) == 3):
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
