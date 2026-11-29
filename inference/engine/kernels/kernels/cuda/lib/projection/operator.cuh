@@ -509,23 +509,24 @@ __device__ __forceinline__ void gemm_segmented(u8 *shared, const u8 *rows, const
                                                const Segments &s, unsigned zero, const u8 *s8_rows = nullptr,
                                                u64 row_stride = 0) {
     seismic_dependency_start();
+    using ActiveShape =
+        projection::DenseModeShape<Shape, (Shape::DENSE_MODE == 2 && !S8 && segments_all_dense16<Segments>())>;
     const u8 *s8_src = s8_rows != nullptr ? s8_rows : rows;
     const u64 stride = row_stride != 0 ? row_stride : K;
-    u64 column = gemm_column<Shape>();
+    u64 column = gemm_column<ActiveShape>();
     u64 columns[Segments::COUNT];
 #pragma unroll
     for (int i = 0; i < Segments::COUNT; ++i)
         columns[i] = gemm_columns(s.rows[i]);
     const int segment = locate_segment(column, columns);
     if constexpr (Segments::ZEROES) if (zero != 0 && segment < 2) {
-        constexpr u32 ZERO_BM =
-            (Shape::DENSE_MODE == 2 && !S8 && segments_all_dense16<Segments>()) ? 64u : (u32)Shape::BM;
-        zero_segment(s, segment, M, gemm_band<Shape>() * ZERO_BM, ZERO_BM, column * 128, 128, threadIdx.x,
-                     Shape::THREADS);
+        constexpr u32 ZERO_BM = ActiveShape::DENSE_MODE == 2 ? 64u : (u32)ActiveShape::BM;
+        zero_segment(s, segment, M, gemm_band<ActiveShape>() * ZERO_BM, ZERO_BM, column * 128, 128, threadIdx.x,
+                     ActiveShape::THREADS);
         return;
     }
-    gemm_segmented_dispatch<0, Shape, S8, ENTRIES, Operands, Flags>(shared, rows, stride, s8_src, groups, M, K, column,
-                                                                    segment, s);
+    gemm_segmented_dispatch<0, ActiveShape, S8, ENTRIES, Operands, Flags>(shared, rows, stride, s8_src, groups, M, K,
+                                                                           column, segment, s);
 }
 
 // One unpaired segment's split-K GEMM block into `partials` at `offset` among
@@ -565,12 +566,14 @@ template <class Shape, bool S8, bool ENTRIES, class Operands, class Segments>
 __device__ __forceinline__ void gemm_segmented_split(u8 *shared, const u8 *rows, const void *groups, u32 M, u64 K,
                                                      const Segments &s, float *partials, u64 part, u64 parts,
                                                      unsigned zero) {
+    using ActiveShape =
+        projection::DenseModeShape<Shape, (Shape::DENSE_MODE == 2 && !S8 && segments_all_dense16<Segments>())>;
     if (parts <= 1) {
-        gemm_segmented<Shape, S8, ENTRIES, Operands>(shared, rows, groups, M, K, s, zero);
+        gemm_segmented<ActiveShape, S8, ENTRIES, Operands>(shared, rows, groups, M, K, s, zero);
         return;
     }
     seismic_dependency_start();
-    u64 column = gemm_column<Shape>();
+    u64 column = gemm_column<ActiveShape>();
     u64 columns[Segments::COUNT];
     u64 offsets[Segments::COUNT];
     u64 total_cols = 0;
@@ -581,8 +584,8 @@ __device__ __forceinline__ void gemm_segmented_split(u8 *shared, const u8 *rows,
         total_cols += s.rows[i];
     }
     const int segment = locate_segment(column, columns);
-    gemm_segmented_split_dispatch<0, Shape, S8, ENTRIES, Operands>(shared, rows, groups, M, K, column, segment, s,
-                                                                   partials, total_cols, offsets, part, parts);
+    gemm_segmented_split_dispatch<0, ActiveShape, S8, ENTRIES, Operands>(
+        shared, rows, groups, M, K, column, segment, s, partials, total_cols, offsets, part, parts);
 }
 
 template <int I, class Segments>
@@ -793,10 +796,11 @@ __device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, flo
     do {                                                                                                           \
         constexpr bool S8 = PROJECTION_S8;                                                                         \
         constexpr bool STAGED = projection::op::staged_rows<Pro, S8, OPERANDS_>();                                 \
+        using ActiveShape_ = projection::DenseModeShape<SHAPE, (INT8 == 0 && !S8)>;                                \
         extern __shared__ uint4 dynamic_shared[];                                                                  \
         const unsigned splits_ = gridDim.z / PROJECTION_G;                                                         \
         const unsigned group_ = PROJECTION_GROUP(blockIdx.z / splits_);                                            \
-        projection::op::gemm<SHAPE, S8, PROJECTION_GEMM_ENTRIES, OPERANDS_>(                                       \
+        projection::op::gemm<ActiveShape_, S8, PROJECTION_GEMM_ENTRIES, OPERANDS_>(                                \
             reinterpret_cast<projection::u8 *>(dynamic_shared),                                                    \
             STAGED ? PROJECTION_STAGING : PROJECTION_PLACE(group_),                                                \
             STAGED ? PROJECTION_K : PROJECTION_PLACE_STRIDE, PROJECTION_GROUPS, (unsigned)PROJECTION_M,            \
@@ -836,11 +840,12 @@ __device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, flo
     do {                                                                                                           \
         constexpr bool S8 = PROJECTION_S8;                                                                         \
         constexpr bool MIXED = PROJECTION_MIXED_S8;                                                                \
+        using ActiveShape_ = projection::DenseModeShape<SHAPE, (INT8 == 0 && !S8)>;                                \
         extern __shared__ uint4 dynamic_shared[];                                                                  \
         const projection::u8 *staged_ = PROJECTION_STAGING;                                                        \
         const projection::u8 *s8_staged_ = MIXED ? staged_ + (projection::u64)PROJECTION_M * PROJECTION_K * 2      \
                                                  : staged_;                                                        \
-        projection::op::gemm_segmented<SHAPE, S8, PROJECTION_GEMM_ENTRIES, OPERANDS_, PROJECTION_INT8_FLAGS>(      \
+        projection::op::gemm_segmented<ActiveShape_, S8, PROJECTION_GEMM_ENTRIES, OPERANDS_, PROJECTION_INT8_FLAGS>( \
             reinterpret_cast<projection::u8 *>(dynamic_shared), staged_, PROJECTION_GROUPS,                        \
             (unsigned)PROJECTION_M, PROJECTION_K, PROJECTION_SEGMENTS, (unsigned)PROJECTION_ZERO, s8_staged_,      \
             PROJECTION_K);                                                                                         \
@@ -850,13 +855,14 @@ __device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, flo
         constexpr bool S8 = PROJECTION_S8;                                                                         \
         constexpr bool MIXED = PROJECTION_MIXED_S8;                                                                \
         constexpr bool STAGED = projection::op::staged_rows<Pro, S8, OPERANDS_>();                                 \
+        using ActiveShape_ = projection::DenseModeShape<SHAPE, (INT8 == 0 && !S8)>;                                \
         extern __shared__ uint4 dynamic_shared[];                                                                  \
         const projection::u8 *staged_ = PROJECTION_STAGING;                                                        \
         const projection::u8 *rows_ = STAGED ? staged_ : PROJECTION_PLACE(0u);                                     \
         const projection::u64 stride_ = STAGED ? PROJECTION_K : PROJECTION_PLACE_STRIDE;                           \
         const projection::u8 *s8_staged_ = MIXED ? staged_ + (projection::u64)PROJECTION_M * PROJECTION_K * 2      \
                                                  : staged_;                                                        \
-        projection::op::gemm_segmented<SHAPE, S8, PROJECTION_GEMM_ENTRIES, OPERANDS_, PROJECTION_INT8_FLAGS>(      \
+        projection::op::gemm_segmented<ActiveShape_, S8, PROJECTION_GEMM_ENTRIES, OPERANDS_, PROJECTION_INT8_FLAGS>( \
             reinterpret_cast<projection::u8 *>(dynamic_shared), rows_, PROJECTION_GROUPS,                          \
             (unsigned)PROJECTION_M, PROJECTION_K, PROJECTION_SEGMENTS, (unsigned)PROJECTION_ZERO, s8_staged_,      \
             stride_);                                                                                              \
