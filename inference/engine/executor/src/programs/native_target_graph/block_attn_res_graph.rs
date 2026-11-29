@@ -828,7 +828,7 @@ fn enqueue_project(
         [n, k] => [*n, *k],
         other => return Err(format!("project_rows weight expects 2D shape, got {other:?}")),
     };
-    let key = (source_elem, weight.element(), output, k, n, ws, wb);
+    let key = (source_elem, weight.element(), output, 1, k, n, ws, wb);
     let kernel = prepared
         .projects
         .get(&key)
@@ -941,15 +941,15 @@ fn enqueue_cross_pass_one(
     prepared: &PreparedBlockAttnRes,
     graph: &mut NativeGraph,
     sc: &mut StaticCollector<'_, '_>,
-    _m: u64,
+    m: u64,
     dest: &seismic::WorkflowTensorView,
     msg: &seismic::WorkflowTensorView,
-    pre_cat: Option<WorkflowTensorRef<'_>>,
     scope: WeightScope,
     stream: BlockAttentionStream,
     weights: &HashMap<WeightRole, BoundWeight>,
     norm: Option<(&Tensor, f32)>,
 ) -> Result<WorkflowTensor, String> {
+    let h = prepared.hidden;
     let down = weights
         .get(&WeightRole {
             scope,
@@ -978,31 +978,24 @@ fn enqueue_cross_pass_one(
         })
         .ok_or("missing message controller forget")?;
 
-    let owned_cat: Option<WorkflowTensor>;
-    let cat_ref: WorkflowTensorRef<'_> = match pre_cat {
-        Some(c) => c,
-        None => {
-            owned_cat = Some(
-                graph
-                    .enqueue(
-                        &prepared.rms_concat,
-                        rms_concat::WorkflowArgs {
-                            a: dest.into(),
-                            b: msg.into(),
-                            epsilon: (prepared.plan.norm_epsilon as f32).into(),
-                        },
-                    )
-                    .map_err(|e| format!("enqueue rms_concat: {e}"))?
-                    .value,
-            );
-            owned_cat.as_ref().unwrap().into()
-        }
-    };
+    let dest_3d = dest.reshape(&[1, m, h]);
+    let msg_3d = msg.reshape(&[1, m, h]);
+    let cat = graph
+        .enqueue(
+            &prepared.rms_concat,
+            rms_concat::WorkflowArgs {
+                a: (&dest_3d).into(),
+                b: (&msg_3d).into(),
+                epsilon: (prepared.plan.norm_epsilon as f32).into(),
+            },
+        )
+        .map_err(|e| format!("enqueue rms_concat: {e}"))?
+        .value;
     let low = enqueue_project(
         prepared,
         graph,
         sc,
-        cat_ref,
+        (&cat).into(),
         prepared.activation,
         down,
         prepared.activation,
@@ -1014,13 +1007,15 @@ fn enqueue_cross_pass_one(
                         forget_ref: WorkflowTensorRef<'_>|
      -> Result<WorkflowTensor, String> {
         if let Some((nw, eps)) = norm {
-            let nw_port = sc.bind_tensor(graph, nw)?;
+            let nw_len = nw.extents()[0];
+            let nw_2d = nw.reshape(&[1, nw_len]).map_err(|e| e.to_string())?;
+            let nw_port = sc.bind_tensor(graph, &nw_2d)?;
             Ok(graph
                 .enqueue(
                     &prepared.message_gate_mix_norm,
                     message_gate_mix_norm::WorkflowArgs {
-                        dest: dest.into(),
-                        msg: msg.into(),
+                        dest: (&dest_3d).into(),
+                        msg: (&msg_3d).into(),
                         gain: gain_ref,
                         forget: forget_ref,
                         norm: nw_port.tensor().into(),
@@ -1077,6 +1072,300 @@ fn enqueue_cross_pass_one(
         Element::f32(),
     )?;
     enqueue_gate(graph, sc, (&gain).into(), (&forget).into())
+}
+
+enum SplitQkvNorm<'a> {
+    Shared(&'a Tensor, f32),
+    Split {
+        roles: [WeightRole; 3],
+        tensors: [&'a Tensor; 3],
+        eps: [f32; 3],
+    },
+}
+
+impl<'a> SplitQkvNorm<'a> {
+    fn for_stream(&self, idx: usize) -> (&'a Tensor, f32) {
+        match self {
+            Self::Shared(t, e) => (t, *e),
+            Self::Split { tensors, eps, .. } => (tensors[idx], eps[idx]),
+        }
+    }
+}
+
+/// Enqueue the 3-stream `SplitQkv` cross-pass controller (`Q, K, V`) + `InputNorm`.
+///
+/// For ALL `M >= 1` (decode, speculative verify, and prefill), when `is_q3` and
+/// all 3 streams have dense, unscaled, unbounded controller weights admitted by
+/// `project_rows(G = 3)`, batches the entire controller into 4 launches
+/// (`rms_concat[Q=3]` + `W_down[G=3]` + `[gain; forget][G=3]` +
+/// `message_gate_mix_norm[Q=3]`) instead of 10, saving 6 launches per block.
+/// Falls back cleanly to 3x `enqueue_cross_pass_one` otherwise.
+#[allow(clippy::too_many_arguments)]
+fn enqueue_cross_pass_split_qkv(
+    prepared: &PreparedBlockAttnRes,
+    graph: &mut NativeGraph,
+    sc: &mut StaticCollector<'_, '_>,
+    m: u64,
+    h: u64,
+    is_q3: bool,
+    x_q: &WorkflowTensor,
+    x_k: &WorkflowTensor,
+    x_v: &WorkflowTensor,
+    msg3: &seismic::WorkflowTensorView,
+    attn_scope: WeightScope,
+    weights: &HashMap<WeightRole, BoundWeight>,
+    norm: &SplitQkvNorm<'_>,
+) -> Result<
+    (
+        seismic::WorkflowTensorView,
+        seismic::WorkflowTensorView,
+        seismic::WorkflowTensorView,
+        bool,
+    ),
+    String,
+> {
+    let streams = [
+        BlockAttentionStream::Query,
+        BlockAttentionStream::Key,
+        BlockAttentionStream::Value,
+    ];
+
+    // Fast path for ALL `M >= 1`: `rms_concat(Q=3)` outputs `[M, 3 * 2*H]` directly
+    // into `project_rows(G=3)` for `W_down` and `[gain; forget]`, and
+    // `message_gate_mix_norm(Q=3)` reads `[3, M, H]` + `[M, 3 * 2*H]` -> `[3, M, H]`.
+    if is_q3 {
+        let role = |stream, part| WeightRole {
+            scope: attn_scope,
+            kind: WeightKind::MessageController { stream, part },
+        };
+        let down_roles = streams.map(|s| role(s, MessageControllerPart::Down));
+        let gain_roles = streams.map(|s| role(s, MessageControllerPart::Gain));
+        let forget_roles = streams.map(|s| role(s, MessageControllerPart::Forget));
+        let downs = [
+            weights.get(&down_roles[0]).ok_or("missing Q message controller down")?,
+            weights.get(&down_roles[1]).ok_or("missing K message controller down")?,
+            weights.get(&down_roles[2]).ok_or("missing V message controller down")?,
+        ];
+        let gains = [
+            weights.get(&gain_roles[0]).ok_or("missing Q message controller gain")?,
+            weights.get(&gain_roles[1]).ok_or("missing K message controller gain")?,
+            weights.get(&gain_roles[2]).ok_or("missing V message controller gain")?,
+        ];
+        let forgets = [
+            weights.get(&forget_roles[0]).ok_or("missing Q message controller forget")?,
+            weights.get(&forget_roles[1]).ok_or("missing K message controller forget")?,
+            weights.get(&forget_roles[2]).ok_or("missing V message controller forget")?,
+        ];
+
+        let d0_elem = downs[0].element();
+        let d0_shape = downs[0].extents();
+        let g0_elem = gains[0].element();
+        let g0_shape = gains[0].extents();
+        let down_compat = d0_shape.len() == 2
+            && d0_elem.logical_group().is_none()
+            && downs.iter().all(|w| {
+                w.element() == d0_elem
+                    && w.extents() == d0_shape
+                    && w.scale_extent() == 0
+                    && w.bound_extent() == 0
+            });
+        let gf_compat = g0_shape.len() == 2
+            && g0_elem.logical_group().is_none()
+            && gains.iter().chain(forgets.iter()).all(|w| {
+                w.element() == g0_elem
+                    && w.extents() == g0_shape
+                    && w.scale_extent() == 0
+                    && w.bound_extent() == 0
+            });
+        let norm_compat = match norm {
+            SplitQkvNorm::Shared(_, _) => true,
+            SplitQkvNorm::Split { tensors, eps, .. } => {
+                eps[0] == eps[1]
+                    && eps[1] == eps[2]
+                    && tensors[0].element() == tensors[1].element()
+                    && tensors[1].element() == tensors[2].element()
+            }
+        };
+
+        if down_compat && gf_compat && norm_compat {
+            let [r, k_down] = [d0_shape[0], d0_shape[1]];
+            let [n_gf_one, k_gf] = [g0_shape[0], g0_shape[1]];
+            let down_key = (prepared.activation, d0_elem, prepared.activation, 3, k_down, r, 0, 0);
+            let gf_key = (
+                prepared.activation,
+                g0_elem,
+                Element::f32(),
+                3,
+                k_gf,
+                n_gf_one * 2,
+                0,
+                0,
+            );
+            if let (Some(down_k), Some(gf_k)) = (
+                prepared.projects.get(&down_key),
+                prepared.projects.get(&gf_key),
+            ) {
+                let d3 = x_q.reshape(&[3, m, h]);
+                let m3 = msg3.reshape(&[3, m, h]);
+                let cat_g3 = graph
+                    .enqueue(
+                        &prepared.rms_concat,
+                        rms_concat::WorkflowArgs {
+                            a: (&d3).into(),
+                            b: (&m3).into(),
+                            epsilon: (prepared.plan.norm_epsilon as f32).into(),
+                        },
+                    )
+                    .map_err(|e| format!("enqueue Q=3 rms_concat: {e}"))?
+                    .value;
+
+                let empty_f32 = sc.bind_empty(graph, Element::f32(), &[0])?;
+                let down3_port = sc.bind_fused_weights(
+                    graph,
+                    &[
+                        (down_roles[0], &downs[0].tensor),
+                        (down_roles[1], &downs[1].tensor),
+                        (down_roles[2], &downs[2].tensor),
+                    ],
+                    d0_elem,
+                    &[3 * r, k_down],
+                )?;
+                let low3 = graph
+                    .enqueue(
+                        down_k,
+                        project_rows::WorkflowArgs {
+                            source: (&cat_g3).into(),
+                            weight: down3_port.tensor().into(),
+                            weight_scale: empty_f32.tensor().into(),
+                            weight_bound: empty_f32.tensor().into(),
+                        },
+                    )
+                    .map_err(|e| format!("enqueue G=3 W_down project_rows: {e}"))?
+                    .value;
+
+                let gf3_port = sc.bind_fused_weights(
+                    graph,
+                    &[
+                        (gain_roles[0], &gains[0].tensor),
+                        (forget_roles[0], &forgets[0].tensor),
+                        (gain_roles[1], &gains[1].tensor),
+                        (forget_roles[1], &forgets[1].tensor),
+                        (gain_roles[2], &gains[2].tensor),
+                        (forget_roles[2], &forgets[2].tensor),
+                    ],
+                    g0_elem,
+                    &[3 * (n_gf_one * 2), k_gf],
+                )?;
+                let gf3 = graph
+                    .enqueue(
+                        gf_k,
+                        project_rows::WorkflowArgs {
+                            source: (&low3).into(),
+                            weight: gf3_port.tensor().into(),
+                            weight_scale: empty_f32.tensor().into(),
+                            weight_bound: empty_f32.tensor().into(),
+                        },
+                    )
+                    .map_err(|e| format!("enqueue G=3 gain+forget project_rows: {e}"))?
+                    .value;
+
+                let (norm_port, eps) = match norm {
+                    SplitQkvNorm::Shared(nw, eps) => {
+                        let nw_2d = nw.reshape(&[1, h]).map_err(|e| e.to_string())?;
+                        (sc.bind_tensor(graph, &nw_2d)?, *eps)
+                    }
+                    SplitQkvNorm::Split { roles, tensors, eps } => (
+                        sc.bind_fused_weights(
+                            graph,
+                            &[
+                                (roles[0], tensors[0]),
+                                (roles[1], tensors[1]),
+                                (roles[2], tensors[2]),
+                            ],
+                            tensors[0].element(),
+                            &[3, h],
+                        )?,
+                        eps[0],
+                    ),
+                };
+                let empty_forget = sc.bind_empty(graph, Element::f32(), &[m, 0])?;
+                let out3 = graph
+                    .enqueue(
+                        &prepared.message_gate_mix_norm,
+                        message_gate_mix_norm::WorkflowArgs {
+                            dest: (&d3).into(),
+                            msg: (&m3).into(),
+                            gain: (&gf3).into(),
+                            forget: empty_forget.tensor().into(),
+                            norm: norm_port.tensor().into(),
+                            epsilon: eps.into(),
+                        },
+                    )
+                    .map_err(|e| format!("enqueue G=3 message_gate_mix_norm: {e}"))?
+                    .value;
+                return Ok((
+                    out3.slice_leading(0, 1).reshape(&[m, h]),
+                    out3.slice_leading(1, 2).reshape(&[m, h]),
+                    out3.slice_leading(2, 3).reshape(&[m, h]),
+                    true,
+                ));
+            }
+        }
+    }
+
+    let view_stream = |t: &WorkflowTensor, idx: u64| -> seismic::WorkflowTensorView {
+        if is_q3 {
+            t.slice_leading(idx, idx + 1).reshape(&[m, h])
+        } else {
+            t.reshape(&[m, h])
+        }
+    };
+    let dq = view_stream(x_q, 0);
+    let dk = view_stream(x_k, 1);
+    let dv = view_stream(x_v, 2);
+    let mq = msg3.slice_leading(0, 1).reshape(&[m, h]);
+    let mk = msg3.slice_leading(1, 2).reshape(&[m, h]);
+    let mv = msg3.slice_leading(2, 3).reshape(&[m, h]);
+    let xq_norm = enqueue_cross_pass_one(
+        prepared,
+        graph,
+        sc,
+        m,
+        &dq,
+        &mq,
+        attn_scope,
+        BlockAttentionStream::Query,
+        weights,
+        Some(norm.for_stream(0)),
+    )?
+    .reshape(&[m, h]);
+    let xk_norm = enqueue_cross_pass_one(
+        prepared,
+        graph,
+        sc,
+        m,
+        &dk,
+        &mk,
+        attn_scope,
+        BlockAttentionStream::Key,
+        weights,
+        Some(norm.for_stream(1)),
+    )?
+    .reshape(&[m, h]);
+    let xv_norm = enqueue_cross_pass_one(
+        prepared,
+        graph,
+        sc,
+        m,
+        &dv,
+        &mv,
+        attn_scope,
+        BlockAttentionStream::Value,
+        weights,
+        Some(norm.for_stream(2)),
+    )?
+    .reshape(&[m, h]);
+    Ok((xq_norm, xk_norm, xv_norm, true))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1646,7 +1935,6 @@ fn enqueue_ffn_mix_port(
             m,
             &dest_v,
             &msg_v,
-            None,
             ffn_scope,
             BlockAttentionStream::Shared,
             weights,
@@ -1785,54 +2073,30 @@ fn enqueue_attn_mix_and_norm(
             let qq = weights.get(&qq_role).ok_or("missing Q attn res query")?;
             let qk = weights.get(&qk_role).ok_or("missing K attn res query")?;
             let qv = weights.get(&qv_role).ok_or("missing V attn res query")?;
-            if decodes(m) {
-                let q3_port = sc.bind_fused_weights(
-                    graph,
-                    &[
-                        (qq_role, &qq.tensor),
-                        (qk_role, &qk.tensor),
-                        (qv_role, &qv.tensor),
-                    ],
-                    Element::f32(),
-                    &[3, h],
-                )?;
-                let mixed3 = graph
-                    .enqueue(
-                        &prepared.mix,
-                        block_attn_res_mix::WorkflowArgs {
-                            sources: (&attn_sources).into(),
-                            queries: q3_port.tensor().into(),
-                            epsilon: norm_eps.into(),
-                            scale: scale_mix.into(),
-                            normalize_values: norm_values.into(),
-                        },
-                    )
-                    .map_err(|e| format!("enqueue attn splitQKV mix: {e}"))?
-                    .value;
-                (mixed3.clone(), mixed3.clone(), mixed3, true)
-            } else {
-                let mut mix_one = |qw: &BoundWeight| -> Result<WorkflowTensor, String> {
-                    let q2 = qw.tensor.reshape(&[1, h]).map_err(|e| e.to_string())?;
-                    let qp = sc.bind_tensor(graph, &q2)?;
-                    Ok(graph
-                        .enqueue(
-                            &prepared.mix,
-                            block_attn_res_mix::WorkflowArgs {
-                                sources: (&attn_sources).into(),
-                                queries: qp.tensor().into(),
-                                epsilon: norm_eps.into(),
-                                scale: scale_mix.into(),
-                                normalize_values: norm_values.into(),
-                            },
-                        )
-                        .map_err(|e| format!("enqueue attn splitQKV mix: {e}"))?
-                        .value)
-                };
-                let mq = mix_one(qq)?;
-                let mk = mix_one(qk)?;
-                let mv = mix_one(qv)?;
-                (mq, mk, mv, true)
-            }
+            let q3_port = sc.bind_fused_weights(
+                graph,
+                &[
+                    (qq_role, &qq.tensor),
+                    (qk_role, &qk.tensor),
+                    (qv_role, &qv.tensor),
+                ],
+                Element::f32(),
+                &[3, h],
+            )?;
+            let mixed3 = graph
+                .enqueue(
+                    &prepared.mix,
+                    block_attn_res_mix::WorkflowArgs {
+                        sources: (&attn_sources).into(),
+                        queries: q3_port.tensor().into(),
+                        epsilon: norm_eps.into(),
+                        scale: scale_mix.into(),
+                        normalize_values: norm_values.into(),
+                    },
+                )
+                .map_err(|e| format!("enqueue attn splitQKV mix: {e}"))?
+                .value;
+            (mixed3.clone(), mixed3.clone(), mixed3, true)
         }
     };
 
@@ -1843,8 +2107,7 @@ fn enqueue_attn_mix_and_norm(
             t.reshape(&[m, h])
         }
     };
-    let mut is_q3 =
-        decodes(m) && matches!(attn_in.queries, BlockAttentionQueries::SplitQkv { .. });
+    let mut is_q3 = matches!(attn_in.queries, BlockAttentionQueries::SplitQkv { .. });
 
     // Optional cross-pass bank injection. When the gated output feeds directly
     // into its own `InputNorm`, fuse `message_gate_mix` + `InputNorm` via
@@ -1901,7 +2164,6 @@ fn enqueue_attn_mix_and_norm(
                     m,
                     &dest_v,
                     &msg_v,
-                    None,
                     attn_scope,
                     BlockAttentionStream::Shared,
                     weights,
@@ -1917,7 +2179,6 @@ fn enqueue_attn_mix_and_norm(
                 m,
                 &dest_v,
                 &msg_v,
-                None,
                 attn_scope,
                 BlockAttentionStream::Shared,
                 weights,
@@ -1929,129 +2190,60 @@ fn enqueue_attn_mix_and_norm(
             is_q3 = false;
         }
         CrossPassInput::SplitQkv { .. } => {
-            let (norm_q, norm_k, norm_v): ((&Tensor, f32), (&Tensor, f32), (&Tensor, f32)) =
-                match &attn_in.norm {
-                    BlockAttentionNorm::Shared(norm) => {
-                        let nw = weights
-                            .get(&WeightRole {
-                                scope: attn_scope,
-                                kind: WeightKind::InputNorm,
-                            })
-                            .ok_or("missing shared attn InputNorm")?;
-                        let eps = norm.epsilon as f32;
-                        ((&nw.tensor, eps), (&nw.tensor, eps), (&nw.tensor, eps))
+            let split_norm = match &attn_in.norm {
+                BlockAttentionNorm::Shared(norm) => {
+                    let nw = weights
+                        .get(&WeightRole {
+                            scope: attn_scope,
+                            kind: WeightKind::InputNorm,
+                        })
+                        .ok_or("missing shared attn InputNorm")?;
+                    SplitQkvNorm::Shared(&nw.tensor, norm.epsilon as f32)
+                }
+                BlockAttentionNorm::SplitQkv { query, key, value } => {
+                    let nq_role = WeightRole {
+                        scope: attn_scope,
+                        kind: WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Query),
+                    };
+                    let nk_role = WeightRole {
+                        scope: attn_scope,
+                        kind: WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Key),
+                    };
+                    let nv_role = WeightRole {
+                        scope: attn_scope,
+                        kind: WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Value),
+                    };
+                    let nw_q = weights.get(&nq_role).ok_or("missing split Q InputNorm")?;
+                    let nw_k = weights.get(&nk_role).ok_or("missing split K InputNorm")?;
+                    let nw_v = weights.get(&nv_role).ok_or("missing split V InputNorm")?;
+                    SplitQkvNorm::Split {
+                        roles: [nq_role, nk_role, nv_role],
+                        tensors: [&nw_q.tensor, &nw_k.tensor, &nw_v.tensor],
+                        eps: [
+                            query.epsilon as f32,
+                            key.epsilon as f32,
+                            value.epsilon as f32,
+                        ],
                     }
-                    BlockAttentionNorm::SplitQkv { query, key, value } => {
-                        let nw_q = weights
-                            .get(&WeightRole {
-                                scope: attn_scope,
-                                kind: WeightKind::BlockAttentionInputNorm(
-                                    BlockAttentionStream::Query,
-                                ),
-                            })
-                            .ok_or("missing split Q InputNorm")?;
-                        let nw_k = weights
-                            .get(&WeightRole {
-                                scope: attn_scope,
-                                kind: WeightKind::BlockAttentionInputNorm(
-                                    BlockAttentionStream::Key,
-                                ),
-                            })
-                            .ok_or("missing split K InputNorm")?;
-                        let nw_v = weights
-                            .get(&WeightRole {
-                                scope: attn_scope,
-                                kind: WeightKind::BlockAttentionInputNorm(
-                                    BlockAttentionStream::Value,
-                                ),
-                            })
-                            .ok_or("missing split V InputNorm")?;
-                        (
-                            (&nw_q.tensor, query.epsilon as f32),
-                            (&nw_k.tensor, key.epsilon as f32),
-                            (&nw_v.tensor, value.epsilon as f32),
-                        )
-                    }
-                };
+                }
+            };
             if let (Some(cp_all), Some(off)) = (cp_msgs, sched.attn_cp_msg_offset) {
-                let dq = view_stream(&x_q, 0, is_q3);
-                let dk = view_stream(&x_k, 1, is_q3);
-                let dv = view_stream(&x_v, 2, is_q3);
-                let mq = cp_all.slice_leading(off, off + 1).reshape(&[m, h]);
-                let mk = cp_all.slice_leading(off + 1, off + 2).reshape(&[m, h]);
-                let mv = cp_all.slice_leading(off + 2, off + 3).reshape(&[m, h]);
-                let cat3_opt = if is_q3 {
-                    let d3 = x_q.reshape(&[3 * m, h]);
-                    let m3 = cp_all.slice_leading(off, off + 3).reshape(&[3 * m, h]);
-                    Some(
-                        graph
-                            .enqueue(
-                                &prepared.rms_concat,
-                                rms_concat::WorkflowArgs {
-                                    a: (&d3).into(),
-                                    b: (&m3).into(),
-                                    epsilon: (prepared.plan.norm_epsilon as f32).into(),
-                                },
-                            )
-                            .map_err(|e| format!("enqueue batched rms_concat: {e}"))?
-                            .value
-                            .reshape(&[3, m, 2 * h]),
-                    )
-                } else {
-                    None
-                };
-                let cq_v = cat3_opt
-                    .as_ref()
-                    .map(|c| c.slice_leading(0, 1).reshape(&[m, 2 * h]));
-                let ck_v = cat3_opt
-                    .as_ref()
-                    .map(|c| c.slice_leading(1, 2).reshape(&[m, 2 * h]));
-                let cv_v = cat3_opt
-                    .as_ref()
-                    .map(|c| c.slice_leading(2, 3).reshape(&[m, 2 * h]));
-                let xq_norm = enqueue_cross_pass_one(
+                let msg3 = cp_all.slice_leading(off, off + 3);
+                return enqueue_cross_pass_split_qkv(
                     prepared,
                     graph,
                     sc,
                     m,
-                    &dq,
-                    &mq,
-                    cq_v.as_ref().map(|v| v.into()),
+                    h,
+                    is_q3,
+                    &x_q,
+                    &x_k,
+                    &x_v,
+                    &msg3,
                     attn_scope,
-                    BlockAttentionStream::Query,
                     weights,
-                    Some(norm_q),
-                )?
-                .reshape(&[m, h]);
-                let xk_norm = enqueue_cross_pass_one(
-                    prepared,
-                    graph,
-                    sc,
-                    m,
-                    &dk,
-                    &mk,
-                    ck_v.as_ref().map(|v| v.into()),
-                    attn_scope,
-                    BlockAttentionStream::Key,
-                    weights,
-                    Some(norm_k),
-                )?
-                .reshape(&[m, h]);
-                let xv_norm = enqueue_cross_pass_one(
-                    prepared,
-                    graph,
-                    sc,
-                    m,
-                    &dv,
-                    &mv,
-                    cv_v.as_ref().map(|v| v.into()),
-                    attn_scope,
-                    BlockAttentionStream::Value,
-                    weights,
-                    Some(norm_v),
-                )?
-                .reshape(&[m, h]);
-                return Ok((xq_norm, xk_norm, xv_norm, true));
+                    &split_norm,
+                );
             } else {
                 let b_view = bank_buf
                     .ok_or("missing bank_buf")?
@@ -2072,154 +2264,45 @@ fn enqueue_attn_mix_and_norm(
                 let cpq = weights.get(&cpq_role).ok_or("missing Q cross-pass query")?;
                 let cpk = weights.get(&cpk_role).ok_or("missing K cross-pass query")?;
                 let cpv = weights.get(&cpv_role).ok_or("missing V cross-pass query")?;
-                if decodes(m) {
-                    let cp3_port = sc.bind_fused_weights(
-                        graph,
-                        &[
-                            (cpq_role, &cpq.tensor),
-                            (cpk_role, &cpk.tensor),
-                            (cpv_role, &cpv.tensor),
-                        ],
-                        Element::f32(),
-                        &[3, h],
-                    )?;
-                    let msg3 = graph
-                        .enqueue(
-                            &prepared.mix,
-                            block_attn_res_mix::WorkflowArgs {
-                                sources: (&b_view).into(),
-                                queries: cp3_port.tensor().into(),
-                                epsilon: norm_eps.into(),
-                                scale: scale_mix.into(),
-                                normalize_values: norm_values.into(),
-                            },
-                        )
-                        .map_err(|e| format!("enqueue attn splitQKV cross-pass mix: {e}"))?
-                        .value;
-                    let dq = view_stream(&x_q, 0, is_q3);
-                    let dk = view_stream(&x_k, 1, is_q3);
-                    let dv = view_stream(&x_v, 2, is_q3);
-                    let mq = msg3.slice_leading(0, 1).reshape(&[m, h]);
-                    let mk = msg3.slice_leading(1, 2).reshape(&[m, h]);
-                    let mv = msg3.slice_leading(2, 3).reshape(&[m, h]);
-                    let cat3_opt = if is_q3 {
-                        let d3 = x_q.reshape(&[3 * m, h]);
-                        let m3 = msg3.reshape(&[3 * m, h]);
-                        Some(
-                            graph
-                                .enqueue(
-                                    &prepared.rms_concat,
-                                    rms_concat::WorkflowArgs {
-                                        a: (&d3).into(),
-                                        b: (&m3).into(),
-                                        epsilon: (prepared.plan.norm_epsilon as f32).into(),
-                                    },
-                                )
-                                .map_err(|e| format!("enqueue batched rms_concat: {e}"))?
-                                .value
-                                .reshape(&[3, m, 2 * h]),
-                        )
-                    } else {
-                        None
-                    };
-                    let cq_v = cat3_opt
-                        .as_ref()
-                        .map(|c| c.slice_leading(0, 1).reshape(&[m, 2 * h]));
-                    let ck_v = cat3_opt
-                        .as_ref()
-                        .map(|c| c.slice_leading(1, 2).reshape(&[m, 2 * h]));
-                    let cv_v = cat3_opt
-                        .as_ref()
-                        .map(|c| c.slice_leading(2, 3).reshape(&[m, 2 * h]));
-                    let xq_norm = enqueue_cross_pass_one(
-                        prepared,
-                        graph,
-                        sc,
-                        m,
-                        &dq,
-                        &mq,
-                        cq_v.as_ref().map(|v| v.into()),
-                        attn_scope,
-                        BlockAttentionStream::Query,
-                        weights,
-                        Some(norm_q),
-                    )?
-                    .reshape(&[m, h]);
-                    let xk_norm = enqueue_cross_pass_one(
-                        prepared,
-                        graph,
-                        sc,
-                        m,
-                        &dk,
-                        &mk,
-                        ck_v.as_ref().map(|v| v.into()),
-                        attn_scope,
-                        BlockAttentionStream::Key,
-                        weights,
-                        Some(norm_k),
-                    )?
-                    .reshape(&[m, h]);
-                    let xv_norm = enqueue_cross_pass_one(
-                        prepared,
-                        graph,
-                        sc,
-                        m,
-                        &dv,
-                        &mv,
-                        cv_v.as_ref().map(|v| v.into()),
-                        attn_scope,
-                        BlockAttentionStream::Value,
-                        weights,
-                        Some(norm_v),
-                    )?
-                    .reshape(&[m, h]);
-                    return Ok((xq_norm, xk_norm, xv_norm, true));
-                } else {
-                    let mut one_cp = |dest_t: &WorkflowTensor,
-                                      idx: u64,
-                                      cp_w: &BoundWeight,
-                                      stream: BlockAttentionStream,
-                                      stream_norm: (&Tensor, f32)|
-                     -> Result<WorkflowTensor, String> {
-                        let q2 = cp_w.tensor.reshape(&[1, h]).map_err(|e| e.to_string())?;
-                        let qp = sc.bind_tensor(graph, &q2)?;
-                        let msg = graph
-                            .enqueue(
-                                &prepared.mix,
-                                block_attn_res_mix::WorkflowArgs {
-                                    sources: (&b_view).into(),
-                                    queries: qp.tensor().into(),
-                                    epsilon: norm_eps.into(),
-                                    scale: scale_mix.into(),
-                                    normalize_values: norm_values.into(),
-                                },
-                            )
-                            .map_err(|e| format!("enqueue attn cross-pass mix: {e}"))?
-                            .value;
-                        let dv = view_stream(dest_t, idx, is_q3);
-                        let mv = msg.reshape(&[m, h]);
-                        enqueue_cross_pass_one(
-                            prepared,
-                            graph,
-                            sc,
-                            m,
-                            &dv,
-                            &mv,
-                            None,
-                            attn_scope,
-                            stream,
-                            weights,
-                            Some(stream_norm),
-                        )
-                    };
-                    let xq_norm =
-                        one_cp(&x_q, 0, cpq, BlockAttentionStream::Query, norm_q)?.reshape(&[m, h]);
-                    let xk_norm =
-                        one_cp(&x_k, 1, cpk, BlockAttentionStream::Key, norm_k)?.reshape(&[m, h]);
-                    let xv_norm =
-                        one_cp(&x_v, 2, cpv, BlockAttentionStream::Value, norm_v)?.reshape(&[m, h]);
-                    return Ok((xq_norm, xk_norm, xv_norm, true));
-                }
+                let cp3_port = sc.bind_fused_weights(
+                    graph,
+                    &[
+                        (cpq_role, &cpq.tensor),
+                        (cpk_role, &cpk.tensor),
+                        (cpv_role, &cpv.tensor),
+                    ],
+                    Element::f32(),
+                    &[3, h],
+                )?;
+                let msg3 = graph
+                    .enqueue(
+                        &prepared.mix,
+                        block_attn_res_mix::WorkflowArgs {
+                            sources: (&b_view).into(),
+                            queries: cp3_port.tensor().into(),
+                            epsilon: norm_eps.into(),
+                            scale: scale_mix.into(),
+                            normalize_values: norm_values.into(),
+                        },
+                    )
+                    .map_err(|e| format!("enqueue attn splitQKV cross-pass mix: {e}"))?
+                    .value;
+                let msg3_view = msg3.reshape(&[3, m, h]);
+                return enqueue_cross_pass_split_qkv(
+                    prepared,
+                    graph,
+                    sc,
+                    m,
+                    h,
+                    is_q3,
+                    &x_q,
+                    &x_k,
+                    &x_v,
+                    &msg3_view,
+                    attn_scope,
+                    weights,
+                    &split_norm,
+                );
             }
         }
     }

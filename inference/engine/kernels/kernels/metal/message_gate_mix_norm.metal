@@ -17,33 +17,44 @@ kernel void message_gate_mix_norm(
     device const uchar *norm [[buffer(SEISMIC_BUFFER_NORM)]],
     SEISMIC_RESULT_0_PARAM(result_cells),
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
-    uint row [[threadgroup_position_in_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float partials[8];
 
+    const ulong row = ulong(tg.x);
+    const ulong q = ulong(tg.y);
     const ulong H = SEISMIC_DIM_H;
+    const ulong NG = SEISMIC_DIM_NG;
+    const ulong norm_row = (NG == 1ul) ? 0ul : q;
+    const bool packed_gf = (SEISMIC_DIM_FH == 0ul);
     const float eps = as_type<float>(uint(SEISMIC_PARAM_EPSILON));
-    device const float *dr = dest + ulong(row) * SEISMIC_DEST_STRIDE_0;
-    device const float *mr = msg + ulong(row) * SEISMIC_MSG_STRIDE_0;
-    device const float *gr = gain + ulong(row) * SEISMIC_GAIN_STRIDE_0;
-    device const float *fr = forget + ulong(row) * SEISMIC_FORGET_STRIDE_0;
+    device const float *dr = dest + q * SEISMIC_DEST_STRIDE_0 + row * SEISMIC_DEST_STRIDE_1;
+    device const float *mr = msg + q * SEISMIC_MSG_STRIDE_0 + row * SEISMIC_MSG_STRIDE_1;
+    device const float *gr = gain + row * SEISMIC_GAIN_STRIDE_0
+        + (packed_gf ? (q * 2ul * H * SEISMIC_GAIN_STRIDE_1) : 0ul);
+    device const float *fr = packed_gf
+        ? (gr + H * SEISMIC_GAIN_STRIDE_1)
+        : (forget + row * SEISMIC_FORGET_STRIDE_0);
+    const ulong forget_stride_1 = packed_gf ? SEISMIC_GAIN_STRIDE_1 : SEISMIC_FORGET_STRIDE_1;
+    const ulong norm_base = norm_row * SEISMIC_NORM_STRIDE_0;
     const element::Out<activation::Act> result(result_cells);
-    const ulong out_base = ulong(row) * SEISMIC_RESULT_0_STRIDE_0;
+    const ulong out_base = q * SEISMIC_RESULT_0_STRIDE_0 + row * SEISMIC_RESULT_0_STRIDE_1;
 
-    const bool fast_vec = (SEISMIC_DEST_STRIDE_1 == 1ul)
-        && (SEISMIC_MSG_STRIDE_1 == 1ul)
+    const bool fast_vec = (SEISMIC_DEST_STRIDE_2 == 1ul)
+        && (SEISMIC_MSG_STRIDE_2 == 1ul)
         && (SEISMIC_GAIN_STRIDE_1 == 1ul)
-        && (SEISMIC_FORGET_STRIDE_1 == 1ul)
-        && (SEISMIC_NORM_STRIDE_0 == 1ul)
-        && (SEISMIC_RESULT_0_STRIDE_1 == 1ul)
+        && (packed_gf || (SEISMIC_FORGET_STRIDE_1 == 1ul && (SEISMIC_FORGET_STRIDE_0 & 3ul) == 0ul))
+        && (SEISMIC_NORM_STRIDE_1 == 1ul)
+        && (SEISMIC_RESULT_0_STRIDE_2 == 1ul)
         && ((H & 3ul) == 0ul)
         && (H <= 4096ul)
         && ((SEISMIC_DEST_STRIDE_0 & 3ul) == 0ul)
+        && ((SEISMIC_DEST_STRIDE_1 & 3ul) == 0ul)
         && ((SEISMIC_MSG_STRIDE_0 & 3ul) == 0ul)
-        && ((SEISMIC_GAIN_STRIDE_0 & 3ul) == 0ul)
-        && ((SEISMIC_FORGET_STRIDE_0 & 3ul) == 0ul);
+        && ((SEISMIC_MSG_STRIDE_1 & 3ul) == 0ul)
+        && ((SEISMIC_GAIN_STRIDE_0 & 3ul) == 0ul);
 
     if (fast_vec) {
         const ulong vecs = H >> 2;
@@ -74,7 +85,7 @@ kernel void message_gate_mix_norm(
         }
         const float inv = metal::rsqrt(reduce::group_sum<8>(sq, partials, sg, lane) / float(H) + eps);
         device const typename Norm::storage *norm_s =
-            reinterpret_cast<device const typename Norm::storage *>(norm);
+            reinterpret_cast<device const typename Norm::storage *>(norm) + norm_base;
         for (int c = 0; c < n_chunks; ++c) {
             const ulong off = (ulong(thread_index) + ulong(c) * 256ul) << 2;
             const float4 nv = Norm::load4(norm_s + off);
@@ -92,10 +103,10 @@ kernel void message_gate_mix_norm(
         for (ulong slot = 0ul; slot < CACHE; ++slot) {
             const ulong i = ulong(thread_index) + slot * 256ul;
             if (i < H) {
-                const float d = dr[i * SEISMIC_DEST_STRIDE_1];
-                const float m = mr[i * SEISMIC_MSG_STRIDE_1];
+                const float d = dr[i * SEISMIC_DEST_STRIDE_2];
+                const float m = mr[i * SEISMIC_MSG_STRIDE_2];
                 const float g = gr[i * SEISMIC_GAIN_STRIDE_1];
-                const float f = fr[i * SEISMIC_FORGET_STRIDE_1];
+                const float f = fr[i * forget_stride_1];
                 const float tf = 2.0f / (1.0f + metal::exp(-2.0f * f)) - 1.0f;
                 const float tg = 2.0f / (1.0f + metal::exp(-2.0f * g)) - 1.0f;
                 const float y = (1.0f - tf) * d + tg * m;
@@ -107,16 +118,16 @@ kernel void message_gate_mix_norm(
         for (ulong slot = 0ul; slot < CACHE; ++slot) {
             const ulong i = ulong(thread_index) + slot * 256ul;
             if (i < H) {
-                const float nv = element::at<Norm>(norm, i * SEISMIC_NORM_STRIDE_0);
-                result.put(out_base + i * SEISMIC_RESULT_0_STRIDE_1, (cached[slot] * inv) * nv);
+                const float nv = element::at<Norm>(norm, norm_base + i * SEISMIC_NORM_STRIDE_1);
+                result.put(out_base + i * SEISMIC_RESULT_0_STRIDE_2, (cached[slot] * inv) * nv);
             }
         }
     } else {
         for (ulong i = thread_index; i < H; i += 256u) {
-            const float d = dr[i * SEISMIC_DEST_STRIDE_1];
-            const float m = mr[i * SEISMIC_MSG_STRIDE_1];
+            const float d = dr[i * SEISMIC_DEST_STRIDE_2];
+            const float m = mr[i * SEISMIC_MSG_STRIDE_2];
             const float g = gr[i * SEISMIC_GAIN_STRIDE_1];
-            const float f = fr[i * SEISMIC_FORGET_STRIDE_1];
+            const float f = fr[i * forget_stride_1];
             const float tf = 2.0f / (1.0f + metal::exp(-2.0f * f)) - 1.0f;
             const float tg = 2.0f / (1.0f + metal::exp(-2.0f * g)) - 1.0f;
             const float y = (1.0f - tf) * d + tg * m;
@@ -124,15 +135,15 @@ kernel void message_gate_mix_norm(
         }
         const float inv = metal::rsqrt(reduce::group_sum<8>(sq, partials, sg, lane) / float(H) + eps);
         for (ulong i = thread_index; i < H; i += 256u) {
-            const float d = dr[i * SEISMIC_DEST_STRIDE_1];
-            const float m = mr[i * SEISMIC_MSG_STRIDE_1];
+            const float d = dr[i * SEISMIC_DEST_STRIDE_2];
+            const float m = mr[i * SEISMIC_MSG_STRIDE_2];
             const float g = gr[i * SEISMIC_GAIN_STRIDE_1];
-            const float f = fr[i * SEISMIC_FORGET_STRIDE_1];
+            const float f = fr[i * forget_stride_1];
             const float tf = 2.0f / (1.0f + metal::exp(-2.0f * f)) - 1.0f;
             const float tg = 2.0f / (1.0f + metal::exp(-2.0f * g)) - 1.0f;
             const float y = (1.0f - tf) * d + tg * m;
-            const float nv = element::at<Norm>(norm, i * SEISMIC_NORM_STRIDE_0);
-            result.put(out_base + i * SEISMIC_RESULT_0_STRIDE_1, (y * inv) * nv);
+            const float nv = element::at<Norm>(norm, norm_base + i * SEISMIC_NORM_STRIDE_1);
+            result.put(out_base + i * SEISMIC_RESULT_0_STRIDE_2, (y * inv) * nv);
         }
     }
 }

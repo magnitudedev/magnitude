@@ -215,9 +215,11 @@ pub(crate) struct PreparedBlockAttnRes {
     pub(super) tap_rows: HashMap<Element, NativeKernel<tap_rows::Entry>>,
     pub(super) rel_bias_projects: HashMap<(Element, Element), NativeKernel<rel_bias_project::Entry>>,
     pub(super) v_norms: HashMap<(u64, u64), NativeKernel<vision_norm::Entry>>,
-    /// Keyed by `(A, W, Y, K, N, WS, WB)`.
-    pub(super) projects:
-        HashMap<(Element, Element, Element, u64, u64, u64, u64), NativeKernel<project_rows::Entry>>,
+    /// Keyed by `(A, W, Y, G, K, N, WS, WB)`.
+    pub(super) projects: HashMap<
+        (Element, Element, Element, u64, u64, u64, u64, u64),
+        NativeKernel<project_rows::Entry>,
+    >,
     /// Segmented projections (`gain + forget`, `Q + G + R`, `K + V`) for all M and encodings.
     pub(super) project_segments: HashMap<ProjectSegmentsKey, NativeKernel<project_segments::Entry>>,
     /// Sealed streamed-`ExpertBank` routed FFN graphs, keyed by target block index.
@@ -1236,28 +1238,29 @@ impl PreparedBlockAttnRes {
         let mut projects = HashMap::new();
         let mut project_segments_map = HashMap::new();
 
-        let mut ensure_project = |a: Element, w: WeightMeta, y: Element| -> Result<(), String> {
-            let key = (a, w.element, y, w.k, w.n, w.scale_extent, w.bound_extent);
-            if !projects.contains_key(&key) {
-                let k = prepare_kernel(
-                    device,
-                    project_rows::native_entry_with(project_rows::Elements {
-                        A: a,
-                        W: w.element,
-                        Y: y,
-                    }),
-                    &[
-                        ("G", 1),
-                        ("K", w.k),
-                        ("N", w.n),
-                        ("WS", w.scale_extent),
-                        ("WB", w.bound_extent),
-                    ],
-                )?;
-                projects.insert(key, k);
-            }
-            Ok(())
-        };
+        let mut ensure_project_g =
+            |a: Element, w: WeightMeta, y: Element, g: u64| -> Result<(), String> {
+                let key = (a, w.element, y, g, w.k, w.n, w.scale_extent, w.bound_extent);
+                if !projects.contains_key(&key) {
+                    let k = prepare_kernel(
+                        device,
+                        project_rows::native_entry_with(project_rows::Elements {
+                            A: a,
+                            W: w.element,
+                            Y: y,
+                        }),
+                        &[
+                            ("G", g),
+                            ("K", w.k),
+                            ("N", w.n),
+                            ("WS", w.scale_extent),
+                            ("WB", w.bound_extent),
+                        ],
+                    )?;
+                    projects.insert(key, k);
+                }
+                Ok(())
+            };
         let mut ensure_project_segments = |a: Element, segs: &[WeightMeta], y: Element| {
             if segs.len() < 2 || segs.len() > 4 {
                 return;
@@ -1309,7 +1312,7 @@ impl PreparedBlockAttnRes {
                 project_segments_map.insert(key, kernel);
             }
         };
-        ensure_project(activation, out_meta, Element::f32())?;
+        ensure_project_g(activation, out_meta, Element::f32(), 1)?;
 
         for (b_idx, block) in decoder.blocks.iter().enumerate() {
             let b_u32 = b_idx as u32;
@@ -1329,6 +1332,8 @@ impl PreparedBlockAttnRes {
                             BlockAttentionStream::Value,
                         ],
                     };
+                    let mut split_metas: Vec<(WeightMeta, WeightMeta, WeightMeta)> =
+                        Vec::with_capacity(streams.len());
                     for &stream in streams {
                         let down_w = weight_meta(WeightRole {
                             scope,
@@ -1351,10 +1356,50 @@ impl PreparedBlockAttnRes {
                                 part: magnitude_family_contracts::MessageControllerPart::Forget,
                             },
                         })?;
-                        ensure_project(activation, down_w, activation)?;
-                        ensure_project(activation, gain_w, Element::f32())?;
-                        ensure_project(activation, forget_w, Element::f32())?;
+                        ensure_project_g(activation, down_w, activation, 1)?;
+                        ensure_project_g(activation, gain_w, Element::f32(), 1)?;
+                        ensure_project_g(activation, forget_w, Element::f32(), 1)?;
                         ensure_project_segments(activation, &[gain_w, forget_w], Element::f32());
+                        split_metas.push((down_w, gain_w, forget_w));
+                    }
+                    // Prepare `G = 3` grouped `project_rows` kernels for `SplitQkv` cross-pass
+                    // controllers (`W_down` and stacked `[gain; forget]`) when all 3 streams
+                    // share dense, unscaled, unbounded weights.
+                    if split_metas.len() == 3 {
+                        let d0 = split_metas[0].0;
+                        if d0.element.logical_group().is_none()
+                            && d0.scale_extent == 0
+                            && d0.bound_extent == 0
+                            && split_metas.iter().all(|(d, _, _)| {
+                                d.element == d0.element
+                                    && d.k == d0.k
+                                    && d.n == d0.n
+                                    && d.scale_extent == 0
+                                    && d.bound_extent == 0
+                            })
+                        {
+                            let _ = ensure_project_g(activation, d0, activation, 3);
+                        }
+                        let g0 = split_metas[0].1;
+                        if g0.element.logical_group().is_none()
+                            && g0.scale_extent == 0
+                            && g0.bound_extent == 0
+                            && split_metas.iter().all(|(_, g, f)| {
+                                g.element == g0.element
+                                    && g.k == g0.k
+                                    && g.n == g0.n
+                                    && g.scale_extent == 0
+                                    && g.bound_extent == 0
+                                    && f.element == g0.element
+                                    && f.k == g0.k
+                                    && f.n == g0.n
+                                    && f.scale_extent == 0
+                                    && f.bound_extent == 0
+                            })
+                        {
+                            let gf_meta = WeightMeta { n: g0.n * 2, ..g0 };
+                            let _ = ensure_project_g(activation, gf_meta, Element::f32(), 3);
+                        }
                     }
                 }
                 match &sublayer.op {
@@ -1387,7 +1432,7 @@ impl PreparedBlockAttnRes {
                             WeightKind::RelativeQuery,
                         ] {
                             if let Ok(w) = weight_meta(WeightRole { scope, kind }) {
-                                ensure_project(activation, w, activation)?;
+                                ensure_project_g(activation, w, activation, 1)?;
                             }
                         }
                         // Prepare segmented attention input projections (`Q + Gate + RelQuery`
@@ -1412,7 +1457,7 @@ impl PreparedBlockAttnRes {
                             WeightKind::ValueShortConvDynamic,
                         ] {
                             if let Ok(w) = weight_meta(WeightRole { scope, kind }) {
-                                ensure_project(activation, w, Element::f32())?;
+                                ensure_project_g(activation, w, Element::f32(), 1)?;
                             }
                         }
                         if let Ok(w) = weight_meta(WeightRole {
@@ -1431,7 +1476,7 @@ impl PreparedBlockAttnRes {
                                 )?;
                                 rel_bias_projects.insert(rb_key, k);
                             }
-                            let _ = ensure_project(activation, w, Element::f32());
+                            let _ = ensure_project_g(activation, w, Element::f32(), 1);
                         }
                     }
                     _ => {}
@@ -1568,7 +1613,7 @@ impl PreparedBlockAttnRes {
             [n, k] => [*n, *k],
             other => return Err(format!("project_rows weight expects 2D shape, got {other:?}")),
         };
-        let key = (source.element(), weight.element(), output, k, n, ws, wb);
+        let key = (source.element(), weight.element(), output, 1, k, n, ws, wb);
         if let Some(kernel) = self.projects.get(&key) {
             let empty_scale = f32_tensor(charges, &[0], &[])?;
             let empty_bound = f32_tensor(charges, &[0], &[])?;
