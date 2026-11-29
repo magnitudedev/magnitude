@@ -854,11 +854,13 @@ struct decode_slab_tile {
     uint first_offset;
     uint rows;
 
-    inline decode_slab_tile(device const ulong *table, ulong rows_per_slab, int first)
-        : table(table), rows(uint(rows_per_slab)) {
-        slab_index = uint(first) / rows;
-        first_offset = uint(first) - slab_index * rows;
-        base = slab::region<T>(table, slab_index);
+    inline decode_slab_tile(device const ulong *table, ulong rows_per_slab, int first, bool live = true)
+        : table(table), base(nullptr), slab_index(0), first_offset(0), rows(uint(rows_per_slab)) {
+        if (live) {
+            slab_index = uint(first) / rows;
+            first_offset = uint(first) - slab_index * rows;
+            base = slab::region<T>(table, slab_index);
+        }
     }
 
     inline device const T *row(uint k, ulong elements) const {
@@ -1048,10 +1050,19 @@ struct dense_history {
     template <uint KEYS, uint WC>
     inline void load_tile(thread decode_tile<KEYS, WC> &tile, tile_rows rows, uint kv_head, uint col0,
         uint lane) const {
+        if (rows.count == 0) {
+            ATTENTION_UNROLL
+            for (uint n = 0; n < decode_tile<KEYS, WC>::COUNT; ++n) {
+                tile.key[n] = uint4(0);
+                tile.value[n] = uint4(0);
+            }
+            return;
+        }
         constexpr uint PIECES = decode_tile<KEYS, WC>::PIECES;
         constexpr ulong ELEMENTS = SEISMIC_DIM_KV * ATTENTION_W;
-        const decode_slab_tile<Scalar> keys(key, rows_per_slab, rows.first);
-        const decode_slab_tile<Scalar> values(value, rows_per_slab, rows.first);
+        const bool contiguous = !rows.gathered;
+        const decode_slab_tile<Scalar> keys(key, rows_per_slab, rows.first, contiguous);
+        const decode_slab_tile<Scalar> values(value, rows_per_slab, rows.first, contiguous);
         ATTENTION_UNROLL
         for (uint n = 0; n < decode_tile<KEYS, WC>::COUNT; ++n) {
             const uint item = lane + n * 32;
@@ -1226,10 +1237,19 @@ struct affine_history {
 
         inline void load(device const ulong *code_table, device const ulong *coefficient_table,
             ulong rows_per_slab, tile_rows rows, uint kv_head, uint col0, uint lane) {
+            if (rows.count == 0) {
+                ATTENTION_UNROLL
+                for (uint n = 0; n < COUNT; ++n) {
+                    words[n] = uint4(0);
+                    pair[n] = half2(0.0h);
+                }
+                return;
+            }
             constexpr uint ROW_WORDS = lane_codes<B>::row_words;
             constexpr uint PAIRS = lane_codes<B>::pairs;
-            const decode_slab_tile<uint> codes(code_table, rows_per_slab, rows.first);
-            const decode_slab_tile<half> coefficients(coefficient_table, rows_per_slab, rows.first);
+            const bool contiguous = !rows.gathered;
+            const decode_slab_tile<uint> codes(code_table, rows_per_slab, rows.first, contiguous);
+            const decode_slab_tile<half> coefficients(coefficient_table, rows_per_slab, rows.first, contiguous);
             ATTENTION_UNROLL
             for (uint n = 0; n < COUNT; ++n) {
                 const uint item = lane + n * 32;
@@ -4856,12 +4876,23 @@ inline void decode_shared(dense_history history, device const Scalar *query, dev
     uint4 key_piece[LOADS];
     uint4 value_piece[ATTENTION_STORED_KEY ? 1 : LOADS];
     auto load = [&](tile t) {
+        if (t.rows.count == 0) {
+            ATTENTION_UNROLL
+            for (uint n = 0; n < LOADS; ++n) {
+                key_piece[n] = uint4(0);
+                if constexpr (!ATTENTION_STORED_KEY)
+                    value_piece[n] = uint4(0);
+            }
+            return;
+        }
         const dense_history plane = t.picked ? picks_plane<PICKS>(picks) : history;
         device const ulong *key_table = plane.key;
         device const ulong *value_table = plane.value;
         const ulong rows_per_slab = plane.rows_per_slab;
-        const decode_slab_tile<Scalar> key_slab(key_table, rows_per_slab, t.rows.first);
-        const decode_slab_tile<Scalar> value_slab(value_table, rows_per_slab, t.rows.first);
+        const bool contiguous = !t.rows.gathered;
+        const decode_slab_tile<Scalar> key_slab(key_table, rows_per_slab, t.rows.first, contiguous);
+        const decode_slab_tile<Scalar> value_slab(value_table, rows_per_slab, t.rows.first,
+            contiguous && !ATTENTION_STORED_KEY && !t.picked);
         ATTENTION_UNROLL
         for (uint n = 0; n < LOADS; ++n) {
             const uint item = thread_index + n * THREADS;
