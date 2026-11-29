@@ -1055,6 +1055,16 @@ static void unordered_from_ordered_maxm_run(thread const RawIn &raw, thread cons
         else { constexpr uint MAXM = 8; __VA_ARGS__; }                          \
     } while (0)
 
+// Instantiate a GEMV body for the activation-row bound MAXM in {2, 4}
+// (paired gathered kernels chunk by 4 to avoid the paired MAXM = 8
+// instantiation, which suffers non-deterministic NVFP4 corruption on
+// applegpu_g17s / msl-4.1).
+#define PROJECTION_FOR_ROWS_24(rows, ...)                                       \
+    do {                                                                        \
+        if ((rows) <= 2) { constexpr uint MAXM = 2; __VA_ARGS__; }              \
+        else { constexpr uint MAXM = 4; __VA_ARGS__; }                          \
+    } while (0)
+
 // Instantiate a GEMV body for the activation-row bound MAXM in {2, 4, 8}
 // (multi-row gathered kernels handle r == 1 in a dedicated MAXM = 1 launch
 // and chunk r > 8 by 8, avoiding 1-row register bloat while covering up to
@@ -1079,7 +1089,21 @@ static void unordered_from_ordered_maxm_run(thread const RawIn &raw, thread cons
 #define PROJECTION_FOR_PAIR_ROWS(rows, ...)                                     \
     do { constexpr uint MAXM = 2; __VA_ARGS__; } while (0)
 static_assert(SEISMIC_CONST_PROJECTION_GEMV_MAX_M <= 8, "the GEMV bodies serve at most 8 rows");
+// `dense.seismic`'s `gemv_rows` sizes `shared_bytes` for `B = 4` when `M <= 4`
+// and `B = 8` when `M >= 5`. Keep `MAXM` matched to `B` so `MATRIX_FROM = 9`
+// at `M = 3..4` never stages `MAXM = 8` rows past the 4-row TGEM allocation.
 #define PROJECTION_FOR_SEVERAL_ROWS(rows, ...)                                  \
-    do { constexpr uint MAXM = (MATRIX_FROM <= 5 ? 4 : 8); __VA_ARGS__; } while (0)
+    do {                                                                        \
+        if constexpr (MATRIX_FROM <= 5) {                                       \
+            constexpr uint MAXM = 4;                                            \
+            __VA_ARGS__;                                                        \
+        } else if ((rows) <= 4) {                                               \
+            constexpr uint MAXM = 4;                                            \
+            __VA_ARGS__;                                                        \
+        } else {                                                                \
+            constexpr uint MAXM = 8;                                            \
+            __VA_ARGS__;                                                        \
+        }                                                                       \
+    } while (0)
 
 } // namespace projection

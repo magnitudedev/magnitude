@@ -208,8 +208,8 @@ kernel void routed_expand_gathered(
             projection::gemv_batch_paired_runtime<packets::W0, packets::W1, 1u>(x, out, gate, up, rows,
                 SEISMIC_DIM_F, SEISMIC_DIM_H, tile, shared, simdgroups, sg, lane);
         } else {
-            for (uint base = 0u; base < rows; base += 8u) {
-                const uint chunk = min(8u, rows - base);
+            for (uint base = 0u; base < rows; base += 4u) {
+                const uint chunk = min(4u, rows - base);
                 if (base > 0u)
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 const projection::Plain<A, routed::Listed> in{normalized, SEISMIC_NORMALIZED_STRIDE_0,
@@ -220,7 +220,7 @@ kernel void routed_expand_gathered(
                     gate_sc, up_sc);
                 const auto x = projection::operands<EXPERT_NVFP4>::rows(in, chunk, uint(SEISMIC_DIM_H), globals,
                     simdgroups, sg, lane);
-                PROJECTION_FOR_ROWS_248(chunk,
+                PROJECTION_FOR_ROWS_24(chunk,
                     (projection::gemv_paired_runtime<packets::W0, packets::W1, R, MAXM, L, 256u>(x, out, gate, up,
                         chunk, SEISMIC_DIM_F, SEISMIC_DIM_H, tile, shared, simdgroups, sg, lane)));
             }
