@@ -182,7 +182,49 @@ extern "C" __global__ void indexer_score(SEISMIC_KERNEL_PARAMS) {
         }
 
         float my_score = neg_inf;
-        for (int j = 0; j < warp_keys; ++j) {
+        int j = 0;
+        if constexpr (H == 32 && W == 128) {
+            // A lane owns one head. Read each prepared query vector once for two
+            // keys, without changing either dot's FMA order or warp reduction.
+            __shared__ __align__(16) float paired_keys[8 * W];
+            float *second = paired_keys + warp * W;
+            const float *query_head = prepared + lane * Q_STRIDE;
+            for (; j + 1 < warp_keys; j += 2) {
+                const int at0 = __shfl_sync(0xffffffffu, at, j);
+                const int at1 = __shfl_sync(0xffffffffu, at, j + 1);
+                const auto *k0 = reinterpret_cast<const float4 *>(
+                    slab::row(keys, static_cast<u64>(at0), SEISMIC_PARAM_SLAB_ROWS, W * sizeof(float)));
+                const auto *k1 = reinterpret_cast<const float4 *>(
+                    slab::row(keys, static_cast<u64>(at1), SEISMIC_PARAM_SLAB_ROWS, W * sizeof(float)));
+                reinterpret_cast<float4 *>(k_warp)[lane] = k0[lane];
+                reinterpret_cast<float4 *>(second)[lane] = k1[lane];
+                __syncwarp();
+
+                float dot0 = 0.0f, dot1 = 0.0f;
+                for (int column = 0; column < W; column += 4) {
+                    const float4 q = *reinterpret_cast<const float4 *>(query_head + column);
+                    const float4 a = *reinterpret_cast<const float4 *>(k_warp + column);
+                    const float4 b = *reinterpret_cast<const float4 *>(second + column);
+                    dot0 = __fmaf_rn(q.x, a.x, dot0);
+                    dot0 = __fmaf_rn(q.y, a.y, dot0);
+                    dot0 = __fmaf_rn(q.z, a.z, dot0);
+                    dot0 = __fmaf_rn(q.w, a.w, dot0);
+                    dot1 = __fmaf_rn(q.x, b.x, dot1);
+                    dot1 = __fmaf_rn(q.y, b.y, dot1);
+                    dot1 = __fmaf_rn(q.z, b.z, dot1);
+                    dot1 = __fmaf_rn(q.w, b.w, dot1);
+                }
+                float v0 = 0.0f, v1 = 0.0f;
+                v0 += fmaxf(dot0, 0.0f) * w[0];
+                v1 += fmaxf(dot1, 0.0f) * w[0];
+                const float total0 = seismic_warp_sum_f32(v0);
+                const float total1 = seismic_warp_sum_f32(v1);
+                if (lane == j) my_score = scale * total0;
+                if (lane == j + 1) my_score = scale * total1;
+                __syncwarp();
+            }
+        }
+        for (; j < warp_keys; ++j) {
             const int key_row = __shfl_sync(0xffffffffu, at, j);
             const float *k = reinterpret_cast<const float *>(
                 slab::row(keys, static_cast<u64>(key_row), SEISMIC_PARAM_SLAB_ROWS, W * sizeof(float)));
