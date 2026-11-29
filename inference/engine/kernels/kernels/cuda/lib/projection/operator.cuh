@@ -197,6 +197,14 @@ template <int COUNT> struct Rows {
 
 using projection::Types;
 
+template <int I, class List> struct TypeAt;
+template <class T, class... Ts> struct TypeAt<0, Types<T, Ts...>> {
+    using type = T;
+};
+template <int I, class T, class... Ts> struct TypeAt<I, Types<T, Ts...>> {
+    using type = typename TypeAt<I - 1, Types<Ts...>>::type;
+};
+
 // The mask of the segments with no rows, from the row counts an entry gives its
 // segment set (static dimensions: a count that is not known when the kernel is
 // formed does not compile). The entry builds `EMPTY_` from the very counts it
@@ -298,35 +306,78 @@ __device__ __forceinline__ void zero_segment(const Segments &s, int segment, uns
     }
 }
 
+// The stated grid of a segmented GEMV launch (`RESIDENCY` 1 or 2), else 0.
+template <int KSPLIT, int RESIDENCY, class... Is>
+__host__ __device__ constexpr u64 gemv_segmented_stated_grid(Is... rows) {
+    if constexpr (RESIDENCY == 0) {
+        return 0;
+    } else {
+        const u64 counts[] = {static_cast<u64>(rows)...};
+        u64 total = 0;
+        for (int i = 0; i < static_cast<int>(sizeof...(Is)); ++i)
+            total += gemv_grid<GemvShape<8, 1, KSPLIT, 1>>(counts[i]);
+        return total;
+    }
+}
+
+template <class Shape, class Segments, u64 GRID, int RESIDENCY, bool S8 = false, int I = 0>
+__host__ __device__ constexpr int gemv_segmented_min_blocks() {
+    if constexpr (I >= Segments::COUNT) {
+        return 1;
+    } else {
+        constexpr int rest = gemv_segmented_min_blocks<Shape, Segments, GRID, RESIDENCY, S8, I + 1>();
+        if constexpr (Segments::empty(I)) {
+            return rest;
+        } else {
+            constexpr int A = first_weight<Segments, I>();
+            using WA = typename TypeAt<A, typename Segments::Weights>::type;
+            using WB = typename element::Select<
+                Segments::served(I) == 2,
+                typename TypeAt<(Segments::served(I) == 2 ? A + 1 : A), typename Segments::Weights>::type,
+                NoWeight>::type;
+            constexpr int cur = gemv_min_blocks<Shape, WA, WB, GRID, RESIDENCY, S8>();
+            return cur > rest ? cur : rest;
+        }
+    }
+}
+
+// The launch's blocks per SM for a segmented GEMV, which its launch bounds admit.
+template <int KSPLIT, int RESIDENCY, class Segments, u64 GRID, bool S8 = false>
+__host__ __device__ constexpr int gemv_segmented_blocks() {
+    using Shape = GemvShape<8, 1, KSPLIT, 1>;
+    return gemv_segmented_min_blocks<Shape, Segments, GRID, RESIDENCY, S8>();
+}
+
 // One segment's GEMV warp group, over its weight or served pair.
-template <int I, class Shape, class Ready, class Segments, class Shared>
+template <int I, class Shape, u64 GRID, int RESIDENCY, class Ready, class Segments, class Shared>
 __device__ __forceinline__ void gemv_segment_of(Shared &shared, const Ready &x, u32 M, u64 kblocks, u64 group,
                                                 const Segments &s) {
     constexpr int A = first_weight<Segments, I>();
     if constexpr (Segments::served(I) == 2)
-        gemv_segment_ready<Shape>(shared, x, M, kblocks, group, s.rows[I], weight_of<A>(s), weight_of<A + 1>(s),
-                                  out_of<I>(s));
+        gemv_segment_ready<Shape, GRID, RESIDENCY>(shared, x, M, kblocks, group, s.rows[I], weight_of<A>(s),
+                                                   weight_of<A + 1>(s), out_of<I>(s));
     else
-        gemv_segment_ready<Shape>(shared, x, M, kblocks, group, s.rows[I], weight_of<A>(s), NoWeight{}, out_of<I>(s));
+        gemv_segment_ready<Shape, GRID, RESIDENCY>(shared, x, M, kblocks, group, s.rows[I], weight_of<A>(s),
+                                                   NoWeight{}, out_of<I>(s));
 }
 
-template <int I, class Shape, class Ready, class Segments, class Shared>
+template <int I, class Shape, u64 GRID, int RESIDENCY, class Ready, class Segments, class Shared>
 __device__ __forceinline__ bool gemv_segmented_dispatch(Shared &shared, const Ready &x, u32 M, u64 kblocks, u64 group,
                                                         int segment, const Segments &s) {
     if constexpr (I < Segments::COUNT) {
         if (segment == I) {
             if constexpr (!Segments::empty(I))
-                gemv_segment_of<I, Shape>(shared, x, M, kblocks, group, s);
+                gemv_segment_of<I, Shape, GRID, RESIDENCY>(shared, x, M, kblocks, group, s);
             return true;
         }
-        return gemv_segmented_dispatch<I + 1, Shape>(shared, x, M, kblocks, group, segment, s);
+        return gemv_segmented_dispatch<I + 1, Shape, GRID, RESIDENCY>(shared, x, M, kblocks, group, segment, s);
     }
     return false;
 }
 
 // The segmented GEMV's warp over its source `x` (block-collective at M = 1),
 // a group past the last segment included, which has no rows.
-template <class Shape, class Ready, class Segments, class Shared>
+template <class Shape, u64 GRID, int RESIDENCY, class Ready, class Segments, class Shared>
 __device__ __forceinline__ void gemv_segmented_from(Shared &shared, const Ready &x, u32 M, u64 kblocks, u64 group,
                                                     int segment, const Segments &s, unsigned zero) {
     constexpr int LAST = Segments::COUNT - 1;
@@ -338,19 +389,21 @@ __device__ __forceinline__ void gemv_segmented_from(Shared &shared, const Ready 
                          threadIdx.x % (32 * Shape::KSPLIT), 32 * Shape::KSPLIT);
             return source;
         };
-        gemv_segment_ready<Shape>(shared, zeroed, M, kblocks, 0, 0, weight_of<LAST_WEIGHT>(s), NoWeight{},
-                                  out_of<LAST>(s));
+        gemv_segment_ready<Shape, GRID, RESIDENCY>(shared, zeroed, M, kblocks, 0, 0, weight_of<LAST_WEIGHT>(s),
+                                                   NoWeight{}, out_of<LAST>(s));
         return;
     }
-    if (!gemv_segmented_dispatch<0, Shape>(shared, x, M, kblocks, group, segment, s)) {
-        gemv_segment_ready<Shape>(shared, x, M, kblocks, 0, 0, weight_of<LAST_WEIGHT>(s), NoWeight{}, out_of<LAST>(s));
+    if (!gemv_segmented_dispatch<0, Shape, GRID, RESIDENCY>(shared, x, M, kblocks, group, segment, s)) {
+        gemv_segment_ready<Shape, GRID, RESIDENCY>(shared, x, M, kblocks, 0, 0, weight_of<LAST_WEIGHT>(s), NoWeight{},
+                                                   out_of<LAST>(s));
     }
 }
 
 // The segmented GEMV over NB column blocks of 8 rows. With `zero` != 0 the
 // results of segments 0 and 1 are zeros: their groups store them and are
 // otherwise past the last segment. It reads its rows as `gemv` does.
-template <int NB, int KSPLIT, int STAGING, u64 K, bool S8, class Weights, class Pro, class Segments>
+template <int NB, int KSPLIT, int STAGING, u64 GRID, int RESIDENCY, u64 K, bool S8, class Weights, class Pro,
+          class Segments>
 __device__ __forceinline__ void gemv_segmented(const Pro &pro, const u8 *staged, const void *rows, u32 M,
                                                const Segments &s, unsigned zero) {
     using Shape = GemvShape<8, 1, KSPLIT, NB>;
@@ -368,12 +421,12 @@ __device__ __forceinline__ void gemv_segmented(const Pro &pro, const u8 *staged,
     if constexpr (NB == 1)
         if (M == 1) {
             constexpr bool ENTRIES = s8_entries_of<S8>(Weights{});
-            gemv_segmented_from<Shape>(shared, gemv_one_row_after_dependency<S8, ENTRIES, K>(pro), 1u, kblocks, group,
-                                       segment, s, zero);
+            gemv_segmented_from<Shape, GRID, RESIDENCY>(shared, gemv_one_row_after_dependency<S8, ENTRIES, K>(pro), 1u,
+                                                        kblocks, group, segment, s, zero);
             return;
         }
-    gemv_segmented_from<Shape>(shared, gemv_rows_after_dependency<S8, K>(pro, staged, rows), M, kblocks, group,
-                               segment, s, zero);
+    gemv_segmented_from<Shape, GRID, RESIDENCY>(shared, gemv_rows_after_dependency<S8, K>(pro, staged, rows), M,
+                                                kblocks, group, segment, s, zero);
 }
 
 // Per-weight INT8 admission flags for segmented projections, enabling
@@ -436,6 +489,19 @@ __device__ __forceinline__ void gemm_segmented_dispatch(u8 *shared, const u8 *ro
     }
 }
 
+template <class Segments, int I = 0> __host__ __device__ constexpr bool segments_all_dense16() {
+    if constexpr (I >= Segments::COUNT) {
+        return true;
+    } else if constexpr (Segments::empty(I)) {
+        return segments_all_dense16<Segments, I + 1>();
+    } else if constexpr (Segments::served(I) != 1) {
+        return false;
+    } else {
+        using WA = typename TypeAt<first_weight<Segments, I>(), typename Segments::Weights>::type;
+        return projection::IsDense16<WA>::value && segments_all_dense16<Segments, I + 1>();
+    }
+}
+
 // The segmented GEMM of one row band over the staged (or plain in-place) rows:
 // block column `gemm_column` of the segments in order.
 template <class Shape, bool S8, bool ENTRIES, class Operands, class Flags = AllInt8Flags, class Segments>
@@ -452,7 +518,9 @@ __device__ __forceinline__ void gemm_segmented(u8 *shared, const u8 *rows, const
         columns[i] = gemm_columns(s.rows[i]);
     const int segment = locate_segment(column, columns);
     if constexpr (Segments::ZEROES) if (zero != 0 && segment < 2) {
-        zero_segment(s, segment, M, gemm_band<Shape>() * Shape::BM, Shape::BM, column * 128, 128, threadIdx.x,
+        constexpr u32 ZERO_BM =
+            (Shape::DENSE_MODE == 2 && !S8 && segments_all_dense16<Segments>()) ? 64u : (u32)Shape::BM;
+        zero_segment(s, segment, M, gemm_band<Shape>() * ZERO_BM, ZERO_BM, column * 128, 128, threadIdx.x,
                      Shape::THREADS);
         return;
     }
@@ -572,17 +640,18 @@ struct PartPartial {
 
 // One segment's GEMV warp group over its weight's window of the part, from
 // the part's `shared_row` at one row, else from its rows `rows`.
-template <int I, class Shape, class Row, class Rows, class Segments, class Shared>
+template <int I, class Shape, u64 GRID, int RESIDENCY, class Row, class Rows, class Segments, class Shared>
 __device__ __forceinline__ void gemv_part_of(Shared &shared, const Row &row, const Rows &rows, u32 M, u64 kblocks,
                                              u64 group, u64 window, const PartPartial &partial, const Segments &s) {
     static_assert(Segments::served(I) == 1, "a parts projection's segments are unpaired");
     const auto weight = window_of(weight_of<first_weight<Segments, I>()>(s), window);
     if constexpr (Shape::NB == 1)
         if (M == 1) {
-            gemv_segment_ready<Shape>(shared, row, 1u, kblocks, group, s.rows[I], weight, NoWeight{}, partial);
+            gemv_segment_ready<Shape, GRID, RESIDENCY>(shared, row, 1u, kblocks, group, s.rows[I], weight, NoWeight{},
+                                                       partial);
             return;
         }
-    gemv_segment_ready<Shape>(shared, rows, M, kblocks, group, s.rows[I], weight, NoWeight{}, partial);
+    gemv_segment_ready<Shape, GRID, RESIDENCY>(shared, rows, M, kblocks, group, s.rows[I], weight, NoWeight{}, partial);
 }
 
 // Every output's parts, added in part order, through its segment's epilogue.
@@ -591,19 +660,19 @@ __device__ __forceinline__ void store_part_sum(const Segments &s, unsigned m, u6
     out_of<I>(s)(m, n, sum, 0.0f);
 }
 
-template <int I, class Shape, class Row, class Rows, class Segments, class Shared>
+template <int I, class Shape, u64 GRID, int RESIDENCY, class Row, class Rows, class Segments, class Shared>
 __device__ __forceinline__ void gemv_parts_dispatch(Shared &shared, const Row &x, const Rows &xs, u32 M, u64 kblocks,
                                                     u64 group, u64 window, int segment, float *partials, u64 part_row,
                                                     u64 part_base, const u64 *firsts, const Segments &s) {
     if constexpr (I < Segments::COUNT) {
         if (segment == I) {
             if constexpr (!Segments::empty(I))
-                gemv_part_of<I, Shape>(shared, x, xs, M, kblocks, group, window,
-                                       PartPartial{partials, part_row, part_base + firsts[I]}, s);
+                gemv_part_of<I, Shape, GRID, RESIDENCY>(shared, x, xs, M, kblocks, group, window,
+                                                        PartPartial{partials, part_row, part_base + firsts[I]}, s);
             return;
         }
-        gemv_parts_dispatch<I + 1, Shape>(shared, x, xs, M, kblocks, group, window, segment, partials, part_row,
-                                          part_base, firsts, s);
+        gemv_parts_dispatch<I + 1, Shape, GRID, RESIDENCY>(shared, x, xs, M, kblocks, group, window, segment, partials,
+                                                           part_row, part_base, firsts, s);
     }
 }
 
@@ -624,7 +693,8 @@ __device__ __forceinline__ void store_part_sum_dispatch(const Segments &s, int s
 // the part's first block, which publishes what the part's prologue
 // publishes), `rows(part)` its rows past one row as one giving the rows of
 // prologue type Part.
-template <int NB, int KSPLIT, int PARTS, u64 PART_K, class Part, class Row, class Rows, class Segments>
+template <int NB, int KSPLIT, int PARTS, u64 PART_K, class Part, u64 GRID = 0, int RESIDENCY = 1, class Row,
+          class Rows, class Segments>
 __device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, float *partials, unsigned *arrivals,
                                            u32 M, const Segments &s) {
     using Shape = GemvShape<8, 1, KSPLIT, NB>;
@@ -648,8 +718,8 @@ __device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, flo
     const auto x = row(part, first);
     const auto xs = rows(part);
     const u64 window = part * (kblocks / 4);
-    gemv_parts_dispatch<0, Shape>(shared, x, xs, M, kblocks, group, window, segment, partials, PARTS * outputs,
-                                  part * outputs, firsts, s);
+    gemv_parts_dispatch<0, Shape, GRID, RESIDENCY>(shared, x, xs, M, kblocks, group, window, segment, partials,
+                                                   PARTS * outputs, part * outputs, firsts, s);
     __shared__ unsigned last;
     if (!arrive::last(arrivals, gridDim.x, &last))
         return;
@@ -752,8 +822,14 @@ __device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, flo
 
 // A segmented projection's launches (`PROJECTION_SEGMENTS`: its `Segments`;
 // `PROJECTION_ZERO`: nonzero where segments 0 and 1 are zeros for the call).
-#define PROJECTION_SEGMENTED_GEMV(NB, KSPLIT, STAGING)                                                             \
-    projection::op::gemv_segmented<NB, KSPLIT, STAGING, PROJECTION_K, false, PROJECTION_WEIGHT_TYPES>(             \
+#define PROJECTION_SEGMENTED_GEMV_GRID(KSPLIT, RESIDENCY)                                                          \
+    (projection::op::gemv_segmented_stated_grid<KSPLIT, RESIDENCY>(SEGMENT_ROWS))
+#define PROJECTION_SEGMENTED_GEMV_BLOCKS(KSPLIT, RESIDENCY)                                                        \
+    (projection::op::gemv_segmented_blocks<KSPLIT, RESIDENCY, Segments,                                            \
+                                           PROJECTION_SEGMENTED_GEMV_GRID(KSPLIT, RESIDENCY), false>())
+#define PROJECTION_SEGMENTED_GEMV(NB, KSPLIT, STAGING, GRID, RESIDENCY)                                            \
+    projection::op::gemv_segmented<NB, KSPLIT, STAGING, GRID, RESIDENCY, PROJECTION_K, false,                      \
+                                   PROJECTION_WEIGHT_TYPES>(                                                       \
         PROJECTION_ROWS(0u), PROJECTION_STAGING, PROJECTION_GROUPS, (unsigned)PROJECTION_M, PROJECTION_SEGMENTS,   \
         (unsigned)PROJECTION_ZERO)
 #define PROJECTION_SEGMENTED_GEMM(SHAPE, OPERANDS_)                                                                \

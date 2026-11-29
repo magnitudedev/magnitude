@@ -84,7 +84,7 @@ __global__ void routed_up_stage(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 #define ROUTED_UP_GATHERED_BODY(NB)                                                                        \
-    using Shape = routed::DecodeGatheredShape<GATHER_TPW, KSPLIT, NB>;                                     \
+    using Shape = routed::DecodeGatheredShape<GATHER_TPW, GATHER_KSPLIT, NB>;                              \
     using Readers = routed::DecodeReaders<packets::W0>;                                                    \
     __shared__ projection::GemvShared<Shape, Raw, 0, routed::DecodePoints<packets::W0>> shared;            \
     __shared__ routed::Gathered table;                                                                     \
@@ -120,7 +120,7 @@ __global__ void routed_up_stage(SEISMIC_KERNEL_PARAMS) {
                                     PACKETS_MATRIX(KERNEL_W0, weights), projection::NoWeight{}, epi);
 
 #ifdef SEISMIC_FORMING_ROUTED_UP_GATHERED
-template <int KSPLIT, int GATHER_TPW>
+template <int GATHER_KSPLIT, int GATHER_TPW>
 __launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks<1, packets::W0>())
 __global__ void routed_up_gathered(SEISMIC_KERNEL_PARAMS) {
     ROUTED_UP_GATHERED_BODY(1)
@@ -128,7 +128,7 @@ __global__ void routed_up_gathered(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 #ifdef SEISMIC_FORMING_ROUTED_UP_GATHERED16
-template <int KSPLIT, int GATHER_TPW>
+template <int GATHER_KSPLIT, int GATHER_TPW>
 __launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks<routed::DECODE_BATCHES, packets::W0>())
 __global__ void routed_up_gathered16(SEISMIC_KERNEL_PARAMS) {
     ROUTED_UP_GATHERED_BODY(routed::DECODE_BATCHES)

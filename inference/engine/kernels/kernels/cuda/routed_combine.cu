@@ -15,7 +15,7 @@
 
 template <unsigned BM> struct CombineShape;
 template <> struct CombineShape<32> { using type = projection::GemmShape<32, 2, 4, 3>; };
-template <> struct CombineShape<64> { using type = projection::GemmShape<64, 2, 4, 3>; };
+template <> struct CombineShape<64> { using type = projection::GemmShape<64, 2, 4, 2>; };
 template <> struct CombineShape<128> { using type = projection::GemmShape<128, 2, 4, 2>; };
 using activation::Act;
 // Whether both GEMMs run on the int8 path (INT8 = 1, which the declaration

@@ -86,10 +86,10 @@ struct SemanticGemmOperands {
     static constexpr bool FP4 = false;
 };
 struct F16GemmOperands {
-    using Storage = element::F16;
+    using Storage = Act;
     using Operand = packets::OpF16;
     static constexpr bool EXACT_CODES = false;
-    static constexpr bool MATERIALIZE = true;
+    static constexpr bool MATERIALIZE = false;
     static constexpr bool FP4 = false;
 };
 // NVFP4 operand rows staged packed (`PackedRows`) and multiplied with NVFP4
@@ -658,11 +658,61 @@ __device__ __forceinline__ void row_sums(const float *area, u64 kblock, GroupSum
     }
 }
 
+// No-op barrier for KSPLIT == 1 non-records GEMVs, which never synchronize
+// across warps of a tile group and reserve no hardware barriers beyond 0.
+template <int GROUPS_> struct NoBarrier {
+    static constexpr int GROUPS = GROUPS_;
+    __device__ __forceinline__ void sync(u32) const {}
+};
+
+// Whether a weight representation's 16-bit GEMV/GEMM decodes block scales
+// directly into packed 16-bit MMA operands in registers (e.g., `nvfp4g16`:
+// `E2M1 × UE4M3` exact in BF16/F16).
+template <class W, class = void> struct DirectOperandScale {
+    static constexpr bool value = false;
+};
+template <class W> struct DirectOperandScale<W, decltype(void(W::DIRECT_OPERAND_SCALE))> {
+    static constexpr bool value = W::DIRECT_OPERAND_SCALE;
+};
+template <class W> __host__ __device__ constexpr bool direct_operand_scale() {
+    return DirectOperandScale<W>::value;
+}
+
 template <int NB, class Src, class W, class Sums>
 __device__ __forceinline__ void gemv_accumulate(float (&acc)[NB][4], const typename W::Raw &raw, const W &w,
                                                 const typename W::Block &block, int q, const u32 (&b)[NB][4][2],
                                                 const Sums &sums, u32 M = 8u * NB) {
     static_assert(Sums::GROUP == bias_group<W> || !W::BIAS, "a biased weight folds its groups' operand sums");
+    if constexpr (direct_operand_scale<W>()) {
+        static_assert(W::GROUPS == 4 && W::GROUP == 16 && !W::BIAS,
+                      "direct operand scale expects 4 unbiased group-16 scales");
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const u32 scales_low = W::template staged_scale_pair<Op>(block.words[0], (u64)q, half);
+            const u32 scales_high = W::template staged_scale_pair<Op>(block.words[1], (u64)q, half);
+#pragma unroll
+            for (int local = 0; local < 2; ++local) {
+                const int step = 2 * half + local;
+                u32 a[4];
+                w.template decode<Op, Src>(raw, step, a);
+                const u32 sel = local == 0 ? 0x1010u : 0x3232u;
+                u32 sl, sh;
+                asm("prmt.b32 %0, %1, %1, %2;" : "=r"(sl) : "r"(scales_low), "r"(sel));
+                asm("prmt.b32 %0, %1, %1, %2;" : "=r"(sh) : "r"(scales_high), "r"(sel));
+                a[0] = Op::scale(a[0], sl);
+                a[2] = Op::scale(a[2], sl);
+                a[1] = Op::scale(a[1], sh);
+                a[3] = Op::scale(a[3], sh);
+#pragma unroll
+                for (int nb = 0; nb < NB; ++nb) {
+                    if (nb > 0 && 8u * (u32)nb >= M)
+                        continue;
+                    Op::mma(acc[nb], a, b[nb][step]);
+                }
+            }
+        }
+        return;
+    }
     Coefficients<W::GROUPS> c;
     w.coefficients(block, q, c);
     constexpr int STEPS = W::GROUP / 16;
@@ -1044,15 +1094,18 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
     };
     // The next superblock's (or k-block's) loads are in flight while the
     // current one decodes; the first loads are issued before the source is
-    // ready.
-    const u64 kblock_begin = 4 * begin;
-    const u64 kblock_end = begin < end ? (4 * end < kblocks ? 4 * end : kblocks) : kblock_begin;
+    // ready. Under KBLOCK_PIPE each k-block is independent, so KSPLIT warps
+    // divide `kblocks` directly instead of whole 4-kblock superblocks.
+    const u64 kblock_begin = KBLOCK_PIPE ? kblocks * part / KSPLIT : 4 * begin;
+    const u64 kblock_end = KBLOCK_PIPE
+                               ? (tile0 < tiles ? kblocks * (part + 1) / KSPLIT : kblock_begin)
+                               : (begin < end ? (4 * end < kblocks ? 4 * end : kblocks) : kblock_begin);
     typename element::Select<KBLOCK_PIPE, KStage, Stage>::type current;
     typename element::Select<KBLOCK_PIPE, BlockStage, EmptyStage>::type blocks;
     if constexpr (KBLOCK_PIPE) {
         if (kblock_begin < kblock_end) {
             load_kblock(current, kblock_begin);
-            load_blocks(blocks, begin);
+            load_blocks(blocks, kblock_begin / 4);
         }
     } else {
         if (begin < end)
@@ -1170,7 +1223,7 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
         for (u64 kblock = kblock_begin; kblock < kblock_end; ++kblock) {
             const u64 sb = kblock / 4;
             const int q = (int)(kblock % 4);
-            if (q == 0) {
+            if (kblock == kblock_begin || q == 0) {
 #pragma unroll
                 for (int i = 0; i < TPW; ++i)
                     if (tile0 + i < tiles) {
@@ -1185,7 +1238,7 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
                     load_kblock(next, kblock + 1);
                 compute_kblock(current.ra, current.rb, uba, ubb, sb, q);
                 current = next;
-                if (q == 3 && sb + 1 < end)
+                if (q == 3 && kblock + 1 < kblock_end)
                     load_blocks(blocks, sb + 1);
             } else {
                 compute_kblock(current.ra, current.rb, uba, ubb, sb, q);
@@ -1805,9 +1858,12 @@ template <class Shape> __device__ __forceinline__ u64 gemv_segment_groups(u64 ro
 template <class Shape, class WA, class WB, u64 GRID, int RESIDENCY, bool S8 = false> struct GemvResidency {
     static constexpr bool RECORDS =
         !S8 && GemvRecords<WA>::value && (Same<WB, NoWeight>::value || GemvRecords<WB>::value);
+    static constexpr bool USES_BARRIER = Shape::KSPLIT > 1 || RECORDS;
     // The most blocks whose barrier ids fit an SM's 16 (barrier 0 is each
-    // block's own), and the records design's four.
-    static constexpr u64 MOST = 16 / (Shape::GROUPS + 1) < 4 ? 16 / (Shape::GROUPS + 1) : 4;
+    // block's own), and the records design's four. Non-records KSPLIT == 1
+    // blocks never synchronize across warps and reserve no group barriers.
+    static constexpr u64 BARRIER_LIMIT = USES_BARRIER ? 16 / (Shape::GROUPS + 1) : 4;
+    static constexpr u64 MOST = BARRIER_LIMIT < 4 ? BARRIER_LIMIT : 4;
     __host__ __device__ static constexpr u64 wave() {
         const u64 per = (GRID + SEISMIC_MULTIPROCESSORS - 1) / SEISMIC_MULTIPROCESSORS;
         return per < 1 ? 1 : per > MOST ? MOST : per;
@@ -1834,10 +1890,16 @@ template <class Shape, u64 GRID = 0, int RESIDENCY = 1, class Ready, class WA, c
 __device__ __forceinline__ void gemv_segment_ready(Shared &shared, const Ready &ready, u32 M, u64 kblocks, u64 group,
                                                    u64 rows, const WA &wa, const WB &wb, const Epi &epi) {
     constexpr bool S8 = IsS8Rows<decltype(ready())>::value;
-    gemv_group<Shape::TPW, Shape::KSPLIT, Shape::NB, false, typename Shared::points>(
-        ready, M, kblocks, group * Shape::TPW, (rows + 15) / 16, rows, wa, wb, epi, shared.reduce[Shape::group()],
-        GroupBarrier<Shape::GROUPS, GemvResidency<Shape, WA, WB, GRID, RESIDENCY, S8>::value>{Shape::group()},
-        Shape::part());
+    using R = GemvResidency<Shape, WA, WB, GRID, RESIDENCY, S8>;
+    if constexpr (R::USES_BARRIER) {
+        gemv_group<Shape::TPW, Shape::KSPLIT, Shape::NB, false, typename Shared::points>(
+            ready, M, kblocks, group * Shape::TPW, (rows + 15) / 16, rows, wa, wb, epi,
+            shared.reduce[Shape::group()], GroupBarrier<Shape::GROUPS, R::value>{Shape::group()}, Shape::part());
+    } else {
+        gemv_group<Shape::TPW, Shape::KSPLIT, Shape::NB, false, typename Shared::points>(
+            ready, M, kblocks, group * Shape::TPW, (rows + 15) / 16, rows, wa, wb, epi,
+            shared.reduce[Shape::group()], NoBarrier<Shape::GROUPS>{}, Shape::part());
+    }
 }
 
 template <class Shape, u64 GRID = 0, class Pro, class WA, class WB, class Epi, class Shared>
@@ -1884,13 +1946,22 @@ template <class W, bool S8> __host__ __device__ constexpr int coefficient_words(
     return W::BIAS || staged_multiplier<W, S8>() ? 2 : 1;
 }
 
-template <int BM_, int WM_, int WN_, int STAGES_, bool ORDERED_ = false, int ROTATE_ = 1, int SPAN_ = 1>
+template <class W, bool DENSE = W::DENSE> struct IsDense16 {
+    static constexpr bool value = false;
+};
+template <class W> struct IsDense16<W, true> {
+    static constexpr bool value = W::WORDS == 1;
+};
+
+template <int BM_, int WM_, int WN_, int STAGES_, bool ORDERED_ = false, int ROTATE_ = 1, int SPAN_ = 1,
+          int DENSE_MODE_ = 0>
 struct GemmShape {
     static constexpr int BM = BM_;
     static constexpr int WM = WM_;
     static constexpr int WN = WN_;
     static constexpr int STAGES = STAGES_;
     static constexpr bool ORDERED = ORDERED_;
+    static constexpr int DENSE_MODE = DENSE_MODE_;
     static constexpr int WARPS = WM * WN;
     static constexpr int THREADS = 32 * WARPS;
     // A stage's copies are issued by LOADERS threads, a set of WARPS / ROTATE
@@ -1908,9 +1979,12 @@ struct GemmShape {
     static constexpr int NJ = 8 / WN;       // weight tiles per warp
     static_assert(MI * 16 * WM == BM && NJ * WN == 8, "warp tiling covers the block tile");
     static_assert(STAGES >= 2 && STAGES <= 5, "a record buffer is reloaded only after its superblock's k-blocks");
-    template <bool S8> static constexpr int A_PITCH = S8 ? 80 : 144;
-    // Activation bytes per row per stage (s8 rows carry their groups).
-    template <bool S8> static constexpr int A_ROW = S8 ? 96 : 144;
+    template <bool S8, bool SWIZZLE_A = false>
+    static constexpr int A_PITCH = S8 ? 80 : (SWIZZLE_A ? 128 : 144);
+    // Activation bytes per row per stage (s8 rows carry their groups;
+    // STAGE_DENSE uses 128-byte XOR-swizzled rows matching B).
+    template <bool S8, bool SWIZZLE_A = false>
+    static constexpr int A_ROW = S8 ? 96 : (SWIZZLE_A ? 128 : 144);
     template <class W> static constexpr int TILE = W::CHUNKS * W::CHUNK_BYTES;
     template <class W> static constexpr int RECORD = (W::SUPER_WORDS * 4 + 15) / 16 * 16;
     // A warp's coefficient area per stream: its NJ * 16 rows' k-block
@@ -1918,14 +1992,23 @@ struct GemmShape {
     // 16 B, the larger of WA's and WB's. COEF_WARP is 16 B a row.
     static constexpr int COEF_WARP = NJ * 16 * 16;
     template <class W, bool S8>
-    static constexpr int COEF_ROW = (W::DENSE || Same<W, NoWeight>::value)
+    static constexpr int COEF_ROW = (W::DENSE || Same<W, NoWeight>::value || (!S8 && direct_operand_scale<W>()))
                                         ? 0
                                         : (W::GROUPS * coefficient_words<W, S8>() * 4 + 15) / 16 * 16;
     template <class WA, class WB, bool S8>
     static constexpr int COEF_AREA =
         NJ * 16 * (COEF_ROW<WA, S8> > COEF_ROW<WB, S8> ? COEF_ROW<WA, S8> : COEF_ROW<WB, S8>);
+    // Single-stream 16-bit dense weights (`WA::DENSE && WA::WORDS == 1`) stage
+    // their 128 x 64 k-block cooperatively in SMEM at 128-byte XOR-swizzled
+    // pitch (bank-conflict-free for both `cp.async.16` and `ldmatrix.x4`,
+    // saving 2 KiB/tile vs 144-byte padding).
+    static constexpr int DENSE_PITCH = 128;
     template <class WA, class WB, bool S8>
-    static constexpr int STAGE_BYTES = BM * A_ROW<S8> + 8 * (TILE<WA> + TILE<WB>);
+    static constexpr bool STAGE_DENSE = !S8 && Same<WB, NoWeight>::value && IsDense16<WA>::value;
+    template <class WA, class WB, bool S8>
+    static constexpr int STAGE_BYTES =
+        BM * A_ROW<S8, STAGE_DENSE<WA, WB, S8>> +
+        (STAGE_DENSE<WA, WB, S8> ? 128 * DENSE_PITCH : 8 * (TILE<WA> + TILE<WB>));
     // One record buffer: both streams' 128 rows.
     template <class WA, class WB> static constexpr int RECORDS = 128 * (RECORD<WA> + RECORD<WB>);
     template <class WA, class WB, bool S8>
@@ -1934,14 +2017,11 @@ struct GemmShape {
     // Shared bytes (the declared `shared_bytes` of a GEMM launch), a bound on
     // every representation's layout:
     //   STAGES * (BM * 144 + STREAMS * 10240) + STREAMS * WARPS * NJ * 256
-    // (the 16-bit layout, which also covers S8's smaller rows: INT8 has no
-    // effect with dense weights, so a configuration's GEMM may run either).
-    // Per stream the largest codes (q8: 1024 B per tile, 16 B records) and
-    // records (q6k, 32 B per row, 768 B per tile) take STAGES * 8192 + 4096
-    // and STAGES * 6144 + 8192 of its STAGES * 10240 bytes; coefficients of
-    // more than 16 B a row (`COEF_AREA`) come with codes that leave room.
+    // (or `128 * DENSE_PITCH = 18432` per stage for single-stream 16-bit dense
+    // weights, whose `COEF_AREA` is 0).
     template <int STREAMS>
-    static constexpr int SHARED_BYTES = STAGES * (BM * 144 + STREAMS * 10240) + STREAMS * WARPS * COEF_WARP;
+    static constexpr int SHARED_BYTES =
+        STAGES * (BM * 144 + (STREAMS == 1 ? 18432 : STREAMS * 10240)) + STREAMS * WARPS * COEF_WARP;
 };
 
 // The block column and row band of a GEMM block over a grid of block columns
@@ -1988,7 +2068,8 @@ template <class Shape> __device__ __forceinline__ u64 gemm_band() {
 // rows all measured slower.
 constexpr u32 SMALL_GEMM_ROWS = 64;
 using SmallGemm = GemmShape<64, 1, 8, 3, true>;
-template <unsigned ROTATE> using LargeGemm = GemmShape<128, 1, 8, 2, true, ROTATE>;
+template <unsigned ROTATE, unsigned BLOCKS = 0>
+using LargeGemm = GemmShape<128, 1, 8, 2, true, ROTATE, 1, (int)BLOCKS>;
 // Entries with few output columns split their GEMM over K into SPLIT shares
 // up to SPLIT_ROWS rows (the declarations' grid z `1 + min(1, 128 / rows)`,
 // partials scratch and finalize launch): their block columns alone leave most
@@ -2003,7 +2084,7 @@ constexpr u32 SPLIT = 2;
 // lane across both row halves) and transposes them in-warp with shfl_xor,
 // replacing 16 strided 4-byte loads (50% sector utilization) with 4 full-sector
 // loads.
-template <class W>
+template <bool ENTRIES = false, class W>
 __device__ __forceinline__ typename W::Raw gemm_raw(const W &w, const u8 *staged_tile, u64 tile, u64 kblock, u32 lane) {
     if constexpr (W::DENSE) {
         if constexpr (W::WORDS == 1) {
@@ -2043,8 +2124,40 @@ __device__ __forceinline__ typename W::Raw gemm_raw(const W &w, const u8 *staged
                     const u8 *line = w.base + (valid ? row : 0) * w.stride * 2 + kblock * 128;
                     const uint4 lo = valid ? seismic_ld_nc_v4(line + 16 * t) : make_uint4(0u, 0u, 0u, 0u);
                     const uint4 hi = valid ? seismic_ld_nc_v4(line + 64 + 16 * t) : make_uint4(0u, 0u, 0u, 0u);
-                    transpose4(lo, raw.w[0][half][0], raw.w[0][half + 2][0], raw.w[1][half][0], raw.w[1][half + 2][0]);
-                    transpose4(hi, raw.w[2][half][0], raw.w[2][half + 2][0], raw.w[3][half][0], raw.w[3][half + 2][0]);
+                    if constexpr (ENTRIES) {
+                        raw.w[0][half][0] = lo.x;
+                        raw.w[0][half + 2][0] = lo.y;
+                        raw.w[1][half][0] = lo.z;
+                        raw.w[1][half + 2][0] = lo.w;
+                        raw.w[2][half][0] = hi.x;
+                        raw.w[2][half + 2][0] = hi.y;
+                        raw.w[3][half][0] = hi.z;
+                        raw.w[3][half + 2][0] = hi.w;
+                    } else {
+                        transpose4(lo, raw.w[0][half][0], raw.w[0][half + 2][0], raw.w[1][half][0], raw.w[1][half + 2][0]);
+                        transpose4(hi, raw.w[2][half][0], raw.w[2][half + 2][0], raw.w[3][half][0], raw.w[3][half + 2][0]);
+                    }
+                }
+                return raw;
+            } else if constexpr (ENTRIES) {
+                const u32 g = lane / 4;
+                const u32 t = lane % 4;
+                typename W::Raw raw;
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    const u64 row = tile * 16 + g + 8 * half;
+                    const bool valid = row < w.rows;
+                    const u8 *line = w.base + (valid ? row : 0) * w.stride * 2;
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const u64 k0 = kblock * 64 + 32 * h + 8 * t;
+#pragma unroll
+                        for (int p = 0; p < 4; ++p) {
+                            const u32 low = valid ? *reinterpret_cast<const u16 *>(line + (k0 + 2 * p) * w.col_stride * 2) : 0u;
+                            const u32 high = valid ? *reinterpret_cast<const u16 *>(line + (k0 + 2 * p + 1) * w.col_stride * 2) : 0u;
+                            raw.w[2 * h + p / 2][half + 2 * (p % 2)][0] = low | (high << 16);
+                        }
+                    }
                 }
                 return raw;
             }
@@ -2162,7 +2275,7 @@ template <class W, int STRIDE, int SPAN, int TILE, int RECORD, int STAGE> struct
 template <class W, int NJ, int RECORD, int TILE, bool S8>
 __device__ __forceinline__ void gemm_decode_coefficients(const W &w, const u8 *records, const u8 *codes, u32 first,
                                                          u64 kblock, float *area) {
-    if constexpr (W::DENSE)
+    if constexpr (W::DENSE || (!S8 && direct_operand_scale<W>()))
         return;
     constexpr bool LOCAL = staged_multiplier<W, S8>();
     constexpr int ITEMS = NJ * 16 * W::GROUPS;
@@ -2301,10 +2414,45 @@ __device__ __forceinline__ void gemm_publish(const float (&acc)[2][NJ][MI][2][4]
 // activation sum formed by the same MMA against an all-ones operand. Its
 // weights are then never rounded to A, whose 8-bit mantissa (bf16) would
 // otherwise round every dequantized weight.
-template <class Shape, class Operands = SemanticGemmOperands, class W>
+// 2x-rate FP16-accumulate m16n8k16 MMA on SM 80+ (RTX 30xx/40xx/50xx, GB10):
+// accumulates two k16 steps (K=32) into f16x2 registers before widening to F32
+// in `gemm_tile_half`, delivering 2x Tensor Core throughput with <0.03 BF16-ULP
+// RMS error.
+__device__ __forceinline__ void mma_f16_acc(u32 (&d)[2], const u32 (&a)[4], const u32 (&b)[2]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};"
+                 : "+r"(d[0]), "+r"(d[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
+}
+
+// Whether a GEMM operand policy reads non-F16 storage (BF16) and converts A
+// tiles in registers to F16 after ldmatrix for OpF16 MMAs.
+template <class Operands> __host__ __device__ constexpr bool gemm_convert_a_to_f16() {
+    if constexpr (Operands::FP4)
+        return false;
+    else
+        return Same<typename Operands::Operand, packets::OpF16>::value &&
+               !Same<typename Operands::Storage, element::F16>::value;
+}
+
+// Whether a GEMM operand policy accumulates into 2x-rate FP16-acc MMA
+// registers (`mma_f16_acc`, SM 80+).
+template <class Operands> __host__ __device__ constexpr bool gemm_use_f16_acc() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (Operands::FP4)
+        return false;
+    else
+        return Same<typename Operands::Operand, packets::OpF16>::value;
+#else
+    return false;
+#endif
+}
+
+template <class Shape, class Operands = SemanticGemmOperands, int RECORD = 0, class W>
 __device__ __forceinline__ void gemm_tile_half(float acc[Shape::MI][2][4], const W &w, const typename W::Raw &raw,
-                                               const float *coefficients, int j_tile, int half,
-                                               const u32 a[2][Shape::MI][4], u32 live_tiles) {
+                                               const float *coefficients, const u8 *records, u32 row0, u64 kb,
+                                               int j_tile, int half, const u32 a[2][Shape::MI][4], u32 live_tiles) {
     using Operand = typename Operands::Operand;
     const u32 g = (threadIdx.x % 32) / 4;
     constexpr int STEPS = W::GROUP / 16;
@@ -2358,6 +2506,41 @@ __device__ __forceinline__ void gemm_tile_half(float acc[Shape::MI][2][4], const
         }
         return;
     }
+    constexpr bool USE_F16_ACC = gemm_use_f16_acc<Operands>();
+    // For direct-scaled formats like nvfp4g16 (ue4m3 scales up to 448 when
+    // global_scale is deferred to the epilogue), prescale the f16x2 group
+    // scales by 2^-6 (0x2400: 1/64) before mma_f16_acc and multiply by 64.0f
+    // when widening into f32 acc. Worst-case K=32 peak-scale partial stays
+    // below 65,504 for |x| <= 48.74; runtime RoundingCells qualification gates
+    // admission per model/shape and falls back to OPERAND=0 if exceeded.
+    constexpr bool PRESCALE_F16_ACC = USE_F16_ACC && direct_operand_scale<W>();
+    constexpr bool FAST_F16_SCALE = USE_F16_ACC && !W::DENSE && !direct_operand_scale<W>() && !W::BIAS && STEPS == 2;
+    u32 scales_low = 0u, scales_high = 0u;
+    if constexpr (direct_operand_scale<W>()) {
+        const u32 *rec_low = reinterpret_cast<const u32 *>(records + (row0 + g) * RECORD);
+        const u32 *rec_high = reinterpret_cast<const u32 *>(records + (row0 + g + 8) * RECORD);
+        scales_low = W::template staged_scale_pair<Operand>(rec_low, kb, half);
+        scales_high = W::template staged_scale_pair<Operand>(rec_high, kb, half);
+        if constexpr (PRESCALE_F16_ACC) {
+            scales_low = Operand::scale(scales_low, 0x24002400u);
+            scales_high = Operand::scale(scales_high, 0x24002400u);
+        }
+    } else if constexpr (FAST_F16_SCALE) {
+        const float2 low = gemm_coefficient<W>(coefficients, j_tile * 16 + g, half);
+        const float2 high = gemm_coefficient<W>(coefficients, j_tile * 16 + g + 8, half);
+        scales_low = Operand::pack(low.x, low.x);
+        scales_high = Operand::pack(high.x, high.x);
+    }
+    u32 hacc[Shape::MI][2][2];
+    if constexpr (USE_F16_ACC) {
+#pragma unroll
+        for (int mi = 0; mi < Shape::MI; ++mi) {
+            hacc[mi][0][0] = 0u;
+            hacc[mi][0][1] = 0u;
+            hacc[mi][1][0] = 0u;
+            hacc[mi][1][1] = 0u;
+        }
+    }
 #pragma unroll
     for (int local = 0; local < 2; ++local) {
         const int step = 2 * half + local;
@@ -2365,7 +2548,21 @@ __device__ __forceinline__ void gemm_tile_half(float acc[Shape::MI][2][4], const
         u32 r[4];
         w.template decode<Operand>(raw, step, r);
         // Dense weights decode to their operand values directly.
-        if constexpr (!W::DENSE) {
+        if constexpr (direct_operand_scale<W>()) {
+            const u32 sel = local == 0 ? 0x1010u : 0x3232u;
+            u32 sl, sh;
+            asm("prmt.b32 %0, %1, %1, %2;" : "=r"(sl) : "r"(scales_low), "r"(sel));
+            asm("prmt.b32 %0, %1, %1, %2;" : "=r"(sh) : "r"(scales_high), "r"(sel));
+            r[0] = Operand::scale(r[0], sl);
+            r[2] = Operand::scale(r[2], sl);
+            r[1] = Operand::scale(r[1], sh);
+            r[3] = Operand::scale(r[3], sh);
+        } else if constexpr (FAST_F16_SCALE) {
+            r[0] = Operand::scale(r[0], scales_low);
+            r[2] = Operand::scale(r[2], scales_low);
+            r[1] = Operand::scale(r[1], scales_high);
+            r[3] = Operand::scale(r[3], scales_high);
+        } else if constexpr (!W::DENSE) {
             const float2 low = gemm_coefficient<W>(coefficients, j_tile * 16 + g, step / STEPS);
             const float2 high = gemm_coefficient<W>(coefficients, j_tile * 16 + g + 8, step / STEPS);
             r[0] = dequantize_pair<Operand>(r[0], low);
@@ -2379,8 +2576,37 @@ __device__ __forceinline__ void gemm_tile_half(float acc[Shape::MI][2][4], const
         for (int mi = 0; mi < Shape::MI; ++mi) {
             if (mi > 0 && (u32)mi >= live_tiles)
                 continue;
-            Operand::mma(acc[mi][0], a[local][mi], b0);
-            Operand::mma(acc[mi][1], a[local][mi], b1);
+            if constexpr (USE_F16_ACC) {
+                mma_f16_acc(hacc[mi][0], a[local][mi], b0);
+                mma_f16_acc(hacc[mi][1], a[local][mi], b1);
+            } else {
+                Operand::mma(acc[mi][0], a[local][mi], b0);
+                Operand::mma(acc[mi][1], a[local][mi], b1);
+            }
+        }
+    }
+    if constexpr (USE_F16_ACC) {
+        constexpr float WIDEN_SCALE = PRESCALE_F16_ACC ? 64.0f : 1.0f;
+#pragma unroll
+        for (int mi = 0; mi < Shape::MI; ++mi) {
+            if (mi > 0 && (u32)mi >= live_tiles)
+                continue;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const float2 lo = seismic_unpack_f16x2(hacc[mi][h][0]);
+                const float2 hi = seismic_unpack_f16x2(hacc[mi][h][1]);
+                if constexpr (PRESCALE_F16_ACC) {
+                    acc[mi][h][0] = seismic_fma_rn(lo.x, WIDEN_SCALE, acc[mi][h][0]);
+                    acc[mi][h][1] = seismic_fma_rn(lo.y, WIDEN_SCALE, acc[mi][h][1]);
+                    acc[mi][h][2] = seismic_fma_rn(hi.x, WIDEN_SCALE, acc[mi][h][2]);
+                    acc[mi][h][3] = seismic_fma_rn(hi.y, WIDEN_SCALE, acc[mi][h][3]);
+                } else {
+                    acc[mi][h][0] += lo.x;
+                    acc[mi][h][1] += lo.y;
+                    acc[mi][h][2] += hi.x;
+                    acc[mi][h][3] += hi.y;
+                }
+            }
         }
     }
 }
@@ -2407,9 +2633,10 @@ struct ActivationRows {
 // k-block `index` from its record buffer.
 template <class Shape, class WA, class WB, bool S8> struct GemmWeights {
     static constexpr bool PAIR = !Same<WB, NoWeight>::value;
+    static constexpr bool STAGE_DENSE = Shape::template STAGE_DENSE<WA, WB, S8>;
     static constexpr int STREAMS = PAIR ? 2 : 1;
-    static constexpr int ROWS = Shape::BM * Shape::template A_ROW<S8>;
-    static constexpr int TILE_A = Shape::template TILE<WA>;
+    static constexpr int ROWS = Shape::BM * Shape::template A_ROW<S8, STAGE_DENSE>;
+    static constexpr int TILE_A = STAGE_DENSE ? 16 * Shape::DENSE_PITCH : Shape::template TILE<WA>;
     static constexpr int TILE_B = Shape::template TILE<WB>;
     static constexpr int RECORD_A = Shape::template RECORD<WA>;
     static constexpr int RECORD_B = Shape::template RECORD<WB>;
@@ -2483,13 +2710,89 @@ template <class Shape, class WA, class WB, bool S8> struct GemmWeights {
 template <class Shape, class Operands = SemanticGemmOperands, class Weights>
 __device__ __forceinline__ void gemm_multiply(float (&acc)[2][Shape::NJ][Shape::MI][2][4], const Weights &weights,
                                               int stage, u64 index, u32 warp, u32 lane, u32 live_tiles) {
-    constexpr int PITCH = Shape::template A_PITCH<false>;
+    constexpr int PITCH = Shape::template A_PITCH<false, false, false, Weights::STAGE_DENSE>;
     constexpr int MI = Shape::MI;
     constexpr int NJ = Shape::NJ;
+    constexpr bool CONVERT_A = gemm_convert_a_to_f16<Operands>();
     const u32 wm = warp % Shape::WM;
     const u32 wn = warp / Shape::WM;
     const u8 *base = weights.stage(stage);
     const u64 kb = weights.kbegin + index;
+    if constexpr (Weights::STAGE_DENSE) {
+        constexpr bool USE_F16_ACC = gemm_use_f16_acc<Operands>();
+        u32 hacc[NJ][MI][2][2];
+        if constexpr (USE_F16_ACC) {
+#pragma unroll
+            for (int j = 0; j < NJ; ++j)
+#pragma unroll
+                for (int mi = 0; mi < MI; ++mi) {
+                    hacc[j][mi][0][0] = 0u;
+                    hacc[j][mi][0][1] = 0u;
+                    hacc[j][mi][1][0] = 0u;
+                    hacc[j][mi][1][1] = 0u;
+                }
+        }
+#pragma unroll
+        for (int step = 0; step < 4; ++step) {
+            const u32 col_chunk = (u32)(step * 2) + (lane >> 4);
+            const u32 swizzled_off = (col_chunk ^ (lane & 7u)) * 16u;
+            u32 a[MI][4];
+#pragma unroll
+            for (int mi = 0; mi < MI; ++mi) {
+                if (mi > 0 && (u32)mi >= live_tiles)
+                    continue;
+                const u32 row = wm * (MI * 16) + mi * 16;
+                seismic_ldmatrix_x4(a[mi], base + (row + (lane & 15u)) * PITCH + swizzled_off);
+                if constexpr (CONVERT_A) {
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const float2 v = seismic_unpack_bf16x2(a[mi][k]);
+                        a[mi][k] = seismic_pack_f16x2(v.x, v.y);
+                    }
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) {
+                const u8 *staged_tile = weights.codes(stage, 0, wn * NJ + j);
+                u32 r[4];
+                seismic_ldmatrix_x4(r, staged_tile + (lane & 15u) * Shape::DENSE_PITCH + swizzled_off);
+                decltype(weights.wa)::template decode_staged<typename Operands::Operand>(r);
+                const u32 b0[2] = {r[0], r[2]};
+                const u32 b1[2] = {r[1], r[3]};
+#pragma unroll
+                for (int mi = 0; mi < MI; ++mi) {
+                    if (mi > 0 && (u32)mi >= live_tiles)
+                        continue;
+                    if constexpr (USE_F16_ACC) {
+                        mma_f16_acc(hacc[j][mi][0], a[mi], b0);
+                        mma_f16_acc(hacc[j][mi][1], a[mi], b1);
+                    } else {
+                        Operands::Operand::mma(acc[0][j][mi][0], a[mi], b0);
+                        Operands::Operand::mma(acc[0][j][mi][1], a[mi], b1);
+                    }
+                }
+            }
+        }
+        if constexpr (USE_F16_ACC) {
+#pragma unroll
+            for (int j = 0; j < NJ; ++j)
+#pragma unroll
+                for (int mi = 0; mi < MI; ++mi) {
+                    if (mi > 0 && (u32)mi >= live_tiles)
+                        continue;
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const float2 lo = seismic_unpack_f16x2(hacc[j][mi][h][0]);
+                        const float2 hi = seismic_unpack_f16x2(hacc[j][mi][h][1]);
+                        acc[0][j][mi][h][0] += lo.x;
+                        acc[0][j][mi][h][1] += lo.y;
+                        acc[0][j][mi][h][2] += hi.x;
+                        acc[0][j][mi][h][3] += hi.y;
+                    }
+                }
+        }
+        return;
+    }
     weights.decode(stage, index, warp, wn * NJ * 16);
     const float *coefficients_a = weights.area(warp, 0);
     const float *coefficients_b = weights.area(warp, 1);
@@ -2514,12 +2817,24 @@ __device__ __forceinline__ void gemm_multiply(float (&acc)[2][Shape::NJ][Shape::
                 const int s = 2 * half + local;
                 const u32 row = wm * (MI * 16) + mi * 16;
                 seismic_ldmatrix_x4(a[local][mi], base + (row + lane % 16) * PITCH + (s * 16 + (lane / 16) * 8) * 2);
+                if constexpr (CONVERT_A) {
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const float2 v = seismic_unpack_bf16x2(a[local][mi][k]);
+                        a[local][mi][k] = seismic_pack_f16x2(v.x, v.y);
+                    }
+                }
             }
 #pragma unroll
         for (int j = 0; j < NJ; ++j) {
-            gemm_tile_half<Shape, Operands>(acc[0][j], weights.wa, raw_a[j], coefficients_a, j, half, a, live_tiles);
+            const u32 row0 = (wn * NJ + j) * 16;
+            gemm_tile_half<Shape, Operands, Weights::RECORD_A>(acc[0][j], weights.wa, raw_a[j], coefficients_a,
+                                                               weights.records(kb, 0), row0, kb, j, half, a,
+                                                               live_tiles);
             if constexpr (Weights::PAIR)
-                gemm_tile_half<Shape, Operands>(acc[1][j], weights.wb, raw_b[j], coefficients_b, j, half, a, live_tiles);
+                gemm_tile_half<Shape, Operands, Weights::RECORD_B>(acc[1][j], weights.wb, raw_b[j], coefficients_b,
+                                                                   weights.records(kb, 1), row0, kb, j, half, a,
+                                                                   live_tiles);
         }
     }
 }
@@ -2632,7 +2947,7 @@ __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32
                                              u64 parts = 1) {
     using Weights = GemmWeights<Shape, WA, WB, false>;
     constexpr int LOADERS = Shape::LOADERS;
-    constexpr int PITCH = Shape::template A_PITCH<false>;
+    constexpr int PITCH = Shape::template A_PITCH<false, Weights::STAGE_DENSE>;
     constexpr int MI = Shape::MI;
     constexpr int NJ = Shape::NJ;
     const u32 lane = threadIdx.x % 32;
@@ -2657,19 +2972,25 @@ __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32
     const u32 loader = threadIdx.x % LOADERS;
     // A loader's activation chunks (16 bytes of one tile row per k-block)
     // keep their rows across k-blocks, so their addresses are formed once;
-    // a chunk past M reads zeros from a valid address.
+    // a chunk past M reads zeros from a valid address. For `ActivationRows`
+    // under `STAGE_DENSE`, walk from one base pointer + constant row step
+    // (matching `load_dense_b`) so `ROTATE=2` keeps <= 128 regs with 0 spills.
+    constexpr bool STRIDED_DENSE_A = Same<Rows, ActivationRows>::value && Weights::STAGE_DENSE;
     constexpr int CHUNKS = Shape::BM * 8 / LOADERS;
-    const u8 *chunk[CHUNKS];
-    bool valid[CHUNKS];
-    bool needed[CHUNKS];
+    constexpr int A_ARRAY_LEN = STRIDED_DENSE_A ? 1 : CHUNKS;
+    const u8 *chunk[A_ARRAY_LEN];
+    bool valid[A_ARRAY_LEN];
+    bool needed[A_ARRAY_LEN];
+    if constexpr (!STRIDED_DENSE_A) {
 #pragma unroll
-    for (int i = 0; i < CHUNKS; ++i) {
-        const int c = (int)loader + i * LOADERS;
-        const u32 local_row = (u32)(c / 8);
-        const u64 row = m0 + local_row;
-        valid[i] = row < M;
-        needed[i] = local_row < block_live_padded;
-        chunk[i] = source.row(valid[i] ? row : 0) + (c % 8) * 16;
+        for (int i = 0; i < CHUNKS; ++i) {
+            const int c = (int)loader + i * LOADERS;
+            const u32 local_row = (u32)(c / 8);
+            const u64 row = m0 + local_row;
+            valid[i] = row < M;
+            needed[i] = local_row < block_live_padded;
+            chunk[i] = source.row(valid[i] ? row : 0) + (c % 8) * 16;
+        }
     }
     // Packed NVFP4 operand rows (`Fp4GemmOperands`) stage a row's 32 code
     // bytes of a k-block (two pieces) and its 4 scale fields (a third) at the
@@ -2705,13 +3026,56 @@ __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32
                 else
                     cp_async_4_zfill(base + place[i], piece[i] + kb * 4, present[i] ? 4u : 0u);
             }
+        } else if constexpr (STRIDED_DENSE_A) {
+            const u32 a_local_row0 = loader / 8;
+            const u32 a_col_bytes = (loader % 8) * 16;
+            const u32 a_swizzled_col_bytes = ((loader % 8) ^ (a_local_row0 & 7u)) * 16;
+            const u64 a_row_step_rows = (u64)(LOADERS / 8);
+            const u64 a_row_step_bytes = a_row_step_rows * source.stride * 2;
+            u32 local_row = a_local_row0;
+            u64 row = m0 + a_local_row0;
+            u8 *dst = base + a_local_row0 * PITCH + a_swizzled_col_bytes;
+            if (wide) {
+                const u8 *src = source.act + row * source.stride * 2 + a_col_bytes + kb * 128;
+#pragma unroll
+                for (int i = 0; i < CHUNKS; ++i) {
+                    if (local_row < block_live_padded) {
+                        const bool ok = row < M;
+                        seismic_cp_async_16_zfill(dst, ok ? src : source.act, ok ? 16u : 0u);
+                    }
+                    src += a_row_step_bytes;
+                    dst += (LOADERS / 8) * PITCH;
+                    local_row += (u32)a_row_step_rows;
+                    row += a_row_step_rows;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < CHUNKS; ++i) {
+                    if (local_row < block_live_padded) {
+                        u32 w[4] = {0u, 0u, 0u, 0u};
+                        if (row < M) {
+                            const u16 *values =
+                                reinterpret_cast<const u16 *>(source.act + row * source.stride * 2 + a_col_bytes + kb * 128);
+#pragma unroll
+                            for (int j = 0; j < 4; ++j)
+                                w[j] = (u32)values[2 * j] | (u32)values[2 * j + 1] << 16;
+                        }
+                        *reinterpret_cast<uint4 *>(dst) = make_uint4(w[0], w[1], w[2], w[3]);
+                    }
+                    dst += (LOADERS / 8) * PITCH;
+                    local_row += (u32)a_row_step_rows;
+                    row += a_row_step_rows;
+                }
+            }
         } else if (wide) {
 #pragma unroll
             for (int i = 0; i < CHUNKS; ++i) {
                 if (!needed[i])
                     continue;
                 const int c = (int)loader + i * LOADERS;
-                seismic_cp_async_16_zfill(base + (c / 8) * PITCH + (c % 8) * 16, chunk[i] + kb * 128,
+                const int local_row = c / 8;
+                const int col_chunk = Weights::STAGE_DENSE ? ((c % 8) ^ (local_row & 7)) : (c % 8);
+                seismic_cp_async_16_zfill(base + local_row * PITCH + col_chunk * 16, chunk[i] + kb * 128,
                                           valid[i] ? 16u : 0u);
             }
         } else {
@@ -2722,6 +3086,8 @@ __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32
                 if (!needed[i])
                     continue;
                 const int c = (int)loader + i * LOADERS;
+                const int local_row = c / 8;
+                const int col_chunk = Weights::STAGE_DENSE ? ((c % 8) ^ (local_row & 7)) : (c % 8);
                 u32 w[4] = {0u, 0u, 0u, 0u};
                 if (valid[i]) {
                     const u16 *values = reinterpret_cast<const u16 *>(chunk[i] + kb * 128);
@@ -2729,7 +3095,65 @@ __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32
                     for (int j = 0; j < 4; ++j)
                         w[j] = (u32)values[2 * j] | (u32)values[2 * j + 1] << 16;
                 }
-                *reinterpret_cast<uint4 *>(base + (c / 8) * PITCH + (c % 8) * 16) = make_uint4(w[0], w[1], w[2], w[3]);
+                *reinterpret_cast<uint4 *>(base + local_row * PITCH + col_chunk * 16) =
+                    make_uint4(w[0], w[1], w[2], w[3]);
+            }
+        }
+    };
+    // Cooperative SMEM staging for single-stream 16-bit dense weights:
+    // 128 weight rows x 64 values (8 x 16-byte chunks/row) at 128-byte
+    // XOR-swizzled pitch. Computed from one base pointer + constant row step
+    // (saving ~20 regs vs an array of per-chunk pointers); `(LOADERS / 8)` is a
+    // multiple of 8 so the XOR swizzle offset is loop-invariant.
+    static_assert(!Weights::STAGE_DENSE || (LOADERS / 8) % 8 == 0,
+                  "swizzled dense B loader step must preserve row mod 8");
+    constexpr int B_CHUNKS = Weights::STAGE_DENSE ? (128 * 8 / LOADERS) : 1;
+    bool wide_b = false;
+    const u32 b_local_row0 = loader / 8;
+    const u32 b_col_bytes = (loader % 8) * 16;
+    const u32 b_swizzled_col_bytes = ((loader % 8) ^ (b_local_row0 & 7u)) * 16;
+    const u64 b_row_step_rows = (u64)(LOADERS / 8);
+    u64 b_row_step_bytes = 0;
+    const u8 *b_ptr0 = nullptr;
+    if constexpr (Weights::STAGE_DENSE) {
+        wide_b = wa.col_stride == 1 && wa.stride % 8 == 0 && ((u64)wa.base & 15) == 0;
+        b_row_step_bytes = b_row_step_rows * wa.stride * 2;
+        b_ptr0 = wa.base + (tile0 * 16 + b_local_row0) * wa.stride * 2 + b_col_bytes;
+    }
+    auto load_dense_b = [&](u8 *b_base, u64 kb) {
+        if constexpr (Weights::STAGE_DENSE) {
+            if (wide_b) {
+                const u8 *src = b_ptr0 + kb * 128;
+                u64 row = tile0 * 16 + b_local_row0;
+                u8 *dst = b_base + b_local_row0 * Shape::DENSE_PITCH + b_swizzled_col_bytes;
+#pragma unroll
+                for (int i = 0; i < B_CHUNKS; ++i) {
+                    const bool ok = row < wa.rows;
+                    seismic_cp_async_16_zfill(dst, ok ? src : wa.base, ok ? 16u : 0u);
+                    src += b_row_step_bytes;
+                    dst += (LOADERS / 8) * Shape::DENSE_PITCH;
+                    row += b_row_step_rows;
+                }
+            } else {
+                u64 row = tile0 * 16 + b_local_row0;
+                u8 *dst = b_base + b_local_row0 * Shape::DENSE_PITCH + b_swizzled_col_bytes;
+#pragma unroll
+                for (int i = 0; i < B_CHUNKS; ++i) {
+                    u32 w[4] = {0u, 0u, 0u, 0u};
+                    if (row < wa.rows) {
+                        const u8 *line = wa.base + row * wa.stride * 2;
+                        const u64 k0 = kb * 64 + (u32)(loader % 8) * 8;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const u32 lo = *reinterpret_cast<const u16 *>(line + (k0 + 2 * j) * wa.col_stride * 2);
+                            const u32 hi = *reinterpret_cast<const u16 *>(line + (k0 + 2 * j + 1) * wa.col_stride * 2);
+                            w[j] = lo | (hi << 16);
+                        }
+                    }
+                    *reinterpret_cast<uint4 *>(dst) = make_uint4(w[0], w[1], w[2], w[3]);
+                    dst += (LOADERS / 8) * Shape::DENSE_PITCH;
+                    row += b_row_step_rows;
+                }
             }
         }
     };
@@ -2745,6 +3169,7 @@ __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32
         if (threadIdx.x / LOADERS != index % Shape::ROTATE)
             return;
         load_rows(weights.stage(stage), kbegin + index);
+        load_dense_b(weights.stage(stage) + Weights::ROWS, kbegin + index);
         copies.load(weights, stage, index);
     };
 
@@ -2787,8 +3212,10 @@ __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32
         auto load_span = [&](int slot, u64 span) {
             const u64 index = span * SPAN;
             const u64 count = min((u64)SPAN, kblocks - index);
-            for (u64 d = 0; d < count; ++d)
+            for (u64 d = 0; d < count; ++d) {
                 load_rows(weights.stage(slot * SPAN + (int)d), kbegin + index + d);
+                load_dense_b(weights.stage(slot * SPAN + (int)d) + Weights::ROWS, kbegin + index + d);
+            }
             copies.load(weights, slot * SPAN, index, count);
         };
 #pragma unroll
@@ -2857,6 +3284,18 @@ __device__ __forceinline__ void gemm_s8_sums_half(float (&sums)[2][Shape::MI][2]
         }
 }
 
+// Quantize 4 F32 weight values under reciprocal scale `inv_scale` into 4
+// signed 8-bit integers packed in little-endian byte order.
+__device__ __forceinline__ u32 pack_s8x4(float a, float b, float c, float d, float inv_scale) {
+    const int q0 = __float2int_rn(a * inv_scale);
+    const int q1 = __float2int_rn(b * inv_scale);
+    const int q2 = __float2int_rn(c * inv_scale);
+    const int q3 = __float2int_rn(d * inv_scale);
+    const u32 lo = __byte_perm(static_cast<u32>(q0), static_cast<u32>(q1), 0x0040u);
+    const u32 hi = __byte_perm(static_cast<u32>(q2), static_cast<u32>(q3), 0x0040u);
+    return __byte_perm(lo, hi, 0x5410u);
+}
+
 // The INT8 candidate's GEMM over one 32-code half `h`: the same block tiling
 // and pipeline over s8 activations staged by `stage_row_s8` (BM rows x 64
 // bytes per k-block, pitch 80, plus each row's two (d, d * sum q) groups) and
@@ -2868,14 +3307,15 @@ __device__ __forceinline__ void gemm_s8_sums_half(float (&sums)[2][Shape::MI][2]
 // acc += scale * (d_x * P) - bias * (d_x * sum q_x). Weights whose local codes
 // multiply their codes (`packets::int8_local`) take the s8 products of each
 // register's codes and its group's local code, so each 32 codes are one MMA
-// under the row's factor whatever their groups.
+// under the row's factor whatever their groups. For 16-bit dense weights
+// (`W::DENSE`, BF16/F16), each 32-column half is quantized on the fly per row
+// across its 4 lanes (2 warp shuffles for amax, 4 shuffles to distribute d_w)
+// with zero extra VRAM or SMEM.
 template <class Shape, bool ENTRIES, class W>
 __device__ __forceinline__ void gemm_tile_s8_half(float acc[Shape::MI][2][4], const W &w, const typename W::Raw &raw,
                                                   const float *coefficients, int j_tile, int h,
                                                   const u32 a[Shape::MI][4], const float2 x[Shape::MI][2],
                                                   const float (&sums)[2][Shape::MI][2], u32 live_tiles) {
-    static_assert(!W::DENSE, "the INT8 GEMM needs packed weights");
-    constexpr bool LOCAL = staged_multiplier<W, true>();
     const u32 lane = threadIdx.x % 32;
     const u32 t = lane % 4;
     // A biased 16-code group takes its part's d_x sum q_x (`gemm_s8_sums_half`);
@@ -2896,28 +3336,32 @@ __device__ __forceinline__ void gemm_tile_s8_half(float acc[Shape::MI][2][4], co
                         value = seismic_fma_rn(k[half][c].y, x[mi][r].y, value);
                 }
     };
-    // The half's registers (`s8_half`), in the rows' order: {row g low,
-    // row g + 8 low, row g high, row g + 8 high}.
-    u32 r[4];
-    w.template s8_half<packets::points_of<>, ENTRIES>(raw, h, r);
-    if constexpr (LOCAL) {
-        // Each register times its row's local code of the group it holds.
-        const u32 row = j_tile * 16 + lane / 4;
+    if constexpr (W::DENSE) {
+        static_assert(W::WORDS == 1, "the INT8 GEMM only admits 16-bit dense weights (BF16/F16)");
+        u32 r[4];
+        float d_w_row[2];
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
-            r[i] = s8_times(r[i], gemm_multiplier<W>(coefficients, row + 8 * (i % 2),
-                                                     s8_group<ENTRIES, W::GROUP>(h, i, t)));
-    }
-    if constexpr (W::GROUP >= 32 || LOCAL) {
-        // Half h's 32 codes, of group 32 h / GROUP (of any group, under
-        // the row's factor, where LOCAL).
-        const int group = 32 * h / W::GROUP;
+        for (int half_row = 0; half_row < 2; ++half_row) {
+            const float2 v0 = W::pair(raw, 2 * h, half_row);
+            const float2 v1 = W::pair(raw, 2 * h, half_row + 2);
+            const float2 v2 = W::pair(raw, 2 * h + 1, half_row);
+            const float2 v3 = W::pair(raw, 2 * h + 1, half_row + 2);
+            float amax = packets::peak_with(packets::peak_with(fabsf(v0.x), v0.y),
+                                            packets::peak_with(fabsf(v1.x), v1.y));
+            amax = packets::peak_with(amax, packets::peak_with(packets::peak_with(fabsf(v2.x), v2.y),
+                                                               packets::peak_with(fabsf(v3.x), v3.y)));
+            amax = packets::peak_with(amax, seismic_shfl_xor_f32(amax, 1));
+            amax = packets::peak_with(amax, seismic_shfl_xor_f32(amax, 2));
+            d_w_row[half_row] = amax * (1.0f / 127.0f);
+            const float inv_d_w = amax > 1e-35f ? __fdividef(127.0f, amax) : 0.0f;
+            r[half_row] = pack_s8x4(v0.x, v0.y, v1.x, v1.y, inv_d_w);
+            r[half_row + 2] = pack_s8x4(v2.x, v2.y, v3.x, v3.y, inv_d_w);
+        }
         float2 k[2][2];
-#pragma unroll
-        for (int half = 0; half < 2; ++half)
-#pragma unroll
-            for (int c = 0; c < 2; ++c)
-                k[half][c] = gemm_coefficient<W, true>(coefficients, j_tile * 16 + half * 8 + 2 * t + c, group);
+        k[0][0] = make_float2(seismic_shfl_idx_f32(d_w_row[0], 8u * t), 0.0f);
+        k[0][1] = make_float2(seismic_shfl_idx_f32(d_w_row[0], 8u * t + 4u), 0.0f);
+        k[1][0] = make_float2(seismic_shfl_idx_f32(d_w_row[1], 8u * t), 0.0f);
+        k[1][1] = make_float2(seismic_shfl_idx_f32(d_w_row[1], 8u * t + 4u), 0.0f);
         const u32 b0[2] = {r[0], r[2]};
         const u32 b1[2] = {r[1], r[3]};
 #pragma unroll
@@ -2933,54 +3377,93 @@ __device__ __forceinline__ void gemm_tile_s8_half(float acc[Shape::MI][2][4], co
             fold_tile(mi, p, k, 0);
         }
     } else {
-        static_assert(W::GROUP == 16, "groups of 16 codes, or of 32 or more");
+        constexpr bool LOCAL = staged_multiplier<W, true>();
+        // The half's registers (`s8_half`), in the rows' order: {row g low,
+        // row g + 8 low, row g high, row g + 8 high}.
+        u32 r[4];
+        w.template s8_half<packets::points_of<>, ENTRIES>(raw, h, r);
+        if constexpr (LOCAL) {
+            // Each register times its row's local code of the group it holds.
+            const u32 row = j_tile * 16 + lane / 4;
 #pragma unroll
-        for (int part = 0; part < 2; ++part) {
-            const int group = 2 * h + part;
+            for (int i = 0; i < 4; ++i)
+                r[i] = s8_times(r[i], gemm_multiplier<W>(coefficients, row + 8 * (i % 2),
+                                                         s8_group<ENTRIES, W::GROUP>(h, i, t)));
+        }
+        if constexpr (W::GROUP >= 32 || LOCAL) {
+            // Half h's 32 codes, of group 32 h / GROUP (of any group, under
+            // the row's factor, where LOCAL).
+            const int group = 32 * h / W::GROUP;
             float2 k[2][2];
 #pragma unroll
             for (int half = 0; half < 2; ++half)
 #pragma unroll
                 for (int c = 0; c < 2; ++c)
                     k[half][c] = gemm_coefficient<W, true>(coefficients, j_tile * 16 + half * 8 + 2 * t + c, group);
-            if constexpr (ENTRIES) {
-                // In entry order the 16-code group `part` is the codes of
-                // the lanes whose entry is in it, in both k halves
-                // (`s8_holds`): a k32 MMA over the half's activation
-                // fragment with the other lanes' registers zero.
-                const bool holds = s8_holds<true>(0, part, t);
-                const u32 b0[2] = {holds ? r[0] : 0u, holds ? r[2] : 0u};
-                const u32 b1[2] = {holds ? r[1] : 0u, holds ? r[3] : 0u};
+            const u32 b0[2] = {r[0], r[2]};
+            const u32 b1[2] = {r[1], r[3]};
 #pragma unroll
-                for (int mi = 0; mi < Shape::MI; ++mi) {
-                    if (mi > 0 && (u32)mi >= live_tiles)
-                        continue;
-                    int p[2][4];
+            for (int mi = 0; mi < Shape::MI; ++mi) {
+                if (mi > 0 && (u32)mi >= live_tiles)
+                    continue;
+                int p[2][4];
 #pragma unroll
-                    for (int e = 0; e < 4; ++e)
-                        p[0][e] = p[1][e] = GEMM_S8_BIAS;
-                    seismic_mma_m16n8k32_s8(p[0], a[mi], b0);
-                    seismic_mma_m16n8k32_s8(p[1], a[mi], b1);
-                    fold_tile(mi, p, k, part);
-                }
-            } else {
-                // In slot order the group is step 2h + part (registers
-                // 2 part, 2 part + 1), one k16 MMA over its half of the 32
-                // codes' activation fragment (k 0..15: a[0], a[1]; k
-                // 16..31: a[2], a[3]).
+                for (int e = 0; e < 4; ++e)
+                    p[0][e] = p[1][e] = GEMM_S8_BIAS;
+                seismic_mma_m16n8k32_s8(p[0], a[mi], b0);
+                seismic_mma_m16n8k32_s8(p[1], a[mi], b1);
+                fold_tile(mi, p, k, 0);
+            }
+        } else {
+            static_assert(W::GROUP == 16, "groups of 16 codes, or of 32 or more");
 #pragma unroll
-                for (int mi = 0; mi < Shape::MI; ++mi) {
-                    if (mi > 0 && (u32)mi >= live_tiles)
-                        continue;
-                    const u32 a0 = a[mi][2 * part];
-                    const u32 a1 = a[mi][2 * part + 1];
-                    int p[2][4];
+            for (int part = 0; part < 2; ++part) {
+                const int group = 2 * h + part;
+                float2 k[2][2];
 #pragma unroll
-                    for (int e = 0; e < 4; ++e)
-                        p[0][e] = p[1][e] = GEMM_S8_BIAS;
-                    seismic_mma_m16n8k16_s8(p[0], a0, a1, r[2 * part]);
-                    seismic_mma_m16n8k16_s8(p[1], a0, a1, r[2 * part + 1]);
-                    fold_tile(mi, p, k, part);
+                for (int half = 0; half < 2; ++half)
+#pragma unroll
+                    for (int c = 0; c < 2; ++c)
+                        k[half][c] = gemm_coefficient<W, true>(coefficients, j_tile * 16 + half * 8 + 2 * t + c, group);
+                if constexpr (ENTRIES) {
+                    // In entry order the 16-code group `part` is the codes of
+                    // the lanes whose entry is in it, in both k halves
+                    // (`s8_holds`): a k32 MMA over the half's activation
+                    // fragment with the other lanes' registers zero.
+                    const bool holds = s8_holds<true>(0, part, t);
+                    const u32 b0[2] = {holds ? r[0] : 0u, holds ? r[2] : 0u};
+                    const u32 b1[2] = {holds ? r[1] : 0u, holds ? r[3] : 0u};
+#pragma unroll
+                    for (int mi = 0; mi < Shape::MI; ++mi) {
+                        if (mi > 0 && (u32)mi >= live_tiles)
+                            continue;
+                        int p[2][4];
+#pragma unroll
+                        for (int e = 0; e < 4; ++e)
+                            p[0][e] = p[1][e] = GEMM_S8_BIAS;
+                        seismic_mma_m16n8k32_s8(p[0], a[mi], b0);
+                        seismic_mma_m16n8k32_s8(p[1], a[mi], b1);
+                        fold_tile(mi, p, k, part);
+                    }
+                } else {
+                    // In slot order the group is step 2h + part (registers
+                    // 2 part, 2 part + 1), one k16 MMA over its half of the 32
+                    // codes' activation fragment (k 0..15: a[0], a[1]; k
+                    // 16..31: a[2], a[3]).
+#pragma unroll
+                    for (int mi = 0; mi < Shape::MI; ++mi) {
+                        if (mi > 0 && (u32)mi >= live_tiles)
+                            continue;
+                        const u32 a0 = a[mi][2 * part];
+                        const u32 a1 = a[mi][2 * part + 1];
+                        int p[2][4];
+#pragma unroll
+                        for (int e = 0; e < 4; ++e)
+                            p[0][e] = p[1][e] = GEMM_S8_BIAS;
+                        seismic_mma_m16n8k16_s8(p[0], a0, a1, r[2 * part]);
+                        seismic_mma_m16n8k16_s8(p[1], a0, a1, r[2 * part + 1]);
+                        fold_tile(mi, p, k, part);
+                    }
                 }
             }
         }
@@ -3108,9 +3591,10 @@ __device__ __forceinline__ void gemm_segment_s8(u8 *shared, const Rows &source, 
 #pragma unroll
         for (int j = 0; j < NJ; ++j) {
             const int tile_local = wn * NJ + j;
-            raw_a[j] = wa.from_shared(weights.codes(stage, 0, tile_local), lane);
+            const u64 tile = tile0 + tile_local;
+            raw_a[j] = gemm_raw<ENTRIES>(wa, weights.codes(stage, 0, tile_local), tile, kbegin + kb, lane);
             if constexpr (PAIR)
-                raw_b[j] = wb.from_shared(weights.codes(stage, 1, tile_local), lane);
+                raw_b[j] = gemm_raw<ENTRIES>(wb, weights.codes(stage, 1, tile_local), tile, kbegin + kb, lane);
         }
         const float2 *staged_groups = reinterpret_cast<const float2 *>(base + Shape::BM * PITCH);
 #pragma unroll
@@ -3266,20 +3750,36 @@ __device__ __forceinline__ auto s8_rows_after_dependency(const u8 *staged, const
 // One GEMM block on either path over the row source `source`: A rows
 // (`ActivationRows`, or any source of their `row(m)`) for the 16-bit path,
 // s8 rows (`QuantizedRows`, or any source of their `row(m)` and
-// `groups_of(m)`) for S8.
+// `groups_of(m)`) for S8. For single-stream 16-bit dense weights
+// (`STAGE_DENSE`), cooperative SMEM staging shares each B tile across `WM = 2`
+// warp rows, so 2x4 warp tiling halves activation `ldmatrix`/conversion work
+// and register pressure while packed weights keep their declared `WM x WN`.
+template <bool COND, class T, class F> struct SelectType {
+    using type = F;
+};
+template <class T, class F> struct SelectType<true, T, F> {
+    using type = T;
+};
+
 template <class Shape, bool S8, class Operands = SemanticGemmOperands, class Rows, class WA, class WB, class Epi>
 __device__ __forceinline__ void gemm_rows(u8 *shared, const Rows &source, u32 M, u64 K, u64 nblock, u64 rows,
                                           const WA &wa, const WB &wb, const Epi &epi, u64 part = 0, u64 parts = 1) {
     static_assert(!S8 || Same<Operands, SemanticGemmOperands>::value,
                   "quantized activation GEMM requires the semantic operand policy");
+    constexpr bool RETILE_DENSE = Shape::template STAGE_DENSE<WA, WB, S8> && Shape::WARPS == 8 && Shape::BM >= 32;
+    constexpr int DENSE_BM = (RETILE_DENSE && Shape::DENSE_MODE == 2) ? 64 : Shape::BM;
+    using ActiveShape = typename SelectType<
+        RETILE_DENSE,
+        GemmShape<DENSE_BM, 2, 4, Shape::STAGES, Shape::ORDERED, Shape::ROTATE, Shape::SPAN>,
+        Shape>::type;
     // The launch declares at least this layout's bytes: the 16-bit bound, or
     // with two blocks an SM the weights' int8 layout bound
     // (`dense.seismic`'s INT8_LAYOUT, under BLOCKS).
-    require_dynamic_shared(Shape::template LAYOUT_BYTES<WA, WB, S8>);
+    require_dynamic_shared(ActiveShape::template LAYOUT_BYTES<WA, WB, S8>);
     if constexpr (S8)
-        gemm_segment_s8<Shape>(shared, source, M, K, nblock, rows, wa, wb, epi, part, parts);
+        gemm_segment_s8<ActiveShape>(shared, source, M, K, nblock, rows, wa, wb, epi, part, parts);
     else
-        gemm_segment<Shape, Operands>(shared, source, M, K, nblock, rows, wa, wb, epi, part, parts);
+        gemm_segment<ActiveShape, Operands>(shared, source, M, K, nblock, rows, wa, wb, epi, part, parts);
 }
 
 // The rows a GEMM reads on either path: `act` is the A rows (row stride

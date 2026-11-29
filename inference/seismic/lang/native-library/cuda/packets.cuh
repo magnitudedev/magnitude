@@ -835,6 +835,43 @@ struct UE4M3Scale {
         }
 #endif
     }
+    // Two consecutive UE4M3 scales in bits 0..15 of `two_bytes`, scaled by 2^N
+    // and packed directly into 16-bit operand format `O` (`OpBF16` or `OpF16`),
+    // exact for every finite UE4M3 value and preserving 0x7f as NaN.
+    template <class O, int N> __device__ static __forceinline__ u32 decode_pair(u32 two_bytes) {
+        const u32 fields = two_bytes & 0x7F7Fu;
+        if constexpr (Same<O, OpF16>::value) {
+#if __CUDA_ARCH__ >= 890
+            static_assert(N >= -14 && N <= 7, "scaled UE4M3 values are exact f16 normals or subnormals");
+            constexpr u32 FACTOR = (u32)(15 + N) << 10; // 2^N in f16
+            u32 pair;
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(pair) : "h"((u16)fields));
+            if constexpr (N != 0)
+                asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(pair) : "r"(pair), "r"(FACTOR * 0x00010001u));
+            return pair;
+#else
+            static_assert(8 + N <= 15 && N >= -15 && 448.0 * (double)(1u << (N > 0 ? N : 0)) <= 65504.0,
+                          "the f16 multiply neither overflows nor loses a scaled UE4M3 value, and 2^(8 + N) is an f16 normal");
+            constexpr u32 FACTOR = (u32)(23 + N) << 10; // 2^(8 + N) in f16
+            const u32 placed = prmt(fields, 0u, 0x4140u) << 7;
+            u32 pair = placed | ((placed + 0x00800080u) & 0x40004000u);
+            asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(pair) : "r"(pair), "r"(FACTOR * 0x00010001u));
+            return pair;
+#endif
+        } else {
+            static_assert(Same<O, OpBF16>::value, "direct operand scale decoding targets OpBF16 or OpF16");
+            static_assert(120 + N >= -126 && 120 + N <= 127, "2^(120 + N) is a normal bf16");
+            // Placing 7-bit field x = e m at bit 4 forms BF16 2^(e - 127)(1 + m/8)
+            // for e > 0 and subnormal m 2^-129 for e = 0; scaling by 2^(120 + N)
+            // yields exact UE4M3 * 2^N for both. The NaN field 0x7f carries into
+            // bit 11 on +0x0010, setting bits 14..11 to form quiet BF16 NaN 0x7ff0.
+            constexpr u32 FACTOR = (u32)(127 + 120 + N) << 7;
+            const u32 placed = prmt(fields, 0u, 0x4140u) << 4;
+            const u32 nan_bit = (placed + 0x00100010u) & 0x08000800u;
+            const u32 pair = placed | ((nan_bit << 4) - nan_bit);
+            return OpBF16::scale(pair, FACTOR * 0x00010001u);
+        }
+    }
 };
 
 // `S::decode_scaled` / `S::read_scaled` where `S` implements them (`E8M0Scale`),
@@ -1250,6 +1287,15 @@ template <class S, int GROUP_, bool BIAS_, int STORAGE, int CODE_EXPONENT> struc
     static constexpr int GROUPS = GROUP <= 64 ? 64 / GROUP : 1;
     static constexpr bool BIAS = BIAS_;
     static constexpr bool WHOLE = STORAGE % SUPER == 0;
+    // Whether group scales decode directly into packed 16-bit MMA operands
+    // (`OpBF16` / `OpF16`) in registers without F32 `COEF_AREA` staging.
+    static constexpr bool DIRECT_OPERAND_SCALE =
+        Same<S, UE4M3Scale>::value && GROUP_ == 16 && !BIAS_ && CODE_EXPONENT == -1;
+    template <class O>
+    __device__ static __forceinline__ u32 staged_scale_pair(const u32 *words, u64 kblock, int half) {
+        static_assert(DIRECT_OPERAND_SCALE, "direct operand scale requires UE4M3 group-16 scales");
+        return UE4M3Scale::template decode_pair<O, CODE_EXPONENT>(words[kblock % KBLOCKS] >> (16 * half));
+    }
     // The group (of a row's, or of a superblock's from its k-block q) of
     // group `group` of k-block `kblock`.
     template <class T> __host__ __device__ static constexpr T group_of(T kblock, int group) {
@@ -1719,6 +1765,13 @@ template <class K, class P> struct StagedCoefficient<CarriedPlanes<K, P>> {
     }
 };
 
+template <class K, class = void> struct DirectOperandScaleOf {
+    static constexpr bool value = false;
+};
+template <class K> struct DirectOperandScaleOf<K, decltype(void(K::DIRECT_OPERAND_SCALE))> {
+    static constexpr bool value = K::DIRECT_OPERAND_SCALE;
+};
+
 // A packed decoder of code planes P, interpretation C and coefficients K (see
 // the interface above); SCALED selects the scaled GEMM (projection.cuh
 // `gemm_tile_half`), OPERANDS that products take NVFP4 operand rows (the
@@ -1739,6 +1792,11 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
     static constexpr bool DENSE = false;
     static constexpr bool SCALED_GEMM = SCALED;
     static constexpr bool NVFP4_OPERANDS = OPERANDS;
+    static constexpr bool DIRECT_OPERAND_SCALE = !SCALED && P::BITS == 4 && DirectOperandScaleOf<K>::value;
+    template <class O>
+    __device__ static __forceinline__ u32 staged_scale_pair(const u32 *words, u64 kblock, int half) {
+        return K::template staged_scale_pair<O>(words, kblock, half);
+    }
     typedef typename P::Raw Raw;
     typedef typename P::Super Super;
     typedef typename K::Block Block;
@@ -3330,7 +3388,8 @@ __device__ __forceinline__ void Records<G, K>::operands_half(const Table &table,
 // bias (one group of 32 codes with scale 1). An operand of E's own 16-bit
 // type is exact; any other E is rounded to the operand type (as the GEMM
 // rounds dequantized packed weights). The GEMM reads fragments from global
-// memory rather than staging them (`DENSE`), and there is no INT8 path.
+// memory rather than staging them (`DENSE`); 16-bit dense weights (BF16/F16)
+// also admit the INT8 GEMM via on-the-fly per-32 symmetric s8 quantization.
 template <class E> struct Dense {
     const u8 *base;
     u64 stride;
@@ -3350,6 +3409,7 @@ template <class E> struct Dense {
     static constexpr bool BIAS = false;
     static constexpr bool DENSE = true;
     static constexpr bool SCALED_GEMM = false;
+    static constexpr bool S8_GEMM_ENTRIES = true;
     static constexpr int WORDS = E::bytes / 2; // 32-bit words per fragment register
     // Fragment register i of k16 step s: elements (2 per register) in words
     // w[s][i][0..WORDS).
@@ -3452,6 +3512,19 @@ template <class E> struct Dense {
                 a[i] = raw.w[step][i][0];
             } else {
                 const float2 values = pair(raw, step, i);
+                a[i] = O::pack(values.x, values.y);
+            }
+        }
+    }
+    // Convert four 16-bit dense fragment registers loaded directly from shared
+    // memory (`ldmatrix.x4`) into operand `O` (a no-op when `E` is already `O`).
+    template <class O>
+    __device__ static __forceinline__ void decode_staged(u32 (&a)[4]) {
+        static_assert(E::bytes == 2, "staged dense fragments are 16-bit");
+        if constexpr (!NativeOperand<O, E>::value) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 values = E::unpack2(a[i]);
                 a[i] = O::pack(values.x, values.y);
             }
         }
@@ -3830,10 +3903,12 @@ __device__ __forceinline__ void row_packet8(const W &w, u64 row, u64 rows, u64 p
 // mma16 layout. `KERNEL_Wn_MATRIX(pointer, index)` is the decoder value of
 // matrix `index` of a stacked [B, N, K] tensor bound to slot n, and
 // `KERNEL_Wn_ROW_BYTES` the bytes of one row of a rank-2 tensor bound to it.
-// A slot's admission to the int8 GEMM (`form(W, INT8)`, `_FORM_INT8`; 0 for
-// dense weights, which have no forms), as a constant expression of the slot
-// `KERNEL_Wn`.
-#define PACKETS_FORM_INT8(slot) ELEMENT_HAS(slot, _FORM_INT8)
+// A slot's admission to the int8 GEMM (`form(W, INT8)`, `_FORM_INT8`, or 16-bit
+// dense weights quantized on the fly per 32 columns), as a constant expression
+// of the slot `KERNEL_Wn`.
+#define PACKETS_FORM_INT8(slot)                                                                          \
+    (ELEMENT_HAS(slot, _FORM_INT8) || ELEMENT_HAS(slot, _REPRESENTATION_BF16) ||                         \
+     ELEMENT_HAS(slot, _REPRESENTATION_F16))
 // The decoder value of slot `slot` (`KERNEL_Wn`, pasted unexpanded onto its
 // `_MATRIX`) over the record at `base`, a stacked tensor's matrix: its rows
 // 0.. from there.

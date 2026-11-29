@@ -513,9 +513,11 @@ projection dense for cuda:
     # the selecting tail's scratch.
     let ORDERED_GEMV_SHARED = max(256 + max(2, M) * 1024, min(25856, 256 + 4 * ((M + OTILE) * 1024 + 8 * OTILE)))
     let DENSE_ALL = sum(W, min(1, dense_bytes(W))) / WEIGHTS
+    let DENSE16_ANY = min(1, sum(W, min(1, N) * min(1, dense_bytes(W)) * (1 - min(1, dense_bytes(W) / 4))))
+    let DENSE16_ALL = (1 - min(1, sum(W, min(1, N) * (1 - min(1, dense_bytes(W)) * (1 - min(1, dense_bytes(W) / 4)))))) * DENSE16_ANY
     let PACKED_ANY = 1 - DENSE_ALL
-    let SEG_INT8_ANY = min(1, sum(W, min(1, N) * form(W, INT8))) for segmented
-    let SEG_NON_INT8_ANY = min(1, sum(W, min(1, N) * (1 - form(W, INT8)))) for segmented
+    let SEG_INT8_ANY = min(1, sum(W, min(1, N) * max(form(W, INT8), min(1, dense_bytes(W) / 2) * (1 - min(1, dense_bytes(W) / 4))))) for segmented
+    let SEG_NON_INT8_ANY = min(1, sum(W, min(1, N) * (1 - max(form(W, INT8), min(1, dense_bytes(W) / 2) * (1 - min(1, dense_bytes(W) / 4)))))) for segmented
     let SEG_MIXED_INT8 = SEG_INT8_ANY * SEG_NON_INT8_ANY for segmented
     let SEG_MIXED_INT8 = 0 for paired | single
     # The shared bytes that bound the int8 / dense GEMM's layout of the weights,
@@ -534,7 +536,7 @@ projection dense for cuda:
     # with a bias or local code where the weight has either, so one word a
     # group only under direct coefficients without a bias, for each group of
     # the k-block, in whole 16 bytes). Each term is the GEMM's own or more.
-    let BLOCKS2_LAYOUT = most(W, min(1, N) * (form(W, INT8) * (2 * (128 * 96 + 8 * 16 * row_bytes(W, codes, 64)) + 2 * 128 * 16 * ceil_div(row_bytes(W, coefficients, 256), 16) + 8 * 16 * 16 * ceil_div(4 * (64 / max(1, min(axis(W, COEFF_GROUP), 64))) * (2 - (2 - axis(W, COEFF)) * (1 - min(1, axis(W, COEFF_BIAS)))), 16)) + (1 - form(W, INT8)) * min(1, dense_bytes(W)) * (2 * 128 * 144)))
+    let BLOCKS2_LAYOUT = most(W, min(1, N) * (form(W, INT8) * (2 * (128 * 96 + 8 * 16 * row_bytes(W, codes, 64)) + 2 * 128 * 16 * ceil_div(row_bytes(W, coefficients, 256), 16) + 8 * 16 * 16 * ceil_div(4 * (64 / max(1, min(axis(W, COEFF_GROUP), 64))) * (2 - (2 - axis(W, COEFF)) * (1 - min(1, axis(W, COEFF_BIAS)))), 16)) + (1 - form(W, INT8)) * min(1, dense_bytes(W)) * ((2 - SERVED) * (1 - min(1, dense_bytes(W) / 4)) * (2 * (64 * 128 + 128 * 128)) + (1 - (2 - SERVED) * (1 - min(1, dense_bytes(W) / 4))) * (2 * 128 * 144))))
     params (arithmetic INT8 in [0, 1] default greatest where INT8 == 0 or (ORDERED_ANY == 0 and G == 1 and each(W, form(W, INT8) == 1) and agree(W, form(W, S8_ENTRIES))) reference 0 for paired | single,
         arithmetic INT8 in [0, 1] default greatest where INT8 == 0 or (ORDERED_ANY == 0 and PARTED == 0 and any(W, N > 0 and form(W, INT8) == 1) and (each(W, N == 0 or form(W, INT8) == 0 or form(W, S8_ENTRIES) == 0) or each(W, N == 0 or form(W, INT8) == 0 or form(W, S8_ENTRIES) == 1))) reference 0 for segmented,
         arithmetic OPERAND in [0, 1] default 0,
@@ -542,10 +544,10 @@ projection dense for cuda:
         arithmetic GEMM_SPLIT in [1, 2, 4, 8] default least where (PARTED == 0 and GEMM_SPLIT == 1) or (PARTED == 1 and (GEMM_TILES * 2 * GEMM_SPLIT >= device.units or GEMM_SPLIT * 512 > K or GEMM_SPLIT == 8)) for segmented,
         TPW in [1, 2] default 1 for ordered,
         form STAGING in [0, 1] default 0 for single | segmented, form STAGING in [0] default 0 for paired,
-        arithmetic KSPLIT in [4, 2, 8, 1] default least where (ORDERED_ALL == 1 and KSPLIT == 1) or (ORDERED_ALL == 0 and K / P <= 256 and KSPLIT == 1) or (ORDERED_ALL == 0 and K / P > 256 and KSPLIT != 1 and (P * G * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)) >= 3 * device.units or K / P < KSPLIT * 512 or KSPLIT == (8 - 4 * ORDERED_ANY))))
+        arithmetic KSPLIT in [4, 2, 8, 1] default least where (ORDERED_ALL == 1 and KSPLIT == 1) or (ORDERED_ALL == 0 and (K / P <= 256 or P * G * tiles(W, ceil_div(N, 16)) / 8 >= 3 * device.units) and KSPLIT == 1) or (ORDERED_ALL == 0 and K / P > 256 and KSPLIT != 1 and (P * G * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)) >= 3 * device.units or K / P < KSPLIT * 512 or KSPLIT == (8 - 4 * ORDERED_ANY))))
     where dense_bytes(A) == 2
     where (GEMM_SPLIT == 1 or (PARTED == 1 and K >= GEMM_SPLIT * 256)) for segmented
-    where (ORDERED_ANY == 1 or K / P <= 256 or KSPLIT != 1)
+    where (ORDERED_ANY == 1 or K / P <= 256 or P * G * tiles(W, ceil_div(N, 16)) / 8 >= 3 * device.units or KSPLIT != 1)
     where (ORDERED_ANY == 0 or (INT8 == 0 and OPERAND == 0 and STAGING == 0 and KSPLIT != 8))
     where (ORDERED_ANY == 0 or SPLIT == 1) for single
     where (SPLIT == 1 or (ORDERED_ANY == 0 and PLANES == 0 and K >= SPLIT * 256)) for single
@@ -553,17 +555,17 @@ projection dense for cuda:
     where (ORDERED_ALL == 0 or KSPLIT == 1)
     where (PLANES == 1 or K % 64 == 0 or (ORDERED_ALL == 1 and each(W, dense_bytes(W) > 0) and K % 32 == 0))
     where (OPERAND == 0 or (INT8 == 0 and PARTED == 0))
-    where (INT8 == 0 or (each(W, form(W, INT8) == 1) and agree(W, form(W, S8_ENTRIES)))) for paired | single
-    where (INT8 == 0 or (PARTED == 0 and any(W, N > 0 and form(W, INT8) == 1) and (each(W, N == 0 or form(W, INT8) == 0 or form(W, S8_ENTRIES) == 0) or each(W, N == 0 or form(W, INT8) == 0 or form(W, S8_ENTRIES) == 1)))) for segmented
-    where (BLOCKS == 1 or (SERVED == 1 and ((INT8 == 1 and each(W, N == 0 or form(W, INT8) == 1 or dense_bytes(W) > 0)) or DENSE_ALL == 1) and BLOCKS2_LAYOUT <= HALF_SM_SHARED))
+    where (INT8 == 0 or (each(W, form(W, INT8) == 1 or dense_bytes(W) == 2) and (each(W, form(W, INT8) == 0 or form(W, S8_ENTRIES) == 0) or each(W, form(W, INT8) == 0 or form(W, S8_ENTRIES) == 1)))) for paired | single
+    where (INT8 == 0 or (PARTED == 0 and any(W, N > 0 and (form(W, INT8) == 1 or dense_bytes(W) == 2)) and (each(W, N == 0 or form(W, INT8) == 0 or form(W, S8_ENTRIES) == 0) or each(W, N == 0 or form(W, INT8) == 0 or form(W, S8_ENTRIES) == 1)))) for segmented
+    where (BLOCKS == 1 or (SERVED == 1 and ((INT8 == 1 and each(W, N == 0 or form(W, INT8) == 1 or dense_bytes(W) > 0)) or (DENSE_ALL == 1 and (DENSE16_ALL == 1 or DENSE16_ANY == 0))) and BLOCKS2_LAYOUT <= HALF_SM_SHARED))
     where (STAGING == 0 or PARTED == 0)
-    where (RESIDENCY != 2 or each(W, form(W, GEMV_RECORDS) == 0)) for paired | single
+    where (RESIDENCY != 2 or each(W, form(W, GEMV_RECORDS) == 0))
     where (G == 1 or (N % 16 == 0 and INT8 == 0 and OPERAND == 0 and each(W, operands(W) == 0))) for single
     scratch staged bytes (M * K * 2) when ORDERED_ALL == 1 and PUBLISHED == 0 and M > VERIFY_ROWS for rms
     scratch staged bytes (M * K * 2) when ORDERED_ANY == 1 and ORDERED_ALL == 0 and M > 1 for rms
     scratch staged bytes (M * K * (2 + INT8 * SEG_MIXED_INT8)) when ORDERED_ANY == 0 and PUBLISHED == 0 and (M > 1 or PLANES == 1) for rms
     scratch staged bytes (M * K * (2 + INT8 * SEG_MIXED_INT8)) when ORDERED_ANY == 0 and PUBLISHED == 0 for staged
-    scratch staged bytes (M * K * max(1 + OPERAND, max(2 * OPERANDS, 3 * INT8 * SEG_MIXED_INT8))) when ORDERED_ANY == 0 and ((M > 1 and OPERANDS == 1) or (M > GEMV_ROWS and (INT8 == 1 or OPERAND == 1))) for plain
+    scratch staged bytes (M * K * max(1, max(2 * OPERANDS, 3 * INT8 * SEG_MIXED_INT8))) when ORDERED_ANY == 0 and ((M > 1 and OPERANDS == 1) or (M > GEMV_ROWS and INT8 == 1)) for plain
     scratch groups bytes (M * K / 4) when ORDERED_ANY == 0 and INT8 == 1 and M > GEMV_ROWS and PLANES == 0
     scratch partials bytes (SPLIT * G * M * N * 4) when ORDERED_ANY == 0 and M > GEMV_ROWS and M <= 512 and SPLIT > 1 and PLANES == 0 for single
     scratch partials bytes (M * (P * (1 - min(1, M / (GEMV_ROWS + 1))) + GEMM_SPLIT * min(1, M / (GEMV_ROWS + 1))) * sum(W, N) * 4) when ORDERED_ANY == 0 and PARTED == 1 and (M <= GEMV_ROWS or GEMM_SPLIT > 1) for segmented
@@ -601,13 +603,13 @@ projection dense for cuda:
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch stage for plain when ORDERED_ANY == 0 and ((M > 1 and OPERANDS == 1) or (M > GEMV_ROWS and (INT8 == 1 or OPERAND == 1))):
+    launch stage for plain when ORDERED_ANY == 0 and ((M > 1 and OPERANDS == 1) or (M > GEMV_ROWS and INT8 == 1)):
         reads (INT8, OPERAND)
         staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
     launch gemv when ORDERED_ANY == 0 and M <= 8 and PLANES == 0:
-        params (RESIDENCY in [0, 1, 2] default greatest where RESIDENCY == 1 or (RESIDENCY == 2 and each(W, form(W, GEMV_RECORDS) == 0)) for paired | single)
+        params (RESIDENCY in [0, 1, 2] default greatest where RESIDENCY == 1 or (RESIDENCY == 2 and each(W, form(W, GEMV_RECORDS) == 0)))
         reads (INT8, STAGING)
         threadgroups (P * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)), 1, G)
         threads_per_threadgroup (256, 1, 1)
@@ -621,13 +623,13 @@ projection dense for cuda:
         reads (INT8, OPERAND)
         threadgroups (tiles(W, ceil_div(ceil_div(N, 16), 8)), 1, ZSPLIT * G)
         threads_per_threadgroup (256, 1, 1)
-        shared_bytes (3 * (64 * 144 + PACKED_ANY * SERVED * 10240) + PACKED_ANY * SERVED * 2048)
+        shared_bytes (3 * (64 * 144 + max(PACKED_ANY * SERVED * 10240, (2 - SERVED) * DENSE16_ANY * 16384)) + PACKED_ANY * SERVED * 2048)
     launch gemm when ORDERED_ANY == 0 and M > 64 and PLANES == 0:
-        params (ROTATE in [2, 1, 4] default 2, BLOCKS in [1, 2] default least where BLOCKS == 1 or (SERVED == 1 and DENSE_ALL == 1 and BLOCKS2_LAYOUT <= HALF_SM_SHARED))
+        params (ROTATE in [2, 1, 4] default 2, BLOCKS in [1, 2] default greatest where BLOCKS == 1 or (SERVED == 1 and DENSE_ALL == 1 and (DENSE16_ALL == 1 or DENSE16_ANY == 0) and BLOCKS2_LAYOUT <= HALF_SM_SHARED))
         reads (INT8, OPERAND)
-        threadgroups (tiles(W, ceil_div(ceil_div(N, 16), 8)), ceil_div(M, 128), ZSPLIT * G)
+        threadgroups (tiles(W, ceil_div(ceil_div(N, 16), 8)), ceil_div(M, 128 - 64 * (BLOCKS - 1) * (1 - INT8) * (2 - SERVED) * DENSE16_ALL), ZSPLIT * G)
         threads_per_threadgroup (256, 1, 1)
-        shared_bytes ((2 - BLOCKS) * (2 * (128 * 144 + PACKED_ANY * SERVED * 10240) + PACKED_ANY * SERVED * 2048) + (BLOCKS - 1) * BLOCKS2_LAYOUT)
+        shared_bytes ((2 - BLOCKS) * (2 * (128 * 144 + max(PACKED_ANY * SERVED * 10240, (2 - SERVED) * DENSE16_ANY * 16384)) + PACKED_ANY * SERVED * 2048) + (BLOCKS - 1) * BLOCKS2_LAYOUT)
     launch finalize for single when ORDERED_ANY == 0 and M > GEMV_ROWS and M <= 512 and SPLIT > 1 and PLANES == 0:
         reads (SPLIT)
         threadgroups (ceil_div(M * N, 256), 1, G)

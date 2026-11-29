@@ -78,7 +78,8 @@ __global__ void project_rows_gemm_small(SEISMIC_KERNEL_PARAMS) {
 #ifdef SEISMIC_FORMING_PROJECT_ROWS_GEMM
 template <unsigned INT8, unsigned OPERAND, unsigned SPLIT, unsigned ROTATE, unsigned BLOCKS>
 __launch_bounds__(256, BLOCKS) __global__ void project_rows_gemm(SEISMIC_KERNEL_PARAMS) {
-    PROJECTION_GEMM(projection::LargeGemm<ROTATE>, PROJECTION_OPERANDS);
+    using Shape = projection::LargeGemm<ROTATE, BLOCKS>;
+    PROJECTION_GEMM(Shape, PROJECTION_OPERANDS);
 }
 #endif
 

@@ -110,7 +110,7 @@ __global__ void routed_expand_choice(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 #define ROUTED_EXPAND_GATHERED_BODY(NB)                                                                        \
-    using Shape = routed::DecodeGatheredShape<GATHER_TPW, KSPLIT, NB>;                                         \
+    using Shape = routed::DecodeGatheredShape<GATHER_TPW, GATHER_KSPLIT, NB>;                                  \
     using RoutedReaders = routed::DecodeReaders<packets::W0, packets::W1>;                                     \
     using SharedReaders = routed::DecodeReaders<packets::W2, packets::W3>;                                     \
     using Points = typename projection::PointsOf<typename routed::DecodeUnion<RoutedReaders, SharedReaders>::type>::type; \
@@ -143,7 +143,7 @@ __global__ void routed_expand_choice(SEISMIC_KERNEL_PARAMS) {
     SHARED_EXPERT(Shape, shared, group);
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPAND_GATHERED
-template <int KSPLIT, int GATHER_TPW>
+template <int GATHER_KSPLIT, int GATHER_TPW>
 __launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks<1, packets::W0, packets::W1, packets::W2, packets::W3>())
 __global__ void routed_expand_gathered(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPAND_GATHERED_BODY(1)
@@ -151,7 +151,7 @@ __global__ void routed_expand_gathered(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPAND_GATHERED16
-template <int KSPLIT, int GATHER_TPW>
+template <int GATHER_KSPLIT, int GATHER_TPW>
 __launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks<routed::DECODE_BATCHES, packets::W0, packets::W1, packets::W2, packets::W3>())
 __global__ void routed_expand_gathered16(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPAND_GATHERED_BODY(routed::DECODE_BATCHES)
