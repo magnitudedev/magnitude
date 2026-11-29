@@ -20,7 +20,7 @@ use seismic_native_target::{ProgramEntry, StatisticValue};
 
 /// The revision of these probes: their kernels and expected results. It
 /// keys their stored results, so a change runs them again.
-pub const REVISION: u32 = 3;
+pub const REVISION: u32 = 4;
 
 /// What every probe kernel declares: the floor's extensions it uses and the
 /// argument block.
@@ -40,6 +40,7 @@ const WIDE_EXTENSIONS: &str = "#extension GL_EXT_shared_memory_block : require\n
 pub fn run(device: &Device, name: &str) -> Result<ProbeResult<u64>, String> {
     match name {
         "rte_32_division" => rte_32_division(device),
+        "cooperative_matrix_f16" => cooperative_matrix_f16(device),
         "wide_accumulators" => wide_accumulators(device),
         "thread_registers" => Ok(registers(device, 32)),
         // The registers of each of 1024 threads, which share the file.
@@ -208,66 +209,87 @@ fn f16_bits(value: f32) -> u16 {
 /// the widest hardware subgroup, as formation requires of a launch that
 /// reads its subgroups; each subgroup attends its own 16 query rows into its
 /// own 16 output rows, over the keys and values they stage together.
-fn wide_accumulators(device: &Device) -> Result<ProbeResult<u64>, String> {
+fn check_coopmat_attention(device: &Device, width: usize) -> Result<Result<bool, String>, String> {
     const SUBGROUPS: usize = 2;
     const ROWS: usize = 16 * SUBGROUPS;
     const KEYS: usize = 80;
     let target = device.formation();
-    if !(device.properties().matrix.holds() && target.float16 && target.subgroup_lanes == crate::SUBGROUP_WIDTH) {
+    let mut operands = Operands(0x2545_f491_4f6c_dd1d ^ (width as u64));
+    let mut operand = || (operands.next() % 513) as f32 / 512.0 - 0.5;
+    let q = (0..ROWS * width).map(|_| operand()).collect::<Vec<_>>();
+    let k = (0..KEYS * width).map(|_| operand()).collect::<Vec<_>>();
+    let v = (0..KEYS * width).map(|_| operand()).collect::<Vec<_>>();
+    let module = match form(
+        device,
+        &format!("#define W {width}u\n#define SUBGROUPS {SUBGROUPS}u\n"),
+        WIDE_EXTENSIONS,
+        include_str!("probe/wide_accumulators.glsl"),
+        target.environment(),
+        SUBGROUPS as u32 * crate::SUBGROUP_WIDTH,
+    ) {
+        Ok(module) => module,
+        Err(reason) => return Ok(Err(format!("width {width} does not form: {reason}"))),
+    };
+    let halves = |values: &[f32]| values.iter().flat_map(|value| f16_bits(*value).to_le_bytes()).collect::<Vec<_>>();
+    let (q_buffer, k_buffer, v_buffer) = (upload(device, &halves(&q), 0)?, upload(device, &halves(&k), 0)?, upload(device, &halves(&v), 0)?);
+    let out = upload(device, &[], ROWS * width * 4)?;
+    let buffers = [(&q_buffer, 0), (&k_buffer, 0), (&v_buffer, 0), (&out, 0)];
+    dispatch(device, &module, &buffers, &(KEYS as u64).to_le_bytes(), 1)?;
+    let outputs = download(device, &out, 0, ROWS * width * 4)?;
+    let mut worst = 0f64;
+    for row in 0..ROWS {
+        let scores = (0..KEYS)
+            .map(|key| (0..width).map(|d| f64::from(q[row * width + d]) * f64::from(k[key * width + d])).sum::<f64>() / (width as f64).sqrt())
+            .collect::<Vec<_>>();
+        let maximum = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let weights = scores.iter().map(|score| (score - maximum).exp()).collect::<Vec<_>>();
+        let total = weights.iter().sum::<f64>();
+        for column in 0..width {
+            let expected = (0..KEYS).map(|key| weights[key] * f64::from(v[key * width + column])).sum::<f64>() / total;
+            let index = 4 * (row * width + column);
+            let actual = f32::from_le_bytes(outputs[index..index + 4].try_into().unwrap());
+            let error = (f64::from(actual) - expected).abs();
+            worst = if error.is_nan() { f64::INFINITY } else { worst.max(error) };
+        }
+    }
+    eprintln!("coopmat_attention: width {width} ({} fragments): largest error {worst:e}", width / 16);
+    Ok(Ok(worst <= 4e-3))
+}
+
+/// `cooperative_matrix_f16`: verifies that the reported `f16 x f16 -> f32`
+/// 16x16x16 cooperative-matrix path forms and produces finite, accurate results
+/// via both BDA and shared-memory `coopMatLoad` on this driver (#314).
+fn cooperative_matrix_f16(device: &Device) -> Result<ProbeResult<u64>, String> {
+    let target = device.formation();
+    if !(device.info().queried_cooperative_matrix() && target.float16 && target.subgroup_lanes == crate::SUBGROUP_WIDTH) {
         return Ok(ProbeResult::Unanswerable(
             "the cooperative-matrix path needs the f16 16x16x16 shape, fp16 arithmetic and 32-lane subgroups".into(),
         ));
     }
-    let mut operands = Operands(0x2545_f491_4f6c_dd1d);
-    let mut correct = |width: usize| -> Result<Result<bool, String>, String> {
-        let mut operand = || (operands.next() % 513) as f32 / 512.0 - 0.5;
-        let q = (0..ROWS * width).map(|_| operand()).collect::<Vec<_>>();
-        let k = (0..KEYS * width).map(|_| operand()).collect::<Vec<_>>();
-        let v = (0..KEYS * width).map(|_| operand()).collect::<Vec<_>>();
-        let module = match form(
-            device,
-            &format!("#define W {width}u\n#define SUBGROUPS {SUBGROUPS}u\n"),
-            WIDE_EXTENSIONS,
-            include_str!("probe/wide_accumulators.glsl"),
-            target.environment(),
-            SUBGROUPS as u32 * crate::SUBGROUP_WIDTH,
-        ) {
-            Ok(module) => module,
-            Err(reason) => return Ok(Err(format!("width {width} does not form: {reason}"))),
-        };
-        let halves = |values: &[f32]| values.iter().flat_map(|value| f16_bits(*value).to_le_bytes()).collect::<Vec<_>>();
-        let (q_buffer, k_buffer, v_buffer) = (upload(device, &halves(&q), 0)?, upload(device, &halves(&k), 0)?, upload(device, &halves(&v), 0)?);
-        let out = upload(device, &[], ROWS * width * 4)?;
-        let buffers = [(&q_buffer, 0), (&k_buffer, 0), (&v_buffer, 0), (&out, 0)];
-        dispatch(device, &module, &buffers, &(KEYS as u64).to_le_bytes(), 1)?;
-        let outputs = download(device, &out, 0, ROWS * width * 4)?;
-        let mut worst = 0f64;
-        for row in 0..ROWS {
-            let scores = (0..KEYS)
-                .map(|key| (0..width).map(|d| f64::from(q[row * width + d]) * f64::from(k[key * width + d])).sum::<f64>() / (width as f64).sqrt())
-                .collect::<Vec<_>>();
-            let maximum = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let weights = scores.iter().map(|score| (score - maximum).exp()).collect::<Vec<_>>();
-            let total = weights.iter().sum::<f64>();
-            for column in 0..width {
-                let expected = (0..KEYS).map(|key| weights[key] * f64::from(v[key * width + column])).sum::<f64>() / total;
-                let index = 4 * (row * width + column);
-                let actual = f32::from_le_bytes(outputs[index..index + 4].try_into().unwrap());
-                let error = (f64::from(actual) - expected).abs();
-                worst = if error.is_nan() { f64::INFINITY } else { worst.max(error) };
-            }
+    match check_coopmat_attention(device, 64)? {
+        Ok(held) => Ok(ProbeResult::Answer(u64::from(held))),
+        Err(reason) => {
+            eprintln!("cooperative_matrix_f16: {reason}");
+            Ok(ProbeResult::Answer(0))
         }
-        eprintln!("wide_accumulators: width {width} ({} fragments): largest error {worst:e}", width / 16);
-        Ok(Ok(worst <= 4e-3))
-    };
-    match correct(64)? {
+    }
+}
+
+fn wide_accumulators(device: &Device) -> Result<ProbeResult<u64>, String> {
+    let target = device.formation();
+    if !(device.info().queried_cooperative_matrix() && target.float16 && target.subgroup_lanes == crate::SUBGROUP_WIDTH) {
+        return Ok(ProbeResult::Unanswerable(
+            "the cooperative-matrix path needs the f16 16x16x16 shape, fp16 arithmetic and 32-lane subgroups".into(),
+        ));
+    }
+    match check_coopmat_attention(device, 64)? {
         Ok(true) => {}
         Ok(false) => return Ok(ProbeResult::Unanswerable("the 4-fragment control is wrong: the probe does not hold here".into())),
         Err(reason) => return Ok(ProbeResult::Unanswerable(format!("the 4-fragment control: {reason}"))),
     }
     let mut wide = true;
     for width in [128, 256] {
-        match correct(width)? {
+        match check_coopmat_attention(device, width)? {
             Ok(held) => wide &= held,
             Err(reason) => {
                 eprintln!("wide_accumulators: {reason}");

@@ -540,6 +540,13 @@ impl DeviceInfo {
         width == SubgroupWidth::Required32
     }
 
+    /// Whether the device reports `VK_KHR_cooperative_matrix` and the
+    /// `f16 x f16 -> f32` 16x16x16 subgroup shape, before the
+    /// `cooperative_matrix_f16` runtime correctness probe has run.
+    pub(crate) fn queried_cooperative_matrix(&self) -> bool {
+        self.queried.cooperative_matrix && self.queried.cooperative_matrix_f16_16x16x16
+    }
+
     /// The `VK_KHR_shader_fma` widths the device reports, which opening it
     /// enables where fp32 is among them (the `fma_32` property): then
     /// `seismic_fma_rn` is bound to `OpFmaKHR`, so it is fused; otherwise it
