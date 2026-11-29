@@ -97,6 +97,86 @@ pub fn plan_resident(
     })
 }
 
+/// Extra device memory headroom above a whole-resident 512-row plan required
+/// to promote prefill launches to 2048 rows (+~570 MiB workspace).
+pub const PREFILL_2048_HEADROOM_BYTES: u64 = 2 << 30;
+/// Extra device memory headroom above a whole-resident 512-row plan required
+/// to promote prefill launches to 4096 rows (+~1.33 GiB workspace).
+pub const PREFILL_4096_HEADROOM_BYTES: u64 = 4 << 30;
+
+/// The VRAM-gated prefill launch row count for a whole-resident load on
+/// `backend` with `headroom_bytes` spare device memory beyond the 512-row
+/// whole-resident plan (weights, KV state, and 512-row scratch).
+///
+/// Only standard 512-row prefill budgets on CUDA and Metal promote; tight
+/// budgets, streamed loads, smaller explicit budgets, and other backends keep
+/// `current_rows`.
+pub const fn vram_gated_prefill_rows(
+    backend: seismic::BackendName,
+    current_rows: usize,
+    headroom_bytes: u64,
+) -> usize {
+    if current_rows != 512 {
+        return current_rows;
+    }
+    if !matches!(backend, seismic::BackendName::Cuda | seismic::BackendName::Metal) {
+        return current_rows;
+    }
+    if headroom_bytes >= PREFILL_4096_HEADROOM_BYTES {
+        4096
+    } else if headroom_bytes >= PREFILL_2048_HEADROOM_BYTES {
+        2048
+    } else {
+        current_rows
+    }
+}
+
+/// When a whole-resident load on CUDA or Metal has ample VRAM headroom beyond
+/// its 512-row plan, promote `max_launch_rows` to `4096` (or `2048`), keeping
+/// the original 512-row whole plan if a larger launch class would not fit whole.
+fn promote_whole_prefill<C: HeldCharge>(
+    manifest: &ExecutionManifest,
+    selected: &SelectedDevice,
+    measurements: &Measurements,
+    whole: ChargedDraft<C>,
+    budget: &MemoryBudget,
+    check_recording: &impl Fn(&ChargedDraft<C>) -> Result<(), ExecutionPlanningError>,
+) -> Result<ChargedDraft<C>, ExecutionPlanningError> {
+    check_recording(&whole)?;
+    let current_rows = whole.draft().policy().limits().max_launch_rows;
+    let headroom = budget
+        .room(whole.draft(), whole.charge())
+        .map_err(ExecutionPlanningError::Plan)?;
+    let target_rows = vram_gated_prefill_rows(selected.info.backend(), current_rows, headroom);
+    if target_rows <= current_rows {
+        return Ok(whole);
+    }
+    let candidates: &[usize] = if target_rows >= 4096 {
+        &[4096, 2048]
+    } else {
+        &[2048]
+    };
+    for &rows in candidates {
+        let mut promoted_manifest = manifest.clone();
+        promoted_manifest.service.prefill_tokens = rows;
+        let Ok(promoted_resident) = plan_resident(&promoted_manifest, selected) else {
+            continue;
+        };
+        let promoted_prices = plan_prices(measurements, &promoted_resident);
+        if let Ok(Placed::Whole(promoted_whole)) = promoted_resident.placed(
+            &promoted_manifest.definition,
+            promoted_manifest.model.weight_bound,
+            &promoted_prices,
+            budget,
+        ) {
+            if check_recording(&promoted_whole).is_ok() {
+                return Ok(promoted_whole);
+            }
+        }
+    }
+    Ok(whole)
+}
+
 /// Plan `resident` against `budget`, honoring `form` when decided:
 /// - `None`: decide the form against `budget` (whole if it fits, else streamed)
 ///   and return `(draft, form)`.
@@ -141,7 +221,14 @@ pub fn plan_banked<C: HeldCharge>(
             .map_err(ExecutionPlanningError::Plan)?
         {
             Placed::Whole(whole) => {
-                check_recording(&whole)?;
+                let whole = promote_whole_prefill(
+                    manifest,
+                    selected,
+                    &measurements,
+                    whole,
+                    budget,
+                    &check_recording,
+                )?;
                 return Ok((whole, PlanForm::Whole));
             }
             Placed::Short(short) => short,
@@ -151,7 +238,14 @@ pub fn plan_banked<C: HeldCharge>(
             .map_err(ExecutionPlanningError::Plan)?
         {
             Placed::Whole(whole) => {
-                check_recording(&whole)?;
+                let whole = promote_whole_prefill(
+                    manifest,
+                    selected,
+                    &measurements,
+                    whole,
+                    budget,
+                    &check_recording,
+                )?;
                 return Ok((whole, PlanForm::Whole));
             }
             Placed::Short(short) => {
@@ -260,12 +354,11 @@ fn resource_limits(
     backend: seismic::BackendName,
 ) -> Result<ResourceLimits, ExecutionPlanningError> {
     let max_launch_rows = service.launch_rows();
-    // Larger prefill classes have a served gain and memory gate on CUDA.
-    // Other backends retain their measured 512-row admission bound.
-    let admitted = if backend == seismic::BackendName::Cuda {
-        MAX_CLASS_ROWS
-    } else {
-        512
+    // Larger prefill classes have a served gain and VRAM headroom gate on
+    // CUDA and Metal. Other backends retain their 512-row admission bound.
+    let admitted = match backend {
+        seismic::BackendName::Cuda | seismic::BackendName::Metal => MAX_CLASS_ROWS,
+        _ => 512,
     };
     if max_launch_rows > admitted {
         return Err(ExecutionPlanningError::LaunchRows {
@@ -391,21 +484,62 @@ mod tests {
     }
 
     #[test]
-    fn large_prefill_classes_require_cuda() {
-        let service = service(1024, 32);
-        assert_eq!(
-            resource_limits(&service, &model(0), 0, seismic::BackendName::Cuda)
-                .unwrap()
-                .max_launch_rows,
-            1024
-        );
-        assert_eq!(
-            resource_limits(&service, &model(0), 0, seismic::BackendName::Metal),
-            Err(ExecutionPlanningError::LaunchRows {
-                required: 1024,
-                admitted: 512,
-            })
-        );
+    fn large_prefill_classes_admitted_on_cuda_and_metal() {
+        for rows in [1024usize, 2048, 4096] {
+            let service = service(rows, 32);
+            for backend in [seismic::BackendName::Cuda, seismic::BackendName::Metal] {
+                assert_eq!(
+                    resource_limits(&service, &model(0), 0, backend)
+                        .unwrap()
+                        .max_launch_rows,
+                    rows,
+                    "{backend:?} at {rows}"
+                );
+            }
+            for backend in [seismic::BackendName::Cpu, seismic::BackendName::Vulkan] {
+                assert_eq!(
+                    resource_limits(&service, &model(0), 0, backend),
+                    Err(ExecutionPlanningError::LaunchRows {
+                        required: rows,
+                        admitted: 512,
+                    }),
+                    "{backend:?} at {rows}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vram_gated_prefill_rows_promotes_by_headroom_and_backend() {
+        for backend in [seismic::BackendName::Cuda, seismic::BackendName::Metal] {
+            // Tight headroom stays at 512.
+            assert_eq!(vram_gated_prefill_rows(backend, 512, 0), 512);
+            assert_eq!(
+                vram_gated_prefill_rows(backend, 512, PREFILL_2048_HEADROOM_BYTES - 1),
+                512
+            );
+            // >= 2 GiB promotes to 2048.
+            assert_eq!(
+                vram_gated_prefill_rows(backend, 512, PREFILL_2048_HEADROOM_BYTES),
+                2048
+            );
+            assert_eq!(
+                vram_gated_prefill_rows(backend, 512, PREFILL_4096_HEADROOM_BYTES - 1),
+                2048
+            );
+            // >= 4 GiB promotes to 4096.
+            assert_eq!(
+                vram_gated_prefill_rows(backend, 512, PREFILL_4096_HEADROOM_BYTES),
+                4096
+            );
+            // Explicit non-512 budgets are preserved verbatim.
+            assert_eq!(vram_gated_prefill_rows(backend, 256, 64 << 30), 256);
+            assert_eq!(vram_gated_prefill_rows(backend, 1024, 64 << 30), 1024);
+        }
+        // CPU and Vulkan stay at 512 regardless of headroom.
+        for backend in [seismic::BackendName::Cpu, seismic::BackendName::Vulkan] {
+            assert_eq!(vram_gated_prefill_rows(backend, 512, 128 << 30), 512);
+        }
     }
 
     /// `plan_banked` honors an already-decided `PlanForm`: `Some(PlanForm::Whole)`

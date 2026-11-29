@@ -38,7 +38,8 @@ use magnitude_family_contracts::{
     HyperConnectionMixing, HyperConnections, InputNorm, LayerConvolutions, MarkovHead,
     MediaRowAttention, ModelDefinition, Operator, OutputForm, OutputProjection, OutputRotary,
     ProjectedRows, QueryKeys, QueryProjection, ResidualForm, RmsNorm, RnnMarkovHead, Rotary,
-    RotaryLayout, RouteNormalization, RowProducer, RowRounding, ScoreFunction, SinkhornInput,
+    RotaryLayout, RouteNormalization, RowProducer, RowRounding, ScoreFunction, SelectorSoftcapMode,
+    SinkhornInput,
     Sublayer, TapPoint, TokenDomain, ValueNorm, ValueSource, WeightDescriptor, CORRECTOR_FEATURES,
 };
 use std::{error, fmt};
@@ -529,12 +530,13 @@ pub fn inspect(
     }
     // A selector-less header may still declare an empty selector.
     if !dflash2
-        && ["selector_rank", "selector_top_k"]
+        && (["selector_rank", "selector_top_k"]
             .into_iter()
             .map(|key| m.optional_count(key))
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .any(|value| value.is_some_and(|value| value != 0))
+            || m.optional_string("selector_softcap_mode")?.is_some())
     {
         return Err(Error::Geometry(
             "candidate selector metadata without the selector roles".into(),
@@ -750,6 +752,16 @@ fn candidate_selector(
 ) -> Result<CandidateSelector, Error> {
     let rank = m.integer("selector_rank")?;
     let top_k = m.integer("selector_top_k")?;
+    let softcap_mode = match m.optional_string("selector_softcap_mode")? {
+        None | Some("before_correction") => SelectorSoftcapMode::BeforeCorrection,
+        Some("after_correction") => SelectorSoftcapMode::AfterCorrection,
+        Some(_) => {
+            return Err(Error::Metadata {
+                key: m.key("selector_softcap_mode"),
+                expected: "\"before_correction\" or \"after_correction\"",
+            });
+        }
+    };
     if rank == 0 || top_k == 0 || top_k > vocabulary {
         return Err(Error::Geometry("candidate selector geometry".into()));
     }
@@ -757,6 +769,7 @@ fn candidate_selector(
     Ok(CandidateSelector {
         rank,
         top_k,
+        softcap_mode,
         hidden: binder.bind("selector_hidden.weight", &[rank, hidden])?,
         predecessor: binder.bind("selector_predecessor.weight", &codebook)?,
         successor: binder.bind("selector_successor.weight", &codebook)?,

@@ -660,13 +660,28 @@ pub fn finish_model_assessment(
         Ok(match fit.streamed_bank() {
             Some(bank) => {
                 let shares = ExpertShares::of(bank);
+                let floor_held = bank.held_slots_runtime(bank.floor(), bank.host_slots);
+                let fallback_held = bank.held_slots_runtime(bank.slots, bank.host_slots);
                 let (performance, floor_performance) = streamed_performance_pair(
                     &setup.measurements,
                     execution,
                     bank,
                     &request,
-                    bank.held_slots(bank.slots, bank.host_slots),
-                    bank.held_slots_runtime(bank.floor(), bank.host_slots),
+                    |depth| {
+                        Ok([
+                            execution
+                                .projected_held_slots_at_depth(
+                                    bank,
+                                    u64::from(depth),
+                                    request.sequences,
+                                    pricing,
+                                    &structure.topology,
+                                    &structure.status,
+                                )?
+                                .unwrap_or_else(|| fallback_held.clone()),
+                            floor_held.clone(),
+                        ])
+                    },
                     priced_bank.as_ref(),
                 )?;
                 ModelResidency::Streamed {
@@ -747,17 +762,18 @@ fn resident_performance(
     })
 }
 
-/// Evaluate streamed decode performance for `N` slot holdings (`holdings`),
-/// sharing `streamed_layers`, `costs.figures`, and the `held`-independent
-/// compute step time across all holdings, and evaluating independent depths
-/// concurrently on the assessment pool.
+/// Evaluate streamed decode performance for `N` depth-dependent slot holding
+/// series (`holdings_for_depth`), sharing `streamed_layers`, `costs.figures`,
+/// per-holding `StreamedPeriod`s, and the `held`-independent compute step time
+/// across all holdings, and evaluating independent depths concurrently on the
+/// assessment pool.
 fn streamed_estimates<const N: usize>(
     costs: &ExecutorCosts,
     figures: &StreamedFigures,
     preparation: &PreparedExecutionAssessment,
     bank: &ExpertBankPlan,
     request: &AssessmentRequest,
-    holdings: [magnitude_cost_model::HeldSlots; N],
+    mut holdings_for_depth: impl FnMut(u32) -> Result<[magnitude_cost_model::HeldSlots; N], AssessmentError>,
     priced_bank: Option<&PricedBankContext>,
 ) -> Result<[Performance; N], AssessmentError> {
     let target = preparation.target_census();
@@ -792,50 +808,70 @@ fn streamed_estimates<const N: usize>(
     let seq_u64 = u64::from(request.sequences);
     let seq_f64 = f64::from(request.sequences);
     let read = figures.read;
-    let mut unique_holdings: Vec<&magnitude_cost_model::HeldSlots> = Vec::with_capacity(N);
-    let mut holding_index = [0usize; N];
-    for i in 0..N {
-        holding_index[i] = if let Some(prev) = holdings[..i].iter().position(|h| h == &holdings[i]) {
-            holding_index[prev]
-        } else {
-            let idx = unique_holdings.len();
-            unique_holdings.push(&holdings[i]);
-            idx
-        };
+    let mut unique_holdings: Vec<magnitude_cost_model::HeldSlots> = Vec::with_capacity(N);
+    let mut depth_holdings: Vec<(u32, [usize; N])> = Vec::with_capacity(depths.len());
+    for &depth in &depths {
+        let per_series = holdings_for_depth(depth)?;
+        let mut indices = [0usize; N];
+        for (dst, held) in indices.iter_mut().zip(per_series) {
+            *dst = if let Some(pos) = unique_holdings.iter().position(|h| h == &held) {
+                pos
+            } else {
+                let pos = unique_holdings.len();
+                unique_holdings.push(held);
+                pos
+            };
+        }
+        depth_holdings.push((depth, indices));
     }
     let rows = if let Some(draft) = draft {
-        pool::par_for_results(&depths, |&depth| {
+        pool::par_for_results(&depth_holdings, |&(depth, indices)| {
             let mut tps = [0.0f64; N];
-            for (slot, &held) in tps.iter_mut().zip(&unique_holdings) {
-                *slot = magnitude_cost_model::SpeculativePrice::streamed(
-                    target, draft, &pricing, layers, read, held, seq_u64, depth,
-                )?
-                .tokens_per_second;
+            for i in 0..N {
+                if let Some(prev) = indices[..i].iter().position(|&idx| idx == indices[i]) {
+                    tps[i] = tps[prev];
+                } else {
+                    tps[i] = magnitude_cost_model::SpeculativePrice::streamed(
+                        target,
+                        draft,
+                        &pricing,
+                        layers,
+                        read,
+                        &unique_holdings[indices[i]],
+                        seq_u64,
+                        depth,
+                    )?
+                    .tokens_per_second;
+                }
             }
             Ok::<_, seismic::measure::pricing::PriceError>(std::array::from_fn::<_, N, _>(|i| {
                 PerformanceEstimate {
                     context_tokens: depth,
-                    tokens_per_second: tps[holding_index[i]],
+                    tokens_per_second: tps[i],
                 }
             }))
         })?
     } else {
         let periods: Vec<_> = unique_holdings
             .iter()
-            .map(|&held| layers.prepare(None, held, seq_f64))
+            .map(|held| layers.prepare(None, held, seq_f64))
             .collect();
-        pool::par_for_results(&depths, |&depth| {
+        pool::par_for_results(&depth_holdings, |&(depth, indices)| {
             let compute = target.each(|census| {
                 magnitude_cost_model::step_seconds(census, &pricing, seq_u64, depth)
             })?;
             let mut tps = [0.0f64; N];
-            for (slot, period) in tps.iter_mut().zip(&periods) {
-                *slot = 1. / period.step_seconds(read, compute).total_seconds;
+            for i in 0..N {
+                if let Some(prev) = indices[..i].iter().position(|&idx| idx == indices[i]) {
+                    tps[i] = tps[prev];
+                } else {
+                    tps[i] = 1. / periods[indices[i]].step_seconds(read, compute).total_seconds;
+                }
             }
             Ok::<_, seismic::measure::pricing::PriceError>(std::array::from_fn::<_, N, _>(|i| {
                 PerformanceEstimate {
                     context_tokens: depth,
-                    tokens_per_second: tps[holding_index[i]],
+                    tokens_per_second: tps[i],
                 }
             }))
         })?
@@ -850,17 +886,16 @@ fn streamed_estimates<const N: usize>(
     Ok(estimates.map(Performance::Estimated))
 }
 
-/// A streamed fit's decode speeds at two slot holdings (`held_a`, `held_b`),
+/// A streamed fit's decode speeds at two depth-dependent slot holding series,
 /// sharing `streamed_layers`, `costs.figures`, and the `held`-independent
 /// compute step time across both evaluations, and evaluating independent
-/// depths and slot holdings concurrently on the assessment pool.
+/// depths concurrently on the assessment pool.
 fn streamed_performance_pair(
     measurements: &Measurements,
     preparation: &PreparedExecutionAssessment,
     bank: &ExpertBankPlan,
     request: &AssessmentRequest,
-    held_a: magnitude_cost_model::HeldSlots,
-    held_b: magnitude_cost_model::HeldSlots,
+    holdings_for_depth: impl FnMut(u32) -> Result<[magnitude_cost_model::HeldSlots; 2], AssessmentError>,
     priced_bank: Option<&PricedBankContext>,
 ) -> Result<(Performance, Performance), AssessmentError> {
     match measurements {
@@ -882,7 +917,7 @@ fn streamed_performance_pair(
                     preparation,
                     bank,
                     request,
-                    [held_a, held_b],
+                    holdings_for_depth,
                     priced_bank,
                 )?;
                 Ok((a, b))
@@ -908,8 +943,9 @@ pub fn streamed_estimate(
     request: &AssessmentRequest,
     held: magnitude_cost_model::HeldSlots,
 ) -> Result<Performance, ModelAssessmentError> {
-    let [performance] = streamed_estimates(costs, figures, preparation, bank, request, [held], None)
-        .map_err(ModelAssessmentError::Assessment)?;
+    let [performance] =
+        streamed_estimates(costs, figures, preparation, bank, request, |_| Ok([held.clone()]), None)
+            .map_err(ModelAssessmentError::Assessment)?;
     Ok(performance)
 }
 

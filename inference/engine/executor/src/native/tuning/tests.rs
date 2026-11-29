@@ -331,6 +331,7 @@ fn draft_readout_tuning_preserves_the_complete_artifact_vocabulary() {
     let mtp = readout::PreparedProjectionTuning {
         scope: magnitude_family_contracts::WeightScope::Target,
         kind: magnitude_family_contracts::WeightKind::Output,
+        rows: None,
         columns: None,
         indexed: false,
         softcap: 0.0,

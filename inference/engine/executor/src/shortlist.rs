@@ -37,6 +37,12 @@ pub(crate) const Q4_0_GROUP: u64 = 32;
 /// Bytes per `gguf_q4_0` (`q4g32s`) block: 2-byte f16 scale + 16 bytes of 4-bit codes.
 const Q4_0_BLOCK_BYTES: usize = 18;
 
+/// Values per `gguf_q8_0` (`q8g32s`) block.
+pub(crate) const Q8_0_GROUP: u64 = 32;
+
+/// Bytes per `gguf_q8_0` (`q8g32s`) block: 2-byte f16 scale + 32 bytes of 8-bit signed codes.
+const Q8_0_BLOCK_BYTES: usize = 34;
+
 /// The GGUF upload element of a shortlist projection (`gguf_q2_0`, repacked
 /// into `q2g64@rows16` / `q2g64@mma16` / `q2g64` by the standard importer).
 pub(crate) fn upload_element() -> Element {
@@ -48,6 +54,43 @@ pub(crate) fn upload_element() -> Element {
 /// standard importer).
 pub(crate) fn q4_0_upload_element() -> Element {
     Element::named("gguf_q4_0").expect("gguf_q4_0 is registered")
+}
+
+/// The GGUF upload element of a narrowed dense draft weight (`gguf_q8_0`,
+/// repacked into `q8g32s@rows32` / `q8g32s@mma16` / `q8g32s@rows16` by the
+/// standard importer).
+pub(crate) fn q8_0_upload_element() -> Element {
+    Element::named("gguf_q8_0").expect("gguf_q8_0 is registered")
+}
+
+/// Whether a 2D `[rows, columns]` or 3D `[experts, rows, columns]` dense
+/// floating-point tensor stored as `source` admits `gguf_q8_0` draft
+/// requantization.
+pub(crate) fn admits_draft_q8_0(source: Element, shape: &[u64]) -> bool {
+    if !(shape.len() == 2 || shape.len() == 3) || shape.contains(&0) {
+        return false;
+    }
+    let columns = *shape.last().expect("2D/3D shape");
+    if !columns.is_multiple_of(Q8_0_GROUP) {
+        return false;
+    }
+    source.dtype().is_some()
+}
+
+/// Whether a dense draft projection stored as `source` with `shape` benefits
+/// from `gguf_q8_0` import requantization (dense floating-point source,
+/// 32-aligned columns, and strictly larger than `gguf_q8_0` storage).
+pub(crate) fn benefits_from_draft_q8_0(source: Element, shape: &[u64]) -> bool {
+    if !admits_draft_q8_0(source, shape) {
+        return false;
+    }
+    let Ok(source_bytes) = source.canonical_byte_len(shape) else {
+        return false;
+    };
+    let Ok(q8_bytes) = q8_0_upload_element().canonical_byte_len(shape) else {
+        return false;
+    };
+    source_bytes > q8_bytes
 }
 
 /// Whether a 2D `[rows, columns]` or 3D `[experts, rows, columns]` tensor
@@ -138,6 +181,19 @@ pub(crate) fn quantize_q4_0(source: Element, shape: &[u64], bytes: &[u8]) -> Res
         ));
     }
     quantize_rows(source, shape, bytes, Q4_0_GROUP as usize, Q4_0_BLOCK_BYTES, quantize_row_q4_0)
+}
+
+/// Quantize a 2D `[rows, columns]` or 3D `[experts, rows, columns]` dense
+/// floating-point tensor stored as `source` into `gguf_q8_0` bytes,
+/// parallelized across rows.
+pub(crate) fn quantize_q8_0(source: Element, shape: &[u64], bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if !admits_draft_q8_0(source, shape) {
+        return Err(format!(
+            "draft q8_0 quantization does not admit {} of shape {shape:?}",
+            source.name()
+        ));
+    }
+    quantize_rows(source, shape, bytes, Q8_0_GROUP as usize, Q8_0_BLOCK_BYTES, quantize_row_q8_0)
 }
 
 fn quantize_rows(
@@ -234,6 +290,42 @@ fn quantize_rows(
     })?;
 
     Ok(out)
+}
+
+/// Quantize one row of F32 values (multiple of 32) into `gguf_q8_0` blocks.
+fn quantize_row_q8_0(row: &[f32], out: &mut [u8]) {
+    for (block_vals, block_out) in row
+        .chunks_exact(Q8_0_GROUP as usize)
+        .zip(out.chunks_exact_mut(Q8_0_BLOCK_BYTES))
+    {
+        let vals: &[f32; 32] = block_vals.try_into().expect("32 values");
+        let dst: &mut [u8; 34] = block_out.try_into().expect("34 bytes");
+        quantize_block_q8_0(vals, dst);
+    }
+}
+
+/// Quantize 32 F32 values into one `gguf_q8_0` block (`d (f16) | qs[32]`,
+/// value `p` = `q * d` with signed 8-bit `q in [-127, 127]`).
+fn quantize_block_q8_0(values: &[f32; 32], out: &mut [u8; 34]) {
+    let mut amax = 0.0f32;
+    for &v in values {
+        let a = v.abs();
+        if a > amax {
+            amax = a;
+        }
+    }
+    if amax == 0.0 || !amax.is_finite() {
+        *out = [0u8; 34];
+        return;
+    }
+    let d = amax / 127.0;
+    let d_bits = seismic::f16_bits(d);
+    let d_f16 = seismic::exact_f64(DType::F16, u32::from(d_bits)) as f32;
+    let inv = if d_f16 != 0.0 { 1.0 / d_f16 } else { 0.0 };
+    out[0..2].copy_from_slice(&d_bits.to_le_bytes());
+    for (dst, &v) in out[2..34].iter_mut().zip(values.iter()) {
+        *dst = (v * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+    }
 }
 
 /// Quantize one row of F32 values (multiple of 32) into `gguf_q4_0` blocks.
@@ -609,5 +701,50 @@ mod tests {
             let cos = dot / (na * nb);
             assert!(cos > 0.995, "row {r} q4_0 cosine similarity too low: {cos}");
         }
+    }
+
+    /// `quantize_q8_0` produces valid `gguf_q8_0` blocks on 2D dense weights
+    /// with >0.9999 cosine similarity and bounded elementwise error against F32.
+    #[test]
+    fn quantize_q8_0_round_trip_accuracy() {
+        let (rows, cols) = (8usize, 128usize);
+        let shape = [rows as u64, cols as u64];
+        let mut state = 0xcafe_babeu32;
+        let orig: Vec<f32> = (0..rows * cols)
+            .map(|_| {
+                let u = (next_u32(&mut state) as f32) / (u32::MAX as f32);
+                (u - 0.5) * 2.0
+            })
+            .collect();
+        let src_bytes: Vec<u8> = orig.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let q8_bytes = quantize_q8_0(Element::f32(), &shape, &src_bytes).unwrap();
+        assert_eq!(q8_bytes.len(), rows * (cols / 32) * Q8_0_BLOCK_BYTES);
+        let decoded_bytes =
+            crate::import_transforms::dequantize(q8_0_upload_element(), &shape, &q8_bytes)
+                .unwrap();
+        let decoded: Vec<f32> = decoded_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for r in 0..rows {
+            let a = &orig[r * cols..(r + 1) * cols];
+            let b = &decoded[r * cols..(r + 1) * cols];
+            let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+            let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let cos = dot / (na * nb);
+            assert!(cos > 0.9999, "row {r} q8_0 cosine similarity too low: {cos}");
+            let max_err = a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 0.01, "row {r} q8_0 max error too high: {max_err}");
+        }
+        assert!(benefits_from_draft_q8_0(Element::bf16(), &shape));
+        assert!(benefits_from_draft_q8_0(Element::f16(), &shape));
+        assert!(benefits_from_draft_q8_0(Element::f32(), &shape));
+        assert!(!benefits_from_draft_q8_0(q8_0_upload_element(), &shape));
+        assert!(!benefits_from_draft_q8_0(Element::bf16(), &[8, 30]));
     }
 }

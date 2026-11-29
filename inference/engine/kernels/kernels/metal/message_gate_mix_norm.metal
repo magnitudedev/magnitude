@@ -32,6 +32,57 @@ kernel void message_gate_mix_norm(
     const element::Out<activation::Act> result(result_cells);
     const ulong out_base = ulong(row) * SEISMIC_RESULT_0_STRIDE_0;
 
+    const bool fast_vec = (SEISMIC_DEST_STRIDE_1 == 1ul)
+        && (SEISMIC_MSG_STRIDE_1 == 1ul)
+        && (SEISMIC_GAIN_STRIDE_1 == 1ul)
+        && (SEISMIC_FORGET_STRIDE_1 == 1ul)
+        && (SEISMIC_NORM_STRIDE_0 == 1ul)
+        && (SEISMIC_RESULT_0_STRIDE_1 == 1ul)
+        && ((H & 3ul) == 0ul)
+        && (H <= 4096ul)
+        && ((SEISMIC_DEST_STRIDE_0 & 3ul) == 0ul)
+        && ((SEISMIC_MSG_STRIDE_0 & 3ul) == 0ul)
+        && ((SEISMIC_GAIN_STRIDE_0 & 3ul) == 0ul)
+        && ((SEISMIC_FORGET_STRIDE_0 & 3ul) == 0ul);
+
+    if (fast_vec) {
+        const ulong vecs = H >> 2;
+        device const float4 *dr4 = reinterpret_cast<device const float4 *>(dr);
+        device const float4 *mr4 = reinterpret_cast<device const float4 *>(mr);
+        device const float4 *gr4 = reinterpret_cast<device const float4 *>(gr);
+        device const float4 *fr4 = reinterpret_cast<device const float4 *>(fr);
+        float4 y_reg[4];
+        int n_chunks = 0;
+        float sq = 0.0f;
+        for (int c = 0; c < 4; ++c) {
+            const ulong v_idx = ulong(thread_index) + ulong(c) * 256ul;
+            if (v_idx < vecs) {
+                const float4 d = dr4[v_idx];
+                const float4 m = mr4[v_idx];
+                const float4 g = gr4[v_idx];
+                const float4 f = fr4[v_idx];
+                const float4 tf = 2.0f / (1.0f + metal::exp(-2.0f * f)) - 1.0f;
+                const float4 tg = 2.0f / (1.0f + metal::exp(-2.0f * g)) - 1.0f;
+                const float4 y = (1.0f - tf) * d + tg * m;
+                y_reg[c] = y;
+                sq = metal::fma(y.x, y.x, sq);
+                sq = metal::fma(y.y, y.y, sq);
+                sq = metal::fma(y.z, y.z, sq);
+                sq = metal::fma(y.w, y.w, sq);
+                n_chunks = c + 1;
+            }
+        }
+        const float inv = metal::rsqrt(reduce::group_sum<8>(sq, partials, sg, lane) / float(H) + eps);
+        device const typename Norm::storage *norm_s =
+            reinterpret_cast<device const typename Norm::storage *>(norm);
+        for (int c = 0; c < n_chunks; ++c) {
+            const ulong off = (ulong(thread_index) + ulong(c) * 256ul) << 2;
+            const float4 nv = Norm::load4(norm_s + off);
+            result.put4(out_base + off, (y_reg[c] * inv) * nv);
+        }
+        return;
+    }
+
     constexpr ulong CACHE = 32ul;
     const bool can_cache = H <= CACHE * 256ul;
     float cached[CACHE];

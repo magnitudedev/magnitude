@@ -1597,10 +1597,12 @@ impl StateResourcePlan {
     }
 
     /// The bytes of a load's request slot (`CommittedKind::RequestSlot`):
-    /// one request's opening reservation, of a request about to write no rows
-    /// (`RequestRows::opening(0)`), by the page rule its reservations are
+    /// one request's opening reservation, of a request about to write its first
+    /// row (`RequestRows::opening(1)`), by the page rule its reservations are
     /// sized by (`LoadShape::state_bytes`); at least the state stores' first
-    /// slabs, which construction backs as granules within it.
+    /// slabs, rounded up to whole pool blocks (`slab_charge` /
+    /// `recurrent_slab_charge`) so startup claims reserve the exact physical
+    /// blocks `back_reservation` allocates during warm-up and first open.
     pub fn request_slot_bytes_for(
         target_state: &StateStorePlan,
         head_state: Option<&StateStorePlan>,
@@ -1624,10 +1626,18 @@ impl StateResourcePlan {
         .opening(1);
         let opening_history = crate::memory::ledger::LoadShape::of_states(target_state, head_state)
             .state_bytes(opening_rows);
-        opening_history
-            .max(initial_history)
-            .checked_add(initial_banks)
-            .ok_or_else(|| "request slot byte charge overflows".to_owned())
+        let history_slabs = opening_history.max(initial_history);
+        if target_state.recurrent_granule.is_some() {
+            target_state
+                .slab_charge(history_slabs)?
+                .checked_add(target_state.recurrent_slab_charge(initial_banks)?)
+                .ok_or_else(|| "request slot byte charge overflows".to_owned())
+        } else {
+            history_slabs
+                .checked_add(initial_banks)
+                .ok_or_else(|| "request slot byte charge overflows".to_owned())
+                .and_then(|slabs| target_state.slab_charge(slabs))
+        }
     }
 
     pub fn target_state(&self) -> &StateStorePlan {
@@ -1945,19 +1955,7 @@ impl ResourcePlanner {
             limits,
             method,
         )?;
-        let startup_bank_slabs = target_state.startup_bank_slab_bytes()?;
-        let startup_history_slabs = request_slot_bytes
-            .checked_sub(startup_bank_slabs)
-            .ok_or("request slot bytes below startup bank slabs")?;
-        let startup_total_slabs = if target_state.recurrent_granule.is_some() {
-            target_state
-                .slab_charge(startup_history_slabs)?
-                .checked_add(target_state.recurrent_slab_charge(startup_bank_slabs)?)
-                .ok_or("startup state slab charge overflows")?
-        } else {
-            target_state.slab_charge(request_slot_bytes)?
-        };
-        let history = startup_total_slabs
+        let history = request_slot_bytes
             .checked_add(tables)
             .and_then(|committed| committed.checked_add(target_state.absent_bytes()))
             .and_then(|committed| committed.checked_sub(planned_recurrent))
@@ -2860,6 +2858,103 @@ mod slab_plan_tests {
                 planned.request_slot_bytes >= warmup_bytes,
                 "{label}: request_slot_bytes ({}) must cover 1-row warm-up reservation ({warmup_bytes} for {warmup_rows} rows)",
                 planned.request_slot_bytes,
+            );
+        }
+    }
+
+    #[test]
+    fn request_slot_reserves_whole_pool_blocks_for_cuda_warmup() {
+        // Reproduce a 2 MiB CUDA allocation granularity where the state pool's
+        // physical block (`block.held`) spans multiple granules (e.g. 40 MiB on
+        // RTX 3090). `request_slot_bytes` must round up to whole pool blocks so
+        // startup claims match `startup_state_bytes` and never leave a
+        // block-rounding shortfall during the 1-row warm-up forward.
+        let target_history = vec![HistoryDomainLayout::Token {
+            components: (0..48)
+                .map(|layer| {
+                    ComponentDescriptor::new(
+                        LayerRef::Target(layer),
+                        KvCodec::Dense.spec(DType::BF16, 4, 128),
+                        1,
+                    )
+                    .unwrap()
+                })
+                .collect(),
+        }];
+        let limits = ResourceLimits {
+            max_launch_rows: 512,
+            max_launch_slots: 64,
+            max_selected_rows: 16,
+            max_drafting_slots: 16,
+            exported_logits_rows: 0,
+            max_images_per_request: 1,
+            max_image_cells: 0,
+            lookahead: true,
+            chain_capacity: NonZeroUsize::MIN,
+            conversations: NonZeroUsize::MIN,
+        };
+        let capacity = ResourceCapacity {
+            domain_bytes: 24 << 30,
+            tensor_operations: TensorOperations::Absent,
+            allocations: seismic::NativeAllocations {
+                least: 0,
+                granularity: 2 << 20,
+            },
+        };
+        for (label, recurrent) in [
+            ("pure_cuda", Vec::new()),
+            (
+                "hybrid_cuda",
+                vec![ComponentSpec { shape: vec![4 * 1024 * 1024], dtype: DType::F32 }],
+            ),
+        ] {
+            let planned = ResourcePlanner::plan_state_from_layout(
+                target_history.clone(),
+                recurrent,
+                Vec::new(),
+                4864,
+                PlannedMethod::Plain,
+                limits,
+                capacity,
+                None,
+            )
+            .unwrap();
+            let ts = &planned.target_state;
+            let startup = startup_state_bytes(planned.history_bytes, planned.recurrent_banks_bytes).unwrap();
+            let tables = ts.table_bytes().unwrap();
+            assert_eq!(
+                planned.request_slot_bytes + tables + ts.absent_bytes(),
+                startup,
+                "{label}: request_slot_bytes ({}) + tables ({tables}) + absent ({}) must equal startup_state_bytes ({startup})",
+                planned.request_slot_bytes,
+                ts.absent_bytes(),
+            );
+            let shape = crate::memory::ledger::LoadShape::of_states(ts, planned.head_state.as_ref());
+            let warmup_rows = crate::memory::ledger::RequestRows::from_plan_parts(
+                ts.context_rows,
+                limits.max_launch_rows,
+                PlannedMethod::Plain,
+            )
+            .opening(1);
+            let unrounded_history = shape
+                .state_bytes(warmup_rows)
+                .max(ts.startup_history_slab_bytes().unwrap());
+            let initial_banks = ts.startup_bank_slab_bytes().unwrap();
+            let expected_slot = if ts.recurrent_granule.is_some() {
+                ts.slab_charge(unrounded_history).unwrap()
+                    + ts.recurrent_slab_charge(initial_banks).unwrap()
+            } else {
+                ts.slab_charge(unrounded_history + initial_banks).unwrap()
+            };
+            assert_eq!(
+                planned.request_slot_bytes, expected_slot,
+                "{label}: request_slot_bytes must charge whole pool blocks"
+            );
+            assert!(
+                planned.request_slot_bytes >= unrounded_history + initial_banks,
+                "{label}: request_slot_bytes ({}) must cover unrounded warm-up slabs ({})",
+                planned.request_slot_bytes,
+                unrounded_history + initial_banks,
             );
         }
     }

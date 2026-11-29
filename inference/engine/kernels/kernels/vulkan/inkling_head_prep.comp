@@ -1,0 +1,142 @@
+// inkling_head_prep: fused Q head_l2_clip, K head_l2_clip (tau=1),
+// V unweighted per-head RMSNorm, and optional R head_l2_clip.
+// One 64-thread workgroup per (head_slot, row) across HQ + HK + HV + HR.
+#define KERNEL_A SEISMIC_ELEMENT_A
+#include "lib/core/activation.glsl"
+#include "lib/core/reduce.glsl"
+
+#define HEAD_PREP_IN ACTIVATION_A
+
+void inkling_head_prep() {
+    const uint64_t gid = uint64_t(gl_WorkGroupID.x);
+    const uint64_t HQ = SEISMIC_DIM_HQ;
+    const uint64_t HK = SEISMIC_DIM_HK;
+    const uint64_t HV = SEISMIC_DIM_HV;
+    const uint thread = SEISMIC_THREAD;
+
+    const bool is_q = gid < HQ;
+    const bool is_k = !is_q && gid < HQ + HK;
+    const bool is_v = !is_q && !is_k && gid < HQ + HK + HV;
+
+    const uint64_t head = is_q ? gid : (is_k ? gid - HQ : (is_v ? gid - HQ - HK : gid - HQ - HK - HV));
+    const uint64_t dim = (is_q || is_k || is_v) ? SEISMIC_DIM_W : SEISMIC_DIM_DR;
+
+    uint64_t in_ptr;
+    uint64_t in_s0, in_s1, in_s2;
+    Out out_buf;
+    uint64_t out_s0, out_s1, out_s2;
+    uint64_t scale_ptr = 0ul;
+    uint64_t scale_base = 0ul;
+    uint64_t scale_s1 = 0ul;
+    bool has_scale = false;
+    float threshold = 0.0;
+    float eps = 0.0;
+    bool use_tau = false;
+
+    const float log_floor = element_word_f32(SEISMIC_PARAM_LOG_FLOOR);
+    const float log_alpha = element_word_f32(SEISMIC_PARAM_LOG_ALPHA);
+
+    if (is_q) {
+        in_ptr = SEISMIC_PTR(SEISMIC_BUFFER_Q);
+        in_s0 = SEISMIC_Q_STRIDE_0;
+        in_s1 = SEISMIC_Q_STRIDE_1;
+        in_s2 = SEISMIC_Q_STRIDE_2;
+        out_buf = SEISMIC_RESULT_0_OUT;
+        out_s0 = SEISMIC_RESULT_0_STRIDE_0;
+        out_s1 = SEISMIC_RESULT_0_STRIDE_1;
+        out_s2 = SEISMIC_RESULT_0_STRIDE_2;
+        has_scale = SEISMIC_DIM_SQ > 0ul;
+        scale_ptr = SEISMIC_PTR(SEISMIC_BUFFER_Q_SCALE);
+        scale_base = (SEISMIC_DIM_SQ > 1ul ? head : 0ul) * SEISMIC_Q_SCALE_STRIDE_0;
+        scale_s1 = SEISMIC_Q_SCALE_STRIDE_1;
+        threshold = element_word_f32(SEISMIC_PARAM_Q_THRESHOLD);
+        eps = element_word_f32(SEISMIC_PARAM_Q_EPSILON);
+        use_tau = log_alpha != 0.0;
+    } else if (is_k) {
+        in_ptr = SEISMIC_PTR(SEISMIC_BUFFER_K);
+        in_s0 = SEISMIC_K_STRIDE_0;
+        in_s1 = SEISMIC_K_STRIDE_1;
+        in_s2 = SEISMIC_K_STRIDE_2;
+        out_buf = SEISMIC_RESULT_1_OUT;
+        out_s0 = SEISMIC_RESULT_1_STRIDE_0;
+        out_s1 = SEISMIC_RESULT_1_STRIDE_1;
+        out_s2 = SEISMIC_RESULT_1_STRIDE_2;
+        has_scale = SEISMIC_DIM_SK > 0ul;
+        scale_ptr = SEISMIC_PTR(SEISMIC_BUFFER_K_SCALE);
+        scale_base = (SEISMIC_DIM_SK > 1ul ? head : 0ul) * SEISMIC_K_SCALE_STRIDE_0;
+        scale_s1 = SEISMIC_K_SCALE_STRIDE_1;
+        threshold = element_word_f32(SEISMIC_PARAM_K_THRESHOLD);
+        eps = element_word_f32(SEISMIC_PARAM_K_EPSILON);
+    } else if (is_v) {
+        in_ptr = SEISMIC_PTR(SEISMIC_BUFFER_V);
+        in_s0 = SEISMIC_V_STRIDE_0;
+        in_s1 = SEISMIC_V_STRIDE_1;
+        in_s2 = SEISMIC_V_STRIDE_2;
+        out_buf = SEISMIC_RESULT_2_OUT;
+        out_s0 = SEISMIC_RESULT_2_STRIDE_0;
+        out_s1 = SEISMIC_RESULT_2_STRIDE_1;
+        out_s2 = SEISMIC_RESULT_2_STRIDE_2;
+        eps = element_word_f32(SEISMIC_PARAM_V_EPSILON);
+    } else {
+        in_ptr = SEISMIC_PTR(SEISMIC_BUFFER_R);
+        in_s0 = SEISMIC_R_STRIDE_0;
+        in_s1 = SEISMIC_R_STRIDE_1;
+        in_s2 = SEISMIC_R_STRIDE_2;
+        out_buf = SEISMIC_RESULT_3_OUT;
+        out_s0 = SEISMIC_RESULT_3_STRIDE_0;
+        out_s1 = SEISMIC_RESULT_3_STRIDE_1;
+        out_s2 = SEISMIC_RESULT_3_STRIDE_2;
+        has_scale = SEISMIC_DIM_SR > 0ul;
+        scale_ptr = SEISMIC_PTR(SEISMIC_BUFFER_R_SCALE);
+        scale_base = (SEISMIC_DIM_SR > 1ul ? head : 0ul) * SEISMIC_R_SCALE_STRIDE_0;
+        scale_s1 = SEISMIC_R_SCALE_STRIDE_1;
+        threshold = element_word_f32(SEISMIC_PARAM_R_THRESHOLD);
+        eps = element_word_f32(SEISMIC_PARAM_R_EPSILON);
+        use_tau = log_alpha != 0.0;
+    }
+
+    const uint64_t coordinates = SEISMIC_PTR(SEISMIC_BUFFER_COORDINATES);
+
+    for (uint64_t row = uint64_t(gl_WorkGroupID.y); row < SEISMIC_DIM_M; row += uint64_t(gl_NumWorkGroups.y)) {
+        const uint64_t in_base = row * in_s0 + head * in_s1;
+        const Out result = out_offset(out_buf, row * out_s0 + head * out_s1);
+
+        if (is_v) {
+            float sq = 0.0;
+            seismic_strided(uint64_t, c, thread, dim, gl_WorkGroupSize.x) {
+                const float val = element_at(HEAD_PREP_IN, in_ptr, in_base + c * in_s2);
+                sq = seismic_fma_rn(val, val, sq);
+            }
+            const float total_sq = reduce_group_sum(sq, 0u);
+            const float inv = inversesqrt(seismic_div_rn(total_sq, float(dim)) + eps);
+            seismic_strided(uint64_t, c, thread, dim, gl_WorkGroupSize.x) {
+                const float val = element_at(HEAD_PREP_IN, in_ptr, in_base + c * in_s2);
+                out_put(result, c * out_s2, val * inv);
+            }
+        } else {
+            float tau = 1.0;
+            if (use_tau) {
+                const float pos = float(element_i32_index(coordinates, row * SEISMIC_COORDINATES_STRIDE_0));
+                const float ratio = seismic_div_rn(pos + 1.0, log_floor);
+                tau = 1.0 + log_alpha * log(max(1.0, ratio));
+            }
+            float sq = 0.0;
+            seismic_strided(uint64_t, c, thread, dim, gl_WorkGroupSize.x) {
+                float val = element_at(HEAD_PREP_IN, in_ptr, in_base + c * in_s2);
+                if (has_scale)
+                    val *= element_f32_at(scale_ptr + (scale_base + c * scale_s1) * 4ul);
+                sq = seismic_fma_rn(val, val, sq);
+            }
+            const float total_sq = reduce_group_sum(sq, 0u);
+            const float clip = min(1.0, seismic_div_rn(threshold, sqrt(total_sq) + eps));
+            const float factor = clip * tau;
+            seismic_strided(uint64_t, c, thread, dim, gl_WorkGroupSize.x) {
+                float val = element_at(HEAD_PREP_IN, in_ptr, in_base + c * in_s2);
+                if (has_scale)
+                    val *= element_f32_at(scale_ptr + (scale_base + c * scale_s1) * 4ul);
+                out_put(result, c * out_s2, val * factor);
+            }
+        }
+        barrier();
+    }
+}

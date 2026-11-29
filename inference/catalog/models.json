@@ -738,7 +738,7 @@
           "license": "apache-2.0"
         }
       ],
-      "speculativeDecoding": { "method": "dspark", "draft": { "type": "file", "repository": "magnitudedev/Inkling-2-Mini-GGUF", "path": "Inkling-2-Mini-DSpark.gguf" } },
+      "speculativeDecoding": { "method": "dflash2", "draft": { "type": "file", "repository": "magnitudedev/Inkling-2-Mini-DFlash2-GGUF", "path": "Inkling-2-Mini-DFlash2-BF16.gguf" } },
       "intelligence": {
         "eci": 145.0,
         "percent": 33,

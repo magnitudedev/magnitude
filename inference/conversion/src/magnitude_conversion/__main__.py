@@ -31,7 +31,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from . import check, deepseek41, glm5next, inkling2, llama, verify
+from . import check, deepseek41, dflash2, glm5next, inkling2, llama, verify
 
 logger = logging.getLogger("magnitude_conversion")
 
@@ -87,11 +87,19 @@ def main() -> None:
     if args.layers is not None and args.split_max_size:
         parser.error("a slice (--layers) is written in one file")
     url = f"https://huggingface.co/{args.source_repo}/tree/{args.source_revision}"
-    model_type = json.loads((args.checkpoint / "config.json").read_text(encoding="utf-8"))["model_type"]
+    cfg = json.loads((args.checkpoint / "config.json").read_text(encoding="utf-8"))
+    architectures = cfg.get("architectures") or []
+    model_type = cfg.get("model_type")
     common = {"source_repo_url": url, "layers": args.layers, "split_max_size": args.split_max_size,
               "shards": args.shards if args.command == "convert" else None}
     with torch.inference_mode():
-        if model_type == "deepseek_v41":
+        if any(arch in dflash2.ARCHITECTURES for arch in architectures):
+            if args.pool is not None:
+                parser.error("--pool is a DeepSeek V4.1 option")
+            if args.upstream_f32:
+                parser.error("--upstream-f32 is a GLM-5.3-Flash option")
+            model = dflash2.build(args.part, args.checkpoint, args.gguf, **common)
+        elif model_type == "deepseek_v41":
             if args.upstream_f32:
                 parser.error("--upstream-f32 is a GLM-5.3-Flash option")
             model = deepseek41.build(args.part, args.checkpoint, args.gguf, pool=args.pool, **common)

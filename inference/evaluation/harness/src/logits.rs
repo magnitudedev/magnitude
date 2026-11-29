@@ -301,12 +301,13 @@ fn score(
         let mut operations = Vec::new();
         let mut advancing = Vec::new();
         if prefilling {
-            let mut budget = PREFILL_ROWS;
+            let prefill_rows = engine.prefill_rows();
+            let mut budget = prefill_rows;
             for walk in walks.iter_mut() {
                 let Some(scored) = walk.next_rows() else {
                     continue;
                 };
-                let rows = (scored.start - walk.sequence.position).min(PREFILL_ROWS);
+                let rows = (scored.start - walk.sequence.position).min(prefill_rows);
                 if rows == 0 || rows > budget || !engine.domain.claims(walk.sequence.request) {
                     continue;
                 }

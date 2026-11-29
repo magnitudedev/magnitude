@@ -408,10 +408,16 @@ pub struct DraftProgramPlan {
     blocks: Vec<DraftBlockBinding>,
     /// The block's token table: the draft's own or the target's.
     embedding: EmbeddingBinding,
+    /// Target weighted entry RMSNorm element (`EntryNorm::Rms`) when the draft
+    /// shares the target's embedding table.
+    entry_norm: Option<Element>,
     output_norm: Element,
     /// The owned or target-shared vocabulary projection.
     projection: ReadoutHead,
     projection_scope: WeightScope,
+    /// Narrow coarse vocabulary projection (`Draft, DraftOutput`) when
+    /// shortlist drafting is planned for this separate draft.
+    shortlist: Option<Element>,
     markov: Option<MarkovBinding>,
     convolutions: Option<ConvolutionBinding>,
     selector: Option<SelectorBinding>,
@@ -463,6 +469,10 @@ impl DraftProgramPlan {
         self.embedding
     }
 
+    pub fn entry_norm(&self) -> Option<Element> {
+        self.entry_norm
+    }
+
     pub fn output_norm(&self) -> Element {
         self.output_norm
     }
@@ -473,6 +483,10 @@ impl DraftProgramPlan {
 
     pub fn projection_scope(&self) -> WeightScope {
         self.projection_scope
+    }
+
+    pub fn shortlist(&self) -> Option<Element> {
+        self.shortlist
     }
 
     pub fn markov(&self) -> Option<MarkovBinding> {
@@ -1029,6 +1043,7 @@ pub(super) fn derive_program_plan(
             (Some(draft), _) => Some(DrafterProgramPlan::Draft(draft_program_plan(
                 draft,
                 decoder.hidden,
+                entry_norm,
                 target,
                 weights,
                 active_element,
@@ -1273,6 +1288,7 @@ fn shared_head_program_plan(
 fn draft_program_plan(
     draft: &DraftDefinition,
     hidden: u64,
+    target_entry_norm: Option<Element>,
     target: &[WeightPlan],
     weights: &[WeightPlan],
     activation: Element,
@@ -1368,6 +1384,10 @@ fn draft_program_plan(
             },
             activation,
         },
+        entry_norm: match &draft.embedding {
+            DraftEmbedding::Target => target_entry_norm,
+            DraftEmbedding::Own(_) => None,
+        },
         output_norm: lookup(weights, WeightScope::Draft, WeightKind::OutputNorm)?,
         // The draft's head entry binds the projection's scale port as the
         // target readout does; the target's projection is read as it is
@@ -1382,6 +1402,16 @@ fn draft_program_plan(
         } else {
             WeightScope::Target
         },
+        shortlist: weights
+            .iter()
+            .find(|weight| {
+                weight.role
+                    == WeightRole {
+                        scope: WeightScope::Draft,
+                        kind: WeightKind::DraftOutput,
+                    }
+            })
+            .map(|weight| weight.resident),
         markov: match &draft.method {
             DraftMethod::DSpark { markov, .. } => {
                 let (projection_kind, projection) = match markov {

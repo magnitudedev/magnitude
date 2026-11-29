@@ -10,7 +10,7 @@ mod vision;
 
 pub use classes::{
     power_of_two_class, power_of_two_classes, row_class, row_classes, slot_class, slot_classes,
-    ClassError, ClassLimits, LaunchClass, MAX_CLASS_ROWS, PREFILL_ROW_QUANTUM, SMALL_CLASS_ROWS,
+    ClassError, ClassLimits, LaunchClass, MAX_CLASS_ROWS, PREFILL_QUANTUM_LIMIT, PREFILL_ROW_QUANTUM, SMALL_CLASS_ROWS,
 };
 pub use demand::Demand;
 pub use head::{BlockSlot, FrontContinuation, FrontSlot, HeadPasses, HeadSlot, ValidatedHeadBatch};

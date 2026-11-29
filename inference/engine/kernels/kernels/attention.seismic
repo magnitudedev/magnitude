@@ -973,7 +973,7 @@ fn attention_prefill[M, T, KV, G, P, S, I, U, F, NQ, N, NV, R, B, BR, SK, RA, RT
 native attention_prefill for metal from "metal/attention_prefill.metal":
     static (KV, G, P, S, I, U, F, NQ, N, NV, B, SK, RA, RT, RO, VK, KR, AB, KS)
     params (arithmetic QT in [16, 8, 32] default 16, arithmetic HEADS in [16, 8, 4, 2, 1] default greatest where (KS > 0 and HEADS >= min(G, 16) and HEADS / 2 < min(G, 16)) or (KS == 0 and (HEADS <= G or HEADS / 2 < G) and (HEADS >= G or G % HEADS == 0) and (QT * min(HEADS, G) * 4 <= device.max_group_threads / 2 or HEADS == 1)), arithmetic SPLIT_GROUPS in [256, 128, 512, 1] default least where SPLIT_GROUPS / 4 >= device.units or SPLIT_GROUPS == 512,
-        arithmetic form DIRECT in [0, 1] default 0, arithmetic KEYS in [8, 16, 32] default 8)
+        arithmetic form DIRECT in [0, 1] default greatest where DIRECT == 0 or (device.tensor_ops == 1 and KS == 0 and B == 0 and QT >= 16 and (32 - 16 * min(1, (2 * P + S) / 257)) * (2 * P + S + 8) * 2 + 65 * 16 + 65 * 48 + 16 <= device.shared_bytes_per_group) reference 0, arithmetic KEYS in [8, 16, 32] default 8)
     where KR <= 1 and (KS > 0 or KEYS == 8) and (KS == 0 or (B == 0 and DIRECT == 0 and QT == 16 and HEADS >= min(G, 16) and HEADS / 2 < min(G, 16) and SPLIT_GROUPS == 256 and ceil_div(G, 8) * max(1, (2 * P + S) / 128) * device.subgroup_width <= device.max_group_threads and (2 * P + S) % max(1, (2 * P + S) / 128) == 0 and ((2 * P + S) / max(1, (2 * P + S) / 128)) % 32 == 0 and 4 * KEYS * ((2 * P + S) + 8) + min(1, max(1, (2 * P + S) / 128) - 1) * max(1, (2 * P + S) / 128) * ceil_div(G, 8) * 8 * KEYS * 4 <= device.shared_bytes_per_group)) and NQ <= 1 and RA <= 1 and RT <= 1 and (RA == 0 or (2 * P + S) % 64 == 0 or 2 * P + S == 32) and RO <= 1 and (RO == 0 or (P > 0 and I == 0 and U == 0)) and VK <= 1 and SK <= 1 and (B == 0 or DIRECT == 0) and (DIRECT == 0 or QT >= 16) and (HEADS <= G or HEADS / 2 < G) and QT * min(HEADS, G) * (4 - 2 * DIRECT) <= device.max_group_threads and (I == 0 or I == 2 * P + S) and (U == 0 or U == 1 or U == 2 * P + S) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and (2 * P + S) % 32 == 0 and P % ((2 * P + S) / 32) == 0 and (2 * P + S <= 256 or (2 * P + S) % 256 == 0) and (32 - 16 * min(1, (2 * P + S) / 257)) * (2 * P + S + 8) * 2 + 65 * 16 + DIRECT * (65 * 48 + 16) <= device.shared_bytes_per_group
     scratch queries bytes (ceil_div(M, QT) * QT * KV * G * (2 * P + S) * 2) when KS == 0
     scratch keys bytes ((M + 32 * DIRECT) * KV * (2 * P + S) * 2) when KS == 0
@@ -1815,7 +1815,7 @@ native attention_decode_k8v4 for cpu from "cpu/attention_decode_k8v4.rs":
 native attention_prefill_k8v4 for metal from "metal/attention_prefill_k8v4.metal":
     static (KV, G, P, S, I, U, F, NQ, N, NV, B, L, KC, KP, VC, VP, SK, RA, RT, RO, VK)
     params (arithmetic QT in [16, 8, 32] default 16, arithmetic HEADS in [16, 8, 4, 2, 1] default greatest where (HEADS <= G or HEADS / 2 < G) and (HEADS >= G or G % HEADS == 0) and (QT * min(HEADS, G) * 4 <= device.max_group_threads / 2 or HEADS == 1), arithmetic SPLIT_GROUPS in [256, 128, 512, 1] default least where SPLIT_GROUPS / 4 >= device.units or SPLIT_GROUPS == 512,
-        arithmetic form DIRECT in [0, 1] default 0, arithmetic form COISSUE in [0, 1] default 0)
+        arithmetic form DIRECT in [0, 1] default greatest where DIRECT == 0 or (device.tensor_ops == 1 and B == 0 and L == 1 and KV * ceil_div(G, 16) <= 8 and QT >= 16) reference 0, arithmetic form COISSUE in [0, 1] default 0)
     let SPLIT = max(1, ceil_div(SPLIT_GROUPS, ceil_div(M, QT) * KV * ceil_div(G, HEADS)))
     # Larger row grids keep the per-row reserve of the 512-row grid;
     # the fold state and one decoded history round must still fit.
@@ -2043,29 +2043,37 @@ native head_l2_clip for cpu from "cpu/head_l2_clip.rs":
         threads_per_threadgroup (1, 1, 1)
         shared_bytes (W * 4)
 
-const REL_BIAS_PARTS = 16
+const REL_BIAS_PARTS = 32
 const REL_BIAS_MAX_WIDTH = 256
 
-# Attention with in-kernel relative-position bias (`rel_bias [M, KV * G, EXT]`),
-# LSE-fused static (`SK = 1`) or dynamic per-token (`SK = M`) attention sinks,
-# and optional output gate (`gate [M, KV * G, U]`, U in {0, 1, W}).
+# Attention with in-kernel relative-position bias, LSE-fused static (`SK = 1`)
+# or dynamic per-token (`SK = M`) attention sinks, and optional output gate
+# (`gate [M, KV * G, U]`, U in {0, 1, W}).
 #
-# For query row `row` with `total_keys` keys across its `visible` and `fresh`
-# spans, key at ordinal `o` has causal distance `d = (total_keys - 1) - o`;
-# when `EXT > 0` and `0 <= d < EXT`, `rel_bias[row, head, d]` is added directly
-# to `dot * scale` in registers without materializing an `[H, N_kv]` bias table.
+# Relative-position bias supports two mutually exclusive modes:
+# - On-the-fly low-rank projection (`DR > 0, RE > 0, EXT == 0`):
+#   `rel_query [M, KV * G, DR] A` dotted with `rel_proj [RE, DR] A` at causal
+#   distance `d = (total_keys - 1) - o` when `0 <= d < RE`, avoiding the
+#   `[M, KV * G, RE]` F32 bias materialization.
+# - Precomputed bias table (`EXT > 0, DR == 0, RE == 0`):
+#   `rel_bias [M, KV * G, EXT] f32` indexed directly at `d` when `0 <= d < EXT`.
+# When `EXT == 0` and `DR == 0`, no relative-position bias is added.
+#
 # When `SK > 0`, `sinks[row % SK, head]` is folded into the softmax denominator
 # in the epilogue (`out *= sigmoid(lse - sink)`), followed by the output gate.
-fn attention_rel_bias[M, T, KV, G, W, EXT, U, SK, R](
+fn attention_rel_bias[M, T, KV, G, W, EXT, DR, RE, U, SK, R](
     query: &tensor[M, KV * G, W] A, gate: &tensor[M, KV * G, U] A,
     key: &tensor[M, KV, W] A, value: &tensor[M, KV, W] A,
-    rel_bias: &tensor[M, KV * G, EXT] f32, sinks: &tensor[SK, KV * G] f32,
+    rel_bias: &tensor[M, KV * G, EXT] f32,
+    rel_query: &tensor[M, KV * G, DR] A,
+    rel_proj: &tensor[RE, DR] A,
+    sinks: &tensor[SK, KV * G] f32,
     visible: &tensor[M, R, 2] i32, fresh: &tensor[M, 2] i32,
     destinations: &tensor[M] i32,
     history_key: &slab mut tensor[T, KV, W] A,
     history_value: &slab mut tensor[T, KV, W] A,
     scale: f32, gate_function: i32, slab_rows: u32) -> tensor[M, KV * G, W] A
-    where W <= REL_BIAS_MAX_WIDTH and EXT >= 0 and U >= 0 and (U == 0 or U == 1 or U == W) and SK >= 0 and (SK == 0 or SK == 1 or SK == M):
+    where W <= REL_BIAS_MAX_WIDTH and EXT >= 0 and DR >= 0 and RE >= 0 and (DR == 0 or (RE > 0 and EXT == 0)) and U >= 0 and (U == 0 or U == 1 or U == W) and SK >= 0 and (SK == 0 or SK == 1 or SK == M):
     let mut result = tensor[M, KV * G, W] A
     for row in 0..M:
         let mut total_keys = 0
@@ -2097,8 +2105,15 @@ fn attention_rel_bias[M, T, KV, G, W, EXT, U, SK, R](
                                 dot = fma(f32(query[row, q_head, c]), f32(history_key[token, kv_head, c]), dot)
                             let mut score = dot * scale
                             let d = (total_keys - 1) - ordinal
-                            if EXT > 0 and d >= 0 and d < EXT:
-                                score = score + rel_bias[row, q_head, d]
+                            if DR > 0:
+                                if d >= 0 and d < RE:
+                                    let mut rb = f32(0.0)
+                                    for k in 0..DR:
+                                        rb = fma(f32(rel_query[row, q_head, k]), f32(rel_proj[d, k]), rb)
+                                    score = score + rb
+                            else:
+                                if EXT > 0 and d >= 0 and d < EXT:
+                                    score = score + rel_bias[row, q_head, d]
                             let next = max(maximum, score)
                             let p = exp(score - next)
                             let carry = exp(maximum - next)
@@ -2115,8 +2130,15 @@ fn attention_rel_bias[M, T, KV, G, W, EXT, U, SK, R](
                                 dot = fma(f32(query[row, q_head, c]), f32(key[token, kv_head, c]), dot)
                             let mut score = dot * scale
                             let d = (total_keys - 1) - ordinal
-                            if EXT > 0 and d >= 0 and d < EXT:
-                                score = score + rel_bias[row, q_head, d]
+                            if DR > 0:
+                                if d >= 0 and d < RE:
+                                    let mut rb = f32(0.0)
+                                    for k in 0..DR:
+                                        rb = fma(f32(rel_query[row, q_head, k]), f32(rel_proj[d, k]), rb)
+                                    score = score + rb
+                            else:
+                                if EXT > 0 and d >= 0 and d < EXT:
+                                    score = score + rel_bias[row, q_head, d]
                             let next = max(maximum, score)
                             let p = exp(score - next)
                             let carry = exp(maximum - next)
@@ -2145,28 +2167,36 @@ fn attention_rel_bias[M, T, KV, G, W, EXT, U, SK, R](
 native attention_rel_bias for metal from "metal/attention_rel_bias.metal":
     scratch partials bytes (M * KV * G * REL_BIAS_PARTS * W * 4) when M <= VERIFY_ROWS
     scratch statistics bytes (M * KV * G * REL_BIAS_PARTS * 8) when M <= VERIFY_ROWS
-    launch attention_rel_bias_partial when M <= VERIFY_ROWS:
-        threadgroups (KV * G, REL_BIAS_PARTS, M)
-        threads_per_threadgroup (32, 1, 1)
+    launch attention_rel_bias_partial when M == 1 or (M <= VERIFY_ROWS and W != 128):
+        threadgroups (KV, REL_BIAS_PARTS, M)
+        threads_per_threadgroup (128, 1, 1)
+        shared_bytes (min(128 * W + 2048, 20480))
+    launch attention_rel_bias_partial_verify when M >= 2 and M <= VERIFY_ROWS and W == 128:
+        threadgroups (KV, REL_BIAS_PARTS, ceil_div(M * G, 32))
+        threads_per_threadgroup (128, 1, 1)
+        shared_bytes (128 * (W + 8))
     launch attention_rel_bias_merge when M <= VERIFY_ROWS:
         threadgroups (KV * G, M, 1)
         threads_per_threadgroup (32, 1, 1)
     launch attention_rel_bias_prefill when M > VERIFY_ROWS:
-        threadgroups (KV * G, M, 1)
-        threads_per_threadgroup (32, 1, 1)
+        threadgroups (KV * G, ceil_div(M, 32), 1)
+        threads_per_threadgroup (128, 1, 1)
+        shared_bytes (min(128 * (W + 8), 32768))
 
 native attention_rel_bias for cuda from "cuda/attention_rel_bias.cu":
     scratch partials bytes (M * KV * G * REL_BIAS_PARTS * W * 4) when M <= VERIFY_ROWS
     scratch statistics bytes (M * KV * G * REL_BIAS_PARTS * 8) when M <= VERIFY_ROWS
     launch attention_rel_bias_partial when M <= VERIFY_ROWS:
-        threadgroups (KV * G, REL_BIAS_PARTS, M)
-        threads_per_threadgroup (32, 1, 1)
+        threadgroups (KV, REL_BIAS_PARTS, M)
+        threads_per_threadgroup (128, 1, 1)
+        shared_bytes (min(128 * W + 2048, 20480))
     launch attention_rel_bias_merge when M <= VERIFY_ROWS:
         threadgroups (KV * G, M, 1)
         threads_per_threadgroup (32, 1, 1)
     launch attention_rel_bias_prefill when M > VERIFY_ROWS:
-        threadgroups (KV * G, min(M, 65535), 1)
-        threads_per_threadgroup (32, 1, 1)
+        threadgroups (KV * G, min(ceil_div(M, 64), 65535), 1)
+        threads_per_threadgroup (128, 1, 1)
+        shared_bytes (min(256 * W, 32768))
 
 native attention_rel_bias for vulkan from "vulkan/attention_rel_bias.comp":
     scratch partials bytes (M * KV * G * REL_BIAS_PARTS * W * 4) when M <= VERIFY_ROWS

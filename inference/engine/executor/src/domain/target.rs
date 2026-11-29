@@ -865,6 +865,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         &mut self,
         flight: TargetWork<F>,
     ) -> Result<Vec<PendingOperationOutcome>, DomainError> {
+        let cold_prep = self.family.target_cold_prep(&flight.submission);
         let completed = match flight.submission.finish() {
             Ok(completed) => completed,
             Err(error) => {
@@ -943,7 +944,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         let finish_started = Instant::now();
         let physical_duration = finish_started.saturating_duration_since(flight.runnable);
-        let timed = self.timed(flight.epoch);
+        let timed = self.timed(flight.epoch.filter(|_| !cold_prep));
         if std::env::var_os("MAGNITUDE_TRACE_FLIGHTS").is_some() {
             eprintln!(
                 "flight target duration_ms={:.3} requests={:?}",

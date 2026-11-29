@@ -292,7 +292,12 @@ pub(crate) struct AttestedDraft {
     pub blocks: Vec<DraftBlockKernels>,
     pub streams: Option<super::draft::AttestedDraftStreams>,
     pub embedding: NativeKernel<embedding_rows::Entry>,
+    pub entry_norm: Option<NativeKernel<post_norm_residual::Entry>>,
     pub head: ProjectionKernels,
+    /// Output-norm feature extraction and 2-bit shortlist readout kernels when
+    /// shortlist drafting is planned for this separate draft.
+    pub shortlist_features: Option<NativeKernel<readout_features_rows::Entry>>,
+    pub shortlist: Option<super::ShortlistReadoutKernels>,
     /// Token selection over the readout vocabulary.
     pub shape: NativeKernel<shape_rows::Entry>,
     pub sample: NativeKernel<sample_rows::Entry>,
@@ -1445,10 +1450,37 @@ impl AttestedPrograms {
                         .embedding
                         .clone()
                         .ok_or_else(|| missing("embedding_rows", draft_plan.embedding()))?,
+                    entry_norm: draft_plan
+                        .entry_norm()
+                        .map(|nw| {
+                            handles
+                                .entry_norm
+                                .clone()
+                                .ok_or_else(|| missing("post_norm_residual", nw))
+                        })
+                        .transpose()?,
                     head: handles
                         .head
                         .clone()
                         .ok_or_else(|| missing("readout_head_rows", "draft"))?,
+                    shortlist_features: draft_plan
+                        .shortlist()
+                        .map(|weight| {
+                            handles
+                                .shortlist_features
+                                .clone()
+                                .ok_or_else(|| missing("readout_features_rows", weight))
+                        })
+                        .transpose()?,
+                    shortlist: draft_plan
+                        .shortlist()
+                        .map(|weight| {
+                            handles
+                                .shortlist
+                                .clone()
+                                .ok_or_else(|| missing("draft_shortlist_readout", weight))
+                        })
+                        .transpose()?,
                     shape: handles
                         .shape
                         .clone()

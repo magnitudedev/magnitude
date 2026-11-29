@@ -560,16 +560,35 @@ impl CandidateCorrector {
     }
 }
 
+/// When a DFlash2 draft's `logit_softcap` applies relative to its candidate
+/// selector's bilinear correction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SelectorSoftcapMode {
+    /// Softcap readout logits before top-k and before adding the bilinear
+    /// correction (the default when the checkpoint omits the mode).
+    #[default]
+    BeforeCorrection,
+    /// Add the bilinear correction to raw readout logits, then softcap the
+    /// combined candidate score.
+    AfterCorrection,
+}
+
 /// DFlash2's ordered candidate path. Each proposing row keeps its `top_k`
 /// highest vocabulary logits as candidates; row `i` then selects, in order,
 /// the candidate maximizing
-/// `logit + (predecessor[previous_i] ∘ (hidden · h_i)) · successor[candidate]`,
-/// where `h_i` is the row's output-normed hidden row, `previous_0` is the
-/// anchor and `previous_{i+1}` is row `i`'s selection.
+/// `logit + (predecessor[previous_i] ∘ (hidden · h_i)) · successor[candidate]`
+/// (with `logit_softcap` applied either before or after the bilinear
+/// correction per `softcap_mode`), where `h_i` is the row's output-normed
+/// hidden row, `previous_0` is the anchor and `previous_{i+1}` is row `i`'s
+/// selection.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CandidateSelector {
     pub rank: u64,
     pub top_k: u64,
+    /// When `DraftDefinition::logit_softcap` applies relative to the bilinear
+    /// correction.
+    #[serde(default)]
+    pub softcap_mode: SelectorSoftcapMode,
     /// `[rank, hidden]`.
     pub hidden: WeightDescriptor,
     /// `[vocabulary, rank]`.

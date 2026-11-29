@@ -45,7 +45,7 @@ pub use draft::{
     CandidateCorrector, CandidateSelector, CenteredNorm, ConfidenceHead, CorrectorLayer,
     CorrectorSite, CorrectorWeight, DraftContextProjection, DraftDefinition, DraftEmbedding,
     DraftFusion, DraftMask, DraftMethod, DraftVariant, DynamicConvolution, LayerConvolutions,
-    MarkovHead, RnnMarkovHead, TapPoint,
+    MarkovHead, RnnMarkovHead, SelectorSoftcapMode, TapPoint,
 };
 pub use family::{FamilyError, FamilyInputAdapter, MarkerTokens, ModelFamily};
 pub use images::{
@@ -146,15 +146,25 @@ impl WeightDescriptor {
     }
 
     /// Whether the descriptor places a narrow coarse shortlist projection
-    /// (`ImportTransform::Shortlist`), as its sole transform.
+    /// (`ImportTransform::Shortlist`), either as its sole transform or
+    /// immediately following a single row slice (`[Rows(_), Shortlist]`).
     pub fn is_shortlist(&self) -> bool {
-        matches!(self.transforms[..], [ImportTransform::Shortlist])
+        matches!(
+            self.transforms[..],
+            [ImportTransform::Shortlist] | [ImportTransform::Rows(_), ImportTransform::Shortlist]
+        )
     }
 
     /// Whether the descriptor requantizes a draft-head weight to `gguf_q4_0`
     /// on import (`ImportTransform::DraftQ4_0`), as its sole transform.
     pub fn is_draft_q4_0(&self) -> bool {
         matches!(self.transforms[..], [ImportTransform::DraftQ4_0])
+    }
+
+    /// Whether the descriptor requantizes a dense draft weight to `gguf_q8_0`
+    /// on import (`ImportTransform::DraftQ8_0`), as its sole transform.
+    pub fn is_draft_q8_0(&self) -> bool {
+        matches!(self.transforms[..], [ImportTransform::DraftQ8_0])
     }
 
     /// The logical shape `transforms` make of a stored tensor of `stored`
@@ -327,7 +337,7 @@ impl WeightDescriptor {
                         )));
                     }
                 }
-                ImportTransform::DraftQ4_0 => {
+                ImportTransform::DraftQ4_0 | ImportTransform::DraftQ8_0 => {
                     let cols = shape.last().copied().unwrap_or(0);
                     if !(shape.len() == 2 || shape.len() == 3) || !cols.is_multiple_of(32) {
                         return Err(DefinitionError::new(format!(
@@ -425,6 +435,11 @@ pub enum ImportTransform {
     /// in an MTP head) to `gguf_q4_0` on import: verified proposals spend zero
     /// target fidelity while reclaiming DRAM and speeding up draft passes.
     DraftQ4_0,
+    /// Requantize a dense floating-point draft projection (e.g., `bf16`/`f16`
+    /// attention, FFN, or selector projection in a separate draft) to
+    /// `gguf_q8_0` on import: verified proposals spend zero target fidelity
+    /// while cutting draft DRAM traffic nearly in half.
+    DraftQ8_0,
 }
 
 impl ImportTransform {
@@ -658,7 +673,7 @@ impl std::hash::Hash for ImportTransform {
                 plane.hash(state);
                 depth.hash(state);
             }
-            Self::Shortlist | Self::DraftQ4_0 => {}
+            Self::Shortlist | Self::DraftQ4_0 | Self::DraftQ8_0 => {}
         }
     }
 }

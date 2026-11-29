@@ -373,6 +373,7 @@ impl<'p> StepSubmitter<'p> {
             let step = DeviceStep {
                 readout: runs.readout,
                 commits: runs.commits,
+                cold_prep: runs.cold_prep,
                 completions: completions.by_ref().take(runs.sequences - taken).collect(),
                 stored_reads: Vec::new(),
                 landed_reads: Vec::new(),
@@ -786,6 +787,17 @@ pub struct TargetOutput {
     /// Host-visible per-layer prompt routes captured during a grouped prefill
     /// chain, extracted and emitted to `NameLedger` in [`TargetOutput::complete`].
     pub(crate) prompt_routes: Option<PromptRoutesCapture>,
+    /// True if submitting this step built or waited on a cold graph family
+    /// preparation (`BoundBarFamily`), so latency-sensitive callers can
+    /// distinguish cold-prep submissions from steady-state decode steps.
+    pub(crate) cold_prep: bool,
+}
+
+impl TargetOutput {
+    /// Whether this submission built or waited on a cold graph family build.
+    pub fn cold_prep(&self) -> bool {
+        self.cold_prep
+    }
 }
 
 /// Host-visible per-layer prompt routes captured during a grouped prefill
@@ -987,6 +999,7 @@ impl TargetOutput {
 struct DeviceStep {
     readout: Option<TargetReadoutGraphResult>,
     commits: CommitSpan,
+    cold_prep: bool,
     completions: Vec<NativeGraphCompletion>,
     landed_reads: Vec<SubmittedRead>,
     stored_reads: Vec<StoredRead>,
@@ -1006,6 +1019,7 @@ struct QueuedRuns {
     readout: Option<TargetReadoutGraphResult>,
     commits: CommitSpan,
     sequences: usize,
+    cold_prep: bool,
 }
 
 /// The rows of the launch-row buffers a launch of a chain owns: the draft
@@ -2166,6 +2180,7 @@ impl NativeTargetProgram {
                 readout,
                 commits,
                 sequences: submitter.completions.len(),
+                cold_prep: false,
             })
         })
     }
@@ -2201,10 +2216,11 @@ impl NativeTargetProgram {
             entry_hidden: Tensor,
             overlay_bufs: Vec<(usize, usize, Vec<f32>)>,
             layers: Vec<BlockAttnResLayerState>,
-            visible_per_layer: Vec<Vec<i32>>,
-            fresh_vec: Vec<i32>,
-            dest_vec: Vec<i32>,
-            conv_segments: Vec<i32>,
+            vis_reads: Vec<Option<Cow<'l, [i32]>>>,
+            vis_read_for_layer: Vec<usize>,
+            fresh: &'l [i32],
+            destinations: &'l [i32],
+            conv_segments: &'l [i32],
             host_guesses: Vec<[i32; 2]>,
             banked_info: Option<(Arc<crate::experts::ExpertBank>, u64, u32, Option<usize>)>,
             region: ChainRegion,
@@ -2348,10 +2364,11 @@ impl NativeTargetProgram {
             let arenas = state.recurrent_arenas().unwrap_or(&[]);
             let mut arena_cursor = 0usize;
             let mut layers = Vec::with_capacity(self.geometry.blocks.len());
-            let mut visible_per_layer = Vec::with_capacity(self.geometry.blocks.len());
+            let mut vis_reads: Vec<Option<Cow<'_, [i32]>>> = vec![None; batch.histories.len()];
+            let mut vis_read_for_layer = Vec::with_capacity(self.geometry.blocks.len());
             let mut spans = 1u64;
-            let mut fresh_vec = Vec::new();
-            let mut dest_vec = Vec::new();
+            let mut fresh: &[i32] = &[];
+            let mut destinations: &[i32] = &[];
 
             for (b_idx, block) in self.geometry.blocks.iter().enumerate() {
                 let layer_ref = LayerRef::Target(b_idx as u32);
@@ -2373,20 +2390,26 @@ impl NativeTargetProgram {
                     .histories
                     .get(read_idx)
                     .ok_or_else(|| invalid("missing history read for BlockAttnRes layer"))?;
-                let vis_i32: Vec<i32> = hist_read
-                    .visible
-                    .iter()
-                    .flatten()
-                    .flatten()
-                    .copied()
-                    .collect();
-                let layer_spans = (vis_i32.len() as u64) / (2 * rows).max(1);
+                if vis_reads[read_idx].is_none() {
+                    let vis_cow: Cow<'_, [i32]> = match hist_read.visible.as_slice() {
+                        [single] => Cow::Borrowed(single.as_flattened()),
+                        multi => Cow::Owned(
+                            multi
+                                .iter()
+                                .flat_map(|row| row.as_flattened().iter().copied())
+                                .collect(),
+                        ),
+                    };
+                    vis_reads[read_idx] = Some(vis_cow);
+                }
+                let vis_len = vis_reads[read_idx].as_deref().unwrap().len();
+                let layer_spans = (vis_len as u64) / (2 * rows).max(1);
                 if b_idx == 0 {
                     spans = layer_spans.max(1);
-                    fresh_vec = hist_read.fresh.as_flattened().to_vec();
-                    dest_vec = hist_read.destinations.to_vec();
+                    fresh = hist_read.fresh.as_flattened();
+                    destinations = &hist_read.destinations;
                 }
-                visible_per_layer.push(vis_i32);
+                vis_read_for_layer.push(read_idx);
 
                 let mut take_conv = |present: bool| -> Result<Option<Tensor>, SubmitError> {
                     if !present {
@@ -2437,10 +2460,7 @@ impl NativeTargetProgram {
                 });
             }
 
-            let conv_segments: Vec<i32> = batch.segments[..=slots]
-                .iter()
-                .flat_map(|p| *p)
-                .collect();
+            let conv_segments = batch.segments[..=slots].as_flattened();
             let host_guesses = match state.tokens() {
                 TargetTokens::Host(..) => state.host_guesses(),
                 TargetTokens::Selected { .. } => vec![[0; 2]; batch.class.rows()],
@@ -2471,9 +2491,10 @@ impl NativeTargetProgram {
                 entry_hidden,
                 overlay_bufs,
                 layers,
-                visible_per_layer,
-                fresh_vec,
-                dest_vec,
+                vis_reads,
+                vis_read_for_layer,
+                fresh,
+                destinations,
                 conv_segments,
                 host_guesses,
                 banked_info,
@@ -2483,7 +2504,7 @@ impl NativeTargetProgram {
         })?;
 
         // Run the entire chain in strict layer-by-layer wavefront order.
-        let (exit_hiddens, bar_retained) = {
+        let (exit_hiddens, bar_retained, cold_prep) = {
             let mut chain_steps: Vec<BarChainStep<'_>> = setups
                 .iter_mut()
                 .map(|s| {
@@ -2506,17 +2527,24 @@ impl NativeTargetProgram {
                             all_whole,
                         }
                     });
+                    let routed_slot_id = s.graph_workspace.slot_id();
+                    let visible_per_layer = s
+                        .vis_read_for_layer
+                        .iter()
+                        .map(|&ri| s.vis_reads[ri].as_deref().unwrap())
+                        .collect();
                     BarChainStep {
                         routed_slot: s.graph_workspace.slot_mut(),
+                        routed_slot_id,
                         layers: std::mem::take(&mut s.layers),
                         entry_hidden: s.entry_hidden.clone(),
                         coordinates: s.batch.coordinates.as_flattened(),
                         media_overlays: std::mem::take(&mut s.overlay_bufs),
-                        visible_per_layer: std::mem::take(&mut s.visible_per_layer),
+                        visible_per_layer,
                         spans: s.spans,
-                        fresh: std::mem::take(&mut s.fresh_vec),
-                        destinations: std::mem::take(&mut s.dest_vec),
-                        conv_segments: std::mem::take(&mut s.conv_segments),
+                        fresh: s.fresh,
+                        destinations: s.destinations,
+                        conv_segments: s.conv_segments,
                         conv_stop: &s.batch.stop[..s.slots],
                         conv_prev_bank: &s.batch.bank[..s.slots],
                         conv_prev_tape: &s.batch.previous_tape[..s.slots],
@@ -2545,6 +2573,27 @@ impl NativeTargetProgram {
                             if let Some(err) = reg_err {
                                 return Err(err);
                             }
+                            Ok(())
+                        }
+                        BarComputeAction::UnifiedDecode {
+                            flight,
+                            ready,
+                            register,
+                        } => {
+                            let mut reg_err: Option<String> = None;
+                            submitter
+                                .queue(ready, |outputs| {
+                                    if let Err(err) = register(outputs) {
+                                        reg_err = Some(err);
+                                    }
+                                })
+                                .map_err(|e| e.to_string())?;
+                            if let Some(err) = reg_err {
+                                return Err(err);
+                            }
+                            submitter.flush().map_err(|e| e.to_string())?;
+                            let (bank, gen) = flight.commit();
+                            submitter.track_decode_reactor(bank, gen);
                             Ok(())
                         }
                         BarComputeAction::FlushFront {
@@ -2643,9 +2692,11 @@ impl NativeTargetProgram {
                 tapped: s.raw_taps_tensor.is_some(),
             };
             let mut readout = self.graph_readout(&mut run, submitter)?;
-            if let (Some(r), Some(taps_t)) = (readout.as_mut(), s.raw_taps_tensor) {
-                if r.features.tensor().extents().last().copied() != taps_t.extents().last().copied() {
-                    r.features = crate::GraphOutputTensor::standalone(taps_t);
+            if !self.readout_graphs.prepared.fuses {
+                if let (Some(r), Some(taps_t)) = (readout.as_mut(), s.raw_taps_tensor) {
+                    if r.features.tensor().extents().last().copied() != taps_t.extents().last().copied() {
+                        r.features = crate::GraphOutputTensor::standalone(taps_t);
+                    }
                 }
             }
             let commits = CommitSpan {
@@ -2657,6 +2708,7 @@ impl NativeTargetProgram {
                 readout,
                 commits,
                 sequences: submitter.completions.len(),
+                cold_prep,
             })
         })?;
         Ok(queued)
@@ -4047,6 +4099,7 @@ impl TargetProgram for NativeTargetProgram {
                     retained: queued.retained,
                     decode_reactor_banks: queued.decode_reactor_banks,
                     prompt_routes: queued.prompt_routes,
+                    cold_prep: queued.cold_prep,
                 },
             )
         }))

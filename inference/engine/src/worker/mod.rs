@@ -309,6 +309,9 @@ fn serve(
 struct ExecutionReady {
     /// The model policy the load serves: the manifest's.
     model: ResolvedModelPolicy,
+    /// The service limits the load serves, with `prefill_tokens` aligned to
+    /// any VRAM-gated promotion in the prepared domain.
+    service: magnitude_scheduler::ServiceLimits,
     resources: ResourcePlanSummary,
     device: seismic::ExecutorSelector,
     backend: seismic::BackendName,
@@ -356,7 +359,6 @@ fn load(
     let definition = manifest.definition.clone();
     let session_definition = manifest.definition.clone();
     let manifest_identity = manifest.package.identity;
-    let ready_service = manifest.service.clone();
     let ready_path = manifest.path;
     let host_package = package.clone();
     let progress_outbound = outbound.clone();
@@ -395,11 +397,16 @@ fn load(
             );
         }
         let backend = built.domain.execution_backend();
+        let mut service = manifest.service.clone();
+        let prepared_rows = built.domain.execution_limits().max_launch_rows;
+        if prepared_rows > service.prefill_tokens {
+            service.prefill_tokens = prepared_rows;
+        }
         let resources = ResourcePlanSummary::from_plan(&built.plan).map_err(internal)?;
         let owner = Owner::with_resource_plan(
             built.domain,
             built.bindings,
-            manifest.service.clone(),
+            service.clone(),
             &built.plan,
             Arc::new(wakes) as Arc<dyn Wakes>,
         )
@@ -407,6 +414,7 @@ fn load(
         let census = AllocationCensus { stores: owner.store_allocations(), serving: owner.serving_census().map_err(internal)? };
         let ready = ExecutionReady {
             model,
+            service,
             resources,
             device: built.device,
             backend,
@@ -474,7 +482,7 @@ fn load(
         template_fingerprint: chat.template_fingerprint,
         modalities: chat.modalities,
         model: execution_ready.model,
-        service: ready_service,
+        service: execution_ready.service,
         resources: execution_ready.resources,
         path: ready_path,
         device: execution_ready.device,

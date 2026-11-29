@@ -606,6 +606,13 @@ pub trait ProgramFamily: 'static {
         spare: crate::TargetGraphOutputLease,
         pressure: &dyn Fn(&dyn ElasticBank) -> Option<RunningPressure>,
     ) -> Result<Chain<Self::TargetSubmission>, crate::programs::ChainRefusal>;
+    /// Whether `submission` paid one-time cold preparation (lazy bound-family
+    /// creation, Metal/Vulkan PSO compile, or waiting on a concurrent cold
+    /// build), disqualifying its wall-clock duration from launch-cost timing
+    /// while preserving `physical_duration` for TTFT.
+    fn target_cold_prep(&self, submission: &Self::TargetSubmission) -> bool {
+        submission.output().cold_prep()
+    }
     fn submit_head(
         &mut self,
         launch: ValidatedHeadLaunch,

@@ -191,7 +191,7 @@ projection dense for metal:
     params (arithmetic SPLIT in [1, 2, 4] default 1 for single,
         arithmetic SPLIT in [1, 2, 4] default least where (PARTED == 0 and SPLIT == 1) or (PARTED == 1 and ((DENSE_ALL == 0 or SERVED == 0) and SPLIT == 1 or DENSE_ALL == 1 and SERVED == 1 and K >= P * SPLIT * 32 and (P * SPLIT * tiles(W, ceil_div(N, 64)) >= 4 * device.units or SPLIT == 4 or K < P * SPLIT * 64))) for segmented,
         SIMDGROUPS in [8, 16, 4, 2] default 8 for ordered, ROWS in [1, 2, 4] default 1 for ordered,
-        form TALL in [1, 0] default greatest where TALL == 0 or (ORDERED_ANY == 0 and GATHERED == 0 and PLANES == 0 and G == 1 and SPLITS == 1 and K % 64 == 0),
+        form TALL in [1, 0] default greatest where TALL == 0 or (device.tensor_ops == 0 and ORDERED_ANY == 0 and GATHERED == 0 and PLANES == 0 and G == 1 and SPLITS == 1 and K % 64 == 0),
         arithmetic form INT8 in [0, 1] default 0 for paired | single,
         arithmetic form PACK in [0, 1] default greatest where PACK == 0 or (device.tensor_ops == 0 and ORDERED_ANY == 0 and GATHERED == 0 and PLANES == 0 and G == 1 and TALL == 1 and INT8 == 0 and K % 128 == 0 and K < 1048576 and N % (64 / WEIGHTS) == 0 and each(W, form(W, PACK) == 1 and form(W, PACK_FOLDS) == 1 and form(W, PACK_RESIDUE) == 0) and agree(W, form(W, PACK_FOLDS)) and agree(W, form(W, PACK_RESIDUE)) and agree(W, form(W, PACK_SUMS))) reference 0 for paired | single,
         arithmetic form PACK in [0, 1] default greatest where PACK == 0 or (device.tensor_ops == 0 and ORDERED_ANY == 0 and PLANES == 0 and G == 1 and TALL == 1 and K % 128 == 0 and K < 1048576 and SERVED == 1 and any(W, N > 0 and N % 32 == 0 and form(W, PACK) == 1 and form(W, PACK_FOLDS) == 1 and form(W, PACK_RESIDUE) == 0)) reference 0 for segmented,
@@ -563,7 +563,7 @@ projection dense for cuda:
     scratch staged bytes (M * K * 2) when ORDERED_ANY == 1 and ORDERED_ALL == 0 and M > 1 for rms
     scratch staged bytes (M * K * (2 + INT8 * SEG_MIXED_INT8)) when ORDERED_ANY == 0 and PUBLISHED == 0 and (M > 1 or PLANES == 1) for rms
     scratch staged bytes (M * K * (2 + INT8 * SEG_MIXED_INT8)) when ORDERED_ANY == 0 and PUBLISHED == 0 for staged
-    scratch staged bytes (M * K * max(1 + OPERAND, 2 * OPERANDS)) when ORDERED_ANY == 0 and ((M > 1 and OPERANDS == 1) or (M > GEMV_ROWS and (INT8 == 1 or OPERAND == 1))) for plain
+    scratch staged bytes (M * K * max(1 + OPERAND, max(2 * OPERANDS, 3 * INT8 * SEG_MIXED_INT8))) when ORDERED_ANY == 0 and ((M > 1 and OPERANDS == 1) or (M > GEMV_ROWS and (INT8 == 1 or OPERAND == 1))) for plain
     scratch groups bytes (M * K / 4) when ORDERED_ANY == 0 and INT8 == 1 and M > GEMV_ROWS and PLANES == 0
     scratch partials bytes (SPLIT * G * M * N * 4) when ORDERED_ANY == 0 and M > GEMV_ROWS and M <= 512 and SPLIT > 1 and PLANES == 0 for single
     scratch partials bytes (M * (P * (1 - min(1, M / (GEMV_ROWS + 1))) + GEMM_SPLIT * min(1, M / (GEMV_ROWS + 1))) * sum(W, N) * 4) when ORDERED_ANY == 0 and PARTED == 1 and (M <= GEMV_ROWS or GEMM_SPLIT > 1) for segmented
@@ -623,7 +623,7 @@ projection dense for cuda:
         threads_per_threadgroup (256, 1, 1)
         shared_bytes (3 * (64 * 144 + PACKED_ANY * SERVED * 10240) + PACKED_ANY * SERVED * 2048)
     launch gemm when ORDERED_ANY == 0 and M > 64 and PLANES == 0:
-        params (ROTATE in [2, 1, 4] default 2, BLOCKS in [1, 2] default greatest where BLOCKS == 1 or (SERVED == 1 and DENSE_ALL == 1 and BLOCKS2_LAYOUT <= HALF_SM_SHARED))
+        params (ROTATE in [2, 1, 4] default 2, BLOCKS in [1, 2] default least where BLOCKS == 1 or (SERVED == 1 and DENSE_ALL == 1 and BLOCKS2_LAYOUT <= HALF_SM_SHARED))
         reads (INT8, OPERAND)
         threadgroups (tiles(W, ceil_div(ceil_div(N, 16), 8)), ceil_div(M, 128), ZSPLIT * G)
         threads_per_threadgroup (256, 1, 1)
@@ -995,4 +995,73 @@ native project_rows for cpu from "cpu/project_rows.rs":
     project quantized tiled (W) over (M, K) groups G operand (source)
     launch project_rows_rows:
         threadgroups (ceil_div(N, ROWS), G, 1)
+        threads_per_threadgroup (1, 1, 1)
+
+# A segmented plain projection of A rows through up to four weights (N2 and N3
+# possibly zero so 2-way, 3-way, and 4-way fusion share one entry), publishing
+# each active segment into its own contiguous `[M, N_i]` Y tensor with optional
+# per-segment second-level weight scale and packing bound.
+fn project_segments[M, K, N0, N1, N2, N3, WS0, WS1, WS2, WS3, WB0, WB1, WB2, WB3](source: &tensor[M, K] A, w0: &tensor[N0, K] W0, w1: &tensor[N1, K] W1, w2: &tensor[N2, K] W2, w3: &tensor[N3, K] W3, w0_scale: &tensor[WS0] f32, w1_scale: &tensor[WS1] f32, w2_scale: &tensor[WS2] f32, w3_scale: &tensor[WS3] f32, w0_bound: &tensor[WB0] f32, w1_bound: &tensor[WB1] f32, w2_bound: &tensor[WB2] f32, w3_bound: &tensor[WB3] f32) -> (tensor[M, N0] Y, tensor[M, N1] Y, tensor[M, N2] Y, tensor[M, N3] Y)
+    where N0 >= 1 and N1 >= 1 and N2 >= 0 and N3 >= 0 and WS0 >= 0 and WS0 <= 1 and WS1 >= 0 and WS1 <= 1 and WS2 >= 0 and WS2 <= 1 and WS3 >= 0 and WS3 <= 1 and WB0 >= 0 and (WB0 == 0 or K % WB0 == 0) and WB1 >= 0 and (WB1 == 0 or K % WB1 == 0) and WB2 >= 0 and (WB2 == 0 or K % WB2 == 0) and WB3 >= 0 and (WB3 == 0 or K % WB3 == 0) and operands(W0) == operands(W1) and operands(W0) == operands(W2) and operands(W0) == operands(W3):
+    let mut rows = tensor[M, K] A
+    parallel for row in 0..M:
+        rows[row] = source[row]
+    let mut s0 = tensor[M, N0] f32
+    let mut s1 = tensor[M, N1] f32
+    let mut s2 = tensor[M, N2] f32
+    let mut s3 = tensor[M, N3] f32
+    let mut y0 = tensor[M, N0] Y
+    let mut y1 = tensor[M, N1] Y
+    let mut y2 = tensor[M, N2] Y
+    let mut y3 = tensor[M, N3] Y
+    linear(rows, w0, s0)
+    scale_rows(s0, w0_scale, y0)
+    linear(rows, w1, s1)
+    scale_rows(s1, w1_scale, y1)
+    if N2 > 0:
+        linear(rows, w2, s2)
+        scale_rows(s2, w2_scale, y2)
+    if N3 > 0:
+        linear(rows, w3, s3)
+        scale_rows(s3, w3_scale, y3)
+    return y0, y1, y2, y3
+
+# Metal: the `dense` projection, segmented, over the plain source rows; NVFP4
+# operands are staged by `stage` before `batch` and tall GEMM fragments by
+# `relayout` before `tall`.
+native project_segments for metal from "metal/project_segments.metal":
+    static (K, N0, N1, N2, N3, WS0, WS1, WS2, WS3, WB0, WB1, WB2, WB3)
+    where WS0 <= 1 and WS1 <= 1 and WS2 <= 1 and WS3 <= 1
+    project dense segmented (w0, w1, w2, w3)
+    scratch staged bytes (M * K * 2) when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and operands(W0) == 1
+    scratch fragments bytes (ceil_div(M, 64) * 64 * K * 2) when M > 64 and TALL == 1 and PACK == 0
+    launch project_segments_stage before batch when (M > PROJECTION_GEMV_MAX_M or M >= MATRIX_FROM) and operands(W0) == 1:
+        staging
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch project_segments_relayout before tall when M > 64 and TALL == 1 and PACK == 0:
+        staging
+        threadgroups (ceil_div(ceil_div(M, 64) * K, 256), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+# Vulkan: the `dense` projection, segmented, over the plain source rows.
+native project_segments for vulkan from "vulkan/project_segments.comp":
+    static (K, N0, N1, N2, N3, WS0, WS1, WS2, WS3)
+    where WS0 <= 1 and WS1 <= 1 and WS2 <= 1 and WS3 <= 1
+    project dense segmented (w0, w1, w2, w3)
+
+# CUDA: the `dense` projection, segmented, over the plain source rows.
+native project_segments for cuda from "cuda/project_segments.cu":
+    static (K, N0, N1, N2, N3, WS0, WS1, WS2, WS3)
+    where WS0 <= 1 and WS1 <= 1 and WS2 <= 1 and WS3 <= 1
+    project dense segmented (w0, w1, w2, w3)
+
+# CPU: the `quantized` projection over the plain source rows, projecting every
+# active segment into its own result tensor.
+native project_segments for cpu from "cpu/project_segments.rs":
+    static (WS0, WS1, WS2, WS3)
+    where WS0 <= 1 and WS1 <= 1 and WS2 <= 1 and WS3 <= 1
+    project quantized tiled (W0, W1, W2, W3) over (M, K) operand (source)
+    launch project_segments_rows:
+        threadgroups (ceil_div(N0, ROWS) + ceil_div(N1, ROWS) + ceil_div(N2, ROWS) + ceil_div(N3, ROWS), 1, 1)
         threads_per_threadgroup (1, 1, 1)

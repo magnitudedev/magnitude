@@ -20,7 +20,9 @@ use crate::operators::{
             split as general_split,
         },
         split::{PassPorts, RunStage, SplitBuild, SplitPorts, split as split_shape},
-        streamed::{BankGraph, BankGraphEntries, LayerBank, StepInputs, scratch_fill},
+        streamed::{
+            BankGraph, BankGraphEntries, LayerBank, StepInputs, UnifiedDecodePorts, scratch_fill,
+        },
     },
 };
 use crate::programs::graph::{
@@ -38,8 +40,9 @@ use magnitude_family_contracts::{
 };
 use magnitude_kernels::{
     attention_rel_bias, block_attn_res_mix, causal_short_conv, embedding_rows, feature_copy,
-    head_l2_clip, message_gate_mix, message_gate_mix_norm, post_norm_residual, project_rows,
-    readout_features_rows, rel_bias_project, rms_concat, stream_join, tap_rows, vision_norm,
+    head_l2_clip, inkling_head_prep, message_gate_mix, message_gate_mix_norm, post_norm_residual,
+    project_rows, project_segments, readout_features_rows, rel_bias_project, rms_concat,
+    stream_join, tap_rows, vision_norm,
 };
 #[cfg(test)]
 use seismic::NativeGraphFamilySlot;
@@ -127,6 +130,7 @@ pub(super) struct PreparedStreamedStage {
     pub(super) step_inputs: Option<StepInputs>,
     pub(super) split: Option<SplitPorts>,
     pub(super) pass_ports: Option<PassPorts>,
+    pub(super) unified_decode: Option<UnifiedDecodePorts>,
 }
 
 /// Prepared `operators::routed` FFN graphs for one `BlockAttnRes` block
@@ -173,6 +177,16 @@ pub(crate) struct BlockAttnResBankRun<'a> {
     pub all_whole: bool,
 }
 
+/// Lookup key for a prepared `project_segments` kernel (2-way, 3-way, or 4-way
+/// segmented plain projection sharing one entry; unused segments have `n = 0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ProjectSegmentsKey {
+    pub activation: Element,
+    pub output: Element,
+    pub k: u64,
+    pub segments: [(Element, u64, u64, u64); 4],
+}
+
 /// Prepared kernels for live execution of a `ResidualForm::BlockAttention`
 /// decoder on any Seismic device (Metal, CUDA, Vulkan, CPU).
 #[derive(Clone)]
@@ -190,9 +204,11 @@ pub(crate) struct PreparedBlockAttnRes {
     pub(super) conv_af: NativeKernel<causal_short_conv::Entry>,
     pub(super) conv_ff: NativeKernel<causal_short_conv::Entry>,
     pub(super) head_l2_clip: NativeKernel<head_l2_clip::Entry>,
+    pub(super) inkling_head_prep: NativeKernel<inkling_head_prep::Entry>,
     pub(super) attention_rel_bias: NativeKernel<attention_rel_bias::Entry>,
     pub(super) stream_join: NativeKernel<stream_join::Entry>,
     pub(super) entry_norm: Option<NativeKernel<post_norm_residual::Entry>>,
+    pub(super) out_norm: NativeKernel<post_norm_residual::Entry>,
     pub(super) embedding: NativeKernel<embedding_rows::Entry>,
     pub(super) norm_rows: NativeKernel<readout_features_rows::Entry>,
     pub(super) f32_copy: NativeKernel<feature_copy::Entry>,
@@ -202,6 +218,8 @@ pub(crate) struct PreparedBlockAttnRes {
     /// Keyed by `(A, W, Y, K, N, WS, WB)`.
     pub(super) projects:
         HashMap<(Element, Element, Element, u64, u64, u64, u64), NativeKernel<project_rows::Entry>>,
+    /// Segmented projections (`gain + forget`, `Q + G + R`, `K + V`) for all M and encodings.
+    pub(super) project_segments: HashMap<ProjectSegmentsKey, NativeKernel<project_segments::Entry>>,
     /// Sealed streamed-`ExpertBank` routed FFN graphs, keyed by target block index.
     pub(super) streamed_routed: BTreeMap<usize, PreparedStreamedRoutedBlock>,
     /// Unique `(SplitLayer, SplitForm)` pairs across banked routed blocks, used
@@ -235,7 +253,7 @@ pub(crate) struct BoundBlockAttnRes {
     pub(super) families: std::sync::Mutex<
         HashMap<
             super::block_attn_res_graph::BarLayoutKey,
-            Arc<super::block_attn_res_graph::BoundBarFamily>,
+            Arc<super::block_attn_res_graph::FamilyBuildSlot>,
         >,
     >,
     pub(super) fused_proj_cache: std::sync::Mutex<
@@ -381,31 +399,6 @@ pub(crate) fn prepare_kernel<E: seismic::Entry>(
     let full_spec = implementation
         .default_specialization(&spec)
         .map_err(|e| format!("default_specialization {}: {e}", E::NAME))?;
-    // For Metal `project_rows`, `default_specialization` sets `MATRIX = 1/2`, which
-    // dispatches `launch batch` (8-row simdgroup_matrix padding) even on `M = 1`
-    // decode. Force `MATRIX = 0` so `M <= VERIFY_ROWS` uses true coalesced GEMV
-    // while `M > 16` still uses GEMM/tall, and size `SIMDGROUPS` to saturate all
-    // GPU cores for small `N`.
-    if E::NAME == "project_rows"
-        && device.backend() == seismic::BackendName::Metal
-        && full_spec.params().contains_key("MATRIX")
-    {
-        let mut gemv_spec = full_spec.clone().with_param("MATRIX", 0);
-        let n = statics
-            .iter()
-            .find(|(k, _)| *k == "N")
-            .map(|(_, v)| *v)
-            .ok_or_else(|| format!("prepare {}: missing required static `N`", E::NAME))?;
-        let sg = if n <= 512 { 2 } else if n <= 2048 { 4 } else { 8 };
-        for (&(launch_idx, ref pname), _) in full_spec.launch_params() {
-            if pname == "SIMDGROUPS" {
-                gemv_spec = gemv_spec.with_launch_param(launch_idx, "SIMDGROUPS", sg);
-            }
-        }
-        if let Ok(k) = entry.prepare(device, &gemv_spec) {
-            return Ok(k);
-        }
-    }
     entry
         .prepare(device, &full_spec)
         .map_err(|error| format!("prepare {}: {error}", E::NAME))
@@ -522,6 +515,7 @@ fn prepare_non_streamed_routed_block(
                 step_inputs,
                 split: None,
                 pass_ports: None,
+                unified_decode: None,
             },
         );
     }
@@ -576,6 +570,7 @@ fn prepare_streamed_fill_stage(
         step_inputs: None,
         split: None,
         pass_ports: None,
+        unified_decode: None,
     })
 }
 
@@ -602,11 +597,16 @@ fn prepare_streamed_decode_stage<'a>(
     let mut banks = Vec::new();
     let mut parks = Vec::new();
     let mut constants = Vec::new();
+    let mut unified_decode = None;
+    let use_unified = decodes(m)
+        && load
+            .expert_bank()
+            .is_some_and(|b| b.decode_dma(device.backend()));
     let bank = LayerBank::Streamed(BankGraph {
         entries: bank_entries,
         ports: &mut banks,
         parks: &mut parks,
-        unified: None,
+        unified: use_unified.then_some(&mut unified_decode),
     });
     let (output, step_inputs) = general_routed(
         &mut graph,
@@ -624,6 +624,9 @@ fn prepare_streamed_decode_stage<'a>(
         Argument::from(ffn_eps),
         None,
     )?;
+    // Streamed routed decode calls `graph.share(&summed, &resident)` on
+    // `output`, so `graph.store(&output, &out_port)` cannot alias it directly;
+    // keep `feature_copy` to copy into `out_port`.
     graph
         .enqueue(
             f32_copy,
@@ -633,6 +636,9 @@ fn prepare_streamed_decode_stage<'a>(
             },
         )
         .map_err(|e| GraphError::from(e.to_string()))?;
+    if let Some(unified) = &mut unified_decode {
+        unified.completed_gen = Some(graph.timeline(seismic::timeline::Signal));
+    }
     let plan = graph.seal().map_err(|e| GraphError::from(e.to_string()))?;
     Ok(PreparedStreamedStage {
         plan,
@@ -645,6 +651,7 @@ fn prepare_streamed_decode_stage<'a>(
         step_inputs,
         split: None,
         pass_ports: None,
+        unified_decode,
     })
 }
 
@@ -848,6 +855,7 @@ fn prepare_streamed_routed_blocks(
                         step_inputs,
                         split: Some(split_build.into_ports()),
                         pass_ports: None,
+                        unified_decode: None,
                     }
                 };
                 // Pass
@@ -896,6 +904,7 @@ fn prepare_streamed_routed_blocks(
                         step_inputs: None,
                         split: None,
                         pass_ports: Some(pass_ports),
+                        unified_decode: None,
                     }
                 };
                 // Back (Combine onto zeros -> ffn_raw)
@@ -961,6 +970,7 @@ fn prepare_streamed_routed_blocks(
                         step_inputs,
                         split: Some(split_build.into_ports()),
                         pass_ports: None,
+                        unified_decode: None,
                     }
                 };
                 grouped_map.insert(m, (front, pass, back));
@@ -1147,6 +1157,14 @@ impl PreparedBlockAttnRes {
             }),
             &[],
         )?;
+        let inkling_head_prep = prepare_kernel(
+            device,
+            inkling_head_prep::native_entry_with(inkling_head_prep::Elements {
+                A: activation,
+                Y: activation,
+            }),
+            &[],
+        )?;
         let attention_rel_bias = prepare_kernel(
             device,
             attention_rel_bias::native_entry_with(attention_rel_bias::Elements { A: activation }),
@@ -1172,6 +1190,13 @@ impl PreparedBlockAttnRes {
             }
             _ => None,
         };
+        let out_norm = prepare_kernel(
+            device,
+            post_norm_residual::native_entry_with(post_norm_residual::Elements {
+                NW: out_norm_elem,
+            }),
+            &[],
+        )?;
         let embedding = prepare_kernel(
             device,
             embedding_rows::native_entry_with(embedding_rows::Elements {
@@ -1209,6 +1234,7 @@ impl PreparedBlockAttnRes {
 
         let mut v_norms = HashMap::new();
         let mut projects = HashMap::new();
+        let mut project_segments_map = HashMap::new();
 
         let mut ensure_project = |a: Element, w: WeightMeta, y: Element| -> Result<(), String> {
             let key = (a, w.element, y, w.k, w.n, w.scale_extent, w.bound_extent);
@@ -1231,6 +1257,57 @@ impl PreparedBlockAttnRes {
                 projects.insert(key, k);
             }
             Ok(())
+        };
+        let mut ensure_project_segments = |a: Element, segs: &[WeightMeta], y: Element| {
+            if segs.len() < 2 || segs.len() > 4 {
+                return;
+            }
+            let k_dim = segs[0].k;
+            if !segs.iter().all(|w| w.k == k_dim && w.n > 0) {
+                return;
+            }
+            let pad_elem = segs[0].element;
+            let mut slot = [(pad_elem, 0u64, 0u64, 0u64); 4];
+            for (i, w) in segs.iter().enumerate() {
+                slot[i] = (w.element, w.n, w.scale_extent, w.bound_extent);
+            }
+            let key = ProjectSegmentsKey {
+                activation: a,
+                output: y,
+                k: k_dim,
+                segments: slot,
+            };
+            if project_segments_map.contains_key(&key) {
+                return;
+            }
+            if let Ok(kernel) = prepare_kernel(
+                device,
+                project_segments::native_entry_with(project_segments::Elements {
+                    A: a,
+                    W0: slot[0].0,
+                    W1: slot[1].0,
+                    W2: slot[2].0,
+                    W3: slot[3].0,
+                    Y: y,
+                }),
+                &[
+                    ("K", k_dim),
+                    ("N0", slot[0].1),
+                    ("N1", slot[1].1),
+                    ("N2", slot[2].1),
+                    ("N3", slot[3].1),
+                    ("WS0", slot[0].2),
+                    ("WS1", slot[1].2),
+                    ("WS2", slot[2].2),
+                    ("WS3", slot[3].2),
+                    ("WB0", slot[0].3),
+                    ("WB1", slot[1].3),
+                    ("WB2", slot[2].3),
+                    ("WB3", slot[3].3),
+                ],
+            ) {
+                project_segments_map.insert(key, kernel);
+            }
         };
         ensure_project(activation, out_meta, Element::f32())?;
 
@@ -1277,17 +1354,7 @@ impl PreparedBlockAttnRes {
                         ensure_project(activation, down_w, activation)?;
                         ensure_project(activation, gain_w, Element::f32())?;
                         ensure_project(activation, forget_w, Element::f32())?;
-                        if gain_w.element == forget_w.element
-                            && gain_w.k == forget_w.k
-                            && gain_w.scale_extent == 0
-                            && forget_w.scale_extent == 0
-                            && gain_w.bound_extent == 0
-                            && forget_w.bound_extent == 0
-                        {
-                            let mut fused_w = gain_w;
-                            fused_w.n = gain_w.n + forget_w.n;
-                            let _ = ensure_project(activation, fused_w, Element::f32());
-                        }
+                        ensure_project_segments(activation, &[gain_w, forget_w], Element::f32());
                     }
                 }
                 match &sublayer.op {
@@ -1323,36 +1390,21 @@ impl PreparedBlockAttnRes {
                                 ensure_project(activation, w, activation)?;
                             }
                         }
-                        // Prepare horizontally fused attention input projections for
-                        // M = 1 decode (`Q + Gate + RelQuery` and `+ Key + Value`).
+                        // Prepare segmented attention input projections (`Q + Gate + RelQuery`
+                        // reused across all passes, plus `Key + Value` on Pass 1) for all M and
+                        // weight encodings (including scaled weights and bounds).
                         if let (Ok(wq), Ok(wg), Ok(wr)) = (
                             weight_meta(WeightRole { scope, kind: WeightKind::Query }),
                             weight_meta(WeightRole { scope, kind: WeightKind::AttentionGate }),
                             weight_meta(WeightRole { scope, kind: WeightKind::RelativeQuery }),
                         ) {
-                            let dense_compat = |a: WeightMeta, b: WeightMeta| {
-                                a.element == b.element
-                                    && a.k == b.k
-                                    && a.scale_extent == 0
-                                    && b.scale_extent == 0
-                                    && a.bound_extent == 0
-                                    && b.bound_extent == 0
-                            };
-                            if dense_compat(wq, wg) && dense_compat(wq, wr) {
-                                let mut fused3 = wq;
-                                fused3.n = wq.n + wg.n + wr.n;
-                                let _ = ensure_project(activation, fused3, activation);
-                                if let (Ok(wk), Ok(wv)) = (
-                                    weight_meta(WeightRole { scope, kind: WeightKind::Key }),
-                                    weight_meta(WeightRole { scope, kind: WeightKind::Value }),
-                                ) {
-                                    if dense_compat(wq, wk) && dense_compat(wq, wv) {
-                                        let mut fused5 = wq;
-                                        fused5.n = wq.n + wg.n + wr.n + wk.n + wv.n;
-                                        let _ = ensure_project(activation, fused5, activation);
-                                    }
-                                }
-                            }
+                            ensure_project_segments(activation, &[wq, wg, wr], activation);
+                        }
+                        if let (Ok(wk), Ok(wv)) = (
+                            weight_meta(WeightRole { scope, kind: WeightKind::Key }),
+                            weight_meta(WeightRole { scope, kind: WeightKind::Value }),
+                        ) {
+                            ensure_project_segments(activation, &[wk, wv], activation);
                         }
                         for kind in [
                             WeightKind::AttentionSinks,
@@ -1413,9 +1465,11 @@ impl PreparedBlockAttnRes {
             conv_af,
             conv_ff,
             head_l2_clip,
+            inkling_head_prep,
             attention_rel_bias,
             stream_join,
             entry_norm,
+            out_norm,
             embedding,
             norm_rows,
             f32_copy,
@@ -1423,6 +1477,7 @@ impl PreparedBlockAttnRes {
             rel_bias_projects,
             v_norms,
             projects,
+            project_segments: project_segments_map,
             streamed_routed,
             split_shapes,
         })
@@ -1638,6 +1693,15 @@ impl BoundBlockAttnRes {
         );
         for (&role, w) in resident.sublayers.iter() {
             weights.insert(role, BoundWeight::from_resident(w));
+        }
+        if let Some(out_norm) = &resident.output_norm {
+            weights.insert(
+                WeightRole {
+                    scope: WeightScope::Target,
+                    kind: WeightKind::OutputNorm,
+                },
+                BoundWeight::from_resident(out_norm),
+            );
         }
         if let crate::ResidentOutput::Packed(out_w) = &resident.output {
             weights.insert(
@@ -1887,6 +1951,7 @@ impl BoundBlockAttnRes {
         };
         let mut step = BarChainStep {
             routed_slot: &mut dummy_slot,
+            routed_slot_id: 0,
             layers: layers.to_vec(),
             entry_hidden,
             coordinates: input.coordinates,
@@ -1895,11 +1960,11 @@ impl BoundBlockAttnRes {
                 .iter()
                 .map(|&(s, e, d)| (s, e, d.to_vec()))
                 .collect(),
-            visible_per_layer: input.visible_per_layer.to_vec(),
+            visible_per_layer: input.visible_per_layer.iter().map(Vec::as_slice).collect(),
             spans: input.spans,
-            fresh: input.fresh.to_vec(),
-            destinations: input.destinations.to_vec(),
-            conv_segments: input.conv_segments.to_vec(),
+            fresh: input.fresh,
+            destinations: input.destinations,
+            conv_segments: input.conv_segments,
             conv_stop: input.conv_stop,
             conv_prev_bank: input.conv_prev_bank,
             conv_prev_tape: input.conv_prev_tape,
@@ -1908,7 +1973,7 @@ impl BoundBlockAttnRes {
             bank_run: None,
         };
         let mut seq = device.native_sequence(seismic::NativeQueue::Compute);
-        let (exits, _retained) = queue_sealed_chain(
+        let (exits, _retained, _cold_prep) = queue_sealed_chain(
             self,
             decoder,
             std::slice::from_mut(&mut step),
@@ -2883,6 +2948,7 @@ mod tests {
     #[test]
     fn inkling2_non_looped_and_looped_forward_end_to_end() {
         let catalog = seismic::Devices::discover(&[]).expect("devices discover");
+        let mut cpu_ref_logits: HashMap<(bool, &'static str), Vec<f32>> = HashMap::new();
         for backend in [BackendName::Cpu, BackendName::Metal] {
             let Ok(device) = crate::test_support::open_backend(&catalog, backend) else {
                 continue;
@@ -2932,6 +2998,49 @@ mod tests {
                 let bound = BoundBlockAttnRes::from_weights(&device, prepared, gpu_w);
                 let (_slabs, mut layers) = alloc_layers(&device, &decoder);
 
+                let assert_exit_tap_matches_rms_norm =
+                    |label: &str, exit_hidden: &Tensor, exit_tap: &Tensor| {
+                        let ExitNorm::BlockAttention { norm: out_norm, .. } = &decoder.exit.norm
+                        else {
+                            panic!("expected ExitNorm::BlockAttention");
+                        };
+                        let out_norm_w = bound
+                            .weights
+                            .get(&WeightRole {
+                                scope: WeightScope::Target,
+                                kind: WeightKind::OutputNorm,
+                            })
+                            .expect("missing OutputNorm");
+                        let hidden_vals = read_f32(exit_hidden).unwrap();
+                        let tap_vals = read_f32(exit_tap).unwrap();
+                        let norm_vals = read_f32(&out_norm_w.tensor).unwrap();
+                        let h = decoder.hidden as usize;
+                        assert_eq!(hidden_vals.len(), tap_vals.len());
+                        assert_eq!(norm_vals.len(), h);
+                        let eps = out_norm.epsilon as f32;
+                        for (row_idx, (h_row, t_row)) in hidden_vals
+                            .chunks_exact(h)
+                            .zip(tap_vals.chunks_exact(h))
+                            .enumerate()
+                        {
+                            let mean_sq =
+                                h_row.iter().map(|&v| v * v).sum::<f32>() / (h as f32);
+                            let inv_rms = 1.0f32 / (mean_sq + eps).sqrt();
+                            for c in 0..h {
+                                let expected = h_row[c] * inv_rms * norm_vals[c];
+                                let err = (t_row[c] - expected).abs();
+                                let tol = 1e-2 * expected.abs().max(1.0);
+                                assert!(
+                                    err <= tol,
+                                    "{label} ({backend:?}, looped={looped}) row {row_idx} col {c}: \
+                                     tap={} expected={} err={err} tol={tol}",
+                                    t_row[c],
+                                    expected
+                                );
+                            }
+                        }
+                    };
+
                 // Step 1: 3-token prefill (with 1 media overlay on token 1 bypassing EntryNorm)
                 let media_row = pattern(decoder.hidden as usize, 999, 0.4);
                 let vis_prefill: Vec<Vec<i32>> = vec![vec![0, 0, 0, 0, 0, 0]; decoder.blocks.len()];
@@ -2978,6 +3087,11 @@ mod tests {
                     "all logits finite and within softcap=30 ({backend:?}, looped={looped})"
                 );
                 assert_eq!(prefill_out.taps.len(), 2);
+                assert_exit_tap_matches_rms_norm(
+                    "prefill exit tap",
+                    &prefill_out.exit_hidden,
+                    &prefill_out.taps[1],
+                );
 
                 // Step 2: 1-token decode attending KV [0..3] + fresh [0..1], continuing conv bank 1 -> 2
                 let vis_decode: Vec<Vec<i32>> = vec![vec![0, 3]; decoder.blocks.len()];
@@ -3012,6 +3126,12 @@ mod tests {
                 assert!(
                     decode_logits.iter().all(|v| v.is_finite() && v.abs() <= 30.001),
                     "decode logits finite and within softcap=30 ({backend:?}, looped={looped})"
+                );
+                assert_eq!(decode_out.taps.len(), 1);
+                assert_exit_tap_matches_rms_norm(
+                    "decode exit tap",
+                    &decode_out.exit_hidden,
+                    &decode_out.taps[0],
                 );
                 // Step 3: 16-row prefill (10 real tokens + 6 padded rows) to exercise M > VERIFY_ROWS
                 // (`attention_rel_bias_prefill`, `routed_select_select`, padded row handling).
@@ -3061,6 +3181,86 @@ mod tests {
                     m16_logits.iter().all(|v| v.is_finite() && v.abs() <= 30.001),
                     "16-row prefill logits finite ({backend:?}, looped={looped})"
                 );
+                assert_eq!(m16_out.taps.len(), 1);
+                assert_exit_tap_matches_rms_norm(
+                    "m16 exit tap",
+                    &m16_out.exit_hidden,
+                    &m16_out.taps[0],
+                );
+
+                // Step 4: 8-row verify (`M = 8`) with rolling-state rollback to conv bank 1
+                // and partial stop=4 (exercises multi-row verify + direct-slot conv + rollback).
+                let m8_tokens = [4, 5, 6, 7, 8, 9, 10, 11];
+                let mut m8_coords = Vec::with_capacity(8 * 4);
+                let mut m8_fresh = Vec::with_capacity(8 * 2);
+                let mut m8_dest = Vec::with_capacity(8);
+                for r in 0..8i32 {
+                    m8_coords.extend_from_slice(&[3 + r, 0, 0, 0]);
+                    m8_fresh.extend_from_slice(&[0, r + 1]);
+                    m8_dest.push(3 + r);
+                }
+                let vis_m8: Vec<Vec<i32>> =
+                    vec![(0..8).flat_map(|_| [0i32, 3]).collect(); decoder.blocks.len()];
+                let m8_out = bound
+                    .step_hidden(
+                        &decoder,
+                        None,
+                        &mut layers,
+                        &BlockAttnResStepInput {
+                            tokens: &m8_tokens,
+                            coordinates: &m8_coords,
+                            media_overlays: &[],
+                            visible_per_layer: &vis_m8,
+                            spans: 1,
+                            fresh: &m8_fresh,
+                            destinations: &m8_dest,
+                            conv_segments: &[0, 8, 8, 8],
+                            conv_stop: &[4],
+                            conv_prev_bank: &[1],
+                            conv_prev_tape: &[0],
+                            conv_next_bank: &[2],
+                            tap_points: &[TapPoint::Exit],
+                            bank_run: None,
+                        },
+                    )
+                    .expect("8-row verify succeeds");
+                let m8_logits_t = bound
+                    .compute_logits(&device, &decoder, &m8_out.exit_hidden)
+                    .expect("m8 logits");
+                let m8_logits = read_f32(&m8_logits_t).unwrap();
+                assert!(
+                    m8_logits.iter().all(|v| v.is_finite() && v.abs() <= 30.001),
+                    "8-row verify logits finite ({backend:?}, looped={looped})"
+                );
+                assert_eq!(m8_out.taps.len(), 1);
+                assert_exit_tap_matches_rms_norm(
+                    "m8 exit tap",
+                    &m8_out.exit_hidden,
+                    &m8_out.taps[0],
+                );
+
+                // Cross-backend CPU vs Metal parity across all 4 step classes.
+                for (label, logits) in [
+                    ("prefill3", &prefill_logits),
+                    ("decode1", &decode_logits),
+                    ("prefill16", &m16_logits),
+                    ("verify8", &m8_logits),
+                ] {
+                    if backend == BackendName::Cpu {
+                        cpu_ref_logits.insert((looped, label), logits.clone());
+                    } else if let Some(expected) = cpu_ref_logits.get(&(looped, label)) {
+                        assert_eq!(logits.len(), expected.len());
+                        for (idx, (&got, &exp)) in logits.iter().zip(expected.iter()).enumerate() {
+                            let err = (got - exp).abs();
+                            let tol = 5e-2 * exp.abs().max(1.0);
+                            assert!(
+                                err <= tol,
+                                "CPU vs {backend:?} parity mismatch on {label} (looped={looped}) \
+                                 idx={idx}: got={got} exp={exp} err={err} tol={tol}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

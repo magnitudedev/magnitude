@@ -6275,12 +6275,11 @@ impl NativeGraphFamily {
     }
 
     fn upload_regions(&self, charges: &Charges, regions: &[u64]) -> Result<Vec<UploadRegion>, TensorError> {
-        if self.upload_bytes == 0 {
-            return Ok(Vec::new());
-        }
         regions
             .iter()
-            .map(|&bytes| Ok(UploadRegion::allocate(charges, bytes)?))
+            .copied()
+            .filter(|&bytes| bytes > 0)
+            .map(|bytes| Ok(UploadRegion::allocate(charges, bytes)?))
             .collect()
     }
 }

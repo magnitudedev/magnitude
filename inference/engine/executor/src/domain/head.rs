@@ -218,7 +218,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 return Err(SubmitFailure::Refused(error.into(), bindings));
             }
         };
-        let conditioning = if heads.len() == 1 && form == DraftForm::Chained {
+        let conditioning = if heads.len() == 1 {
             match heads[0].conditioning {
                 crate::HeadFeatures::Host(rows) => HeadConditioning::Rows(vec![rows.clone()]),
                 crate::HeadFeatures::Device { features, rows } => {
@@ -542,8 +542,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     }
 
     /// Fallback host read for `HeadFeatures::Device` when a launch cannot bind
-    /// `HeadConditioning::Features` directly (multi-slot batch, `DraftForm::Block`,
-    /// target-reading head, or logical contract-test lease).
+    /// `HeadConditioning::Features` directly (multi-slot batch, target-reading
+    /// head, or logical contract-test lease).
     fn read_head_device_features(
         &self,
         features: &FeatureRef,

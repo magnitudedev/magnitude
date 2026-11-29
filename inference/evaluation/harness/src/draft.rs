@@ -9,7 +9,7 @@
 //! compared with the session's own next tokens.
 
 use crate::artifacts::Artifacts;
-use crate::engine::{self, Engine, EngineOptions, Load, PREFILL_ROWS, text};
+use crate::engine::{self, Engine, EngineOptions, Load, text};
 use crate::render::Rendered;
 use magnitude_engine::options::{ModelMethod, ResolvedMethod};
 use magnitude_executor::{
@@ -178,8 +178,9 @@ fn draft_at(
     let mut sequence = engine.open_sequence()?;
     // The target takes the committed tokens; every row's features condition
     // the drafter.
+    let prefill_rows = engine.prefill_rows();
     let mut conditioning = Vec::new();
-    for chunk in tokens[..anchor].chunks(PREFILL_ROWS) {
+    for chunk in tokens[..anchor].chunks(prefill_rows) {
         let start = sequence.position;
         let operation = Engine::forward(
             &sequence,
@@ -203,7 +204,7 @@ fn draft_at(
     // Entry row p pairs the token after target row p with row p's feature;
     // rows before the anchor's are primed, as the served path primes them.
     for (start, rows) in conditioning.iter().filter(|_| drafter.keeps_history) {
-        let end = (start + PREFILL_ROWS).min(anchor - 1);
+        let end = (start + prefill_rows).min(anchor - 1);
         if end <= *start {
             continue;
         }

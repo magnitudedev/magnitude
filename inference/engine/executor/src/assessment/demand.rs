@@ -1242,4 +1242,221 @@ pub(crate) mod tests {
             );
         }
     }
+
+    /// Build a minimal synthetic Inkling 2 `ModelDefinition` + `PackageManifest`.
+    /// - Non-looped: 2 blocks (0 = SWA window=128, 1 = global full attention).
+    /// - Looped: 4 logical visits over 3 physical layers (0 = prelude SWA, 1 = core pass 0
+    ///   global [SnapshotPrelude], 2 = core pass 1 global [ResetToPreludeAndBank + CrossPass]
+    ///   reusing physical layer 1's WeightDescriptors, 3 = coda SWA).
+    fn synthetic_inkling2_fixture(looped: bool) -> (ModelDefinition, magnitude_artifacts::PackageManifest) {
+        let decoder = crate::operators::block_attn_res::tests::make_test_inkling2_decoder(looped);
+        let definition = ModelDefinition {
+            family: magnitude_family_contracts::FamilyId("inkling2".into()),
+            artifact_identity: magnitude_artifacts::PackageIdentity {
+                target: magnitude_artifacts::ArtifactIdentity([9; 32]),
+                projector: None,
+            },
+            inputs: magnitude_family_contracts::InputSemantics { coordinate_axes: 1 },
+            decoder,
+            head: None,
+            draft: None,
+            vision: None,
+        };
+        let mut manifest = crate::planning::fixtures::fixture_manifest(&definition);
+        if let Some(magnitude_family_contracts::EntryNorm::Rms { norm, .. }) =
+            &definition.decoder.entry.norm
+        {
+            let nbytes = norm.weight.shape.iter().product::<u64>() * 2;
+            let offset = manifest.target.files[0].size;
+            manifest.target.tensors.push(magnitude_artifacts::gguf::TensorDescriptor {
+                name: norm.weight.name.clone(),
+                shape: norm.weight.shape.clone(),
+                encoding: magnitude_artifacts::gguf::Encoding::F16,
+                offset,
+                nbytes,
+            });
+            manifest.target.files[0].size += nbytes;
+        }
+        (definition, manifest)
+    }
+
+    #[test]
+    fn inkling2_decode_demand_emits_attention_history_and_window_bounds() {
+        let (definition, manifest) = synthetic_inkling2_fixture(false);
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            crate::ComponentSelection {
+                head: false,
+                vision: false,
+            },
+            crate::resident_layout(crate::ExecutionPath::Native, BackendName::Cpu),
+            PlannedMethod::Plain,
+            crate::assessment::assess::tests::LIMITS,
+        )
+        .unwrap();
+        let demand = demand(&definition, &load, KvCodec::Dense).unwrap();
+
+        let histories: Vec<HistoryRead> = demand
+            .calls
+            .iter()
+            .filter_map(|c| c.work.history)
+            .collect();
+        assert_eq!(
+            histories.len(),
+            2,
+            "every Inkling 2 attention layer must report HistoryRead"
+        );
+        // Layer 0 is SWA (window = 128); layer 1 is full attention (window = None -> scales with depth).
+        assert_eq!(histories[0].window, Some(128));
+        assert!(histories[0].bytes_per_token > 0);
+        assert!(histories[0].flops_per_token > 0);
+        assert_eq!(histories[1].window, None);
+        assert!(histories[1].bytes_per_token > 0);
+        assert!(histories[1].flops_per_token > 0);
+
+        for call in &demand.calls {
+            for rows in [1, magnitude_kernels::constants::VERIFY_ROWS] {
+                call.launches.at(rows).unwrap_or_else(|error| {
+                    panic!("`{}` at {rows} rows: {error}", call.launches.kernel().name())
+                });
+            }
+        }
+
+        // Verify banked streamed vs resident census (`BlockDecodeCensus::calls` vs `resident`).
+        let substrate = crate::planning::BankSubstrate::new(
+            BackendName::Metal,
+            seismic::NativeAllocations::EXACT,
+            crate::planning::HostTier::Unified(crate::planning::Parking::of(BackendName::Metal)),
+        );
+        let metal_resident = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            crate::ComponentSelection {
+                head: false,
+                vision: false,
+            },
+            crate::resident_layout(crate::ExecutionPath::Native, BackendName::Metal),
+            PlannedMethod::Plain,
+            crate::assessment::assess::tests::LIMITS,
+        )
+        .unwrap();
+        let banked = metal_resident
+            .with_decode_rows(1)
+            .with_expert_bank(
+                &definition,
+                6,
+                None,
+                1,
+                crate::planning::FlightDepth::SERIAL,
+                substrate,
+            )
+            .unwrap();
+        let limits = crate::assessment::assess::tests::LIMITS;
+        let capacity = ResourceCapacity {
+            domain_bytes: 64 * 1024 * 1024 * 1024,
+            tensor_operations: crate::TensorOperations::of(false),
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        let streamed_demand = decode_demand_direct(
+            &definition,
+            &banked,
+            KvCodec::Dense,
+            PlannedMethod::Plain,
+            limits,
+            capacity,
+            BackendName::Metal,
+            false,
+        )
+        .unwrap();
+        let resident_demand = decode_demand_direct(
+            &definition,
+            &banked,
+            KvCodec::Dense,
+            PlannedMethod::Plain,
+            limits,
+            capacity,
+            BackendName::Metal,
+            true,
+        )
+        .unwrap();
+        assert!(
+            streamed_demand
+                .calls
+                .iter()
+                .any(|c| matches!(c.layer, Some(LayerCall::Routed(_)))),
+            "banked streamed Inkling 2 demand must tag routed layer calls"
+        );
+        assert!(
+            streamed_demand
+                .calls
+                .iter()
+                .any(|c| c.launches.kernel().name() == "routed_land"),
+            "banked streamed Inkling 2 demand must include `routed_land`"
+        );
+        assert!(
+            resident_demand
+                .calls
+                .iter()
+                .all(|c| c.launches.kernel().name() != "routed_land"),
+            "banked resident Inkling 2 demand must use resident census without `routed_land`"
+        );
+        assert!(
+            resident_demand.calls.iter().any(|c| c.work.experts.is_some()),
+            "banked resident Inkling 2 demand must still account for expert slab work"
+        );
+    }
+
+    #[test]
+    fn inkling2_looped_decode_demand_counts_all_logical_visits() {
+        let (definition, manifest) = synthetic_inkling2_fixture(true);
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            crate::ComponentSelection {
+                head: false,
+                vision: false,
+            },
+            crate::resident_layout(crate::ExecutionPath::Native, BackendName::Cpu),
+            PlannedMethod::Plain,
+            crate::assessment::assess::tests::LIMITS,
+        )
+        .unwrap();
+        let demand = demand(&definition, &load, KvCodec::Dense).unwrap();
+
+        // 4 logical visits over 3 physical layers: visit 0 (SWA), visit 1 (global pass 0),
+        // visit 2 (global pass 1, sharing physical weights with visit 1), visit 3 (SWA).
+        let histories: Vec<HistoryRead> = demand
+            .calls
+            .iter()
+            .filter_map(|c| c.work.history)
+            .collect();
+        assert_eq!(
+            histories.len(),
+            4,
+            "looped-core must emit HistoryRead for every logical visit, not just physical blocks"
+        );
+        assert_eq!(histories[0].window, Some(128));
+        assert_eq!(histories[1].window, None);
+        assert_eq!(histories[2].window, None);
+        assert_eq!(histories[3].window, Some(128));
+
+        // Expert work must be counted for all 4 logical visits (2 calls per visit: gate_up + down = 8).
+        let expert_calls = demand
+            .calls
+            .iter()
+            .filter(|c| c.work.experts.is_some())
+            .count();
+        assert_eq!(
+            expert_calls, 8,
+            "looped-core must count expert slab reads across all 4 logical visits"
+        );
+        assert!(
+            demand
+                .calls
+                .iter()
+                .any(|c| c.launches.kernel().name() == "message_gate_mix_norm"),
+            "looped-core pass 1 must emit cross-pass message_gate_mix_norm"
+        );
+    }
 }

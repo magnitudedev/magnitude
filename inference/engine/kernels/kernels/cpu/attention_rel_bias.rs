@@ -19,6 +19,8 @@ fn attention_rel_bias<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u
     let g = cx.dim_g() as usize;
     let w = cx.dim_w() as usize;
     let ext = cx.dim_ext() as usize;
+    let dr = cx.dim_dr() as usize;
+    let re = cx.dim_re() as usize;
     let u = cx.dim_u() as usize;
     let sk = cx.dim_sk() as usize;
     let r = cx.dim_r() as usize;
@@ -32,6 +34,8 @@ fn attention_rel_bias<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u
     let key = cx.arg_key();
     let value = cx.arg_value();
     let rel_bias = cx.arg_rel_bias();
+    let rel_query = cx.arg_rel_query();
+    let rel_proj = cx.arg_rel_proj();
     let sinks = cx.arg_sinks();
     let visible = cx.arg_visible();
     let fresh = cx.arg_fresh();
@@ -78,7 +82,16 @@ fn attention_rel_bias<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u
                         dot = query.get([row, q_head, c]).mul_add(history_key.get([tok, kv_head, c]), dot);
                     }
                     let mut score = dot * scale;
-                    if ext > 0 && d >= 0 && (d as usize) < ext {
+                    if dr > 0 {
+                        if d >= 0 && (d as usize) < re {
+                            let d_idx = d as usize;
+                            let mut rb = 0.0f32;
+                            for k in 0..dr {
+                                rb = rel_query.get([row, q_head, k]).mul_add(rel_proj.get([d_idx, k]), rb);
+                            }
+                            score += rb;
+                        }
+                    } else if ext > 0 && d >= 0 && (d as usize) < ext {
                         score += rel_bias.get([row, q_head, d as usize]);
                     }
                     let next = maximum[head].max(score);
@@ -108,7 +121,16 @@ fn attention_rel_bias<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u
                         dot = query.get([row, q_head, c]).mul_add(key.get([tok, kv_head, c]), dot);
                     }
                     let mut score = dot * scale;
-                    if ext > 0 && d >= 0 && (d as usize) < ext {
+                    if dr > 0 {
+                        if d >= 0 && (d as usize) < re {
+                            let d_idx = d as usize;
+                            let mut rb = 0.0f32;
+                            for k in 0..dr {
+                                rb = rel_query.get([row, q_head, k]).mul_add(rel_proj.get([d_idx, k]), rb);
+                            }
+                            score += rb;
+                        }
+                    } else if ext > 0 && d >= 0 && (d as usize) < ext {
                         score += rel_bias.get([row, q_head, d as usize]);
                     }
                     let next = maximum[head].max(score);
@@ -130,16 +152,26 @@ fn attention_rel_bias<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u
     for head in 0..g {
         let q_head = kv_head * g + head;
         let mut total = denominator[head];
+        let mut rescale = 1.0f32;
         if sk > 0 {
             let sink = sinks.get([row % sk, q_head]);
-            total += (sink - maximum[head]).exp();
+            if sink > maximum[head] {
+                rescale = if maximum[head] > f32::NEG_INFINITY {
+                    (maximum[head] - sink).exp()
+                } else {
+                    0.0
+                };
+                total = total * rescale + 1.0;
+            } else if maximum[head] > f32::NEG_INFINITY {
+                total += (sink - maximum[head]).exp();
+            }
         }
         let denom = total.max(1e-30);
         let acc_head = &acc[head * w..(head + 1) * w];
         // SAFETY: each work item owns its unique (row, kv_head) query heads.
         let mut out = unsafe { result.row_mut([row, q_head, 0]) };
         for (c, target) in out.iter_mut().enumerate() {
-            let mut val = acc_head[c] / denom;
+            let mut val = (acc_head[c] * rescale) / denom;
             if u > 0 {
                 val = gated_column(val, gate.get([row, q_head, c % u]), gate_function);
             }

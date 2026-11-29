@@ -571,12 +571,20 @@ fn inkling2_mini_looped_unrolls_and_shares_weights() {
     assert_eq!(
         draft.taps,
         vec![
-            TapPoint::Sublayer(SublayerIndex { block: 5, sublayer: 0 }),
-            TapPoint::Sublayer(SublayerIndex { block: 23, sublayer: 0 }),
-            TapPoint::Sublayer(SublayerIndex { block: 41, sublayer: 0 }),
+            TapPoint::Sublayer(SublayerIndex { block: 6, sublayer: 0 }),
+            TapPoint::Sublayer(SublayerIndex { block: 24, sublayer: 0 }),
+            TapPoint::Sublayer(SublayerIndex { block: 42, sublayer: 0 }),
             TapPoint::Exit,
         ]
     );
+    // Verify Inkling2Family::layer_entry boundary mappings.
+    assert_eq!(
+        Inkling2Family.layer_entry(&def, 0).unwrap(),
+        TapPoint::Sublayer(SublayerIndex { block: 1, sublayer: 0 })
+    );
+    assert_eq!(Inkling2Family.layer_entry(&def, 47).unwrap(), TapPoint::Exit);
+    assert_eq!(Inkling2Family.layer_entry(&def, 48).unwrap(), TapPoint::Exit);
+    assert!(Inkling2Family.layer_entry(&def, 49).is_err());
     assert!(matches!(draft.mask, DraftMask::Learned(_)));
     assert!(matches!(
         &draft.fusion,

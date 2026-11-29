@@ -381,8 +381,11 @@ impl TargetHeadAdvances {
 /// the boundaries it runs across, and a growth's new slots or a shrink's
 /// evictions change what the launch misses), and its cover's reads
 /// (`ElasticBank::cover`). A launch is timed only where the epoch at its
-/// finish is the one at its submission, none while a resize runs: a resize
-/// changes no launch cost the draft width is chosen by.
+/// finish is the one at its submission, none while a resize runs, and the
+/// flight itself paid no one-time cold preparation
+/// (`ProgramFamily::target_cold_prep`): cold prep or a resize changes no
+/// launch cost the draft width is chosen by, while `physical_duration`
+/// stays intact for TTFT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct LaunchEpoch {
     graphs: u64,
@@ -3348,6 +3351,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// the requested manifest method after a tight-memory `decode_rows` step-down).
     pub fn execution_method(&self) -> crate::PlannedMethod {
         self.execution.policy().method()
+    }
+    /// The resource limits this domain actually prepared (may carry a promoted
+    /// `max_launch_rows` when VRAM headroom permits larger prefill passes).
+    pub fn execution_limits(&self) -> crate::ResourceLimits {
+        self.execution.policy().limits()
     }
     /// The backend of the device this domain executes on.
     pub fn execution_backend(&self) -> seismic::BackendName {

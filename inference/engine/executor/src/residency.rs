@@ -372,7 +372,8 @@ impl Stored {
     /// expert stack's first experts (`WeightPlan::leading`), only those first
     /// rows. A weight whose transforms act per leading record (such as
     /// splitting a fused gate+up stack along its inner row axis) is verified
-    /// against `weight.descriptor.transformed_shape(leading.shape())`.
+    /// through `import_transforms::admit_transforms` (which validates both
+    /// source-specific transform admission and `descriptor.transformed_shape`).
     pub fn of_plan(
         artifact: &GgufArtifact,
         weight: &crate::WeightPlan,
@@ -393,10 +394,12 @@ impl Stored {
         let leading = self
             .leading(rows)
             .map_err(|reason| invalid(format!("{rows} leading rows of {name:?} ({stored_rows} stored): {reason}")))?;
-        let transformed = weight
-            .descriptor
-            .transformed_shape(leading.shape())
-            .map_err(|reason| invalid(format!("leading shape {:?} of {name:?}: {reason}", leading.shape())))?;
+        let transformed = crate::import_transforms::admit_transforms(
+            &weight.descriptor,
+            leading.shape(),
+            weight.source,
+        )
+        .map_err(|reason| invalid(format!("leading shape {:?} of {name:?}: {reason}", leading.shape())))?;
         match transformed == weight.shape {
             true => Ok(leading),
             false => Err(invalid(format!(
@@ -1469,6 +1472,18 @@ impl ResidencyStore {
                     layout,
                 )
                 .ok_or_else(|| invalid("unsupported draft q4_0 resident representation"))?,
+            )
+        } else if descriptor.is_draft_q8_0() {
+            let q8 = crate::shortlist::q8_0_upload_element();
+            (
+                q8,
+                crate::planning::resident_storage(
+                    q8,
+                    magnitude_family_contracts::ScaledActivations::Rounded,
+                    target,
+                    layout,
+                )
+                .ok_or_else(|| invalid("unsupported draft q8_0 resident representation"))?,
             )
         } else {
             match stored {

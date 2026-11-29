@@ -1386,3 +1386,100 @@ fn canonical_default_gaps_are_closed() {
     assert_eq!(param_value(&metal_output_m2, "LANES"), 8);
     assert_eq!(param_value(&metal_output_m2, "ROWS"), 2);
 }
+
+#[test]
+fn cuda_routed_gather_ksplit_defaults() {
+    let bf16 = Element::bf16();
+    let cuda_5090 = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[("units", 170)],
+    };
+    let cuda_spark = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[("units", 48)],
+    };
+
+    // Inkling 2 Mini (H=2304, F=1152, K=8, SHARED=0):
+    // - M=1 keeps KSPLIT=4 (gate_up) / KSPLIT=2 (down) to fill 170 SMs.
+    // - Gathered verify (6 * (K + SHARED) = 48 active experts) defaults to GATHER_KSPLIT=1
+    //   on both RTX 5090 (units=170) and Spark (units=48).
+    let gate_up_dims = [
+        ("M", 8),
+        ("H", 2304),
+        ("E", 128),
+        ("K", 8),
+        ("F", 1152),
+        ("GS", 0),
+        ("US", 0),
+        ("XS", 0),
+        ("TR", 0),
+        ("LB", 0),
+    ];
+    let gate_up_5090 = magnitude_kernels::routed_gate_up::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_5090),
+        &[("A", bf16), ("EGW", bf16), ("EUW", bf16)],
+        &gate_up_dims,
+    )
+    .expect("CUDA routed_gate_up Inkling 5090 defaults resolve");
+    assert_eq!(param_value(&gate_up_5090, "KSPLIT"), 4);
+    assert_eq!(param_value(&gate_up_5090, "GATHER_KSPLIT"), 1);
+
+    let gate_up_spark = magnitude_kernels::routed_gate_up::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_spark),
+        &[("A", bf16), ("EGW", bf16), ("EUW", bf16)],
+        &gate_up_dims,
+    )
+    .expect("CUDA routed_gate_up Inkling Spark defaults resolve");
+    assert_eq!(param_value(&gate_up_spark, "GATHER_KSPLIT"), 1);
+
+    let down_dims = [
+        ("M", 8),
+        ("H", 2304),
+        ("E", 128),
+        ("K", 8),
+        ("F", 1152),
+        ("XS", 0),
+        ("TR", 0),
+    ];
+    let down_5090 = magnitude_kernels::routed_down::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_5090),
+        &[("A", bf16), ("EDW", bf16), ("R", bf16)],
+        &down_dims,
+    )
+    .expect("CUDA routed_down Inkling 5090 defaults resolve");
+    assert_eq!(param_value(&down_5090, "KSPLIT"), 2);
+    assert_eq!(param_value(&down_5090, "GATHER_KSPLIT"), 1);
+
+    let down_spark = magnitude_kernels::routed_down::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_spark),
+        &[("A", bf16), ("EDW", bf16), ("R", bf16)],
+        &down_dims,
+    )
+    .expect("CUDA routed_down Inkling Spark defaults resolve");
+    assert_eq!(param_value(&down_spark, "GATHER_KSPLIT"), 1);
+
+    // Small N / tiny K still analytically splits to GATHER_KSPLIT=4 on wide SMs.
+    let small_5090 = magnitude_kernels::routed_gate_up::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_5090),
+        &[("A", bf16), ("EGW", bf16), ("EUW", bf16)],
+        &[
+            ("M", 8),
+            ("H", 2048),
+            ("E", 16),
+            ("K", 2),
+            ("F", 256),
+            ("GS", 0),
+            ("US", 0),
+            ("XS", 0),
+            ("TR", 0),
+            ("LB", 0),
+        ],
+    )
+    .expect("CUDA routed_gate_up small defaults resolve");
+    assert_eq!(param_value(&small_5090, "GATHER_KSPLIT"), 4);
+}

@@ -60,7 +60,7 @@ void rel_bias_scan(
     inout float maximum,
     inout float denominator,
     uint64_t row, uint64_t q_head, uint64_t kv_head,
-    uint64_t W, uint64_t R, uint64_t EXT,
+    uint64_t W, uint64_t R, uint64_t EXT, uint64_t DR, uint64_t RE,
     int total_keys, int lo_k, int hi_k, float scale, uint tid) {
     const uint slab_rows = uint(SEISMIC_PARAM_SLAB_ROWS);
     const uint64_t visible = SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE);
@@ -68,7 +68,10 @@ void rel_bias_scan(
     const uint64_t key_buf = SEISMIC_PTR(SEISMIC_BUFFER_KEY);
     const uint64_t val_buf = SEISMIC_PTR(SEISMIC_BUFFER_VALUE);
     const uint64_t rb_buf = SEISMIC_PTR(SEISMIC_BUFFER_REL_BIAS);
+    const uint64_t rq_buf = SEISMIC_PTR(SEISMIC_BUFFER_REL_QUERY);
+    const uint64_t rp_buf = SEISMIC_PTR(SEISMIC_BUFFER_REL_PROJ);
     const uint64_t rb_base = row * SEISMIC_REL_BIAS_STRIDE_0 + q_head * SEISMIC_REL_BIAS_STRIDE_1;
+    const uint64_t rq_base = row * SEISMIC_REL_QUERY_STRIDE_0 + q_head * SEISMIC_REL_QUERY_STRIDE_1;
     int ordinal = 0;
 
     for (uint64_t span = 0ul; span < R; ++span) {
@@ -94,8 +97,20 @@ void rel_bias_scan(
             }
             float score = reduce_group_sum(dot, 0u) * scale;
             const int d = (total_keys - 1) - (ordinal + idx);
-            if (EXT > 0ul && d >= 0 && uint64_t(d) < EXT)
+            if (DR > 0ul) {
+                if (d >= 0 && uint64_t(d) < RE) {
+                    const uint64_t rp_base = uint64_t(d) * SEISMIC_REL_PROJ_STRIDE_0;
+                    float rb = 0.0;
+                    for (uint64_t k = 0ul; k < DR; ++k) {
+                        const float rv = element_at(ACTIVATION_A, rq_buf, rq_base + k * SEISMIC_REL_QUERY_STRIDE_2);
+                        const float pv = element_at(ACTIVATION_A, rp_buf, rp_base + k * SEISMIC_REL_PROJ_STRIDE_1);
+                        rb = seismic_fma_rn(rv, pv, rb);
+                    }
+                    score += rb;
+                }
+            } else if (EXT > 0ul && d >= 0 && uint64_t(d) < EXT) {
                 score += element_f32_at(rb_buf + (rb_base + uint64_t(d) * SEISMIC_REL_BIAS_STRIDE_2) * 4ul);
+            }
             const float next = max(maximum, score);
             const float p = exp(score - next);
             const float carry = exp(maximum - next);
@@ -134,8 +149,20 @@ void rel_bias_scan(
             }
             float score = reduce_group_sum(dot, 0u) * scale;
             const int d = (total_keys - 1) - (ordinal + idx);
-            if (EXT > 0ul && d >= 0 && uint64_t(d) < EXT)
+            if (DR > 0ul) {
+                if (d >= 0 && uint64_t(d) < RE) {
+                    const uint64_t rp_base = uint64_t(d) * SEISMIC_REL_PROJ_STRIDE_0;
+                    float rb = 0.0;
+                    for (uint64_t k = 0ul; k < DR; ++k) {
+                        const float rv = element_at(ACTIVATION_A, rq_buf, rq_base + k * SEISMIC_REL_QUERY_STRIDE_2);
+                        const float pv = element_at(ACTIVATION_A, rp_buf, rp_base + k * SEISMIC_REL_PROJ_STRIDE_1);
+                        rb = seismic_fma_rn(rv, pv, rb);
+                    }
+                    score += rb;
+                }
+            } else if (EXT > 0ul && d >= 0 && uint64_t(d) < EXT) {
                 score += element_f32_at(rb_buf + (rb_base + uint64_t(d) * SEISMIC_REL_BIAS_STRIDE_2) * 4ul);
+            }
             const float next = max(maximum, score);
             const float p = exp(score - next);
             const float carry = exp(maximum - next);
@@ -188,7 +215,7 @@ void attention_rel_bias_partial() {
 
     if (lo_k < hi_k) {
         rel_bias_scan(q_reg, acc, maximum, denominator,
-            row, q_head, kv_head, W, R, EXT, total_keys, lo_k, hi_k, scale, tid);
+            row, q_head, kv_head, W, R, EXT, SEISMIC_DIM_DR, SEISMIC_DIM_RE, total_keys, lo_k, hi_k, scale, tid);
     }
 
     const uint64_t partials_out = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS);
@@ -313,7 +340,7 @@ void attention_rel_bias_prefill() {
 
         if (total_keys > 0) {
             rel_bias_scan(q_reg, acc, maximum, denominator,
-                row, q_head, kv_head, W, R, EXT, total_keys, 0, total_keys, scale, tid);
+                row, q_head, kv_head, W, R, EXT, SEISMIC_DIM_DR, SEISMIC_DIM_RE, total_keys, 0, total_keys, scale, tid);
         }
 
         float total = denominator;

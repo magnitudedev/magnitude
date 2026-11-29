@@ -10,7 +10,7 @@
 #include "lib/recurrent/versions.h"
 
 typedef ELEMENT_OF(SEISMIC_INPUT) InElem;
-typedef ELEMENT_OF(SEISMIC_RESULT_0) OutElem;
+typedef ELEMENT_OF(SEISMIC_OUTPUT) OutElem;
 
 kernel void causal_short_conv(
     device const uchar *input [[buffer(SEISMIC_BUFFER_INPUT)]],
@@ -22,7 +22,7 @@ kernel void causal_short_conv(
     device const int *previous_tape [[buffer(SEISMIC_BUFFER_PREVIOUS_TAPE)]],
     device const int *following_bank [[buffer(SEISMIC_BUFFER_FOLLOWING_BANK)]],
     SEISMIC_OUT_WINDOW_PARAM(window),
-    SEISMIC_RESULT_0_PARAM(output),
+    SEISMIC_OUT_OUTPUT_PARAM(output),
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
     uint3 group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
@@ -57,10 +57,12 @@ kernel void causal_short_conv(
     }
     const long row = long(group.y);
     const ulong slot_index = versions::slot_index_of_row(slots, row, seismic_words);
-    const ulong out = ulong(row) * SEISMIC_RESULT_0_STRIDE_0 + channel * SEISMIC_RESULT_0_STRIDE_1;
+    const ulong out = ulong(row) * SEISMIC_OUTPUT_STRIDE_0 + channel * SEISMIC_OUTPUT_STRIDE_1;
     const element::Out<OutElem> result(output);
+    const bool accumulate = SEISMIC_PARAM_ACCUMULATE != 0;
     if (slot_index == SEISMIC_DIM_B) {
-        result.put(out, 0.0f);
+        if (!accumulate)
+            result.put(out, 0.0f);
         return;
     }
     const versions::Slot slot = versions::slot_of(slots, slot_index, seismic_words);
@@ -88,5 +90,8 @@ kernel void causal_short_conv(
     const float x = element::at<InElem>(input,
         ulong(row) * SEISMIC_INPUT_STRIDE_0 + channel * SEISMIC_INPUT_STRIDE_1);
     const float residual_scale = as_type<float>(uint(SEISMIC_PARAM_RESIDUAL_SCALE));
-    result.put(out, (x + static_sum + dyn_sum) * residual_scale);
+    float y = (x + static_sum + dyn_sum) * residual_scale;
+    if (accumulate)
+        y += result.at(out);
+    result.put(out, y);
 }

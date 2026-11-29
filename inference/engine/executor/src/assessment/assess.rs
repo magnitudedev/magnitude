@@ -484,6 +484,132 @@ impl PreparedExecutionAssessment {
             draft_census: std::sync::OnceLock::new(),
         })
     }
+
+    /// Resolve the prepared bank form `(draft, structure, ceiling_slots)` that
+    /// matches `fit_bank.window_slots()`.
+    fn matching_bank_form(
+        &self,
+        fit_bank: &crate::planning::ExpertBankPlan,
+    ) -> Result<Option<(&ExecutionPlanDraft, &StructuralCharge, u64)>, AssessmentError> {
+        let Some(bank) = self.forms.bank() else {
+            return Ok(None);
+        };
+        let target_window = fit_bank.window_slots();
+        let primary_window = bank
+            .form
+            .draft
+            .load()
+            .expert_bank()
+            .expect("a bank form holds an expert bank")
+            .window_slots();
+        if primary_window == target_window {
+            let ceiling = *bank
+                .points
+                .last()
+                .expect("a bank form holds at least one slot point");
+            return Ok(Some((&bank.form.draft, &bank.form.structure, ceiling)));
+        }
+        for windowed in &bank.windowed {
+            let Some((rung, structure)) = windowed.structure(
+                &bank.form.draft,
+                bank.experts,
+                &self.definition,
+                &bank.form.structure,
+            )? else {
+                continue;
+            };
+            let rung_window = rung
+                .draft
+                .load()
+                .expert_bank()
+                .expect("a windowed bank rung holds an expert bank")
+                .window_slots();
+            if rung_window == target_window {
+                let ceiling = *rung
+                    .points
+                    .last()
+                    .expect("a windowed bank rung holds at least one slot point");
+                return Ok(Some((&rung.draft, structure, ceiling)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Settle the fitted bank's device and host slots at live decode depth
+    /// `depth_tokens` with `sequences` concurrent conversations, holding the
+    /// fitted plan's selected form, codec, `places`, `paths`, and `window_slots`
+    /// fixed and re-evaluating only the depth-dependent state charge through
+    /// the exact same store-specific [`crate::planning::MemoryBudget::fit`] and
+    /// `size_bank_with_host_tier` path.
+    ///
+    /// Returns `Ok(Some(bank))` with `floor <= bank.slots <= ceiling` when the
+    /// bank's floor fits at `(depth_tokens, sequences)`, or `Ok(None)` when the
+    /// bank's floor does not fit (never fabricating capacity).
+    pub fn settled_bank_at_depth(
+        &self,
+        fit_bank: &crate::planning::ExpertBankPlan,
+        depth_tokens: u64,
+        sequences: u32,
+        pricing: crate::platform::GraphPricing,
+        topology: &DeviceTopology,
+        status: &Status,
+    ) -> Result<Option<crate::planning::ExpertBankPlan>, AssessmentError> {
+        let Some((draft, structure, ceiling_slots)) = self.matching_bank_form(fit_bank)? else {
+            return Ok(None);
+        };
+        let device = planned_executor(self.draft(), topology)?;
+        let budget = crate::planning::MemoryBudget::stable(topology, device, status)?;
+        let conversations = std::num::NonZeroUsize::new(sequences.max(1) as usize)
+            .expect("sequences.max(1) is non-zero");
+        let state_bytes = structure
+            .state_bytes_at_context_and_conversations(depth_tokens, conversations)?;
+        let bank_plan = draft
+            .load()
+            .expert_bank()
+            .expect("a bank form holds an expert bank");
+        let Ok((slots, charge, _fit)) = fit_bank_slots_at_paths(
+            bank_plan,
+            structure,
+            ceiling_slots,
+            state_bytes,
+            fit_bank.places,
+            fit_bank.paths,
+            pricing,
+            topology,
+            device,
+            &budget,
+        )? else {
+            return Ok(None);
+        };
+        match size_bank_with_host_tier(
+            draft,
+            slots,
+            fit_bank.places,
+            fit_bank.paths,
+            &charge,
+            &budget,
+        )? {
+            Ok(sized) => Ok(Some(sized)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Projected per-layer `(vram, host)` holdings ([`HeldSlots`]) at live
+    /// decode depth `depth_tokens` with `sequences` concurrent conversations
+    /// ([`Self::settled_bank_at_depth`]).
+    pub fn projected_held_slots_at_depth(
+        &self,
+        fit_bank: &crate::planning::ExpertBankPlan,
+        depth_tokens: u64,
+        sequences: u32,
+        pricing: crate::platform::GraphPricing,
+        topology: &DeviceTopology,
+        status: &Status,
+    ) -> Result<Option<HeldSlots>, AssessmentError> {
+        Ok(self
+            .settled_bank_at_depth(fit_bank, depth_tokens, sequences, pricing, topology, status)?
+            .map(|sized| sized.held_slots_runtime(sized.slots, sized.host_slots)))
+    }
 }
 
 /// Perform model-specific arithmetic while the fixed generic basis is
@@ -599,13 +725,23 @@ impl StateSizer {
     }
 
     fn state_bytes_at_context(&self, context_limit: u64) -> Result<(u64, u64), AssessmentError> {
+        self.state_bytes_at_context_and_conversations(context_limit, self.limits.conversations)
+    }
+
+    fn state_bytes_at_context_and_conversations(
+        &self,
+        context_limit: u64,
+        conversations: std::num::NonZeroUsize,
+    ) -> Result<(u64, u64), AssessmentError> {
+        let mut limits = self.limits;
+        limits.conversations = conversations;
         ResourcePlanner::state_bytes_from_layout(
             &self.target_history,
             &self.target_recurrent,
             &self.head_history,
             context_limit,
             self.method,
-            self.limits,
+            limits,
             self.capacity_bytes,
             self.seeded_banks,
         )
@@ -1063,10 +1199,24 @@ impl StructuralCharge {
     }
 
     fn state_bytes_at_context(&self, context_limit: u64) -> Result<(u64, u64), AssessmentError> {
-        if context_limit == self.prepared_context {
+        self.state_bytes_at_context_and_conversations(
+            context_limit,
+            self.state_sizer.limits.conversations,
+        )
+    }
+
+    fn state_bytes_at_context_and_conversations(
+        &self,
+        context_limit: u64,
+        conversations: std::num::NonZeroUsize,
+    ) -> Result<(u64, u64), AssessmentError> {
+        if context_limit == self.prepared_context
+            && conversations == self.state_sizer.limits.conversations
+        {
             Ok(self.prepared_state_bytes)
         } else {
-            self.state_sizer.state_bytes_at_context(context_limit)
+            self.state_sizer
+                .state_bytes_at_context_and_conversations(context_limit, conversations)
         }
     }
 
@@ -1440,6 +1590,69 @@ fn size_bank_with_host_tier(
     Ok(Ok(bank))
 }
 
+/// Binary-search the maximum bank slots in `floor..=ceiling_slots` that fit
+/// `budget` at fixed `(state_bytes, tier_places, paths, pricing)`. Returns
+/// `Ok(Ok((slots, charge, fit)))` when the floor fits, or `Ok(Err(floor_fit))`
+/// when the floor does not fit (never fabricating capacity).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn fit_bank_slots_at_paths(
+    bank_plan: &crate::planning::ExpertBankPlan,
+    structure: &StructuralCharge,
+    ceiling_slots: u64,
+    state_bytes: (u64, u64),
+    tier_places: u64,
+    paths: crate::planning::BankPaths,
+    pricing: crate::platform::GraphPricing,
+    topology: &DeviceTopology,
+    executor: &seismic::Executor,
+    budget: &crate::planning::MemoryBudget,
+) -> Result<
+    Result<(u64, AssessmentMemoryCharge, crate::AssessmentFit), crate::AssessmentFit>,
+    AssessmentError,
+> {
+    let holds = |fit: &crate::AssessmentFit| matches!(fit.verdict, AssessmentFitVerdict::Fits);
+    let floor = bank_plan.floor_with_paths(paths);
+    if floor > ceiling_slots {
+        return Err(AssessmentError::Plan(format!(
+            "priced bank floor ({floor}) exceeds ceiling ({ceiling_slots})"
+        )));
+    }
+    let floor_charge = structure.charge_at_slots_places_and_paths(
+        state_bytes,
+        bank_plan,
+        floor,
+        tier_places,
+        paths,
+        pricing,
+    )?;
+    let floor_fit = budget.fit(topology, executor, &floor_charge)?;
+    if !holds(&floor_fit) {
+        return Ok(Err(floor_fit));
+    }
+    let (mut lo, mut short) = (floor, ceiling_slots + 1);
+    let mut best = (floor_charge, floor_fit);
+    while short - lo > 1 {
+        let mid = lo + (short - lo) / 2;
+        let charge = structure.charge_at_slots_places_and_paths(
+            state_bytes,
+            bank_plan,
+            mid,
+            tier_places,
+            paths,
+            pricing,
+        )?;
+        let fit = budget.fit(topology, executor, &charge)?;
+        if holds(&fit) {
+            lo = mid;
+            best = (charge, fit);
+        } else {
+            short = mid;
+        }
+    }
+    let (charge, fit) = best;
+    Ok(Ok((lo, charge, fit)))
+}
+
 /// Settle a streamed bank rung through the same `BankPaths` fixed-point as
 /// runtime `ExecutionPlanDraft::with_paths`, binary-searching `floor..=ceiling_slots`
 /// at each fixed `paths`. Returns `Ok(Ok((bank, charge, fit)))` when the rung
@@ -1464,56 +1677,33 @@ fn settle_bank_rung(
         .load()
         .expert_bank()
         .expect("a bank form holds an expert bank");
-    let holds = |fit: &crate::AssessmentFit| matches!(fit.verdict, AssessmentFitVerdict::Fits);
     let initial = match path_pricer {
         Some(pricer) => pricer.paths_at(&bank_plan.held_slots(ceiling_slots, 0))?,
         None => bank_plan.paths,
     };
     let (paths, settled, _) = crate::planning::settle_bank_paths(initial, |paths| {
-        let floor = bank_plan.floor_with_paths(paths);
-        if floor > ceiling_slots {
-            return Err(AssessmentError::Plan(format!(
-                "priced bank floor ({floor}) exceeds ceiling ({ceiling_slots})"
-            )));
-        }
-        let floor_charge = structure.charge_at_slots_places_and_paths(
-            state_bytes,
+        let fitted = fit_bank_slots_at_paths(
             bank_plan,
-            floor,
+            structure,
+            ceiling_slots,
+            state_bytes,
             tier_places,
             paths,
             pricing,
+            topology,
+            executor,
+            budget,
         )?;
-        let floor_fit = budget.fit(topology, executor, &floor_charge)?;
-        if !holds(&floor_fit) {
-            return Ok((Err(floor_fit), None));
-        }
-        let (mut lo, mut short) = (floor, ceiling_slots + 1);
-        let mut best = (floor_charge, floor_fit);
-        while short - lo > 1 {
-            let mid = lo + (short - lo) / 2;
-            let charge = structure.charge_at_slots_places_and_paths(
-                state_bytes,
-                bank_plan,
-                mid,
-                tier_places,
-                paths,
-                pricing,
-            )?;
-            let fit = budget.fit(topology, executor, &charge)?;
-            if holds(&fit) {
-                lo = mid;
-                best = (charge, fit);
-            } else {
-                short = mid;
+        match fitted {
+            Err(floor_fit) => Ok::<_, AssessmentError>((Err(floor_fit), None)),
+            Ok((slots, charge, fit)) => {
+                let next = match path_pricer {
+                    Some(pricer) => pricer.paths_at(&bank_plan.held_slots(slots, 0))?,
+                    None => paths,
+                };
+                Ok((Ok((slots, charge, fit)), Some(next)))
             }
         }
-        let (slots, (charge, fit)) = (lo, best);
-        let next = match path_pricer {
-            Some(pricer) => pricer.paths_at(&bank_plan.held_slots(slots, 0))?,
-            None => paths,
-        };
-        Ok((Ok((slots, charge, fit)), Some(next)))
     })?;
     match settled {
         Ok((slots, charge, fit)) => {
@@ -2509,5 +2699,270 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(large.host_bytes, HOST_ONLY_EXPERTS + LOOKUP_TABLES);
         assert_eq!(large.lookup_disk_bytes, 0);
+    }
+
+    fn gb10_cuda(host: u64) -> (DeviceTopology, Status, crate::platform::SelectedDevice) {
+        use crate::platform::GraphPricing;
+        const GRAPHS: seismic::GraphCost = seismic::GraphCost::Pooled {
+            graph: 92_663,
+            launch: 8_102,
+            granule: 2 << 20,
+        };
+        let topology = seismic::fixtures::recorded::gb10();
+        let info = topology
+            .executors()
+            .iter()
+            .find(|executor| executor.backend() == seismic::BackendName::Cuda)
+            .unwrap()
+            .clone();
+        let status = Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: crate::memory::ledger::tests::host_sample(u64::MAX, host),
+                volumes: Vec::new(),
+                executors: topology.executors().iter().map(|executor| executor.id()).collect(),
+                grants: Vec::new(),
+            },
+            runtime: Default::default(),
+        };
+        let release = ReleaseRate::of_machine(None);
+        let device = crate::platform::selected(&topology, &status, &release, info, GraphPricing::Measured(GRAPHS));
+        (topology, status, device)
+    }
+
+    fn prepare_routed_moe(
+        device: &crate::platform::SelectedDevice,
+        shape: crate::planning::fixtures::RoutedShape,
+        context_limit: u64,
+    ) -> Box<PreparedExecutionAssessment> {
+        use crate::planning::fixtures::{gemma_moe_fixture_manifest, routed_fixture_definition};
+        let mut definition = routed_fixture_definition(shape);
+        definition.decoder.context_limit = context_limit;
+        let manifest = gemma_moe_fixture_manifest(&definition);
+        let draft = ExecutionPlanner::prepare(
+            device,
+            &manifest,
+            &definition,
+            ComponentSelection {
+                head: false,
+                vision: false,
+            },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap();
+        let forms = draft
+            .floor_forms::<(), AssessmentError>(&definition, None, |draft| {
+                StructuralCharge::of(&definition, draft).map(|charge| (charge, ()))
+            })
+            .unwrap();
+        prepare_execution_assessment(definition, forms).unwrap()
+    }
+
+    /// On a discrete GPU where 512K KV forces the routed MoE bank to stream
+    /// below its ceiling, depth-aware projection preserves the 512K fit while
+    /// settling strictly more device slots at shorter live depths, maintains
+    /// `vram + host <= experts` disjointness, and accounts for concurrent
+    /// `sequences` without fabricating infeasible capacity.
+    #[test]
+    fn depth_aware_projection_increases_slots_at_shorter_depths_on_discrete_gpu() {
+        use crate::planning::fixtures::RoutedShape;
+        let (topology, status, device) = rtx3090_cuda(64 << 30);
+        let shape = RoutedShape {
+            layers: 32,
+            experts: 64,
+            selected: 8,
+            hidden: 2048,
+            intermediate: 1024,
+        };
+        let prepared = prepare_routed_moe(&device, shape, 524_288);
+
+        let ExecutionAssessment::Fits(fit) = assess_execution_fit_at_context(
+            524_288,
+            &prepared,
+            device.graph_cost,
+            &topology,
+            &status,
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("the routed MoE fixture must fit RTX 3090 at 512K via elastic bank shrink");
+        };
+        assert_eq!(fit.fit_context_tokens, 524_288);
+        let bank = fit
+            .streamed_bank()
+            .expect("at 512K KV the routed MoE fixture must stream on 24 GiB VRAM");
+        assert!(bank.slots >= bank.floor() && bank.slots < bank.max_slots());
+
+        let at_512k = prepared
+            .settled_bank_at_depth(bank, 524_288, 1, device.graph_cost, &topology, &status)
+            .unwrap()
+            .expect("512K depth must be feasible at sequences=1");
+        assert_eq!(at_512k.slots, bank.slots, "max-context depth must match fitted bank slots");
+
+        let at_128k = prepared
+            .settled_bank_at_depth(bank, 131_072, 1, device.graph_cost, &topology, &status)
+            .unwrap()
+            .expect("128K depth must be feasible");
+        let at_4k = prepared
+            .settled_bank_at_depth(bank, 4_096, 1, device.graph_cost, &topology, &status)
+            .unwrap()
+            .expect("4K depth must be feasible");
+
+        assert!(at_4k.slots >= at_128k.slots);
+        assert!(at_128k.slots >= at_512k.slots);
+        assert!(
+            at_4k.slots > at_512k.slots,
+            "shorter 4K depth ({}) must project strictly more slots than 512K ({})",
+            at_4k.slots,
+            at_512k.slots
+        );
+        assert!(at_4k.slots <= bank.max_slots());
+
+        // Disjointness invariant: vram + host <= experts at every projected depth.
+        for depth in [4_096u64, 131_072, 524_288] {
+            let held = prepared
+                .projected_held_slots_at_depth(bank, depth, 1, device.graph_cost, &topology, &status)
+                .unwrap()
+                .expect("feasible depth must yield HeldSlots");
+            for layer_idx in 0..bank.layers().len() {
+                let (vram, host) = held.layer(layer_idx);
+                let experts = bank.layers()[layer_idx].experts as usize;
+                assert!(
+                    vram + host <= experts,
+                    "depth {depth} layer {layer_idx}: vram ({vram}) + host ({host}) > experts ({experts})"
+                );
+            }
+        }
+
+        // Pricing decode speed with depth-aware projected holdings yields
+        // strictly higher tok/s at 4K than fixed 512K slots, matches fixed
+        // 512K slots at 512K, and leaves floor performance unchanged.
+        let costs = crate::assessment::synthetic::costs();
+        let figures = crate::assessment::synthetic::streamed_figures();
+        let crate::assessment::Priced::Measured(layers) =
+            crate::assessment::streamed_layers(bank, &costs, &figures)
+        else {
+            panic!("synthetic figures must produce measured streamed layers");
+        };
+        let priced_figures = costs.figures(&prepared.all_censuses());
+        let step_pricing = Pricing {
+            figures: &priced_figures,
+            lookahead: lookahead(prepared.draft()),
+        };
+        let target = prepared.target_census();
+        let tps_at = |depth: u32, held: &HeldSlots| -> f64 {
+            let compute = target
+                .each(|census| magnitude_cost_model::step_seconds(census, &step_pricing, 1, depth))
+                .unwrap();
+            1.0 / layers
+                .step_seconds(None, figures.read, held, 1.0, compute)
+                .total_seconds
+        };
+        let held_4k = prepared
+            .projected_held_slots_at_depth(bank, 4_096, 1, device.graph_cost, &topology, &status)
+            .unwrap()
+            .unwrap();
+        let held_512k = prepared
+            .projected_held_slots_at_depth(bank, 524_288, 1, device.graph_cost, &topology, &status)
+            .unwrap()
+            .unwrap();
+        let fixed_512k = bank.held_slots_runtime(bank.slots, bank.host_slots);
+        let floor_held = bank.held_slots_runtime(bank.floor(), bank.host_slots);
+        assert!(
+            tps_at(4_096, &held_4k) > tps_at(4_096, &fixed_512k),
+            "4K projected residency ({:.2} tok/s) must beat fixed 512K slots ({:.2} tok/s)",
+            tps_at(4_096, &held_4k),
+            tps_at(4_096, &fixed_512k)
+        );
+        assert!(
+            (tps_at(524_288, &held_512k) - tps_at(524_288, &fixed_512k)).abs() < 1e-9,
+            "512K projected residency must match fixed 512K slots"
+        );
+        assert!(
+            tps_at(4_096, &held_4k) >= tps_at(4_096, &floor_held),
+            "projected residency must be at least floor performance"
+        );
+
+        // Higher concurrency (`sequences`) charges more KV and must never
+        // project more slots than `sequences = 1` (and returns `None` when
+        // infeasible rather than fabricating capacity).
+        let at_128k_seq4 = prepared
+            .settled_bank_at_depth(bank, 131_072, 4, device.graph_cost, &topology, &status)
+            .unwrap();
+        if let Some(seq4) = at_128k_seq4 {
+            assert!(seq4.slots <= at_128k.slots);
+            assert!(seq4.slots >= bank.floor());
+        }
+        let infeasible = prepared
+            .settled_bank_at_depth(bank, 524_288, 8, device.graph_cost, &topology, &status)
+            .unwrap();
+        assert!(
+            infeasible.is_none(),
+            "8x 512K KV exceeds 24 GiB VRAM and must return None rather than fabricating capacity"
+        );
+    }
+
+    /// On a unified-memory topology (single shared store, no linked host tier),
+    /// depth-aware projection scales device slots against the single unified
+    /// store with zero host-tier slots, never double-counting UMA headroom.
+    #[test]
+    fn depth_aware_projection_respects_unified_memory_without_host_double_count() {
+        use crate::planning::fixtures::RoutedShape;
+        let (topology, status, device) = gb10_cuda(120 << 30);
+        let shape = RoutedShape {
+            layers: 32,
+            experts: 128,
+            selected: 8,
+            hidden: 4096,
+            intermediate: 4096,
+        };
+        let prepared = prepare_routed_moe(&device, shape, 524_288);
+
+        let ExecutionAssessment::Fits(fit) = assess_execution_fit_at_context(
+            524_288,
+            &prepared,
+            device.graph_cost,
+            &topology,
+            &status,
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("the routed MoE fixture must fit GB10 UMA at 512K via elastic bank shrink");
+        };
+        assert_eq!(fit.fit_context_tokens, 524_288);
+        let bank = fit
+            .streamed_bank()
+            .expect("at 512K KV the routed MoE fixture must stream on GB10 UMA");
+        assert_eq!(bank.host_slots, 0, "unified memory must have no linked host tier");
+
+        let at_4k = prepared
+            .settled_bank_at_depth(bank, 4_096, 1, device.graph_cost, &topology, &status)
+            .unwrap()
+            .expect("4K depth must fit on GB10 UMA");
+        let at_512k = prepared
+            .settled_bank_at_depth(bank, 524_288, 1, device.graph_cost, &topology, &status)
+            .unwrap()
+            .expect("512K depth must fit on GB10 UMA");
+
+        assert_eq!(at_512k.slots, bank.slots);
+        assert_eq!(at_4k.host_slots, 0, "projected UMA bank must never add linked host slots");
+        assert!(
+            at_4k.slots > at_512k.slots,
+            "shorter 4K depth ({}) must project more unified slots than 512K ({})",
+            at_4k.slots,
+            at_512k.slots
+        );
+
+        let held_4k = prepared
+            .projected_held_slots_at_depth(bank, 4_096, 1, device.graph_cost, &topology, &status)
+            .unwrap()
+            .unwrap();
+        assert_eq!(held_4k.host, 0, "unified memory HeldSlots must have zero host tier");
+        assert!(held_4k.slots > bank.slots as usize);
     }
 }

@@ -17,7 +17,7 @@
 
 use super::block_attn_res::{
     BlockAttnResBankRun, BlockAttnResLayerState, BoundBlockAttnRes, BoundWeight,
-    PreparedBlockAttnRes,
+    PreparedBlockAttnRes, ProjectSegmentsKey,
 };
 use crate::operators::routed::{
     fused_graph::decodes,
@@ -31,17 +31,105 @@ use magnitude_family_contracts::{
     RowProducer, SublayerIndex, TapPoint, ValueNorm, WeightKind, WeightRole, WeightScope,
 };
 use magnitude_kernels::{
-    attention_rel_bias, block_attn_res_mix, causal_short_conv, feature_copy,
-    head_l2_clip, message_gate_mix, message_gate_mix_norm, project_rows, readout_features_rows,
-    rel_bias_project, rms_concat, stream_join, tap_rows, vision_norm,
+    attention_rel_bias, block_attn_res_mix, causal_short_conv, feature_copy, head_l2_clip,
+    inkling_head_prep, message_gate_mix, message_gate_mix_norm, post_norm_residual, project_rows,
+    project_segments, readout_features_rows, rel_bias_project, rms_concat, stream_join, tap_rows,
+    vision_norm,
 };
 use seismic::{
     BoundNativeGraphPlan, Charges, Dim, Element, NativeGraph, NativeGraphBindings,
     NativeGraphFamily, NativeGraphFamilySlot, NativeGraphOutputs, NativeGraphPlan, NativePort,
-    NativeQueue, ReadyNativeGraphRun, Tensor, WorkflowTensor, WorkflowTensorRef,
+    NativeQueue, ReadyNativeGraphRun, Tensor, WorkflowTensor, WorkflowTensorMut,
+    WorkflowTensorRef,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+
+/// Zero-copy little-endian byte view over an `i32` slice on little-endian
+/// targets, avoiding per-token `Vec<u8>` allocations when uploading control
+/// buffers to device memory.
+#[inline]
+fn i32_le_bytes(vals: &[i32]) -> Cow<'_, [u8]> {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `i32` has no padding or invalid bit patterns; on little-endian
+        // targets its in-memory layout is identical to little-endian bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), std::mem::size_of_val(vals))
+        };
+        Cow::Borrowed(bytes)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        Cow::Owned(vals.iter().flat_map(|v| v.to_le_bytes()).collect())
+    }
+}
+
+/// Per-key build state for `BoundBlockAttnRes::families` so `build_bound_family`
+/// executes outside the global families map mutex while concurrent callers for
+/// the same `BarLayoutKey` wait on its condvar.
+pub(super) enum FamilyBuildState {
+    Building,
+    Ready(Arc<BoundBarFamily>),
+    Failed,
+}
+
+pub(super) struct FamilyBuildSlot {
+    state: Mutex<FamilyBuildState>,
+    ready: Condvar,
+}
+
+impl FamilyBuildSlot {
+    pub(super) fn new() -> Self {
+        Self {
+            state: Mutex::new(FamilyBuildState::Building),
+            ready: Condvar::new(),
+        }
+    }
+
+    pub(super) fn ready(&self) -> Option<Arc<BoundBarFamily>> {
+        match &*self.state.lock().expect("bar family slot lock") {
+            FamilyBuildState::Ready(fam) => Some(fam.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// RAII guard for a reserved CUDA 3-tier unified decode flight: cancels the
+/// flight in `DecodeReactor` on drop unless explicitly committed after GPU
+/// submission succeeds.
+pub(crate) struct ReservedUnifiedFlight {
+    bank: Arc<crate::experts::ExpertBank>,
+    gen: u64,
+    committed: bool,
+}
+
+impl ReservedUnifiedFlight {
+    fn new(bank: Arc<crate::experts::ExpertBank>, gen: u64) -> Self {
+        Self {
+            bank,
+            gen,
+            committed: false,
+        }
+    }
+
+    /// Commit the flight after its GPU command buffer has been flushed,
+    /// returning `(bank, gen)` for `StepSubmitter::track_decode_reactor`.
+    pub(crate) fn commit(mut self) -> (Arc<crate::experts::ExpertBank>, u64) {
+        self.committed = true;
+        self.bank.commit_unified_decode_flight(self.gen);
+        (self.bank.clone(), self.gen)
+    }
+}
+
+impl Drop for ReservedUnifiedFlight {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.bank.cancel_unified_decode_flight(self.gen);
+        }
+    }
+}
 
 /// Device-memory envelope (bytes) required by `BoundBlockAttnRes` for its
 /// runtime scratch (`shared_slots` + 2-slot `decode_ring`), allocated from
@@ -460,21 +548,15 @@ impl BarStepBuffers {
     }
 }
 
-/// Reusable device scratch, persistent control buffers, and `NativeGraphFamilySlot`
-/// for one in-flight decode step. Keeping control buffer addresses fixed across steps
-/// eliminates per-step CUDA graph parameter rebinding (`0` graph updates/step).
+/// Reusable device scratch and `NativeGraphFamilySlot` (with one shared
+/// pinned/mapped control upload region) for one in-flight decode step.
+/// `slot.upload(&tensors)` writes all control tensors into the preferred
+/// shared upload region in one pass (plain CPU `memcpy` on unified memory,
+/// one async `cuMemcpyHtoDAsync` on discrete CUDA, zero blocking syncs) and
+/// keeps control tensor addresses fixed across steps (`0` CUDA graph rebinds).
 struct BarStepScratch {
     bufs: BarStepBuffers,
     slot: NativeGraphFamilySlot,
-    coords_buf: Tensor,
-    fresh_buf: Tensor,
-    dest_buf: Tensor,
-    conv_seg_buf: Tensor,
-    conv_stop_buf: Tensor,
-    conv_prev_bank_buf: Tensor,
-    conv_prev_tape_buf: Tensor,
-    conv_next_bank_buf: Tensor,
-    vis_bufs: Vec<Tensor>,
 }
 
 impl BarStepScratch {
@@ -486,34 +568,33 @@ impl BarStepScratch {
         h: u64,
         slots: u64,
         spans: u64,
+        max_vis_tables: usize,
     ) -> Result<Self, String> {
         let bufs = BarStepBuffers::allocate(charges, schedule, m, h)?;
-        let slot = family.new_slot(charges, &[]).map_err(|e| e.to_string())?;
-        let z_i32 = |shape: &[u64]| -> Result<Tensor, String> {
-            Tensor::zeros(charges, Element::i32(), shape).map_err(|e| e.to_string())
-        };
-        let coords_buf = z_i32(&[m, 4])?;
-        let fresh_buf = z_i32(&[m, 2])?;
-        let dest_buf = z_i32(&[m])?;
-        let conv_seg_buf = z_i32(&[slots + 1, 2])?;
-        let conv_stop_buf = z_i32(&[slots])?;
-        let conv_prev_bank_buf = z_i32(&[slots])?;
-        let conv_prev_tape_buf = z_i32(&[slots])?;
-        let conv_next_bank_buf = z_i32(&[slots])?;
-        let vis_bufs = vec![z_i32(&[m, spans, 2])?];
-        Ok(Self {
-            bufs,
-            slot,
-            coords_buf,
-            fresh_buf,
-            dest_buf,
-            conv_seg_buf,
-            conv_stop_buf,
-            conv_prev_bank_buf,
-            conv_prev_tape_buf,
-            conv_next_bank_buf,
-            vis_bufs,
-        })
+        let coords_shape = [m, 4];
+        let fresh_shape = [m, 2];
+        let dest_shape = [m];
+        let conv_seg_shape = [slots + 1, 2];
+        let conv_slot_shape = [slots];
+        let vis_shape = [m, spans, 2];
+        let mut layouts: Vec<(Element, &[u64])> = Vec::with_capacity(8 + max_vis_tables.max(1));
+        layouts.push((Element::i32(), &coords_shape));
+        layouts.push((Element::i32(), &fresh_shape));
+        layouts.push((Element::i32(), &dest_shape));
+        layouts.push((Element::i32(), &conv_seg_shape));
+        layouts.push((Element::i32(), &conv_slot_shape));
+        layouts.push((Element::i32(), &conv_slot_shape));
+        layouts.push((Element::i32(), &conv_slot_shape));
+        layouts.push((Element::i32(), &conv_slot_shape));
+        for _ in 0..max_vis_tables.max(1) {
+            layouts.push((Element::i32(), &vis_shape));
+        }
+        let ctrl_upload_bytes =
+            seismic::upload_region_bytes(&layouts).map_err(|e| e.to_string())?;
+        let slot = family
+            .new_slot(charges, &[ctrl_upload_bytes])
+            .map_err(|e| e.to_string())?;
+        Ok(Self { bufs, slot })
     }
 }
 
@@ -578,9 +659,12 @@ pub(crate) struct BoundBarFamily {
     blocks: Vec<BoundBarAttnAndMix>,
     exit: BoundBarExit,
     _owned_tensors: Vec<Tensor>,
-    /// 2-slot ring of reusable scratch buffers for decode (`m <= VERIFY_ROWS`),
-    /// preventing any hazard when lookahead overlaps consecutive decode steps.
-    decode_ring: Mutex<(usize, Vec<BarStepScratch>)>,
+    /// Reusable scratch entries for decode (`m <= VERIFY_ROWS`), keyed by
+    /// allocator-issued `TargetGraphWorkspaceLease::slot_id()` so each workspace
+    /// slot always binds the exact same `ffn_in_buf`, `ffn_out_buf`, and control
+    /// buffers across alternating widths and refusals (zero avoidable CUDA graph
+    /// parameter rebinds). Pre-populated with 2 unclaimed (`None`) entries.
+    decode_ring: Mutex<Vec<(Option<u64>, BarStepScratch)>>,
     /// Persistent reusable workspace slot for prefill (`m > VERIFY_ROWS`),
     /// avoiding repeated ~150-300 MB alloc/free churn across prefill chunks
     /// that would otherwise oscillate streamed expert-bank slot counts.
@@ -662,7 +746,7 @@ impl<'a, 'b> StaticCollector<'a, 'b> {
     }
 
     fn bind_i32(&mut self, graph: &mut NativeGraph, shape: &[u64], values: &[i32]) -> Result<NativePort, String> {
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bytes = i32_le_bytes(values);
         let t = Tensor::from_host(self.charges, Element::i32(), shape, &bytes)
             .map_err(|e| e.to_string())?;
         let port = self.bind_tensor(graph, &t)?;
@@ -773,11 +857,91 @@ fn enqueue_project(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn try_enqueue_project_segments(
+    prepared: &PreparedBlockAttnRes,
+    graph: &mut NativeGraph,
+    sc: &mut StaticCollector<'_, '_>,
+    source: WorkflowTensorRef<'_>,
+    source_elem: Element,
+    weights: &[&BoundWeight],
+    output: Element,
+) -> Result<Option<Vec<WorkflowTensor>>, String> {
+    if weights.len() < 2 || weights.len() > 4 {
+        return Ok(None);
+    }
+    let [_, k_dim] = match weights[0].extents() {
+        [n, k] if *n > 0 => [*n, *k],
+        _ => return Ok(None),
+    };
+    let pad_elem = weights[0].element();
+    let mut slot = [(pad_elem, 0u64, 0u64, 0u64); 4];
+    for (i, w) in weights.iter().enumerate() {
+        let [n, k] = match w.extents() {
+            [n, k] if *n > 0 && *k == k_dim => [*n, *k],
+            _ => return Ok(None),
+        };
+        slot[i] = (w.element(), n, w.scale_extent(), w.bound_extent());
+    }
+    let key = ProjectSegmentsKey {
+        activation: source_elem,
+        output,
+        k: k_dim,
+        segments: slot,
+    };
+    let Some(kernel) = prepared.project_segments.get(&key) else {
+        return Ok(None);
+    };
+    let mut w_ports = Vec::with_capacity(4);
+    let mut s_ports = Vec::with_capacity(4);
+    let mut b_ports = Vec::with_capacity(4);
+    for i in 0..4 {
+        if let Some(w) = weights.get(i) {
+            w_ports.push(sc.bind_tensor(graph, &w.tensor)?);
+            s_ports.push(match &w.scale {
+                Some(s) => sc.bind_tensor(graph, s)?,
+                None => sc.bind_empty(graph, Element::f32(), &[0])?,
+            });
+            b_ports.push(match &w.bound {
+                Some(b) => sc.bind_tensor(graph, b)?,
+                None => sc.bind_empty(graph, Element::f32(), &[0])?,
+            });
+        } else {
+            w_ports.push(sc.bind_empty(graph, pad_elem, &[0, k_dim])?);
+            s_ports.push(sc.bind_empty(graph, Element::f32(), &[0])?);
+            b_ports.push(sc.bind_empty(graph, Element::f32(), &[0])?);
+        }
+    }
+    let out = graph
+        .enqueue(
+            kernel,
+            project_segments::WorkflowArgs {
+                source,
+                w0: w_ports[0].tensor().into(),
+                w1: w_ports[1].tensor().into(),
+                w2: w_ports[2].tensor().into(),
+                w3: w_ports[3].tensor().into(),
+                w0_scale: s_ports[0].tensor().into(),
+                w1_scale: s_ports[1].tensor().into(),
+                w2_scale: s_ports[2].tensor().into(),
+                w3_scale: s_ports[3].tensor().into(),
+                w0_bound: b_ports[0].tensor().into(),
+                w1_bound: b_ports[1].tensor().into(),
+                w2_bound: b_ports[2].tensor().into(),
+                w3_bound: b_ports[3].tensor().into(),
+            },
+        )
+        .map_err(|e| format!("enqueue project_segments: {e}"))?;
+    let mut results = vec![out.r0, out.r1, out.r2, out.r3];
+    results.truncate(weights.len());
+    Ok(Some(results))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn enqueue_cross_pass_one(
     prepared: &PreparedBlockAttnRes,
     graph: &mut NativeGraph,
     sc: &mut StaticCollector<'_, '_>,
-    m: u64,
+    _m: u64,
     dest: &seismic::WorkflowTensorView,
     msg: &seismic::WorkflowTensorView,
     pre_cat: Option<WorkflowTensorRef<'_>>,
@@ -881,62 +1045,18 @@ fn enqueue_cross_pass_one(
         }
     };
 
-    // On M = 1 decode, fuse `gain` + `forget` into a single `project_rows` launch
-    // when both share element/K with no secondary scale/bound (cuts 128 launches/step).
-    if m == 1
-        && gain_w.element() == forget_w.element()
-        && gain_w.scale.is_none()
-        && forget_w.scale.is_none()
-        && gain_w.bound.is_none()
-        && forget_w.bound.is_none()
-        && gain_w.tensor.extents().len() == 2
-        && forget_w.tensor.extents().len() == 2
-        && gain_w.tensor.extents()[1] == forget_w.tensor.extents()[1]
-    {
-        let n_g = gain_w.tensor.extents()[0];
-        let n_f = forget_w.tensor.extents()[0];
-        let k_dim = gain_w.tensor.extents()[1];
-        let elem = gain_w.element();
-        let fused_key = (prepared.activation, elem, Element::f32(), k_dim, n_g + n_f, 0, 0);
-        if let Some(fused_k) = prepared.projects.get(&fused_key) {
-            let gain_role = WeightRole {
-                scope,
-                kind: WeightKind::MessageController {
-                    stream,
-                    part: MessageControllerPart::Gain,
-                },
-            };
-            let forget_role = WeightRole {
-                scope,
-                kind: WeightKind::MessageController {
-                    stream,
-                    part: MessageControllerPart::Forget,
-                },
-            };
-            let w_port = sc.bind_fused_weights(
-                graph,
-                &[(gain_role, &gain_w.tensor), (forget_role, &forget_w.tensor)],
-                elem,
-                &[n_g + n_f, k_dim],
-            )?;
-            let empty_s = sc.bind_empty(graph, Element::f32(), &[0])?;
-            let gf = graph
-                .enqueue(
-                    fused_k,
-                    project_rows::WorkflowArgs {
-                        source: (&low).into(),
-                        weight: w_port.tensor().into(),
-                        weight_scale: empty_s.tensor().into(),
-                        weight_bound: empty_s.tensor().into(),
-                    },
-                )
-                .map_err(|e| format!("enqueue fused gain+forget project_rows: {e}"))?
-                .value;
-            let flat = gf.reshape(&[n_g + n_f]);
-            let g_v = flat.slice_leading(0, n_g).reshape(&[1, n_g]);
-            let f_v = flat.slice_leading(n_g, n_g + n_f).reshape(&[1, n_f]);
-            return enqueue_gate(graph, sc, (&g_v).into(), (&f_v).into());
-        }
+    // Fuse `gain` + `forget` into a single `project_segments` launch for all M
+    // and weight encodings (including scaled/bounded weights), zero weight duplication.
+    if let Some(segs) = try_enqueue_project_segments(
+        prepared,
+        graph,
+        sc,
+        (&low).into(),
+        prepared.activation,
+        &[gain_w, forget_w],
+        Element::f32(),
+    )? {
+        return enqueue_gate(graph, sc, (&segs[0]).into(), (&segs[1]).into());
     }
     let gain = enqueue_project(
         prepared,
@@ -960,7 +1080,7 @@ fn enqueue_cross_pass_one(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn enqueue_conv(
+fn enqueue_conv_into(
     prepared: &PreparedBlockAttnRes,
     graph: &mut NativeGraph,
     sc: &mut StaticCollector<'_, '_>,
@@ -969,6 +1089,8 @@ fn enqueue_conv(
     conv_w: &Tensor,
     dyn_taps: Option<WorkflowTensorRef<'_>>,
     window_port: &mut NativePort,
+    output: WorkflowTensorMut<'_>,
+    accumulate: bool,
     residual_scale: f32,
     slab_banks: u32,
     segments: &NativePort,
@@ -979,7 +1101,7 @@ fn enqueue_conv(
     m: u64,
     kernel_size: u64,
     output_f32: bool,
-) -> Result<WorkflowTensor, String> {
+) -> Result<(), String> {
     let cw_port = sc.bind_tensor(graph, conv_w)?;
     let empty_dyn_port;
     let dyn_ref = match dyn_taps {
@@ -995,7 +1117,7 @@ fn enqueue_conv(
         (false, false) => &prepared.conv_aa,
         (true, false) => return Err("unsupported f32->activation causal_short_conv".into()),
     };
-    Ok(graph
+    graph
         .enqueue(
             kernel,
             causal_short_conv::WorkflowArgs {
@@ -1008,12 +1130,87 @@ fn enqueue_conv(
                 previous_tape: prev_tape.tensor().into(),
                 following_bank: next_bank.tensor().into(),
                 window: window_port.tensor_mut().into(),
+                output,
                 residual_scale: residual_scale.into(),
                 slab_banks: slab_banks.into(),
+                accumulate: i32::from(accumulate).into(),
             },
         )
-        .map_err(|e| format!("enqueue causal_short_conv: {e}"))?
-        .value)
+        .map_err(|e| format!("enqueue causal_short_conv: {e}"))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_conv_local(
+    prepared: &PreparedBlockAttnRes,
+    graph: &mut NativeGraph,
+    sc: &mut StaticCollector<'_, '_>,
+    input: WorkflowTensorRef<'_>,
+    input_is_f32: bool,
+    conv_w: &Tensor,
+    dyn_taps: Option<WorkflowTensorRef<'_>>,
+    dyn_heads: u64,
+    window_port: &mut NativePort,
+    window_extents: &[u64],
+    residual_scale: f32,
+    slab_banks: u32,
+    slots: u64,
+    segments: &NativePort,
+    stop: &NativePort,
+    prev_bank: &NativePort,
+    prev_tape: &NativePort,
+    next_bank: &NativePort,
+    m: u64,
+    kernel_size: u64,
+    output_f32: bool,
+) -> Result<NativePort, String> {
+    let ch = conv_w.extents()[0];
+    let kernel = match (input_is_f32, output_f32) {
+        (true, true) => &prepared.conv_ff,
+        (false, true) => &prepared.conv_af,
+        (false, false) => &prepared.conv_aa,
+        (true, false) => return Err("unsupported f32->activation causal_short_conv".into()),
+    };
+    let s_banks = window_extents[0];
+    let tape_t = window_extents[1].saturating_sub(kernel_size.saturating_sub(1));
+    let mut out_port = graph
+        .local_for(
+            kernel,
+            "output",
+            &[
+                ("M", m),
+                ("B", slots),
+                ("S", s_banks),
+                ("CH", ch),
+                ("C", kernel_size),
+                ("T", tape_t),
+                ("HD", dyn_heads),
+            ],
+        )
+        .map_err(|e| format!("local_for causal_short_conv output: {e}"))?;
+    enqueue_conv_into(
+        prepared,
+        graph,
+        sc,
+        input,
+        input_is_f32,
+        conv_w,
+        dyn_taps,
+        window_port,
+        out_port.tensor_mut().into(),
+        false,
+        residual_scale,
+        slab_banks,
+        segments,
+        stop,
+        prev_bank,
+        prev_tape,
+        next_bank,
+        m,
+        kernel_size,
+        output_f32,
+    )?;
+    Ok(out_port)
 }
 
 #[inline(never)]
@@ -1083,7 +1280,7 @@ fn enqueue_ffn_post_into_graph(
     let ffn_out_buf = graph
         .port(Element::f32(), &[m, h])
         .map_err(|e| e.to_string())?;
-    let (ffn_post_conv_window, ffn_out_t) = if let Some(post_conv) = &ffn_sub.post_conv {
+    let ffn_post_conv_window = if let Some(post_conv) = &ffn_sub.post_conv {
         let (cs, cstop, cpb, cpt, cnb) =
             conv_ports.ok_or("missing conv ports for folded ffn post_conv")?;
         let cw = weights
@@ -1099,7 +1296,11 @@ fn enqueue_ffn_post_into_graph(
         let mut win = graph
             .port(win_t.element(), win_t.extents())
             .map_err(|e| e.to_string())?;
-        let out = enqueue_conv(
+        let mut dst_slot = sources_buf
+            .tensor_mut()
+            .slice_leading(sched.ffn_partial_out_slot, sched.ffn_partial_out_slot + 1)
+            .reshape(&[m, h]);
+        enqueue_conv_into(
             prepared,
             graph,
             sc,
@@ -1108,6 +1309,8 @@ fn enqueue_ffn_post_into_graph(
             &cw.tensor,
             None,
             &mut win,
+            (&mut dst_slot).into(),
+            true,
             post_conv.residual_scale as f32,
             slab_banks,
             cs,
@@ -1119,44 +1322,39 @@ fn enqueue_ffn_post_into_graph(
             post_conv.kernel_size,
             true,
         )?;
-        (Some(win), Some(out))
+        Some(win)
     } else {
-        (None, None)
+        let prev_p = sources_buf
+            .tensor()
+            .slice_leading(sched.ffn_partial_out_slot, sched.ffn_partial_out_slot + 1)
+            .reshape(&[m, h]);
+        let empty_inj = sc.bind_empty(graph, Element::f32(), &[m, 0])?;
+        let joined = graph
+            .enqueue(
+                &prepared.stream_join,
+                stream_join::WorkflowArgs {
+                    residual: (&prev_p).into(),
+                    y: ffn_out_buf.tensor().into(),
+                    inject: empty_inj.tensor().into(),
+                },
+            )
+            .map_err(|e| format!("enqueue ffn stream_join: {e}"))?
+            .value;
+        let mut dst_slot = sources_buf
+            .tensor_mut()
+            .slice_leading(sched.ffn_partial_out_slot, sched.ffn_partial_out_slot + 1)
+            .reshape(&[m, h]);
+        graph
+            .enqueue(
+                &prepared.f32_copy,
+                feature_copy::WorkflowArgs {
+                    input: (&joined).into(),
+                    out: (&mut dst_slot).into(),
+                },
+            )
+            .map_err(|e| format!("enqueue ffn partial store: {e}"))?;
+        None
     };
-
-    let prev_p = sources_buf
-        .tensor()
-        .slice_leading(sched.ffn_partial_out_slot, sched.ffn_partial_out_slot + 1)
-        .reshape(&[m, h]);
-    let empty_inj = sc.bind_empty(graph, Element::f32(), &[m, 0])?;
-    let y_arg: WorkflowTensorRef<'_> = match &ffn_out_t {
-        Some(t) => t.into(),
-        None => ffn_out_buf.tensor().into(),
-    };
-    let joined = graph
-        .enqueue(
-            &prepared.stream_join,
-            stream_join::WorkflowArgs {
-                residual: (&prev_p).into(),
-                y: y_arg,
-                inject: empty_inj.tensor().into(),
-            },
-        )
-        .map_err(|e| format!("enqueue ffn stream_join: {e}"))?
-        .value;
-    let mut dst_slot = sources_buf
-        .tensor_mut()
-        .slice_leading(sched.ffn_partial_out_slot, sched.ffn_partial_out_slot + 1)
-        .reshape(&[m, h]);
-    graph
-        .enqueue(
-            &prepared.f32_copy,
-            feature_copy::WorkflowArgs {
-                input: (&joined).into(),
-                out: (&mut dst_slot).into(),
-            },
-        )
-        .map_err(|e| format!("enqueue ffn partial store: {e}"))?;
     Ok((ffn_out_buf, ffn_post_conv_window))
 }
 
@@ -1189,7 +1387,7 @@ fn build_bound_exit(
     let norm_eps = prepared.plan.norm_epsilon as f32;
     let norm_values = i32::from(prepared.plan.normalize_values);
 
-    let ExitNorm::BlockAttention { .. } = &decoder.exit.norm else {
+    let ExitNorm::BlockAttention { norm: out_norm, .. } = &decoder.exit.norm else {
         return Err("expected ExitNorm::BlockAttention".into());
     };
     let mut graph = device.native_graph();
@@ -1247,41 +1445,6 @@ fn build_bound_exit(
             (None, None)
         };
 
-    let tap_pos = if key.has_taps {
-        prepared.tap_points.iter().position(|tp| *tp == TapPoint::Exit)
-    } else {
-        None
-    };
-    let tap_buf = if let Some(tp_idx) = tap_pos {
-        let tap_elem = key.tap_element.unwrap_or(prepared.activation);
-        let tap_k = prepared
-            .tap_rows
-            .get(&tap_elem)
-            .ok_or_else(|| format!("missing tap_rows kernel for {tap_elem:?}"))?;
-        let mut tb = graph
-            .port(tap_elem, &[m, tap_count * h])
-            .map_err(|e| e.to_string())?;
-        let idx_port = sc.bind_i32(&mut graph, &[1], &[tp_idx as i32])?;
-        let last_slot = schedule.exit_sources_count - 1;
-        let cur_partial = sources_buf
-            .tensor()
-            .slice_leading(last_slot, last_slot + 1)
-            .reshape(&[m, h]);
-        graph
-            .enqueue(
-                tap_k,
-                tap_rows::WorkflowArgs {
-                    residual: (&cur_partial).into(),
-                    index: idx_port.tensor().into(),
-                    taps: tb.tensor_mut().into(),
-                },
-            )
-            .map_err(|e| format!("enqueue exit tap_rows: {e}"))?;
-        Some(tb)
-    } else {
-        None
-    };
-
     let out_q = weights
         .get(&WeightRole {
             scope: WeightScope::Target,
@@ -1309,6 +1472,60 @@ fn build_bound_exit(
     graph
         .store(&mixed, &exit_hidden)
         .map_err(|e| format!("store exit_hidden: {e}"))?;
+
+    let tap_pos = if key.has_taps {
+        prepared.tap_points.iter().position(|tp| *tp == TapPoint::Exit)
+    } else {
+        None
+    };
+    let tap_buf = if let Some(tp_idx) = tap_pos {
+        let out_norm_w = weights
+            .get(&WeightRole {
+                scope: WeightScope::Target,
+                kind: WeightKind::OutputNorm,
+            })
+            .ok_or("missing OutputNorm")?;
+        let out_norm_port = sc.bind_tensor(&mut graph, &out_norm_w.tensor)?;
+        let zero_residual = sc.bind_zeros(&mut graph, Element::f32(), &[1, h])?;
+        let zero_rows = sc.bind_i32(&mut graph, &[m], &vec![0i32; m as usize])?;
+        let mixed_2d = mixed.reshape(&[m, h]);
+        let exit_normed = graph
+            .enqueue(
+                &prepared.out_norm,
+                post_norm_residual::WorkflowArgs {
+                    residual: zero_residual.tensor().into(),
+                    projected: (&mixed_2d).into(),
+                    norm: out_norm_port.tensor().into(),
+                    out_rows: zero_rows.tensor().into(),
+                    epsilon: (out_norm.epsilon as f32).into(),
+                    scale: 1.0f32.into(),
+                },
+            )
+            .map_err(|e| format!("enqueue exit out_norm: {e}"))?
+            .value;
+        let tap_elem = key.tap_element.unwrap_or(prepared.activation);
+        let tap_k = prepared
+            .tap_rows
+            .get(&tap_elem)
+            .ok_or_else(|| format!("missing tap_rows kernel for {tap_elem:?}"))?;
+        let mut tb = graph
+            .port(tap_elem, &[m, tap_count * h])
+            .map_err(|e| e.to_string())?;
+        let idx_port = sc.bind_i32(&mut graph, &[1], &[tp_idx as i32])?;
+        graph
+            .enqueue(
+                tap_k,
+                tap_rows::WorkflowArgs {
+                    residual: (&exit_normed).into(),
+                    index: idx_port.tensor().into(),
+                    taps: tb.tensor_mut().into(),
+                },
+            )
+            .map_err(|e| format!("enqueue exit tap_rows: {e}"))?;
+        Some(tb)
+    } else {
+        None
+    };
     let plan = graph.seal().map_err(|e| format!("seal exit: {e}"))?;
     let bound = sc.finish_bind(&plan, "exit")?;
     all_plans.push(plan.clone());
@@ -1338,7 +1555,6 @@ fn enqueue_ffn_mix_port(
     sources_buf: &NativePort,
     bank_buf: Option<&NativePort>,
     cp_msgs: Option<&WorkflowTensor>,
-    new_partial: WorkflowTensor,
     ffn_sub: &magnitude_family_contracts::Sublayer,
     ffn_scope: WeightScope,
     sched: BarBlockSchedule,
@@ -1352,37 +1568,36 @@ fn enqueue_ffn_mix_port(
         return Err("expected BlockAttention input on FFN sublayer".into());
     };
     let ffn_sources = sources_buf.tensor().slice_leading(0, sched.ffn_sources_count);
-    let (mut x_ffn, mut x_ffn_is_3d, mut x_ffn_is_shared_partial): (WorkflowTensor, bool, bool) =
-        match &ffn_in.queries {
-            BlockAttentionQueries::Partial => (new_partial, false, true),
-            BlockAttentionQueries::Single(_) => {
-                let q_w = weights
-                    .get(&WeightRole {
-                        scope: ffn_scope,
-                        kind: WeightKind::BlockAttentionQuery(BlockAttentionStream::Shared),
-                    })
-                    .ok_or("missing FFN res query")?;
-                let q2 = q_w.tensor.reshape(&[1, h]).map_err(|e| e.to_string())?;
-                let q_port = sc.bind_tensor(graph, &q2)?;
-                let mixed = graph
-                    .enqueue(
-                        &prepared.mix,
-                        block_attn_res_mix::WorkflowArgs {
-                            sources: (&ffn_sources).into(),
-                            queries: q_port.tensor().into(),
-                            epsilon: norm_eps.into(),
-                            scale: scale_mix.into(),
-                            normalize_values: norm_values.into(),
-                        },
-                    )
-                    .map_err(|e| format!("enqueue FFN mix: {e}"))?
-                    .value;
-                (mixed, true, false)
-            }
-            BlockAttentionQueries::SplitQkv { .. } => {
-                return Err("SplitQkv invalid on FFN sublayer".into());
-            }
-        };
+    let (mut x_ffn, mut x_ffn_is_3d): (Option<WorkflowTensor>, bool) = match &ffn_in.queries {
+        BlockAttentionQueries::Partial => (None, false),
+        BlockAttentionQueries::Single(_) => {
+            let q_w = weights
+                .get(&WeightRole {
+                    scope: ffn_scope,
+                    kind: WeightKind::BlockAttentionQuery(BlockAttentionStream::Shared),
+                })
+                .ok_or("missing FFN res query")?;
+            let q2 = q_w.tensor.reshape(&[1, h]).map_err(|e| e.to_string())?;
+            let q_port = sc.bind_tensor(graph, &q2)?;
+            let mixed = graph
+                .enqueue(
+                    &prepared.mix,
+                    block_attn_res_mix::WorkflowArgs {
+                        sources: (&ffn_sources).into(),
+                        queries: q_port.tensor().into(),
+                        epsilon: norm_eps.into(),
+                        scale: scale_mix.into(),
+                        normalize_values: norm_values.into(),
+                    },
+                )
+                .map_err(|e| format!("enqueue FFN mix: {e}"))?
+                .value;
+            (Some(mixed), true)
+        }
+        BlockAttentionQueries::SplitQkv { .. } => {
+            return Err("SplitQkv invalid on FFN sublayer".into());
+        }
+    };
     if let CrossPassInput::Single(_) = &ffn_in.cross_pass {
         let owned_msg: Option<WorkflowTensor>;
         let msg_v = if let (Some(cp_all), Some(off)) = (cp_msgs, sched.ffn_cp_msg_offset) {
@@ -1417,8 +1632,14 @@ fn enqueue_ffn_mix_port(
             );
             owned_msg.as_ref().unwrap().reshape(&[m, h])
         };
-        let dest_v = x_ffn.reshape(&[m, h]);
-        x_ffn = enqueue_cross_pass_one(
+        let dest_v = match &x_ffn {
+            Some(t) => t.reshape(&[m, h]),
+            None => sources_buf
+                .tensor()
+                .slice_leading(sched.attn_partial_out_slot, sched.attn_partial_out_slot + 1)
+                .reshape(&[m, h]),
+        };
+        x_ffn = Some(enqueue_cross_pass_one(
             prepared,
             graph,
             sc,
@@ -1430,11 +1651,10 @@ fn enqueue_ffn_mix_port(
             BlockAttentionStream::Shared,
             weights,
             None,
-        )?;
+        )?);
         x_ffn_is_3d = false;
-        x_ffn_is_shared_partial = false;
     }
-    if !x_ffn_is_shared_partial {
+    if let Some(x_ffn) = x_ffn {
         let ffn_in_port = if x_ffn_is_3d {
             graph
                 .port(Element::f32(), &[1, m, h])
@@ -1452,12 +1672,15 @@ fn enqueue_ffn_mix_port(
         let mut ffn_in_port = graph
             .port(Element::f32(), &[m, h])
             .map_err(|e| e.to_string())?;
-        let x_ffn_2d = x_ffn.reshape(&[m, h]);
+        let partial_2d = sources_buf
+            .tensor()
+            .slice_leading(sched.attn_partial_out_slot, sched.attn_partial_out_slot + 1)
+            .reshape(&[m, h]);
         graph
             .enqueue(
                 &prepared.f32_copy,
                 feature_copy::WorkflowArgs {
-                    input: (&x_ffn_2d).into(),
+                    input: (&partial_2d).into(),
                     out: ffn_in_port.tensor_mut().into(),
                 },
             )
@@ -2411,6 +2634,51 @@ fn build_bound_attn_and_mix(
                 None
             };
 
+            // Optional target tap at Sublayer(b_idx, 0): capture the post-visit-(b_idx - 1)
+            // residual BEFORE any pass-boundary transition mutates `sources_buf`.
+            let tap_entry = TapPoint::Sublayer(SublayerIndex {
+                block: b_idx as u32,
+                sublayer: 0,
+            });
+            let tap_pos = if key.has_taps {
+                prepared.tap_points.iter().position(|tp| *tp == tap_entry)
+            } else {
+                None
+            };
+            let tap_buf = if let Some(tp_idx) = tap_pos {
+                let tap_elem = key.tap_element.unwrap_or(prepared.activation);
+                let tap_k = prepared
+                    .tap_rows
+                    .get(&tap_elem)
+                    .ok_or_else(|| format!("missing tap_rows kernel for {tap_elem:?}"))?;
+                let mut tb = graph
+                    .port(tap_elem, &[m, tap_count * h])
+                    .map_err(|e| e.to_string())?;
+                let idx_port = sc.bind_i32(&mut graph, &[1], &[tp_idx as i32])?;
+                let tap_slot = if b_idx == 0 {
+                    0
+                } else {
+                    schedule.blocks[b_idx - 1].ffn_partial_out_slot
+                };
+                let cur_partial = sources_buf
+                    .tensor()
+                    .slice_leading(tap_slot, tap_slot + 1)
+                    .reshape(&[m, h]);
+                graph
+                    .enqueue(
+                        tap_k,
+                        tap_rows::WorkflowArgs {
+                            residual: (&cur_partial).into(),
+                            index: idx_port.tensor().into(),
+                            taps: tb.tensor_mut().into(),
+                        },
+                    )
+                    .map_err(|e| format!("enqueue tap_rows block {b_idx}: {e}"))?;
+                Some(tb)
+            } else {
+                None
+            };
+
             // Pass-boundary transitions (on-device `feature_copy` and pass-entry
             // batched cross-pass `block_attn_res_mix` on decode).
             let pass_cp_all_msgs = enqueue_pass_transition(
@@ -2435,45 +2703,6 @@ fn build_bound_attn_and_mix(
                 (Some(all_msgs), _) => Some(all_msgs),
                 (None, Some(port)) => Some(port.tensor()),
                 (None, None) => None,
-            };
-
-            // Optional DSpark target tap at Sublayer(b_idx, 0).
-            let tap_entry = TapPoint::Sublayer(SublayerIndex {
-                block: b_idx as u32,
-                sublayer: 0,
-            });
-            let tap_pos = if key.has_taps {
-                prepared.tap_points.iter().position(|tp| *tp == tap_entry)
-            } else {
-                None
-            };
-            let tap_buf = if let Some(tp_idx) = tap_pos {
-                let tap_elem = key.tap_element.unwrap_or(prepared.activation);
-                let tap_k = prepared
-                    .tap_rows
-                    .get(&tap_elem)
-                    .ok_or_else(|| format!("missing tap_rows kernel for {tap_elem:?}"))?;
-                let mut tb = graph
-                    .port(tap_elem, &[m, tap_count * h])
-                    .map_err(|e| e.to_string())?;
-                let idx_port = sc.bind_i32(&mut graph, &[1], &[tp_idx as i32])?;
-                let cur_partial = sources_buf
-                    .tensor()
-                    .slice_leading(sched.attn_partial_in_slot, sched.attn_partial_in_slot + 1)
-                    .reshape(&[m, h]);
-                graph
-                    .enqueue(
-                        tap_k,
-                        tap_rows::WorkflowArgs {
-                            residual: (&cur_partial).into(),
-                            index: idx_port.tensor().into(),
-                            taps: tb.tensor_mut().into(),
-                        },
-                    )
-                    .map_err(|e| format!("enqueue tap_rows block {b_idx}: {e}"))?;
-                Some(tb)
-            } else {
-                None
             };
 
             let (xq_norm, xk_norm, xv_norm, split_streams) = enqueue_attn_mix_and_norm(
@@ -2521,142 +2750,83 @@ fn build_bound_attn_and_mix(
                 .get(&WeightRole { scope: attn_scope, kind: WeightKind::AttentionOutput })
                 .ok_or("missing AttentionOutput weight")?;
 
-            // Horizontally fuse attention input projections on M = 1 resident decode:
-            //   Pass 1 (`!split_streams`): [W_q; W_g; W_r; W_k; W_v] -> 1 launch (-4 calls)
-            //   Passes 2/3 (`split_streams`): slice_leading([W_q; W_g; W_r]) -> 1 launch (-2 calls)
-            // Cached by physical tensor identity so looped passes share one allocation.
-            let mut fused_qgr: Option<(
+            // Fuse attention input projections via `project_segments` for ALL M
+            // (decode, verify, prefill) and ALL weight encodings (including scaled
+            // weights) with zero weight duplication:
+            //   - [W_q, W_g, W_r] 3-way on xq_norm (reused across all 3 passes)
+            //   - [W_k, W_v] 2-way on xk_norm on Pass 1 (`!split_streams`)
+            let fused_qgr: Option<(
                 seismic::WorkflowTensorView,
                 seismic::WorkflowTensorView,
                 seismic::WorkflowTensorView,
-                Option<seismic::WorkflowTensorView>,
-                Option<seismic::WorkflowTensorView>,
-            )> = None;
-            if m == 1
-                && !is_streamed
-                && matches!(attn.gate, AttentionGate::Separate { .. })
-                && attn.relative_bias.is_some()
+            )> = if matches!(attn.gate, AttentionGate::Separate { .. }) && attn.relative_bias.is_some()
             {
                 if let (Some(w_g), Some(w_r)) = (
                     weights.get(&WeightRole { scope: attn_scope, kind: WeightKind::AttentionGate }),
                     weights.get(&WeightRole { scope: attn_scope, kind: WeightKind::RelativeQuery }),
                 ) {
-                    let dense_ok = |a: &BoundWeight, b: &BoundWeight| {
-                        a.element() == b.element()
-                            && a.scale.is_none()
-                            && b.scale.is_none()
-                            && a.bound.is_none()
-                            && b.bound.is_none()
-                            && a.tensor.extents().len() == 2
-                            && b.tensor.extents().len() == 2
-                            && a.tensor.extents()[1] == b.tensor.extents()[1]
-                    };
-                    if dense_ok(w_q, w_g) && dense_ok(w_q, w_r) {
-                        let elem = w_q.element();
-                        let k_dim = w_q.tensor.extents()[1];
-                        let n_q = w_q.tensor.extents()[0];
-                        let n_g = w_g.tensor.extents()[0];
-                        let n_r = w_r.tensor.extents()[0];
-                        let n_3 = n_q + n_g + n_r;
-                        let kv_ok = dense_ok(w_q, w_k) && dense_ok(w_q, w_v);
-                        let n_k = w_k.tensor.extents()[0];
-                        let n_v = w_v.tensor.extents()[0];
-                        let n_5 = n_3 + n_k + n_v;
-                        let key5 = (prepared.activation, elem, prepared.activation, k_dim, n_5, 0, 0);
-                        let key3 = (prepared.activation, elem, prepared.activation, k_dim, n_3, 0, 0);
-                        let use_5 = !split_streams && kv_ok && prepared.projects.contains_key(&key5);
-                        let use_3 = !use_5 && prepared.projects.contains_key(&key3);
-                        if use_5 || use_3 {
-                            let role_q = WeightRole { scope: attn_scope, kind: WeightKind::Query };
-                            let role_g = WeightRole { scope: attn_scope, kind: WeightKind::AttentionGate };
-                            let role_r = WeightRole { scope: attn_scope, kind: WeightKind::RelativeQuery };
-                            let role_k = WeightRole { scope: attn_scope, kind: WeightKind::Key };
-                            let role_v = WeightRole { scope: attn_scope, kind: WeightKind::Value };
-                            let fused_tensor: Tensor = if kv_ok && prepared.projects.contains_key(&key5) {
-                                let t5 = sc.get_or_fuse_weights(
-                                    &[
-                                        (role_q, &w_q.tensor),
-                                        (role_g, &w_g.tensor),
-                                        (role_r, &w_r.tensor),
-                                        (role_k, &w_k.tensor),
-                                        (role_v, &w_v.tensor),
-                                    ],
-                                    elem,
-                                    &[n_5, k_dim],
-                                )?;
-                                if use_5 {
-                                    t5
-                                } else {
-                                    t5.slice_leading(0, n_3).map_err(|e| e.to_string())?
-                                }
-                            } else {
-                                sc.get_or_fuse_weights(
-                                    &[
-                                        (role_q, &w_q.tensor),
-                                        (role_g, &w_g.tensor),
-                                        (role_r, &w_r.tensor),
-                                    ],
-                                    elem,
-                                    &[n_3, k_dim],
-                                )?
-                            };
-                            let n_tot = if use_5 { n_5 } else { n_3 };
-                            let proj_k = if use_5 {
-                                &prepared.projects[&key5]
-                            } else {
-                                &prepared.projects[&key3]
-                            };
-                            let w_port = sc.bind_tensor(&mut graph, &fused_tensor)?;
-                            let empty_s = sc.bind_empty(&mut graph, Element::f32(), &[0])?;
-                            let out = graph
-                                .enqueue(
-                                    proj_k,
-                                    project_rows::WorkflowArgs {
-                                        source: (&xq_norm).into(),
-                                        weight: w_port.tensor().into(),
-                                        weight_scale: empty_s.tensor().into(),
-                                        weight_bound: empty_s.tensor().into(),
-                                    },
-                                )
-                                .map_err(|e| format!("enqueue fused attn project_rows: {e}"))?
-                                .value;
-                            let flat = out.reshape(&[n_tot]);
-                            let q_v = flat.slice_leading(0, n_q).reshape(&[1, n_q]);
-                            let g_v = flat.slice_leading(n_q, n_q + n_g).reshape(&[1, n_g]);
-                            let r_v = flat.slice_leading(n_q + n_g, n_3).reshape(&[1, n_r]);
-                            let (k_v, v_v) = if use_5 {
-                                (
-                                    Some(flat.slice_leading(n_3, n_3 + n_k).reshape(&[1, n_k])),
-                                    Some(flat.slice_leading(n_3 + n_k, n_5).reshape(&[1, n_v])),
-                                )
-                            } else {
-                                (None, None)
-                            };
-                            fused_qgr = Some((q_v, g_v, r_v, k_v, v_v));
-                        }
-                    }
+                    let n_q = w_q.tensor.extents()[0];
+                    let n_g = w_g.tensor.extents()[0];
+                    let n_r = w_r.tensor.extents()[0];
+                    try_enqueue_project_segments(
+                        prepared,
+                        &mut graph,
+                        &mut sc,
+                        (&xq_norm).into(),
+                        prepared.activation,
+                        &[w_q, w_g, w_r],
+                        prepared.activation,
+                    )?
+                    .map(|segs| {
+                        (
+                            segs[0].reshape(&[m, n_q]),
+                            segs[1].reshape(&[m, n_g]),
+                            segs[2].reshape(&[m, n_r]),
+                        )
+                    })
+                } else {
+                    None
                 }
-            }
+            } else {
+                None
+            };
+            let fused_kv: Option<(seismic::WorkflowTensorView, seismic::WorkflowTensorView)> =
+                if !split_streams {
+                    let n_k = w_k.tensor.extents()[0];
+                    let n_v = w_v.tensor.extents()[0];
+                    try_enqueue_project_segments(
+                        prepared,
+                        &mut graph,
+                        &mut sc,
+                        (&xk_norm).into(),
+                        prepared.activation,
+                        &[w_k, w_v],
+                        prepared.activation,
+                    )?
+                    .map(|segs| (segs[0].reshape(&[m, n_k]), segs[1].reshape(&[m, n_v])))
+                } else {
+                    None
+                };
 
             let q_raw_v: seismic::WorkflowTensorView = match &fused_qgr {
-                Some((qv, _, _, _, _)) => qv.clone(),
+                Some((qv, _, _)) => qv.clone(),
                 None => enqueue_project(prepared, &mut graph, &mut sc, (&xq_norm).into(), prepared.activation, w_q, prepared.activation)?
                     .reshape(&[m, attn.heads * attn.width]),
             };
-            let mut k_raw_v: seismic::WorkflowTensorView = match &fused_qgr {
-                Some((_, _, _, Some(kv), _)) => kv.clone(),
-                _ => enqueue_project(prepared, &mut graph, &mut sc, (&xk_norm).into(), prepared.activation, w_k, prepared.activation)?
+            let mut k_raw_v: seismic::WorkflowTensorView = match &fused_kv {
+                Some((kv, _)) => kv.clone(),
+                None => enqueue_project(prepared, &mut graph, &mut sc, (&xk_norm).into(), prepared.activation, w_k, prepared.activation)?
                     .reshape(&[m, attn.kv_heads * attn.width]),
             };
-            let v_raw_v: seismic::WorkflowTensorView = match &fused_qgr {
-                Some((_, _, _, _, Some(vv))) => vv.clone(),
-                _ => enqueue_project(prepared, &mut graph, &mut sc, (&xv_norm).into(), prepared.activation, w_v, prepared.activation)?
+            let v_raw_v: seismic::WorkflowTensorView = match &fused_kv {
+                Some((_, vv)) => vv.clone(),
+                None => enqueue_project(prepared, &mut graph, &mut sc, (&xv_norm).into(), prepared.activation, w_v, prepared.activation)?
                     .reshape(&[m, attn.kv_heads * attn.width]),
             };
             let fused_g_v: Option<seismic::WorkflowTensorView> =
-                fused_qgr.as_ref().map(|(_, gv, _, _, _)| gv.clone());
+                fused_qgr.as_ref().map(|(_, gv, _)| gv.clone());
             let fused_r_v: Option<seismic::WorkflowTensorView> =
-                fused_qgr.as_ref().map(|(_, _, rv, _, _)| rv.clone());
+                fused_qgr.as_ref().map(|(_, _, rv)| rv.clone());
 
             // Key short conv
             let mut key_conv_window = if let Some(k_conv) = &proj_rows.key_conv {
@@ -2679,7 +2849,8 @@ fn build_bound_attn_and_mix(
                 let mut win = graph
                     .port(win_t.element(), win_t.extents())
                     .map_err(|e| e.to_string())?;
-                let k_conv_out = enqueue_conv(
+                let k_dyn_heads = k_conv.dynamic.as_ref().map_or(0, |d| d.heads);
+                let k_conv_out = enqueue_conv_local(
                     prepared,
                     &mut graph,
                     &mut sc,
@@ -2687,9 +2858,12 @@ fn build_bound_attn_and_mix(
                     false,
                     &cw.tensor,
                     dyn_raw.as_ref().map(|v| v.into()),
+                    k_dyn_heads,
                     &mut win,
+                    win_t.extents(),
                     k_conv.residual_scale as f32,
                     slab_banks,
+                    slots,
                     conv_segments.as_ref().unwrap(),
                     conv_stop.as_ref().unwrap(),
                     conv_prev_bank.as_ref().unwrap(),
@@ -2699,13 +2873,18 @@ fn build_bound_attn_and_mix(
                     k_conv.kernel_size,
                     false,
                 )?;
-                k_raw_v = k_conv_out.reshape(&[m, attn.kv_heads * attn.width]);
+                k_raw_v = k_conv_out.tensor().reshape(&[m, attn.kv_heads * attn.width]);
                 Some(win)
             } else {
                 None
             };
 
-            // Value short conv -> F32 for unweighted V-RMSNorm
+            let use_fused_head_prep = matches!(attn.query_norm, HeadNorm::L2Clip { .. })
+                && matches!(proj_rows.key_norm, HeadNorm::L2Clip { .. })
+                && matches!(proj_rows.value_norm, ValueNorm::RmsUnweighted(_));
+
+            // Value short conv (stays in activation dtype when fused into
+            // `inkling_head_prep`; widens to F32 only for fallback `vision_norm`).
             let (v_for_norm_v, mut value_conv_window) = if let Some(v_conv) = &proj_rows.value_conv {
                 let cw = weights
                     .get(&WeightRole { scope: attn_scope, kind: WeightKind::ValueShortConv })
@@ -2726,7 +2905,8 @@ fn build_bound_attn_and_mix(
                 let mut win = graph
                     .port(win_t.element(), win_t.extents())
                     .map_err(|e| e.to_string())?;
-                let v_out = enqueue_conv(
+                let v_dyn_heads = v_conv.dynamic.as_ref().map_or(0, |d| d.heads);
+                let v_out = enqueue_conv_local(
                     prepared,
                     &mut graph,
                     &mut sc,
@@ -2734,9 +2914,12 @@ fn build_bound_attn_and_mix(
                     false,
                     &cw.tensor,
                     dyn_raw.as_ref().map(|v| v.into()),
+                    v_dyn_heads,
                     &mut win,
+                    win_t.extents(),
                     v_conv.residual_scale as f32,
                     slab_banks,
+                    slots,
                     conv_segments.as_ref().unwrap(),
                     conv_stop.as_ref().unwrap(),
                     conv_prev_bank.as_ref().unwrap(),
@@ -2744,9 +2927,9 @@ fn build_bound_attn_and_mix(
                     conv_next_bank.as_ref().unwrap(),
                     m,
                     v_conv.kernel_size,
-                    true,
+                    !use_fused_head_prep,
                 )?;
-                (v_out.reshape(&[m, attn.kv_heads, attn.width]), Some(win))
+                (v_out.tensor().reshape(&[m, attn.kv_heads, attn.width]), Some(win))
             } else {
                 (v_raw_v.reshape(&[m, attn.kv_heads, attn.width]), None)
             };
@@ -2756,105 +2939,264 @@ fn build_bound_attn_and_mix(
                 None => (1.0, 0.0),
             };
 
-            // Q head_l2_clip
             let q_3d = q_raw_v.reshape(&[m, attn.heads, attn.width]);
-            let q_ready_t: Option<WorkflowTensor> = match &attn.query_norm {
-                HeadNorm::L2Clip { threshold, epsilon, scale } => {
-                    let sc_port = if scale.is_some() {
-                        let w = weights
-                            .get(&WeightRole { scope: attn_scope, kind: WeightKind::QueryNorm })
-                            .ok_or("missing QueryNorm L2Clip scale")?;
-                        sc.bind_tensor(&mut graph, &w.tensor)?
-                    } else {
-                        sc.bind_empty(&mut graph, Element::f32(), &[0, attn.width])?
-                    };
-                    Some(
-                        graph
-                            .enqueue(
-                                &prepared.head_l2_clip,
-                                head_l2_clip::WorkflowArgs {
-                                    x: (&q_3d).into(),
-                                    scale: sc_port.tensor().into(),
-                                    coordinates: coords.tensor().into(),
-                                    threshold: (*threshold as f32).into(),
-                                    epsilon: (*epsilon as f32).into(),
-                                    log_floor: log_floor.into(),
-                                    log_alpha: log_alpha.into(),
-                                },
-                            )
-                            .map_err(|e| format!("enqueue Q head_l2_clip: {e}"))?
-                            .value,
-                    )
-                }
-                _ => None,
-            };
-
-            // K head_l2_clip
             let k_3d = k_raw_v.reshape(&[m, attn.kv_heads, attn.width]);
-            let k_ready_t: Option<WorkflowTensor> = match &proj_rows.key_norm {
-                HeadNorm::L2Clip { threshold, epsilon, scale } => {
-                    let sc_port = if scale.is_some() {
-                        let w = weights
-                            .get(&WeightRole { scope: attn_scope, kind: WeightKind::KeyNorm })
-                            .ok_or("missing KeyNorm L2Clip scale")?;
-                        sc.bind_tensor(&mut graph, &w.tensor)?
+
+            let (q_ready_t, k_ready_t, v_ready_view, fused_r_ready): (
+                Option<WorkflowTensor>,
+                Option<WorkflowTensor>,
+                seismic::WorkflowTensorView,
+                Option<(WorkflowTensor, WorkflowTensor, WorkflowTensor)>,
+            ) = if use_fused_head_prep {
+                let (q_threshold, q_epsilon, q_scale_opt) = match &attn.query_norm {
+                    HeadNorm::L2Clip { threshold, epsilon, scale } => (*threshold as f32, *epsilon as f32, scale.is_some()),
+                    _ => unreachable!(),
+                };
+                let (k_threshold, k_epsilon, k_scale_opt) = match &proj_rows.key_norm {
+                    HeadNorm::L2Clip { threshold, epsilon, scale } => (*threshold as f32, *epsilon as f32, scale.is_some()),
+                    _ => unreachable!(),
+                };
+                let v_epsilon = match proj_rows.value_norm {
+                    ValueNorm::RmsUnweighted(unw) => unw.epsilon as f32,
+                    _ => unreachable!(),
+                };
+                let q_sc_port = if q_scale_opt {
+                    let w = weights
+                        .get(&WeightRole { scope: attn_scope, kind: WeightKind::QueryNorm })
+                        .ok_or("missing QueryNorm L2Clip scale")?;
+                    sc.bind_tensor(&mut graph, &w.tensor)?
+                } else {
+                    sc.bind_empty(&mut graph, Element::f32(), &[0, attn.width])?
+                };
+                let k_sc_port = if k_scale_opt {
+                    let w = weights
+                        .get(&WeightRole { scope: attn_scope, kind: WeightKind::KeyNorm })
+                        .ok_or("missing KeyNorm L2Clip scale")?;
+                    sc.bind_tensor(&mut graph, &w.tensor)?
+                } else {
+                    sc.bind_empty(&mut graph, Element::f32(), &[0, attn.width])?
+                };
+
+                // Fuse R `head_l2_clip` into `inkling_head_prep` when on-the-fly
+                // `RelativeBias` with `HeadNorm::L2Clip` is active.
+                let fused_r_spec = if let Some(RelativeBias {
+                    d_rel,
+                    rel_clip: HeadNorm::L2Clip { threshold, epsilon, scale },
+                    ..
+                }) = &attn.relative_bias
+                {
+                    let w_rb = weights
+                        .get(&WeightRole { scope: attn_scope, kind: WeightKind::RelativeBiasProjection })
+                        .ok_or("missing RelativeBiasProjection")?;
+                    if w_rb.element() == prepared.activation {
+                        let r_3d = match &fused_r_v {
+                            Some(rv) => rv.reshape(&[m, attn.heads, *d_rel]),
+                            None => {
+                                let w_r = weights
+                                    .get(&WeightRole { scope: attn_scope, kind: WeightKind::RelativeQuery })
+                                    .ok_or("missing RelativeQuery")?;
+                                enqueue_project(
+                                    prepared,
+                                    &mut graph,
+                                    &mut sc,
+                                    (&xq_norm).into(),
+                                    prepared.activation,
+                                    w_r,
+                                    prepared.activation,
+                                )?
+                                .reshape(&[m, attn.heads, *d_rel])
+                            }
+                        };
+                        let r_sc_port = if scale.is_some() {
+                            let w = weights
+                                .get(&WeightRole {
+                                    scope: attn_scope,
+                                    kind: WeightKind::RelativeQueryNorm,
+                                })
+                                .ok_or("missing RelativeQueryNorm")?;
+                            sc.bind_tensor(&mut graph, &w.tensor)?
+                        } else {
+                            sc.bind_empty(&mut graph, Element::f32(), &[0, *d_rel])?
+                        };
+                        Some((r_3d, r_sc_port, *threshold as f32, *epsilon as f32, w_rb))
                     } else {
-                        sc.bind_empty(&mut graph, Element::f32(), &[0, attn.width])?
-                    };
-                    Some(
-                        graph
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let empty_r_port;
+                let empty_r_sc_port;
+                let (r_ref, r_sc_ref, r_threshold, r_epsilon, wrb_for_fused) = match &fused_r_spec {
+                    Some((r_3d, r_sc_port, r_th, r_ep, w_rb)) => (
+                        r_3d.into(),
+                        r_sc_port.tensor().into(),
+                        *r_th,
+                        *r_ep,
+                        Some(*w_rb),
+                    ),
+                    None => {
+                        empty_r_port = sc.bind_empty(&mut graph, prepared.activation, &[m, 0, 0])?;
+                        empty_r_sc_port = sc.bind_empty(&mut graph, Element::f32(), &[0, 0])?;
+                        (
+                            empty_r_port.tensor().into(),
+                            empty_r_sc_port.tensor().into(),
+                            0.0f32,
+                            0.0f32,
+                            None,
+                        )
+                    }
+                };
+
+                let prep = graph
+                    .enqueue(
+                        &prepared.inkling_head_prep,
+                        inkling_head_prep::WorkflowArgs {
+                            q: (&q_3d).into(),
+                            q_scale: q_sc_port.tensor().into(),
+                            k: (&k_3d).into(),
+                            k_scale: k_sc_port.tensor().into(),
+                            v: (&v_for_norm_v).into(),
+                            r: r_ref,
+                            r_scale: r_sc_ref,
+                            coordinates: coords.tensor().into(),
+                            q_threshold: q_threshold.into(),
+                            q_epsilon: q_epsilon.into(),
+                            k_threshold: k_threshold.into(),
+                            k_epsilon: k_epsilon.into(),
+                            v_epsilon: v_epsilon.into(),
+                            r_threshold: r_threshold.into(),
+                            r_epsilon: r_epsilon.into(),
+                            log_floor: log_floor.into(),
+                            log_alpha: log_alpha.into(),
+                        },
+                    )
+                    .map_err(|e| format!("enqueue inkling_head_prep: {e}"))?;
+
+                let fused_r = if let Some(w_rb) = wrb_for_fused {
+                    let empty_rb = sc.bind_empty(&mut graph, Element::f32(), &[m, attn.heads, 0])?;
+                    let wrb_port = sc.bind_tensor(&mut graph, &w_rb.tensor)?;
+                    Some((empty_rb.tensor().clone(), prep.r3, wrb_port.tensor().clone()))
+                } else {
+                    None
+                };
+                (
+                    Some(prep.r0),
+                    Some(prep.r1),
+                    prep.r2.reshape(&[m, attn.kv_heads, attn.width]),
+                    fused_r,
+                )
+            } else {
+                // Q head_l2_clip
+                let q_ready_t: Option<WorkflowTensor> = match &attn.query_norm {
+                    HeadNorm::L2Clip { threshold, epsilon, scale } => {
+                        let sc_port = if scale.is_some() {
+                            let w = weights
+                                .get(&WeightRole { scope: attn_scope, kind: WeightKind::QueryNorm })
+                                .ok_or("missing QueryNorm L2Clip scale")?;
+                            sc.bind_tensor(&mut graph, &w.tensor)?
+                        } else {
+                            sc.bind_empty(&mut graph, Element::f32(), &[0, attn.width])?
+                        };
+                        Some(
+                            graph
+                                .enqueue(
+                                    &prepared.head_l2_clip,
+                                    head_l2_clip::WorkflowArgs {
+                                        x: (&q_3d).into(),
+                                        scale: sc_port.tensor().into(),
+                                        coordinates: coords.tensor().into(),
+                                        threshold: (*threshold as f32).into(),
+                                        epsilon: (*epsilon as f32).into(),
+                                        log_floor: log_floor.into(),
+                                        log_alpha: log_alpha.into(),
+                                    },
+                                )
+                                .map_err(|e| format!("enqueue Q head_l2_clip: {e}"))?
+                                .value,
+                        )
+                    }
+                    _ => None,
+                };
+
+                // K head_l2_clip
+                let k_ready_t: Option<WorkflowTensor> = match &proj_rows.key_norm {
+                    HeadNorm::L2Clip { threshold, epsilon, scale } => {
+                        let sc_port = if scale.is_some() {
+                            let w = weights
+                                .get(&WeightRole { scope: attn_scope, kind: WeightKind::KeyNorm })
+                                .ok_or("missing KeyNorm L2Clip scale")?;
+                            sc.bind_tensor(&mut graph, &w.tensor)?
+                        } else {
+                            sc.bind_empty(&mut graph, Element::f32(), &[0, attn.width])?
+                        };
+                        Some(
+                            graph
+                                .enqueue(
+                                    &prepared.head_l2_clip,
+                                    head_l2_clip::WorkflowArgs {
+                                        x: (&k_3d).into(),
+                                        scale: sc_port.tensor().into(),
+                                        coordinates: coords.tensor().into(),
+                                        threshold: (*threshold as f32).into(),
+                                        epsilon: (*epsilon as f32).into(),
+                                        log_floor: 1.0f32.into(),
+                                        log_alpha: 0.0f32.into(),
+                                    },
+                                )
+                                .map_err(|e| format!("enqueue K head_l2_clip: {e}"))?
+                                .value,
+                        )
+                    }
+                    _ => None,
+                };
+
+                // V unweighted per-head RMSNorm
+                let v_ready_view = match proj_rows.value_norm {
+                    ValueNorm::RmsUnweighted(unw) => {
+                        let vn = prepared
+                            .v_norms
+                            .get(&(attn.kv_heads, attn.width))
+                            .ok_or("missing V vision_norm kernel")?;
+                        let ew = sc.bind_empty(&mut graph, Element::f32(), &[0, attn.width])?;
+                        let eb = sc.bind_empty(&mut graph, Element::f32(), &[0, attn.width])?;
+                        let eo = sc.bind_empty(&mut graph, Element::i32(), &[0, m * attn.kv_heads])?;
+                        let vn_out = graph
                             .enqueue(
-                                &prepared.head_l2_clip,
-                                head_l2_clip::WorkflowArgs {
-                                    x: (&k_3d).into(),
-                                    scale: sc_port.tensor().into(),
-                                    coordinates: coords.tensor().into(),
-                                    threshold: (*threshold as f32).into(),
-                                    epsilon: (*epsilon as f32).into(),
-                                    log_floor: 1.0f32.into(),
-                                    log_alpha: 0.0f32.into(),
+                                vn,
+                                vision_norm::WorkflowArgs {
+                                    source: (&v_for_norm_v).into(),
+                                    weight: ew.tensor().into(),
+                                    bias: eb.tensor().into(),
+                                    order: eo.tensor().into(),
+                                    epsilon: (unw.epsilon as f32).into(),
+                                    centered: 0i32.into(),
+                                    interleave: 0i32.into(),
+                                    activation: 0i32.into(),
                                 },
                             )
-                            .map_err(|e| format!("enqueue K head_l2_clip: {e}"))?
-                            .value,
-                    )
-                }
-                _ => None,
+                            .map_err(|e| format!("enqueue V vision_norm: {e}"))?
+                            .value;
+                        vn_out.reshape(&[m, attn.kv_heads, attn.width])
+                    }
+                    ValueNorm::None => v_raw_v.reshape(&[m, attn.kv_heads, attn.width]),
+                };
+                (q_ready_t, k_ready_t, v_ready_view, None)
             };
 
-            // V unweighted per-head RMSNorm
-            let v_ready_view = match proj_rows.value_norm {
-                ValueNorm::RmsUnweighted(unw) => {
-                    let vn = prepared
-                        .v_norms
-                        .get(&(attn.kv_heads, attn.width))
-                        .ok_or("missing V vision_norm kernel")?;
-                    let ew = sc.bind_empty(&mut graph, Element::f32(), &[0, attn.width])?;
-                    let eb = sc.bind_empty(&mut graph, Element::f32(), &[0, attn.width])?;
-                    let eo = sc.bind_empty(&mut graph, Element::i32(), &[0, m * attn.kv_heads])?;
-                    let vn_out = graph
-                        .enqueue(
-                            vn,
-                            vision_norm::WorkflowArgs {
-                                source: (&v_for_norm_v).into(),
-                                weight: ew.tensor().into(),
-                                bias: eb.tensor().into(),
-                                order: eo.tensor().into(),
-                                epsilon: (unw.epsilon as f32).into(),
-                                centered: 0i32.into(),
-                                interleave: 0i32.into(),
-                                activation: 0i32.into(),
-                            },
-                        )
-                        .map_err(|e| format!("enqueue V vision_norm: {e}"))?
-                        .value;
-                    vn_out.reshape(&[m, attn.kv_heads, attn.width])
-                }
-                ValueNorm::None => v_raw_v.reshape(&[m, attn.kv_heads, attn.width]),
-            };
-
-            // Relative bias table: fused `head_l2_clip(W_r @ xq_norm) -> rel_bias_project`
-            let rel_bias_t: WorkflowTensor = if let Some(RelativeBias {
+            // Relative bias: compute `rel_query · rel_proj[d]` on the fly inside
+            // `attention_rel_bias` whenever `w_rb` is in the activation dtype (32 KB/layer
+            // L1/L2-resident, eliminating `rel_bias_project` and `[M, H, 1024]` F32 DRAM
+            // materialization); fall back to precomputed `rel_bias_project` otherwise.
+            let mut r_3d_view: Option<seismic::WorkflowTensorView> = None;
+            let (rel_bias_t, rel_query_opt, rel_proj_t): (
+                WorkflowTensor,
+                Option<WorkflowTensor>,
+                WorkflowTensor,
+            ) = if let Some((rb, rq, rp)) = fused_r_ready {
+                (rb, Some(rq), rp)
+            } else if let Some(RelativeBias {
                 d_rel,
                 rel_clip,
                 ..
@@ -2881,56 +3223,109 @@ fn build_bound_attn_and_mix(
                         .reshape(&[m, attn.heads, *d_rel])
                     }
                 };
-                let (sc_port, r_threshold, r_epsilon, r_log_floor, r_log_alpha) = match rel_clip {
-                    HeadNorm::L2Clip { threshold, epsilon, scale } => {
-                        let port = if scale.is_some() {
-                            let w = weights
-                                .get(&WeightRole { scope: attn_scope, kind: WeightKind::RelativeQueryNorm })
-                                .ok_or("missing RelativeQueryNorm")?;
-                            sc.bind_tensor(&mut graph, &w.tensor)?
-                        } else {
-                            sc.bind_empty(&mut graph, Element::f32(), &[0, *d_rel])?
-                        };
-                        (port, *threshold as f32, *epsilon as f32, log_floor, log_alpha)
-                    }
-                    _ => (
-                        sc.bind_empty(&mut graph, Element::f32(), &[0, *d_rel])?,
-                        0.0f32,
-                        0.0f32,
-                        1.0f32,
-                        0.0f32,
-                    ),
-                };
-                let rb_kernel = prepared
-                    .rel_bias_projects
-                    .get(&(prepared.activation, w_rb.element()))
-                    .ok_or_else(|| {
-                        format!(
-                            "missing rel_bias_project kernel for ({:?}, {:?})",
-                            prepared.activation,
-                            w_rb.element()
+                if w_rb.element() == prepared.activation {
+                    let r_ready: Option<WorkflowTensor> = match rel_clip {
+                        HeadNorm::L2Clip { threshold, epsilon, scale } => {
+                            let sc_port = if scale.is_some() {
+                                let w = weights
+                                    .get(&WeightRole {
+                                        scope: attn_scope,
+                                        kind: WeightKind::RelativeQueryNorm,
+                                    })
+                                    .ok_or("missing RelativeQueryNorm")?;
+                                sc.bind_tensor(&mut graph, &w.tensor)?
+                            } else {
+                                sc.bind_empty(&mut graph, Element::f32(), &[0, *d_rel])?
+                            };
+                            Some(
+                                graph
+                                    .enqueue(
+                                        &prepared.head_l2_clip,
+                                        head_l2_clip::WorkflowArgs {
+                                            x: (&r_3d).into(),
+                                            scale: sc_port.tensor().into(),
+                                            coordinates: coords.tensor().into(),
+                                            threshold: (*threshold as f32).into(),
+                                            epsilon: (*epsilon as f32).into(),
+                                            log_floor: log_floor.into(),
+                                            log_alpha: log_alpha.into(),
+                                        },
+                                    )
+                                    .map_err(|e| format!("enqueue R head_l2_clip: {e}"))?
+                                    .value,
+                            )
+                        }
+                        _ => {
+                            r_3d_view = Some(r_3d);
+                            None
+                        }
+                    };
+                    let empty_rb = sc.bind_empty(&mut graph, Element::f32(), &[m, attn.heads, 0])?;
+                    let wrb_port = sc.bind_tensor(&mut graph, &w_rb.tensor)?;
+                    (empty_rb.tensor().clone(), r_ready, wrb_port.tensor().clone())
+                } else {
+                    let (sc_port, r_threshold, r_epsilon, r_log_floor, r_log_alpha) = match rel_clip {
+                        HeadNorm::L2Clip { threshold, epsilon, scale } => {
+                            let port = if scale.is_some() {
+                                let w = weights
+                                    .get(&WeightRole { scope: attn_scope, kind: WeightKind::RelativeQueryNorm })
+                                    .ok_or("missing RelativeQueryNorm")?;
+                                sc.bind_tensor(&mut graph, &w.tensor)?
+                            } else {
+                                sc.bind_empty(&mut graph, Element::f32(), &[0, *d_rel])?
+                            };
+                            (port, *threshold as f32, *epsilon as f32, log_floor, log_alpha)
+                        }
+                        _ => (
+                            sc.bind_empty(&mut graph, Element::f32(), &[0, *d_rel])?,
+                            0.0f32,
+                            0.0f32,
+                            1.0f32,
+                            0.0f32,
+                        ),
+                    };
+                    let rb_kernel = prepared
+                        .rel_bias_projects
+                        .get(&(prepared.activation, w_rb.element()))
+                        .ok_or_else(|| {
+                            format!(
+                                "missing rel_bias_project kernel for ({:?}, {:?})",
+                                prepared.activation,
+                                w_rb.element()
+                            )
+                        })?;
+                    let wrb_port = sc.bind_tensor(&mut graph, &w_rb.tensor)?;
+                    let rb = graph
+                        .enqueue(
+                            rb_kernel,
+                            rel_bias_project::WorkflowArgs {
+                                r: (&r_3d).into(),
+                                weight: wrb_port.tensor().into(),
+                                scale: sc_port.tensor().into(),
+                                coordinates: coords.tensor().into(),
+                                threshold: r_threshold.into(),
+                                epsilon: r_epsilon.into(),
+                                log_floor: r_log_floor.into(),
+                                log_alpha: r_log_alpha.into(),
+                            },
                         )
-                    })?;
-                let wrb_port = sc.bind_tensor(&mut graph, &w_rb.tensor)?;
-                graph
-                    .enqueue(
-                        rb_kernel,
-                        rel_bias_project::WorkflowArgs {
-                            r: (&r_3d).into(),
-                            weight: wrb_port.tensor().into(),
-                            scale: sc_port.tensor().into(),
-                            coordinates: coords.tensor().into(),
-                            threshold: r_threshold.into(),
-                            epsilon: r_epsilon.into(),
-                            log_floor: r_log_floor.into(),
-                            log_alpha: r_log_alpha.into(),
-                        },
-                    )
-                    .map_err(|e| format!("enqueue rel_bias_project: {e}"))?
-                    .value
+                        .map_err(|e| format!("enqueue rel_bias_project: {e}"))?
+                        .value;
+                    let empty_rq =
+                        sc.bind_empty(&mut graph, prepared.activation, &[m, attn.heads, 0])?;
+                    let empty_rp = sc.bind_empty(&mut graph, prepared.activation, &[0, 0])?;
+                    (rb, Some(empty_rq.tensor().clone()), empty_rp.tensor().clone())
+                }
             } else {
-                let p = sc.bind_empty(&mut graph, Element::f32(), &[m, attn.heads, 0])?;
-                p.tensor().clone()
+                let empty_rb = sc.bind_empty(&mut graph, Element::f32(), &[m, attn.heads, 0])?;
+                let empty_rq =
+                    sc.bind_empty(&mut graph, prepared.activation, &[m, attn.heads, 0])?;
+                let empty_rp = sc.bind_empty(&mut graph, prepared.activation, &[0, 0])?;
+                (
+                    empty_rb.tensor().clone(),
+                    Some(empty_rq.tensor().clone()),
+                    empty_rp.tensor().clone(),
+                )
             };
 
             // Dynamic or static sinks
@@ -3015,6 +3410,11 @@ fn build_bound_attn_and_mix(
                 Some(t) => t.into(),
                 None => (&k_3d).into(),
             };
+            let rel_query_arg: WorkflowTensorRef<'_> = match (&rel_query_opt, &r_3d_view) {
+                (Some(t), _) => t.into(),
+                (None, Some(v)) => v.into(),
+                (None, None) => unreachable!(),
+            };
             let attended = graph
                 .enqueue(
                     &prepared.attention_rel_bias,
@@ -3024,6 +3424,8 @@ fn build_bound_attn_and_mix(
                         key: k_arg,
                         value: (&v_ready_view).into(),
                         rel_bias: (&rel_bias_t).into(),
+                        rel_query: rel_query_arg,
+                        rel_proj: (&rel_proj_t).into(),
                         sinks: (&sinks_t).into(),
                         visible: visible.tensor().into(),
                         fresh: fresh.tensor().into(),
@@ -3039,7 +3441,24 @@ fn build_bound_attn_and_mix(
                 .value;
 
             let attn_flat = attended.reshape(&[m, attn.heads * attn.width]);
-            let (attn_out, mut attn_post_conv_window) = if let Some(post_conv) = &attn_sub.post_conv {
+            // Commit or residual-add `attn_out` directly into `sources_buf[attn_partial_out_slot]`.
+            // When `post_conv` is present, `causal_short_conv` writes directly into the target
+            // slot (accumulating in-place for `OutputForm::Residual`), eliminating both the
+            // separate `stream_join` and the trailing `feature_copy`.
+            let mut attn_post_conv_window = if let Some(post_conv) = &attn_sub.post_conv {
+                let accumulate = match attn_sub.output {
+                    OutputForm::BlockCommit => false,
+                    OutputForm::Residual => {
+                        if sched.attn_partial_in_slot != sched.attn_partial_out_slot {
+                            return Err(format!(
+                                "Residual attention partial slot mismatch: in={} out={}",
+                                sched.attn_partial_in_slot, sched.attn_partial_out_slot
+                            ));
+                        }
+                        true
+                    }
+                    _ => return Err("unsupported attention OutputForm".into()),
+                };
                 let attn_proj = enqueue_project(
                     prepared,
                     &mut graph,
@@ -3059,7 +3478,11 @@ fn build_bound_attn_and_mix(
                 let mut win = graph
                     .port(win_t.element(), win_t.extents())
                     .map_err(|e| e.to_string())?;
-                let out = enqueue_conv(
+                let mut dst_slot = sources_buf
+                    .tensor_mut()
+                    .slice_leading(sched.attn_partial_out_slot, sched.attn_partial_out_slot + 1)
+                    .reshape(&[m, h]);
+                enqueue_conv_into(
                     prepared,
                     &mut graph,
                     &mut sc,
@@ -3068,6 +3491,8 @@ fn build_bound_attn_and_mix(
                     &cw.tensor,
                     None,
                     &mut win,
+                    (&mut dst_slot).into(),
+                    accumulate,
                     post_conv.residual_scale as f32,
                     slab_banks,
                     conv_segments.as_ref().unwrap(),
@@ -3079,9 +3504,19 @@ fn build_bound_attn_and_mix(
                     post_conv.kernel_size,
                     true,
                 )?;
-                (out, Some(win))
+                Some(win)
             } else {
-                let out = enqueue_project(
+                let prev_p = match attn_sub.output {
+                    OutputForm::BlockCommit => None,
+                    OutputForm::Residual => Some(
+                        sources_buf
+                            .tensor()
+                            .slice_leading(sched.attn_partial_in_slot, sched.attn_partial_in_slot + 1)
+                            .reshape(&[m, h]),
+                    ),
+                    _ => return Err("unsupported attention OutputForm".into()),
+                };
+                let attn_out = enqueue_project(
                     prepared,
                     &mut graph,
                     &mut sc,
@@ -3090,45 +3525,38 @@ fn build_bound_attn_and_mix(
                     w_o,
                     Element::f32(),
                 )?;
-                (out, None)
+                let joined = match &prev_p {
+                    None => attn_out,
+                    Some(prev_p) => {
+                        let empty_inj = sc.bind_empty(&mut graph, Element::f32(), &[m, 0])?;
+                        graph
+                            .enqueue(
+                                &prepared.stream_join,
+                                stream_join::WorkflowArgs {
+                                    residual: prev_p.into(),
+                                    y: (&attn_out).into(),
+                                    inject: empty_inj.tensor().into(),
+                                },
+                            )
+                            .map_err(|e| format!("enqueue attn stream_join: {e}"))?
+                            .value
+                    }
+                };
+                let mut dst_slot = sources_buf
+                    .tensor_mut()
+                    .slice_leading(sched.attn_partial_out_slot, sched.attn_partial_out_slot + 1)
+                    .reshape(&[m, h]);
+                graph
+                    .enqueue(
+                        &prepared.f32_copy,
+                        feature_copy::WorkflowArgs {
+                            input: (&joined).into(),
+                            out: (&mut dst_slot).into(),
+                        },
+                    )
+                    .map_err(|e| format!("enqueue attn partial store: {e}"))?;
+                None
             };
-
-            // Commit or residual-add `attn_out` into `sources_buf[attn_partial_out_slot]`.
-            let new_partial = match attn_sub.output {
-                OutputForm::BlockCommit => attn_out,
-                OutputForm::Residual => {
-                    let prev_p = sources_buf
-                        .tensor()
-                        .slice_leading(sched.attn_partial_in_slot, sched.attn_partial_in_slot + 1)
-                        .reshape(&[m, h]);
-                    let empty_inj = sc.bind_empty(&mut graph, Element::f32(), &[m, 0])?;
-                    graph
-                        .enqueue(
-                            &prepared.stream_join,
-                            stream_join::WorkflowArgs {
-                                residual: (&prev_p).into(),
-                                y: (&attn_out).into(),
-                                inject: empty_inj.tensor().into(),
-                            },
-                        )
-                        .map_err(|e| format!("enqueue attn stream_join: {e}"))?
-                        .value
-                }
-                _ => return Err("unsupported attention OutputForm".into()),
-            };
-            let mut dst_slot = sources_buf
-                .tensor_mut()
-                .slice_leading(sched.attn_partial_out_slot, sched.attn_partial_out_slot + 1)
-                .reshape(&[m, h]);
-            graph
-                .enqueue(
-                    &prepared.f32_copy,
-                    feature_copy::WorkflowArgs {
-                        input: (&new_partial).into(),
-                        out: (&mut dst_slot).into(),
-                    },
-                )
-                .map_err(|e| format!("enqueue attn partial store: {e}"))?;
 
             // If block has FFN sublayer, compute FFN `block_attn_res_mix` (+ cross-pass)
             // right here and store `x_ffn` into `ffn_in_buf`!
@@ -3141,7 +3569,6 @@ fn build_bound_attn_and_mix(
                     &sources_buf,
                     bank_buf.as_ref(),
                     cp_msgs_tensor,
-                    new_partial,
                     ffn_sub,
                     ffn_scope,
                     sched,
@@ -3300,15 +3727,26 @@ fn build_bound_family(
     let family = NativeGraphFamily::with_launches(&all_plans, &sequences, decodes_count, &[])
         .map_err(|e| format!("BlockAttnRes NativeGraphFamily: {e}"))?;
 
-    // Pre-allocate a 2-slot decode scratch ring for `m <= VERIFY_ROWS` matching
-    // `TargetGraphWorkspaceLease`'s 2-slot `routed_slot` ring so every routed
-    // FFN CUDA graph sees fixed `ffn_in_buf`/`ffn_out_buf` addresses (0 updates).
+    // Pre-allocate 2 unclaimed decode scratch entries for `m <= VERIFY_ROWS`,
+    // assigned on first sighting to each `TargetGraphWorkspaceLease::slot_id()`
+    // so every routed FFN CUDA graph sees fixed `ffn_in_buf`/`ffn_out_buf`
+    // addresses across alternating widths and refusals (0 updates).
     let mut ring = Vec::new();
     if decodes(m) {
         for _ in 0..2 {
-            ring.push(BarStepScratch::allocate(
-                charges, &family, schedule, m, h, slots, spans,
-            )?);
+            ring.push((
+                None,
+                BarStepScratch::allocate(
+                    charges,
+                    &family,
+                    schedule,
+                    m,
+                    h,
+                    slots,
+                    spans,
+                    decoder.blocks.len(),
+                )?,
+            ));
         }
     }
 
@@ -3318,7 +3756,7 @@ fn build_bound_family(
         blocks,
         exit,
         _owned_tensors: owned_tensors,
-        decode_ring: Mutex::new((0, ring)),
+        decode_ring: Mutex::new(ring),
         prefill_slot: Mutex::new(None),
         prefill_bufs_pool: Mutex::new(Vec::new()),
         prefill_grouped_pool: Mutex::new(HashMap::new()),
@@ -3326,9 +3764,87 @@ fn build_bound_family(
     })
 }
 
+/// Look up or build the `BoundBarFamily` for `key` without holding the global
+/// `bound_bar.families` lock across `build_bound_family`.
+/// Returns `(family, cold_prep)` where `cold_prep` is `true` iff this caller
+/// built the family or waited on an in-progress build.
+fn get_or_build_family(
+    bound_bar: &BoundBlockAttnRes,
+    decoder: &Decoder,
+    layers: &[BlockAttnResLayerState],
+    key: &BarLayoutKey,
+) -> Result<(Arc<BoundBarFamily>, bool), String> {
+    loop {
+        let (slot, is_builder) = {
+            let mut cache = bound_bar.families.lock().expect("bar family cache lock");
+            if let Some(existing) = cache.get(key) {
+                (existing.clone(), false)
+            } else {
+                let slot = Arc::new(FamilyBuildSlot::new());
+                cache.insert(key.clone(), slot.clone());
+                (slot, true)
+            }
+        };
+
+        if is_builder {
+            struct BuildGuard<'a> {
+                bound_bar: &'a BoundBlockAttnRes,
+                key: &'a BarLayoutKey,
+                slot: Arc<FamilyBuildSlot>,
+                done: bool,
+            }
+            impl Drop for BuildGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.done {
+                        if let Ok(mut cache) = self.bound_bar.families.lock() {
+                            if cache.get(self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
+                                cache.remove(self.key);
+                            }
+                        }
+                        if let Ok(mut st) = self.slot.state.lock() {
+                            *st = FamilyBuildState::Failed;
+                        }
+                        self.slot.ready.notify_all();
+                    }
+                }
+            }
+            let mut guard = BuildGuard {
+                bound_bar,
+                key,
+                slot: slot.clone(),
+                done: false,
+            };
+            let built = Arc::new(build_bound_family(bound_bar, decoder, layers, key)?);
+            {
+                let mut st = slot.state.lock().expect("bar family slot lock");
+                *st = FamilyBuildState::Ready(built.clone());
+            }
+            guard.done = true;
+            slot.ready.notify_all();
+            return Ok((built, true));
+        }
+
+        let mut st = slot.state.lock().expect("bar family slot lock");
+        if let FamilyBuildState::Ready(fam) = &*st {
+            return Ok((fam.clone(), false));
+        }
+        while matches!(*st, FamilyBuildState::Building) {
+            st = slot.ready.wait(st).expect("bar family slot wait");
+        }
+        match &*st {
+            FamilyBuildState::Ready(fam) => return Ok((fam.clone(), true)),
+            FamilyBuildState::Failed => continue,
+            FamilyBuildState::Building => unreachable!(),
+        }
+    }
+}
+
 /// One step inside a `queue_sealed_chain` wavefront.
 pub(crate) struct BarChainStep<'a> {
     pub routed_slot: &'a mut NativeGraphFamilySlot,
+    /// Stable allocator-issued identity of `routed_slot`'s workspace lease
+    /// (`TargetGraphWorkspaceLease::slot_id()`).
+    pub routed_slot_id: u64,
     pub layers: Vec<BlockAttnResLayerState>,
     /// Embedded `[M, H]` F32 hidden rows produced by `PreparedTargetEntryGraph`
     /// (handling resident/stored tables, `EntryNotice`, `LandedReadPorts`, and
@@ -3336,11 +3852,11 @@ pub(crate) struct BarChainStep<'a> {
     pub entry_hidden: Tensor,
     pub coordinates: &'a [i32],
     pub media_overlays: Vec<(usize, usize, Vec<f32>)>,
-    pub visible_per_layer: Vec<Vec<i32>>,
+    pub visible_per_layer: Vec<&'a [i32]>,
     pub spans: u64,
-    pub fresh: Vec<i32>,
-    pub destinations: Vec<i32>,
-    pub conv_segments: Vec<i32>,
+    pub fresh: &'a [i32],
+    pub destinations: &'a [i32],
+    pub conv_segments: &'a [i32],
     pub conv_stop: &'a [i32],
     pub conv_prev_bank: &'a [i32],
     pub conv_prev_tape: &'a [i32],
@@ -3380,12 +3896,12 @@ fn prepare_chain_step(
     step: &BarChainStep<'_>,
     s_idx: usize,
     total_steps: usize,
-) -> Result<PreparedChainStep, String> {
+) -> Result<(PreparedChainStep, bool), String> {
     let charges = &bound_bar.charges;
     let prepared = &bound_bar.prepared;
     let h = decoder.hidden;
     let upload_i32 = |shape: &[u64], vals: &[i32]| -> Result<Tensor, String> {
-        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bytes = i32_le_bytes(vals);
         Tensor::from_host(charges, Element::i32(), shape, &bytes).map_err(|e| e.to_string())
     };
     let m = step.entry_hidden.extents()[0];
@@ -3416,134 +3932,20 @@ fn prepare_chain_step(
         tap_element: step.tap_buf.as_ref().map(|t| t.element()),
         layer_shapes,
     };
-    let family: Arc<BoundBarFamily> = {
-        let mut cache = bound_bar.families.lock().expect("bar family cache lock");
-        if let Some(existing) = cache.get(&key) {
-            existing.clone()
+    let (family, cold_prep) = get_or_build_family(bound_bar, decoder, &step.layers, &key)?;
+    let mut vis_keys: Vec<&[i32]> = Vec::new();
+    let mut vis_for_layer: Vec<usize> = Vec::with_capacity(step.visible_per_layer.len());
+    for &vis in &step.visible_per_layer {
+        if let Some(idx) = vis_keys.iter().position(|prev| *prev == vis) {
+            vis_for_layer.push(idx);
         } else {
-            let built = Arc::new(build_bound_family(bound_bar, decoder, &step.layers, &key)?);
-            cache.insert(key.clone(), built.clone());
-            built
+            let idx = vis_keys.len();
+            vis_keys.push(vis);
+            vis_for_layer.push(idx);
         }
-    };
-    let (bufs, prefill_idx, ring_idx) = if decodes(m) && total_steps == 1 {
-        let mut g = family.decode_ring.lock().expect("bar decode ring lock");
-        let idx = g.0 % g.1.len();
-        g.0 = g.0.wrapping_add(1);
-        (None, None, Some(idx))
-    } else if m == bound_bar.prefill_rows && s_idx < bound_bar.prefill_bufs.len() {
-        (None, Some(s_idx), None)
-    } else {
-        let reused = family
-            .prefill_bufs_pool
-            .lock()
-            .expect("bar prefill_bufs_pool lock")
-            .pop();
-        let allocated = match reused {
-            Some(b) => b,
-            None => BarStepBuffers::allocate(charges, &prepared.schedule, m, h)?,
-        };
-        (Some(allocated), None, None)
-    };
-    let write_i32 = |buf: &mut Tensor, vals: &[i32]| -> Result<(), String> {
-        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        buf.write_from_host(&bytes).map_err(|e| e.to_string())
-    };
+    }
+
     let (
-        coords_t,
-        fresh_t,
-        dest_t,
-        conv_seg_t,
-        conv_stop_t,
-        conv_prev_bank_t,
-        conv_prev_tape_t,
-        conv_next_bank_t,
-        vis_cache,
-        vis_for_layer,
-    ) = if let Some(ridx) = ring_idx {
-        let mut g = family.decode_ring.lock().expect("bar decode ring lock");
-        let sc = &mut g.1[ridx];
-        write_i32(&mut sc.coords_buf, step.coordinates)?;
-        write_i32(&mut sc.fresh_buf, &step.fresh)?;
-        write_i32(&mut sc.dest_buf, &step.destinations)?;
-        write_i32(&mut sc.conv_seg_buf, &step.conv_segments)?;
-        write_i32(&mut sc.conv_stop_buf, step.conv_stop)?;
-        write_i32(&mut sc.conv_prev_bank_buf, step.conv_prev_bank)?;
-        write_i32(&mut sc.conv_prev_tape_buf, step.conv_prev_tape)?;
-        write_i32(&mut sc.conv_next_bank_buf, step.conv_next_bank)?;
-
-        let mut vis_keys: Vec<&[i32]> = Vec::new();
-        let mut vis_cache: Vec<Tensor> = Vec::new();
-        let mut vis_for_layer: Vec<usize> = Vec::with_capacity(step.visible_per_layer.len());
-        for vis in &step.visible_per_layer {
-            if let Some(idx) = vis_keys.iter().position(|prev| *prev == vis.as_slice()) {
-                vis_for_layer.push(idx);
-            } else {
-                let idx = vis_cache.len();
-                if idx >= sc.vis_bufs.len() {
-                    sc.vis_bufs.push(
-                        Tensor::zeros(charges, Element::i32(), &[m, step.spans, 2])
-                            .map_err(|e| e.to_string())?,
-                    );
-                }
-                write_i32(&mut sc.vis_bufs[idx], vis)?;
-                vis_keys.push(vis.as_slice());
-                vis_cache.push(sc.vis_bufs[idx].clone());
-                vis_for_layer.push(idx);
-            }
-        }
-        (
-            sc.coords_buf.clone(),
-            sc.fresh_buf.clone(),
-            sc.dest_buf.clone(),
-            sc.conv_seg_buf.clone(),
-            sc.conv_stop_buf.clone(),
-            sc.conv_prev_bank_buf.clone(),
-            sc.conv_prev_tape_buf.clone(),
-            sc.conv_next_bank_buf.clone(),
-            vis_cache,
-            vis_for_layer,
-        )
-    } else {
-        let coords_t = upload_i32(&[m, 4], step.coordinates)?;
-        let fresh_t = upload_i32(&[m, 2], &step.fresh)?;
-        let dest_t = upload_i32(&[m], &step.destinations)?;
-        let conv_seg_t = upload_i32(&[slots + 1, 2], &step.conv_segments)?;
-        let conv_stop_t = upload_i32(&[slots], step.conv_stop)?;
-        let conv_prev_bank_t = upload_i32(&[slots], step.conv_prev_bank)?;
-        let conv_prev_tape_t = upload_i32(&[slots], step.conv_prev_tape)?;
-        let conv_next_bank_t = upload_i32(&[slots], step.conv_next_bank)?;
-
-        let mut vis_keys: Vec<&[i32]> = Vec::new();
-        let mut vis_cache: Vec<Tensor> = Vec::new();
-        let mut vis_for_layer: Vec<usize> = Vec::with_capacity(step.visible_per_layer.len());
-        for vis in &step.visible_per_layer {
-            if let Some(idx) = vis_keys.iter().position(|prev| *prev == vis.as_slice()) {
-                vis_for_layer.push(idx);
-            } else {
-                let t = upload_i32(&[m, step.spans, 2], vis)?;
-                let idx = vis_cache.len();
-                vis_keys.push(vis.as_slice());
-                vis_cache.push(t);
-                vis_for_layer.push(idx);
-            }
-        }
-        (
-            coords_t,
-            fresh_t,
-            dest_t,
-            conv_seg_t,
-            conv_stop_t,
-            conv_prev_bank_t,
-            conv_prev_tape_t,
-            conv_next_bank_t,
-            vis_cache,
-            vis_for_layer,
-        )
-    };
-    Ok(PreparedChainStep {
-        m,
-        family,
         bufs,
         prefill_idx,
         ring_idx,
@@ -3556,8 +3958,142 @@ fn prepare_chain_step(
         conv_prev_tape_t,
         conv_next_bank_t,
         vis_cache,
-        vis_for_layer,
-    })
+    ) = if decodes(m) && total_steps == 1 {
+        let mut g = family.decode_ring.lock().expect("bar decode ring lock");
+        let idx = if let Some(pos) = g.iter().position(|(id, _)| *id == Some(step.routed_slot_id)) {
+            pos
+        } else if let Some(pos) = g.iter().position(|(id, _)| id.is_none()) {
+            g[pos].0 = Some(step.routed_slot_id);
+            pos
+        } else {
+            let scratch = BarStepScratch::allocate(
+                charges,
+                &family.family,
+                &prepared.schedule,
+                m,
+                h,
+                slots,
+                step.spans,
+                decoder.blocks.len(),
+            )?;
+            g.push((Some(step.routed_slot_id), scratch));
+            g.len() - 1
+        };
+        let sc = &mut g[idx].1;
+        let coords_bytes = i32_le_bytes(step.coordinates);
+        let fresh_bytes = i32_le_bytes(step.fresh);
+        let dest_bytes = i32_le_bytes(step.destinations);
+        let conv_seg_bytes = i32_le_bytes(step.conv_segments);
+        let conv_stop_bytes = i32_le_bytes(step.conv_stop);
+        let conv_prev_bank_bytes = i32_le_bytes(step.conv_prev_bank);
+        let conv_prev_tape_bytes = i32_le_bytes(step.conv_prev_tape);
+        let conv_next_bank_bytes = i32_le_bytes(step.conv_next_bank);
+        let vis_bytes: Vec<_> = vis_keys.iter().map(|v| i32_le_bytes(v)).collect();
+
+        let coords_shape = [m, 4];
+        let fresh_shape = [m, 2];
+        let dest_shape = [m];
+        let conv_seg_shape = [slots + 1, 2];
+        let conv_slot_shape = [slots];
+        let vis_shape = [m, step.spans, 2];
+        let mut upload_specs: Vec<(Element, &[u64], &[u8])> = Vec::with_capacity(8 + vis_bytes.len());
+        upload_specs.push((Element::i32(), &coords_shape, &coords_bytes));
+        upload_specs.push((Element::i32(), &fresh_shape, &fresh_bytes));
+        upload_specs.push((Element::i32(), &dest_shape, &dest_bytes));
+        upload_specs.push((Element::i32(), &conv_seg_shape, &conv_seg_bytes));
+        upload_specs.push((Element::i32(), &conv_slot_shape, &conv_stop_bytes));
+        upload_specs.push((Element::i32(), &conv_slot_shape, &conv_prev_bank_bytes));
+        upload_specs.push((Element::i32(), &conv_slot_shape, &conv_prev_tape_bytes));
+        upload_specs.push((Element::i32(), &conv_slot_shape, &conv_next_bank_bytes));
+        for vb in &vis_bytes {
+            upload_specs.push((Element::i32(), &vis_shape, vb.as_ref()));
+        }
+        let mut uploaded = sc.slot.upload(&upload_specs).map_err(|e| e.to_string())?.into_iter();
+        let coords_t = uploaded.next().unwrap();
+        let fresh_t = uploaded.next().unwrap();
+        let dest_t = uploaded.next().unwrap();
+        let conv_seg_t = uploaded.next().unwrap();
+        let conv_stop_t = uploaded.next().unwrap();
+        let conv_prev_bank_t = uploaded.next().unwrap();
+        let conv_prev_tape_t = uploaded.next().unwrap();
+        let conv_next_bank_t = uploaded.next().unwrap();
+        let vis_cache: Vec<Tensor> = uploaded.collect();
+        (
+            None,
+            None,
+            Some(idx),
+            coords_t,
+            fresh_t,
+            dest_t,
+            conv_seg_t,
+            conv_stop_t,
+            conv_prev_bank_t,
+            conv_prev_tape_t,
+            conv_next_bank_t,
+            vis_cache,
+        )
+    } else {
+        let (bufs, prefill_idx) = if m == bound_bar.prefill_rows && s_idx < bound_bar.prefill_bufs.len() {
+            (None, Some(s_idx))
+        } else {
+            let reused = family
+                .prefill_bufs_pool
+                .lock()
+                .expect("bar prefill_bufs_pool lock")
+                .pop();
+            let allocated = match reused {
+                Some(b) => b,
+                None => BarStepBuffers::allocate(charges, &prepared.schedule, m, h)?,
+            };
+            (Some(allocated), None)
+        };
+        let coords_t = upload_i32(&[m, 4], step.coordinates)?;
+        let fresh_t = upload_i32(&[m, 2], step.fresh)?;
+        let dest_t = upload_i32(&[m], step.destinations)?;
+        let conv_seg_t = upload_i32(&[slots + 1, 2], step.conv_segments)?;
+        let conv_stop_t = upload_i32(&[slots], step.conv_stop)?;
+        let conv_prev_bank_t = upload_i32(&[slots], step.conv_prev_bank)?;
+        let conv_prev_tape_t = upload_i32(&[slots], step.conv_prev_tape)?;
+        let conv_next_bank_t = upload_i32(&[slots], step.conv_next_bank)?;
+        let mut vis_cache: Vec<Tensor> = Vec::with_capacity(vis_keys.len());
+        for &vis in &vis_keys {
+            vis_cache.push(upload_i32(&[m, step.spans, 2], vis)?);
+        }
+        (
+            bufs,
+            prefill_idx,
+            None,
+            coords_t,
+            fresh_t,
+            dest_t,
+            conv_seg_t,
+            conv_stop_t,
+            conv_prev_bank_t,
+            conv_prev_tape_t,
+            conv_next_bank_t,
+            vis_cache,
+        )
+    };
+    Ok((
+        PreparedChainStep {
+            m,
+            family,
+            bufs,
+            prefill_idx,
+            ring_idx,
+            coords_t,
+            fresh_t,
+            dest_t,
+            conv_seg_t,
+            conv_stop_t,
+            conv_prev_bank_t,
+            conv_prev_tape_t,
+            conv_next_bank_t,
+            vis_cache,
+            vis_for_layer,
+        },
+        cold_prep,
+    ))
 }
 
 #[inline(never)]
@@ -3627,6 +4163,14 @@ fn queue_exit_step(
 /// Action emitted by [`queue_sealed_chain`] onto the caller's `StepSubmitter`.
 pub(crate) enum BarComputeAction<'a> {
     Queue {
+        ready: ReadyNativeGraphRun<'a>,
+        register: Box<dyn FnOnce(&NativeGraphOutputs) -> Result<(), String> + 'a>,
+    },
+    /// Queue a unified CUDA 3-tier streamed decode graph, flush the command
+    /// sequence, commit the flight generation to `DecodeReactor`, and track
+    /// retirement. On error, `flight` cancels itself automatically on drop.
+    UnifiedDecode {
+        flight: ReservedUnifiedFlight,
         ready: ReadyNativeGraphRun<'a>,
         register: Box<dyn FnOnce(&NativeGraphOutputs) -> Result<(), String> + 'a>,
     },
@@ -3771,6 +4315,7 @@ fn queue_routed_decode_step(
         bindings.set(charges, port, ffn_out_buf).map_err(|e| e.to_string())?;
     }
     let mut host_guesses_owned = None;
+    let mut reserved_unified: Option<ReservedUnifiedFlight> = None;
     if !use_resident && bound_routed.fill.is_some() {
         let br = step
             .bank_run
@@ -3785,6 +4330,35 @@ fn queue_routed_decode_step(
         for &(_, port) in &stage.parks {
             bindings.set_park(port, br.bank.parks().timeline()).map_err(|e| e.to_string())?;
         }
+        if let Some(unified) = &stage.unified_decode {
+            let layer = br
+                .bank
+                .plan()
+                .block_layer(b_idx)
+                .ok_or_else(|| format!("target block {b_idx} has no streamed routed layer"))?;
+            let flight = br
+                .bank
+                .prepare_unified_decode_flight(layer, br.sequence, m, unified.mask_hits_back)?;
+            let guard = ReservedUnifiedFlight::new(br.bank.clone(), flight.gen);
+            bindings
+                .set(charges, &unified.front_sources, &flight.front_sources)
+                .map_err(|e| e.to_string())?;
+            bindings
+                .set(charges, &unified.back_sources, &flight.back_sources)
+                .map_err(|e| e.to_string())?;
+            bindings
+                .set(charges, &unified.ready_slot, &flight.ready_slot)
+                .map_err(|e| e.to_string())?;
+            bindings
+                .set_timeline(unified.land_gate, &flight.land_gate, flight.gen)
+                .map_err(|e| e.to_string())?;
+            if let Some(completed_gen) = unified.completed_gen {
+                bindings
+                    .set_timeline(completed_gen, &flight.completed_gen, flight.gen)
+                    .map_err(|e| e.to_string())?;
+            }
+            reserved_unified = Some(guard);
+        }
         if let Some(inputs) = &stage.step_inputs {
             if let Some(g_port) = &inputs.guesses {
                 if let Some(g) = br.guesses {
@@ -3795,7 +4369,7 @@ fn queue_routed_decode_step(
                         flat[2 * i] = pair[0];
                         flat[2 * i + 1] = pair[1];
                     }
-                    let bytes: Vec<u8> = flat.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let bytes = i32_le_bytes(&flat);
                     let g_t = Tensor::from_host(charges, Element::i32(), &[m, 2], &bytes)
                         .map_err(|e| e.to_string())?;
                     bindings.set(charges, g_port, &g_t).map_err(|e| e.to_string())?;
@@ -3809,10 +4383,8 @@ fn queue_routed_decode_step(
     }
     let mut active = step.routed_slot.activate(&stage.plan).map_err(|e| e.to_string())?;
     if let (Some(inputs), Some(br)) = (&stage.step_inputs, &step.bank_run) {
-        let step_bytes: Vec<u8> = magnitude_kernels::step_words(br.sequence, br.front)
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
+        let words = magnitude_kernels::step_words(br.sequence, br.front);
+        let step_bytes = i32_le_bytes(&words);
         active
             .write_input(&inputs.sequence, &step_bytes)
             .map_err(|e| e.to_string())?;
@@ -3820,13 +4392,12 @@ fn queue_routed_decode_step(
     let ready = active
         .attach(bindings, stage.plan.new_outputs(charges).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    if let Some(br) = &step.bank_run {
-        let parks = stage.parks.clone();
-        let bank_arc = br.bank.clone();
-        let seq_val = br.sequence;
-        on_compute(BarComputeAction::Queue {
-            ready,
-            register: Box::new(move |outputs| {
+    let register: Box<dyn FnOnce(&NativeGraphOutputs) -> Result<(), String>> =
+        if let Some(br) = &step.bank_run {
+            let parks = stage.parks.clone();
+            let bank_arc = br.bank.clone();
+            let seq_val = br.sequence;
+            Box::new(move |outputs| {
                 for &(node, port) in &parks {
                     let Some(value) = outputs.park(port) else { continue };
                     match node {
@@ -3845,13 +4416,18 @@ fn queue_routed_decode_step(
                     }
                 }
                 Ok(())
-            }),
+            })
+        } else {
+            Box::new(|_| Ok(()))
+        };
+    if let Some(flight) = reserved_unified {
+        on_compute(BarComputeAction::UnifiedDecode {
+            flight,
+            ready,
+            register,
         })
     } else {
-        on_compute(BarComputeAction::Queue {
-            ready,
-            register: Box::new(|_| Ok(())),
-        })
+        on_compute(BarComputeAction::Queue { ready, register })
     }
 }
 
@@ -3860,7 +4436,7 @@ pub(crate) fn queue_sealed_chain(
     decoder: &Decoder,
     steps: &mut [BarChainStep<'_>],
     mut on_compute: impl FnMut(BarComputeAction<'_>) -> Result<(), String>,
-) -> Result<(Vec<Tensor>, Box<dyn std::any::Any + Send>), String> {
+) -> Result<(Vec<Tensor>, Box<dyn std::any::Any + Send>, bool), String> {
     macro_rules! queue_compute {
         ($ready:expr, $reg:expr $(,)?) => {
             on_compute(BarComputeAction::Queue {
@@ -3875,20 +4451,17 @@ pub(crate) fn queue_sealed_chain(
     let h = decoder.hidden;
 
     let upload_i32 = |shape: &[u64], vals: &[i32]| -> Result<Tensor, String> {
-        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bytes = i32_le_bytes(vals);
         Tensor::from_host(charges, Element::i32(), shape, &bytes).map_err(|e| e.to_string())
-    };
-    let step_bytes = |seq: u64, front: u32| -> Vec<u8> {
-        magnitude_kernels::step_words(seq, front)
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect()
     };
 
     // Prepare families, scratch buffers, and once-per-step control uploads.
     let mut prepped: Vec<PreparedChainStep> = Vec::with_capacity(steps.len());
+    let mut cold_prep = false;
     for (s_idx, step) in steps.iter().enumerate() {
-        prepped.push(prepare_chain_step(bound_bar, decoder, step, s_idx, steps.len())?);
+        let (ps, step_cold) = prepare_chain_step(bound_bar, decoder, step, s_idx, steps.len())?;
+        cold_prep |= step_cold;
+        prepped.push(ps);
     }
 
     // Borrow the decode ring if this is a 1-step decode launch (reused scratch);
@@ -3938,8 +4511,11 @@ pub(crate) fn queue_sealed_chain(
                         // other chunk-size families so switching chunk sizes (e.g.
                         // m=512 -> m=128) stays within the single-slot budget.
                         if let Ok(families) = bound_bar.families.lock() {
-                            for other in families.values() {
-                                let ofid = Arc::as_ptr(other) as usize;
+                            for slot in families.values() {
+                                let Some(other) = slot.ready() else {
+                                    continue;
+                                };
+                                let ofid = Arc::as_ptr(&other) as usize;
                                 if active_fids.contains(&ofid) {
                                     continue;
                                 }
@@ -3954,7 +4530,7 @@ pub(crate) fn queue_sealed_chain(
                                 }
                                 if let Ok(mut g) = other.prefill_merged_pool.lock() {
                                     g.clear();
-                                }
+                                };
                             }
                         }
                         ps.family
@@ -3971,7 +4547,7 @@ pub(crate) fn queue_sealed_chain(
     macro_rules! step_parts {
         ($ps:expr) => {
             if let Some(idx) = $ps.ring_idx {
-                let sc = &mut ring_guard.as_mut().unwrap().1[idx];
+                let sc = &mut ring_guard.as_mut().unwrap()[idx].1;
                 (&sc.bufs, &sc.bufs.ffn_in_buf, &sc.bufs.ffn_out_buf, &mut sc.slot)
             } else {
                 let fid = Arc::as_ptr(&$ps.family) as usize;
@@ -4275,8 +4851,9 @@ pub(crate) fn queue_sealed_chain(
                     bind_dynamic(br, front_s, br.place, None, &mut bindings)?;
                     let mut active = step.routed_slot.activate(&front_s.plan).map_err(|e| e.to_string())?;
                     if let Some(inputs) = &front_s.step_inputs {
+                        let words = magnitude_kernels::step_words(br.sequence, br.front);
                         active
-                            .write_input(&inputs.sequence, &step_bytes(br.sequence, br.front))
+                            .write_input(&inputs.sequence, &i32_le_bytes(&words))
                             .map_err(|e| e.to_string())?;
                     }
                     let ready = active
@@ -4504,5 +5081,5 @@ pub(crate) fn queue_sealed_chain(
     };
     let retained: Box<dyn std::any::Any + Send> =
         Box::new((prepped, returned, retained_layer_bufs));
-    Ok((exit_hiddens, retained))
+    Ok((exit_hiddens, retained, cold_prep))
 }
