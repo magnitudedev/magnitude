@@ -12,37 +12,18 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use magnitude_executor::platform::ReleaseRate;
 use magnitude_service_api::{AppState, ServerIdentity, app};
 use magnitude_service_contracts::bootstrap_protocol::{
     API_VERSION, IcnStartupRecord, IcnStartupRecordType,
 };
-use magnitude_service_models::lineage::CatalogLineage;
-use magnitude_service_models::{
-    HuggingFaceDiscovery, InventoryConfig, ManagedModelDownloads, ModelDomainResolver,
-    managed_model_services,
-};
+use magnitude_service_contracts::models::LocalModelsConfiguration;
+use magnitude_service_models::InventoryConfig;
 use magnitude_service_server::allocator;
-use magnitude_service_server::assessment::assessor::{EngineHeaderVerdicts, ModelAssessor};
-use magnitude_service_server::assessment::candidates::{
-    ManagedModelCandidates, engine_architectures,
-};
-use magnitude_service_server::assessment::environment::{
-    AssessmentEnvironment, ServingDevice, assessment_structure,
-};
-use magnitude_service_server::assessment::measurement::{self, ServiceMachine};
-use magnitude_service_server::assessment::{HostDevice, ManagedModelAssessments};
 use magnitude_service_server::build_identity;
-use magnitude_service_server::configurations::{LoadBounds, ResolvedConfigurations};
-use magnitude_service_server::device_lock::DeviceLock;
-use magnitude_service_server::hardware::HardwareInventory;
+use magnitude_service_server::configurations::LoadBounds;
 use magnitude_service_server::machine_budget::{Duty, MachineBudget};
-use magnitude_service_server::model_store::{ServedStore, open_served_store};
-use magnitude_service_server::residency::controller::{
-    MODEL_IDLE_TIMEOUT, ModelInstances, ResidencyEnvironment,
-};
 use magnitude_service_server::residency::worker::run_inference_worker;
-use magnitude_service_server::serving::ServiceModels;
+use magnitude_service_server::store_runtime::{StoreRuntimeConfig, SwappableRuntime};
 use magnitude_service_server::worker_process::{self, WorkerLauncher};
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
 
@@ -188,168 +169,48 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 None => InventoryConfig::default_cache_root()
                     .context("failed to determine default cache root")?,
             };
-            let mut inventory_config = InventoryConfig::with_roots(inventory_root, cache_root)
-                .context("invalid model inventory configuration")?;
-            if let Some(path) = local_models_config {
-                inventory_config.local_models = read_local_models_configuration(&path)?;
-            }
-            inventory_config.catalog_models = release_catalog.catalog().models.clone();
-            inventory_config.catalog_header_digests = release_catalog.file_header_digests();
-            inventory_config.architectures = engine_architectures();
-            inventory_config.scan_threads = seismic::threads::share();
-            let ServedStore {
-                store: inventory,
-                devices: catalog,
-                volumes,
-            } = open_served_store(inventory_config).await?;
-            let kernels = inventory.derived_cache().kernel_directory();
-            let storage = inventory.root().to_owned();
-            // The machine's page-release rate, kept with its figures in the kernel cache.
-            let release = ReleaseRate::of_machine(Some((kernels.as_path(), &*catalog.topology())));
-            // The serving device is decided once over the discovered topology. Every model is
-            // assessed on it, from that topology and a status sample, under what the
-            // measurement job has stored of this machine; every load and the hardware report
-            // use it. Nothing is measured here: the service is ready at once, and the job
-            // measures what is missing in a worker of its own: the executor's fixed cost
-            // points, whatever the models.
-            let (serving, structure, stored) = {
-                let catalog = Arc::clone(&catalog);
-                let (kernels, storage) = (kernels.clone(), storage.clone());
-                magnitude_service_utils::blocking::run(move || {
-                    let serving = ServingDevice::select(&catalog)?;
-                    let structure = Arc::new(assessment_structure(&catalog, serving, Some(kernels.as_path()))?);
-                    let stored = structure.stored(&kernels, &storage);
-                    anyhow::Ok((serving, structure, stored))
-                })
-                .await
-                .context("failed to establish the assessment structure")?
+            let initial_local_models = match local_models_config {
+                Some(path) => read_local_models_configuration(&path)?,
+                None => LocalModelsConfiguration::default(),
             };
-            let assessment_environment = Arc::new(
-                AssessmentEnvironment::new(Arc::clone(&stored.structure), stored.measurements.clone())
-                    .context("failed to establish the assessment environment")?,
-            );
-            let device = DeviceLock::default();
-            let host = HostDevice::new(
-                &device,
-                serving.selector().backend() == seismic::BackendName::Cpu,
-            );
+            let runtime = SwappableRuntime::start(
+                StoreRuntimeConfig {
+                    cache_root,
+                    release_catalog,
+                    worker_launcher,
+                    bounds,
+                    instance_id: instance_id.clone(),
+                },
+                inventory_root,
+                initial_local_models,
+            )
+            .await?;
+            let native_build = build_identity::native_build();
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let shutdown_tx = Arc::new(shutdown_tx);
-            let (measurement, measurement_owner) = measurement::start(
-                Arc::new(ServiceMachine::new(
-                    structure,
-                    worker_launcher.clone(),
-                    inventory.served_paths(),
-                    kernels.clone(),
-                    storage,
-                )),
-                stored,
-                device.clone(),
-                host.settled(),
-                shutdown_rx.clone(),
-            );
-            let model_downloads = Arc::new(
-                ManagedModelDownloads::open(inventory.clone())
-                    .await
-                    .context("failed to initialize model downloads")?,
-            );
-            let native_build = build_identity::native_build();
-            let model_variants =
-                ModelDomainResolver::new(inventory.clone(), release_catalog.catalog().clone());
-            let assessor = Arc::new(ModelAssessor::new(
-                inventory.clone(),
-                model_variants.clone(),
-                release_catalog.clone(),
-                assessment_environment,
-            ));
-            let instances = ModelInstances::start(ResidencyEnvironment {
-                models: inventory.clone(),
-                model_variants: model_variants.clone(),
-                configurations: Arc::new(ResolvedConfigurations::new(
-                    inventory.clone(),
-                    kernels,
-                    release,
-                    serving,
-                    bounds,
-                )),
-                assessor: Some(assessor.clone()),
-                catalog: catalog.clone(),
-                idle_timeout: MODEL_IDLE_TIMEOUT,
-                launcher: worker_launcher,
-                device,
-                measurement: measurement.clone(),
-                instance_id_namespace: instance_id.clone(),
-            });
-            let model_services = managed_model_services(
-                model_variants.clone(),
-                model_downloads.clone(),
-                Arc::new(instances.clone()),
-                Arc::new(instances.clone()),
-            )
-            .context("failed to initialize model domains")?;
-            let architectures = engine_architectures();
-            let lineage = CatalogLineage::new(inventory.clone(), release_catalog.catalog().clone());
-            let candidates = ManagedModelCandidates::new(
-                assessor.clone(),
-                lineage.clone(),
-                architectures.clone(),
-                model_services.catalog.clone(),
-                model_services.local.clone(),
-                host.clone(),
-            );
-            candidates.start_enrichment(model_variants.clone());
-            // Requested downloads of custom models resolve against the local-models configuration
-            // read before the first scan, so every request resumes once its files can be worked out.
-            model_downloads.set_custom_model_acquisition(candidates.clone());
-            magnitude_service_utils::owner::spawn("the requested downloads' resumption", {
-                let installations = model_services.installations.clone();
-                async move { installations.resume_requested_downloads().await }
-            });
-            let assessments = ManagedModelAssessments::start(
-                assessor,
-                model_services.catalog.clone(),
-                model_services.local.clone(),
-                measurement,
-                host,
-            );
-            // Assessment judges a model unbounded: its verdict does not speak to a bounded load.
-            if bounds == LoadBounds::default() {
-                instances.attach_assessments(assessments.clone());
-            }
             let mut state = AppState::new()
                 .with_shutdown(shutdown_rx)
-                .with_model_downloads(model_downloads)
-                .with_hugging_face_catalog(Arc::new(HuggingFaceDiscovery::new(
-                    inventory.clone(),
-                    architectures,
-                    Arc::new(EngineHeaderVerdicts),
-                    lineage,
-                    candidates.clone(),
-                    candidates.clone(),
-                )))
-                .with_model_candidates(candidates)
+                .with_model_downloads(Arc::new(runtime.clone()))
+                .with_hugging_face_catalog(Arc::new(runtime.clone()))
+                .with_model_candidates(Arc::new(runtime.clone()))
                 .with_identity(ServerIdentity {
                     instance_id: instance_id.clone(),
                     api_version: API_VERSION,
                     native_build: native_build.clone(),
                 })
                 .with_model_domains(
-                    model_services.catalog.clone(),
-                    model_services.local.clone(),
-                    model_services.installations.clone(),
+                    Arc::new(runtime.clone()),
+                    Arc::new(runtime.clone()),
+                    Arc::new(runtime.clone()),
                 )
-                .with_model_assessments(assessments)
-                .with_hardware(Arc::new(HardwareInventory::new(
-                    Arc::clone(catalog.inventory()),
-                    volumes,
-                    serving,
-                    Arc::new(instances.clone()),
-                ).map_err(anyhow::Error::msg)?))
-                .with_model_controller(Arc::new(instances.clone()));
+                .with_model_assessments(Arc::new(runtime.clone()))
+                .with_hardware(Arc::new(runtime.clone()))
+                .with_model_store(Arc::new(runtime.clone()))
+                .with_model_controller(Arc::new(runtime.clone()));
             if let Some(auth_token) = auth_token {
                 state = state.with_authorization(auth_token);
             }
-            let serving = magnitude_serving::Serving::new(Arc::new(ServiceModels::new(instances)));
+            let serving = magnitude_serving::Serving::new(Arc::new(runtime.clone()));
             let listener = tokio::net::TcpListener::bind(bind)
                 .await
                 .with_context(|| format!("failed to bind {bind}"))?;
@@ -390,7 +251,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 })
                 .await;
             shutdown_tx.send_replace(true);
-            measurement_owner.ended().await;
+            runtime.shutdown().await;
             served?;
             tracing::info!("inference service stopped");
         }

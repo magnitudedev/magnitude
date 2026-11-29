@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
+import { IcnClient, type IcnClientService } from "@magnitudedev/icn"
 import { LOOPBACK_ONLY, resolveNetworkAccess } from "@magnitudedev/storage"
 import { AcnChanges, AcnChangesLive } from "./changes"
 import { AcnHost, ServerSettings, ServerSettingsLive, servedAddresses } from "./server-settings"
@@ -70,6 +71,61 @@ describe("model storage", () => {
       return Chunk.toReadonlyArray(yield* received.await.pipe(Effect.flatten))
     }))
     expect(pokes).toEqual([{ operation: "GetModelStorage" }])
+  })
+
+  it("hot-swaps the running ICN model store live and updates active without restart", async () => {
+    const dataDir = fresh()
+    const next = join(dataDir, "elsewhere")
+    const calls: string[] = []
+    const stubIcn = {
+      system: {
+        setModelStore: ({ payload }: { payload: { root: string } }) => {
+          calls.push(payload.root)
+          return Effect.succeed({ root: payload.root })
+        },
+      },
+    } as unknown as IcnClientService
+    const layer = ServerSettingsLive.pipe(
+      Layer.provideMerge(AcnChangesLive),
+      Layer.provide(Layer.succeed(IcnClient, stubIcn)),
+      Layer.provide(Layer.succeed(AcnHost, { dataDir, port: 10100, activeNetwork: LOOPBACK_ONLY, container: Option.none() })),
+      Layer.provide(BunContext.layer),
+    )
+    const settings = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const service = yield* ServerSettings
+      yield* service.setModelStorage(Option.some(next))
+      return yield* service.modelStorage
+    }).pipe(Effect.provide(layer))))
+    expect(calls).toHaveLength(1)
+    expect(settings).toMatchObject({ path: next, active: next, source: "Configured" })
+  })
+
+  it("keeps config.json untouched when ICN refuses to swap because a model is busy", async () => {
+    const dataDir = fresh()
+    const next = join(dataDir, "elsewhere")
+    const stubIcn = {
+      system: {
+        setModelStore: () => Effect.fail({
+          _tag: "GeneratedClientRemoteError",
+          body: { error: { message: "Stop the active model before changing the model storage folder." } },
+        }),
+      },
+    } as unknown as IcnClientService
+    const layer = ServerSettingsLive.pipe(
+      Layer.provideMerge(AcnChangesLive),
+      Layer.provide(Layer.succeed(IcnClient, stubIcn)),
+      Layer.provide(Layer.succeed(AcnHost, { dataDir, port: 10100, activeNetwork: LOOPBACK_ONLY, container: Option.none() })),
+      Layer.provide(BunContext.layer),
+    )
+    const [result, settings] = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const service = yield* ServerSettings
+      const res = yield* service.setModelStorage(Option.some(next)).pipe(Effect.either)
+      const current = yield* service.modelStorage
+      return [res, current] as const
+    }).pipe(Effect.provide(layer))))
+    expect(result._tag).toBe("Left")
+    if (result._tag === "Left") expect(result.left.message).toContain("Stop the active model")
+    expect(settings).toMatchObject({ path: join(dataDir, "models"), active: join(dataDir, "models"), source: "Default" })
   })
 })
 

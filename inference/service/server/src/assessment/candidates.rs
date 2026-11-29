@@ -525,6 +525,7 @@ pub struct ManagedModelCandidates {
     enrichment: Arc<CandidateEnrichment>,
     resolver: std::sync::OnceLock<Arc<ModelDomainResolver>>,
     weight_samples: std::sync::RwLock<super::BoundedMap<String, Option<WeightSample>>>,
+    enrichment_tasks: std::sync::Mutex<Vec<magnitude_service_utils::owner::Owner>>,
     host: super::HostDevice,
 }
 
@@ -558,6 +559,7 @@ impl ManagedModelCandidates {
             weight_samples: std::sync::RwLock::new(super::BoundedMap::new(
                 MAX_WEIGHT_SAMPLE_CACHE_ENTRIES,
             )),
+            enrichment_tasks: std::sync::Mutex::new(Vec::new()),
             host,
         })
     }
@@ -865,23 +867,40 @@ impl ManagedModelCandidates {
     /// and the other adds what the Hub says. A model is never kept waiting on a slow or
     /// unreachable Hub for what its own files decide, and a load meanwhile uses that.
     pub fn start_enrichment(self: &Arc<Self>, resolver: Arc<ModelDomainResolver>) {
+        let mut tasks = self
+            .enrichment_tasks
+            .lock()
+            .expect("enrichment tasks lock poisoned");
         let warmed = Arc::clone(self);
-        magnitude_service_utils::owner::spawn("the catalog's facts", async move {
+        tasks.push(magnitude_service_utils::owner::spawn("the catalog's facts", async move {
             warmed.catalog_facts().await;
-        });
+        }));
         resolver.set_custom_model_enrichment(self.enrichment.clone());
         let _ = self.resolver.set(Arc::clone(&resolver));
         let catalog_fits = Arc::clone(self);
         let catalog_resolver = Arc::clone(&resolver);
-        magnitude_service_utils::owner::spawn("catalog drafter fits", async move {
+        tasks.push(magnitude_service_utils::owner::spawn("catalog drafter fits", async move {
             catalog_fits.run_catalog_drafter_fits(&catalog_resolver).await;
-        });
+        }));
         for reach in [Reach::Local, Reach::Hub] {
             let candidates = Arc::clone(self);
             let resolver = Arc::clone(&resolver);
-            magnitude_service_utils::owner::spawn("a custom models' enrichment", async move {
+            tasks.push(magnitude_service_utils::owner::spawn("a custom models' enrichment", async move {
                 candidates.enrich_custom_models(&resolver, reach).await
-            });
+            }));
+        }
+    }
+
+    /// Stop background enrichment tasks started by [`Self::start_enrichment`].
+    pub fn shutdown(&self) {
+        let tasks = std::mem::take(
+            &mut *self
+                .enrichment_tasks
+                .lock()
+                .expect("enrichment tasks lock poisoned"),
+        );
+        for task in tasks {
+            task.abort();
         }
     }
 

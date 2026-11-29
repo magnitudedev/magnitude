@@ -228,27 +228,39 @@ function LaunchAtLoginRow() {
 }
 function ModelStorageRow() {
   const client = useAgentClient()
+  const platform = useServerPlatform()
   const settings = useAtomValue(client.Configuration.GetModelStorage({})).result
   const save = useAtomSet(client.Configuration.SetModelStorage)
   const saving = useAtomValue(client.Configuration.SetModelStorage)
   const [choosing, setChoosing] = useState(false)
+  const [previousPath, setPreviousPath] = useState<string | null>(null)
   const busy = saving.waiting
   const current = Result.isSuccess(settings) ? settings.value : null
   const native = useNativeOpenPath()
-  const chooseFolder = choosePath(native, { title: "Choose a folder for downloaded models", defaultPath: current ? Option.some(current.path) : Option.none() }, path => save({ path: Option.some(path) }), () => setChoosing(true))
+  const applyPath = (next: Option.Option<string>) => {
+    if (current) setPreviousPath(current.active)
+    save({ path: next })
+  }
+  const chooseFolder = choosePath(native, { title: "Choose a folder for downloaded models", defaultPath: current ? Option.some(current.path) : Option.none() }, path => applyPath(Option.some(path)), () => setChoosing(true))
   const failure = firstFailure([saving])
   const refusal = failure ? Option.flatMap(Cause.failureOption(failure.cause), error => error instanceof ServerSettingsFailed ? Option.some(error.message) : Option.none()) : Option.none<string>()
+  const switchedLive = current !== null && current.path === current.active && previousPath !== null && previousPath !== current.active
   return <>
     <FolderPicker open={choosing} onOpenChange={setChoosing} initialPath={current ? Option.some(current.path) : Option.none()}
       title="Choose a folder for downloaded models" description="Folders on the computer running Magnitude." confirmLabel="Use this folder"
-      onChoose={path => save({ path: Option.some(path) })} />
+      onChoose={path => applyPath(Option.some(path))} />
     <SettingsRow label="Model storage" alert={!busy && failure ? <ErrorNotice title="The model folder wasn’t saved" description={Option.getOrElse(refusal, () => "Check that the folder is available and writable, then try again.")} /> : Result.isFailure(settings) ? <ErrorNotice title="Couldn’t read the model folder setting" description="The folder used by the running service has not been changed." /> : current && Option.isSome(current.warning) ? <ErrorNotice severity="warning" title="The saved model folder can’t be used" description="Magnitude is using the default folder instead. Choose a folder the Magnitude service can write to." /> : undefined}
       hint={current ? <span className="block truncate" title={current.path}>Current path is <span className="text-slate-700 dark:text-slate-300" data-testid="model-storage-path">{current.path}</span>{current.source === "Default" && " (default)"}</span>  : Result.isInitial(settings) ? <SkeletonLine className="h-4 text-xs" width="220px" /> : undefined}
       control={<>
-        {(current?.source === "Configured" || (current && Option.isSome(current.warning))) && <Button size="sm" variant="ghost" disabled={busy} onClick={() => save({ path: Option.none() })}>Use default</Button>}
-        <Button size="sm" variant="outline" disabled={!current || busy} onClick={chooseFolder}><FolderOpenIcon />Change…</Button>
+        {(current?.source === "Configured" || (current && Option.isSome(current.warning))) && <Button size="sm" variant="ghost" disabled={busy} onClick={() => applyPath(Option.none())}>Use default</Button>}
+        <Button size="sm" variant="outline" disabled={!current || busy} onClick={chooseFolder}><FolderOpenIcon />{busy ? "Switching…" : "Change…"}</Button>
       </>}>
       {current && current.path !== current.active && <div className="mt-2"><RestartRequired storage={Option.some(current)} network={Option.none()} /></div>}
+      {switchedLive && <details className="mt-2 text-xs text-slate-600 dark:text-slate-400">
+        <summary className="w-fit cursor-pointer rounded py-0.5 hover:underline focus-visible:outline-2 focus-visible:outline-blue-500">Switched live · Moving existing models</summary>
+        <p className="my-2">New downloads save to the new folder right away. Existing downloads stay in the previous folder; to move them, run this command:</p>
+        <CopyCommand command={moveModelsCommand(platform, previousPath, current.active)} label="Copy move command" />
+      </details>}
     </SettingsRow>
   </>
 }

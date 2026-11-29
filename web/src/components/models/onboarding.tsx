@@ -1,4 +1,4 @@
-import { useRef, useState } from "react"
+import { useRef, useState, type ReactNode } from "react"
 import { CaretDownIcon, CaretRightIcon, CheckIcon, CircleNotchIcon, DownloadSimpleIcon, FolderSimpleIcon, InfoIcon, WarningCircleIcon } from "@phosphor-icons/react"
 import { formatStorageSize } from "@magnitudedev/client-common"
 import { Button } from "../ui/button"
@@ -73,9 +73,10 @@ export function OnboardingStarting() {
 }
 
 /** First run, in a modal over the app: what's already here, and one recommended model to download. */
-export function Onboarding({ machine, preparation, discovered, unrunnable, recommendations, roomNote, usOnly, setUsOnly, owned, onDownload, onUse, onFinish }: {
+export function Onboarding({ machine, preparation, discovered, unrunnable, recommendations, roomNote, usOnly, setUsOnly, owned, storage, onDownload, onUse, onFinish }: {
   machine: MachineView | null; preparation: readonly PreparationStep[] | null; discovered: readonly DiscoveredModel[]; unrunnable: readonly UnrunnableFile[]
   recommendations: readonly Recommendation[]; roomNote: string | null; usOnly: boolean; setUsOnly: (value: boolean) => void; owned: ReadonlySet<string>
+  storage?: ReactNode
   onDownload: (model: OfferedModel, quant: QuantView) => void; onUse: (quant: QuantView) => void; onFinish: () => void
 }) {
   const measuring = preparation !== null
@@ -120,18 +121,21 @@ export function Onboarding({ machine, preparation, discovered, unrunnable, recom
         usOnly={usOnly} setUsOnly={setUsOnly} owned={owned} selection={selection} className={roomNote && !preparation && discovered.length === 0 ? "mt-5" : "mt-8"} />
 
     </div>
-    <div className="flex items-center justify-end gap-2 border-t border-slate-200 px-6 py-4 dark:border-slate-750">
-      {measuring ? <Button disabled><DownloadSimpleIcon />Download</Button> : <>
-        {picked && pickedQuant && !owned.has(pickedQuant.key) && (discovered.length > 0 || owned.size > 0) && <Button variant="ghost" onClick={onFinish}>Continue without downloading</Button>}
-        {picked && pickedQuant && owned.has(pickedQuant.key)
-          ? <Button onClick={() => onUse(pickedQuant)}>Start chatting</Button>
-          : picked && pickedQuant
-          ? <>
-            {downloadContents(picked, pickedQuant) && <span className="mr-1 text-xs text-slate-500">{downloadContents(picked, pickedQuant)}</span>}
-            <Button disabled={!pickedQuant.fits || pickedQuant.missingDiskBytes > 0} onClick={() => onDownload(picked, pickedQuant)}><DownloadSimpleIcon />Download {formatStorageSize(pickedQuant.downloadBytes)}</Button>
-          </>
-          : <Button onClick={onFinish}>Continue</Button>}
-      </>}
+    <div className="flex items-center justify-between gap-4 border-t border-slate-200 px-6 py-4 dark:border-slate-750">
+      <div className="min-w-0 flex-1">{storage}</div>
+      <div className="flex shrink-0 items-center gap-2">
+        {measuring ? <Button disabled><DownloadSimpleIcon />Download</Button> : <>
+          {picked && pickedQuant && !owned.has(pickedQuant.key) && (discovered.length > 0 || owned.size > 0) && <Button variant="ghost" onClick={onFinish}>Continue without downloading</Button>}
+          {picked && pickedQuant && owned.has(pickedQuant.key)
+            ? <Button onClick={() => onUse(pickedQuant)}>Start chatting</Button>
+            : picked && pickedQuant
+            ? <>
+              {downloadContents(picked, pickedQuant) && <span className="mr-1 text-xs text-slate-500">{downloadContents(picked, pickedQuant)}</span>}
+              <Button disabled={!pickedQuant.fits || pickedQuant.missingDiskBytes > 0} onClick={() => onDownload(picked, pickedQuant)}><DownloadSimpleIcon />Download {formatStorageSize(pickedQuant.downloadBytes)}</Button>
+            </>
+            : <Button onClick={onFinish}>Continue</Button>}
+        </>}
+      </div>
     </div>
     </DialogContent>
   </Dialog>

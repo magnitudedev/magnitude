@@ -40,10 +40,10 @@ use magnitude_service_contracts::models::{
 };
 use magnitude_service_contracts::{
     ExecutionBackend, HardwareProvider, HardwareSnapshot, HuggingFaceCredential,
-    HuggingFaceModelCatalog,
-    HuggingFaceModelSearchRequest, HuggingFaceModelSearchResults, HuggingFaceRepositoryCheck,
-    HuggingFaceRepositoryCheckRequest, HuggingFaceRepositoryRequest,
-    HuggingFaceRepositorySnapshot, InventoryError,
+    HuggingFaceModelCatalog, HuggingFaceModelSearchRequest, HuggingFaceModelSearchResults,
+    HuggingFaceRepositoryCheck, HuggingFaceRepositoryCheckRequest, HuggingFaceRepositoryRequest,
+    HuggingFaceRepositorySnapshot, InventoryError, ModelStoreController, ModelStoreLocation,
+    SetModelStoreRequest,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::openapi::extensions::Extensions;
@@ -91,6 +91,7 @@ pub struct AppState {
     model_downloads: Option<Arc<dyn ModelDownloads>>,
     model_candidates: Option<Arc<dyn ModelCandidates>>,
     hardware: Option<Arc<dyn HardwareProvider>>,
+    model_store: Option<Arc<dyn ModelStoreController>>,
     hugging_face_catalog: Option<Arc<dyn HuggingFaceModelCatalog>>,
     model_controller: Option<Arc<dyn ModelInstanceController>>,
     identity: ServerIdentity,
@@ -224,6 +225,7 @@ impl AppState {
             model_downloads: None,
             model_candidates: None,
             hardware: None,
+            model_store: None,
             hugging_face_catalog: None,
             model_controller: None,
             identity: ServerIdentity::default(),
@@ -264,6 +266,11 @@ impl AppState {
         self
     }
 
+    pub fn with_model_store(mut self, model_store: Arc<dyn ModelStoreController>) -> Self {
+        self.model_store = Some(model_store);
+        self
+    }
+
     pub fn with_hugging_face_catalog(mut self, catalog: Arc<dyn HuggingFaceModelCatalog>) -> Self {
         self.hugging_face_catalog = Some(catalog);
         self
@@ -294,6 +301,10 @@ impl AppState {
 pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
     let mut protected = Router::new()
         .route("/api/v1/hardware", get(hardware))
+        .route(
+            "/api/v1/model-store",
+            get(get_model_store).put(set_model_store),
+        )
         .route("/api/v1/catalog/models", get(catalog_models))
         .route("/api/v1/catalog/models/{model_id}", get(catalog_model))
         .route(
@@ -925,6 +936,50 @@ async fn hardware(State(state): State<AppState>) -> Result<Json<HardwareSnapshot
         .ok_or_else(|| ApiError::server("hardware discovery is not configured"))?;
     provider
         .snapshot()
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(get, path = "/api/v1/model-store", operation_id = "getModelStore", tag = "system", responses(
+    (status = 200, description = "Active Magnitude-owned model store root", body = ModelStoreLocation),
+    (status = 500, description = "Model store control unavailable", body = ErrorResponse)
+))]
+#[tracing::instrument(name = "icn.model_store.get", skip_all, err(Debug))]
+async fn get_model_store(
+    State(state): State<AppState>,
+) -> Result<Json<ModelStoreLocation>, ApiError> {
+    let controller = state
+        .model_store
+        .as_ref()
+        .ok_or_else(|| ApiError::server("model store control is not configured"))?;
+    controller
+        .current()
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(put, path = "/api/v1/model-store", operation_id = "setModelStore", tag = "system",
+    request_body = SetModelStoreRequest,
+    responses(
+        (status = 200, description = "Switched Magnitude-owned model store root without restarting", body = ModelStoreLocation),
+        (status = 400, description = "Invalid model store path", body = ErrorResponse),
+        (status = 409, description = "Cannot switch model store while a model is loaded or downloading", body = ErrorResponse),
+        (status = 500, description = "Failed to switch model store", body = ErrorResponse)
+    )
+)]
+#[tracing::instrument(name = "icn.model_store.set", skip_all, err(Debug))]
+async fn set_model_store(
+    State(state): State<AppState>,
+    Json(request): Json<SetModelStoreRequest>,
+) -> Result<Json<ModelStoreLocation>, ApiError> {
+    let controller = state
+        .model_store
+        .as_ref()
+        .ok_or_else(|| ApiError::server("model store control is not configured"))?;
+    controller
+        .set_root(request)
         .await
         .map(Json)
         .map_err(ApiError::from_inventory)
@@ -1907,6 +1962,8 @@ mod document {
         paths(
             health,
             hardware,
+            get_model_store,
+            set_model_store,
             catalog_models,
             catalog_model,
             install_catalog_model,
@@ -2043,7 +2100,9 @@ mod document {
             IcnParentCommandType,
             IcnInstallationDeclaration,
             ExecutionBackend,
-            ModelLoadDevice
+            ModelLoadDevice,
+            ModelStoreLocation,
+            SetModelStoreRequest
         ))
     )]
     pub(super) struct IcnOpenApi;

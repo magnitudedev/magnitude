@@ -1,5 +1,6 @@
 import { FileSystem } from "@effect/platform"
-import { Context, Effect, Layer, Option } from "effect"
+import { Context, Effect, Layer, Option, Ref } from "effect"
+import { IcnClient } from "@magnitudedev/icn"
 import { isIP } from "node:net"
 import { homedir, networkInterfaces } from "node:os"
 import { dirname, isAbsolute, join, normalize, parse } from "node:path"
@@ -86,6 +87,7 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
   const fs = yield* FileSystem.FileSystem
   const host = yield* AcnHost
   const changes = yield* AcnChanges
+  const icnClient = yield* Effect.serviceOption(IcnClient)
   const storage = makeGlobalStorage({ root: host.dataDir })
   const config = yield* makeConfigStorage().pipe(Effect.provideService(GlobalStorage, storage))
   const writes = yield* Effect.makeSemaphore(1)
@@ -93,12 +95,13 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
     Effect.provideService(FileSystem.FileSystem, fs),
     Effect.flatMap(result => result._tag === "Invalid" ? Effect.fail(result.error) : Effect.succeed(result._tag === "Missing" ? Option.none<string>() : result.value.modelsDirectory)),
   )
-  // The engine received its store at spawn, from the configuration as it stood when this service started.
-  const active = yield* readModelsDirectory.pipe(
+  // The engine receives its initial store at spawn, and swaps live when setModelStorage is called.
+  const initialActive = yield* readModelsDirectory.pipe(
     Effect.orElseSucceed(() => Option.none<string>()),
     Effect.flatMap(configured => resolveUsableModelStoreLocation(host.dataDir, configured)),
     Effect.provideService(FileSystem.FileSystem, fs),
   )
+  const active = yield* Ref.make(initialActive.path)
   const defaultPath = (yield* resolveModelStoreLocation(host.dataDir, Option.none()).pipe(Effect.provideService(FileSystem.FileSystem, fs))).path
 
   const readNetwork = readStructuredFile(storage.paths.configFile, MagnitudeConfigSchema.pick("network")).pipe(
@@ -125,10 +128,22 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
 
   const machine = Effect.succeed<ServerMachine>({ platform: process.platform })
 
+  const icnErrorMessage = (error: unknown, fallback: string): string => {
+    if (error && typeof error === "object" && "_tag" in error && (error as { _tag?: unknown })._tag === "GeneratedClientRemoteError") {
+      const message = (error as { body?: { error?: { message?: unknown } } }).body?.error?.message
+      if (typeof message === "string" && message.trim().length > 0) return message
+    }
+    return fallback
+  }
+
   return ServerSettings.of({
-    modelStorage: readModelsDirectory.pipe(
-      Effect.flatMap(configured => resolveUsableModelStoreLocation(host.dataDir, configured).pipe(Effect.provideService(FileSystem.FileSystem, fs))),
-      Effect.map((current): ModelStorageSettings => ({ active: active.path, path: current.path, source: current.source, defaultPath, warning: current.warning })),
+    modelStorage: Effect.all([
+      Ref.get(active),
+      readModelsDirectory.pipe(
+        Effect.flatMap(configured => resolveUsableModelStoreLocation(host.dataDir, configured).pipe(Effect.provideService(FileSystem.FileSystem, fs))),
+      ),
+    ]).pipe(
+      Effect.map(([activePath, current]): ModelStorageSettings => ({ active: activePath, path: current.path, source: current.source, defaultPath, warning: current.warning })),
       Effect.mapError(() => new ServerSettingsFailed({ message: "The saved model storage location could not be read. Using the default folder." })),
     ),
     setModelStorage: path => Effect.gen(function* () {
@@ -139,9 +154,22 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
       if (Option.isSome(trimmed) && !(yield* canWriteModelStore(normalize(trimmed.value)).pipe(Effect.provideService(FileSystem.FileSystem, fs)))) {
         return yield* new ServerSettingsFailed({ message: `Magnitude can't create or write files in ${trimmed.value}. Choose a folder the Magnitude service can write to.` })
       }
-      yield* writes.withPermits(1)(config.update(current => ({ ...current, modelsDirectory: trimmed }))).pipe(
-        Effect.mapError(() => new ServerSettingsFailed({ message: "The model storage location could not be saved. Check access to the Magnitude configuration and try again." })),
-      )
+      const target = yield* resolveModelStoreLocation(host.dataDir, trimmed).pipe(Effect.provideService(FileSystem.FileSystem, fs))
+      yield* writes.withPermits(1)(Effect.gen(function* () {
+        if (Option.isSome(icnClient)) {
+          yield* icnClient.value.system.setModelStore({ payload: { root: target.root } }).pipe(
+            Effect.mapError((error) => new ServerSettingsFailed({
+              message: icnErrorMessage(error, `Magnitude couldn't switch model storage to ${target.path}.`),
+            })),
+          )
+        }
+        yield* config.update(current => ({ ...current, modelsDirectory: trimmed })).pipe(
+          Effect.mapError(() => new ServerSettingsFailed({ message: "The model storage location could not be saved. Check access to the Magnitude configuration and try again." })),
+        )
+        if (Option.isSome(icnClient)) {
+          yield* Ref.set(active, target.path)
+        }
+      }))
       yield* poke(Configuration.getModelStorage._tag)
     }),
     browseDirectories: (path) => Effect.gen(function* () {

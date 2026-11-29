@@ -17,6 +17,7 @@ pub mod memory_domains;
 pub mod model_store;
 pub mod residency;
 pub mod serving;
+pub mod store_runtime;
 pub mod worker_process;
 
 /// Makes the token ACN configures at runtime the only Hugging Face credential ICN presents: the

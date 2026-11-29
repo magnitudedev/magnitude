@@ -98,7 +98,9 @@ export const makeIcnApiClient = (options: GeneratedClientOptions) =>
       },
       system: {
         getHardware: makeHttpOperation(http, options, Operations.getHardwareOperation),
+        getModelStore: makeHttpOperation(http, options, Operations.getModelStoreOperation),
         health: makeHttpOperation(http, options, Operations.healthOperation),
+        setModelStore: makeHttpOperation(http, options, Operations.setModelStoreOperation),
         watchInferenceEvents: makeStreamOperation(http, options, Operations.watchInferenceEventsOperation),
       },
     }
