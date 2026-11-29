@@ -225,7 +225,8 @@ struct GatheredRows {
 // The grouped expert GEMMs (`routed_experts`, `routed_experts_up`): block
 // tiles of BM rows (32, 64, or 128, derived from problem shape/occupancy via
 // `SEISMIC_TUNE_BM`) x 128 columns, one warp row: 3 stages (ROTATE=1) at
-// BM=32/64 for pipeline hiding on narrow/short-K experts, and 2 stages
+// BM=32 for pipeline hiding on narrow/short-K experts, 2 stages (ROTATE=1) at
+// BM=64 so paired 4-bit weights fit <= 48 KB SMEM for 2 CTAs/SM, and 2 stages
 // (ROTATE=2, matching dense `LargeGemm<2>`) at BM=128 for wide experts.
 // Consecutive full T-row blocks of the same expert are coalesced into one
 // super-block of up to BM rows in `expert_grids`, while empty m16 tiles
@@ -233,7 +234,7 @@ struct GatheredRows {
 // / `gemm_segment_s8`.
 template <u32 BM>
 using RoutedShapeOf =
-    projection::GemmShape<BM, 1, 8, (BM == 128 ? 2 : 3), false, (BM == 128 ? 2 : 1)>;
+    projection::GemmShape<BM, 1, 8, (BM >= 64 ? 2 : 3), false, (BM == 128 ? 2 : 1)>;
 
 // One block of a grouped expert GEMM over `source` (A rows, or s8 rows where
 // S8), on either path of `projection::gemm_rows`.

@@ -42,15 +42,15 @@ __global__ void routed_down_project_summed(SEISMIC_KERNEL_PARAMS) { ROUTED_DOWN_
 #endif
 
 #ifdef SEISMIC_FORMING_ROUTED_DOWN_PROJECT_GATHERED
-template <int KSPLIT, int GATHER_TPW>
+template <int GATHER_KSPLIT, int GATHER_TPW>
 __launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks<1, packets::W0>())
-__global__ void routed_down_project_gathered(SEISMIC_KERNEL_PARAMS) { ROUTED_DOWN_GATHERED_BODY(GATHER_TPW, KSPLIT, 1) }
+__global__ void routed_down_project_gathered(SEISMIC_KERNEL_PARAMS) { ROUTED_DOWN_GATHERED_BODY(GATHER_TPW, GATHER_KSPLIT, 1) }
 #endif
 
 #ifdef SEISMIC_FORMING_ROUTED_DOWN_PROJECT_GATHERED16
-template <int KSPLIT, int GATHER_TPW>
+template <int GATHER_KSPLIT, int GATHER_TPW>
 __launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks<routed::DECODE_BATCHES, packets::W0>())
 __global__ void routed_down_project_gathered16(SEISMIC_KERNEL_PARAMS) {
-    ROUTED_DOWN_GATHERED_BODY(GATHER_TPW, KSPLIT, routed::DECODE_BATCHES)
+    ROUTED_DOWN_GATHERED_BODY(GATHER_TPW, GATHER_KSPLIT, routed::DECODE_BATCHES)
 }
 #endif

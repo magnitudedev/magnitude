@@ -125,7 +125,7 @@ __device__ void routed_experts_expand_block(SEISMIC_KERNEL_PARAMS) {
                                  (projection::u64)expert),
         projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0,
                                  (projection::u64)expert));
-    constexpr bool STAGED = S8 || OPERAND == 1 || EXPAND_NVFP4;
+    constexpr bool STAGED = S8 || EXPAND_NVFP4;
     const auto source = routed::grouped_rows(
         projection::gemm_source<S8, EXPAND_ENTRIES>(STAGED ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED) : SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
                                     STAGED ? SEISMIC_DIM_H : SEISMIC_NORMALIZED_STRIDE_0,
