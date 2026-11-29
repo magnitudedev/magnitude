@@ -1275,13 +1275,21 @@ impl ManagedModelStore {
             .workspace()
             .map_err(|error| InventoryError::Io(error.to_string()))?;
         for cached in &artifact.components {
-            let bytes = self
-                .cache
-                .read_header(&cached.header_digest)
-                .or_else(|| cached.acquired_header.clone())
-                .ok_or_else(|| InventoryError::Internal("preview header cache miss".to_owned()))?;
+            let loaded;
+            let bytes: &[u8] = match &cached.acquired_header {
+                Some(bytes) => bytes,
+                None => {
+                    loaded = self
+                        .cache
+                        .read_header(&cached.header_digest)
+                        .ok_or_else(|| {
+                            InventoryError::Internal("preview header cache miss".to_owned())
+                        })?;
+                    &loaded
+                }
+            };
             write_header_file(
-                &bytes,
+                bytes,
                 cached.component.size_bytes,
                 &workspace.path().join(&cached.component.path),
             )?;

@@ -231,6 +231,11 @@ opt-level = 3
 [profile.release]
 debug = 1
 
+# Optimize build scripts, proc-macros, and build-dependencies (seismic-build, postcard, sha2, etc.)
+# in release builds too; Cargo otherwise builds them at opt-level 0.
+[profile.release.build-override]
+opt-level = 2
+
 # The language checker also runs as a build dependency while packaging native
 # kernels. Cargo otherwise compiles build dependencies at opt-level 0 even in
 # release, making symbolic source checking substantially slower than its tests.

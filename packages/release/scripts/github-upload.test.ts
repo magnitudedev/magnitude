@@ -130,6 +130,31 @@ describe("release upload recovery", () => {
     await expect(runUpload(options)).rejects.toThrow("HTTP 503")
     expect(posts).toBe(4)
   }, 20_000)
+
+  it("uploads multiple assets with bounded concurrency of 3", async () => {
+    const files = Array.from({ length: 6 }, (_, index) => ({
+      ...file,
+      name: `asset-${index}.tar.gz`,
+      sha256: `sha-${index}`,
+    }))
+    let active = 0
+    let maxActive = 0
+    const completed: string[] = []
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json(url.includes("/assets?") ? [] : draft)))
+    await Effect.runPromise(uploadReleaseAssets({ ...options, files }).pipe(
+      Effect.provideService(ReleaseUploadTransport, {
+        upload: (_url, _token, target) => Effect.promise(async () => {
+          active += 1
+          maxActive = Math.max(maxActive, active)
+          await new Promise((resolve) => setTimeout(resolve, 25))
+          completed.push(target.name)
+          active -= 1
+        }),
+      }),
+    ))
+    expect(maxActive).toBe(3)
+    expect(completed.sort()).toEqual(files.map((item) => item.name).sort())
+  })
 })
 
 // Exercise the real subprocess rather than mocking curl's response or timeout behavior.

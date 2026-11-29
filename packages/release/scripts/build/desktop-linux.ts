@@ -1,6 +1,7 @@
 import * as Command from "@effect/platform/Command"
 import * as FileSystem from "@effect/platform/FileSystem"
 import { Effect, Option, Schema } from "effect"
+import { availableParallelism } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { DesktopBuildFailed } from "./desktop"
@@ -350,7 +351,9 @@ const buildPacmanPackage = (options: LinuxInstallerOptions, stage: string, paylo
     "--options=!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link", ...owner, ".PKGINFO", ".INSTALL", ...roots)
   yield* fs.chmod(join(tree, ".MTREE"), 0o644)
   const candidate = join(stage, linuxDesktopInstaller(options.arch === "arm64" ? "linux-arm64-gnu" : "linux-x64-gnu", "pacman", options.version, options.revision))
-  yield* run("Could not create the pacman package", "bsdtar", "-cf", candidate, "--zstd", "--options=zstd:compression-level=19",
+  const threads = Math.max(1, availableParallelism())
+  yield* run("Could not create the pacman package", "bsdtar", "-cf", candidate, "--zstd",
+    `--options=zstd:compression-level=9,zstd:threads=${threads}`,
     ...owner, ".MTREE", ".PKGINFO", ".INSTALL", ...roots)
   return candidate
 })

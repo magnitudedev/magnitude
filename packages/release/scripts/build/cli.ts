@@ -9,7 +9,7 @@ import { Effect } from "effect"
 import { BunContext } from "@effect/platform-bun"
 import { decodePublisherPublicKey } from "../../src/hosted-update/manifest"
 
-const PROJECT_ROOT = resolve(import.meta.dir, "../../../..")
+const PROJECT_ROOT = resolve(import.meta.dirname, "../../../..")
 
 export const buildCliBinary = async (target: string, bootstrapPublisherKey?: string): Promise<string> => {
   if (bootstrapPublisherKey !== undefined) await Effect.runPromise(decodePublisherPublicKey(bootstrapPublisherKey))

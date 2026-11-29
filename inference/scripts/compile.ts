@@ -7,7 +7,7 @@ import { IcnBinaryIdentity } from "@magnitudedev/icn-protocol"
 import { ICN_EXECUTABLE_NAME } from "@magnitudedev/release/executables"
 import { releaseBuildEnvironment, type ReleaseHost } from "@magnitudedev/release/targets"
 import { Effect, Option, Schema, Stream } from "effect"
-import { dirname, resolve } from "node:path"
+import { delimiter, dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { stageNvrtc } from "../../packages/release/scripts/build/nvrtc"
 import { collectWindowsRuntime } from "../../packages/release/scripts/build/windows-runtime"
@@ -139,6 +139,14 @@ const windowsRuntime = (files: readonly string[]) => Effect.gen(function* () {
   }).pipe(Effect.mapError((cause) => new InferenceBuildFailed({ message: `Windows runtime closure failed: ${cause.message}` })))
 })
 
+const hasExecutableOnPath = (name: string) => Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem
+  for (const directory of (process.env.PATH ?? "").split(delimiter).filter(Boolean)) {
+    if (yield* fs.exists(resolve(directory, name))) return true
+  }
+  return false
+})
+
 export const buildInference = ({
   host,
   profile,
@@ -153,6 +161,7 @@ export const buildInference = ({
         Effect.mapError((cause) => new InferenceBuildFailed({ message: `unable to clean ${targetDirectory}: ${String(cause)}` })),
       )
     }
+    const useLinuxLld = release && host.id.startsWith("linux-") && (yield* hasExecutableOnPath("ld.lld").pipe(Effect.orElseSucceed(() => false)))
     const messages = yield* runCargoBuild([
       "build",
       ...(release ? ["--release", "--locked", "--target", host.rustTarget] : []),
@@ -166,9 +175,9 @@ export const buildInference = ({
       ? {
         ...releaseBuildEnvironment(host),
         CARGO_TARGET_DIR: targetDirectory,
-        // Empty so ambient configuration cannot raise the CPU baseline (no `target-cpu`). The
-        // server's build script owns the Linux `../runtime` rpath.
-        CARGO_ENCODED_RUSTFLAGS: "",
+        // Override ambient configuration so it cannot raise the CPU baseline (no `target-cpu`).
+        // The server's build script owns the Linux `../runtime` rpath; on Linux we select lld when available.
+        CARGO_ENCODED_RUSTFLAGS: useLinuxLld ? "-C\x1flink-arg=-fuse-ld=lld" : "",
       }
       : {}, diagnostics)
     const executables = cargoExecutables(messages, ICN_EXECUTABLE_NAME)

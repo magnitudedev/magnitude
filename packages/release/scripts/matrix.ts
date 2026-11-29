@@ -1,34 +1,49 @@
 import { appendFile } from "node:fs/promises"
-import { releaseHosts } from "../src/targets"
+import { releaseHosts, type ReleaseHost } from "../src/targets"
 
-const matrices = {
+const buildEntry = (host: ReleaseHost) => ({
+  id: host.id,
+  runner: host.runner,
+  rustTarget: host.rustTarget,
+})
+
+const consumerEntry = (host: ReleaseHost) => ({
+  id: host.id,
+  runner: host.consumerRunner,
+})
+
+export const buildReleaseMatrices = (hosts: readonly ReleaseHost[] = releaseHosts) => ({
   hosts: {
-    include: releaseHosts.map((host) => ({
-      id: host.id,
-      runner: host.runner,
-      rustTarget: host.rustTarget,
-    })),
+    include: hosts.map(buildEntry),
+  },
+  linuxBuildHosts: {
+    include: hosts.filter((host) => host.id.startsWith("linux-")).map(buildEntry),
+  },
+  appleBuildHosts: {
+    include: hosts.filter((host) => host.id.startsWith("darwin-")).map(buildEntry),
+  },
+  windowsBuildHosts: {
+    include: hosts.filter((host) => host.id.startsWith("windows-")).map(buildEntry),
   },
   appleHosts: {
-    include: releaseHosts.filter((host) => host.id.startsWith("darwin-")).map((host) => ({ id: host.id, runner: host.runner })),
+    include: hosts.filter((host) => host.id.startsWith("darwin-")).map(consumerEntry),
   },
   linuxHosts: {
-    include: releaseHosts
-      .filter((host) => host.id.startsWith("linux-"))
-      .map((host) => ({
-        id: host.id,
-        runner: host.id === "linux-arm64-gnu"
-          ? "blacksmith-8vcpu-ubuntu-2204-arm"
-          : "blacksmith-8vcpu-ubuntu-2204",
-      })),
+    include: hosts.filter((host) => host.id.startsWith("linux-")).map(consumerEntry),
   },
-}
+  windowsHosts: {
+    include: hosts.filter((host) => host.id.startsWith("windows-")).map(consumerEntry),
+  },
+})
 
-const output = process.env.GITHUB_OUTPUT
-if (output) {
-  await appendFile(output, `hosts=${JSON.stringify(matrices.hosts)}\n`)
-  await appendFile(output, `appleHosts=${JSON.stringify(matrices.appleHosts)}\n`)
-  await appendFile(output, `linuxHosts=${JSON.stringify(matrices.linuxHosts)}\n`)
-} else {
-  console.log(JSON.stringify(matrices, null, 2))
+if (import.meta.main) {
+  const matrices = buildReleaseMatrices()
+  const output = process.env.GITHUB_OUTPUT
+  if (output) {
+    for (const [key, value] of Object.entries(matrices)) {
+      await appendFile(output, `${key}=${JSON.stringify(value)}\n`)
+    }
+  } else {
+    console.log(JSON.stringify(matrices, null, 2))
+  }
 }

@@ -6,7 +6,7 @@ OutFile "Magnitude-setup.exe"
 Icon "Magnitude.ico"
 UninstallIcon "Magnitude.ico"
 InstallDir "$LOCALAPPDATA\Programs\Magnitude"
-SetCompressor /SOLID lzma
+SetCompressor lzma
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 Var Stage
