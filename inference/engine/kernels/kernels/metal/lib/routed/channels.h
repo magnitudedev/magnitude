@@ -60,68 +60,71 @@ constexpr uint projection_region() {
 // lanes of a group own its packets sub, sub + LANES, ..., summed in that
 // order, then across the group.
 // One-row accumulation of `project_channels` into `acc[ROWS]`, using `region`
-// as staging when `STAGE > 0`.
+// as staging when `STAGE > 0`. Pre-locates `at[ROWS]` once and double-buffers
+// `current`/`next` weight packets so register pressure stays bounded by
+// `2 * ROWS` packets regardless of chunk length (preventing register spills
+// on 8-bit formats like `mxfp8g32`) while preserving exact packet order.
 template <typename W, uint ROWS, uint LANES, uint COLUMNS, uint STAGE, typename In>
 inline void project_channels_one(thread const In &in, thread const projection::Weights<W> &w,
     thread const uint (&n)[ROWS], uint P, threadgroup float *region, uint lane, thread float (&acc)[ROWS]) {
     constexpr uint COLUMN_PACKETS = (COLUMNS + 31u) / 32u;
     const uint sub = lane % LANES;
+    typename projection::Weights<W>::located at[ROWS];
     PROJECTION_UNROLL
-    for (uint r = 0; r < ROWS; ++r)
+    for (uint r = 0; r < ROWS; ++r) {
+        at[r] = w.locate(n[r]);
         acc[r] = 0.0f;
+    }
     if constexpr (STAGE == 0) {
         // Packets per lane.
         constexpr uint PL = (COLUMN_PACKETS + LANES - 1u) / LANES;
-        typename W::packet packets[ROWS][PL];
-        PROJECTION_UNROLL
-        for (uint r = 0; r < ROWS; ++r) {
+        typename W::packet current[ROWS], next[ROWS];
+        if (sub < P) {
             PROJECTION_UNROLL
-            for (uint i = 0; i < PL; ++i) {
-                const uint p = sub + LANES * i;
-                if (p < P)
-                    packets[r][i] = w.packet(n[r], p);
-            }
+            for (uint r = 0; r < ROWS; ++r)
+                current[r] = w.packet(at[r], sub);
         }
-        uint4 x[PL][4];
         PROJECTION_UNROLL
         for (uint i = 0; i < PL; ++i) {
             const uint p = sub + LANES * i;
+            if (p >= P)
+                break;
+            if (p + LANES < P) {
+                PROJECTION_UNROLL
+                for (uint r = 0; r < ROWS; ++r)
+                    next[r] = w.packet(at[r], p + LANES);
+            }
+            uint4 x[4];
             PROJECTION_UNROLL
             for (uint step = 0; step < 4; ++step)
-                x[i][step] = p < P ? in.words8(0, 32u * p + 8u * step) : uint4(0);
-        }
-        PROJECTION_UNROLL
-        for (uint i = 0; i < PL; ++i) {
-            if (sub + LANES * i >= P)
-                continue;
+                x[step] = in.words8(0, 32u * p + 8u * step);
             PROJECTION_UNROLL
             for (uint step = 0; step < 4; ++step) {
                 float4 xe, xo;
-                Act::split8(x[i][step], xe, xo);
+                Act::split8(x[step], xe, xo);
                 PROJECTION_UNROLL
                 for (uint r = 0; r < ROWS; ++r) {
                     float4 we, wo;
-                    projection::gemv_step_weights<W>(packets[r][i], step, we, wo);
-                    acc[r] = projection::gemv_step_add<W>(acc[r], packets[r][i], step, we, wo, xe, xo);
+                    projection::gemv_step_weights<W>(current[r], step, we, wo);
+                    acc[r] = projection::gemv_step_add<W>(acc[r], current[r], step, we, wo, xe, xo);
                 }
+            }
+            if (p + LANES < P) {
+                PROJECTION_UNROLL
+                for (uint r = 0; r < ROWS; ++r)
+                    current[r] = next[r];
             }
         }
     } else {
         constexpr uint CHUNK = COLUMN_PACKETS < STAGE ? COLUMN_PACKETS : STAGE;
-        // Packets per lane of a chunk.
-        constexpr uint PL = (CHUNK + LANES - 1u) / LANES;
         threadgroup uint4 *staged = reinterpret_cast<threadgroup uint4 *>(region);
         for (uint base = 0; base < P; base += CHUNK) {
             const uint count = min(CHUNK, P - base);
-            typename W::packet packets[ROWS][PL];
-            PROJECTION_UNROLL
-            for (uint r = 0; r < ROWS; ++r) {
+            typename W::packet current[ROWS], next[ROWS];
+            if (sub < count) {
                 PROJECTION_UNROLL
-                for (uint i = 0; i < PL; ++i) {
-                    const uint p = sub + LANES * i;
-                    if (p < count)
-                        packets[r][i] = w.packet(n[r], base + p);
-                }
+                for (uint r = 0; r < ROWS; ++r)
+                    current[r] = w.packet(at[r], base + sub);
             }
             // The previous chunk's reads of the stage end before this one's
             // writes; its writes before any lane reads them.
@@ -130,11 +133,12 @@ inline void project_channels_one(thread const In &in, thread const projection::W
             for (uint word = lane; word < 4u * count; word += 32u)
                 staged[word] = in.words8(0, 32u * base + 8u * word);
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            PROJECTION_UNROLL
-            for (uint i = 0; i < PL; ++i) {
-                const uint p = sub + LANES * i;
-                if (p >= count)
-                    continue;
+            for (uint p = sub; p < count; p += LANES) {
+                if (p + LANES < count) {
+                    PROJECTION_UNROLL
+                    for (uint r = 0; r < ROWS; ++r)
+                        next[r] = w.packet(at[r], base + p + LANES);
+                }
                 PROJECTION_UNROLL
                 for (uint step = 0; step < 4; ++step) {
                     float4 xe, xo;
@@ -142,9 +146,14 @@ inline void project_channels_one(thread const In &in, thread const projection::W
                     PROJECTION_UNROLL
                     for (uint r = 0; r < ROWS; ++r) {
                         float4 we, wo;
-                        projection::gemv_step_weights<W>(packets[r][i], step, we, wo);
-                        acc[r] = projection::gemv_step_add<W>(acc[r], packets[r][i], step, we, wo, xe, xo);
+                        projection::gemv_step_weights<W>(current[r], step, we, wo);
+                        acc[r] = projection::gemv_step_add<W>(acc[r], current[r], step, we, wo, xe, xo);
                     }
+                }
+                if (p + LANES < count) {
+                    PROJECTION_UNROLL
+                    for (uint r = 0; r < ROWS; ++r)
+                        current[r] = next[r];
                 }
             }
         }
@@ -242,20 +251,20 @@ struct StagedRows {
 // occupancy).
 template <typename W, uint ROWS, uint LANES, uint MAXM, typename In>
 inline void project_channels_slice(thread const In &in, thread const projection::Weights<W> &w,
-    thread const uint (&n)[ROWS], uint pkt_base, uint in_pkt_base, uint count, uint m_rows, uint sub,
-    thread float (&acc)[ROWS][MAXM]) {
+    thread const typename projection::Weights<W>::located (&at)[ROWS], uint pkt_base, uint in_pkt_base, uint count,
+    uint m_rows, uint sub, thread float (&acc)[ROWS][MAXM]) {
     if constexpr (ROWS <= 2u && MAXM < 8u) {
         typename W::packet current[ROWS], next[ROWS];
         if (sub < count) {
             PROJECTION_UNROLL
             for (uint r = 0; r < ROWS; ++r)
-                current[r] = w.packet(n[r], pkt_base + sub);
+                current[r] = w.packet(at[r], pkt_base + sub);
         }
         for (uint p = sub; p < count; p += LANES) {
             if (p + LANES < count) {
                 PROJECTION_UNROLL
                 for (uint r = 0; r < ROWS; ++r)
-                    next[r] = w.packet(n[r], pkt_base + p + LANES);
+                    next[r] = w.packet(at[r], pkt_base + p + LANES);
             }
             project_channels_step<W, ROWS, MAXM>(in, current, 32u * (in_pkt_base + p), m_rows, acc);
             if (p + LANES < count) {
@@ -269,7 +278,7 @@ inline void project_channels_slice(thread const In &in, thread const projection:
             typename W::packet pkt[ROWS];
             PROJECTION_UNROLL
             for (uint r = 0; r < ROWS; ++r)
-                pkt[r] = w.packet(n[r], pkt_base + p);
+                pkt[r] = w.packet(at[r], pkt_base + p);
             project_channels_step<W, ROWS, MAXM>(in, pkt, 32u * (in_pkt_base + p), m_rows, acc);
         }
     }
@@ -284,17 +293,44 @@ constexpr constant uint GATHERED_SUMMED_SIMDGROUPS = 4u;
 
 template <uint LANES, bool ONE = false, bool MATRIX = false>
 struct GatheredSummedShared {
-    static constexpr uint stage_pkts() { return LANES >= 8u ? LANES : 8u; }
+    // Single-row experts (`ONE == true`) stage up to 64 packets (4 KB, all of
+    // F <= 2048 in one pass with 1 staging barrier, full 128-thread utilization,
+    // and full `current`/`next` weight pipelining). Multi-row experts keep an
+    // 8 KB budget (128 packet-rows), dynamically reshaped by `MAXM`.
+    static constexpr uint stage_pkts() { return ONE ? 64u : (LANES >= 8u ? LANES : 8u); }
     // Cap staged activations at 8 KB (128 packet rows) so occupancy stays high:
     // 16 rows (all of VERIFY_ROWS in one pass) at LANES <= 8, 8 rows at LANES == 16.
     static constexpr uint stage_rows() {
         constexpr uint by_budget = 128u / stage_pkts();
         return ONE ? 1u : (by_budget < SEISMIC_CONST_VERIFY_ROWS ? by_budget : SEISMIC_CONST_VERIFY_ROWS);
     }
+    static constexpr uint alloc_packet_rows() { return stage_rows() * stage_pkts(); }
     uint4 staged[MATRIX ? 1u : (stage_rows() * 4u * stage_pkts())];
     uint products[ONE ? 1u : SEISMIC_CONST_VERIFY_ROWS];
     ulong offsets[ONE ? 1u : SEISMIC_CONST_VERIFY_ROWS];
     float globals[ONE ? 1u : SEISMIC_CONST_VERIFY_ROWS];
+};
+
+// Single-row gathered activation product with its row offset held in a
+// register (avoids threadgroup offset write + barrier on `ONE == true`).
+struct SingleProduct {
+    typedef Act activation;
+    device const uchar *x;
+    ulong offset;
+    ulong stride;
+    uint columns;
+    bool aligned;
+    uint width() const { return columns; }
+    void load8(uint, uint k, float, thread float4 &even, thread float4 &odd) const {
+        device const typename Act::storage *row =
+            reinterpret_cast<device const typename Act::storage *>(x) + offset;
+        projection::load8_storage<Act>(row, stride, k, columns, aligned, even, odd);
+    }
+    uint4 words8(uint, uint k) const {
+        device const typename Act::storage *row =
+            reinterpret_cast<device const typename Act::storage *>(x) + offset;
+        return projection::words8_storage<Act>(row, stride, k, columns, aligned);
+    }
 };
 
 // Maximum rows projected per weight pass in gathered summed projections:
@@ -320,7 +356,10 @@ inline void project_channels_published(thread const In &raw, thread const projec
     threadgroup float *globals_tg, Published published, uint tid, uint lane) {
     constexpr uint G = 32u / LANES;
     constexpr uint COLUMN_PACKETS = (COLUMNS + 31u) / 32u;
-    constexpr uint STAGE_PKTS = GatheredSummedShared<LANES>::stage_pkts();
+    constexpr uint ALLOC_PKT_ROWS = GatheredSummedShared<LANES, (MAXM == 1u)>::alloc_packet_rows();
+    constexpr uint STAGE_PKTS = ((ALLOC_PKT_ROWS / MAXM) / LANES) * LANES;
+    static_assert(STAGE_PKTS >= LANES && STAGE_PKTS * MAXM <= ALLOC_PKT_ROWS,
+        "staged packets must fit GatheredSummedShared::staged and align to LANES");
     constexpr uint THREADS = 32u * GATHERED_SUMMED_SIMDGROUPS;
     const uint P = min(COLUMN_PACKETS, (extent + 31u) / 32u);
     const uint g = lane / LANES, sub = lane % LANES;
@@ -329,10 +368,10 @@ inline void project_channels_published(thread const In &raw, thread const projec
         raw, m_rows, COLUMNS, globals_tg, GATHERED_SUMMED_SIMDGROUPS, tid >> 5u, lane);
     if constexpr (NVFP4)
         threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint n[ROWS];
+    typename projection::Weights<W>::located at[ROWS];
     PROJECTION_UNROLL
     for (uint r = 0; r < ROWS; ++r)
-        n[r] = min(first + g + G * r, rows - 1u);
+        at[r] = w.locate(min(first + g + G * r, rows - 1u));
     float acc[ROWS][MAXM];
     PROJECTION_UNROLL
     for (uint r = 0; r < ROWS; ++r) {
@@ -345,18 +384,27 @@ inline void project_channels_published(thread const In &raw, thread const projec
         const uint count = min(STAGE_PKTS, P - base);
         if (base > 0u)
             threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint words_per_row = 4u * count;
-        const uint total_words = m_rows * words_per_row;
-        for (uint idx = tid; idx < total_words; idx += THREADS) {
-            const uint m = idx / words_per_row;
-            const uint word = idx - m * words_per_row;
-            const uint p = word >> 2;
-            const uint step = word & 3u;
-            staged[(m * 4u + step) * STAGE_PKTS + p] = in.words8(m, 32u * base + 8u * word);
+        if constexpr (MAXM == 1u) {
+            const uint total_words = 4u * count;
+            for (uint word = tid; word < total_words; word += THREADS) {
+                const uint p = word >> 2;
+                const uint step = word & 3u;
+                staged[step * STAGE_PKTS + p] = in.words8(0u, 32u * base + 8u * word);
+            }
+        } else {
+            const uint words_per_row = 4u * count;
+            const uint total_words = m_rows * words_per_row;
+            for (uint idx = tid; idx < total_words; idx += THREADS) {
+                const uint m = idx / words_per_row;
+                const uint word = idx - m * words_per_row;
+                const uint p = word >> 2;
+                const uint step = word & 3u;
+                staged[(m * 4u + step) * STAGE_PKTS + p] = in.words8(m, 32u * base + 8u * word);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (active_sg)
-            project_channels_slice<W, ROWS, LANES, MAXM>(staged_in, w, n, base, 0u, count, m_rows, sub, acc);
+            project_channels_slice<W, ROWS, LANES, MAXM>(staged_in, w, at, base, 0u, count, m_rows, sub, acc);
     }
     if (!active_sg)
         return;
@@ -420,8 +468,27 @@ inline void project_gathered_expert(device const uchar *product, ulong p0, ulong
     packets::Rows16 layout, uint first, uint tile, uint tid, uint sg, uint lane,
     threadgroup GatheredSummedShared<LANES, ONE, MATRIX> &tg, threadgroup uchar *shared, Published published) {
     constexpr uint TILE = (32u / LANES) * ROWS;
-    const uint m_rows = ONE ? 1u : entry.count;
     const slab::Source source{entry.source};
+    if constexpr (ONE) {
+        const uint packed = entry.packed[0];
+        const uint m = packed >> 16u;
+        const uint k = packed & 0xffffu;
+        const uint prod0 = m * SLOTS + k;
+        if (source.none()) {
+            if (first < H)
+                publish_zero<TILE, H>(published, prod0, first, lane);
+            return;
+        }
+        if (tid == 0u)
+            tg.products[0] = prod0;
+        const bool aligned = p2 == 1ul && (p0 & 7ul) == 0ul && (p1 & 7ul) == 0ul;
+        const auto down = expert_matrix<W>(Experts{expert_down, tier_down}, source, layout, COLUMNS);
+        const SingleProduct in{product, ulong(m) * p0 + ulong(k) * p1, p2, COLUMNS, aligned};
+        project_channels_published<W, ROWS, LANES, 1u, COLUMNS, H, NVFP4>(
+            in, down, 1u, tg.products, first, H, COLUMNS, tg.staged, tg.globals, published, tid, lane);
+        return;
+    }
+    const uint m_rows = entry.count;
     if (tid < m_rows) {
         const uint packed = entry.packed[tid];
         const uint m = packed >> 16u;
@@ -439,11 +506,7 @@ inline void project_gathered_expert(device const uchar *product, ulong p0, ulong
     }
     const bool aligned = p2 == 1ul && (p0 & 7ul) == 0ul && (p1 & 7ul) == 0ul;
     const auto down = expert_matrix<W>(Experts{expert_down, tier_down}, source, layout, COLUMNS);
-    if constexpr (ONE) {
-        const GatheredProduct in{product, tg.offsets, p2, COLUMNS, aligned};
-        project_channels_published<W, ROWS, LANES, 1u, COLUMNS, H, NVFP4>(
-            in, down, 1u, tg.products, first, H, COLUMNS, tg.staged, tg.globals, published, tid, lane);
-    } else if constexpr (MATRIX) {
+    if constexpr (MATRIX) {
         constexpr uint MATRIX_R = (TILE == 16u) ? 2u : 1u;
         const GatheredProduct in{product, tg.offsets, p2, COLUMNS, aligned};
         const auto x = projection::operands<NVFP4>::rows(

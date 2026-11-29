@@ -148,6 +148,13 @@ template <typename E> struct Out {
     float4 at4(ulong index) const { return E::load4(&cells[index].stored); }
     // Stores `value` rounded to E.
     void put(ulong index, float value) const { cells[index].stored = E::store(value); }
+    // Stores one pre-encoded storage value at `index`.
+    void put_raw(ulong index, typename E::storage value) const { cells[index].stored = value; }
+    // Stores eight pre-encoded 16-bit storage values at 16-byte-aligned `index` in one 16-byte store.
+    void put_raw8(ulong index, uint4 words) const {
+        static_assert(E::bytes == 2, "put_raw8 is for 16-bit elements");
+        *reinterpret_cast<device uint4 *>(&cells[index].stored) = words;
+    }
     // Stores elements index and index + 1.
     void put2(ulong index, float first, float second) const {
         *reinterpret_cast<device typename E::packed2 *>(&cells[index].stored) =

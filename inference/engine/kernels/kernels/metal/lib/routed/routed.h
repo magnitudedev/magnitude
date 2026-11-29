@@ -560,18 +560,23 @@ constexpr constant uint ORDINAL_PAIR_MASK = ORDINAL_PAIR_EVEN | ORDINAL_PAIR_ODD
 inline device int *ordinals(device uchar *tables) {
     return reinterpret_cast<device int *>(tables);
 }
-// Coalesced 64-row tall-tile descriptors for T == 32: each entry encodes
-// `(first_block << 1) | (paired ? 1 : 0)`, stored in the second 16-byte-aligned
+// Coalesced multi-block tile descriptors for T == 32 (up to `max_blocks` in
+// 1..=4 consecutive blocks of the same expert): each entry encodes
+// `(first_block << 2) | (span - 1)`, stored in the second 16-byte-aligned
 // region of `tables` so it never collides with `ordinals` or `weight_table`.
 inline device uint *tall_tiles(device uchar *tables, uint blocks) {
     return reinterpret_cast<device uint *>(tables + ulong((blocks + 3u) / 4u) * 16u);
 }
-inline uint write_tall_tiles(device const int *blocks, ulong stride, uint used, device uint *tiles) {
+inline uint write_tall_tiles(device const int *blocks, ulong stride, uint used, device uint *tiles,
+    uint max_blocks = 2u) {
     uint count = 0u;
     for (uint b = 0u; b < used;) {
-        const bool paired = (b + 1u < used) && (blocks[ulong(b + 1u) * stride] == blocks[ulong(b) * stride]);
-        tiles[count++] = (b << 1u) | (paired ? 1u : 0u);
-        b += paired ? 2u : 1u;
+        const int expert = blocks[ulong(b) * stride];
+        uint span = 1u;
+        while (span < max_blocks && b + span < used && blocks[ulong(b + span) * stride] == expert)
+            ++span;
+        tiles[count++] = (b << 2u) | (span - 1u);
+        b += span;
     }
     return count;
 }
@@ -774,3 +779,33 @@ struct TileProjections {
 };
 
 } // namespace routed
+
+namespace projection {
+template <typename A>
+struct gemm_coalesce<gemm_store<routed::BlockOutput<A>>> {
+    static constant constexpr bool enabled = (A::bytes == 2u);
+    static bool contiguous(thread const gemm_store<routed::BlockOutput<A>> &f) { return f.out.stride2 == 1ul; }
+    static uint tile_rows(thread const gemm_store<routed::BlockOutput<A>> &f) {
+        return f.m0 < f.m_rows ? (f.m_rows - f.m0) : 0u;
+    }
+    static uint tile_cols(thread const gemm_store<routed::BlockOutput<A>> &f) {
+        return f.first < f.rows ? (f.rows - f.first) : 0u;
+    }
+    static ushort encode(thread const gemm_store<routed::BlockOutput<A>> &, float value, float) {
+        return as_type<ushort>(A::store(value));
+    }
+    static void flush8(thread const gemm_store<routed::BlockOutput<A>> &f, uint m, uint c, uint valid_cols,
+        threadgroup const ushort *slm_row) {
+        const uint row = f.m0 + m;
+        const ulong base = ulong(row / f.out.tile_rows) * f.out.stride0
+            + ulong(row % f.out.tile_rows) * f.out.stride1 + ulong(f.first + c);
+        if (((f.out.stride0 & 7ul) == 0ul) && ((f.out.stride1 & 7ul) == 0ul) && ((f.first & 7u) == 0u)
+            && c + 8u <= valid_cols) {
+            f.out.y.put_raw8(base, *reinterpret_cast<threadgroup const uint4 *>(slm_row + c));
+        } else {
+            for (uint j = 0u; j < 8u && c + j < valid_cols; ++j)
+                f.out.y.put_raw(base + j, as_type<typename A::storage>(slm_row[c + j]));
+        }
+    }
+};
+} // namespace projection
