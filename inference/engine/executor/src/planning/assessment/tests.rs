@@ -1831,6 +1831,7 @@ fn fixture_charge(allocation_bytes: u64, staging_bytes: u64) -> AssessmentMemory
         startup_state_bytes: 0,
         bounds: AssessmentMemoryBounds {
             graph_bytes: 0,
+            graph_upload_bytes: 0,
             recorded_graph_bytes: 0,
             recorded_graph_upload_bytes: 0,
             qualification_peak_bytes: 0,
@@ -1876,6 +1877,7 @@ fn workload_charge_composes_exact_terms_and_upper_bounds() {
     let bounds = AssessmentMemoryBounds {
         // 40 prepared resource bytes, the programs' owner among them.
         graph_bytes: 40 - AttestedPrograms::DEVICE_BYTES,
+        graph_upload_bytes: 0,
         recorded_graph_bytes: 0,
         recorded_graph_upload_bytes: 0,
         // Disjoint Phase A qualification peak (does not stack on Phase B).
@@ -1950,6 +1952,7 @@ fn qualification_phase_is_disjoint_from_weights_and_prepared_on_unified_and_spli
     };
     let bounds = AssessmentMemoryBounds {
         graph_bytes: 2 * GIB - AttestedPrograms::DEVICE_BYTES,
+        graph_upload_bytes: 0,
         recorded_graph_bytes: 0,
         recorded_graph_upload_bytes: 0,
         // 4 GiB qualification peak: smaller than Phase B (18 GiB total, 12 GiB
@@ -2070,6 +2073,7 @@ fn transient_target_upload_does_not_steal_streamed_bank_slots_past_floor() {
     let deferred_bank_bytes = 6 * GIB;
     let bounds = AssessmentMemoryBounds {
         graph_bytes: 1 * GIB - AttestedPrograms::DEVICE_BYTES,
+        graph_upload_bytes: 0,
         recorded_graph_bytes: 0,
         recorded_graph_upload_bytes: 0,
         qualification_peak_bytes: 2 * GIB,
@@ -3192,6 +3196,7 @@ fn head_upload_peak_runs_in_startup_phase_b1b_not_serving_phase_b2() {
     };
     let bounds = AssessmentMemoryBounds {
         graph_bytes: 775_000_000 - AttestedPrograms::DEVICE_BYTES,
+        graph_upload_bytes: 0,
         recorded_graph_bytes: 0,
         recorded_graph_upload_bytes: 0,
         qualification_peak_bytes: 1_000_000_000,
@@ -3289,6 +3294,7 @@ fn unified_metal_wired_ceiling_separates_device_from_unwired_host_bytes() {
     };
     let bounds = AssessmentMemoryBounds {
         graph_bytes: 775_000_000 - AttestedPrograms::DEVICE_BYTES,
+        graph_upload_bytes: 0,
         recorded_graph_bytes: 0,
         recorded_graph_upload_bytes: 0,
         qualification_peak_bytes: 1_000_000_000,
@@ -3376,4 +3382,145 @@ fn unified_metal_wired_ceiling_separates_device_from_unwired_host_bytes() {
             deficit_bytes: NonZeroU64::new(945_000_000).unwrap(),
         }
     );
+}
+
+/// Near-cap discrete CUDA (`mirrors_upload = true`) and UMA (`mirrors_upload = false`)
+/// planner admission matches the single runtime footprint authority
+/// (`seismic::UploadRegionFootprint`) for recorded upload regions and
+/// activation growth across VRAM and Host RAM.
+#[test]
+fn near_cap_discrete_and_uma_graph_upload_admission_matches_runtime_footprint() {
+    use crate::MemoryBudget;
+    use std::num::NonZeroU64;
+
+    let rtx3090 = recorded::rtx3090();
+    let rtx_cuda = executor(&rtx3090, BackendName::Cuda);
+    let rtx_vulkan = executor(&rtx3090, BackendName::Vulkan);
+    let gb10 = recorded::gb10();
+    let gb10_cuda = executor(&gb10, BackendName::Cuda);
+    let m4_pro = recorded::m4_pro();
+    let m4_metal = executor(&m4_pro, BackendName::Metal);
+
+    assert!(seismic::mirrors_upload_to_device(&rtx3090, rtx_cuda));
+    assert!(!seismic::mirrors_upload_to_device(&rtx3090, rtx_vulkan));
+    assert!(!seismic::mirrors_upload_to_device(&gb10, gb10_cuda));
+    assert!(!seismic::mirrors_upload_to_device(&m4_pro, m4_metal));
+
+    let regions = vec![512 * 1024, 256 * 1024];
+    let upload_per_act: u64 = regions.iter().sum();
+    let sync_bytes = 64 * 1024;
+    let workspace_bytes = 128 * 1024;
+    let output_bytes = 32 * 1024;
+
+    // Planner admission (`AssessmentMemoryCharge::store_demands` + `MemoryBudget::fit`):
+    // Startup graph hold has `upload_per_act` bytes in `graph_upload_bytes` inside
+    // `graph_bytes`, plus a resident weight baseline and host table baseline.
+    let device_weights = 16 * 1024 * 1024;
+    let host_tables = 1024 * 1024;
+    let graph_non_upload = workspace_bytes + sync_bytes + output_bytes;
+    let single_graph_bytes = graph_non_upload + upload_per_act;
+    let mut charge = fixture_charge(device_weights + AttestedPrograms::DEVICE_BYTES + single_graph_bytes, 0);
+    charge.weight_demand = ClaimDemand {
+        device: device_weights,
+        ..Default::default()
+    };
+    charge.bounds.graph_bytes = single_graph_bytes;
+    charge.bounds.graph_upload_bytes = upload_per_act;
+    charge.host_table_bytes = host_tables;
+
+    // 1. Discrete CUDA (`rtx3090`, `mirrors_upload = true`):
+    //    `upload_per_act` is charged in BOTH VRAM (device mirror) AND Host RAM (pinned upload).
+    let gpu = device_memory(&rtx3090);
+    let host_ram = rtx3090.host_ram().id();
+    let expected_rtx_device = device_weights + AttestedPrograms::DEVICE_BYTES + graph_non_upload + upload_per_act;
+    let expected_rtx_host = host_tables + upload_per_act;
+    assert_eq!(
+        charge.store_demands(&rtx3090, rtx_cuda).unwrap(),
+        crate::StoreDemands::Split {
+            device: expected_rtx_device,
+            host: expected_rtx_host,
+        }
+    );
+    // Exact near-cap admission passes.
+    assert_eq!(
+        MemoryBudget::fixed(expected_rtx_device, Some(expected_rtx_host))
+            .fit(&rtx3090, rtx_cuda, &charge)
+            .unwrap()
+            .verdict,
+        AssessmentFitVerdict::Fits
+    );
+    // 1 byte short in VRAM refuses with deficit = 1.
+    assert_eq!(
+        MemoryBudget::fixed(expected_rtx_device - 1, Some(expected_rtx_host))
+            .fit(&rtx3090, rtx_cuda, &charge)
+            .unwrap()
+            .verdict,
+        AssessmentFitVerdict::DoesNotFit {
+            limiting: gpu,
+            deficit_bytes: NonZeroU64::new(1).unwrap(),
+        }
+    );
+    // 1 byte short in Host RAM (including the old single-counted host budget
+    // that omitted pinned graph uploads) refuses cleanly on Host RAM!
+    assert_eq!(
+        MemoryBudget::fixed(expected_rtx_device, Some(expected_rtx_host - 1))
+            .fit(&rtx3090, rtx_cuda, &charge)
+            .unwrap()
+            .verdict,
+        AssessmentFitVerdict::DoesNotFit {
+            limiting: host_ram,
+            deficit_bytes: NonZeroU64::new(1).unwrap(),
+        }
+    );
+    assert_eq!(
+        MemoryBudget::fixed(expected_rtx_device, Some(host_tables))
+            .fit(&rtx3090, rtx_cuda, &charge)
+            .unwrap()
+            .verdict,
+        AssessmentFitVerdict::DoesNotFit {
+            limiting: host_ram,
+            deficit_bytes: NonZeroU64::new(upload_per_act).unwrap(),
+        }
+    );
+
+    // 2. Discrete ReBAR Vulkan control (`rtx3090`, `mirrors_upload = false`):
+    //    Upload lands once in VRAM, 0 added to Host RAM.
+    assert_eq!(
+        charge.store_demands(&rtx3090, rtx_vulkan).unwrap(),
+        crate::StoreDemands::Split {
+            device: expected_rtx_device,
+            host: host_tables,
+        }
+    );
+
+    // 3. UMA controls (`gb10` CUDA & `m4_pro` Metal, `mirrors_upload = false`):
+    //    `upload_per_act` is counted strictly once in unified memory.
+    let expected_uma_device = device_weights + AttestedPrograms::DEVICE_BYTES + graph_non_upload + upload_per_act;
+    for (topo, exec) in [(&gb10, gb10_cuda), (&m4_pro, m4_metal)] {
+        assert_eq!(
+            charge.store_demands(topo, exec).unwrap(),
+            crate::StoreDemands::Unified {
+                device: expected_uma_device,
+                host: host_tables,
+            }
+        );
+        let exact = expected_uma_device + host_tables;
+        assert_eq!(
+            MemoryBudget::fixed(exact, None)
+                .fit(topo, exec, &charge)
+                .unwrap()
+                .verdict,
+            AssessmentFitVerdict::Fits
+        );
+        assert_eq!(
+            MemoryBudget::fixed(exact - 1, None)
+                .fit(topo, exec, &charge)
+                .unwrap()
+                .verdict,
+            AssessmentFitVerdict::DoesNotFit {
+                limiting: topo.host_ram().id(),
+                deficit_bytes: NonZeroU64::new(1).unwrap(),
+            }
+        );
+    }
 }

@@ -525,7 +525,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let activation = (pool.available_workspace(patch_rows) == 0)
             .then(|| {
                 let graphs = graph_demand(device.graph_cost(), device.graph_budget(), pool.activation_graphs(patch_rows)?).map_err(DomainError::invariant)?;
-                let demand = crate::memory::ClaimDemand { device: pool.activation_bytes(patch_rows)?, ..Default::default() }
+                let demand = pool
+                    .activation_demand(patch_rows)?
                     .checked_plus(graphs)
                     .expect("invariant violated: a vision activation's demand overflows");
                 Ok::<_, DomainError>(demand)
@@ -1792,13 +1793,13 @@ fn class_demand<F: ProgramFamily>(
     places: usize,
 ) -> Result<crate::memory::ClaimDemand, DomainError> {
     let slots = execution.policy().limits().class_slots(places, execution.load().chains_front());
-    let pools = resources.class_bytes(slots).map_err(DomainError::invariant)?;
+    let pools = resources.class_demand(slots).map_err(DomainError::invariant)?;
     let graphs = resources.class_graphs(slots).map_err(DomainError::invariant)?;
     let graphs = graph_demand(device.graph_cost(), device.graph_budget(), graphs).map_err(DomainError::invariant)?;
     let demand = family
         .group_demand(places)
         .map_err(DomainError::Input)?
-        .checked_plus(crate::memory::ClaimDemand { device: pools, ..Default::default() })
+        .checked_plus(pools)
         .and_then(|demand| demand.checked_plus(graphs))
         .expect("invariant violated: a group's demand overflows");
     Ok(demand)

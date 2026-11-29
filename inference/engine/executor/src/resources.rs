@@ -323,11 +323,11 @@ impl AllocatedResources {
         &self.ledgers
     }
 
-    /// The bytes [`Self::grow_class`] of `slots` allocates.
-    pub(crate) fn class_bytes(&mut self, slots: crate::StartupSlots) -> Result<u64, &'static str> {
-        self.class_pools(slots).try_fold(0u64, |bytes, (pool, slots)| {
-            bytes
-                .checked_add(pool.hold_bytes(slots)?)
+    /// Per-contract claim demand [`Self::grow_class`] of `slots` allocates.
+    pub(crate) fn class_demand(&mut self, slots: crate::StartupSlots) -> Result<crate::memory::ClaimDemand, &'static str> {
+        self.class_pools(slots).try_fold(crate::memory::ClaimDemand::default(), |demand, (pool, slots)| {
+            demand
+                .checked_plus(pool.hold_demand(slots)?)
                 .ok_or("a graph class's bytes overflow")
         })
     }
@@ -346,7 +346,7 @@ impl AllocatedResources {
     /// Allocate the pools' slots of a prompt-group class whose pools hold
     /// `slots` (`ResourceLimits::class_slots`), to be held
     /// by [`Self::hold_class`]. The caller holds a heap claim for
-    /// [`Self::class_bytes`] across this call. On a failure what was
+    /// [`Self::class_demand`] across this call. On a failure what was
     /// allocated idles until released.
     pub(crate) fn grow_class(
         &mut self,
@@ -547,6 +547,7 @@ impl ResourceAllocator {
             family.workspace_bytes() == charge.workspace_bytes
                 && family.sync_bytes() == charge.sync_bytes
                 && family.output_bytes() == charge.output_bytes
+                && family.mirrors_upload() == charge.mirrors_upload
                 && crate::planning::serial_upload_regions(family.upload_bytes())
                     == charge.upload_regions
         };

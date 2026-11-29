@@ -904,7 +904,7 @@ impl TransferInner {
         if run.source.is_slab_view() || run.destination.is_slab_view() {
             return Err(TransferError::Run("a run cannot transfer a slab view directly".into()));
         }
-        if run.destination.allocation().storage().read_only() {
+        if run.destination.is_read_only() {
             return Err(TransferError::Run("a run cannot write to a read-only tensor".into()));
         }
         let within =
@@ -924,7 +924,7 @@ impl TransferInner {
         if word.is_slab_view() {
             return Err(TransferError::Run("a signal's word cannot lie in a slab view".into()));
         }
-        if word.allocation().storage().read_only() {
+        if word.is_read_only() {
             return Err(TransferError::Run("a signal's word cannot lie in a read-only tensor".into()));
         }
         if offset.checked_add(4).is_none_or(|end| end > word.byte_len()) {

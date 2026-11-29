@@ -733,6 +733,7 @@ mod tests {
             sync_bytes: family.sync_bytes(),
             output_bytes: family.output_bytes(),
             upload_regions: crate::planning::serial_upload_regions(family.upload_bytes()),
+            mirrors_upload: family.mirrors_upload(),
             activations,
             output_slots,
             committed_bytes: 0,

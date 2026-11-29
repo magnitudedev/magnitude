@@ -529,7 +529,7 @@ fn fixture_over_with_state_block_granules(
         history: pool.clone(),
         recurrent: recurrent_pool,
     };
-    let scratch = crate::memory::ClaimDemand { device: execution.resources().bytes().scratch, ..Default::default() };
+    let scratch = execution.resources().scratch_demand().unwrap();
     let arena = crate::memory::ledger::CommittedKind::Arena;
     let resources = fixture_charged(&device, &ledgers, &mut recorded, arena, scratch, |charges| {
         ResourceAllocator::allocate(

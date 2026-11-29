@@ -106,6 +106,9 @@ pub struct Device {
     /// replay binds its run's own ([`Self::placeholder_word`]).
     placeholder: Arc<crate::direct::HostWord>,
     launch_limits: crate::profile::DeviceLaunchLimits,
+    /// Whether the device shares host memory (integrated or NUMA host-backed,
+    /// e.g. GB10) rather than having discrete VRAM across PCIe.
+    memory_is_host: bool,
 }
 
 /// One `cuMemGetInfo` sample.
@@ -163,6 +166,7 @@ impl Device {
         let graphs = Arc::new(crate::graph_cost::GraphPool::new(stores.device.own(), context.clone()));
         let events = Arc::new(EventPool::new());
         let launch_limits = crate::profile::DeviceLaunchLimits::query(&context.driver, context.ordinal())?;
+        let memory_is_host = crate::profile::describe(context.ordinal() as u32)?.memory_is_host();
         context.charge_own_to(stores.device.own());
         Ok(Self {
             context,
@@ -174,7 +178,14 @@ impl Device {
             events,
             placeholder,
             launch_limits,
+            memory_is_host,
         })
+    }
+
+    /// Whether the device shares host memory (integrated or NUMA host-backed)
+    /// rather than having discrete VRAM across PCIe.
+    pub fn memory_is_host(&self) -> bool {
+        self.memory_is_host
     }
 
     pub(crate) fn event_pool(&self) -> &Arc<EventPool> {

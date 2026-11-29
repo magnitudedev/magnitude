@@ -705,7 +705,7 @@ impl<T: TargetFamily, E: NativeExecutor<T>> WorkflowGraphDraft<T, E> {
                 EncodedWorkflowArgument::Tensor(WorkflowTensorArgument::External(tensor)),
             ) = (&parameter.kind, argument)
             {
-                if access.writer().is_some() && tensor.allocation().storage().read_only() {
+                if access.writer().is_some() && tensor.is_read_only() {
                     return Err(crate::api::WorkflowError::ReadOnlyTensor {
                         parameter: parameter.name.clone(),
                     });

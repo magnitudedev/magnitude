@@ -2985,9 +2985,7 @@ impl NativePrepared {
         for (parameter, tensor) in self.schema().parameters().iter().zip(args.tensors()) {
             if let (ParameterKind::Tensor { access, .. }, Some(tensor)) = (&parameter.kind, tensor)
             {
-                if access.writer().is_some()
-                    && tensor.allocation().storage().read_only()
-                {
+                if access.writer().is_some() && tensor.is_read_only() {
                     return Err(CallError::Execution(ExecutionError::SubmissionFailed(
                         format!(
                             "native parameter `{}` cannot write a mapped tensor",
@@ -3564,6 +3562,12 @@ pub(crate) trait DispatchList {
     fn stamps(&self, _boundary: usize) -> &[spans::Stamp] {
         &[]
     }
+    /// Host-to-device upload mirror `(host, device, bytes)` to copy before the
+    /// run starting at `call` on discrete GPUs where `Region::Upload` is
+    /// mirrored into VRAM. `None` when `call` does not start a mirrored run.
+    fn upload_mirror(&self, _call: usize) -> Option<(&Allocation, &Allocation, u64)> {
+        None
+    }
 }
 
 /// One entry per access group with merged write access, in group order:
@@ -3922,7 +3926,7 @@ pub fn submit_fill_copies(
         if run.source.is_slab_view() || run.destination.is_slab_view() {
             return Err(refused("a fill copy cannot transfer a slab view directly".into()));
         }
-        if run.destination.allocation().storage().read_only() {
+        if run.destination.is_read_only() {
             return Err(refused("a fill copy destination is read-only".into()));
         }
         let within = |tensor: &crate::api::tensor::TensorInner, offset: u64| {
@@ -4020,6 +4024,67 @@ pub fn submit_fill_copies(
         _read_only_held: Vec::new(),
         _retained: Arc::new(retained),
     }))
+}
+
+/// Mirror `bytes` bytes from pinned host upload storage `host` into its paired
+/// device VRAM allocation `device_alloc` on `NativeQueue::Compute`, so shared
+/// launch-control tensors returned by [`graph::NativeGraphFamilySlot::upload`]
+/// are read from L1/L2-cached VRAM by every subsequent compute submission in
+/// stream order with zero host synchronization.
+pub(super) fn submit_upload_mirror(
+    device: &Arc<DeviceInner>,
+    host: &Arc<Allocation>,
+    device_alloc: &Arc<Allocation>,
+    bytes: u64,
+) -> Result<(), ExecutionError> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let OpenedKind::Cuda(opened) = &device.kind else {
+        unreachable!("submit_upload_mirror is only called when device.mirrors_upload_to_device() is true");
+    };
+    let access = merge_access([(host.clone(), false), (device_alloc.clone(), true)]);
+    let permits = access
+        .iter()
+        .map(|(allocation, write)| allocation.acquire_for_device(*write))
+        .collect::<Vec<_>>();
+    let _order = device
+        .native
+        .order
+        .lock()
+        .expect("native submission order lock is never poisoned");
+    let queue = NativeQueue::Compute;
+    let mut after: Vec<Arc<dyn DeviceCompletion>> = Vec::new();
+    for (allocation, write) in &access {
+        for fence in allocation.queue_order(queue, *write)? {
+            if !after.iter().any(|known| Arc::ptr_eq(known, &fence)) {
+                after.push(fence);
+            }
+        }
+    }
+    device.ran_work();
+    let encoded = cuda::encode_upload_mirror(opened.service(), &after, host, device_alloc, bytes);
+    let route = Arc::new(match encoded {
+        Ok(committed) => RouteSubmission::Committed(committed),
+        Err(failure) => {
+            if let Some(committed) = failure.committed {
+                let completion: Arc<dyn DeviceCompletion> = Arc::new(RouteSubmission::Committed(committed));
+                for (allocation, write) in &access {
+                    allocation.record_device_use(crate::driver::DeviceQueue::Native(queue), completion.clone(), *write);
+                }
+            }
+            return Err(match failure.error {
+                CallError::Execution(error) => error,
+                other => ExecutionError::SubmissionFailed(other.to_string()),
+            });
+        }
+    });
+    let completion: Arc<dyn DeviceCompletion> = route;
+    for (allocation, write) in &access {
+        allocation.record_device_use(crate::driver::DeviceQueue::Native(queue), completion.clone(), *write);
+    }
+    drop(permits);
+    Ok(())
 }
 
 /// Each resident launch's barrier of `list` (`NativeLaunch::resident`), once:
@@ -4379,7 +4444,7 @@ fn validate_output(
     representation: RepresentationId,
     extents: &[u64],
 ) -> Result<(), CallError> {
-    if tensor.allocation().storage().read_only() {
+    if tensor.is_read_only() {
         return Err(CallError::Execution(ExecutionError::SubmissionFailed(
             "native result cannot write a mapped tensor".into(),
         )));
@@ -4699,6 +4764,9 @@ pub(crate) struct PlanRun {
     /// Whether its graph holds the timeline nodes inside it, as nodes of
     /// its own (`NativeGraphPlan::holds_timelines`).
     pub(crate) holds_timelines: bool,
+    /// Whether its layout's CUDA graph holds a leading host-to-device upload
+    /// mirror memcpy node (`NativeGraphPlan::mirrors_upload`).
+    pub(crate) mirrors_upload: bool,
     /// Its layout's graph ([`LayoutGraph`]): its words, a word per call of
     /// the run, and the plans it is recorded from.
     pub(crate) graph: Arc<LayoutGraph>,
@@ -5147,6 +5215,7 @@ mod graph_segments_tests {
             marks: vec![1],
             launched: false,
             holds_timelines: true,
+            mirrors_upload: false,
             graph: graph.clone(),
         };
         assert_eq!(graph_segments(&list, Some(&[graphed_run])), vec![(0..4, 4)]);
@@ -5163,6 +5232,7 @@ mod graph_segments_tests {
             marks: Vec::new(),
             launched: true,
             holds_timelines: false,
+            mirrors_upload: false,
             graph,
         };
         assert_eq!(graph_segments(&list, Some(&[direct_run])), vec![(0..2, 2), (2..4, 4)]);
