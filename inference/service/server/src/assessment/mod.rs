@@ -591,6 +591,7 @@ pub struct ManagedModelAssessments {
     current: std::sync::RwLock<AssessmentPoolCurrent>,
     changes: tokio::sync::watch::Sender<u64>,
     active: Mutex<ActiveAssessments>,
+    owner_task: Mutex<Option<magnitude_service_utils::owner::Owner>>,
     concurrency: Arc<tokio::sync::Semaphore>,
     host: HostDevice,
 }
@@ -745,12 +746,28 @@ impl ManagedModelAssessments {
             }),
             changes,
             active: Mutex::new(ActiveAssessments::new()),
+            owner_task: Mutex::new(None),
             concurrency: Arc::new(tokio::sync::Semaphore::new(concurrency)),
             host,
         });
         let owner = Arc::clone(&service);
-        magnitude_service_utils::owner::spawn("the assessment pool", async move { owner.run(measurement).await });
+        let task = magnitude_service_utils::owner::spawn("the assessment pool", async move { owner.run(measurement).await });
+        *service.owner_task.lock().expect("assessment owner lock poisoned") = Some(task);
         service
+    }
+
+    /// Stop the assessment pool and cancel all in-flight assessment tasks.
+    pub fn shutdown(&self) {
+        if let Some(task) = self.owner_task.lock().expect("assessment owner lock poisoned").take() {
+            task.abort();
+        }
+        let mut active = self.active.lock().expect("active assessments lock poisoned");
+        active.cancel_unreferenced(&std::collections::BTreeSet::new());
+        if let Some(refinish) = active.refinish_task.take() {
+            refinish.abort();
+        }
+        drop(active);
+        self.assessor.release_caches();
     }
 
     fn publish(&self, mutate: impl FnOnce(&mut AssessmentPoolCurrent) -> bool) -> bool {

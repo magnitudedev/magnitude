@@ -246,10 +246,9 @@ impl LaunchPrices {
     /// Whether the drafter itself runs banked/streamed routed layers (so its
     /// launch durations depend on the expert bank's physical `regime_epoch`).
     pub fn is_draft_banked(&self) -> bool {
-        self.source
-            .draft
-            .as_ref()
-            .is_some_and(|draft| draft.widths.iter().any(|w| w.census.has_routed()))
+        self.source.draft.as_ref().is_some_and(|draft| {
+            draft.banked || draft.widths.iter().any(|w| w.census.has_routed())
+        })
     }
 
     /// Prior wall-clock seconds of an unpipelined speculative verify launch

@@ -336,8 +336,10 @@ pub struct DirectGraphBuilder {
     /// retiring its command buffers and argument chunks unsubmitted.
     graph: GraphInner,
     /// The secondary command buffer currently open for recording (also the
-    /// last element of `graph.commands`).
-    current: vk::CommandBuffer,
+    /// last element of `graph.commands`), opened lazily on the first launch
+    /// recorded into the current segment so empty segments never allocate or
+    /// execute a zero-command secondary command buffer.
+    current: Option<vk::CommandBuffer>,
     /// Bytes used in the last chunk of `graph.arguments`.
     arguments_used: u64,
     /// Each launch's argument block, in launch order.
@@ -352,17 +354,16 @@ pub struct DirectGraphBuilder {
 impl DirectGraphBuilder {
     pub fn new(device: &Device) -> Result<Self, ExecutionError> {
         let mark = device.inner.unheld_mark();
-        let current = open_segment(device)?;
         Ok(Self {
             device: device.clone(),
             mark,
             graph: GraphInner {
                 device: device.clone(),
-                commands: vec![current],
+                commands: vec![None],
                 arguments: Vec::new(),
                 last_use: AtomicU64::new(0),
             },
-            current,
+            current: None,
             arguments_used: ARGUMENT_CHUNK_BYTES,
             blocks: Vec::new(),
             launched: false,
@@ -371,10 +372,10 @@ impl DirectGraphBuilder {
         })
     }
 
-    fn end_segment(&self) -> Result<(), ExecutionError> {
+    fn end_segment(&self, command: vk::CommandBuffer) -> Result<(), ExecutionError> {
         let recording = self.device.locked();
         let ended = memory_call(
-            unsafe { self.device.inner.device.end_command_buffer(self.current) },
+            unsafe { self.device.inner.device.end_command_buffer(command) },
             "vkEndCommandBuffer",
             0,
             &self.device.inner.memory,
@@ -389,10 +390,10 @@ impl DirectGraphBuilder {
     /// submission. Segments share the graph's argument blocks, and a
     /// segment's first launch still follows the previous launch's writes.
     pub fn segment(&mut self) -> Result<(), ExecutionError> {
-        self.end_segment()?;
-        let next = open_segment(&self.device)?;
-        self.graph.commands.push(next);
-        self.current = next;
+        if let Some(command) = self.current.take() {
+            self.end_segment(command)?;
+        }
+        self.graph.commands.push(None);
         Ok(())
     }
 
@@ -413,6 +414,19 @@ impl DirectGraphBuilder {
         let Some(dispatch) = validate_launch(&self.device, launch)? else {
             return Ok(());
         };
+        let current = match self.current {
+            Some(command) => command,
+            None => {
+                let command = open_segment(&self.device)?;
+                *self
+                    .graph
+                    .commands
+                    .last_mut()
+                    .expect("a graph builder always has a current segment") = Some(command);
+                self.current = Some(command);
+                command
+            }
+        };
         let mut recording = self.device.recording()?;
         let (address, block) = write_block_into(
             &mut self.graph.arguments,
@@ -429,7 +443,7 @@ impl DirectGraphBuilder {
         unsafe {
             record_launch(
                 &self.device,
-                self.current,
+                current,
                 launch,
                 address,
                 dispatch,
@@ -451,8 +465,10 @@ impl DirectGraphBuilder {
     /// it (command buffers it reuses, chunks it hands out again), so they
     /// stay held. Only the command memory is the driver's: the chunks are
     /// charged as the upload blocks they lie in.
-    pub fn instantiate(self) -> Result<DirectGraph, ExecutionError> {
-        self.end_segment()?;
+    pub fn instantiate(mut self) -> Result<DirectGraph, ExecutionError> {
+        if let Some(command) = self.current.take() {
+            self.end_segment(command)?;
+        }
         let census = GraphCensus::graph(self.launches)
             .ok_or_else(|| ExecutionError::SubmissionFailed("a graph's census overflows".into()))?;
         let inner = &self.device.inner;
@@ -526,7 +542,7 @@ impl DirectGraph {
 /// argument blocks outlive every replay.
 struct GraphInner {
     device: Device,
-    commands: Vec<vk::CommandBuffer>,
+    commands: Vec<Option<vk::CommandBuffer>>,
     arguments: Vec<Range>,
     /// Timeline value of the latest submission that replays it.
     last_use: AtomicU64,
@@ -536,12 +552,21 @@ impl Drop for GraphInner {
     fn drop(&mut self) {
         let value = self.last_use.load(Ordering::Acquire);
         let mut arguments = std::mem::take(&mut self.arguments);
-        for command in self.commands.drain(..) {
+        for command in self.commands.drain(..).flatten() {
             self.device.retire(Retired {
                 value,
                 command: Some(RetiredCommand::Secondary(command)),
                 queries: None,
                 arguments: std::mem::take(&mut arguments),
+                _wait_owners: Vec::new(),
+            });
+        }
+        if !arguments.is_empty() {
+            self.device.retire(Retired {
+                value,
+                command: None,
+                queries: None,
+                arguments,
                 _wait_owners: Vec::new(),
             });
         }
@@ -1441,15 +1466,19 @@ impl<T: Replayable> DirectBatch<T> {
     fn execute(
         &mut self,
         graph: &DirectGraph,
-        commands: &[vk::CommandBuffer],
+        commands: &[Option<vk::CommandBuffer>],
     ) -> Result<(), ExecutionError> {
+        let active: Vec<vk::CommandBuffer> = commands.iter().flatten().copied().collect();
+        if active.is_empty() {
+            return Ok(());
+        }
         let _recording = self.device.locked();
         let raw = &self.device.inner.device;
         unsafe {
             if self.launched {
                 compute_barrier(raw, self.command);
             }
-            raw.cmd_execute_commands(self.command, commands);
+            raw.cmd_execute_commands(self.command, &active);
         }
         self.launched = true;
         if !self
@@ -2054,5 +2083,35 @@ mod argument_block_tests {
         assert_eq!(&aligned[8..16], &0x20u64.to_le_bytes());
         assert_eq!(&aligned[16..24], &0u64.to_le_bytes());
         assert_eq!(&aligned[24..32], &words);
+    }
+
+    #[test]
+    fn empty_graph_segments_allocate_and_execute_no_secondary_command_buffers() {
+        let Ok(devices) = crate::discover() else {
+            return;
+        };
+        for description in devices.into_iter().filter(|d| d.floor.is_ok()) {
+            let device = Device::open(
+                description.info.uuid,
+                crate::unbounded_stores(&description.info),
+                &Default::default(),
+            )
+            .expect("a device meeting the floor opens");
+            let mut builder = DirectGraphBuilder::new(&device).unwrap();
+            builder.segment().unwrap();
+            builder.segment().unwrap();
+            let graph = builder.instantiate().unwrap();
+            assert_eq!(graph.segments(), 3);
+            assert!(
+                graph.inner.commands.iter().all(Option::is_none),
+                "empty segments must not allocate secondary command buffers"
+            );
+            let mut batch = DirectBatch::new(&device).unwrap();
+            batch.replay(&graph).unwrap();
+            batch.replay_segments(&graph, 0..0).unwrap();
+            batch.replay_segments(&graph, 1..2).unwrap();
+            assert!(!batch.launched, "replaying empty segments must not execute commands");
+            batch.commit().unwrap().finish().unwrap();
+        }
     }
 }

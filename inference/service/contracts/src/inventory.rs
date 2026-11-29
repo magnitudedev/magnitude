@@ -1102,6 +1102,31 @@ pub trait HardwareProvider: Send + Sync + 'static {
     fn snapshot(&self) -> BoxFuture<'_, Result<HardwareSnapshot, InventoryError>>;
 }
 
+/// Active Magnitude-owned model store root directory on the inference host.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelStoreLocation {
+    pub root: String,
+}
+
+/// Request to switch the running inference service's model store root directory without restarting.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetModelStoreRequest {
+    pub root: String,
+}
+
+/// Manages the active model store root of a running inference service.
+pub trait ModelStoreController: Send + Sync + 'static {
+    fn current(&self) -> BoxFuture<'_, Result<ModelStoreLocation, InventoryError>>;
+    fn set_root(
+        &self,
+        request: SetModelStoreRequest,
+    ) -> BoxFuture<'_, Result<ModelStoreLocation, InventoryError>>;
+}
+
 /// Live Hugging Face search and resolution. Resolved commits are immutable snapshots for a
 /// subsequent preview or download, not catalog pins.
 pub trait HuggingFaceModelCatalog: Send + Sync + 'static {

@@ -2855,3 +2855,49 @@ fn unified_staging_pool_scales_with_one_max_form_across_nine_quant_groups() {
     let addr1 = slot1.shared_address().unwrap().as_ptr() as usize;
     assert_eq!(addr1 - addr0, slot_bytes as usize, "different quant forms in distinct slots must never alias");
 }
+
+/// On Strix Halo Windows (#322), heap 1 (96 GiB device-local) exposes
+/// `DL|HV|HC` (host-visible uncached) while heap 0 (15.82 GiB non-device-local
+/// shared Windows RAM) is the only `HOST_CACHED` heap. A unified expert bank
+/// (`BankTier::Bank`) must use `Contract::Upload` so its slabs land on heap 1
+/// first instead of being confined to heap 0 and exhausting shared RAM before
+/// `vkQueueSubmit2`.
+#[test]
+fn strix_halo_windows_unified_bank_places_in_device_local_heap_first() {
+    let topology = seismic::fixtures::recorded::strix_halo_windows();
+    let vulkan = topology
+        .executors()
+        .iter()
+        .find(|executor| executor.backend() == seismic::BackendName::Vulkan)
+        .expect("strix halo windows vulkan executor");
+    assert!(topology.shared_ranges_lie_in_device_memory(vulkan));
+    let bank_contract = BankTier::Bank.contract(&topology, vulkan);
+    assert_eq!(bank_contract, seismic::Contract::Upload);
+    let kinds: Vec<u32> = vulkan
+        .placement(bank_contract)
+        .iter()
+        .map(|&id| topology.kind(id).unwrap().native().id)
+        .collect();
+    let shared_kinds: Vec<u32> = vulkan
+        .placement(seismic::Contract::Shared)
+        .iter()
+        .map(|&id| topology.kind(id).unwrap().native().id)
+        .collect();
+    // In `STRIX_HALO_WINDOWS_LAYOUT`, memory types 0..8 lie in heap 0 (15.82 GiB
+    // non-device-local shared Windows RAM) and memory types 8..16 lie in heap 1
+    // (96 GiB device-local). `Contract::Shared` is confined to heap 0 (`HOST_CACHED`),
+    // while `Contract::Upload` places on heap 1 (`DL|HV|HC`, type 9) first with
+    // heap 0 (type 0) as fallback.
+    assert_eq!(shared_kinds, vec![1], "Shared is confined to heap 0 (HOST_CACHED)");
+    assert_eq!(kinds.len(), 2, "Upload spans both device-local and shared heaps");
+    assert!(
+        kinds[0] >= 8,
+        "first unified bank memory type must be on device-local heap 1 (id >= 8), got {:?}",
+        kinds,
+    );
+    assert!(
+        kinds[1] < 8,
+        "second unified bank memory type must be on shared fallback heap 0 (id < 8), got {:?}",
+        kinds,
+    );
+}

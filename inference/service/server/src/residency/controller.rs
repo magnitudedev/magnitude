@@ -128,6 +128,7 @@ pub struct ModelInstances {
     /// The assessment pool whose verdicts admit loads. It is built from these instances, so it
     /// is attached once both exist.
     assessments: Arc<std::sync::OnceLock<Arc<dyn ModelAssessments>>>,
+    actor_task: Arc<std::sync::Mutex<Option<magnitude_service_utils::owner::Owner>>>,
 }
 
 impl ModelInstances {
@@ -145,13 +146,21 @@ impl ModelInstances {
             next_instance_id: Arc::new(AtomicU64::new(1)),
             demand: Arc::default(),
         };
-        magnitude_service_utils::owner::spawn("model residency", ModelResidency::new(driver).run(inbox));
+        let task = magnitude_service_utils::owner::spawn("model residency", ModelResidency::new(driver).run(inbox));
         Self {
             environment,
             residency: client,
             supervisor,
             preparations,
             assessments: Arc::default(),
+            actor_task: Arc::new(std::sync::Mutex::new(Some(task))),
+        }
+    }
+
+    /// Stop the residency actor task (called only once verified idle).
+    pub fn shutdown(&self) {
+        if let Some(task) = self.actor_task.lock().expect("residency actor lock poisoned").take() {
+            task.abort();
         }
     }
 

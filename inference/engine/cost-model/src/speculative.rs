@@ -62,6 +62,9 @@ pub struct DraftCensus {
     pub widths: Vec<DraftWidthCensus>,
     /// Maximum proposals the method can generate/verify in one round.
     pub max_proposals: u8,
+    /// Whether any drafter routed layer is banked/streamed through the shared
+    /// expert bank (so its launch latency depends on the bank's `regime_epoch`).
+    pub banked: bool,
 }
 
 impl DraftCensus {
@@ -324,6 +327,7 @@ mod tests {
                 DraftWidthCensus { proposals: 7, rows_per_sequence: 8, census: draft_w },
             ],
             max_proposals: 7,
+            banked: false,
         };
         let pricing = Pricing { figures: &figures, lookahead: true };
         let rate = SpeculativePrice::resident(&target, &draft, &pricing, 1, 1024).unwrap();
@@ -351,6 +355,7 @@ mod tests {
                 DraftWidthCensus { proposals: 3, rows_per_sequence: 1, census: draft_w },
             ],
             max_proposals: 3,
+            banked: false,
         };
         let pricing = Pricing { figures: &figures, lookahead: true };
         let rate = SpeculativePrice::resident(&target, &draft, &pricing, 1, 1024).unwrap();
@@ -369,6 +374,7 @@ mod tests {
             method: DraftMethod::Block,
             widths: vec![DraftWidthCensus { proposals: 7, rows_per_sequence: 8, census: draft_w }],
             max_proposals: 7,
+            banked: false,
         };
         let pricing = Pricing { figures: &figures, lookahead: true };
         let spec = SpeculativePrice::resident(&target, &draft, &pricing, 1, 1024).unwrap();

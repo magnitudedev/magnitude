@@ -1614,7 +1614,8 @@ inline void ordered_gemv_run(thread const In &in, thread const Out &out, thread 
 // across all `m <= MAXM` activation rows, reading lane-strided `uint4` staged
 // activations conflict-free.
 template <typename W, bool PUBLISH, uint MAXM, uint SIMDGROUPS, typename In, typename Out, typename PubOut>
-inline void ordered_gemv_maxm_run(thread const In &in, thread const Out &out, thread const Weights<W> &w,
+__attribute__((noinline))
+static void ordered_gemv_maxm_run(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     PubOut pub_out, ulong pub_stride0, ulong pub_stride1, bool publish_rows, uint m, uint n, uint k, uint local_tile,
     threadgroup uchar *shared, uint sg, uint lane) {
     typedef typename In::activation A;
@@ -2324,7 +2325,7 @@ inline void ordered_gemm_run(thread const In &in, thread const Out &out, thread 
         }                                                                                                       \
     }
 
-#define PROJECTION_ORDERED_SEG_GEMV_MIXED(s, MAXM, ORD_PER, UNORD_PER)                                          \
+#define PROJECTION_ORDERED_SEG_GEMV_MIXED_ORD(s, MAXM, ORD_PER)                                                 \
     else if (segment == s##u) {                                                                                 \
         if constexpr (SEISMIC_SEGMENT_ORDERED_##s != 0) {                                                       \
             if (PROJECTION_ZEROED(s)) {                                                                         \
@@ -2332,12 +2333,18 @@ inline void ordered_gemm_run(thread const In &in, thread const Out &out, thread 
                     local * (ORD_PER), ORD_PER, sg * 32u + lane, simdgroups * 32u);                             \
             } else {                                                                                            \
                 PROJECTION_SEGMENT_INPUT(s, input_##s);                                                         \
-                projection::ordered_gemv_maxm_run<PROJECTION_PACKET(s), (PROJECTION_ORDERED_PUBLISH != 0),      \
+                projection::ordered_gemv_maxm_run<PROJECTION_PACKET(s),                                         \
+                    (((s) == 0 || uint(PROJECTION_N0) == 0u) && PROJECTION_ORDERED_PUBLISH != 0),               \
                     (MAXM), simdgroups>(input_##s, out##s, w##s, PROJECTION_ORDERED_PUB_OUT,                    \
                     PROJECTION_ORDERED_PUB_S0, PROJECTION_ORDERED_PUB_S1, position.x == 0u, m,                  \
                     uint(PROJECTION_N##s), k, local, shared, sg, lane);                                         \
             }                                                                                                   \
-        } else {                                                                                                \
+        }                                                                                                       \
+    }
+
+#define PROJECTION_ORDERED_SEG_GEMV_MIXED_UNORD(s, MAXM, UNORD_PER)                                             \
+    else if (segment == s##u) {                                                                                 \
+        if constexpr (SEISMIC_SEGMENT_ORDERED_##s == 0) {                                                       \
             if (PROJECTION_ZEROED(s)) {                                                                         \
                 projection::zero_segment<PROJECTION_PAIRED(s)>(out##s, m, uint(PROJECTION_N##s), 0u, m,         \
                     local * (UNORD_PER), UNORD_PER, sg * 32u + lane, simdgroups * 32u);                         \
@@ -2348,7 +2355,6 @@ inline void ordered_gemm_run(thread const In &in, thread const Out &out, thread 
                     input_##s, out##s, w##s, PROJECTION_PARTNER(s), m, uint(PROJECTION_N##s), k, local, shared, \
                     ordered_inv_smem, ordered_globals_smem, sg, lane);                                          \
             }                                                                                                   \
-            return;                                                                                             \
         }                                                                                                       \
     }
 
@@ -2375,11 +2381,15 @@ inline void ordered_gemm_run(thread const In &in, thread const Out &out, thread 
     const uint ordered_tiles = 0u PROJECTION_EACH_SEGMENT(PROJECTION_ORDERED_ADD_TILES, ord_per);               \
     uint segment = 0u, local = position.x;                                                                      \
     PROJECTION_EACH_SEGMENT(PROJECTION_ORDERED_SEG_FOUND, ord_per, unord_per)                                   \
-    PROJECTION_SEGMENT_CHAIN                                                                                    \
-    PROJECTION_EACH_SEGMENT(PROJECTION_ORDERED_SEG_GEMV_MIXED, (MAXM), ord_per, unord_per)                      \
-    else { return; }                                                                                            \
-    if (position.x == 0u) { PROJECTION_ORDERED_FIRST_TILE(); }                                                  \
-    PROJECTION_ORDERED_EPILOGUE(ordered_tiles)
+    if (position.x < ordered_tiles) {                                                                           \
+        PROJECTION_SEGMENT_CHAIN                                                                                \
+        PROJECTION_EACH_SEGMENT(PROJECTION_ORDERED_SEG_GEMV_MIXED_ORD, (MAXM), ord_per)                         \
+        if (position.x == 0u) { PROJECTION_ORDERED_FIRST_TILE(); }                                              \
+        PROJECTION_ORDERED_EPILOGUE(ordered_tiles);                                                             \
+    } else {                                                                                                    \
+        PROJECTION_SEGMENT_CHAIN                                                                                \
+        PROJECTION_EACH_SEGMENT(PROJECTION_ORDERED_SEG_GEMV_MIXED_UNORD, (MAXM), unord_per)                     \
+    }
 
 #define PROJECTION_ORDERED_SEG_GEMM(s, ...)                                                                     \
     else if (segment == s##u) {                                                                                 \

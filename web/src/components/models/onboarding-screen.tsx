@@ -7,6 +7,7 @@ import { useSession } from "../../session"
 import { useServiceObservation } from "../../service-view"
 import { discoveredModel, onThisComputer, unrunnableFile } from "./data"
 import { machineView } from "./machine"
+import { ModelStorageInline } from "./model-storage-picker"
 import { Onboarding, preparationLabels, type PreparationStep } from "./onboarding"
 import { recordOnboardingCompleted } from "./onboarding-record"
 import { recommendationsSettled, recommendedForYourMachine, useRecommendations } from "./recommendations"
@@ -44,8 +45,9 @@ export function OnboardingScreen() {
   const steps: readonly PreparationStep[] | null = active === -1 ? null
     : progress.map((step, index) => ({ label: step.label, subtitle: step.subtitle, detail: step.detail, fraction: step.fraction, state: step.done ? "done" : index === active ? "active" : "pending" }))
   const measuring = steps !== null
+  const machine = Result.isSuccess(hardware) ? machineView(hardware.value) : null
   return <Onboarding
-    machine={Result.isSuccess(hardware) ? machineView(hardware.value) : null}
+    machine={machine}
     preparation={steps}
     discovered={found.flatMap(model => { const view = discoveredModel(model); return view ? [view] : [] })}
     unrunnable={(local?.unsupported ?? []).map(unrunnableFile)}
@@ -56,6 +58,7 @@ export function OnboardingScreen() {
     usOnly={usOnly}
     setUsOnly={setUsOnly}
     owned={owned}
+    storage={<ModelStorageInline freeDiskBytes={machine?.freeDiskBytes ?? null} />}
     onDownload={(_, quant) => { install(quant.key as CatalogFormModelId); recordOnboardingCompleted(true); complete(Option.some(quant.key as CatalogFormModelId)) }}
     onUse={quant => { recordOnboardingCompleted(true); complete(Option.some(quant.key as CatalogFormModelId)) }}
     onFinish={() => { recordOnboardingCompleted(true); complete(Option.none()) }} />

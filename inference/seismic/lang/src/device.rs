@@ -659,6 +659,7 @@ properties! {
     probes {
         // `seismic_vulkan::probe`: each probe's kernel and its expected result.
         rte_32_division: Support,
+        cooperative_matrix_f16: Support,
         wide_accumulators: Support,
         thread_registers: Count,
         register_file: Count,
@@ -677,7 +678,13 @@ properties! {
         float16: Support = query(shader_float16)
             & query(shader_rounding_mode_rte_float16)
             & query(shader_signed_zero_inf_nan_preserve_float16);
-        matrix: Support = query(cooperative_matrix) & query(cooperative_matrix_f16_16x16x16);
+        // `VK_KHR_cooperative_matrix` f16 16x16x16 computes finite, accurate
+        // outputs through both BDA and shared-memory `coopMatLoad`: Mesa ANV on
+        // Intel Xe-LPG+ (Arrow Lake, #314) advertises the shape while producing
+        // non-finite outputs under forced 32-lane subgroups.
+        matrix: Support = query(cooperative_matrix)
+            & query(cooperative_matrix_f16_16x16x16)
+            & probe(cooperative_matrix_f16);
         // A subgroup's cooperative-matrix accumulator arrays of 8 and 16
         // fragments in the flash-attention body compute correctly: the
         // NVIDIA 580 compiler was seen returning wrong outputs for wide
@@ -916,6 +923,7 @@ mod tests {
         let answers = Answers { matrix: Some(true), later_asked: Default::default() };
         let unmeasured = vulkan::describe(&answers, &vulkan::Probed::default()).unwrap();
         assert!(!unmeasured.rounding_rte_32.holds());
+        assert!(!unmeasured.matrix.holds());
         assert!(!unmeasured.wide_accumulators.holds());
         assert_eq!(unmeasured.registers_per_group.get(), None);
         assert_eq!(DeviceValues::measured(&unmeasured, "registers_per_group"), None);
@@ -924,6 +932,7 @@ mod tests {
         let mut probed = vulkan::Probed::default();
         assert_eq!(probed.unrun().len(), <vulkan::Probed as Probes>::PROBES.len());
         probed.record("rte_32_division", ProbeResult::Answer(1)).unwrap();
+        probed.record("cooperative_matrix_f16", ProbeResult::Answer(1)).unwrap();
         probed.record("wide_accumulators", ProbeResult::Unanswerable("the compiler crashed".into())).unwrap();
         probed.record("register_file", ProbeResult::Answer(65536)).unwrap();
         assert!(probed.record("rte_32_division", ProbeResult::Answer(2)).is_err(), "a Support probe answers 0 or 1");
@@ -931,6 +940,7 @@ mod tests {
         assert_eq!(probed.unrun(), ["thread_registers"]);
         let measured = vulkan::describe(&answers, &probed).unwrap();
         assert!(measured.rounding_rte_32.holds());
+        assert!(measured.matrix.holds());
         assert!(!measured.wide_accumulators.holds());
         assert_eq!(measured.registers_per_group.get(), Some(65536));
         assert_eq!(measured.registers_per_thread.get(), None);

@@ -3084,6 +3084,12 @@ export const ModelStoppingAllocation = S.Union(
 export type ModelStoppingAllocation = S.Schema.Type<typeof ModelStoppingAllocation>
 export type ModelStoppingAllocationEncoded = S.Schema.Encoded<typeof ModelStoppingAllocation>
 
+export const ModelStoreLocation = S.Struct({
+  root: S.String,
+})
+export type ModelStoreLocation = S.Schema.Type<typeof ModelStoreLocation>
+export type ModelStoreLocationEncoded = S.Schema.Encoded<typeof ModelStoreLocation>
+
 export const ModelStreamingStatus = S.Struct({
   ceilingSlots: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
   diskBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
@@ -3855,6 +3861,12 @@ export const ServingProfile = S.Struct({
 })
 export type ServingProfile = S.Schema.Type<typeof ServingProfile>
 export type ServingProfileEncoded = S.Schema.Encoded<typeof ServingProfile>
+
+export const SetModelStoreRequest = S.Struct({
+  root: S.String,
+})
+export type SetModelStoreRequest = S.Schema.Type<typeof SetModelStoreRequest>
+export type SetModelStoreRequestEncoded = S.Schema.Encoded<typeof SetModelStoreRequest>
 
 export const SpeculativeDraftSource = S.Union(
   S.extend(S.TaggedStruct("Embedded", {}), S.Record({ key: S.String, value: JsonValue })),

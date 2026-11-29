@@ -1780,6 +1780,94 @@
         }
       }
     },
+    "/api/v1/model-store": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "getModelStore",
+        "responses": {
+          "200": {
+            "description": "Active Magnitude-owned model store root",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelStoreLocation"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Model store control unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "setModelStore",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetModelStoreRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Switched Magnitude-owned model store root without restarting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelStoreLocation"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid model store path",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Cannot switch model store while a model is loaded or downloading",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to switch model store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/models/{model_id}/load-plan": {
       "post": {
         "tags": [
@@ -10064,6 +10152,19 @@
           }
         ]
       },
+      "ModelStoreLocation": {
+        "type": "object",
+        "description": "Active Magnitude-owned model store root directory on the inference host.",
+        "required": [
+          "root"
+        ],
+        "properties": {
+          "root": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "ModelStreamingStatus": {
         "type": "object",
         "description": "Where an elastic expert bank's routed experts are at the last observation: the experts of\neach routed layer it holds (its slots), between the floor it never shrinks below and the\nceiling it never grows past, at most every expert; its bytes in each memory domain; the\nhost-RAM tier holding cold experts beside it; the bytes of the experts in neither, read\nfrom the model file on demand; the stored tables it holds; and its experts' last resize.",
@@ -11809,6 +11910,19 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "SetModelStoreRequest": {
+        "type": "object",
+        "description": "Request to switch the running inference service's model store root directory without restarting.",
+        "required": [
+          "root"
+        ],
+        "properties": {
+          "root": {
+            "type": "string"
           }
         },
         "additionalProperties": false

@@ -27,7 +27,8 @@ inline Ranked rank_row(LogitOf logit_of, uint lane, Keys keys = Keys{}) {
 // optional renormalization, `expert_scale` where present, and the
 // shared-expert coefficient from column E.
 template <typename LogitOf, typename Keys = selection::NoKeys>
-inline void select_row(ulong row, LogitOf logit_of, device const float *expert_scale, device int *routes,
+__attribute__((noinline))
+static void select_row(ulong row, LogitOf logit_of, device const float *expert_scale, device int *routes,
     element::Out<element::F32> scores, element::Out<element::F32> coefficient, constant ulong *seismic_words,
     uint lane, Keys keys = Keys{}) {
     constexpr uint K = SEISMIC_DIM_K;

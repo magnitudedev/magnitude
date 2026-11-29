@@ -182,6 +182,21 @@ void prefill_prepare(attention_history h, prefill_scratch scratch_planes) {
     const uint lane = SEISMIC_LANE;
     const uint64_t rows = SEISMIC_DIM_M;
     const uint64_t padded = prefill_padded(rows);
+    // Zero-fill the trailing PREFILL_ROWS query slack rows read by partial-tile
+    // cooperative-matrix loads (`flash.glsl`), so uninitialized scratch bits
+    // never inject NaN/Inf into f16 fragments when cooperativeMatrixRobustBufferAccess
+    // is false.
+    if (gl_WorkGroupID.x == 0u && gl_WorkGroupID.y == 0u) {
+        const uint64_t slack_base = uint64_t(KV) * padded * G;
+        for (uint s = SEISMIC_SUBGROUP; s < PREFILL_ROWS; s += SEISMIC_SUBGROUPS) {
+            const uint64_t slack_row = slack_base + uint64_t(s);
+            const uint64_t slack_at = slack_row * W + lane * E;
+            [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i)
+                element_put(ELEMENT_F16, scratch_planes.queries, slack_at + i, 0.0);
+            if (lane == 0u)
+                element_f32_put(scratch_planes.query_factors + slack_row * 4ul, 1.0);
+        }
+    }
     const uint64_t row = uint64_t(gl_WorkGroupID.y);
     const uint head = gl_WorkGroupID.x * SEISMIC_SUBGROUPS + SEISMIC_SUBGROUP;
     // A hardware subgroup's logical subgroups may hold items of either kind

@@ -629,6 +629,7 @@ struct OrderedRms {
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    __attribute__((noinline))
     void ordered_inverses_sram(uint m_rows, threadgroup float *inverses, threadgroup float *sram, uint sram_floats,
         uint sg, uint lane, uint simdgroups) const {
         if (m_rows == 0u)

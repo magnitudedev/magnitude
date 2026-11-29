@@ -437,6 +437,18 @@ export const getModelProperties = HttpApiEndpoint.post("getModelProperties", "/a
     { status: 500 },
   )
 
+export const getModelStore = HttpApiEndpoint.get("getModelStore", "/api/v1/model-store")
+  .addSuccess(
+    S.suspend(
+      (): S.Schema<Schemas.ModelStoreLocation, Schemas.ModelStoreLocationEncoded> => Schemas.ModelStoreLocation,
+    ),
+    { status: 200 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 500 },
+  )
+
 export const health = HttpApiEndpoint.get("health", "/health").addSuccess(
   S.suspend((): S.Schema<Schemas.HealthResponse, Schemas.HealthResponseEncoded> => Schemas.HealthResponse),
   { status: 200 },
@@ -798,6 +810,31 @@ export const searchHuggingFaceModels = HttpApiEndpoint.post(
     { status: 500 },
   )
 
+export const setModelStore = HttpApiEndpoint.put("setModelStore", "/api/v1/model-store")
+  .setPayload(
+    S.suspend(
+      (): S.Schema<Schemas.SetModelStoreRequest, Schemas.SetModelStoreRequestEncoded> => Schemas.SetModelStoreRequest,
+    ),
+  )
+  .addSuccess(
+    S.suspend(
+      (): S.Schema<Schemas.ModelStoreLocation, Schemas.ModelStoreLocationEncoded> => Schemas.ModelStoreLocation,
+    ),
+    { status: 200 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 400 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 409 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 500 },
+  )
+
 export const startModelDownload = HttpApiEndpoint.post("startModelDownload", "/api/v1/downloads")
   .setPayload(
     S.suspend(
@@ -896,7 +933,11 @@ export const ModelsGroup = HttpApiGroup.make("models")
   .add(previewModelLoad)
   .add(stopModelInstance)
 
-export const SystemGroup = HttpApiGroup.make("system").add(getHardware).add(health)
+export const SystemGroup = HttpApiGroup.make("system")
+  .add(getHardware)
+  .add(getModelStore)
+  .add(health)
+  .add(setModelStore)
 
 export const IcnApi = HttpApi.make("IcnApi")
   .add(AnthropicGroup)

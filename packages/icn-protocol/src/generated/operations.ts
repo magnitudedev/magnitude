@@ -907,6 +907,30 @@ export const getModelPropertiesOperation = {
   pathParameters: S.Struct({ model_id: S.String }),
 } as const
 
+export const getModelStoreOperation = {
+  operationId: "getModelStore",
+  transport: "http",
+  method: "GET",
+  path: "/api/v1/model-store",
+  group: "system",
+  successes: [
+    {
+      status: 200,
+      schema: S.suspend(
+        (): S.Schema<Schemas.ModelStoreLocation, Schemas.ModelStoreLocationEncoded> => Schemas.ModelStoreLocation,
+      ),
+      mediaType: "application/json",
+    },
+  ],
+  errors: [
+    {
+      status: 500,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+  ],
+} as const
+
 export const healthOperation = {
   operationId: "health",
   transport: "http",
@@ -1475,6 +1499,45 @@ export const searchHuggingFaceModelsOperation = {
   payload: S.suspend(
     (): S.Schema<Schemas.HuggingFaceModelSearchRequest, Schemas.HuggingFaceModelSearchRequestEncoded> =>
       Schemas.HuggingFaceModelSearchRequest,
+  ),
+  payloadMediaType: "application/json",
+  payloadRequired: true,
+} as const
+
+export const setModelStoreOperation = {
+  operationId: "setModelStore",
+  transport: "http",
+  method: "PUT",
+  path: "/api/v1/model-store",
+  group: "system",
+  successes: [
+    {
+      status: 200,
+      schema: S.suspend(
+        (): S.Schema<Schemas.ModelStoreLocation, Schemas.ModelStoreLocationEncoded> => Schemas.ModelStoreLocation,
+      ),
+      mediaType: "application/json",
+    },
+  ],
+  errors: [
+    {
+      status: 400,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 409,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 500,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+  ],
+  payload: S.suspend(
+    (): S.Schema<Schemas.SetModelStoreRequest, Schemas.SetModelStoreRequestEncoded> => Schemas.SetModelStoreRequest,
   ),
   payloadMediaType: "application/json",
   payloadRequired: true,

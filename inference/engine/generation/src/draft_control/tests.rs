@@ -1796,6 +1796,7 @@ fn observe_streamed_invalidates_target_costs_on_regime_epoch_change_preserving_d
                 census: banked_draft_census,
             }],
             max_proposals: 4,
+            banked: false,
         }),
         figures,
         false,
@@ -1890,6 +1891,7 @@ fn launch_prices_supplies_draft_and_verify_priors_replaced_on_first_observation(
                 DraftWidthCensus { proposals: 7, rows_per_sequence: 8, census: draft_c },
             ],
             max_proposals: 7,
+            banked: false,
         };
         LaunchPrices::with_draft(target, Some(draft), figures, true)
     };
@@ -2028,6 +2030,7 @@ fn cold_start_banked_moe_without_verify_prior_does_not_pit_draft_prior_against_z
             DraftWidthCensus { proposals: 7, rows_per_sequence: 8, census: draft_c },
         ],
         max_proposals: 7,
+        banked: false,
     };
     let banked_prices = LaunchPrices::with_draft(target, Some(draft), figures, true);
     assert!(banked_prices.is_banked());
@@ -3454,4 +3457,171 @@ fn sparky_185534_cold_single_sample_verify_escapes_m1_lockout() {
         wide_rounds >= 8,
         "after warm re-probe confirms verify[6]=110 ms, DraftController must stay at (G=5, V=5) (wide_rounds={wide_rounds})"
     );
+}
+
+/// Regression for `#321`: cold banked DSpark rounds (`draft_costs` proven slow
+/// at ~680-813 ms while plain `M = 1` settles warm at ~84 ms) previously left
+/// `look == None`, disabling `plain_escape_trial` while `draft_costs` never
+/// expired past `STALE_ROUNDS` — locking drafting off for 2,018+ steps in that
+/// context class.
+///
+/// With the fix:
+/// 1. `plain_escape_trial` still probes the narrowest legal width with
+///    exponential backoff when `look == None` due to cold draft/verify prices,
+///    and immediately exits `M = 1` once the banked drafter warms up.
+/// 2. `draft_costs` and `switch` durations expire past `STALE_ROUNDS` on read
+///    just like non-plain `verify` durations.
+/// 3. `DraftCensus { banked: true, .. }` makes `LaunchPrices::is_draft_banked()`
+///    true so bank `regime_epoch` changes prune `draft_costs`.
+#[test]
+fn cold_banked_draft_costs_do_not_permanently_lock_out_drafting() {
+    use magnitude_cost_model::{
+        Census, DraftCensus, DraftMethod, DraftWidthCensus, Kind, LaunchCounts,
+        LaunchPrices, TargetCensus,
+    };
+    use seismic_measure::pricing::{Bytes, Figures, Flops, Format, Rates, Storage, Work};
+
+    const BF16: Format = Format("bf16");
+    let dur = |ms: u64| Some(LaunchDuration { duration: Duration::from_millis(ms), covering: false });
+
+    let rates = Rates {
+        activation: BF16,
+        weights: Storage::ALL
+            .iter()
+            .map(|&storage| (storage, BF16, 300e9))
+            .collect(),
+        flops: vec![(BF16, 60e12)],
+        history: Vec::new(),
+        launch: 5e-6,
+        decode: None,
+    };
+    let figures = Figures {
+        rates,
+        composition: Ok(1.0),
+        step_pipelined: 50e-6,
+        step_round_trip: 200e-6,
+    };
+    let census_of = |bytes: u64| {
+        let work = Work {
+            weights: vec![Bytes { format: BF16, bytes }],
+            row_flops: vec![Flops { format: BF16, flops: bytes * 2 }],
+            ..Work::default()
+        };
+        Census::new(vec![(Kind { work, launches: LaunchCounts::new(vec![Ok(1); 8]) }, None)], 0, 8)
+    };
+    let banked_prices = LaunchPrices::with_draft(
+        TargetCensus::Banked {
+            resident: census_of(9_000_000_000),
+            streamed: census_of(2_000_000_000),
+        },
+        Some(DraftCensus {
+            method: DraftMethod::Block,
+            widths: vec![
+                DraftWidthCensus { proposals: 1, rows_per_sequence: 2, census: census_of(900_000_000) },
+                DraftWidthCensus { proposals: 3, rows_per_sequence: 4, census: census_of(900_000_000) },
+            ],
+            max_proposals: 3,
+            banked: true,
+        }),
+        figures,
+        false,
+    );
+    assert!(
+        banked_prices.is_draft_banked(),
+        "DraftCensus::banked == true must mark LaunchPrices::is_draft_banked()"
+    );
+
+    let prior = StreamedVerifyPrior {
+        regime_epoch: 1,
+        verify_seconds: vec![0.084, 0.120, 0.160, 0.200],
+        compute_seconds: vec![0.020, 0.025, 0.030, 0.035],
+        io_seconds: vec![0.084, 0.120, 0.160, 0.200],
+        accepts: vec![Some(0.75), Some(0.56), Some(0.42)],
+        stand: Some(0.75),
+        ..Default::default()
+    };
+
+    let load = Arc::new(DraftLoad::default());
+    load.observe_launch_prices(Some(banked_prices));
+    load.observe_streamed(Some(prior.clone()));
+
+    let mut ctrl = DraftController::new(3, Arc::clone(&load));
+    ctrl.ladder = vec![1, 3];
+    let block3 = [TokenId(10), TokenId(11), TokenId(12)];
+    let commit4 = [TokenId(10), TokenId(11), TokenId(12), TokenId(13)];
+    let pos = 14_010; // context class 16384
+
+    // Poison BOTH draft_costs[1] and draft_costs[3] to COST_SAMPLES=3 with slow cold
+    // banked DSpark durations (680-813 ms) while plain M=1 runs warm at 84 ms.
+    for limit in [1usize, 3usize] {
+        for ms in [813u64, 720, 681] {
+            let g = ctrl.generate(limit, pos, true);
+            if g > 0 {
+                ctrl.timed(TimedLaunch::Draft, dur(ms), 1, g);
+                ctrl.drafted(g, &block3[..g], None);
+                let v = ctrl.verify(limit);
+                ctrl.timed(TimedLaunch::Target, dur(140), 1, 1 + v);
+                ctrl.committed(&commit4[..=v]);
+            } else {
+                ctrl.timed(TimedLaunch::Target, dur(84), 1, 1);
+                ctrl.committed(&[TokenId(10)]);
+            }
+        }
+    }
+    for _ in 0..super::COST_SAMPLES {
+        let g = ctrl.generate(0, pos, true);
+        assert_eq!(g, 0);
+        ctrl.timed(TimedLaunch::Target, dur(84), 1, 1);
+        ctrl.committed(&[TokenId(10)]);
+    }
+
+    // Now the bank warms up: DSpark drops to 25 ms and verify to 120-160 ms.
+    // Even with cold proven draft_costs in class 16384, drafting MUST resume
+    // promptly (within 15 rounds, not locked out for 2,018 steps).
+    let mut resumed_rounds = 0usize;
+    for step in 0..25 {
+        let g = ctrl.generate(3, pos + step, true);
+        if g > 0 {
+            resumed_rounds += 1;
+            ctrl.timed(TimedLaunch::Draft, dur(25), 1, g);
+            ctrl.drafted(g, &block3[..g], None);
+            let v = ctrl.verify(3);
+            ctrl.timed(TimedLaunch::Target, dur(if v >= 3 { 160 } else { 120 }), 1, 1 + v);
+            ctrl.committed(&commit4[..=v]);
+        } else {
+            ctrl.timed(TimedLaunch::Target, dur(84), 1, 1);
+            ctrl.committed(&[TokenId(10)]);
+        }
+    }
+    assert!(
+        resumed_rounds >= 10,
+        "DraftController must escape cold-draft lockout once banked drafter warms up (resumed_rounds={resumed_rounds})"
+    );
+
+    // Also verify regime_epoch transition prunes draft_costs when DraftCensus::banked == true.
+    load.observe_streamed(Some(StreamedVerifyPrior {
+        regime_epoch: 2,
+        ..prior
+    }));
+    assert!(
+        load.lock().draft_costs.is_empty(),
+        "regime_epoch change must prune draft_costs when DraftCensus::banked == true"
+    );
+
+    // Also verify stale proven draft_costs expire past STALE_ROUNDS on read.
+    {
+        let mut state = load.lock();
+        state.rounds = 200;
+        state
+            .draft_costs
+            .entry((Some(2), 16384, 1))
+            .or_default()
+            .insert(3, super::Durations::settled(&[(1, 0.800), (2, 0.750), (3, 0.700)]));
+        let costs = RoundCosts::of(&state, 16384, 1, None);
+        assert!(
+            costs.draft(3) < 0.100,
+            "stale proven draft_costs (> STALE_ROUNDS old) must expire to prior, got {}",
+            costs.draft(3)
+        );
+    }
 }

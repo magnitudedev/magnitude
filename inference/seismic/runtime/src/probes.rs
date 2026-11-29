@@ -445,7 +445,7 @@ mod tests {
         let program = directory.join("probe");
         std::fs::write(
             &program,
-            "#!/bin/sh\n[ \"$1 $2 $3\" = 'seismic-probe vulkan device' ] || exit 1\ncase \"$4\" in\n  rte_32_division) echo probing; echo 'answer 1' ;;\n  wide_accumulators) echo probing; echo 'the compiler trapped' >&2; kill -SEGV $$ ;;\n  thread_registers) [ -e \"$0.ran\" ] && { echo probing; kill -KILL $$; }; touch \"$0.ran\"; echo 'no device' >&2; kill -SEGV $$ ;;\n  register_file) echo probing; echo 'registers: measured' >&2; echo 'answer 65536' ;;\nesac\n",
+            "#!/bin/sh\n[ \"$1 $2 $3\" = 'seismic-probe vulkan device' ] || exit 1\ncase \"$4\" in\n  rte_32_division) echo probing; echo 'answer 1' ;;\n  cooperative_matrix_f16) echo probing; echo 'answer 1' ;;\n  wide_accumulators) echo probing; echo 'the compiler trapped' >&2; kill -SEGV $$ ;;\n  thread_registers) [ -e \"$0.ran\" ] && { echo probing; kill -KILL $$; }; touch \"$0.ran\"; echo 'no device' >&2; kill -SEGV $$ ;;\n  register_file) echo probing; echo 'registers: measured' >&2; echo 'answer 65536' ;;\nesac\n",
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -461,9 +461,10 @@ mod tests {
         let first = run::<Probed>(&store, &identity, 1, &program, &device, later);
         let kept = first.kept.iter().map(|kept| (kept.probe, kept.result.clone())).collect::<Vec<_>>();
         assert_eq!(kept[0], ("rte_32_division", ProbeResult::Answer(1)));
-        assert!(matches!(&kept[1], ("wide_accumulators", ProbeResult::Unanswerable(reason)) if reason.contains("the compiler trapped")));
-        assert_eq!(kept[2], ("register_file", ProbeResult::Answer(65536)));
-        assert_eq!(first.kept[2].report, "registers: measured");
+        assert_eq!(kept[1], ("cooperative_matrix_f16", ProbeResult::Answer(1)));
+        assert!(matches!(&kept[2], ("wide_accumulators", ProbeResult::Unanswerable(reason)) if reason.contains("the compiler trapped")));
+        assert_eq!(kept[3], ("register_file", ProbeResult::Answer(65536)));
+        assert_eq!(first.kept[3].report, "registers: measured");
         assert!(matches!(&first.failures[..], [ProbeFailure::Failed { probe: "thread_registers", reason }] if reason.contains("before it began probing")));
         let probed: Probed = stored(&store, &identity, 1);
         assert_eq!(probed.unrun(), ["thread_registers"]);
@@ -473,17 +474,18 @@ mod tests {
             "only the failed probe runs again, and its kill keeps nothing: {:?}",
             again.failures
         );
+        let total = <Probed as Probes>::PROBES.len();
         let updated = Identity { driver: "vulkan driver 4 version 2".into(), ..identity.clone() };
-        assert_eq!(stored::<Probed>(&store, &updated, 1).unrun().len(), 4);
-        assert_eq!(stored::<Probed>(&store, &identity, 2).unrun().len(), 4);
+        assert_eq!(stored::<Probed>(&store, &updated, 1).unrun().len(), total);
+        assert_eq!(stored::<Probed>(&store, &identity, 2).unrun().len(), total);
         let absent = run::<Probed>(&store, &updated, 1, &directory.join("absent"), &device, later);
-        assert!(absent.kept.is_empty() && absent.failures.len() == 4);
+        assert!(absent.kept.is_empty() && absent.failures.len() == total);
         store.put(NAMESPACE, &key::<Probed>(&identity, 1), &[0xff; 3]);
-        assert_eq!(stored::<Probed>(&store, &identity, 1).unrun().len(), 4, "damaged results are a miss");
+        assert_eq!(stored::<Probed>(&store, &identity, 1).unrun().len(), total, "damaged results are a miss");
         let runs = JOB_PROBES_RUN.load(std::sync::atomic::Ordering::Relaxed);
         let reprobed = run::<Probed>(&store, &identity, 1, &program, &device, later);
-        assert!(JOB_PROBES_RUN.load(std::sync::atomic::Ordering::Relaxed) - runs >= 4, "every probe of damaged results runs again, counted");
-        assert_eq!(reprobed.kept.len(), 3, "and what they keep is stored over the damage");
+        assert!(JOB_PROBES_RUN.load(std::sync::atomic::Ordering::Relaxed) - runs >= total as u64, "every probe of damaged results runs again, counted");
+        assert_eq!(reprobed.kept.len(), total - 1, "and what they keep is stored over the damage");
         assert_eq!(stored::<Probed>(&store, &identity, 1).unrun(), ["thread_registers"]);
         std::fs::remove_dir_all(&directory).unwrap();
     }
