@@ -166,9 +166,10 @@ pub(crate) fn admit_transforms(
                 }
             }
             ImportTransform::Shortlist => {
-                if !descriptor.is_shortlist() || !crate::shortlist::admits_matrix(source, stored) {
+                if !descriptor.is_shortlist() || !crate::shortlist::admits_matrix(source, &shape) {
                     return Err(format!(
-                        "{:?}: a shortlist projection must be its descriptor's only transform on a decodable 64-aligned matrix",
+                        "{:?}: a shortlist projection must be its descriptor's only transform \
+                         or follow a single row slice on a decodable 64-aligned matrix",
                         descriptor.name
                     ));
                 }
@@ -177,6 +178,14 @@ pub(crate) fn admit_transforms(
                 if !descriptor.is_draft_q4_0() || !crate::shortlist::admits_draft_q4_0(source, stored) {
                     return Err(format!(
                         "{:?}: a draft q4_0 weight must be its descriptor's only transform on a decodable 32-aligned 2D/3D tensor",
+                        descriptor.name
+                    ));
+                }
+            }
+            ImportTransform::DraftQ8_0 => {
+                if !descriptor.is_draft_q8_0() || !crate::shortlist::admits_draft_q8_0(source, stored) {
+                    return Err(format!(
+                        "{:?}: a draft q8_0 weight must be its descriptor's only transform on a dense 32-aligned 2D/3D tensor",
                         descriptor.name
                     ));
                 }
@@ -337,7 +346,7 @@ pub(crate) fn apply(
                     descriptor.name
                 ));
             }
-            ImportTransform::Shortlist | ImportTransform::DraftQ4_0 => {
+            ImportTransform::Shortlist | ImportTransform::DraftQ4_0 | ImportTransform::DraftQ8_0 => {
                 return Err(format!(
                     "{:?}: a quantized draft weight is quantized by `upload_bytes`",
                     descriptor.name
@@ -416,10 +425,13 @@ pub(crate) fn upload_bytes(
         return Ok(crate::progressive::plane(plane, &placement, &bytes));
     }
     if plan.descriptor.is_shortlist() {
-        return crate::shortlist::quantize(plan.source, shape, &bytes);
+        return upload_shortlist_bytes(&plan.descriptor, shape, plan.source, &bytes);
     }
     if plan.descriptor.is_draft_q4_0() {
         return crate::shortlist::quantize_q4_0(plan.source, shape, &bytes);
+    }
+    if plan.descriptor.is_draft_q8_0() {
+        return crate::shortlist::quantize_q8_0(plan.source, shape, &bytes);
     }
     let grid = stored
         .grid()
@@ -436,6 +448,28 @@ pub(crate) fn upload_bytes(
         return Ok(transformed);
     }
     dequantize(source, &descriptor.shape, &transformed)
+}
+
+/// Produce the `gguf_q2_0` upload bytes for a shortlist descriptor (`[Shortlist]`
+/// or `[Rows(range), Shortlist]`), slicing the stored matrix zero-copy via
+/// [`RowLayout`] before quantizing the resolved logical rows.
+fn upload_shortlist_bytes(
+    descriptor: &WeightDescriptor,
+    stored_shape: &[u64],
+    source: Element,
+    bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    let logical_shape = admit(descriptor, stored_shape, source)?;
+    let slice = match descriptor.transforms[..] {
+        [ImportTransform::Shortlist] => bytes,
+        [ImportTransform::Rows(range), ImportTransform::Shortlist] => {
+            let rows = RowLayout::of(stored_shape)?;
+            let (start, count) = (to_usize(range.start)?, to_usize(range.rows)?);
+            rows.select_matrix_slice(bytes, 1, start, count)
+        }
+        _ => unreachable!("is_shortlist only admits [Shortlist] or [Rows, Shortlist]"),
+    };
+    crate::shortlist::quantize(source, &logical_shape, slice)
 }
 
 /// Where the scales of a weight `descriptor` names are
@@ -617,20 +651,49 @@ impl RowLayout {
         bytes
     }
 
-    /// Rows `start..start + count` of each matrix of `plane`, a row of
-    /// whose covers `per` of the tensor's rows, which the range starts and
-    /// ends on ([`admit_transforms`]).
-    fn select(&self, plane: &[u8], per: usize, start: usize, count: usize) -> Vec<u8> {
+    /// Byte range of rows `start..start + count` of `matrix` within `plane`,
+    /// where each row of `plane` covers `per` tensor rows (`admit_transforms`
+    /// ensures `start` and `count` are multiples of `per`).
+    fn matrix_range(
+        &self,
+        plane: &[u8],
+        per: usize,
+        matrix: usize,
+        start: usize,
+        count: usize,
+    ) -> std::ops::Range<usize> {
         assert!(
             start.is_multiple_of(per) && count.is_multiple_of(per),
             "an admitted range of rows starts and ends on a plane's rows"
         );
         let row_bytes = self.row_bytes(plane, per);
         let (rows, start, count) = (self.rows / per, start / per, count / per);
-        let mut selected = Vec::with_capacity(self.matrices * count * row_bytes);
+        let first = (matrix * rows + start) * row_bytes;
+        first..first + count * row_bytes
+    }
+
+    /// Borrow rows `start..start + count` of a single matrix (`self.matrices == 1`)
+    /// without copying.
+    fn select_matrix_slice<'a>(
+        &self,
+        plane: &'a [u8],
+        per: usize,
+        start: usize,
+        count: usize,
+    ) -> &'a [u8] {
+        assert_eq!(self.matrices, 1, "contiguous row slice requires a single matrix");
+        &plane[self.matrix_range(plane, per, 0, start, count)]
+    }
+
+    /// Rows `start..start + count` of each matrix of `plane`, a row of
+    /// whose covers `per` of the tensor's rows, which the range starts and
+    /// ends on ([`admit_transforms`]).
+    fn select(&self, plane: &[u8], per: usize, start: usize, count: usize) -> Vec<u8> {
+        let mut selected = Vec::with_capacity(
+            self.matrices * (count / per) * self.row_bytes(plane, per),
+        );
         for matrix in 0..self.matrices {
-            let first = (matrix * rows + start) * row_bytes;
-            selected.extend_from_slice(&plane[first..first + count * row_bytes]);
+            selected.extend_from_slice(&plane[self.matrix_range(plane, per, matrix, start, count)]);
         }
         selected
     }
@@ -882,5 +945,222 @@ mod tests {
             values,
             (-16..16).map(|code| code as f32 * 0.5).collect::<Vec<_>>()
         );
+    }
+
+    /// Ordered `Rows(start..start+count) -> Shortlist` with a nonzero row start:
+    /// - excludes adversarial padded rows outside the slice (even with huge winning logits),
+    /// - keeps the last legal token ID (`count - 1`) selectable, and
+    /// - preserves exact compact-head scores matching full-head scores gathered by tokenizer ID.
+    #[test]
+    fn rows_then_shortlist_excludes_adversarial_padded_rows_and_preserves_last_legal_token() {
+        let (stored_rows, cols) = (12usize, 64usize);
+        let (start, count) = (3usize, 6usize); // legal stored rows 3..9 -> compact IDs 0..6
+        let stored_shape = [stored_rows as u64, cols as u64];
+        let logical_shape = [count as u64, cols as u64];
+
+        // Query hidden vector: all ones.
+        let hidden = vec![1.0f32; cols];
+
+        // Build full stored matrix:
+        // - Prefix rows 0..start and suffix rows (start+count)..stored_rows have HUGE
+        //   adversarial weights (+1000.0 => dot = +64_000.0) that would win if leaked.
+        // - Legal rows start..start+count have ascending weights so the last legal
+        //   token ID (`count - 1 = 5`, stored row 8) has the highest legal score.
+        let mut full_matrix = vec![0.0f32; stored_rows * cols];
+        for r in 0..stored_rows {
+            let val = if r < start || r >= start + count {
+                1000.0
+            } else {
+                let tok = r - start;
+                // Distinct values across the legal slice, strictly increasing so
+                // `tok = count - 1` is the unique winner.
+                -2.0 + (tok as f32) * 1.5
+            };
+            full_matrix[r * cols..(r + 1) * cols].fill(val);
+        }
+        let stored_bytes = f32s(&full_matrix);
+
+        let range = RowRange {
+            start: start as u64,
+            rows: count as u64,
+        };
+        let shortlist_desc = descriptor(
+            &logical_shape,
+            vec![ImportTransform::Rows(range), ImportTransform::Shortlist],
+        );
+        assert!(shortlist_desc.is_shortlist());
+        assert_eq!(
+            admit(&shortlist_desc, &stored_shape, Element::f32()).unwrap(),
+            logical_shape
+        );
+
+        let q2_bytes =
+            upload_shortlist_bytes(&shortlist_desc, &stored_shape, Element::f32(), &stored_bytes)
+                .unwrap();
+        let q2 = crate::shortlist::upload_element();
+        assert_eq!(
+            q2_bytes.len() as u64,
+            q2.canonical_byte_len(&logical_shape).unwrap(),
+            "shortlist upload must cover only the sliced rows"
+        );
+
+        // Decode the 2-bit shortlist rows and score against `hidden`.
+        let decoded_bytes = dequantize(q2, &logical_shape, &q2_bytes).unwrap();
+        let decoded: Vec<f32> = decoded_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let coarse_scores: Vec<f32> = (0..count)
+            .map(|tok| {
+                decoded[tok * cols..(tok + 1) * cols]
+                    .iter()
+                    .zip(&hidden)
+                    .map(|(w, h)| w * h)
+                    .sum()
+            })
+            .collect();
+
+        // Adversarial padded rows (score 64_000.0) must never appear in coarse scores.
+        for (tok, &score) in coarse_scores.iter().enumerate() {
+            assert!(
+                score.abs() < 1000.0,
+                "adversarial padded row leaked into token {tok}: coarse_score={score}"
+            );
+        }
+        // Last legal token ID (`count - 1`) must be the top coarse selection.
+        let (winner, _) = coarse_scores
+            .iter()
+            .copied()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .unwrap();
+        assert_eq!(winner, count - 1, "last legal token ID must be selectable");
+
+        // Exact compact head (`Rows(start..start+count)` alone) must match full-head
+        // scores gathered by actual stored row ID (`start + tok`) for every legal token.
+        let exact_desc = descriptor(&logical_shape, vec![ImportTransform::Rows(range)]);
+        let compact_bytes = apply(&exact_desc, &stored_shape, stored_bytes, None, &[]).unwrap();
+        let compact: Vec<f32> = compact_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for tok in 0..count {
+            let compact_score: f32 = compact[tok * cols..(tok + 1) * cols]
+                .iter()
+                .zip(&hidden)
+                .map(|(w, h)| w * h)
+                .sum();
+            let full_score: f32 = full_matrix[(start + tok) * cols..(start + tok + 1) * cols]
+                .iter()
+                .zip(&hidden)
+                .map(|(w, h)| w * h)
+                .sum();
+            assert_eq!(
+                compact_score.to_bits(),
+                full_score.to_bits(),
+                "exact compact score for token {tok} must equal full-head score at row {}",
+                start + tok
+            );
+        }
+    }
+
+    /// `admit_transforms` accepts only `[Shortlist]` and `[Rows(range), Shortlist]`,
+    /// rejecting reversed orders and any other transform combination.
+    #[test]
+    fn shortlist_rejects_unsupported_transform_orders_and_combinations() {
+        let stored = [8u64, 64];
+        let range = RowRange { start: 2, rows: 4 };
+
+        // Admitted patterns:
+        let sole = descriptor(&stored, vec![ImportTransform::Shortlist]);
+        assert_eq!(admit_transforms(&sole, &stored, Element::f32()).unwrap(), stored);
+
+        let sliced = descriptor(
+            &[4, 64],
+            vec![ImportTransform::Rows(range), ImportTransform::Shortlist],
+        );
+        assert_eq!(admit_transforms(&sliced, &stored, Element::f32()).unwrap(), [4, 64]);
+
+        // Out-of-bounds row slice before Shortlist is rejected.
+        let oob = descriptor(
+            &[4, 64],
+            vec![
+                ImportTransform::Rows(RowRange { start: 6, rows: 4 }),
+                ImportTransform::Shortlist,
+            ],
+        );
+        assert!(admit_transforms(&oob, &stored, Element::f32()).is_err());
+
+        // Disallowed orders and combinations:
+        let disallowed: Vec<(&str, Vec<ImportTransform>, Element)> = vec![
+            (
+                "Shortlist before Rows",
+                vec![ImportTransform::Shortlist, ImportTransform::Rows(range)],
+                Element::f32(),
+            ),
+            (
+                "double Rows before Shortlist",
+                vec![
+                    ImportTransform::Rows(RowRange { start: 0, rows: 6 }),
+                    ImportTransform::Rows(RowRange { start: 1, rows: 4 }),
+                    ImportTransform::Shortlist,
+                ],
+                Element::f32(),
+            ),
+            (
+                "duplicate Shortlist",
+                vec![ImportTransform::Shortlist, ImportTransform::Shortlist],
+                Element::f32(),
+            ),
+            (
+                "PermuteRows before Shortlist",
+                vec![
+                    ImportTransform::PermuteRows { order: vec![1, 0] },
+                    ImportTransform::Shortlist,
+                ],
+                Element::f32(),
+            ),
+            (
+                "Scale before Shortlist",
+                vec![
+                    ImportTransform::Scale { factor: 0.5 },
+                    ImportTransform::Shortlist,
+                ],
+                Element::f32(),
+            ),
+            (
+                "Scale after Rows -> Shortlist",
+                vec![
+                    ImportTransform::Rows(range),
+                    ImportTransform::Shortlist,
+                    ImportTransform::Scale { factor: 0.5 },
+                ],
+                Element::f32(),
+            ),
+            (
+                "ScaleBlocks before Shortlist",
+                vec![
+                    ImportTransform::ScaleBlocks {
+                        tensor: "w.scale".into(),
+                        tile: [1, 32],
+                        codes: ScaleCodes::Ue8m0,
+                    },
+                    ImportTransform::Shortlist,
+                ],
+                Element::named("gguf_f8_e4m3_e8m0_1x32").unwrap(),
+            ),
+        ];
+
+        for (label, transforms, source) in disallowed {
+            let desc = descriptor(&[4, 64], transforms);
+            assert!(
+                !desc.is_shortlist(),
+                "{label}: descriptor.is_shortlist() must be false"
+            );
+            assert!(
+                admit_transforms(&desc, &stored, source).is_err(),
+                "{label}: admit_transforms must reject unsupported shortlist composition"
+            );
+        }
     }
 }

@@ -313,6 +313,43 @@ fn draft_path_step[S, K, R](candidates: &tensor[S * K, 2] i32, unary: &tensor[S,
         selection[row, 0] = chosen
         selection[row, 1] = 0
 
+# DFlash2's full ordered candidate chain over P steps and S slots: for each
+# slot s and step p in 0..P, gathers the predecessor code of `prev` (the slot's
+# anchor at step 0, then its step p - 1 selection) from `table` (rounded to A,
+# or zeros when `prev < 0`), forms `joint[r] = predecessor[r] · hidden[row, r]`
+# at `row = p · S + s`, and selects the first candidate k maximizing
+#   unary[row, k] + sum_r joint[r] · successor[row · K + k, r].
+# Writes `(chosen, 0)` to `selection[row]` and feeds `chosen` into step p + 1.
+fn draft_select_chain[P, S, K, R, V](table: &tensor[V, R] EW, anchors: &tensor[S, 2] i32,
+    candidates: &tensor[P * S * K, 2] i32, unary: &tensor[P * S, K] f32,
+    hidden: &tensor[P * S, R] A, successor: &tensor[P * S * K, R] A,
+    selection: &mut tensor[P * S, 2] i32):
+    for slot in 0..S:
+        let mut prev = anchors[slot, 0]
+        for step in 0..P:
+            let row = step * S + slot
+            let mut pred = tensor[R] A
+            if prev >= 0:
+                for rank in 0..R:
+                    pred[rank] = f32(table[prev, rank])
+            else:
+                for rank in 0..R:
+                    pred[rank] = 0.0
+            let mut best = -inf
+            let mut chosen = candidates[row * K, 0]
+            for candidate in 0..K:
+                let mut score = f32(0.0)
+                for rank in 0..R:
+                    let joint = f32(pred[rank]) * f32(hidden[row, rank])
+                    score = fma(joint, f32(successor[row * K + candidate, rank]), score)
+                score = score + unary[row, candidate]
+                if score > best:
+                    best = score
+                    chosen = candidates[row * K + candidate, 0]
+            selection[row, 0] = chosen
+            selection[row, 1] = 0
+            prev = chosen
+
 # Metal, CUDA: 4 columns per thread on a (column, row) grid (CUDA caps y at
 # 65535 and strides rows). Vulkan: a grid-stride loop over every element, the
 # x grid capped at the 65535-group floor. CPU: one work item per row.
@@ -442,6 +479,40 @@ native draft_path_step for vulkan from "vulkan/draft_path_step.comp":
 
 native draft_path_step for cpu from "cpu/draft_path_step.rs":
     launch draft_path_step:
+        threadgroups (S, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes (R * 12)
+
+# Metal, CUDA, Vulkan: one threadgroup of 256 threads per slot loops over all
+# P steps, gathering the predecessor row directly from `table` into shared
+# `joint[r] = A(table[prev, r]) * hidden[row, r]` and reducing candidates with
+# warp/simdgroup reductions. CPU: one work item per slot.
+native draft_select_chain for metal from "metal/draft_select_chain.metal":
+    static (R)
+    where R <= 4096
+    launch draft_select_chain:
+        threadgroups (S, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (max(1, R) * 4)
+
+native draft_select_chain for cuda from "cuda/draft_select_chain.cu":
+    static (R)
+    where R <= 4096
+    launch draft_select_chain:
+        threadgroups (S, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (max(1, R) * 4)
+
+native draft_select_chain for vulkan from "vulkan/draft_select_chain.comp":
+    static (R)
+    where form(EW, DECODED) == 1 and R <= 4096
+    launch draft_select_chain:
+        threadgroups (S, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (132 + max(1, R) * 4)
+
+native draft_select_chain for cpu from "cpu/draft_select_chain.rs":
+    launch draft_select_chain:
         threadgroups (S, 1, 1)
         threads_per_threadgroup (1, 1, 1)
         shared_bytes (R * 12)

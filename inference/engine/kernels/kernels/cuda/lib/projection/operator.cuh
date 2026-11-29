@@ -406,41 +406,45 @@ template <class Segments, class Flags, int I = 0> __host__ __device__ constexpr 
 
 // One segment's GEMM block, over its weight or served pair.
 template <int I, class Shape, bool S8, bool ENTRIES, class Operands, class Flags, class Segments>
-__device__ __forceinline__ void gemm_segment_of(u8 *shared, const u8 *rows, const u8 *s8_rows, const void *groups,
-                                                u32 M, u64 K, u64 column, const Segments &s) {
+__device__ __forceinline__ void gemm_segment_of(u8 *shared, const u8 *rows, u64 row_stride, const u8 *s8_rows,
+                                                const void *groups, u32 M, u64 K, u64 column, const Segments &s) {
     constexpr int A = first_weight<Segments, I>();
     constexpr bool SEG_S8 = S8 && segment_int8<Segments, Flags, I>();
     const u8 *src = SEG_S8 ? s8_rows : rows;
+    const u64 stride = SEG_S8 ? K : row_stride;
     if constexpr (Segments::served(I) == 2)
-        gemm_run<Shape, SEG_S8, ENTRIES, Operands>(shared, src, K, groups, M, K, column, s.rows[I], weight_of<A>(s),
-                                                   weight_of<A + 1>(s), out_of<I>(s));
+        gemm_run<Shape, SEG_S8, ENTRIES, Operands>(shared, src, stride, groups, M, K, column, s.rows[I],
+                                                   weight_of<A>(s), weight_of<A + 1>(s), out_of<I>(s));
     else
-        gemm_run<Shape, SEG_S8, ENTRIES, Operands>(shared, src, K, groups, M, K, column, s.rows[I], weight_of<A>(s),
-                                                   NoWeight{}, out_of<I>(s));
+        gemm_run<Shape, SEG_S8, ENTRIES, Operands>(shared, src, stride, groups, M, K, column, s.rows[I],
+                                                   weight_of<A>(s), NoWeight{}, out_of<I>(s));
 }
 
 template <int I, class Shape, bool S8, bool ENTRIES, class Operands, class Flags, class Segments>
-__device__ __forceinline__ void gemm_segmented_dispatch(u8 *shared, const u8 *rows, const u8 *s8_rows,
+__device__ __forceinline__ void gemm_segmented_dispatch(u8 *shared, const u8 *rows, u64 row_stride, const u8 *s8_rows,
                                                         const void *groups, u32 M, u64 K, u64 column, int segment,
                                                         const Segments &s) {
     if constexpr (I < Segments::COUNT) {
         if (segment == I) {
             if constexpr (!Segments::empty(I))
-                gemm_segment_of<I, Shape, S8, ENTRIES, Operands, Flags>(shared, rows, s8_rows, groups, M, K, column, s);
+                gemm_segment_of<I, Shape, S8, ENTRIES, Operands, Flags>(shared, rows, row_stride, s8_rows, groups, M, K,
+                                                                        column, s);
             return;
         }
-        gemm_segmented_dispatch<I + 1, Shape, S8, ENTRIES, Operands, Flags>(shared, rows, s8_rows, groups, M, K, column,
-                                                                            segment, s);
+        gemm_segmented_dispatch<I + 1, Shape, S8, ENTRIES, Operands, Flags>(shared, rows, row_stride, s8_rows, groups,
+                                                                            M, K, column, segment, s);
     }
 }
 
-// The segmented GEMM of one row band over the staged rows: block column
-// `gemm_column` of the segments in order.
+// The segmented GEMM of one row band over the staged (or plain in-place) rows:
+// block column `gemm_column` of the segments in order.
 template <class Shape, bool S8, bool ENTRIES, class Operands, class Flags = AllInt8Flags, class Segments>
 __device__ __forceinline__ void gemm_segmented(u8 *shared, const u8 *rows, const void *groups, u32 M, u64 K,
-                                               const Segments &s, unsigned zero, const u8 *s8_rows = nullptr) {
+                                               const Segments &s, unsigned zero, const u8 *s8_rows = nullptr,
+                                               u64 row_stride = 0) {
     seismic_dependency_start();
     const u8 *s8_src = s8_rows != nullptr ? s8_rows : rows;
+    const u64 stride = row_stride != 0 ? row_stride : K;
     u64 column = gemm_column<Shape>();
     u64 columns[Segments::COUNT];
 #pragma unroll
@@ -452,8 +456,8 @@ __device__ __forceinline__ void gemm_segmented(u8 *shared, const u8 *rows, const
                      Shape::THREADS);
         return;
     }
-    gemm_segmented_dispatch<0, Shape, S8, ENTRIES, Operands, Flags>(shared, rows, s8_src, groups, M, K, column, segment,
-                                                                    s);
+    gemm_segmented_dispatch<0, Shape, S8, ENTRIES, Operands, Flags>(shared, rows, stride, s8_src, groups, M, K, column,
+                                                                    segment, s);
 }
 
 // One unpaired segment's split-K GEMM block into `partials` at `offset` among
@@ -762,7 +766,24 @@ __device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, flo
                                                  : staged_;                                                        \
         projection::op::gemm_segmented<SHAPE, S8, PROJECTION_GEMM_ENTRIES, OPERANDS_, PROJECTION_INT8_FLAGS>(      \
             reinterpret_cast<projection::u8 *>(dynamic_shared), staged_, PROJECTION_GROUPS,                        \
-            (unsigned)PROJECTION_M, PROJECTION_K, PROJECTION_SEGMENTS, (unsigned)PROJECTION_ZERO, s8_staged_);     \
+            (unsigned)PROJECTION_M, PROJECTION_K, PROJECTION_SEGMENTS, (unsigned)PROJECTION_ZERO, s8_staged_,      \
+            PROJECTION_K);                                                                                         \
+    } while (0)
+#define PROJECTION_SEGMENTED_PLAIN_GEMM(SHAPE, OPERANDS_)                                                          \
+    do {                                                                                                           \
+        constexpr bool S8 = PROJECTION_S8;                                                                         \
+        constexpr bool MIXED = PROJECTION_MIXED_S8;                                                                \
+        constexpr bool STAGED = projection::op::staged_rows<Pro, S8, OPERANDS_>();                                 \
+        extern __shared__ uint4 dynamic_shared[];                                                                  \
+        const projection::u8 *staged_ = PROJECTION_STAGING;                                                        \
+        const projection::u8 *rows_ = STAGED ? staged_ : PROJECTION_PLACE(0u);                                     \
+        const projection::u64 stride_ = STAGED ? PROJECTION_K : PROJECTION_PLACE_STRIDE;                           \
+        const projection::u8 *s8_staged_ = MIXED ? staged_ + (projection::u64)PROJECTION_M * PROJECTION_K * 2      \
+                                                 : staged_;                                                        \
+        projection::op::gemm_segmented<SHAPE, S8, PROJECTION_GEMM_ENTRIES, OPERANDS_, PROJECTION_INT8_FLAGS>(      \
+            reinterpret_cast<projection::u8 *>(dynamic_shared), rows_, PROJECTION_GROUPS,                          \
+            (unsigned)PROJECTION_M, PROJECTION_K, PROJECTION_SEGMENTS, (unsigned)PROJECTION_ZERO, s8_staged_,      \
+            stride_);                                                                                              \
     } while (0)
 
 // ---------------------------------------------------------------------------

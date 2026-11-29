@@ -221,132 +221,131 @@ fn checked_block_attn_res_family(
     let group_bytes = crate::planning::ByPass::of(pass, |places| {
         Ok::<u64, GraphError>(tap_bytes.saturating_mul(places.get() as u64))
     })?;
-    let mut entry_calls = Vec::new();
-    if let Some(emb) = load.weight_by_role(magnitude_family_contracts::WeightRole {
-        scope: magnitude_family_contracts::WeightScope::Target,
-        kind: magnitude_family_contracts::WeightKind::Embedding,
-    }) {
+    let resolve_weight = |role: WeightRole| -> Option<&crate::WeightPlan> {
+        load.weight_by_role(role)
+            .or_else(|| load.expert_bank().and_then(|bank| bank.resident_plan(role)))
+    };
+
+    fn eval_single_launch(
+        _: BackendName,
+        _: &[(&str, seismic::Element)],
+        _: &[(&str, u64)],
+        _: &[(&str, u64, bool)],
+    ) -> Result<u64, seismic::ContractError> {
+        Ok(1)
+    }
+
+    fn eval_streamed_only_launch(
+        _: BackendName,
+        _: &[(&str, seismic::Element)],
+        _: &[(&str, u64)],
+        words: &[(&str, u64, bool)],
+    ) -> Result<u64, seismic::ContractError> {
+        let is_whole = words.iter().any(|&(name, word, set)| {
+            name == "policy" && word == magnitude_kernels::constants::POLICY_WHOLE && set
+        });
+        Ok(u64::from(!is_whole))
+    }
+
+    let build_call = |op: &crate::operators::block_attn_res::BarStageOp| -> crate::programs::graph::sizing::SizedCall {
+        let bound_ports = op
+            .weights
+            .iter()
+            .enumerate()
+            .filter_map(|(ordinal, &role)| {
+                let w = resolve_weight(role)?;
+                Some(crate::programs::graph::sizing::SizedBoundPort {
+                    parameter_ordinal: ordinal,
+                    element: w.resident,
+                    extents: w.shape.clone(),
+                    bytes: w.resident_bytes,
+                    is_weight: true,
+                    is_upload: false,
+                })
+            })
+            .collect();
+        crate::programs::graph::sizing::SizedCall {
+            entry: op.entry,
+            backend,
+            elements: Vec::new(),
+            dimensions: op
+                .dimensions
+                .iter()
+                .map(|&(name, value)| (name.to_owned(), value))
+                .collect(),
+            bound_ports,
+            timeline_before: 0,
+            eval_launches: if op.streamed_only {
+                eval_streamed_only_launch
+            } else {
+                eval_single_launch
+            },
+        }
+    };
+
+    let mut entry_calls: Vec<crate::programs::graph::sizing::SizedCall> = bar
+        .entry_ops(geometry)
+        .iter()
+        .chain(bar.exit_ops(geometry).iter())
+        .map(&build_call)
+        .collect();
+    if entry_calls.is_empty() {
         entry_calls.push(crate::programs::graph::sizing::SizedCall {
             entry: "embedding_rows",
             backend,
             elements: Vec::new(),
-            dimensions: Vec::new(),
-            bound_ports: vec![crate::programs::graph::sizing::SizedBoundPort {
-                parameter_ordinal: 0,
-                element: emb.resident,
-                extents: emb.shape.clone(),
-                bytes: emb.resident_bytes,
-                is_weight: true,
-                is_upload: false,
-            }],
+            dimensions: vec![("D".to_owned(), hidden)],
+            bound_ports: Vec::new(),
             timeline_before: 0,
-            eval_launches: |_, _, _, _| Ok(1),
+            eval_launches: eval_single_launch,
         });
     }
-    let mut per_block_calls: Vec<Vec<crate::programs::graph::sizing::SizedCall>> =
-        vec![Vec::new(); geometry.blocks.len()];
-    for (b_idx, block) in geometry.blocks.iter().enumerate() {
-        if matches!(
-            block.sublayers.first().map(|s| &s.op),
-            Some(magnitude_family_contracts::Operator::Attention(_))
-        ) {
-            per_block_calls[b_idx].push(crate::programs::graph::sizing::SizedCall {
-                entry: "attention_rel_bias",
-                backend,
-                elements: Vec::new(),
-                dimensions: Vec::new(),
-                bound_ports: Vec::new(),
-                timeline_before: 0,
-                eval_launches: |_, _, _, _| Ok(2),
-            });
-        }
-    }
-    let mut routed_blocks_seen = vec![false; geometry.blocks.len()];
-    for w in load.weights() {
-        let magnitude_family_contracts::WeightScope::TargetSublayer(sub) = w.role.scope else {
-            continue;
-        };
-        let b_idx = sub.block as usize;
-        if b_idx >= per_block_calls.len() {
-            continue;
-        }
-        let entry = match w.shape.len() {
-            3 => {
-                routed_blocks_seen[b_idx] = true;
-                match w.role.kind {
-                    magnitude_family_contracts::WeightKind::ExpertDown => "routed_down",
-                    _ => "routed_gate_up",
+    let visit_stages = bar
+        .visit_stages(geometry)
+        .map_err(|error| GraphError::from(error.to_string()))?;
+
+    let mut block_shapes: Vec<BlockDecodeCensus> = Vec::new();
+    let mut block_map = Vec::with_capacity(visit_stages.len());
+    for stage in &visit_stages {
+        let attn_calls: Vec<_> = stage.attention_ops.iter().map(&build_call).collect();
+        let ffn_scope = WeightScope::TargetSublayer(magnitude_family_contracts::SublayerIndex {
+            block: stage.visit as u32,
+            sublayer: 1,
+        });
+        let is_banked = load
+            .expert_bank()
+            .is_some_and(|bank| bank.layer(ffn_scope).is_some());
+
+        let shape = if is_banked {
+            if let Some(streamed_ops) = &stage.ffn_streamed_ops {
+                let mut streamed_calls = attn_calls.clone();
+                streamed_calls.extend(streamed_ops.iter().map(&build_call));
+                let mut resident_calls = attn_calls;
+                resident_calls.extend(stage.ffn_resident_ops.iter().map(&build_call));
+                BlockDecodeCensus {
+                    calls: streamed_calls,
+                    timelines: 1,
+                    resident: Some((resident_calls, 0)),
+                }
+            } else {
+                let mut calls = attn_calls;
+                calls.extend(stage.ffn_resident_ops.iter().map(&build_call));
+                BlockDecodeCensus {
+                    calls,
+                    timelines: 0,
+                    resident: None,
                 }
             }
-            2 => "project_rows",
-            _ => continue,
-        };
-        per_block_calls[b_idx].push(crate::programs::graph::sizing::SizedCall {
-            entry,
-            backend,
-            elements: Vec::new(),
-            dimensions: Vec::new(),
-            bound_ports: vec![crate::programs::graph::sizing::SizedBoundPort {
-                parameter_ordinal: 0,
-                element: w.resident,
-                extents: w.shape.clone(),
-                bytes: w.resident_bytes,
-                is_weight: true,
-                is_upload: false,
-            }],
-            timeline_before: 0,
-            eval_launches: |_, _, _, _| Ok(1),
-        });
-    }
-    if let Some(bank) = load.expert_bank() {
-        for b_idx in 0..geometry.blocks.len() {
-            if routed_blocks_seen[b_idx] {
-                continue;
+        } else {
+            let mut calls = attn_calls;
+            calls.extend(stage.ffn_resident_ops.iter().map(&build_call));
+            BlockDecodeCensus {
+                calls,
+                timelines: 0,
+                resident: None,
             }
-            let ffn_scope = magnitude_family_contracts::WeightScope::TargetSublayer(
-                magnitude_family_contracts::SublayerIndex {
-                    block: b_idx as u32,
-                    sublayer: 1,
-                },
-            );
-            let Some((_, layer)) = bank.layer(ffn_scope) else {
-                continue;
-            };
-            for (rt, entry) in [
-                (crate::planning::RoutedTensor::Gate, "routed_gate_up"),
-                (crate::planning::RoutedTensor::Up, "routed_gate_up"),
-                (crate::planning::RoutedTensor::Down, "routed_down"),
-            ] {
-                let Some(w) = layer.resident.get(rt) else {
-                    continue;
-                };
-                per_block_calls[b_idx].push(crate::programs::graph::sizing::SizedCall {
-                    entry,
-                    backend,
-                    elements: Vec::new(),
-                    dimensions: Vec::new(),
-                    bound_ports: vec![crate::programs::graph::sizing::SizedBoundPort {
-                        parameter_ordinal: 0,
-                        element: w.resident,
-                        extents: w.shape.clone(),
-                        bytes: w.resident_bytes,
-                        is_weight: true,
-                        is_upload: false,
-                    }],
-                    timeline_before: 0,
-                    eval_launches: |_, _, _, _| Ok(1),
-                });
-            }
-        }
-    }
-    let mut block_shapes: Vec<crate::programs::graph::sizing::BlockDecodeCensus> = Vec::new();
-    let mut block_map = Vec::with_capacity(geometry.blocks.len());
-    for calls in per_block_calls {
-        let shape = crate::programs::graph::sizing::BlockDecodeCensus {
-            calls,
-            timelines: 0,
-            resident: None,
         };
+
         let idx = if let Some(pos) = block_shapes.iter().position(|s| s == &shape) {
             pos
         } else {

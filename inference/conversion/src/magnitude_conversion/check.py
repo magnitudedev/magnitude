@@ -33,6 +33,7 @@ from conversion.base import LazyTorchTensor, gguf
 
 from .exact import negative_exp_f32
 from .deepseek41 import DeepseekV41, DeepseekV41DSpark, DeepseekV41Vision
+from .dflash2 import DFlash2Draft, map_dflash2_tensor_name
 from .glm5next import Glm5Next, Glm5NextVision
 from .inkling2 import (
     Inkling2DSpark,
@@ -50,7 +51,7 @@ T = gguf.GGMLQuantizationType
 _CHUNK = 1 << 28
 _RAW = {torch.bfloat16: T.BF16, torch.float16: T.F16, torch.float32: T.F32}  # checkpoint types stored as they are
 Model = (
-    DeepseekV41 | DeepseekV41DSpark | DeepseekV41Vision | Glm5Next | Glm5NextVision
+    DeepseekV41 | DeepseekV41DSpark | DeepseekV41Vision | DFlash2Draft | Glm5Next | Glm5NextVision
     | Inkling2Text | Inkling2DSpark | Inkling2Vision
 )
 
@@ -398,6 +399,14 @@ def expected_tensors(model: Model) -> dict[str, Expected]:
             raise ValueError(f"two sources for {name}")
         out[name] = e
 
+    if isinstance(model, DFlash2Draft):
+        for name, ref in model.tensors.items():
+            add(
+                map_dflash2_tensor_name(name),
+                Expected(_RAW[ref.dtype], ref.shape, _once(lambda r=ref: _raw(r.load()))),
+            )
+        return out
+
     if isinstance(model, (Inkling2Text, Inkling2DSpark, Inkling2Vision)):
         _inkling2_expected(model, add)
         return out
@@ -515,7 +524,7 @@ def check(model: Model, first_shard: Path, only: frozenset[int] | None = None) -
     if isinstance(model, Inkling2Text):
         if field(gguf.Keys.General.FILE_TYPE) != model.file_type:
             raise ValueError(f"general.file_type is {field(gguf.Keys.General.FILE_TYPE)}, {model.file_type!r} expected")
-    elif isinstance(model, (Inkling2DSpark, Inkling2Vision)):
+    elif isinstance(model, (DFlash2Draft, Inkling2DSpark, Inkling2Vision)):
         if field(gguf.Keys.General.FILE_TYPE) != gguf.LlamaFileType.MOSTLY_BF16:
             raise ValueError(f"general.file_type is {field(gguf.Keys.General.FILE_TYPE)}, MOSTLY_BF16 expected")
     elif (file_type := RULES[type(model)].file_type) is not None:

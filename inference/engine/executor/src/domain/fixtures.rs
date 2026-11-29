@@ -1986,6 +1986,7 @@ impl ProgramFamily for TestFamily {
                     retained: Vec::new(),
                     decode_reactor_banks: Vec::new(),
                     prompt_routes: None,
+                    cold_prep: false,
                 },
             )
         }))

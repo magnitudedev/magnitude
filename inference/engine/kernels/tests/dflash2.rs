@@ -8,7 +8,8 @@
 mod declared;
 
 use magnitude_kernels::{
-    draft_convolve_input, draft_convolve_residual, draft_gated_rows, draft_path_step, draft_top_k,
+    draft_convolve_input, draft_convolve_residual, draft_gated_rows, draft_path_step,
+    draft_select_chain, draft_top_k,
 };
 use seismic::{BackendName, Device, Element, NativeSpecialization, Tensor};
 
@@ -529,11 +530,138 @@ fn path_step_selects_the_best_joint_score(device: &Device) {
     );
 }
 
+fn select_chain_matches_multi_step_host_model(device: &Device) {
+    let (steps, slots, count, rank, vocab) = (7usize, 3, 16, 32, 64);
+    let charges = seismic::Charges::tally(device);
+    let table_values = (0..vocab * rank)
+        .map(|i| bf16_round(((i * 19 + 5) % 41) as f32 / 11.0 - 1.8))
+        .collect::<Vec<_>>();
+    let anchors = [12i32, 0, -1, 0, 37, 0];
+    let outputs = steps * slots;
+    let hidden_values = (0..outputs * rank)
+        .map(|i| bf16_round(((i * 7 + 3) % 29) as f32 / 10.0 - 1.4))
+        .collect::<Vec<_>>();
+    let successor_values = (0..outputs * count * rank)
+        .map(|i| bf16_round(((i * 13 + 7) % 31) as f32 / 10.0 - 1.5))
+        .collect::<Vec<_>>();
+    let unary_values = (0..outputs * count)
+        .map(|i| ((i * 17 + 11) % 53) as f32 / 9.0 - 2.5)
+        .collect::<Vec<_>>();
+    let tokens = (0..outputs * count)
+        .map(|i| ((i * 23 + 9) % vocab) as i32)
+        .collect::<Vec<_>>();
+    let candidate_rows = tokens.iter().flat_map(|&t| [t, 0]).collect::<Vec<_>>();
+
+    let mut expected = vec![0i32; outputs * 2];
+    for slot in 0..slots {
+        let mut prev = anchors[slot * 2];
+        for step in 0..steps {
+            let row = step * slots + slot;
+            let mut best_score = f32::NEG_INFINITY;
+            let mut best_cand = 0usize;
+            for cand in 0..count {
+                let mut dot = 0.0f32;
+                if prev >= 0 && (prev as usize) < vocab {
+                    for r in 0..rank {
+                        let p = table_values[prev as usize * rank + r];
+                        let h = hidden_values[row * rank + r];
+                        let s = successor_values[(row * count + cand) * rank + r];
+                        dot = (p * h).mul_add(s, dot);
+                    }
+                }
+                let score = dot + unary_values[row * count + cand];
+                if score > best_score {
+                    best_score = score;
+                    best_cand = cand;
+                }
+            }
+            let chosen = tokens[row * count + best_cand];
+            expected[row * 2] = chosen;
+            expected[row * 2 + 1] = 0;
+            prev = chosen;
+        }
+    }
+
+    let entry = draft_select_chain::native_entry_with(draft_select_chain::Elements {
+        EW: Element::bf16(),
+        A: Element::bf16(),
+    });
+    let implementation = entry
+        .offered(device)
+        .unwrap()
+        .expect("draft_select_chain has a native implementation at its elements");
+    let kernel = entry
+        .prepare(
+            device,
+            &specialization(
+                &implementation.statics,
+                |fixed| implementation.default_specialization(fixed).unwrap(),
+                &[
+                    ("P", steps as u64),
+                    ("S", slots as u64),
+                    ("K", count as u64),
+                    ("R", rank as u64),
+                    ("V", vocab as u64),
+                ],
+            ),
+        )
+        .unwrap();
+    let mut selection = tensor(
+        device,
+        Element::i32(),
+        &[outputs, 2],
+        &i32_bytes(&vec![-1; outputs * 2]),
+    );
+    kernel
+        .call(&charges, draft_select_chain::Args {
+            table: &tensor(
+                device,
+                Element::bf16(),
+                &[vocab, rank],
+                &bf16_bytes(&table_values),
+            ),
+            anchors: &tensor(device, Element::i32(), &[slots, 2], &i32_bytes(&anchors)),
+            candidates: &tensor(
+                device,
+                Element::i32(),
+                &[outputs * count, 2],
+                &i32_bytes(&candidate_rows),
+            ),
+            unary: &tensor(
+                device,
+                Element::f32(),
+                &[outputs, count],
+                &f32_bytes(&unary_values),
+            ),
+            hidden: &tensor(
+                device,
+                Element::bf16(),
+                &[outputs, rank],
+                &bf16_bytes(&hidden_values),
+            ),
+            successor: &tensor(
+                device,
+                Element::bf16(),
+                &[outputs * count, rank],
+                &bf16_bytes(&successor_values),
+            ),
+            selection: &mut selection,
+        })
+        .unwrap();
+    assert_eq!(
+        i32_values(&selection.read_to_host().unwrap()),
+        expected,
+        "{:?} draft_select_chain",
+        device.backend()
+    );
+}
+
 fn entries_match_on(device: &Device) {
     convolutions_restart_at_every_block(device);
     gated_rows_are_silu_times_up(device);
     top_k_orders_by_value_then_token(device, 1000, 5);
     path_step_selects_the_best_joint_score(device);
+    select_chain_matches_multi_step_host_model(device);
 }
 
 #[test]

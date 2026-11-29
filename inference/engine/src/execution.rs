@@ -238,6 +238,17 @@ fn plan_load(manifest: &ExecutionManifest, selected: &platform::SelectedDevice, 
     .map_err(planned)?;
     let held_pass = charged.charge().held_pass;
     let draft = charged.into_draft();
+    let resident = if draft.policy().limits().max_launch_rows != resident.policy().limits().max_launch_rows {
+        if draft.load().expert_bank().is_none() {
+            draft.clone()
+        } else {
+            let mut promoted_manifest = manifest.clone();
+            promoted_manifest.service.prefill_tokens = draft.policy().limits().max_launch_rows;
+            crate::planning::plan_resident(&promoted_manifest, selected).map_err(planned)?
+        }
+    } else {
+        resident
+    };
     let state = ResourcePlanner::state_plan(
         &manifest.definition,
         draft.load(),
@@ -2417,12 +2428,12 @@ fn warm_up(
     let unchained = domain.unchained(&mut bindings).ok_or_else(|| failed("a chain is under way before the load's first step".into()))?;
     domain
         .open_state(unchained, request, None, 1)
-        .map_err(|error| failed(error.to_string()))?;
+        .map_err(|error| failed(format!("open_state: {error}")))?;
     // Its token is host-known, as an admitted prompt's are: its table rows
     // are prefetched before its step is queued, so it waits on none.
     for prefetched in domain
         .prefetch_prompt(request, 0, &[TokenId(0)])
-        .map_err(failed)?
+        .map_err(|error| failed(format!("prefetch_prompt: {error}")))?
     {
         prefetched.wait();
     }
@@ -2471,17 +2482,17 @@ fn warm_up(
     }];
     let resources = domain
         .reserve(&mut bindings, &operations)
-        .map_err(|error| failed(error.to_string()))?
+        .map_err(|error| failed(format!("reserve: {error}")))?
         .into_resources();
     let ReservedResources::Target(reservation) = resources else {
         return Err(failed("reserved a non-target lane".into()));
     };
     let flight = domain
         .submit_target(bindings, &operations, reservation)
-        .map_err(|failure| failed(failure.error().to_string()))?;
+        .map_err(|failure| failed(format!("submit_target: {}", failure.error())))?;
     let (pending, bindings) = domain
         .finish_target(flight)
-        .map_err(|error| failed(error.to_string()))?;
+        .map_err(|error| failed(format!("finish_target: {error}")))?;
     // A forward whose experts or table rows the step could not obtain (a
     // read that failed, or a park the device gave up) fails the load with
     // why, as it would fail a request.

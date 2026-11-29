@@ -1,0 +1,106 @@
+// draft_select_chain: one workgroup of 256 invocations per slot runs all P
+// ordered steps of DFlash2's candidate selector chain in one launch. Each step
+// decodes `table[prev]` via `<seismic/packets.glsl>`, multiplies by
+// `hidden[row]` into `seismic_shared_f32[33 + r]`, reduces each candidate's
+// score, writes `(chosen, 0)` to `selection[row]`, and carries `prev = chosen`
+// in `seismic_shared_u32[32]`.
+#define KERNEL_A SEISMIC_ELEMENT_A
+#define KERNEL_W0 SEISMIC_TABLE
+#include "lib/core/activation.glsl"
+#include "lib/core/reduce.glsl"
+#include <seismic/packets.glsl>
+
+void draft_select_chain() {
+    if (SEISMIC_DIM_P == 0ul || SEISMIC_DIM_K == 0ul)
+        return;
+    const uint64_t table = SEISMIC_PTR(SEISMIC_BUFFER_TABLE);
+    const uint64_t anchors = SEISMIC_PTR(SEISMIC_BUFFER_ANCHORS);
+    const uint64_t candidates = SEISMIC_PTR(SEISMIC_BUFFER_CANDIDATES);
+    const uint64_t unary = SEISMIC_PTR(SEISMIC_BUFFER_UNARY);
+    const uint64_t hidden = SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN);
+    const uint64_t successor = SEISMIC_PTR(SEISMIC_BUFFER_SUCCESSOR);
+    const uint64_t selection = SEISMIC_PTR(SEISMIC_BUFFER_SELECTION);
+
+    const uint64_t slot = gl_WorkGroupID.x;
+    const uint width = uint(SEISMIC_DIM_R);
+    const uint64_t elem_bytes = uint64_t(ELEMENT_BYTES(ACTIVATION_A));
+    const packets_rows16 geometry = PACKETS_W0_ROWS;
+    const uint64_t wg_size = uint64_t(gl_WorkGroupSize.x);
+    const uint64_t thread = uint64_t(SEISMIC_THREAD);
+    const float neg_inf = -uintBitsToFloat(0x7f800000u);
+    const uint prev_slot = 32u;
+    const uint joint_base = 33u;
+
+    if (gl_LocalInvocationIndex == 0u) {
+        seismic_shared_u32[prev_slot] = uint(element_i32_index(anchors, slot * SEISMIC_ANCHORS_STRIDE_0));
+    }
+    barrier();
+
+    for (uint64_t step = 0ul; step < SEISMIC_DIM_P; ++step) {
+        const uint64_t row = step * SEISMIC_DIM_S + slot;
+        const uint64_t hid_row = hidden + row * SEISMIC_HIDDEN_STRIDE_0 * elem_bytes;
+        const int prev = int(seismic_shared_u32[prev_slot]);
+
+        if (prev >= 0 && uint64_t(prev) < SEISMIC_DIM_V) {
+            const uint64_t table_row = packets_row(table, geometry, uint64_t(prev));
+            for (uint p = gl_LocalInvocationID.x; p * 32u < width; p += gl_WorkGroupSize.x) {
+                const packets_packet packet = packets_load(PACKETS_W0, table_row, geometry, p, width);
+                [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+                    const uint column = 32u * p + 8u * s;
+                    if (column < width) {
+                        vec4 even, odd;
+                        packets_exact_values(PACKETS_W0, packet, s, even, odd);
+                        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                            const uint c0 = column + 2u * j;
+                            if (c0 < width) {
+                                const float p0 = element_round(ACTIVATION_A, even[j]);
+                                const float h0 = element_at(ACTIVATION_A, hid_row, uint64_t(c0) * SEISMIC_HIDDEN_STRIDE_1);
+                                seismic_shared_f32[joint_base + c0] = p0 * h0;
+                            }
+                            const uint c1 = c0 + 1u;
+                            if (c1 < width) {
+                                const float p1 = element_round(ACTIVATION_A, odd[j]);
+                                const float h1 = element_at(ACTIVATION_A, hid_row, uint64_t(c1) * SEISMIC_HIDDEN_STRIDE_1);
+                                seismic_shared_f32[joint_base + c1] = p1 * h1;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for (uint r = gl_LocalInvocationID.x; r < width; r += gl_WorkGroupSize.x) {
+                seismic_shared_f32[joint_base + r] = 0.0;
+            }
+        }
+        barrier();
+
+        float best = neg_inf;
+        uint64_t chosen = row * SEISMIC_DIM_K;
+
+        for (uint64_t candidate = 0ul; candidate < SEISMIC_DIM_K; ++candidate) {
+            const uint64_t at = row * SEISMIC_DIM_K + candidate;
+            const uint64_t succ_row = successor + at * SEISMIC_SUCCESSOR_STRIDE_0 * elem_bytes;
+            float partial = 0.0;
+            seismic_strided(uint64_t, r, thread, SEISMIC_DIM_R, wg_size) {
+                partial = seismic_fma_rn(
+                    seismic_shared_f32[joint_base + uint(r)],
+                    element_at(ACTIVATION_A, succ_row, r * SEISMIC_SUCCESSOR_STRIDE_1),
+                    partial);
+            }
+            const float score = reduce_group_sum(partial, 0u)
+                + element_f32_at(unary + (row * SEISMIC_UNARY_STRIDE_0 + candidate * SEISMIC_UNARY_STRIDE_1) * 4ul);
+            if (score > best) {
+                best = score;
+                chosen = at;
+            }
+        }
+
+        if (gl_LocalInvocationIndex == 0u) {
+            const int token = element_i32_index(candidates, chosen * SEISMIC_CANDIDATES_STRIDE_0);
+            element_i32_put(selection + row * SEISMIC_SELECTION_STRIDE_0 * 4ul, token);
+            element_i32_put(selection + (row * SEISMIC_SELECTION_STRIDE_0 + SEISMIC_SELECTION_STRIDE_1) * 4ul, 0);
+            seismic_shared_u32[prev_slot] = uint(token);
+        }
+        barrier();
+    }
+}

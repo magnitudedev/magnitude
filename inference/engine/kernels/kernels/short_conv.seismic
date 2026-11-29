@@ -172,8 +172,13 @@ native short_conv_project for cpu from "cpu/short_conv_project.rs":
         threads_per_threadgroup (1, 1, 1)
 
 # Generalized causal depthwise short convolution with residual add, optional
-# input-dependent per-head dynamic taps, and variance normalization (Inkling 2):
+# input-dependent per-head dynamic taps, direct output into a caller-supplied
+# mutable buffer (with optional in-place residual accumulation when
+# `accumulate != 0`), and variance normalization (Inkling 2):
 #   y = residual_scale * (x + static_conv(x) + dyn_conv(x))
+#   output[row, ch] = (accumulate != 0 ? output[row, ch] + y : y)
+# Inactive rows (`row` outside every slot) leave `output[row, ch]` unchanged
+# when `accumulate != 0` and write `0.0` when `accumulate == 0`.
 # Uses the same versioned window arena contract as `short_conv_rows`:
 # `window[S, C - 1 + T, CH] f32` holds C - 1 past F32 frames plus up to T tape
 # rows per bank. `HD = 0` is static-only; `HD > 0` (`CH % HD == 0`) broadcasts
@@ -186,12 +191,13 @@ fn causal_short_conv[M, B, S, CH, C, T, HD](input: &tensor[M, CH] A,
     segments: &tensor[B + 1, 2] i32, stop: &tensor[B] i32,
     previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
     window: &slab mut tensor[S, C - 1 + T, CH] f32,
-    residual_scale: f32, slab_banks: u32) -> tensor[M, CH] Y
+    output: &mut tensor[M, CH] Y,
+    residual_scale: f32, slab_banks: u32, accumulate: i32)
     where T >= 0 and HD >= 0 and (HD == 0 or CH % HD == 0):
-    let mut output = tensor[M, CH] Y
-    for row in 0..M:
-        for channel in 0..CH:
-            output[row, channel] = 0.0
+    if accumulate == 0:
+        for row in 0..M:
+            for channel in 0..CH:
+                output[row, channel] = 0.0
     for slot in 0..B:
         let lo = segments[slot, 0]
         let hi = segments[slot, 1]
@@ -217,7 +223,10 @@ fn causal_short_conv[M, B, S, CH, C, T, HD](input: &tensor[M, CH] A,
                             if head < HD:
                                 dyn_sum = fma(dynamic_taps[row, head, C - 1 - tap], value, dyn_sum)
                     let x = f32(input[row, channel])
-                    output[row, channel] = (x + static_sum + dyn_sum) * residual_scale
+                    let mut y = (x + static_sum + dyn_sum) * residual_scale
+                    if accumulate != 0:
+                        y = y + f32(output[row, channel])
+                    output[row, channel] = y
         if lo < hi:
             for tap in 0..C - 1 + T:
                 if tap < C - 1 or publish + tap - (C - 1) < hi:
@@ -226,7 +235,6 @@ fn causal_short_conv[M, B, S, CH, C, T, HD](input: &tensor[M, CH] A,
                             window[target, tap, channel] = window[source, taped + stop[slot] + tap, channel]
                         else:
                             window[target, tap, channel] = f32(input[publish + tap - (C - 1), channel])
-    return output
 
 native causal_short_conv for metal from "metal/causal_short_conv.metal":
     launch causal_short_conv:

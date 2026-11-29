@@ -22,11 +22,12 @@ fn causal_short_conv<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u6
     let convolution = cx.arg_convolution();
     let dynamic_taps = cx.arg_dynamic_taps();
     let window = SlabTensor::from_bound(cx.arg_window(), cx.arg_slab_banks() as usize);
-    let output = cx.result_0();
+    let output = cx.arg_output();
     let channels = cx.dim_ch() as usize;
     let taps = cx.dim_c() as usize - 1;
     let rows = cx.dim_m() as usize;
     let hd = cx.dim_hd() as usize;
+    let accumulate = cx.arg_accumulate() != 0;
     let residual_scale = cx.arg_residual_scale();
     let item = group[0] as usize;
 
@@ -58,10 +59,12 @@ fn causal_short_conv<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u6
         return;
     }
 
-    // SAFETY: each work item writes its own row.
-    let mut out = unsafe { output.row_mut([item, 0]) };
     let Some(slot) = slots.slot_of_row(item) else {
-        out.fill(0.0);
+        if !accumulate {
+            // SAFETY: each work item writes its own row.
+            let mut out = unsafe { output.row_mut([item, 0]) };
+            out.fill(0.0);
+        }
         return;
     };
     let local = (item - slot.lo) as isize;
@@ -95,7 +98,21 @@ fn causal_short_conv<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u6
         }
     }
     input_tensor.decode_row(item, row_buf);
-    for (ch, target) in out.iter_mut().enumerate() {
-        target.set((row_buf[ch] + static_sum[ch] + dyn_sum[ch]) * residual_scale);
+    if accumulate {
+        for ch in 0..channels {
+            static_sum[ch] = (row_buf[ch] + static_sum[ch] + dyn_sum[ch]) * residual_scale;
+        }
+        seismic::cpu::tensor::widen_row::<E::Y>(output.row([item, 0]), row_buf);
+        // SAFETY: each work item writes its own row.
+        let mut out = unsafe { output.row_mut([item, 0]) };
+        for (ch, target) in out.iter_mut().enumerate() {
+            target.set(static_sum[ch] + row_buf[ch]);
+        }
+    } else {
+        // SAFETY: each work item writes its own row.
+        let mut out = unsafe { output.row_mut([item, 0]) };
+        for (ch, target) in out.iter_mut().enumerate() {
+            target.set((row_buf[ch] + static_sum[ch] + dyn_sum[ch]) * residual_scale);
+        }
     }
 }

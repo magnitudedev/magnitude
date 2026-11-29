@@ -16,7 +16,7 @@ use super::tuning::{
         RoutedGatedTilesTuning, RoutedScatterTuning, RoutedSelectStreamedTuning,
         RoutedSelectTuning, RoutedUpTilesTuning, RoutedUpTuning, routing_shape,
     },
-    post_norm::ProjectRowsTuning,
+    post_norm::{ProjectRowsTuning, ProjectSegmentsTuning},
     readout::{
         DraftRowsTuning, HeadRowsTuning, PreparedProjectionTuning, SampleRowsTuning,
         SelectedRowsTuning, ShapeRowsTuning,
@@ -57,7 +57,7 @@ use magnitude_kernels::{
     conditioning_overlay, corrector_attention,
     corrector_factors, corrector_features, corrector_nodes, corrector_path, corrector_rows,
     draft_convolve_input,
-    draft_convolve_residual, draft_gated_rows, draft_path_step, draft_top_k, feature_copy,
+    draft_convolve_residual, draft_gated_rows, draft_select_chain, draft_top_k, feature_copy,
     feature_rows, import_dense, indexer_keys, indexer_score, moe_tail, ngram_add, ngram_gate,
     ngram_inject, ngram_rows, pool_rows, rows_topk, unit_reads,
     packing_bound,
@@ -3472,6 +3472,7 @@ impl<'a> Preparation<'a> {
                         kind: WeightKind::Output,
                         weight,
                         activation: b.activation,
+                        rows: None,
                         columns: shortlist_columns,
                         indexed: shortlist_columns.is_some(),
                         softcap: 0.0,
@@ -3501,6 +3502,7 @@ impl<'a> Preparation<'a> {
                         kind: WeightKind::DraftOutput,
                         weight: coarse_weight,
                         activation: b.activation,
+                        rows: None,
                         columns: None,
                         indexed: false,
                         softcap: 0.0,
@@ -3651,6 +3653,7 @@ impl<'a> Preparation<'a> {
                     kind: WeightKind::Output,
                     weight,
                     activation,
+                    rows: None,
                     columns: compact_columns,
                     indexed: head.clustered.is_some(),
                     softcap: 0.0,
@@ -3683,6 +3686,7 @@ impl<'a> Preparation<'a> {
                     kind: WeightKind::OutputCentroids,
                     weight: cluster.centroids.element,
                     activation,
+                    rows: None,
                     columns: None,
                     indexed: false,
                     softcap: 0.0,
@@ -3851,36 +3855,109 @@ impl<'a> Preparation<'a> {
                 A: b.activation,
             }),
         )?;
-        let head = match draft_plan.projection() {
-            ReadoutHead::Packed { weight, .. } | ReadoutHead::Qualified { weight, .. } => self
-                .projection(HeadRowsTuning {
-                    projection_scope: draft_plan.projection_scope(),
-                    norm_scope: WeightScope::Draft,
-                    norm: draft_plan.output_norm(),
-                    weight,
-                    activation: draft_plan.activation(),
-                    epsilon: self.epsilon,
-                    rows: Some(self.vocabulary),
-                })?
-                .map(ProjectionKernels::RawPacked),
+        let entry_norm = match draft_plan.entry_norm() {
+            Some(nw) => self.spec.fixed(
+                &format!("entry_norm {nw:?}"),
+                &[],
+                post_norm_residual::native_entry_with(post_norm_residual::Elements { NW: nw }),
+            )?,
+            None => None,
         };
-        // A draft through the target's projection reads it as it is stored:
-        // its planes, through their full pass, when the scope is stored as
-        // them. The draft certifies no class of its own: its proposals'
-        // confidences read every logit.
-        let head = match draft_plan.projection_scope() {
-            WeightScope::Target => self
-                .qualified_readout(
-                    WeightScope::Target,
-                    WeightScope::Draft,
+        let (head, shortlist_features, shortlist) = match draft_plan.shortlist() {
+            Some(coarse_weight) => {
+                let shortlist_features = self.features_at(
+                    &format!(
+                        "draft shortlist NW={} A={}",
+                        draft_plan.output_norm().name(),
+                        draft_plan.activation().name()
+                    ),
                     draft_plan.output_norm(),
                     draft_plan.activation(),
-                    false,
-                    Vec::new(),
-                    head.clone(),
-                )?
-                .or(head),
-            _ => head,
+                    self.hidden,
+                    (1, self.hidden),
+                )?;
+                let head = match draft_plan.projection() {
+                    ReadoutHead::Packed { weight, .. } | ReadoutHead::Qualified { weight, .. } => {
+                        self.projection(PreparedProjectionTuning {
+                            scope: draft_plan.projection_scope(),
+                            kind: WeightKind::Output,
+                            weight,
+                            activation: draft_plan.activation(),
+                            rows: Some(self.vocabulary),
+                            columns: Some(crate::shortlist::SHORTLIST_K),
+                            indexed: true,
+                            softcap: 0.0,
+                        })?
+                        .map(ProjectionKernels::PreparedPacked)
+                    }
+                };
+                let coarse = self.projection(PreparedProjectionTuning {
+                    scope: WeightScope::Draft,
+                    kind: WeightKind::DraftOutput,
+                    weight: coarse_weight,
+                    activation: draft_plan.activation(),
+                    rows: Some(self.vocabulary),
+                    columns: None,
+                    indexed: false,
+                    softcap: 0.0,
+                })?;
+                let selection = fixed!(self.spec, draft_top_k, "draft shortlist");
+                let rows = fixed!(self.spec, shortlist_token_rows, "draft shortlist");
+                let compact_select = fixed!(self.spec, select_compact_rows, "draft shortlist");
+                let placement = fixed!(self.spec, place_logits_rows, "draft shortlist");
+                let shortlist = match (coarse, selection, rows, compact_select, placement) {
+                    (
+                        Some(coarse),
+                        Some(selection),
+                        Some(rows),
+                        Some(compact_select),
+                        Some(placement),
+                    ) => Some(super::ShortlistReadoutKernels {
+                        coarse,
+                        selection,
+                        rows,
+                        compact_select,
+                        placement,
+                    }),
+                    _ => None,
+                };
+                (head, shortlist_features, shortlist)
+            }
+            None => {
+                let head = match draft_plan.projection() {
+                    ReadoutHead::Packed { weight, .. } | ReadoutHead::Qualified { weight, .. } => {
+                        self.projection(HeadRowsTuning {
+                            projection_scope: draft_plan.projection_scope(),
+                            norm_scope: WeightScope::Draft,
+                            norm: draft_plan.output_norm(),
+                            weight,
+                            activation: draft_plan.activation(),
+                            epsilon: self.epsilon,
+                            rows: Some(self.vocabulary),
+                        })?
+                        .map(ProjectionKernels::RawPacked)
+                    }
+                };
+                // A draft through the target's projection reads it as it is stored:
+                // its planes, through their full pass, when the scope is stored as
+                // them. The draft certifies no class of its own: its proposals'
+                // confidences read every logit.
+                let head = match draft_plan.projection_scope() {
+                    WeightScope::Target => self
+                        .qualified_readout(
+                            WeightScope::Target,
+                            WeightScope::Draft,
+                            draft_plan.output_norm(),
+                            draft_plan.activation(),
+                            false,
+                            Vec::new(),
+                            head.clone(),
+                        )?
+                        .or(head),
+                    _ => head,
+                };
+                (head, None, None)
+            }
         };
         let shape = self.spec.tuned(
             &mut self.tuning,
@@ -3934,7 +4011,10 @@ impl<'a> Preparation<'a> {
         self.draft_stages(draft_plan)?;
         let draft = self.draft_kernels();
         draft.embedding = embedding;
+        draft.entry_norm = entry_norm;
         draft.head = head;
+        draft.shortlist_features = shortlist_features;
+        draft.shortlist = shortlist;
         draft.shape = shape;
         draft.sample = sample;
         draft.widen = widen;
@@ -3950,7 +4030,7 @@ impl<'a> Preparation<'a> {
     /// Leaves a stage absent during a tuning count.
     fn draft_stages(&mut self, plan: &crate::DraftProgramPlan) -> Result<(), CatalogFailure> {
         let activation = plan.activation();
-        let (projections, norm_keys) = super::draft::stage_entries(plan);
+        let (projections, segments, norm_keys) = super::draft::stage_entries(plan);
         for ((kind, weight, output), scopes) in projections {
             if let Some(kernel) = self.projection(ProjectRowsTuning {
                 weight,
@@ -3963,6 +4043,19 @@ impl<'a> Preparation<'a> {
                 self.draft_kernels()
                     .projections
                     .insert((kind, weight, output), kernel);
+            }
+        }
+        for ((kinds, weights, output), scopes) in segments {
+            if let Some(kernel) = self.projection(ProjectSegmentsTuning {
+                weights,
+                activation,
+                kinds,
+                output,
+                scopes,
+            })? {
+                self.draft_kernels()
+                    .segments
+                    .insert((kinds, weights, output), kernel);
             }
         }
         for (norm, width) in norm_keys {
@@ -4004,31 +4097,28 @@ impl<'a> Preparation<'a> {
         }
         if let Some(selector) = plan.selector() {
             let top_k = fixed!(self.spec, draft_top_k, "");
-            let path = fixed!(
-                self.spec,
-                draft_path_step,
-                bindings,
-                draft_path_step::Elements { A: activation }
-            );
-            let codebook = |spec: &mut Specializer, table: Element| {
-                spec.fixed(
-                    &format!("selector EW={}", table.name()),
-                    &[("D", selector.rank)],
-                    embedding_rows::native_entry_with(embedding_rows::Elements {
-                        EW: table,
-                        A: activation,
-                    }),
-                )
-            };
-            let predecessor = codebook(&mut self.spec, selector.predecessor)?;
-            let successor = codebook(&mut self.spec, selector.successor)?;
-            self.draft_kernels().selector = match (top_k, path, predecessor, successor) {
-                (Some(top_k), Some(path), Some(predecessor), Some(successor)) => {
+            let chain = self.spec.fixed(
+                &format!("selector chain EW={} A={}", selector.predecessor.name(), activation.name()),
+                &[("R", selector.rank)],
+                draft_select_chain::native_entry_with(draft_select_chain::Elements {
+                    EW: selector.predecessor,
+                    A: activation,
+                }),
+            )?;
+            let successor = self.spec.fixed(
+                &format!("selector EW={}", selector.successor.name()),
+                &[("D", selector.rank)],
+                embedding_rows::native_entry_with(embedding_rows::Elements {
+                    EW: selector.successor,
+                    A: activation,
+                }),
+            )?;
+            self.draft_kernels().selector = match (top_k, chain, successor) {
+                (Some(top_k), Some(chain), Some(successor)) => {
                     Some(SelectorKernels {
                         top_k,
-                        predecessor,
                         successor,
-                        path,
+                        chain,
                     })
                 }
                 _ => None,

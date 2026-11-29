@@ -565,7 +565,7 @@ pub struct PreparedTargetReadoutGraphs {
     /// (`readout_sources`).
     classes: BTreeMap<(bool, ReadoutClass), PreparedTargetReadoutGraph>,
     /// Whether the load's own feature source fuses a separate draft's taps.
-    fuses: bool,
+    pub(crate) fuses: bool,
     /// Every class: any launch's readout runs in its slots.
     family: NativeGraphFamily,
     /// The classes a prompt chunk's readout runs ([`chunk_holds`]), whose

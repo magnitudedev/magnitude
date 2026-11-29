@@ -281,3 +281,101 @@ native rel_bias_project for cpu from "cpu/rel_bias_project.rs":
         threadgroups (M * H, 1, 1)
         threads_per_threadgroup (1, 1, 1)
         shared_bytes (D * 8)
+
+# Fused Inkling 2 attention head preparation: combines Q `head_l2_clip`,
+# K `head_l2_clip` (`tau = 1.0`), V unweighted per-head RMSNorm, and optional
+# R `head_l2_clip` (`HR == 0` when no R clip) into a single kernel launch.
+fn inkling_head_prep[M, HQ, HK, HV, HR, W, DR, SQ, SK, SR, C](
+    q: &tensor[M, HQ, W] A, q_scale: &tensor[SQ, W] f32,
+    k: &tensor[M, HK, W] A, k_scale: &tensor[SK, W] f32,
+    v: &tensor[M, HV, W] A,
+    r: &tensor[M, HR, DR] A, r_scale: &tensor[SR, DR] f32,
+    coordinates: &tensor[M, C] i32,
+    q_threshold: f32, q_epsilon: f32,
+    k_threshold: f32, k_epsilon: f32,
+    v_epsilon: f32,
+    r_threshold: f32, r_epsilon: f32,
+    log_floor: f32, log_alpha: f32)
+    -> (tensor[M, HQ, W] Y, tensor[M, HK, W] Y, tensor[M, HV, W] Y, tensor[M, HR, DR] Y)
+    where SQ >= 0 and (SQ == 0 or SQ == 1 or SQ == HQ) and SK >= 0 and (SK == 0 or SK == 1 or SK == HK) and SR >= 0 and (SR == 0 or SR == 1 or SR == HR) and HV >= 0 and (HV == 0 or HV == HK) and HR >= 0 and DR >= 0 and W >= 1 and C >= 1 and (HQ + HK + HV + HR) >= 1:
+    let mut q_out = tensor[M, HQ, W] Y
+    let mut k_out = tensor[M, HK, W] Y
+    let mut v_out = tensor[M, HV, W] Y
+    let mut r_out = tensor[M, HR, DR] Y
+    parallel for row in 0..M:
+        let mut tau = f32(1.0)
+        if log_alpha != 0.0:
+            let ratio = (f32(coordinates[row, 0]) + 1.0) / log_floor
+            tau = 1.0 + log_alpha * log(max(1.0, ratio))
+        parallel for head in 0..HQ:
+            let mut sq = f32(0.0)
+            for c in 0..W:
+                let mut val = f32(q[row, head, c])
+                if SQ > 0:
+                    val = val * q_scale[head % SQ, c]
+                sq = fma(val, val, sq)
+            let clip = min(1.0, q_threshold / (sqrt(sq) + q_epsilon))
+            let factor = clip * tau
+            for c in 0..W:
+                let mut val = f32(q[row, head, c])
+                if SQ > 0:
+                    val = val * q_scale[head % SQ, c]
+                q_out[row, head, c] = val * factor
+        parallel for head in 0..HK:
+            let mut sq = f32(0.0)
+            for c in 0..W:
+                let mut val = f32(k[row, head, c])
+                if SK > 0:
+                    val = val * k_scale[head % SK, c]
+                sq = fma(val, val, sq)
+            let clip = min(1.0, k_threshold / (sqrt(sq) + k_epsilon))
+            for c in 0..W:
+                let mut val = f32(k[row, head, c])
+                if SK > 0:
+                    val = val * k_scale[head % SK, c]
+                k_out[row, head, c] = val * clip
+        parallel for head in 0..HV:
+            let mut sq = f32(0.0)
+            for c in 0..W:
+                let val = f32(v[row, head, c])
+                sq = fma(val, val, sq)
+            let inv = rsqrt(sq / f32(W) + v_epsilon)
+            for c in 0..W:
+                v_out[row, head, c] = f32(v[row, head, c]) * inv
+        parallel for head in 0..HR:
+            let mut sq = f32(0.0)
+            for d in 0..DR:
+                let mut val = f32(r[row, head, d])
+                if SR > 0:
+                    val = val * r_scale[head % SR, d]
+                sq = fma(val, val, sq)
+            let clip = min(1.0, r_threshold / (sqrt(sq) + r_epsilon))
+            let factor = clip * tau
+            for d in 0..DR:
+                let mut val = f32(r[row, head, d])
+                if SR > 0:
+                    val = val * r_scale[head % SR, d]
+                r_out[row, head, d] = val * factor
+    return q_out, k_out, v_out, r_out
+
+native inkling_head_prep for metal from "metal/inkling_head_prep.metal":
+    launch inkling_head_prep:
+        threadgroups (HQ + HK + HV + HR, min(M, 65535), 1)
+        threads_per_threadgroup (64, 1, 1)
+
+native inkling_head_prep for cuda from "cuda/inkling_head_prep.cu":
+    launch inkling_head_prep:
+        threadgroups (HQ + HK + HV + HR, min(M, 65535), 1)
+        threads_per_threadgroup (64, 1, 1)
+
+native inkling_head_prep for vulkan from "vulkan/inkling_head_prep.comp":
+    launch inkling_head_prep:
+        threadgroups (HQ + HK + HV + HR, min(M, 65535), 1)
+        threads_per_threadgroup (64, 1, 1)
+        shared_bytes (128)
+
+native inkling_head_prep for cpu from "cpu/inkling_head_prep.rs":
+    launch inkling_head_prep:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes (max(W, DR) * 4)

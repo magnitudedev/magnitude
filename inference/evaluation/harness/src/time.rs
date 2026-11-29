@@ -37,7 +37,7 @@
 
 use crate::rest::{BankRest, Progress, decode_context_rows, steady_window};
 use crate::artifacts::Artifacts;
-use crate::engine::{self, Checkpoint, Engine, EngineOptions, Load, PREFILL_ROWS, Sequence, Step};
+use crate::engine::{self, Checkpoint, Engine, EngineOptions, Load, Sequence, Step};
 use crate::template::TemplateFile;
 use crate::render::{Rendered, Renderer};
 use crate::steps::{self, attribution, device_end, median, medians, summary, window};
@@ -389,17 +389,18 @@ fn prefill_sample(
     let start = host_seconds();
     let mut steps = Vec::new();
     let mut groups = std::collections::BTreeMap::new();
+    let prefill_rows = engine.prefill_rows();
     while sequences
         .iter()
         .zip(&tokens)
         .any(|(sequence, tokens)| sequence.position < tokens.len())
     {
-        let mut budget = PREFILL_ROWS;
+        let mut budget = prefill_rows;
         let mut operations = Vec::new();
         let mut advancing = Vec::new();
         let mut rests = Vec::new();
         for (sequence, tokens) in sequences.iter_mut().zip(&tokens) {
-            let rows = (tokens.len() - sequence.position).min(PREFILL_ROWS);
+            let rows = (tokens.len() - sequence.position).min(prefill_rows);
             if rows == 0 || rows > budget || !engine.domain.claims(sequence.request) {
                 continue;
             }
@@ -608,9 +609,10 @@ fn prefill_cell(
         groups = sampled;
     }
     drop(trace);
+    let prefill_rows = engine.prefill_rows();
     let chunks = histories
         .iter()
-        .map(|history| history.tokens.len().div_ceil(PREFILL_ROWS))
+        .map(|history| history.tokens.len().div_ceil(prefill_rows))
         .sum::<usize>();
     // Whether a sample ran its whole prompt as prompt groups.
     let whole = |groups: &[magnitude_executor::PromptGroupCost]| groups.iter().map(|group| group.steps as usize).sum::<usize>() == chunks;

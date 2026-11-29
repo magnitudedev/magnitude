@@ -82,15 +82,16 @@ use crate::{
 };
 use magnitude_batching::{row_class, TargetBatchUpload};
 use magnitude_family_contracts::{
-    ActivationDType, AffinePart, BlockAttention, CorrectorSite, CorrectorWeight, DraftDefinition, DraftEmbedding,
-    DraftMethod, ModelDefinition, ProjectedRows as ProjectedSource, SublayerIndex, TokenDomain, WeightKind,
-    WeightRole, WeightScope,
+    ActivationDType, AffinePart, BlockAttention, CorrectorSite, CorrectorWeight, DraftDefinition,
+    DraftEmbedding, DraftMethod, EntryNorm, ModelDefinition, ProjectedRows as ProjectedSource,
+    SelectorSoftcapMode, SublayerIndex, TokenDomain, WeightKind, WeightRole, WeightScope,
 };
 use magnitude_kernels::{
     corrector_attention, corrector_factors, corrector_features, corrector_nodes, corrector_path,
-    corrector_rows, dense_output, draft_convolve_input, draft_convolve_residual, draft_gated_rows, draft_path_step,
-    draft_top_k, embedding_rows, project_rows, readout_features_rows, repeat_rows, sample_rows, shape_rows,
-    token_confidence, widen_rows,
+    corrector_rows, dense_output, draft_convolve_input, draft_convolve_residual, draft_gated_rows,
+    draft_select_chain, draft_top_k, embedding_rows, place_logits_rows, post_norm_residual,
+    project_rows, project_segments, readout_features_rows, readout_project_rows, repeat_rows,
+    sample_rows, shape_rows, shortlist_token_rows, token_confidence, widen_rows,
 };
 use magnitude_state::LayerRef;
 use seismic::{
@@ -250,14 +251,19 @@ pub(crate) fn draft_graph_classes(
                 .filter(|rows| **rows >= slots && **rows <= entry_bound)
             {
                 for shaped in [false, true] {
-                    classes.push(DraftGraphClass {
-                        entry_rows,
-                        slots,
-                        proposals: generated as u64,
-                        shaped,
-                        windowed: true,
-                        device: false,
-                    });
+                    for device in [false, true] {
+                        if device && slots != 1 {
+                            continue;
+                        }
+                        classes.push(DraftGraphClass {
+                            entry_rows,
+                            slots,
+                            proposals: generated as u64,
+                            shaped,
+                            windowed: true,
+                            device,
+                        });
+                    }
                 }
             }
         }
@@ -329,10 +335,14 @@ pub(crate) struct DraftGraphEntries<'a, G: GraphDraft + 'a> {
     pub layers: Vec<DraftLayerEntries<'a, G>>,
     pub streams: Option<DraftStreamsEntries<'a, G>>,
     pub embedding: G::Binding<'a, embedding_rows::Entry>,
+    /// Target weighted entry RMSNorm (`EntryNorm::Rms`), when the draft shares
+    /// the target's embedding table.
+    pub entry_norm: Option<G::Binding<'a, post_norm_residual::Entry>>,
     /// The landing entries of the block's token table, when it has landing
     /// slots.
     pub landing: Option<LandingEntries<'a, G>>,
     pub head: readout::ProjectionEntries<'a, G>,
+    pub shortlist: Option<DraftShortlistEntries<'a, G>>,
     pub shape: G::Binding<'a, shape_rows::Entry>,
     pub sample: G::Binding<'a, sample_rows::Entry>,
     /// Each proposal's probability under the readout logits it was selected
@@ -342,6 +352,17 @@ pub(crate) struct DraftGraphEntries<'a, G: GraphDraft + 'a> {
     pub widen: G::Binding<'a, widen_rows::Entry>,
     pub convolved: Option<ConvolvedEntries<'a, G>>,
     pub method: MethodEntries<'a, G>,
+}
+
+/// Separate-draft 2-bit shortlist readout stages: output-norm feature
+/// extraction, coarse vocabulary projection, top-64 candidate selection,
+/// global token ID extraction, and exact-score scatter into full logits.
+pub(crate) struct DraftShortlistEntries<'a, G: GraphDraft + 'a> {
+    pub features: G::Binding<'a, readout_features_rows::Entry>,
+    pub coarse: G::Ranged<'a, readout_project_rows::Entry>,
+    pub selection: G::Binding<'a, draft_top_k::Entry>,
+    pub rows: G::Binding<'a, shortlist_token_rows::Entry>,
+    pub placement: G::Binding<'a, place_logits_rows::Entry>,
 }
 
 /// The method-specific entries of a draft graph.
@@ -365,9 +386,8 @@ pub(crate) struct SelectorEntries<'a, G: GraphDraft + 'a> {
     pub features: G::Binding<'a, readout_features_rows::Entry>,
     pub hidden: G::Ranged<'a, project_rows::Entry>,
     pub top_k: G::Binding<'a, draft_top_k::Entry>,
-    pub predecessor: G::Binding<'a, embedding_rows::Entry>,
     pub successor: G::Binding<'a, embedding_rows::Entry>,
-    pub path: G::Binding<'a, draft_path_step::Entry>,
+    pub chain: G::Binding<'a, draft_select_chain::Entry>,
 }
 
 /// LiLiCorr's corrector, in graph order (`AttestedCorrector`).
@@ -408,17 +428,31 @@ pub(crate) struct CorrectorLayerEntries<'a, G: GraphDraft + 'a> {
     pub down_residual: G::Binding<'a, corrector_rows::Entry>,
 }
 
+pub(crate) enum ConvolvedQkvEntries<'a, G: GraphDraft + 'a> {
+    Fused(G::Ranged<'a, project_segments::Entry>),
+    Separate {
+        query: G::Ranged<'a, project_rows::Entry>,
+        key: G::Ranged<'a, project_rows::Entry>,
+        value: G::Ranged<'a, project_rows::Entry>,
+    },
+}
+
+pub(crate) enum ConvolvedGateUpEntries<'a, G: GraphDraft + 'a> {
+    Fused(G::Ranged<'a, project_segments::Entry>),
+    Separate {
+        gate: G::Ranged<'a, project_rows::Entry>,
+        up: G::Ranged<'a, project_rows::Entry>,
+    },
+}
+
 pub(crate) struct ConvolvedLayerEntries<'a, G: GraphDraft + 'a> {
     pub attention_norm: G::Binding<'a, readout_features_rows::Entry>,
     pub attention_coefficients: G::Ranged<'a, project_rows::Entry>,
-    pub query: G::Ranged<'a, project_rows::Entry>,
-    pub key: G::Ranged<'a, project_rows::Entry>,
-    pub value: G::Ranged<'a, project_rows::Entry>,
+    pub qkv: ConvolvedQkvEntries<'a, G>,
     pub output: G::Ranged<'a, project_rows::Entry>,
     pub feed_forward_norm: G::Binding<'a, readout_features_rows::Entry>,
     pub feed_forward_coefficients: G::Ranged<'a, project_rows::Entry>,
-    pub gate: G::Ranged<'a, project_rows::Entry>,
-    pub up: G::Ranged<'a, project_rows::Entry>,
+    pub gate_up: ConvolvedGateUpEntries<'a, G>,
     pub down: G::Ranged<'a, project_rows::Entry>,
 }
 
@@ -456,9 +490,8 @@ impl<'a> DraftGraphEntries<'a, NativeGraph> {
                 features: &selector.features,
                 hidden: &selector.hidden,
                 top_k: &selector.top_k,
-                predecessor: &selector.predecessor,
                 successor: &selector.successor,
-                path: &selector.path,
+                chain: &selector.chain,
             }),
             (None, None, Some(corrector)) => MethodEntries::LiLiCorr(CorrectorEntries {
                 pass_norm: &corrector.pass_norm,
@@ -524,7 +557,19 @@ impl<'a> DraftGraphEntries<'a, NativeGraph> {
                 },
             }),
             embedding: &draft.embedding,
+            entry_norm: draft.entry_norm.as_ref(),
             head: readout::ProjectionEntries::prepared(&draft.head),
+            shortlist: draft
+                .shortlist_features
+                .as_ref()
+                .zip(draft.shortlist.as_ref())
+                .map(|(features, shortlist)| DraftShortlistEntries {
+                    features,
+                    coarse: &shortlist.coarse,
+                    selection: &shortlist.selection,
+                    rows: &shortlist.rows,
+                    placement: &shortlist.placement,
+                }),
             shape: &draft.shape,
             sample: &draft.sample,
             confidence: &draft.confidence,
@@ -536,14 +581,27 @@ impl<'a> DraftGraphEntries<'a, NativeGraph> {
                     .map(|layer| ConvolvedLayerEntries {
                         attention_norm: &layer.attention_norm,
                         attention_coefficients: &layer.attention_coefficients,
-                        query: &layer.query,
-                        key: &layer.key,
-                        value: &layer.value,
+                        qkv: match &layer.qkv {
+                            crate::native::ConvolvedQkvKernels::Fused(fused) => {
+                                ConvolvedQkvEntries::Fused(fused)
+                            }
+                            crate::native::ConvolvedQkvKernels::Separate {
+                                query,
+                                key,
+                                value,
+                            } => ConvolvedQkvEntries::Separate { query, key, value },
+                        },
                         output: &layer.output,
                         feed_forward_norm: &layer.feed_forward_norm,
                         feed_forward_coefficients: &layer.feed_forward_coefficients,
-                        gate: &layer.gate,
-                        up: &layer.up,
+                        gate_up: match &layer.gate_up {
+                            crate::native::ConvolvedGateUpKernels::Fused(fused) => {
+                                ConvolvedGateUpEntries::Fused(fused)
+                            }
+                            crate::native::ConvolvedGateUpKernels::Separate { gate, up } => {
+                                ConvolvedGateUpEntries::Separate { gate, up }
+                            }
+                        },
                         down: &layer.down,
                     })
                     .collect(),
@@ -569,12 +627,21 @@ struct CheckedDraftEntries {
     )>,
     streams: bool,
     embedding: Assignments<2>,
+    entry_norm: Option<Assignments<1>>,
     landing: Option<CheckedLandingEntries>,
     head: readout::CheckedProjectionEntries,
+    shortlist: Option<CheckedDraftShortlistEntries>,
     selection: Assignments<0>,
     widen: Assignments<1>,
     convolved: Option<CheckedConvolvedEntries>,
     method: CheckedMethodEntries,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CheckedDraftShortlistEntries {
+    features: Assignments<2>,
+    coarse: Assignments<2>,
+    none: Assignments<0>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -598,6 +665,37 @@ fn normed(norm: Element, activation: Element) -> Assignments<2> {
     [("NW", norm), ("A", activation)]
 }
 
+/// A segmented projection's element assignments: activation, 4 weights, published.
+fn segmented(activation: Element, weight: Element, output: Element) -> Assignments<6> {
+    [
+        ("A", activation),
+        ("W0", weight),
+        ("W1", weight),
+        ("W2", weight),
+        ("W3", weight),
+        ("Y", output),
+    ]
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CheckedConvolvedQkv {
+    Fused(Assignments<6>),
+    Separate {
+        query: Assignments<3>,
+        key: Assignments<3>,
+        value: Assignments<3>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CheckedConvolvedGateUp {
+    Fused(Assignments<6>),
+    Separate {
+        gate: Assignments<3>,
+        up: Assignments<3>,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CheckedConvolvedEntries {
     layers: Vec<CheckedConvolvedLayer>,
@@ -612,26 +710,44 @@ impl CheckedConvolvedEntries {
             layers: binding
                 .layers
                 .iter()
-                .map(|layer| CheckedConvolvedLayer {
-                    attention_norm: normed(layer.attention_norm, a),
-                    attention_coefficients: projected(
-                        a,
-                        layer.attention_coefficients.element,
-                        f32,
-                    ),
-                    query: projected(a, layer.query.element, a),
-                    key: projected(a, layer.key.element, a),
-                    value: projected(a, layer.value.element, a),
-                    output: projected(a, layer.output.element, f32),
-                    feed_forward_norm: normed(layer.feed_forward_norm, a),
-                    feed_forward_coefficients: projected(
-                        a,
-                        layer.feed_forward_coefficients.element,
-                        f32,
-                    ),
-                    gate: projected(a, layer.gate.element, a),
-                    up: projected(a, layer.up.element, a),
-                    down: projected(a, layer.down.element, f32),
+                .map(|layer| {
+                    let qkv = if layer.query.element == layer.key.element
+                        && layer.key.element == layer.value.element
+                    {
+                        CheckedConvolvedQkv::Fused(segmented(a, layer.query.element, a))
+                    } else {
+                        CheckedConvolvedQkv::Separate {
+                            query: projected(a, layer.query.element, a),
+                            key: projected(a, layer.key.element, a),
+                            value: projected(a, layer.value.element, a),
+                        }
+                    };
+                    let gate_up = if layer.gate.element == layer.up.element {
+                        CheckedConvolvedGateUp::Fused(segmented(a, layer.gate.element, a))
+                    } else {
+                        CheckedConvolvedGateUp::Separate {
+                            gate: projected(a, layer.gate.element, a),
+                            up: projected(a, layer.up.element, a),
+                        }
+                    };
+                    CheckedConvolvedLayer {
+                        attention_norm: normed(layer.attention_norm, a),
+                        attention_coefficients: projected(
+                            a,
+                            layer.attention_coefficients.element,
+                            f32,
+                        ),
+                        qkv,
+                        output: projected(a, layer.output.element, f32),
+                        feed_forward_norm: normed(layer.feed_forward_norm, a),
+                        feed_forward_coefficients: projected(
+                            a,
+                            layer.feed_forward_coefficients.element,
+                            f32,
+                        ),
+                        gate_up,
+                        down: projected(a, layer.down.element, f32),
+                    }
                 })
                 .collect(),
             activation: [("A", a)],
@@ -647,14 +763,32 @@ impl CheckedConvolvedEntries {
                 .map(|layer| ConvolvedLayerEntries {
                     attention_norm: G::bind(&layer.attention_norm[..]),
                     attention_coefficients: G::bind_ranged(&layer.attention_coefficients[..]),
-                    query: G::bind_ranged(&layer.query[..]),
-                    key: G::bind_ranged(&layer.key[..]),
-                    value: G::bind_ranged(&layer.value[..]),
+                    qkv: match &layer.qkv {
+                        CheckedConvolvedQkv::Fused(seg) => {
+                            ConvolvedQkvEntries::Fused(G::bind_ranged(&seg[..]))
+                        }
+                        CheckedConvolvedQkv::Separate { query, key, value } => {
+                            ConvolvedQkvEntries::Separate {
+                                query: G::bind_ranged(&query[..]),
+                                key: G::bind_ranged(&key[..]),
+                                value: G::bind_ranged(&value[..]),
+                            }
+                        }
+                    },
                     output: G::bind_ranged(&layer.output[..]),
                     feed_forward_norm: G::bind(&layer.feed_forward_norm[..]),
                     feed_forward_coefficients: G::bind_ranged(&layer.feed_forward_coefficients[..]),
-                    gate: G::bind_ranged(&layer.gate[..]),
-                    up: G::bind_ranged(&layer.up[..]),
+                    gate_up: match &layer.gate_up {
+                        CheckedConvolvedGateUp::Fused(seg) => {
+                            ConvolvedGateUpEntries::Fused(G::bind_ranged(&seg[..]))
+                        }
+                        CheckedConvolvedGateUp::Separate { gate, up } => {
+                            ConvolvedGateUpEntries::Separate {
+                                gate: G::bind_ranged(&gate[..]),
+                                up: G::bind_ranged(&up[..]),
+                            }
+                        }
+                    },
                     down: G::bind_ranged(&layer.down[..]),
                 })
                 .collect(),
@@ -669,9 +803,8 @@ impl CheckedConvolvedEntries {
 struct CheckedSelectorEntries {
     features: Assignments<2>,
     hidden: Assignments<3>,
-    activation: Assignments<1>,
     none: Assignments<0>,
-    predecessor: Assignments<2>,
+    chain: Assignments<2>,
     successor: Assignments<2>,
 }
 
@@ -681,9 +814,8 @@ impl CheckedSelectorEntries {
         Self {
             features: normed(plan.output_norm(), a),
             hidden: projected(a, binding.hidden, a),
-            activation: [("A", a)],
             none: [],
-            predecessor: [("EW", binding.predecessor), ("A", a)],
+            chain: [("EW", binding.predecessor), ("A", a)],
             successor: [("EW", binding.successor), ("A", a)],
         }
     }
@@ -693,9 +825,8 @@ impl CheckedSelectorEntries {
             features: G::bind(&self.features[..]),
             hidden: G::bind_ranged(&self.hidden[..]),
             top_k: G::bind(&self.none[..]),
-            predecessor: G::bind(&self.predecessor[..]),
             successor: G::bind(&self.successor[..]),
-            path: G::bind(&self.activation[..]),
+            chain: G::bind(&self.chain[..]),
         }
     }
 }
@@ -813,14 +944,11 @@ impl CheckedCorrectorEntries {
 struct CheckedConvolvedLayer {
     attention_norm: Assignments<2>,
     attention_coefficients: Assignments<3>,
-    query: Assignments<3>,
-    key: Assignments<3>,
-    value: Assignments<3>,
+    qkv: CheckedConvolvedQkv,
     output: Assignments<3>,
     feed_forward_norm: Assignments<2>,
     feed_forward_coefficients: Assignments<3>,
-    gate: Assignments<3>,
-    up: Assignments<3>,
+    gate_up: CheckedConvolvedGateUp,
     down: Assignments<3>,
 }
 
@@ -882,7 +1010,18 @@ impl CheckedDraftEntries {
                 .collect::<Result<_, String>>()?,
             streams: plan.streams().is_some(),
             embedding: [("EW", plan.embedding().table), ("A", activation)],
-            head: readout::CheckedProjectionEntries::new(plan.projection(), plan.output_norm(), activation, false),
+            entry_norm: plan.entry_norm().map(|nw| [("NW", nw)]),
+            head: readout::CheckedProjectionEntries::new(
+                plan.projection(),
+                plan.output_norm(),
+                activation,
+                plan.shortlist().is_some(),
+            ),
+            shortlist: plan.shortlist().map(|coarse| CheckedDraftShortlistEntries {
+                features: normed(plan.output_norm(), activation),
+                coarse: [("OW", coarse), ("A", activation)],
+                none: [],
+            }),
             selection: [],
             widen: [("A", activation)],
             convolved: plan.convolutions().map(|binding| CheckedConvolvedEntries::new(plan, binding)),
@@ -913,8 +1052,16 @@ impl CheckedDraftEntries {
                 },
             }),
             embedding: G::bind(&self.embedding[..]),
+            entry_norm: self.entry_norm.as_ref().map(|entry| G::bind(&entry[..])),
             landing: self.landing.as_ref().map(CheckedLandingEntries::entries::<G>),
             head: self.head.entries(),
+            shortlist: self.shortlist.as_ref().map(|shortlist| DraftShortlistEntries {
+                features: G::bind(&shortlist.features[..]),
+                coarse: G::bind_ranged(&shortlist.coarse[..]),
+                selection: G::bind(&shortlist.none[..]),
+                rows: G::bind(&shortlist.none[..]),
+                placement: G::bind(&shortlist.none[..]),
+            }),
             shape: G::bind(&self.selection[..]),
             sample: G::bind(&self.selection[..]),
             confidence: G::bind(&self.selection[..]),
@@ -1160,18 +1307,25 @@ impl<R> Numbers<R> for CorrectorTopology<R> {
 }
 
 /// A draft's own scalars, at `R`: the output norm's epsilon (every draft
-/// norm's), the block embedding's scale and the readout's logit softcap.
+/// norm's), the block embedding's scale, the target entry norm's epsilon (when
+/// `DraftEmbedding::Target` + `EntryNorm::Rms`), and the readout's logit softcap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct DraftScalars<R> {
     epsilon: R,
     embedding_scale: R,
+    entry_norm_epsilon: R,
     softcap: R,
 }
 
 impl<R> Numbers<R> for DraftScalars<R> {
     type Of<E> = DraftScalars<E>;
     fn map<E>(self, f: &mut impl FnMut(R) -> E) -> DraftScalars<E> {
-        DraftScalars { epsilon: f(self.epsilon), embedding_scale: f(self.embedding_scale), softcap: f(self.softcap) }
+        DraftScalars {
+            epsilon: f(self.epsilon),
+            embedding_scale: f(self.embedding_scale),
+            entry_norm_epsilon: f(self.entry_norm_epsilon),
+            softcap: f(self.softcap),
+        }
     }
 }
 
@@ -1220,7 +1374,13 @@ fn draft_reads(role: WeightRole) -> bool {
     match role.scope {
         WeightScope::Draft | WeightScope::DraftSublayer(_) | WeightScope::CorrectorLayer(_) => true,
         WeightScope::Target => {
-            matches!(role.kind, WeightKind::Embedding | WeightKind::Output | WeightKind::OutputPlane(_))
+            matches!(
+                role.kind,
+                WeightKind::Embedding
+                    | WeightKind::EntryNorm
+                    | WeightKind::Output
+                    | WeightKind::OutputPlane(_)
+            )
         }
         _ => false,
     }
@@ -1412,7 +1572,22 @@ impl<'d> DraftSplit<'d> {
             scalars: facts.index_reals(DraftScalars {
                 epsilon: draft.output_norm.epsilon,
                 embedding_scale: draft.embedding_scale,
-                softcap: draft.logit_softcap.unwrap_or(0.0),
+                entry_norm_epsilon: match (&draft.embedding, &decoder.entry.norm) {
+                    (DraftEmbedding::Target, Some(EntryNorm::Rms { norm, .. })) => norm.epsilon,
+                    _ => 0.0,
+                },
+                softcap: match &draft.method {
+                    // `cap * tanh(score / cap)` is strictly monotonic for `cap > 0`, so
+                    // greedy `argmax_c` over post-correction softcapped scores equals
+                    // `argmax_c` over raw `unary + correction`. Skipping readout softcap
+                    // passes uncapped logits into `draft_top_k` and `draft_path_step`.
+                    DraftMethod::DFlash2 { selector }
+                        if selector.softcap_mode == SelectorSoftcapMode::AfterCorrection =>
+                    {
+                        0.0
+                    }
+                    _ => draft.logit_softcap.unwrap_or(0.0),
+                },
             }),
         };
         let mut layer_weights = vec![Vec::new(); draft.blocks.len()];
@@ -1695,6 +1870,7 @@ struct DraftGroupOut {
     plan_heap: seismic::HostHeap,
     topology_heap: seismic::HostHeap,
     plan_count: usize,
+    decodes: bool,
     kernels: Vec<seismic::KernelRequest>,
     draft_width: Option<(bool, crate::programs::graph::sizing::DraftWidthSizingCensus)>,
 }
@@ -1749,6 +1925,7 @@ impl DraftFamilyComposition {
                     plan_heap: layout.plan_heap(),
                     topology_heap: layout.topology_heap(),
                     plan_count: group.len(),
+                    decodes: group.iter().any(|class| class.slots > 0),
                     kernels: layout.kernels().to_vec(),
                     draft_width,
                 })
@@ -1762,8 +1939,7 @@ impl DraftFamilyComposition {
         > = std::collections::BTreeMap::new();
         for out in group_outputs {
             family.include(out.storage, out.constants);
-            // A draft launch runs on its own lane, never in a decode step's.
-            family.include_graph(out.storage.recorded, false);
+            family.include_graph(out.storage.recorded, out.decodes);
             if out.plan_count > 0 {
                 family.include_plan(out.topology_heap)?;
             }
@@ -1802,9 +1978,9 @@ fn certify_draft_family<L: Certified>(
     let mut layouts = BTreeMap::new();
     for (topology, group) in groups {
         let (layout, constants) = certify_draft_group::<L>(split, &numbers, topology, &group)?;
+        let decodes = group.iter().any(|class| class.slots > 0);
         family.include(layout.storage_bytes(), constants);
-        // A draft launch runs on its own lane, never in a decode step's.
-        family.include_graph(layout.storage_bytes().recorded, false);
+        family.include_graph(layout.storage_bytes().recorded, decodes);
         if !group.is_empty() {
             family.include_plan(layout.topology_heap())?;
         }
@@ -2220,6 +2396,7 @@ struct BlockPass<'r, 'a, G: GraphDraft + 'a> {
     slots: u64,
     epsilon: Argument<f32>,
     embedding_scale: Argument<f32>,
+    entry_norm_epsilon: Argument<f32>,
     softcap: Argument<f32>,
     /// The injection's entry rows, its fusion norm and its F32
     /// conditioning rows, which a corrector reads again.
@@ -2349,6 +2526,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
             slots,
             epsilon: scalars.epsilon.f32(),
             embedding_scale: scalars.embedding_scale.f32(),
+            entry_norm_epsilon: scalars.entry_norm_epsilon.f32(),
             softcap: scalars.softcap.f32(),
             entry_rows: &draft_class.entry_rows,
             fusion_norm,
@@ -2453,6 +2631,20 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                 },
             )?
             .r1;
+        let embedded = match entries.entry_norm {
+            Some(entry_norm) => apply_entry_norm(
+                graph,
+                entry_norm,
+                planned,
+                weights,
+                constants,
+                &embedded,
+                Dim::from(rows),
+                hidden,
+                self.entry_norm_epsilon,
+            )?,
+            None => embedded,
+        };
         let streams = match (&entries.streams, &numbers.streams, self.model.streams) {
             (Some(entries), Some(geometry), Some((topology, exit))) => Some((
                 entries,
@@ -2835,45 +3027,180 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                 constants: &mut *constants,
             },
         )?;
-        let mut dimensions = vec![
-            ("M", Dim::from(rows)),
-            ("O", Dim::from(outputs)),
-            ("V", vocabulary.clone()),
-            ("D", hidden.clone()),
-            ("PT", Dim::from(1)),
-            ("NM", hidden.clone()),
-        ];
-        match &projection {
-            readout::ProjectionPorts::Packed { scale_extent, .. } => dimensions.push(("WS", scale_extent.clone())),
-            readout::ProjectionPorts::Progressive { depth, .. } => {
-                dimensions.push(("P", Dim::from(u64::from(depth.rest_planes()))));
+        let (head_rows, logits) = if let Some(shortlist) = &entries.shortlist {
+            let feature_dims = [
+                ("M", Dim::from(rows)),
+                ("O", Dim::from(outputs)),
+                ("D", hidden.clone()),
+                ("PT", Dim::from(1)),
+                ("NM", hidden.clone()),
+            ];
+            let head_rows = graph.input_for(shortlist.features, "out_rows", &feature_dims)?;
+            let features = graph
+                .enqueue(
+                    shortlist.features,
+                    &feature_dims,
+                    readout_features_rows::WorkflowArgs {
+                        hidden: (&residual.reshape(&[&Dim::from(rows), &Dim::from(1), hidden])).into(),
+                        norm: (&output_norm).into(),
+                        out_rows: head_rows.tensor().into(),
+                        epsilon: self.epsilon,
+                    },
+                )?
+                .value;
+            let shortlist_role = WeightRole {
+                scope: WeightScope::Draft,
+                kind: WeightKind::DraftOutput,
+            };
+            let shortlist_weight = {
+                use readout::ProjectionBinding;
+                let mut prefix = VocabularyPrefix {
+                    planned,
+                    vocabulary,
+                    leading: &mut leading,
+                    weights: &mut *weights,
+                    constants: &mut *constants,
+                };
+                prefix.weight(graph, shortlist_role)?
+            };
+            let empty_scale = GraphConstant::f32(graph, &[])?;
+            let shortlist_ports = readout::ProjectionPorts::Packed {
+                weight: shortlist_weight,
+                scale: empty_scale.port().clone(),
+                scale_extent: Dim::from(0),
+            };
+            constants.push(empty_scale);
+            let coarse_logits = readout::project_readout(
+                graph,
+                readout::ProjectionEntries::PreparedPacked(shortlist.coarse),
+                &shortlist_ports,
+                readout::ReadoutInput::PreparedFeatures {
+                    features: &features,
+                    canonical_rows: None,
+                },
+                readout::ProjectionGeometry {
+                    rows: Dim::from(outputs),
+                    projected: Dim::from(outputs),
+                    selected: Dim::from(0),
+                    vocabulary: vocabulary.clone(),
+                    hidden: hidden.clone(),
+                    columns: vocabulary.clone(),
+                },
+                Argument::from(0.0),
+                None,
+                constants,
+            )?
+            .logits;
+            let k = Dim::from(crate::shortlist::SHORTLIST_K);
+            let top_dims = [
+                ("M", Dim::from(outputs)),
+                ("V", vocabulary.clone()),
+                ("K", k.clone()),
+            ];
+            let mut candidates = graph.local_for(shortlist.selection, "candidates", &top_dims)?;
+            let mut unary = graph.local_for(shortlist.selection, "unary", &top_dims)?;
+            graph.enqueue(
+                shortlist.selection,
+                &top_dims,
+                draft_top_k::WorkflowArgs {
+                    logits: (&coarse_logits).into(),
+                    candidates: candidates.tensor_mut().into(),
+                    unary: unary.tensor_mut().into(),
+                },
+            )?;
+            let token_rows = graph
+                .enqueue(
+                    shortlist.rows,
+                    &[("M", Dim::from(outputs)), ("K", k.clone())],
+                    shortlist_token_rows::WorkflowArgs {
+                        selected: (&candidates
+                            .tensor()
+                            .reshape(&[Dim::from(outputs), k.clone(), Dim::from(2)]))
+                            .into(),
+                    },
+                )?
+                .value;
+            let compact = readout::project_readout(
+                graph,
+                entries.head.borrowed(),
+                &projection,
+                readout::ReadoutInput::PreparedFeatures {
+                    features: &features,
+                    canonical_rows: Some(&token_rows),
+                },
+                readout::ProjectionGeometry {
+                    rows: Dim::from(outputs),
+                    projected: Dim::from(outputs),
+                    selected: Dim::from(0),
+                    vocabulary: vocabulary.clone(),
+                    hidden: hidden.clone(),
+                    columns: k.clone(),
+                },
+                self.softcap,
+                None,
+                constants,
+            )?
+            .logits;
+            let placement_dims = [
+                ("M", Dim::from(outputs)),
+                ("V", vocabulary.clone()),
+                ("S", k),
+            ];
+            let mut placed = graph.local_for(shortlist.placement, "logits", &placement_dims)?;
+            graph.enqueue(
+                shortlist.placement,
+                &placement_dims,
+                place_logits_rows::WorkflowArgs {
+                    scores: (&compact).into(),
+                    token_rows: (&token_rows).into(),
+                    logits: placed.tensor_mut().into(),
+                },
+            )?;
+            (head_rows, placed.tensor().clone())
+        } else {
+            let mut dimensions = vec![
+                ("M", Dim::from(rows)),
+                ("O", Dim::from(outputs)),
+                ("V", vocabulary.clone()),
+                ("D", hidden.clone()),
+                ("PT", Dim::from(1)),
+                ("NM", hidden.clone()),
+            ];
+            match &projection {
+                readout::ProjectionPorts::Packed { scale_extent, .. } => {
+                    dimensions.push(("WS", scale_extent.clone()));
+                }
+                readout::ProjectionPorts::Progressive { depth, .. } => {
+                    dimensions.push(("P", Dim::from(u64::from(depth.rest_planes()))));
+                }
             }
-        }
-        let head_rows = entries.head.raw_out_rows(graph, &projection, &dimensions)?;
-        let logits = readout::project_readout(
-            graph,
-            entries.head.borrowed(),
-            &projection,
-            readout::ReadoutInput::RawRms {
-                hidden: &residual,
-                norm: &output_norm,
-                form: InputForm::SINGLE,
-                out_rows: head_rows.tensor(),
-                epsilon: self.epsilon,
-            },
-            readout::ProjectionGeometry {
-                rows: Dim::from(rows),
-                projected: Dim::from(outputs),
-                selected: Dim::from(0),
-                vocabulary: vocabulary.clone(),
-                hidden: hidden.clone(),
-                columns: vocabulary.clone(),
-            },
-            self.softcap,
-            Some(entries.sample),
-            constants,
-        )?
-        .logits;
+            let head_rows = entries.head.raw_out_rows(graph, &projection, &dimensions)?;
+            let logits = readout::project_readout(
+                graph,
+                entries.head.borrowed(),
+                &projection,
+                readout::ReadoutInput::RawRms {
+                    hidden: &residual,
+                    norm: &output_norm,
+                    form: InputForm::SINGLE,
+                    out_rows: head_rows.tensor(),
+                    epsilon: self.epsilon,
+                },
+                readout::ProjectionGeometry {
+                    rows: Dim::from(rows),
+                    projected: Dim::from(outputs),
+                    selected: Dim::from(0),
+                    vocabulary: vocabulary.clone(),
+                    hidden: hidden.clone(),
+                    columns: vocabulary.clone(),
+                },
+                self.softcap,
+                Some(entries.sample),
+                constants,
+            )?
+            .logits;
+            (head_rows, logits)
+        };
         let result =
             graph.local_for(entries.sample, "result", &[("M", Dim::from(selected)), ("V", vocabulary.clone())])?;
         Ok(BlockReadout { residual, output_norm, head_rows, logits, result, leading })
@@ -2936,7 +3263,6 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                         rows: self.rows,
                         slots,
                         proposals,
-                        vocabulary,
                         readout_vocabulary: vocabulary,
                         hidden,
                         rank: *rank,
@@ -2951,6 +3277,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                     graph,
                     *stages,
                     entries.embedding,
+                    entries.entry_norm,
                     entries.landing,
                     planned,
                     weights,
@@ -2974,6 +3301,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                         readout_vocabulary: vocabulary,
                         hidden,
                         embedding_scale: self.embedding_scale,
+                        entry_norm_epsilon: self.entry_norm_epsilon,
                         epsilon: self.epsilon,
                     },
                 )?;
@@ -3038,12 +3366,19 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
         let (slots, proposals, outputs) = (self.slots, self.class.proposals, self.outputs);
         let vocabulary = &self.numbers.vocabulary;
         let markov_table = weight(graph, planned, WeightScope::Draft, WeightKind::MarkovEmbedding, weights)?;
+        let markov_table_rows = planned
+            .weight(WeightRole {
+                scope: WeightScope::Draft,
+                kind: WeightKind::MarkovEmbedding,
+            })?
+            .shape[0]
+            .clone();
         let markov_role = WeightRole { scope: WeightScope::Draft, kind: WeightKind::MarkovProjection };
         // Its bias adds one logit per readout vocabulary row.
         let markov_projection = leading_port(graph, planned, markov_role, vocabulary, rank, &mut projected.leading)?;
         let memory_dims = [
             ("M", Dim::from(slots)),
-            ("V", vocabulary.clone()),
+            ("V", markov_table_rows),
             ("D", rank.clone()),
             ("R", direct.shape[0].clone()),
             ("F", direct.shape[1].clone()),
@@ -3350,27 +3685,72 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
     if attention.low_rank_query.is_some() || attention.absorbed.is_some() {
         return Err("a convolved draft layer projects its query whole".into());
     }
-    let query = project_attention(
-        graph,
-        entries.query,
-        &attention.query,
-        (&convolved).into(),
-        (hidden.clone(), &heads * width),
-    )?;
-    let key = project_attention(
-        graph,
-        entries.key,
-        key_weight,
-        (&convolved).into(),
-        (hidden.clone(), key_width.clone()),
-    )?;
-    let value = project_attention(
-        graph,
-        entries.value,
-        value_weight,
-        (&convolved).into(),
-        (hidden.clone(), key_width.clone()),
-    )?;
+    let (query, key, value) = match entries.qkv {
+        ConvolvedQkvEntries::Fused(qkv_entry) => {
+            let empty_w = attention.query.weight.slice_leading(0, 0);
+            let empty_s = attention.query.operands.scale.tensor.slice_leading(0, 0);
+            let empty_b = attention.query.operands.bound.tensor.slice_leading(0, 0);
+            let zero = Dim::from(0);
+            let out = graph.enqueue(
+                G::pick(qkv_entry, rows),
+                &[
+                    ("M", rows.clone()),
+                    ("K", hidden.clone()),
+                    ("N0", &heads * width),
+                    ("N1", key_width.clone()),
+                    ("N2", key_width.clone()),
+                    ("N3", zero.clone()),
+                    ("WS0", attention.query.operands.scale.extent.clone()),
+                    ("WS1", key_weight.operands.scale.extent.clone()),
+                    ("WS2", value_weight.operands.scale.extent.clone()),
+                    ("WS3", zero.clone()),
+                    ("WB0", attention.query.operands.bound.extent.clone()),
+                    ("WB1", key_weight.operands.bound.extent.clone()),
+                    ("WB2", value_weight.operands.bound.extent.clone()),
+                    ("WB3", zero),
+                ],
+                project_segments::WorkflowArgs {
+                    source: (&convolved).into(),
+                    w0: (&attention.query.weight).into(),
+                    w1: (&key_weight.weight).into(),
+                    w2: (&value_weight.weight).into(),
+                    w3: (&empty_w).into(),
+                    w0_scale: (&attention.query.operands.scale.tensor).into(),
+                    w1_scale: (&key_weight.operands.scale.tensor).into(),
+                    w2_scale: (&value_weight.operands.scale.tensor).into(),
+                    w3_scale: (&empty_s).into(),
+                    w0_bound: (&attention.query.operands.bound.tensor).into(),
+                    w1_bound: (&key_weight.operands.bound.tensor).into(),
+                    w2_bound: (&value_weight.operands.bound.tensor).into(),
+                    w3_bound: (&empty_b).into(),
+                },
+            )?;
+            (out.r0, out.r1, out.r2)
+        }
+        ConvolvedQkvEntries::Separate { query, key, value } => (
+            project_attention(
+                graph,
+                query,
+                &attention.query,
+                (&convolved).into(),
+                (hidden.clone(), &heads * width),
+            )?,
+            project_attention(
+                graph,
+                key,
+                key_weight,
+                (&convolved).into(),
+                (hidden.clone(), key_width.clone()),
+            )?,
+            project_attention(
+                graph,
+                value,
+                value_weight,
+                (&convolved).into(),
+                (hidden.clone(), key_width.clone()),
+            )?,
+        ),
+    };
     let one = Dim::from(1);
     let (attended, state, controls) = attention_graph::mix(
         graph,
@@ -3414,24 +3794,85 @@ fn convolved_layer<'a, G: GraphDraft + 'a>(
     )?;
     let scope = draft_sublayer(layer.index, 1)?;
     let features = layer.intermediate;
-    let gate = project(
-        graph,
-        weights,
-        constants,
-        entries.gate,
-        (scope, WeightKind::DenseGate),
-        (&convolved).into(),
-        (hidden.clone(), features.clone()),
-    )?;
-    let up = project(
-        graph,
-        weights,
-        constants,
-        entries.up,
-        (scope, WeightKind::DenseUp),
-        (&convolved).into(),
-        (hidden.clone(), features.clone()),
-    )?;
+    let (gate, up) = match entries.gate_up {
+        ConvolvedGateUpEntries::Fused(gate_up_entry) => {
+            let gate_w = weight(graph, planned, scope, WeightKind::DenseGate, weights)?;
+            let gate_ops = WeightOperands::planned(
+                graph,
+                planned,
+                WeightRole { scope, kind: WeightKind::DenseGate },
+                weights,
+                constants,
+            )?;
+            let up_w = weight(graph, planned, scope, WeightKind::DenseUp, weights)?;
+            let up_ops = WeightOperands::planned(
+                graph,
+                planned,
+                WeightRole { scope, kind: WeightKind::DenseUp },
+                weights,
+                constants,
+            )?;
+            let empty_w = gate_w.slice_leading(0, 0);
+            let empty_s = gate_ops.scale.tensor.slice_leading(0, 0);
+            let empty_b = gate_ops.bound.tensor.slice_leading(0, 0);
+            let zero = Dim::from(0);
+            let out = graph.enqueue(
+                G::pick(gate_up_entry, rows),
+                &[
+                    ("M", rows.clone()),
+                    ("K", hidden.clone()),
+                    ("N0", features.clone()),
+                    ("N1", features.clone()),
+                    ("N2", zero.clone()),
+                    ("N3", zero.clone()),
+                    ("WS0", gate_ops.scale.extent.clone()),
+                    ("WS1", up_ops.scale.extent.clone()),
+                    ("WS2", zero.clone()),
+                    ("WS3", zero.clone()),
+                    ("WB0", gate_ops.bound.extent.clone()),
+                    ("WB1", up_ops.bound.extent.clone()),
+                    ("WB2", zero.clone()),
+                    ("WB3", zero),
+                ],
+                project_segments::WorkflowArgs {
+                    source: (&convolved).into(),
+                    w0: (&gate_w).into(),
+                    w1: (&up_w).into(),
+                    w2: (&empty_w).into(),
+                    w3: (&empty_w).into(),
+                    w0_scale: (&gate_ops.scale.tensor).into(),
+                    w1_scale: (&up_ops.scale.tensor).into(),
+                    w2_scale: (&empty_s).into(),
+                    w3_scale: (&empty_s).into(),
+                    w0_bound: (&gate_ops.bound.tensor).into(),
+                    w1_bound: (&up_ops.bound.tensor).into(),
+                    w2_bound: (&empty_b).into(),
+                    w3_bound: (&empty_b).into(),
+                },
+            )?;
+            (out.r0, out.r1)
+        }
+        ConvolvedGateUpEntries::Separate { gate, up } => (
+            project(
+                graph,
+                weights,
+                constants,
+                gate,
+                (scope, WeightKind::DenseGate),
+                (&convolved).into(),
+                (hidden.clone(), features.clone()),
+            )?,
+            project(
+                graph,
+                weights,
+                constants,
+                up,
+                (scope, WeightKind::DenseUp),
+                (&convolved).into(),
+                (hidden.clone(), features.clone()),
+            )?,
+        ),
+    };
     let product = graph
         .enqueue(
             layer.gated,
@@ -3467,8 +3908,6 @@ struct SelectorPath<'t> {
     rows: u64,
     slots: u64,
     proposals: u64,
-    /// The codebooks' rows: any token id.
-    vocabulary: &'t Dim,
     readout_vocabulary: &'t Dim,
     hidden: &'t Dim,
     rank: &'t Dim,
@@ -3494,7 +3933,6 @@ fn selector_path<'a, G: GraphDraft + 'a>(
         slots,
         rank,
         top_k,
-        vocabulary,
         readout_vocabulary,
         hidden,
         ..
@@ -3514,6 +3952,13 @@ fn selector_path<'a, G: GraphDraft + 'a>(
         WeightKind::SelectorPredecessor,
         weights,
     )?;
+    let predecessor_rows = planned
+        .weight(WeightRole {
+            scope: WeightScope::Draft,
+            kind: WeightKind::SelectorPredecessor,
+        })?
+        .shape[0]
+        .clone();
     let successor_codes = weight(
         graph,
         planned,
@@ -3521,6 +3966,13 @@ fn selector_path<'a, G: GraphDraft + 'a>(
         WeightKind::SelectorSuccessor,
         weights,
     )?;
+    let successor_rows = planned
+        .weight(WeightRole {
+            scope: WeightScope::Draft,
+            kind: WeightKind::SelectorSuccessor,
+        })?
+        .shape[0]
+        .clone();
     let top_k_dims = [("M", Dim::from(outputs)), ("V", readout_vocabulary.clone()), ("K", top_k.clone())];
     let mut candidates = graph.local_for(entries.top_k, "candidates", &top_k_dims)?;
     let mut unary = graph.local_for(entries.top_k, "unary", &top_k_dims)?;
@@ -3575,7 +4027,7 @@ fn selector_path<'a, G: GraphDraft + 'a>(
             entries.successor,
             &[
                 ("M", top_k * outputs),
-                ("V", vocabulary.clone()),
+                ("V", successor_rows),
                 ("D", rank.clone()),
                 ("R", path.direct.shape[0].clone()),
                 ("F", path.direct.shape[1].clone()),
@@ -3590,48 +4042,28 @@ fn selector_path<'a, G: GraphDraft + 'a>(
             },
         )?
         .r0;
-    let code_dims = [
-        ("M", Dim::from(slots)),
-        ("V", vocabulary.clone()),
-        ("D", rank.clone()),
-        ("R", path.direct.shape[0].clone()),
-        ("F", path.direct.shape[1].clone()),
+    let chain_dims = [
+        ("P", Dim::from(path.proposals)),
+        ("S", Dim::from(slots)),
+        ("K", top_k.clone()),
+        ("R", rank.clone()),
+        ("V", predecessor_rows),
     ];
-    let anchors = graph.input_for(entries.predecessor, "tokens", &code_dims)?;
-    for step in 0..path.proposals {
-        let (first, last) = (step * slots, (step + 1) * slots);
-        let previous = match step {
-            0 => anchors.tensor().slice_leading(0, slots),
-            _ => path.result.slice_leading(first - slots, first),
-        };
-        let predecessors = graph
-            .enqueue(
-                entries.predecessor,
-                &code_dims,
-                embedding_rows::WorkflowArgs {
-                    table: (&predecessor_codes).into(),
-                    tokens: (&previous).into(),
-                    directory: (&path.direct.tensor).into(),
-                    scale: 1.0.into(),
-                    normalize: 0.into(),
-                    epsilon: path.epsilon,
-                },
-            )?
-            .r0;
-        let mut selection = path.result.slice_leading(first, last);
-        graph.enqueue(
-            entries.path,
-            &[("S", Dim::from(slots)), ("K", top_k.clone()), ("R", rank.clone())],
-            draft_path_step::WorkflowArgs {
-                candidates: (&candidates.slice_leading(top_k * first, top_k * last)).into(),
-                unary: (&unary.slice_leading(first, last)).into(),
-                hidden: (&projected.slice_leading(first, last)).into(),
-                predecessor: (&predecessors).into(),
-                successor: (&successors.slice_leading(top_k * first, top_k * last)).into(),
-                selection: (&mut selection).into(),
-            },
-        )?;
-    }
+    let anchors = graph.input_for(entries.chain, "anchors", &chain_dims)?;
+    let mut selection = path.result.slice_leading(0, outputs);
+    graph.enqueue(
+        entries.chain,
+        &chain_dims,
+        draft_select_chain::WorkflowArgs {
+            table: (&predecessor_codes).into(),
+            anchors: anchors.tensor().into(),
+            candidates: (&candidates).into(),
+            unary: (&unary).into(),
+            hidden: (&projected).into(),
+            successor: (&successors).into(),
+            selection: (&mut selection).into(),
+        },
+    )?;
     Ok(anchors)
 }
 
@@ -3660,7 +4092,47 @@ struct CorrectorPath<'t> {
     readout_vocabulary: &'t Dim,
     hidden: &'t Dim,
     embedding_scale: Argument<f32>,
+    entry_norm_epsilon: Argument<f32>,
     epsilon: Argument<f32>,
+}
+
+/// Applies the target's weighted entry RMSNorm (`EntryNorm::Rms`) to F32
+/// embedded rows (`[rows, hidden]`) via `post_norm_residual` with a zero
+/// residual.
+#[allow(clippy::too_many_arguments)]
+fn apply_entry_norm<'a, G: GraphDraft + 'a>(
+    graph: &mut G,
+    entry_norm: G::Binding<'a, post_norm_residual::Entry>,
+    planned: &GraphWeights,
+    weights: &mut Vec<(WeightPort, NativePort)>,
+    constants: &mut Vec<GraphConstant>,
+    embedded: &WorkflowTensor,
+    rows: Dim,
+    hidden: &Dim,
+    epsilon: Argument<f32>,
+) -> Result<WorkflowTensor, GraphError> {
+    let norm = weight(graph, planned, WeightScope::Target, WeightKind::EntryNorm, weights)?;
+    let zero_residual =
+        GraphConstant::row_zeros(graph, Element::f32(), rows.clone(), hidden.clone(), Some("O"))?;
+    let identity_rows = GraphConstant::row_identity(graph, rows.clone(), Some("O"))?;
+    let zero_res_view = zero_residual.port().tensor().clone();
+    let identity_view = identity_rows.port().tensor().clone();
+    constants.push(zero_residual);
+    constants.push(identity_rows);
+    Ok(graph
+        .enqueue::<post_norm_residual::Entry>(
+            entry_norm,
+            &[("M", rows.clone()), ("O", rows), ("D", hidden.clone())],
+            post_norm_residual::WorkflowArgs {
+                residual: (&zero_res_view).into(),
+                projected: embedded.into(),
+                norm: (&norm).into(),
+                out_rows: (&identity_view).into(),
+                epsilon,
+                scale: 1.0f32.into(),
+            },
+        )?
+        .value)
 }
 
 /// The weight kind of a corrector weight.
@@ -3688,6 +4160,7 @@ fn correct_candidates<'a, G: GraphDraft + 'a>(
     graph: &mut G,
     entries: &CorrectorEntries<'a, G>,
     embedding: G::Binding<'a, embedding_rows::Entry>,
+    entry_norm: Option<G::Binding<'a, post_norm_residual::Entry>>,
     landing: Option<LandingEntries<'a, G>>,
     planned: &GraphWeights,
     weights: &mut Vec<(WeightPort, NativePort)>,
@@ -3889,6 +4362,11 @@ fn correct_candidates<'a, G: GraphDraft + 'a>(
     )?;
     let (token, token_bias, token_biases) = match &entries.token {
         Some(entry) => {
+            if entry_norm.is_some() {
+                return Err(
+                    "LiLiCorr token projection with target EntryNorm::Rms is unsupported".into(),
+                );
+            }
             let token = project(
                 graph,
                 weights,
@@ -3901,11 +4379,27 @@ fn correct_candidates<'a, G: GraphDraft + 'a>(
             let bias = load_weight(graph, weights, draft, corrector_affine(CorrectorSite::Token, AffinePart::Bias))?;
             (token, bias.reshape(&[&one, width]), 1)
         }
-        None => (
-            embedded.r1,
-            GraphConstant::absent(graph, constants)?.tensor().reshape(&[&Dim::from(0), width]),
-            0,
-        ),
+        None => {
+            let token_rows = match entry_norm {
+                Some(entry_norm) => apply_entry_norm(
+                    graph,
+                    entry_norm,
+                    planned,
+                    weights,
+                    constants,
+                    &embedded.r1,
+                    Dim::from(node_rows),
+                    hidden,
+                    path.entry_norm_epsilon,
+                )?,
+                None => embedded.r1,
+            };
+            (
+                token_rows,
+                GraphConstant::absent(graph, constants)?.tensor().reshape(&[&Dim::from(0), width]),
+                0,
+            )
+        }
     };
 
     // The mask rows' pass rows.
@@ -4308,7 +4802,9 @@ impl PreparedDraftGraphs {
                 },
             );
         }
-        let plans = prepared.values().map(|graph| (false, graph.plan.clone()));
+        let plans = prepared
+            .iter()
+            .map(|(class, graph)| (class.slots > 0, graph.plan.clone()));
         let family = super::graph::serial_family("drafter", plans, &resources.graphs).map_err(device)?;
         super::graph::assert_storage_eq("drafter", &family, resources.storage);
         Ok(Self {
@@ -5350,6 +5846,7 @@ mod composition_tests {
             selector: CandidateSelector {
                 rank: SELECTOR_RANK,
                 top_k: SELECTOR_TOP_K,
+                softcap_mode: SelectorSoftcapMode::BeforeCorrection,
                 hidden: WeightDescriptor::stored("d2_sel_hidden", &[SELECTOR_RANK, hidden]),
                 predecessor: WeightDescriptor::stored(
                     "d2_sel_pred",

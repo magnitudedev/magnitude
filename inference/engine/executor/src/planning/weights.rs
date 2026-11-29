@@ -2952,9 +2952,14 @@ impl ModelLoadPlan {
                     operators::head_weights(head).map_err(|error| error.to_string())?,
                 )?;
                 narrow_head_routed_experts(&mut plans, target_form, layout)?;
-                if let Some(shortlist) =
-                    plan_head_shortlist(definition, head, &target, target_form, layout)?
-                {
+                if let Some(shortlist) = plan_head_shortlist(
+                    definition,
+                    head,
+                    &target,
+                    &target_index,
+                    target_form,
+                    layout,
+                )? {
                     plans.push(shortlist);
                 }
                 Some(HeadWeightsPlan {
@@ -2973,12 +2978,14 @@ impl ModelLoadPlan {
                 let draft_index = TensorIndex::new(tensors);
                 // The fusion is read by every target step, so it is resident
                 // with the target; the drafter's own weights load with it.
+                let fusion_start = target.len();
                 push_all(
                     &mut target,
                     &draft_index,
                     component,
                     operators::draft::fusion_weights(separate).to_vec(),
                 )?;
+                narrow_draft_dense_weights(&mut target[fusion_start..], target_form, layout)?;
                 let mut plans = Vec::new();
                 push_all(
                     &mut plans,
@@ -2987,6 +2994,17 @@ impl ModelLoadPlan {
                     operators::draft::draft_weights(separate).map_err(|error| error.to_string())?,
                 )?;
                 narrow_head_routed_experts(&mut plans, target_form, layout)?;
+                narrow_draft_dense_weights(&mut plans, target_form, layout)?;
+                if let Some(shortlist) = plan_draft_shortlist(
+                    definition,
+                    separate,
+                    &target,
+                    &target_index,
+                    target_form,
+                    layout,
+                )? {
+                    plans.push(shortlist);
+                }
                 Some(HeadWeightsPlan {
                     weights: plans,
                     own_history: false,
@@ -4477,17 +4495,88 @@ fn narrow_head_routed_experts(
     Ok(())
 }
 
+/// Requantize dense floating-point projections of a separate draft
+/// (`DraftSublayer` 2D attention/FFN/convolution projections and `Draft`
+/// `SelectorHidden` / `DraftFusion`) to `gguf_q8_0` on import. Because draft
+/// tokens are strictly verified proposals (`precision.md` §3), narrowing
+/// BF16/F16/F32 draft dense projections to 8-bit per-32 symmetric quantization
+/// spends zero target fidelity while nearly halving draft DRAM traffic.
+fn narrow_draft_dense_weights(
+    plans: &mut [WeightPlan],
+    form: ResidentForm,
+    layout: Layout,
+) -> Result<(), String> {
+    let q8 = crate::shortlist::q8_0_upload_element();
+    let Some(resident) = resident_storage(q8, ScaledActivations::Rounded, form.activation, layout) else {
+        return Ok(());
+    };
+    for weight in plans.iter_mut() {
+        let is_dense_projection = match weight.role.scope {
+            WeightScope::DraftSublayer(_) => matches!(
+                weight.role.kind,
+                WeightKind::Query
+                    | WeightKind::Key
+                    | WeightKind::Value
+                    | WeightKind::AttentionOutput
+                    | WeightKind::DenseGate
+                    | WeightKind::DenseUp
+                    | WeightKind::DenseDown
+                    | WeightKind::SharedGate
+                    | WeightKind::SharedUp
+                    | WeightKind::SharedDown
+                    | WeightKind::DraftContextKey
+                    | WeightKind::DraftContextValue
+                    | WeightKind::ConvolutionProjection
+            ),
+            WeightScope::Draft => matches!(
+                weight.role.kind,
+                WeightKind::SelectorHidden | WeightKind::DraftFusion
+            ),
+            _ => false,
+        };
+        if !is_dense_projection
+            || weight.shape.len() != 2
+            || !weight.descriptor.transforms.is_empty()
+            || weight.scale.is_some()
+            || weight.upload != weight.source
+            || weight.holding != Holding::Whole
+            || !crate::shortlist::benefits_from_draft_q8_0(weight.source, &weight.shape)
+        {
+            continue;
+        }
+        let mut descriptor = WeightDescriptor {
+            transforms: vec![ImportTransform::DraftQ8_0],
+            ..weight.descriptor.clone()
+        };
+        let shape =
+            crate::import_transforms::admit_transforms(&descriptor, &weight.shape, weight.source)?;
+        let resident_bytes = representation_bytes(resident, &shape)?;
+        if resident_bytes >= weight.resident_bytes {
+            continue;
+        }
+        descriptor.shape = shape.clone();
+        let source_bytes = representation_bytes(q8, &shape)?;
+        let bound = packing_bound(resident, &shape);
+        weight.upload = q8;
+        weight.resident = resident;
+        weight.shape = shape;
+        weight.descriptor = descriptor;
+        weight.source_bytes = source_bytes;
+        weight.resident_bytes = resident_bytes;
+        weight.bound = bound;
+    }
+    Ok(())
+}
+
 /// Plan a narrow 2-bit coarse shortlist copy of the target's `Output`
 /// projection for a causal draft head that projects through the target's
 /// full-precision vocabulary table (`VocabularyProjection::Target`,
-/// `ProposalReadoutPolicy::Full`). Skipped when the target output is
-/// progressive-eligible (`Q8_0` without softcap, which replaces packed
-/// `Output` with planes), when the vocabulary is small, or when the target
-/// output is already narrow.
+/// `ProposalReadoutPolicy::Full`).
 fn plan_head_shortlist(
     definition: &ModelDefinition,
     head: &magnitude_family_contracts::Head,
     target: &[WeightPlan],
+    target_index: &TensorIndex<'_>,
     form: ResidentForm,
     layout: seismic::Layout,
 ) -> Result<Option<WeightPlan>, String> {
@@ -4497,6 +4586,61 @@ fn plan_head_shortlist(
     if operators::CausalHeadBlock::of(head, block).is_err() {
         return Ok(None);
     }
+    plan_target_output_shortlist(
+        definition,
+        WeightScope::HeadBlock(0),
+        target,
+        target_index,
+        form,
+        layout,
+    )
+}
+
+/// Plan a narrow 2-bit coarse shortlist copy of the target's `Output`
+/// projection for a separate draft that shares `Target::Output`
+/// (`separate.output.is_none()`).
+fn plan_draft_shortlist(
+    definition: &ModelDefinition,
+    separate: &magnitude_family_contracts::DraftDefinition,
+    target: &[WeightPlan],
+    target_index: &TensorIndex<'_>,
+    form: ResidentForm,
+    layout: seismic::Layout,
+) -> Result<Option<WeightPlan>, String> {
+    if separate.output.is_some()
+        || matches!(
+            separate.method,
+            magnitude_family_contracts::DraftMethod::DSpark {
+                markov: magnitude_family_contracts::MarkovHead::RnnHidden(_),
+                ..
+            }
+        )
+    {
+        return Ok(None);
+    }
+    plan_target_output_shortlist(
+        definition,
+        WeightScope::Draft,
+        target,
+        target_index,
+        form,
+        layout,
+    )
+}
+
+/// Shared planner for a narrow 2-bit coarse shortlist copy of `Target::Output`
+/// bound at `scope / WeightKind::DraftOutput`. Skipped when the target output
+/// is progressive-eligible (`Q8_0` without softcap, which replaces packed
+/// `Output` with planes), when the vocabulary is small, or when the target
+/// output is already narrow.
+fn plan_target_output_shortlist(
+    definition: &ModelDefinition,
+    scope: WeightScope,
+    target: &[WeightPlan],
+    target_index: &TensorIndex<'_>,
+    form: ResidentForm,
+    layout: seismic::Layout,
+) -> Result<Option<WeightPlan>, String> {
     let Some(output) = target.iter().find(|weight| {
         weight.role
             == WeightRole {
@@ -4506,13 +4650,21 @@ fn plan_head_shortlist(
     }) else {
         return Ok(None);
     };
-    if !output.descriptor.transforms.is_empty() || output.upload != output.source {
+    let mut transforms = output.descriptor.transforms.clone();
+    transforms.push(ImportTransform::Shortlist);
+    let mut descriptor = WeightDescriptor {
+        transforms,
+        ..output.descriptor.clone()
+    };
+    if !descriptor.is_shortlist() || output.upload != output.source {
         return Ok(None);
     }
     // Progressive planes replace packed `Target::Output`, leaving no packed
-    // table for shortlist exact refinement.
+    // table for shortlist exact refinement. Progressive planes are only offered
+    // when `Target::Output` has no import transforms (`select`).
     let progressive_eligible = definition.decoder.exit.softcap.is_none_or(|cap| cap == 0.0)
         && output.scale.is_none()
+        && output.descriptor.transforms.is_empty()
         && crate::import_transforms::progressive_matrix(
             ProgressiveCodeDepth::Eight,
             &output.shape,
@@ -4529,19 +4681,21 @@ fn plan_head_shortlist(
     let Some(resident) = resident_storage(upload, ScaledActivations::Rounded, form.activation, layout) else {
         return Ok(None);
     };
-    let mut descriptor = WeightDescriptor {
-        transforms: vec![ImportTransform::Shortlist],
-        ..output.descriptor.clone()
-    };
+    let stored = target_index.get(&output.descriptor.name).ok_or_else(|| {
+        format!(
+            "target output weight {:?} is missing from the target manifest",
+            output.descriptor.name
+        )
+    })?;
     let shape =
-        crate::import_transforms::admit_transforms(&descriptor, &output.shape, output.source)?;
+        crate::import_transforms::admit_transforms(&descriptor, &stored.shape, output.source)?;
     descriptor.shape = shape.clone();
     let source_bytes = representation_bytes(upload, &shape)?;
     let resident_bytes = representation_bytes(resident, &shape)?;
     let bound = packing_bound(resident, &shape);
     Ok(Some(WeightPlan {
         role: WeightRole {
-            scope: WeightScope::HeadBlock(0),
+            scope,
             kind: WeightKind::DraftOutput,
         },
         component: output.component,
@@ -6485,6 +6639,177 @@ mod draft_path_floor_tests {
             assert!(plans[2].descriptor.is_draft_q4_0());
             assert_eq!(plans[2].upload, q4);
             assert_eq!(plans[2].resident, q4_res);
+        }
+    }
+
+    /// `narrow_draft_dense_weights` requantizes dense BF16 draft projections to
+    /// `gguf_q8_0` across every backend layout while leaving norms, `Output`,
+    /// `ConvolutionBase`, and already-quantized weights untouched.
+    #[test]
+    fn narrow_draft_dense_weights_narrows_bf16_projections_and_skips_non_projections() {
+        let shape = vec![64u64, 128];
+        let bf16 = Element::bf16();
+        let q8 = crate::shortlist::q8_0_upload_element();
+        for layout in [Layout::Rows32, Layout::Mma16, Layout::Rows16] {
+            let form = ResidentForm {
+                activation: DType::BF16,
+                layout,
+            };
+            let q8_res = resident_storage(q8, ScaledActivations::Rounded, DType::BF16, layout).unwrap();
+            let make_plan = |scope, kind, source: Element, resident: Element, shape: Vec<u64>| WeightPlan {
+                role: WeightRole { scope, kind },
+                component: ArtifactComponent {
+                    kind: ArtifactComponentKind::Draft,
+                    identity: ArtifactIdentity([0; 32]),
+                },
+                source,
+                upload: source,
+                resident,
+                shape: shape.clone(),
+                descriptor: WeightDescriptor {
+                    name: format!("{kind:?}.weight"),
+                    shape: shape.clone(),
+                    transforms: Vec::new(),
+                },
+                source_bytes: representation_bytes(source, &shape).unwrap(),
+                resident_bytes: representation_bytes(resident, &shape).unwrap(),
+                scale: None,
+                bound: packing_bound(resident, &shape),
+                holding: Holding::Whole,
+            };
+            let sub0 = WeightScope::DraftSublayer(SublayerIndex { block: 0, sublayer: 0 });
+            let sub1 = WeightScope::DraftSublayer(SublayerIndex { block: 0, sublayer: 1 });
+            let mut plans = vec![
+                make_plan(sub0, WeightKind::Query, bf16, bf16, shape.clone()),
+                make_plan(sub1, WeightKind::DenseDown, bf16, bf16, shape.clone()),
+                make_plan(sub0, WeightKind::ConvolutionProjection, bf16, bf16, shape.clone()),
+                make_plan(WeightScope::Draft, WeightKind::SelectorHidden, bf16, bf16, shape.clone()),
+                make_plan(WeightScope::Draft, WeightKind::DraftFusion, bf16, bf16, shape.clone()),
+                // Must NOT be narrowed:
+                make_plan(sub0, WeightKind::InputNorm, Element::f32(), Element::f32(), vec![128]),
+                make_plan(sub0, WeightKind::ConvolutionBase, bf16, bf16, vec![2, 4, 128]),
+                make_plan(WeightScope::Draft, WeightKind::Output, bf16, bf16, shape.clone()),
+                make_plan(sub1, WeightKind::DenseUp, q8, q8_res, shape.clone()),
+            ];
+            narrow_draft_dense_weights(&mut plans, form, layout).unwrap();
+            for i in 0..5 {
+                assert!(plans[i].descriptor.is_draft_q8_0(), "plan {i} narrowed on {layout:?}");
+                assert_eq!(plans[i].upload, q8);
+                assert_eq!(plans[i].resident, q8_res);
+            }
+            for i in 5..9 {
+                assert!(!plans[i].descriptor.is_draft_q8_0(), "plan {i} kept untouched on {layout:?}");
+            }
+        }
+    }
+
+    /// Separate drafts sharing an unpadded target vocabulary (`unpadded_vocabulary < vocabulary`,
+    /// e.g. Inkling 2 Mini `200058 < 201024`) plan a sliced `q2g64` `DraftOutput` shortlist with
+    /// `[Rows(0..200058), Shortlist]` and retain its repack `ImportProgramSlot` for eviction/reimport.
+    #[test]
+    fn unpadded_vocabulary_separate_draft_plans_sliced_shortlist_and_retains_import_slot() {
+        let (mut definition, mut manifest) =
+            crate::planning::fixtures::separate_draft_fixture(false);
+        let padded_vocab = 201_024u64;
+        let active_vocab = 200_058u64;
+        let hidden = definition.decoder.hidden;
+        definition.decoder.vocabulary = padded_vocab;
+        definition.decoder.exit.unpadded_vocabulary = Some(active_vocab);
+        definition.decoder.entry.embedding.shape = vec![padded_vocab, hidden];
+        definition.decoder.exit.output.shape = vec![padded_vocab, hidden];
+
+        for tensor in &mut manifest.target.tensors {
+            if tensor.name == definition.decoder.entry.embedding.name {
+                tensor.shape = vec![padded_vocab, hidden];
+                tensor.nbytes = padded_vocab * hidden * 2;
+            } else if tensor.name == definition.decoder.exit.output.name {
+                tensor.shape = vec![padded_vocab, hidden];
+                tensor.nbytes = (padded_vocab * hidden / 32) * 34; // Q8_0
+            }
+        }
+
+        let selection = crate::ComponentSelection {
+            head: true,
+            vision: false,
+        };
+        let dflash = crate::PlannedMethod::DFlash {
+            proposals: 3,
+            widths: crate::DraftWidths::Adaptive,
+        };
+        let q2_upload = crate::shortlist::upload_element();
+        let expected_transforms = vec![
+            ImportTransform::Rows(magnitude_family_contracts::RowRange {
+                start: 0,
+                rows: active_vocab,
+            }),
+            ImportTransform::Shortlist,
+        ];
+
+        for layout in [Layout::Rows32, Layout::Mma16, Layout::Rows16] {
+            let load = ModelLoadPlan::derive(
+                &manifest,
+                &definition,
+                selection,
+                layout,
+                dflash,
+                crate::planning::fixtures::LIMITS,
+            )
+            .unwrap();
+
+            let target_output = load
+                .weights()
+                .find(|w| {
+                    w.role
+                        == WeightRole {
+                            scope: WeightScope::Target,
+                            kind: WeightKind::Output,
+                        }
+                })
+                .expect("Target::Output planned");
+            assert_eq!(target_output.shape, vec![active_vocab, hidden]);
+            assert_eq!(
+                target_output.descriptor.transforms,
+                vec![ImportTransform::Rows(magnitude_family_contracts::RowRange {
+                    start: 0,
+                    rows: active_vocab,
+                })]
+            );
+
+            let draft_output = load
+                .weights()
+                .find(|w| {
+                    w.role
+                        == WeightRole {
+                            scope: WeightScope::Draft,
+                            kind: WeightKind::DraftOutput,
+                        }
+                })
+                .expect("Draft::DraftOutput shortlist planned for unpadded vocabulary");
+            assert!(draft_output.descriptor.is_shortlist());
+            assert_eq!(draft_output.descriptor.transforms, expected_transforms);
+            assert_eq!(draft_output.shape, vec![active_vocab, hidden]);
+            assert_eq!(draft_output.descriptor.shape, vec![active_vocab, hidden]);
+            assert_eq!(draft_output.upload, q2_upload);
+            assert_eq!(draft_output.resident.representation(), "q2g64");
+            assert_eq!(draft_output.resident.layout(), layout);
+            assert_eq!(
+                draft_output.source_bytes,
+                representation_bytes(q2_upload, &[active_vocab, hidden]).unwrap(),
+                "source_bytes must charge sliced rows only on {layout:?}"
+            );
+            assert_eq!(
+                draft_output.resident_bytes,
+                representation_bytes(draft_output.resident, &[active_vocab, hidden]).unwrap(),
+                "resident_bytes must charge sliced rows only on {layout:?}"
+            );
+            assert_eq!(
+                crate::ImportProgramSlot::required_for(draft_output),
+                Some(crate::ImportProgramSlot::Repack {
+                    source: q2_upload,
+                    resident: draft_output.resident,
+                }),
+                "DraftOutput repack slot must be retained for eviction/reimport on {layout:?}"
+            );
         }
     }
 }

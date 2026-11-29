@@ -8,7 +8,7 @@ use magnitude_family_contracts::{
     AttentionGate, BlockAttention, BlockLayout, DraftDefinition, DraftEmbedding, DraftFusion,
     DraftMask, DraftMethod, DraftVariant, HeadNorm, HistoryDomain, HistoryRows, ImportTransform,
     MarkovHead, ModelDefinition, ModelFamily, Operator, OutputRotary, Rotary, RotaryLayout,
-    ScaledActivations, SublayerIndex, TapPoint,
+    ScaledActivations, SelectorSoftcapMode, SublayerIndex, TapPoint,
 };
 use magnitude_family_dflash::{inspect, recognizes, Error};
 use magnitude_family_lfm2::Lfm2Family;
@@ -618,6 +618,7 @@ fn qwen38_dflash2_convolves_every_sublayer_and_selects_a_path() {
     assert_eq!(selector.hidden.shape, [256, 5120]);
     assert_eq!(selector.predecessor.shape, [248320, 256]);
     assert_eq!(selector.successor.shape, [248320, 256]);
+    assert_eq!(selector.softcap_mode, SelectorSoftcapMode::BeforeCorrection);
     // One text axis over the whole head is the plain table.
     let Operator::Attention(attention) = &draft.blocks[0].sublayers[0].op else {
         unreachable!()
@@ -861,4 +862,70 @@ fn orphan_output_scale_is_refused() {
         nbytes: 0,
     });
     assert_eq!(inspect_qwen(&directory, &model).unwrap_err(), Error::Unadmitted { metadata: Vec::new(), tensors: vec!["output.scale".into()] });
+}
+
+#[test]
+fn dflash2_selector_softcap_mode_and_exit_tap() {
+    let model = Qwen35Family
+        .inspect(&QWEN38_TARGET.directory(), None, identity())
+        .unwrap();
+    let target_blocks = model.decoder.blocks.len() as u64;
+    let bind = |directory: &Directory| {
+        inspect(directory, &model, &|layer| {
+            Qwen35Family.layer_entry(&model, layer)
+        })
+    };
+
+    // Explicit "before_correction" and "after_correction" with final_logit_softcapping and TapPoint::Exit.
+    let mut directory = QWEN38_DFLASH2.directory();
+    headers::set(
+        &mut directory,
+        "dflash.final_logit_softcapping",
+        Value::Scalar(Scalar::Float(30.0)),
+    );
+    headers::set(
+        &mut directory,
+        "dflash.selector_softcap_mode",
+        Value::Scalar(Scalar::String("after_correction".into())),
+    );
+    headers::set(
+        &mut directory,
+        "dflash.target_layers",
+        Value::Array(vec![6_u64, 20, 34, 48, target_blocks].into()),
+    );
+    let after = bind(&directory).unwrap();
+    assert_eq!(after.logit_softcap, Some(30.0));
+    assert_eq!(after.taps.last(), Some(&TapPoint::Exit));
+    let DraftMethod::DFlash2 { selector } = &after.method else {
+        panic!("expected DFlash2");
+    };
+    assert_eq!(selector.softcap_mode, SelectorSoftcapMode::AfterCorrection);
+
+    headers::set(
+        &mut directory,
+        "dflash.selector_softcap_mode",
+        Value::Scalar(Scalar::String("before_correction".into())),
+    );
+    let before = bind(&directory).unwrap();
+    let DraftMethod::DFlash2 { selector } = &before.method else {
+        panic!("expected DFlash2");
+    };
+    assert_eq!(selector.softcap_mode, SelectorSoftcapMode::BeforeCorrection);
+
+    // Invalid mode string is refused.
+    headers::set(
+        &mut directory,
+        "dflash.selector_softcap_mode",
+        Value::Scalar(Scalar::String("during_correction".into())),
+    );
+    assert!(matches!(bind(&directory), Err(Error::Metadata { key, .. }) if key == "dflash.selector_softcap_mode"));
+
+    // Stray selector_softcap_mode on a non-DFlash2 draft is refused.
+    let mut stray = explicit_directory(QWEN38_DSPARK);
+    headers::set(
+        &mut stray,
+        "dflash.selector_softcap_mode",
+        Value::Scalar(Scalar::String("after_correction".into())),
+    );
+    assert!(matches!(bind(&stray), Err(Error::Geometry(_))));
 }

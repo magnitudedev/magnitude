@@ -22,8 +22,9 @@ pub(crate) use attestation::{
 };
 use draft::DraftKernels;
 pub(crate) use draft::{
-    AttestedConvolved, AttestedCorrector, AttestedSelector, ConvolvedKernels, CorrectorKernels,
-    DraftBlockKernels, MarkovKernels, SelectorKernels,
+    AttestedConvolved, AttestedCorrector, AttestedSelector, ConvolvedGateUpKernels,
+    ConvolvedKernels, ConvolvedQkvKernels, CorrectorKernels, DraftBlockKernels, MarkovKernels,
+    SelectorKernels,
 };
 use glue::GlueKernels;
 use head::HeadKernels;

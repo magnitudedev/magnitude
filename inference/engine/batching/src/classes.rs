@@ -1,13 +1,18 @@
 use crate::Demand;
 use std::fmt;
 
-pub const MAX_CLASS_ROWS: usize = 1024;
+pub const MAX_CLASS_ROWS: usize = 4096;
 
 /// Row classes at and below this bound are powers of two (decode, verify and
-/// concurrency rows); above it they are multiples of [`PREFILL_ROW_QUANTUM`].
+/// concurrency rows); above it up to [`PREFILL_QUANTUM_LIMIT`] they are
+/// multiples of [`PREFILL_ROW_QUANTUM`].
 pub const SMALL_CLASS_ROWS: usize = 32;
-/// Prefill row classes are multiples of this quantum up to [`MAX_CLASS_ROWS`].
+/// Prefill row classes up to [`PREFILL_QUANTUM_LIMIT`] are multiples of this
+/// quantum; above it up to [`MAX_CLASS_ROWS`] they step by powers of two.
 pub const PREFILL_ROW_QUANTUM: usize = 64;
+/// Upper bound of the [`PREFILL_ROW_QUANTUM`] ladder. Above this bound, row
+/// classes step by powers of two (`2048`, `4096`).
+pub const PREFILL_QUANTUM_LIMIT: usize = 1024;
 
 /// The power-of-two class covering `actual` (used for history segments and
 /// request slots): `None` for zero or overflow.
@@ -52,9 +57,9 @@ pub fn slot_classes(limit: usize) -> Vec<usize> {
 }
 
 /// The row class covering `actual` rows: the next power of two up to
-/// [`SMALL_CLASS_ROWS`], otherwise the next multiple of
-/// [`PREFILL_ROW_QUANTUM`]. `None` for zero rows or rows beyond
-/// [`MAX_CLASS_ROWS`].
+/// [`SMALL_CLASS_ROWS`], the next multiple of [`PREFILL_ROW_QUANTUM`] up to
+/// [`PREFILL_QUANTUM_LIMIT`], and the next power of two above it (`2048`,
+/// `4096`). `None` for zero rows or rows beyond [`MAX_CLASS_ROWS`].
 pub const fn row_class(actual: usize) -> Option<usize> {
     if actual == 0 || actual > MAX_CLASS_ROWS {
         return None;
@@ -62,7 +67,10 @@ pub const fn row_class(actual: usize) -> Option<usize> {
     if actual <= SMALL_CLASS_ROWS {
         return Some(actual.next_power_of_two());
     }
-    Some(actual.div_ceil(PREFILL_ROW_QUANTUM) * PREFILL_ROW_QUANTUM)
+    if actual <= PREFILL_QUANTUM_LIMIT {
+        return Some(actual.div_ceil(PREFILL_ROW_QUANTUM) * PREFILL_ROW_QUANTUM);
+    }
+    actual.checked_next_power_of_two()
 }
 
 /// Every row class a runtime admitting at most `limit` rows can launch, in
@@ -80,8 +88,10 @@ pub fn row_classes(limit: usize) -> Vec<usize> {
             rows * 2
         } else if rows == SMALL_CLASS_ROWS {
             PREFILL_ROW_QUANTUM
-        } else {
+        } else if rows < PREFILL_QUANTUM_LIMIT {
             rows + PREFILL_ROW_QUANTUM
+        } else {
+            rows * 2
         };
     }
     classes
@@ -241,22 +251,46 @@ mod tests {
     }
 
     #[test]
-    fn the_row_ladder_is_small_powers_then_prefill_multiples() {
-        assert_eq!(
-            row_classes(512),
-            [1, 2, 4, 8, 16, 32, 64, 128, 192, 256, 320, 384, 448, 512]
-        );
+    fn the_row_ladder_is_small_powers_then_prefill_multiples_then_large_powers() {
+        let base = [1, 2, 4, 8, 16, 32, 64, 128, 192, 256, 320, 384, 448, 512];
+        assert_eq!(row_classes(512), base);
         assert_eq!(row_classes(32), [1, 2, 4, 8, 16, 32]);
         assert_eq!(row_classes(20), [1, 2, 4, 8, 16, 32]);
         assert_eq!(row_classes(100), [1, 2, 4, 8, 16, 32, 64, 128]);
         assert!(row_classes(0).is_empty());
+
+        let mut expected_1024 = base.to_vec();
+        expected_1024.extend([576, 640, 704, 768, 832, 896, 960, 1024]);
+        assert_eq!(row_classes(1024), expected_1024);
+
+        let mut expected_2048 = expected_1024.clone();
+        expected_2048.push(2048);
+        assert_eq!(row_classes(2048), expected_2048);
+
+        let mut expected_4096 = expected_2048.clone();
+        expected_4096.push(4096);
+        assert_eq!(row_classes(4096), expected_4096);
+        assert_eq!(row_classes(4096).len(), base.len() + 10);
+
+        assert_eq!(row_class(512), Some(512));
         assert_eq!(row_class(513), Some(576));
+        assert_eq!(row_class(961), Some(1024));
         assert_eq!(row_class(1024), Some(1024));
-        assert!(row_classes(1025).is_empty());
-        for actual in 1..=1024 {
-            let class = row_class(actual).unwrap();
-            assert!(class >= actual);
-            assert!(row_classes(1024).contains(&class));
+        assert_eq!(row_class(1025), Some(2048));
+        assert_eq!(row_class(2048), Some(2048));
+        assert_eq!(row_class(2049), Some(4096));
+        assert_eq!(row_class(4096), Some(4096));
+        assert_eq!(row_class(4097), None);
+        assert!(row_classes(4097).is_empty());
+
+        for limit in [512usize, 1024, 2048, 4096] {
+            let ladder = row_classes(limit);
+            assert_eq!(ladder.last().copied(), Some(limit));
+            for actual in 1..=limit {
+                let class = row_class(actual).unwrap();
+                assert!(class >= actual && class <= limit);
+                assert!(ladder.contains(&class));
+            }
         }
     }
 

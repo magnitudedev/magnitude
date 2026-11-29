@@ -5,8 +5,8 @@ use magnitude_artifacts::{BoundaryRule, PackageIdentity, gguf::Directory};
 use magnitude_family_common::TextInput;
 use magnitude_family_contracts::{
     FamilyError, FamilyInputAdapter, ImageMarkers, InputPreparationError, MarkerTokens,
-    ModelDefinition, ModelFamily, PositionSampling, SequentialImageInput, VisionPositionBlend,
-    VisionSpatialControls,
+    ModelDefinition, ModelFamily, PositionSampling, SequentialImageInput, SublayerIndex, TapPoint,
+    VisionPositionBlend, VisionSpatialControls,
 };
 
 /// Image boundary markers in Inkling 2's chat template:
@@ -152,5 +152,36 @@ impl ModelFamily for Inkling2Family {
 
     fn media_placeholder(&self, definition: &ModelDefinition) -> Option<&'static str> {
         definition.vision.as_ref().map(|_| IMAGE_PLACEHOLDER)
+    }
+
+    /// Inkling 2 drafts name target layers by 0-based completed visit index:
+    /// `layer < blocks` taps the post-visit residual of visit `layer` (i.e.
+    /// entering visit `layer + 1`), and `layer == blocks` taps `Exit`
+    /// (post-final-norm).
+    fn layer_entry(
+        &self,
+        definition: &ModelDefinition,
+        layer: u64,
+    ) -> Result<TapPoint, FamilyError> {
+        let blocks = definition.decoder.blocks.len() as u64;
+        match layer.cmp(&blocks) {
+            std::cmp::Ordering::Less => {
+                let next = layer + 1;
+                if next == blocks {
+                    Ok(TapPoint::Exit)
+                } else {
+                    Ok(TapPoint::Sublayer(SublayerIndex {
+                        block: u32::try_from(next).map_err(|_| {
+                            FamilyError::mismatch(format!("target layer {layer} exceeds u32"))
+                        })?,
+                        sublayer: 0,
+                    }))
+                }
+            }
+            std::cmp::Ordering::Equal => Ok(TapPoint::Exit),
+            std::cmp::Ordering::Greater => Err(FamilyError::mismatch(format!(
+                "target layer {layer} is beyond the target's {blocks} layers"
+            ))),
+        }
     }
 }

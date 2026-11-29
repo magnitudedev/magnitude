@@ -33,12 +33,14 @@ void causal_sconv_convolve(int row, uint64_t channel) {
     const uint64_t convolution = SEISMIC_PTR(SEISMIC_BUFFER_CONVOLUTION);
     const uint64_t dynamic_taps = SEISMIC_PTR(SEISMIC_BUFFER_DYNAMIC_TAPS);
     const SlabOut window = SEISMIC_OUT_WINDOW;
-    const Out out_buf = SEISMIC_RESULT_0_OUT;
+    const Out out_buf = SEISMIC_OUT_OUTPUT;
     const int taps = int(SEISMIC_DIM_C) - 1;
     const uint64_t slot_index = versions_slot_index_of_row(row);
-    const uint64_t elem = uint64_t(row) * SEISMIC_RESULT_0_STRIDE_0 + channel * SEISMIC_RESULT_0_STRIDE_1;
+    const uint64_t elem = uint64_t(row) * SEISMIC_OUTPUT_STRIDE_0 + channel * SEISMIC_OUTPUT_STRIDE_1;
+    const bool accumulate = SEISMIC_PARAM_ACCUMULATE != 0;
     if (slot_index == SEISMIC_DIM_B) {
-        out_put(out_buf, elem, 0.0);
+        if (!accumulate)
+            out_put(out_buf, elem, 0.0);
         return;
     }
     const versions_slot slot = versions_slot_of(slot_index);
@@ -69,7 +71,10 @@ void causal_sconv_convolve(int row, uint64_t channel) {
     const float x = element_at(ACTIVATION_A, input_buf,
         uint64_t(row) * SEISMIC_INPUT_STRIDE_0 + channel * SEISMIC_INPUT_STRIDE_1);
     const float residual_scale = element_word_f32(SEISMIC_PARAM_RESIDUAL_SCALE);
-    out_put(out_buf, elem, seismic_mul_rn(x + static_sum + dyn_sum, residual_scale));
+    float y = seismic_mul_rn(x + static_sum + dyn_sum, residual_scale);
+    if (accumulate)
+        y = y + out_at(out_buf, elem);
+    out_put(out_buf, elem, y);
 }
 
 void causal_short_conv() {

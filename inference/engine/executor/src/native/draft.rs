@@ -9,8 +9,8 @@ use magnitude_family_contracts::{
 use magnitude_kernels::{
     corrector_attention, corrector_factors, corrector_features, corrector_nodes, corrector_path,
     corrector_rows, dense_output, draft_convolve_input, draft_convolve_residual, draft_gated_rows,
-    draft_path_step, draft_top_k, embedding_rows, project_rows, readout_features_rows, repeat_rows,
-    sample_rows, shape_rows, widen_rows,
+    draft_select_chain, draft_top_k, embedding_rows, post_norm_residual, project_rows,
+    project_segments, readout_features_rows, repeat_rows, sample_rows, shape_rows, widen_rows,
 };
 use seismic::{Element, NativeKernel};
 use std::collections::HashMap;
@@ -30,9 +30,16 @@ pub struct DraftKernels {
     pub(super) streams: StreamsEntryKernels,
     /// Embeds the block's tokens (raw rows), and a corrector's candidates.
     pub(super) embedding: Option<NativeKernel<embedding_rows::Entry>>,
+    /// Weighted target entry RMSNorm (`EntryNorm::Rms`), when the draft shares
+    /// the target's embedding table.
+    pub(super) entry_norm: Option<NativeKernel<post_norm_residual::Entry>>,
     /// The output norm and the target's vocabulary projection of the
     /// proposing rows.
     pub(super) head: Option<super::ProjectionKernels>,
+    /// Output-norm feature extraction and 2-bit shortlist readout kernels when
+    /// shortlist drafting is planned for this separate draft.
+    pub(super) shortlist_features: Option<NativeKernel<readout_features_rows::Entry>>,
+    pub(super) shortlist: Option<super::ShortlistReadoutKernels>,
     /// Token selection over the readout vocabulary.
     pub(super) shape: Option<NativeKernel<shape_rows::Entry>>,
     pub(super) sample: Option<NativeKernel<sample_rows::Entry>>,
@@ -42,6 +49,7 @@ pub struct DraftKernels {
     /// The unfused stages' projections and norms (`stage_entries`), shared
     /// by the convolved layers, the selector and the corrector.
     pub(super) projections: DraftProjections,
+    pub(super) segments: DraftSegments,
     pub(super) norms: DraftNorms,
     pub(super) convolved: Option<ConvolvedKernels>,
     pub(super) selector: Option<SelectorKernels>,
@@ -57,6 +65,13 @@ pub type DraftProjectionKey = (WeightKind, Element, Element);
 /// every scope that shares it.
 pub type DraftProjections = HashMap<DraftProjectionKey, RangedKernels<project_rows::Entry>>;
 
+/// A fused `project_segments` specialization for convolved draft layers:
+/// active weight kinds, weight elements (trailing unused slots repeat slot 0),
+/// and published element.
+pub type DraftSegmentKey = ([Option<WeightKind>; 4], [Element; 4], Element);
+
+pub type DraftSegments = HashMap<DraftSegmentKey, RangedKernels<project_segments::Entry>>;
+
 /// A norm over rows (`readout_features_rows`): its weight element and width.
 pub type DraftNormKey = (Element, u64);
 
@@ -71,14 +86,13 @@ pub struct ConvolvedKernels {
     pub gated: NativeKernel<draft_gated_rows::Entry>,
 }
 
-/// DFlash2's candidate path: the top-k, the codebook gathers (at the
-/// selector rank) and the ordered path step.
+/// DFlash2's candidate path: the top-k, the successor codebook gather (at the
+/// selector rank) and the fused ordered chain kernel.
 #[derive(Clone, Debug)]
 pub struct SelectorKernels {
     pub top_k: NativeKernel<draft_top_k::Entry>,
-    pub predecessor: NativeKernel<embedding_rows::Entry>,
     pub successor: NativeKernel<embedding_rows::Entry>,
-    pub path: NativeKernel<draft_path_step::Entry>,
+    pub chain: NativeKernel<draft_select_chain::Entry>,
 }
 
 /// A `corrector_rows` specialization: its row width, residual rows and
@@ -122,22 +136,44 @@ pub struct MarkovKernels {
     pub projection: RangedKernels<dense_output::Entry>,
 }
 
-/// One convolved draft layer's unfused entries, in graph order: the
-/// attention norm, its coefficient projection, the query, key, value and
-/// output projections; the feed-forward norm, its coefficient projection,
-/// and the gate, up and down projections.
+/// Query/Key/Value projections of a convolved draft layer: fused 3-way
+/// `project_segments` when all three share one weight element, else separate
+/// `project_rows`.
+#[derive(Clone, Debug)]
+pub enum ConvolvedQkvKernels {
+    Fused(RangedKernels<project_segments::Entry>),
+    Separate {
+        query: RangedKernels<project_rows::Entry>,
+        key: RangedKernels<project_rows::Entry>,
+        value: RangedKernels<project_rows::Entry>,
+    },
+}
+
+/// Gate/Up projections of a convolved draft layer: fused 2-way
+/// `project_segments` when both share one weight element, else separate
+/// `project_rows`.
+#[derive(Clone, Debug)]
+pub enum ConvolvedGateUpKernels {
+    Fused(RangedKernels<project_segments::Entry>),
+    Separate {
+        gate: RangedKernels<project_rows::Entry>,
+        up: RangedKernels<project_rows::Entry>,
+    },
+}
+
+/// One convolved draft layer's entries, in graph order: the attention norm,
+/// its coefficient projection, the query/key/value and output projections;
+/// the feed-forward norm, its coefficient projection, and the gate/up and
+/// down projections.
 #[derive(Clone, Debug)]
 pub struct ConvolvedLayerKernels {
     pub attention_norm: NativeKernel<readout_features_rows::Entry>,
     pub attention_coefficients: RangedKernels<project_rows::Entry>,
-    pub query: RangedKernels<project_rows::Entry>,
-    pub key: RangedKernels<project_rows::Entry>,
-    pub value: RangedKernels<project_rows::Entry>,
+    pub qkv: ConvolvedQkvKernels,
     pub output: RangedKernels<project_rows::Entry>,
     pub feed_forward_norm: NativeKernel<readout_features_rows::Entry>,
     pub feed_forward_coefficients: RangedKernels<project_rows::Entry>,
-    pub gate: RangedKernels<project_rows::Entry>,
-    pub up: RangedKernels<project_rows::Entry>,
+    pub gate_up: ConvolvedGateUpKernels,
     pub down: RangedKernels<project_rows::Entry>,
 }
 
@@ -157,9 +193,8 @@ pub struct AttestedSelector {
     pub features: NativeKernel<readout_features_rows::Entry>,
     pub hidden: RangedKernels<project_rows::Entry>,
     pub top_k: NativeKernel<draft_top_k::Entry>,
-    pub predecessor: NativeKernel<embedding_rows::Entry>,
     pub successor: NativeKernel<embedding_rows::Entry>,
-    pub path: NativeKernel<draft_path_step::Entry>,
+    pub chain: NativeKernel<draft_select_chain::Entry>,
 }
 
 /// One corrector layer's entries resolved.
@@ -253,6 +288,35 @@ impl DraftKernels {
             .layers
             .iter()
             .map(|layer| {
+                let qkv = if layer.query.element == layer.key.element
+                    && layer.key.element == layer.value.element
+                {
+                    let e = layer.query.element;
+                    ConvolvedQkvKernels::Fused(self.segment(
+                        [Some(WeightKind::Query), Some(WeightKind::Key), Some(WeightKind::Value), None],
+                        [e, e, e, e],
+                        activation,
+                    )?)
+                } else {
+                    ConvolvedQkvKernels::Separate {
+                        query: self.projection(WeightKind::Query, layer.query, activation)?,
+                        key: self.projection(WeightKind::Key, layer.key, activation)?,
+                        value: self.projection(WeightKind::Value, layer.value, activation)?,
+                    }
+                };
+                let gate_up = if layer.gate.element == layer.up.element {
+                    let e = layer.gate.element;
+                    ConvolvedGateUpKernels::Fused(self.segment(
+                        [Some(WeightKind::DenseGate), Some(WeightKind::DenseUp), None, None],
+                        [e, e, e, e],
+                        activation,
+                    )?)
+                } else {
+                    ConvolvedGateUpKernels::Separate {
+                        gate: self.projection(WeightKind::DenseGate, layer.gate, activation)?,
+                        up: self.projection(WeightKind::DenseUp, layer.up, activation)?,
+                    }
+                };
                 Ok(ConvolvedLayerKernels {
                     attention_norm: self.norm(layer.attention_norm, hidden)?,
                     attention_coefficients: self.projection(
@@ -260,9 +324,7 @@ impl DraftKernels {
                         layer.attention_coefficients,
                         f32,
                     )?,
-                    query: self.projection(WeightKind::Query, layer.query, activation)?,
-                    key: self.projection(WeightKind::Key, layer.key, activation)?,
-                    value: self.projection(WeightKind::Value, layer.value, activation)?,
+                    qkv,
                     output: self.projection(WeightKind::AttentionOutput, layer.output, f32)?,
                     feed_forward_norm: self.norm(layer.feed_forward_norm, hidden)?,
                     feed_forward_coefficients: self.projection(
@@ -270,8 +332,7 @@ impl DraftKernels {
                         layer.feed_forward_coefficients,
                         f32,
                     )?,
-                    gate: self.projection(WeightKind::DenseGate, layer.gate, activation)?,
-                    up: self.projection(WeightKind::DenseUp, layer.up, activation)?,
+                    gate_up,
                     down: self.projection(WeightKind::DenseDown, layer.down, f32)?,
                 })
             })
@@ -302,9 +363,8 @@ impl DraftKernels {
                 plan.activation(),
             )?,
             top_k: kernels.top_k.clone(),
-            predecessor: kernels.predecessor.clone(),
             successor: kernels.successor.clone(),
-            path: kernels.path.clone(),
+            chain: kernels.chain.clone(),
         })
     }
 
@@ -410,16 +470,38 @@ impl DraftKernels {
                 )
             })
     }
+
+    fn segment(
+        &self,
+        kinds: [Option<WeightKind>; 4],
+        weights: [Element; 4],
+        output: Element,
+    ) -> Result<RangedKernels<project_segments::Entry>, String> {
+        self.segments
+            .get(&(kinds, weights, output))
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "project_segments {kinds:?} W0={} Y={}",
+                    weights[0].name(),
+                    output.name()
+                )
+            })
+    }
 }
 
 /// The unfused stages' distinct projections, each with the scopes that
-/// share it, and their distinct norms (element and width), in plan order:
-/// the convolved layers', the selector's and the corrector's. Preparation,
-/// the planned workspace charge and the attested census all derive these
-/// stages' entries from here.
+/// share it, their distinct fused segmented projections, and their distinct
+/// norms (element and width), in plan order: the convolved layers', the
+/// selector's and the corrector's. Preparation, the planned workspace charge
+/// and the attested census all derive these stages' entries from here.
 pub(crate) fn stage_entries(
     plan: &crate::DraftProgramPlan,
-) -> (Vec<(DraftProjectionKey, Vec<WeightScope>)>, Vec<DraftNormKey>) {
+) -> (
+    Vec<(DraftProjectionKey, Vec<WeightScope>)>,
+    Vec<(DraftSegmentKey, Vec<WeightScope>)>,
+    Vec<DraftNormKey>,
+) {
     let (activation, hidden) = (plan.activation(), plan.hidden());
     let f32 = Element::f32();
     let scope = |index: usize, sublayer: u32| {
@@ -436,6 +518,15 @@ pub(crate) fn stage_entries(
             None => projections.push((key, vec![scope])),
         }
     };
+    let mut segments: Vec<(DraftSegmentKey, Vec<WeightScope>)> = Vec::new();
+    let mut add_segment =
+        |kinds: [Option<WeightKind>; 4], weights: [Element; 4], output: Element, scope: WeightScope| {
+            let key = (kinds, weights, output);
+            match segments.iter_mut().find(|(existing, _)| *existing == key) {
+                Some((_, scopes)) => scopes.push(scope),
+                None => segments.push((key, vec![scope])),
+            }
+        };
     let mut norms: Vec<DraftNormKey> = Vec::new();
     let mut norm = |key: DraftNormKey| {
         if !norms.contains(&key) {
@@ -447,9 +538,21 @@ pub(crate) fn stage_entries(
             let (mixer, feed_forward) = (scope(index, 0), scope(index, 1));
             norm((layer.attention_norm, hidden));
             norm((layer.feed_forward_norm, hidden));
-            add(WeightKind::Query, layer.query, activation, mixer);
-            add(WeightKind::Key, layer.key, activation, mixer);
-            add(WeightKind::Value, layer.value, activation, mixer);
+            if layer.query.element == layer.key.element
+                && layer.key.element == layer.value.element
+            {
+                let e = layer.query.element;
+                add_segment(
+                    [Some(WeightKind::Query), Some(WeightKind::Key), Some(WeightKind::Value), None],
+                    [e, e, e, e],
+                    activation,
+                    mixer,
+                );
+            } else {
+                add(WeightKind::Query, layer.query, activation, mixer);
+                add(WeightKind::Key, layer.key, activation, mixer);
+                add(WeightKind::Value, layer.value, activation, mixer);
+            }
             add(WeightKind::AttentionOutput, layer.output, f32, mixer);
             add(
                 WeightKind::ConvolutionProjection,
@@ -463,8 +566,18 @@ pub(crate) fn stage_entries(
                 f32,
                 feed_forward,
             );
-            add(WeightKind::DenseGate, layer.gate, activation, feed_forward);
-            add(WeightKind::DenseUp, layer.up, activation, feed_forward);
+            if layer.gate.element == layer.up.element {
+                let e = layer.gate.element;
+                add_segment(
+                    [Some(WeightKind::DenseGate), Some(WeightKind::DenseUp), None, None],
+                    [e, e, e, e],
+                    activation,
+                    feed_forward,
+                );
+            } else {
+                add(WeightKind::DenseGate, layer.gate, activation, feed_forward);
+                add(WeightKind::DenseUp, layer.up, activation, feed_forward);
+            }
             add(WeightKind::DenseDown, layer.down, f32, feed_forward);
         }
     }
@@ -511,5 +624,5 @@ pub(crate) fn stage_entries(
             norm((layer.mlp_norm, corrector.width));
         }
     }
-    (projections, norms)
+    (projections, segments, norms)
 }
