@@ -970,7 +970,8 @@ struct RowOffsetOut {
 
 template <typename W0, typename W1, bool PAIRED, uint ROWS, uint MAXM, uint LANES, bool NVFP4, uint SIMDGROUPS,
     typename RawIn, typename Out>
-inline void unordered_from_ordered_maxm_run(thread const RawIn &raw, thread const Out &out,
+__attribute__((noinline))
+static void unordered_from_ordered_maxm_run(thread const RawIn &raw, thread const Out &out,
     thread const Weights<W0> &w0, thread const Weights<W1> &w1, uint m, uint n, uint k, uint tile,
     threadgroup uchar *shared, threadgroup float *inv_smem, threadgroup float *globals_smem, uint sg, uint lane) {
     static_assert(!(MAXM > 8u && gemv_recipe<W0>::value), "gemv_recipe_rows supports at most 8 rows");
