@@ -54,7 +54,7 @@ use seismic_lang::ids::RepresentationId;
 use seismic_memory::pool::{BlockId, Blocks, Claimed, Fence, GranuleId, GranulePool, Move};
 use seismic_topology::Contract;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
 /// How a pool's blocks are sized, which its opener decides
@@ -1121,6 +1121,11 @@ pub(crate) struct Slots {
     /// `repointed()`, `moves::submit()`, or `point_many()`.
     mutate: Mutex<()>,
     slabs: Mutex<Slabs>,
+    /// Lock-free mirror of `slabs.slots` membership and length, updated under
+    /// `slabs` on every insertion and removal so `is_backed` and `backed_count`
+    /// never acquire the `slabs` mutex.
+    backed: Box<[AtomicBool]>,
+    backed_count: AtomicUsize,
     /// The device work that last wrote the table ([`Self::adopt`] or
     /// [`Self::point_many`]), while it may still run: a later repoint is
     /// ordered after it, never a host write it could land over. Changed under
@@ -1286,10 +1291,12 @@ impl Slots {
         self.repointed.lock().expect("slab table repoint lock poisoned")
     }
 
-    /// Whether `slot` is currently backed by a slab, without creating a view
-    /// or touching any driver state.
+    /// Whether `slot` is currently backed by a slab, without acquiring locks,
+    /// creating a view, or touching any driver state.
     pub(crate) fn is_backed(&self, slot: usize) -> bool {
-        self.slabs().slots.contains_key(&slot)
+        self.backed
+            .get(slot)
+            .is_some_and(|backed| backed.load(Ordering::Acquire))
     }
 
     /// A view of region `region` of slot `slot`'s slab as `representation`
@@ -1611,6 +1618,11 @@ impl Slots {
         let words = seismic_lang::registry::record_table(slabs.iter().map(|slab| slab.as_ref().map_or(absent, address)));
         // Fresh: nothing uses it yet.
         table.storage().write(0, &words)?;
+        let backed: Box<[AtomicBool]> = slabs
+            .iter()
+            .map(|slab| AtomicBool::new(slab.is_some()))
+            .collect();
+        let backed_count = AtomicUsize::new(slabs.iter().filter(|slab| slab.is_some()).count());
         Ok(Arc::new(Self {
             id,
             device: device.clone(),
@@ -1632,6 +1644,8 @@ impl Slots {
                     .filter_map(|(slot, slab)| slab.map(|slab| (slot, slab)))
                     .collect(),
             )),
+            backed,
+            backed_count,
             repointed: Mutex::new(None),
             device_repoints: AtomicU64::new(0),
         }))
@@ -1799,6 +1813,10 @@ impl SlabStore {
             generation: AtomicU64::new(0),
             mutate: Mutex::new(()),
             slabs: Mutex::new(Slabs::default()),
+            backed: (0..capacity)
+                .map(|slot| AtomicBool::new(slot < lent_slabs))
+                .collect(),
+            backed_count: AtomicUsize::new(lent_slabs),
             repointed: Mutex::new(None),
             device_repoints: AtomicU64::new(0),
         });
@@ -1835,9 +1853,9 @@ impl SlabStore {
         self.slots.slabs().slots.keys().copied().collect()
     }
 
-    /// The number of backed slots, without allocating.
+    /// The number of backed slots, without allocating or locking.
     pub fn backed_count(&self) -> usize {
-        self.slots.slabs().slots.len()
+        self.slots.backed_count.load(Ordering::Acquire)
     }
 
     /// Whether `slot` is backed by a slab, without creating a view or
@@ -2047,15 +2065,19 @@ impl SlabStore {
         }
         {
             let mut slabs = slots.slabs();
+            let added = claimed.len();
             for item in claimed {
+                let slot = item.slot;
                 slabs.insert(
-                    item.slot,
+                    slot,
                     Slab::new(
                         slots.offsets.iter().map(|offset| (item.block.clone(), item.base + offset)).collect(),
                         item.hold,
                     ),
                 );
+                slots.backed[slot].store(true, Ordering::Release);
             }
+            slots.backed_count.fetch_add(added, Ordering::Release);
             slots.generation.fetch_add(1, Ordering::AcqRel);
         }
         Ok(free_slots)
@@ -2080,6 +2102,10 @@ impl SlabStore {
         let slab = {
             let mut slabs = slots.slabs();
             let slab = slabs.take(slot);
+            if slab.is_some() {
+                slots.backed[slot].store(false, Ordering::Release);
+                slots.backed_count.fetch_sub(1, Ordering::Release);
+            }
             slots.generation.fetch_add(1, Ordering::AcqRel);
             slab
         };

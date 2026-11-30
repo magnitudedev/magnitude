@@ -528,6 +528,7 @@ fn indexer_scores_cuda_wide_shapes_equal_the_reference_scores() {
     check_cuda_wide_shape(&device, 32, 128, 256, 2, 70, false, false, 102, "H=32 W=512 qwen");
     check_cuda_wide_shape(&device, 32, P, S, 3, 513, true, false, 103, "H=32 W=128 odd scattered");
     check_cuda_wide_shape(&device, 32, P, S, 3, 521, true, true, 104, "H=32 W=128 odd pooled");
+    check_cuda_wide_shape(&device, 64, P, S, 3, 513, true, false, 105, "H=64 W=128 odd paired");
 }
 
 /// The time of `indexer_score` on Metal at DeepSeek V4.1 Flash's prefill
