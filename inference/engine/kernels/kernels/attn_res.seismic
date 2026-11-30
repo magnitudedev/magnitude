@@ -65,7 +65,7 @@ native block_attn_res_mix for cuda from "cuda/block_attn_res_mix.cu":
     launch block_attn_res_mix:
         threadgroups (M, ceil_div(Q, 4), 1)
         threads_per_threadgroup (256, 1, 1)
-        shared_bytes (min(S * (8 + min(Q, 4) * 9) * 4 + 16 + S * H * 4, 49152))
+        shared_bytes (min(S * (8 + min(Q, 4) * 9) * 4 + 16 + S * H * 4, device.shared_bytes_per_group))
 
 native block_attn_res_mix for vulkan from "vulkan/block_attn_res_mix.comp":
     launch block_attn_res_mix:
@@ -79,27 +79,28 @@ native block_attn_res_mix for cpu from "cpu/block_attn_res_mix.rs":
         threads_per_threadgroup (1, 1, 1)
         shared_bytes (S * 8)
 
-# Unweighted RMSNorm and concatenation of two F32 streams `[Q, M, H]` into
-# `[M, Q * 2 * H] A`: `out[m, q * 2*H + 0..H] = RMS(a[q, m], eps)` and
+# Unweighted RMSNorm and concatenation of two F32 streams `[QA, M, H]` and
+# `[Q, M, H]` into `[M, Q * 2 * H] A` (`QA == 1` broadcasts `a[0]` across all
+# `Q` streams): `out[m, q * 2*H + 0..H] = RMS(a[qa, m], eps)` and
 # `out[m, q * 2*H + H..2*H] = RMS(b[q, m], eps)`, feeding a single grouped
 # `project_rows(G = Q)` for `W_down` across all `M >= 1`.
-fn rms_concat[Q, M, H](a: &tensor[Q, M, H] f32, b: &tensor[Q, M, H] f32,
+fn rms_concat[QA, Q, M, H](a: &tensor[QA, M, H] f32, b: &tensor[Q, M, H] f32,
     epsilon: f32) -> tensor[M, Q * 2 * H] A
-    where Q >= 1 and H >= 1:
+    where Q >= 1 and (QA == 1 or QA == Q) and H >= 1:
     let mut result = tensor[M, Q * 2 * H] A
     parallel for q in 0..Q:
         parallel for row in 0..M:
             let mut sq_a = f32(0.0)
             let mut sq_b = f32(0.0)
             for h in 0..H:
-                let va = a[q, row, h]
+                let va = a[q % QA, row, h]
                 let vb = b[q, row, h]
                 sq_a = fma(va, va, sq_a)
                 sq_b = fma(vb, vb, sq_b)
             let inv_a = rsqrt(sq_a / f32(H) + epsilon)
             let inv_b = rsqrt(sq_b / f32(H) + epsilon)
             for h in 0..H:
-                result[row, q * 2 * H + h] = a[q, row, h] * inv_a
+                result[row, q * 2 * H + h] = a[q % QA, row, h] * inv_a
                 result[row, q * 2 * H + H + h] = b[q, row, h] * inv_b
     return result
 
@@ -110,7 +111,7 @@ native rms_concat for metal from "metal/rms_concat.metal":
 
 native rms_concat for cuda from "cuda/rms_concat.cu":
     launch rms_concat:
-        threadgroups (M, Q, 1)
+        threadgroups (M, (Q - 1) * min(1, QA - 1) + 1, 1)
         threads_per_threadgroup (256, 1, 1)
 
 native rms_concat for vulkan from "vulkan/rms_concat.comp":
@@ -127,52 +128,86 @@ native rms_concat for cpu from "cpu/rms_concat.rs":
 # Cross-pass MessageController elementwise gate:
 #   out = (1 - tanh(forget)) * dest + tanh(gain) * msg
 # using stable `tanh(x) = 2 / (1 + exp(-2x)) - 1`, all in F32.
-fn message_gate_mix[M, H](dest: &tensor[M, H] f32, msg: &tensor[M, H] f32,
-    gain: &tensor[M, H] f32, forget: &tensor[M, H] f32) -> tensor[M, H] f32:
+# When `K == 0`, reads materialized `gain` and `forget`; when `K >= 1`, fuses
+# the low-rank `gain`/`forget` projections `low[m] @ w_gain` and
+# `low[m] @ w_forget` in F32 without materializing `[M, H]` F32 intermediates.
+fn message_gate_mix[M, H, GH, FH, K, LK, WG, WF](dest: &tensor[M, H] f32, msg: &tensor[M, H] f32,
+    gain: &tensor[M, GH] f32, forget: &tensor[M, FH] f32,
+    low: &tensor[M, LK] A, w_gain: &tensor[WG, K] W, w_forget: &tensor[WF, K] W) -> tensor[M, H] f32
+    where H >= 1 and K >= 0 and ((K == 0 and GH == H and FH == H and LK == 0 and WG == 0 and WF == 0) or (K >= 1 and GH == 0 and FH == 0 and LK == K and WG == H and WF == H)):
     let mut result = tensor[M, H] f32
     parallel for row in 0..M:
         parallel for h in 0..H:
-            let f = forget[row, h]
-            let g = gain[row, h]
+            let mut g = f32(0.0)
+            let mut f = f32(0.0)
+            if K == 0:
+                if GH == H:
+                    if FH == H:
+                        g = gain[row, h]
+                        f = forget[row, h]
+            else:
+                if LK == K:
+                    if H <= WG:
+                        if H <= WF:
+                            for k in 0..K:
+                                let lv = f32(low[row, k])
+                                g = fma(lv, f32(w_gain[h, k]), g)
+                                f = fma(lv, f32(w_forget[h, k]), f)
             let tf = 2.0 / (1.0 + exp(-2.0 * f)) - 1.0
             let tg = 2.0 / (1.0 + exp(-2.0 * g)) - 1.0
             result[row, h] = (1.0 - tf) * dest[row, h] + tg * msg[row, h]
     return result
 
 native message_gate_mix for metal from "metal/message_gate_mix.metal":
+    where dense_bytes(A) > 0 and dense_bytes(W) > 0
     launch message_gate_mix:
         threadgroups (ceil_div(M * H, 256), 1, 1)
         threads_per_threadgroup (256, 1, 1)
 
 native message_gate_mix for cuda from "cuda/message_gate_mix.cu":
-    launch message_gate_mix:
+    where dense_bytes(A) > 0 and dense_bytes(W) > 0
+    launch message_gate_mix when K == 0:
         threadgroups (ceil_div(M * H, 256), 1, 1)
         threads_per_threadgroup (256, 1, 1)
+    launch message_gate_mix_fused when K > 0:
+        threadgroups (ceil_div(H, 64), min(ceil_div(M, 32), 65535), 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (24576)
 
 native message_gate_mix for vulkan from "vulkan/message_gate_mix.comp":
+    where dense_bytes(A) > 0 and dense_bytes(W) > 0
     launch message_gate_mix:
         threadgroups (ceil_div(H, 256), min(M, 65535), 1)
         threads_per_threadgroup (256, 1, 1)
 
 native message_gate_mix for cpu from "cpu/message_gate_mix.rs":
+    where dense_bytes(A) > 0 and dense_bytes(W) > 0
     launch message_gate_mix:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (1, 1, 1)
+        shared_bytes (K * 8)
 
 # Cross-pass MessageController elementwise gate fused with RMSNorm:
-#   gain_v       = FH == 0 ? gain[m, q * 2*H + h]     : gain[m, h]
-#   forget_v     = FH == 0 ? gain[m, q * 2*H + H + h] : forget[m, h]
-#   y[q, m, h]   = (1 - tanh(forget_v)) * dest[q, m, h] + tanh(gain_v) * msg[q, m, h]
+#   qd           = QD == 1 ? 0 : q
+#   when K == 0:
+#     gain_v     = FH == 0 ? gain[m, q * 2*H + h]     : gain[m, h]
+#     forget_v   = FH == 0 ? gain[m, q * 2*H + H + h] : forget[m, h]
+#   when K >= 1:
+#     if WF == 0 (interleaved G=Q): uses `w_gain[q * 2*H + ...]`
+#     if WF == H (Q=1 separate):    uses `w_gain[h]` and `w_forget[h]`
+#   y[q, m, h]   = (1 - tanh(forget_v)) * dest[qd, m, h] + tanh(gain_v) * msg[q, m, h]
 #   inv[q, m]    = rsqrt(mean_h(y[q, m, h]^2) + epsilon)
 #   norm_row     = NG == 1 ? 0 : q
 #   out[q, m, h] = A((y[q, m, h] * inv[q, m]) * norm[norm_row, h])
-# Supports both single-stream `(Q = 1, gain: [M, H], forget: [M, H])` and
-# `G = Q` grouped `(Q = 3, gain: [M, Q * 2*H], forget: [M, 0])` inputs with
-# shared (`NG = 1`) or per-stream (`NG = Q`) `InputNorm` weights across all `M >= 1`.
-fn message_gate_mix_norm[Q, M, H, NG, GH, FH](dest: &tensor[Q, M, H] f32, msg: &tensor[Q, M, H] f32,
+# Supports single-stream (`Q = 1`), `G = Q` grouped (`Q = 3`), shared (`QD = 1`) or
+# split (`QD = Q`) destination, and shared (`NG = 1`) or per-stream (`NG = Q`)
+# `InputNorm` weights across all `M >= 1`.
+fn message_gate_mix_norm[Q, QD, M, H, NG, GH, FH, K, LK, WG, WF](
+    dest: &tensor[QD, M, H] f32, msg: &tensor[Q, M, H] f32,
     gain: &tensor[M, GH] f32, forget: &tensor[M, FH] f32,
+    low: &tensor[M, LK] A, w_gain: &tensor[WG, K] W, w_forget: &tensor[WF, K] W,
     norm: &tensor[NG, H] NW, epsilon: f32) -> tensor[Q, M, H] A
-    where Q >= 1 and H >= 1 and NG >= 1 and (NG == 1 or NG == Q) and GH >= H and ((Q == 1 and GH == H and FH == H) or (GH == Q * 2 * H and FH == 0)):
+    where Q >= 1 and (QD == 1 or QD == Q) and H >= 1 and NG >= 1 and (NG == 1 or NG == Q) and K >= 0 and ((K == 0 and LK == 0 and WG == 0 and WF == 0 and ((Q == 1 and GH == H and FH == H) or (GH == Q * 2 * H and FH == 0))) or (K >= 1 and GH == 0 and FH == 0 and LK == Q * K and ((Q == 1 and WG == H and WF == H) or (WG == Q * 2 * H and WF == 0)))):
     let mut result = tensor[Q, M, H] A
     parallel for q in 0..Q:
         parallel for row in 0..M:
@@ -181,50 +216,72 @@ fn message_gate_mix_norm[Q, M, H, NG, GH, FH](dest: &tensor[Q, M, H] f32, msg: &
             for h in 0..H:
                 let mut g = f32(0.0)
                 let mut f = f32(0.0)
-                if GH == Q * 2 * H:
-                    g = gain[row, q * 2 * H + h]
-                    f = gain[row, q * 2 * H + H + h]
+                if K == 0:
+                    if GH == Q * 2 * H:
+                        g = gain[row, q * 2 * H + h]
+                        f = gain[row, q * 2 * H + H + h]
+                    else:
+                        if GH == H:
+                            if FH == H:
+                                if q == 0:
+                                    g = gain[row, h]
+                                    f = forget[row, h]
                 else:
-                    g = gain[row, h]
-                    f = forget[row, h]
+                    if LK == Q * K:
+                        if WF == 0:
+                            if q * 2 * H + H + h < WG:
+                                for k in 0..K:
+                                    let lv = f32(low[row, q * K + k])
+                                    g = fma(lv, f32(w_gain[q * 2 * H + h, k]), g)
+                                    f = fma(lv, f32(w_gain[q * 2 * H + H + h, k]), f)
+                        else:
+                            if q == 0:
+                                if K <= LK:
+                                    if h < WG:
+                                        if h < WF:
+                                            for k in 0..K:
+                                                let lv = f32(low[row, k])
+                                                g = fma(lv, f32(w_gain[h, k]), g)
+                                                f = fma(lv, f32(w_forget[h, k]), f)
                 let tf = 2.0 / (1.0 + exp(-2.0 * f)) - 1.0
                 let tg = 2.0 / (1.0 + exp(-2.0 * g)) - 1.0
-                let v = (1.0 - tf) * dest[q, row, h] + tg * msg[q, row, h]
+                let v = (1.0 - tf) * dest[q % QD, row, h] + tg * msg[q, row, h]
                 y[h] = v
                 sq = fma(v, v, sq)
             let inv = rsqrt(sq / f32(H) + epsilon)
             for h in 0..H:
-                if NG == 1:
-                    result[q, row, h] = (y[h] * inv) * f32(norm[0, h])
-                else:
-                    result[q, row, h] = (y[h] * inv) * f32(norm[q, h])
+                result[q, row, h] = (y[h] * inv) * f32(norm[q % NG, h])
     return result
 
 native message_gate_mix_norm for metal from "metal/message_gate_mix_norm.metal":
-    where dense_bytes(A) > 0 and dense_bytes(NW) > 0
+    where dense_bytes(A) > 0 and dense_bytes(W) > 0 and dense_bytes(NW) > 0
     launch message_gate_mix_norm:
         threadgroups (M, Q, 1)
         threads_per_threadgroup (256, 1, 1)
 
 native message_gate_mix_norm for cuda from "cuda/message_gate_mix_norm.cu":
-    where dense_bytes(A) > 0 and dense_bytes(NW) > 0
-    launch message_gate_mix_norm:
+    where dense_bytes(A) > 0 and dense_bytes(W) > 0 and dense_bytes(NW) > 0
+    launch message_gate_mix_norm when K == 0:
         threadgroups (M, Q, 1)
         threads_per_threadgroup (256, 1, 1)
+    launch message_gate_mix_norm_fused when K > 0:
+        threadgroups (Q, min(ceil_div(M, 8), 65535), 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (20480)
 
 native message_gate_mix_norm for vulkan from "vulkan/message_gate_mix_norm.comp":
-    where dense_bytes(A) > 0 and dense_bytes(NW) > 0
+    where dense_bytes(A) > 0 and dense_bytes(W) > 0 and dense_bytes(NW) > 0
     launch message_gate_mix_norm:
         threadgroups (M, Q, 1)
         threads_per_threadgroup (256, 1, 1)
         shared_bytes (128)
 
 native message_gate_mix_norm for cpu from "cpu/message_gate_mix_norm.rs":
-    where dense_bytes(A) > 0 and dense_bytes(NW) > 0
+    where dense_bytes(A) > 0 and dense_bytes(W) > 0 and dense_bytes(NW) > 0
     launch message_gate_mix_norm:
         threadgroups (M, Q, 1)
         threads_per_threadgroup (1, 1, 1)
-        shared_bytes (H * 8)
+        shared_bytes (H * 8 + K * 8)
 
 # Small-K relative-bias projection for `RelativeBias` attention, with optional
 # fused `head_l2_clip` (`threshold > 0.0`):

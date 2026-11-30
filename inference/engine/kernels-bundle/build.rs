@@ -280,6 +280,11 @@ const TREE_EXCEPTIONS: &[(&str, &[BackendName], &str)] = &[
         &[BackendName::Vulkan],
         "the streamed routes' resolve over their bank ports (`resolve.cuh`'s Vulkan counterpart), apart from Vulkan's streaming shim so the other streaming entries bind none of them",
     ),
+    (
+        "lib/core/message_gate",
+        &[BackendName::Cuda],
+        "the CUDA Tensor-Core `m16n8k16` low-rank gate projection and stable tanh blend shared by `message_gate_mix.cu` and `message_gate_mix_norm.cu`; Metal, Vulkan, and CPU keep their scalar K-projection fallback inline in those entries",
+    ),
 ];
 
 /// Expert streaming's library files, on the backends that stream

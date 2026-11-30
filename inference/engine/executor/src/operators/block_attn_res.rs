@@ -14,6 +14,67 @@ use magnitude_family_contracts::{
     WeightKind, WeightRole, WeightScope,
 };
 
+/// Lightweight resolved metadata for one weight tensor used to decide whether
+/// a `CrossPassInput::SplitQkv` controller batches into `Q=3` / `G=3` or falls
+/// back to per-stream execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedWeightMeta {
+    pub element: seismic::Element,
+    pub rank: u8,
+    pub rows: u64,
+    pub cols: u64,
+    pub unscaled_unbounded: bool,
+}
+
+impl ResolvedWeightMeta {
+    pub(crate) fn from_parts(
+        element: seismic::Element,
+        shape: &[u64],
+        unscaled_unbounded: bool,
+    ) -> Self {
+        let [rows, cols] = match shape {
+            [r, c] => [*r, *c],
+            [r] => [*r, 1],
+            _ => [0, 0],
+        };
+        Self {
+            element,
+            rank: u8::try_from(shape.len()).unwrap_or(u8::MAX),
+            rows,
+            cols,
+            unscaled_unbounded,
+        }
+    }
+}
+
+/// Returns `true` when all `weights` are 2D, ungrouped, unscaled, unbounded dense
+/// matrices with identical element type and non-zero shape.
+pub(crate) fn dense_unscaled_group_compat(weights: &[ResolvedWeightMeta]) -> bool {
+    let Some(first) = weights.first() else {
+        return false;
+    };
+    first.rank == 2
+        && first.element.logical_group().is_none()
+        && first.rows > 0
+        && first.cols > 0
+        && weights.iter().all(|w| *w == *first && w.unscaled_unbounded)
+}
+
+/// Single shared predicate deciding whether `CrossPassInput::SplitQkv` runs the
+/// batched `Q=3` / `G=3` controller path (used by preparation, graph emission,
+/// and decode launch census).
+pub(crate) fn split_qkv_controller_batchable(
+    downs: &[ResolvedWeightMeta; 3],
+    gains_and_forgets: &[ResolvedWeightMeta; 6],
+    norms: &[(seismic::Element, f32)],
+) -> bool {
+    norms
+        .first()
+        .is_some_and(|first| norms.iter().all(|n| n == first))
+        && dense_unscaled_group_compat(downs)
+        && dense_unscaled_group_compat(gains_and_forgets)
+}
+
 /// One semantic kernel stage within a `BlockAttnRes` logical visit (or entry/exit).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BarStageOp {
@@ -236,11 +297,21 @@ impl BlockAttnResPlan {
 
     /// Emit ordered semantic kernel stages for every logical visit in `0..decoder.blocks.len()`.
     ///
-    /// For looped-core models (`inkling2_loop`), each logical visit `visit` gets its own
-    /// `BarVisitStage` referencing `WeightScope::TargetSublayer(SublayerIndex { block: visit, sublayer })`,
-    /// which `ModelLoadPlan::weight_by_role` and `ExpertBankPlan::resident_plan` resolve to the
-    /// underlying physical weights so every runtime pass is accounted for.
+    /// Without resolved weight metadata (`visit_stages`), `CrossPassInput::SplitQkv`
+    /// conservatively emits per-stream controller ops (zero launch undercount).
+    /// Call `visit_stages_with` with `ModelLoadPlan` weight metadata to emit the
+    /// batched `Q=3` / `G=3` controller sequence whenever `split_qkv_controller_batchable` holds.
     pub(crate) fn visit_stages(&self, decoder: &Decoder) -> Result<Vec<BarVisitStage>, PlanError> {
+        self.visit_stages_with(decoder, &|_| None)
+    }
+
+    /// Like `visit_stages`, using resolved load weight metadata so batched
+    /// `SplitQkv` controller calls are emitted iff runtime will batch them.
+    pub(crate) fn visit_stages_with(
+        &self,
+        decoder: &Decoder,
+        resolve_weight: &dyn Fn(WeightRole) -> Option<ResolvedWeightMeta>,
+    ) -> Result<Vec<BarVisitStage>, PlanError> {
         if self.blocks.len() != decoder.blocks.len() {
             return Err(PlanError::Topology(
                 "BlockAttnResPlan block count disagrees with decoder",
@@ -278,6 +349,7 @@ impl BlockAttnResPlan {
                         schedule.bank_sources as u64,
                         hidden,
                         true,
+                        resolve_weight,
                     );
                 }
                 InputNorm::Rms(_) => {
@@ -521,6 +593,7 @@ impl BlockAttnResPlan {
                             schedule.bank_sources as u64,
                             hidden,
                             false,
+                            resolve_weight,
                         );
                     }
                     InputNorm::Rms(_) => {
@@ -771,6 +844,7 @@ impl BlockAttnResPlan {
 
 /// Emit `block_attn_res_mix`, optional cross-pass mix + message controller,
 /// and input RMSNorm(s) for a `BlockAttentionInput`.
+#[allow(clippy::too_many_arguments)]
 fn emit_block_attn_input_ops(
     ops: &mut Vec<BarStageOp>,
     input: &BlockAttentionInput,
@@ -779,6 +853,7 @@ fn emit_block_attn_input_ops(
     bank_sources: u64,
     hidden: u64,
     fuse_cross_pass_norm: bool,
+    resolve_weight: &dyn Fn(WeightRole) -> Option<ResolvedWeightMeta>,
 ) {
     match &input.queries {
         BlockAttentionQueries::Partial => {}
@@ -898,61 +973,146 @@ fn emit_block_attn_input_ops(
             );
         }
         CrossPassInput::SplitQkv { query, key, value } => {
+            const QKV_STREAMS: [BlockAttentionStream; 3] = [
+                BlockAttentionStream::Query,
+                BlockAttentionStream::Key,
+                BlockAttentionStream::Value,
+            ];
+            let ctrl_role = |stream, part| WeightRole {
+                scope,
+                kind: WeightKind::MessageController { stream, part },
+            };
+            let norm_for = |stream| match &input.norm {
+                BlockAttentionNorm::Shared(_) => WeightRole {
+                    scope,
+                    kind: WeightKind::InputNorm,
+                },
+                BlockAttentionNorm::SplitQkv { .. } => WeightRole {
+                    scope,
+                    kind: WeightKind::BlockAttentionInputNorm(stream),
+                },
+            };
             ops.push(BarStageOp::new(
                 "block_attn_res_mix",
-                vec![
-                    WeightRole {
+                QKV_STREAMS
+                    .iter()
+                    .map(|&stream| WeightRole {
                         scope,
-                        kind: WeightKind::CrossPassQuery(BlockAttentionStream::Query),
-                    },
-                    WeightRole {
-                        scope,
-                        kind: WeightKind::CrossPassQuery(BlockAttentionStream::Key),
-                    },
-                    WeightRole {
-                        scope,
-                        kind: WeightKind::CrossPassQuery(BlockAttentionStream::Value),
-                    },
-                ],
+                        kind: WeightKind::CrossPassQuery(stream),
+                    })
+                    .collect(),
                 vec![("S", bank_sources), ("Q", 3), ("H", hidden)],
             ));
-            ops.push(BarStageOp::new("rms_concat", Vec::new(), vec![("H", hidden)]));
-            let norm_for = |stream: BlockAttentionStream| -> Option<WeightRole> {
-                if !fuse_cross_pass_norm {
+            let batched_split_qkv = (|| -> Option<u64> {
+                let rank = query.controller.rank;
+                if rank != key.controller.rank || rank != value.controller.rank {
                     return None;
                 }
-                Some(match &input.norm {
-                    BlockAttentionNorm::Shared(_) => WeightRole {
-                        scope,
-                        kind: WeightKind::InputNorm,
-                    },
-                    BlockAttentionNorm::SplitQkv { .. } => WeightRole {
-                        scope,
-                        kind: WeightKind::BlockAttentionInputNorm(stream),
-                    },
-                })
-            };
-            if fuse_cross_pass_norm {
-                norm_emitted = true;
+                let downs = [
+                    resolve_weight(ctrl_role(QKV_STREAMS[0], MessageControllerPart::Down))?,
+                    resolve_weight(ctrl_role(QKV_STREAMS[1], MessageControllerPart::Down))?,
+                    resolve_weight(ctrl_role(QKV_STREAMS[2], MessageControllerPart::Down))?,
+                ];
+                let gains_and_forgets = [
+                    resolve_weight(ctrl_role(QKV_STREAMS[0], MessageControllerPart::Gain))?,
+                    resolve_weight(ctrl_role(QKV_STREAMS[0], MessageControllerPart::Forget))?,
+                    resolve_weight(ctrl_role(QKV_STREAMS[1], MessageControllerPart::Gain))?,
+                    resolve_weight(ctrl_role(QKV_STREAMS[1], MessageControllerPart::Forget))?,
+                    resolve_weight(ctrl_role(QKV_STREAMS[2], MessageControllerPart::Gain))?,
+                    resolve_weight(ctrl_role(QKV_STREAMS[2], MessageControllerPart::Forget))?,
+                ];
+                let norm_metas: Vec<(seismic::Element, f32)> = match &input.norm {
+                    BlockAttentionNorm::Shared(n) => {
+                        let w = resolve_weight(norm_for(BlockAttentionStream::Query))?;
+                        vec![(w.element, n.epsilon as f32)]
+                    }
+                    BlockAttentionNorm::SplitQkv { query, key, value } => vec![
+                        (
+                            resolve_weight(norm_for(BlockAttentionStream::Query))?.element,
+                            query.epsilon as f32,
+                        ),
+                        (
+                            resolve_weight(norm_for(BlockAttentionStream::Key))?.element,
+                            key.epsilon as f32,
+                        ),
+                        (
+                            resolve_weight(norm_for(BlockAttentionStream::Value))?.element,
+                            value.epsilon as f32,
+                        ),
+                    ],
+                };
+                split_qkv_controller_batchable(&downs, &gains_and_forgets, &norm_metas)
+                    .then_some(rank)
+            })();
+            if let Some(rank) = batched_split_qkv {
+                // Matches `enqueue_cross_pass_split_qkv` when resolved metadata proves
+                // uniform unscaled dense controller and norm weights (both SWA `QD=1`
+                // and global `QD=3`): 1 `rms_concat(Q=3)`, 1 `G=3` `W_down`, 1 `G=3`
+                // `[gain; forget]`, and 1 `Q=3` `message_gate_mix[_norm]`.
+                ops.push(BarStageOp::new(
+                    "rms_concat",
+                    Vec::new(),
+                    vec![("Q", 3), ("H", hidden)],
+                ));
+                ops.push(BarStageOp::new(
+                    "project_rows",
+                    QKV_STREAMS
+                        .iter()
+                        .map(|&s| ctrl_role(s, MessageControllerPart::Down))
+                        .collect(),
+                    vec![("G", 3), ("K", hidden.saturating_mul(2)), ("N", rank)],
+                ));
+                ops.push(BarStageOp::new(
+                    "project_rows",
+                    QKV_STREAMS
+                        .iter()
+                        .flat_map(|&s| {
+                            [
+                                ctrl_role(s, MessageControllerPart::Gain),
+                                ctrl_role(s, MessageControllerPart::Forget),
+                            ]
+                        })
+                        .collect(),
+                    vec![("G", 3), ("K", rank), ("N", hidden.saturating_mul(2))],
+                ));
+                if fuse_cross_pass_norm {
+                    norm_emitted = true;
+                    let norm_weights = match &input.norm {
+                        BlockAttentionNorm::Shared(_) => vec![norm_for(BlockAttentionStream::Query)],
+                        BlockAttentionNorm::SplitQkv { .. } => {
+                            QKV_STREAMS.iter().map(|&s| norm_for(s)).collect()
+                        }
+                    };
+                    ops.push(BarStageOp::new(
+                        "message_gate_mix_norm",
+                        norm_weights,
+                        vec![("Q", 3), ("H", hidden)],
+                    ));
+                } else {
+                    ops.push(BarStageOp::new(
+                        "message_gate_mix",
+                        Vec::new(),
+                        vec![("Q", 3), ("H", hidden)],
+                    ));
+                }
+            } else {
+                if fuse_cross_pass_norm {
+                    norm_emitted = true;
+                }
+                for (stream, msg) in [
+                    (BlockAttentionStream::Query, query),
+                    (BlockAttentionStream::Key, key),
+                    (BlockAttentionStream::Value, value),
+                ] {
+                    ops.push(BarStageOp::new("rms_concat", Vec::new(), vec![("H", hidden)]));
+                    emit_controller(
+                        ops,
+                        stream,
+                        msg.controller.rank,
+                        fuse_cross_pass_norm.then(|| norm_for(stream)),
+                    );
+                }
             }
-            emit_controller(
-                ops,
-                BlockAttentionStream::Query,
-                query.controller.rank,
-                norm_for(BlockAttentionStream::Query),
-            );
-            emit_controller(
-                ops,
-                BlockAttentionStream::Key,
-                key.controller.rank,
-                norm_for(BlockAttentionStream::Key),
-            );
-            emit_controller(
-                ops,
-                BlockAttentionStream::Value,
-                value.controller.rank,
-                norm_for(BlockAttentionStream::Value),
-            );
         }
     }
 
@@ -1339,18 +1499,30 @@ pub(crate) mod tests {
             }
 
             if looped {
-                // Visit 2 is pass 1 of looped core: must include cross-pass rms_concat & message_gate_mix_norm.
+                // Without resolved weight metadata, `visit_stages` conservatively emits
+                // per-stream `SplitQkv` controller calls (3 `message_gate_mix_norm`, 0 `G=3`).
                 let pass1 = &stages[2];
                 assert!(
                     pass1.attention_ops.iter().any(|op| op.entry == "rms_concat"),
                     "looped pass 1 missing rms_concat"
                 );
-                assert!(
+                assert_eq!(
                     pass1
                         .attention_ops
                         .iter()
-                        .any(|op| op.entry == "message_gate_mix_norm"),
-                    "looped pass 1 missing message_gate_mix_norm"
+                        .filter(|op| op.entry == "message_gate_mix_norm")
+                        .count(),
+                    3,
+                    "unresolved looped pass 1 must conservatively emit 3 per-stream message_gate_mix_norm"
+                );
+                assert_eq!(
+                    pass1
+                        .attention_ops
+                        .iter()
+                        .filter(|op| op.entry == "project_rows" && op.dimensions.contains(&("G", 3)))
+                        .count(),
+                    0,
+                    "unresolved looped pass 1 must not emit G=3 without proven metadata"
                 );
                 assert!(
                     pass1
@@ -1361,5 +1533,166 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn split_qkv_census_matches_homogeneous_batching_and_mixed_fallback() {
+        let decoder = make_test_inkling2_decoder(true);
+        let plan = BlockAttnResPlan::of(&decoder).unwrap();
+        let h = decoder.hidden;
+        let rank = 8u64;
+        let bf16 = seismic::Element::bf16();
+        let f16 = seismic::Element::f16();
+
+        let homogeneous = |role: WeightRole| -> Option<ResolvedWeightMeta> {
+            match role.kind {
+                WeightKind::MessageController {
+                    part: MessageControllerPart::Down,
+                    ..
+                } => Some(ResolvedWeightMeta::from_parts(bf16, &[rank, 2 * h], true)),
+                WeightKind::MessageController {
+                    part: MessageControllerPart::Gain | MessageControllerPart::Forget,
+                    ..
+                } => Some(ResolvedWeightMeta::from_parts(bf16, &[h, rank], true)),
+                WeightKind::InputNorm | WeightKind::BlockAttentionInputNorm(_) => {
+                    Some(ResolvedWeightMeta::from_parts(bf16, &[h], true))
+                }
+                _ => None,
+            }
+        };
+
+        // 1. Homogeneous Inkling 2 load: batched Q=3 / G=3 controller census (11 fewer ops per SplitQkv visit).
+        let batched_stages = plan.visit_stages_with(&decoder, &homogeneous).unwrap();
+        let pass1_batched = &batched_stages[2];
+        assert_eq!(
+            pass1_batched
+                .attention_ops
+                .iter()
+                .filter(|op| op.entry == "rms_concat")
+                .count(),
+            1,
+            "homogeneous Inkling 2 must emit 1 batched Q=3 rms_concat"
+        );
+        assert_eq!(
+            pass1_batched
+                .attention_ops
+                .iter()
+                .filter(|op| op.entry == "message_gate_mix_norm")
+                .count(),
+            1,
+            "homogeneous Inkling 2 must emit single batched Q=3 message_gate_mix_norm"
+        );
+        assert_eq!(
+            pass1_batched
+                .attention_ops
+                .iter()
+                .filter(|op| op.entry == "project_rows" && op.dimensions.contains(&("G", 3)))
+                .count(),
+            2,
+            "homogeneous Inkling 2 must emit 2 batched G=3 controller projections"
+        );
+
+        // 2. Mixed-dtype K gain (`F16` while Q/V are `BF16`): must fall back to per-stream (zero undercount).
+        let mixed_dtype = |role: WeightRole| -> Option<ResolvedWeightMeta> {
+            if matches!(
+                role.kind,
+                WeightKind::MessageController {
+                    stream: BlockAttentionStream::Key,
+                    part: MessageControllerPart::Gain,
+                }
+            ) {
+                return Some(ResolvedWeightMeta::from_parts(f16, &[h, rank], true));
+            }
+            homogeneous(role)
+        };
+        let mixed_stages = plan.visit_stages_with(&decoder, &mixed_dtype).unwrap();
+        let pass1_mixed = &mixed_stages[2];
+        assert_eq!(
+            pass1_mixed
+                .attention_ops
+                .iter()
+                .filter(|op| op.entry == "rms_concat")
+                .count(),
+            3,
+            "mixed BF16/F16 controller gains must emit 3 per-stream rms_concat"
+        );
+        assert_eq!(
+            pass1_mixed
+                .attention_ops
+                .iter()
+                .filter(|op| op.entry == "message_gate_mix_norm")
+                .count(),
+            3,
+            "mixed BF16/F16 controller gains must emit 3 per-stream message_gate_mix_norm"
+        );
+        assert_eq!(
+            pass1_mixed
+                .attention_ops
+                .iter()
+                .filter(|op| op.entry == "project_rows" && op.dimensions.contains(&("G", 3)))
+                .count(),
+            0,
+            "mixed BF16/F16 controller gains must not emit batched G=3 project_rows"
+        );
+        assert_eq!(
+            pass1_mixed.attention_ops.len() - pass1_batched.attention_ops.len(),
+            11,
+            "batched SplitQkv census eliminates 11 ops (2 rms_concat, 7 controller projections, 2 mixes) vs unbatched"
+        );
+
+        // 3. Scaled/bounded K gain: must fall back to per-stream (zero undercount).
+        let scaled_k = |role: WeightRole| -> Option<ResolvedWeightMeta> {
+            if matches!(
+                role.kind,
+                WeightKind::MessageController {
+                    stream: BlockAttentionStream::Key,
+                    part: MessageControllerPart::Gain,
+                }
+            ) {
+                return Some(ResolvedWeightMeta::from_parts(bf16, &[h, rank], false));
+            }
+            homogeneous(role)
+        };
+        let scaled_stages = plan.visit_stages_with(&decoder, &scaled_k).unwrap();
+        let pass1_scaled = &scaled_stages[2];
+        assert_eq!(
+            pass1_scaled
+                .attention_ops
+                .iter()
+                .filter(|op| op.entry == "message_gate_mix_norm")
+                .count(),
+            3,
+            "scaled K controller gain must emit 3 per-stream message_gate_mix_norm"
+        );
+        assert_eq!(
+            pass1_scaled
+                .attention_ops
+                .iter()
+                .filter(|op| op.entry == "project_rows" && op.dimensions.contains(&("G", 3)))
+                .count(),
+            0,
+            "scaled K controller gain must not emit batched G=3 project_rows"
+        );
+
+        // 4. Mixed norm element on SplitQkv: must fall back to per-stream.
+        let mixed_norm = |role: WeightRole| -> Option<ResolvedWeightMeta> {
+            if matches!(
+                role.kind,
+                WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Key)
+            ) {
+                return Some(ResolvedWeightMeta::from_parts(seismic::Element::f32(), &[h], true));
+            }
+            homogeneous(role)
+        };
+        let mixed_norm_stages = plan.visit_stages_with(&decoder, &mixed_norm).unwrap();
+        assert_eq!(
+            mixed_norm_stages[2]
+                .attention_ops
+                .iter()
+                .filter(|op| op.entry == "message_gate_mix_norm")
+                .count(),
+            3,
+            "mixed SplitQkv norm dtypes must emit 3 per-stream message_gate_mix_norm"
+        );
     }
 }

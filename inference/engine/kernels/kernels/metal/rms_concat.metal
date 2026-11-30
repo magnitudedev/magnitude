@@ -15,9 +15,10 @@ kernel void rms_concat(
     threadgroup float partials[8];
     const ulong row = ulong(tg.x);
     const ulong q = ulong(tg.y);
+    const ulong qa = (SEISMIC_DIM_QA == 1ul) ? 0ul : q;
     const ulong H = SEISMIC_DIM_H;
     const float eps = as_type<float>(uint(SEISMIC_PARAM_EPSILON));
-    device const float *ar = a + q * SEISMIC_A_STRIDE_0 + row * SEISMIC_A_STRIDE_1;
+    device const float *ar = a + qa * SEISMIC_A_STRIDE_0 + row * SEISMIC_A_STRIDE_1;
     device const float *br = b + q * SEISMIC_B_STRIDE_0 + row * SEISMIC_B_STRIDE_1;
     float sq_a = 0.0f;
     float sq_b = 0.0f;

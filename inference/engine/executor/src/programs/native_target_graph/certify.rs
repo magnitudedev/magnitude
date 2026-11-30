@@ -300,8 +300,17 @@ fn checked_block_attn_res_family(
             eval_launches: eval_single_launch,
         });
     }
+    let resolve_meta = |role: WeightRole| {
+        resolve_weight(role).map(|w| {
+            crate::operators::block_attn_res::ResolvedWeightMeta::from_parts(
+                w.resident,
+                &w.shape,
+                w.scale.is_none() && w.bound == 0,
+            )
+        })
+    };
     let visit_stages = bar
-        .visit_stages(geometry)
+        .visit_stages_with(geometry, &resolve_meta)
         .map_err(|error| GraphError::from(error.to_string()))?;
 
     let mut block_shapes: Vec<BlockDecodeCensus> = Vec::new();
