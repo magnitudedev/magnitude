@@ -628,6 +628,10 @@ pub struct EntryInfo {
     pub results: Vec<ResultSummary>,
     /// The admissible bindings of the element parameters.
     pub element_domain: ElementDomain,
+    /// Element parameters binding contraction/matrix weights (rank >= 2,
+    /// read-only), resolved structurally from typed contraction and projection
+    /// roles on the entry's contract and native declarations.
+    pub matrix_weights: Vec<String>,
 }
 
 /// The admissible bindings of an entry's element parameters, computed by the

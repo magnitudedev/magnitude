@@ -364,7 +364,12 @@ pub const STREAMING_ROWS: u64 = 8;
 /// 45 starved optional search to 0 stages when mandatory NVRTC compilation on
 /// mixed-quant MoE models exceeded the 60 s search budget or held pass 0 to
 /// 3–4x the slowest NVRTC compile).
-pub const SEARCH_VERSION: u32 = 46;
+/// 47: single-parameter real-unit fidelity-margin admission
+/// (`ε <= 2^(-1.85) * sqrt(max(b_sto, 1.660e-3))`) replaces activation-only
+/// `alpha = 8.0`, admitting FP8/G3/s4 paths on coarse weights while tightening
+/// fine-weight bounds (`INT8` on `BF16`, `F16` activations), so stored searches
+/// run again to discover newly admissible candidates.
+pub const SEARCH_VERSION: u32 = 47;
 /// The tuning budget of a served load: the time one first-load preparation
 /// spends tuning, on any device.
 pub const STANDARD_TUNING_BUDGET: Duration = Duration::from_secs(60);

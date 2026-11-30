@@ -3240,9 +3240,10 @@ fn gemma_form_decode_configurations_agree() {
 /// `scale` times 8 rounding steps of the `bf16` activations, the engine's
 /// standard α.
 fn tuning_requirement(scale: f64) -> seismic::NumericalRequirement {
-    seismic::NumericalRequirement::RoundingSteps {
-        alpha: 8. * scale,
+    seismic::NumericalRequirement::FidelityMargin {
+        margin_bits: seismic::MARGIN_BITS - scale.log2(),
         activation: Some(seismic::DType::BF16),
+        weight_noise: None,
     }
 }
 

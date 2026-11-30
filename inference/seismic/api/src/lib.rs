@@ -24,7 +24,7 @@ pub use seismic_lang::checked::{
     NativeLaunch, NativeNatExpr, NativeParameter, NativeScratch, NativeSpecialization,
     NativeSpecializationError, DeviceBound, OnDevice, RecordPort,
 };
-pub use seismic_lang::precision::{Limit, PrecisionPolicy, SpecialPolicy, Tolerance};
+pub use seismic_lang::precision::{Finite, Limit, PrecisionPolicy, SpecialPolicy, Tolerance};
 pub use seismic_native_cpu::repack::ScaledCodeRows;
 /// Numerical comparison helpers used by validation frontends, and the one
 /// selector of the backends a test runs on.
@@ -295,7 +295,8 @@ pub use seismic_runtime::native::tune::{
     PointRecord, PointSpec, ProcessMemory, Reselection, SearchPlan, Spent, Stage,
     Standing, StepPower, Strategy, SubjectComparison, SubjectMeasurement, SurveyPlan, SurveyProgress, TuneError,
     TuningDisposition, TuningInitializer, TuningMethod, TuningResult, TuningTime, UnitPlan,
-    Violation, Work, Workers, WorkloadRotation, WrittenRows, COMPARISON_VERSION, GOVERNING_STEP,
+    Violation, Work, Workers, WorkloadRotation, WrittenRows, BF16_ROUNDING_RMS,
+    COMPARISON_VERSION, GOVERNING_STEP, MARGIN_BITS,
 };
 pub use seismic_runtime::native::{
     Footprint, GraphReplays, NativeAdmission, NativeArtifactIdentity, NativeQueue, Observed, Quote,
@@ -1031,6 +1032,11 @@ impl Element {
     /// Unique storage name.
     pub fn name(&self) -> &'static str {
         seismic_lang::registry::representation_info(self.0).name
+    }
+    /// Closed-form relative RMS rounding noise of this element's stored
+    /// values (`RepresentationInfo::relative_rounding_noise`).
+    pub fn relative_rounding_noise(&self) -> Option<f64> {
+        seismic_lang::registry::representation_info(self.0).relative_rounding_noise()
     }
     /// Canonicalizes every NaN in `bytes` (whole elements of a dense floating
     /// representation) to the registry's one NaN, leaving other representations
@@ -2549,6 +2555,9 @@ pub unsafe trait Entry: 'static {
     /// Typed symbolic results returned while constructing a workflow.
     type WorkflowResults;
     const NAME: &'static str;
+    /// Element parameters binding contraction/matrix weights (`rank >= 2`,
+    /// read-only), resolved at check time from typed roles on the contract.
+    const MATRIX_WEIGHTS: &'static [&'static str];
     /// Fixed device bytes one prepared direct native entry holds: its
     /// scalar-result slots, none without scalar results.
     const NATIVE_SCALAR_RESULT_BYTES: u64;
@@ -3429,6 +3438,15 @@ impl<E: Entry> BoundEntry<E> {
             .iter()
             .find(|(bound, _)| *bound == name)
             .map(|(_, element)| *element)
+    }
+
+    /// The bound elements of this entry's contraction/matrix weight parameters,
+    /// resolved from typed contract roles rather than parameter naming.
+    pub fn matrix_weights(&self) -> impl Iterator<Item = Element> + '_ {
+        self.elements
+            .iter()
+            .filter(|(name, _)| E::MATRIX_WEIGHTS.contains(name))
+            .map(|&(_, element)| element)
     }
 
     /// The default specialization at `statics` as `device` offers this entry.

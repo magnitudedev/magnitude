@@ -1268,7 +1268,11 @@ mod tests {
         let _placement = crate::test_support::process_placement();
         let standard = ResolvedNumericalProfile::standard().requirement_of(Some(DType::BF16));
         assert!(general_up_only_bank(&metal(), Some(&standard)));
-        let exact = seismic::NumericalRequirement::RoundingSteps { alpha: 0.01, activation: Some(DType::BF16) };
+        let exact = seismic::NumericalRequirement::FidelityMargin {
+            margin_bits: 12.0,
+            activation: Some(DType::BF16),
+            weight_noise: None,
+        };
         assert!(!general_up_only_bank(&metal(), Some(&exact)));
     }
 

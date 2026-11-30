@@ -271,7 +271,16 @@ impl<'a> QualificationView<'a> {
             let admission = match qualified.entry((banked, binding, rows)) {
                 std::collections::hash_map::Entry::Occupied(admission) => admission.get().clone(),
                 std::collections::hash_map::Entry::Vacant(vacant) => {
-                    let requirement = self.profile.site_requirement(bank.site.as_ref().and_then(|site| site.form.activation.dtype()));
+                    let weights = binding
+                        .record
+                        .gate
+                        .map(|t| t.resident)
+                        .into_iter()
+                        .chain([binding.record.up.resident, binding.record.down.resident]);
+                    let requirement = self.profile.site_requirement(
+                        bank.site.as_ref().and_then(|site| site.form.activation.dtype()),
+                        weights,
+                    );
                     let admission = super::bank::qualify_bank(charges, banked, binding, bank, feed_forward, rows, requirement.as_ref(), self.cache)?;
                     vacant.insert(admission).clone()
                 }

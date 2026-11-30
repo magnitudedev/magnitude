@@ -578,6 +578,136 @@ pub struct RepresentationInfo {
     pub operands: OperandRecipe,
 }
 
+/// Relative RMS rounding noise of a floating-point format with `mantissa_bits`
+/// mantissa bits over a standard normal distribution:
+/// `sqrt(E[w(X)^2 / 12] / E[X^2]) = 0.21252 * 2^(-mantissa_bits)`.
+/// Matches `RoundingCells` (`sqrt(step_power / reference_power)`) on Gaussian
+/// inputs: BF16 (m=7) ≈ 0.1660%, F16 (m=10) ≈ 0.02075%, F32 (m=23) ≈ 2.53e-8,
+/// E4M3 (m=3) ≈ 2.656%, E2M1 (m=1) ≈ 10.63%.
+const FLOAT_GAUSSIAN_CELL_RMS: f64 = 0.21252;
+
+fn float_relative_rounding_noise(mantissa_bits: u32) -> f64 {
+    FLOAT_GAUSSIAN_CELL_RMS * 2f64.powi(-(mantissa_bits as i32))
+}
+
+fn dense_relative_rounding_noise(dtype: DType) -> Option<f64> {
+    let mantissa_bits = match dtype {
+        DType::F32 => 23,
+        DType::F16 => 10,
+        DType::BF16 => 7,
+        DType::I32 | DType::U32 | DType::U64 | DType::Bool => return None,
+    };
+    Some(float_relative_rounding_noise(mantissa_bits))
+}
+
+/// Closed-form relative RMS quantization noise of a sorted unique codebook
+/// `codes` quantized in groups of `group` values (`has_bias`: affine minimum
+/// plane present, so codes are centered around their midpoint).
+fn codebook_relative_rounding_noise(codes: &[f64], group: u32, has_bias: bool) -> Option<f64> {
+    let n = codes.len();
+    if n < 2 {
+        return None;
+    }
+    let mu = if has_bias {
+        0.5 * (codes[0] + codes[n - 1])
+    } else {
+        0.0
+    };
+    let scale = if n <= 3 {
+        // Binary / ternary quantizers match signal RMS rather than block amax.
+        let mean_sq = codes.iter().map(|&c| (c - mu) * (c - mu)).sum::<f64>() / n as f64;
+        if mean_sq == 0.0 {
+            return None;
+        }
+        mean_sq.sqrt().recip()
+    } else {
+        let c_half = codes
+            .iter()
+            .map(|&c| (c - mu).abs())
+            .fold(0.0f64, f64::max);
+        if c_half == 0.0 {
+            return None;
+        }
+        let eff_group = if has_bias {
+            (group / 2).max(2)
+        } else {
+            group.max(2)
+        };
+        let expected_max = (2.0 * (eff_group as f64 * 0.55 + 1.0).ln()).sqrt();
+        expected_max / c_half
+    };
+    let mut num = 0.0f64;
+    let mut den = 0.0f64;
+    for i in 0..n {
+        let width = if i == 0 {
+            codes[1] - codes[0]
+        } else if i + 1 == n {
+            codes[n - 1] - codes[n - 2]
+        } else {
+            0.5 * (codes[i + 1] - codes[i - 1])
+        };
+        let x = (codes[i] - mu) * scale;
+        let ws = width * scale;
+        let cell_var = ws * ws / 12.0;
+        let weight = (-0.5 * x * x).exp() * ws;
+        num += weight * cell_var;
+        den += weight * (x * x + cell_var);
+    }
+    (den > 0.0).then(|| (num / den).sqrt())
+}
+
+impl RepresentationInfo {
+    /// Closed-form relative RMS rounding noise of this representation's stored
+    /// values (`b_weight_rel`), derived purely from its structural coding
+    /// geometry (floating mantissa bits or representable value codebook).
+    /// `None` for non-floating discrete storage (integers, Booleans) and
+    /// external packet sources.
+    pub fn relative_rounding_noise(&self) -> Option<f64> {
+        let packet = match &self.kind {
+            RepresentationKind::Dense(dtype) => return dense_relative_rounding_noise(*dtype),
+            RepresentationKind::Packed(packet) => packet,
+            RepresentationKind::PackedRows(rows) => &rows.packet,
+            RepresentationKind::External(_) => return None,
+        };
+        let words = packet.planes.first()?;
+        let has_bias = packet
+            .planes
+            .iter()
+            .any(|plane| matches!(plane.name, "bias" | "bias_factor"));
+        // The quantization group is the scale/coefficient plane's group when
+        // present (e.g. 32 for q4k's 256-value superblock), else the packet's.
+        let group = packet
+            .planes
+            .get(1)
+            .map_or(packet.group, |scale| scale.group);
+        match &words.encoding {
+            PlaneEncoding::Dense(dtype) => dense_relative_rounding_noise(*dtype),
+            PlaneEncoding::FloatCode { format } => match format.fields() {
+                FloatCodeFields::Minifloat(mf) => {
+                    Some(float_relative_rounding_noise(mf.mantissa_bits))
+                }
+                FloatCodeFields::Exponent => None,
+            },
+            PlaneEncoding::Packed {
+                bits,
+                interpretation,
+            } => {
+                let codes: Vec<f64> = interpretation
+                    .codes(*bits)
+                    .into_iter()
+                    .map(f64::from)
+                    .collect();
+                codebook_relative_rounding_noise(&codes, group, has_bias)
+            }
+            PlaneEncoding::Grid(grid) => {
+                let codes: Vec<f64> = grid.codes().into_iter().map(f64::from).collect();
+                codebook_relative_rounding_noise(&codes, group, has_bias)
+            }
+            PlaneEncoding::SignedLocal { .. } => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RepresentationAccess {
     ReadWrite,
@@ -4839,6 +4969,53 @@ pub(crate) mod internals {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relative_rounding_noise_covers_every_resident_representation() {
+        let noise = |name: &str| {
+            let id = super::representation(name).unwrap_or_else(|| panic!("unknown repr {name}"));
+            super::representation_info(id).relative_rounding_noise()
+        };
+        // Every dense floating and packed/row representation has a finite positive
+        // relative rounding noise; integer/bool dense and external sources have none.
+        for info in super::representations() {
+            let b = info.relative_rounding_noise();
+            match &info.kind {
+                super::RepresentationKind::Dense(dtype) if dtype.is_float() => {
+                    let v = b.unwrap_or_else(|| panic!("{} missing noise", info.name));
+                    assert!(v > 0.0 && v.is_finite(), "{} invalid noise {v}", info.name);
+                }
+                super::RepresentationKind::Packed(_) | super::RepresentationKind::PackedRows(_) => {
+                    let v = b.unwrap_or_else(|| panic!("{} missing noise", info.name));
+                    assert!(v > 0.0 && v < 1.0 && v.is_finite(), "{} invalid noise {v}", info.name);
+                }
+                super::RepresentationKind::Dense(_) | super::RepresentationKind::External(_) => {
+                    assert_eq!(b, None, "{} should have no rounding noise", info.name);
+                }
+            }
+        }
+        // Monotonic ordering across precision tiers.
+        let ordered = [
+            "f32", "f16", "bf16", "q8g32s", "q6k", "mxfp8g32", "q5k", "q4k", "nvfp4g16", "q3k",
+            "q2k", "q2g256", "q1g128",
+        ];
+        let values: Vec<f64> = ordered.iter().map(|&n| noise(n).unwrap()).collect();
+        for pair in ordered.windows(2).zip(values.windows(2)) {
+            assert!(
+                pair.1[0] < pair.1[1],
+                "expected {} ({:.6}) < {} ({:.6})",
+                pair.0[0],
+                pair.1[0],
+                pair.0[1],
+                pair.1[1]
+            );
+        }
+        // Layout independence: packet and row layouts have identical noise.
+        for repr in ["q4k", "q8g32s", "nvfp4g16", "nvfp4g16a4", "mxfp8g32", "iq3s", "q2k", "q2g256"] {
+            assert_eq!(noise(repr), noise(&format!("{repr}@mma16")));
+            assert_eq!(noise(repr), noise(&format!("{repr}@rows32")));
+        }
+    }
+
     #[test]
     fn units_take_their_bytes_by_the_order_their_strides_accumulate() {
         // A zero extent met before an overflow (from the last axis) leaves

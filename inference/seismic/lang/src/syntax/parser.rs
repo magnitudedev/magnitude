@@ -833,6 +833,7 @@ impl Parser {
             projected_rows: None,
             projected_segments: None,
             projected_ordered: Vec::new(),
+            projected_weights: Vec::new(),
             formation: None,
             launches,
             repeat,

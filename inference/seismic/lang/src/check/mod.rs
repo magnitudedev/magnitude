@@ -1112,6 +1112,7 @@ pub(crate) fn check_closed<E>(
         entries.push(entry_info(id, stable, content, contract));
         entry_families.push(family_ordinal);
     }
+    populate_matrix_weights(&mut entries, &entry_families, &families, &definitions, &parsed);
     let mut native_implementations = Vec::new();
     let mut native_sources = crate::checked::NativeSources::new();
     let mut native_diagnostics = Vec::new();
@@ -3131,6 +3132,612 @@ fn entry_info(
         parameters,
         results,
         element_domain: definition.element_domain.clone(),
+        matrix_weights: Vec::new(),
+    }
+}
+
+/// Populate `EntryInfo::matrix_weights` from typed contraction roles
+/// (`operands(...)`, `linear`/callee propagation, contraction `fma`), `project`
+/// weight declarations, and `rank >= 2` read-only tensor parameter invariants.
+fn populate_matrix_weights(
+    entries: &mut [crate::checked::EntryInfo],
+    entry_families: &[usize],
+    families: &[ir::Family],
+    definitions: &[ir::Definition],
+    parsed: &[(usize, crate::syntax::ast::File)],
+) {
+    use crate::checked::{ElementSummary, ElementTerm, ParameterSummaryKind, TensorAccess};
+    use crate::intrinsics::{MathOp, PrimitiveId};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+    const MAX_EXACT_STATES: usize = 64;
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct MayOrigin {
+        origins: BTreeSet<String>,
+        may_be_absent: bool,
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    enum OriginStates {
+        Exact(BTreeSet<BTreeMap<ir::LocalId, String>>),
+        May(HashMap<ir::LocalId, MayOrigin>),
+    }
+
+    fn read_only_matrix_param_root(expr: &ir::Expr) -> Option<ir::LocalId> {
+        let mut cursor = expr;
+        loop {
+            match &cursor.kind {
+                ir::ExprKind::Local(local) => return Some(*local),
+                ir::ExprKind::Primitive {
+                    id:
+                        PrimitiveId::Cast(_)
+                        | PrimitiveId::Bitcast(_)
+                        | PrimitiveId::Copy
+                        | PrimitiveId::ElementRead { .. }
+                        | PrimitiveId::SliceView { .. }
+                        | PrimitiveId::Transpose
+                        | PrimitiveId::Reshape,
+                    operands,
+                    ..
+                } if !operands.is_empty() => {
+                    cursor = &operands[0];
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    impl OriginStates {
+        fn into_may(self) -> HashMap<ir::LocalId, MayOrigin> {
+            match self {
+                Self::Exact(envs) => {
+                    let mut may: HashMap<ir::LocalId, BTreeSet<String>> = HashMap::new();
+                    let mut counts: HashMap<ir::LocalId, usize> = HashMap::new();
+                    let total = envs.len();
+                    for env in envs {
+                        for (local, name) in env {
+                            *counts.entry(local).or_insert(0) += 1;
+                            may.entry(local).or_default().insert(name);
+                        }
+                    }
+                    may.into_iter()
+                        .map(|(local, origins)| {
+                            let may_be_absent = counts[&local] < total;
+                            (local, MayOrigin { origins, may_be_absent })
+                        })
+                        .collect()
+                }
+                Self::May(may) => may,
+            }
+        }
+
+        fn join(&mut self, other: Self) {
+            let current = std::mem::replace(self, Self::May(HashMap::new()));
+            *self = match (current, other) {
+                (Self::Exact(mut left), Self::Exact(right)) => {
+                    left.extend(right);
+                    if left.len() <= MAX_EXACT_STATES {
+                        Self::Exact(left)
+                    } else {
+                        Self::May(Self::Exact(left).into_may())
+                    }
+                }
+                (left, right) => {
+                    let mut may = left.into_may();
+                    let right_may = right.into_may();
+                    for (local, entry) in &mut may {
+                        if !right_may.contains_key(local) {
+                            entry.may_be_absent = true;
+                        }
+                    }
+                    for (local, r) in right_may {
+                        match may.get_mut(&local) {
+                            Some(l) => {
+                                l.origins.extend(r.origins);
+                                l.may_be_absent |= r.may_be_absent;
+                            }
+                            None => {
+                                may.insert(
+                                    local,
+                                    MayOrigin {
+                                        origins: r.origins,
+                                        may_be_absent: true,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    Self::May(may)
+                }
+            };
+        }
+
+        fn assign_expr(&mut self, local: ir::LocalId, expr: &ir::Expr) {
+            let root = read_only_matrix_param_root(expr);
+            match self {
+                Self::Exact(envs) => {
+                    let existing = std::mem::take(envs);
+                    for mut env in existing {
+                        match root.and_then(|r| env.get(&r).cloned()) {
+                            Some(name) => {
+                                env.insert(local, name);
+                            }
+                            None => {
+                                env.remove(&local);
+                            }
+                        }
+                        envs.insert(env);
+                    }
+                }
+                Self::May(may) => match root.and_then(|r| may.get(&r)).cloned() {
+                    Some(src) if !src.origins.is_empty() => {
+                        may.insert(local, src);
+                    }
+                    _ => {
+                        may.remove(&local);
+                    }
+                },
+            }
+        }
+
+        fn remove_local(&mut self, local: ir::LocalId) {
+            match self {
+                Self::Exact(envs) => {
+                    let existing = std::mem::take(envs);
+                    for mut env in existing {
+                        env.remove(&local);
+                        envs.insert(env);
+                    }
+                }
+                Self::May(may) => {
+                    may.remove(&local);
+                }
+            }
+        }
+
+        fn clear_pattern(&mut self, pattern: &ir::Pattern) {
+            match pattern {
+                ir::Pattern::Local(local) => self.remove_local(*local),
+                ir::Pattern::Tuple(parts) => {
+                    for part in parts {
+                        self.clear_pattern(part);
+                    }
+                }
+            }
+        }
+
+        fn record_fma(&self, lhs: &ir::Expr, rhs: &ir::Expr, out: &mut BTreeSet<String>) {
+            let lhs_root = read_only_matrix_param_root(lhs);
+            let rhs_root = read_only_matrix_param_root(rhs);
+            match self {
+                Self::Exact(envs) => {
+                    for env in envs {
+                        let left = lhs_root.and_then(|r| env.get(&r));
+                        let right = rhs_root.and_then(|r| env.get(&r));
+                        match (left, right) {
+                            (Some(name), None) | (None, Some(name)) => {
+                                out.insert(name.clone());
+                            }
+                            (Some(_), Some(_)) | (None, None) => {}
+                        }
+                    }
+                }
+                Self::May(may) => {
+                    let lookup = |root: Option<ir::LocalId>| {
+                        root.and_then(|r| may.get(&r))
+                            .map_or((None, true), |m| (Some(&m.origins), m.may_be_absent))
+                    };
+                    let (left_origins, left_absent) = lookup(lhs_root);
+                    let (right_origins, right_absent) = lookup(rhs_root);
+                    if right_absent {
+                        if let Some(origins) = left_origins {
+                            out.extend(origins.iter().cloned());
+                        }
+                    }
+                    if left_absent {
+                        if let Some(origins) = right_origins {
+                            out.extend(origins.iter().cloned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn param_origins(def: &ir::Definition) -> OriginStates {
+        let mut origins = BTreeMap::new();
+        for param in &def.params {
+            if matches!(
+                param.ownership,
+                ir::Ownership::Exclusive | ir::Ownership::Host { write: true }
+            ) {
+                continue;
+            }
+            let ValueType::Tensor(tensor) = &param.ty else {
+                continue;
+            };
+            if tensor.rank() < 2 {
+                continue;
+            }
+            let Elem::Param(name) = &tensor.elem else {
+                continue;
+            };
+            let Some(uses) = def
+                .element_domain
+                .parameters()
+                .iter()
+                .find(|p| p.name == *name)
+                .map(|p| p.uses)
+            else {
+                continue;
+            };
+            if !uses.stored && !uses.float_stored && !uses.record_stored && !uses.partial_copy {
+                origins.insert(param.local, name.clone());
+            }
+        }
+        OriginStates::Exact(BTreeSet::from([origins]))
+    }
+
+    fn walk_expr(
+        expr: &ir::Expr,
+        origins: &OriginStates,
+        families: &[ir::Family],
+        definitions: &[ir::Definition],
+        memo: &mut [Option<BTreeSet<String>>],
+        out: &mut BTreeSet<String>,
+    ) {
+        match &expr.kind {
+            ir::ExprKind::Literal(_) | ir::ExprKind::Dimension(_) | ir::ExprKind::Local(_) => {}
+            ir::ExprKind::Primitive { id, operands, .. } => {
+                match id {
+                    PrimitiveId::Operands => {
+                        if let Some(first) = operands.first() {
+                            if let ValueType::Tensor(tensor) = &first.ty {
+                                if let Elem::Param(name) = &tensor.elem {
+                                    out.insert(name.clone());
+                                }
+                            }
+                        }
+                    }
+                    PrimitiveId::Math(MathOp::Fma) if operands.len() >= 2 => {
+                        origins.record_fma(&operands[0], &operands[1], out);
+                    }
+                    _ => {}
+                }
+                for operand in operands {
+                    walk_expr(operand, origins, families, definitions, memo, out);
+                }
+            }
+            ir::ExprKind::Atomic { indices, value, .. } => {
+                for index in indices {
+                    walk_index(index, origins, families, definitions, memo, out);
+                }
+                walk_expr(value, origins, families, definitions, memo, out);
+            }
+            ir::ExprKind::PlaneView { base, .. } | ir::ExprKind::IndexPosition(base) => {
+                walk_expr(base, origins, families, definitions, memo, out);
+            }
+            ir::ExprKind::Intrinsic { args, .. } => {
+                for arg in args {
+                    walk_expr(arg, origins, families, definitions, memo, out);
+                }
+            }
+            ir::ExprKind::Call { call, args } => {
+                let callee = families[call.family.index()].contract;
+                let callee_weights = contraction_weights(callee, families, definitions, memo);
+                if let Some(contract_call) = call.candidates.first() {
+                    for (callee_elem, caller_elem) in &contract_call.elem_args {
+                        if callee_weights.contains(callee_elem) {
+                            if let Elem::Param(name) = caller_elem {
+                                out.insert(name.clone());
+                            }
+                        }
+                    }
+                }
+                for (_, seed) in &call.seeds {
+                    walk_expr(seed, origins, families, definitions, memo, out);
+                }
+                for arg in args {
+                    walk_expr(arg, origins, families, definitions, memo, out);
+                }
+            }
+        }
+    }
+
+    fn walk_index(
+        index: &ir::Index,
+        origins: &OriginStates,
+        families: &[ir::Family],
+        definitions: &[ir::Definition],
+        memo: &mut [Option<BTreeSet<String>>],
+        out: &mut BTreeSet<String>,
+    ) {
+        match index {
+            ir::Index::Point { value, .. } => {
+                walk_expr(value, origins, families, definitions, memo, out);
+            }
+            ir::Index::Range { start, end, .. } => {
+                if let Some(start) = start {
+                    walk_expr(start, origins, families, definitions, memo, out);
+                }
+                if let Some(end) = end {
+                    walk_expr(end, origins, families, definitions, memo, out);
+                }
+            }
+            ir::Index::Full => {}
+        }
+    }
+
+    fn walk_place(
+        place: &ir::Place,
+        origins: &OriginStates,
+        families: &[ir::Family],
+        definitions: &[ir::Definition],
+        memo: &mut [Option<BTreeSet<String>>],
+        out: &mut BTreeSet<String>,
+    ) {
+        match place {
+            ir::Place::Local(_) => {}
+            ir::Place::Element { indices, .. } => {
+                for index in indices {
+                    walk_index(index, origins, families, definitions, memo, out);
+                }
+            }
+            ir::Place::Tuple(places) => {
+                for place in places {
+                    walk_place(place, origins, families, definitions, memo, out);
+                }
+            }
+        }
+    }
+
+    fn walk_block(
+        block: &ir::Block,
+        origins: &mut OriginStates,
+        families: &[ir::Family],
+        definitions: &[ir::Definition],
+        memo: &mut [Option<BTreeSet<String>>],
+        out: &mut BTreeSet<String>,
+    ) {
+        for stmt in &block.statements {
+            match stmt {
+                ir::Stmt::Let { pattern, value, .. } => {
+                    walk_expr(value, origins, families, definitions, memo, out);
+                    match pattern {
+                        ir::Pattern::Local(local) => origins.assign_expr(*local, value),
+                        ir::Pattern::Tuple(_) => origins.clear_pattern(pattern),
+                    }
+                }
+                ir::Stmt::Evaluate(value) => {
+                    walk_expr(value, origins, families, definitions, memo, out);
+                }
+                ir::Stmt::Assign { place, value, .. } => {
+                    walk_place(place, origins, families, definitions, memo, out);
+                    walk_expr(value, origins, families, definitions, memo, out);
+                    if let ir::Place::Local(lp) = place {
+                        if lp.path.is_empty() {
+                            origins.assign_expr(lp.local, value);
+                        } else {
+                            origins.remove_local(lp.local);
+                        }
+                    }
+                }
+                ir::Stmt::Loop { start, end, body, .. } => {
+                    walk_expr(start, origins, families, definitions, memo, out);
+                    walk_expr(end, origins, families, definitions, memo, out);
+                    let mut loop_origins = origins.clone();
+                    loop {
+                        let mut next_origins = loop_origins.clone();
+                        let mut pass_out = BTreeSet::new();
+                        walk_block(
+                            body,
+                            &mut next_origins,
+                            families,
+                            definitions,
+                            memo,
+                            &mut pass_out,
+                        );
+                        let mut joined = loop_origins.clone();
+                        joined.join(next_origins);
+                        if joined == loop_origins {
+                            out.extend(pass_out);
+                            break;
+                        }
+                        loop_origins = joined;
+                    }
+                    *origins = loop_origins;
+                }
+                ir::Stmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    walk_expr(condition, origins, families, definitions, memo, out);
+                    let mut then_origins = origins.clone();
+                    let mut else_origins = origins.clone();
+                    walk_block(then_body, &mut then_origins, families, definitions, memo, out);
+                    walk_block(else_body, &mut else_origins, families, definitions, memo, out);
+                    then_origins.join(else_origins);
+                    *origins = then_origins;
+                }
+            }
+        }
+    }
+
+    fn contraction_weights(
+        def_id: crate::ids::FunctionId,
+        families: &[ir::Family],
+        definitions: &[ir::Definition],
+        memo: &mut [Option<BTreeSet<String>>],
+    ) -> BTreeSet<String> {
+        if let Some(cached) = &memo[def_id.index()] {
+            return cached.clone();
+        }
+        let def = &definitions[def_id.index()];
+        let mut out = BTreeSet::new();
+        for predicate in def.element_domain.predicates() {
+            for term in [&predicate.left, &predicate.right] {
+                if let ElementTerm::Operands(name) = term {
+                    out.insert(name.clone());
+                }
+            }
+        }
+        let mut origins = param_origins(def);
+        walk_block(&def.body.root, &mut origins, families, definitions, memo, &mut out);
+        for result in &def.body.result {
+            walk_expr(result, &origins, families, definitions, memo, &mut out);
+        }
+        memo[def_id.index()] = Some(out.clone());
+        out
+    }
+
+    let mut memo = vec![None; definitions.len()];
+    for (entry, &family_ordinal) in entries.iter_mut().zip(entry_families) {
+        let contract_id = families[family_ordinal].contract;
+        let mut roles = contraction_weights(contract_id, families, definitions, &mut memo);
+        for (_, parsed_file) in parsed {
+            for declaration in &parsed_file.decls {
+                if let crate::syntax::ast::Decl::Native(native) = declaration {
+                    if native.function.name == entry.name {
+                        roles.extend(native.projected_weights.iter().cloned());
+                    }
+                }
+            }
+        }
+        entry.matrix_weights = entry
+            .element_parameters
+            .iter()
+            .filter(|elem| {
+                if !roles.contains(*elem) {
+                    return false;
+                }
+                let has_read_only_matrix_param = entry.parameters.iter().any(|param| {
+                    matches!(
+                        &param.kind,
+                        ParameterSummaryKind::Tensor {
+                            access,
+                            rank,
+                            element: ElementSummary::Parameter(bound),
+                        } if bound == *elem
+                            && *rank >= 2
+                            && !matches!(
+                                access,
+                                TensorAccess::Mutable | TensorAccess::Host { write: true }
+                            )
+                    )
+                });
+                let read_only_uses = entry
+                    .element_domain
+                    .parameters()
+                    .iter()
+                    .find(|param| param.name == **elem)
+                    .is_some_and(|param| {
+                        !param.uses.stored
+                            && !param.uses.float_stored
+                            && !param.uses.record_stored
+                            && !param.uses.partial_copy
+                    });
+                has_read_only_matrix_param && read_only_uses
+            })
+            .cloned()
+            .collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::checked::{SourceFile, SourceSet, check_source};
+
+    fn matrix_weights_for(source: &str, entry_name: &str) -> Vec<String> {
+        let module = check_source(SourceSet::new(vec![SourceFile {
+            path: "matrix_weights_let_test.seismic".into(),
+            text: source.into(),
+        }]))
+        .unwrap();
+        let id = module.entry_named(entry_name).unwrap();
+        module
+            .entries()
+            .iter()
+            .find(|entry| entry.id == id)
+            .unwrap()
+            .matrix_weights
+            .clone()
+    }
+
+    #[test]
+    fn single_sided_fma_and_two_matrix_fma_are_invariant_to_let_binding() {
+        // (a) Single-sided FMA: `x` is concrete f32, `w` is a read-only matrix param `W`.
+        // Factoring `f32(w[o, k])` through a `let` must still resolve `W`.
+        let single_inline = "fn f[M, O, K](x: &tensor[M, K] f32, w: &tensor[O, K] W) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                acc = fma(x[m, k], f32(w[o, k]), acc)\n            out[m, o] = acc\n    return out\n";
+        let single_let = "fn f[M, O, K](x: &tensor[M, K] f32, w: &tensor[O, K] W) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                let s = f32(w[o, k])\n                acc = fma(x[m, k], s, acc)\n            out[m, o] = acc\n    return out\n";
+        assert_eq!(matrix_weights_for(single_inline, "f"), vec!["W"]);
+        assert_eq!(matrix_weights_for(single_let, "f"), vec!["W"]);
+
+        // (b) Two-matrix FMA with NO `operands`/`projected_weights`: factoring one read-only
+        // matrix operand into `let` must not cause the other read-only matrix to appear
+        // single-sided.
+        let dual_inline = "fn g[M, O, K](a: &tensor[M, K] A, b: &tensor[O, K] B) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                acc = fma(f32(a[m, k]), f32(b[o, k]), acc)\n            out[m, o] = acc\n    return out\n";
+        let dual_let = "fn g[M, O, K](a: &tensor[M, K] A, b: &tensor[O, K] B) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                let s = f32(a[m, k])\n                acc = fma(s, f32(b[o, k]), acc)\n            out[m, o] = acc\n    return out\n";
+        assert!(matrix_weights_for(dual_inline, "g").is_empty());
+        assert!(matrix_weights_for(dual_let, "g").is_empty());
+    }
+
+    #[test]
+    fn if_branch_origin_join_matches_branch_local_fma_for_may_origins() {
+        // (a) W vs U across branches: hoisted FMA after `if`/`else` must collect
+        // both `U` and `W`, matching placing `fma` inside each branch arm.
+        let wu_hoisted = "fn f[M, O, K](x: &tensor[M, K] f32, u: &tensor[O, K] U, w: &tensor[O, K] W, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                let mut s = f32(0.0)\n                if c:\n                    s = f32(w[o, k])\n                else:\n                    s = f32(u[o, k])\n                acc = fma(x[m, k], s, acc)\n            out[m, o] = acc\n    return out\n";
+        let wu_arms = "fn f[M, O, K](x: &tensor[M, K] f32, u: &tensor[O, K] U, w: &tensor[O, K] W, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                if c:\n                    acc = fma(x[m, k], f32(w[o, k]), acc)\n                else:\n                    acc = fma(x[m, k], f32(u[o, k]), acc)\n            out[m, o] = acc\n    return out\n";
+        assert_eq!(matrix_weights_for(wu_hoisted, "f"), vec!["U", "W"]);
+        assert_eq!(matrix_weights_for(wu_arms, "f"), vec!["U", "W"]);
+
+        // (b) W vs literal `0.0` (with `else` or without `else`): hoisted FMA
+        // resolves `["W"]`, matching branch-local FMA.
+        let w_lit_hoisted = "fn f[M, O, K](x: &tensor[M, K] f32, w: &tensor[O, K] W, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                let mut s = f32(0.0)\n                if c:\n                    s = f32(w[o, k])\n                else:\n                    s = f32(0.0)\n                acc = fma(x[m, k], s, acc)\n            out[m, o] = acc\n    return out\n";
+        let w_lit_arms = "fn f[M, O, K](x: &tensor[M, K] f32, w: &tensor[O, K] W, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                if c:\n                    acc = fma(x[m, k], f32(w[o, k]), acc)\n                else:\n                    acc = fma(x[m, k], f32(0.0), acc)\n            out[m, o] = acc\n    return out\n";
+        let w_no_else_hoisted = "fn f[M, O, K](x: &tensor[M, K] f32, w: &tensor[O, K] W, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                let mut s = f32(w[o, k])\n                if c:\n                    s = f32(0.0)\n                acc = fma(x[m, k], s, acc)\n            out[m, o] = acc\n    return out\n";
+        assert_eq!(matrix_weights_for(w_lit_hoisted, "f"), vec!["W"]);
+        assert_eq!(matrix_weights_for(w_lit_arms, "f"), vec!["W"]);
+        assert_eq!(matrix_weights_for(w_no_else_hoisted, "f"), vec!["W"]);
+
+        // (c) Two-matrix FMA with both sides carrying non-empty may-origins:
+        // neither is added, matching branch-local two-matrix FMA.
+        let dual_hoisted = "fn g[M, O, K](a: &tensor[M, K] A, a2: &tensor[M, K] A2, b: &tensor[O, K] B, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                let mut sa = f32(0.0)\n                if c:\n                    sa = f32(a[m, k])\n                else:\n                    sa = f32(a2[m, k])\n                acc = fma(sa, f32(b[o, k]), acc)\n            out[m, o] = acc\n    return out\n";
+        let dual_arms = "fn g[M, O, K](a: &tensor[M, K] A, a2: &tensor[M, K] A2, b: &tensor[O, K] B, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                if c:\n                    acc = fma(f32(a[m, k]), f32(b[o, k]), acc)\n                else:\n                    acc = fma(f32(a2[m, k]), f32(b[o, k]), acc)\n            out[m, o] = acc\n    return out\n";
+        assert!(matrix_weights_for(dual_hoisted, "g").is_empty());
+        assert!(matrix_weights_for(dual_arms, "g").is_empty());
+    }
+
+    #[test]
+    fn branch_correlated_pairs_and_loop_carried_origins_resolve_matrix_weights() {
+        // Branch-correlated pair: `(w, 1.0)` in `then` vs `(1.0, u)` in `else`.
+        // Hoisted FMA must resolve both `U` and `W`, matching branch-local FMA.
+        let correlated_hoisted = "fn f[M, O, K](u: &tensor[O, K] U, w: &tensor[O, K] W, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                let mut a = f32(0.0)\n                let mut b = f32(0.0)\n                if c:\n                    a = f32(w[o, k])\n                    b = f32(1.0)\n                else:\n                    a = f32(1.0)\n                    b = f32(u[o, k])\n                acc = fma(a, b, acc)\n            out[m, o] = acc\n    return out\n";
+        let correlated_arms = "fn f[M, O, K](u: &tensor[O, K] U, w: &tensor[O, K] W, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                if c:\n                    acc = fma(f32(w[o, k]), f32(1.0), acc)\n                else:\n                    acc = fma(f32(1.0), f32(u[o, k]), acc)\n            out[m, o] = acc\n    return out\n";
+        assert_eq!(matrix_weights_for(correlated_hoisted, "f"), vec!["U", "W"]);
+        assert_eq!(matrix_weights_for(correlated_arms, "f"), vec!["U", "W"]);
+
+        // Loop-carried origin: `s` is initialized before the loop, consumed in
+        // `fma(x, s, acc)` before being reassigned at the end of the loop body.
+        let loop_carried = "fn f[M, O, K](x: &tensor[M, K] f32, w: &tensor[O, K] W) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            let mut s = f32(0.0)\n            for k in 0..K:\n                acc = fma(x[m, k], s, acc)\n                s = f32(w[o, k])\n            out[m, o] = acc\n    return out\n";
+        assert_eq!(matrix_weights_for(loop_carried, "f"), vec!["W"]);
+
+        // Loop-carried two-matrix FMA: both operands carried identically across
+        // iterations must not misclassify either as single-sided.
+        let loop_carried_dual = "fn g[M, O, K](a: &tensor[M, K] A, b: &tensor[O, K] B) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            let mut sa = f32(0.0)\n            let mut sb = f32(0.0)\n            for k in 0..K:\n                acc = fma(sa, sb, acc)\n                sa = f32(a[m, k])\n                sb = f32(b[o, k])\n            out[m, o] = acc\n    return out\n";
+        assert!(matrix_weights_for(loop_carried_dual, "g").is_empty());
+
+        // Widening (> 64 states): 6 independent W/literal branches produce 64 envs,
+        // then a 7th correlated `(W, 1.0)` vs `(1.0, U)` branch widens to 128 -> `May`.
+        // Monotone `may_be_absent` ensures `fma(a, b, acc)` still resolves `["U", "W"]`,
+        // while two MUST-origin locals (`p1 = w`, `p2 = u`) still stay `[]`.
+        let widened_correlated = "fn f[M, O, K](u: &tensor[O, K] U, w: &tensor[O, K] W, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                let mut s0 = f32(0.0)\n                if c:\n                    s0 = f32(w[o, k])\n                let mut s1 = f32(0.0)\n                if c:\n                    s1 = f32(w[o, k])\n                let mut s2 = f32(0.0)\n                if c:\n                    s2 = f32(w[o, k])\n                let mut s3 = f32(0.0)\n                if c:\n                    s3 = f32(w[o, k])\n                let mut s4 = f32(0.0)\n                if c:\n                    s4 = f32(w[o, k])\n                let mut s5 = f32(0.0)\n                if c:\n                    s5 = f32(w[o, k])\n                let mut a = f32(0.0)\n                let mut b = f32(0.0)\n                if c:\n                    a = f32(w[o, k])\n                    b = f32(1.0)\n                else:\n                    a = f32(1.0)\n                    b = f32(u[o, k])\n                acc = fma(a, b, acc)\n                acc = fma(s0 + s1 + s2 + s3 + s4 + s5, f32(0.0), acc)\n            out[m, o] = acc\n    return out\n";
+        assert_eq!(matrix_weights_for(widened_correlated, "f"), vec!["U", "W"]);
+
+        let widened_must_dual = "fn g[M, O, K](a: &tensor[M, K] A, b: &tensor[O, K] B, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                let mut s0 = f32(0.0)\n                if c:\n                    s0 = f32(a[m, k])\n                let mut s1 = f32(0.0)\n                if c:\n                    s1 = f32(a[m, k])\n                let mut s2 = f32(0.0)\n                if c:\n                    s2 = f32(a[m, k])\n                let mut s3 = f32(0.0)\n                if c:\n                    s3 = f32(a[m, k])\n                let mut s4 = f32(0.0)\n                if c:\n                    s4 = f32(a[m, k])\n                let mut s5 = f32(0.0)\n                if c:\n                    s5 = f32(a[m, k])\n                let mut s6 = f32(0.0)\n                if c:\n                    s6 = f32(a[m, k])\n                let pa = f32(a[m, k])\n                let pb = f32(b[o, k])\n                acc = fma(pa, pb, acc)\n                acc = fma(s0 + s1 + s2 + s3 + s4 + s5 + s6, f32(0.0), acc)\n            out[m, o] = acc\n    return out\n";
+        assert!(matrix_weights_for(widened_must_dual, "g").is_empty());
     }
 }
 

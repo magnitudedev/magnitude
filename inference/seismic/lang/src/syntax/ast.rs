@@ -261,6 +261,9 @@ pub struct NativeDecl {
     /// Whether each segment of a `segmented` projection accumulates in the
     /// reference order (`ordered`), parallel to `projected_segments`.
     pub projected_ordered: Vec<bool>,
+    /// Element parameter names of weights named by a `project` declaration,
+    /// set by projection expansion.
+    pub projected_weights: Vec<String>,
     /// The CPU operator's formation of the operands the `project` line
     /// names, set by the expansion.
     pub formation: Option<NativeFormationDecl>,

@@ -2089,6 +2089,15 @@ mod internals {
             "    const NAME: &'static str = {:?};\n",
             entry.name
         ));
+        let matrix_weights = entry
+            .matrix_weights
+            .iter()
+            .map(|name| format!("{name:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            "    const MATRIX_WEIGHTS: &'static [&'static str] = &[{matrix_weights}];\n"
+        ));
         // Argument words travel by value; a prepared native implementation
         // owns only its scalar-result slots, none without scalar results.
         let scalar_words = entry

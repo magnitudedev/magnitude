@@ -8,26 +8,49 @@
 //! observed at, every subject keeps the default's representation and shape,
 //! every integer, Boolean and packed subject and every unwritten row is the
 //! default's bit for bit, every value not finite in either is the same
-//! bits, and every floating subject's error is within α rounding steps of
-//! its governing type: `sqrt(error_power / step_power) <= α`.
+//! bits, and every floating subject's relative RMS error `ε` satisfies the
+//! fidelity-margin rule:
+//!
+//! ```text
+//! N(ε) >= 0.5 * N(b_model) + margin_bits  <=>  ε <= 2^(-margin_bits) * sqrt(b_model)
+//! ```
+//!
+//! where `b_model = max(b_sto, BF16_ROUNDING_RMS)` and `b_sto` combines the
+//! unit's sharpest bound matrix weight noise (`weight_noise`) and activation
+//! rounding step power in quadrature.
 use super::comparison::{Difference, SubjectComparison, SubjectMeasurement};
 use super::search::LaunchKey;
 use super::tune::{Configuration, Exclusion, Outcome, TuningDisposition, TuningResult};
 use seismic_lang::types::DType;
 use serde::{Deserialize, Serialize};
 
+/// Single real-unit policy parameter: minimum fidelity margin (in bits)
+/// relative to half the model's storage-resolution fidelity (`0.5 * N(b_model)`).
+/// Equivalent to `ε <= 2^(-MARGIN_BITS) * sqrt(max(b_sto, BF16_ROUNDING_RMS))`.
+pub const MARGIN_BITS: f64 = 1.85;
+
+/// Fixed `DType::BF16` Gaussian relative RMS rounding noise (`0.21252 * 2^-7`).
+/// Floors `b_model` so finer storage (F16 activations/weights, F32 norms)
+/// preserves the same 1.130% floor while preventing F16 activations from
+/// collapsing the allowance for coarse weights or attention/norm operations.
+pub const BF16_ROUNDING_RMS: f64 = 1.660e-3;
+
 /// What a unit's candidates are held to against its native default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum NumericalRequirement {
     /// Every subject is the default's byte for byte.
     BitExact,
-    /// Every floating subject's error is within `alpha` rounding steps.
-    /// `activation` is the floating type the unit's activations are stored
-    /// as, when it binds one: subjects are measured against its step beside
-    /// their own.
-    RoundingSteps {
-        alpha: f64,
+    /// Every floating subject's relative RMS error `ε` must satisfy
+    /// `N(ε) >= 0.5 * N(b_model) + margin_bits` (`ε <= 2^(-margin_bits) * sqrt(b_model)`).
+    /// `activation` is the floating type the unit's activations are stored as,
+    /// when it binds one; `weight_noise` is the sharpest closed-form relative
+    /// RMS rounding noise among the unit's bound matrix weight representations,
+    /// or `None` for non-weight operations.
+    FidelityMargin {
+        margin_bits: f64,
         activation: Option<DType>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weight_noise: Option<f64>,
     },
 }
 
@@ -36,37 +59,42 @@ impl NumericalRequirement {
     pub fn activation(&self) -> Option<DType> {
         match self {
             Self::BitExact => None,
-            Self::RoundingSteps { activation, .. } => *activation,
+            Self::FidelityMargin { activation, .. } => *activation,
+        }
+    }
+
+    /// The bound matrix weight representation's relative RMS rounding noise,
+    /// when the unit binds one.
+    pub fn weight_noise(&self) -> Option<f64> {
+        match self {
+            Self::BitExact => None,
+            Self::FidelityMargin { weight_noise, .. } => *weight_noise,
+        }
+    }
+
+    /// The fidelity margin policy parameter in bits, when not bit-exact.
+    pub fn margin_bits(&self) -> Option<f64> {
+        match self {
+            Self::BitExact => None,
+            Self::FidelityMargin { margin_bits, .. } => Some(*margin_bits),
         }
     }
 }
 
-/// Which floating type's rounding step a subject's error is divided by.
+/// Which yardstick governs admission. Both ratios of every subject are
+/// measured and recorded whatever this is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoverningStep {
-    /// The unit's activation type where it binds one, else the subject's
-    /// own stored type. A subject stored wider than the activations (an
-    /// `f32` result or state beside `bf16` activations) is then held to the
-    /// precision the model's activations carry.
-    Activation,
-    /// The subject's own stored type, always. A subject stored wider than
-    /// the activations then admits only error at its own resolution.
-    Subject,
+    /// Single-parameter fidelity margin against combined storage resolution
+    /// (`b_model = max(b_sto, BF16_ROUNDING_RMS)`):
+    /// `ε <= 2^(-margin_bits) * sqrt(b_model)`. Uses only `reference_power`,
+    /// `step_power`, and `error_power` already recorded in `Difference`.
+    FidelityMargin,
 }
 
-/// The step that governs admission. Both ratios of every subject are
-/// measured and recorded whatever this is.
-pub const GOVERNING_STEP: GoverningStep = GoverningStep::Activation;
-
-impl GoverningStep {
-    fn of(self, stored: DType, activation: Option<DType>) -> DType {
-        match self {
-            Self::Activation => activation.unwrap_or(stored),
-            Self::Subject => stored,
-        }
-    }
-}
+/// The step that governs admission.
+pub const GOVERNING_STEP: GoverningStep = GoverningStep::FidelityMargin;
 
 /// One candidate's measurements at one point: every subject of every
 /// rotation. `key` is what determines them there ([`LaunchKey`]): candidates
@@ -87,8 +115,15 @@ pub enum Constraint {
     Exact { differing: u64 },
     /// `mismatches` values not finite in either that are not the same bits.
     NonFinite { mismatches: u64 },
-    /// An error of `ratio` rounding steps of `step`, beyond `alpha`.
-    Ratio { ratio: f64, alpha: f64, step: DType },
+    /// Relative RMS error `eps` exceeds the fidelity-margin allowance
+    /// `allowance = 2^(-margin_bits) * sqrt(b_model)`.
+    FidelityMargin {
+        eps: f64,
+        b_model: f64,
+        allowance: f64,
+        margin_bits: f64,
+        step: DType,
+    },
 }
 
 /// The first constraint a candidate violates.
@@ -115,9 +150,16 @@ impl std::fmt::Display for Violation {
             Constraint::NonFinite { mismatches } => {
                 write!(f, "{mismatches} non-finite values are not the default's bits")
             }
-            Constraint::Ratio { ratio, alpha, step } => write!(
+            Constraint::FidelityMargin {
+                eps,
+                b_model,
+                allowance,
+                margin_bits,
+                step,
+            } => write!(
                 f,
-                "error ratio {ratio} exceeds alpha {alpha} ({step} rounding steps)"
+                "relative RMS error {eps:.6} exceeds allowance {allowance:.6} \
+                 (b_model {b_model:.6}, margin {margin_bits} bits, step {step})"
             ),
         }
     }
@@ -133,29 +175,119 @@ impl Violation {
     }
 }
 
-/// The error of a differing floating subject in the rounding steps that
-/// govern its admission under `requirement`; none for a subject with no
-/// floating scale.
-pub fn governing_ratio(difference: &Difference, requirement: &NumericalRequirement) -> Option<f64> {
-    governing_ratio_under(difference, requirement.activation(), GOVERNING_STEP).map(|(ratio, _)| ratio)
+struct FidelityEvaluation {
+    step: DType,
+    eps: f64,
+    b_model: f64,
+    allowance: f64,
+    admitted: bool,
 }
 
-fn governing_ratio_under(
+fn evaluate_fidelity_margin(
     difference: &Difference,
+    margin_bits: f64,
     activation: Option<DType>,
-    governing: GoverningStep,
-) -> Option<(f64, DType)> {
-    let step = governing.of(difference.stored?, activation);
-    let ratio = difference
-        .ratio(step)
-        .expect("a floating subject is measured against its own and the activation type");
-    Some((ratio, step))
+    weight_noise: Option<f64>,
+) -> Option<FidelityEvaluation> {
+    let stored = difference.stored?;
+    let step = activation.unwrap_or(stored);
+    let act_power = difference
+        .step_power
+        .iter()
+        .find(|sp| sp.dtype == step)
+        .expect("a floating subject is measured against its own and the activation type")
+        .power;
+    let invalid = |eps, b_model, allowance| FidelityEvaluation {
+        step,
+        eps,
+        b_model,
+        allowance,
+        admitted: false,
+    };
+    if margin_bits.is_nan() {
+        return Some(invalid(f64::NAN, BF16_ROUNDING_RMS, 0.0));
+    }
+    let b_w = match weight_noise {
+        Some(b) if b.is_finite() && b >= 0.0 => b,
+        Some(_) => return Some(invalid(f64::NAN, BF16_ROUNDING_RMS, 0.0)),
+        None => 0.0,
+    };
+    if !difference.error_power.is_finite() || difference.error_power < 0.0 {
+        return Some(invalid(f64::NAN, BF16_ROUNDING_RMS, 0.0));
+    }
+    let storage_power = b_w * b_w * difference.reference_power + act_power;
+    let b_sto = if difference.reference_power.is_finite()
+        && difference.reference_power > 0.0
+        && storage_power.is_finite()
+        && storage_power > 0.0
+    {
+        Some((storage_power / difference.reference_power).sqrt())
+    } else {
+        None
+    };
+    if difference.error_power == 0.0 {
+        let b_model = b_sto.unwrap_or(b_w).max(BF16_ROUNDING_RMS);
+        let allowance = 2.0f64.powf(-margin_bits) * b_model.sqrt();
+        return Some(FidelityEvaluation {
+            step,
+            eps: 0.0,
+            b_model,
+            allowance,
+            admitted: true,
+        });
+    }
+    // Nonzero error requires positive reference power and a nonzero storage yardstick.
+    if !difference.reference_power.is_finite() || difference.reference_power <= 0.0 {
+        return Some(invalid(f64::INFINITY, BF16_ROUNDING_RMS, 0.0));
+    }
+    let eps = (difference.error_power / difference.reference_power).sqrt();
+    let Some(b_sto) = b_sto else {
+        return Some(invalid(eps, 0.0, 0.0));
+    };
+    let b_model = b_sto.max(BF16_ROUNDING_RMS);
+    let allowance = 2.0f64.powf(-margin_bits) * b_model.sqrt();
+    Some(FidelityEvaluation {
+        step,
+        eps,
+        b_model,
+        allowance,
+        admitted: eps <= allowance,
+    })
+}
+
+/// Normalized error ratio (`ε / allowance`, where `<= 1.0` is admitted) of a
+/// differing floating subject under `requirement`; none for a subject with no
+/// floating scale.
+pub fn governing_ratio(difference: &Difference, requirement: &NumericalRequirement) -> Option<f64> {
+    let _ = GOVERNING_STEP;
+    match requirement {
+        NumericalRequirement::BitExact => difference.ratio(difference.stored?),
+        NumericalRequirement::FidelityMargin {
+            margin_bits,
+            activation,
+            weight_noise,
+        } => {
+            let eval = evaluate_fidelity_margin(difference, *margin_bits, *activation, *weight_noise)?;
+            Some(if eval.eps == 0.0 && eval.admitted {
+                0.0
+            } else if !eval.admitted && (eval.allowance == 0.0 || !eval.eps.is_finite()) {
+                if eval.eps.is_nan() {
+                    f64::NAN
+                } else {
+                    f64::INFINITY
+                }
+            } else if eval.allowance == f64::INFINITY {
+                0.0
+            } else {
+                eval.eps / eval.allowance
+            })
+        }
+    }
 }
 
 fn violated(
     measurement: &SubjectMeasurement,
     requirement: &NumericalRequirement,
-    governing: GoverningStep,
 ) -> Option<Constraint> {
     let difference = match &measurement.comparison {
         SubjectComparison::Identical => return None,
@@ -176,12 +308,19 @@ fn violated(
         NumericalRequirement::BitExact => Some(Constraint::Exact {
             differing: difference.differing,
         }),
-        NumericalRequirement::RoundingSteps { alpha, activation } => {
-            let (ratio, step) = governing_ratio_under(difference, *activation, governing)?;
-            (!(ratio <= *alpha)).then_some(Constraint::Ratio {
-                ratio,
-                alpha: *alpha,
-                step,
+        NumericalRequirement::FidelityMargin {
+            margin_bits,
+            activation,
+            weight_noise,
+        } => {
+            let eval =
+                evaluate_fidelity_margin(difference, *margin_bits, *activation, *weight_noise)?;
+            (!eval.admitted).then_some(Constraint::FidelityMargin {
+                eps: eval.eps,
+                b_model: eval.b_model,
+                allowance: eval.allowance,
+                margin_bits: *margin_bits,
+                step: eval.step,
             })
         }
     }
@@ -193,17 +332,9 @@ pub fn admit(
     observation: &NumericalObservation,
     requirement: &NumericalRequirement,
 ) -> Result<(), Violation> {
-    admit_under(observation, requirement, GOVERNING_STEP)
-}
-
-fn admit_under(
-    observation: &NumericalObservation,
-    requirement: &NumericalRequirement,
-    governing: GoverningStep,
-) -> Result<(), Violation> {
     for (rotation, subjects) in observation.rotations.iter().enumerate() {
         for measurement in subjects {
-            if let Some(constraint) = violated(measurement, requirement, governing) {
+            if let Some(constraint) = violated(measurement, requirement) {
                 return Err(Violation {
                     point: observation.point.clone(),
                     rotation,
@@ -298,29 +429,47 @@ mod tests {
     use super::*;
     use crate::native::comparison::StepPower;
 
-    /// A floating subject stored as `stored` whose error is `own` steps of
-    /// its own type and `activation` steps of bf16.
-    fn floating(stored: DType, own: f64, activation: f64) -> SubjectMeasurement {
-        SubjectMeasurement {
+    fn noise(name: &str) -> f64 {
+        let id = seismic_lang::registry::representation(name)
+            .unwrap_or_else(|| panic!("unknown repr {name}"));
+        seismic_lang::registry::representation_info(id)
+            .relative_rounding_noise()
+            .unwrap_or_else(|| panic!("repr {name} has no rounding noise"))
+    }
+
+    /// A floating subject with `reference_power = 1.0`, candidate relative
+    /// RMS error `eps`, and activation rounding noise `b_act`.
+    fn measured(stored: DType, act: DType, b_act: f64, eps: f64) -> NumericalObservation {
+        let mut step_power = vec![StepPower {
+            dtype: act,
+            power: b_act * b_act,
+        }];
+        if stored != act {
+            let b_stored = match stored {
+                DType::F16 => noise("f16"),
+                DType::BF16 => noise("bf16"),
+                DType::F32 => noise("f32"),
+                _ => 0.0,
+            };
+            step_power.push(StepPower {
+                dtype: stored,
+                power: b_stored * b_stored,
+            });
+        }
+        observation(vec![SubjectMeasurement {
             subject: "r0".into(),
             comparison: SubjectComparison::Differs(Difference {
                 stored: Some(stored),
-                elements: 4,
-                differing: 4,
+                elements: 1024,
+                differing: 1024,
                 exact_mismatches: 0,
                 non_finite_mismatches: 0,
-                error_power: 1.,
-                reference_power: 4.,
-                maximum_absolute_error: 0.5,
-                step_power: std::iter::once((stored, own))
-                    .chain((stored != DType::BF16).then_some((DType::BF16, activation)))
-                    .map(|(dtype, ratio)| StepPower {
-                        dtype,
-                        power: 1. / (ratio * ratio),
-                    })
-                    .collect(),
+                error_power: eps * eps,
+                reference_power: 1.0,
+                maximum_absolute_error: eps,
+                step_power,
             }),
-        }
+        }])
     }
 
     fn observation(subjects: Vec<SubjectMeasurement>) -> NumericalObservation {
@@ -334,261 +483,150 @@ mod tests {
         }
     }
 
-    fn steps(alpha: f64) -> NumericalRequirement {
-        NumericalRequirement::RoundingSteps {
-            alpha,
+    fn margin(margin_bits: f64) -> NumericalRequirement {
+        NumericalRequirement::FidelityMargin {
+            margin_bits,
             activation: Some(DType::BF16),
+            weight_noise: None,
         }
     }
 
-    /// The verdict turns exactly at α, and its message states the subject,
-    /// the point, the ratio and α.
+    /// The verdict turns exactly at `ε = 2^(-margin_bits) * sqrt(b_model)`,
+    /// and its message states the subject, point, error, allowance, b_model,
+    /// and margin_bits.
     #[test]
-    fn a_ratio_just_under_alpha_is_admitted_and_just_over_is_not() {
-        let candidate = observation(vec![floating(DType::BF16, 4., 4.)]);
-        assert_eq!(admit(&candidate, &steps(4.)), Ok(()));
-        assert_eq!(admit(&candidate, &steps(4.000001)), Ok(()));
-        let violation = admit(&candidate, &steps(3.999999)).unwrap_err();
-        assert_eq!(
-            violation,
-            Violation {
-                point: "m512".into(),
-                rotation: 1,
-                subject: "r0".into(),
-                constraint: Constraint::Ratio {
-                    ratio: 4.,
-                    alpha: 3.999999,
-                    step: DType::BF16
-                },
-            }
-        );
-        assert_eq!(
-            violation.to_string(),
-            "subject r0 at point m512 rotation 1: error ratio 4 exceeds alpha 3.999999 (bf16 rounding steps)"
-        );
+    fn verdict_turns_at_exact_fidelity_margin_boundary() {
+        let b_bf16 = BF16_ROUNDING_RMS;
+        let allowance = 2.0f64.powf(-MARGIN_BITS) * b_bf16.sqrt();
+        let at_boundary = measured(DType::BF16, DType::BF16, b_bf16, allowance);
+        let just_under = measured(DType::BF16, DType::BF16, b_bf16, allowance * 0.999999);
+        let just_over = measured(DType::BF16, DType::BF16, b_bf16, allowance * 1.000001);
+
+        let req = margin(MARGIN_BITS);
+        assert_eq!(admit(&at_boundary, &req), Ok(()));
+        assert_eq!(admit(&just_under, &req), Ok(()));
+        let violation = admit(&just_over, &req).unwrap_err();
+        assert_eq!(violation.point, "m512");
+        assert_eq!(violation.rotation, 1);
+        assert_eq!(violation.subject, "r0");
+        assert!(matches!(
+            violation.constraint,
+            Constraint::FidelityMargin {
+                margin_bits,
+                step: DType::BF16,
+                ..
+            } if margin_bits == MARGIN_BITS
+        ));
+        let detail = violation.to_string();
+        assert!(detail.contains("subject r0 at point m512 rotation 1:"));
+        assert!(detail.contains("margin 1.85 bits"));
         assert!(matches!(
             violation.exclusion(),
             Exclusion::Validation { point, .. } if point == "m512"
         ));
-        // A ratio that is not a number is never within α.
-        let mut undefined = candidate;
+
+        // Equivalence between N(ε) >= 0.5*N(b_model) + M_bits and ε <= 2^(-M)*sqrt(b_model).
+        let n_eps = -allowance.log2();
+        let n_model = -b_bf16.log2();
+        assert!((n_eps - (0.5 * n_model + MARGIN_BITS)).abs() < 1e-12);
+
+        // NaN error is never admitted, even with arbitrarily loose margin_bits.
+        let mut undefined = at_boundary;
         if let SubjectComparison::Differs(difference) = &mut undefined.rotations[1][0].comparison {
             difference.error_power = f64::NAN;
         }
-        assert!(admit(&undefined, &steps(f64::MAX)).is_err());
+        assert!(admit(&undefined, &margin(-1000.0)).is_err());
     }
 
-    /// The governing choice decides only subjects stored wider than the
-    /// activation type: there the activation step admits what the
-    /// subject's own step does not.
+    /// Comprehensive matrix verifying EVERY cell of:
+    /// - Formats: F16, BF16, Q8_0, Q4_K, NVFP4, IQ3, Q3_K, Q2, TQ2_0, plus None (non-weight)
+    /// - Activations: A = BF16 and A = F16
+    /// - Techniques: ACC_F16, INT8, G2, FP8/e4m3, G3, s4/b1, and Bad (50%–85% error).
     #[test]
-    fn the_governing_step_changes_the_verdict_only_for_a_subject_wider_than_the_activations() {
-        let requirement = steps(8.);
-        let verdict = |subject: SubjectMeasurement, governing| {
-            admit_under(&observation(vec![subject]), &requirement, governing).is_ok()
-        };
-        // An f32 subject beside bf16 activations, a quarter of a bf16 step
-        // off: 16384 of its own steps.
-        let wider = || floating(DType::F32, 16384., 0.25);
-        assert!(verdict(wider(), GoverningStep::Activation));
-        assert!(!verdict(wider(), GoverningStep::Subject));
-        // A subject stored as the activation type: one step, either way.
-        for (ratio, admitted) in [(7., true), (9., false)] {
-            for governing in [GoverningStep::Activation, GoverningStep::Subject] {
-                assert_eq!(
-                    verdict(floating(DType::BF16, ratio, ratio), governing),
-                    admitted
-                );
-            }
-        }
-        // A unit that binds no activation type: the subject's own step.
-        let unbound = NumericalRequirement::RoundingSteps {
-            alpha: 8.,
-            activation: None,
-        };
-        let own = SubjectMeasurement {
-            subject: "r0".into(),
-            comparison: SubjectComparison::Differs(Difference {
-                stored: Some(DType::F32),
-                elements: 1,
-                differing: 1,
-                exact_mismatches: 0,
-                non_finite_mismatches: 0,
-                error_power: 4.,
-                reference_power: 1.,
-                maximum_absolute_error: 2.,
-                step_power: vec![StepPower {
-                    dtype: DType::F32,
-                    power: 1.,
-                }],
-            }),
-        };
-        assert_eq!(GOVERNING_STEP, GoverningStep::Activation);
-        assert_eq!(admit(&observation(vec![own.clone()]), &unbound), Ok(()));
-        let SubjectComparison::Differs(difference) = &own.comparison else {
-            unreachable!()
-        };
-        assert_eq!(governing_ratio(difference, &unbound), Some(2.));
-    }
+    fn fidelity_margin_admission_table_across_all_formats_activations_and_techniques() {
+        let b_bf16 = noise("bf16");
+        let b_f16 = noise("f16");
 
-    /// A record searched under α = 8 whose search served its default, then
-    /// `ROWS` 2 (two steps from the default), then `ROWS` 4 (five steps),
-    /// measured `ROWS` 8 (one step) without ever promoting it, and
-    /// rejected `ROWS` 16 at its first point (twelve steps).
-    fn searched() -> TuningResult {
-        use crate::native::tune::{
-            ConfigurationRecord, PointMeasurement, PointRecord, TuningMethod, TuningTime,
-        };
-        let configuration = |rows: u64| Configuration {
-            statics: Default::default(),
-            params: [("ROWS".to_owned(), rows)].into(),
-            launches: Vec::new(),
-        };
-        let mut observations = Vec::new();
-        let mut record = |rows: u64, ratios: &[f64], outcome: Outcome| ConfigurationRecord {
-            launches: Vec::new(),
-            formation: None,
-            configuration: configuration(rows),
-            artifact: Some(format!("artifact-{rows}")),
-            observations: ["m1", "m512"]
-                .iter()
-                .zip(ratios)
-                .map(|(point, ratio)| {
-                    observations.push(NumericalObservation {
-                        point: (*point).into(),
-                        key: LaunchKey {
-                            launches: vec![0],
-                            values: [("ROWS".to_owned(), rows)].into(),
-                        },
-                        rotations: vec![vec![floating(DType::BF16, *ratio, *ratio)]],
-                    });
-                    observations.len() - 1
-                })
-                .collect(),
-            outcome,
-        };
-        let timed = |confirmed: bool| {
-            let measured = vec![PointMeasurement {
-                point: "m1".into(),
-                key: LaunchKey {
-                    launches: vec![0],
-                    values: Default::default(),
-                },
-                median_seconds: 1e-3,
-                deviation_seconds: 0.,
-                samples: vec![1e-3],
-                repetitions: 1,
-                rotation_bytes: 0,
-            }];
-            Outcome::Measured {
-                confirmed: if confirmed { measured.clone() } else { Vec::new() },
-                points: measured,
-            }
-        };
-        let configurations = vec![
-            record(1, &[], timed(true)),
-            record(2, &[2., 2.], timed(true)),
-            record(4, &[5., 3.], timed(true)),
-            record(8, &[1.], timed(false)),
-            record(
-                16,
-                &[12.],
-                Outcome::Excluded(Exclusion::Validation {
-                    point: "m1".into(),
-                    detail: "beyond 8".into(),
-                }),
-            ),
+        // (label, repr_name_or_none)
+        let formats: &[(&str, Option<&str>)] = &[
+            ("None", None),
+            ("F16", Some("f16")),
+            ("BF16", Some("bf16")),
+            ("Q8_0", Some("q8g32s")),
+            ("Q4_K", Some("q4k")),
+            ("NVFP4", Some("nvfp4g16")),
+            ("IQ3", Some("iq3s")),
+            ("Q3_K", Some("q3k")),
+            ("Q2", Some("q2k")),
+            ("TQ2_0", Some("q2g256")),
         ];
-        TuningResult {
-            disposition: TuningDisposition::QualifiedCandidate,
-            tuning_identity: "device".into(),
-            entry: "dense".into(),
-            backend: "metal".into(),
-            points: ["m1", "m512"]
-                .map(|label| PointRecord {
-                    label: label.into(),
-                    weight: 1.,
-                    class: None,
-                })
-                .into(),
-            requirement: steps(8.),
-            observations,
-            served: [1, 2, 4].map(configuration).into(),
-            reselection: None,
-            implementation_identity: "implementation".into(),
-            parameters: Vec::new(),
-            configurations,
-            overall: configuration(4),
-            method: TuningMethod::Census,
-            time: TuningTime::default(),
-            coverage: None,
-            default_launches: Vec::new(),
-        }
-    }
 
-    /// A stored record is served under another α from its measurements
-    /// alone: the last choice its search served that the α admits. A
-    /// candidate the search measured or rejected without promoting it is
-    /// never served, whatever the α admits of it; the ones it rejected that
-    /// are now admissible are named.
-    #[test]
-    fn reselection_serves_the_last_promoted_choice_the_requirement_admits() {
-        let rows = |result: &TuningResult| result.overall.params["ROWS"];
-        let reselected = |alpha: f64| {
-            let mut result = searched();
-            reselect(&mut result, &steps(alpha));
-            result
-        };
-        // The α it was searched under: the record as it stands.
-        assert_eq!(reselected(8.), searched());
-        // Stricter than the last promotion's five steps: the one before.
-        let stricter = reselected(4.);
-        assert_eq!(rows(&stricter), 2);
-        assert_eq!(stricter.disposition, TuningDisposition::QualifiedCandidate);
-        assert_eq!(stricter.requirement, steps(4.));
-        assert_eq!(
-            stricter.reselection,
-            Some(Reselection {
-                searched: steps(8.),
-                unserved: Vec::new()
-            })
-        );
-        // `ROWS` 8 is within every α here and was timed, but its search
-        // never promoted it: stricter than both promotions, the default.
-        let strictest = reselected(1.5);
-        assert_eq!(rows(&strictest), 1);
-        assert_eq!(
-            strictest.disposition,
-            TuningDisposition::CanonicalFallback {
-                artifact: "artifact-1".into()
+        // Representative candidate relative RMS errors ε for each technique:
+        // - ACC_F16:  0.05% (FP16 accumulation)
+        // - INT8:     0.60% (per-row/group INT8 activation quantization)
+        // - G2:       1.00% (2-lane packed accumulator)
+        // - FP8/e4m3: 2.656% (E4M3 minifloat Gaussian RMS)
+        // - G3:       5.00% (3-lane packed accumulator)
+        // - s4/b1:    10.50% (INT4 / 1-bit activation multiplier)
+        // - Bad-50:   50.00% (output-destroying)
+        // - Bad-85:   85.00% (output-destroying)
+        let techniques: &[(&str, f64)] = &[
+            ("ACC_F16", 0.00050),
+            ("INT8", 0.00600),
+            ("G2", 0.01000),
+            ("FP8/e4m3", 0.02656),
+            ("G3", 0.05000),
+            ("s4/b1", 0.10500),
+            ("Bad-50", 0.50000),
+            ("Bad-85", 0.85000),
+        ];
+
+        // Expected admission matrix for (format, technique) under MARGIN_BITS = 1.85.
+        // BF16 floor ensures A=F16 and A=BF16 produce identical verdicts.
+        let expected = |fmt: &str, tech: &str| -> bool {
+            match tech {
+                "ACC_F16" | "INT8" | "G2" => true,
+                "FP8/e4m3" | "G3" => {
+                    matches!(fmt, "Q4_K" | "NVFP4" | "IQ3" | "Q3_K" | "Q2" | "TQ2_0")
+                }
+                "s4/b1" => matches!(fmt, "Q3_K" | "Q2" | "TQ2_0"),
+                "Bad-50" | "Bad-85" => false,
+                _ => unreachable!("unknown technique {tech}"),
             }
-        );
-        // Looser: the choice stands, and the candidate rejected at twelve
-        // steps is admissible now and left unserved.
-        let looser = reselected(16.);
-        assert_eq!(rows(&looser), 4);
-        let unserved = &looser.reselection.as_ref().unwrap().unserved;
-        assert_eq!(unserved.len(), 1);
-        assert_eq!(unserved[0].params["ROWS"], 16);
-        // Bit-exactness admits none of them.
-        let mut exact = searched();
-        reselect(&mut exact, &NumericalRequirement::BitExact);
-        assert_eq!(rows(&exact), 1);
-        // Nothing but the choice, its disposition and the requirement
-        // changes: every measurement and timing is the stored one.
-        let stored = searched();
-        for result in [&stricter, &strictest, &looser, &exact] {
-            assert_eq!(result.observations, stored.observations);
-            assert_eq!(result.configurations, stored.configurations);
-            assert_eq!(result.served, stored.served);
+        };
+
+        for (act, b_act) in [(DType::BF16, b_bf16), (DType::F16, b_f16)] {
+            for &(fmt, repr) in formats {
+                let weight_noise = repr.map(noise);
+                let req = NumericalRequirement::FidelityMargin {
+                    margin_bits: MARGIN_BITS,
+                    activation: Some(act),
+                    weight_noise,
+                };
+                for &(tech, eps) in techniques {
+                    let obs = measured(act, act, b_act, eps);
+                    let got = admit(&obs, &req).is_ok();
+                    let want = expected(fmt, tech);
+                    assert_eq!(
+                        got, want,
+                        "format={fmt} (w_noise={weight_noise:?}) A={act} tech={tech} (eps={eps:.5}): \
+                         got admitted={got}, expected {want}"
+                    );
+                }
+            }
         }
     }
 
-    /// The constraints outside the ratio hold under every α; bit-exactness
-    /// admits identical subjects alone.
+    /// Preserves all exact-match hard constraints (`Layout`, `Exact`,
+    /// `NonFinite`, zero yardstick, and invalid weight_noise) regardless of
+    /// `margin_bits`.
     #[test]
-    fn hard_constraints_hold_whatever_alpha_is() {
-        let loose = steps(f64::MAX);
+    fn hard_constraints_and_zero_yardstick_hold_under_any_margin() {
+        let loose = NumericalRequirement::FidelityMargin {
+            margin_bits: -1000.0,
+            activation: Some(DType::BF16),
+            weight_noise: None,
+        };
         let exact = |differing| Difference {
             stored: None,
             elements: 8,
@@ -622,21 +660,201 @@ mod tests {
             constraint(SubjectComparison::Differs(exact(3)), &loose),
             Some(Constraint::Exact { differing: 3 })
         );
-        let mut non_finite = floating(DType::BF16, 0.5, 0.5);
-        if let SubjectComparison::Differs(difference) = &mut non_finite.comparison {
+        let non_finite = measured(DType::BF16, DType::BF16, BF16_ROUNDING_RMS, 0.001);
+        let mut non_finite_obs = non_finite;
+        if let SubjectComparison::Differs(difference) = &mut non_finite_obs.rotations[1][0].comparison {
             difference.non_finite_mismatches = 2;
         }
         assert_eq!(
-            constraint(non_finite.comparison, &loose),
+            admit(&non_finite_obs, &loose).err().map(|v| v.constraint),
             Some(Constraint::NonFinite { mismatches: 2 })
         );
-        // Within α, yet not the default's bits.
+        // Zero yardstick (`step_power == 0` and no weight_noise) permits no nonzero error.
+        let zero_yardstick = measured(DType::BF16, DType::BF16, 0.0, 0.0001);
+        assert!(admit(&zero_yardstick, &loose).is_err());
         assert_eq!(
-            constraint(
-                floating(DType::BF16, 0.5, 0.5).comparison,
-                &NumericalRequirement::BitExact
+            governing_ratio(
+                match &zero_yardstick.rotations[1][0].comparison {
+                    SubjectComparison::Differs(d) => d,
+                    _ => unreachable!(),
+                },
+                &loose,
             ),
-            Some(Constraint::Exact { differing: 4 })
+            Some(f64::INFINITY)
         );
+        // Zero error even with zero yardstick is admitted (no difference).
+        let zero_error = measured(DType::BF16, DType::BF16, 0.0, 0.0);
+        assert_eq!(admit(&zero_error, &margin(MARGIN_BITS)), Ok(()));
+        // Zero reference power with nonzero error is rejected.
+        let mut zero_ref = measured(DType::BF16, DType::BF16, BF16_ROUNDING_RMS, 0.001);
+        if let SubjectComparison::Differs(difference) = &mut zero_ref.rotations[1][0].comparison {
+            difference.reference_power = 0.0;
+        }
+        assert!(admit(&zero_ref, &loose).is_err());
+        // Invalid (negative / NaN / Inf) weight_noise never admits nonzero error.
+        let obs = measured(DType::BF16, DType::BF16, BF16_ROUNDING_RMS, 0.001);
+        for bad in [-0.1, f64::NAN, f64::INFINITY] {
+            let bad_req = NumericalRequirement::FidelityMargin {
+                margin_bits: -1000.0,
+                activation: Some(DType::BF16),
+                weight_noise: Some(bad),
+            };
+            assert!(admit(&obs, &bad_req).is_err());
+        }
+        // Within margin, yet BitExact rejects nonzero difference.
+        assert_eq!(
+            admit(&obs, &NumericalRequirement::BitExact)
+                .err()
+                .map(|v| v.constraint),
+            Some(Constraint::Exact { differing: 1024 })
+        );
+    }
+
+    /// A record searched under `MARGIN_BITS` whose search served its default,
+    /// then `ROWS` 2 (ε = 0.5%), then `ROWS` 4 (ε = 1.0%), measured `ROWS` 8
+    /// (ε = 0.2%) without ever promoting it, and rejected `ROWS` 16 (ε = 3.0%).
+    fn searched() -> TuningResult {
+        use crate::native::tune::{
+            ConfigurationRecord, PointMeasurement, PointRecord, TuningMethod, TuningTime,
+        };
+        let configuration = |rows: u64| Configuration {
+            statics: Default::default(),
+            params: [("ROWS".to_owned(), rows)].into(),
+            launches: Vec::new(),
+        };
+        let mut observations = Vec::new();
+        let mut record = |rows: u64, errors: &[f64], outcome: Outcome| ConfigurationRecord {
+            launches: Vec::new(),
+            formation: None,
+            configuration: configuration(rows),
+            artifact: Some(format!("artifact-{rows}")),
+            observations: ["m1", "m512"]
+                .iter()
+                .zip(errors)
+                .map(|(point, &eps)| {
+                    let mut obs = measured(DType::BF16, DType::BF16, BF16_ROUNDING_RMS, eps);
+                    obs.point = (*point).into();
+                    obs.key = LaunchKey {
+                        launches: vec![0],
+                        values: [("ROWS".to_owned(), rows)].into(),
+                    };
+                    obs.rotations = vec![obs.rotations[1].clone()];
+                    observations.push(obs);
+                    observations.len() - 1
+                })
+                .collect(),
+            outcome,
+        };
+        let timed = |confirmed: bool| {
+            let measured = vec![PointMeasurement {
+                point: "m1".into(),
+                key: LaunchKey {
+                    launches: vec![0],
+                    values: Default::default(),
+                },
+                median_seconds: 1e-3,
+                deviation_seconds: 0.,
+                samples: vec![1e-3],
+                repetitions: 1,
+                rotation_bytes: 0,
+            }];
+            Outcome::Measured {
+                confirmed: if confirmed { measured.clone() } else { Vec::new() },
+                points: measured,
+            }
+        };
+        let configurations = vec![
+            record(1, &[], timed(true)),
+            record(2, &[0.005, 0.005], timed(true)),
+            record(4, &[0.010, 0.006], timed(true)),
+            record(8, &[0.002], timed(false)),
+            record(
+                16,
+                &[0.030],
+                Outcome::Excluded(Exclusion::Validation {
+                    point: "m1".into(),
+                    detail: "beyond margin".into(),
+                }),
+            ),
+        ];
+        TuningResult {
+            disposition: TuningDisposition::QualifiedCandidate,
+            tuning_identity: "device".into(),
+            entry: "dense".into(),
+            backend: "metal".into(),
+            points: ["m1", "m512"]
+                .map(|label| PointRecord {
+                    label: label.into(),
+                    weight: 1.,
+                    class: None,
+                })
+                .into(),
+            requirement: margin(MARGIN_BITS),
+            observations,
+            served: [1, 2, 4].map(configuration).into(),
+            reselection: None,
+            implementation_identity: "implementation".into(),
+            parameters: Vec::new(),
+            configurations,
+            overall: configuration(4),
+            method: TuningMethod::Census,
+            time: TuningTime::default(),
+            coverage: None,
+            default_launches: Vec::new(),
+        }
+    }
+
+    /// A stored record is served under another `margin_bits` from its
+    /// measurements alone: the last choice its search served that the margin
+    /// admits.
+    #[test]
+    fn reselection_serves_the_last_promoted_choice_the_requirement_admits() {
+        let rows = |result: &TuningResult| result.overall.params["ROWS"];
+        let reselected = |margin_bits: f64| {
+            let mut result = searched();
+            reselect(&mut result, &margin(margin_bits));
+            result
+        };
+        // Same margin_bits: unchanged.
+        assert_eq!(reselected(MARGIN_BITS), searched());
+        // Stricter than ROWS 4's 1.0% error (2.5 bits -> ~0.72%), looser than ROWS 2's 0.5%:
+        let stricter = reselected(2.5);
+        assert_eq!(rows(&stricter), 2);
+        assert_eq!(stricter.disposition, TuningDisposition::QualifiedCandidate);
+        assert_eq!(stricter.requirement, margin(2.5));
+        assert_eq!(
+            stricter.reselection,
+            Some(Reselection {
+                searched: margin(MARGIN_BITS),
+                unserved: Vec::new(),
+            })
+        );
+        // Stricter than both promotions (4.0 bits -> ~0.25%): falls back to default (ROWS 1),
+        // never serving unpromoted ROWS 8 (0.2%).
+        let strictest = reselected(4.0);
+        assert_eq!(rows(&strictest), 1);
+        assert_eq!(
+            strictest.disposition,
+            TuningDisposition::CanonicalFallback {
+                artifact: "artifact-1".into(),
+            }
+        );
+        // Looser (0.0 bits -> ~4.07%): ROWS 4 stays served, rejected ROWS 16 (3.0%) is unserved.
+        let looser = reselected(0.0);
+        assert_eq!(rows(&looser), 4);
+        let unserved = &looser.reselection.as_ref().unwrap().unserved;
+        assert_eq!(unserved.len(), 1);
+        assert_eq!(unserved[0].params["ROWS"], 16);
+        // Bit-exactness admits none of them.
+        let mut exact = searched();
+        reselect(&mut exact, &NumericalRequirement::BitExact);
+        assert_eq!(rows(&exact), 1);
+        // Measurements and served history remain untouched.
+        let stored = searched();
+        for result in [&stricter, &strictest, &looser, &exact] {
+            assert_eq!(result.observations, stored.observations);
+            assert_eq!(result.configurations, stored.configurations);
+            assert_eq!(result.served, stored.served);
+        }
     }
 }

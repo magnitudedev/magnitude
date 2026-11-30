@@ -463,9 +463,10 @@ fn gemm_row_bands_match_host_model(format: Format) {
 /// What these tests hold a tuned configuration to against its default: 8
 /// rounding steps of the `bf16` activations, the engine's standard α.
 fn tuning_requirement() -> seismic::NumericalRequirement {
-    seismic::NumericalRequirement::RoundingSteps {
-        alpha: 8.,
+    seismic::NumericalRequirement::FidelityMargin {
+        margin_bits: seismic::MARGIN_BITS,
         activation: Some(seismic::DType::BF16),
+        weight_noise: None,
     }
 }
 
@@ -1831,9 +1832,10 @@ fn dense_output_timing_at_shape() {
                 elements(),
                 &statics,
                 vec![point],
-                seismic::NumericalRequirement::RoundingSteps {
-                    alpha: 8.,
+                seismic::NumericalRequirement::FidelityMargin {
+                    margin_bits: seismic::MARGIN_BITS,
                     activation: Some(seismic::DType::BF16),
+                    weight_noise: None,
                 },
                 seismic::Strategy::Survey(seismic::SurveyPlan {
                     samples: 7,

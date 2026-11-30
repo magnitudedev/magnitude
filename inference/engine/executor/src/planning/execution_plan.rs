@@ -328,8 +328,14 @@ impl ExecutionPlanDraft {
                     return Ok(None);
                 }
                 let form = crate::native::SiteForm::of(slot);
+                let weights = binding
+                    .record
+                    .gate
+                    .map(|t| t.resident)
+                    .into_iter()
+                    .chain([binding.record.up.resident, binding.record.down.resident]);
                 Ok(profile
-                    .site_requirement(form.activation.dtype())
+                    .site_requirement(form.activation.dtype(), weights)
                     .map(|requirement| crate::assessment::SiteRequest::of(&binding, form, requirement)))
             })
             .collect()

@@ -228,7 +228,7 @@ mod tests {
         let _placement = crate::test_support::process_placement();
         let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
         let charges = seismic::Charges::tally(&device);
-        let requirement = ResolvedNumericalProfile::standard().requirement_of(Some(seismic::DType::BF16));
+        let profile = ResolvedNumericalProfile::standard();
         let limit = Some(GluLimit::new(10.0).unwrap());
         let (hidden, features) = (4096u64, 1536u64);
         for (source_name, resident_name) in [
@@ -239,6 +239,7 @@ mod tests {
         ] {
             let source = Element::named(source_name).unwrap_or_else(|| panic!("unknown source element {source_name}"));
             let resident = Element::named(resident_name).unwrap_or_else(|| panic!("unknown resident element {resident_name}"));
+            let requirement = profile.requirement_with_weights(Some(seismic::DType::BF16), [resident]);
             let tensor = |matrix| RecordTensor { source, resident, matrix };
             let request = SiteRequest {
                 form: CpuForm {
@@ -261,7 +262,11 @@ mod tests {
             let verdict = admit_site(&charges, &request).unwrap_or_else(|error| panic!("{resident_name}: pool failed: {error}"));
             assert!(verdict.is_ok(), "{resident_name} with GluLimit(10.0) refused: {}", verdict.unwrap_err());
             let tight = SiteRequest {
-                requirement: seismic::NumericalRequirement::RoundingSteps { alpha: 0.01, activation: Some(seismic::DType::BF16) },
+                requirement: seismic::NumericalRequirement::FidelityMargin {
+                    margin_bits: 12.0,
+                    activation: Some(seismic::DType::BF16),
+                    weight_noise: None,
+                },
                 ..request
             };
             let refused = admit_site(&charges, &tight).unwrap_or_else(|error| panic!("{resident_name}: pool failed: {error}"));

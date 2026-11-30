@@ -40,6 +40,7 @@ struct Selected {
 /// "Tuning trace").
 pub struct Selection {
     alpha: Option<f64>,
+    margin_bits: Option<f64>,
     admission: Option<String>,
     units: Vec<Selected>,
 }
@@ -101,9 +102,10 @@ impl Selection {
             .collect::<Vec<_>>();
         json!({
             "alpha": self.alpha,
+            "margin_bits": self.margin_bits,
             "admission": self.admission,
             "contribution_units": "squared_error_ratio",
-            "bound_per_unit": self.alpha.map(|alpha| alpha * alpha),
+            "bound_per_unit": self.alpha.map(|alpha| alpha * alpha).or(self.margin_bits.map(|_| 1.0)),
             "units": units,
             "predicted_contribution": self
                 .units
@@ -138,6 +140,7 @@ impl Selection {
             Began {
                 schema: Option<String>,
                 alpha: Option<f64>,
+                margin_bits: Option<f64>,
                 admission: Option<String>,
             },
             Finished {
@@ -159,6 +162,7 @@ impl Selection {
                 Event::Began {
                     schema,
                     alpha,
+                    margin_bits,
                     admission,
                 } => {
                     if schema.as_deref() != Some(TRACE_SCHEMA) {
@@ -173,8 +177,15 @@ impl Selection {
                             index + 1
                         ));
                     }
+                    if margin_bits.is_some_and(|bits| !bits.is_finite()) {
+                        return Err(format!(
+                            "line {}: margin_bits must be finite",
+                            index + 1
+                        ));
+                    }
                     loads.push(Self {
                         alpha,
+                        margin_bits,
                         admission,
                         units: Vec::new(),
                     });
@@ -277,12 +288,13 @@ mod tests {
             points: vec![seismic::PointRecord {
                 label: "m1".into(), weight: 1.0, class: None,
             }],
-            requirement: seismic::NumericalRequirement::RoundingSteps {
-                alpha: 4.0,
+            requirement: seismic::NumericalRequirement::FidelityMargin {
+                margin_bits: seismic::MARGIN_BITS,
                 activation: Some(seismic::DType::BF16),
+                weight_noise: None,
             },
             // The chosen configuration's one measurement: its bf16 result
-            // two rounding steps from the default's.
+            // at the fidelity-margin boundary (`2^(-1.85) * sqrt(b_bf16)`).
             observations: vec![seismic::NumericalObservation {
                 point: "m1".into(),
                 key: seismic::LaunchKey {
@@ -297,12 +309,16 @@ mod tests {
                         differing: 16,
                         exact_mismatches: 0,
                         non_finite_mismatches: 0,
-                        error_power: 4.0,
+                        error_power: {
+                            let allowance = 2.0f64.powf(-seismic::MARGIN_BITS)
+                                * seismic::BF16_ROUNDING_RMS.sqrt();
+                            16.0 * allowance * allowance
+                        },
                         reference_power: 16.0,
                         maximum_absolute_error: 0.5,
                         step_power: vec![seismic::StepPower {
                             dtype: seismic::DType::BF16,
-                            power: 1.0,
+                            power: 16.0 * seismic::BF16_ROUNDING_RMS * seismic::BF16_ROUNDING_RMS,
                         }],
                     }),
                 }]],
@@ -365,16 +381,16 @@ mod tests {
 
         let selection = Selection::read(&path, 1).unwrap();
         assert_eq!(selection.units.len(), 3);
-        assert_eq!(selection.admission.as_deref(), Some("rounding_steps"));
+        assert_eq!(selection.admission.as_deref(), Some("fidelity_margin"));
         assert_eq!(selection.units[0].configuration.params["SIMDS"], 8);
         assert_eq!(selection.units[0].configuration.launches[0]["ROWS"], 4);
         // The trace states what was measured of each unit's choice: its
-        // largest error in the rounding steps that govern its admission.
+        // normalized error ratio (`<= 1.0` for admitted).
         assert!(
             selection
                 .units
                 .iter()
-                .all(|unit| unit.error_ratio == Some(2.0))
+                .all(|unit| unit.error_ratio.is_some_and(|r| (r - 1.0).abs() < 1e-12))
         );
         let records = std::fs::read_to_string(&path)
             .unwrap()
@@ -394,23 +410,28 @@ mod tests {
         let candidate = &records[1]["candidates"][0];
         assert_eq!(candidate["artifact"], "retained-artifact");
         assert_eq!(candidate["observations"], serde_json::json!([0]));
-        assert_eq!(candidate["error_ratio"], 2.0);
+        assert!((candidate["error_ratio"].as_f64().unwrap() - 1.0).abs() < 1e-12);
         assert_eq!(candidate["admitted"], true);
         assert!(candidate["violation"].is_null());
         assert_eq!(records[1]["observations"][0]["point"], "m1");
         assert_eq!(records[1]["observations"][0]["key"]["values"]["SIMDS"], 8);
-        assert_eq!(
+        assert!(
             records[1]["observations"][0]["rotations"][0][0]["comparison"]["Differs"]
-                ["error_power"],
-            4.0
+                ["error_power"]
+                .as_f64()
+                .unwrap()
+                > 0.0
         );
-        assert_eq!(records[1]["requirement"]["RoundingSteps"]["alpha"], 4.0);
+        assert_eq!(
+            records[1]["requirement"]["FidelityMargin"]["margin_bits"],
+            seismic::MARGIN_BITS
+        );
         assert!(records[1]["reselection"].is_null());
         assert_eq!(records[1]["candidates"], records[3]["candidates"]);
         assert_eq!(records[1]["observations"], records[3]["observations"]);
-        assert_eq!(records[1]["chosen_error_ratio"], 2.0);
+        assert!((records[1]["chosen_error_ratio"].as_f64().unwrap() - 1.0).abs() < 1e-12);
         assert!(records[1].get("speedup").is_some_and(Value::is_null));
-        assert_eq!(records[0]["governing_step"], "activation");
+        assert_eq!(records[0]["governing_step"], "fidelity_margin");
         assert_eq!(
             records[0]["comparison_version"],
             seismic::COMPARISON_VERSION
