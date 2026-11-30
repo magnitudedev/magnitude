@@ -1,9 +1,9 @@
 // draft_select_chain: one workgroup of 256 invocations per slot runs all P
 // ordered steps of DFlash2's candidate selector chain in one launch. Each step
 // decodes `table[prev]` via `<seismic/packets.glsl>`, multiplies by
-// `hidden[row]` into `seismic_shared_f32[33 + r]`, reduces each candidate's
-// score, writes `(chosen, 0)` to `selection[row]`, and carries `prev = chosen`
-// in `seismic_shared_u32[32]`.
+// `hidden[row]` into `seismic_shared_f32[32 + r]`, reduces each candidate's
+// score, writes `(chosen, 0)` to `selection[row]`, and carries uniform
+// `prev = chosen` in registers.
 #define KERNEL_A SEISMIC_ELEMENT_A
 #define KERNEL_W0 SEISMIC_TABLE
 #include "lib/core/activation.glsl"
@@ -23,27 +23,23 @@ void draft_select_chain() {
 
     const uint64_t slot = gl_WorkGroupID.x;
     const uint width = uint(SEISMIC_DIM_R);
+    const uint packets = (width + 31u) >> 5u;
     const uint64_t elem_bytes = uint64_t(ELEMENT_BYTES(ACTIVATION_A));
     const packets_rows16 geometry = PACKETS_W0_ROWS;
     const uint64_t wg_size = uint64_t(gl_WorkGroupSize.x);
     const uint64_t thread = uint64_t(SEISMIC_THREAD);
     const float neg_inf = -uintBitsToFloat(0x7f800000u);
-    const uint prev_slot = 32u;
-    const uint joint_base = 33u;
+    const uint joint_base = 32u;
 
-    if (gl_LocalInvocationIndex == 0u) {
-        seismic_shared_u32[prev_slot] = uint(element_i32_index(anchors, slot * SEISMIC_ANCHORS_STRIDE_0));
-    }
-    barrier();
+    int prev = element_i32_index(anchors, slot * SEISMIC_ANCHORS_STRIDE_0);
 
     for (uint64_t step = 0ul; step < SEISMIC_DIM_P; ++step) {
         const uint64_t row = step * SEISMIC_DIM_S + slot;
         const uint64_t hid_row = hidden + row * SEISMIC_HIDDEN_STRIDE_0 * elem_bytes;
-        const int prev = int(seismic_shared_u32[prev_slot]);
 
         if (prev >= 0 && uint64_t(prev) < SEISMIC_DIM_V) {
             const uint64_t table_row = packets_row(table, geometry, uint64_t(prev));
-            for (uint p = gl_LocalInvocationID.x; p * 32u < width; p += gl_WorkGroupSize.x) {
+            seismic_strided(uint, p, SEISMIC_THREAD, packets, gl_WorkGroupSize.x) {
                 const packets_packet packet = packets_load(PACKETS_W0, table_row, geometry, p, width);
                 [[unroll]] for (uint s = 0u; s < 4u; ++s) {
                     const uint column = 32u * p + 8u * s;
@@ -68,7 +64,7 @@ void draft_select_chain() {
                 }
             }
         } else {
-            for (uint r = gl_LocalInvocationID.x; r < width; r += gl_WorkGroupSize.x) {
+            seismic_strided(uint, r, SEISMIC_THREAD, width, gl_WorkGroupSize.x) {
                 seismic_shared_f32[joint_base + r] = 0.0;
             }
         }
@@ -95,12 +91,12 @@ void draft_select_chain() {
             }
         }
 
-        if (gl_LocalInvocationIndex == 0u) {
-            const int token = element_i32_index(candidates, chosen * SEISMIC_CANDIDATES_STRIDE_0);
+        const int token = element_i32_index(candidates, chosen * SEISMIC_CANDIDATES_STRIDE_0);
+        if (SEISMIC_THREAD == 0u) {
             element_i32_put(selection + row * SEISMIC_SELECTION_STRIDE_0 * 4ul, token);
             element_i32_put(selection + (row * SEISMIC_SELECTION_STRIDE_0 + SEISMIC_SELECTION_STRIDE_1) * 4ul, 0);
-            seismic_shared_u32[prev_slot] = uint(token);
         }
+        prev = token;
         barrier();
     }
 }

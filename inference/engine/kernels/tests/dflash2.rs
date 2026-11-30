@@ -8,8 +8,9 @@
 mod declared;
 
 use magnitude_kernels::{
-    draft_convolve_input, draft_convolve_residual, draft_gated_rows, draft_path_step,
-    draft_select_chain, draft_top_k,
+    draft_confidence, draft_convolve_input, draft_convolve_residual, draft_gated_rows,
+    draft_path_step, draft_select_chain, draft_top_k, feature_rows, rnn_markov_gate, tap_rows,
+    token_confidence, widen_rows,
 };
 use seismic::{BackendName, Device, Element, NativeSpecialization, Tensor};
 
@@ -530,12 +531,15 @@ fn path_step_selects_the_best_joint_score(device: &Device) {
     );
 }
 
-fn select_chain_matches_multi_step_host_model(device: &Device) {
-    let (steps, slots, count, rank, vocab) = (7usize, 3, 16, 32, 64);
+fn select_chain_matches_host_model_for_table(
+    device: &Device,
+    table_element: Element,
+    table_bytes: &[u8],
+    decoded_table: &[f32],
+    dims: (usize, usize, usize, usize, usize),
+) {
+    let (steps, slots, count, rank, vocab) = dims;
     let charges = seismic::Charges::tally(device);
-    let table_values = (0..vocab * rank)
-        .map(|i| bf16_round(((i * 19 + 5) % 41) as f32 / 11.0 - 1.8))
-        .collect::<Vec<_>>();
     let anchors = [12i32, 0, -1, 0, 37, 0];
     let outputs = steps * slots;
     let hidden_values = (0..outputs * rank)
@@ -563,7 +567,7 @@ fn select_chain_matches_multi_step_host_model(device: &Device) {
                 let mut dot = 0.0f32;
                 if prev >= 0 && (prev as usize) < vocab {
                     for r in 0..rank {
-                        let p = table_values[prev as usize * rank + r];
+                        let p = decoded_table[prev as usize * rank + r];
                         let h = hidden_values[row * rank + r];
                         let s = successor_values[(row * count + cand) * rank + r];
                         dot = (p * h).mul_add(s, dot);
@@ -583,7 +587,7 @@ fn select_chain_matches_multi_step_host_model(device: &Device) {
     }
 
     let entry = draft_select_chain::native_entry_with(draft_select_chain::Elements {
-        EW: Element::bf16(),
+        EW: table_element,
         A: Element::bf16(),
     });
     let implementation = entry
@@ -614,12 +618,7 @@ fn select_chain_matches_multi_step_host_model(device: &Device) {
     );
     kernel
         .call(&charges, draft_select_chain::Args {
-            table: &tensor(
-                device,
-                Element::bf16(),
-                &[vocab, rank],
-                &bf16_bytes(&table_values),
-            ),
+            table: &tensor(device, table_element, &[vocab, rank], table_bytes),
             anchors: &tensor(device, Element::i32(), &[slots, 2], &i32_bytes(&anchors)),
             candidates: &tensor(
                 device,
@@ -651,8 +650,163 @@ fn select_chain_matches_multi_step_host_model(device: &Device) {
     assert_eq!(
         i32_values(&selection.read_to_host().unwrap()),
         expected,
-        "{:?} draft_select_chain",
-        device.backend()
+        "{:?} draft_select_chain ({:?})",
+        device.backend(),
+        table_element,
+    );
+}
+
+fn select_chain_matches_multi_step_host_model(device: &Device) {
+    let (steps, slots, count, rank, vocab) = (7usize, 3, 16, 32, 64);
+    let table_values = (0..vocab * rank)
+        .map(|i| bf16_round(((i * 19 + 5) % 41) as f32 / 11.0 - 1.8))
+        .collect::<Vec<_>>();
+    select_chain_matches_host_model_for_table(
+        device,
+        Element::bf16(),
+        &bf16_bytes(&table_values),
+        &table_values,
+        (steps, slots, count, rank, vocab),
+    );
+
+    // Packed quantized embedding tables in the backend's resident layout
+    // (as DFlash2 drafters like Qwen3.8-Flash-Next-DFlash2-Q8_0 use).
+    let (packed_rank, packed_vocab) = (256usize, 64usize);
+    let shape = [packed_vocab as u64, packed_rank as u64];
+    for (source_name, resident_name, seed) in [
+        ("gguf_q8_0", "q8g32s", 17u32),
+        ("gguf_q4_k", "q4k", 29u32),
+    ] {
+        let source = Element::named(source_name).unwrap();
+        let resident = Element::stored(resident_name, device.backend().resident_layout()).unwrap();
+        let raw_len = source.canonical_byte_len(&shape).unwrap() as usize;
+        let raw = (0..raw_len)
+            .map(|i| (((i as u32).wrapping_mul(2654435761) ^ seed) >> 16) as u8)
+            .collect::<Vec<_>>();
+        let finite = resident.finite_source(source, &shape, raw).unwrap();
+        let packed = resident.repack_host(source, &shape, &finite).unwrap();
+        let decoded = resident
+            .decode_host(&shape, &packed)
+            .unwrap()
+            .into_iter()
+            .map(|v| bf16_round(v as f32))
+            .collect::<Vec<_>>();
+        select_chain_matches_host_model_for_table(
+            device,
+            resident,
+            &packed,
+            &decoded,
+            (steps, slots, count, packed_rank, packed_vocab),
+        );
+    }
+}
+
+#[test]
+fn vulkan_dflash2_kernels_form() {
+    use seismic::coverage::{form_requests, InProcess, Progress, Toolchain};
+    use seismic::{Entry, KernelRequest};
+    use seismic_lang::registry::Layout;
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let mut requests = vec![
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: tap_rows::Entry::NAME,
+            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
+            statics: Default::default(),
+        },
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: feature_rows::Entry::NAME,
+            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
+            statics: Default::default(),
+        },
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: widen_rows::Entry::NAME,
+            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
+            statics: Default::default(),
+        },
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: draft_confidence::Entry::NAME,
+            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
+            statics: Default::default(),
+        },
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: token_confidence::Entry::NAME,
+            elements: Default::default(),
+            statics: Default::default(),
+        },
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: draft_convolve_input::Entry::NAME,
+            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
+            statics: Default::default(),
+        },
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: draft_convolve_residual::Entry::NAME,
+            elements: Default::default(),
+            statics: Default::default(),
+        },
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: draft_gated_rows::Entry::NAME,
+            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
+            statics: Default::default(),
+        },
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: draft_top_k::Entry::NAME,
+            elements: Default::default(),
+            statics: Default::default(),
+        },
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: draft_path_step::Entry::NAME,
+            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
+            statics: Default::default(),
+        },
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: rnn_markov_gate::Entry::NAME,
+            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
+            statics: Default::default(),
+        },
+    ];
+    for ew in [
+        Element::bf16(),
+        Element::stored("q8g32s", Layout::Rows16).unwrap(),
+        Element::stored("q4k", Layout::Rows16).unwrap(),
+    ] {
+        requests.push(KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: draft_select_chain::Entry::NAME,
+            elements: [
+                ("EW".to_string(), ew),
+                ("A".to_string(), Element::bf16()),
+            ]
+            .into_iter()
+            .collect(),
+            statics: [("R".to_string(), 256)].into_iter().collect(),
+        });
+    }
+
+    let results = form_requests(&module, &toolchain, &InProcess, &requests, &Progress::default());
+    let failures = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failures.is_empty(),
+        "{} of {} Vulkan DFlash2 requests failed to form:\n{}",
+        failures.len(),
+        requests.len(),
+        failures.join("\n"),
     );
 }
 

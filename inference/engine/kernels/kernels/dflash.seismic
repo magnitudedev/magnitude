@@ -509,7 +509,7 @@ native draft_select_chain for vulkan from "vulkan/draft_select_chain.comp":
     launch draft_select_chain:
         threadgroups (S, 1, 1)
         threads_per_threadgroup (256, 1, 1)
-        shared_bytes (132 + max(1, R) * 4)
+        shared_bytes (128 + max(1, R) * 4)
 
 native draft_select_chain for cpu from "cpu/draft_select_chain.rs":
     launch draft_select_chain:

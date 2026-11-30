@@ -109,6 +109,10 @@ void draft_top_k() {
             }
         }
 
+        // `top_k_insert` breaks early per lane; rejoin before subgroup reductions
+        // when the device lacks `MaximallyReconvergesKHR`.
+        seismic_rejoin();
+
         uint cursor = 0u;
         for (uint rank = 0u; rank < k; ++rank) {
             const float cand_val = cursor < k ? local_val[cursor] : -TOP_K_INF;
