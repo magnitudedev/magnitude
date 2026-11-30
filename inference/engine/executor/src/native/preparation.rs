@@ -2341,7 +2341,7 @@ impl<'a> Preparation<'a> {
         scopes: Vec<WeightScope>,
     ) -> Result<Option<DenseKernels>, CatalogFailure> {
         let DenseBinding {
-            features: _,
+            features,
             norm,
             gate,
             up,
@@ -2353,7 +2353,10 @@ impl<'a> Preparation<'a> {
             // The tunings read their scale ports' extents from the plan.
             scales: _,
         } = binding;
+        let hidden = self.hidden;
         let expand = self.projection(DenseExpandTuning {
+            hidden,
+            features,
             norm,
             gate,
             up,
@@ -2368,6 +2371,8 @@ impl<'a> Preparation<'a> {
         let output = match tail {
             SublayerTail::Residual => self
                 .projection(DenseOutputTuning {
+                    hidden,
+                    features,
                     down,
                     activation,
                     down_kind: WeightKind::DenseDown,
@@ -2674,6 +2679,8 @@ impl<'a> Preparation<'a> {
         let (dense_scopes, routed_scopes) = (branch_scopes(0)?, branch_scopes(1)?);
         let dense = binding.dense;
         let expand = self.projection(DenseExpandTuning {
+            hidden: self.hidden,
+            features: dense.features,
             norm: dense.norm,
             gate: dense.gate,
             up: dense.up,
@@ -3587,10 +3594,12 @@ impl<'a> Preparation<'a> {
             },
         )?;
         let shared = match (shape.shared, binding.shared) {
-            (Some((_, expansion)), Some((gate, up, down))) => {
+            (Some((shared_features, expansion)), Some((gate, up, down))) => {
                 let expansion = match gate {
                     Some(gate) => self
                         .projection(DenseExpandTuning {
+                            hidden: shape.hidden,
+                            features: shared_features,
                             norm: binding.norm,
                             gate,
                             up,
@@ -3605,6 +3614,8 @@ impl<'a> Preparation<'a> {
                         .map(DenseExpansionKernel::Gated),
                     None => self
                         .projection(DenseUpTuning {
+                            hidden: shape.hidden,
+                            features: shared_features,
                             norm: binding.norm,
                             up,
                             activation,
@@ -3616,6 +3627,8 @@ impl<'a> Preparation<'a> {
                         .map(DenseExpansionKernel::Plain),
                 };
                 let output = self.projection(DenseOutputTuning {
+                    hidden: shape.hidden,
+                    features: shared_features,
                     down,
                     activation,
                     down_kind: WeightKind::SharedDown,
@@ -3643,6 +3656,8 @@ impl<'a> Preparation<'a> {
                     scopes.clone(),
                 ))?;
                 let output = self.projection(DenseOutputTuning {
+                    hidden: shape.hidden,
+                    features: shape.expert_hidden,
                     down: up,
                     activation,
                     down_kind: WeightKind::LatentUp,
@@ -4884,6 +4899,8 @@ impl<'a> Preparation<'a> {
                 )?;
                 let projection = self.with_served_rows(markov_served, |this| {
                     this.projection(DenseOutputTuning {
+                        hidden: this.hidden,
+                        features: markov.rank,
                         down: markov.projection,
                         activation,
                         down_kind: markov.projection_kind,

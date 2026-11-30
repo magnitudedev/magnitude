@@ -9,10 +9,10 @@ use magnitude_kernels::{dense_expand, dense_output, dense_up};
 use seismic::{Element, Tensor};
 use std::collections::BTreeMap;
 
-fn dense_ffn_work(statics: &BTreeMap<String, u64>, weights: Vec<Element>) -> UnitWork {
+fn dense_ffn_work(hidden: u64, features: u64, weights: Vec<Element>) -> UnitWork {
     UnitWork::Dense {
-        rows: statics.get("H").copied().unwrap_or(1).max(1),
-        cols: statics.get("F").copied().unwrap_or(1).max(1),
+        rows: hidden.max(1),
+        cols: features.max(1),
         groups: 1,
         weights,
     }
@@ -119,6 +119,8 @@ pub(crate) fn packing_statics(
 /// operator's shared expert).
 #[derive(Clone)]
 pub(crate) struct DenseExpandTuning {
+    pub hidden: u64,
+    pub features: u64,
     pub norm: Element,
     pub gate: Element,
     pub up: Element,
@@ -203,8 +205,8 @@ impl EntryTuning for DenseExpandTuning {
         Ok(statics)
     }
 
-    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
-        dense_ffn_work(statics, vec![self.gate, self.up])
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        dense_ffn_work(self.hidden, self.features, vec![self.gate, self.up])
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -268,6 +270,8 @@ impl EntryTuning for DenseExpandTuning {
 /// up-only shared expert, or an up-only dense feed-forward).
 #[derive(Clone)]
 pub(crate) struct DenseUpTuning {
+    pub hidden: u64,
+    pub features: u64,
     pub norm: Element,
     pub up: Element,
     pub activation: Element,
@@ -320,8 +324,8 @@ impl EntryTuning for DenseUpTuning {
         ])
     }
 
-    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
-        dense_ffn_work(statics, vec![self.up])
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        dense_ffn_work(self.hidden, self.features, vec![self.up])
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -379,6 +383,8 @@ impl EntryTuning for DenseUpTuning {
 /// shared expert's down projection, or a latent operator's up projection).
 #[derive(Clone)]
 pub(crate) struct DenseOutputTuning {
+    pub hidden: u64,
+    pub features: u64,
     pub down: Element,
     pub activation: Element,
     pub down_kind: WeightKind,
@@ -434,8 +440,8 @@ impl EntryTuning for DenseOutputTuning {
         Ok(statics)
     }
 
-    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
-        dense_ffn_work(statics, vec![self.down])
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        dense_ffn_work(self.hidden, self.features, vec![self.down])
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {

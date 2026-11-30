@@ -238,12 +238,14 @@ fn plan_load(manifest: &ExecutionManifest, selected: &platform::SelectedDevice, 
     .map_err(planned)?;
     let held_pass = charged.charge().held_pass;
     let draft = charged.into_draft();
-    let resident = if draft.policy().limits().max_launch_rows != resident.policy().limits().max_launch_rows {
+    let resident = if draft.policy().limits().max_prefill_rows != resident.policy().limits().max_prefill_rows {
         if draft.load().expert_bank().is_none() {
             draft.clone()
         } else {
             let mut promoted_manifest = manifest.clone();
-            promoted_manifest.service.prefill_tokens = draft.policy().limits().max_launch_rows;
+            promoted_manifest.service.prefill = magnitude_scheduler::PrefillAllowance::Explicit(
+                draft.policy().limits().max_prefill_rows,
+            );
             crate::planning::plan_resident(&promoted_manifest, selected).map_err(planned)?
         }
     } else {

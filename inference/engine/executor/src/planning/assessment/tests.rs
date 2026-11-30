@@ -194,6 +194,7 @@ fn checked_decoder_family_bounds_every_prepared_class_axis() {
     .unwrap();
     let limits = crate::ResourceLimits {
         max_launch_rows: 2,
+        max_prefill_rows: 2,
         max_launch_slots: 2,
         max_selected_rows: 2,
         max_drafting_slots: 2,
@@ -299,6 +300,7 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
     };
     let limits = crate::ResourceLimits {
         max_launch_rows: 256,
+        max_prefill_rows: 256,
         max_launch_slots: 16,
         max_selected_rows: 16,
         max_drafting_slots: 16,
@@ -1335,6 +1337,7 @@ fn checked_readout_family_bounds_its_selection_classes() {
     .unwrap();
     let limits = crate::ResourceLimits {
         max_launch_rows: 2,
+        max_prefill_rows: 2,
         max_launch_slots: 2,
         max_selected_rows: 2,
         max_drafting_slots: 2,
@@ -1625,6 +1628,7 @@ fn kernels_of_a_finalized_target_readout_resolve_the_unplaced_projection() {
 fn fixture_limits(lookahead: bool) -> crate::ResourceLimits {
     crate::ResourceLimits {
         max_launch_rows: 2,
+        max_prefill_rows: 2,
         max_launch_slots: 2,
         max_selected_rows: 2,
         max_drafting_slots: 2,
@@ -2684,6 +2688,7 @@ fn glm_mtp_heads_general_routed_graphs_certify_on_every_backend() {
     let method = PlannedMethod::Mtp { greedy_proposals: 1, sampled_proposals: 1, widths: crate::DraftWidths::Adaptive };
     let limits = crate::ResourceLimits {
         max_launch_rows: 256,
+        max_prefill_rows: 256,
         max_launch_slots: 16,
         max_selected_rows: 16,
         max_drafting_slots: 16,
@@ -2766,6 +2771,7 @@ fn glm_mtp_head_qualifies_on_the_selected_device() {
     let device = catalog.open(catalog.resolve(chosen.info.selector()).unwrap()).unwrap();
     let limits = crate::ResourceLimits {
         max_launch_rows: 256,
+        max_prefill_rows: 256,
         max_launch_slots: 16,
         max_selected_rows: 16,
         max_drafting_slots: 16,
@@ -2817,6 +2823,7 @@ fn head_family_certificates_cover_non_monotonic_prefill_scratch_across_backends(
     };
     let limits = crate::ResourceLimits {
         max_launch_rows: 512,
+        max_prefill_rows: 512,
         max_launch_slots: 16,
         max_selected_rows: 16,
         max_drafting_slots: 16,

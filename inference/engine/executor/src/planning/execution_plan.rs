@@ -3871,6 +3871,7 @@ mod tests {
         // of logits.
         let limits = |conversations: usize, decode: usize, exported: usize, lookahead: bool| crate::ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 512,
             max_selected_rows: decode,
             max_drafting_slots: decode,

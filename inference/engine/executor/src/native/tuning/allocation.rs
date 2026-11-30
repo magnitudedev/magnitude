@@ -275,10 +275,15 @@ pub(crate) trait Unit {
     /// active units (`members`): discovered units contribute measured baseline
     /// times while undiscovered units contribute calibrated estimates. Refresh
     /// performs no device work.
-    fn refresh(_units: &mut [Self], _members: &[bool], _context: &mut Self::Context)
+    fn refresh(
+        _units: &mut [Self],
+        _members: &[bool],
+        _context: &mut Self::Context,
+    ) -> Result<(), Self::Failure>
     where
         Self: Sized,
     {
+        Ok(())
     }
     /// Whether the unit's defaults are measured at every baseline point:
     /// what comparing candidates across the objective needs of it.
@@ -1065,7 +1070,9 @@ pub(crate) fn allocate<U: Unit>(
             let active = (0..units.len())
                 .map(|unit| !departed[unit] || units[unit].discovered())
                 .collect::<Vec<_>>();
-            U::refresh(units, &active, context);
+            if let Err(failure) = U::refresh(units, &active, context) {
+                break Err(failure);
+            }
             needs_refresh = false;
         }
         let offers = units
@@ -1075,29 +1082,35 @@ pub(crate) fn allocate<U: Unit>(
             .filter_map(|(unit, offered)| offered.next().map(|work| (unit, work)))
             .collect::<Vec<_>>();
         // A unit that will be given no more work, sealed or with none left,
-        // has its final choice: what it owes is settled now. Held to the
-        // stop it would be held back for by forecast, and its publication
-        // would be no evidence of what one takes.
+        // has its final choice: what it owes is settled once every active peer
+        // has finished discovery so later objective refreshes cannot strand
+        // an already-settled unit on pre-discovery weights.
+        let all_discovered = units
+            .iter()
+            .enumerate()
+            .all(|(u, unit)| departed[u] || unit.discovered());
         let mut failed = None;
-        for unit in 0..units.len() {
-            if published[unit]
-                || flying(unit)
-                || offers.iter().any(|(offering, _)| *offering == unit)
-            {
-                continue;
-            }
-            published[unit] = true;
-            if units[unit].owed(false) == Quote::default() {
-                continue;
-            }
-            let settling = clock.now();
-            let outcome = units[unit].settle(context);
-            let took = clock.now().saturating_sub(settling);
-            report.settling += took;
-            apart += took;
-            if let Err(failure) = outcome {
-                failed = Some(failure);
-                break;
+        if all_discovered {
+            for unit in 0..units.len() {
+                if published[unit]
+                    || flying(unit)
+                    || offers.iter().any(|(offering, _)| *offering == unit)
+                {
+                    continue;
+                }
+                published[unit] = true;
+                if units[unit].owed(false) == Quote::default() {
+                    continue;
+                }
+                let settling = clock.now();
+                let outcome = units[unit].settle(context);
+                let took = clock.now().saturating_sub(settling);
+                report.settling += took;
+                apart += took;
+                if let Err(failure) = outcome {
+                    failed = Some(failure);
+                    break;
+                }
             }
         }
         if let Some(failure) = failed {
@@ -2432,12 +2445,13 @@ mod tests {
         type Forming = Duration;
         type Formed = ();
 
-        fn refresh(units: &mut [Self], members: &[bool], _: &mut Log) {
+        fn refresh(units: &mut [Self], members: &[bool], _: &mut Log) -> Result<(), String> {
             for (unit, member) in units.iter_mut().zip(members) {
                 if *member {
                     unit.refreshed += 1;
                 }
             }
+            Ok(())
         }
 
         fn prerequisites(&self) -> Vec<usize> {

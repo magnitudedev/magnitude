@@ -49,7 +49,7 @@ fn domain() -> (Box<ExecutorDomain>, StateBindings, usize, usize, usize) {
         },
         context_tokens: Some(8192),
         service: ServiceLimits {
-            prefill_tokens: 64,
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(64),
             decode_tokens: 16,
             decode_share: 0.5,
             locality_seconds: 1.0,

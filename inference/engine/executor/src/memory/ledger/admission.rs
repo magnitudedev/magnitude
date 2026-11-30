@@ -301,12 +301,11 @@ pub(super) struct AdmitPolicy<F> {
     pub(super) at: Option<Read>,
     pub(super) kind: CommittedKind,
     pub(super) bytes: u64,
-    /// Minimum physical allocation (`allocatable >= min_alloc`) that must be
-    /// free before admission completes, even when `bytes` (the logical holding
-    /// shortfall) is smaller because existing pooled holdings already cover
-    /// part of the physical pool block(s). Zero when `bytes` itself bounds the
-    /// physical allocation.
-    pub(super) min_alloc: u64,
+    /// Exact physical allocation (`allocatable >= exact`) required when
+    /// known precisely (e.g. a hybrid pool growing by a specific pool's
+    /// block granule rather than `self.pool(class).block`). When `None`,
+    /// `Backing` defaults to rounding `external` up to `self.pool(class).block`.
+    pub(super) exact_alloc: Option<u64>,
     /// Which cache kinds may yield to this claim.
     pub(super) of: F,
     /// Whether admission is bounded by the store's boundary cap B.
@@ -436,14 +435,16 @@ impl State {
         if external == 0 {
             return ReclaimStep::Done(Ok(self.insert(holding, policy.bytes)));
         }
-        let alloc_needed = match holding {
-            Holding::Committed(CommittedKind::Backing(class)) => match self.pool(class) {
-                Some(pool) => external.div_ceil(pool.block.get()).saturating_mul(pool.block.get()),
-                None => external,
+        let alloc_needed = match policy.exact_alloc {
+            Some(exact) => exact,
+            None => match holding {
+                Holding::Committed(CommittedKind::Backing(class)) => match self.pool(class) {
+                    Some(pool) => external.div_ceil(pool.block.get()).saturating_mul(pool.block.get()),
+                    None => external,
+                },
+                _ => external,
             },
-            _ => external,
-        }
-        .max(policy.min_alloc);
+        };
         let budget = estimate.budget();
         let held_now = estimate.held_now();
         let free = estimate.free();
@@ -462,11 +463,11 @@ impl State {
         // (or fails fast with `Short`) instead of looping one slot at a time.
         let need_alloc = estimate.allocated().saturating_add(estimate.credited()).saturating_add(alloc_needed).saturating_sub(budget);
         let need_budget_ext = held_now.saturating_add(external).saturating_sub(budget);
-        // When `min_alloc > 0`, `external` is already the exact whole-block
-        // holding shortfall (`pool_shortfall_for_alloc`); the rest of
-        // `alloc_needed` is already held in `held_now` (e.g. `RequestSlot`),
-        // so adding `alloc_needed` to `held_now` would double-count it.
-        let need_budget_alloc = if policy.min_alloc > 0 {
+        // When `exact_alloc` is `Some`, `external` is already the exact
+        // shortfall (`pool_shortfall_for_alloc`); the rest of `alloc_needed`
+        // is already held in `held_now` (e.g. `RequestSlot`), so adding
+        // `alloc_needed` to `held_now` would double-count it.
+        let need_budget_alloc = if policy.exact_alloc.is_some() {
             need_budget_ext
         } else {
             held_now.saturating_add(alloc_needed).saturating_sub(budget)
@@ -613,7 +614,7 @@ impl Ledger {
                     at: None,
                     kind,
                     bytes: shortfall,
-                    min_alloc: alloc_bytes,
+                    exact_alloc: Some(alloc_bytes),
                     of: |_| true,
                     within_boundary: false,
                     allow_guarantee: true,
@@ -740,7 +741,7 @@ impl Ledger {
                     at: None,
                     kind,
                     bytes: rem,
-                    min_alloc: 0,
+                    exact_alloc: None,
                     of: |ck: CacheKind| !ck.valued(),
                     within_boundary: true,
                     allow_guarantee: false,

@@ -34,7 +34,7 @@ fn each_run_reconciles_at_most_one_cpu_flight() {
     let model =
         PathBuf::from(std::env::var_os("MAGNITUDE_TEST_GGUF").expect("set MAGNITUDE_TEST_GGUF"));
     let limits = ServiceLimits {
-        prefill_tokens: 64,
+        prefill: magnitude_scheduler::PrefillAllowance::Explicit(64),
         decode_tokens: 16,
         decode_share: 0.5,
         locality_seconds: 1.0,

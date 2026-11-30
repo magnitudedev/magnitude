@@ -3711,3 +3711,66 @@ fn reserve_pool_backing_reclaims_bank_when_shortfall_is_zero_or_partial() {
             .expect("both 40 MiB state blocks allocate cleanly");
     }
 }
+
+/// A hybrid state store shares one `PoolClass::State` ledger pool sized by
+/// its largest (recurrent) block granule (64 MiB), while its KV history pool
+/// grows in 128 KiB blocks. Growing KV history by 128 KiB with only 4 MiB free
+/// must reserve the 128 KiB history block without rounding up to 64 MiB or
+/// refusing / evicting bank cache.
+#[test]
+fn hybrid_kv_history_growth_reserves_history_block_with_small_free_room() {
+    const KIB: u64 = 1 << 10;
+    const MIB: u64 = 1 << 20;
+    const HISTORY_BLOCK: u64 = 128 * KIB;
+    const RECURRENT_BLOCK: u64 = 64 * MIB;
+    const BANK_CACHE: u64 = 200 * MIB;
+    const FREE_ROOM: u64 = 4 * MIB;
+    const BUDGET: u64 = 512 * MIB;
+
+    let mut clock = Clock::new();
+    let scope = Ledgers::new();
+    let ledger = scope.ledger(
+        seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([4; 16])),
+        shape(),
+    );
+    // Register the shared State pool with the hybrid largest block (64 MiB),
+    // matching `Ledgers::open_pools_at([128 KiB history, 64 MiB recurrent])`.
+    let state_pool = ledger
+        .pool_block(PoolClass::State, NonZeroU64::new(RECURRENT_BLOCK).unwrap())
+        .blocks;
+    let records_pool = ledger
+        .pool_block(PoolClass::Records, NonZeroU64::new(BANK_CACHE).unwrap())
+        .blocks;
+    ledger.read(ledger.sampled(clock.next()), device(BUDGET, BUDGET));
+
+    // Initial physical state allocation: one 64 MiB recurrent block + one 128 KiB history block,
+    // covered by RequestSlot, plus 200 MiB backed bank cache (leaving exactly 4 MiB free AND
+    // 4 MiB physically allocatable) which must NOT be evicted.
+    let initial_state = RECURRENT_BLOCK + HISTORY_BLOCK;
+    let _slot = slot(&ledger, initial_state);
+    ledger
+        .change(|_| state_pool.take(&state_pool.change(), initial_state, Pageable))
+        .expect("initial hybrid state fits");
+    let bank = ledger
+        .cache(CacheKind::Bank, BANK_CACHE, super::Reclaim::Unbacked)
+        .expect("bank fits");
+    ledger
+        .change(|_| records_pool.take(&records_pool.change(), BANK_CACHE, Pageable))
+        .expect("bank block allocates");
+    let weights = BUDGET - initial_state - BANK_CACHE - FREE_ROOM;
+    let _weights = commit(&ledger, weights);
+    assert_eq!(ledger.estimate().free(), FREE_ROOM);
+    assert_eq!(ledger.estimate().allocatable(), FREE_ROOM);
+
+    let backing = ledger
+        .change(|keeping| {
+            ledger.reserve_pool_backing(&keeping.claims(), PoolClass::State, HISTORY_BLOCK)
+        })
+        .expect("128 KiB history growth fits within 4 MiB free without rounding to 64 MiB")
+        .expect("shortfall is 128 KiB");
+    assert_eq!(backing.bytes(), HISTORY_BLOCK);
+    assert_eq!(bank.bytes(), BANK_CACHE, "bank cache must not be evicted for 128 KiB growth");
+    ledger
+        .change(|_| state_pool.take(&state_pool.change(), HISTORY_BLOCK, Pageable))
+        .expect("128 KiB history block allocates physically");
+}

@@ -2904,6 +2904,13 @@ pub(crate) mod tests {
             infeasible.is_none(),
             "8x 512K KV exceeds 24 GiB VRAM and must return None rather than fabricating capacity"
         );
+        assert!(
+            prepared
+                .projected_held_slots_at_depth(bank, 524_288, 8, device.graph_cost, &topology, &status)
+                .unwrap()
+                .is_none(),
+            "projected_held_slots_at_depth must propagate None for infeasible 8x 512K"
+        );
     }
 
     /// On a unified-memory topology (single shared store, no linked host tier),

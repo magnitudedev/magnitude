@@ -204,25 +204,29 @@ impl EntryTuning for AttentionProjectTuning {
         Ok(statics)
     }
 
-    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
         let b = self.binding;
         let k = b.shape.widths.hidden;
+        let dims = if b.key_value_only {
+            b.shape.key_value_dimensions(0)
+        } else {
+            b.shape.project_dimensions(0, b.query_segment_rows())
+        };
+        let rows_for = |name: &str| {
+            dims.iter()
+                .find_map(|&(key, value)| (key == name).then_some(value))
+                .unwrap_or(0)
+        };
         let segments = [
-            ("Q", b.query_segment()),
-            ("GR", b.gate_segment()),
-            ("K", b.key_segment()),
-            ("V", b.value_segment()),
-            ("IQ", b.indexer_query_segment()),
-            ("IK", b.indexer_key_segment()),
+            (rows_for("Q"), b.query_segment()),
+            (rows_for("GR"), b.gate_segment()),
+            (rows_for("K"), b.key_segment()),
+            (rows_for("V"), b.value_segment()),
+            (b.indexer_query_rows(), b.indexer_query_segment()),
+            (b.indexer_key_rows(), b.indexer_key_segment()),
         ]
         .into_iter()
-        .filter_map(|(key, weight)| {
-            statics
-                .get(key)
-                .copied()
-                .filter(|&n| n > 0)
-                .map(|n| (n, weight))
-        })
+        .filter(|&(n, _)| n > 0)
         .collect();
         UnitWork::Segments { k, g: 1, segments }
     }
@@ -1755,6 +1759,12 @@ macro_rules! mix_entry {
                     kv_heads: self.0.shape.widths.kv_heads,
                     group_size: self.0.shape.widths.group,
                     head_dim: self.0.shape.widths.width,
+                    kv_bytes_per_head_token: self
+                        .0
+                        .codec
+                        .bytes_per_head()
+                        .map(|bytes| bytes as u64)
+                        .unwrap_or_else(|_| self.0.shape.widths.width * 4),
                 }
             }
 
@@ -1989,6 +1999,7 @@ impl EntryTuning for AttentionRelBiasTuning {
             kv_heads: self.kv_heads,
             group_size: self.group,
             head_dim: self.head_dim,
+            kv_bytes_per_head_token: self.head_dim * 4,
         }
     }
 

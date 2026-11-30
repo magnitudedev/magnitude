@@ -78,7 +78,7 @@ fn resolved(projector: bool) -> ResolvedEngineConfiguration {
 
 fn limits() -> ServiceLimits {
     ServiceLimits {
-        prefill_tokens: 512,
+        prefill: magnitude_scheduler::PrefillAllowance::Explicit(512),
         decode_tokens: 32,
         decode_share: 0.5,
         locality_seconds: 1.0,

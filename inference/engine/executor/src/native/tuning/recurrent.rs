@@ -577,8 +577,11 @@ macro_rules! state_entry {
             }
 
             fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
-                UnitWork::Elementwise {
-                    width: self.0.shape.projection_width(),
+                UnitWork::MatrixState {
+                    heads: self.0.shape.value_heads,
+                    state_rows: self.0.shape.width,
+                    state_cols: self.0.shape.width,
+                    projection_width: self.0.shape.projection_width(),
                 }
             }
 
@@ -778,8 +781,11 @@ impl EntryTuning for RecurrentStepConvolvedTuning {
     }
 
     fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
-        UnitWork::Elementwise {
-            width: self.0.shape.projection_width(),
+        UnitWork::MatrixState {
+            heads: self.0.shape.value_heads,
+            state_rows: self.0.shape.width,
+            state_cols: self.0.shape.width,
+            projection_width: self.0.shape.projection_width(),
         }
     }
 
@@ -1182,8 +1188,11 @@ macro_rules! kimi_state_entry {
             }
 
             fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
-                UnitWork::Elementwise {
-                    width: self.0.0.shape.channels(),
+                UnitWork::MatrixState {
+                    heads: self.0.0.shape.value_heads,
+                    state_rows: self.0.0.shape.width,
+                    state_cols: self.0.0.shape.width,
+                    projection_width: self.0.0.shape.channels(),
                 }
             }
 

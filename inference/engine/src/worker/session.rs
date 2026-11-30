@@ -933,7 +933,7 @@ mod tests {
     /// sends the host.
     fn session(backend: seismic::BackendName) -> (Session, Arc<Mutex<Vec<WorkerMessage>>>) {
         let limits = ServiceLimits {
-            prefill_tokens: 2,
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(2),
             decode_tokens: 2,
             decode_share: 0.5,
             locality_seconds: 1.0,

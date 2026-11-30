@@ -410,6 +410,7 @@ pub(crate) fn fixture_stored(
 pub(crate) fn limits(rows: usize, lookahead: bool, chain_capacity: usize, logits: usize) -> ResourceLimits {
     ResourceLimits {
         max_launch_rows: rows,
+        max_prefill_rows: rows,
         max_launch_slots: 2,
         max_selected_rows: 2,
         max_drafting_slots: 2,

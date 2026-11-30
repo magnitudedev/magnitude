@@ -2964,7 +2964,7 @@ impl<F: ProgramFamily> Service<F> {
         // Requests take rows from one phase-wide token budget in selection
         // order. Additional ready requests wait for the next round.
         let budget = match selection.phase() {
-            Phase::Prefill => self.scheduler.limits().prefill_tokens,
+            Phase::Prefill => self.scheduler.limits().prefill_tokens(),
             Phase::Decode if chaining => self.domain.chained_rows(),
             Phase::Decode => self.scheduler.limits().decode_tokens,
         };
@@ -3338,7 +3338,7 @@ impl<F: ProgramFamily> Service<F> {
                 continue;
             }
             if group_.lane() != crate::domain::DomainLane::Head {
-                let chunk_rows = self.scheduler.limits().prefill_tokens.max(1);
+                let chunk_rows = self.scheduler.limits().prefill_tokens().max(1);
                 let decode_owed = round.selection.contended().then(|| self.scheduler.limits().decode_owed());
                 let alone = round.members.len() == 1
                     && !self
@@ -4842,6 +4842,7 @@ mod pending_retention_tests {
 #[cfg(test)]
 mod claim_tests {
     use super::*;
+    use crate::PrefillAllowance;
     use crate::publication::Publication;
     use magnitude_executor::fixtures;
     use magnitude_generation::{EndOfGeneration, InputLayout, MethodChoice, Options, Sampling, Shaping, TokenId};
@@ -4862,7 +4863,7 @@ mod claim_tests {
 
     fn limits() -> ServiceLimits {
         ServiceLimits {
-            prefill_tokens: ROWS,
+            prefill: PrefillAllowance::Explicit(ROWS),
             decode_tokens: ROWS,
             decode_share: 0.5,
             locality_seconds: 1.0,
@@ -5803,7 +5804,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let bank_before = domain.expert_residency().unwrap().unwrap().slots;
         assert_eq!(bank_before, 4, "expert bank starts with 4 slots above floor");
         let limits = ServiceLimits {
-            prefill_tokens: 512,
+            prefill: PrefillAllowance::Explicit(512),
             decode_tokens: 16,
             decode_share: 0.5,
             locality_seconds: 1.0,
@@ -5985,7 +5986,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             2,
         );
         let limits = ServiceLimits {
-            prefill_tokens: 512,
+            prefill: PrefillAllowance::Explicit(512),
             decode_tokens: 16,
             decode_share: 0.5,
             locality_seconds: 1.0,

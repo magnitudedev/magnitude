@@ -84,7 +84,7 @@ impl Ledger {
             at: held.map(|held| held.read),
             kind,
             bytes,
-            min_alloc: 0,
+            exact_alloc: None,
             of: |_| true,
             within_boundary: false,
             allow_guarantee: true,
@@ -160,7 +160,7 @@ impl Ledger {
                 at: None,
                 kind,
                 bytes,
-                min_alloc: 0,
+                exact_alloc: None,
                 of: |_| true,
                 within_boundary: false,
                 allow_guarantee: true,
@@ -174,7 +174,7 @@ impl Ledger {
                     at: None,
                     kind,
                     bytes,
-                    min_alloc: 0,
+                    exact_alloc: None,
                     of: |ck: CacheKind| {
                         ck == CacheKind::Spare
                             || (reclaim_graph && ck == CacheKind::GraphSlots)

@@ -63,6 +63,7 @@ fn prepare_every_entry(
     let definition = magnitude_family_qwen35::inspect_package(&package).unwrap();
     let limits = ResourceLimits {
         max_launch_rows: 512,
+        max_prefill_rows: 512,
         max_launch_slots: 8,
         max_selected_rows: 8,
         max_drafting_slots: 8,

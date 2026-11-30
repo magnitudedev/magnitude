@@ -19,7 +19,7 @@ mod owner_host;
 
 fn limits() -> ServiceLimits {
     ServiceLimits {
-        prefill_tokens: 2,
+        prefill: magnitude_scheduler::PrefillAllowance::Explicit(2),
         decode_tokens: 2,
         decode_share: 0.5,
         locality_seconds: 1.0,

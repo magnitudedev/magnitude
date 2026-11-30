@@ -185,7 +185,7 @@ pub use planning::{
     MixerProgramSlot, ModelLoadPlan, NGramBinding, NGramGateForm, NGramTaps, NoBank, MemoryBudget, PlanForm, StoreBudget, WholeFit, NativeGraphCharge, ParallelBinding,
     PassLaunches, PlanForms, PlanPrices, PlanSteps, PerLayerBinding, PerLayerEntryBinding, PlannedDevice, PlannedMethod, ProgramPlan,
     ReadoutBinding, ReadoutClassChoice, ReadoutHead, RecurrentBinding, RecurrentForm, ResolvedPolicy,
-    ResourceBytes, ResourceCapacity, ResourceLimits, StepAllowances, EVALUATION_PREFILL_ROWS, ResourcePlan, ResourcePlanner, RoutedBinding,
+    ResourceBytes, ResourceCapacity, ResourceLimits, StepAllowances, EVALUATION_PREFILL_ROWS, PrefillAllowance, ResourcePlan, ResourcePlanner, RoutedBinding,
     AbsorbedQueryBinding, AbsorbedQueryShape, GroupedOutputBinding, GroupedOutputShape, ScalableWeight, SealedGraphHostBytes,
     SelectionBinding, SelectionKeysBinding, SelectionShape, SelectorBinding,
     SharedHeadProgramPlan, StartupSlots, StateCapacityPlan, StateProgramPlan, StateResourcePlan,

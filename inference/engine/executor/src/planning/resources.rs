@@ -16,6 +16,32 @@ use std::num::NonZeroUsize;
 /// service bounds them.
 pub const EVALUATION_PREFILL_ROWS: usize = 512;
 
+/// Per-step prefill token allowance.
+///
+/// Distinguishes the standard default (`Auto`, 512 rows, eligible for
+/// VRAM-gated promotion on CUDA and Metal whole-resident loads) from an
+/// explicit caller-selected allowance (`Explicit(n)`), which is preserved
+/// verbatim even when `n == 512` or `n < decode_tokens`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PrefillAllowance {
+    /// Standard 512-row prefill budget, eligible for VRAM-gated promotion on
+    /// CUDA and Metal whole-resident loads.
+    Auto,
+    /// Explicit per-step prefill token limit, preserved verbatim without
+    /// promotion.
+    Explicit(usize),
+}
+
+impl PrefillAllowance {
+    /// Concrete prefill token count (`EVALUATION_PREFILL_ROWS` when `Auto`).
+    pub const fn tokens(self) -> usize {
+        match self {
+            Self::Auto => EVALUATION_PREFILL_ROWS,
+            Self::Explicit(tokens) => tokens,
+        }
+    }
+}
+
 /// The token allowances of a service's steps, from which a load's launch
 /// bounds follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +84,9 @@ impl StepAllowances {
 pub struct ResourceLimits {
     /// Rows one launch admits: the larger step token budget.
     pub max_launch_rows: usize,
+    /// Rows one prefill round admits: preserved separately from
+    /// `max_launch_rows` so a larger decode allowance never inflates prefill.
+    pub max_prefill_rows: usize,
     /// Requests one launch serves: its largest request-slot class.
     pub max_launch_slots: usize,
     /// Target rows one launch selects a token for. The selection bound: every
@@ -2474,6 +2503,7 @@ mod slab_plan_tests {
     fn a_class_sizes_launches_and_output_rotation() {
         let limits = |lookahead, capacity| ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 8,
             max_selected_rows: 8,
             max_drafting_slots: 8,
@@ -2621,6 +2651,7 @@ mod slab_plan_tests {
         }];
         let limits = ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 8,
             max_selected_rows: 8,
             max_drafting_slots: 8,
@@ -2705,6 +2736,7 @@ mod slab_plan_tests {
         }];
         let limits = ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 64,
             max_selected_rows: 8,
             max_drafting_slots: 8,
@@ -2800,6 +2832,7 @@ mod slab_plan_tests {
         }];
         let limits = ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 64,
             max_selected_rows: 8,
             max_drafting_slots: 8,
@@ -2883,6 +2916,7 @@ mod slab_plan_tests {
         }];
         let limits = ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 64,
             max_selected_rows: 16,
             max_drafting_slots: 16,

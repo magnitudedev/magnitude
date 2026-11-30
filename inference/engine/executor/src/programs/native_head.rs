@@ -3392,6 +3392,7 @@ mod composition_tests {
         };
         let limits = ResourceLimits {
             max_launch_rows: 256,
+            max_prefill_rows: 256,
             max_launch_slots: 16,
             max_selected_rows: 16,
             max_drafting_slots: 16,
