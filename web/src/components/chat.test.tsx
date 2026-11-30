@@ -203,11 +203,11 @@ describe("Chat presentation", () => {
     expect(html).toContain("142 / 315")
     expect(html).toContain("00:01")
   })
-  it("renders live optimization sub-operations, budget target, and unclamped wrap-up past budget", () => {
+  it("renders stable optimization status, budget target, and unclamped wrap-up past budget", () => {
     const html = renderToStaticMarkup(
       <ChatActivityStatus response={running()} live={live({ type: "model_loading", stage: "optimizing" }, tuning("measure"))} now={1100} />
     )
-    expect(html).toContain("Benchmarking kernel variants (one-time, up to 1 min)")
+    expect(html).toContain("Optimizing kernels for this device (one-time, up to 1 min)")
     expect(html).toContain("155 tested")
     expect(html).toContain("00:01 / 01:00")
     expect(html).not.toContain("programs")
@@ -221,16 +221,15 @@ describe("Chat presentation", () => {
     expect(overBudget).toContain("01:14")
     expect(overBudget).not.toContain("01:00 /")
   })
-  it("shows human-readable status for each tuning operation and compiled count before measurements begin", () => {
+  it("keeps optimization copy stable across micro-operations so layout never jumps", () => {
     const render = (operation?: string) => renderToStaticMarkup(
       <ChatActivityStatus response={running()} live={live({ type: "model_loading", stage: "optimizing" }, tuning(operation))} now={1100} />
     )
-    expect(render()).toContain("Optimizing kernels for this device (one-time, up to 1 min)")
-    expect(render("discovery")).toContain("Profiling baseline kernels (one-time, up to 1 min)")
-    expect(render("form")).toContain("Compiling kernel variants (one-time, up to 1 min)")
-    expect(render("measure")).toContain("Benchmarking kernel variants (one-time, up to 1 min)")
-    expect(render("promote")).toContain("Validating fastest kernels (one-time, up to 1 min)")
-    expect(render("confirm")).toContain("Validating fastest kernels (one-time, up to 1 min)")
+    for (const op of [undefined, "discovery", "form", "measure", "promote", "confirm"]) {
+      const html = render(op)
+      expect(html).toContain("Optimizing kernels for this device (one-time, up to 1 min)")
+      expect(html).toContain("155 tested")
+    }
     const forming = renderToStaticMarkup(
       <ChatActivityStatus
         response={running()}
@@ -244,9 +243,8 @@ describe("Chat presentation", () => {
         now={1100}
       />
     )
-    expect(forming).toContain("Compiling kernel variants (one-time, up to 1 min)")
-    expect(forming).toContain("18 compiled")
-    expect(forming).not.toContain("0 tested")
+    expect(forming).toContain("Optimizing kernels for this device (one-time, up to 1 min)")
+    expect(forming).toContain("0 tested")
   })
   it("renders measured prefill counts and compact percentage without a long progress bar", () => {
     const html = renderToStaticMarkup(

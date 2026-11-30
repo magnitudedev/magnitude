@@ -431,8 +431,8 @@
 .chat-status-spinner { width: 14px; height: 14px; color: var(--magnitude-slate-500); }
 .chat-status-content { min-width: 0; display: flex; flex-wrap: nowrap; align-items: center; gap: 10px; overflow: hidden; white-space: nowrap; }
 .chat-status-title { flex-shrink: 0; font-weight: 500; }
-.chat-status-work { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 11px; color: var(--magnitude-slate-500); }
-.chat-status-measure { margin-left: 4px; flex-shrink: 0; font-size: 11px; line-height: 14px; color: var(--magnitude-slate-700); }
+.chat-status-work { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 11px; color: var(--magnitude-slate-500); }
+.chat-status-measure { margin-left: 4px; flex-shrink: 0; text-align: right; font-size: 11px; line-height: 14px; color: var(--magnitude-slate-700); }
 .chat-status-progress { display: inline-flex; align-items: baseline; gap: 10px; flex-shrink: 0; font-size: 11px; color: var(--magnitude-slate-700); }
 .chat-status-progress > [role=progressbar] { font-weight: 500; color: var(--magnitude-slate-800); }
 .chat-status-elapsed { min-width: 6ch; text-align: right; white-space: nowrap; color: var(--magnitude-slate-500); }
