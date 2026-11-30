@@ -17,6 +17,7 @@
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_void, CStr};
 use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 #[derive(Default)]
@@ -34,6 +35,10 @@ struct MemoryGateState {
 struct MemoryGate {
     state: Mutex<MemoryGateState>,
     changed: Condvar,
+    /// Lock-free mirror of `state.active_host_gated` so hot-path callers
+    /// (such as `EventPool` drop/release) can defer `cuEventDestroy_v2`
+    /// without touching the gate mutex while a host-gated flight is active.
+    active_host_gated: AtomicU32,
 }
 
 pub(crate) struct ChangingMemoryGuard<'a> {
@@ -70,6 +75,10 @@ impl Drop for HostGatedFlightGuard {
             .lock()
             .expect("a device's driver memory gate lock is never poisoned");
         state.active_host_gated = state.active_host_gated.saturating_sub(1);
+        self.stack
+            .memory_gate
+            .active_host_gated
+            .store(state.active_host_gated, AtomicOrdering::Release);
         if state.active_host_gated == 0 && state.changing_memory_waiting > 0 {
             self.stack.memory_gate.changed.notify_all();
         }
@@ -589,10 +598,22 @@ impl Context {
                 .expect("a device's driver memory gate lock is never poisoned");
         }
         state.active_host_gated += 1;
+        gate.active_host_gated
+            .store(state.active_host_gated, AtomicOrdering::Release);
         drop(state);
         HostGatedFlightGuard {
             stack: Arc::clone(&self.stack),
         }
+    }
+
+    /// Whether any compute-stream flight that may park on a host-signaled
+    /// `WAIT_VALUE_32` gate is currently active on this device.
+    pub(crate) fn has_active_host_gated_flight(&self) -> bool {
+        self.stack
+            .memory_gate
+            .active_host_gated
+            .load(AtomicOrdering::Acquire)
+            > 0
     }
 
     /// Charge the driver memory of this context's device that no
@@ -1007,6 +1028,10 @@ impl Event {
 
     pub(crate) fn raw(&self) -> Handle {
         self.raw
+    }
+
+    pub(crate) fn context(&self) -> &Arc<Context> {
+        &self.context
     }
 
     pub fn record(&self, stream: &Stream) -> Result<(), DriverError> {

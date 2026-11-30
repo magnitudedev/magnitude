@@ -969,14 +969,20 @@ impl<G: RecordedGraph> Replays<G> {
 
     /// Release graphs while they exceed `budget`, the least recently
     /// replayed first: as a hold of it shrinks, so the graphs never hold
-    /// more than their owners do.
+    /// more than their owners do. On backends where destroying an in-flight
+    /// graph synchronizes on the driver context lock (`!G::updates_in_flight()`),
+    /// any evicted graph still in flight is deferred in `pending_drop` until
+    /// `idle()`.
     pub(crate) fn fit_to(&self, budget: GraphCensus) {
-        let released = {
+        let ready = {
             let mut entries = self.entries();
-            Self::release_beyond(&mut entries, &[], GraphCensus::default(), budget).0
+            let mut ready = Self::take_idle_drops(&mut entries);
+            let released = Self::release_beyond(&mut entries, &[], GraphCensus::default(), budget).0;
+            ready.extend(Self::partition_ready_drops(&mut entries, released));
+            ready
         };
         // Dropped after the lock, as what they keep may drop holds.
-        drop(released);
+        drop(ready);
     }
 
     /// Run `replay` with graph `identity` of `shaped`'s shape, which
@@ -1087,9 +1093,9 @@ impl<G: RecordedGraph> Replays<G> {
         Self::fit_with(entries, taken, GraphCensus::default(), budget);
     }
 
-    fn drain_idle_drops(entries: &mut ReplayEntries<G>) {
+    fn take_idle_drops(entries: &mut ReplayEntries<G>) -> Vec<Instance<G>> {
         if entries.pending_drop.is_empty() {
-            return;
+            return Vec::new();
         }
         let mut ready = Vec::new();
         let mut idx = 0;
@@ -1102,13 +1108,16 @@ impl<G: RecordedGraph> Replays<G> {
                 idx += 1;
             }
         }
-        drop(ready);
+        ready
     }
 
-    fn defer_or_drop(entries: &mut ReplayEntries<G>, released: Vec<Instance<G>>) {
+    fn drain_idle_drops(entries: &mut ReplayEntries<G>) {
+        drop(Self::take_idle_drops(entries));
+    }
+
+    fn partition_ready_drops(entries: &mut ReplayEntries<G>, released: Vec<Instance<G>>) -> Vec<Instance<G>> {
         if G::updates_in_flight() {
-            drop(released);
-            return;
+            return released;
         }
         let mut ready = Vec::new();
         for instance in released {
@@ -1118,7 +1127,11 @@ impl<G: RecordedGraph> Replays<G> {
                 entries.pending_drop.push(instance);
             }
         }
-        drop(ready);
+        ready
+    }
+
+    fn defer_or_drop(entries: &mut ReplayEntries<G>, released: Vec<Instance<G>>) {
+        drop(Self::partition_ready_drops(entries, released));
     }
 
     fn fit_with(entries: &mut ReplayEntries<G>, taken: &[u64], incoming: GraphCensus, budget: GraphCensus) {

@@ -187,7 +187,7 @@ enum TransferSyncHandle {
     Cpu(Option<Arc<seismic_io::HostTimeline>>),
     /// CUDA transfer-stream completion event (and optional backing queue for host wait).
     Cuda {
-        event: Option<Arc<seismic_cuda::Event>>,
+        event: Option<Arc<seismic_cuda::PooledEvent>>,
         queue: Option<Arc<Queue>>,
     },
     /// CUDA compute-stream completion event retained inside `RouteSubmission`.
@@ -392,7 +392,7 @@ impl TransferSync {
 
     pub(super) fn cuda_event(&self) -> Option<&seismic_cuda::Event> {
         match &self.handle {
-            TransferSyncHandle::Cuda { event, .. } => event.as_deref(),
+            TransferSyncHandle::Cuda { event, .. } => event.as_deref().map(std::ops::Deref::deref),
             TransferSyncHandle::CudaSubmission(route) => match route.committed() {
                 Committed::Cuda(sub) => Some(sub.completion_event()),
                 _ => None,
@@ -877,10 +877,10 @@ impl TransferInner {
     ///   release wait for the faulted stream to drain or context loss.
     fn handle_cuda_copy_outcome(
         &self,
-        result: Result<Option<Arc<seismic_cuda::Event>>, seismic_cuda::transfer::CopyError>,
+        result: Result<Option<Arc<seismic_cuda::PooledEvent>>, seismic_cuda::transfer::CopyError>,
         value: u64,
         access: &[(Arc<crate::driver::Allocation>, bool)],
-    ) -> Result<Option<Arc<seismic_cuda::Event>>, TransferError> {
+    ) -> Result<Option<Arc<seismic_cuda::PooledEvent>>, TransferError> {
         match result {
             Ok(event) => Ok(event),
             Err(seismic_cuda::transfer::CopyError::RefusedBeforeIssue(error)) => {

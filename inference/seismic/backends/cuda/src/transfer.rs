@@ -20,7 +20,7 @@
 use crate::buffer::Buffer;
 use crate::direct::HostWord;
 use crate::driver::{Event, Stream};
-use crate::executor::Device;
+use crate::executor::{Device, PooledEvent};
 use seismic_compiler::errors::ExecutionError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -72,13 +72,11 @@ impl CopyError {
 const PREDATES_STREAM_VALUES: &str =
     "the CUDA driver predates driver API 11.7 stream memory operations: no transfer signals its completion";
 
-/// Serialized enqueue and wake-arming state for [`TransferQueue`].
+/// Serialized enqueue and fault state for [`TransferQueue`].
 struct QueueState {
     fault: Option<String>,
     /// Latest batch value queued on `stream`.
     queued: u32,
-    /// Latest batch value covered by a `wake_after(&stream)` call.
-    woken: u32,
 }
 
 /// A device's copy queue and its completion word.
@@ -127,7 +125,7 @@ impl TransferQueue {
             stream: Stream::new(device.context()).map_err(submission)?,
             done: std::mem::ManuallyDrop::new(HostWord::new(device)?),
             faulted: AtomicBool::new(false),
-            state: std::sync::Mutex::new(QueueState { fault: None, queued: 0, woken: 0 }),
+            state: std::sync::Mutex::new(QueueState { fault: None, queued: 0 }),
         })
     }
 
@@ -145,25 +143,27 @@ impl TransferQueue {
         self.copy_after_events(items, value, &[], false).map(|_| ())
     }
 
-    /// [`Self::copy`], also recording a device-only CUDA [`Event`] on the
+    /// [`Self::copy`], also recording a device-only pooled CUDA [`Event`] on the
     /// transfer stream right after the batch's copies so a compute
     /// [`crate::direct::DirectBatch::follow_event`] can wait on it via
-    /// `cuStreamWaitEvent` with zero host round-trip and zero `cuStreamWaitValue32`.
-    pub fn copy_event(&self, items: &[TransferItem<'_>], value: u32) -> Result<Arc<Event>, CopyError> {
+    /// `cuStreamWaitEvent` with zero host round-trip, zero `cuStreamWaitValue32`,
+    /// and zero per-batch `cuEventCreate`/`cuEventDestroy_v2`.
+    pub fn copy_event(&self, items: &[TransferItem<'_>], value: u32) -> Result<Arc<PooledEvent>, CopyError> {
         self.copy_after_events(items, value, &[], true)
             .map(|event| event.expect("copy_after_events with record_event=true returns an event"))
     }
 
     /// [`Self::copy`], first ordering the transfer stream after every device
     /// [`Event`] in `wait_events` via `cuStreamWaitEvent` (e.g., `Compute ->
-    /// Transfer` synchronization) and optionally recording a completion [`Event`].
+    /// Transfer` synchronization) and optionally recording a pooled completion
+    /// [`Event`].
     pub fn copy_after_events(
         &self,
         items: &[TransferItem<'_>],
         value: u32,
         wait_events: &[&Event],
         record_event: bool,
-    ) -> Result<Option<Arc<Event>>, CopyError> {
+    ) -> Result<Option<Arc<PooledEvent>>, CopyError> {
         let checked = items
             .iter()
             .map(Self::check)
@@ -171,7 +171,9 @@ impl TransferQueue {
             .map_err(CopyError::RefusedBeforeIssue)?;
         let event = if record_event {
             Some(Arc::new(
-                Event::sync_only(self.device.context())
+                self.device
+                    .event_pool()
+                    .acquire_stream_sync(self.device.context())
                     .map_err(submission)
                     .map_err(CopyError::RefusedBeforeIssue)?,
             ))
@@ -210,24 +212,10 @@ impl TransferQueue {
                     Ok(())
                 })
                 .map_err(submission)
-                .and_then(|()| {
-                    if record_event {
-                        // Stream-synced callers (`copy_event`) synchronize via
-                        // `cuStreamWaitEvent` on `event`. Skip `cuLaunchHostFunc`
-                        // here; if a host waiter later sleeps in `wait()`, it
-                        // arms `wake_after` on demand.
-                        Ok(())
-                    } else {
-                        self.done.wake_after(&self.stream)
-                    }
-                })
                 .and_then(|()| self.stream.flush_submission().map_err(submission));
             match queued {
                 Ok(()) => {
                     state.queued = value;
-                    if !record_event {
-                        state.woken = value;
-                    }
                 }
                 Err(error) => {
                     state.fault = Some(error.to_string());
@@ -248,36 +236,37 @@ impl TransferQueue {
         Ok(event)
     }
 
-    /// Wait at most `timeout` for batch `value` ([`Self::completed`]),
-    /// sleeping until the completion word's write wakes the waiter.
+    /// Wait at most `timeout` for batch `value` ([`Self::completed`]).
+    ///
+    /// Observes the host-mapped completion word (`self.done`) lock-free without
+    /// acquiring `self.state` or issuing `cuLaunchHostFunc` (which takes
+    /// `libcuda`'s context `pthread_rwlock_wrlock` and would deadlock against a
+    /// compute-stream `cuGraphLaunch` parked behind a host-gated `WAIT_VALUE_32`
+    /// decode flight).
     pub fn wait(&self, value: u32, timeout: std::time::Duration) -> Result<bool, ExecutionError> {
         let reached = |done: u32| (done.wrapping_sub(value) as i32) >= 0;
         if reached(self.done.load()) || self.faulted() {
             return self.completed(value);
         }
-        let mut faulted_now = false;
-        {
-            let mut state = self.state.lock().expect("transfer queue lock is never poisoned");
-            if state.fault.is_none()
-                && !reached(self.done.load())
-                && (state.woken.wrapping_sub(value) as i32) < 0
-            {
-                match self.done.wake_after(&self.stream) {
-                    Ok(()) => state.woken = state.queued,
-                    Err(error) => {
-                        state.fault = Some(error.to_string());
-                        self.faulted.store(true, Ordering::Release);
-                        faulted_now = true;
-                    }
-                }
+        let deadline = std::time::Instant::now() + timeout;
+        let mut spins = 0u32;
+        loop {
+            if reached(self.done.load()) || self.faulted() {
+                return self.completed(value);
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return self.completed(value);
+            };
+            if spins < 64 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else if spins < 128 {
+                std::thread::yield_now();
+                spins += 1;
+            } else {
+                std::thread::sleep(remaining.min(std::time::Duration::from_micros(200)));
             }
         }
-        if faulted_now {
-            self.done.wake();
-            return self.completed(value);
-        }
-        self.done.wait(|done| reached(done) || self.faulted(), timeout);
-        self.completed(value)
     }
 
     /// Write `value` to mapped/device 32-bit word `device_address` on this
@@ -659,5 +648,49 @@ extern "C" __global__ void sum(const unsigned long long* data, unsigned long lon
             READ as f64 / own / 1e9
         );
         assert!(host <= own * 1.03, "the host block read {host:.6} s against the device one's {own:.6} s");
+    }
+
+    /// Repeated `copy_event` batches recycle pre-warmed `PooledEvent`s from
+    /// `Device::event_pool()` without per-batch `cuEventCreate`/`cuEventDestroy_v2`,
+    /// and repeated `copy` batches reuse `HostWord`'s single `written` event.
+    #[test]
+    fn pooled_transfer_events_recycle_and_host_word_wakes_reuse_event() {
+        let Some((_exclusive, opened)) = crate::test_device() else { return };
+        let device = opened.service;
+        let queue = TransferQueue::new(&device).unwrap();
+        let src = device.allocate_mapped(64, &crate::test_entry()).unwrap();
+        let dst = device
+            .allocate_device(64, 256, &crate::test_entry())
+            .unwrap();
+        let items = [TransferItem::Run(TransferRun {
+            source: &src,
+            source_offset: 0,
+            destination: &dst,
+            destination_offset: 0,
+            bytes: 64,
+        })];
+
+        // Exercise `copy_event` (pooled `CU_EVENT_DISABLE_TIMING`) and `copy`
+        // (`HostWord::wake_after`) while a host-gated flight guard is active.
+        let mut seen_raw = std::collections::HashSet::new();
+        {
+            let _gated = device.begin_host_gated_flight();
+            for step in 1u32..=80 {
+                let ev = queue.copy_event(&items, step * 2 - 1).unwrap();
+                seen_raw.insert(ev.raw() as usize);
+                ev.synchronize().unwrap();
+                drop(ev);
+
+                queue.copy(&items, step * 2).unwrap();
+                assert!(queue.wait(step * 2, Duration::from_secs(5)).unwrap());
+            }
+        }
+        // Completing and dropping each `PooledEvent` before the next batch
+        // recycles the exact same pooled handle rather than creating 80 new ones.
+        assert!(
+            seen_raw.len() <= 2,
+            "expected pooled events to recycle across sequential batches, saw {} distinct handles",
+            seen_raw.len()
+        );
     }
 }

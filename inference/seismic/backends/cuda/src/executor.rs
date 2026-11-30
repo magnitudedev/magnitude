@@ -19,27 +19,132 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 /// Per-device pool of completed CUDA [`Event`] handles, eliminating per-submission
-/// `cuEventCreate`/`cuEventDestroy` driver calls on the hot decode path.
+/// and per-transfer `cuEventCreate`/`cuEventDestroy_v2` driver calls on hot decode
+/// and DMA paths (those calls take `libcuda`'s context `pthread_rwlock_wrlock`,
+/// which deadlocks if a compute-stream `cuGraphLaunch` is waiting behind a
+/// host-gated `WAIT_VALUE_32` flight).
 ///
 /// Only events whose recorded stream work has already completed (or events that
-/// were never recorded) may be returned to this pool.
+/// were never recorded) are returned to a ready list; events dropped while still
+/// in flight or while a host-gated flight is active are deferred until safe.
 pub(crate) struct EventPool {
     /// Timed events (`CU_EVENT_BLOCKING_SYNC`) for observed/timed batches.
     timed: Mutex<Vec<Event>>,
     /// Sync-only events (`CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING`)
     /// for unobserved production batches.
     sync: Mutex<Vec<Event>>,
+    /// Non-blocking stream-ordering events (`CU_EVENT_DISABLE_TIMING`) for
+    /// `TransferQueue::copy_after_events` / `TransferSync`.
+    stream_sync: Mutex<StreamSyncPool>,
+    /// Overflow events whose destruction (`cuEventDestroy_v2`) was deferred
+    /// because a host-gated `WAIT_VALUE_32` flight was active on the device.
+    deferred_destroy: Mutex<Vec<Event>>,
+}
+
+#[derive(Default)]
+struct StreamSyncPool {
+    /// Idle events ready for immediate reuse without any CUDA driver call.
+    ready: Vec<Event>,
+    /// Dropped `PooledEvent`s whose recorded transfer had not yet completed
+    /// when dropped; reclaimed once `cuEventQuery` reports complete.
+    in_flight: Vec<Event>,
 }
 
 /// Upper bound on idle pooled events per kind so a burst never hoards handles.
 const MAX_POOLED_EVENTS: usize = 256;
 
-impl EventPool {
-    pub(crate) fn new() -> Self {
-        Self {
-            timed: Mutex::new(Vec::new()),
-            sync: Mutex::new(Vec::new()),
+/// Number of `CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING` events
+/// pre-warmed at device open for unobserved compute submissions.
+const PREWARM_SYNC_EVENTS: usize = 32;
+
+/// Number of `CU_EVENT_DISABLE_TIMING` events pre-warmed at device open for
+/// `TransferQueue` / `TransferSync` batches.
+const PREWARM_STREAM_SYNC_EVENTS: usize = 64;
+
+/// A pooled CUDA [`Event`] returned automatically to its owning [`EventPool`]
+/// on drop without invoking `cuEventDestroy_v2` on hot or host-gated paths.
+pub struct PooledEvent {
+    event: Option<Event>,
+    pool: Arc<EventPool>,
+}
+
+impl std::ops::Deref for PooledEvent {
+    type Target = Event;
+
+    fn deref(&self) -> &Self::Target {
+        self.event
+            .as_ref()
+            .expect("PooledEvent holds its Event until Drop")
+    }
+}
+
+impl Drop for PooledEvent {
+    fn drop(&mut self) {
+        if let Some(event) = self.event.take() {
+            self.pool.release_stream_sync(event);
         }
+    }
+}
+
+impl EventPool {
+    pub(crate) fn new(context: &Arc<Context>) -> Result<Self, DriverError> {
+        let mut sync = Vec::with_capacity(PREWARM_SYNC_EVENTS);
+        for _ in 0..PREWARM_SYNC_EVENTS {
+            sync.push(Event::blocking_sync_only(context)?);
+        }
+        let mut ready = Vec::with_capacity(PREWARM_STREAM_SYNC_EVENTS);
+        for _ in 0..PREWARM_STREAM_SYNC_EVENTS {
+            ready.push(Event::sync_only(context)?);
+        }
+        Ok(Self {
+            timed: Mutex::new(Vec::new()),
+            sync: Mutex::new(sync),
+            stream_sync: Mutex::new(StreamSyncPool {
+                ready,
+                in_flight: Vec::new(),
+            }),
+            deferred_destroy: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn defer_or_drop(&self, event: Event) {
+        if event.context().has_active_host_gated_flight() {
+            self.deferred_destroy
+                .lock()
+                .expect("CUDA deferred event destroy lock")
+                .push(event);
+        } else {
+            let drained = {
+                let mut deferred = self
+                    .deferred_destroy
+                    .lock()
+                    .expect("CUDA deferred event destroy lock");
+                if deferred.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut *deferred)
+                }
+            };
+            drop(event);
+            drop(drained);
+        }
+    }
+
+    fn drain_deferred_if_safe(&self, context: &Context) {
+        if context.has_active_host_gated_flight() {
+            return;
+        }
+        let drained = {
+            let mut deferred = self
+                .deferred_destroy
+                .lock()
+                .expect("CUDA deferred event destroy lock");
+            if deferred.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *deferred)
+        };
+        drop(drained);
     }
 
     pub(crate) fn acquire_timed(&self, context: &Arc<Context>) -> Result<Event, DriverError> {
@@ -56,17 +161,102 @@ impl EventPool {
         Event::blocking_sync_only(context)
     }
 
+    pub(crate) fn acquire_stream_sync(
+        self: &Arc<Self>,
+        context: &Arc<Context>,
+    ) -> Result<PooledEvent, DriverError> {
+        let mut reclaimed: Option<Event> = None;
+        let mut overflow: Vec<Event> = Vec::new();
+        {
+            let mut pool = self
+                .stream_sync
+                .lock()
+                .expect("CUDA stream-sync event pool lock");
+            if let Some(event) = pool.ready.pop() {
+                reclaimed = Some(event);
+            } else if !pool.in_flight.is_empty() {
+                let mut idx = 0;
+                while idx < pool.in_flight.len() {
+                    if pool.in_flight[idx].query().unwrap_or(false) {
+                        let event = pool.in_flight.swap_remove(idx);
+                        if reclaimed.is_none() {
+                            reclaimed = Some(event);
+                        } else if pool.ready.len() < MAX_POOLED_EVENTS {
+                            pool.ready.push(event);
+                        } else {
+                            overflow.push(event);
+                        }
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+        }
+        for event in overflow {
+            self.defer_or_drop(event);
+        }
+        let event = match reclaimed {
+            Some(event) => event,
+            None => Event::sync_only(context)?,
+        };
+        Ok(PooledEvent {
+            event: Some(event),
+            pool: Arc::clone(self),
+        })
+    }
+
     pub(crate) fn release_timed(&self, event: Event) {
-        let mut pool = self.timed.lock().expect("CUDA timed event pool lock");
-        if pool.len() < MAX_POOLED_EVENTS {
-            pool.push(event);
+        let overflow = {
+            let mut pool = self.timed.lock().expect("CUDA timed event pool lock");
+            if pool.len() < MAX_POOLED_EVENTS {
+                pool.push(event);
+                None
+            } else {
+                Some(event)
+            }
+        };
+        if let Some(event) = overflow {
+            self.defer_or_drop(event);
         }
     }
 
     pub(crate) fn release_sync(&self, event: Event) {
-        let mut pool = self.sync.lock().expect("CUDA sync event pool lock");
-        if pool.len() < MAX_POOLED_EVENTS {
-            pool.push(event);
+        let overflow = {
+            let mut pool = self.sync.lock().expect("CUDA sync event pool lock");
+            if pool.len() < MAX_POOLED_EVENTS {
+                pool.push(event);
+                None
+            } else {
+                Some(event)
+            }
+        };
+        if let Some(event) = overflow {
+            self.defer_or_drop(event);
+        }
+    }
+
+    fn release_stream_sync(&self, event: Event) {
+        let context = event.context().clone();
+        let completed = event.query().unwrap_or(false);
+        let overflow = {
+            let mut pool = self
+                .stream_sync
+                .lock()
+                .expect("CUDA stream-sync event pool lock");
+            if !completed {
+                pool.in_flight.push(event);
+                None
+            } else if pool.ready.len() < MAX_POOLED_EVENTS {
+                pool.ready.push(event);
+                None
+            } else {
+                Some(event)
+            }
+        };
+        if let Some(event) = overflow {
+            self.defer_or_drop(event);
+        } else {
+            self.drain_deferred_if_safe(&context);
         }
     }
 }
@@ -167,7 +357,7 @@ impl Device {
         }
         let placeholder = Arc::new(crate::direct::HostWord::on(&context, &stores.host.own()).map_err(unavailable)?);
         let graphs = Arc::new(crate::graph_cost::GraphPool::new(stores.device.own(), context.clone()));
-        let events = Arc::new(EventPool::new());
+        let events = Arc::new(EventPool::new(&context).map_err(opening_error)?);
         let launch_limits = crate::profile::DeviceLaunchLimits::query(&context.driver, context.ordinal())?;
         let descriptor = crate::profile::describe(context.ordinal() as u32)?;
         let memory_is_host = descriptor.memory_is_host();

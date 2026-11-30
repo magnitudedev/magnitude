@@ -865,6 +865,10 @@ impl Drop for DirectGraph {
 pub struct HostWord {
     mapped: driver::HostMapped,
     wake: Arc<Wake>,
+    /// Reusable sync-only event serialized across `cuEventRecord` +
+    /// `cuStreamWaitEvent` so `wake_after` never calls `cuEventCreate` /
+    /// `cuEventDestroy_v2` on hot transfer or compute paths.
+    written: Mutex<Event>,
 }
 
 /// What a [`HostWord`]'s waiters sleep on, which every write of the word
@@ -992,7 +996,12 @@ impl HostWord {
     ) -> Result<Self, ExecutionError> {
         let mapped = driver::HostMapped::new(context, entry, 4)?;
         mapped.write_at(0, &0u32.to_le_bytes());
-        Ok(Self { mapped, wake: Arc::new(Wake::new()) })
+        let written = Event::sync_only(context).map_err(submission)?;
+        Ok(Self {
+            mapped,
+            wake: Arc::new(Wake::new()),
+            written: Mutex::new(written),
+        })
     }
 
     /// Wake the word's waiters now: what they wait on besides the word
@@ -1008,7 +1017,7 @@ impl HostWord {
     /// of a host word is followed by this, and every graph write by its own
     /// event's wake ([`DirectBatch::replay`]), so every host wait sleeps.
     pub(crate) fn wake_after(&self, stream: &driver::Stream) -> Result<(), ExecutionError> {
-        let written = Event::new(stream.context()).map_err(submission)?;
+        let written = self.written.lock().expect("host word event lock");
         written.record(stream).map_err(submission)?;
         self.wake.behind(stream, &written)
     }
