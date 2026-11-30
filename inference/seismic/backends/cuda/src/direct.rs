@@ -1412,6 +1412,11 @@ impl DirectBatch {
         self.fence.arm(&self.stream);
         graph.launched.record(&self.stream).map_err(submission)?;
         if let Some(guard) = host_gated {
+            // On Windows WDDM, flush the compute stream immediately so a
+            // host-gated graph (`BatchMemOp(WAIT_VALUE_32)`) reaches the GPU
+            // before later layers in the same batch spin on `completed_gen`
+            // ahead of `DirectBatch::commit()`.
+            self.stream.flush_submission().map_err(submission)?;
             release_host_gated_behind(guard, &self.stream, &graph.launched)?;
         }
         for node in &graph.words {
