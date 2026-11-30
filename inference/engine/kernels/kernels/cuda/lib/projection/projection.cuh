@@ -1270,6 +1270,35 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
                         asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(b[nb][2 * half + 1][0]) : "r"(p1), "r"(p3));
                         asm("prmt.b32 %0, %1, %2, 0x7632;" : "=r"(b[nb][2 * half + 1][1]) : "r"(p1), "r"(p3));
                     }
+                } else if constexpr (!ROW && !PERMUTED) {
+                    // Two coalesced 16-byte loads per lane across the 4-lane quad (t = 0..3)
+                    // instead of eight strided 4-byte loads, followed by a 4x4 in-quad transpose.
+                    const uint4 lo4 = feeds ? pro.octet(factors, m, k0 + 16 * t) : make_uint4(0u, 0u, 0u, 0u);
+                    const uint4 hi4 = feeds ? pro.octet(factors, m, k0 + 16 * t + 8) : make_uint4(0u, 0u, 0u, 0u);
+                    auto transpose4 = [&](const uint4 &v, int col) {
+                        const u32 p0 = (t & 1u) == 0u ? v.x : v.y;
+                        const u32 p1 = (t & 1u) == 0u ? v.y : v.x;
+                        const u32 p2 = (t & 1u) == 0u ? v.z : v.w;
+                        const u32 p3 = (t & 1u) == 0u ? v.w : v.z;
+                        const u32 q1 = seismic_shfl_xor_u32(p1, 1);
+                        const u32 q3 = seismic_shfl_xor_u32(p3, 1);
+                        const u32 a0 = (t & 1u) == 0u ? p0 : q1;
+                        const u32 a1 = (t & 1u) == 0u ? q1 : p0;
+                        const u32 a2 = (t & 1u) == 0u ? p2 : q3;
+                        const u32 a3 = (t & 1u) == 0u ? q3 : p2;
+                        const u32 s0 = (t & 2u) == 0u ? a0 : a2;
+                        const u32 s1 = (t & 2u) == 0u ? a1 : a3;
+                        const u32 send0 = (t & 2u) == 0u ? a2 : a0;
+                        const u32 send1 = (t & 2u) == 0u ? a3 : a1;
+                        const u32 r0 = seismic_shfl_xor_u32(send0, 2);
+                        const u32 r1 = seismic_shfl_xor_u32(send1, 2);
+                        b[nb][0][col] = (t & 2u) == 0u ? s0 : r0;
+                        b[nb][1][col] = (t & 2u) == 0u ? s1 : r1;
+                        b[nb][2][col] = (t & 2u) == 0u ? r0 : s0;
+                        b[nb][3][col] = (t & 2u) == 0u ? r1 : s1;
+                    };
+                    transpose4(lo4, 0);
+                    transpose4(hi4, 1);
                 } else {
 #pragma unroll
                     for (int s = 0; s < 4; ++s) {
@@ -1460,6 +1489,95 @@ __device__ __forceinline__ void gemv_entries_kblock(float (&acc)[NB][4], const W
     }
 }
 
+// Paired entry-order k-block (`gate` + `up` sharing one weight representation):
+// loads each activation octet/quad ONCE per `(group, nb)` and feeds both
+// streams' MMAs, halving activation loads with bit-identical accumulation.
+template <int NB, class Src, class Pro, class W>
+__device__ __forceinline__ void gemv_entries_kblock_pair(float (&acc_a)[NB][4], float (&acc_b)[NB][4], const W &,
+                                                         const typename W::EntryRaw &raw_a,
+                                                         const Coefficients<W::GROUPS> &ca,
+                                                         const typename W::EntryRaw &raw_b,
+                                                         const Coefficients<W::GROUPS> &cb, const Pro &pro, u32 M,
+                                                         u64 kblock) {
+    const u32 lane = threadIdx.x % 32;
+    const u32 g = lane / 4, t = lane % 4;
+    const float *factors = nullptr;
+    const typename W::PreparedEntries prep_a = W::prepare_entries(raw_a);
+    const typename W::PreparedEntries prep_b = W::prepare_entries(raw_b);
+#pragma unroll
+    for (int group = 0; group < W::GROUPS; ++group) {
+        const int entry = W::gemv_entry(group, t);
+        float da[NB][4], db[NB][4];
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) {
+            if (nb > 0 && 8u * (u32)nb >= M)
+                continue;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                da[nb][e] = 0.0f;
+                db[nb][e] = 0.0f;
+            }
+        }
+        if constexpr (W::GROUP_STEPS == 2) {
+            u32 rg_a[4], rg8_a[4], rg_b[4], rg8_b[4];
+            W::template entry_all_pairs<Op, Src>(prep_a, 0, group, t, rg_a);
+            W::template entry_all_pairs<Op, Src>(prep_a, 1, group, t, rg8_a);
+            W::template entry_all_pairs<Op, Src>(prep_b, 0, group, t, rg_b);
+            W::template entry_all_pairs<Op, Src>(prep_b, 1, group, t, rg8_b);
+            const u64 k = kblock * 64 + 8 * entry;
+            const u32 a0_a[4] = {rg_a[0], rg8_a[0], rg_a[1], rg8_a[1]};
+            const u32 a1_a[4] = {rg_a[2], rg8_a[2], rg_a[3], rg8_a[3]};
+            const u32 a0_b[4] = {rg_b[0], rg8_b[0], rg_b[1], rg8_b[1]};
+            const u32 a1_b[4] = {rg_b[2], rg8_b[2], rg_b[3], rg8_b[3]};
+#pragma unroll
+            for (int nb = 0; nb < NB; ++nb) {
+                if (nb > 0 && 8u * (u32)nb >= M)
+                    continue;
+                const u32 m = 8 * nb + g;
+                const uint4 x = is_shared_row<Pro> || m < M ? pro.octet(factors, m, k) : make_uint4(0u, 0u, 0u, 0u);
+                const u32 b0[2] = {x.x, x.y};
+                const u32 b1[2] = {x.z, x.w};
+                Op::mma(da[nb], a0_a, b0);
+                Op::mma(da[nb], a1_a, b1);
+                Op::mma(db[nb], a0_b, b0);
+                Op::mma(db[nb], a1_b, b1);
+            }
+        } else {
+#pragma unroll
+            for (int step = 0; step < W::GROUP_STEPS; ++step) {
+                const int h = W::gemv_half(step, t);
+                u32 aa[4], ab[4];
+                W::template entry_pairs<Op, Src>(prep_a, 0, group, t, h, aa[0], aa[2]);
+                W::template entry_pairs<Op, Src>(prep_a, 1, group, t, h, aa[1], aa[3]);
+                W::template entry_pairs<Op, Src>(prep_b, 0, group, t, h, ab[0], ab[2]);
+                W::template entry_pairs<Op, Src>(prep_b, 1, group, t, h, ab[1], ab[3]);
+                const u64 k = kblock * 64 + 8 * entry + 4 * h;
+#pragma unroll
+                for (int nb = 0; nb < NB; ++nb) {
+                    if (nb > 0 && 8u * (u32)nb >= M)
+                        continue;
+                    const u32 m = 8 * nb + g;
+                    const bool feeds = is_shared_row<Pro> || m < M;
+                    const uint2 x = feeds ? pro.quad(factors, m, k) : make_uint2(0u, 0u);
+                    const u32 b[2] = {x.x, x.y};
+                    Op::mma(da[nb], aa, b);
+                    Op::mma(db[nb], ab, b);
+                }
+            }
+        }
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) {
+            if (nb > 0 && 8u * (u32)nb >= M)
+                continue;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                acc_a[nb][e] = seismic_fma_rn(ca.scale[e / 2][group], da[nb][e], acc_a[nb][e]);
+                acc_b[nb][e] = seismic_fma_rn(cb.scale[e / 2][group], db[nb][e], acc_b[nb][e]);
+            }
+        }
+    }
+}
+
 // One warp of a tile group of an entry-order weight (and its pair, when WB is
 // one): tiles [tile0, tile0 + TPW) over superblock share `part` of KSPLIT.
 // Double-buffers one k-block of entries at a time across `q = 0..3`, while
@@ -1544,11 +1662,18 @@ __device__ __forceinline__ void gemv_entries_group(const Ready &ready, u32 M, u6
                     continue;
                 Coefficients<WA::GROUPS> ca;
                 wa.coefficients(uba[i], q, ca);
-                gemv_entries_kblock<NB, Src>(acc[0][i], wa, current.ra[i], ca, pro, M, kblock);
-                if constexpr (PAIR) {
+                if constexpr (PAIR && Same<WA, WB>::value) {
                     Coefficients<WB::GROUPS> cb;
                     wb.coefficients(ubb[i], q, cb);
-                    gemv_entries_kblock<NB, Src>(acc[1][i], wb, current.rb[i], cb, pro, M, kblock);
+                    gemv_entries_kblock_pair<NB, Src>(acc[0][i], acc[1][i], wa, current.ra[i], ca, current.rb[i], cb,
+                                                      pro, M, kblock);
+                } else {
+                    gemv_entries_kblock<NB, Src>(acc[0][i], wa, current.ra[i], ca, pro, M, kblock);
+                    if constexpr (PAIR) {
+                        Coefficients<WB::GROUPS> cb;
+                        wb.coefficients(ubb[i], q, cb);
+                        gemv_entries_kblock<NB, Src>(acc[1][i], wb, current.rb[i], cb, pro, M, kblock);
+                    }
                 }
             }
             if (q == 3 && sb + 1 < end)

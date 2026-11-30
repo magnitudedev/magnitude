@@ -664,6 +664,7 @@ fn real_26b_grouped_physical_f16_operands() {
                 .with_static("GS", 0)
                 .with_static("US", 0)
                 .with_static("LB", 0)
+                .with_static("CD", 1)
                 .with_param("INT8", 0)
                 .with_param("OPERAND", operand),
         )
@@ -679,6 +680,7 @@ fn real_26b_grouped_physical_f16_operands() {
     );
     let first = Tensor::zeros(&charges, Element::i32(), &[1]).unwrap();
     let no_limit = Tensor::zeros(&charges, Element::i32(), &[0, 0]).unwrap();
+    let chunk_div = Tensor::zeros(&charges, Element::i32(), &[0, 1]).unwrap();
     let args = || magnitude_kernels::routed_experts::Args {
         first: &first,
         rows: &rows,
@@ -696,6 +698,7 @@ fn real_26b_grouped_physical_f16_operands() {
         records_down: &down,
         activation: 1,
         glu_limit: &no_limit,
+        chunk_div: &chunk_div,
         gate_scale: &unscaled,
         up_scale: &unscaled,
     };

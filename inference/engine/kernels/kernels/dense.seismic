@@ -198,8 +198,8 @@ projection dense for metal:
         arithmetic form RESIDUE in [1, 2] default 1,
         arithmetic form MATRIX_FROM in [5, 3, 9, 2, 17] default least where (ORDERED_ANY == 1 and MATRIX_FROM == 17) or (ORDERED_ANY == 0 and (MATRIX_FROM == 9 or (MATRIX_FROM == 5 and GATHERED == 0 and PLANES == 0 and K % 32 == 0) or (MATRIX_FROM == 3 and GATHERED == 0 and PLANES == 0 and G == 1 and K % 32 == 0 and K / P > 1024 and P * tiles(W, ceil_div(N, 8 * 8)) >= 2 * device.units))) reference (9 + 8 * ORDERED_ANY),
         arithmetic form SMALL in [1, 0] default (1 - ORDERED_ANY),
-        arithmetic LANES in [16, 32, 8] default (16 + 16 * ORDERED_ALL), arithmetic form TILED in [0, 1, 2] default 0,
-        form STAGE in [0, 1] default greatest where STAGE == 0 or (PLANES == 0 and TILED == 0 and LANES < 32 and ORDERED_ANY == 0 and K / P >= 512 and (PARTED == 1 or K / P <= 1024) and ceil_div(K / P, 32) <= 128))
+        arithmetic LANES in [8, 16, 32] default least where (ORDERED_ALL == 1 and LANES == 32) or (ORDERED_ALL == 0 and ((LANES == 8 and ORDERED_ANY == 0 and PLANES == 0 and (GATHERED == 1 or P * G * tiles(W, ceil_div(N, 32)) >= 2 * device.units)) or LANES == 16)), arithmetic form TILED in [0, 1, 2] default 0,
+        form STAGE in [0, 1] default greatest where STAGE == 0 or (PLANES == 0 and TILED == 0 and LANES < 32 and ORDERED_ANY == 0 and K / P >= 512 and ceil_div(K / P, 32) * 128 <= min(device.shared_bytes_per_group, 28672)))
     where dense_bytes(A) == 2
     where (ORDERED_ANY == 0 or (TALL == 0 and PACK == 0 and RESIDUE == 1 and MATRIX_FROM == 17 and SMALL == 0 and LANES != 8 and TILED == 0))
     where (ORDERED_ANY == 1 or MATRIX_FROM <= 9)
