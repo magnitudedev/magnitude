@@ -1,5 +1,15 @@
 # @magnitudedev/cli
 
+## 0.3.10
+
+### Patch Changes
+
+- [`db87c6d`](https://github.com/magnitudedev/magnitude/commit/db87c6dd53be3e82aa6bad0e990bfe852c711cc7) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Pre-stage target inference runtime bundles during background updates for faster post-update starts, report engine-measured TTFT and total inference time in Chat and Usage, display live optimization sub-operations with the engine budget timer, and clarify the SSD lookup table tooltip.
+
+- [`db87c6d`](https://github.com/magnitudedev/magnitude/commit/db87c6dd53be3e82aa6bad0e990bfe852c711cc7) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Enable the resident home fast path and bounded whole import when grown elastic MoE expert banks fit completely in memory.
+
+- [`db87c6d`](https://github.com/magnitudedev/magnitude/commit/db87c6dd53be3e82aa6bad0e990bfe852c711cc7) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Metal model load failure (`no type named 'located_row'`) on models using progressive `Q8_0` readout heads ([#328](https://github.com/magnitudedev/magnitude/issues/328)).
+
 ## 0.3.9
 
 ### Patch Changes
