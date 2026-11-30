@@ -770,38 +770,79 @@ impl ExecutionPlanDraft {
             };
         }
         let initial = bank_paths(&bank_prices, ceiling.whole.bank(), ceiling.ceiling)?;
-        let (settled_paths, outcome, settles) = settle_bank_paths::<_, E>(initial, |paths| {
-            if ceiling.whole.bank().paths != paths {
-                let whole = ceiling.whole.clone();
-                match self.rebuilt_from(&whole, definition, bound, CeilingPaths::Fixed, |load| {
-                    load.with_bank_paths(paths)
-                })? {
-                    Ok(rebuilt) => ceiling = rebuilt,
-                    Err(no) => return Ok((Err(no), None)),
+        let base_whole = ceiling.whole.clone();
+        let base_slots = ceiling.ceiling;
+        let mut current_places = ceiling.places;
+        loop {
+            ceiling.places = current_places;
+            let mut max_pass: Option<PassLaunches> = None;
+            let (settled_paths, outcome, settles) = settle_bank_paths::<_, E>(initial, |paths| {
+                if ceiling.whole.bank().paths != paths {
+                    let whole = ceiling.whole.clone();
+                    match self.rebuilt_from(&whole, definition, bound, CeilingPaths::Fixed, |load| {
+                        load.with_bank_paths(paths)
+                    })? {
+                        Ok(mut rebuilt) => {
+                            rebuilt.places = rebuilt.places.min(current_places);
+                            ceiling = rebuilt;
+                        }
+                        Err(no) => return Ok((Err(no), None)),
+                    }
+                }
+                let settled = self.settled_in(&ceiling, bound, definition, prices, held, budget, confirm)?;
+                let next = match &settled {
+                    Ok((draft, ..)) => {
+                        let pass = draft.bank().pass;
+                        max_pass = Some(max_pass.map_or(pass, |prev| prev.max(pass)));
+                        Some(bank_paths(&bank_prices, draft.bank(), draft.bank().slots)?)
+                    }
+                    Err(_) => None,
+                };
+                Ok((Ok(settled), next))
+            })?;
+            let short = matches!(
+                &outcome,
+                Err(NoBank::Short { .. }) | Ok(Err(NoBank::Short { .. }))
+            );
+            if short {
+                if let Some(tried) = max_pass.filter(|&tried| tried > PassLaunches::FLOOR) {
+                    if let Some(smaller) = super::pass_ladder(current_places)
+                        .into_iter()
+                        .take_while(|&p| p < tried)
+                        .last()
+                    {
+                        tracing::info!(
+                            tried = tried.get(),
+                            next_max_pass = smaller.get(),
+                            settles,
+                            "backing off bank pass after path settlement shortfall"
+                        );
+                        current_places = smaller;
+                        ceiling = BankCeiling {
+                            whole: base_whole.clone(),
+                            ceiling: base_slots,
+                            places: current_places,
+                        };
+                        continue;
+                    }
                 }
             }
-            let settled = self.settled_in(&ceiling, bound, definition, prices, held, budget, confirm)?;
-            let next = match &settled {
-                Ok((draft, ..)) => Some(bank_paths(&bank_prices, draft.bank(), draft.bank().slots)?),
-                Err(_) => None,
-            };
-            Ok((Ok(settled), next))
-        })?;
-        match outcome {
-            Err(no) => Ok(Err(no)),
-            Ok(settled) => {
-                if let Ok((draft, ..)) = &settled {
-                    let records = settled_paths.records();
-                    tracing::info!(
-                        slots = draft.bank().slots,
-                        ahead = records.ahead,
-                        reserve = records.reserve,
-                        settles,
-                        pass = draft.bank().pass.get(),
-                        "the bank's path records are settled"
-                    );
+            match outcome {
+                Err(no) => return Ok(Err(no)),
+                Ok(settled) => {
+                    if let Ok((draft, ..)) = &settled {
+                        let records = settled_paths.records();
+                        tracing::info!(
+                            slots = draft.bank().slots,
+                            ahead = records.ahead,
+                            reserve = records.reserve,
+                            settles,
+                            pass = draft.bank().pass.get(),
+                            "the bank's path records are settled"
+                        );
+                    }
+                    return Ok(Ok((ceiling, settled)));
                 }
-                Ok(Ok((ceiling, settled)))
             }
         }
     }
@@ -821,7 +862,10 @@ impl ExecutionPlanDraft {
         if matches!(settled, Err(NoBank::Short { .. })) {
             for &w in &ceiling.whole.bank().window_ladder()[1..] {
                 let candidate = match self.with_window(&ceiling.whole, definition, bound, w, CeilingPaths::Fixed)? {
-                    Ok(c) => Self::settle_bank(&c, definition, prices, held, budget, confirm)?,
+                    Ok(mut c) => {
+                        c.places = c.places.min(ceiling.places);
+                        Self::settle_bank(&c, definition, prices, held, budget, confirm)?
+                    }
                     Err(no) => Err(no),
                 };
                 match candidate {
@@ -944,7 +988,8 @@ impl ExecutionPlanDraft {
         let mut settled = self.settle_with_ladder(ceiling, bound, definition, prices, held, budget, confirm)?;
         if matches!(settled, Err(NoBank::Short { .. })) && ceiling.whole.bank().decode_rows() > 8 {
             let stepped = self.with_decode_rows_cap(8);
-            if let Ok(c8) = stepped.bank_ceiling_at(8, definition, bound, Some(prices))? {
+            if let Ok(mut c8) = stepped.bank_ceiling_at(8, definition, bound, Some(prices))? {
+                c8.places = c8.places.min(ceiling.places);
                 match stepped.settle_with_ladder(&c8, bound, definition, prices, held, budget, confirm)? {
                     Ok(found) => settled = Ok(found),
                     Err(short @ NoBank::Short { deficit_bytes, .. }) => {
@@ -1482,6 +1527,15 @@ impl ExecutionPlanDraft {
         let floor_room = budget.room(&mandatory, &floor_charge)?;
         let fits_within = floor_bytes.saturating_add(floor_room);
         let whole_cap = whole.whole_pass_cap(definition)?;
+        let current_paths_host = match budget.host {
+            Some(_) => host_bytes_for_paths(
+                bank,
+                mandatory.device.topology(),
+                mandatory.device.executor(),
+                bank.paths,
+            )?,
+            None => 0,
+        };
         let mut most: Option<magnitude_cost_model::HeldSlots> = None;
         let mut chosen: Option<(PassLaunches, u64, f64)> = None;
         for pass in super::pass_ladder(*places) {
@@ -1531,13 +1585,15 @@ impl ExecutionPlanDraft {
             if idle_demands.allocation_bytes() > serving_room {
                 break;
             }
-            if let Some(host_budget) = budget.host {
-                let total_host = demands
-                    .host_store_bytes()
-                    .unwrap_or(0)
-                    .checked_add(idle_demands.host_store_bytes().unwrap_or(0));
-                if total_host.is_none_or(|need| need > host_budget.available) {
-                    break;
+            let total_host = demands
+                .host_store_bytes()
+                .unwrap_or(0)
+                .checked_add(idle_demands.host_store_bytes().unwrap_or(0));
+            if pass > PassLaunches::FLOOR {
+                if let Some(host_budget) = budget.host {
+                    if total_host.is_none_or(|need| need > host_budget.available) {
+                        break;
+                    }
                 }
             }
             // Steady-state decode pricing: idle prompt-group `GraphSlots`
@@ -1545,6 +1601,33 @@ impl ExecutionPlanDraft {
             // `CacheKind::Bank` growth during decode (`serving_heap::grow_expert_bank`),
             // matching `settle_bank_at`'s `room + slack` bank sizing.
             let bank_slots = slots_within(serving_room, (points[0], *ceiling), &reserved)?;
+            // On split (discrete GPU) topologies, a larger pass leaves fewer
+            // VRAM bank slots, raising the miss rate and inflating `ahead`
+            // (and thus the host-tier landing reserve) on the next `with_paths`
+            // iteration. Gate passes beyond `FLOOR` against the host demand
+            // projected at `bank_slots`'s settled `BankPaths` so higher live
+            // host headroom never lures the ladder into a pass whose settled
+            // `ahead` blows past `host_budget.available`.
+            if pass > PassLaunches::FLOOR {
+                if let Some(host_budget) = budget.host {
+                    let target_paths = bank_paths(&prices, whole.bank(), bank_slots)?;
+                    if target_paths != bank.paths {
+                        let target_paths_host = host_bytes_for_paths(
+                            bank,
+                            mandatory.device.topology(),
+                            mandatory.device.executor(),
+                            target_paths,
+                        )?;
+                        let projected_host = total_host.and_then(|need| {
+                            need.saturating_sub(current_paths_host)
+                                .checked_add(target_paths_host)
+                        });
+                        if projected_host.is_none_or(|need| need > host_budget.available) {
+                            break;
+                        }
+                    }
+                }
+            }
             let host = whole.bank().host_ceiling_at(bank_slots).unwrap_or(0);
             let held = whole.bank().held_slots(bank_slots, host);
             // The smallest pass leaves the most slots.
@@ -3003,6 +3086,35 @@ fn bank_paths(prices: &magnitude_cost_model::BankPrices, bank: &super::ExpertBan
         .paths(bytes, &held, saturation_bytes)
         .unwrap_or(magnitude_cost_model::PathRecords::NONE);
     Ok(super::BankPaths::Priced { line: prices.read(), records })
+}
+
+/// Host-store bytes attributable to `bank`'s path-dependent allocations
+/// (staging buffers, commit tables, and the linked host tier's landing
+/// reserve) at `paths`.
+fn host_bytes_for_paths(
+    bank: &super::ExpertBankPlan,
+    topology: &seismic::DeviceTopology,
+    executor: &seismic::Executor,
+    paths: super::BankPaths,
+) -> Result<u64, PlanError> {
+    let mut demand = bank
+        .paths_layout_demand(paths)
+        .map_err(PlanError::ResourcePlanning)?;
+    if bank.tiered() {
+        let host_floor = bank
+            .host_charge_with_paths(0, paths)
+            .map_err(PlanError::ResourcePlanning)?;
+        demand = demand
+            .checked_plus(crate::memory::ClaimDemand::pooled(
+                super::BankTier::Host,
+                host_floor,
+            ))
+            .ok_or(PlanError::Arithmetic("bank path host demand overflows"))?;
+    }
+    Ok(crate::StoreDemands::from_claim_demand(topology, executor, demand)
+        .map_err(PlanError::ResourcePlanning)?
+        .host_store_bytes()
+        .unwrap_or(0))
 }
 
 /// Componentwise covering envelope (`max` of `ahead` and `reserve`) over all
@@ -5848,5 +5960,272 @@ mod tests {
         assert!(tied_draft.bank().reaches_whole());
         let replanned = tied_draft.bank_ceiling(&definition, bound, Some(&prices)).unwrap().unwrap();
         assert_eq!(replanned.ceiling, 256, "re-planning a tied whole bank must reach untied max_slots == 256");
+    }
+
+    /// Regression for issue #156: on a discrete GPU with tight host RAM,
+    /// raising `host_budget.available` must NEVER cause `with_paths` /
+    /// `settle_bank` to pick a larger `pass` that eats VRAM slots, inflates
+    /// `ahead` (host-tier landing reserve), and aborts Iteration 2 with an
+    /// inflated `HostStaging` shortfall.
+    ///
+    /// Covers BOTH:
+    /// 1) Layer 1 (`settle_bank` projected-paths host gate): increasing host
+    ///    budget from `host_lo` to `host_mid` (above a larger pass's stale
+    ///    Iteration-1 host demand, below its settled-paths host demand) still
+    ///    succeeds cleanly instead of aborting with an inflated `required`.
+    /// 2) Layer 2 (`with_paths` pass backoff loop): even when `confirm`
+    ///    shrinks VRAM slots at a larger `pass`, inflating `next` paths past
+    ///    `host_budget.available`, `with_paths` steps down `places`, resets
+    ///    tainted paths, and settles at a smaller `pass`.
+    #[test]
+    fn discrete_gpu_tight_host_ram_backs_off_pass_instead_of_inflating_shortfall() {
+        use crate::planning::fixtures::{LIMITS, RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition};
+
+        let (topology, _, device) = rtx3090(64 << 30);
+        let mut definition = routed_fixture_definition(RoutedShape {
+            layers: 16,
+            experts: 128,
+            selected: 6,
+            hidden: 2048,
+            intermediate: 1024,
+        });
+        definition.decoder.context_limit = 8192;
+        let manifest = gemma_moe_fixture_manifest(&definition);
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap();
+        let prices = synthetic();
+        let Priced::Measured(plan_prices) = &prices else {
+            panic!("synthetic prices must be measured");
+        };
+        let capacity = super::MemoryBudget::of_stable(draft.device()).unwrap().capacity();
+        let bound = HeldBound::of(None, capacity);
+        let BankCeiling { whole, ceiling, places } = draft
+            .bank_ceiling(&definition, bound, Some(&prices))
+            .unwrap()
+            .unwrap();
+        assert!(places.get() >= 16, "8192 context should expose pass ladder >= 16");
+        let Priced::Measured(bank_prices) = plan_prices.of_bank(&whole, &definition).unwrap() else {
+            panic!("bank prices must be measured");
+        };
+
+        // Pick a discrete VRAM budget where a large pass (`pass = 16`) fits
+        // in VRAM with FEWER bank slots than `pass = 1`, driving a strictly
+        // larger `ahead` (and therefore strictly larger host landing reserve).
+        let floor_slots = whole.bank().floor();
+        let pass16 = PassLaunches::new(NonZeroUsize::new(16).unwrap());
+        let mandatory_1 = whole.resized(floor_slots, ceiling, PassLaunches::FLOOR).unwrap();
+        let structure = crate::assessment::StructuralCharge::of(&definition, &mandatory_1).unwrap();
+        let mandatory_16 = whole.resized(floor_slots, ceiling, pass16).unwrap();
+        let structure_16 = structure.at_pass(&definition, &mandatory_16).unwrap();
+        let charge_16 = structure_16.charge(&definition, &mandatory_16).unwrap();
+        let mirrors = seismic::mirrors_upload_to_device(&topology, mandatory_16.device().executor());
+        let idle_16 = structure_16
+            .idle_class_demand(
+                pass16,
+                mandatory_16.policy().limits(),
+                mandatory_16.load().chains_front(),
+                mirrors,
+            )
+            .unwrap();
+        let demands_16 = charge_16
+            .store_demands(&topology, mandatory_16.device().executor())
+            .unwrap();
+        let idle_demands_16 = crate::StoreDemands::from_claim_demand(
+            &topology,
+            mandatory_16.device().executor(),
+            idle_16,
+        )
+        .unwrap();
+        let slack_16 = charge_16
+            .bank_growth_slack(&topology, mandatory_16.device().executor())
+            .unwrap();
+        // Device VRAM just enough for pass=16's mandatory + idle_class (so
+        // pass=16 lands near floor slots, while pass=1 keeps more VRAM slots).
+        let vram_budget = demands_16.allocation_bytes() + idle_demands_16.allocation_bytes() + (16 << 20);
+
+        // First settle with generous host RAM to observe the large-pass vs
+        // floor-pass settled host demands.
+        let ample_budget = super::MemoryBudget::fixed(vram_budget, Some(64 << 30));
+        let (large_plan, ()) = draft
+            .with_held_experts(&definition, bound, &prices, &ample_budget, |_, _| {
+                Ok::<_, PlanError>(Ok(()))
+            })
+            .unwrap()
+            .expect("ample host RAM settles cleanly");
+        let large_bank = large_plan.draft().bank();
+        let large_host_req = large_plan
+            .charge()
+            .store_demands(&topology, large_plan.draft().device().executor())
+            .unwrap()
+            .host_store_bytes()
+            .unwrap();
+        assert!(
+            large_bank.pass > PassLaunches::FLOOR,
+            "ample host RAM should choose pass > 1, got {:?}",
+            large_bank.pass
+        );
+
+        // Also settle with `places` forced to FLOOR (by setting a tight host
+        // cap around floor's requirement, or measuring `pass = 1` directly).
+        let floor_only_budget = super::MemoryBudget::fixed(vram_budget, Some(64 << 30));
+        let floor_ceiling = BankCeiling { whole: whole.clone(), ceiling, places: PassLaunches::FLOOR };
+        let mut floor_held = HeldCharges::<AssessmentMemoryCharge>::default();
+        let (_, floor_settled) = draft
+            .with_paths(
+                floor_ceiling,
+                bound,
+                &definition,
+                &prices,
+                &mut floor_held,
+                &floor_only_budget,
+                &mut |_, _| Ok::<_, PlanError>(Ok(())),
+            )
+            .unwrap()
+            .unwrap();
+        let (floor_draft, floor_charge, ()) = floor_settled.expect("floor pass settles");
+        let floor_host_req = floor_charge
+            .store_demands(&topology, floor_draft.device().executor())
+            .unwrap()
+            .host_store_bytes()
+            .unwrap();
+        let floor_slots_settled = floor_draft.bank().slots;
+        assert!(
+            floor_slots_settled > large_bank.slots,
+            "pass=1 ({floor_slots_settled} slots) must leave more VRAM slots than {:?} ({} slots)",
+            large_bank.pass,
+            large_bank.slots,
+        );
+
+        // Verify that the larger pass's settled host demand strictly exceeds
+        // the floor pass's, and that a tight host budget strictly between them
+        // still settles cleanly at a smaller pass instead of failing.
+        assert!(
+            large_host_req > floor_host_req,
+            "test setup must produce strictly larger settled host demand at {:?} ({large_host_req}) than at FLOOR ({floor_host_req})",
+            large_bank.pass,
+        );
+        let tight_host = floor_host_req + (large_host_req - floor_host_req) / 2;
+        let stale_host_16 = demands_16.host_store_bytes().unwrap()
+            + idle_demands_16.host_store_bytes().unwrap();
+        let tight_budget = super::MemoryBudget::fixed(vram_budget, Some(tight_host));
+        let (settled, ()) = draft
+            .with_held_experts(&definition, bound, &prices, &tight_budget, |_, _| {
+                Ok::<_, PlanError>(Ok(()))
+            })
+            .unwrap()
+            .unwrap_or_else(|no| {
+                panic!(
+                    "tight host budget ({tight_host}, stale pass=16={stale_host_16}, floor={floor_host_req}, large={large_host_req}) must settle at smaller pass instead of failing: {no:?}"
+                )
+            });
+        let settled_host = settled
+            .charge()
+            .store_demands(&topology, settled.draft().device().executor())
+            .unwrap()
+            .host_store_bytes()
+            .unwrap();
+        assert!(
+            settled_host <= tight_host,
+            "settled host demand {settled_host} must fit budget {tight_host}"
+        );
+        assert!(
+            settled.draft().bank().pass < large_bank.pass,
+            "must back off below {:?}, got {:?}",
+            large_bank.pass,
+            settled.draft().bank().pass,
+        );
+
+        // Layer 2 test: even when VRAM budget is ample enough that
+        // `settle_bank` initially thinks `pass > 1` keeps many slots, simulate
+        // `confirm` shrinking VRAM slots on `pass > 1` so `next` paths inflate
+        // `ahead` past `host_budget.available`. `with_paths` must back off
+        // `places` cleanly to `PassLaunches::FLOOR` instead of aborting.
+        let wide_vram = demands_16.allocation_bytes() + idle_demands_16.allocation_bytes() + (4 << 30) - slack_16.min(4 << 30);
+        let floor_paths_high_slots = bank_paths(&bank_prices, whole.bank(), ceiling).unwrap();
+        let floor_paths_low_slots = bank_paths(&bank_prices, whole.bank(), floor_slots).unwrap();
+        assert!(
+            floor_paths_low_slots.records().ahead > floor_paths_high_slots.records().ahead,
+            "floor slots ({floor_slots}) must produce larger ahead ({}) than ceiling slots ({ceiling}, {})",
+            floor_paths_low_slots.records().ahead,
+            floor_paths_high_slots.records().ahead,
+        );
+        let host_at_high_slots = host_bytes_for_paths(
+            whole.bank(),
+            &topology,
+            whole.device().executor(),
+            floor_paths_high_slots,
+        )
+        .unwrap();
+        let host_at_low_slots = host_bytes_for_paths(
+            whole.bank(),
+            &topology,
+            whole.device().executor(),
+            floor_paths_low_slots,
+        )
+        .unwrap();
+        assert!(
+            host_at_low_slots > host_at_high_slots,
+            "low-slot paths must demand more host RAM ({host_at_low_slots}) than high-slot paths ({host_at_high_slots})"
+        );
+        // Set host budget strictly between high-slot host demand and low-slot
+        // host demand, and make `confirm` force any `pass > 1` down to floor
+        // slots while accepting `pass == 1` at high slots.
+        let base_host_overhead = floor_host_req.saturating_sub(
+            host_bytes_for_paths(
+                floor_draft.bank(),
+                &topology,
+                floor_draft.device().executor(),
+                floor_draft.bank().paths,
+            )
+            .unwrap(),
+        );
+        let layer2_host_budget = base_host_overhead + host_at_high_slots + (host_at_low_slots - host_at_high_slots) / 2;
+        let layer2_budget = super::MemoryBudget::fixed(wide_vram, Some(layer2_host_budget));
+        let mut saw_large_pass_confirm = false;
+        let (backed_off, ()) = draft
+            .with_held_experts(&definition, bound, &prices, &layer2_budget, |candidate, _| {
+                if candidate.bank().pass > PassLaunches::FLOOR && candidate.bank().slots > candidate.bank().floor() {
+                    saw_large_pass_confirm = true;
+                    let excess = candidate
+                        .bank()
+                        .resident_charge(candidate.bank().slots)
+                        .unwrap()
+                        .saturating_sub(
+                            candidate
+                                .bank()
+                                .resident_charge(candidate.bank().floor())
+                                .unwrap(),
+                        );
+                    return Ok::<_, PlanError>(Err(NonZeroU64::new(excess.max(1)).unwrap()));
+                }
+                Ok(Ok(()))
+            })
+            .unwrap()
+            .expect("with_paths must back off pass cleanly when confirm shrinks slots and inflates host paths");
+        assert!(saw_large_pass_confirm, "test must exercise confirm shrinking slots on pass > 1");
+        assert_eq!(
+            backed_off.draft().bank().pass,
+            PassLaunches::FLOOR,
+            "with_paths must back off to FLOOR pass after confirm-induced host path shortfall"
+        );
+        let backed_off_host = backed_off
+            .charge()
+            .store_demands(&topology, backed_off.draft().device().executor())
+            .unwrap()
+            .host_store_bytes()
+            .unwrap();
+        assert!(
+            backed_off_host <= layer2_host_budget,
+            "backed-off host demand {backed_off_host} must fit budget {layer2_host_budget}"
+        );
     }
 }
