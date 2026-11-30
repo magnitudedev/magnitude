@@ -14,7 +14,7 @@ use magnitude_family_contracts::{
     HistoryReads, HistoryRows, HistorySource, HyperConnectionMixing, HyperConnectionWeights,
     InputNorm, ProjectedRows, RowProducer, RowRounding, TokenDomain,
     ImportTransform, ModelDefinition, ModelFamily, NGramGate, NGramHash, NGramInput, NGramMedia,
-    Operator, OutputForm, RowRange, ScaleCodes, OutputProjection, OutputRotary,
+    Operator, OutputForm, RowRange, ScaleCodes, ScaledActivations, OutputProjection, OutputRotary,
     QueryProjection, ResidualForm, Rotary, RouteNormalization, RoutedFfn, ScoreFunction,
     SharedExpertGate, ValueNorm, ValueSource,
 };
@@ -551,7 +551,7 @@ fn slice_b_binds_its_engram_layer_from_its_header() {
             tensor: "per_layer_token_embd.scale".into(),
             tile: [1, 32],
             codes: ScaleCodes::Ue8m0,
-            ..
+            activations: ScaledActivations::Rounded,
         }]
     );
     let wide = streams * hidden;
@@ -568,7 +568,7 @@ fn slice_b_binds_its_engram_layer_from_its_header() {
                     tensor: "blk.1.engram_kv.scale".into(),
                     tile: [32, 32],
                     codes: ScaleCodes::Ue8m0,
-                    ..
+                    activations: ScaledActivations::Rounded,
                 },
                 ImportTransform::Rows(RowRange { start, rows: count }),
             ]
