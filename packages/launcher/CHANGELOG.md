@@ -1,5 +1,25 @@
 # @magnitudedev/cli
 
+## 0.3.9
+
+### Patch Changes
+
+- [#323](https://github.com/magnitudedev/magnitude/pull/323) [`e38fd24`](https://github.com/magnitudedev/magnitude/commit/e38fd2455d44a3db37a271ebc8770fadcd66b4de) Thanks [@rohan-patra](https://github.com/rohan-patra)! - Reduce CUDA sparse index scoring time by reusing each query load across two keys.
+
+- [`eae8827`](https://github.com/magnitudedev/magnitude/commit/eae8827cb396b042c104e0bd7e5c1147bc0982ab) Thanks [@anerli](https://github.com/anerli)! - Replace the fixed alpha rounding-step precision threshold with a single-parameter fidelity-margin admission rule tied to structural weight rounding noise, and unify native kernel tuning around physics-seeded workload ranking so quantized models unlock faster kernels without sacrificing output accuracy.
+
+- [`eae8827`](https://github.com/magnitudedev/magnitude/commit/eae8827cb396b042c104e0bd7e5c1147bc0982ab) Thanks [@anerli](https://github.com/anerli)! - Fix multi-group MoE residency repricing capping VRAM below full capacity, discrete CUDA `DecodeReactor` warm-up failures on grown streamed banks, discrete CUDA upload-mirroring and `GraphCensus` accounting, bank VRAM reclamation on state-pool growth, and cold banked DSpark drafting lockout.
+
+- [`eae8827`](https://github.com/magnitudedev/magnitude/commit/eae8827cb396b042c104e0bd7e5c1147bc0982ab) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Metal inference stability by periodically renewing `MTLResidencySet` while allocations are held ([#318](https://github.com/magnitudedev/magnitude/issues/318)) and simplifying the mixed segmented ordered GEMV control flow graph to prevent `MTLCompilerService` crashes during kernel compilation ([#288](https://github.com/magnitudedev/magnitude/issues/288), [#316](https://github.com/magnitudedev/magnitude/issues/316)).
+
+- [#317](https://github.com/magnitudedev/magnitude/pull/317) [`46cda07`](https://github.com/magnitudedev/magnitude/commit/46cda07d94a74df860f5696f5fb346fa566993f2) Thanks [@qoder3](https://github.com/qoder3)! - Fix quadratic slot-reclamation stalls and watchdog timeouts in `StoredTable` after banked table shrink via lock-free slab backing mirrors, O(1) unbacked-record clock skipping, cached timeline reads, and wait-free record/byte census queries.
+
+- [`eae8827`](https://github.com/magnitudedev/magnitude/commit/eae8827cb396b042c104e0bd7e5c1147bc0982ab) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Improve Vulkan MoE inference reliability and memory headroom: allocate secondary command buffers lazily per segment while skipping empty `vkCmdExecuteCommands` ([#320](https://github.com/magnitudedev/magnitude/issues/320)), fix `routed_route_shared` workgroup sizing for batched selection ([#300](https://github.com/magnitudedev/magnitude/issues/300)), place unified expert banks in the `Upload` contract with reserved shared-heap submit headroom ([#322](https://github.com/magnitudedev/magnitude/issues/322)), and probe `cooperative_matrix_f16` correctness while zeroing prefill query slack.
+
+- [`eae8827`](https://github.com/magnitudedev/magnitude/commit/eae8827cb396b042c104e0bd7e5c1147bc0982ab) Thanks [@anerli](https://github.com/anerli)! - Add Inkling 2 Mini and Inkling 2 Small support across CUDA, Metal, Vulkan, and CPU, including looped-core expert streaming, BlockAttnRes, vision, RNN DSpark and DFlash 2 speculative drafting, native Blackwell NVFP4 four-over-six MAE and MXFP8 kernels, Metal 4 Tensor Ops optimizations, and DGX Spark long-prefill direct submission.
+
+- [`eae8827`](https://github.com/magnitudedev/magnitude/commit/eae8827cb396b042c104e0bd7e5c1147bc0982ab) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Add live model-store hot-swap and an onboarding storage folder picker so users can choose or change where local models are stored without restarting the server, and close the onboarding storage menu on outside clicks or Escape.
+
 ## 0.3.8
 
 ### Patch Changes
