@@ -89,6 +89,8 @@ fn block_attn_res_mix_parity() {
             (4, 8, 64, 4, 1),
             (8, 8, 2304, 3, 0),
             (8, 16, 2304, 4, 1),
+            (10, 8, 2304, 4, 1),
+            (11, 8, 2304, 4, 0),
             (12, 8, 64, 4, 0),
             (12, 1, 2304, 4, 1),
             // General fallback path: unaligned H and Q > 4
@@ -170,7 +172,28 @@ fn message_controller_ops_parity() {
         .unwrap();
         let mix_k = declared::prepared(
             &device,
-            &message_gate_mix::native_entry(),
+            &message_gate_mix::native_entry_with(message_gate_mix::Elements {
+                A: Element::f32(),
+                W: Element::f32(),
+            }),
+            &NativeSpecialization::new(),
+        )
+        .unwrap();
+        let mix_fused_bf16 = declared::prepared(
+            &device,
+            &message_gate_mix::native_entry_with(message_gate_mix::Elements {
+                A: Element::bf16(),
+                W: Element::bf16(),
+            }),
+            &NativeSpecialization::new(),
+        )
+        .unwrap();
+        let mix_fused_mixed = declared::prepared(
+            &device,
+            &message_gate_mix::native_entry_with(message_gate_mix::Elements {
+                A: Element::bf16(),
+                W: Element::f16(),
+            }),
             &NativeSpecialization::new(),
         )
         .unwrap();
@@ -212,44 +235,159 @@ fn message_controller_ops_parity() {
             .value;
         assert_close("rms_concat(Q=1)", &read_f32(&cat_out), &exp_concat, 1e-5, 1e-5);
 
-        // Multi-stream `rms_concat(Q = 3, M = 8)` -> `[M, 3 * 2 * H]` (row-major by M,
-        // feeding `project_rows(G = 3)` directly for decode, verify, and prefill).
+        // Multi-stream `rms_concat(QA in {1, 3}, Q = 3, M = 8)` -> `[M, 3 * 2 * H]`.
         let (q3, m8, h3) = (3usize, 8usize, 128usize);
-        let a3 = pattern(q3 * m8 * h3, 41, 2.5);
-        let b3 = pattern(q3 * m8 * h3, 43, 2.0);
-        let mut exp_cat3 = vec![0.0f32; m8 * q3 * 2 * h3];
-        for q in 0..q3 {
-            for row in 0..m8 {
-                let off = (q * m8 + row) * h3;
-                let sq_a: f64 = a3[off..off + h3].iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-                let sq_b: f64 = b3[off..off + h3].iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-                let inv_a = 1.0 / (sq_a / h3 as f64 + f64::from(eps)).sqrt();
-                let inv_b = 1.0 / (sq_b / h3 as f64 + f64::from(eps)).sqrt();
-                let dst_off = row * q3 * 2 * h3 + q * 2 * h3;
-                for i in 0..h3 {
-                    exp_cat3[dst_off + i] = (f64::from(a3[off + i]) * inv_a) as f32;
-                    exp_cat3[dst_off + h3 + i] = (f64::from(b3[off + i]) * inv_b) as f32;
+        for qa in [q3, 1usize] {
+            let a3 = pattern(qa * m8 * h3, 41, 2.5);
+            let b3 = pattern(q3 * m8 * h3, 43, 2.0);
+            let mut exp_cat3 = vec![0.0f32; m8 * q3 * 2 * h3];
+            for q in 0..q3 {
+                let qa_idx = if qa == 1 { 0 } else { q };
+                for row in 0..m8 {
+                    let off_a = (qa_idx * m8 + row) * h3;
+                    let off_b = (q * m8 + row) * h3;
+                    let sq_a: f64 = a3[off_a..off_a + h3].iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+                    let sq_b: f64 = b3[off_b..off_b + h3].iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+                    let inv_a = 1.0 / (sq_a / h3 as f64 + f64::from(eps)).sqrt();
+                    let inv_b = 1.0 / (sq_b / h3 as f64 + f64::from(eps)).sqrt();
+                    let dst_off = row * q3 * 2 * h3 + q * 2 * h3;
+                    for i in 0..h3 {
+                        exp_cat3[dst_off + i] = (f64::from(a3[off_a + i]) * inv_a) as f32;
+                        exp_cat3[dst_off + h3 + i] = (f64::from(b3[off_b + i]) * inv_b) as f32;
+                    }
                 }
             }
+            let a3_t = f32_tensor(&device, &[qa as u64, m8 as u64, h3 as u64], &a3);
+            let b3_t = f32_tensor(&device, &[q3 as u64, m8 as u64, h3 as u64], &b3);
+            let cat3_out = concat_k
+                .call(&charges, rms_concat::Args { a: &a3_t, b: &b3_t, epsilon: eps })
+                .unwrap()
+                .value;
+            assert_close(&format!("rms_concat(QA={qa},Q=3,M=8)"), &read_f32(&cat3_out), &exp_cat3, 1e-5, 1e-5);
         }
-        let a3_t = f32_tensor(&device, &[q3 as u64, m8 as u64, h3 as u64], &a3);
-        let b3_t = f32_tensor(&device, &[q3 as u64, m8 as u64, h3 as u64], &b3);
-        let cat3_out = concat_k
-            .call(&charges, rms_concat::Args { a: &a3_t, b: &b3_t, epsilon: eps })
-            .unwrap()
-            .value;
-        assert_close("rms_concat(Q=3,M=8)", &read_f32(&cat3_out), &exp_cat3, 1e-5, 1e-5);
 
+        let empty_low_f32 = Tensor::from_host(&charges, Element::f32(), &[m as u64, 0], &[]).unwrap();
+        let empty_w_f32 = Tensor::from_host(&charges, Element::f32(), &[0, 0], &[]).unwrap();
         let mix_out = mix_k
             .call(&charges, message_gate_mix::Args {
                 dest: &dest_t,
                 msg: &msg_t,
                 gain: &gain_t,
                 forget: &forget_t,
+                low: &empty_low_f32,
+                w_gain: &empty_w_f32,
+                w_forget: &empty_w_f32,
             })
             .unwrap()
             .value;
         assert_close("message_gate_mix", &read_f32(&mix_out), &exp_mix, 1e-5, 1e-5);
+
+        // Fused K=64 `gain`/`forget` path in BF16 (MMA fast path on CUDA + general fallback).
+        for &(fm, fh, fk) in &[(40usize, 2304usize, 64usize), (9usize, 130usize, 16usize)] {
+            let f_dest = pattern(fm * fh, 51, 2.0);
+            let f_msg = pattern(fm * fh, 53, 2.0);
+            let f_low = pattern(fm * fk, 59, 0.5);
+            let f_wg = pattern(fh * fk, 61, 0.25);
+            let f_wf = pattern(fh * fk, 67, 0.25);
+            let f_low_t = bf16_tensor(&device, &[fm as u64, fk as u64], &f_low);
+            let f_wg_t = bf16_tensor(&device, &[fh as u64, fk as u64], &f_wg);
+            let f_wf_t = bf16_tensor(&device, &[fh as u64, fk as u64], &f_wf);
+            let f_low_q = read_bf16(&f_low_t);
+            let f_wg_q = read_bf16(&f_wg_t);
+            let f_wf_q = read_bf16(&f_wf_t);
+
+            let mut exp_fused = vec![0.0f32; fm * fh];
+            for row in 0..fm {
+                for i in 0..fh {
+                    let mut gv = 0.0f64;
+                    let mut fv = 0.0f64;
+                    for k in 0..fk {
+                        let lv = f64::from(f_low_q[row * fk + k]);
+                        gv += lv * f64::from(f_wg_q[i * fk + k]);
+                        fv += lv * f64::from(f_wf_q[i * fk + k]);
+                    }
+                    let tf = fv.tanh();
+                    let tg = gv.tanh();
+                    exp_fused[row * fh + i] =
+                        ((1.0 - tf) * f64::from(f_dest[row * fh + i]) + tg * f64::from(f_msg[row * fh + i])) as f32;
+                }
+            }
+            let f_dest_t = f32_tensor(&device, &[fm as u64, fh as u64], &f_dest);
+            let f_msg_t = f32_tensor(&device, &[fm as u64, fh as u64], &f_msg);
+            let empty_g = Tensor::from_host(&charges, Element::f32(), &[fm as u64, 0], &[]).unwrap();
+            let empty_f = Tensor::from_host(&charges, Element::f32(), &[fm as u64, 0], &[]).unwrap();
+            let out_fused = mix_fused_bf16
+                .call(&charges, message_gate_mix::Args {
+                    dest: &f_dest_t,
+                    msg: &f_msg_t,
+                    gain: &empty_g,
+                    forget: &empty_f,
+                    low: &f_low_t,
+                    w_gain: &f_wg_t,
+                    w_forget: &f_wf_t,
+                })
+                .unwrap()
+                .value;
+            assert_close(
+                &format!("message_gate_mix_fused({:?}, M={fm}, H={fh}, K={fk})", device.backend()),
+                &read_f32(&out_fused),
+                &exp_fused,
+                2e-2,
+                2e-2,
+            );
+        }
+
+        // Mixed-range witness: BF16 activation 65536.0 * F16 weight 2^-16 = 1.0
+        // (converting BF16 -> F16 for MMA would overflow past 65504 -> Inf/NaN).
+        {
+            let (mm, mh, mk) = (16usize, 64usize, 16usize);
+            let m_dest = pattern(mm * mh, 71, 2.0);
+            let m_msg = pattern(mm * mh, 73, 2.0);
+            let mut m_low = vec![0.0f32; mm * mk];
+            let mut m_wg = vec![0.0f32; mh * mk];
+            let mut m_wf = vec![0.0f32; mh * mk];
+            for r in 0..mm {
+                m_low[r * mk] = 65536.0;
+            }
+            let tiny_w = 1.0f32 / 65536.0;
+            for i in 0..mh {
+                m_wg[i * mk] = tiny_w;
+                m_wf[i * mk] = -tiny_w;
+            }
+            let m_low_t = bf16_tensor(&device, &[mm as u64, mk as u64], &m_low);
+            let m_wg_t = f16_tensor(&device, &[mh as u64, mk as u64], &m_wg);
+            let m_wf_t = f16_tensor(&device, &[mh as u64, mk as u64], &m_wf);
+            let m_dest_t = f32_tensor(&device, &[mm as u64, mh as u64], &m_dest);
+            let m_msg_t = f32_tensor(&device, &[mm as u64, mh as u64], &m_msg);
+            let empty_g = Tensor::from_host(&charges, Element::f32(), &[mm as u64, 0], &[]).unwrap();
+            let empty_f = Tensor::from_host(&charges, Element::f32(), &[mm as u64, 0], &[]).unwrap();
+            let tf = (-1.0f64).tanh();
+            let tg = 1.0f64.tanh();
+            let exp_mixed: Vec<f32> = m_dest
+                .iter()
+                .zip(m_msg.iter())
+                .map(|(&d, &m)| ((1.0 - tf) * f64::from(d) + tg * f64::from(m)) as f32)
+                .collect();
+            let out_mixed = mix_fused_mixed
+                .call(&charges, message_gate_mix::Args {
+                    dest: &m_dest_t,
+                    msg: &m_msg_t,
+                    gain: &empty_g,
+                    forget: &empty_f,
+                    low: &m_low_t,
+                    w_gain: &m_wg_t,
+                    w_forget: &m_wf_t,
+                })
+                .unwrap()
+                .value;
+            assert_close(
+                &format!("message_gate_mix_mixed_range({:?})", device.backend()),
+                &read_f32(&out_mixed),
+                &exp_mixed,
+                1e-5,
+                1e-5,
+            );
+        }
     }
 }
 
@@ -275,6 +413,7 @@ fn causal_short_conv_static_and_dynamic_parity() {
             (1usize, 0usize, 1.0f32 / 5.0f32.sqrt()),
             (4usize, 4usize, 1.0f32 / 3.0f32),
             (6usize, 0usize, 1.0f32 / 5.0f32.sqrt()),
+            (135usize, 4usize, 1.0f32 / 5.0f32.sqrt()),
         ] {
             let input = pattern(m * ch, 41, 2.0);
             let conv = pattern(ch * c, 43, 0.5);
@@ -1045,6 +1184,15 @@ fn bf16_tensor(device: &Device, shape: &[u64], values: &[f32]) -> Tensor {
         .flat_map(|v| ((bf16_round(*v).to_bits() >> 16) as u16).to_le_bytes())
         .collect();
     Tensor::from_host(&charges, Element::bf16(), shape, &bytes).unwrap()
+}
+
+fn f16_tensor(device: &Device, shape: &[u64], values: &[f32]) -> Tensor {
+    let charges = Charges::tally(device);
+    let bytes: Vec<u8> = values
+        .iter()
+        .flat_map(|v| seismic_lang::registry::f16_bits(*v).to_le_bytes())
+        .collect();
+    Tensor::from_host(&charges, Element::f16(), shape, &bytes).unwrap()
 }
 
 fn read_bf16(tensor: &Tensor) -> Vec<f32> {
@@ -2158,6 +2306,7 @@ fn message_gate_mix_norm_parity() {
             &message_gate_mix_norm::native_entry_with(message_gate_mix_norm::Elements {
                 NW: Element::bf16(),
                 A: Element::bf16(),
+                W: Element::bf16(),
             }),
             &NativeSpecialization::new(),
         )
@@ -2167,6 +2316,27 @@ fn message_gate_mix_norm_parity() {
             &message_gate_mix_norm::native_entry_with(message_gate_mix_norm::Elements {
                 NW: Element::f32(),
                 A: Element::f32(),
+                W: Element::f32(),
+            }),
+            &NativeSpecialization::new(),
+        )
+        .unwrap();
+        let k_norm_f32_bf16 = declared::prepared(
+            &device,
+            &message_gate_mix_norm::native_entry_with(message_gate_mix_norm::Elements {
+                NW: Element::f32(),
+                A: Element::bf16(),
+                W: Element::bf16(),
+            }),
+            &NativeSpecialization::new(),
+        )
+        .unwrap();
+        let k_norm_mixed = declared::prepared(
+            &device,
+            &message_gate_mix_norm::native_entry_with(message_gate_mix_norm::Elements {
+                NW: Element::bf16(),
+                A: Element::bf16(),
+                W: Element::f16(),
             }),
             &NativeSpecialization::new(),
         )
@@ -2201,6 +2371,10 @@ fn message_gate_mix_norm_parity() {
             let msg_t = f32_tensor(&device, &[1, m as u64, h as u64], &msg);
             let gain_t = f32_tensor(&device, &[m as u64, h as u64], &gain);
             let forget_t = f32_tensor(&device, &[m as u64, h as u64], &forget);
+            let empty_low_f32 = Tensor::from_host(&charges, Element::f32(), &[m as u64, 0], &[]).unwrap();
+            let empty_w_f32 = Tensor::from_host(&charges, Element::f32(), &[0, 0], &[]).unwrap();
+            let empty_low_bf16 = Tensor::from_host(&charges, Element::bf16(), &[m as u64, 0], &[]).unwrap();
+            let empty_w_bf16 = Tensor::from_host(&charges, Element::bf16(), &[0, 0], &[]).unwrap();
             let norm_f32_t = f32_tensor(&device, &[1, h as u64], &norm);
             let norm_bf16_t = bf16_tensor(&device, &[1, h as u64], &norm);
 
@@ -2210,6 +2384,9 @@ fn message_gate_mix_norm_parity() {
                     msg: &msg_t,
                     gain: &gain_t,
                     forget: &forget_t,
+                    low: &empty_low_f32,
+                    w_gain: &empty_w_f32,
+                    w_forget: &empty_w_f32,
                     norm: &norm_f32_t,
                     epsilon: eps,
                 })
@@ -2229,6 +2406,9 @@ fn message_gate_mix_norm_parity() {
                     msg: &msg_t,
                     gain: &gain_t,
                     forget: &forget_t,
+                    low: &empty_low_bf16,
+                    w_gain: &empty_w_bf16,
+                    w_forget: &empty_w_bf16,
                     norm: &norm_bf16_t,
                     epsilon: eps,
                 })
@@ -2244,15 +2424,16 @@ fn message_gate_mix_norm_parity() {
         }
 
         // Packed `[gain || forget]` (`GH = Q * 2*H, FH = 0`) with both shared (`NG = 1`)
-        // and per-stream (`NG = Q`) norms across M=1 (decode), M=8 (verify), M=12 (prefill).
-        for &(q_dim, m, ng, h) in &[
-            (3usize, 1usize, 1usize, 256usize),
-            (3, 1, 3, 256),
-            (3, 8, 1, 2048),
-            (3, 8, 3, 259),
-            (3, 12, 3, 256),
+        // and per-stream (`NG = Q`) norms and shared/split `dest` (`QD in {1, Q}`).
+        for &(q_dim, qd, m, ng, h) in &[
+            (3usize, 3usize, 1usize, 1usize, 256usize),
+            (3, 1, 1, 1, 256),
+            (3, 3, 1, 3, 256),
+            (3, 3, 8, 1, 2048),
+            (3, 1, 8, 3, 259),
+            (3, 3, 12, 3, 256),
         ] {
-            let dest = pattern(q_dim * m * h, 201, 1.5);
+            let dest = pattern(qd * m * h, 201, 1.5);
             let msg = pattern(q_dim * m * h, 203, 1.2);
             let gain = pattern(q_dim * m * h, 207, 1.0);
             let forget = pattern(q_dim * m * h, 209, 1.0);
@@ -2261,8 +2442,10 @@ fn message_gate_mix_norm_parity() {
             let mut packed_gf = vec![0.0f32; m * q_dim * 2 * h];
             let mut exp_f32 = vec![0.0f32; q_dim * m * h];
             for q in 0..q_dim {
+                let qd_idx = if qd == 1 { 0 } else { q };
                 let nr = if ng == 1 { 0 } else { q };
                 for row in 0..m {
+                    let dm = (qd_idx * m + row) * h;
                     let qm = (q * m + row) * h;
                     let gf_base = row * q_dim * 2 * h + q * 2 * h;
                     packed_gf[gf_base..gf_base + h].copy_from_slice(&gain[qm..qm + h]);
@@ -2272,7 +2455,7 @@ fn message_gate_mix_norm_parity() {
                     for i in 0..h {
                         let tf = 2.0 / (1.0 + (-2.0 * forget[qm + i]).exp()) - 1.0;
                         let tg = 2.0 / (1.0 + (-2.0 * gain[qm + i]).exp()) - 1.0;
-                        let v = (1.0 - tf) * dest[qm + i] + tg * msg[qm + i];
+                        let v = (1.0 - tf) * dest[dm + i] + tg * msg[qm + i];
                         y[i] = v;
                         sq = v.mul_add(v, sq);
                     }
@@ -2283,10 +2466,14 @@ fn message_gate_mix_norm_parity() {
                 }
             }
 
-            let dest_t = f32_tensor(&device, &[q_dim as u64, m as u64, h as u64], &dest);
+            let dest_t = f32_tensor(&device, &[qd as u64, m as u64, h as u64], &dest);
             let msg_t = f32_tensor(&device, &[q_dim as u64, m as u64, h as u64], &msg);
             let gf_t = f32_tensor(&device, &[m as u64, (q_dim * 2 * h) as u64], &packed_gf);
             let empty_f = Tensor::from_host(&charges, Element::f32(), &[m as u64, 0], &[]).unwrap();
+            let empty_low_f32 = Tensor::from_host(&charges, Element::f32(), &[m as u64, 0], &[]).unwrap();
+            let empty_w_f32 = Tensor::from_host(&charges, Element::f32(), &[0, 0], &[]).unwrap();
+            let empty_low_bf16 = Tensor::from_host(&charges, Element::bf16(), &[m as u64, 0], &[]).unwrap();
+            let empty_w_bf16 = Tensor::from_host(&charges, Element::bf16(), &[0, 0], &[]).unwrap();
             let norm_f32_t = f32_tensor(&device, &[ng as u64, h as u64], &norm);
             let norm_bf16_t = bf16_tensor(&device, &[ng as u64, h as u64], &norm);
 
@@ -2296,6 +2483,9 @@ fn message_gate_mix_norm_parity() {
                     msg: &msg_t,
                     gain: &gf_t,
                     forget: &empty_f,
+                    low: &empty_low_f32,
+                    w_gain: &empty_w_f32,
+                    w_forget: &empty_w_f32,
                     norm: &norm_f32_t,
                     epsilon: eps,
                 })
@@ -2303,7 +2493,7 @@ fn message_gate_mix_norm_parity() {
                 .value;
             assert_close(
                 &format!(
-                    "message_gate_mix_norm_packed_f32({:?}, Q={q_dim}, M={m}, NG={ng}, H={h})",
+                    "message_gate_mix_norm_packed_f32({:?}, Q={q_dim}, QD={qd}, M={m}, NG={ng}, H={h})",
                     device.backend()
                 ),
                 &read_f32(&out_f32),
@@ -2318,6 +2508,9 @@ fn message_gate_mix_norm_parity() {
                     msg: &msg_t,
                     gain: &gf_t,
                     forget: &empty_f,
+                    low: &empty_low_bf16,
+                    w_gain: &empty_w_bf16,
+                    w_forget: &empty_w_bf16,
                     norm: &norm_bf16_t,
                     epsilon: eps,
                 })
@@ -2325,11 +2518,175 @@ fn message_gate_mix_norm_parity() {
                 .value;
             assert_close(
                 &format!(
-                    "message_gate_mix_norm_packed_bf16({:?}, Q={q_dim}, M={m}, NG={ng}, H={h})",
+                    "message_gate_mix_norm_packed_bf16({:?}, Q={q_dim}, QD={qd}, M={m}, NG={ng}, H={h})",
                     device.backend()
                 ),
                 &read_bf16(&out_bf16),
                 &exp_f32,
+                2e-2,
+                2e-2,
+            );
+        }
+
+        // K-fused low-rank controller (`K > 0`) parity across `Q=1` (separate w_gain/w_forget),
+        // `Q=3` (interleaved w_gain with WF=0), and Inkling 2 shape (`H = 2304, K = 64, M = 19`).
+        for &(q_dim, qd, m, ng, h, k) in &[
+            (1usize, 1usize, 11usize, 1usize, 2304usize, 64usize),
+            (3, 1, 19, 1, 2304, 64),
+            (3, 3, 17, 3, 2304, 64),
+            (3, 3, 9, 1, 130, 16),
+        ] {
+            let dest = pattern(qd * m * h, 301, 1.5);
+            let msg = pattern(q_dim * m * h, 307, 1.2);
+            let low = pattern(m * q_dim * k, 311, 0.4);
+            let norm = pattern(ng * h, 317, 1.3);
+
+            let low_t = bf16_tensor(&device, &[m as u64, (q_dim * k) as u64], &low);
+            let low_q = read_bf16(&low_t);
+            let (w_gain_t, w_forget_t, wg_q, wf_q) = if q_dim == 1 {
+                let wg = pattern(h * k, 313, 0.2);
+                let wf = pattern(h * k, 331, 0.2);
+                let wg_t = bf16_tensor(&device, &[h as u64, k as u64], &wg);
+                let wf_t = bf16_tensor(&device, &[h as u64, k as u64], &wf);
+                let wg_q = read_bf16(&wg_t);
+                let wf_q = read_bf16(&wf_t);
+                (wg_t, wf_t, wg_q, wf_q)
+            } else {
+                let w_gf = pattern(q_dim * 2 * h * k, 313, 0.2);
+                let w_gf_t = bf16_tensor(&device, &[(q_dim * 2 * h) as u64, k as u64], &w_gf);
+                let wf_empty = Tensor::from_host(&charges, Element::bf16(), &[0, k as u64], &[]).unwrap();
+                let w_gf_q = read_bf16(&w_gf_t);
+                (w_gf_t, wf_empty, w_gf_q, Vec::new())
+            };
+            let mut exp_f32 = vec![0.0f32; q_dim * m * h];
+            for q in 0..q_dim {
+                let qd_idx = if qd == 1 { 0 } else { q };
+                let nr = if ng == 1 { 0 } else { q };
+                for row in 0..m {
+                    let dm = (qd_idx * m + row) * h;
+                    let qm = (q * m + row) * h;
+                    let l_off = row * q_dim * k + q * k;
+                    let mut y = vec![0.0f32; h];
+                    let mut sq = 0.0f32;
+                    for i in 0..h {
+                        let mut gv = 0.0f32;
+                        let mut fv = 0.0f32;
+                        for ki in 0..k {
+                            let lv = low_q[l_off + ki];
+                            if q_dim == 1 {
+                                gv = lv.mul_add(wg_q[i * k + ki], gv);
+                                fv = lv.mul_add(wf_q[i * k + ki], fv);
+                            } else {
+                                let w_off = q * 2 * h * k;
+                                gv = lv.mul_add(wg_q[w_off + i * k + ki], gv);
+                                fv = lv.mul_add(wg_q[w_off + (h + i) * k + ki], fv);
+                            }
+                        }
+                        let tf = 2.0 / (1.0 + (-2.0 * fv).exp()) - 1.0;
+                        let tg = 2.0 / (1.0 + (-2.0 * gv).exp()) - 1.0;
+                        let v = (1.0 - tf) * dest[dm + i] + tg * msg[qm + i];
+                        y[i] = v;
+                        sq = v.mul_add(v, sq);
+                    }
+                    let inv = (sq / (h as f32) + eps).sqrt().recip();
+                    for i in 0..h {
+                        exp_f32[qm + i] = (y[i] * inv) * norm[nr * h + i];
+                    }
+                }
+            }
+            let dest_t = f32_tensor(&device, &[qd as u64, m as u64, h as u64], &dest);
+            let msg_t = f32_tensor(&device, &[q_dim as u64, m as u64, h as u64], &msg);
+            let empty_g = Tensor::from_host(&charges, Element::f32(), &[m as u64, 0], &[]).unwrap();
+            let empty_f = Tensor::from_host(&charges, Element::f32(), &[m as u64, 0], &[]).unwrap();
+            let norm_t = f32_tensor(&device, &[ng as u64, h as u64], &norm);
+            let out_fused = k_norm_f32_bf16
+                .call(&charges, message_gate_mix_norm::Args {
+                    dest: &dest_t,
+                    msg: &msg_t,
+                    gain: &empty_g,
+                    forget: &empty_f,
+                    low: &low_t,
+                    w_gain: &w_gain_t,
+                    w_forget: &w_forget_t,
+                    norm: &norm_t,
+                    epsilon: eps,
+                })
+                .unwrap()
+                .value;
+            assert_close(
+                &format!(
+                    "message_gate_mix_norm_fused({:?}, Q={q_dim}, QD={qd}, M={m}, NG={ng}, H={h}, K={k})",
+                    device.backend()
+                ),
+                &read_bf16(&out_fused),
+                &exp_f32,
+                2e-2,
+                2e-2,
+            );
+        }
+
+        // Mixed-range witness for `message_gate_mix_norm`:
+        // BF16 activation 65536.0 * F16 weight 2^-16 = 1.0 (must use exact F32 fallback,
+        // not convert BF16 activation to F16 MMA and overflow).
+        {
+            let (mm, mh, mk) = (16usize, 64usize, 16usize);
+            let dest = pattern(mm * mh, 401, 1.5);
+            let msg = pattern(mm * mh, 409, 1.2);
+            let norm = pattern(mh, 419, 1.3);
+            let mut low = vec![0.0f32; mm * mk];
+            let mut wg = vec![0.0f32; mh * mk];
+            let mut wf = vec![0.0f32; mh * mk];
+            for r in 0..mm {
+                low[r * mk] = 65536.0;
+            }
+            let tiny_w = 1.0f32 / 65536.0;
+            for i in 0..mh {
+                wg[i * mk] = tiny_w;
+                wf[i * mk] = -tiny_w;
+            }
+            let tf = (-1.0f64).tanh();
+            let tg = 1.0f64.tanh();
+            let mut exp_mixed = vec![0.0f32; mm * mh];
+            for r in 0..mm {
+                let mut y = vec![0.0f32; mh];
+                let mut sq = 0.0f32;
+                for i in 0..mh {
+                    let v = ((1.0 - tf) * f64::from(dest[r * mh + i])
+                        + tg * f64::from(msg[r * mh + i])) as f32;
+                    y[i] = v;
+                    sq = v.mul_add(v, sq);
+                }
+                let inv = (sq / (mh as f32) + eps).sqrt().recip();
+                for i in 0..mh {
+                    exp_mixed[r * mh + i] = (y[i] * inv) * bf16_round(norm[i]);
+                }
+            }
+            let dest_t = f32_tensor(&device, &[1, mm as u64, mh as u64], &dest);
+            let msg_t = f32_tensor(&device, &[1, mm as u64, mh as u64], &msg);
+            let empty_g = Tensor::from_host(&charges, Element::f32(), &[mm as u64, 0], &[]).unwrap();
+            let empty_f = Tensor::from_host(&charges, Element::f32(), &[mm as u64, 0], &[]).unwrap();
+            let low_t = bf16_tensor(&device, &[mm as u64, mk as u64], &low);
+            let wg_t = f16_tensor(&device, &[mh as u64, mk as u64], &wg);
+            let wf_t = f16_tensor(&device, &[mh as u64, mk as u64], &wf);
+            let norm_t = bf16_tensor(&device, &[1, mh as u64], &norm);
+            let out_mixed = k_norm_mixed
+                .call(&charges, message_gate_mix_norm::Args {
+                    dest: &dest_t,
+                    msg: &msg_t,
+                    gain: &empty_g,
+                    forget: &empty_f,
+                    low: &low_t,
+                    w_gain: &wg_t,
+                    w_forget: &wf_t,
+                    norm: &norm_t,
+                    epsilon: eps,
+                })
+                .unwrap()
+                .value;
+            assert_close(
+                &format!("message_gate_mix_norm_mixed_range({:?})", device.backend()),
+                &read_bf16(&out_mixed),
+                &exp_mixed,
                 2e-2,
                 2e-2,
             );

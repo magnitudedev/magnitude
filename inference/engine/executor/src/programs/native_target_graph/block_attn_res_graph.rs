@@ -950,6 +950,47 @@ fn try_enqueue_project_segments(
     Ok(Some(results))
 }
 
+fn fused_gf_element(
+    prepared: &PreparedBlockAttnRes,
+    m: u64,
+    h: u64,
+    require_norm_tile: bool,
+    gains: &[&BoundWeight],
+    forgets: &[&BoundWeight],
+) -> Option<Element> {
+    if !prepared.fuse_controller_gates || m <= magnitude_kernels::constants::VERIFY_ROWS {
+        return None;
+    }
+    let a_elem = prepared.activation;
+    // Fast CUDA Tensor-Core MMA requires matching 16-bit activation/weight elements
+    // (avoid BF16 activation conversion overflow into F16 weight MMA) and K % 16 == 0.
+    // Outside that regime, tuned `project + mix` beats the scalar fallback.
+    if a_elem != Element::bf16() && a_elem != Element::f16() {
+        return None;
+    }
+    if require_norm_tile && h > 2560 {
+        return None;
+    }
+    let g0 = gains.first()?;
+    let ext = g0.extents();
+    let w_elem = g0.element();
+    if w_elem != a_elem
+        || ext.len() != 2
+        || ext[0] != h
+        || ext[1] < 16
+        || !ext[1].is_multiple_of(16)
+    {
+        return None;
+    }
+    let compat = gains.iter().chain(forgets.iter()).all(|w| {
+        w.element() == w_elem
+            && w.extents() == ext
+            && w.scale_extent() == 0
+            && w.bound_extent() == 0
+    });
+    compat.then_some(w_elem)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn enqueue_cross_pass_one(
     prepared: &PreparedBlockAttnRes,
@@ -973,24 +1014,22 @@ fn enqueue_cross_pass_one(
             },
         })
         .ok_or("missing message controller down")?;
-    let gain_w = weights
-        .get(&WeightRole {
-            scope,
-            kind: WeightKind::MessageController {
-                stream,
-                part: MessageControllerPart::Gain,
-            },
-        })
-        .ok_or("missing message controller gain")?;
-    let forget_w = weights
-        .get(&WeightRole {
-            scope,
-            kind: WeightKind::MessageController {
-                stream,
-                part: MessageControllerPart::Forget,
-            },
-        })
-        .ok_or("missing message controller forget")?;
+    let gain_role = WeightRole {
+        scope,
+        kind: WeightKind::MessageController {
+            stream,
+            part: MessageControllerPart::Gain,
+        },
+    };
+    let forget_role = WeightRole {
+        scope,
+        kind: WeightKind::MessageController {
+            stream,
+            part: MessageControllerPart::Forget,
+        },
+    };
+    let gain_w = weights.get(&gain_role).ok_or("missing message controller gain")?;
+    let forget_w = weights.get(&forget_role).ok_or("missing message controller forget")?;
 
     let dest_3d = dest.reshape(&[1, m, h]);
     let msg_3d = msg.reshape(&[1, m, h]);
@@ -1019,20 +1058,37 @@ fn enqueue_cross_pass_one(
     let enqueue_gate = |graph: &mut NativeGraph,
                         sc: &mut StaticCollector<'_, '_>,
                         gain_ref: WorkflowTensorRef<'_>,
-                        forget_ref: WorkflowTensorRef<'_>|
+                        forget_ref: WorkflowTensorRef<'_>,
+                        low_ref: WorkflowTensorRef<'_>,
+                        w_gain_ref: WorkflowTensorRef<'_>,
+                        w_forget_ref: WorkflowTensorRef<'_>,
+                        w_elem: Element|
      -> Result<WorkflowTensor, String> {
         if let Some((nw, eps)) = norm {
             let nw_len = nw.extents()[0];
             let nw_2d = nw.reshape(&[1, nw_len]).map_err(|e| e.to_string())?;
             let nw_port = sc.bind_tensor(graph, &nw_2d)?;
+            let kernel = prepared
+                .message_gate_mix_norm
+                .get(&(nw.element(), w_elem))
+                .ok_or_else(|| {
+                    format!(
+                        "missing message_gate_mix_norm kernel for ({:?}, {:?})",
+                        nw.element(),
+                        w_elem
+                    )
+                })?;
             Ok(graph
                 .enqueue(
-                    &prepared.message_gate_mix_norm,
+                    kernel,
                     message_gate_mix_norm::WorkflowArgs {
                         dest: (&dest_3d).into(),
                         msg: (&msg_3d).into(),
                         gain: gain_ref,
                         forget: forget_ref,
+                        low: low_ref,
+                        w_gain: w_gain_ref,
+                        w_forget: w_forget_ref,
                         norm: nw_port.tensor().into(),
                         epsilon: eps.into(),
                     },
@@ -1040,14 +1096,21 @@ fn enqueue_cross_pass_one(
                 .map_err(|e| format!("enqueue message_gate_mix_norm: {e}"))?
                 .value)
         } else {
+            let kernel = prepared
+                .message_gate_mix
+                .get(&w_elem)
+                .ok_or_else(|| format!("missing message_gate_mix kernel for {w_elem:?}"))?;
             Ok(graph
                 .enqueue(
-                    &prepared.message_gate_mix,
+                    kernel,
                     message_gate_mix::WorkflowArgs {
                         dest: dest.into(),
                         msg: msg.into(),
                         gain: gain_ref,
                         forget: forget_ref,
+                        low: low_ref,
+                        w_gain: w_gain_ref,
+                        w_forget: w_forget_ref,
                     },
                 )
                 .map_err(|e| format!("enqueue message_gate_mix: {e}"))?
@@ -1055,7 +1118,35 @@ fn enqueue_cross_pass_one(
         }
     };
 
-    // Fuse `gain` + `forget` into a single `project_segments` launch for all M
+    if let Some(w_elem) = fused_gf_element(prepared, m, h, norm.is_some(), &[gain_w], &[forget_w]) {
+        if let Some(kernel_ready) = if let Some((nw, _)) = norm {
+            prepared.message_gate_mix_norm.contains_key(&(nw.element(), w_elem))
+        } else {
+            prepared.message_gate_mix.contains_key(&w_elem)
+        }
+        .then_some(w_elem)
+        {
+            let wg_port = sc.bind_tensor(graph, &gain_w.tensor)?;
+            let wf_port = sc.bind_tensor(graph, &forget_w.tensor)?;
+            let empty_gain = sc.bind_empty(graph, Element::f32(), &[m, 0])?;
+            let empty_forget = sc.bind_empty(graph, Element::f32(), &[m, 0])?;
+            return enqueue_gate(
+                graph,
+                sc,
+                empty_gain.tensor().into(),
+                empty_forget.tensor().into(),
+                (&low).into(),
+                wg_port.tensor().into(),
+                wf_port.tensor().into(),
+                kernel_ready,
+            );
+        }
+    }
+
+    let empty_low = sc.bind_empty(graph, prepared.activation, &[m, 0])?;
+    let empty_wg = sc.bind_empty(graph, prepared.activation, &[0, 0])?;
+    let empty_wf = sc.bind_empty(graph, prepared.activation, &[0, 0])?;
+    // Fuse `gain` + `forget` into a single `project_segments` launch for decode
     // and weight encodings (including scaled/bounded weights), zero weight duplication.
     if let Some(segs) = try_enqueue_project_segments(
         prepared,
@@ -1067,7 +1158,16 @@ fn enqueue_cross_pass_one(
         &[gain_w, forget_w],
         Element::f32(),
     )? {
-        return enqueue_gate(graph, sc, (&segs[0]).into(), (&segs[1]).into());
+        return enqueue_gate(
+            graph,
+            sc,
+            (&segs[0]).into(),
+            (&segs[1]).into(),
+            empty_low.tensor().into(),
+            empty_wg.tensor().into(),
+            empty_wf.tensor().into(),
+            prepared.activation,
+        );
     }
     let gain = enqueue_project(
         prepared,
@@ -1089,7 +1189,16 @@ fn enqueue_cross_pass_one(
         forget_w,
         Element::f32(),
     )?;
-    enqueue_gate(graph, sc, (&gain).into(), (&forget).into())
+    enqueue_gate(
+        graph,
+        sc,
+        (&gain).into(),
+        (&forget).into(),
+        empty_low.tensor().into(),
+        empty_wg.tensor().into(),
+        empty_wf.tensor().into(),
+        prepared.activation,
+    )
 }
 
 enum SplitQkvNorm<'a> {
@@ -1112,12 +1221,12 @@ impl<'a> SplitQkvNorm<'a> {
 
 /// Enqueue the 3-stream `SplitQkv` cross-pass controller (`Q, K, V`) + `InputNorm`.
 ///
-/// For ALL `M >= 1` (decode, speculative verify, and prefill), when `is_q3` and
-/// all 3 streams have dense, unscaled, unbounded controller weights admitted by
-/// `project_rows(G = 3)`, batches the entire controller into 4 launches
-/// (`rms_concat[Q=3]` + `W_down[G=3]` + `[gain; forget][G=3]` +
-/// `message_gate_mix_norm[Q=3]`) instead of 10, saving 6 launches per block.
-/// Falls back cleanly to 3x `enqueue_cross_pass_one` otherwise.
+/// For ALL `M >= 1` (decode, speculative verify, and prefill), when all 3 streams
+/// have dense, unscaled, unbounded controller weights admitted by
+/// `project_rows(G = 3)`, batches the controller into `Q = 3` (`QD = 1` when
+/// `dest` is shared SWA `!is_q3`, `QD = 3` when split `is_q3`) — and on CUDA
+/// prefill fuses `[gain; forget]` directly into `message_gate_mix_norm` (3
+/// launches total instead of 10). Falls back cleanly to 3x `enqueue_cross_pass_one`.
 #[allow(clippy::too_many_arguments)]
 fn enqueue_cross_pass_split_qkv(
     prepared: &PreparedBlockAttnRes,
@@ -1148,10 +1257,7 @@ fn enqueue_cross_pass_split_qkv(
         BlockAttentionStream::Value,
     ];
 
-    // Fast path for ALL `M >= 1`: `rms_concat(Q=3)` outputs `[M, 3 * 2*H]` directly
-    // into `project_rows(G=3)` for `W_down` and `[gain; forget]`, and
-    // `message_gate_mix_norm(Q=3)` reads `[3, M, H]` + `[M, 3 * 2*H]` -> `[3, M, H]`.
-    if is_q3 {
+    {
         let role = |stream, part| WeightRole {
             scope: attn_scope,
             kind: WeightKind::MessageController { stream, part },
@@ -1175,39 +1281,43 @@ fn enqueue_cross_pass_split_qkv(
             weights.get(&forget_roles[2]).ok_or("missing V message controller forget")?,
         ];
 
-        let d0_elem = downs[0].element();
-        let d0_shape = downs[0].extents();
-        let g0_elem = gains[0].element();
-        let g0_shape = gains[0].extents();
-        let down_compat = d0_shape.len() == 2
-            && d0_elem.logical_group().is_none()
-            && downs.iter().all(|w| {
-                w.element() == d0_elem
-                    && w.extents() == d0_shape
-                    && w.scale_extent() == 0
-                    && w.bound_extent() == 0
-            });
-        let gf_compat = g0_shape.len() == 2
-            && g0_elem.logical_group().is_none()
-            && gains.iter().chain(forgets.iter()).all(|w| {
-                w.element() == g0_elem
-                    && w.extents() == g0_shape
-                    && w.scale_extent() == 0
-                    && w.bound_extent() == 0
-            });
-        let norm_compat = match norm {
-            SplitQkvNorm::Shared(_, _) => true,
-            SplitQkvNorm::Split { tensors, eps, .. } => {
-                eps[0] == eps[1]
-                    && eps[1] == eps[2]
-                    && tensors[0].element() == tensors[1].element()
-                    && tensors[1].element() == tensors[2].element()
-            }
+        let meta_of = |w: &BoundWeight| {
+            crate::operators::block_attn_res::ResolvedWeightMeta::from_parts(
+                w.element(),
+                w.extents(),
+                w.scale_extent() == 0 && w.bound_extent() == 0,
+            )
+        };
+        let down_metas = downs.map(meta_of);
+        let gf_metas = [
+            meta_of(gains[0]),
+            meta_of(forgets[0]),
+            meta_of(gains[1]),
+            meta_of(forgets[1]),
+            meta_of(gains[2]),
+            meta_of(forgets[2]),
+        ];
+        let (norm_elem, norm_metas) = match norm {
+            SplitQkvNorm::Shared(nw, eps) => (nw.element(), vec![(nw.element(), *eps)]),
+            SplitQkvNorm::Split { tensors, eps, .. } => (
+                tensors[0].element(),
+                vec![
+                    (tensors[0].element(), eps[0]),
+                    (tensors[1].element(), eps[1]),
+                    (tensors[2].element(), eps[2]),
+                ],
+            ),
         };
 
-        if down_compat && gf_compat && norm_compat {
-            let [r, k_down] = [d0_shape[0], d0_shape[1]];
-            let [n_gf_one, k_gf] = [g0_shape[0], g0_shape[1]];
+        if crate::operators::block_attn_res::split_qkv_controller_batchable(
+            &down_metas,
+            &gf_metas,
+            &norm_metas,
+        ) {
+            let [r, k_down] = [down_metas[0].rows, down_metas[0].cols];
+            let [n_gf_one, k_gf] = [gf_metas[0].rows, gf_metas[0].cols];
+            let d0_elem = down_metas[0].element;
+            let g0_elem = gf_metas[0].element;
             let down_key = ProjectRowsKey {
                 activation: prepared.activation,
                 weight: d0_elem,
@@ -1228,19 +1338,25 @@ fn enqueue_cross_pass_split_qkv(
                 scale_extent: 0,
                 bound_extent: 0,
             };
-            if let (Some(down_ranged), Some(gf_ranged)) = (
+            let fused_w_elem = fused_gf_element(prepared, m, h, true, &gains, &forgets)
+                .filter(|w_el| prepared.message_gate_mix_norm.contains_key(&(norm_elem, *w_el)));
+            let gf_ranged_opt = prepared.projects.get(&gf_key);
+            if let (Some(down_ranged), true) = (
                 prepared.projects.get(&down_key),
-                prepared.projects.get(&gf_key),
+                fused_w_elem.is_some() || gf_ranged_opt.is_some(),
             ) {
                 let down_k = down_ranged.for_static_rows(m);
-                let gf_k = gf_ranged.for_static_rows(m);
-                let d3 = x_q.reshape(&[3, m, h]);
+                let d_in = if is_q3 {
+                    x_q.reshape(&[3, m, h])
+                } else {
+                    x_q.reshape(&[1, m, h])
+                };
                 let m3 = msg3.reshape(&[3, m, h]);
                 let cat_g3 = graph
                     .enqueue(
                         &prepared.rms_concat,
                         rms_concat::WorkflowArgs {
-                            a: (&d3).into(),
+                            a: (&d_in).into(),
                             b: (&m3).into(),
                             epsilon: (prepared.plan.norm_epsilon as f32).into(),
                         },
@@ -1285,18 +1401,6 @@ fn enqueue_cross_pass_split_qkv(
                     g0_elem,
                     &[3 * (n_gf_one * 2), k_gf],
                 )?;
-                let gf3 = graph
-                    .enqueue(
-                        gf_k,
-                        project_rows::WorkflowArgs {
-                            source: (&low3).into(),
-                            weight: gf3_port.tensor().into(),
-                            weight_scale: empty_f32.tensor().into(),
-                            weight_bound: empty_f32.tensor().into(),
-                        },
-                    )
-                    .map_err(|e| format!("enqueue G=3 gain+forget project_rows: {e}"))?
-                    .value;
 
                 let (norm_port, eps) = match norm {
                     SplitQkvNorm::Shared(nw, eps) => {
@@ -1317,21 +1421,74 @@ fn enqueue_cross_pass_split_qkv(
                         eps[0],
                     ),
                 };
-                let empty_forget = sc.bind_empty(graph, Element::f32(), &[m, 0])?;
-                let out3 = graph
-                    .enqueue(
-                        &prepared.message_gate_mix_norm,
-                        message_gate_mix_norm::WorkflowArgs {
-                            dest: (&d3).into(),
-                            msg: (&m3).into(),
-                            gain: (&gf3).into(),
-                            forget: empty_forget.tensor().into(),
-                            norm: norm_port.tensor().into(),
-                            epsilon: eps.into(),
-                        },
-                    )
-                    .map_err(|e| format!("enqueue G=3 message_gate_mix_norm: {e}"))?
-                    .value;
+
+                let out3 = if let Some(w_el) = fused_w_elem {
+                    let kernel = &prepared.message_gate_mix_norm[&(norm_elem, w_el)];
+                    let empty_gain = sc.bind_empty(graph, Element::f32(), &[m, 0])?;
+                    let empty_forget = sc.bind_empty(graph, Element::f32(), &[m, 0])?;
+                    let empty_wf = sc.bind_empty(graph, w_el, &[0, k_gf])?;
+                    graph
+                        .enqueue(
+                            kernel,
+                            message_gate_mix_norm::WorkflowArgs {
+                                dest: (&d_in).into(),
+                                msg: (&m3).into(),
+                                gain: empty_gain.tensor().into(),
+                                forget: empty_forget.tensor().into(),
+                                low: (&low3).into(),
+                                w_gain: gf3_port.tensor().into(),
+                                w_forget: empty_wf.tensor().into(),
+                                norm: norm_port.tensor().into(),
+                                epsilon: eps.into(),
+                            },
+                        )
+                        .map_err(|e| format!("enqueue G=3 fused message_gate_mix_norm: {e}"))?
+                        .value
+                } else {
+                    let gf_k = gf_ranged_opt.unwrap().for_static_rows(m);
+                    let gf3 = graph
+                        .enqueue(
+                            gf_k,
+                            project_rows::WorkflowArgs {
+                                source: (&low3).into(),
+                                weight: gf3_port.tensor().into(),
+                                weight_scale: empty_f32.tensor().into(),
+                                weight_bound: empty_f32.tensor().into(),
+                            },
+                        )
+                        .map_err(|e| format!("enqueue G=3 gain+forget project_rows: {e}"))?
+                        .value;
+                    let empty_forget = sc.bind_empty(graph, Element::f32(), &[m, 0])?;
+                    let empty_low = sc.bind_empty(graph, prepared.activation, &[m, 0])?;
+                    let empty_wg = sc.bind_empty(graph, prepared.activation, &[0, 0])?;
+                    let empty_wf = sc.bind_empty(graph, prepared.activation, &[0, 0])?;
+                    let kernel = prepared
+                        .message_gate_mix_norm
+                        .get(&(norm_elem, prepared.activation))
+                        .ok_or_else(|| {
+                            format!(
+                                "missing message_gate_mix_norm kernel for ({norm_elem:?}, {:?})",
+                                prepared.activation
+                            )
+                        })?;
+                    graph
+                        .enqueue(
+                            kernel,
+                            message_gate_mix_norm::WorkflowArgs {
+                                dest: (&d_in).into(),
+                                msg: (&m3).into(),
+                                gain: (&gf3).into(),
+                                forget: empty_forget.tensor().into(),
+                                low: empty_low.tensor().into(),
+                                w_gain: empty_wg.tensor().into(),
+                                w_forget: empty_wf.tensor().into(),
+                                norm: norm_port.tensor().into(),
+                                epsilon: eps.into(),
+                            },
+                        )
+                        .map_err(|e| format!("enqueue G=3 message_gate_mix_norm: {e}"))?
+                        .value
+                };
                 return Ok((
                     out3.slice_leading(0, 1).reshape(&[m, h]),
                     out3.slice_leading(1, 2).reshape(&[m, h]),
@@ -1881,6 +2038,7 @@ fn enqueue_ffn_mix_port(
     sources_buf: &NativePort,
     bank_buf: Option<&NativePort>,
     cp_msgs: Option<&WorkflowTensor>,
+    ffn_cp_msg: Option<&seismic::WorkflowTensorView>,
     ffn_sub: &magnitude_family_contracts::Sublayer,
     ffn_scope: WeightScope,
     sched: BarBlockSchedule,
@@ -1928,6 +2086,8 @@ fn enqueue_ffn_mix_port(
         let owned_msg: Option<WorkflowTensor>;
         let msg_v = if let (Some(cp_all), Some(off)) = (cp_msgs, sched.ffn_cp_msg_offset) {
             cp_all.slice_leading(off, off + 1).reshape(&[m, h])
+        } else if let Some(precomputed) = ffn_cp_msg {
+            precomputed.clone()
         } else {
             let b_view = bank_buf
                 .ok_or("missing bank_buf for FFN cross-pass")?
@@ -2026,6 +2186,7 @@ fn enqueue_attn_mix_and_norm(
     cp_msgs: Option<&WorkflowTensor>,
     attn_in: &magnitude_family_contracts::BlockAttentionInput,
     attn_scope: WeightScope,
+    ffn_cp_role: Option<WeightRole>,
     sched: BarBlockSchedule,
     m: u64,
     h: u64,
@@ -2038,6 +2199,7 @@ fn enqueue_attn_mix_and_norm(
         seismic::WorkflowTensorView,
         seismic::WorkflowTensorView,
         bool,
+        Option<seismic::WorkflowTensorView>,
     ),
     String,
 > {
@@ -2150,6 +2312,7 @@ fn enqueue_attn_mix_and_norm(
     // into its own `InputNorm`, fuse `message_gate_mix` + `InputNorm` via
     // `message_gate_mix_norm` (eliminating the F32 round-trip and separate
     // `readout_features_rows` launch).
+    let mut ffn_cp_msg: Option<seismic::WorkflowTensorView> = None;
     match &attn_in.cross_pass {
         CrossPassInput::None => {}
         CrossPassInput::Single(_) => {
@@ -2161,30 +2324,39 @@ fn enqueue_attn_mix_and_norm(
                     .ok_or("missing bank_buf")?
                     .tensor()
                     .slice_leading(0, sched.bank_count);
-                let cp_q = weights
-                    .get(&WeightRole {
-                        scope: attn_scope,
-                        kind: WeightKind::CrossPassQuery(BlockAttentionStream::Shared),
-                    })
-                    .ok_or("missing shared cross-pass query")?;
-                let cp_q2 = cp_q.tensor.reshape(&[1, h]).map_err(|e| e.to_string())?;
-                let cp_q_port = sc.bind_tensor(graph, &cp_q2)?;
-                owned_msg = Some(
-                    graph
-                        .enqueue(
-                            &prepared.mix,
-                            block_attn_res_mix::WorkflowArgs {
-                                sources: (&b_view).into(),
-                                queries: cp_q_port.tensor().into(),
-                                epsilon: norm_eps.into(),
-                                scale: scale_mix.into(),
-                                normalize_values: norm_values.into(),
-                            },
-                        )
-                        .map_err(|e| format!("enqueue attn cross-pass mix: {e}"))?
-                        .value,
-                );
-                owned_msg.as_ref().unwrap().reshape(&[m, h])
+                let cp_role = WeightRole {
+                    scope: attn_scope,
+                    kind: WeightKind::CrossPassQuery(BlockAttentionStream::Shared),
+                };
+                let cp_q = weights.get(&cp_role).ok_or("missing shared cross-pass query")?;
+                let mut queries_parts = vec![(cp_role, &cp_q.tensor)];
+                if let Some(ffn_role) = ffn_cp_role {
+                    let ffn_q = weights.get(&ffn_role).ok_or("missing FFN cross-pass query")?;
+                    queries_parts.push((ffn_role, &ffn_q.tensor));
+                }
+                let q_cnt = queries_parts.len() as u64;
+                let cp_q_port = sc.bind_fused_weights(graph, &queries_parts, Element::f32(), &[q_cnt, h])?;
+                let all_msgs = graph
+                    .enqueue(
+                        &prepared.mix,
+                        block_attn_res_mix::WorkflowArgs {
+                            sources: (&b_view).into(),
+                            queries: cp_q_port.tensor().into(),
+                            epsilon: norm_eps.into(),
+                            scale: scale_mix.into(),
+                            normalize_values: norm_values.into(),
+                        },
+                    )
+                    .map_err(|e| format!("enqueue attn cross-pass mix: {e}"))?
+                    .value;
+                owned_msg = Some(all_msgs);
+                let msgs_ref = owned_msg.as_ref().unwrap();
+                if q_cnt > 1 {
+                    ffn_cp_msg = Some(msgs_ref.slice_leading(1, 2).reshape(&[m, h]));
+                    msgs_ref.slice_leading(0, 1).reshape(&[m, h])
+                } else {
+                    msgs_ref.reshape(&[m, h])
+                }
             };
             let dest_v = view_stream(&x_q, 0, is_q3);
             if let BlockAttentionNorm::Shared(norm) = &attn_in.norm {
@@ -2207,7 +2379,13 @@ fn enqueue_attn_mix_and_norm(
                     Some((&nw.tensor, norm.epsilon as f32)),
                 )?
                 .reshape(&[m, h]);
-                return Ok((out_norm.clone(), out_norm.clone(), out_norm, split_streams));
+                return Ok((
+                    out_norm.clone(),
+                    out_norm.clone(),
+                    out_norm,
+                    split_streams,
+                    ffn_cp_msg,
+                ));
             }
             let out = enqueue_cross_pass_one(
                 prepared,
@@ -2266,7 +2444,7 @@ fn enqueue_attn_mix_and_norm(
             };
             if let (Some(cp_all), Some(off)) = (cp_msgs, sched.attn_cp_msg_offset) {
                 let msg3 = cp_all.slice_leading(off, off + 3);
-                return enqueue_cross_pass_split_qkv(
+                let (xq, xk, xv, s) = enqueue_cross_pass_split_qkv(
                     prepared,
                     graph,
                     sc,
@@ -2280,7 +2458,8 @@ fn enqueue_attn_mix_and_norm(
                     attn_scope,
                     weights,
                     &split_norm,
-                );
+                )?;
+                return Ok((xq, xk, xv, s, None));
             } else {
                 let b_view = bank_buf
                     .ok_or("missing bank_buf")?
@@ -2301,22 +2480,28 @@ fn enqueue_attn_mix_and_norm(
                 let cpq = weights.get(&cpq_role).ok_or("missing Q cross-pass query")?;
                 let cpk = weights.get(&cpk_role).ok_or("missing K cross-pass query")?;
                 let cpv = weights.get(&cpv_role).ok_or("missing V cross-pass query")?;
-                let cp3_port = sc.bind_fused_weights(
+                let mut queries_parts = vec![
+                    (cpq_role, &cpq.tensor),
+                    (cpk_role, &cpk.tensor),
+                    (cpv_role, &cpv.tensor),
+                ];
+                if let Some(ffn_role) = ffn_cp_role {
+                    let ffn_q = weights.get(&ffn_role).ok_or("missing FFN cross-pass query")?;
+                    queries_parts.push((ffn_role, &ffn_q.tensor));
+                }
+                let q_cnt = queries_parts.len() as u64;
+                let cp_all_port = sc.bind_fused_weights(
                     graph,
-                    &[
-                        (cpq_role, &cpq.tensor),
-                        (cpk_role, &cpk.tensor),
-                        (cpv_role, &cpv.tensor),
-                    ],
+                    &queries_parts,
                     Element::f32(),
-                    &[3, h],
+                    &[q_cnt, h],
                 )?;
-                let msg3 = graph
+                let msg_all = graph
                     .enqueue(
                         &prepared.mix,
                         block_attn_res_mix::WorkflowArgs {
                             sources: (&b_view).into(),
-                            queries: cp3_port.tensor().into(),
+                            queries: cp_all_port.tensor().into(),
                             epsilon: norm_eps.into(),
                             scale: scale_mix.into(),
                             normalize_values: norm_values.into(),
@@ -2324,8 +2509,13 @@ fn enqueue_attn_mix_and_norm(
                     )
                     .map_err(|e| format!("enqueue attn splitQKV cross-pass mix: {e}"))?
                     .value;
-                let msg3_view = msg3.reshape(&[3, m, h]);
-                return enqueue_cross_pass_split_qkv(
+                let msg3_view = msg_all.slice_leading(0, 3);
+                let ffn_cp = if q_cnt > 3 {
+                    Some(msg_all.slice_leading(3, 4).reshape(&[m, h]))
+                } else {
+                    None
+                };
+                let (xq, xk, xv, s) = enqueue_cross_pass_split_qkv(
                     prepared,
                     graph,
                     sc,
@@ -2339,7 +2529,8 @@ fn enqueue_attn_mix_and_norm(
                     attn_scope,
                     weights,
                     &split_norm,
-                );
+                )?;
+                return Ok((xq, xk, xv, s, ffn_cp));
             }
         }
     }
@@ -2450,7 +2641,7 @@ fn enqueue_attn_mix_and_norm(
             )
         }
     };
-    Ok((xq_norm, xk_norm, xv_norm, split_streams))
+    Ok((xq_norm, xk_norm, xv_norm, split_streams, ffn_cp_msg))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2825,23 +3016,40 @@ fn build_bound_attn_and_mix(
                 (None, None) => None,
             };
 
-            let (xq_norm, xk_norm, xv_norm, split_streams) = enqueue_attn_mix_and_norm(
-                prepared,
-                weights,
-                &mut graph,
-                &mut sc,
-                &sources_buf,
-                bank_buf.as_ref(),
-                cp_msgs_tensor,
-                attn_in,
-                attn_scope,
-                sched,
-                m,
-                h,
-                norm_eps,
-                scale_mix,
-                norm_values,
-            )?;
+            let ffn_cp_role = if cp_msgs_tensor.is_none()
+                && bank_buf.is_some()
+                && ffn_sub_opt.is_some_and(|ffn_sub| {
+                    matches!(
+                        &ffn_sub.input,
+                        InputNorm::BlockAttention(f) if matches!(f.cross_pass, CrossPassInput::Single(_))
+                    )
+                }) {
+                Some(WeightRole {
+                    scope: ffn_scope,
+                    kind: WeightKind::CrossPassQuery(BlockAttentionStream::Shared),
+                })
+            } else {
+                None
+            };
+            let (xq_norm, xk_norm, xv_norm, split_streams, ffn_cp_msg) =
+                enqueue_attn_mix_and_norm(
+                    prepared,
+                    weights,
+                    &mut graph,
+                    &mut sc,
+                    &sources_buf,
+                    bank_buf.as_ref(),
+                    cp_msgs_tensor,
+                    attn_in,
+                    attn_scope,
+                    ffn_cp_role,
+                    sched,
+                    m,
+                    h,
+                    norm_eps,
+                    scale_mix,
+                    norm_values,
+                )?;
 
             // Dynamic per-step control ports for Attention & Convs.
             let coords = graph
@@ -3697,6 +3905,7 @@ fn build_bound_attn_and_mix(
                     &sources_buf,
                     bank_buf.as_ref(),
                     cp_msgs_tensor,
+                    ffn_cp_msg.as_ref(),
                     ffn_sub,
                     ffn_scope,
                     sched,

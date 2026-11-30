@@ -9,18 +9,22 @@
 #include "lib/core/reduce.glsl"
 
 #define GATE_NORM ELEMENT_OF(SEISMIC_NORM)
+#define GATE_A ELEMENT_OF(SEISMIC_ELEMENT_A)
+#define GATE_W ELEMENT_OF(SEISMIC_ELEMENT_W)
 
 void message_gate_mix_norm() {
     const uint64_t row = uint64_t(gl_WorkGroupID.x);
     const uint64_t q = uint64_t(gl_WorkGroupID.y);
+    const uint64_t qd = (SEISMIC_DIM_QD == 1ul) ? 0ul : q;
     const uint64_t H = SEISMIC_DIM_H;
+    const uint64_t K = SEISMIC_DIM_K;
     const uint64_t NG = SEISMIC_DIM_NG;
     const uint64_t norm_row = (NG == 1ul) ? 0ul : q;
-    const bool packed_gf = (SEISMIC_DIM_FH == 0ul);
+    const bool packed_gf = (K == 0ul) && (SEISMIC_DIM_FH == 0ul);
     const uint thread = SEISMIC_THREAD;
     const float eps = element_word_f32(SEISMIC_PARAM_EPSILON);
     const uint64_t dr = SEISMIC_PTR(SEISMIC_BUFFER_DEST)
-        + (q * SEISMIC_DEST_STRIDE_0 + row * SEISMIC_DEST_STRIDE_1) * 4ul;
+        + (qd * SEISMIC_DEST_STRIDE_0 + row * SEISMIC_DEST_STRIDE_1) * 4ul;
     const uint64_t mr = SEISMIC_PTR(SEISMIC_BUFFER_MSG)
         + (q * SEISMIC_MSG_STRIDE_0 + row * SEISMIC_MSG_STRIDE_1) * 4ul;
     const uint64_t gr = SEISMIC_PTR(SEISMIC_BUFFER_GAIN)
@@ -29,6 +33,17 @@ void message_gate_mix_norm() {
         ? (gr + H * SEISMIC_GAIN_STRIDE_1 * 4ul)
         : (SEISMIC_PTR(SEISMIC_BUFFER_FORGET) + row * SEISMIC_FORGET_STRIDE_0 * 4ul);
     const uint64_t forget_stride_1 = packed_gf ? SEISMIC_GAIN_STRIDE_1 : SEISMIC_FORGET_STRIDE_1;
+    const uint64_t low = SEISMIC_PTR(SEISMIC_BUFFER_LOW);
+    const uint64_t l_base = row * SEISMIC_LOW_STRIDE_0 + q * K * SEISMIC_LOW_STRIDE_1;
+    const bool packed_w = (SEISMIC_DIM_WF == 0ul);
+    const uint64_t w_gain = SEISMIC_PTR(SEISMIC_BUFFER_W_GAIN);
+    const uint64_t w_forget = packed_w ? w_gain : SEISMIC_PTR(SEISMIC_BUFFER_W_FORGET);
+    const uint64_t wg_s0 = SEISMIC_W_GAIN_STRIDE_0;
+    const uint64_t wf_s0 = packed_w ? SEISMIC_W_GAIN_STRIDE_0 : SEISMIC_W_FORGET_STRIDE_0;
+    const uint64_t wg_s1 = SEISMIC_W_GAIN_STRIDE_1;
+    const uint64_t wf_s1 = packed_w ? SEISMIC_W_GAIN_STRIDE_1 : SEISMIC_W_FORGET_STRIDE_1;
+    const uint64_t wg_row0 = packed_w ? (q * 2ul * H) : 0ul;
+    const uint64_t wf_row0 = packed_w ? (q * 2ul * H + H) : 0ul;
     const uint64_t norm = SEISMIC_PTR(SEISMIC_BUFFER_NORM);
     const uint64_t norm_base = norm_row * SEISMIC_NORM_STRIDE_0;
     const Out result = out_offset(
@@ -45,8 +60,20 @@ void message_gate_mix_norm() {
             if (i < H) {
                 const float d = element_f32_at(dr + i * SEISMIC_DEST_STRIDE_2 * 4ul);
                 const float m = element_f32_at(mr + i * SEISMIC_MSG_STRIDE_2 * 4ul);
-                const float g = element_f32_at(gr + i * SEISMIC_GAIN_STRIDE_1 * 4ul);
-                const float f = element_f32_at(fr + i * forget_stride_1 * 4ul);
+                float g = 0.0;
+                float f = 0.0;
+                if (K == 0ul) {
+                    g = element_f32_at(gr + i * SEISMIC_GAIN_STRIDE_1 * 4ul);
+                    f = element_f32_at(fr + i * forget_stride_1 * 4ul);
+                } else {
+                    const uint64_t wg_base = (wg_row0 + i) * wg_s0;
+                    const uint64_t wf_base = (wf_row0 + i) * wf_s0;
+                    for (uint64_t k = 0ul; k < K; ++k) {
+                        const float lv = element_at(GATE_A, low, l_base + k * SEISMIC_LOW_STRIDE_1);
+                        g = seismic_fma_rn(lv, element_at(GATE_W, w_gain, wg_base + k * wg_s1), g);
+                        f = seismic_fma_rn(lv, element_at(GATE_W, w_forget, wf_base + k * wf_s1), f);
+                    }
+                }
                 const float tf = seismic_div_rn(2.0, 1.0 + precise_exp(-2.0 * f)) - 1.0;
                 const float tg = seismic_div_rn(2.0, 1.0 + precise_exp(-2.0 * g)) - 1.0;
                 const float y = (1.0 - tf) * d + tg * m;
@@ -66,8 +93,20 @@ void message_gate_mix_norm() {
         seismic_strided(uint64_t, i, thread, H, gl_WorkGroupSize.x) {
             const float d = element_f32_at(dr + i * SEISMIC_DEST_STRIDE_2 * 4ul);
             const float m = element_f32_at(mr + i * SEISMIC_MSG_STRIDE_2 * 4ul);
-            const float g = element_f32_at(gr + i * SEISMIC_GAIN_STRIDE_1 * 4ul);
-            const float f = element_f32_at(fr + i * forget_stride_1 * 4ul);
+            float g = 0.0;
+            float f = 0.0;
+            if (K == 0ul) {
+                g = element_f32_at(gr + i * SEISMIC_GAIN_STRIDE_1 * 4ul);
+                f = element_f32_at(fr + i * forget_stride_1 * 4ul);
+            } else {
+                const uint64_t wg_base = (wg_row0 + i) * wg_s0;
+                const uint64_t wf_base = (wf_row0 + i) * wf_s0;
+                for (uint64_t k = 0ul; k < K; ++k) {
+                    const float lv = element_at(GATE_A, low, l_base + k * SEISMIC_LOW_STRIDE_1);
+                    g = seismic_fma_rn(lv, element_at(GATE_W, w_gain, wg_base + k * wg_s1), g);
+                    f = seismic_fma_rn(lv, element_at(GATE_W, w_forget, wf_base + k * wf_s1), f);
+                }
+            }
             const float tf = seismic_div_rn(2.0, 1.0 + precise_exp(-2.0 * f)) - 1.0;
             const float tg = seismic_div_rn(2.0, 1.0 + precise_exp(-2.0 * g)) - 1.0;
             const float y = (1.0 - tf) * d + tg * m;
@@ -77,8 +116,20 @@ void message_gate_mix_norm() {
         seismic_strided(uint64_t, i, thread, H, gl_WorkGroupSize.x) {
             const float d = element_f32_at(dr + i * SEISMIC_DEST_STRIDE_2 * 4ul);
             const float m = element_f32_at(mr + i * SEISMIC_MSG_STRIDE_2 * 4ul);
-            const float g = element_f32_at(gr + i * SEISMIC_GAIN_STRIDE_1 * 4ul);
-            const float f = element_f32_at(fr + i * forget_stride_1 * 4ul);
+            float g = 0.0;
+            float f = 0.0;
+            if (K == 0ul) {
+                g = element_f32_at(gr + i * SEISMIC_GAIN_STRIDE_1 * 4ul);
+                f = element_f32_at(fr + i * forget_stride_1 * 4ul);
+            } else {
+                const uint64_t wg_base = (wg_row0 + i) * wg_s0;
+                const uint64_t wf_base = (wf_row0 + i) * wf_s0;
+                for (uint64_t k = 0ul; k < K; ++k) {
+                    const float lv = element_at(GATE_A, low, l_base + k * SEISMIC_LOW_STRIDE_1);
+                    g = seismic_fma_rn(lv, element_at(GATE_W, w_gain, wg_base + k * wg_s1), g);
+                    f = seismic_fma_rn(lv, element_at(GATE_W, w_forget, wf_base + k * wf_s1), f);
+                }
+            }
             const float tf = seismic_div_rn(2.0, 1.0 + precise_exp(-2.0 * f)) - 1.0;
             const float tg = seismic_div_rn(2.0, 1.0 + precise_exp(-2.0 * g)) - 1.0;
             const float y = (1.0 - tf) * d + tg * m;

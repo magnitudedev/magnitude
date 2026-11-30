@@ -184,6 +184,7 @@ pub(crate) struct BlockAttnResBankRun<'a> {
 pub(crate) struct PreparedBlockAttnRes {
     pub(super) hidden: u64,
     pub(super) activation: Element,
+    pub(super) fuse_controller_gates: bool,
     prefill_submission: crate::programs::graph::PrefillSubmission,
     limits: crate::ResourceLimits,
     pub(crate) plan: BlockAttnResPlan,
@@ -191,8 +192,9 @@ pub(crate) struct PreparedBlockAttnRes {
     pub(crate) tap_points: Vec<TapPoint>,
     pub(super) mix: NativeKernel<block_attn_res_mix::Entry>,
     pub(super) rms_concat: NativeKernel<rms_concat::Entry>,
-    pub(super) message_gate_mix: NativeKernel<message_gate_mix::Entry>,
-    pub(super) message_gate_mix_norm: NativeKernel<message_gate_mix_norm::Entry>,
+    pub(super) message_gate_mix: HashMap<Element, NativeKernel<message_gate_mix::Entry>>,
+    pub(super) message_gate_mix_norm:
+        HashMap<(Element, Element), NativeKernel<message_gate_mix_norm::Entry>>,
     pub(super) conv_aa: NativeKernel<causal_short_conv::Entry>,
     pub(super) conv_af: NativeKernel<causal_short_conv::Entry>,
     pub(super) conv_ff: NativeKernel<causal_short_conv::Entry>,
@@ -1184,15 +1186,51 @@ impl PreparedBlockAttnRes {
             rms_concat::native_entry_with(rms_concat::Elements { A: activation }),
             &[],
         )?;
-        let message_gate_mix = prepare_kernel(device, message_gate_mix::native_entry(), &[])?;
-        let message_gate_mix_norm = prepare_kernel(
-            device,
-            message_gate_mix_norm::native_entry_with(message_gate_mix_norm::Elements {
-                NW: out_norm_elem,
-                A: activation,
-            }),
-            &[],
-        )?;
+        let fuse_controller_gates = device.backend() == seismic::BackendName::Cuda;
+        let mut message_gate_mix_map = HashMap::new();
+        let mut message_gate_mix_norm_map = HashMap::new();
+        let mut ensure_message_gate_mix = |w_elem: Element| -> Result<(), String> {
+            let eff_w = if w_elem.logical_group().is_some() {
+                activation
+            } else {
+                w_elem
+            };
+            if !message_gate_mix_map.contains_key(&eff_w) {
+                let k = prepare_kernel(
+                    device,
+                    message_gate_mix::native_entry_with(message_gate_mix::Elements {
+                        A: activation,
+                        W: eff_w,
+                    }),
+                    &[],
+                )?;
+                message_gate_mix_map.insert(eff_w, k);
+            }
+            Ok(())
+        };
+        let mut ensure_message_gate_mix_norm =
+            |nw_elem: Element, w_elem: Element| -> Result<(), String> {
+                let eff_w = if w_elem.logical_group().is_some() {
+                    activation
+                } else {
+                    w_elem
+                };
+                if !message_gate_mix_norm_map.contains_key(&(nw_elem, eff_w)) {
+                    let k = prepare_kernel(
+                        device,
+                        message_gate_mix_norm::native_entry_with(message_gate_mix_norm::Elements {
+                            NW: nw_elem,
+                            A: activation,
+                            W: eff_w,
+                        }),
+                        &[],
+                    )?;
+                    message_gate_mix_norm_map.insert((nw_elem, eff_w), k);
+                }
+                Ok(())
+            };
+        ensure_message_gate_mix(activation)?;
+        ensure_message_gate_mix_norm(out_norm_elem, activation)?;
         let conv_aa = prepare_kernel(
             device,
             causal_short_conv::native_entry_with(causal_short_conv::Elements {
@@ -1467,43 +1505,34 @@ impl PreparedBlockAttnRes {
                         ensure_project_g(activation, gain_w, Element::f32(), 1)?;
                         ensure_project_g(activation, forget_w, Element::f32(), 1)?;
                         ensure_project_segments(activation, &[gain_w, forget_w], Element::f32())?;
+                        ensure_message_gate_mix(gain_w.element)?;
+                        ensure_message_gate_mix_norm(out_norm_elem, gain_w.element)?;
                         split_metas.push((down_w, gain_w, forget_w));
                     }
                     // Prepare `G = 3` grouped `project_rows` kernels for `SplitQkv` cross-pass
                     // controllers (`W_down` and stacked `[gain; forget]`) when all 3 streams
                     // share dense, unscaled, unbounded weights.
                     if split_metas.len() == 3 {
-                        let d0 = split_metas[0].0;
-                        if d0.element.logical_group().is_none()
-                            && d0.scale_extent == 0
-                            && d0.bound_extent == 0
-                            && split_metas.iter().all(|(d, _, _)| {
-                                d.element == d0.element
-                                    && d.k == d0.k
-                                    && d.n == d0.n
-                                    && d.scale_extent == 0
-                                    && d.bound_extent == 0
-                            })
-                        {
-                            ensure_project_g(activation, d0, activation, 3)?;
+                        let resolved = |w: WeightMeta| {
+                            crate::operators::block_attn_res::ResolvedWeightMeta {
+                                element: w.element,
+                                rank: 2,
+                                rows: w.n,
+                                cols: w.k,
+                                unscaled_unbounded: w.scale_extent == 0 && w.bound_extent == 0,
+                            }
+                        };
+                        let down_metas: Vec<_> =
+                            split_metas.iter().map(|(d, _, _)| resolved(*d)).collect();
+                        if crate::operators::block_attn_res::dense_unscaled_group_compat(&down_metas) {
+                            ensure_project_g(activation, split_metas[0].0, activation, 3)?;
                         }
-                        let g0 = split_metas[0].1;
-                        if g0.element.logical_group().is_none()
-                            && g0.scale_extent == 0
-                            && g0.bound_extent == 0
-                            && split_metas.iter().all(|(_, g, f)| {
-                                g.element == g0.element
-                                    && g.k == g0.k
-                                    && g.n == g0.n
-                                    && g.scale_extent == 0
-                                    && g.bound_extent == 0
-                                    && f.element == g0.element
-                                    && f.k == g0.k
-                                    && f.n == g0.n
-                                    && f.scale_extent == 0
-                                    && f.bound_extent == 0
-                            })
-                        {
+                        let gf_metas: Vec<_> = split_metas
+                            .iter()
+                            .flat_map(|(_, g, f)| [resolved(*g), resolved(*f)])
+                            .collect();
+                        if crate::operators::block_attn_res::dense_unscaled_group_compat(&gf_metas) {
+                            let g0 = split_metas[0].1;
                             let gf_meta = WeightMeta { n: g0.n * 2, ..g0 };
                             ensure_project_g(activation, gf_meta, Element::f32(), 3)?;
                         }
@@ -1625,6 +1654,7 @@ impl PreparedBlockAttnRes {
         Ok(Self {
             hidden: decoder.hidden,
             activation,
+            fuse_controller_gates,
             prefill_submission,
             limits,
             plan,
@@ -1632,8 +1662,8 @@ impl PreparedBlockAttnRes {
             tap_points,
             mix,
             rms_concat,
-            message_gate_mix,
-            message_gate_mix_norm,
+            message_gate_mix: message_gate_mix_map,
+            message_gate_mix_norm: message_gate_mix_norm_map,
             conv_aa,
             conv_af,
             conv_ff,

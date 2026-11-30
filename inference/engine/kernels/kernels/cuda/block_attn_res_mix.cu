@@ -2,7 +2,8 @@
 // `[S, M, H]` using Q F32 query vectors `[Q, H]`. One block (256 threads = 8 warps)
 // per (row, q_tile) fuses up to 4 queries in one CTA (sharing `sources` reads and
 // RMS norms across all queries in the tile) and caches up to `s_cache` source rows
-// in 48 KB shared memory so small-S mixes execute in a single HBM pass.
+// in dynamic shared memory (`SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP`) so small-S
+// mixes execute in a single HBM pass.
 #include "lib/core/activation.cuh"
 #include "lib/core/reduce.cuh"
 
@@ -12,7 +13,7 @@ using element::u64;
 
 namespace {
 
-constexpr u64 MAX_SMEM_BYTES = 49152u;
+constexpr u64 MAX_SMEM_BYTES = SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP;
 
 __device__ __forceinline__ void compute_softmax_coeff_multi(
     const float *sq_partials, const float *dot_partials, float *coeff,
