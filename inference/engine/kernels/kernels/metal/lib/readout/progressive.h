@@ -161,6 +161,9 @@ struct Weights<readout::ProgressiveTop> {
     // A row is located by its index.
     typedef uint located;
     located locate(uint n) const { return n; }
+    typedef uint located_row;
+    located_row locate_row(uint n) const { return n; }
+    located at_row(located_row ref) const { return ref; }
     template <uint R>
     bool together(uint) const { return false; }
     static located after(located at, uint r) { return at + r; }
@@ -199,6 +202,9 @@ struct Weights<readout::ProgressiveExact> {
     uint tile() const { return 1u; }
     typedef uint located;
     located locate(uint n) const { return n; }
+    typedef uint located_row;
+    located_row locate_row(uint n) const { return n; }
+    located at_row(located_row ref) const { return ref; }
     template <uint R>
     bool together(uint) const { return false; }
     static located after(located at, uint r) { return at + r; }
