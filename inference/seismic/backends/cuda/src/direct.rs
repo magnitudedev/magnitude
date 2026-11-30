@@ -1349,9 +1349,23 @@ impl DirectBatch {
     /// (`cuStreamWaitValue32`, compared cyclically: `word - value` as I32
     /// at least 0): the host gate.
     pub fn wait_word(&mut self, word: &HostWord, value: u32) -> Result<(), ExecutionError> {
+        // Acquire the device's host-gated flight permit BEFORE issuing
+        // `cuStreamWaitValue32`, and release it on `stream.wakes()` once a
+        // sync event recorded immediately behind the wait completes on GPU.
+        // This prevents any concurrent `Context::changing_memory()` call
+        // (`cuMemRelease` / `cuMemFree` / `cuGraphInstantiate`) from taking
+        // the CUDA driver context lock and deadlocking against `DecodeReactor`
+        // while the compute stream is parked on `word`, without blocking a
+        // later graph instantiation in the same multi-layer batch.
+        let unblocked = Event::sync_only(self.device.context()).map_err(submission)?;
+        let guard = self.device.begin_host_gated_flight();
         self.word_operation(word, value, driver::WordOperation::Wait.flags(), |issue, stream, address, value, flags| unsafe {
             issue.wait_value_32(stream, address, value, flags)
-        })
+        })?;
+        unblocked.record(&self.stream).map_err(submission)?;
+        self.stream.flush_submission().map_err(submission)?;
+        release_host_gated_behind(guard, &self.stream, &unblocked)?;
+        Ok(())
     }
 
     /// `word` becomes `value` once the stream's preceding work completes,

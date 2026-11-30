@@ -843,6 +843,11 @@ pub mod device {
         pub fn graph_replays(&self) -> crate::native::GraphReplays {
             self.native.graph_replays()
         }
+        /// Cumulative host wall time (seconds) spent recording/instantiating
+        /// graphs on this device.
+        pub fn graph_record_seconds(&self) -> f64 {
+            self.native.graph_record_seconds()
+        }
         /// What the graphs the device keeps may be made of: what every
         /// live graph slot's runs may record.
         pub fn graph_budget(&self) -> seismic_compiler::graph_cost::GraphCensus {
@@ -2389,6 +2394,14 @@ pub mod tensor {
             let tensor = Self::words(charges, representation, extents)?;
             tensor.allocation().order_by_protocol();
             Ok(tensor)
+        }
+
+        /// Order this fresh tensor's allocation across native device queues by
+        /// the caller's explicit protocol (`Allocation::order_by_protocol`)
+        /// rather than automatic per-allocation cross-queue fences. Must be
+        /// called before any device or host access uses the allocation.
+        pub fn order_by_protocol(&self) {
+            self.allocation().order_by_protocol();
         }
 
         /// A zero-filled tensor in storage the host only writes in place

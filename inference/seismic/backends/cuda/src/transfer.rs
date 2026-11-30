@@ -117,12 +117,24 @@ impl TransferQueue {
     /// A queue on `device` whose completion word holds 0; refused where the
     /// driver writes no stream memory word (before driver API 11.7).
     pub fn new(device: &Device) -> Result<Self, ExecutionError> {
+        Self::with_stream(device, Stream::new(device.context()).map_err(submission)?)
+    }
+
+    /// [`Self::new`] backed by a high-priority non-blocking CUDA stream
+    /// (`cuStreamCreateWithPriority`) so latency-critical demand H2D copies and
+    /// gate signals are neither serialized behind nor starved by background
+    /// transfer streams.
+    pub fn new_high_priority(device: &Device) -> Result<Self, ExecutionError> {
+        Self::with_stream(device, Stream::new_high_priority(device.context()).map_err(submission)?)
+    }
+
+    fn with_stream(device: &Device, stream: Arc<Stream>) -> Result<Self, ExecutionError> {
         if !device.context().driver.enqueue.stream_values() {
             return Err(ExecutionError::SubmissionFailed(PREDATES_STREAM_VALUES.into()));
         }
         Ok(Self {
             device: device.clone(),
-            stream: Stream::new(device.context()).map_err(submission)?,
+            stream,
             done: std::mem::ManuallyDrop::new(HostWord::new(device)?),
             faulted: AtomicBool::new(false),
             state: std::sync::Mutex::new(QueueState { fault: None, queued: 0 }),
@@ -291,6 +303,19 @@ impl TransferQueue {
     /// (`cuStreamWriteValue32` + flush). Used to open a `TimelineHost<Gate>`
     /// directly from the GPU copy engine without any host wait on DMA.
     pub fn write_word(&self, device_address: u64, value: u32) -> Result<(), ExecutionError> {
+        self.write_word_after_events(device_address, value, &[])
+    }
+
+    /// [`Self::write_word`], first ordering this stream after every cross-stream
+    /// [`Event`] in `wait_events` via `cuStreamWaitEvent` (e.g., joined
+    /// background `LinkMover` transfers on another copy stream) before writing
+    /// `value` to `device_address`.
+    pub fn write_word_after_events(
+        &self,
+        device_address: u64,
+        value: u32,
+        wait_events: &[&Event],
+    ) -> Result<(), ExecutionError> {
         let mut faulted_now = false;
         let mut failure = None;
         {
@@ -305,6 +330,12 @@ impl TransferQueue {
                 .enter()
                 .and_then(|_current| {
                     let issue = context.enqueue();
+                    for ev in wait_events {
+                        // SAFETY: both `self.stream` and `ev` belong to `context`
+                        // and `ev` was recorded before publishing.
+                        let status = unsafe { issue.stream_wait_event(self.stream.raw(), ev.raw()) };
+                        context.driver.check(status, "cuStreamWaitEvent (transfer signal gate wait)")?;
+                    }
                     let status = unsafe { issue.write_value_32(self.stream.raw(), device_address, value, 0) }
                         .ok_or_else(|| crate::driver::DriverError {
                             operation: "transfer signal gate",

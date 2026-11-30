@@ -78,10 +78,42 @@ struct State {
     free: Vec<vk::CommandBuffer>,
 }
 
+/// Owned Vulkan timeline semaphore destroyed when its last owner drops.
+///
+/// Held inside [`TransferQueue`] and cloned as a `WaitOwner` for cross-queue
+/// and same-queue GPU waits so waiting submissions keep the `vk::Semaphore`
+/// alive without retaining `Arc<TransferQueue>` (preventing self-referential
+/// `Arc` cycles in `TransferQueue::state.flying`).
+pub struct TimelineSemaphore {
+    device: Device,
+    raw: vk::Semaphore,
+}
+
+impl TimelineSemaphore {
+    pub fn raw(&self) -> vk::Semaphore {
+        self.raw
+    }
+}
+
+impl Drop for TimelineSemaphore {
+    fn drop(&mut self) {
+        if self.device.inner.is_lost() {
+            return;
+        }
+        // SAFETY: every GPU submission signalling or waiting on `self.raw`
+        // retains an `Arc<TimelineSemaphore>` (either via `TransferQueue`,
+        // whose `Drop` waits for all submitted signals, or via a consumer's
+        // `wait_owners`, released only after the consumer retires on GPU).
+        unsafe {
+            self.device.inner.device.destroy_semaphore(self.raw, None);
+        }
+    }
+}
+
 /// A device's copy queue and its timeline.
 pub struct TransferQueue {
     device: Device,
-    semaphore: vk::Semaphore,
+    semaphore: Arc<TimelineSemaphore>,
     state: Mutex<State>,
 }
 
@@ -117,7 +149,10 @@ impl TransferQueue {
         };
         Ok(Self {
             device: device.clone(),
-            semaphore,
+            semaphore: Arc::new(TimelineSemaphore {
+                device: device.clone(),
+                raw: semaphore,
+            }),
             state: Mutex::new(State { pool, flying: Vec::new(), free: Vec::new() }),
         })
     }
@@ -125,7 +160,15 @@ impl TransferQueue {
     /// The timeline semaphore signalled as each batch completes, for GPU-side
     /// cross-queue waits (`DirectBatch::wait_device_semaphore`).
     pub fn semaphore(&self) -> vk::Semaphore {
-        self.semaphore
+        self.semaphore.raw()
+    }
+
+    /// A lifetime owner for [`Self::semaphore`] that keeps the `vk::Semaphore`
+    /// alive through consumer GPU completion without retaining
+    /// `Arc<TransferQueue>` (avoiding self-referential cycles on same-queue
+    /// `copy_after`).
+    pub fn semaphore_owner(&self) -> Arc<TimelineSemaphore> {
+        Arc::clone(&self.semaphore)
     }
 
     /// Queue `items` as one batch, which raises the timeline to `value`
@@ -245,7 +288,7 @@ impl TransferQueue {
             })
             .collect();
         let signals = [vk::SemaphoreSubmitInfo::default()
-            .semaphore(self.semaphore)
+            .semaphore(self.semaphore.raw())
             .value(value)
             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         let submit = vk::SubmitInfo2::default()
@@ -267,7 +310,7 @@ impl TransferQueue {
             .device
             .inner
             .vk("vkGetSemaphoreCounterValue", |device| unsafe {
-                device.get_semaphore_counter_value(self.semaphore)
+                device.get_semaphore_counter_value(self.semaphore.raw())
             })?;
         let (done, flying): (Vec<_>, Vec<_>) = state.flying.drain(..).partition(|(value, _, _)| *value <= reached);
         state.flying = flying;
@@ -285,29 +328,26 @@ impl TransferQueue {
     /// Wait at most `timeout` for batch `value`; whether it completed, or
     /// why the device can make no progress.
     pub fn wait(&self, value: u64, timeout: Duration) -> Result<bool, ExecutionError> {
-        self.device.inner.wait_semaphore(self.semaphore, value, timeout)
+        self.device.inner.wait_semaphore(self.semaphore.raw(), value, timeout)
     }
 }
 
 impl Drop for TransferQueue {
-    /// Every batch queued completes before its command buffers, pool and
-    /// semaphore are freed, and before the storage it copies may be. Where
-    /// the wait fails (the device is lost) they are never freed: a batch may
-    /// still use them.
+    /// Every batch queued completes before its command buffers and pool are
+    /// freed, and before the storage it copies may be. The underlying
+    /// `vk::Semaphore` is owned by [`TimelineSemaphore`] and destroyed only
+    /// once both this queue and every consumer submission waiting on it have
+    /// dropped. Where the wait fails (the device is lost) they are never
+    /// freed: a batch may still use them.
     fn drop(&mut self) {
         if self.device.inner.is_lost() {
             return;
         }
         let state = self.state.get_mut().expect("transfer lock is never poisoned");
         let last = state.flying.iter().map(|(value, _, _)| *value).max().unwrap_or(0);
-        let semaphores = [self.semaphore];
+        let semaphores = [self.semaphore.raw()];
         let values = [last];
         let raw = &self.device.inner.device;
-        // Every compute submission waiting on `self.semaphore` retains an
-        // `Arc<TransferQueue>` in `Retired::wait_owners` until it retires on
-        // the GPU, so by the time `Drop` runs no compute submission can hold a
-        // pending wait on `self.semaphore` — we never block on the compute
-        // queue here (avoiding deadlock if dropped on a gate-signalling thread).
         unsafe {
             if raw
                 .wait_semaphores(
@@ -317,7 +357,10 @@ impl Drop for TransferQueue {
                 .is_ok()
             {
                 raw.destroy_command_pool(state.pool, None);
-                raw.destroy_semaphore(self.semaphore, None);
+            } else {
+                // Keep the semaphore alive if waiting failed so a still-running
+                // batch cannot signal a destroyed handle.
+                std::mem::forget(Arc::clone(&self.semaphore));
             }
         }
     }
@@ -448,7 +491,7 @@ mod tests {
             batch.wait_device_semaphore_owned(
                 queue.semaphore(),
                 1,
-                std::sync::Arc::clone(&queue) as std::sync::Arc<dyn std::any::Any + Send + Sync>,
+                queue.semaphore_owner() as std::sync::Arc<dyn std::any::Any + Send + Sync>,
             );
             batch
                 .transfer(&[(TransferEnd(&mid, 0), TransferEnd(&dst, 0), bytes)], &[])
@@ -479,6 +522,69 @@ mod tests {
             device.read(&mid, 0, &mut got_mid).unwrap();
             assert!(got_dst == pat1, "{}: compute read saw exact pat1 before reuse", description.info.name);
             assert!(got_mid == pat2, "{}: mid holds pat2 after consumer retired", description.info.name);
+        }
+    }
+
+    /// Same-queue `copy_after` waiting on a previous fence of the same
+    /// `TransferQueue` retains `semaphore_owner()` (`Arc<TimelineSemaphore>`)
+    /// rather than `Arc<TransferQueue>`, so dropping all external owners drops
+    /// `TransferQueue` cleanly with zero `Arc` cycle.
+    #[test]
+    fn same_queue_copy_after_drops_queue_without_arc_cycle() {
+        for description in crate::test_devices() {
+            let device = Device::open(
+                description.info.uuid,
+                crate::unbounded_stores(&description.info),
+                &Default::default(),
+            )
+            .expect("a device meeting the floor opens");
+            let Ok(queue) = TransferQueue::new(&device) else {
+                continue;
+            };
+            let queue = Arc::new(queue);
+            let weak_queue = Arc::downgrade(&queue);
+            let weak_sem = Arc::downgrade(&queue.semaphore_owner());
+
+            let own = device.own();
+            let bytes = 4096u64;
+            let src = device.allocate_upload(bytes, 256, &own).expect("src");
+            let dst = device.allocate(bytes, 256, &own).expect("dst");
+            queue
+                .copy(
+                    &[TransferItem::Run(TransferRun {
+                        source: TransferEnd(&src, 0),
+                        destination: TransferEnd(&dst, 0),
+                        bytes,
+                    })],
+                    1,
+                )
+                .unwrap();
+            queue
+                .copy_after(
+                    &[TransferItem::Run(TransferRun {
+                        source: TransferEnd(&src, 0),
+                        destination: TransferEnd(&dst, 0),
+                        bytes,
+                    })],
+                    2,
+                    &[(queue.semaphore(), 1)],
+                    vec![queue.semaphore_owner() as WaitOwner],
+                )
+                .unwrap();
+
+            // Dropping external `Arc<TransferQueue>` must drop the queue (waiting
+            // on value 2) and release `TimelineSemaphore` with zero cycle.
+            drop(queue);
+            assert!(
+                weak_queue.upgrade().is_none(),
+                "{}: same-queue copy_after must not retain Arc<TransferQueue> cycle",
+                description.info.name
+            );
+            assert!(
+                weak_sem.upgrade().is_none(),
+                "{}: TimelineSemaphore must drop once TransferQueue drops",
+                description.info.name
+            );
         }
     }
 }

@@ -265,6 +265,9 @@ struct PoolState {
     /// Number of [`Pool::return_empty`] calls currently dropping released
     /// blocks outside the pool lock.
     dropping: usize,
+    /// Total bytes of released blocks currently dropping outside the pool lock
+    /// (counted in [`Pool::held_bytes`] until their backing allocations drop).
+    dropping_bytes: u64,
     /// Whether a thread waits on released granules' and releasing blocks'
     /// flights ([`Pool::await_owed`]): one at a time.
     waiting: bool,
@@ -391,6 +394,7 @@ impl Pool {
                 stores: HashMap::new(),
                 releasing: Vec::new(),
                 dropping: 0,
+                dropping_bytes: 0,
                 waiting: false,
                 wakers: Vec::new(),
                 pending_adopts: Vec::new(),
@@ -422,7 +426,10 @@ impl Pool {
     /// its entries.
     pub fn held_bytes(&self) -> u64 {
         let state = self.0.state();
-        state.granules.held_bytes() + state.releasing.iter().map(|(block, _)| block.held()).sum::<u64>() + self.0.absent.held()
+        state.granules.held_bytes()
+            + state.releasing.iter().map(|(block, _)| block.held()).sum::<u64>()
+            + state.dropping_bytes
+            + self.0.absent.held()
     }
 
     /// Granules claimable now, in process.
@@ -511,11 +518,11 @@ impl Pool {
     /// when they left ends, from its completion ([`Self::await_owed`]). So
     /// this never waits for device work; claims and releases of other
     /// granules go on meanwhile.
-    fn return_empty(&self) -> u64 {
+    fn return_empty(&self, async_drop: bool) -> u64 {
         // The uses before the blocks leave: work submitted after reaches
         // no granule of theirs, every one free.
         let uses = Arc::new(self.0.uses());
-        let (bytes, released) = {
+        let (bytes, released, released_bytes) = {
             let mut state = self.0.state();
             let returned = state.granules.return_empty();
             let bytes: u64 = returned.iter().map(|(_, held)| held).sum();
@@ -523,21 +530,28 @@ impl Pool {
             let (released, releasing): (Vec<_>, Vec<_>) =
                 std::mem::take(&mut state.releasing).into_iter().partition(|(_, uses)| uses.ended());
             state.releasing = releasing;
+            let released_bytes: u64 = released.iter().map(|(block, _)| block.held()).sum();
             if !released.is_empty() {
                 state.dropping += 1;
+                state.dropping_bytes += released_bytes;
             }
-            (bytes, released)
+            (bytes, released, released_bytes)
         };
         if !released.is_empty() {
             // Released outside the pool's lock, behind work that has ended.
-            // Keep `dropping > 0` until `released` has physically dropped so
-            // `releasing()` and `wake_on_release()` never observe idle early.
-            struct DropGuard<'a>(&'a Pool);
-            impl Drop for DropGuard<'_> {
+            // Keep `dropping > 0` and `dropping_bytes` charged until `released`
+            // has physically dropped so `releasing()`, `held_bytes()`, and
+            // `wake_on_release()` never observe idle early.
+            struct DropGuard {
+                pool: Pool,
+                bytes: u64,
+            }
+            impl Drop for DropGuard {
                 fn drop(&mut self) {
                     let wakers = {
-                        let mut state = self.0 .0.state();
+                        let mut state = self.pool.0.state();
                         state.dropping -= 1;
+                        state.dropping_bytes -= self.bytes;
                         if !state.is_releasing() {
                             std::mem::take(&mut state.wakers)
                         } else {
@@ -549,8 +563,20 @@ impl Pool {
                     }
                 }
             }
-            let _guard = DropGuard(self);
-            drop(released);
+            let guard = DropGuard { pool: self.clone(), bytes: released_bytes };
+            if async_drop {
+                let handle = seismic_memory::pool::after(Vec::<Arc<DeviceUses>>::new(), move || {
+                    let _guard = guard;
+                    drop(released);
+                });
+                #[cfg(test)]
+                self.0.state().waiters.push(handle);
+                #[cfg(not(test))]
+                drop(handle);
+            } else {
+                let _guard = guard;
+                drop(released);
+            }
         } else {
             self.fire_release_wakers();
         }
@@ -559,7 +585,7 @@ impl Pool {
 
     fn return_freed_inner(&self, freed: u64, spawn_waiter: bool) -> Result<u64, TensorError> {
         self.0.state().granules.owe(freed);
-        let mut returned = self.return_empty();
+        let mut returned = self.return_empty(spawn_waiter);
         let mut skip = std::collections::BTreeSet::new();
         loop {
             let owed = self.0.state().granules.owed() > 0;
@@ -574,7 +600,7 @@ impl Pool {
         }
         // What emptied meanwhile: a vacated block whose copies completed as
         // they were submitted, its bytes counted already, and any other.
-        returned += self.return_empty();
+        returned += self.return_empty(spawn_waiter);
         if spawn_waiter {
             self.await_owed();
         }
@@ -629,7 +655,7 @@ impl Pool {
             for fence in &fences {
                 fence.wait();
             }
-            returned += self.return_empty();
+            returned += self.return_empty(false);
             let more = self.0.state().granules.owed() > 0;
             if more {
                 returned += match self.return_freed_inner(0, false) {
@@ -692,7 +718,7 @@ impl Pool {
             // Keep `waiting = true` across `return_empty()` and the re-check
             // so `wake_on_release()` / `releasing()` never observe a gap before
             // newly emptied blocks have physically dropped.
-            pool.return_empty();
+            pool.return_empty(false);
             pool.settle_pending_adopts();
             let next = {
                 let mut state = pool.0.state();
@@ -2083,6 +2109,103 @@ impl SlabStore {
         Ok(free_slots)
     }
 
+    /// Back `count` slots starting at `start_slot` by aliasing contiguous slices
+    /// of `backing` (stride `slot_stride_bytes >= self.slab_bytes`).
+    ///
+    /// Aliased slots hold `Arc<Allocation>` references to `backing` with
+    /// `granule: None` (outside the pool's granule tracker, never migrated or
+    /// returned to the pool), and point their device address-table entries at
+    /// `backing_address + i * slot_stride_bytes + region_offset`.
+    ///
+    /// Intended for flight-serialized scratch shared across multiple `SlabStore`
+    /// groups that never execute concurrently.
+    pub fn alias_buffer_from(
+        &self,
+        start_slot: usize,
+        count: usize,
+        backing: &TensorInner,
+        slot_stride_bytes: u64,
+    ) -> Result<Vec<usize>, TensorError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let slots = &self.slots;
+        if !Arc::ptr_eq(backing.device(), &slots.device) {
+            return Err(TensorError::SlabLayout("aliased backing tensor is on a different device".into()));
+        }
+        if backing.is_slab_view() || backing.slab_hold().is_some() {
+            return Err(TensorError::SlabLayout("aliased backing tensor must not be a slab view".into()));
+        }
+        if slot_stride_bytes < slots.slab_bytes {
+            return Err(TensorError::SlabLayout(format!(
+                "aliased slot stride {slot_stride_bytes} is smaller than slab size {}",
+                slots.slab_bytes
+            )));
+        }
+        let end_slot = start_slot
+            .checked_add(count)
+            .ok_or_else(|| TensorError::SlabLayout("aliased slot range overflows".into()))?;
+        if end_slot > slots.capacity {
+            return Err(TensorError::SlabLayout(format!(
+                "aliased slot range {start_slot}..{end_slot} exceeds slab capacity {}",
+                slots.capacity
+            )));
+        }
+        let needed = (count as u64)
+            .checked_mul(slot_stride_bytes)
+            .ok_or_else(|| TensorError::SlabLayout("aliased backing byte size overflows".into()))?;
+        if backing.byte_len() < needed {
+            return Err(TensorError::SlabLayout(format!(
+                "aliased backing tensor has {} bytes but {count} x {slot_stride_bytes} = {needed} are required",
+                backing.byte_len()
+            )));
+        }
+        let _mutate = slots.mutate();
+        {
+            let slabs = slots.slabs();
+            for slot in start_slot..end_slot {
+                if slabs.slots.contains_key(&slot) {
+                    return Err(TensorError::SlabLayout(format!("aliased slot {slot} is already backed")));
+                }
+            }
+        }
+        let allocation = backing.allocation().clone();
+        let backing_offset = backing.byte_offset();
+        let updates: Vec<(usize, u64)> = (0..count)
+            .map(|i| {
+                let slot = start_slot + i;
+                let base = backing_offset + (i as u64) * slot_stride_bytes;
+                let address = slots.device.allocation_address(&allocation, base);
+                (slot, address)
+            })
+            .collect();
+        slots.point_many(&updates)?;
+        {
+            let mut slabs = slots.slabs();
+            for i in 0..count {
+                let slot = start_slot + i;
+                let base = backing_offset + (i as u64) * slot_stride_bytes;
+                let hold = Arc::new(SlabHold {
+                    store: slots.id,
+                    slot,
+                    granule: None,
+                    adopt: None,
+                });
+                slabs.insert(
+                    slot,
+                    Slab::new(
+                        slots.offsets.iter().map(|offset| (allocation.clone(), base + offset)).collect(),
+                        hold,
+                    ),
+                );
+                slots.backed[slot].store(true, Ordering::Release);
+            }
+            slots.backed_count.fetch_add(count, Ordering::Release);
+            slots.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok((start_slot..end_slot).collect())
+    }
+
     /// Free slot `slot`: its entries name the absent slab from now, and its
     /// granule leaves the store once no view of it remains, claimable once
     /// the pool's work submitted by then completes. Never waits on device
@@ -2261,6 +2384,7 @@ mod tests {
         // Pin one live slab in the newest block (slots 8..12).
         let pinned = slabs.slab_region(11, 0).unwrap().unwrap();
         assert_eq!(pool.return_freed(4 * granule).unwrap(), block, "skips the pinned block and vacates block 1");
+        pool.wait_release_idle();
         assert_eq!(tally.held(), absent + 2 * block);
         drop(pinned);
     }
@@ -2512,9 +2636,11 @@ mod tests {
         // `adopt` returns `Adopted::Left`, so `try_vacated` must unvacate and
         // skip block 2, then vacate block 1 instead.
         assert_eq!(pool.return_freed(4 * granule).unwrap(), block);
+        pool.wait_release_idle();
         assert_eq!(tally.held(), absent + 2 * block);
         drop(detached_freed);
         assert_eq!(pool.return_freed(granule).unwrap(), block);
+        pool.wait_release_idle();
         assert_eq!(tally.held(), absent + block);
 
         // Case 2: dropped store still pinned by a detached view in the newest block.
@@ -2531,6 +2657,7 @@ mod tests {
         // and skip block 3 cleanly instead of panicking, then vacate block 0
         // into block 3's 3 free granules.
         assert_eq!(pool.return_freed(4 * granule).unwrap(), block);
+        pool.wait_release_idle();
         assert_eq!(tally.held(), absent + block);
         drop(detached_dropped);
     }

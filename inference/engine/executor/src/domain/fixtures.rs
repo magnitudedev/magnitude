@@ -1283,7 +1283,7 @@ impl crate::memory::ledger::CacheReclaimer for FakeBankReclaimer {
                     let returned = self
                         .slots
                         .pool()
-                        .return_freed(drop_slots * row)
+                        .return_freed_sync(drop_slots * row)
                         .map_err(|error| ReclaimError::Invariant(error.to_string()))?;
                     cache.fit(crate::BankHolding::Experts, to.saturating_sub(1) * row);
                     Ok(returned)

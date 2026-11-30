@@ -189,6 +189,10 @@ driver! {
     occupancy_max_active_blocks: unsafe extern "system" fn(*mut c_int, Handle, c_int, usize) -> ResultCode => "cuOccupancyMaxActiveBlocksPerMultiprocessor",
     error_string: unsafe extern "system" fn(ResultCode, *mut *const c_char) -> ResultCode => "cuGetErrorString";
     optional {
+        // Driver API 5.5+: stream priority range and prioritized stream creation
+        // (used to isolate high-priority decode demand H2D from background copies).
+        ctx_get_stream_priority_range: unsafe extern "system" fn(*mut c_int, *mut c_int) -> ResultCode => "cuCtxGetStreamPriorityRange",
+        stream_create_with_priority: unsafe extern "system" fn(*mut Handle, c_uint, c_int) -> ResultCode => "cuStreamCreateWithPriority",
         // Driver API 11.7+: a graph node of stream memory operations on a
         // 32-bit word (a host gate's wait, a device signal to the host), and
         // its word and value set on an executable graph.
@@ -647,7 +651,7 @@ impl Context {
     /// (`stack_growth`), and this context charges it to its device store's
     /// own entry and, where the device's memory is the host's, to the driver
     /// memory.
-    pub(crate) fn reserve_function_stack(&self, function: Handle) -> Result<(), DriverError> {
+    pub(crate) fn reserve_function_stack(&self, name: &str, function: Handle) -> Result<(), DriverError> {
         let mut local = 0;
         {
             let _current = self.enter()?;
@@ -672,6 +676,15 @@ impl Context {
                 stack.1.push(Charge::took(change, entry, taken, Wiring::Pageable));
             }
         }
+        if local > 1024 || taken > 0 {
+            tracing::info!(
+                kernel = name,
+                local_bytes = local,
+                taken_bytes = taken,
+                stack_limit = self.stack_limit.load(std::sync::atomic::Ordering::Acquire),
+                "CUDA kernel local stack reservation"
+            );
+        }
         Ok(())
     }
 
@@ -694,6 +707,13 @@ impl Context {
         let next = Charge::took(change, entry, peak_bytes, Wiring::Pageable);
         drop(guard.1.replace(next));
         self.driver_allocated(delta);
+        if delta >= (32 << 20) {
+            tracing::info!(
+                delta_bytes = delta,
+                peak_bytes,
+                "CUDA context graph pool charge grew"
+            );
+        }
     }
 
     pub fn ordinal(&self) -> c_int {
@@ -795,10 +815,12 @@ const CU_LIMIT_STACK_SIZE: c_int = 0;
 const LOCAL_SIZE_BYTES: c_int = 3;
 
 /// The per-thread stack every context of the process reserves when it is
-/// retained, before anything measures the device: the usable capacity then
-/// already excludes it, and the engine's kernels, whose frames reach 1,528
-/// bytes on Ada and Ampere, never grow it.
-pub(crate) const RESERVED_STACK_BYTES: usize = 2048;
+/// retained, before anything measures the device: matches CUDA's default
+/// 1024-byte stack limit (all tuned DS4/Qwen kernels stay well under 1024 B,
+/// e.g. `<= 96 B` on SM120/SM86), avoiding ~340 MiB of unnecessary pre-reserved
+/// stack on 170-SM GPUs while [`Context::reserve_function_stack`] still raises
+/// the limit dynamically for any kernel whose `LOCAL_SIZE_BYTES` exceeds it.
+pub(crate) const RESERVED_STACK_BYTES: usize = 1024;
 
 /// Device memory the process's stack reservation took beyond
 /// `RESERVED_STACK_BYTES`, per device ordinal: the driver keeps it for the
@@ -874,6 +896,39 @@ impl Stream {
             context.driver.check(
                 (context.driver.stream_create)(&mut raw, CU_STREAM_NON_BLOCKING),
                 "stream creation",
+            )?;
+        }
+        Ok(Arc::new(Self {
+            raw,
+            context: context.clone(),
+            wakes: OnceLock::new(),
+        }))
+    }
+
+    /// Create a non-blocking CUDA stream at the device's highest priority
+    /// (`greatestPriority` from `cuCtxGetStreamPriorityRange`), falling back to
+    /// [`Self::new`] if the driver does not expose stream priorities.
+    pub fn new_high_priority(context: &Arc<Context>) -> Result<Arc<Self>, DriverError> {
+        let (Some(get_range), Some(create_prio)) = (
+            context.driver.ctx_get_stream_priority_range,
+            context.driver.stream_create_with_priority,
+        ) else {
+            return Self::new(context);
+        };
+        let _current = context.enter()?;
+        let mut least: c_int = 0;
+        let mut greatest: c_int = 0;
+        unsafe {
+            context.driver.check(
+                get_range(&mut least, &mut greatest),
+                "stream priority range query",
+            )?;
+        }
+        let mut raw = std::ptr::null_mut();
+        unsafe {
+            context.driver.check(
+                create_prio(&mut raw, CU_STREAM_NON_BLOCKING, greatest),
+                "high-priority stream creation",
             )?;
         }
         Ok(Arc::new(Self {
@@ -2793,9 +2848,9 @@ pub(crate) fn load_module(
             .map(|(entry, change)| Charge::took(change, entry, taken, Wiring::Pageable)),
     }));
     drop(change);
-    for &function in &functions {
+    for (&name, &function) in entries.iter().zip(&functions) {
         context
-            .reserve_function_stack(function)
+            .reserve_function_stack(name, function)
             .map_err(JitError::Driver)?;
     }
     Ok((module, functions))

@@ -258,6 +258,14 @@ impl NativeState {
         counts
     }
 
+    /// Cumulative host wall time (seconds) spent recording/instantiating graphs.
+    pub(crate) fn graph_record_seconds(&self) -> f64 {
+        let seconds = self.cuda_replays.record_seconds();
+        #[cfg(not(target_os = "macos"))]
+        let seconds = seconds + self.vulkan_replays.record_seconds();
+        seconds
+    }
+
     /// What the graphs of plan `plan`'s runs cost so far
     /// ([`Self::graph_replays`]).
     pub(crate) fn plan_graph_replays(&self, plan: u64) -> graph_replays::GraphReplays {

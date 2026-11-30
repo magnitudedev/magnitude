@@ -742,6 +742,11 @@ impl Device {
     pub fn graph_replays(&self) -> GraphReplays {
         self.inner.graph_replays()
     }
+    /// Cumulative host wall time (seconds) spent recording/instantiating
+    /// graphs on this device.
+    pub fn graph_record_seconds(&self) -> f64 {
+        self.inner.graph_record_seconds()
+    }
     /// What the graphs the device keeps may be made of: what its graph
     /// families' and plans' live slots hold
     /// ([`NativeGraphFamily::graphs`]).
@@ -1700,11 +1705,32 @@ impl Transfer {
         })
     }
 
+    /// A dedicated high-priority transfer queue on `device` (highest CUDA
+    /// stream priority on CUDA, independent queue on other backends).
+    pub fn new_high_priority(device: &Device) -> Result<Self, TransferError> {
+        seismic_runtime::native::transfer::TransferInner::new_high_priority(device.inner()).map(|inner| Self {
+            inner: Arc::new(inner),
+        })
+    }
+
     /// Raise `gate` to `value` once all previously queued copies on this
     /// transfer queue have landed (on CUDA via `cuStreamWriteValue32` directly
     /// on the copy stream with zero host wait on DMA).
     pub fn signal_gate(&self, gate: &Timeline<timeline::Gate>, value: u64) -> Result<(), TransferError> {
         self.inner.signal_gate(&gate.host, value)
+    }
+
+    /// [`Self::signal_gate`], also ordering the gate signal after every
+    /// cross-stream [`TransferSync`] fence in `wait_fences`.
+    pub fn signal_gate_after(
+        &self,
+        gate: &Timeline<timeline::Gate>,
+        value: u64,
+        wait_fences: &[&TransferSync],
+    ) -> Result<(), TransferError> {
+        let inner_fences: Vec<&seismic_runtime::native::transfer::TransferSync> =
+            wait_fences.iter().map(|f| &f.inner).collect();
+        self.inner.signal_gate_after(&gate.host, value, &inner_fences)
     }
 
     /// Queue `items` as one batch: the value it completes at. The caller
@@ -2040,6 +2066,14 @@ impl Tensor {
         .map(|inner| Tensor {
             inner: Arc::new(inner),
         })
+    }
+
+    /// Order this fresh tensor's allocation across native device queues by
+    /// the caller's explicit protocol (`Allocation::order_by_protocol`)
+    /// rather than automatic per-allocation cross-queue fences. Must be
+    /// called before any device or host access uses the allocation.
+    pub fn order_by_protocol(&self) {
+        self.inner.order_by_protocol();
     }
 
     /// A zero-filled tensor in upload storage (`Contract::Upload`): what

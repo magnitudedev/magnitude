@@ -424,9 +424,16 @@ fn plan_segments<'l>(
     // this submission) records it once queued work has drained; when all
     // existing graphs of a layout are merely in flight on the GPU, fall back
     // to direct stream-ordered launch without calling `device.drain()`.
+    let graph_cost = graphed_layouts
+        .first()
+        .map_or(seismic_compiler::graph_cost::GraphCost::None, |layout| {
+            super::graph::layout_graph_cost_and_census(layout).0
+        });
     let taken = replays.record_or_direct(
         &shaped_graphs,
         budget,
+        graph_cost,
+        |index| super::graph::layout_graph_cost_and_census(graphed_layouts[index]).1,
         retained,
         || device.drain().map_err(CallError::Execution),
         |index| {

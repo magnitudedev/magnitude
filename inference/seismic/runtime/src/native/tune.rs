@@ -6229,19 +6229,30 @@ pub(crate) fn entry_parameters(implementation: &NativeImplementation) -> Vec<Dec
         .collect()
 }
 
-/// How many candidates of a sweep are formed and measured together: one
-/// piece of work.
-///
-/// NOTE (sampling and pricing rewrite): this and [`SWEEP_AHEAD`] are
-/// constants where a sweep's batch should be what its consumer admitted
-/// for the piece by seconds and bytes; [`GroupSearch::advance`] asks on
-/// until their sum awaits measurement.
-const SWEEP_CHUNK: usize = 16;
-/// How many candidates after a chunk have their programs formed with it
-/// when the chunk needs a compile: three chunks more, so that a pass costs a
-/// quarter of the compiles while at most three chunks' programs are formed
-/// and not yet measured.
-const SWEEP_AHEAD: usize = 3 * SWEEP_CHUNK;
+/// Derive `(sweep_chunk, sweep_ahead)` directly from the host's compile
+/// worker parallelism (`workers.max(1)` and `2 * workers.max(1)`) instead of
+/// hardcoded `16` / `48`.
+fn sweep_window(workers: usize) -> (usize, usize) {
+    let chunk = workers.max(1);
+    (chunk, chunk.saturating_mul(2))
+}
+
+fn default_sweep_window() -> (usize, usize) {
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    sweep_window(workers)
+}
+
+#[cfg(test)]
+mod m17_sweep_window_tests {
+    use super::*;
+
+    #[test]
+    fn sweep_window_scales_with_worker_count() {
+        assert_eq!(sweep_window(0), (1, 2));
+        assert_eq!(sweep_window(8), (8, 16));
+        assert_eq!(sweep_window(32), (32, 64));
+    }
+}
 
 /// The programs a search has formed and holds for the challengers it is
 /// about to measure, as its unit's implementation is formed.
@@ -7644,7 +7655,8 @@ impl GroupSearch {
                     .push((sequence, configuration, specialization)),
             }
         }
-        let wanted = SWEEP_CHUNK + SWEEP_AHEAD;
+        let (sweep_chunk, sweep_ahead) = default_sweep_window();
+        let wanted = sweep_chunk + sweep_ahead;
         // The form `coordinate` at `value` selects, at the configuration of
         // it nearest `from`.
         let form = |from: &NativeSpecialization, (coordinate, value): (usize, u64)| {
@@ -8026,7 +8038,8 @@ impl GroupSearch {
                             .iter()
                             .map(|(_, _, specialization)| specialization.clone())
                             .collect::<Vec<_>>();
-                        let (ready, rest) = pending.split_at(pending.len().min(SWEEP_CHUNK));
+                        let (sweep_chunk, _) = default_sweep_window();
+                        let (ready, rest) = pending.split_at(pending.len().min(sweep_chunk));
                         self.propose_sweep(group_index, &baseline, ready, rest);
                     }
                     choices[group_index] = sweep.best.0.clone();

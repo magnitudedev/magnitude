@@ -5737,24 +5737,29 @@ impl NativeGraphFamily {
         assert!(launched.is_subset(&members), "a family's launches run its plans");
         assert_eq!(launched.len(), members.len(), "every plan of a family runs in one of its launches");
 
-        // Group plans by layout first to compute each layout's budget limits
-        // (max pinned runs in any decode launch, max runs in any launch).
-        let mut layout_index = std::collections::HashMap::<u64, usize>::new();
+        // Group plans by `(layout, graphed)` first to compute each layout's
+        // budget limits (max pinned runs in any decode launch, max runs in any
+        // launch). Launched plans (`!plan.graphed()`) stay separate from
+        // graphed plans so `record_layout` never sees a launched plan.
+        let mut layout_index = std::collections::HashMap::<(u64, bool), usize>::new();
         let mut raw_layouts = Vec::<Vec<Arc<NativeGraphPlan>>>::new();
         for plan in plans {
-            let index = *layout_index.entry(plan.shape.layout).or_insert_with(|| {
-                raw_layouts.push(Vec::new());
-                raw_layouts.len() - 1
-            });
+            let index = *layout_index
+                .entry((plan.shape.layout, plan.graphed()))
+                .or_insert_with(|| {
+                    raw_layouts.push(Vec::new());
+                    raw_layouts.len() - 1
+                });
             raw_layouts[index].push(plan.clone());
         }
         let layout_count = raw_layouts.len();
+        let graphed_layout_count = raw_layouts.iter().filter(|plans| plans[0].graphed()).count();
         let mut layout_pinned_limit = vec![0u64; layout_count];
         let mut layout_runs_limit = vec![0u64; layout_count];
         for (launch_idx, runs) in launches.iter().enumerate() {
             let mut counts = vec![0u64; layout_count];
             for plan in runs.iter().filter(|plan| plan.graphed()) {
-                counts[layout_index[&plan.shape.layout]] += 1;
+                counts[layout_index[&(plan.shape.layout, true)]] += 1;
             }
             for (li, count) in counts.into_iter().enumerate() {
                 layout_runs_limit[li] = layout_runs_limit[li].max(count);
@@ -5780,6 +5785,7 @@ impl NativeGraphFamily {
             // part of the form one graph of the layout serves.
             assert!(
                 super::backend_name(&first.device.kind) != BackendName::Cuda
+                    || !layout_plans[0].graphed()
                     || layout_plans.iter().all(|plan| plan.topology.timelines == layout_plans[0].topology.timelines),
                 "a layout's plans hold the same timeline nodes"
             );
@@ -5953,7 +5959,7 @@ impl NativeGraphFamily {
             LaunchGraphs::of(graphed, chained)
         }
         .expect("a family's graph census fits u64");
-        let count = layout_count;
+        let count = graphed_layout_count;
         let layouts = super::LayoutForms::new(layouts.into_iter().flat_map(|graph| {
             let graph = Arc::new(graph);
             graph.plans.iter().map(|plan| (plan.identity, graph.clone())).collect::<Vec<_>>()
@@ -8003,6 +8009,28 @@ impl SequenceAccessSummary {
     fn slab_is_logical(&self, table_group: usize) -> bool {
         !self.plain_groups.contains(&table_group)
     }
+}
+
+/// The device's [`GraphCost`] and the incoming [`GraphCensus`] of a recorded
+/// CUDA graph for `layout`.
+pub(super) fn layout_graph_cost_and_census(
+    layout: &Arc<super::LayoutGraph>,
+) -> (seismic_compiler::graph_cost::GraphCost, GraphCensus) {
+    let cost = layout
+        .plans
+        .first()
+        .map_or(seismic_compiler::graph_cost::GraphCost::None, |plan| plan.device.graph_cost);
+    let launches = layout
+        .plans
+        .iter()
+        .map(|plan| {
+            (0..plan.topology.nodes.len())
+                .map(|i| plan.node_launches(i).len() as u64)
+                .sum::<u64>()
+        })
+        .max()
+        .unwrap_or(0);
+    (cost, GraphCensus { graphs: 1, launches, arguments: 0, largest: 0 })
 }
 
 /// Record the CUDA graph of a run of `layout`, whose nodes are the

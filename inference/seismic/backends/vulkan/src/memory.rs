@@ -888,17 +888,9 @@ impl Memory {
         for candidate in &pool.passable {
             let heap_index = candidate.heap as usize;
             let heap = budgets[heap_index];
-            let room = if self.layout.heaps[heap_index].device_local {
-                heap.budget.saturating_sub(heap.usage)
-            } else {
-                let tracked = self.heap_blocks[heap_index].load(Ordering::SeqCst);
-                non_device_local_block_room(
-                    self.layout.heaps[heap_index].bytes,
-                    heap.budget,
-                    heap.usage,
-                    tracked,
-                )
-            };
+            let room = self
+                .non_device_local_block_room(candidate.heap)
+                .unwrap_or_else(|| heap.budget.saturating_sub(heap.usage));
             if least > room {
                 continue;
             }
@@ -932,11 +924,28 @@ impl Memory {
         let budgets = crate::device::heap_budgets(&self.instance, self.physical);
         let reported = budgets[heap_index];
         let tracked = self.heap_blocks[heap_index].load(Ordering::SeqCst);
+        // Derive submission headroom from the bound in-flight staging
+        // (double-buffered H2D + D2H), upload slab, and live reconciled driver
+        // command-buffer / descriptor-pool footprint rather than a fixed
+        // fraction or 2 GiB cap.
+        let device_local_bytes: u64 = self
+            .layout
+            .heaps
+            .iter()
+            .filter(|h| h.device_local)
+            .map(|h| h.bytes)
+            .sum();
+        let staging_unit = crate::device::staging_bytes_for_device(device_local_bytes, None);
+        let staging_bound = staging_unit.saturating_mul(2);
+        let upload_bound = self.least_object.max(staging_unit);
+        let driver_bound = self.driver.beyond.load(Ordering::SeqCst).saturating_sub(self.driver.baseline);
+        let submit_reserve = submit_reserve_bytes(staging_bound, upload_bound, driver_bound);
         Some(non_device_local_block_room(
             self.layout.heaps[heap_index].bytes,
             reported.budget,
             reported.usage,
             tracked,
+            submit_reserve,
         ))
     }
 
@@ -1131,30 +1140,33 @@ fn destroy_block(device: &ash::Device, block: &Block) {
     }
 }
 
-/// Maximum GTT headroom reserved for command submission, staging, upload
-/// buffers, and driver internals on a discrete device's non-device-local heap
-/// so shader-addressable pool blocks never exhaust GTT during `vkQueueSubmit2`
-/// (`radv/amdgpu: Not enough memory for command submission`).
-const NON_DEVICE_LOCAL_SUBMIT_RESERVE_MAX: u64 = 2 << 30;
+/// Compute the GTT headroom reserved for command submission, staging, upload
+/// buffers, and driver command/descriptor pools from their actual bound
+/// footprints rather than a hardcoded fraction or 2 GiB ceiling.
+fn submit_reserve_bytes(staging_bytes: u64, upload_bytes: u64, driver_bytes: u64) -> u64 {
+    staging_bytes
+        .saturating_add(upload_bytes)
+        .saturating_add(driver_bytes)
+}
 
 /// Available bytes for a new dedicated pool block on a discrete device's
-/// non-device-local (GTT) heap, keeping submission headroom free and guarding
+/// non-device-local (GTT) heap, keeping `submit_reserve` free and guarding
 /// against lagging `VK_EXT_memory_budget` usage counters via `tracked_usage`.
 fn non_device_local_block_room(
     heap_size: u64,
     heap_budget: u64,
     heap_usage: u64,
     tracked_usage: u64,
+    submit_reserve: u64,
 ) -> u64 {
     let effective_budget = if heap_budget > 0 {
         heap_budget.min(heap_size)
     } else {
         heap_size
     };
-    let reserve = (effective_budget / 8).min(NON_DEVICE_LOCAL_SUBMIT_RESERVE_MAX);
     let effective_usage = heap_usage.max(tracked_usage);
     effective_budget
-        .saturating_sub(reserve)
+        .saturating_sub(submit_reserve)
         .saturating_sub(effective_usage)
 }
 
@@ -1678,31 +1690,36 @@ mod tests {
 
     #[test]
     fn non_device_local_block_room_reserves_submit_headroom_and_respects_tracked_usage() {
+        const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
-        // 32 GiB GTT heap (64 GiB Linux amdgpu host): reserves 2 GiB for submit/staging/driver.
+        // Derived reserve: 32 MiB double-buffered staging + 16 MiB upload + 80 MiB driver = 128 MiB.
+        let reserve = submit_reserve_bytes(32 * MIB, 16 * MIB, 80 * MIB);
+        assert_eq!(reserve, 128 * MIB);
+        // 32 GiB GTT heap reserves only the derived 128 MiB footprint (not a hardcoded 2 GiB).
         assert_eq!(
-            non_device_local_block_room(32 * GIB, 32 * GIB, 1 * GIB, 0),
-            29 * GIB
+            non_device_local_block_room(32 * GIB, 32 * GIB, 1 * GIB, 0, reserve),
+            31 * GIB - 128 * MIB
         );
         // Lagging kernel heapUsage (0) is overridden by exact tracked_usage.
         assert_eq!(
-            non_device_local_block_room(32 * GIB, 32 * GIB, 0, 29 * GIB),
-            1 * GIB
+            non_device_local_block_room(32 * GIB, 32 * GIB, 0, 31 * GIB, reserve),
+            GIB - 128 * MIB
         );
         // Once tracked_usage reaches budget - reserve, no more blocks are admitted.
         assert_eq!(
-            non_device_local_block_room(32 * GIB, 32 * GIB, 0, 30 * GIB),
+            non_device_local_block_room(32 * GIB, 32 * GIB, 0, 32 * GIB - 128 * MIB, reserve),
             0
         );
         // Driver budget below raw heap size caps effective budget.
         assert_eq!(
-            non_device_local_block_room(32 * GIB, 24 * GIB, 2 * GIB, 2 * GIB),
-            20 * GIB
+            non_device_local_block_room(32 * GIB, 24 * GIB, 2 * GIB, 2 * GIB, reserve),
+            22 * GIB - 128 * MIB
         );
-        // Zero reported budget falls back to heap size; small heaps cap reserve at 1/8.
+        // Zero reported budget falls back to heap size; larger live driver footprint scales reserve.
+        let heavy_reserve = submit_reserve_bytes(32 * MIB, 16 * MIB, 464 * MIB);
         assert_eq!(
-            non_device_local_block_room(8 * GIB, 0, 1 * GIB, 0),
-            6 * GIB
+            non_device_local_block_room(8 * GIB, 0, 1 * GIB, 0, heavy_reserve),
+            7 * GIB - 512 * MIB
         );
     }
 

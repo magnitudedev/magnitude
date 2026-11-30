@@ -704,10 +704,36 @@ enum BufferBacking {
     },
 }
 
-/// The most bytes one staging copy holds in host RAM: each chunk is charged
-/// to the device store's own ledger entry (`Wiring::Pageable`) and freed as
-/// soon as its blit finishes, so a host access of any size takes at most this
-/// beside the bytes its caller holds.
+/// Derive the transient staging chunk size (bytes) for a host-to-private blit
+/// of `transfer_bytes` on a device whose recommended working set is
+/// `working_set_bytes`: bounded by `transfer_bytes`, `working_set_bytes / 2048`
+/// (clamped within `[1 MiB, 64 MiB]`), and released immediately when the blit
+/// finishes.
+fn staging_chunk_bytes(transfer_bytes: usize, working_set_bytes: u64) -> usize {
+    let device_cap = if working_set_bytes > 0 {
+        (working_set_bytes / 2048).clamp(1 << 20, 64 << 20) as usize
+    } else {
+        16 << 20
+    };
+    transfer_bytes.min(device_cap).max(1)
+}
+
+#[cfg(test)]
+mod m14_metal_staging_tests {
+    use super::*;
+
+    #[test]
+    fn metal_staging_chunk_scales_with_transfer_and_working_set() {
+        // Small 64 KiB transfer allocates only 64 KiB (not 16 MiB).
+        assert_eq!(staging_chunk_bytes(64 << 10, 36u64 << 30), 64 << 10);
+        // 48 GiB working set -> 24 MiB cap.
+        assert_eq!(staging_chunk_bytes(128 << 20, 48u64 << 30), 24 << 20);
+        // Small 2 GiB working set -> 1 MiB cap.
+        assert_eq!(staging_chunk_bytes(128 << 20, 2u64 << 30), 1 << 20);
+    }
+}
+
+#[cfg(test)]
 const STAGING_CHUNK: usize = 16 << 20;
 
 struct StagedBufferInner {
@@ -800,12 +826,13 @@ impl Staging {
         })))
     }
 
-    /// Write `bytes` at `offset` of `buffer`, of `length` bytes, staged
-    /// [`STAGING_CHUNK`] bytes at a time.
+    /// Write `bytes` at `offset` of `buffer`, of `length` bytes, staged in
+    /// dynamically sized transient chunks released immediately after each blit.
     fn write(&self, buffer: &ProtocolObject<dyn MTLBuffer>, length: u64, offset: u64, bytes: &[u8]) -> Result<(), ExecutionError> {
         within(length, offset, bytes.len());
-        for (index, chunk) in bytes.chunks(STAGING_CHUNK).enumerate() {
-            let at = offset as usize + index * STAGING_CHUNK;
+        let chunk_size = staging_chunk_bytes(bytes.len(), self.handle.raw().recommendedMaxWorkingSetSize());
+        for (index, chunk) in bytes.chunks(chunk_size).enumerate() {
+            let at = offset as usize + index * chunk_size;
             let staged = self.staged(chunk.len(), Some(chunk))?;
             // SAFETY: both ranges lie in their buffers, which outlive the copy.
             self.blit(|blit| unsafe {
@@ -815,12 +842,13 @@ impl Staging {
         Ok(())
     }
 
-    /// Read `into` from `offset` of `buffer`, of `length` bytes, staged
-    /// [`STAGING_CHUNK`] bytes at a time.
+    /// Read `into` from `offset` of `buffer`, of `length` bytes, staged in
+    /// dynamically sized transient chunks released immediately after each blit.
     fn read(&self, buffer: &ProtocolObject<dyn MTLBuffer>, length: u64, offset: u64, into: &mut [u8]) -> Result<(), ExecutionError> {
         within(length, offset, into.len());
-        for (index, chunk) in into.chunks_mut(STAGING_CHUNK).enumerate() {
-            let at = offset as usize + index * STAGING_CHUNK;
+        let chunk_size = staging_chunk_bytes(into.len(), self.handle.raw().recommendedMaxWorkingSetSize());
+        for (index, chunk) in into.chunks_mut(chunk_size).enumerate() {
+            let at = offset as usize + index * chunk_size;
             let staged = self.staged(chunk.len(), None)?;
             // SAFETY: both ranges lie in their buffers, which outlive the copy.
             self.blit(|blit| unsafe {

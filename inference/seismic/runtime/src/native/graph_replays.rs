@@ -23,7 +23,7 @@
 //! ([`Replays::fit_to`]).
 
 use crate::api::CallError;
-use seismic_compiler::graph_cost::GraphCensus;
+use seismic_compiler::graph_cost::{GraphCensus, GraphCost};
 use std::any::Any;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -56,6 +56,9 @@ pub(crate) struct Replays<G> {
     /// Graphs recorded so far: a submission that recorded one paid its
     /// recording on the host before its launches ran.
     recorded: std::sync::atomic::AtomicU64,
+    /// Cumulative host wall time (nanoseconds) spent recording/instantiating
+    /// graphs (`Replays::record`).
+    record_nanos: std::sync::atomic::AtomicU64,
     /// Replays so far that bound other parameters than their graph's and
     /// updated it first.
     updated: std::sync::atomic::AtomicU64,
@@ -83,6 +86,7 @@ impl<G> Default for Replays<G> {
                 pending_drop: Vec::new(),
             }),
             recorded: std::sync::atomic::AtomicU64::new(0),
+            record_nanos: std::sync::atomic::AtomicU64::new(0),
             updated: std::sync::atomic::AtomicU64::new(0),
             by_plan: Mutex::new(HashMap::new()),
         }
@@ -361,6 +365,11 @@ impl<G> Replays<G> {
         }
     }
 
+    /// Cumulative host wall time (seconds) spent recording/instantiating graphs.
+    pub(crate) fn record_seconds(&self) -> f64 {
+        self.record_nanos.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9
+    }
+
     /// What the graphs of plan `plan`'s runs cost so far.
     pub(crate) fn plan_counts(&self, plan: u64) -> GraphReplays {
         self.by_plan()
@@ -468,7 +477,10 @@ impl<G: RecordedGraph> Replays<G> {
                                     match existing {
                                         Some(identity) => identity,
                                         None => {
+                                            let record_t0 = std::time::Instant::now();
                                             let graph = record(index)?;
+                                            let record_ns = record_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                                            self.record_nanos.fetch_add(record_ns, std::sync::atomic::Ordering::Relaxed);
                                             let binding = if G::recorded_bound() {
                                                 GraphBinding::Bound {
                                                     launch: launch_bound.clone(),
@@ -512,6 +524,8 @@ impl<G: RecordedGraph> Replays<G> {
         &self,
         graphs: &[Shaped],
         budget: GraphCensus,
+        cost: GraphCost,
+        incoming_census: impl Fn(usize) -> GraphCensus,
         retained: &Arc<dyn Any + Send + Sync>,
         prepare: impl FnOnce() -> Result<(), CallError>,
         mut record: impl FnMut(usize) -> Result<G, CallError>,
@@ -552,37 +566,30 @@ impl<G: RecordedGraph> Replays<G> {
                                             let recorded = match record(index) {
                                                 Ok(graph) => Some(graph),
                                                 Err(ref error) if is_capacity_refusal(error) => {
-                                                    // Evict untaken, unpinned cached graphs incrementally
-                                                    // (oldest half first so hot decode/draft graphs survive,
-                                                    // falling back to full eviction only if a retry still
-                                                    // refuses) before falling back to direct launch.
+                                                    // Evict untaken, unpinned LRU cached graphs until
+                                                    // `released_weight >= incoming_weight` (using actual
+                                                    // `GraphCost` bytes, or launch count when `GraphCost::None`),
+                                                    // retrying until recording succeeds or no unpinned
+                                                    // graphs remain.
                                                     let keep: Vec<u64> = resolved
                                                         .iter()
                                                         .chain(partial.iter().skip(index))
                                                         .flatten()
                                                         .copied()
                                                         .collect();
-                                                    let half_graphs =
-                                                        (entries.total_census.graphs / 2).max(keep.len() as u64);
-                                                    let targets = [
-                                                        GraphCensus {
-                                                            graphs: half_graphs,
-                                                            launches: u64::MAX,
-                                                            arguments: u64::MAX,
-                                                            largest: u64::MAX,
-                                                        },
-                                                        GraphCensus::default(),
-                                                    ];
+                                                    let incoming = incoming_census(index);
+                                                    let target_weight =
+                                                        graph_eviction_weight(cost, incoming).max(1);
                                                     let mut recovered = None;
-                                                    for target in targets {
-                                                        let (released, _) = Self::release_beyond(
+                                                    loop {
+                                                        let released = Self::release_for_weight(
                                                             &mut entries,
                                                             &keep,
-                                                            GraphCensus::default(),
-                                                            target,
+                                                            cost,
+                                                            target_weight,
                                                         );
                                                         if released.is_empty() {
-                                                            continue;
+                                                            break;
                                                         }
                                                         Self::defer_or_drop(&mut entries, released);
                                                         match record(index) {
@@ -1202,6 +1209,72 @@ impl<G: RecordedGraph> Replays<G> {
         }
         (released, held)
     }
+
+    /// Evict untaken, unpinned cached graphs in LRU order until the cumulative
+    /// released byte cost (or launch weight when `cost` is `GraphCost::None`)
+    /// is at least `target_weight`, or until no more unpinned graphs remain.
+    fn release_for_weight(
+        entries: &mut ReplayEntries<G>,
+        taken: &[u64],
+        cost: GraphCost,
+        target_weight: u64,
+    ) -> Vec<Instance<G>> {
+        let taken_set: HashSet<u64> = taken.iter().copied().collect();
+        let mut others = entries
+            .graphs
+            .iter()
+            .flat_map(|(key, replay)| {
+                replay
+                    .graphs
+                    .iter()
+                    .map(move |instance| (instance.used, instance.identity, key.clone()))
+            })
+            .filter(|(_, identity, _)| !taken_set.contains(identity))
+            .collect::<Vec<_>>();
+        others.sort_unstable();
+        let mut released = Vec::new();
+        let mut released_weight = 0u64;
+        for (_, identity, key) in others {
+            let Entry::Occupied(mut entry) = entries.graphs.entry(key) else {
+                unreachable!("an other graph's shape is recorded");
+            };
+            if entry.get().graphs.len() <= entry.get().pinned() {
+                continue;
+            }
+            let instance = match entry.get_mut().graphs.take(identity) {
+                TakeOutcome::Taken(instance) => instance,
+                TakeOutcome::Last => entry.remove().graphs.first,
+                TakeOutcome::Missing => unreachable!("an other graph is kept"),
+            };
+            let census = instance.graph.census();
+            entries.sub_census(census);
+            released_weight = released_weight.saturating_add(graph_eviction_weight(cost, census));
+            released.push(instance);
+            if released_weight >= target_weight {
+                break;
+            }
+        }
+        released
+    }
+}
+
+/// Marginal eviction weight of one graph's `census` under `cost`:
+/// - `GraphCost::Pooled`: exact marginal driver bytes (`graphs * graph + launches * launch`),
+///   without rounding each victim up to a full pool granule.
+/// - `GraphCost::Chunked`: exact device + upload bytes (`cost.bytes(census)`).
+/// - `GraphCost::None`: launch count (at least 1 per graph) when graphs hold no
+///   device memory.
+fn graph_eviction_weight(cost: GraphCost, census: GraphCensus) -> u64 {
+    match cost {
+        GraphCost::Pooled { graph, launch, .. } => census
+            .graphs
+            .saturating_mul(graph)
+            .saturating_add(census.launches.saturating_mul(launch)),
+        GraphCost::Chunked { .. } => cost
+            .bytes(census)
+            .map_or(u64::MAX, |b| b.device.saturating_add(b.upload)),
+        GraphCost::None => census.launches.max(census.graphs),
+    }
 }
 
 /// Whether `error` is a memory-capacity refusal from the driver or ledger
@@ -1556,6 +1629,8 @@ mod tests {
             .record_or_direct(
                 &[shaped(0, 1)],
                 budget,
+                GraphCost::None,
+                |_| graph::<false>(4).census(),
                 &retained(),
                 || {
                     prepared.set(prepared.get() + 1);
@@ -1580,6 +1655,8 @@ mod tests {
             .record_or_direct(
                 &[shaped(0, 2)],
                 budget,
+                GraphCost::None,
+                |_| graph::<false>(4).census(),
                 &retained(),
                 || panic!("must not call prepare when an existing graph is merely in flight"),
                 |_| panic!("must not record a new graph when falling back to direct launch"),
@@ -1595,6 +1672,8 @@ mod tests {
             .record_or_direct(
                 &[shaped(0, 3)],
                 budget,
+                GraphCost::None,
+                |_| graph::<false>(4).census(),
                 &retained(),
                 || panic!("must not call prepare when an idle graph is available"),
                 |_| panic!("must not record when an idle graph is available"),
@@ -1609,6 +1688,8 @@ mod tests {
             .record_or_direct(
                 &[shaped(0, 10), shaped(0, 11)],
                 budget,
+                GraphCost::None,
+                |_| graph::<false>(4).census(),
                 &retained(),
                 || {
                     prepared.set(prepared.get() + 1);
@@ -1637,7 +1718,15 @@ mod tests {
 
         // Seed shape 0 (e.g. warmup decode graph) into the cache.
         let warmup = replays
-            .record_or_direct(&[shaped(0, 1)], budget, &retained(), || Ok(()), |_| Ok(graph(4)))
+            .record_or_direct(
+                &[shaped(0, 1)],
+                budget,
+                GraphCost::None,
+                |_| graph::<false>(4).census(),
+                &retained(),
+                || Ok(()),
+                |_| Ok(graph(4)),
+            )
             .unwrap();
         assert!(warmup[0].is_some());
         assert_eq!(replays.counts().recorded, 1);
@@ -1649,6 +1738,8 @@ mod tests {
             .record_or_direct(
                 &[shaped(1, 10)],
                 budget,
+                GraphCost::None,
+                |_| graph::<false>(4).census(),
                 &retained(),
                 || Ok(()),
                 |_| {
@@ -1674,6 +1765,8 @@ mod tests {
             .record_or_direct(
                 &[shaped(2, 20), shaped(2, 21), shaped(2, 22)],
                 budget,
+                GraphCost::None,
+                |_| graph::<false>(4).census(),
                 &retained(),
                 || Ok(()),
                 |_| {
@@ -1700,6 +1793,8 @@ mod tests {
             .record_or_direct(
                 &[shaped(0, 1)],
                 budget,
+                GraphCost::None,
+                |_| graph::<false>(4).census(),
                 &retained(),
                 || Ok(()),
                 |_| Err(CallError::Execution(ExecutionError::SubmissionFailed("driver fault".into()))),
@@ -1856,16 +1951,17 @@ mod tests {
         assert_eq!((launch_exact, word_exact), (0, 0), "exact match hits Tier 1 with zero updates");
     }
 
-    /// Capacity refusal during `record_or_direct` must evict only the oldest
-    /// half of untaken cached graphs first so recently-used hot graphs survive,
-    /// falling back to evicting the remaining half only if the retry still
-    /// refuses.
+    /// Capacity refusal during `record_or_direct` evicts LRU untaken graphs
+    /// by actual `GraphCost` byte requirement (`released_bytes >= incoming_bytes`)
+    /// rather than count halving: tiny 1-launch graphs are evicted until their
+    /// combined byte cost covers the incoming graph, preserving hot decode graphs.
     #[test]
-    fn record_or_direct_evicts_incrementally_preserving_hot_graphs_on_capacity_refusal() {
+    fn record_or_direct_evicts_by_byte_cost_preserving_hot_graphs_on_capacity_refusal() {
         use seismic_compiler::errors::{ExecutionError, RefusalReading};
 
         let replays = Replays::<Graph<false>>::default();
-        let budget = GraphCensus { graphs: 16, launches: 64, arguments: 1024, largest: 32 };
+        let budget = GraphCensus { graphs: 16, launches: 256, arguments: 4096, largest: 32 };
+        let cost = GraphCost::Pooled { graph: 100_000, launch: 10_000, granule: 2 << 20 };
         let capacity_err = || {
             CallError::Execution(ExecutionError::DeviceRefused {
                 required: 2 * 1024 * 1024,
@@ -1873,29 +1969,55 @@ mod tests {
             })
         };
 
-        // Seed 6 distinct shapes (0..6): shapes 0..3 are oldest, shapes 3..6 are hottest.
+        // Seed 4 tiny oldest shapes (1 launch each: 110 KB each = 440 KB total)
+        // followed by 2 hot large decode shapes (20 launches each: 300 KB each).
         let mut seeded_ids = Vec::new();
-        for shape in 0..6u64 {
+        for shape in 0..4u64 {
             let ids = replays
-                .record_or_direct(&[shaped(shape, shape + 1)], budget, &retained(), || Ok(()), |_| Ok(graph(4)))
+                .record_or_direct(
+                    &[shaped(shape, shape + 1)],
+                    budget,
+                    cost,
+                    |_| graph::<false>(1).census(),
+                    &retained(),
+                    || Ok(()),
+                    |_| Ok(graph(1)),
+                )
+                .unwrap();
+            seeded_ids.push(ids[0].unwrap());
+        }
+        for shape in 4..6u64 {
+            let ids = replays
+                .record_or_direct(
+                    &[shaped(shape, shape + 1)],
+                    budget,
+                    cost,
+                    |_| graph::<false>(20).census(),
+                    &retained(),
+                    || Ok(()),
+                    |_| Ok(graph(20)),
+                )
                 .unwrap();
             seeded_ids.push(ids[0].unwrap());
         }
         assert_eq!(replays.counts().recorded, 6);
 
-        // Recording shape 10 hits DeviceRefused once, then succeeds after the first
-        // half-eviction (evicting oldest 3 shapes 0, 1, 2 while keeping hot 3, 4, 5).
+        // Incoming shape 10 has 20 launches (300 KB). Evicting 3 oldest tiny
+        // graphs frees 330 KB >= 300 KB in a single pass, leaving tiny shape 3
+        // AND both hot large decode shapes (4, 5) intact!
         let attempts = std::cell::Cell::new(0usize);
         let res = replays
             .record_or_direct(
                 &[shaped(10, 100)],
                 budget,
+                cost,
+                |_| graph::<false>(20).census(),
                 &retained(),
                 || Ok(()),
                 |_| {
                     let n = attempts.get();
                     attempts.set(n + 1);
-                    if n == 0 { Err(capacity_err()) } else { Ok(graph(4)) }
+                    if n == 0 { Err(capacity_err()) } else { Ok(graph(20)) }
                 },
             )
             .unwrap();
@@ -1903,12 +2025,19 @@ mod tests {
         assert!(res[0].is_some());
         assert_eq!(replays.counts().recorded, 7);
 
-        // Hottest shapes (3, 4, 5) must still hit the cache with zero new recordings.
+        // Shapes 3 (tiny, 4th oldest) and hot decode shapes 4, 5 must survive.
         for shape in 3..6u64 {
+            let launches = if shape < 4 { 1 } else { 20 };
             let ids = replays
-                .record_or_direct(&[shaped(shape, shape + 1)], budget, &retained(), || Ok(()), |_| {
-                    panic!("hot shape {shape} should have survived incremental eviction")
-                })
+                .record_or_direct(
+                    &[shaped(shape, shape + 1)],
+                    budget,
+                    cost,
+                    |_| graph::<false>(launches).census(),
+                    &retained(),
+                    || Ok(()),
+                    |_| panic!("shape {shape} should have survived byte-based LRU eviction"),
+                )
                 .unwrap();
             assert_eq!(ids[0], Some(seeded_ids[shape as usize]));
         }

@@ -412,7 +412,7 @@ impl TransferSync {
             TransferSyncHandle::Vulkan(queue) => Some((
                 queue.semaphore(),
                 self.id.value,
-                Arc::clone(queue) as Arc<dyn std::any::Any + Send + Sync>,
+                queue.semaphore_owner() as Arc<dyn std::any::Any + Send + Sync>,
             )),
             TransferSyncHandle::VulkanSubmission { semaphore, route } => Some((
                 *semaphore,
@@ -561,10 +561,25 @@ pub struct TransferInner {
 impl TransferInner {
     /// The transfer queue of `device`.
     pub fn new(device: &Arc<DeviceInner>) -> Result<Self, TransferError> {
+        Self::new_with_priority(device, false)
+    }
+
+    /// A dedicated high-priority transfer queue on `device` (highest CUDA
+    /// stream priority on CUDA, independent queue on other backends).
+    pub fn new_high_priority(device: &Arc<DeviceInner>) -> Result<Self, TransferError> {
+        Self::new_with_priority(device, true)
+    }
+
+    fn new_with_priority(device: &Arc<DeviceInner>, high_priority: bool) -> Result<Self, TransferError> {
         let kind = match &device.kind {
             OpenedKind::Cpu(_) => TransferKind::Cpu { done: AtomicU64::new(0) },
             OpenedKind::Cuda(opened) => TransferKind::Cuda(
-                seismic_cuda::transfer::TransferQueue::new(opened.service()).map_err(TransferError::Execution)?,
+                if high_priority {
+                    seismic_cuda::transfer::TransferQueue::new_high_priority(opened.service())
+                } else {
+                    seismic_cuda::transfer::TransferQueue::new(opened.service())
+                }
+                .map_err(TransferError::Execution)?,
             ),
             #[cfg(target_os = "macos")]
             OpenedKind::Metal(_) => return Err(TransferError::InPlace),
@@ -631,6 +646,19 @@ impl TransferInner {
         gate: &super::timeline::TimelineHost<super::timeline::Gate>,
         value: u64,
     ) -> Result<(), TransferError> {
+        self.signal_gate_after(gate, value, &[])
+    }
+
+    /// [`Self::signal_gate`], also ordering the gate signal after every
+    /// cross-stream [`TransferSync`] fence in `wait_fences` (`cuStreamWaitEvent`
+    /// on CUDA, host wait on other backends) so joined transfers from another
+    /// copy stream have landed before `gate` opens.
+    pub fn signal_gate_after(
+        &self,
+        gate: &super::timeline::TimelineHost<super::timeline::Gate>,
+        value: u64,
+        wait_fences: &[&TransferSync],
+    ) -> Result<(), TransferError> {
         if gate.inner().device().device_id() != self.device.device_id() {
             return Err(TransferError::RefusedBeforeIssue(ExecutionError::SubmissionFailed(
                 format!(
@@ -640,18 +668,45 @@ impl TransferInner {
                 ),
             )));
         }
+        for fence in wait_fences {
+            fence
+                .validate_for_device(&self.device)
+                .map_err(TransferError::RefusedBeforeIssue)?;
+        }
         let _issuing = self.issuing.lock().expect("transfer queue lock is never poisoned");
         match (&self.queue.kind, gate.inner().kind()) {
             #[cfg(not(target_os = "windows"))]
-            (TransferKind::Cuda(queue), super::timeline::TimelineKind::Cuda(sides)) => queue
-                .write_word(sides.gate.device_address(), value as u32)
-                .map_err(TransferError::Execution),
+            (TransferKind::Cuda(queue), super::timeline::TimelineKind::Cuda(sides)) => {
+                let wait_events: Vec<&seismic_cuda::Event> = wait_fences
+                    .iter()
+                    .map(|fence| {
+                        fence.cuda_event().ok_or_else(|| {
+                            TransferError::RefusedBeforeIssue(ExecutionError::SubmissionFailed(
+                                format!("wait fence {:?} carries no CUDA event", fence.id()),
+                            ))
+                        })
+                    })
+                    .collect::<Result<_, _>>()?;
+                queue
+                    .write_word_after_events(sides.gate.device_address(), value as u32, &wait_events)
+                    .map_err(TransferError::Execution)
+            }
             #[cfg(target_os = "windows")]
             (TransferKind::Cuda(queue), super::timeline::TimelineKind::Cuda(_)) => {
+                for fence in wait_fences {
+                    fence
+                        .wait(Duration::from_secs(60))
+                        .map_err(|e| TransferError::Execution(ExecutionError::SubmissionFailed(e.to_string())))?;
+                }
                 queue.synchronize().map_err(TransferError::Execution)?;
                 gate.signal(value).map_err(TransferError::Execution)
             }
             _ => {
+                for fence in wait_fences {
+                    fence
+                        .wait(Duration::from_secs(60))
+                        .map_err(|e| TransferError::Execution(ExecutionError::SubmissionFailed(e.to_string())))?;
+                }
                 let latest = self.next.load(Ordering::Relaxed).saturating_sub(1);
                 if latest > 0 {
                     while !self
