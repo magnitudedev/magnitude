@@ -48,15 +48,43 @@ describe("model references", () => {
   })
 
   it("tells local paths from Hugging Face references", () => {
-    for (const path of ["/models/q.gguf", "./q.gguf", "../q.gguf", "~/models/q.gguf", "q.gguf", "models/q.gguf", "C:\\models\\q.gguf"]) {
+    for (const path of [
+      "/models/q.gguf",
+      "./q.gguf",
+      "../q.gguf",
+      "~/models/q.gguf",
+      "~\\models\\q.gguf",
+      "q.gguf",
+      "models/q.gguf",
+      "C:\\models\\q.gguf",
+      "C:/models/q.gguf",
+      ".\\q.gguf",
+      "..\\q.gguf",
+      "\\models\\q.gguf",
+    ]) {
       expect(isLocalPathReference(path), path).toBe(true)
     }
-    for (const reference of ["owner/repo", "owner/repo:Q4", "owner/repo/drafter.gguf", "https://huggingface.co/a/b/blob/main/x.gguf"]) {
+    for (const reference of [
+      "owner/repo",
+      "owner/repo:Q4",
+      "owner/repo:drafter.gguf",
+      "incoai/Qwen3.8-Flash-Next-DFlash2-GGUF:Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf",
+      "owner/repo@rev:drafter.gguf",
+      "owner/repo:sub/drafter.gguf",
+      "hf:owner/repo:drafter.gguf",
+      "hf:owner/repo@rev:drafter.gguf",
+      "hf:owner/repo/drafter.gguf",
+      "owner/repo/drafter.gguf",
+      "https://huggingface.co/a/b/blob/main/x.gguf",
+      "https://hf.co/a/b/resolve/main/x.gguf",
+    ]) {
       expect(isLocalPathReference(reference), reference).toBe(false)
     }
     expect(absolutePath("models/q.gguf", "/work")).toBe("/work/models/q.gguf")
     expect(absolutePath("/abs/q.gguf", "/work")).toBe("/abs/q.gguf")
+    expect(absolutePath("~", "/work")).not.toContain("~")
     expect(absolutePath("~/q.gguf", "/work")).not.toContain("~")
+    expect(absolutePath("~\\q.gguf", "/work")).toBe(absolutePath("~/q.gguf", "/work"))
   })
 
   it("parses drafter arguments and prints them back", () => {
@@ -68,6 +96,12 @@ describe("model references", () => {
     expect(parse("z-lab/Qwen-DFlash")).toEqual({ _tag: "Lookup", reference: "z-lab/Qwen-DFlash" })
     expect(parse("drafters/mtp.gguf")).toEqual({ _tag: "Lookup", reference: "/work/drafters/mtp.gguf" })
     expect(parse("owner/Model-GGUF/MTP/mtp.gguf")).toEqual({ _tag: "Lookup", reference: "owner/Model-GGUF/MTP/mtp.gguf" })
+    expect(parse("incoai/Qwen3.8-Flash-Next-DFlash2-GGUF:Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf")).toEqual({
+      _tag: "Lookup",
+      reference: "incoai/Qwen3.8-Flash-Next-DFlash2-GGUF:Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf",
+    })
+    expect(parse("owner/Model-GGUF@main:mtp.gguf")).toEqual({ _tag: "Lookup", reference: "owner/Model-GGUF@main:mtp.gguf" })
+    expect(parse("hf:owner/Model-GGUF:mtp.gguf")).toEqual({ _tag: "Lookup", reference: "hf:owner/Model-GGUF:mtp.gguf" })
     expect(parse("hf:owner/Model-GGUF/mtp.gguf")).toEqual({ _tag: "Lookup", reference: "hf:owner/Model-GGUF/mtp.gguf" })
     expect(drafterReferenceArgument({ _tag: "Embedded" })).toBe("built-in")
     expect(drafterReferenceArgument({ _tag: "Local", path: "/d.gguf" })).toBe("/d.gguf")
@@ -89,10 +123,13 @@ describe("drafterReferenceMatches", () => {
   it("matches a listed Hub drafter by repository and file", () => {
     expect(drafterReferenceMatches("owner/model-gguf:MTP/mtp-Model-Q8_0.gguf", hub as never)).toBe(true)
     expect(drafterReferenceMatches("owner/Model-GGUF@main:MTP/mtp-Model-Q8_0.gguf", hub as never)).toBe(true)
+    expect(drafterReferenceMatches("hf:owner/Model-GGUF:MTP/mtp-Model-Q8_0.gguf", hub as never)).toBe(true)
+    expect(drafterReferenceMatches("hf:owner/Model-GGUF@main:MTP/mtp-Model-Q8_0.gguf", hub as never)).toBe(true)
     expect(drafterReferenceMatches("owner/Model-GGUF/MTP/mtp-Model-Q8_0.gguf", hub as never)).toBe(true)
     expect(drafterReferenceMatches("hf:owner/Model-GGUF/MTP/mtp-Model-Q8_0.gguf", hub as never)).toBe(true)
     expect(drafterReferenceMatches(drafterReferenceArgument(hub as never), hub as never)).toBe(true)
     expect(drafterReferenceMatches("https://huggingface.co/owner/Model-GGUF/blob/main/MTP/mtp-Model-Q8_0.gguf", hub as never)).toBe(true)
+    expect(drafterReferenceMatches("https://hf.co/owner/Model-GGUF/resolve/main/MTP/mtp-Model-Q8_0.gguf", hub as never)).toBe(true)
   })
   it("rejects other files, repositories, and kinds", () => {
     expect(drafterReferenceMatches("owner/Model-GGUF:other.gguf", hub as never)).toBe(false)

@@ -479,8 +479,8 @@ export const drafterChoice = (argument: Exclude<DrafterArgument, { readonly _tag
   }
 }
 
-const HUB_URL = /^https?:\/\/(?:www\.)?huggingface\.co\/([^/]+\/[^/]+)\/(?:blob|resolve)\/[^/]+\/(.+)$/
-const HUB_REFERENCE = /^([^/@:\s]+\/[^/@:\s]+)(?:@[^:]+)?:(.+)$/
+const HUB_URL = /^https?:\/\/(?:www\.)?(?:huggingface\.co|hf\.co)\/([^/]+\/[^/]+)\/(?:blob|resolve)\/[^/]+\/(.+)$/i
+const HUB_REFERENCE = /^(?:hf:)?([^/@:\s]+\/[^/@:\s]+)(?:@[^:]+)?:(.+)$/i
 const HUB_FILE = /^(?:hf:)?([^/@:\s]+\/[^/@:\s]+)\/([^:]+)$/i
 
 /** Whether a typed drafter reference names an already listed candidate: the same Hub file or the same local path. */

@@ -119,13 +119,16 @@ export const isLocalPathReference = (input: string): boolean =>
   || input.startsWith("\\")
   || /^[A-Za-z]:[\\/]/.test(input)
   || input.startsWith(".\\")
-  || (input.toLowerCase().endsWith(".gguf") && input.split("/").length <= 2 && !/^https?:\/\//i.test(input))
+  || input.startsWith("..\\")
+  || (input.toLowerCase().endsWith(".gguf") && input.split("/").length <= 2 && !input.includes(":"))
 
 /** Paths are sent to the service absolute, since it does not share this process's working directory. */
 export const absolutePath = (input: string, cwd = process.cwd()): string =>
-  input === "~" || input.startsWith("~/")
-    ? join(homedir(), input.slice(1))
-    : isAbsolute(input) ? input : resolve(cwd, input)
+  input === "~"
+    ? homedir()
+    : input.startsWith("~/") || input.startsWith("~\\")
+      ? join(homedir(), input.slice(2))
+      : isAbsolute(input) ? input : resolve(cwd, input)
 
 export const BUILT_IN_DRAFTER = "built-in"
 
