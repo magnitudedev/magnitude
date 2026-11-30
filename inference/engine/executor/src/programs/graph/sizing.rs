@@ -1446,6 +1446,7 @@ pub(crate) struct SizingOutline {
     /// Per-node launch accounting: active launch bitmasks on CUDA, or maximum
     /// repeat-expanded active launch counts on non-CUDA backends.
     node_launches: Arc<[u64]>,
+    has_owned_inputs: bool,
 }
 
 impl SizingOutline {
@@ -1498,7 +1499,7 @@ impl SizingOutline {
                 .collect();
             let positioned: Vec<(usize, TimelineNode)> =
                 timelines.iter().copied().map(|t| (1, t)).collect();
-            seismic::cuda_recorded_census(nodes.len(), &launches, &positioned, &[])
+            seismic::cuda_recorded_census(nodes.len(), &launches, &positioned, &[], self.has_owned_inputs)
         } else {
             let census: Vec<(usize, usize, usize)> = nodes
                 .iter()
@@ -1506,7 +1507,7 @@ impl SizingOutline {
                     (arguments, words, self.node_launches[idx] as usize)
                 })
                 .collect();
-            recorded_census_of(backend, &census, timelines)
+            recorded_census_of(backend, &census, timelines, self.has_owned_inputs)
         }
     }
 }
@@ -2452,6 +2453,7 @@ impl SizingGroup {
                 )
             },
         );
+        let has_owned_inputs = self.expected_ports.iter().any(|&(_, owned_input)| owned_input);
         let recorded = if self.backend == BackendName::Cuda {
             let counts: Vec<u64> = self
                 .node_launches
@@ -2463,6 +2465,7 @@ impl SizingGroup {
                 &counts,
                 &self.timelines,
                 &self.marks,
+                has_owned_inputs,
             )
         } else {
             let census_nodes: Vec<(usize, usize, usize)> = self
@@ -2473,7 +2476,7 @@ impl SizingGroup {
                 .collect();
             let timeline_nodes: Vec<TimelineNode> =
                 self.timelines.iter().map(|&(_, node)| node).collect();
-            recorded_census_of(self.backend, &census_nodes, &timeline_nodes)
+            recorded_census_of(self.backend, &census_nodes, &timeline_nodes, has_owned_inputs)
         };
         Ok(SizingOutline {
             identity: NEXT_SIZING_OUTLINE.fetch_add(1, Ordering::Relaxed),
@@ -2491,6 +2494,7 @@ impl SizingGroup {
             kernels: self.kernels,
             timeline_count: self.timelines.len(),
             node_launches: Arc::from(self.node_launches),
+            has_owned_inputs,
         })
     }
 }

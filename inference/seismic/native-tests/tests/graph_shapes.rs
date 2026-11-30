@@ -401,3 +401,59 @@ fn the_device_states_its_graph_cost() {
         }
     }
 }
+
+/// A graph with a Seismic-owned upload input (`input_for` -> `Region::Upload`)
+/// mirrors pinned host storage into VRAM on discrete CUDA via a leading
+/// `cuGraphAddMemcpyNode` (`DirectGraphBuilder::upload`). Both the family's
+/// graph census (`family.graphs()`) and the recorded `DirectGraph` census must
+/// account for that node so `GraphReplays::fit_with` never panics over budget,
+/// and replays must observe updated host payloads bit for bit.
+#[test]
+fn mirrored_upload_graph_census_fits_family_budget_and_replays_exact_bytes() {
+    let (m, n) = (2u64, 8u64);
+    for device in seismic_native_tests::every_device() {
+        let charges = seismic::Charges::tally(&device);
+        let backend = device.backend();
+        let kernel =
+            scale_rows::native_for_device(&device, &NativeSpecialization::new().with_param("ROWS", 1))
+                .unwrap();
+        let mut graph = device.native_graph();
+        let input = graph.input_for(&kernel, "x", &[("M", m), ("N", n)]).unwrap();
+        let out = graph
+            .enqueue(
+                &kernel,
+                scale_rows::WorkflowArgs {
+                    x: input.tensor().into(),
+                    factor: seismic::Argument::from(2.0),
+                },
+            )
+            .unwrap()
+            .value;
+        graph.export(&out).unwrap();
+        let plan = graph.seal().unwrap();
+        let family = NativeGraphFamily::new(&[plan.clone()], 1).unwrap();
+        if backend == BackendName::Cuda {
+            let expected_launches = 1 + u64::from(family.mirrors_upload());
+            assert_eq!(family.graphs().pinned.graphs, 1);
+            assert_eq!(family.graphs().pinned.launches, expected_launches);
+        }
+        let mut slot = family.new_slot(&charges, &[family.upload_bytes()]).unwrap();
+        for round in 0..3u64 {
+            let values = (0..m * n)
+                .map(|idx| (round * 100 + idx) as f32)
+                .collect::<Vec<_>>();
+            let mut active = slot.activate(&plan).unwrap();
+            active.write_input(&input, &f32_bytes(&values)).unwrap();
+            let mut sequence = device.native_sequence(seismic::NativeQueue::Compute);
+            let outputs = family.new_output_slot(&charges).unwrap().activate(&plan).unwrap();
+            let outputs = active
+                .attach(plan.bindings(), outputs)
+                .unwrap()
+                .queue(&mut sequence)
+                .unwrap();
+            sequence.submit().unwrap().wait().unwrap();
+            let expected = values.iter().map(|v| 2.0 * v).collect::<Vec<_>>();
+            assert_eq!(read_f32(&outputs.exported(&out).unwrap()), expected, "{backend:?}: round {round}");
+        }
+    }
+}

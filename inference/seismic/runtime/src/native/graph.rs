@@ -1042,7 +1042,9 @@ impl NativeGraphDraft {
             })
             .try_fold(GraphCensus::default(), GraphCensus::plus)
             .expect("a graph's launch census fits u64");
-        let recorded = recorded_census(backend, shaped.len(), launches, &self.timelines, &self.marks);
+        let upload_mirror = self.device.mirrors_upload_to_device()
+            && self.ports.iter().any(|port| port.owned_input);
+        let recorded = recorded_census(backend, shaped.len(), launches, &self.timelines, &self.marks, upload_mirror);
         let storage = if let Some(layout) = &self.layout {
             layout
                 .storage_for(&self.ports, &planned, &links, &results, &self.exports, &self.stores)
@@ -1565,6 +1567,7 @@ pub fn recorded_census_of(
     backend: BackendName,
     nodes: &[(usize, usize, usize)],
     timelines: &[TimelineNode],
+    upload_mirror: bool,
 ) -> GraphCensus {
     let launches = nodes
         .iter()
@@ -1577,7 +1580,11 @@ pub fn recorded_census_of(
         .try_fold(GraphCensus::default(), GraphCensus::plus)
         .expect("a graph's launch census fits u64");
     let (graphs, held) = match backend {
-        BackendName::Cuda => (0, timelines.iter().map(|&node| super::cuda::timeline_nodes(node)).sum()),
+        BackendName::Cuda => (
+            0,
+            timelines.iter().map(|&node| super::cuda::timeline_nodes(node)).sum::<u64>()
+                + u64::from(!nodes.is_empty() && upload_mirror),
+        ),
         BackendName::Vulkan | BackendName::Metal | BackendName::Cpu => (timelines.len() as u64, 0),
     };
     GraphCensus { graphs: 1 + graphs, launches: launches.launches + held, ..launches }
@@ -1723,9 +1730,11 @@ pub fn topology_heap_of(
 /// What recording one run of a graph takes on `backend`, given the summed
 /// active-launch census `launches` across its `nodes` nodes:
 /// - On CUDA: one graph when `nodes > 0`, with a node for each active
-///   launch, each span mark inside `(1..nodes)`, and the nodes of each
-///   timeline node inside `(1..nodes)` (`cuda::timeline_nodes`), matching
-///   [`NativeGraphPlan::run_graphs`] exactly.
+///   launch, the leading upload-mirror memcpy node when `upload_mirror`
+///   (`DirectGraphBuilder::upload`), each span mark inside `(1..nodes)`,
+///   and the nodes of each timeline node inside `(1..nodes)`
+///   (`cuda::timeline_nodes`), matching [`NativeGraphPlan::run_graphs`]
+///   exactly.
 /// - On Vulkan, Metal and CPU: one graph plus one per timeline boundary,
 ///   holding only the active launches and their argument bytes.
 fn recorded_census(
@@ -1734,6 +1743,7 @@ fn recorded_census(
     launches: GraphCensus,
     timelines: &[(usize, TimelineNode)],
     marks: &[usize],
+    upload_mirror: bool,
 ) -> GraphCensus {
     match backend {
         BackendName::Cuda => {
@@ -1746,9 +1756,10 @@ fn recorded_census(
                 .iter()
                 .filter(|mark| (1..nodes).contains(mark))
                 .count() as u64;
+            let held_upload = u64::from(nodes > 0 && upload_mirror);
             GraphCensus {
                 graphs: u64::from(nodes > 0),
-                launches: launches.launches + held_marks + held_timelines,
+                launches: launches.launches + held_marks + held_timelines + held_upload,
                 arguments: 0,
                 largest: 0,
             }
@@ -1761,20 +1772,22 @@ fn recorded_census(
 }
 
 /// What recording one run of a CUDA graph takes: one graph when `nodes > 0`,
-/// with a node for each active launch in `node_launches`, each span mark
-/// inside `(1..nodes)`, and the nodes of each timeline node inside `(1..nodes)`
+/// with a node for each active launch in `node_launches`, the leading
+/// upload-mirror memcpy node when `upload_mirror`, each span mark inside
+/// `(1..nodes)`, and the nodes of each timeline node inside `(1..nodes)`
 /// (`cuda::timeline_nodes`), matching [`NativeGraphPlan::run_graphs`] exactly.
 pub fn cuda_recorded_census(
     nodes: usize,
     node_launches: &[u64],
     timelines: &[(usize, TimelineNode)],
     marks: &[usize],
+    upload_mirror: bool,
 ) -> GraphCensus {
     let launches = GraphCensus {
         launches: node_launches.iter().copied().sum::<u64>(),
         ..GraphCensus::default()
     };
-    recorded_census(BackendName::Cuda, nodes, launches, timelines, marks)
+    recorded_census(BackendName::Cuda, nodes, launches, timelines, marks, upload_mirror)
 }
 
 impl NativeGraphMetadataDraft {
@@ -2038,7 +2051,8 @@ impl NativeGraphMetadataDraft {
             .map(|(node, active)| node.shape.launch_census(self.backend, active.count()))
             .try_fold(GraphCensus::default(), GraphCensus::plus)
             .expect("a graph's launch census fits u64");
-        recorded_census(self.backend, self.nodes.len(), launches, &self.timelines, &self.marks)
+        let has_owned_inputs = self.ports.iter().any(|port| port.owned_input);
+        recorded_census(self.backend, self.nodes.len(), launches, &self.timelines, &self.marks, has_owned_inputs)
     }
 
     /// What recording one run of this graph takes when each node makes the
@@ -5250,6 +5264,7 @@ impl NativeGraphPlan {
                     launches,
                     &self.topology.timelines,
                     &self.topology.marks,
+                    self.mirrors_upload(),
                 )
             }
             BackendName::Vulkan | BackendName::Metal | BackendName::Cpu => self.recorded,
@@ -6351,14 +6366,35 @@ impl UploadRegion {
     }
 
     /// Whether no run or view currently holds either side of this region.
-    fn is_idle(&self) -> bool {
+    fn is_handle_idle(&self) -> bool {
         Arc::strong_count(&self.host) == 1
             && self.device.as_ref().is_none_or(|dev| Arc::strong_count(dev) == 1)
     }
 
+    /// Whether no submitted device work still reads or writes either side of
+    /// this region.
+    fn is_device_idle(&self) -> bool {
+        self.host.device_idle() && self.device.as_ref().is_none_or(|dev| dev.device_idle())
+    }
+
+    /// Whether no run, view, or pending device work currently holds either
+    /// side of this region.
+    fn is_idle(&self) -> bool {
+        self.is_handle_idle() && self.is_device_idle()
+    }
+
+    /// Wait until any pending device work (such as an async H2D mirror copy
+    /// whose returned views were dropped before graph submission) completes.
+    fn wait_device_idle(&self) {
+        self.host.last_device_uses().retire();
+        if let Some(dev) = &self.device {
+            dev.last_device_uses().retire();
+        }
+    }
+
     fn assert_device_idle(&self) {
         assert!(
-            self.host.device_idle() && self.device.as_ref().is_none_or(|dev| dev.device_idle()),
+            self.is_device_idle(),
             "an upload region no run holds was released by its last run's completion"
         );
     }
@@ -6702,15 +6738,29 @@ fn idle_upload(
             largest: uploads.iter().map(|upload| upload.bytes()).max().unwrap_or(0),
         });
     }
-    let (first_index, first_region) = holding()
-        .filter(|(_, upload)| upload.is_idle())
-        .min_by_key(|(_, upload)| upload.bytes())
-        .expect("a launch's runs take no more upload regions than its slot holds");
-    let min_bytes = first_region.bytes();
-    let (index, region) = preferred
-        .and_then(|idx| uploads.get(idx).map(|upload| (idx, upload)))
-        .filter(|(_, upload)| upload.is_idle() && upload.bytes() == min_bytes)
-        .unwrap_or((first_index, first_region));
+    let select = |ready: fn(&UploadRegion) -> bool| -> Option<(usize, &UploadRegion)> {
+        let (first_index, first_region) = holding()
+            .filter(|(_, upload)| ready(upload))
+            .min_by_key(|(_, upload)| upload.bytes())?;
+        let min_bytes = first_region.bytes();
+        Some(
+            preferred
+                .and_then(|idx| uploads.get(idx).map(|upload| (idx, upload)))
+                .filter(|(_, upload)| ready(upload) && upload.bytes() == min_bytes)
+                .unwrap_or((first_index, first_region)),
+        )
+    };
+    let (index, region) = if let Some(found) = select(UploadRegion::is_idle) {
+        found
+    } else {
+        // Views from a mirrored `slot.upload()` can be dropped before any run
+        // submits while the async H2D mirror copy is still in flight; wait for
+        // that copy to retire rather than panicking on immediate retry.
+        let (index, region) = select(UploadRegion::is_handle_idle)
+            .expect("a launch's runs take no more upload regions than its slot holds");
+        region.wait_device_idle();
+        (index, region)
+    };
     region.assert_device_idle();
     Ok((index, region.clone()))
 }
@@ -8471,6 +8521,127 @@ mod layout_certificate_tests {
             GraphCensus { graphs: 1, launches: 4, arguments: 0, largest: 0 }
         );
     }
+
+    /// On discrete CUDA (`mirrors_upload`), `DirectGraphBuilder::upload()`
+    /// emits a leading `cuGraphAddMemcpyNode` and counts it in
+    /// `DirectGraph::census().launches`. Both planner (`cuda_recorded_census` /
+    /// `NativeGraphMetadataDraft`) and runtime (`recorded_census` /
+    /// `NativeGraphPlan::run_graphs`) must include that node so `GraphBudget`
+    /// never under-budgets `GraphReplays::fit_with` across mirrored graphs.
+    #[test]
+    fn cuda_mirrored_upload_census_matches_direct_graph_and_budget() {
+        let f32s = seismic_lang::registry::representation("f32").unwrap();
+        let shape = SealedNodeShape {
+            buffers: 2,
+            arguments: 2,
+            words: 0,
+            launches: 1,
+            conditions: 0,
+            parks: false,
+        };
+        let build = |owned_input: bool| {
+            let mut draft = NativeGraphMetadataDraft::new(BackendName::Cuda);
+            let input = draft.port(f32s, &[4], owned_input, owned_input).unwrap();
+            let mut args = EncodedWorkflowArgs::new();
+            args.push_result_tensor(input.reference);
+            let mut pending = draft
+                .enqueue(
+                    "mirrored",
+                    args,
+                    vec![Some((f32s, vec![4]))],
+                    vec![Some((f32s, vec![4]))],
+                    Vec::new(),
+                    None,
+                    shape.clone(),
+                    Some(NodeLaunches::Mask(0b1)),
+                )
+                .unwrap();
+            draft.export(pending.take()).unwrap();
+            draft
+        };
+
+        // Empty graph (0 nodes) records no graph and no upload-mirror node.
+        assert_eq!(
+            cuda_recorded_census(0, &[], &[], &[], true),
+            GraphCensus { graphs: 0, launches: 0, arguments: 0, largest: 0 }
+        );
+        assert_eq!(
+            recorded_census_of(BackendName::Cuda, &[], &[], true),
+            GraphCensus { graphs: 1, launches: 0, arguments: 0, largest: 0 }
+        );
+
+        // Non-mirrored (owned_input = false): 1 kernel launch, 0 upload-mirror nodes.
+        let unmirrored = build(false).seal().unwrap();
+        assert_eq!(
+            unmirrored.recorded,
+            GraphCensus { graphs: 1, launches: 1, arguments: 0, largest: 0 }
+        );
+        assert_eq!(
+            cuda_recorded_census(1, &[1], &[], &[], false),
+            unmirrored.recorded
+        );
+
+        // Mirrored (owned_input = true): 1 kernel launch + 1 leading upload-mirror memcpy node.
+        let mirrored = build(true).seal().unwrap();
+        assert_eq!(
+            mirrored.recorded,
+            GraphCensus { graphs: 1, launches: 2, arguments: 0, largest: 0 }
+        );
+        assert_eq!(
+            cuda_recorded_census(1, &[1], &[], &[], true),
+            mirrored.recorded
+        );
+        let group = ValidatedMetadataDraft::certify_group([build(true), build(true)]).unwrap();
+        assert_eq!(group.storage_bytes().recorded, mirrored.recorded);
+
+        // Simulate 14 discrete-CUDA mirrored graphs (matching the +14 launch
+        // overshoot observed in rtx3090 cross-model A/B before this fix):
+        // planner budget (`LaunchGraphs::of`) and runtime `DirectGraphBuilder`
+        // (`upload()` count_launch + 1 kernel launch per graph) must agree.
+        const MIRRORED_GRAPHS: u64 = 14;
+        let planned_graphs = LaunchGraphs::of(
+            [LaunchedGraph {
+                graph: mirrored.recorded,
+                pinned_runs: MIRRORED_GRAPHS,
+                runs: MIRRORED_GRAPHS,
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        let budget = planned_graphs.held(1).unwrap();
+        let direct_graph_census = GraphCensus::graph(
+            GraphCensus::launch(0) // DirectGraphBuilder::upload()
+                .plus(GraphCensus::launch(0)) // DirectGraphBuilder::launch()
+                .unwrap(),
+        )
+        .unwrap();
+        let recorded_held = direct_graph_census.times(MIRRORED_GRAPHS).unwrap();
+        assert_eq!(recorded_held, budget);
+        assert!(
+            recorded_held.within(budget),
+            "recorded mirrored graphs {recorded_held:?} must fit within planned budget {budget:?}"
+        );
+
+        // Non-CUDA backends ignore upload_mirror (they do not insert a CUDA memcpy node).
+        assert_eq!(
+            recorded_census(
+                BackendName::Vulkan,
+                1,
+                GraphCensus::launch(argument_bytes(BackendName::Vulkan, 2, 0)),
+                &[],
+                &[],
+                true,
+            ),
+            recorded_census(
+                BackendName::Vulkan,
+                1,
+                GraphCensus::launch(argument_bytes(BackendName::Vulkan, 2, 0)),
+                &[],
+                &[],
+                false,
+            ),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -10157,6 +10328,83 @@ mod upload_region_tests {
             !seq.runs[0].encodes(0, 0),
             "mirrored reused [0, 0, 0] must transition condition nonzero -> zero"
         );
+    }
+
+    /// Dropping mirrored `slot.upload()` views while the async H2D mirror copy
+    /// is still in flight returns handle counts to 1 before `device_idle()` is
+    /// true. An immediate retry must prefer any region that is both handle-idle
+    /// and device-idle, and if all handle-idle regions have pending H2D work,
+    /// wait for one to finish rather than panicking in `assert_device_idle`.
+    #[test]
+    fn upload_region_drop_while_h2d_in_flight_prefers_idle_or_waits_without_panic() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct PendingH2D {
+            done: Arc<AtomicBool>,
+            retired: Arc<AtomicBool>,
+        }
+        impl crate::completion::DeviceCompletion for PendingH2D {
+            fn completed(&self) -> Result<bool, ExecutionError> {
+                Ok(self.done.load(Ordering::SeqCst))
+            }
+            fn ended(&self) -> Result<(), ExecutionError> {
+                self.retired.store(true, Ordering::SeqCst);
+                self.done.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let device = crate::devices::Devices::discover(&[])
+            .unwrap()
+            .open_backend(seismic_lang::registry::BackendName::Cpu)
+            .unwrap();
+        let charges = crate::memory::Charges::tally(&device);
+
+        // 1. With a spare free region: region 0 has an in-flight H2D copy even
+        //    after views are dropped (`is_handle_idle() == true`, `is_idle() == false`),
+        //    so `idle_upload` skips region 0 (even when preferred) and picks region 1
+        //    without retiring region 0.
+        let r0 = UploadRegion::allocate_with_mirror(&charges, 128, true).unwrap();
+        let r1 = UploadRegion::allocate_with_mirror(&charges, 128, true).unwrap();
+        let done0 = Arc::new(AtomicBool::new(false));
+        let retired0 = Arc::new(AtomicBool::new(false));
+        let fence0: Arc<dyn crate::completion::DeviceCompletion> = Arc::new(PendingH2D {
+            done: done0.clone(),
+            retired: retired0.clone(),
+        });
+        let queue = crate::driver::DeviceQueue::Native(super::super::NativeQueue::Compute);
+        r0.host.record_device_use(queue, fence0.clone(), false);
+        r0.device.as_ref().unwrap().record_device_use(queue, fence0, true);
+        assert!(r0.is_handle_idle());
+        assert!(!r0.is_device_idle());
+        assert!(!r0.is_idle());
+        assert!(r1.is_idle());
+
+        let uploads = [r0, r1];
+        let (picked_idx, picked_region) = idle_upload(&uploads, 64, Some(0)).unwrap();
+        assert_eq!(picked_idx, 1, "must prefer device-idle spare region over busy preferred region");
+        assert!(!retired0.load(Ordering::SeqCst), "must not block on region 0 when region 1 is free");
+        drop(picked_region);
+
+        // 2. When ALL handle-idle regions have pending H2D work (e.g. single-region
+        //    slot or all regions in flight): `idle_upload` waits for the pending
+        //    H2D work to retire and returns the region ready for `write_idle`.
+        let done1 = Arc::new(AtomicBool::new(false));
+        let retired1 = Arc::new(AtomicBool::new(false));
+        let fence1: Arc<dyn crate::completion::DeviceCompletion> = Arc::new(PendingH2D {
+            done: done1.clone(),
+            retired: retired1.clone(),
+        });
+        uploads[1].host.record_device_use(queue, fence1.clone(), false);
+        uploads[1].device.as_ref().unwrap().record_device_use(queue, fence1, true);
+        assert!(!uploads[0].is_idle() && !uploads[1].is_idle());
+
+        let (waited_idx, waited_region) = idle_upload(&uploads, 64, Some(0)).unwrap();
+        assert_eq!(waited_idx, 0);
+        assert!(retired0.load(Ordering::SeqCst), "must retire pending H2D work before reuse");
+        assert!(waited_region.is_device_idle());
+        drop(waited_region);
+        done1.store(true, Ordering::SeqCst);
     }
 }
 
