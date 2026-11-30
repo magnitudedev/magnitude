@@ -3531,3 +3531,58 @@ fn near_cap_discrete_and_uma_graph_upload_admission_matches_runtime_footprint() 
         );
     }
 }
+
+/// On live wired-ceiling unified Metal (`HostGrant::Wired`),
+/// `MemoryBudget::for_streamable_whole()` excludes `cold_reclaimable` and
+/// preserves XNU's `reclaim_band` so a streamable MoE chooses `PlanForm::Streamed`
+/// instead of wiring all experts permanently into other apps' compressed/swapped
+/// pages, while dense/unstreamable loads (`budget.available()`) and static
+/// assessment (`MemoryBudget::stable`) remain unaffected.
+#[test]
+fn wired_metal_streamable_whole_excludes_cold_reclaimable_and_preserves_reclaim_band() {
+    use crate::MemoryBudget;
+
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    let metal_topo = recorded::m4_pro();
+    let metal_exec = executor(&metal_topo, BackendName::Metal);
+
+    let mut status = unopened(&metal_topo);
+    status.sample.host.supply = seismic::Supply {
+        free_beyond_target: (22 * GIB) as i64,
+        clean_cache: 4 * GIB,
+        cold_reclaimable: 12 * GIB,
+    };
+    status.sample.host.reclaim_band = 544 * MIB;
+    status.sample.host.cold = seismic::ColdPages {
+        machine: 20 * GIB,
+        own: None,
+    };
+    status.sample.host.wired = Some(seismic::WiredFigures {
+        limit: seismic::WiredLimit::OsDefault,
+        wire_count: 1 * GIB,
+        at: status.sample.host.at,
+    });
+
+    // Static catalog assessment is structural capacity, unaffected by live cold pages.
+    let stable = MemoryBudget::stable(&metal_topo, metal_exec, &status).unwrap();
+    assert_eq!(stable.for_streamable_whole().available(), stable.available());
+
+    // Live budget for dense/unstreamable loads still includes cold_reclaimable
+    // (38 GiB supply bounded by wired ceiling - 1 GiB - execution_reserve).
+    let live = MemoryBudget::live_status(&metal_topo, metal_exec, &status).unwrap();
+    assert!(
+        live.available() > 30 * GIB,
+        "dense live budget still exposes cold_reclaimable ({})",
+        live.available()
+    );
+
+    // Streamable MoE `Whole` check excludes cold_reclaimable and preserves reclaim_band:
+    // 22 GiB free + 4 GiB clean - 544 MiB reclaim_band.
+    let whole_budget = live.for_streamable_whole();
+    assert_eq!(
+        whole_budget.available(),
+        26 * GIB - 544 * MIB,
+        "streamable MoE Whole decision must stay inside immediate supply minus reclaim_band"
+    );
+}

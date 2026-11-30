@@ -83,6 +83,13 @@ pub struct MemoryBudget {
     /// unwired Rust host heap (`host_bytes`) is charged against host RAM
     /// supply rather than Metal's wired ceiling.
     pub unified_host_ram: Option<StoreBudget>,
+    /// Live immediate-supply wired headroom (`immediate_supply - pinned_reserve`,
+    /// excluding `cold_reclaimable`) on unified Metal (`HostGrant::Wired`).
+    /// Used by [`Self::for_streamable_whole`] so a streamable MoE never locks
+    /// all experts permanently into wired RAM by spending other apps'
+    /// compressed/swapped pages (`cold_reclaimable`) when it can stream cleanly
+    /// within immediate supply. `None` on static budgets and non-wired stores.
+    wired_immediate_available: Option<u64>,
 }
 
 impl MemoryBudget {
@@ -182,7 +189,9 @@ impl MemoryBudget {
                 available: host_available,
             }
         });
-        Self { device, host, unified_host_ram }
+        let wired_immediate_available = (unified_host && at.device.wired_limit().is_some())
+            .then(|| at.device.pinned_room().saturating_add(held).min(device_available));
+        Self { device, host, unified_host_ram, wired_immediate_available }
     }
 
     /// Synthetic budget with fixed device (and optional host) bytes, for unit
@@ -202,6 +211,7 @@ impl MemoryBudget {
                 available: bytes,
             }),
             unified_host_ram: None,
+            wired_immediate_available: None,
         }
     }
 
@@ -345,7 +355,36 @@ impl MemoryBudget {
         } else {
             None
         };
-        Ok(Self { device, host, unified_host_ram })
+        let wired_immediate_available = match mode {
+            FitMode::Stable => None,
+            FitMode::Live => (unified_host
+                && executor.backend() == seismic::BackendName::Metal
+                && status.sample.host.wired.is_some())
+            .then(|| {
+                crate::memory::supply::Reading::host(&status.sample.host)
+                    .pinned_headroom(0, 0)
+                    .min(device_available)
+            }),
+        };
+        Ok(Self { device, host, unified_host_ram, wired_immediate_available })
+    }
+
+    /// Budget for deciding whether a streamable MoE should lock all experts
+    /// permanently as `PlanForm::Whole` instead of streaming (`PlanForm::Streamed`).
+    ///
+    /// On live wired-ceiling unified Metal (`HostGrant::Wired`), bounds wired
+    /// device headroom to immediate host supply minus XNU's active reclaim band
+    /// (`wired_immediate_available`, excluding `cold_reclaimable`) so a
+    /// streamable MoE falls back to `PlanForm::Streamed` rather than wiring
+    /// permanently into other apps' compressed/swapped pages with no elastic
+    /// bank to shed. Unchanged on static budgets and non-wired stores.
+    pub fn for_streamable_whole(&self) -> Self {
+        let Some(imm) = self.wired_immediate_available else {
+            return *self;
+        };
+        let mut bounded = *self;
+        bounded.device.available = bounded.device.available.min(imm);
+        bounded
     }
 
     /// Full per-store fit of `charge` against this budget via the single

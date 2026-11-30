@@ -618,6 +618,7 @@ impl ExecutionPlanDraft {
             return placed(figures, Placing::Short { ceiling, short: None });
         }
         let mut last_short = None;
+        let whole_budget = budget.for_streamable_whole();
         let experts = ceiling.whole.bank().max_slots();
         let whole_cap = self.whole_pass_cap(definition)?;
         if ceiling.whole.bank().whole_at(ceiling.ceiling) {
@@ -625,7 +626,7 @@ impl ExecutionPlanDraft {
             for pass in super::pass_ladder(ceiling.places.min(whole_cap)) {
                 let draft = ceiling.whole.resized(experts, experts, pass)?;
                 let charge = held.charge(definition, &draft)?;
-                let fit = budget.fit_whole(&draft, charge.charge())?;
+                let fit = whole_budget.fit_whole(&draft, charge.charge())?;
                 figures.bank = Some(Need { fit: Some(fit), terms: NeedTerms::of(&draft, charge.charge())? });
                 if fit.short.is_some() {
                     last_short = Some((fit.limiting_required, fit.limiting_available));
@@ -650,11 +651,11 @@ impl ExecutionPlanDraft {
         for places in self.whole_chains(definition, bound)?.into_iter().flatten() {
             let resident = self.held_whole_at(definition, places)?;
             let charge = held.charge(definition, &resident)?;
-            let fit = budget.fit_whole(&resident, charge.charge())?;
+            let fit = whole_budget.fit_whole(&resident, charge.charge())?;
             figures.resident = Some(Need { fit: Some(fit), terms: NeedTerms::of(&resident, charge.charge())? });
             if fit.short.is_some() {
-                if budget.live_below_capacity() && budget.fits_capacity(&resident, charge.charge())? {
-                    let startup_fit = budget.fit_startup(&resident, charge.charge())?;
+                if whole_budget.live_below_capacity() && whole_budget.fits_capacity(&resident, charge.charge())? {
+                    let startup_fit = whole_budget.fit_startup(&resident, charge.charge())?;
                     if startup_fit.short.is_some() {
                         last_short = Some((startup_fit.limiting_required, startup_fit.limiting_available));
                     } else if startup_fallback.is_none() {
