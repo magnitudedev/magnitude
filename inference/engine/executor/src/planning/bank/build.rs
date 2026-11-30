@@ -353,17 +353,24 @@ impl ModelLoadPlan {
         self.with_front_stagings().with_bank_slots(slots, ceiling)
     }
 
-    /// Update the bank's 1D marginal-value residency schedule from measured
-    /// per-layer miss costs (seconds per byte) before `settle_bank` / `open`.
+    /// Update the whole-bank candidate's 1D marginal-value residency schedule
+    /// from measured per-layer miss costs (seconds per byte) before
+    /// `ceiling_of` / `settle_bank` / `open`, resetting `(slots, ceiling)` to
+    /// the new schedule's `max_slots` so the repriced candidate remains whole
+    /// in the updated coordinate space.
     pub(crate) fn with_bank_residency(mut self, miss_s_per_byte: &[f64]) -> Result<Self, PlanError> {
         let Some(mut bank) = self.bank.take() else {
             return Ok(self);
         };
+        if !bank.whole() {
+            return Err(PlanError::Topology(
+                "with_bank_residency reprices a whole expert bank candidate before sizing",
+            ));
+        }
         bank.set_residency_costs(miss_s_per_byte);
-        let ceiling = bank.ceiling.min(bank.max_slots());
-        let slots = bank.slots.max(bank.floor()).min(ceiling);
+        let max_slots = bank.max_slots();
         self.bank = Some(bank);
-        self.with_bank_slots(slots, ceiling)
+        self.with_bank_slots(max_slots, max_slots)
     }
 
     /// The plan with its experts banked as `bank` holds them, at its path,
@@ -374,11 +381,11 @@ impl ModelLoadPlan {
     pub(crate) fn banked_as(self, definition: &ModelDefinition, bank: &ExpertBankPlan, window_slots: u64) -> Result<Self, PlanError> {
         let mut load = self
             .unbanked()
-            .with_expert_bank(definition, bank.slots, Some(window_slots), bank.places, bank.flights, bank.substrate())?;
-        load.bank.as_mut().expect("the load was just banked").residency = bank.residency.clone();
+            .with_whole_expert_bank(definition, Some(window_slots), bank.places, bank.flights, bank.substrate())?;
+        load.bank.as_mut().expect("the load was just banked").set_residency(bank.residency().clone());
         let mut load = load
-            .with_bank_paths(bank.paths)?
-            .with_bank_slots(bank.slots, bank.ceiling)?;
+            .with_bank_slots(bank.slots, bank.ceiling)?
+            .with_bank_paths(bank.paths)?;
         let built = load.bank.as_mut().expect("the load was just banked");
         (built.host_slots, built.pass, built.resident, built.head_steps) =
             (bank.host_slots, bank.pass, bank.resident, bank.head_steps);

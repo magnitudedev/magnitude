@@ -1383,3 +1383,23 @@ pub fn gemma_moe_fixture_manifest(definition: &ModelDefinition) -> PackageManife
     let stacks = expert_stacks(definition).into_iter().flatten().collect::<Vec<_>>();
     relaid_manifest(fixture_manifest(definition), &stacks, Encoding::Q4_0, 18)
 }
+
+/// A mixed-quant MoE manifest placing alternating routed layers in `Q4_0`
+/// (18 bytes / 32 elements) and `Q8_0` (34 bytes / 32 elements) so an expert
+/// bank splits into two equal-expert groups whose default residency ties can
+/// be broken by measured prices.
+#[cfg(test)]
+pub fn mixed_quant_moe_fixture_manifest(definition: &ModelDefinition) -> PackageManifest {
+    let stacks = expert_stacks(definition);
+    let mut even = Vec::new();
+    let mut odd = Vec::new();
+    for (idx, layer) in stacks.into_iter().enumerate() {
+        if idx % 2 == 0 {
+            even.extend(layer);
+        } else {
+            odd.extend(layer);
+        }
+    }
+    let manifest = relaid_manifest(fixture_manifest(definition), &even, Encoding::Q4_0, 18);
+    relaid_manifest(manifest, &odd, Encoding::Q8_0, 34)
+}

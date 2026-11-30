@@ -618,9 +618,9 @@ impl ExecutionPlanDraft {
             return placed(figures, Placing::Short { ceiling, short: None });
         }
         let mut last_short = None;
-        let experts = ceiling.whole.bank().slots;
+        let experts = ceiling.whole.bank().max_slots();
         let whole_cap = self.whole_pass_cap(definition)?;
-        if ceiling.ceiling == experts {
+        if ceiling.whole.bank().whole_at(ceiling.ceiling) {
             let mut fitting = Vec::new();
             for pass in super::pass_ladder(ceiling.places.min(whole_cap)) {
                 let draft = ceiling.whole.resized(experts, experts, pass)?;
@@ -636,6 +636,7 @@ impl ExecutionPlanDraft {
             for (draft, charge, fit) in fitting.into_iter().rev() {
                 match confirm(&draft, charge.charge())? {
                     Ok(found) => {
+                        debug_assert!(draft.bank().whole());
                         figures.form = Some(WholeForm::Bank);
                         return placed(figures, Placing::Whole { draft, charge, found });
                     }
@@ -1133,6 +1134,17 @@ impl ExecutionPlanDraft {
         self.rebuilt_from(whole, definition, bound, mode, |load| load.banked_as(definition, whole.bank(), window_slots))
     }
 
+    /// Prior bank ceiling applicable to `target` when re-planning a banked
+    /// draft: omitted when the prior bank already reached whole (so switching
+    /// residency schedules never turns an uncapped whole bank into a partial
+    /// coordinate cap) or when the residency schedule changed.
+    fn prior_ceiling_for(&self, target: &super::ExpertBankPlan) -> Option<u64> {
+        self.load.bank.as_ref().and_then(|prior| {
+            (!prior.reaches_whole() && prior.residency() == target.residency())
+                .then_some(prior.ceiling)
+        })
+    }
+
     /// `whole` with its load plan changed by `change` and its target
     /// program plan and chain planned again, and its [`BankCeiling`] under
     /// `bound`.
@@ -1144,7 +1156,7 @@ impl ExecutionPlanDraft {
         mode: CeilingPaths<'_>,
         change: impl FnOnce(ModelLoadPlan) -> Result<ModelLoadPlan, PlanError>,
     ) -> Result<Result<BankCeiling, NoBank>, PlanError> {
-        let prior_ceiling = self.load.bank.as_ref().map(|bank| bank.ceiling);
+        let prior_ceiling = self.prior_ceiling_for(whole.bank());
         let prior_host_cap = self.load.bank.as_ref().and_then(|bank| bank.host_cap);
         whole.rebuilt_under(definition, bound, mode, prior_ceiling, prior_host_cap, change)
     }
@@ -1162,12 +1174,21 @@ impl ExecutionPlanDraft {
         prior_host_cap: Option<u64>,
     ) -> Result<Result<BankCeiling, NoBank>, PlanError> {
         let bank = self.bank();
-        let (places, head_steps, flights, substrate, paths) =
-            (bank.places, bank.head_steps, bank.flights, bank.substrate(), bank.paths);
+        let (places, head_steps, flights, substrate, paths, residency) = (
+            bank.places,
+            bank.head_steps,
+            bank.flights,
+            bank.substrate(),
+            bank.paths,
+            bank.residency().clone(),
+        );
         self.rebuilt_under(definition, bound, CeilingPaths::Fixed, prior_ceiling, prior_host_cap, |load| {
-            load.unbanked()
+            let mut load = load
+                .unbanked()
                 .with_head_steps(head_steps)
-                .with_expert_bank(definition, experts, Some(window_slots), places, flights, substrate)?
+                .with_whole_expert_bank(definition, Some(window_slots), places, flights, substrate)?;
+            load.bank.as_mut().expect("the load was just banked").set_residency(residency);
+            load.with_bank_slots(experts, experts)?
                 .with_bank_paths(paths)
         })
     }
@@ -1206,7 +1227,7 @@ impl ExecutionPlanDraft {
         places: u64,
         mode: CeilingPaths<'_>,
     ) -> Result<Result<BankCeiling, (Self, NoBank)>, PlanError> {
-        let prior_ceiling = self.load.bank.as_ref().map(|bank| bank.ceiling);
+        let prior_ceiling = self.prior_ceiling_for(whole.bank());
         let prior_host_cap = self.load.bank.as_ref().and_then(|bank| bank.host_cap);
         whole.ceiling_of_under(definition, bound, places, mode, prior_ceiling, prior_host_cap)
     }
@@ -1222,9 +1243,10 @@ impl ExecutionPlanDraft {
         prior_ceiling: Option<u64>,
         prior_host_cap: Option<u64>,
     ) -> Result<Result<BankCeiling, (Self, NoBank)>, PlanError> {
-        let (experts, floor) = (self.bank().slots, self.bank().floor());
+        debug_assert!(self.bank().whole(), "ceiling_of_under expects a whole-bank draft");
+        let (experts, floor) = (self.bank().max_slots(), self.bank().floor());
         // A banked draft's re-planning never raises its ceiling.
-        let top = prior_ceiling.unwrap_or(experts);
+        let top = prior_ceiling.unwrap_or(experts).min(experts);
         // Its pooled records are granules of blocks the backend sizes within
         // its allocations; each lent allocation is one allocation.
         let (lent, most) = (self.bank().largest_lent().map_err(PlanError::ResourcePlanning)?, self.device.max_allocation_bytes);
@@ -2700,7 +2722,7 @@ impl std::ops::Deref for WindowedBankForm {
 
     fn deref(&self) -> &Self::Target {
         let ctx = &*self.context;
-        let experts = ctx.whole.bank().slots;
+        let experts = ctx.whole.bank().max_slots();
         self.materialize_from(&ctx.whole, experts, &ctx.definition)
             .expect("lazy windowed bank rung materializes")
             .expect("lazy windowed bank rung exists")
@@ -2862,16 +2884,18 @@ impl ExecutionPlanDraft {
                     |t, ns| t.ff_rising_ns += ns,
                     || rising(bank.floor(), ceiling, &reserved),
                 )?;
-                let experts = bank.slots;
+                let experts = bank.max_slots();
                 let ladder = bank.window_ladder();
+                let prior_ceiling = self.prior_ceiling_for(bank);
+                let prior_host_cap = self.load.bank.as_ref().and_then(|bank| bank.host_cap);
                 let (draft, windowed) = if ladder.len() > 1 {
                     #[cfg(test)]
                     let (draft, context) = {
                         let draft = whole.resized(ceiling, ceiling, PassLaunches::FLOOR)?;
                         let context = std::sync::Arc::new(WindowedBankContext {
                             bound,
-                            prior_ceiling: self.load.bank.as_ref().map(|bank| bank.ceiling),
-                            prior_host_cap: self.load.bank.as_ref().and_then(|bank| bank.host_cap),
+                            prior_ceiling,
+                            prior_host_cap,
                             whole,
                             definition: definition.clone(),
                         });
@@ -2882,8 +2906,8 @@ impl ExecutionPlanDraft {
                         let draft = whole.into_resized(ceiling, ceiling, PassLaunches::FLOOR)?;
                         let context = std::sync::Arc::new(WindowedBankContext {
                             bound,
-                            prior_ceiling: self.load.bank.as_ref().map(|bank| bank.ceiling),
-                            prior_host_cap: self.load.bank.as_ref().and_then(|bank| bank.host_cap),
+                            prior_ceiling,
+                            prior_host_cap,
                         });
                         (draft, context)
                     };
@@ -5696,5 +5720,132 @@ mod tests {
             p1.ahead,
             p16.ahead,
         );
+    }
+
+    /// Mixed-quant two-group MoE (two 128-expert groups): unpriced default ties
+    /// co-advance (`max_slots == 128`), while measured prices break the tie
+    /// (`max_slots == 256`). Covers:
+    /// 1) Whole admission at `(256, 256)` (`WholeForm::Bank`, 128/128 per group);
+    /// 2) Partial settlement under tight live room still retains `ceiling == 256`
+    ///    (never capped at stale `128`) and supports `banked_as` / window ladder;
+    /// 3) Post-import `import_slots`, shrink, and regrow reach `256` (`128/128`);
+    /// 4) Re-planning a tied whole banked draft under untied prices reaches `256`.
+    #[test]
+    fn measured_residency_untie_preserves_whole_and_partial_growth_range() {
+        use crate::experts::derived::import_slots;
+        use crate::memory::ClaimDemand;
+        use crate::memory::ledger::{DeviceLedgers, Ledgers, LoadShape};
+        use crate::memory::supply::Reading;
+        use crate::planning::fixtures::{LIMITS, RoutedShape, mixed_quant_moe_fixture_manifest, routed_fixture_definition};
+        use std::sync::Arc;
+
+        let (_, _, device) = rtx3090(64 << 30);
+        let definition = routed_fixture_definition(RoutedShape {
+            layers: 4,
+            experts: 128,
+            selected: 4,
+            hidden: 1024,
+            intermediate: 1024,
+        });
+        let manifest = mixed_quant_moe_fixture_manifest(&definition);
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap();
+        let prices = synthetic();
+        let capacity = super::MemoryBudget::of_stable(draft.device()).unwrap().capacity();
+        let bound = HeldBound::of(None, capacity);
+
+        // Verify setup: default tied residency has max_slots == 128 while
+        // measured synthetic prices untie the Q4_0 vs Q8_0 groups (`max_slots == 256`).
+        let unpriced = draft.bank_ceiling(&definition, bound, None).unwrap().unwrap();
+        assert_eq!(unpriced.whole.bank().groups().len(), 2);
+        assert_eq!(unpriced.whole.bank().max_slots(), 128);
+
+        let repriced = draft.bank_ceiling(&definition, bound, Some(&prices)).unwrap().unwrap();
+        assert_eq!(repriced.whole.bank().max_slots(), 256, "measured prices must untie the two 128-expert groups");
+        assert_eq!(repriced.ceiling, 256, "device ceiling must reach new max_slots == 256, not stale 128");
+        assert!(repriced.whole.bank().whole_at(repriced.ceiling));
+
+        // 1. Ample headroom: `with_held_experts` places WholeForm::Bank at 256/256
+        //    (`128/128` VRAM experts per group, `resident == true`).
+        let whole_bytes = repriced.whole.allocation_bytes(&definition).unwrap();
+        let ample_budget = super::MemoryBudget::fixed(whole_bytes + (4 << 30), None);
+        let (whole_planned, ()) = draft
+            .with_held_experts(&definition, bound, &prices, &ample_budget, |_, _| Ok::<_, PlanError>(Ok(())))
+            .unwrap()
+            .unwrap();
+        let whole_bank = whole_planned.draft().load().expert_bank().unwrap();
+        assert_eq!((whole_bank.slots, whole_bank.ceiling), (256, 256));
+        assert!(whole_bank.whole() && whole_bank.resident);
+        for layer in whole_bank.layers() {
+            assert_eq!(whole_bank.layer_vram_slots(layer, whole_bank.slots), 128);
+        }
+
+        // 2. Tighter live room (between floor and whole): settles partial `slots < 256`
+        //    with full structural ceiling `ceiling == 256` (`reaches_whole() == true`).
+        let floor_slots = repriced.whole.bank().floor();
+        let floor_bytes = repriced
+            .whole
+            .resized(floor_slots, 256, PassLaunches::FLOOR)
+            .unwrap()
+            .allocation_bytes(&definition)
+            .unwrap();
+        let tight_budget = super::MemoryBudget::fixed(floor_bytes + (whole_bytes - floor_bytes) / 2, None);
+        let (partial_planned, ()) = draft
+            .with_held_experts(&definition, bound, &prices, &tight_budget, |_, _| Ok::<_, PlanError>(Ok(())))
+            .unwrap()
+            .unwrap();
+        let partial_bank = partial_planned.draft().load().expert_bank().unwrap();
+        assert!(partial_bank.slots < 256, "tight budget starts partial: {}", partial_bank.slots);
+        assert_eq!(partial_bank.ceiling, 256, "partial bank must keep ceiling == 256, not stale 128");
+        assert!(partial_bank.reaches_whole());
+        assert!(!partial_bank.resident);
+
+        // `banked_as` with an untied 256-slot bank works across smaller windows.
+        let smaller_win = repriced.whole.bank().round_records();
+        let rewindowed = repriced.whole.load().clone().banked_as(&definition, repriced.whole.bank(), smaller_win).unwrap();
+        assert_eq!(rewindowed.expert_bank().unwrap().max_slots(), 256);
+
+        // 3. Constrained startup -> full headroom `import_slots`, shrink, and regrow
+        //    all reach `256` (`128/128` per group).
+        let load_shape = Arc::new(LoadShape { stores: Vec::new() });
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let host = crate::test_support::open_backend(&catalog, BackendName::Cpu).unwrap();
+        let room = 32u64 << 30;
+        let shrunk_slots = partial_bank.floor() + 8;
+        let shrunk_room = partial_bank.resident_charge(shrunk_slots).unwrap();
+
+        let (full_ledgers, full_reading) =
+            DeviceLedgers::open_in(&Ledgers::new(), &host, load_shape.clone())
+                .read_scripted(Reading::device(room, room, crate::domain::fixtures::NO_LAG));
+        let full_estimate = full_reading.room_after(&full_ledgers);
+        let grown = import_slots(&full_estimate, &full_ledgers, &host, partial_bank, ClaimDemand::default());
+        assert_eq!(grown, 256, "import_slots with full headroom must grow all the way to 256");
+        for layer in partial_bank.layers() {
+            assert_eq!(partial_bank.layer_vram_slots(layer, grown), 128);
+        }
+        let (shrunk_ledgers, shrunk_reading) =
+            DeviceLedgers::open_in(&Ledgers::new(), &host, load_shape.clone())
+                .read_scripted(Reading::device(room, shrunk_room, crate::domain::fixtures::NO_LAG));
+        let shrunk_estimate = shrunk_reading.room_after(&shrunk_ledgers);
+        let shrunk = import_slots(&shrunk_estimate, &shrunk_ledgers, &host, partial_bank, ClaimDemand::default());
+        assert!(shrunk < 256 && shrunk >= partial_bank.floor(), "shrunk slots {shrunk} < 256");
+        let regrown = import_slots(&full_estimate, &full_ledgers, &host, partial_bank, ClaimDemand::default());
+        assert_eq!(regrown, 256, "regrow after KV pressure must reach 256 again");
+
+        // 4. Re-planning an already-banked tied whole draft (`max=128, ceiling=128, reaches_whole`)
+        //    under untied measured prices must not let stale `prior_ceiling = 128` cap it.
+        let tied_draft = unpriced.whole.resized(128, 128, PassLaunches::FLOOR).unwrap();
+        assert!(tied_draft.bank().reaches_whole());
+        let replanned = tied_draft.bank_ceiling(&definition, bound, Some(&prices)).unwrap().unwrap();
+        assert_eq!(replanned.ceiling, 256, "re-planning a tied whole bank must reach untied max_slots == 256");
     }
 }
