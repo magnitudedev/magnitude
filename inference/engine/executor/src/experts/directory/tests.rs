@@ -4483,3 +4483,39 @@ fn swap_on_promote_respects_active_zero_copy_reader_and_prompt_lease_on_releasin
     assert_eq!(directory.located(0, 0), Located::Kept(slot_a), "E_victim published in Host slot A after D2H");
     assert_eq!(host_bytes[slot_a as usize], 0xCC, "Host slot A holds E_victim's exact byte pattern");
 }
+
+#[test]
+fn decode_transient_budget_drops_to_zero_when_group_fits_all_experts() {
+    let layers = 2usize;
+    let experts = 32usize;
+    let total = layers * experts;
+    let k = 8usize;
+    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let bank_maps = (0..layers)
+        .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
+        .collect();
+    let tier_maps = (0..layers)
+        .map(|_| LandingMap::Tier(cpu_words(&[experts as u64], -1)))
+        .collect();
+    let host = HostTier {
+        records: vec![total as u32],
+        lent: vec![0],
+        reserve: 0,
+        placement: Placement::Tier {
+            bank_maps,
+            tier_maps,
+            lent: (0, 0),
+            stage_slots: vec![0],
+        },
+    };
+    let mut directory = Directory::new(&[total], &vec![0; layers], &vec![experts; layers], host);
+    assert!(directory.group_fits_all_experts(0));
+    directory.configure_decode_budget(1, k, 1);
+    assert_eq!(directory.decode_budget(0).demand_floor, 0);
+    assert_eq!(directory.reserved(0), 0);
+    // Even after observing misses while refilling, steady floor remains 0 so
+    // promotions are never deadlocked short of `total_experts`.
+    directory.observe_demand_misses(0, 4, 1);
+    assert_eq!(directory.decode_budget(0).demand_floor, 0);
+    assert_eq!(directory.reserved(0), 0);
+}

@@ -153,7 +153,7 @@ impl ServedForm {
         largest_rows: u64,
         chain_merges: bool,
     ) -> Result<Vec<Self>, String> {
-        let bank_resident = bank.is_some_and(|bank| bank.resident);
+        let bank_resident = bank.is_some_and(crate::ExpertBankPlan::may_hold_homes);
         let prompts = !crate::operators::routed::fused_graph::decodes(largest_rows);
         (0..geometry.blocks.len())
             .map(|index| {

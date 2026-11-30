@@ -329,7 +329,7 @@ impl ExpertBank {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let homes = plan.resident.then(|| homes(plan, &layout)).transpose()?;
+        let homes = plan.may_hold_homes().then(|| homes(plan, &layout)).transpose()?;
         let slot_maps = slot_maps(plan, &layout)?;
         let layer_residents = layout
             .layers
@@ -940,7 +940,7 @@ fn watch(
         slots,
         target_vram_slots: Some(plan.target_vram_slots_table()),
         host_slots,
-        whole: plan.resident,
+        whole: plan.whole(),
         staging: u32::try_from(binding.staging).map_err(|_| "staging records exceed u32")?,
         host,
         carrier,

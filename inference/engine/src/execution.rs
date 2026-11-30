@@ -1092,11 +1092,6 @@ fn import_target(
         .map_err(|error| import_refused(&error, &device, &startup.ledgers))
     })?;
     residency.release_upload();
-    programs.release_target_imports(
-        execution_plan.load(),
-        head_enabled,
-        manifest.definition.vision.is_some(),
-    );
     device.release_formation_cache();
     let trimmed = seismic::return_freed_pages();
     if trimmed > 0 {
@@ -1138,6 +1133,11 @@ fn import_target(
         })?;
         startup.recorded.record(bank_growth);
     }
+    programs.release_target_imports(
+        execution_plan.load(),
+        head_enabled,
+        manifest.definition.vision.is_some(),
+    );
     startup.recorded.record(weights);
     startup.recorded.record(host_tables);
     tracing::info!(

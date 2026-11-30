@@ -178,12 +178,14 @@ pub struct ExpertBankPlan {
     /// cap bounds of its weights (`ExecutionPlanDraft::with_held_experts`),
     /// the one owner of the slots' upper bound; at least `slots`.
     pub ceiling: u64,
-    /// Whether the load holds its decode blocks' resident form
-    /// (`RunStage::Resident`): only a bank planned whole, which starts in
-    /// it, its forms reading its home records through their tables, as
-    /// every backend's routed launches read expert stacks. A bank planned
-    /// banked commits no bytes for a form it may never reach, and serves
-    /// banked forms whatever it grows to.
+    /// Whether the load was planned whole at its target context: such a bank
+    /// starts in its resident form (`RunStage::Resident`), coexists with its
+    /// import upload window, and never needs streamed `decode_dma` machinery.
+    /// A bank planned banked (`resident == false`) still seals home/resident
+    /// decode forms whenever its ceiling can reach every expert
+    /// (`Self::may_hold_homes`) so post-upload load growth to `whole()` runs
+    /// the resident fast path while keeping `decode_dma` armed for runtime
+    /// shrink.
     pub resident: bool,
     /// The most host slots a weight cap leaves its host tier beside the
     /// bank's weights at its ceiling (`ExecutionPlanDraft::bank_ceiling`),
@@ -642,6 +644,15 @@ impl ExpertBankPlan {
     /// graph sealing, tail-stage backing, `DecodeDmaState`, and `DecodeReactor`.
     pub fn decode_dma(&self, backend: seismic::BackendName) -> bool {
         crate::experts::decode_dma_enabled(backend) && self.placer() == Placer::Tier && !self.resident
+    }
+
+    /// Whether this bank can ever hold every expert at its home record
+    /// (`self.resident || self.whole_at(self.ceiling)`): invariant across
+    /// post-upload slot growth (`with_load_slots`). Single owner shared by
+    /// graph sealing (`RunStage::Resident` / `BlockAttnRes` `Home` fast-path
+    /// graphs) and `ExpertBank::homes` view creation.
+    pub fn may_hold_homes(&self) -> bool {
+        self.resident || self.whole_at(self.ceiling)
     }
     /// The streamed layers whose CPU site their qualification refused, and
     /// why ([`LayerSite::Refused`]): each reads every miss over the link.

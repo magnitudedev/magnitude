@@ -2041,5 +2041,30 @@ mod sinkhorn_graph_tests {
 
         check_stage_host(&grown, 1, "grown non-resident bank must still seal routed_stage_host");
         check_stage_host(&whole, 0, "resident whole bank must never seal routed_stage_host");
+
+        // An elastic bank with `ceiling == max_slots` also seals `RunStage::Resident`
+        // alongside `UnifiedDecode` so post-upload growth to `whole()` runs the
+        // zero-flush `Home` fast path while keeping `UnifiedDecode` for shrink.
+        let check_resident_sealed = |load: &ModelLoadPlan, expected: bool, label: &str| {
+            let state = ResourcePlanner::state_plan(&definition, load, PlannedMethod::Plain, codec, LIMITS, capacity).unwrap();
+            let plan = load.program_plan(&definition, codec).unwrap();
+            let certified = certify_target_family::<NativeGraphLayout>(
+                backend,
+                load,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                LIMITS,
+                crate::PassLaunches::whole_chain(LIMITS),
+            )
+            .unwrap();
+            assert_eq!(certified.outline.served(0).resident, expected, "{label}");
+        };
+        check_resident_sealed(&grown, true, "grown bank with ceiling == max_slots must seal RunStage::Resident");
+        check_resident_sealed(&whole, true, "resident whole bank must seal RunStage::Resident");
+        if floor + 1 < max_slots {
+            let capped = whole.clone().with_bank_slots(floor, max_slots - 1).unwrap();
+            check_resident_sealed(&capped, false, "capped bank below max_slots must not seal RunStage::Resident");
+        }
     }
 }

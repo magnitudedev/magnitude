@@ -1251,8 +1251,10 @@ impl ResidencyStore {
         let lines = crate::assessment::BankLines::of_bank(plan).map_err(|error| invalid(error.to_string()))?;
         let bank = crate::experts::ExpertBank::open(charges, plan, artifact, draft, &sites, lines, &self.cpu_site, self.pools.clone(), (self.changes.clone(), self.host_backing.take()))?;
         // Each stack through the entry a resident load imports it with, from
-        // a read around the file cache: no expert byte stays in it.
-        if plan.resident {
+        // a read around the file cache: no expert byte stays in it. For an
+        // elastic bank that grew whole after `release_upload()` (`!plan.resident`),
+        // import in bounded chunks so temporary upload memory stays small.
+        if plan.whole() {
             bank.import_whole(&mut |weight, records, record_at| {
                 let entry = self.programs.import_entry(weight).map_err(|error| error.to_string())?;
                 let source_artifact = match weight.role.scope {
@@ -1262,20 +1264,31 @@ impl ResidencyStore {
                     _ => artifact,
                 };
                 let stored = Stored::from_gguf(source_artifact, &weight.descriptor).map_err(|error| error.to_string())?;
-                let source = crate::resources::filled_import(weight, &stored, charges)
-                    .map_err(|error| error.to_string())?;
-                if entry.writes_records() {
-                    crate::programs::native_import::import_into(&entry, charges, &source, records, None)
+                if plan.resident {
+                    let source = crate::resources::filled_import(weight, &stored, charges)
+                        .map_err(|error| error.to_string())?;
+                    if entry.writes_records() {
+                        crate::programs::native_import::import_into(&entry, charges, &source, records, None)
+                            .map_err(|error| error.to_string())
+                    } else {
+                        crate::programs::native_import::import_records(
+                            &entry,
+                            charges,
+                            &source,
+                            records.extents(),
+                            record_at,
+                        )
                         .map_err(|error| error.to_string())
+                    }
                 } else {
-                    crate::programs::native_import::import_records(
+                    crate::programs::native_import::import_whole_bounded(
                         &entry,
                         charges,
-                        &source,
-                        records.extents(),
+                        weight,
+                        &stored,
+                        records,
                         record_at,
                     )
-                    .map_err(|error| error.to_string())
                 }
             })
             .map_err(invalid)?;

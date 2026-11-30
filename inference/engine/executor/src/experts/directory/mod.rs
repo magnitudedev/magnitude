@@ -1132,7 +1132,11 @@ impl Directory {
             .filter(|record| matches!(record, crate::experts::records::Record::DemandLanding { .. }))
             .count()
             .min(max_floor);
-        if !self.group_splits[group] {
+        let total_experts: usize = self.homes[group]
+            .iter()
+            .map(|&(_, layer)| self.bank.experts(layer))
+            .sum();
+        if !self.group_splits[group] || present >= total_experts {
             return DecodeTransientBudget {
                 demand_floor: outstanding_demand,
                 promote_headroom: 0,
@@ -1144,10 +1148,6 @@ impl Directory {
             .map(|&(_, layer)| self.bank.experts(layer))
             .max()
             .unwrap_or(0);
-        let total_experts: usize = self.homes[group]
-            .iter()
-            .map(|&(_, layer)| self.bank.experts(layer))
-            .sum();
         let uniform_p_miss = (1.0 - (present as f64 / total_experts.max(1) as f64)).clamp(0.0, 1.0);
         let p_miss = self.observed_p_miss[group].unwrap_or(uniform_p_miss);
         let mut budget = DecodeTransientBudget::compute(
@@ -1203,6 +1203,18 @@ impl Directory {
             self.decode_budget[group] = budget;
             self.reserve(group, budget.demand_floor);
         }
+    }
+
+    /// Whether `group`'s current backed bank record count is large enough to
+    /// hold every expert of all its member stacks (`present >= total_experts`).
+    /// When true, `free >= unheld` holds by pigeonhole principle so no static
+    /// `demand_floor` reserve is needed.
+    pub(in crate::experts) fn group_fits_all_experts(&self, group: usize) -> bool {
+        let total_experts: usize = self.homes[group]
+            .iter()
+            .map(|&(_, layer)| self.bank.experts(layer))
+            .sum();
+        self.bank.counts()[group] >= total_experts
     }
 
     /// Member layer indices belonging to `group`.
@@ -1280,7 +1292,7 @@ impl Directory {
         let present = self.bank.counts()[group];
         let lent = self.bank.seeded_from(group);
         let avail = present.saturating_sub(lent);
-        let steady_floor = if self.group_splits[group] {
+        let steady_floor = if self.group_splits[group] && !self.group_fits_all_experts(group) {
             DecodeTransientBudget::compute(
                 m_active,
                 k,

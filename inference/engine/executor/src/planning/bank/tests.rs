@@ -2955,7 +2955,8 @@ fn decode_dma_tracks_resident_flag_across_load_growth() {
     // Post-upload `claim_bank_growth` (`with_load_slots`) grows `slots` to
     // `max_slots` while preserving `resident == false`: `decode_dma(Cuda)`
     // must remain `true` so `DecodeReactor` starts and matches sealed graphs.
-    let grown = streamed.with_load_slots(max_slots, 0).unwrap();
+    let floor_may_hold_homes = floor_bank.may_hold_homes();
+    let grown = streamed.clone().with_load_slots(max_slots, 0).unwrap();
     let grown_bank = grown.expert_bank().unwrap();
     assert!(grown_bank.whole(), "grown bank holds every expert in VRAM");
     assert!(!grown_bank.resident, "with_load_slots preserves streamed import authority");
@@ -2963,6 +2964,18 @@ fn decode_dma_tracks_resident_flag_across_load_growth() {
         grown_bank.decode_dma(backend),
         "decode_dma(Cuda) must stay true after with_load_slots grows to max_slots"
     );
+    assert!(
+        floor_may_hold_homes && grown_bank.may_hold_homes(),
+        "elastic bank with ceiling == max_slots must allow home views across load growth"
+    );
+
+    // A weight-capped bank whose ceiling stays strictly below max_slots never
+    // holds homes.
+    if floor + 1 < max_slots {
+        let capped = streamed.with_bank_slots(floor, max_slots - 1).unwrap();
+        let capped_bank = capped.expert_bank().unwrap();
+        assert!(!capped_bank.may_hold_homes(), "capped bank below max_slots cannot hold homes");
+    }
 }
 
 /// Repricing a whole two-group mixed-quant bank from tied default residency

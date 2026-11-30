@@ -1238,7 +1238,7 @@ impl PreparedTargetGraphs {
                             }))
                             .is_some()
                         }),
-                        resident: load.expert_bank().is_some_and(|b| b.resident),
+                        resident: load.expert_bank().is_some_and(crate::ExpertBankPlan::may_hold_homes),
                         split: false,
                     },
                     split: None,

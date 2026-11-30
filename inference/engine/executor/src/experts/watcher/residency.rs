@@ -1144,7 +1144,14 @@ impl Residency {
         let all_groups_whole = self.core.directory.all_groups_whole();
         let has_decode_dma = !all_groups_whole && self.shared.transport.has_decode_dma();
         for group in 0..self.core.groups.len() {
+            // Only reserve decode-miss splitting headroom when the group's
+            // current VRAM capacity cannot hold all its experts; once capacity
+            // reaches `total_experts` (including after a shrink+regrow),
+            // `free >= unheld` holds by pigeonhole principle so promotions can
+            // refill all experts to `group_whole == true` without deadlocking
+            // behind `demand_floor >= K`.
             let active = has_decode_dma
+                && !self.core.directory.group_fits_all_experts(group)
                 && self
                     .core
                     .layers

@@ -1119,8 +1119,12 @@ impl Watcher {
         // non-speculative decode never pays a speculative verify residency tax
         // and background promotions never exhaust `DecodeDMA`'s `DemandLanding`
         // floor (`dma_overflow == 0`).
+        // Always configure the transient decode budget whenever `decode_dma` is
+        // armed (even if an elastic bank starts `whole`), so a later runtime
+        // shrink immediately activates `demand_floor` without leaving
+        // `decode_params` unset. Groups whose VRAM capacity already fits every
+        // member expert start with `group_splitting = false` (`demand_floor = 0`).
         if core.extents.placer == crate::planning::Placer::Tier
-            && !whole
             && shared.transport.has_decode_dma()
         {
             // Start at `M = 1` (`demand_floor = K`); `Residency::learn_told`
@@ -1132,9 +1136,8 @@ impl Watcher {
                 core.extents.selected,
                 1,
             );
-            let has_decode_dma = shared.transport.has_decode_dma();
             for group in 0..core.groups.len() {
-                let active = has_decode_dma
+                let active = !core.directory.group_fits_all_experts(group)
                     && core
                         .layers
                         .iter()
