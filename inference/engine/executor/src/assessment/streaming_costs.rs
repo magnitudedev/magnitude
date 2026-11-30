@@ -1955,7 +1955,10 @@ impl StorageCosts {
             Some(Record::Unobtainable { reason }) => Err(StorageError::Unobtainable { point, reason }),
             None => Err(StorageError::Unrecorded { point }),
         });
-        let byte_seconds = full? / (seismic_io::disk::FULL_DEPTH * seismic_io::disk::FULL_READ) as f64;
+        let full_bytes = seismic_io::disk::FULL_DEPTH * seismic_io::disk::FULL_READ;
+        let full_s = full?;
+        tracing::info!("storage[full] probe: bytes={full_bytes} median_s={full_s:.9}");
+        let byte_seconds = full_s / full_bytes as f64;
         let latency = (lone? - seismic_io::disk::LONE_READ as f64 * byte_seconds).max(0.);
         ReadLine::new(latency, byte_seconds).map_err(StorageError::Line)
     }

@@ -12,8 +12,8 @@ SCHEMA = "bench-attribution/1"
 ATTRIBUTION_FILE = "attribution.json"
 #: `u64::MAX` is the engine's internal load-time probe request (`RequestId`).
 INTERNAL_REQUEST_ID = (1 << 64) - 1
-#: `seismic_io::disk::FULL_DEPTH * FULL_READ == WIDEST_WINDOW` (32 MiB).
-STORAGE_FULL_BYTES = 32 * 1024 * 1024
+#: Legacy `configuration: {"storage": 1}` probe window (32 MiB).
+STORAGE_FULL_V1_BYTES = 32 * 1024 * 1024
 
 _ENGAGEMENT_RE = re.compile(r"expert engagement \(request (?P<req>\d+)\): (?P<fields>[^\r\n]+)")
 _KV_RE = re.compile(r"(?P<key>[a-z_]+)=(?P<value>-?[0-9]+(?:\.[0-9]+)?)")
@@ -21,8 +21,11 @@ _PROMO_LINK_RE = re.compile(
     r"a promotion's copy costs its link time at (?P<gb_s>[0-9]+(?:\.[0-9]+)?) GB/s"
     r"(?:, and (?P<stall>[0-9]+(?:\.[0-9]+)?)% of that in device time beside it)?"
 )
-_STORAGE_FULL_RE = re.compile(
-    r'configuration:\s*\{"storage":\s*\d+\},\s*point:\s*\{"full":\s*1\}\s*\}:\s*'
+_STORAGE_FULL_RECORD_RE = re.compile(
+    r"storage\[full\] probe:\s*bytes=(?P<bytes>\d+)\s+median_s=(?P<median>[0-9.eE+-]+)"
+)
+_STORAGE_FULL_LEGACY_RE = re.compile(
+    r'configuration:\s*\{"storage":\s*(?P<version>\d+)\},\s*point:\s*\{"full":\s*1\}\s*\}:\s*'
     r"Measured\(Timing\s*\{\s*median:\s*(?P<median>[0-9.eE+-]+)"
 )
 _BANK_SLOTS_RE = re.compile(r"the expert bank's growth ended at (?P<slots>\d+) slots")
@@ -151,11 +154,25 @@ def parse_hardware_rates(block_logs: list[str], measure_log_text: str | None = N
                 transfer_copy_stall_pct = float(match["stall"])
 
     search_texts = ([measure_log_text] if measure_log_text else []) + list(block_logs)
+    # Prefer self-contained `storage[full] probe: bytes=<B> median_s=<S>` records
+    # so probe window size and median duration always come from the same record.
     for text in search_texts:
-        for match in _STORAGE_FULL_RE.finditer(text):
+        for match in _STORAGE_FULL_RECORD_RE.finditer(text):
+            probe_bytes = int(match["bytes"])
             median_s = float(match["median"])
-            if median_s > 0.0:
-                storage_full_gb_s = STORAGE_FULL_BYTES / median_s / 1e9
+            if probe_bytes > 0 and median_s > 0.0:
+                storage_full_gb_s = probe_bytes / median_s / 1e9
+    # Legacy fallback when no self-contained record is present: only `storage: 1`
+    # has an unambiguous 32 MiB window; unannotated `storage >= 2` logs span both
+    # 32 MiB and 64 MiB builds and remain `None` rather than misreporting 2x.
+    if storage_full_gb_s is None:
+        for text in search_texts:
+            for match in _STORAGE_FULL_LEGACY_RE.finditer(text):
+                if int(match["version"]) != 1:
+                    continue
+                median_s = float(match["median"])
+                if median_s > 0.0:
+                    storage_full_gb_s = STORAGE_FULL_V1_BYTES / median_s / 1e9
 
     return {
         "line_stream_gb_s": line_stream_gb_s,
