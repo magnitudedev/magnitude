@@ -2088,6 +2088,11 @@ pub struct ModelLoadPlan {
     /// Target-prefill graph submission policy bound once from device capability
     /// (`ExecutionPlanDraft::prepare`).
     pub(super) prefill_submission: crate::programs::graph::PrefillSubmission,
+    /// Whether the settled prompt-group pass width requires parking the
+    /// drafter's resident weights in host RAM during single-stream target
+    /// prefill (discrete GPU where `idle_class > pass_room` and host RAM
+    /// holds the parked copy).
+    pub(super) parks_drafter_for_prefill: bool,
     /// O(1) role lookup over `target`, `head`, and `vision` in `weights()`
     /// order; rebuilt whenever those vectors change shape or roles.
     role_index: FxHashMap<WeightRole, WeightSlot>,
@@ -2121,6 +2126,7 @@ impl ModelLoadPlan {
             decode_rows: magnitude_kernels::constants::VERIFY_ROWS,
             head_steps: 1,
             prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
+            parks_drafter_for_prefill: false,
             role_index: FxHashMap::default(),
             bank_table_index: FxHashMap::default(),
         };
@@ -2687,6 +2693,7 @@ impl ModelLoadPlan {
             decode_rows: magnitude_kernels::constants::VERIFY_ROWS,
             head_steps: 1,
             prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
+            parks_drafter_for_prefill: false,
             role_index: fx_map(),
             bank_table_index: fx_map(),
         };
@@ -3157,6 +3164,7 @@ impl ModelLoadPlan {
             decode_rows: magnitude_kernels::constants::VERIFY_ROWS,
             head_steps: method.head_steps(),
             prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
+            parks_drafter_for_prefill: false,
             role_index,
             bank_table_index: fx_map(),
         };
@@ -3190,6 +3198,10 @@ impl ModelLoadPlan {
     /// The stored target-prefill submission policy for this load.
     pub fn prefill_submission(&self) -> crate::programs::graph::PrefillSubmission {
         self.prefill_submission
+    }
+
+    pub fn parks_drafter_for_prefill(&self) -> bool {
+        self.parks_drafter_for_prefill
     }
 
     /// Bind the target-prefill submission policy once from the target device's

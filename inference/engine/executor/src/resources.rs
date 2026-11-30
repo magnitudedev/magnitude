@@ -498,6 +498,50 @@ impl AllocatedResources {
         Some(SlotsReleased { slots, bytes, began, released })
     }
 
+    /// Synchronously drain any in-flight async slot release and immediately
+    /// free every pool's idle slots and `retired` group buffers on the owner's
+    /// thread so their device VRAM is physically available before the next
+    /// allocation (e.g. restoring a parked drafter at the prefill→decode
+    /// handoff). Must be called outside any active `Changes::change`.
+    pub(crate) fn release_idle_slots_now(
+        &mut self,
+        cache: Vec<crate::memory::ledger::Cached>,
+        retired: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        while self.releasing.is_some() {
+            if self.released_slots().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut idle = IdleSlots::default();
+        for pool in [
+            Some(&mut self.target_graph),
+            Some(&mut self.target_readout_graph),
+            Some(&mut self.target_readout_chunk_graph),
+            self.head_graph.as_mut(),
+            Some(&mut self.state_graph),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            pool.release_idle(&mut idle);
+        }
+        if let Some(vision) = self.vision_graph.as_mut() {
+            vision.release_idle(&mut idle);
+        }
+        if idle.len() == 0 && retired.is_none() && cache.is_empty() {
+            return;
+        }
+        self.ledgers.changes().clone().change(|_| {
+            if let Some(release_group) = retired {
+                release_group();
+            }
+            let _ = idle.release();
+            drop(cache);
+        });
+    }
+
     /// The load's release thread (`Releases`), which the expert bank
     /// releases on too.
     pub fn releases(&self) -> crate::Releases {

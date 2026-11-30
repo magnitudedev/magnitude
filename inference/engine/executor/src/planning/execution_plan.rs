@@ -1573,6 +1573,10 @@ impl ExecutionPlanDraft {
             Priced::Measured(p) => (p.prefill_stage_rates(), p.device_weight_bytes_per_s()),
             _ => (None, None),
         };
+        let park_restore_s = |bytes: u64| match prices {
+            Priced::Measured(p) => p.park_restore_seconds(bytes),
+            _ => 0.0,
+        };
         let mut whole_with_rates = bank_ceiling.whole.clone();
         whole_with_rates.bank_mut().prefill_stage = stage_rates;
         let bank_ceiling = BankCeiling {
@@ -1617,7 +1621,7 @@ impl ExecutionPlanDraft {
         let linked_host = mandatory.device.host == Some(HostTier::Linked);
         let graph_cost = mandatory.device.graph_cost();
         let mut most: Option<magnitude_cost_model::HeldSlots> = None;
-        let mut chosen: Option<(PassLaunches, bool, u64, bool, u64, u64, f64)> = None;
+        let mut chosen: Option<(PassLaunches, bool, u64, bool, u64, u64, bool, f64)> = None;
         for pass in super::pass_ladder(*places) {
             // Try the fastest configuration first: recorded prefill graphs,
             // unchunked `routed_experts`, and device-resident `merged.experts`
@@ -1648,7 +1652,7 @@ impl ExecutionPlanDraft {
                 &[(false, 1, false)]
             };
             let slot_margin = bank.slot_bytes().unwrap_or(0);
-            let mut fitted: Option<(bool, u64, bool, AssessmentMemoryCharge, u64, u64, Option<u64>)> = None;
+            let mut fitted: Option<(bool, u64, bool, AssessmentMemoryCharge, u64, u64, bool, u64, Option<u64>)> = None;
             for &(direct, chunk_div, experts_shared) in candidates {
                 // Always retain `Store::Device` wherever it fits.
                 if experts_shared && fitted.as_ref().is_some_and(|f| !f.2) {
@@ -1721,13 +1725,35 @@ impl ExecutionPlanDraft {
                 // Prefill-phase hard safety invariant: opening a `pass`-place
                 // prompt group claims `idle_class` additional allocation-store
                 // bytes (and `idle_host` host upload/shared bytes on split devices)
-                // beyond the 1-place startup slots.
-                if idle_class > pass_room {
+                // beyond the 1-place startup slots. On split discrete devices
+                // (`linked_host`), a whole (non-streamed) drafter can be parked
+                // in host RAM during single-stream target prefill, freeing its
+                // unique device weight bytes (`head_device`) while requiring
+                // `head_device` additional host RAM.
+                let head_parkable = linked_host
+                    && candidate
+                        .load()
+                        .head()
+                        .is_some_and(|w| !w.is_empty() && w.iter().all(|p| p.streamed().is_none()));
+                let parkable_head_device = if head_parkable {
+                    candidate
+                        .load()
+                        .weight_demands()
+                        .map_err(PlanError::ResourcePlanning)?[1]
+                        .device
+                } else {
+                    0
+                };
+                let effective_pass_room = pass_room.saturating_add(parkable_head_device);
+                if idle_class > effective_pass_room {
                     continue;
                 }
+                let parks_drafter = idle_class > pass_room;
+                let park_host = if parks_drafter { parkable_head_device } else { 0 };
+                let total_idle_host = idle_host.saturating_add(park_host);
                 if linked_host
-                    && idle_host > 0
-                    && budget.host_left(&candidate, &charge, idle_host)? < 0
+                    && total_idle_host > 0
+                    && budget.host_left(&candidate, &charge, total_idle_host)? < 0
                 {
                     continue;
                 }
@@ -1740,7 +1766,8 @@ impl ExecutionPlanDraft {
                 let total_host = demands
                     .host_store_bytes()
                     .unwrap_or(0)
-                    .checked_add(idle_demands.host_store_bytes().unwrap_or(0));
+                    .checked_add(idle_demands.host_store_bytes().unwrap_or(0))
+                    .and_then(|bytes| bytes.checked_add(park_host));
                 if pass > PassLaunches::FLOOR {
                     if let Some(host_budget) = budget.host {
                         if total_host.is_none_or(|need| need > host_budget.available) {
@@ -1756,21 +1783,24 @@ impl ExecutionPlanDraft {
                     idle_class,
                     idle_host,
                     pass_room,
+                    effective_pass_room,
+                    parks_drafter,
+                    park_host,
                     serving_room,
                     mandatory_bytes,
                     fits_within,
                     "settle_bank pass candidate fitted"
                 );
-                fitted = Some((direct, chunk_div, experts_shared, charge, mandatory_bytes, serving_room, total_host));
+                fitted = Some((direct, chunk_div, experts_shared, charge, mandatory_bytes, serving_room, parks_drafter, park_host, total_host));
                 // Keep stepping `chunk_div` while headroom above `idle_class` is
                 // tighter than one bank slot, while keeping `(false, 1, false)`
                 // on ample VRAM and never stepping into `experts_shared` once
                 // `Store::Device` already fits.
-                if !direct || pass_room.saturating_sub(idle_class) >= slot_margin {
+                if !direct || effective_pass_room.saturating_sub(idle_class) >= slot_margin {
                     break;
                 }
             }
-            let Some((direct, chunk_div, experts_shared, charge, mandatory_bytes, serving_room, total_host)) = fitted else {
+            let Some((direct, chunk_div, experts_shared, charge, mandatory_bytes, serving_room, parks_drafter, park_host, total_host)) = fitted else {
                 // A larger pass leaves no more room.
                 break;
             };
@@ -1819,13 +1849,14 @@ impl ExecutionPlanDraft {
             if bank_slots >= whole.bank().max_slots() && pass > whole_cap {
                 break;
             }
+            let park_seconds = park_restore_s(park_host);
             let seconds = rates.decode_steps_per_s * prices.step_seconds(&held)
-                + rates.requests_per_s * prices.prompt_seconds(charge.held_pass.get() as u64, most_ref);
-            if chosen.as_ref().is_none_or(|(_, _, _, _, _, _, least)| seconds <= *least) {
-                chosen = Some((pass, direct, chunk_div, experts_shared, mandatory_bytes, serving_room, seconds));
+                + rates.requests_per_s * (prices.prompt_seconds(charge.held_pass.get() as u64, most_ref) + park_seconds);
+            if chosen.as_ref().is_none_or(|(_, _, _, _, _, _, _, least)| seconds <= *least) {
+                chosen = Some((pass, direct, chunk_div, experts_shared, mandatory_bytes, serving_room, parks_drafter, seconds));
             }
         }
-        let (pass, direct_prefill_once, pass_chunk_div, pass_experts_shared, mut priced, chosen_serving_room, _) =
+        let (pass, direct_prefill_once, pass_chunk_div, pass_experts_shared, mut priced, chosen_serving_room, parks_drafter_for_prefill, _) =
             chosen.expect("invariant violated: the ladder holds the smallest pass");
         // Physics-priced `DraftOutput` shortlist admission on streamed banks:
         // when the expert bank is streamed (`bank_slots < max_slots`), compare
@@ -1901,7 +1932,7 @@ impl ExecutionPlanDraft {
                 }
             }
         }
-        Self::settle_bank_at(
+        let settled = Self::settle_bank_at(
             bank_ceiling,
             pass,
             direct_prefill_once,
@@ -1913,7 +1944,11 @@ impl ExecutionPlanDraft {
             held,
             budget,
             confirm,
-        )
+        )?;
+        Ok(settled.map(|(mut draft, charge, confirmed)| {
+            draft.load.parks_drafter_for_prefill = parks_drafter_for_prefill;
+            (draft, charge, confirmed)
+        }))
     }
 
     /// Post-settlement, capacity-neutral UMA conveyor widening: widens the

@@ -2511,6 +2511,85 @@ fn mtp_on_a_fronting_load_verifies_its_chain_and_drafts_the_next_on_the_host() {
     assert_eq!((state.position(), state.target_rows()), (22, 22));
 }
 
+#[test]
+fn dflash_deferred_prefill_priming_accumulates_chunks_and_flushes_in_bounded_batches() {
+    let prompt: Vec<TokenId> = (1..=10).map(TokenId).collect();
+    let mut configured = options();
+    configured.max_tokens = 16;
+    configured.method = MethodChoice::DFlash { proposals: 3 };
+    let method = Arc::new(
+        DFlash::new("dspark-parked", 3)
+            .unwrap()
+            .with_deferred_prefill_priming(4),
+    );
+    let generation = resident(
+        Generation::new_with_method(
+            prompt.clone(),
+            InputLayout::new(prompt.len(), vec![]).unwrap(),
+            configured,
+            None,
+            method,
+        )
+        .unwrap(),
+    );
+    // Chunk 1 (tokens 0..4): no device priming, no Operation::Head emitted on commit.
+    let round = start(generation, 4);
+    assert!(forward(&round).prime.is_none(), "deferred priming must suppress device chunk priming");
+    let (generation, effects) = resolve(round, &[], Some(feature(1)));
+    assert!(
+        effects.is_empty(),
+        "non-closing chunk must not emit Operation::Head while drafter is parked"
+    );
+
+    // Chunk 2 (tokens 4..8): still non-closing, still no Operation::Head.
+    let round = start(generation, 4);
+    assert!(forward(&round).prime.is_none());
+    let (generation, effects) = resolve(round, &[], Some(feature(2)));
+    assert!(effects.is_empty());
+
+    // Chunk 3 (closing tokens 8..10): selects first token, emits first <=4-row Head flush.
+    let round = start(generation, 4);
+    assert!(forward(&round).prime.is_none());
+    let (mut generation, effects) = resolve(round, &[20], Some(feature(3)));
+    assert_eq!(effects.len(), 1);
+    let Operation::Head { tokens: entered, proposals, position, .. } = &effects[0] else {
+        panic!("expected bounded Operation::Head flush at closing chunk");
+    };
+    assert_eq!(*position, 0);
+    assert_eq!(entered.len(), 4, "first flush must respect max_entry_rows=4");
+    assert!(proposals.is_empty());
+
+    let tr = generation
+        .prepare_method_transition(&effects[0], &Outcome::Head { proposals: Vec::new(), confidence: None })
+        .unwrap();
+    generation.commit_method_transition(tr);
+
+    let mut flushed_batches = vec![entered.len()];
+    let mut drafted = false;
+    for _ in 0..8 {
+        let (mut gen, ops) = draft(generation, 4);
+        assert_eq!(ops.len(), 1);
+        let Operation::Head { tokens, proposals, .. } = &ops[0] else {
+            panic!("expected Head op");
+        };
+        if proposals.is_empty() {
+            assert!(tokens.len() <= 4);
+            flushed_batches.push(tokens.len());
+            let tr = gen
+                .prepare_method_transition(&ops[0], &Outcome::Head { proposals: Vec::new(), confidence: None })
+                .unwrap();
+            gen.commit_method_transition(tr);
+            generation = gen;
+        } else {
+            assert_eq!(tokens.len(), 2, "final draft enters remaining tail within entry_bound and anchors");
+            drafted = true;
+            break;
+        }
+    }
+    assert!(drafted, "must reach drafting after flushing all deferred priming rows");
+    assert_eq!(flushed_batches, vec![4, 4], "8 priming pairs flushed in 4+4 batches before final 2-row draft");
+}
+
 fn tokens(tokens: &[u32]) -> Vec<TokenId> {
     tokens.iter().copied().map(TokenId).collect()
 }

@@ -23,6 +23,7 @@ pub struct DFlash {
     max_verify_proposals: usize,
     budget: DraftBudget,
     adaptive: Option<Arc<DraftLoad>>,
+    defer_prefill_priming: Option<usize>,
 }
 
 impl DFlash {
@@ -40,7 +41,16 @@ impl DFlash {
                 verified: proposals,
             },
             adaptive: None,
+            defer_prefill_priming: None,
         })
+    }
+    /// Defer prompt-chunk drafter priming until target prefill completes,
+    /// accumulating host feature rows across chunks and flushing in batches of
+    /// at most `max_entry_rows` so the drafter can stay parked in host RAM
+    /// during wide single-stream target prefill.
+    pub fn with_deferred_prefill_priming(mut self, max_entry_rows: usize) -> Self {
+        self.defer_prefill_priming = Some(max_entry_rows.max(1));
+        self
     }
     /// Allow linear verification passes to carry up to `max_verify` proposals
     /// (e.g. `VERIFY_ROWS - 1 = 15` for zero-cost PLD leaf-grafting onto a
@@ -113,6 +123,7 @@ impl Method for DFlash {
             self.max_verify_proposals(),
             self.budget,
             self.adaptive.clone(),
+            self.defer_prefill_priming,
             checkpoint,
         )?))
     }

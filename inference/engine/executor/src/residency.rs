@@ -835,10 +835,115 @@ impl Imports {
         self.0.borrow_mut().retain(|_, imported| imported.importer != importer);
     }
 
+    /// Snapshot all `ResidentTable::Whole` weights owned by `importer` into
+    /// host byte buffers without mutating the cache. Returns `Ok(None)` if any
+    /// weight owned by `importer` is streamed/stored (not parkable) or if
+    /// `importer` owns no weights.
+    fn snapshot_whole_to_host(
+        &self,
+        importer: Importer,
+    ) -> Result<Option<(Vec<(ResidencyKey, ParkedWeight)>, u64)>, crate::ResidencyError> {
+        let map = self.0.borrow();
+        let mut weights = Vec::new();
+        let mut total_bytes: u64 = 0;
+        for (key, imported) in map.iter() {
+            if imported.importer != importer {
+                continue;
+            }
+            if !matches!(imported.weight.table, ResidentTable::Whole) {
+                return Ok(None);
+            }
+            let tensor = ParkedTensor::from_device(&imported.weight.tensor)?;
+            let scale = imported
+                .weight
+                .scale
+                .as_ref()
+                .map(ParkedTensor::from_device)
+                .transpose()?;
+            let bound = imported
+                .weight
+                .bound
+                .as_ref()
+                .map(ParkedTensor::from_device)
+                .transpose()?;
+            let bytes = imported.weight.storage_bytes_staging(imported.stagings);
+            total_bytes = total_bytes
+                .checked_add(bytes)
+                .ok_or_else(|| crate::ResidencyError::Invalid("parked component byte count overflows".into()))?;
+            weights.push((
+                key.clone(),
+                ParkedWeight {
+                    descriptor: imported.weight.descriptor.clone(),
+                    tensor,
+                    scale,
+                    bound,
+                },
+            ));
+        }
+        if weights.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((weights, total_bytes)))
+    }
+
     fn len(&self) -> usize {
         self.0.borrow().len()
     }
 
+}
+
+/// One device tensor snapshotted to host RAM for reversible component parking.
+pub(crate) struct ParkedTensor {
+    element: Element,
+    extents: Vec<u64>,
+    bytes: Vec<u8>,
+}
+
+impl ParkedTensor {
+    fn from_device(tensor: &Tensor) -> Result<Self, crate::ResidencyError> {
+        let bytes = tensor.read_to_host().map_err(|error| {
+            crate::ResidencyError::Import(WeightImportError::Device(format!(
+                "park component D2H read failed: {error}"
+            )))
+        })?;
+        Ok(Self {
+            element: tensor.element(),
+            extents: tensor.extents().to_vec(),
+            bytes,
+        })
+    }
+
+    fn restore_to_device(&self, charges: &seismic::Charges) -> Result<Tensor, crate::ResidencyError> {
+        Tensor::from_host(charges, self.element, &self.extents, &self.bytes).map_err(|error| {
+            crate::ResidencyError::Import(WeightImportError::allocating(
+                seismic::Contract::DeviceOnly,
+                &error,
+            ))
+        })
+    }
+}
+
+/// One `ResidentTable::Whole` weight snapshotted to host RAM.
+pub(crate) struct ParkedWeight {
+    descriptor: WeightDescriptor,
+    tensor: ParkedTensor,
+    scale: Option<ParkedTensor>,
+    bound: Option<ParkedTensor>,
+}
+
+/// A component's own `ResidentTable::Whole` weights parked in host RAM so
+/// device VRAM can be temporarily reclaimed (e.g. for wide target prefill)
+/// and restored via direct H2D without disk I/O or CPU repack.
+pub(crate) struct ParkedComponent {
+    weights: Vec<(ResidencyKey, ParkedWeight)>,
+    total_bytes: u64,
+    _host_claim: Option<crate::memory::ledger::Claim>,
+}
+
+impl ParkedComponent {
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
 }
 
 /// Sole cache and importer for one planned device. Resident components are
@@ -2077,6 +2182,98 @@ impl<T: Clone> ComponentLoader<T> {
             store.resident.release(store.importer);
             self.claims.borrow_mut().clear();
         });
+    }
+
+    /// Snapshot the component's own `ResidentTable::Whole` weights into host
+    /// RAM and release their device allocations and device claims atomically.
+    /// Returns `Ok(None)` if the component is not imported or contains
+    /// non-parkable (streamed/stored) weights.
+    pub(crate) fn park_to_host(
+        &self,
+        host_claim: Option<crate::memory::ledger::Claim>,
+    ) -> Result<Option<ParkedComponent>, crate::ResidencyError> {
+        if !self.imported() {
+            return Ok(None);
+        }
+        let Some((weights, total_bytes)) = ({
+            let store = self.store.borrow();
+            store.resident.snapshot_whole_to_host(store.importer)?
+        }) else {
+            return Ok(None);
+        };
+        *self.cached.borrow_mut() = None;
+        let store = self.store.borrow();
+        store.changes.clone().change(|_| {
+            store.resident.release(store.importer);
+            self.claims.borrow_mut().clear();
+        });
+        Ok(Some(ParkedComponent {
+            weights,
+            total_bytes,
+            _host_claim: host_claim,
+        }))
+    }
+
+    /// Restore a previously parked component directly from host RAM via H2D
+    /// into `held` device claims, repopulating the residency cache so `load`
+    /// hits 100% cache with zero disk reads or CPU repacking. On error, any
+    /// partially uploaded tensors are released so no device bytes leak.
+    pub(crate) fn restore_from_parked(
+        &self,
+        mut held: crate::memory::ledger::Held,
+        parked: ParkedComponent,
+    ) -> Result<T, (Rc<crate::ResidencyError>, ParkedComponent)> {
+        assert!(
+            !self.imported(),
+            "invariant violated: restoring a parked component that is already imported"
+        );
+        let device = self.store.borrow().device().clone();
+        let importer = self.store.borrow().importer;
+        let restored = held.allocate(&device, |charges| {
+            for (key, pw) in &parked.weights {
+                let tensor = pw.tensor.restore_to_device(charges).map_err(Rc::new)?;
+                let scale = pw
+                    .scale
+                    .as_ref()
+                    .map(|s| s.restore_to_device(charges))
+                    .transpose()
+                    .map_err(Rc::new)?;
+                let bound = pw
+                    .bound
+                    .as_ref()
+                    .map(|b| b.restore_to_device(charges))
+                    .transpose()
+                    .map_err(Rc::new)?;
+                let weight = ResidentWeight {
+                    descriptor: pw.descriptor.clone(),
+                    tensor,
+                    scale,
+                    bound,
+                    table: ResidentTable::whole(),
+                };
+                self.store.borrow().resident.insert(key.clone(), weight, importer);
+            }
+            self.load(charges)
+        });
+        match restored {
+            Ok(component) => {
+                let mut claims = held.into_claims();
+                claims
+                    .iter_mut()
+                    .for_each(crate::memory::ledger::Claim::fit_allocated);
+                *self.claims.borrow_mut() = claims;
+                drop(parked);
+                Ok(component)
+            }
+            Err(error) => {
+                *self.cached.borrow_mut() = None;
+                let store = self.store.borrow();
+                store.changes.clone().change(|_| {
+                    store.resident.release(importer);
+                });
+                Err((error, parked))
+            }
+        }
     }
 
     fn new(

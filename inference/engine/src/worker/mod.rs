@@ -388,11 +388,16 @@ fn load(
         };
         let prepared_method = built.domain.execution_method();
         let model = manifest.model.capped_to_execution_method(prepared_method);
+        let defer_prefill_priming = built
+            .domain
+            .parks_drafter_for_prefill()
+            .then_some(built.domain.execution_limits().max_launch_rows);
         let method = model
-            .factory_with_verify_limit(
+            .factory_for_domain(
                 &manifest.package.identity.to_string(),
                 built.domain.fronts(),
                 prepared_method.draft_rows(),
+                defer_prefill_priming,
             )
             .map_err(internal)?;
         if built.domain.execution_path() != manifest.path {

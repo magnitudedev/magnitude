@@ -2037,6 +2037,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.execution.load().chains_front()
     }
 
+    /// Whether the settled plan expects to park the drafter's resident weights
+    /// in host RAM during single-stream target prefill so wide prompt groups
+    /// fit in device VRAM.
+    pub fn parks_drafter_for_prefill(&self) -> bool {
+        self.execution.load().parks_drafter_for_prefill()
+    }
+
     /// Whether the loaded target graph carries host-supplied front-row guesses
     /// (`routed_step`, `kept_guesses`), including banked separate drafters
     /// (DSpark / DFlash) as well as embedded fronting heads.
@@ -2866,6 +2873,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if !needs_bind {
             return Ok(());
         }
+        // When restoring a host-parked drafter at the prefill→decode handoff,
+        // synchronously release `IdleClass` (and any still-open prompt group)
+        // BEFORE entering the restore change so physical VRAM never holds both
+        // `IdleClass` and `ResidentHead` simultaneously.
+        if lane == ReservationLane::Head && self.head_component.is_parked() {
+            if self.group_class.is_some() {
+                self.close_group()?;
+            }
+            self.release_idle_class_now()?;
+        }
         let changes = self.resources.ledgers().changes().clone();
         changes.change(|keeping| {
             let claiming = &keeping.claims();
@@ -2873,6 +2890,58 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let device = self.domain.device().clone();
             match lane {
                 ReservationLane::Head if !self.family.head_is_bound() => {
+                    if let Some(parked) = self.head_component.take_parked() {
+                        let restore_began = std::time::Instant::now();
+                        let bytes = parked.total_bytes();
+                        let constants = self
+                            .head_component
+                            .loader()
+                            .ok_or_else(|| DomainError::Input("head component is disabled".into()))?
+                            .binding_constant_bytes()
+                            .map_err(DomainError::Input)?;
+                        let weights = match self.claim_growth(
+                            claiming,
+                            crate::memory::ledger::CommittedKind::Component,
+                            crate::memory::ClaimDemand { device: bytes, ..Default::default() },
+                        ) {
+                            Ok(weights) => weights,
+                            Err(error) => {
+                                self.head_component.put_parked(parked);
+                                return Err(error);
+                            }
+                        };
+                        let loader = self
+                            .head_component
+                            .loader()
+                            .expect("parked head component holds a loader");
+                        let resident = match loader.restore_from_parked(weights, parked) {
+                            Ok(resident) => resident,
+                            Err((error, parked)) => {
+                                self.head_component.put_parked(parked);
+                                return Err(self.import_error(&error));
+                            }
+                        };
+                        let bound = (|| -> Result<(), DomainError> {
+                            let mut binding = self.claim_growth(
+                                claiming,
+                                crate::memory::ledger::CommittedKind::Component,
+                                crate::memory::ClaimDemand { device: constants, ..Default::default() },
+                            )?;
+                            binding.allocate(&device, |charges| self.family.bind_head(charges, resident, &self.definition))?;
+                            self.head_component.mark_bound(binding.into_claims());
+                            self.hold_bound_head(claiming)
+                        })();
+                        if bound.is_err() {
+                            self.head_component.unload();
+                        } else {
+                            tracing::info!(
+                                bytes,
+                                restore_ms = restore_began.elapsed().as_secs_f64() * 1000.0,
+                                "restored parked drafter head from host RAM"
+                            );
+                        }
+                        return bound;
+                    }
                     let loader = self
                         .head_component
                         .loader()

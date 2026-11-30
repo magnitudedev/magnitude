@@ -368,6 +368,16 @@ impl ResolvedModelPolicy {
         fronts: bool,
         max_verify: usize,
     ) -> Result<Arc<dyn Method>, String> {
+        self.factory_for_domain(artifact_identity, fronts, max_verify, None)
+    }
+
+    pub fn factory_for_domain(
+        &self,
+        artifact_identity: &str,
+        fronts: bool,
+        max_verify: usize,
+        defer_prefill_priming: Option<usize>,
+    ) -> Result<Arc<dyn Method>, String> {
         if fronts {
             let ResolvedMethod::Mtp { history, .. } = self.method else {
                 return Err("a load fronts only through its MTP head".into());
@@ -376,7 +386,10 @@ impl ResolvedModelPolicy {
         }
         match (self.method, self.draft_policy) {
             (ResolvedMethod::Mtp { history, .. }, Some(policy)) => {
-                let method = mtp(history, artifact_identity, self.method.proposals())?;
+                let mut method = mtp(history, artifact_identity, self.method.proposals())?;
+                if let Some(chunk) = defer_prefill_priming {
+                    method = method.with_deferred_prefill_priming(chunk);
+                }
                 Ok(Arc::new(match policy {
                     DraftPolicy::Fixed(budget) => method.with_budget(budget)?,
                     DraftPolicy::Adaptive => method.adaptive(),
@@ -384,13 +397,26 @@ impl ResolvedModelPolicy {
             }
             (ResolvedMethod::DFlash { .. }, Some(policy)) => {
                 let proposals = self.method.proposals();
-                let method = DFlash::new(artifact_identity, proposals)?;
+                let mut method = DFlash::new(artifact_identity, proposals)?;
+                if let Some(chunk) = defer_prefill_priming {
+                    method = method.with_deferred_prefill_priming(chunk);
+                }
                 Ok(Arc::new(match policy {
                     DraftPolicy::Fixed(budget) => method.with_budget(budget)?,
                     DraftPolicy::Adaptive => method
                         .with_max_verify_proposals(max_verify.max(proposals))?
                         .adaptive(),
                 }))
+            }
+            (ResolvedMethod::Mtp { history, .. }, None) if defer_prefill_priming.is_some() => {
+                let method = mtp(history, artifact_identity, self.method.proposals())?
+                    .with_deferred_prefill_priming(defer_prefill_priming.unwrap());
+                Ok(Arc::new(method))
+            }
+            (ResolvedMethod::DFlash { .. }, None) if defer_prefill_priming.is_some() => {
+                let method = DFlash::new(artifact_identity, self.method.proposals())?
+                    .with_deferred_prefill_priming(defer_prefill_priming.unwrap());
+                Ok(Arc::new(method))
             }
             _ => self.method.factory(artifact_identity),
         }

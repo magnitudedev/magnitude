@@ -55,6 +55,7 @@ pub struct Mtp {
     adaptive: Option<Arc<DraftLoad>>,
     /// Whether its generations decode in front passes ([`Self::fronting`]).
     fronting: bool,
+    defer_prefill_priming: Option<usize>,
 }
 
 impl Mtp {
@@ -85,7 +86,15 @@ impl Mtp {
             },
             adaptive: None,
             fronting: false,
+            defer_prefill_priming: None,
         })
+    }
+    /// Defer prompt-chunk drafter priming until target prefill completes,
+    /// flushing in batches of at most `max_entry_rows` so the drafter can stay
+    /// parked in host RAM during wide single-stream target prefill.
+    pub fn with_deferred_prefill_priming(mut self, max_entry_rows: usize) -> Self {
+        self.defer_prefill_priming = Some(max_entry_rows.max(1));
+        self
     }
     /// Draft and verify `budget` each round; its generated width must fit
     /// this load.
@@ -164,6 +173,7 @@ impl Method for Mtp {
             self.proposals,
             self.budget,
             self.adaptive.clone(),
+            self.defer_prefill_priming,
             checkpoint,
         )?))
     }
@@ -489,9 +499,14 @@ impl OwnHistoryTail {
         }
     }
 
-    /// Split off all pending pairs except the last `keep` for an entry-only
-    /// head transaction, returning the pairs to enter and the remaining tail.
-    fn split_flush(&self, keep: usize) -> Result<Option<(PendingRows, Self)>, String> {
+    /// Split off up to `max_rows` pending pairs (leaving at least `keep`) for
+    /// an entry-only head transaction, returning the pairs to enter and the
+    /// remaining tail.
+    fn split_flush(
+        &self,
+        keep: usize,
+        max_rows: Option<usize>,
+    ) -> Result<Option<(PendingRows, Self)>, String> {
         enum Kind<'a> {
             Unanchored,
             Anchored,
@@ -502,9 +517,11 @@ impl OwnHistoryTail {
             Self::Unanchored(rows) => (rows, Kind::Unanchored),
             Self::Anchored(rows) => (rows, Kind::Anchored),
             Self::AnchoredDevice { tokens, features } => {
-                let Some(entered) = tokens.len().checked_sub(keep).filter(|&n| n > 0) else {
+                let Some(available) = tokens.len().checked_sub(keep).filter(|&n| n > 0) else {
                     return Ok(None);
                 };
+                let entered = max_rows.map_or(available, |max| available.min(max));
+                let kept_len = tokens.len() - entered;
                 let all = features
                     .read_rows_to_host(tokens.len())
                     .map_err(|error| error.to_string())?;
@@ -512,11 +529,11 @@ impl OwnHistoryTail {
                     tokens: tokens[..entered].to_vec(),
                     features: all.slice(0, entered).map_err(|error| error.to_string())?,
                 };
-                let kept = (keep > 0)
+                let kept = (kept_len > 0)
                     .then(|| {
                         Ok::<_, String>(PendingRows {
                             tokens: tokens[entered..].to_vec(),
-                            features: all.slice(entered, keep).map_err(|error| error.to_string())?,
+                            features: all.slice(entered, kept_len).map_err(|error| error.to_string())?,
                         })
                     })
                     .transpose()?;
@@ -527,9 +544,11 @@ impl OwnHistoryTail {
                 open,
             } => (rows, Kind::Open(open)),
         };
-        let Some(entered) = rows.tokens.len().checked_sub(keep).filter(|&n| n > 0) else {
+        let Some(available) = rows.tokens.len().checked_sub(keep).filter(|&n| n > 0) else {
             return Ok(None);
         };
+        let entered = max_rows.map_or(available, |max| available.min(max));
+        let kept_len = rows.tokens.len() - entered;
         let to_enter = PendingRows {
             tokens: rows.tokens[..entered].to_vec(),
             features: rows
@@ -537,13 +556,13 @@ impl OwnHistoryTail {
                 .slice(0, entered)
                 .map_err(|error| error.to_string())?,
         };
-        let kept = (keep > 0)
+        let kept = (kept_len > 0)
             .then(|| {
                 Ok::<_, String>(PendingRows {
                     tokens: rows.tokens[entered..].to_vec(),
                     features: rows
                         .features
-                        .slice(entered, keep)
+                        .slice(entered, kept_len)
                         .map_err(|error| error.to_string())?,
                 })
             })
@@ -706,6 +725,8 @@ pub(crate) struct DrafterState {
     round: RoundStage,
     history: HistoryState,
     suffix: SuffixTable,
+    defer_prefill_priming: Option<usize>,
+    priming_draft_from: Option<usize>,
 }
 
 impl DrafterState {
@@ -715,6 +736,7 @@ impl DrafterState {
         max_verify_proposals: usize,
         budget: DraftBudget,
         adaptive: Option<Arc<DraftLoad>>,
+        defer_prefill_priming: Option<usize>,
         checkpoint: Option<&MethodCheckpoint>,
     ) -> Result<Self, String> {
         let checkpoint = match checkpoint {
@@ -777,6 +799,8 @@ impl DrafterState {
             round: RoundStage::Idle,
             history,
             suffix: SuffixTable::default(),
+            defer_prefill_priming,
+            priming_draft_from: None,
         })
     }
 
@@ -803,7 +827,7 @@ impl DrafterState {
         let HistoryState::OwnHistory { position, tail, .. } = &mut self.history else {
             return Ok(MethodEffects::default());
         };
-        let Some((to_enter, next_tail)) = tail.split_flush(keep)? else {
+        let Some((to_enter, next_tail)) = tail.split_flush(keep, self.defer_prefill_priming)? else {
             return Ok(MethodEffects::default());
         };
         let transaction = HeadTransaction::new(
@@ -856,6 +880,9 @@ impl MethodState for DrafterState {
     }
 
     fn priming_position(&self) -> Option<usize> {
+        if self.defer_prefill_priming.is_some() {
+            return None;
+        }
         // A drafter without history has no entry to draft behind a chunk.
         // Its history's positions trail the target's past a gap, and a
         // device entry anchors at the target's (`Priming::draft_from`).
@@ -1019,11 +1046,17 @@ impl MethodState for DrafterState {
                             pending,
                             open: OpenFeature::Host(last),
                         };
+                        if self.defer_prefill_priming.is_some() {
+                            return Ok(MethodEffects::default());
+                        }
                         (0, draft_from)
                     }
                 }
             }
         };
+        if self.defer_prefill_priming.is_some() {
+            self.priming_draft_from = Some(draft_from);
+        }
         self.flush(request, keep, HeadPhase::Priming { draft_from }, None)
     }
 
@@ -1213,11 +1246,15 @@ impl MethodState for DrafterState {
                 // Rounds that drafted nothing left their pairs pending: the drafter
                 // enters them now, then this round drafts from its anchor.
                 if rows.tokens.len() > entry_bound {
+                    let phase = self
+                        .priming_draft_from
+                        .map_or(HeadPhase::Generation, |draft_from| HeadPhase::Priming { draft_from });
                     let effects = self
-                        .flush(request, 1, HeadPhase::Generation, Some(generated))
+                        .flush(request, 1, phase, Some(generated))
                         .expect("pending pairs slice by their own rows");
                     return Propose::Pending(effects.operations);
                 }
+                self.priming_draft_from = None;
                 (*position, None, Some(rows.clone()))
             }
             HistoryState::OwnHistory {

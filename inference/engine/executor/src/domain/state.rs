@@ -1077,7 +1077,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 }
                 return Ok(());
             };
-            let opened = self.claim_group_class(&keeping.claims(), chunks, min_places, idle_places, quiet);
+            let allow_park_drafter = self.can_park_drafter_for_prefill(operations);
+            let opened = self.claim_group_class(&keeping.claims(), chunks, min_places, idle_places, quiet, allow_park_drafter);
             match &mut self.group_class {
                 Some(class) => class.idle.extend(idle),
                 None => self.idle_class.idle(idle_places, idle),
@@ -1086,12 +1087,81 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         })
     }
 
+    /// Whether the drafter head can safely be parked in host RAM to free device
+    /// VRAM for wide single-stream target prefill: requires the settled plan to
+    /// authorize parking (`parks_drafter_for_prefill`), exclusive single-request
+    /// occupancy, an imported `Bound`/`Idle` drafter, a separate host store
+    /// (discrete GPU), and no operation in `operations` that runs on the head.
+    fn can_park_drafter_for_prefill(&self, operations: &[Operation]) -> bool {
+        if !self.parks_drafter_for_prefill()
+            || !self.head_component.is_bound_or_idle()
+            || self.requests.len() > 1
+        {
+            return false;
+        }
+        let ledgers = self.resources.ledgers();
+        if ledgers.host().store() == ledgers.device().store() {
+            return false;
+        }
+        !operations.iter().any(|op| match op {
+            Operation::Head { .. } => true,
+            Operation::Forward { prime: Some(prime), .. } if !prime.tokens.is_empty() => true,
+            Operation::Forward { chain: Some(_), .. } => true,
+            _ => false,
+        })
+    }
+
+    /// Park the drafter head's own `ResidentTable::Whole` weights into host RAM
+    /// under a `CommittedKind::Component` host claim, unbinding its device
+    /// replays and freeing its device VRAM atomically. Returns `Ok(true)` if
+    /// device VRAM was freed, `Ok(false)` if host RAM could not admit the park
+    /// or the drafter was not parkable.
+    fn park_drafter_for_prefill(
+        &mut self,
+        claiming: &crate::memory::ledger::Claiming,
+    ) -> Result<bool, DomainError> {
+        let own_bytes = self.head_component.own_bytes()?;
+        let Some(unit) = std::num::NonZeroU64::new(own_bytes) else {
+            return Ok(false);
+        };
+        let (host_claim, units) = self.resources.ledgers().host().claim_units(
+            claiming,
+            crate::memory::ledger::CommittedKind::Component,
+            unit,
+            1,
+        );
+        if units != 1 {
+            return Ok(false);
+        }
+        let began = std::time::Instant::now();
+        self.family.unbind_optional(super::OptionalComponent::Drafter);
+        match self.head_component.park_to_host(Some(host_claim)) {
+            Ok(Some(bytes)) => {
+                tracing::info!(
+                    bytes,
+                    park_ms = began.elapsed().as_secs_f64() * 1000.0,
+                    "parked drafter head to host RAM for target prefill"
+                );
+                Ok(true)
+            }
+            Ok(None) => {
+                self.head_component.clear_binding();
+                Ok(false)
+            }
+            Err(error) => {
+                self.head_component.clear_binding();
+                Err(self.import_error(&error))
+            }
+        }
+    }
+
     /// The class of `chunks` places or fewer, the most whose claims yield
     /// at once ([`Self::open_group`]): reuses any warm `idle_places` class
     /// already held in `IdleClass` without re-allocating, claims incremental
-    /// growth on the device's and host RAM's ledgers apart, and on a physical
-    /// device capacity refusal synchronously reclaims backed bank cache and
-    /// retries before stepping down `places`.
+    /// growth on the device's and host RAM's ledgers apart, parks an idle/unused
+    /// drafter to host RAM on discrete GPUs when wide single-stream prefill
+    /// needs the VRAM, and on a physical device capacity refusal synchronously
+    /// reclaims backed bank cache and retries before stepping down `places`.
     fn claim_group_class(
         &mut self,
         claiming: &crate::memory::ledger::Claiming,
@@ -1099,11 +1169,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         min_places: usize,
         idle_places: Option<std::num::NonZeroUsize>,
         quiet: super::Quiet,
+        allow_park_drafter: bool,
     ) -> Result<(), DomainError> {
         let device = self.domain.device().clone();
         let limits = self.execution.policy().limits();
         let fronts = self.execution.load().chains_front();
         let mut reclaimed_on_capacity = false;
+        let mut parked_drafter = false;
         let mut places = chunks;
         let mut last_refused_bytes: u64 = 0;
         let mut partial_idle: Vec<crate::memory::ledger::Claim> = Vec::new();
@@ -1136,8 +1208,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 // Short-circuit so a device refusal never reclaims host cache.
                 let (on_device, on_host) = ledgers.placed(&device, demand);
                 let mut yielded = true;
+                let mut device_refused = false;
                 let mut claims = Vec::with_capacity(2);
-                for (ledger, bytes) in [(ledgers.device(), on_device), (ledgers.host(), on_host)] {
+                for (index, (ledger, bytes)) in [(ledgers.device(), on_device), (ledgers.host(), on_host)].into_iter().enumerate() {
                     let Some(unit) = std::num::NonZeroU64::new(bytes) else {
                         continue;
                     };
@@ -1145,10 +1218,21 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     claims.push(claim);
                     if units != 1 {
                         yielded = false;
+                        device_refused = index == 0;
                         break;
                     }
                 }
                 if !yielded {
+                    drop(claims);
+                    if device_refused && allow_park_drafter && !parked_drafter {
+                        parked_drafter = true;
+                        match self.park_drafter_for_prefill(claiming) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(error) => break 'try_places Err(error),
+                        }
+                    }
+                    let ledgers = self.resources.ledgers();
                     let dev_est = ledgers.device().estimate();
                     let host_est = ledgers.host().estimate();
                     tracing::warn!(

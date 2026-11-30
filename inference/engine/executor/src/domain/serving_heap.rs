@@ -386,6 +386,13 @@ pub(super) enum OptionalSlot<T: Clone> {
         weights: Vec<Claim>,
         binding: Vec<Claim>,
     },
+    /// Temporarily parked in host RAM during wide single-stream target prefill
+    /// so its device VRAM can serve `IdleClass`, without resetting `Served` or
+    /// forcing disk re-import at the prefill→decode handoff.
+    Parked {
+        loader: ComponentLoader<T>,
+        parked: crate::residency::ParkedComponent,
+    },
 }
 
 /// What the load served since it opened, counted and never decayed: the
@@ -442,8 +449,67 @@ impl<T: Clone> OptionalSlot<T> {
             Self::Unloaded(loader)
             | Self::Bound { loader, .. }
             | Self::Idle { loader, .. }
-            | Self::Kept { loader, .. } => Some(loader),
+            | Self::Kept { loader, .. }
+            | Self::Parked { loader, .. } => Some(loader),
         }
+    }
+
+    pub(super) fn is_parked(&self) -> bool {
+        matches!(self, Self::Parked { .. })
+    }
+
+    pub(super) fn is_bound_or_idle(&self) -> bool {
+        matches!(self, Self::Bound { .. } | Self::Idle { .. })
+    }
+
+    /// Reversibly park this slot's imported weights in host RAM, releasing its
+    /// device weights and binding claims while leaving `Served` untouched.
+    /// Caller must have already unbound the component on the family.
+    pub(super) fn park_to_host(
+        &mut self,
+        host_claim: Option<Claim>,
+    ) -> Result<Option<u64>, crate::ResidencyError> {
+        if !matches!(self, Self::Bound { .. } | Self::Idle { .. }) {
+            return Ok(None);
+        }
+        let Some(loader) = self.loader() else {
+            return Ok(None);
+        };
+        let Some(parked) = loader.park_to_host(host_claim)? else {
+            return Ok(None);
+        };
+        let bytes = parked.total_bytes();
+        let loader = match std::mem::replace(self, Self::Absent) {
+            Self::Bound { loader, binding } => {
+                drop(binding);
+                loader
+            }
+            Self::Idle { loader, cache } => {
+                drop(cache);
+                loader
+            }
+            _ => unreachable!(),
+        };
+        *self = Self::Parked { loader, parked };
+        Ok(Some(bytes))
+    }
+
+    pub(super) fn take_parked(&mut self) -> Option<crate::residency::ParkedComponent> {
+        if !matches!(self, Self::Parked { .. }) {
+            return None;
+        }
+        let Self::Parked { loader, parked } = std::mem::replace(self, Self::Absent) else {
+            unreachable!()
+        };
+        *self = Self::Unloaded(loader);
+        Some(parked)
+    }
+
+    pub(super) fn put_parked(&mut self, parked: crate::residency::ParkedComponent) {
+        let Self::Unloaded(loader) = std::mem::replace(self, Self::Absent) else {
+            panic!("invariant violated: returning parked weights to a slot that is not unloaded");
+        };
+        *self = Self::Parked { loader, parked };
     }
 
     pub(super) fn imported(&self) -> bool {
@@ -480,6 +546,7 @@ impl<T: Clone> OptionalSlot<T> {
 
     pub(super) fn unload(&mut self) {
         self.clear_binding();
+        let _ = self.take_parked();
         if let Some(loader) = self.loader() {
             loader.unload();
         }
@@ -1069,6 +1136,26 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
             drop(held);
         });
+    }
+
+    /// Synchronously release any idle prompt-group buffers and graph slots
+    /// held in `IdleClass` so their device VRAM is physically available
+    /// immediately (e.g. before restoring a parked drafter at the
+    /// prefill→decode handoff). Must be called outside any active
+    /// `Changes::change`.
+    pub(super) fn release_idle_class_now(&mut self) -> Result<(), DomainError> {
+        let retired = if self.idle_class.held_places().is_some() {
+            let Some(quiet) = self.quiet() else {
+                return Ok(());
+            };
+            let changes = self.resources.ledgers().changes().clone();
+            changes.change(|_| self.family.release_group(quiet).map_err(DomainError::invariant))?
+        } else {
+            None
+        };
+        let cache = self.idle_class.release();
+        self.resources.release_idle_slots_now(cache, retired);
+        Ok(())
     }
 
     /// The marginal state one retained prefix holds, what each cached

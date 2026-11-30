@@ -71,6 +71,22 @@ impl PlanPrices {
         (bps.is_finite() && bps > 0.0).then_some(bps)
     }
 
+    /// Measured round-trip D2H + H2D copy time (seconds) for parking and
+    /// restoring `bytes` of drafter weights across the host link.
+    pub(crate) fn park_restore_seconds(&self, bytes: u64) -> f64 {
+        if bytes == 0 {
+            return 0.0;
+        }
+        let Some(transfer) = self.figures.transfer.as_ref() else {
+            return 0.0;
+        };
+        let s_per_byte = transfer.seconds_per_byte();
+        if !s_per_byte.is_finite() || s_per_byte <= 0.0 {
+            return 0.0;
+        }
+        2.0 * (bytes as f64) * s_per_byte
+    }
+
     /// The prices of the holdings of `banked`'s bank, `definition` planned
     /// as `banked`, under its workload prior, its decode steps the step `C`
     /// in each form and its rates on the resident form's: the misses a step
