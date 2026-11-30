@@ -619,10 +619,13 @@ impl TransferInner {
     }
 
     /// Raise `gate` to `value` once all previously queued copies on this
-    /// transfer queue have landed. On CUDA this emits `cuStreamWriteValue32`
-    /// directly on the copy stream (zero host wait on DMA completion); on
-    /// other backends it waits for the latest queued batch and raises `gate`
-    /// from the host.
+    /// transfer queue have landed. On non-Windows CUDA this emits
+    /// `cuStreamWriteValue32` directly on the copy stream (zero host wait on
+    /// DMA completion); on Windows WDDM CUDA it synchronizes the copy stream
+    /// (so WDDM VidSch completes the H2D copies instead of starving cross-stream
+    /// `cuStreamWriteValue32` behind a compute-stream `WAIT_VALUE_32`) and
+    /// raises `gate` from the host; on other backends it waits for the latest
+    /// queued batch and raises `gate` from the host.
     pub fn signal_gate(
         &self,
         gate: &super::timeline::TimelineHost<super::timeline::Gate>,
@@ -639,9 +642,15 @@ impl TransferInner {
         }
         let _issuing = self.issuing.lock().expect("transfer queue lock is never poisoned");
         match (&self.queue.kind, gate.inner().kind()) {
+            #[cfg(not(target_os = "windows"))]
             (TransferKind::Cuda(queue), super::timeline::TimelineKind::Cuda(sides)) => queue
                 .write_word(sides.gate.device_address(), value as u32)
                 .map_err(TransferError::Execution),
+            #[cfg(target_os = "windows")]
+            (TransferKind::Cuda(queue), super::timeline::TimelineKind::Cuda(_)) => {
+                queue.synchronize().map_err(TransferError::Execution)?;
+                gate.signal(value).map_err(TransferError::Execution)
+            }
             _ => {
                 let latest = self.next.load(Ordering::Relaxed).saturating_sub(1);
                 if latest > 0 {

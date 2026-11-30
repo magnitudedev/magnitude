@@ -269,6 +269,23 @@ impl TransferQueue {
         }
     }
 
+    /// Synchronize the transfer stream (`cuStreamSynchronize`), blocking until
+    /// every copy queued before this call has landed on the GPU. On Windows
+    /// WDDM, calling `cuStreamSynchronize` invokes WDDM's KMD wait so VidSch
+    /// schedules and completes `copy_stream` even while the compute stream is
+    /// parked on `BatchMemOp(WAIT_VALUE_32)`.
+    pub fn synchronize(&self) -> Result<(), ExecutionError> {
+        if self.faulted() {
+            let state = self.state.lock().expect("transfer queue lock is never poisoned");
+            if let Some(reason) = state.fault.as_deref() {
+                return Err(ExecutionError::SubmissionFailed(format!(
+                    "the transfer queue faulted: {reason}"
+                )));
+            }
+        }
+        self.stream.synchronize().map_err(submission)
+    }
+
     /// Write `value` to mapped/device 32-bit word `device_address` on this
     /// transfer stream in FIFO order behind all previously queued copies
     /// (`cuStreamWriteValue32` + flush). Used to open a `TimelineHost<Gate>`
