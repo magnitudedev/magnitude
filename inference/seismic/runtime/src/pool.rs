@@ -3227,4 +3227,88 @@ mod tests {
         assert_eq!(slabs.backed(), vec![0, 1, 3]);
         assert_eq!(slabs.backed_count(), 3);
     }
+
+    #[test]
+    fn wait_adopted_tensors_blocks_until_stalled_adopt_fence_settles_for_transfer_kernels() {
+        struct CountingCompletion {
+            flight: Arc<Flight>,
+            completed_calls: Arc<AtomicU64>,
+            ended_calls: Arc<AtomicU64>,
+        }
+
+        impl DeviceCompletion for CountingCompletion {
+            fn completed(&self) -> Result<bool, ExecutionError> {
+                self.completed_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(*self.flight.done.lock().unwrap())
+            }
+
+            fn ended(&self) -> Result<(), ExecutionError> {
+                self.ended_calls.fetch_add(1, Ordering::AcqRel);
+                let mut done = self.flight.done.lock().unwrap();
+                while !*done {
+                    done = self.flight.ended.wait(done).unwrap();
+                }
+                Ok(())
+            }
+        }
+
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(id).unwrap();
+        let charges = Charges::tally(&device);
+        let pool = Pool::open(&PoolCharges::one(&charges), Contract::DeviceOnly, 1 << 16, 1 << 18).unwrap();
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let geometry = SlabGeometry {
+            rows_per_slab: 4,
+            logical_rows: 16,
+            capacity: 4,
+            slab_bytes: BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![2], 0)],
+        };
+        let slabs = SlabStore::in_pool(&charges, &pool, geometry, &[]).unwrap();
+        slabs.add_slab(SlabFill::Zeroed).unwrap();
+        slabs.add_slab(SlabFill::Zeroed).unwrap();
+
+        let flight = Arc::new(Flight::default());
+        let completed_calls = Arc::new(AtomicU64::new(0));
+        let ended_calls = Arc::new(AtomicU64::new(0));
+        let fence = Arc::new(AdoptFence::pending());
+        fence.submitted(Some(Arc::new(CountingCompletion {
+            flight: flight.clone(),
+            completed_calls: completed_calls.clone(),
+            ended_calls: ended_calls.clone(),
+        })));
+        {
+            let mut guard = slabs.slots.slabs();
+            let slab = guard.slots.get_mut(&1).unwrap();
+            Arc::get_mut(&mut slab.hold).expect("unique slab hold").adopt = Some(fence);
+        }
+
+        let input_view = Arc::new(slabs.slab_region(0, 0).unwrap().unwrap());
+        let output_view = Arc::new(slabs.slab_region(1, 0).unwrap().unwrap());
+        assert!(input_view.is_adopted());
+        assert!(!output_view.is_adopted());
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            crate::native::transfer::TransferInner::wait_adopted_tensors([&input_view, &output_view])
+                .expect("wait_adopted_tensors succeeds once adoption finishes");
+            done_bg.store(true, Ordering::Release);
+        });
+
+        // While adoption is stalled, transfer-kernel pre-issue wait MUST block
+        // even though all public caller waits are satisfied.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            !done.load(Ordering::Acquire),
+            "transfer kernel must wait on stalled AdoptFence before issue"
+        );
+
+        flight.complete();
+        handle.join().expect("waiter thread joins cleanly");
+        assert!(done.load(Ordering::Acquire));
+        assert!(ended_calls.load(Ordering::Acquire) >= 1);
+    }
 }

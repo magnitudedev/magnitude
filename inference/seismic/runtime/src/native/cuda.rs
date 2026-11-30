@@ -610,6 +610,36 @@ fn launch_direct_segment(
     launch(batch, list, start..calls.end, encoded)
 }
 
+/// Launch the calls `calls` of `list` directly on a caller-owned CUDA
+/// [`seismic_cuda::transfer::TransferQueue`]'s stream in FIFO order behind
+/// `wait_events` and prior copies, recording a completion [`seismic_cuda::Event`]
+/// when `record_event` is true.
+pub(super) fn launch_on_transfer(
+    queue: &seismic_cuda::transfer::TransferQueue,
+    value: u32,
+    wait_events: &[&seismic_cuda::Event],
+    record_event: bool,
+    list: &impl DispatchList,
+) -> Result<Option<Arc<seismic_cuda::PooledEvent>>, seismic_cuda::transfer::CopyError> {
+    let encoded: Vec<Vec<bool>> = (0..list.count())
+        .map(|index| {
+            let mut buffers = Vec::new();
+            let dispatch = list.dispatch(index, &mut buffers);
+            (0..dispatch.launches.len())
+                .map(|ordinal| list.encodes(index, ordinal))
+                .collect()
+        })
+        .collect();
+    queue
+        .with_direct_batch_signaled(value, wait_events, record_event, |batch| {
+            launch(batch, list, 0..list.count(), &encoded).map_err(|err| match err {
+                CallError::Execution(e) => e,
+                other => ExecutionError::SubmissionFailed(other.to_string()),
+            })
+        })
+        .map(|((), event)| event)
+}
+
 /// Launch the calls `calls` of `list` on `batch`'s stream one by one, each
 /// launch where `encoded`, emitting any run's leading host-to-device upload
 /// mirror copy before its first call.

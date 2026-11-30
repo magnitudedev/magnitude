@@ -1003,21 +1003,128 @@ fn watch(
             })
             .collect::<Result<Vec<_>, _>>()?;
         let stack_of: Vec<usize> = watched.iter().map(|layer| layer.stack).collect();
-        Some(
-            crate::experts::transport::DecodeDmaState::new(
-                transfer,
-                landed.clone(),
-                bank.clone(),
-                source_slots,
-                stage_bases,
-                stage_slots_per_layer,
-                &layer_selected,
-                &draft_layers,
-                file_tables,
-                steps.events().clone(),
-            )
-            .with_stacks(stack_of),
+        let mut dma_state = crate::experts::transport::DecodeDmaState::new(
+            transfer,
+            landed.clone(),
+            bank.clone(),
+            source_slots,
+            stage_bases,
+            stage_slots_per_layer,
+            &layer_selected,
+            &draft_layers,
+            file_tables,
+            steps.events().clone(),
         )
+        .with_stacks(stack_of);
+        if charges.device().backend() == seismic::BackendName::Cuda && plan.shared_decode_stage_spec().is_some() {
+            let mut groups: Vec<Option<Vec<crate::experts::transport::GpuRepackRegion>>> =
+                Vec::with_capacity(plan.groups().len());
+            let mut any_repack = false;
+            for g in 0..plan.groups().len() {
+                let record = &plan.groups()[g].record;
+                let stage_base = plan.records(g) as usize;
+                let stage_count = plan.decode_stage_slots(g) as usize;
+                let mut regions = Vec::new();
+                let mut ok = stage_count > 0;
+                for (r, (kind, _)) in plan.regions(g).iter().enumerate() {
+                    if !ok {
+                        break;
+                    }
+                    let Some(rt) = record.get(*kind) else {
+                        ok = false;
+                        break;
+                    };
+                    let (Ok(stored_bytes), Ok(resident_bytes)) = (rt.stored_bytes(), rt.record_bytes()) else {
+                        ok = false;
+                        break;
+                    };
+                    if stored_bytes > resident_bytes {
+                        ok = false;
+                        break;
+                    }
+                    let Ok(dst_logical) = bank.region(g, r) else {
+                        ok = false;
+                        break;
+                    };
+                    let extents = [1, rt.matrix[0], rt.matrix[1]];
+                    let mut stage_views = Vec::with_capacity(stage_count);
+                    let mut stage_raw_views = Vec::with_capacity(stage_count);
+                    for s in 0..stage_count {
+                        let Some(sv) = bank.view(g, r, stage_base + s) else {
+                            ok = false;
+                            break;
+                        };
+                        let Ok(raw_v) = sv.carried_records(rt.source, &extents, stored_bytes) else {
+                            ok = false;
+                            break;
+                        };
+                        stage_views.push(sv);
+                        stage_raw_views.push(raw_v);
+                    }
+                    if !ok {
+                        break;
+                    }
+                    let kernel = if rt.source == rt.resident {
+                        None
+                    } else {
+                        match magnitude_kernels::repack_weight::native_for_device_with(
+                            &charges.device(),
+                            magnitude_kernels::repack_weight::Elements {
+                                E: rt.source,
+                                U: rt.resident,
+                            },
+                            &seismic::NativeSpecialization::new(),
+                        ) {
+                            Ok(k) => Some(k),
+                            Err(err) => {
+                                tracing::debug!(
+                                    group = g,
+                                    source = rt.source.name(),
+                                    resident = rt.resident.name(),
+                                    "GPU decode repack unavailable for region, falling back to host repack: {err}"
+                                );
+                                ok = false;
+                                break;
+                            }
+                        }
+                    };
+                    regions.push(crate::experts::transport::GpuRepackRegion {
+                        source: rt.source,
+                        matrix: rt.matrix,
+                        stored_bytes,
+                        dst_logical,
+                        stage_views,
+                        stage_raw_views,
+                        kernel,
+                    });
+                }
+                if ok && !regions.is_empty() {
+                    any_repack = true;
+                    groups.push(Some(regions));
+                } else {
+                    groups.push(None);
+                }
+            }
+            if any_repack {
+                match seismic::Transfer::new(&charges.device()) {
+                    Ok(d2h_transfer) => {
+                        tracing::info!(
+                            groups = groups.iter().filter(|g| g.is_some()).count(),
+                            total_groups = groups.len(),
+                            "enabled direct raw-GGUF H2D + GPU repack_weight + full-duplex D2H HostTier warming on CUDA"
+                        );
+                        dma_state = dma_state.with_gpu_repack(crate::experts::transport::GpuRepackPlan {
+                            groups,
+                            d2h_transfer,
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!("failed to open dedicated CUDA D2H transfer stream for GPU repack, falling back to host repack: {err}");
+                    }
+                }
+            }
+        }
+        Some(dma_state)
     } else {
         None
     };

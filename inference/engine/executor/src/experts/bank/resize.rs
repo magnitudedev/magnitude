@@ -345,6 +345,18 @@ impl Stores {
         self.group(group).slab_region(record, region).expect("a record and region lie in their group's store")
     }
 
+    /// Single-record slab view of `record` in group `group`'s region `region`,
+    /// bound through the region's existing slab address table (zero allocation).
+    pub(in crate::experts) fn slab_record_view(&self, group: usize, region: usize, record: usize) -> Result<Tensor, String> {
+        let logical = self
+            .group(group)
+            .logical_region(region)
+            .map_err(|e| e.to_string())?;
+        logical
+            .slice_leading(record as u64, record as u64 + 1)
+            .map_err(|e| e.to_string())
+    }
+
     /// Record byte sizes of every routed-tensor region in `group`.
     pub(in crate::experts) fn region_bytes(&self, group: usize) -> &[u64] {
         &self.record_bytes[group]

@@ -419,14 +419,32 @@ impl Copies {
         items: &[TransferItem<'_>],
         bytes: u64,
     ) -> Result<(u64, TransferSync, DemandFlightGuard), TransferError> {
+        self.issue_decode_demand_with(bytes, |_issued_prefix| transfer.copy_synced(items))
+    }
+
+    /// Claim `LINK_H2D` admission BEFORE running `submit` (so multi-step raw
+    /// H2D + GPU repack + tail copy batches execute under one fabric
+    /// reservation). `submit` sets `*issued_prefix = true` as soon as any
+    /// device work has been queued; if `submit` subsequently fails while
+    /// `*issued_prefix` is true, the batch is quarantined and returned as
+    /// `TransferError::Execution` (`refused_before_issue() == false`).
+    pub fn issue_decode_demand_with<F>(
+        &self,
+        bytes: u64,
+        submit: F,
+    ) -> Result<(u64, TransferSync, DemandFlightGuard), TransferError>
+    where
+        F: FnOnce(&mut bool) -> Result<(u64, TransferSync), TransferError>,
+    {
         let (handle, batch_id) = self
             .inner
             .plane
             .claim_direct_blocking(LINK_H2D, bytes.max(1), true)
             .expect("LINK_H2D exists in copy fabric");
 
-        // Zero locks held across the hardware driver call.
-        let result = transfer.copy_synced(items);
+        // Zero locks held across the hardware driver calls.
+        let mut issued_prefix = false;
+        let result = submit(&mut issued_prefix);
         match result {
             Ok((value, sync)) => {
                 self.inner
@@ -449,16 +467,22 @@ impl Copies {
                 Ok((value, sync, guard))
             }
             Err(error) => {
-                if error.refused_before_issue() {
+                if !issued_prefix && error.refused_before_issue() {
                     self.inner
                         .plane
                         .refuse_before_issue(batch_id, error.to_string());
+                    Err(error)
                 } else {
-                    self.inner
-                        .plane
-                        .quarantine_batch(batch_id, error.to_string());
+                    let msg = error.to_string();
+                    self.inner.plane.quarantine_batch(batch_id, msg.clone());
+                    if error.refused_before_issue() {
+                        Err(TransferError::Execution(
+                            seismic::ExecutionError::SubmissionFailed(msg),
+                        ))
+                    } else {
+                        Err(error)
+                    }
                 }
-                Err(error)
             }
         }
     }
@@ -1562,5 +1586,42 @@ mod tests {
         joined2.lease.release();
         assert!(transport.can_reuse_slot(slot_live));
         assert!(transport.try_release_hint_slot(slot_live));
+    }
+
+    #[test]
+    fn issue_decode_demand_with_quarantines_after_partial_prefix_refusal() {
+        let (_device, copies) = cpu_copies();
+        // Case 1: refusal before any prefix is issued stays `refused_before_issue()`.
+        let err_before = match copies.issue_decode_demand_with(4096, |issued_prefix| {
+            assert!(!*issued_prefix);
+            Err(seismic::TransferError::RefusedBeforeIssue(
+                seismic::ExecutionError::SubmissionFailed("no work issued".into()),
+            ))
+        }) {
+            Err(e) => e,
+            Ok(_) => panic!("must fail before issue"),
+        };
+        assert!(err_before.refused_before_issue());
+        assert_eq!(
+            copies.inner.plane.link_ledger(LINK_H2D).unwrap().total_in_flight_bytes(),
+            0
+        );
+
+        // Case 2: once `issued_prefix` is true, even a `RefusedBeforeIssue` from
+        // the trailing dispatch is promoted to `Execution` (`!refused_before_issue()`)
+        // and quarantined so caller never releases slots/holds while the prefix runs.
+        let err_after = match copies.issue_decode_demand_with(4096, |issued_prefix| {
+            *issued_prefix = true;
+            Err(seismic::TransferError::RefusedBeforeIssue(
+                seismic::ExecutionError::SubmissionFailed("tail refused after raw H2D".into()),
+            ))
+        }) {
+            Err(e) => e,
+            Ok(_) => panic!("must fail after partial prefix"),
+        };
+        assert!(
+            !err_after.refused_before_issue(),
+            "partial-prefix failure must never be reported as refused_before_issue"
+        );
     }
 }

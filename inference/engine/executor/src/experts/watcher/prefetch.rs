@@ -785,16 +785,14 @@ fn drive_fabric_horizon(
     drive_idle_fraction: f64,
 ) -> FabricHorizon {
     let idle_frac = drive_idle_fraction.clamp(0.0, 1.0);
-    // On a drive-bound pass, open the closed-loop measured idle drive
-    // window (`remaining_frac * non_drive_pass * (1 - drive_busy_fraction)`),
-    // floored by the live inter-park gap `inter_layer_idle` (plus any
-    // `DraftWindow`). When the drive is genuinely saturated (`drive_busy -> 1`),
-    // `drive_idle_fraction -> 0` and only `inter_layer_idle` / `draft_idle`
-    // remains. Otherwise (`!drive_binds()`), the full remaining non-drive
-    // pass window opens overlap headroom.
+    // On a drive-bound pass, or whenever live decode layers have `drive >= compute`
+    // with exposed per-layer drive demand stalls (`drive_exceeds_compute()`),
+    // open the closed-loop measured idle drive window floored by `inter_layer_idle`
+    // (plus any `DraftWindow`) instead of treating the full multi-layer
+    // `non_drive_pass_seconds()` as contention-free slack.
     let c_window = if layers == 0 {
         0.0
-    } else if price.drive_binds() {
+    } else if price.drive_binds() || price.drive_exceeds_compute() {
         let measured_idle = (remaining_layers.clamp(1, layers) as f64 / layers as f64)
             * price.non_drive_pass_seconds()
             * idle_frac;
@@ -1091,72 +1089,148 @@ impl Prefetch {
             None => {
                 let landing = core.landing_with_leads(grant, staged, ticket.tensor_leads());
                 let tensor_count = landing.tensors.len();
-                let (landings, urgent) = (landings.clone(), urgency.clone());
-                let completed = serving.clone();
-                let answer_ok = answer.clone();
-                let landings_ok = landings.clone();
-                let pipelined = PipelinedLanding::new(
-                    landing.grant,
-                    tensor_count,
-                    urgent,
-                    serving.landings.clone(),
-                    end,
-                    move || {
-                        answer_ok.publish(Some(tier));
-                        landings_ok.ended(&completed);
-                    },
-                );
-                let tensors: Arc<Mutex<Vec<Option<crate::experts::landing::LandingTensor>>>> =
-                    Arc::new(Mutex::new(landing.tensors.into_iter().map(Some).collect()));
-                let (serving_t, rem_t, finished_t) = (serving.clone(), rem.clone(), finished.clone());
-                let pipelined_t = pipelined.clone();
-                join.claimed_per_tensor(move |tensor_idx, outcome| {
-                    unpanicked(&outcome);
-                    if let Some(&tb) = tensor_bytes.get(tensor_idx) {
-                        subtract_remaining_bytes(&rem_t, tb);
-                    }
-                    let tensor = tensors
-                        .lock()
-                        .expect("pipelined landing tensors")
-                        .get_mut(tensor_idx)
-                        .and_then(Option::take);
-                    let Some(tensor) = tensor else {
-                        return;
-                    };
-                    if matches!(outcome, Outcome::Read) {
-                        // SAFETY: `tensor_idx`'s NVMe read has ended, its
-                        // staging record is not reused until `PipelinedLanding`
-                        // sets `ended`, and its tier record is ready.
-                        unsafe { pipelined_t.submit_tensor(tensor, &serving_t.compute) };
-                    } else {
-                        pipelined_t.fail_tensor();
-                    }
-                    if serving_t.telemetry.engagement().active_demand_reads() <= 1 {
-                        finished_t.store(true, Ordering::Release);
-                        serving_t.events().notify();
-                    }
-                });
-                join.claimed(move |outcome, failed| {
-                    let completed_bytes = if failed.is_empty() && matches!(outcome, Outcome::Read) {
-                        bytes
-                    } else {
-                        bytes.saturating_sub(rem.load(Ordering::Acquire))
-                    };
-                    rem.store(0, Ordering::Release);
-                    done.store(true, Ordering::Release);
-                    finished.store(true, Ordering::Release);
-                    serving.telemetry.engagement().demand_read_finished(completed_bytes);
-                    if failed.is_empty() {
-                        serving.landings.read(naming.named.elapsed());
-                        landings.read(&serving);
-                    } else {
-                        if let Outcome::Failed(reason) = &outcome {
-                            serving.steps.fail_request_rows(naming.sequence, naming.layer, &rows, reason.clone());
+                let group = core.layers[naming.layer].group;
+                let gpu_repack = serving.transport.has_gpu_repack(naming.layer, group);
+                if gpu_repack {
+                    // Direct raw-GGUF H2D + GPU `repack_weight` + full-duplex
+                    // D2H HostTier warming path: publish raw pinned-staging
+                    // regions to Phase B immediately upon NVMe read completion
+                    // (`0.0 ms` CPU conversion wait, zero CPU core contention).
+                    // `RawH2dHold::direct` retains a lazy `Urgency::waited()`
+                    // CPU fallback ONLY if a rare VRAM `Overflow` occurs.
+                    let raw_regions: Vec<crate::experts::landing::RawRegionSource> = landing
+                        .tensors
+                        .iter()
+                        .map(|t| crate::experts::landing::RawRegionSource {
+                            tensor: t.staging.hold(t.staged).tensor(),
+                            lead: t.lead as u64,
+                            bytes: t.bytes,
+                        })
+                        .collect();
+                    let landings_fb = landings.clone();
+                    let completed_fb = serving.clone();
+                    let raw_hold = crate::experts::landing::RawH2dHold::direct(
+                        landing.grant,
+                        landing.tensors,
+                        serving.landings.clone(),
+                        serving.compute.clone(),
+                        end.clone(),
+                        move || {
+                            landings_fb.ended(&completed_fb);
+                        },
+                    );
+                    let (serving_t, rem_t, finished_t) = (serving.clone(), rem.clone(), finished.clone());
+                    join.claimed_per_tensor(move |tensor_idx, outcome| {
+                        unpanicked(&outcome);
+                        if let Some(&tb) = tensor_bytes.get(tensor_idx) {
+                            subtract_remaining_bytes(&rem_t, tb);
                         }
-                        answer.publish(None);
-                    }
-                    serving.events().notify();
-                });
+                        if serving_t.telemetry.engagement().active_demand_reads() <= 1 {
+                            finished_t.store(true, Ordering::Release);
+                            serving_t.events().notify();
+                        }
+                    });
+                    let end_raw = end.clone();
+                    let landings_raw = landings.clone();
+                    let urgency_raw = urgency.clone();
+                    join.claimed(move |outcome, failed| {
+                        let completed_bytes = if failed.is_empty() && matches!(outcome, Outcome::Read) {
+                            bytes
+                        } else {
+                            bytes.saturating_sub(rem.load(Ordering::Acquire))
+                        };
+                        rem.store(0, Ordering::Release);
+                        done.store(true, Ordering::Release);
+                        finished.store(true, Ordering::Release);
+                        serving.telemetry.engagement().demand_read_finished(completed_bytes);
+                        if failed.is_empty() {
+                            serving.landings.read(naming.named.elapsed());
+                            landings_raw.read(&serving);
+                            let raw_entry = crate::experts::landing::RawFileEntry {
+                                tier_record: tier as usize,
+                                regions: raw_regions,
+                                hold: Some(raw_hold),
+                                urgency: urgency_raw,
+                                ended: end_raw,
+                            };
+                            answer.publish_raw(tier, raw_entry);
+                        } else {
+                            drop(raw_hold);
+                            if let Outcome::Failed(reason) = &outcome {
+                                serving.steps.fail_request_rows(naming.sequence, naming.layer, &rows, reason.clone());
+                            }
+                            answer.publish(None);
+                        }
+                        serving.events().notify();
+                    });
+                } else {
+                    let (landings, urgent) = (landings.clone(), urgency.clone());
+                    let completed = serving.clone();
+                    let answer_ok = answer.clone();
+                    let landings_ok = landings.clone();
+                    let pipelined = PipelinedLanding::new(
+                        landing.grant,
+                        tensor_count,
+                        urgent,
+                        serving.landings.clone(),
+                        end,
+                        move || {
+                            answer_ok.publish(Some(tier));
+                            landings_ok.ended(&completed);
+                        },
+                    );
+                    let tensors: Arc<Mutex<Vec<Option<crate::experts::landing::LandingTensor>>>> =
+                        Arc::new(Mutex::new(landing.tensors.into_iter().map(Some).collect()));
+                    let (serving_t, rem_t, finished_t) = (serving.clone(), rem.clone(), finished.clone());
+                    let pipelined_t = pipelined.clone();
+                    join.claimed_per_tensor(move |tensor_idx, outcome| {
+                        unpanicked(&outcome);
+                        if let Some(&tb) = tensor_bytes.get(tensor_idx) {
+                            subtract_remaining_bytes(&rem_t, tb);
+                        }
+                        let tensor = tensors
+                            .lock()
+                            .expect("pipelined landing tensors")
+                            .get_mut(tensor_idx)
+                            .and_then(Option::take);
+                        let Some(tensor) = tensor else {
+                            return;
+                        };
+                        if matches!(outcome, Outcome::Read) {
+                            // SAFETY: `tensor_idx`'s NVMe read has ended, its
+                            // staging record is not reused until `PipelinedLanding`
+                            // sets `ended`, and its tier record is ready.
+                            unsafe { pipelined_t.submit_tensor(tensor, &serving_t.compute) };
+                        } else {
+                            pipelined_t.fail_tensor();
+                        }
+                        if serving_t.telemetry.engagement().active_demand_reads() <= 1 {
+                            finished_t.store(true, Ordering::Release);
+                            serving_t.events().notify();
+                        }
+                    });
+                    join.claimed(move |outcome, failed| {
+                        let completed_bytes = if failed.is_empty() && matches!(outcome, Outcome::Read) {
+                            bytes
+                        } else {
+                            bytes.saturating_sub(rem.load(Ordering::Acquire))
+                        };
+                        rem.store(0, Ordering::Release);
+                        done.store(true, Ordering::Release);
+                        finished.store(true, Ordering::Release);
+                        serving.telemetry.engagement().demand_read_finished(completed_bytes);
+                        if failed.is_empty() {
+                            serving.landings.read(naming.named.elapsed());
+                            landings.read(&serving);
+                        } else {
+                            if let Outcome::Failed(reason) = &outcome {
+                                serving.steps.fail_request_rows(naming.sequence, naming.layer, &rows, reason.clone());
+                            }
+                            answer.publish(None);
+                        }
+                        serving.events().notify();
+                    });
+                }
             }
         }
         let need = Need::Due { ticket, read: naming.sequence, device };

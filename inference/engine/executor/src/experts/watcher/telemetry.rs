@@ -647,6 +647,13 @@ impl ReadPrice {
         self.admission.has_exposed_stall()
     }
 
+    /// Whether live decode layers have `drive >= compute` with exposed
+    /// per-layer drive demand stalls (`PathAdmission::drive_exceeds_compute`),
+    /// even when PCIe H2D `link` dominates whole-step pass time.
+    pub(super) fn drive_exceeds_compute(&self) -> bool {
+        self.admission.drive_exceeds_compute()
+    }
+
     /// Whether the shared `ContentionDomain::HostMemory` bus is a binding
     /// resource (`PathAdmission::host_memory_binds`).
     #[cfg(test)]

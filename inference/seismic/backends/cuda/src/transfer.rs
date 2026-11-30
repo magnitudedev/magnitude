@@ -298,6 +298,105 @@ impl TransferQueue {
         self.stream.synchronize().map_err(submission)
     }
 
+    /// Run `f` with a [`crate::direct::DirectBatch`] targeting this transfer
+    /// queue's underlying CUDA `Stream` while holding `self.state` (ensuring
+    /// FIFO ordering with all copies and stream word writes on this queue),
+    /// first waiting on `wait_events` via `cuStreamWaitEvent`, then emitting
+    /// batch completion signal `value` and optional completion [`Event`] on the
+    /// same stream so both `BatchFence` / `wait(value)` and downstream stream
+    /// waiters track every kernel launch in the batch. Refuses before issue if
+    /// the queue has already faulted.
+    pub fn with_direct_batch_signaled<R>(
+        &self,
+        value: u32,
+        wait_events: &[&Event],
+        record_event: bool,
+        f: impl FnOnce(&mut crate::direct::DirectBatch) -> Result<R, ExecutionError>,
+    ) -> Result<(R, Option<Arc<PooledEvent>>), CopyError> {
+        let event = if record_event {
+            Some(Arc::new(
+                self.device
+                    .event_pool()
+                    .acquire_stream_sync(self.device.context())
+                    .map_err(submission)
+                    .map_err(CopyError::RefusedBeforeIssue)?,
+            ))
+        } else {
+            None
+        };
+        let mut faulted_now = false;
+        let out = {
+            let mut state = self.state.lock().expect("transfer queue lock is never poisoned");
+            if let Some(reason) = state.fault.as_deref() {
+                return Err(CopyError::RefusedBeforeIssue(ExecutionError::SubmissionFailed(format!(
+                    "the transfer queue faulted: {reason}"
+                ))));
+            }
+            let wait_res = if wait_events.is_empty() {
+                Ok(())
+            } else {
+                let context = self.device.context();
+                context.enter().and_then(|_current| {
+                    for ev in wait_events {
+                        // SAFETY: both `self.stream` and `ev` belong to `context`
+                        // and `ev` was recorded before publishing.
+                        let status = unsafe { context.enqueue().stream_wait_event(self.stream.raw(), ev.raw()) };
+                        context.driver.check(status, "cuStreamWaitEvent (transfer kernel wait)")?;
+                    }
+                    Ok(())
+                })
+            };
+            if let Err(err) = wait_res {
+                let err = submission(err);
+                state.fault = Some(err.to_string());
+                self.faulted.store(true, Ordering::Release);
+                faulted_now = true;
+                Err(CopyError::PossiblyIssued(err))
+            } else {
+                let mut batch = crate::direct::DirectBatch::on_stream(&self.device, self.stream.clone());
+                let res = f(&mut batch);
+                match res {
+                    Ok(out) => {
+                        batch.disarm();
+                        let signaled = self
+                            .queue(&[], value)
+                            .and_then(|()| {
+                                if let Some(ev) = &event {
+                                    ev.record(&self.stream)?;
+                                }
+                                Ok(())
+                            })
+                            .and_then(|()| self.stream.flush_submission())
+                            .map_err(submission);
+                        match signaled {
+                            Ok(()) => {
+                                state.queued = value;
+                                Ok((out, event))
+                            }
+                            Err(err) => {
+                                state.fault = Some(err.to_string());
+                                self.faulted.store(true, Ordering::Release);
+                                faulted_now = true;
+                                Err(CopyError::PossiblyIssued(err))
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = batch.abandon();
+                        state.fault = Some(err.to_string());
+                        self.faulted.store(true, Ordering::Release);
+                        faulted_now = true;
+                        Err(CopyError::PossiblyIssued(err))
+                    }
+                }
+            }
+        };
+        if faulted_now {
+            self.done.wake();
+        }
+        out
+    }
+
     /// Write `value` to mapped/device 32-bit word `device_address` on this
     /// transfer stream in FIFO order behind all previously queued copies
     /// (`cuStreamWriteValue32` + flush). Used to open a `TimelineHost<Gate>`

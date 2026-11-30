@@ -1174,6 +1174,27 @@ impl DirectBatch {
         })
     }
 
+    /// An unobserved batch targeting an explicit caller-owned CUDA `stream`
+    /// (e.g. a [`crate::transfer::TransferQueue`]'s stream) whose completion is
+    /// tracked by the caller's own stream fence/signal.
+    pub(crate) fn on_stream(device: &Device, stream: Arc<driver::Stream>) -> Self {
+        Self {
+            fence: BatchFence::idle(),
+            device: device.clone(),
+            stream,
+            start: None,
+            started: true,
+            marks: None,
+        }
+    }
+
+    /// Disarm the drop fence once all launches have been enqueued onto a
+    /// caller-owned stream whose lifetime and completion fence are managed
+    /// externally (e.g. `TransferQueue`).
+    pub fn disarm(self) {
+        self.fence.disarm();
+    }
+
     /// Record `self.start` on `self.stream` immediately before the batch's
     /// first work-issuing call, so upstream `follow` / `follow_event` waits
     /// precede `start` and are not billed into `device_seconds()`.

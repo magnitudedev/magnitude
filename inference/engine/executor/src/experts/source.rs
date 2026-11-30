@@ -39,6 +39,12 @@ impl HeldRecord {
         self.0.base
     }
 
+    /// Clone the underlying pinned host-shared [`Tensor`] backing this record
+    /// so a GPU transfer queue can DMA raw stored bytes directly from it.
+    pub fn tensor(&self) -> Tensor {
+        self.0.tensor.clone()
+    }
+
     /// `bytes` starting at byte `offset` of this record, to read (used when
     /// `AlignedRange` landed the payload at a non-zero `lead` byte offset).
     ///

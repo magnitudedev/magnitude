@@ -633,6 +633,105 @@ impl TransferInner {
         self.copy_inner(items, wait_fences, true)
     }
 
+    /// Wait for any pending slab-adoption copies (`Slots::adopt`) populating
+    /// `tensors` before an unordered transfer queue reads or writes them.
+    pub(crate) fn wait_adopted_tensors<'a>(
+        tensors: impl IntoIterator<Item = &'a Arc<TensorInner>>,
+    ) -> Result<(), TransferError> {
+        for tensor in tensors {
+            tensor
+                .wait_adopted()
+                .map_err(TransferError::RefusedBeforeIssue)?;
+        }
+        Ok(())
+    }
+
+    /// Enqueue a CUDA kernel batch on this transfer queue's stream with full
+    /// same-device validation, producer-before-transfer `wait_fences`,
+    /// host-access permit exclusion, FIFO serialization under `self.issuing`,
+    /// stream completion signaling + [`TransferSync`] event return,
+    /// pre-issue vs possibly-issued [`TransferError`] disposition, and
+    /// `BatchFence` hazard tracking on every accessed input/output allocation
+    /// (matching [`Self::copy_inner`]).
+    pub(crate) fn enqueue_cuda_kernel_batch(
+        &self,
+        kernel_device_id: u64,
+        wait_fences: &[&TransferSync],
+        access: &[(Arc<crate::driver::Allocation>, bool)],
+        f: impl FnOnce(
+            &seismic_cuda::transfer::TransferQueue,
+            u32,
+            &[&seismic_cuda::Event],
+            bool,
+        ) -> Result<Option<Arc<seismic_cuda::PooledEvent>>, seismic_cuda::transfer::CopyError>,
+    ) -> Result<(u64, TransferSync), TransferError> {
+        seismic_memory::assert_blocking_allocation_allowed("TransferInner::enqueue_cuda_kernel_batch");
+        if self.device.device_id() != kernel_device_id {
+            return Err(TransferError::RefusedBeforeIssue(ExecutionError::SubmissionFailed(format!(
+                "enqueue_many_into_transfer device mismatch: transfer device {} != kernel device {}",
+                self.device.device_id(),
+                kernel_device_id
+            ))));
+        }
+        for fence in wait_fences {
+            fence
+                .validate_for_device(&self.device)
+                .map_err(TransferError::RefusedBeforeIssue)?;
+        }
+        let wait_events: Vec<&seismic_cuda::Event> = wait_fences
+            .iter()
+            .map(|fence| {
+                fence.cuda_event().ok_or_else(|| {
+                    TransferError::RefusedBeforeIssue(ExecutionError::SubmissionFailed(format!(
+                        "enqueue_many_into_transfer wait fence {:?} carries no CUDA event",
+                        fence.id()
+                    )))
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let permits = access
+            .iter()
+            .map(|(allocation, write)| allocation.acquire_for_device(*write))
+            .collect::<Vec<_>>();
+        let _issuing = self.issuing.lock().expect("transfer queue lock is never poisoned");
+        let TransferKind::Cuda(queue) = &self.queue.kind else {
+            drop(permits);
+            return Err(TransferError::RefusedBeforeIssue(ExecutionError::SubmissionFailed(
+                "enqueue_many_into_transfer requires a CUDA transfer queue".into(),
+            )));
+        };
+        let value = self.next.load(Ordering::Relaxed);
+        let outcome = f(queue, value as u32, &wait_events, true);
+        let cuda_event = match self.handle_cuda_copy_outcome(outcome, value, access) {
+            Ok(event) => event,
+            Err(err) => {
+                drop(permits);
+                return Err(err);
+            }
+        };
+        self.next.store(value + 1, Ordering::Relaxed);
+        let fence: Arc<dyn DeviceCompletion> = Arc::new(BatchFence {
+            queue: self.queue.clone(),
+            value,
+        });
+        for (allocation, write) in access {
+            allocation.record_device_use(DeviceQueue::Transfer(self.queue_id), fence.clone(), *write);
+        }
+        drop(permits);
+        let sync = TransferSync {
+            id: TransferSyncId {
+                device_id: self.device.device_id(),
+                producer_queue_id: self.producer_queue_id,
+                value,
+            },
+            handle: TransferSyncHandle::Cuda {
+                event: cuda_event,
+                queue: Some(Arc::clone(&self.queue)),
+            },
+        };
+        Ok((value, sync))
+    }
+
     /// Raise `gate` to `value` once all previously queued copies on this
     /// transfer queue have landed. On non-Windows CUDA this emits
     /// `cuStreamWriteValue32` directly on the copy stream (zero host wait on

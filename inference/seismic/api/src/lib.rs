@@ -5422,6 +5422,35 @@ impl<E: Entry> NativeKernel<E> {
             seismic_runtime::api::kernel::call_native_into(&self.inner, charges.inner(), encoded, encoded_outputs)?;
         Ok(E::decode(decoded))
     }
+
+    /// Enqueue multiple zero-scratch, tensor-output invocations of this native
+    /// kernel onto `transfer`'s CUDA stream inside one signaled `DirectBatch`,
+    /// waiting on any pending slab-adoption copies (`AdoptFence`) for all
+    /// inputs and supplied outputs, ordering after `wait_fences`, validating
+    /// same-device ownership, fence-tracking every input and output allocation
+    /// on the transfer queue, preserving pre-issue vs possibly-issued
+    /// [`TransferError`] disposition, and returning `(value, TransferSync)`
+    /// for downstream consumers (or `None` when `items` is empty).
+    pub fn enqueue_many_into_transfer<'a>(
+        &self,
+        transfer: &Transfer,
+        wait_fences: &[&TransferSync],
+        items: impl IntoIterator<Item = (E::Args<'a>, E::OutputArgs<'a>)>,
+    ) -> Result<Option<(u64, TransferSync)>, TransferError> {
+        let encoded: Vec<_> = items
+            .into_iter()
+            .map(|(args, outputs)| (E::encode(args), E::encode_outputs(outputs)))
+            .collect();
+        let inner_fences: Vec<&seismic_runtime::native::transfer::TransferSync> =
+            wait_fences.iter().map(|fence| &fence.inner).collect();
+        let out = seismic_runtime::api::kernel::enqueue_native_many_into_transfer(
+            &self.inner,
+            &transfer.inner,
+            &inner_fences,
+            encoded,
+        )?;
+        Ok(out.map(|(value, inner)| (value, TransferSync { inner })))
+    }
 }
 
 impl<E: Entry> Clone for NativeKernel<E> {

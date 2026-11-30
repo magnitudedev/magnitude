@@ -1155,16 +1155,27 @@ impl PathQueueSnapshot {
 /// prefetch hit rate never collapses to `break_even == 1.0`), then to the
 /// unpipelined path transfer time `λ + b / P_peak`.
 impl PathAdmission {
+    /// Whether `PathKind::Drive` exceeds GPU compute (`drive >= compute`) with
+    /// live exposed per-layer demand stalls (`demand_stall > 0`), even when
+    /// another transport (e.g. PCIe H2D `link` on discrete CUDA) is even larger
+    /// than `drive` so `self.binds()` is false.
+    pub fn drive_exceeds_compute(&self) -> bool {
+        self.path == PathKind::Drive
+            && self.terms.drive > 0.0
+            && self.terms.drive >= self.terms.compute
+            && self.demand_stall.is_some_and(|s| s > 0.0)
+    }
+
     /// Unhidden critical-path service in seconds incurred by issuing a
     /// speculative transfer of `bytes` given `free_slack`:
-    /// - `0.0` when `!self.binds()` (another resource dominates the pass).
+    /// - `0.0` when `!self.binds() && !self.drive_exceeds_compute()`.
     /// - Otherwise `w_path.max(w_mem)` where `w_path = (t_bw - min(t_bw, free_slack))`
     ///   is the unhidden wire transfer on this path and `w_mem` is the
     ///   unavoidable shared `HostMemory` bus service when `PathKind::Drive`
     ///   shares a binding `ContentionDomain::HostMemory`.
     pub fn unhidden_service_seconds(&self, bytes: Bytes, free_slack: Seconds) -> Seconds {
         let free_slack = Seconds::non_negative(free_slack.0);
-        if !self.binds() {
+        if !self.binds() && !self.drive_exceeds_compute() {
             return Seconds::ZERO;
         }
         let t_bw = self.transfer_seconds(bytes.0);
@@ -1192,7 +1203,8 @@ impl PathAdmission {
     /// compared against waiting for demand, given `free_slack` seconds of
     /// remaining idle path time:
     ///
-    ///   `saving = p * s_demand - w_net`
+    ///   `saving = p * s_demand - w_net`  (when `self.binds()`)
+    ///   `saving = p * (s_demand + w_net) - w_net`  (when `!self.binds() && self.drive_exceeds_compute()`)
     ///
     /// where `w_net = self.unhidden_service_seconds(bytes, free_slack)` is the
     /// unhidden critical-path service consumed on the binding resource whether
@@ -1208,7 +1220,11 @@ impl PathAdmission {
             .effective_stall(bytes.0)
             .filter(|s| s.is_finite() && *s > 0.0)
             .unwrap_or(0.0);
-        Seconds::new(p * s_demand - w_net)
+        if !self.binds() && self.drive_exceeds_compute() {
+            Seconds::new(p * (s_demand + w_net) - w_net)
+        } else {
+            Seconds::new(p * s_demand - w_net)
+        }
     }
 
     /// Single-owner signed expected critical-path saving normalized into
@@ -1248,8 +1264,14 @@ impl PathAdmission {
             return Some(0.0);
         }
         match self.effective_stall(bytes.0) {
-            Some(s_demand) if s_demand.is_finite() && s_demand > 0.0 && w_net <= s_demand => {
-                Some(w_net / s_demand)
+            Some(s_demand) if s_demand.is_finite() && s_demand > 0.0 => {
+                if !self.binds() && self.drive_exceeds_compute() {
+                    Some(w_net / (s_demand + w_net))
+                } else if w_net <= s_demand {
+                    Some(w_net / s_demand)
+                } else {
+                    None
+                }
             }
             _ => None,
         }
@@ -2512,5 +2534,38 @@ mod tests {
             ..reg
         };
         assert!((measured_reg.front_waste_per_row(1) - 0.012).abs() < 1e-12);
+    }
+
+    #[test]
+    fn break_even_prices_exposed_drive_demand_stall_even_when_link_dominates_step() {
+        let line = ReadLine::new(0.0, 1.0 / 10.0e9).unwrap(); // 10 GB/s -> 10 MB = 1.0 ms
+        let bytes = 10_000_000u64;
+        // PCIe link (0.200 s) dominates whole-step drive time (0.090 s), so
+        // `!admission.binds()`, yet live per-layer demand_stall is 2.0 ms.
+        let admission = PathAdmission::drive(
+            Terms {
+                compute: 0.030,
+                drive: 0.090,
+                link: 0.200,
+                cpu: 0.0,
+                memory: 0.0,
+            },
+            Some(line),
+            Some(0.002),
+            Some(0.002),
+        );
+        assert!(!admission.binds(), "link dominates whole-step time");
+        // With zero idle window (active decode layer), break-even must be
+        // w_net / (s_demand + w_net) = 0.001 / (0.002 + 0.001) = 1/3, not 0.0.
+        let be_active = admission.break_even(Bytes(bytes), Seconds::ZERO).expect("profitable");
+        let expected = 0.001 / (0.002 + 0.001);
+        assert!(
+            (be_active - expected).abs() < 1e-9,
+            "active decode layer must price exposed drive stall: got {be_active}, expected {expected}"
+        );
+        assert!(!admission.admits(0.10, Bytes(bytes), Seconds::ZERO), "low-p hint must be rejected during active layer");
+        assert!(admission.admits(0.50, Bytes(bytes), Seconds::ZERO), "high-p hint must be admitted");
+        // Inside a DraftWindow whose idle slack covers t_bw (1.0 ms), break-even drops to 0.0.
+        assert_eq!(admission.break_even(Bytes(bytes), Seconds(0.002)), Some(0.0));
     }
 }

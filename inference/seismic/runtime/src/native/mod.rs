@@ -2963,6 +2963,64 @@ impl NativePrepared {
         self.call_with(charges, args, Some(outputs), Parking::Unanswered, || {})
     }
 
+    /// Enqueue multiple zero-scratch, tensor-output invocations of this native
+    /// kernel onto `transfer`'s CUDA stream inside one signaled `DirectBatch`,
+    /// waiting on any pending slab-adoption copies (`AdoptFence`) for all
+    /// inputs and supplied outputs, ordering after `wait_fences`, validating
+    /// same-device ownership, recording `BatchFence` hazards on every input
+    /// and output allocation, preserving pre-issue vs possibly-issued
+    /// [`transfer::TransferError`] disposition, and returning
+    /// `(value, TransferSync)` for downstream stream or host consumers (or
+    /// `None` when `items` is empty).
+    pub(crate) fn enqueue_many_into_transfer(
+        self: &Arc<Self>,
+        transfer: &transfer::TransferInner,
+        wait_fences: &[&transfer::TransferSync],
+        items: Vec<(EncodedArgs, EncodedOutputs)>,
+    ) -> Result<Option<(u64, transfer::TransferSync)>, transfer::TransferError> {
+        if items.is_empty() {
+            return Ok(None);
+        }
+        if self.scalars.is_some() {
+            return Err(transfer::TransferError::RefusedBeforeIssue(
+                ExecutionError::SubmissionFailed(
+                    "enqueue_many_into_transfer does not support scalar-result kernels".into(),
+                ),
+            ));
+        }
+        for (args, outputs) in &items {
+            transfer::TransferInner::wait_adopted_tensors(
+                args.tensors().flatten().chain(outputs.tensors().iter()),
+            )?;
+        }
+        let mut calls = Vec::with_capacity(items.len());
+        for (args, outputs) in items {
+            calls.push(
+                self.prepare_call_inner(None, args, Some(outputs), Parking::Unanswered)
+                    .map_err(|err| {
+                        transfer::TransferError::RefusedBeforeIssue(
+                            ExecutionError::SubmissionFailed(err.to_string()),
+                        )
+                    })?,
+            );
+        }
+        let access = merge_access(calls.iter().flat_map(|call| call.access.iter().cloned()));
+        let list = StandaloneCalls {
+            kernel: self,
+            calls: &calls,
+        };
+        transfer
+            .enqueue_cuda_kernel_batch(
+                self.public_device.device_id(),
+                wait_fences,
+                &access,
+                |queue, value, wait_events, record_event| {
+                    cuda::launch_on_transfer(queue, value, wait_events, record_event, &list)
+                },
+            )
+            .map(Some)
+    }
+
     pub(crate) fn call_with_commit(
         self: &Arc<Self>,
         charges: &crate::memory::Charges,
@@ -2991,7 +3049,19 @@ impl NativePrepared {
         outputs: Option<EncodedOutputs>,
         parking: Parking,
     ) -> Result<NativeBoundCall, CallError> {
-        arena.charges.of_device(&self.public_device);
+        self.prepare_call_inner(Some(arena), args, outputs, parking)
+    }
+
+    fn prepare_call_inner(
+        &self,
+        mut arena: Option<&mut ScratchArena>,
+        args: EncodedArgs,
+        outputs: Option<EncodedOutputs>,
+        parking: Parking,
+    ) -> Result<NativeBoundCall, CallError> {
+        if let Some(arena) = arena.as_deref() {
+            arena.charges.of_device(&self.public_device);
+        }
         validate_standalone_parking(self.schema(), self.public_device.info().backend(), parking)?;
         for (parameter, tensor) in self.schema().parameters().iter().zip(args.tensors()) {
             if let (ParameterKind::Tensor { access, .. }, Some(tensor)) = (&parameter.kind, tensor)
@@ -3033,10 +3103,17 @@ impl NativePrepared {
                     )?;
                     tensor
                 }
-                None => Arc::new(
-                    TensorInner::zeros(&arena.charges, spec.representation, &spec.extents)
-                        .map_err(tensor_error)?,
-                ),
+                None => {
+                    let arena = arena.as_deref().ok_or_else(|| {
+                        CallError::Execution(ExecutionError::SubmissionFailed(
+                            "zero-scratch enqueue requires caller-supplied output tensors".into(),
+                        ))
+                    })?;
+                    Arc::new(
+                        TensorInner::zeros(&arena.charges, spec.representation, &spec.extents)
+                            .map_err(tensor_error)?,
+                    )
+                }
             };
             results.push(tensor);
         }
@@ -3072,7 +3149,17 @@ impl NativePrepared {
             });
         }
         let (scratch, regions) = place_scratch(&shape.scratch);
-        let (sync, body) = arena.holding(regions)?;
+        let (sync, body) = match arena.as_deref_mut() {
+            Some(arena) => arena.holding(regions)?,
+            None => {
+                if regions.sync > 0 || regions.body > 0 {
+                    return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                        "enqueue_into_transfer requires a zero-scratch kernel".into(),
+                    )));
+                }
+                (None, None)
+            }
+        };
 
         let mut buffers = Vec::new();
         let mut slabs = Vec::new();
@@ -3108,7 +3195,18 @@ impl NativePrepared {
             if record_ports[buffer] {
                 // A table the view's storage does not hold yet is formed
                 // through the call's charges, as its scratch is.
-                let bound = tensor.forming_records(&arena.charges).map_err(tensor_error)?;
+                let bound = match arena.as_deref() {
+                    Some(arena) => tensor.forming_records(&arena.charges).map_err(tensor_error)?,
+                    None => tensor
+                        .forming_records_without_charges()
+                        .map_err(tensor_error)?
+                        .ok_or_else(|| {
+                            CallError::Execution(ExecutionError::SubmissionFailed(format!(
+                                "zero-scratch enqueue cannot form record table for parameter `{}`",
+                                name(),
+                            )))
+                        })?,
+                };
                 buffers.push((
                     bound.table.clone(),
                     bound.table_offset,
