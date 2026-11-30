@@ -3878,6 +3878,159 @@ fn native_grouped_prefill_matches_reference() {
 /// NVFP4 experts in the grouped (prefill) expert GEMMs, and with per-expert
 /// global scales on the gate and up weights in the decode expand and the
 /// grouped GEMMs.
+/// Metal 3 (`!SEISMIC_HAS_TENSOR_OPS`) admits `(TILE_M = 128, TILE_N = 64)`
+/// whenever `TALL = 0, DOWN_TALL = 0` (e.g. all-NVFP4 `nvfp4g16a4@rows32`
+/// routed experts on Qwen3.8-Flash-Next NVFP4). Both `routed_experts` and
+/// `routed_experts_up` must compile without hitting `gemm_row_run`'s
+/// `threads == TN * 2u` static_assert and match `TILE_M = 32` across both
+/// low-occupancy (`live <= 8`) and 4-block coalesced (`span = 4`, 128-row)
+/// tiles.
+#[test]
+fn metal_routed_experts_tile_m_128_nvfp4_matches_tile_m_32() {
+    let Some(device) = seismic_native_tests::devices(&[seismic::BackendName::Metal]).into_iter().next() else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let (h, e, k, f, tile) = (256usize, 4usize, 2usize, 128usize, 32usize);
+    let (gate, _) = packed_weight(&device, "nvfp4g16a4", &[e as u64, f as u64, h as u64], 801);
+    let (up, _) = packed_weight(&device, "nvfp4g16a4", &[e as u64, f as u64, h as u64], 802);
+    let (down, _) = packed_weight(&device, "nvfp4g16a4", &[e as u64, h as u64, f as u64], 803);
+    let no_scale = f32_tensor(&device, &[0], &[]);
+    let map = absent_map(&device);
+    let step = absent_step(&device);
+
+    let experts = grouped_projection(
+        routed_experts::native_entry_with(routed_experts::Elements {
+            A: seismic::Element::bf16(),
+            EGW: gate.element(),
+            EUW: up.element(),
+            EDW: down.element(),
+        }),
+        vec![("H", h as u64), ("F", f as u64), ("T", tile as u64), ("GS", 0), ("US", 0), ("LB", 0)],
+        0,
+    );
+    let experts_up = grouped_projection(
+        routed_experts_up::native_entry_with(routed_experts_up::Elements {
+            A: seismic::Element::bf16(),
+            EUW: up.element(),
+            EDW: down.element(),
+        }),
+        vec![("H", h as u64), ("F", f as u64), ("T", tile as u64), ("US", 0)],
+        0,
+    );
+
+    let tall_off = GroupedForm {
+        params: vec![("TALL", 0), ("DOWN_TALL", 0)],
+        quantized: false,
+    };
+    let m32 = [("TILE_M", 32), ("TILE_N", 64)];
+    let m128 = [("TILE_M", 128), ("TILE_N", 64)];
+    assert!(experts.admits(&device, Grouped { mapping: &m128, form: &tall_off }), "routed_experts admits (128, 64) for all-NVFP4");
+    assert!(experts_up.admits(&device, Grouped { mapping: &m128, form: &tall_off }), "routed_experts_up admits (128, 64) for all-NVFP4");
+
+    let k_exp_32 = experts.kernel(&device, Grouped { mapping: &m32, form: &tall_off });
+    let k_exp_128 = experts.kernel(&device, Grouped { mapping: &m128, form: &tall_off });
+    let k_up_32 = experts_up.kernel(&device, Grouped { mapping: &m32, form: &tall_off });
+    let k_up_128 = experts_up.kernel(&device, Grouped { mapping: &m128, form: &tall_off });
+
+    for rows in [4usize, 128usize] {
+        let normalized_vals: Vec<f32> = (0..rows * h)
+            .map(|i| (((i.wrapping_mul(37).wrapping_add(rows * 13)) % 101) as f32) * 0.01 - 0.5)
+            .collect();
+        // Route every token to experts 0 and 1 so 128 rows pack 4 consecutive
+        // 32-row blocks per expert (exercising span = 4 coalescing).
+        let routes: Vec<i32> = (0..rows).flat_map(|_| [0i32, 1i32]).collect();
+        let blocks = group_blocks((rows * k) as u64, e as u64, tile as u64);
+        let fill = |shape: &[u64]| i32_tensor(&device, shape, &vec![-9; shape.iter().product::<u64>() as usize]);
+        let (mut counts, mut order, mut inverse, mut table, mut used) = (
+            fill(&[e as u64]),
+            fill(&[blocks, tile as u64]),
+            fill(&[rows as u64, k as u64]),
+            fill(&[blocks]),
+            fill(&[1]),
+        );
+        let grouped = i32_tensor(&device, &[1], &[rows as i32]);
+        routed_group::native_for_device(&device, &default_group_specialization(&device, e as u64, k as u64))
+            .unwrap()
+            .call(&charges, routed_group::Args {
+                first: &first_row(&device),
+                rows: &grouped,
+                routes: &i32_tensor(&device, &[rows as u64, k as u64], &routes),
+                counts: &mut counts,
+                order: &mut order,
+                inverse: &mut inverse,
+                blocks: &mut table,
+                used: &mut used,
+            })
+            .unwrap();
+        let normalized = bf16_tensor(&device, &[rows as u64, h as u64], &normalized_vals);
+        let positions = read_i32(&inverse);
+        let extract = |raw: &[f32]| -> Vec<f32> {
+            positions
+                .iter()
+                .flat_map(|&pos| {
+                    let p = pos as usize;
+                    raw[p * h..(p + 1) * h].iter().copied()
+                })
+                .collect()
+        };
+
+        let run_exp = |kernel: &seismic::NativeKernel<routed_experts::Entry>| {
+            extract(&read_bf16(
+                &kernel
+                    .call(&charges, routed_experts::Args {
+                        first: &first_row(&device),
+                        rows: &grouped,
+                        normalized: &normalized,
+                        order: &order,
+                        blocks: &table,
+                        used: &used,
+                        expert_gate: &gate,
+                        expert_up: &up,
+                        expert_down: &down,
+                        map: &map,
+                        step: &step,
+                        records_gate: &gate,
+                        records_up: &up,
+                        records_down: &down,
+                        gate_scale: &no_scale,
+                        up_scale: &no_scale,
+                        activation: 0,
+                        glu_limit: &no_limit(&device),
+                    })
+                    .unwrap()
+                    .value,
+            ))
+        };
+        let run_up = |kernel: &seismic::NativeKernel<routed_experts_up::Entry>| {
+            extract(&read_bf16(
+                &kernel
+                    .call(&charges, routed_experts_up::Args {
+                        first: &first_row(&device),
+                        rows: &grouped,
+                        normalized: &normalized,
+                        order: &order,
+                        blocks: &table,
+                        used: &used,
+                        expert_up: &up,
+                        expert_down: &down,
+                        map: &map,
+                        step: &step,
+                        records_up: &up,
+                        records_down: &down,
+                        up_scale: &no_scale,
+                        activation: 2,
+                    })
+                    .unwrap()
+                    .value,
+            ))
+        };
+
+        assert_eq!(run_exp(&k_exp_128), run_exp(&k_exp_32), "routed_experts NVFP4 TILE_M=128 vs 32 at rows={rows}");
+        assert_eq!(run_up(&k_up_128), run_up(&k_up_32), "routed_experts_up NVFP4 TILE_M=128 vs 32 at rows={rows}");
+    }
+}
+
 #[test]
 fn native_routed_experts_match_reference_with_nvfp4_experts() {
     for device in seismic_native_tests::every_device() {

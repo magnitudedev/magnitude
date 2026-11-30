@@ -472,7 +472,7 @@ fn gated_delta_project_convolved[M, B, S, H, PT, NM, NK, NV, W, C, T](hidden: &t
     previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
     window: &slab mut tensor[S, C - 1 + T, (2 * NK + NV) * W] A, epsilon: f32, slab_banks: u32)
     -> (tensor[M, (2 * NK + NV) * W + NV * W + 2 * NV] A, tensor[M, (2 * NK + NV) * W] f32)
-    where M <= 16 and T >= 0 and NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)):
+    where M <= 16 and T >= 0 and NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and operands(QW) == operands(GW) and operands(QW) == operands(AW) and operands(QW) == operands(BW):
     # Decode classes: no packed form, so no packing bounds.
     let qkv_bound = tensor[0] f32
     let gate_bound = tensor[0] f32
