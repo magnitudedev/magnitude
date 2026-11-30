@@ -2515,7 +2515,7 @@ impl Instance<'_> {
                     Some(weight) if weight.planes => {
                         return Err(error(
                             self.span(expr.span),
-                            "a plane set has no element: its `W` is read only by `form`, `operands`, `axis`, `row_bytes`, `dense_bytes` or `bound`",
+                            "a plane set has no element: its `W` is read only by `form`, `operands`, `axis`, `row_bytes`, `dense_bytes`, `dense_kind` or `bound`",
                         ));
                     }
                     Some(weight) => ExprKind::Name(Ident {
@@ -2549,7 +2549,7 @@ impl Instance<'_> {
                     "each" | "any" | "agree" | "sum" | "most" | "tiles" => return self.quantify(quantifier, args, weight, expr.span),
                     // A plane set takes no form a producer delivers, and has
                     // neither decode axes, packed rows nor dense storage.
-                    "form" | "operands" | "axis" | "row_bytes" | "dense_bytes"
+                    "form" | "operands" | "axis" | "row_bytes" | "dense_bytes" | "dense_kind"
                         if weight.is_some_and(|weight| weight.planes)
                             && args.first().is_some_and(|arg| matches!(&arg.value.kind, ExprKind::Name(name) if name.name == "W")) =>
                     {

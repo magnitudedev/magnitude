@@ -169,10 +169,13 @@ native message_gate_mix for cuda from "cuda/message_gate_mix.cu":
     launch message_gate_mix when K == 0:
         threadgroups (ceil_div(M * H, 256), 1, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch message_gate_mix_fused when K > 0:
-        threadgroups (ceil_div(H, 64), min(ceil_div(M, 32), 65535), 1)
-        threads_per_threadgroup (256, 1, 1)
-        shared_bytes (24576)
+    launch message_gate_mix_fused when K > 0 and dense_bytes(A) == 2 and dense_kind(A) == dense_kind(W) and K % 16 == 0:
+        threadgroups (ceil_div(H, 64), min(ceil_div(M, 64), 65535), 1)
+        threads_per_threadgroup (512, 1, 1)
+        shared_bytes (49152)
+    launch message_gate_mix_fused when K > 0 and (dense_bytes(A) != 2 or dense_kind(A) != dense_kind(W) or K % 16 != 0):
+        threadgroups (ceil_div(H, 64), min(ceil_div(M, 64), 65535), 1)
+        threads_per_threadgroup (512, 1, 1)
 
 native message_gate_mix for vulkan from "vulkan/message_gate_mix.comp":
     where dense_bytes(A) > 0 and dense_bytes(W) > 0
@@ -264,10 +267,14 @@ native message_gate_mix_norm for cuda from "cuda/message_gate_mix_norm.cu":
     launch message_gate_mix_norm when K == 0:
         threadgroups (M, Q, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch message_gate_mix_norm_fused when K > 0:
-        threadgroups (Q, min(ceil_div(M, 8), 65535), 1)
-        threads_per_threadgroup (256, 1, 1)
-        shared_bytes (20480)
+    launch message_gate_mix_norm_fused when K > 0 and dense_bytes(A) == 2 and dense_kind(A) == dense_kind(W) and K % 16 == 0 and H <= 2560:
+        threadgroups (Q, min(ceil_div(M, 16), 65535), 1)
+        threads_per_threadgroup (512, 1, 1)
+        shared_bytes (95232)
+    launch message_gate_mix_norm_fused when K > 0 and (dense_bytes(A) != 2 or dense_kind(A) != dense_kind(W) or K % 16 != 0 or H > 2560):
+        threadgroups (Q, min(ceil_div(M, 16), 65535), 1)
+        threads_per_threadgroup (512, 1, 1)
+        shared_bytes (256)
 
 native message_gate_mix_norm for vulkan from "vulkan/message_gate_mix_norm.comp":
     where dense_bytes(A) > 0 and dense_bytes(W) > 0 and dense_bytes(NW) > 0
