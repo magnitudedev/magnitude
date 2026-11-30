@@ -88,6 +88,9 @@ struct ByteSpan {
 /// `input + indices[l]` of input segment `segment` (nothing for an index of
 /// `0x80`), shifted left by `shifts[l]` (right when negative), under
 /// `masks[l]`. The window is the [`BLOCK`] bytes from `input`.
+/// `uniform_shift` is non-zero (`-7..=-1 | 1..=7`) when every active lane
+/// shares one identical shift, enabling a single-instruction uniform shift
+/// instead of per-lane variable-shift emulation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ByteTerm {
     segment: u32,
@@ -95,6 +98,7 @@ struct ByteTerm {
     indices: [u8; BLOCK],
     shifts: [i8; BLOCK],
     masks: [u8; BLOCK],
+    uniform_shift: i8,
 }
 
 /// The [`BLOCK`] bytes of output segment `segment` from byte `output`: the
@@ -363,53 +367,133 @@ fn segment(starts: &[u32], byte: u32) -> (u32, u32) {
     (segment as u32, byte - starts[segment])
 }
 
-/// ORs into `bytes`, the blocks of `TIMES` consecutive repetitions from
-/// `origin` moving `step` each, the bits `terms` take as `taking`;
-/// `SEGMENTED` when the step moves segments.
+/// ORs into `bytes` (`VECS` packed vectors, each holding `S::PACK` consecutive
+/// 16-byte repetitions from `origin` moving `step` each), the bits `terms`
+/// take as `taking`; `SEGMENTED` when the step moves segments.
 ///
 /// # Safety
 /// As [`ByteMoves::execute`]'s.
 #[inline(always)]
-unsafe fn take<const TIMES: usize, const SEGMENTED: bool>(
-    bytes: &mut [vector::Bytes; TIMES],
+unsafe fn take_packed<S: vector::Simd, const VECS: usize, const SEGMENTED: bool>(
+    bytes: &mut [S::Vec; VECS],
     terms: &[ByteTerm],
     inputs: &[*const u8],
     origin: Origin,
     step: Step,
     taking: Taking,
 ) {
-    use vector::*;
+    let contiguous_in = !SEGMENTED && step.input as usize == BLOCK;
     for term in terms {
-        // SAFETY: (all below) the term's window lies in its segment, and
-        // every operand holds a block.
-        let indices = unsafe { load(term.indices.as_ptr()) };
-        let shifts = unsafe { load(term.shifts.as_ptr().cast()) };
-        let masks = unsafe { load(term.masks.as_ptr()) };
+        // SAFETY: (all below) the term's window lies in its segment, every
+        // operand holds a block, and the host has the features of `S`.
+        let indices = unsafe { S::broadcast_16(term.indices.as_ptr()) };
+        let masks = unsafe { S::broadcast_16(term.masks.as_ptr()) };
         let window = |origin: Origin| unsafe {
             inputs[term.segment as usize + origin.input_segment]
                 .add(term.input as usize + origin.input)
         };
         let mut next = window(origin);
-        for (time, bytes) in bytes.iter_mut().enumerate() {
-            let window = if SEGMENTED {
-                window(origin.then(step, time))
+        let load_vec = |vec_idx: usize, next_ptr: &mut *const u8| -> S::Vec {
+            if SEGMENTED {
+                let mut ptrs = [std::ptr::null(); 4];
+                for lane in 0..S::PACK {
+                    ptrs[lane] = window(origin.then(step, vec_idx * S::PACK + lane));
+                }
+                unsafe { S::load_packed(&ptrs) }
+            } else if contiguous_in {
+                let ptr = *next_ptr;
+                *next_ptr = ptr.wrapping_add(S::PACK * BLOCK);
+                unsafe { S::load_contiguous(ptr) }
             } else {
-                let window = next;
-                // The next repetition's, past the allocation after the
-                // last: wrapping, and read only when in it.
-                next = next.wrapping_add(step.input as usize);
-                window
-            };
-            // SAFETY: as this function's (the host has the features of
-            // `vector`).
-            let picked = unsafe { pick(load(window), indices) };
-            // A block's terms have disjoint bits.
-            *bytes = match taking {
-                Taking::Whole => or(*bytes, picked),
-                Taking::Masked => select(masks, picked, *bytes),
-                // SAFETY: as above.
-                Taking::Shifted => select(masks, unsafe { shift(picked, shifts) }, *bytes),
-            };
+                let mut ptrs = [std::ptr::null(); 4];
+                for lane in 0..S::PACK {
+                    ptrs[lane] = *next_ptr;
+                    *next_ptr = (*next_ptr).wrapping_add(step.input as usize);
+                }
+                unsafe { S::load_packed(&ptrs) }
+            }
+        };
+        match taking {
+            Taking::Whole => {
+                for (vec_idx, acc) in bytes.iter_mut().enumerate() {
+                    let picked = unsafe { S::pick(load_vec(vec_idx, &mut next), indices) };
+                    *acc = unsafe { S::or(*acc, picked) };
+                }
+            }
+            Taking::Masked => {
+                for (vec_idx, acc) in bytes.iter_mut().enumerate() {
+                    let picked = unsafe { S::pick(load_vec(vec_idx, &mut next), indices) };
+                    *acc = unsafe { S::select(masks, picked, *acc) };
+                }
+            }
+            Taking::Shifted => match term.uniform_shift {
+                1 => for (vec_idx, acc) in bytes.iter_mut().enumerate() {
+                    let picked = unsafe { S::pick(load_vec(vec_idx, &mut next), indices) };
+                    *acc = unsafe { S::select(masks, S::shift_left::<1, 1>(picked), *acc) };
+                },
+                2 => for (vec_idx, acc) in bytes.iter_mut().enumerate() {
+                    let picked = unsafe { S::pick(load_vec(vec_idx, &mut next), indices) };
+                    *acc = unsafe { S::select(masks, S::shift_left::<2, 2>(picked), *acc) };
+                },
+                3 => for (vec_idx, acc) in bytes.iter_mut().enumerate() {
+                    let picked = unsafe { S::pick(load_vec(vec_idx, &mut next), indices) };
+                    *acc = unsafe { S::select(masks, S::shift_left::<3, 3>(picked), *acc) };
+                },
+                4 => for (vec_idx, acc) in bytes.iter_mut().enumerate() {
+                    let picked = unsafe { S::pick(load_vec(vec_idx, &mut next), indices) };
+                    *acc = unsafe { S::select(masks, S::shift_left::<4, 4>(picked), *acc) };
+                },
+                5 => for (vec_idx, acc) in bytes.iter_mut().enumerate() {
+                    let picked = unsafe { S::pick(load_vec(vec_idx, &mut next), indices) };
+                    *acc = unsafe { S::select(masks, S::shift_left::<5, 5>(picked), *acc) };
+                },
+                6 => for (vec_idx, acc) in bytes.iter_mut().enumerate() {
+                    let picked = unsafe { S::pick(load_vec(vec_idx, &mut next), indices) };
+                    *acc = unsafe { S::select(masks, S::shift_left::<6, 6>(picked), *acc) };
+                },
+                7 => for (vec_idx, acc) in bytes.iter_mut().enumerate() {
+                    let picked = unsafe { S::pick(load_vec(vec_idx, &mut next), indices) };
+                    *acc = unsafe { S::select(masks, S::shift_left::<7, 7>(picked), *acc) };
+                },
+                -1 => for (vec_idx, acc) in bytes.iter_mut().enumerate() {
+                    let picked = unsafe { S::pick(load_vec(vec_idx, &mut next), indices) };
+                    *acc = unsafe { S::select(masks, S::shift_right::<1, 1>(picked), *acc) };
+                },
+                -2 => for (vec_idx, acc) in bytes.iter_mut().enumerate() {
+                    let picked = unsafe { S::pick(load_vec(vec_idx, &mut next), indices) };
+                    *acc = unsafe { S::select(masks, S::shift_right::<2, 2>(picked), *acc) };
+                },
+                -3 => for (vec_idx, acc) in bytes.iter_mut().enumerate() {
+                    let picked = unsafe { S::pick(load_vec(vec_idx, &mut next), indices) };
+                    *acc = unsafe { S::select(masks, S::shift_right::<3, 3>(picked), *acc) };
+                },
+                -4 => for (vec_idx, acc) in bytes.iter_mut().enumerate() {
+                    let picked = unsafe { S::pick(load_vec(vec_idx, &mut next), indices) };
+                    *acc = unsafe { S::select(masks, S::shift_right::<4, 4>(picked), *acc) };
+                },
+                -5 => for (vec_idx, acc) in bytes.iter_mut().enumerate() {
+                    let picked = unsafe { S::pick(load_vec(vec_idx, &mut next), indices) };
+                    *acc = unsafe { S::select(masks, S::shift_right::<5, 5>(picked), *acc) };
+                },
+                -6 => for (vec_idx, acc) in bytes.iter_mut().enumerate() {
+                    let picked = unsafe { S::pick(load_vec(vec_idx, &mut next), indices) };
+                    *acc = unsafe { S::select(masks, S::shift_right::<6, 6>(picked), *acc) };
+                },
+                -7 => for (vec_idx, acc) in bytes.iter_mut().enumerate() {
+                    let picked = unsafe { S::pick(load_vec(vec_idx, &mut next), indices) };
+                    *acc = unsafe { S::select(masks, S::shift_right::<7, 7>(picked), *acc) };
+                },
+                _ => {
+                    // Hoist per-lane shift factors ONCE per term outside the
+                    // `for vec_idx in 0..VECS` loop.
+                    let factors = unsafe { S::prepare_shift(term.shifts.as_ptr().cast()) };
+                    for (vec_idx, acc) in bytes.iter_mut().enumerate() {
+                        let picked = unsafe { S::pick(load_vec(vec_idx, &mut next), indices) };
+                        let shifted = unsafe { S::shift_mixed(picked, factors) };
+                        *acc = unsafe { S::select(masks, shifted, *acc) };
+                    }
+                }
+            },
         }
     }
 }
@@ -524,6 +608,7 @@ impl ByteMoves {
                             indices: [0x80; BLOCK],
                             shifts: [0; BLOCK],
                             masks: [0; BLOCK],
+                            uniform_shift: 0,
                         });
                         kinds.push(taking);
                         terms.len() - 1
@@ -532,6 +617,26 @@ impl ByteMoves {
                     term.indices[lane] = (input - term.input) as u8;
                     term.shifts[lane] = shift;
                     term.masks[lane] = mask;
+                }
+                for (term, kind) in terms[first..].iter_mut().zip(&kinds) {
+                    if *kind == Taking::Shifted {
+                        let mut uniform: Option<i8> = None;
+                        let mut mixed = false;
+                        for lane in 0..BLOCK {
+                            if term.indices[lane] != 0x80 {
+                                let s = term.shifts[lane];
+                                match uniform {
+                                    None => uniform = Some(s),
+                                    Some(prev) if prev == s => {}
+                                    Some(_) => {
+                                        mixed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        term.uniform_shift = if mixed { 0 } else { uniform.unwrap_or(0) };
+                    }
                 }
                 let of = |taking| kinds.iter().filter(|kind| **kind == taking).count() as u32;
                 blocks.push(ByteBlock {
@@ -630,13 +735,13 @@ impl ByteMoves {
     }
 
     /// Writes `count` repetitions of `blocks` from `origin`, moving `step`
-    /// each: as many at a time as the registers hold the blocks of, then by
-    /// halves, each term's operands loaded once for all.
+    /// each: as many at a time as the registers of `S` hold, then by halves,
+    /// falling back to narrower vector widths for small tails (`< S::PACK`).
     ///
     /// # Safety
     /// As [`execute`](Self::execute)'s.
     #[inline(always)]
-    unsafe fn write_repeat<const SEGMENTED: bool>(
+    unsafe fn write_repeat<S: vector::Simd, const SEGMENTED: bool>(
         &self,
         blocks: &[ByteBlock],
         inputs: &[*const u8],
@@ -645,45 +750,78 @@ impl ByteMoves {
         count: u32,
         step: Step,
     ) {
-        use vector::TOGETHER;
         let count = count as usize;
         let mut time = 0;
+        let max_batch = S::MAX_VECS * S::PACK;
         // SAFETY: (all below) as this function's.
-        while count - time >= TOGETHER {
+        while count - time >= max_batch {
             let origin = origin.then(step, time);
             unsafe {
-                self.write_blocks::<TOGETHER, SEGMENTED>(blocks, inputs, outputs, origin, step)
+                match S::MAX_VECS {
+                    16 => self.write_blocks_packed::<S, 16, SEGMENTED>(blocks, inputs, outputs, origin, step),
+                    8 => self.write_blocks_packed::<S, 8, SEGMENTED>(blocks, inputs, outputs, origin, step),
+                    4 => self.write_blocks_packed::<S, 4, SEGMENTED>(blocks, inputs, outputs, origin, step),
+                    2 => self.write_blocks_packed::<S, 2, SEGMENTED>(blocks, inputs, outputs, origin, step),
+                    _ => self.write_blocks_packed::<S, 1, SEGMENTED>(blocks, inputs, outputs, origin, step),
+                }
             };
-            time += TOGETHER;
+            time += max_batch;
         }
-        if TOGETHER > 8 && count - time >= 8 {
+        if S::MAX_VECS > 8 && count - time >= 8 * S::PACK {
             let origin = origin.then(step, time);
-            unsafe { self.write_blocks::<8, SEGMENTED>(blocks, inputs, outputs, origin, step) };
-            time += 8;
+            unsafe { self.write_blocks_packed::<S, 8, SEGMENTED>(blocks, inputs, outputs, origin, step) };
+            time += 8 * S::PACK;
         }
-        if count - time >= 4 {
+        if S::MAX_VECS > 4 && count - time >= 4 * S::PACK {
             let origin = origin.then(step, time);
-            unsafe { self.write_blocks::<4, SEGMENTED>(blocks, inputs, outputs, origin, step) };
-            time += 4;
+            unsafe { self.write_blocks_packed::<S, 4, SEGMENTED>(blocks, inputs, outputs, origin, step) };
+            time += 4 * S::PACK;
         }
-        if count - time >= 2 {
+        if S::MAX_VECS > 2 && count - time >= 2 * S::PACK {
             let origin = origin.then(step, time);
-            unsafe { self.write_blocks::<2, SEGMENTED>(blocks, inputs, outputs, origin, step) };
-            time += 2;
+            unsafe { self.write_blocks_packed::<S, 2, SEGMENTED>(blocks, inputs, outputs, origin, step) };
+            time += 2 * S::PACK;
         }
-        if count > time {
+        if count - time >= S::PACK {
             let origin = origin.then(step, time);
-            unsafe { self.write_blocks::<1, SEGMENTED>(blocks, inputs, outputs, origin, step) };
+            unsafe { self.write_blocks_packed::<S, 1, SEGMENTED>(blocks, inputs, outputs, origin, step) };
+            time += S::PACK;
+        }
+        // Handle sub-`S::PACK` remainder (`1..S::PACK`) using narrower SIMD
+        // widths inside the same `#[target_feature]` boundary.
+        #[cfg(target_arch = "x86_64")]
+        {
+            if S::PACK > 2 && count - time >= 2 {
+                let origin = origin.then(step, time);
+                unsafe {
+                    self.write_blocks_packed::<vector::Avx2, 1, SEGMENTED>(
+                        blocks, inputs, outputs, origin, step,
+                    )
+                };
+                time += 2;
+            }
+            if count > time {
+                let origin = origin.then(step, time);
+                unsafe {
+                    self.write_blocks_packed::<vector::Ssse3, 1, SEGMENTED>(
+                        blocks, inputs, outputs, origin, step,
+                    )
+                };
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            debug_assert_eq!(count, time, "NEON has PACK == 1");
         }
     }
 
-    /// Writes `blocks` of `TIMES` consecutive repetitions from `origin`
-    /// moving `step` each; `SEGMENTED` when the step moves segments.
+    /// Writes `blocks` of `VECS * S::PACK` consecutive repetitions from
+    /// `origin` moving `step` each; `SEGMENTED` when the step moves segments.
     ///
     /// # Safety
     /// As [`execute`](Self::execute)'s.
     #[inline(always)]
-    unsafe fn write_blocks<const TIMES: usize, const SEGMENTED: bool>(
+    unsafe fn write_blocks_packed<S: vector::Simd, const VECS: usize, const SEGMENTED: bool>(
         &self,
         blocks: &[ByteBlock],
         inputs: &[*const u8],
@@ -691,19 +829,18 @@ impl ByteMoves {
         origin: Origin,
         step: Step,
     ) {
-        use vector::*;
+        let contiguous_out = !SEGMENTED && step.output as usize == BLOCK;
         for block in blocks {
-            let mut bytes = [zero(); TIMES];
+            let mut bytes = [unsafe { S::zero() }; VECS];
             let terms = &self.terms[block.terms as usize..];
             let (whole, terms) = terms.split_at(block.whole as usize);
             let (masked, terms) = terms.split_at(block.masked as usize);
             let shifted = &terms[..block.shifted as usize];
             // SAFETY: as this function's.
             unsafe {
-                let take = take::<TIMES, SEGMENTED>;
-                take(&mut bytes, whole, inputs, origin, step, Taking::Whole);
-                take(&mut bytes, masked, inputs, origin, step, Taking::Masked);
-                take(&mut bytes, shifted, inputs, origin, step, Taking::Shifted);
+                take_packed::<S, VECS, SEGMENTED>(&mut bytes, whole, inputs, origin, step, Taking::Whole);
+                take_packed::<S, VECS, SEGMENTED>(&mut bytes, masked, inputs, origin, step, Taking::Masked);
+                take_packed::<S, VECS, SEGMENTED>(&mut bytes, shifted, inputs, origin, step, Taking::Shifted);
             }
             // SAFETY: (all below) the block lies in its segment.
             let output = |origin: Origin| unsafe {
@@ -711,16 +848,25 @@ impl ByteMoves {
                     .add(block.output as usize + origin.output)
             };
             let mut next = output(origin);
-            for (time, bytes) in bytes.into_iter().enumerate() {
-                let output = if SEGMENTED {
-                    output(origin.then(step, time))
+            for (vec_idx, vec_bytes) in bytes.into_iter().enumerate() {
+                if SEGMENTED {
+                    let mut ptrs = [std::ptr::null_mut(); 4];
+                    for lane in 0..S::PACK {
+                        ptrs[lane] = output(origin.then(step, vec_idx * S::PACK + lane));
+                    }
+                    unsafe { S::store_packed(&ptrs, vec_bytes) };
+                } else if contiguous_out {
+                    let ptr = next;
+                    next = ptr.wrapping_add(S::PACK * BLOCK);
+                    unsafe { S::store_contiguous(ptr, vec_bytes) };
                 } else {
-                    let output = next;
-                    // As `take`'s next window.
-                    next = next.wrapping_add(step.output as usize);
-                    output
-                };
-                unsafe { store(output, bytes) };
+                    let mut ptrs = [std::ptr::null_mut(); 4];
+                    for lane in 0..S::PACK {
+                        ptrs[lane] = next;
+                        next = next.wrapping_add(step.output as usize);
+                    }
+                    unsafe { S::store_packed(&ptrs, vec_bytes) };
+                }
             }
         }
     }
@@ -731,10 +877,9 @@ impl ByteMoves {
     /// # Safety
     /// Each input segment's bytes the moves read, and [`BLOCK`] bytes past
     /// them, are readable at its base; each output segment's bytes the moves
-    /// write are writable at its base; the host has the features of
-    /// [`vector`].
+    /// write are writable at its base; the host has the features of `S`.
     #[inline(always)]
-    unsafe fn execute(&self, inputs: &[*const u8], outputs: &[*mut u8]) {
+    unsafe fn execute<S: vector::Simd>(&self, inputs: &[*const u8], outputs: &[*mut u8]) {
         for repeat in &self.block_repeats {
             let blocks = &self.blocks[repeat.first as usize..][..repeat.length as usize];
             for outer in 0..repeat.outer as usize {
@@ -742,7 +887,7 @@ impl ByteMoves {
                 // SAFETY: as this function's.
                 unsafe {
                     if repeat.step.segmented() {
-                        self.write_repeat::<true>(
+                        self.write_repeat::<S, true>(
                             blocks,
                             inputs,
                             outputs,
@@ -751,7 +896,7 @@ impl ByteMoves {
                             repeat.step,
                         )
                     } else {
-                        self.write_repeat::<false>(
+                        self.write_repeat::<S, false>(
                             blocks,
                             inputs,
                             outputs,
@@ -774,11 +919,11 @@ impl ByteMoves {
                         // A span of up to four blocks is copied by as many
                         // loads and stores, unrolled.
                         match span.bytes.div_ceil(BLOCK as u32) {
-                            1 => copy_spans::<1>(span, inputs, outputs, origin, count, step),
-                            2 => copy_spans::<2>(span, inputs, outputs, origin, count, step),
-                            3 => copy_spans::<3>(span, inputs, outputs, origin, count, step),
-                            4 => copy_spans::<4>(span, inputs, outputs, origin, count, step),
-                            _ => copy_spans::<0>(span, inputs, outputs, origin, count, step),
+                            1 => copy_spans::<S, 1>(span, inputs, outputs, origin, count, step),
+                            2 => copy_spans::<S, 2>(span, inputs, outputs, origin, count, step),
+                            3 => copy_spans::<S, 3>(span, inputs, outputs, origin, count, step),
+                            4 => copy_spans::<S, 4>(span, inputs, outputs, origin, count, step),
+                            _ => copy_spans::<S, 0>(span, inputs, outputs, origin, count, step),
                         }
                     }
                 }
@@ -793,7 +938,7 @@ impl ByteMoves {
 /// # Safety
 /// As [`ByteMoves::execute`]'s.
 #[inline(always)]
-unsafe fn copy_spans<const BLOCKS: usize>(
+unsafe fn copy_spans<S: vector::Simd, const BLOCKS: usize>(
     span: &ByteSpan,
     inputs: &[*const u8],
     outputs: &[*mut u8],
@@ -807,12 +952,12 @@ unsafe fn copy_spans<const BLOCKS: usize>(
         if step.segmented() {
             for time in 0..count {
                 let (input, output) = span_at(span, inputs, outputs, origin.then(step, time));
-                copy_span::<BLOCKS>(input, output, bytes);
+                copy_span::<S, BLOCKS>(input, output, bytes);
             }
         } else {
             let (mut input, mut output) = span_at(span, inputs, outputs, origin);
             for _ in 0..count {
-                copy_span::<BLOCKS>(input, output, bytes);
+                copy_span::<S, BLOCKS>(input, output, bytes);
                 // As `take`'s next window.
                 input = input.wrapping_add(step.input as usize);
                 output = output.wrapping_add(step.output as usize);
@@ -844,18 +989,29 @@ unsafe fn span_at(
 
 /// Copies the `bytes` (at least [`BLOCK`]) bytes at `input` to `output`:
 /// as `BLOCKS` blocks, the last ending at the span's end, when `bytes` takes
-/// that many; any length four blocks at a time when `BLOCKS` is 0.
+/// that many; any length wide-vectorized when `BLOCKS` is 0.
 ///
 /// # Safety
 /// The bytes are readable at `input` and writable at `output`; the host has
-/// the features of [`vector`].
+/// the features of `S`.
 #[inline(always)]
-unsafe fn copy_span<const BLOCKS: usize>(input: *const u8, output: *mut u8, bytes: usize) {
-    use vector::*;
+unsafe fn copy_span<S: vector::Simd, const BLOCKS: usize>(
+    input: *const u8,
+    output: *mut u8,
+    bytes: usize,
+) {
     let last = bytes - BLOCK;
     // SAFETY: (all below) every block lies in the span.
     unsafe {
         if BLOCKS > 0 {
+            if S::PACK >= 4 && BLOCKS == 4 && bytes == 4 * BLOCK {
+                S::store_contiguous(output, S::load_contiguous(input));
+                return;
+            }
+            if S::PACK >= 2 && BLOCKS == 2 && bytes == 2 * BLOCK {
+                S::store_32(output, S::load_32(input));
+                return;
+            }
             let at = |block: usize| {
                 if block + 1 == BLOCKS {
                     last
@@ -863,181 +1019,335 @@ unsafe fn copy_span<const BLOCKS: usize>(input: *const u8, output: *mut u8, byte
                     block * BLOCK
                 }
             };
-            let blocks: [Bytes; BLOCKS] = std::array::from_fn(|block| load(input.add(at(block))));
+            let blocks: [S::Block16; BLOCKS] =
+                std::array::from_fn(|block| S::load_16(input.add(at(block))));
             for (block, bytes) in blocks.into_iter().enumerate() {
-                store(output.add(at(block)), bytes);
+                S::store_16(output.add(at(block)), bytes);
             }
             return;
         }
+        let wide = S::PACK * BLOCK;
         let mut at = 0;
-        while at + 4 * BLOCK <= last {
-            let bytes = [0, 1, 2, 3].map(|block| load(input.add(at + block * BLOCK)));
-            for (block, bytes) in bytes.into_iter().enumerate() {
-                store(output.add(at + block * BLOCK), bytes);
-            }
-            at += 4 * BLOCK;
+        while at + 4 * wide <= bytes {
+            let b0 = S::load_contiguous(input.add(at));
+            let b1 = S::load_contiguous(input.add(at + wide));
+            let b2 = S::load_contiguous(input.add(at + 2 * wide));
+            let b3 = S::load_contiguous(input.add(at + 3 * wide));
+            S::store_contiguous(output.add(at), b0);
+            S::store_contiguous(output.add(at + wide), b1);
+            S::store_contiguous(output.add(at + 2 * wide), b2);
+            S::store_contiguous(output.add(at + 3 * wide), b3);
+            at += 4 * wide;
+        }
+        while at + wide <= bytes {
+            S::store_contiguous(output.add(at), S::load_contiguous(input.add(at)));
+            at += wide;
         }
         while at < last {
-            store(output.add(at), load(input.add(at)));
+            S::store_16(output.add(at), S::load_16(input.add(at)));
             at += BLOCK;
         }
-        store(output.add(last), load(input.add(last)));
+        if at < bytes {
+            S::store_16(output.add(last), S::load_16(input.add(last)));
+        }
     }
 }
 
-/// The [`BLOCK`]-byte vector operations of the executor, inlined into its
-/// `#[target_feature]` boundary: NEON, or SSSE3 on x86-64.
+/// The vector operations of the executor, parameterized by SIMD backend `S`:
+/// NEON on aarch64, and runtime-dispatched SSSE3 / AVX2+F16C / AVX-512BW on
+/// x86-64.
 mod vector {
+    use super::CHUNK;
+
+    /// Vector backend for [`super::ByteMoves`] and value evaluation.
+    /// Each `Self::Vec` packs `Self::PACK` independent 16-byte blocks.
+    pub trait Simd: Copy {
+        type Vec: Copy;
+        type Block16: Copy;
+        type Block32: Copy;
+        type ShiftFactors: Copy;
+
+        /// Number of 16-byte blocks packed into one `Self::Vec` (1, 2, or 4).
+        const PACK: usize;
+        /// Maximum simultaneous `Self::Vec` accumulators in `write_blocks_packed`.
+        const MAX_VECS: usize;
+
+        unsafe fn zero() -> Self::Vec;
+        unsafe fn load_16(at: *const u8) -> Self::Block16;
+        unsafe fn store_16(at: *mut u8, v: Self::Block16);
+        unsafe fn load_32(at: *const u8) -> Self::Block32;
+        unsafe fn store_32(at: *mut u8, v: Self::Block32);
+        unsafe fn load_contiguous(at: *const u8) -> Self::Vec;
+        unsafe fn store_contiguous(at: *mut u8, v: Self::Vec);
+        unsafe fn broadcast_16(at: *const u8) -> Self::Vec;
+        unsafe fn load_packed(ptrs: &[*const u8; 4]) -> Self::Vec;
+        unsafe fn store_packed(ptrs: &[*mut u8; 4], v: Self::Vec);
+        unsafe fn or(a: Self::Vec, b: Self::Vec) -> Self::Vec;
+        unsafe fn select(mask: Self::Vec, a: Self::Vec, b: Self::Vec) -> Self::Vec;
+        unsafe fn pick(table: Self::Vec, indices: Self::Vec) -> Self::Vec;
+        unsafe fn shift_left<const S_I32: i32, const S_U32: u32>(bytes: Self::Vec) -> Self::Vec;
+        unsafe fn shift_right<const S_I32: i32, const S_U32: u32>(bytes: Self::Vec) -> Self::Vec;
+        unsafe fn prepare_shift(shifts: *const u8) -> Self::ShiftFactors;
+        unsafe fn shift_mixed(bytes: Self::Vec, factors: Self::ShiftFactors) -> Self::Vec;
+        /// 16-byte table lookup on one 16-byte block (used by `evaluate_bytes`).
+        unsafe fn pick_16(table: Self::Block16, indices: Self::Block16) -> Self::Block16;
+        /// Widen a `CHUNK` (16) of binary16 words in place to binary32 bits.
+        unsafe fn widen_halves_chunk(chunk: &mut [u32; CHUNK]);
+        /// Scale a `CHUNK` (16) of binary32 bits in place by `factor`.
+        unsafe fn scale_f32_chunk(chunk: &mut [u32; CHUNK], factor: f32);
+    }
+
     #[cfg(target_arch = "aarch64")]
-    pub use neon::*;
+    pub use neon::Neon;
     #[cfg(target_arch = "x86_64")]
-    pub use ssse3::*;
+    pub use x86::{Avx2, Avx512, Ssse3};
+
+    #[cfg(test)]
+    pub fn widen_halves(halves: &mut [u32; 4]) {
+        let mut chunk = [0u32; CHUNK];
+        chunk[..4].copy_from_slice(halves);
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            Neon::widen_halves_chunk(&mut chunk);
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            Ssse3::widen_halves_chunk(&mut chunk);
+        }
+        halves.copy_from_slice(&chunk[..4]);
+    }
 
     #[cfg(target_arch = "aarch64")]
     mod neon {
+        use super::{Simd, CHUNK};
         use std::arch::aarch64::*;
 
-        pub type Bytes = uint8x16_t;
+        #[derive(Clone, Copy)]
+        pub struct Neon;
 
-        /// Blocks built at once: half the 32 registers.
-        pub const TOGETHER: usize = 16;
+        impl Simd for Neon {
+            type Vec = uint8x16_t;
+            type Block16 = uint8x16_t;
+            type Block32 = (uint8x16_t, uint8x16_t);
+            type ShiftFactors = int8x16_t;
 
-        /// # Safety
-        /// `at` holds 16 bytes.
-        #[inline(always)]
-        pub unsafe fn load(at: *const u8) -> Bytes {
-            unsafe { vld1q_u8(at) }
-        }
+            const PACK: usize = 1;
+            const MAX_VECS: usize = 16;
 
-        /// # Safety
-        /// `at` holds 16 bytes.
-        #[inline(always)]
-        pub unsafe fn store(at: *mut u8, bytes: Bytes) {
-            unsafe { vst1q_u8(at, bytes) }
-        }
-
-        #[inline(always)]
-        pub fn zero() -> Bytes {
-            unsafe { vdupq_n_u8(0) }
-        }
-
-        #[inline(always)]
-        pub fn or(a: Bytes, b: Bytes) -> Bytes {
-            unsafe { vorrq_u8(a, b) }
-        }
-
-        /// The bits of `a` under `mask`, of `b` elsewhere.
-        #[inline(always)]
-        pub fn select(mask: Bytes, a: Bytes, b: Bytes) -> Bytes {
-            unsafe { vbslq_u8(mask, a, b) }
-        }
-
-        /// Lane `l` is `table[indices[l]]`, zero for an index with its high
-        /// bit set.
-        ///
-        /// # Safety
-        /// None on aarch64, whose every target has NEON (the SSSE3 form's
-        /// condition).
-        #[inline(always)]
-        pub unsafe fn pick(table: Bytes, indices: Bytes) -> Bytes {
-            unsafe { vqtbl1q_u8(table, indices) }
-        }
-
-        /// Lane `l` shifted left by the signed byte `shifts[l]` (right when
-        /// negative; below 8 either way).
-        ///
-        /// # Safety
-        /// As [`pick`]'s.
-        #[inline(always)]
-        pub unsafe fn shift(bytes: Bytes, shifts: Bytes) -> Bytes {
-            unsafe { vshlq_u8(bytes, vreinterpretq_s8_u8(shifts)) }
-        }
-
-        /// Each word's binary16 widened in place to binary32 bits, as
-        /// `registry::f16_to_f32` widens it.
-        #[inline(always)]
-        pub fn widen_halves(halves: &mut [u32; 4]) {
-            unsafe {
-                let words = vld1q_u32(halves.as_ptr());
-                let magnitude = vshlq_n_u32::<13>(vandq_u32(words, vdupq_n_u32(0x7fff)));
-                let exponent = vandq_u32(magnitude, vdupq_n_u32(0x0f80_0000));
-                let normal = vaddq_u32(magnitude, vdupq_n_u32(0x3800_0000));
-                let special = vaddq_u32(normal, vdupq_n_u32(0x3800_0000));
-                let subnormal = vreinterpretq_u32_f32(vsubq_f32(
-                    vreinterpretq_f32_u32(vaddq_u32(normal, vdupq_n_u32(0x0080_0000))),
-                    vreinterpretq_f32_u32(vdupq_n_u32(0x3880_0000)),
-                ));
-                let bits = vbslq_u32(
-                    vceqq_u32(exponent, vdupq_n_u32(0x0f80_0000)),
-                    special,
-                    vbslq_u32(vceqzq_u32(exponent), subnormal, normal),
-                );
-                let sign = vshlq_n_u32::<16>(vandq_u32(words, vdupq_n_u32(0x8000)));
-                vst1q_u32(halves.as_mut_ptr(), vorrq_u32(bits, sign));
+            #[inline(always)]
+            unsafe fn zero() -> Self::Vec {
+                unsafe { vdupq_n_u8(0) }
+            }
+            #[inline(always)]
+            unsafe fn load_16(at: *const u8) -> Self::Block16 {
+                unsafe { vld1q_u8(at) }
+            }
+            #[inline(always)]
+            unsafe fn store_16(at: *mut u8, v: Self::Block16) {
+                unsafe { vst1q_u8(at, v) }
+            }
+            #[inline(always)]
+            unsafe fn load_32(at: *const u8) -> Self::Block32 {
+                unsafe { (vld1q_u8(at), vld1q_u8(at.add(16))) }
+            }
+            #[inline(always)]
+            unsafe fn store_32(at: *mut u8, v: Self::Block32) {
+                unsafe {
+                    vst1q_u8(at, v.0);
+                    vst1q_u8(at.add(16), v.1);
+                }
+            }
+            #[inline(always)]
+            unsafe fn load_contiguous(at: *const u8) -> Self::Vec {
+                unsafe { vld1q_u8(at) }
+            }
+            #[inline(always)]
+            unsafe fn store_contiguous(at: *mut u8, v: Self::Vec) {
+                unsafe { vst1q_u8(at, v) }
+            }
+            #[inline(always)]
+            unsafe fn broadcast_16(at: *const u8) -> Self::Vec {
+                unsafe { vld1q_u8(at) }
+            }
+            #[inline(always)]
+            unsafe fn load_packed(ptrs: &[*const u8; 4]) -> Self::Vec {
+                unsafe { vld1q_u8(ptrs[0]) }
+            }
+            #[inline(always)]
+            unsafe fn store_packed(ptrs: &[*mut u8; 4], v: Self::Vec) {
+                unsafe { vst1q_u8(ptrs[0], v) }
+            }
+            #[inline(always)]
+            unsafe fn or(a: Self::Vec, b: Self::Vec) -> Self::Vec {
+                unsafe { vorrq_u8(a, b) }
+            }
+            #[inline(always)]
+            unsafe fn select(mask: Self::Vec, a: Self::Vec, b: Self::Vec) -> Self::Vec {
+                unsafe { vbslq_u8(mask, a, b) }
+            }
+            #[inline(always)]
+            unsafe fn pick(table: Self::Vec, indices: Self::Vec) -> Self::Vec {
+                unsafe { vqtbl1q_u8(table, indices) }
+            }
+            #[inline(always)]
+            unsafe fn shift_left<const S_I32: i32, const S_U32: u32>(bytes: Self::Vec) -> Self::Vec {
+                unsafe { vshlq_n_u8::<S_I32>(bytes) }
+            }
+            #[inline(always)]
+            unsafe fn shift_right<const S_I32: i32, const S_U32: u32>(bytes: Self::Vec) -> Self::Vec {
+                unsafe { vshrq_n_u8::<S_I32>(bytes) }
+            }
+            #[inline(always)]
+            unsafe fn prepare_shift(shifts: *const u8) -> Self::ShiftFactors {
+                unsafe { vreinterpretq_s8_u8(vld1q_u8(shifts)) }
+            }
+            #[inline(always)]
+            unsafe fn shift_mixed(bytes: Self::Vec, factors: Self::ShiftFactors) -> Self::Vec {
+                unsafe { vshlq_u8(bytes, factors) }
+            }
+            #[inline(always)]
+            unsafe fn pick_16(table: Self::Block16, indices: Self::Block16) -> Self::Block16 {
+                unsafe { vqtbl1q_u8(table, indices) }
+            }
+            #[inline(always)]
+            unsafe fn widen_halves_chunk(chunk: &mut [u32; CHUNK]) {
+                for halves in chunk.as_chunks_mut::<4>().0 {
+                    unsafe {
+                        let words = vld1q_u32(halves.as_ptr());
+                        let magnitude = vshlq_n_u32::<13>(vandq_u32(words, vdupq_n_u32(0x7fff)));
+                        let exponent = vandq_u32(magnitude, vdupq_n_u32(0x0f80_0000));
+                        let normal = vaddq_u32(magnitude, vdupq_n_u32(0x3800_0000));
+                        let special = vaddq_u32(normal, vdupq_n_u32(0x3800_0000));
+                        let subnormal = vreinterpretq_u32_f32(vsubq_f32(
+                            vreinterpretq_f32_u32(vaddq_u32(normal, vdupq_n_u32(0x0080_0000))),
+                            vreinterpretq_f32_u32(vdupq_n_u32(0x3880_0000)),
+                        ));
+                        let bits = vbslq_u32(
+                            vceqq_u32(exponent, vdupq_n_u32(0x0f80_0000)),
+                            special,
+                            vbslq_u32(vceqzq_u32(exponent), subnormal, normal),
+                        );
+                        let sign = vshlq_n_u32::<16>(vandq_u32(words, vdupq_n_u32(0x8000)));
+                        vst1q_u32(halves.as_mut_ptr(), vorrq_u32(bits, sign));
+                    }
+                }
+            }
+            #[inline(always)]
+            unsafe fn scale_f32_chunk(chunk: &mut [u32; CHUNK], factor: f32) {
+                unsafe {
+                    let f = vdupq_n_f32(factor);
+                    for words in chunk.as_chunks_mut::<4>().0 {
+                        let v = vld1q_f32(words.as_ptr().cast());
+                        vst1q_f32(words.as_mut_ptr().cast(), vmulq_f32(v, f));
+                    }
+                }
             }
         }
     }
 
     #[cfg(target_arch = "x86_64")]
-    mod ssse3 {
+    mod x86 {
+        use super::{Simd, CHUNK};
         use std::arch::x86_64::*;
 
-        pub type Bytes = __m128i;
+        #[derive(Clone, Copy)]
+        pub struct Ssse3;
 
-        /// Blocks built at once: half the 16 registers.
-        pub const TOGETHER: usize = 8;
+        impl Simd for Ssse3 {
+            type Vec = __m128i;
+            type Block16 = __m128i;
+            type Block32 = (__m128i, __m128i);
+            type ShiftFactors = (__m128i, __m128i);
 
-        /// # Safety
-        /// `at` holds 16 bytes.
-        #[inline(always)]
-        pub unsafe fn load(at: *const u8) -> Bytes {
-            unsafe { _mm_loadu_si128(at.cast()) }
-        }
+            const PACK: usize = 1;
+            const MAX_VECS: usize = 8;
 
-        /// # Safety
-        /// `at` holds 16 bytes.
-        #[inline(always)]
-        pub unsafe fn store(at: *mut u8, bytes: Bytes) {
-            unsafe { _mm_storeu_si128(at.cast(), bytes) }
-        }
-
-        #[inline(always)]
-        pub fn zero() -> Bytes {
-            unsafe { _mm_setzero_si128() }
-        }
-
-        #[inline(always)]
-        pub fn or(a: Bytes, b: Bytes) -> Bytes {
-            unsafe { _mm_or_si128(a, b) }
-        }
-
-        /// The bits of `a` under `mask`, of `b` elsewhere.
-        #[inline(always)]
-        pub fn select(mask: Bytes, a: Bytes, b: Bytes) -> Bytes {
-            unsafe { _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b)) }
-        }
-
-        /// Lane `l` is `table[indices[l]]`, zero for an index with its high
-        /// bit set.
-        ///
-        /// # Safety
-        /// The host has SSSE3.
-        #[inline(always)]
-        pub unsafe fn pick(table: Bytes, indices: Bytes) -> Bytes {
-            unsafe { _mm_shuffle_epi8(table, indices) }
-        }
-
-        /// Lane `l` shifted left by the signed byte `shifts[l]` (right when
-        /// negative; below 8 either way): bits 8 to 15 of the lane times
-        /// `2^(8 + shift)`, the even and odd lanes of each 16-bit lane
-        /// multiplied apart.
-        ///
-        /// # Safety
-        /// The host has SSSE3.
-        #[inline(always)]
-        pub unsafe fn shift(bytes: Bytes, shifts: Bytes) -> Bytes {
-            unsafe {
-                // 2^t for t = shift + 8 in 1..16, as its low and high byte.
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn zero() -> Self::Vec {
+                _mm_setzero_si128()
+            }
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn load_16(at: *const u8) -> Self::Block16 {
+                unsafe { _mm_loadu_si128(at.cast()) }
+            }
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn store_16(at: *mut u8, v: Self::Block16) {
+                unsafe { _mm_storeu_si128(at.cast(), v) }
+            }
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn load_32(at: *const u8) -> Self::Block32 {
+                unsafe { (_mm_loadu_si128(at.cast()), _mm_loadu_si128(at.add(16).cast())) }
+            }
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn store_32(at: *mut u8, v: Self::Block32) {
+                unsafe {
+                    _mm_storeu_si128(at.cast(), v.0);
+                    _mm_storeu_si128(at.add(16).cast(), v.1);
+                }
+            }
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn load_contiguous(at: *const u8) -> Self::Vec {
+                unsafe { _mm_loadu_si128(at.cast()) }
+            }
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn store_contiguous(at: *mut u8, v: Self::Vec) {
+                unsafe { _mm_storeu_si128(at.cast(), v) }
+            }
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn broadcast_16(at: *const u8) -> Self::Vec {
+                unsafe { _mm_loadu_si128(at.cast()) }
+            }
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn load_packed(ptrs: &[*const u8; 4]) -> Self::Vec {
+                unsafe { _mm_loadu_si128(ptrs[0].cast()) }
+            }
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn store_packed(ptrs: &[*mut u8; 4], v: Self::Vec) {
+                unsafe { _mm_storeu_si128(ptrs[0].cast(), v) }
+            }
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn or(a: Self::Vec, b: Self::Vec) -> Self::Vec {
+                _mm_or_si128(a, b)
+            }
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn select(mask: Self::Vec, a: Self::Vec, b: Self::Vec) -> Self::Vec {
+                _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b))
+            }
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn pick(table: Self::Vec, indices: Self::Vec) -> Self::Vec {
+                _mm_shuffle_epi8(table, indices)
+            }
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn shift_left<const S_I32: i32, const S_U32: u32>(bytes: Self::Vec) -> Self::Vec {
+                // Caller masks with `ByteTerm::masks` where every active lane
+                // has `bit >= S_I32`, so cross-byte bleed in bits `0..S_I32` is masked.
+                _mm_slli_epi16::<S_I32>(bytes)
+            }
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn shift_right<const S_I32: i32, const S_U32: u32>(bytes: Self::Vec) -> Self::Vec {
+                // Caller masks with `ByteTerm::masks` where every active lane
+                // has `bit < 8 - S_I32`, so cross-byte bleed in bits `8-S_I32..8` is masked.
+                _mm_srli_epi16::<S_I32>(bytes)
+            }
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn prepare_shift(shifts: *const u8) -> Self::ShiftFactors {
+                let shifts = unsafe { _mm_loadu_si128(shifts.cast()) };
                 let t = _mm_add_epi8(shifts, _mm_set1_epi8(8));
                 let low = _mm_shuffle_epi8(
                     _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0),
@@ -1052,6 +1362,15 @@ mod vector {
                     _mm_or_si128(_mm_and_si128(low, even_bytes), _mm_slli_epi16::<8>(high));
                 let odd_factor =
                     _mm_or_si128(_mm_srli_epi16::<8>(low), _mm_andnot_si128(even_bytes, high));
+                (even_factor, odd_factor)
+            }
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn shift_mixed(
+                bytes: Self::Vec,
+                (even_factor, odd_factor): Self::ShiftFactors,
+            ) -> Self::Vec {
+                let even_bytes = _mm_set1_epi16(0x00ff);
                 let even = _mm_srli_epi16::<8>(_mm_mullo_epi16(
                     _mm_and_si128(bytes, even_bytes),
                     even_factor,
@@ -1062,34 +1381,358 @@ mod vector {
                 );
                 _mm_or_si128(even, odd)
             }
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn pick_16(table: Self::Block16, indices: Self::Block16) -> Self::Block16 {
+                _mm_shuffle_epi8(table, indices)
+            }
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn widen_halves_chunk(chunk: &mut [u32; CHUNK]) {
+                let word = |bits: u32| _mm_set1_epi32(bits as i32);
+                for halves in chunk.as_chunks_mut::<4>().0 {
+                    let words = unsafe { _mm_loadu_si128(halves.as_ptr().cast()) };
+                    let magnitude = _mm_slli_epi32::<13>(_mm_and_si128(words, word(0x7fff)));
+                    let exponent = _mm_and_si128(magnitude, word(0x0f80_0000));
+                    let normal = _mm_add_epi32(magnitude, word(0x3800_0000));
+                    let special = _mm_add_epi32(normal, word(0x3800_0000));
+                    let subnormal = _mm_castps_si128(_mm_sub_ps(
+                        _mm_castsi128_ps(_mm_add_epi32(normal, word(0x0080_0000))),
+                        _mm_castsi128_ps(word(0x3880_0000)),
+                    ));
+                    let bits = Self::select(
+                        _mm_cmpeq_epi32(exponent, word(0x0f80_0000)),
+                        special,
+                        Self::select(
+                            _mm_cmpeq_epi32(exponent, _mm_setzero_si128()),
+                            subnormal,
+                            normal,
+                        ),
+                    );
+                    let sign = _mm_slli_epi32::<16>(_mm_and_si128(words, word(0x8000)));
+                    unsafe {
+                        _mm_storeu_si128(halves.as_mut_ptr().cast(), _mm_or_si128(bits, sign));
+                    }
+                }
+            }
+            #[inline]
+            #[target_feature(enable = "ssse3")]
+            unsafe fn scale_f32_chunk(chunk: &mut [u32; CHUNK], factor: f32) {
+                let f = _mm_set1_ps(factor);
+                for words in chunk.as_chunks_mut::<4>().0 {
+                    let v = unsafe { _mm_loadu_ps(words.as_ptr().cast()) };
+                    unsafe { _mm_storeu_ps(words.as_mut_ptr().cast(), _mm_mul_ps(v, f)) };
+                }
+            }
         }
 
-        /// Each word's binary16 widened in place to binary32 bits, as
-        /// `registry::f16_to_f32` widens it.
-        #[inline(always)]
-        pub fn widen_halves(halves: &mut [u32; 4]) {
-            unsafe {
-                let word = |bits: u32| _mm_set1_epi32(bits as i32);
-                let words = _mm_loadu_si128(halves.as_ptr().cast());
-                let magnitude = _mm_slli_epi32::<13>(_mm_and_si128(words, word(0x7fff)));
-                let exponent = _mm_and_si128(magnitude, word(0x0f80_0000));
-                let normal = _mm_add_epi32(magnitude, word(0x3800_0000));
-                let special = _mm_add_epi32(normal, word(0x3800_0000));
-                let subnormal = _mm_castps_si128(_mm_sub_ps(
-                    _mm_castsi128_ps(_mm_add_epi32(normal, word(0x0080_0000))),
-                    _mm_castsi128_ps(word(0x3880_0000)),
+        /// 256-bit AVX2 + F16C backend: packs 2× 16-byte blocks per `__m256i`.
+        #[derive(Clone, Copy)]
+        pub struct Avx2;
+
+        impl Simd for Avx2 {
+            type Vec = __m256i;
+            type Block16 = __m128i;
+            type Block32 = __m256i;
+            type ShiftFactors = (__m256i, __m256i);
+
+            const PACK: usize = 2;
+            const MAX_VECS: usize = 4;
+
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn zero() -> Self::Vec {
+                _mm256_setzero_si256()
+            }
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn load_16(at: *const u8) -> Self::Block16 {
+                unsafe { _mm_loadu_si128(at.cast()) }
+            }
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn store_16(at: *mut u8, v: Self::Block16) {
+                unsafe { _mm_storeu_si128(at.cast(), v) }
+            }
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn load_32(at: *const u8) -> Self::Block32 {
+                unsafe { _mm256_loadu_si256(at.cast()) }
+            }
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn store_32(at: *mut u8, v: Self::Block32) {
+                unsafe { _mm256_storeu_si256(at.cast(), v) }
+            }
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn load_contiguous(at: *const u8) -> Self::Vec {
+                unsafe { _mm256_loadu_si256(at.cast()) }
+            }
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn store_contiguous(at: *mut u8, v: Self::Vec) {
+                unsafe { _mm256_storeu_si256(at.cast(), v) }
+            }
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn broadcast_16(at: *const u8) -> Self::Vec {
+                unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(at.cast())) }
+            }
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn load_packed(ptrs: &[*const u8; 4]) -> Self::Vec {
+                unsafe {
+                    let lo = _mm_loadu_si128(ptrs[0].cast());
+                    let hi = _mm_loadu_si128(ptrs[1].cast());
+                    _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi)
+                }
+            }
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn store_packed(ptrs: &[*mut u8; 4], v: Self::Vec) {
+                unsafe {
+                    _mm_storeu_si128(ptrs[0].cast(), _mm256_castsi256_si128(v));
+                    _mm_storeu_si128(ptrs[1].cast(), _mm256_extracti128_si256::<1>(v));
+                }
+            }
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn or(a: Self::Vec, b: Self::Vec) -> Self::Vec {
+                _mm256_or_si256(a, b)
+            }
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn select(mask: Self::Vec, a: Self::Vec, b: Self::Vec) -> Self::Vec {
+                _mm256_or_si256(_mm256_and_si256(mask, a), _mm256_andnot_si256(mask, b))
+            }
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn pick(table: Self::Vec, indices: Self::Vec) -> Self::Vec {
+                _mm256_shuffle_epi8(table, indices)
+            }
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn shift_left<const S_I32: i32, const S_U32: u32>(bytes: Self::Vec) -> Self::Vec {
+                _mm256_slli_epi16::<S_I32>(bytes)
+            }
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn shift_right<const S_I32: i32, const S_U32: u32>(bytes: Self::Vec) -> Self::Vec {
+                _mm256_srli_epi16::<S_I32>(bytes)
+            }
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn prepare_shift(shifts: *const u8) -> Self::ShiftFactors {
+                let (even_128, odd_128) = unsafe { Ssse3::prepare_shift(shifts) };
+                (
+                    _mm256_broadcastsi128_si256(even_128),
+                    _mm256_broadcastsi128_si256(odd_128),
+                )
+            }
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn shift_mixed(
+                bytes: Self::Vec,
+                (even_factor, odd_factor): Self::ShiftFactors,
+            ) -> Self::Vec {
+                let even_bytes = _mm256_set1_epi16(0x00ff);
+                let even = _mm256_srli_epi16::<8>(_mm256_mullo_epi16(
+                    _mm256_and_si256(bytes, even_bytes),
+                    even_factor,
                 ));
-                let bits = select(
-                    _mm_cmpeq_epi32(exponent, word(0x0f80_0000)),
-                    special,
-                    select(
-                        _mm_cmpeq_epi32(exponent, _mm_setzero_si128()),
-                        subnormal,
-                        normal,
-                    ),
+                let odd = _mm256_andnot_si256(
+                    even_bytes,
+                    _mm256_mullo_epi16(_mm256_srli_epi16::<8>(bytes), odd_factor),
                 );
-                let sign = _mm_slli_epi32::<16>(_mm_and_si128(words, word(0x8000)));
-                _mm_storeu_si128(halves.as_mut_ptr().cast(), _mm_or_si128(bits, sign));
+                _mm256_or_si256(even, odd)
+            }
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn pick_16(table: Self::Block16, indices: Self::Block16) -> Self::Block16 {
+                _mm_shuffle_epi8(table, indices)
+            }
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn widen_halves_chunk(chunk: &mut [u32; CHUNK]) {
+                // Pack 8× low-16-bit half-floats into 128-bit and convert in 1 F16C instruction.
+                let mask16 = _mm256_set1_epi32(0xffff);
+                for group in chunk.as_chunks_mut::<8>().0 {
+                    let lo4 = unsafe { _mm_loadu_si128(group.as_ptr().cast()) };
+                    let hi4 = unsafe { _mm_loadu_si128(group.as_ptr().add(4).cast()) };
+                    let v8 = _mm256_and_si256(
+                        _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo4), hi4),
+                        mask16,
+                    );
+                    let packed = _mm_packus_epi32(
+                        _mm256_castsi256_si128(v8),
+                        _mm256_extracti128_si256::<1>(v8),
+                    );
+                    let f32s = _mm256_cvtph_ps(packed);
+                    unsafe { _mm256_storeu_ps(group.as_mut_ptr().cast(), f32s) };
+                }
+            }
+            #[inline]
+            #[target_feature(enable = "avx2,f16c")]
+            unsafe fn scale_f32_chunk(chunk: &mut [u32; CHUNK], factor: f32) {
+                let f = _mm256_set1_ps(factor);
+                for group in chunk.as_chunks_mut::<8>().0 {
+                    let v = unsafe { _mm256_loadu_ps(group.as_ptr().cast()) };
+                    unsafe { _mm256_storeu_ps(group.as_mut_ptr().cast(), _mm256_mul_ps(v, f)) };
+                }
+            }
+        }
+
+        /// 512-bit AVX-512BW + AVX-512VL + F16C backend: packs 4× 16-byte
+        /// blocks per `__m512i`, fusing `select` into 1× `vpternlogd`.
+        #[derive(Clone, Copy)]
+        pub struct Avx512;
+
+        impl Simd for Avx512 {
+            type Vec = __m512i;
+            type Block16 = __m128i;
+            type Block32 = __m256i;
+            type ShiftFactors = (__m512i, __m512i);
+
+            const PACK: usize = 4;
+            const MAX_VECS: usize = 4;
+
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn zero() -> Self::Vec {
+                _mm512_setzero_si512()
+            }
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn load_16(at: *const u8) -> Self::Block16 {
+                unsafe { _mm_loadu_si128(at.cast()) }
+            }
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn store_16(at: *mut u8, v: Self::Block16) {
+                unsafe { _mm_storeu_si128(at.cast(), v) }
+            }
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn load_32(at: *const u8) -> Self::Block32 {
+                unsafe { _mm256_loadu_si256(at.cast()) }
+            }
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn store_32(at: *mut u8, v: Self::Block32) {
+                unsafe { _mm256_storeu_si256(at.cast(), v) }
+            }
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn load_contiguous(at: *const u8) -> Self::Vec {
+                unsafe { _mm512_loadu_si512(at.cast()) }
+            }
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn store_contiguous(at: *mut u8, v: Self::Vec) {
+                unsafe { _mm512_storeu_si512(at.cast(), v) }
+            }
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn broadcast_16(at: *const u8) -> Self::Vec {
+                unsafe { _mm512_broadcast_i32x4(_mm_loadu_si128(at.cast())) }
+            }
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn load_packed(ptrs: &[*const u8; 4]) -> Self::Vec {
+                unsafe {
+                    let b0 = _mm_loadu_si128(ptrs[0].cast());
+                    let b1 = _mm_loadu_si128(ptrs[1].cast());
+                    let b2 = _mm_loadu_si128(ptrs[2].cast());
+                    let b3 = _mm_loadu_si128(ptrs[3].cast());
+                    let lo = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(b0), b1);
+                    let hi = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(b2), b3);
+                    _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
+                }
+            }
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn store_packed(ptrs: &[*mut u8; 4], v: Self::Vec) {
+                unsafe {
+                    let lo = _mm512_castsi512_si256(v);
+                    let hi = _mm512_extracti64x4_epi64::<1>(v);
+                    _mm_storeu_si128(ptrs[0].cast(), _mm256_castsi256_si128(lo));
+                    _mm_storeu_si128(ptrs[1].cast(), _mm256_extracti128_si256::<1>(lo));
+                    _mm_storeu_si128(ptrs[2].cast(), _mm256_castsi256_si128(hi));
+                    _mm_storeu_si128(ptrs[3].cast(), _mm256_extracti128_si256::<1>(hi));
+                }
+            }
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn or(a: Self::Vec, b: Self::Vec) -> Self::Vec {
+                _mm512_or_si512(a, b)
+            }
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn select(mask: Self::Vec, a: Self::Vec, b: Self::Vec) -> Self::Vec {
+                // `0xCA` = (A & B) | (~A & C) with A=mask, B=a, C=b in 1 instruction (`vpternlogd`).
+                _mm512_ternarylogic_epi32::<0xCA>(mask, a, b)
+            }
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn pick(table: Self::Vec, indices: Self::Vec) -> Self::Vec {
+                _mm512_shuffle_epi8(table, indices)
+            }
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn shift_left<const S_I32: i32, const S_U32: u32>(bytes: Self::Vec) -> Self::Vec {
+                _mm512_slli_epi16::<S_U32>(bytes)
+            }
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn shift_right<const S_I32: i32, const S_U32: u32>(bytes: Self::Vec) -> Self::Vec {
+                _mm512_srli_epi16::<S_U32>(bytes)
+            }
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn prepare_shift(shifts: *const u8) -> Self::ShiftFactors {
+                let (even_128, odd_128) = unsafe { Ssse3::prepare_shift(shifts) };
+                (
+                    _mm512_broadcast_i32x4(even_128),
+                    _mm512_broadcast_i32x4(odd_128),
+                )
+            }
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn shift_mixed(
+                bytes: Self::Vec,
+                (even_factor, odd_factor): Self::ShiftFactors,
+            ) -> Self::Vec {
+                let even_bytes = _mm512_set1_epi16(0x00ff);
+                let even = _mm512_srli_epi16::<8>(_mm512_mullo_epi16(
+                    _mm512_and_si512(bytes, even_bytes),
+                    even_factor,
+                ));
+                let odd = _mm512_andnot_si512(
+                    even_bytes,
+                    _mm512_mullo_epi16(_mm512_srli_epi16::<8>(bytes), odd_factor),
+                );
+                _mm512_or_si512(even, odd)
+            }
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn pick_16(table: Self::Block16, indices: Self::Block16) -> Self::Block16 {
+                _mm_shuffle_epi8(table, indices)
+            }
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn widen_halves_chunk(chunk: &mut [u32; CHUNK]) {
+                let v16 = unsafe { _mm512_loadu_si512(chunk.as_ptr().cast()) };
+                let packed16 = _mm512_cvtepi32_epi16(v16);
+                let f32s = _mm512_cvtph_ps(packed16);
+                unsafe { _mm512_storeu_ps(chunk.as_mut_ptr().cast(), f32s) };
+            }
+            #[inline]
+            #[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+            unsafe fn scale_f32_chunk(chunk: &mut [u32; CHUNK], factor: f32) {
+                let f = _mm512_set1_ps(factor);
+                let v = unsafe { _mm512_loadu_ps(chunk.as_ptr().cast()) };
+                unsafe { _mm512_storeu_ps(chunk.as_mut_ptr().cast(), _mm512_mul_ps(v, f)) };
             }
         }
     }
@@ -1385,12 +2028,29 @@ impl RepackProgram {
     /// An executor of this program, holding its working memory.
     pub fn executor(&self) -> RepackExecutor<'_> {
         #[cfg(target_arch = "x86_64")]
-        assert!(
-            std::arch::is_x86_feature_detected!("ssse3"),
-            "the repack executor needs SSSE3"
-        );
+        let isa = {
+            if std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("f16c")
+            {
+                CpuIsa::Avx512Bw
+            } else if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("f16c")
+            {
+                CpuIsa::Avx2F16c
+            } else {
+                assert!(
+                    std::arch::is_x86_feature_detected!("ssse3"),
+                    "the repack executor needs SSSE3"
+                );
+                CpuIsa::Ssse3
+            }
+        };
         RepackExecutor {
             program: self,
+            #[cfg(target_arch = "x86_64")]
+            isa,
             // A move reads a block from any source byte.
             staging: vec![0u8; self.rows() * self.row_bytes() + BLOCK],
             slots: vec![0u8; self.value_bytes() + PADDING],
@@ -1907,9 +2567,19 @@ impl ScaledCodesPlacement {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CpuIsa {
+    Ssse3,
+    Avx2F16c,
+    Avx512Bw,
+}
+
 /// Executes one [`RepackProgram`].
 pub struct RepackExecutor<'a> {
     program: &'a RepackProgram,
+    #[cfg(target_arch = "x86_64")]
+    isa: CpuIsa,
     /// The source rows of a staged execution (each its segments, one after
     /// another), one after another, then a block; the value slots, then
     /// [`PADDING`] bytes.
@@ -2038,37 +2708,42 @@ impl RepackExecutor<'_> {
         #[cfg(target_arch = "aarch64")]
         // SAFETY: every aarch64 target has NEON, and as this function's.
         unsafe {
-            self.evaluate(outputs)
+            self.evaluate::<vector::Neon>(outputs)
         };
         #[cfg(target_arch = "x86_64")]
-        // SAFETY: `executor` found SSSE3, and as this function's.
+        // SAFETY: `executor` detected `self.isa`, and as this function's.
         unsafe {
-            evaluate_ssse3(self, outputs)
+            match self.isa {
+                CpuIsa::Avx512Bw => evaluate_avx512(self, outputs),
+                CpuIsa::Avx2F16c => evaluate_avx2(self, outputs),
+                CpuIsa::Ssse3 => evaluate_ssse3(self, outputs),
+            }
         };
     }
 
     /// # Safety
     /// As [`run_into`](Self::run_into)'s, with `inputs` the bases of the
-    /// input segments; the host has the features of [`vector`].
+    /// input segments; the host has the features of `S`.
     #[inline(always)]
-    unsafe fn evaluate(&mut self, outputs: &[*mut u8]) {
+    unsafe fn evaluate<S: vector::Simd>(&mut self, outputs: &[*mut u8]) {
         let program = self.program;
         // SAFETY: the fields lie in `fields`; as this function's.
         unsafe {
             program
                 .fields
-                .execute(&self.inputs, &[self.fields.as_mut_ptr()])
+                .execute::<S>(&self.inputs, &[self.fields.as_mut_ptr()])
         };
         for group in &program.groups {
             let count = group.count as usize;
             for start in (0..count).step_by(LANES) {
                 let lanes = (count - start).min(LANES);
                 if self.bytewise[group.shape as usize] {
-                    // SAFETY: the host has the features of `vector` (this
+                    // SAFETY: the host has the features of `S` (this
                     // function's condition).
-                    unsafe { self.evaluate_bytes(group, start, lanes) };
+                    unsafe { self.evaluate_bytes::<S>(group, start, lanes) };
                 } else {
-                    self.evaluate_words(group, start, lanes);
+                    // SAFETY: as above.
+                    unsafe { self.evaluate_words::<S>(group, start, lanes) };
                 }
             }
         }
@@ -2076,16 +2751,21 @@ impl RepackExecutor<'_> {
         // write in the group loop finishes, so no mutable reference invalidates it.
         *self.inputs.last_mut().expect("slots base slot") = self.slots.as_ptr();
         // SAFETY: as this function's.
-        unsafe { program.output.execute(&self.inputs, outputs) };
+        unsafe { program.output.execute::<S>(&self.inputs, outputs) };
     }
 
     /// Evaluates values `start..start + lanes` of `group` in byte lanes
     /// into their slots.
     ///
     /// # Safety
-    /// The host has the features of [`vector`].
+    /// The host has the features of `S`.
     #[inline(always)]
-    unsafe fn evaluate_bytes(&mut self, group: &ValueGroup, start: usize, lanes: usize) {
+    unsafe fn evaluate_bytes<S: vector::Simd>(
+        &mut self,
+        group: &ValueGroup,
+        start: usize,
+        lanes: usize,
+    ) {
         let count = group.count as usize;
         let mut height = 0;
         for (op, prepared) in shape_ops(self.program, &self.prepared, group) {
@@ -2100,18 +2780,19 @@ impl RepackExecutor<'_> {
                     // A block of lanes at a time; a lane past `lanes`
                     // looks up whatever it holds.
                     Prepared::Entries(entries) => {
-                        use vector::*;
                         // SAFETY: `entries` and each column hold a block;
-                        // the host has the features of `vector` (this
-                        // function's condition).
-                        let entries = unsafe { load(entries.as_ptr()) };
+                        // the host has the features of `S`.
+                        let entries = unsafe { S::load_16(entries.as_ptr()) };
                         for column in stack[height - 1]
                             .chunks_exact_mut(BLOCK)
                             .take(lanes.div_ceil(BLOCK))
                         {
                             unsafe {
-                                store(column.as_mut_ptr(), pick(entries, load(column.as_ptr())))
-                            };
+                                S::store_16(
+                                    column.as_mut_ptr(),
+                                    S::pick_16(entries, S::load_16(column.as_ptr())),
+                                );
+                            }
                         }
                     }
                     _ => {
@@ -2132,8 +2813,16 @@ impl RepackExecutor<'_> {
 
     /// Evaluates values `start..start + lanes` of `group` in word lanes
     /// into their slots.
+    ///
+    /// # Safety
+    /// The host has the features of `S`.
     #[inline(always)]
-    fn evaluate_words(&mut self, group: &ValueGroup, start: usize, lanes: usize) {
+    unsafe fn evaluate_words<S: vector::Simd>(
+        &mut self,
+        group: &ValueGroup,
+        start: usize,
+        lanes: usize,
+    ) {
         let count = group.count as usize;
         // Arithmetic takes whole chunks: a lane past `lanes` computes
         // whatever it holds ([`CHUNK`]).
@@ -2152,9 +2841,7 @@ impl RepackExecutor<'_> {
                 }
                 RepackOp::F16ToF32 => {
                     for chunk in top(low) {
-                        for words in chunk.as_chunks_mut::<4>().0 {
-                            vector::widen_halves(words);
-                        }
+                        unsafe { S::widen_halves_chunk(chunk) };
                     }
                 }
                 RepackOp::ScaleF32 { .. } => {
@@ -2162,7 +2849,7 @@ impl RepackExecutor<'_> {
                         unreachable!("a scale's factor is prepared")
                     };
                     for chunk in top(low) {
-                        *chunk = chunk.map(|value| (f32::from_bits(value) * factor).to_bits());
+                        unsafe { S::scale_f32_chunk(chunk, factor) };
                     }
                 }
                 RepackOp::Lookup { table } => {
@@ -2288,7 +2975,19 @@ fn shape_ops<'a>(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "ssse3")]
 unsafe fn evaluate_ssse3(executor: &mut RepackExecutor<'_>, outputs: &[*mut u8]) {
-    unsafe { executor.evaluate(outputs) }
+    unsafe { executor.evaluate::<vector::Ssse3>(outputs) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn evaluate_avx2(executor: &mut RepackExecutor<'_>, outputs: &[*mut u8]) {
+    unsafe { executor.evaluate::<vector::Avx2>(outputs) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw,avx512vl,avx2,f16c")]
+unsafe fn evaluate_avx512(executor: &mut RepackExecutor<'_>, outputs: &[*mut u8]) {
+    unsafe { executor.evaluate::<vector::Avx512>(outputs) }
 }
 
 #[cfg(test)]
@@ -2348,6 +3047,110 @@ mod tests {
                 );
                 conversion.admit_source(extents, &mut source);
                 assert_matches_the_interpreter(conversion, extents, &source, "random");
+            }
+        }
+    }
+
+    /// On x86-64, every supported SIMD backend (SSSE3, AVX2+F16C, AVX-512BW)
+    /// produces byte-identical output to the reference interpreter across every
+    /// registered conversion, including uniform-shift, mixed-shift, and tail
+    /// repetitions (`1..16`).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_simd_backends_match_ssse3_and_interpreter_byte_for_byte() {
+        let mut isas = vec![super::CpuIsa::Ssse3];
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            isas.push(super::CpuIsa::Avx2F16c);
+        }
+        if std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            isas.push(super::CpuIsa::Avx512Bw);
+        }
+        for conversion in registry::representation_conversions() {
+            let forms = super::PacketForms::compile(conversion);
+            let packets = forms.packets();
+            let row_bytes = conversion
+                .source_layout
+                .matrix_bytes(1, packets as u64 * u64::from(conversion.source_layout.logical_group))
+                .expect("row bytes") as usize;
+            let mut source = registry::pseudo_random_bytes(
+                conversion.id.position() as u64 ^ 0x51a7_beef,
+                row_bytes,
+            );
+            conversion.admit_source(
+                &[1, packets as u64 * u64::from(conversion.source_layout.logical_group)],
+                &mut source,
+            );
+            let prog = match &forms.0 {
+                super::Forms::Stream(super::StreamProgram(p)) | super::Forms::Rows(p) => p,
+            };
+            let mut baseline: Option<Vec<u8>> = None;
+            for &isa in &isas {
+                let mut exec = prog.executor();
+                exec.isa = isa;
+                exec.source()[..row_bytes].copy_from_slice(&source);
+                let out = exec.run().to_vec();
+                match &baseline {
+                    None => baseline = Some(out),
+                    Some(expected) => {
+                        assert_eq!(
+                            out,
+                            *expected,
+                            "{} -> {} mismatch between {:?} and SSSE3",
+                            registry::representation_info(conversion.source).name,
+                            registry::representation_info(conversion.destination).name,
+                            isa,
+                        );
+                    }
+                }
+            }
+        }
+        // Single-core throughput comparison on IQ2_XXS / IQ1_M packet repacks.
+        for name in ["iq2_xxs", "iq1_m"] {
+            let Some(conversion) = registry::representation_conversions().iter().find(|c| {
+                registry::representation_info(c.source).name == name
+            }) else {
+                continue;
+            };
+            let forms = super::PacketForms::compile(conversion);
+            let prog = match &forms.0 {
+                super::Forms::Stream(super::StreamProgram(p)) | super::Forms::Rows(p) => p,
+            };
+            let packets = forms.packets();
+            let row_bytes = conversion
+                .source_layout
+                .matrix_bytes(1, packets as u64 * u64::from(conversion.source_layout.logical_group))
+                .expect("row bytes") as usize;
+            let mut source = registry::pseudo_random_bytes(0xfeed_face, row_bytes);
+            conversion.admit_source(
+                &[1, packets as u64 * u64::from(conversion.source_layout.logical_group)],
+                &mut source,
+            );
+            let iters = (8 * 1024 * 1024 / row_bytes.max(1)).max(16);
+            for &isa in &isas {
+                let mut exec = prog.executor();
+                exec.isa = isa;
+                exec.source()[..row_bytes].copy_from_slice(&source);
+                let _ = exec.run();
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    std::hint::black_box(exec.run());
+                }
+                let secs = t0.elapsed().as_secs_f64();
+                let gb_s = (row_bytes * iters) as f64 / secs / 1e9;
+                eprintln!(
+                    "repack_simd_bench: {} -> {} isa={:?} {:.2} GB/s ({:.3} ms per 8.63 MB)",
+                    registry::representation_info(conversion.source).name,
+                    registry::representation_info(conversion.destination).name,
+                    isa,
+                    gb_s,
+                    8.63 / gb_s,
+                );
             }
         }
     }

@@ -91,8 +91,8 @@ impl Placement {
     /// its dot block too).
     pub const fn row_block(self) -> usize {
         match self {
-            Self::Mma16 { .. } => 16,
-            Self::Rows | Self::Rows8 | Self::Rows32 | Self::Records { .. } => 8,
+            Self::Mma16 { .. } | Self::Records { .. } => 16,
+            Self::Rows | Self::Rows8 | Self::Rows32 => 8,
         }
     }
 }
@@ -1551,6 +1551,43 @@ pub trait Codes: Copy + Send + Sync + 'static {
     /// signed by the codes, with no shift (`packed_x86::row_shift`).
     #[cfg(target_arch = "x86_64")]
     const MAGNITUDES: bool = false;
+
+    /// Where `x86_records_kblock` dots 8 pre-unpacked grid entries (one
+    /// 64-column k-block = 2 packets) directly into 4 half-packet `i32` step
+    /// sums `[p0_lo, p0_hi, p1_lo, p1_hi]` of `(values - offset) * activations`,
+    /// holds `Some(offset)` (0 for signed-magnitude grids like `iq2xxs`/`iq2xs`,
+    /// `LEAST` for delta-trit grids like `iq1m`); `None` for other codes.
+    #[cfg(target_arch = "x86_64")]
+    const RECORDS_GRID_OFFSET: Option<i32> = None;
+
+    /// Dot 8 pre-unpacked grid entries (`entries[0..4]` = packet `2*kb`,
+    /// `entries[4..8]` = packet `2*kb + 1`) against 64 activation bytes at
+    /// `act_ptr`, returning 4 `i32` step sums `[p0_lo, p0_hi, p1_lo, p1_hi]`.
+    ///
+    /// # Safety
+    /// Only called when `RECORDS_GRID_OFFSET.is_some()`; `act_ptr` addresses
+    /// 64 readable bytes; the caller's tier has `V`'s features.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn x86_records_kblock<V: Vectors>(_entries: [u32; 8], _act_ptr: *const i8) -> std::arch::x86_64::__m128i {
+        unreachable!("only RECORDS_GRID_OFFSET codes implement x86_records_kblock")
+    }
+
+    /// AVX-512BW + AVX-512VNNI specialization of [`Self::x86_records_kblock`]
+    /// taking pre-loaded `act512` and `neg_act512` (hoisted outside the 16-row
+    /// tile loop) and 8 packed `u32` entries in `entries_vec`.
+    ///
+    /// # Safety
+    /// Only called when `RECORDS_GRID_OFFSET.is_some()` and `V::AVX512_VNNI`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn x86_records_kblock_avx512<V: Vectors>(
+        _entries_vec: std::arch::x86_64::__m256i,
+        _act512: std::arch::x86_64::__m512i,
+        _neg_act512: std::arch::x86_64::__m512i,
+    ) -> std::arch::x86_64::__m128i {
+        unreachable!("only RECORDS_GRID_OFFSET codes implement x86_records_kblock_avx512")
+    }
 }
 
 /// Codes in a `LOW`-bit low plane and a `HIGH`-bit high plane
@@ -2028,6 +2065,7 @@ pub struct Grid<
 /// values it makes of the signed values of an entry.
 pub trait GridDelta: Copy + Send + Sync + 'static {
     const BITS: u32;
+    const EXPONENT: u32;
 
     /// The values of an entry of signed values `values` and delta bits
     /// `delta`.
@@ -2052,6 +2090,7 @@ pub struct NoDelta;
 
 impl GridDelta for NoDelta {
     const BITS: u32 = 0;
+    const EXPONENT: u32 = 0;
 
     #[inline(always)]
     fn apply(values: [i8; 8], _: u32) -> [i8; 8] {
@@ -2078,6 +2117,7 @@ pub struct Delta<const EXPONENT: u32>;
 
 impl<const EXPONENT: u32> GridDelta for Delta<EXPONENT> {
     const BITS: u32 = 1;
+    const EXPONENT: u32 = EXPONENT;
 
     #[inline(always)]
     fn apply(values: [i8; 8], delta: u32) -> [i8; 8] {
@@ -2372,6 +2412,154 @@ impl<
             *pair = [magnitudes, unsafe { _mm256_or_si256(negative, _mm256_set1_epi8(1)) }];
         }
         pair
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    const RECORDS_GRID_OFFSET: Option<i32> = match Self::POINTS {
+        tables::GridPoints::Lanes8(_) if Self::SIGN_BITS > 0 && D::BITS == 0 => Some(0),
+        tables::GridPoints::Lanes8(_)
+            if Self::SIGN_BITS == 0
+                && D::BITS == 1
+                && (GREATEST - LEAST) <= 127 =>
+        {
+            Some(Self::DOMAIN.0)
+        }
+        _ => None,
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn x86_records_kblock_avx512<V: Vectors>(
+        entries_vec: std::arch::x86_64::__m256i,
+        act512: std::arch::x86_64::__m512i,
+        neg_act512: std::arch::x86_64::__m512i,
+    ) -> std::arch::x86_64::__m128i {
+        use std::arch::x86_64::*;
+        const EXPAND_MASK8: [u64; 256] = {
+            let mut tbl = [0u64; 256];
+            let mut i = 0usize;
+            while i < 256 {
+                let mut m = 0u64;
+                let mut b = 0usize;
+                while b < 8 {
+                    if (i & (1 << b)) != 0 {
+                        m |= 0xffu64 << (8 * b);
+                    }
+                    b += 1;
+                }
+                tbl[i] = m;
+                i += 1;
+            }
+            tbl
+        };
+        let tables::GridPoints::Lanes8(table) = Self::POINTS else {
+            unreachable!("RECORDS_GRID_OFFSET is only set for Lanes8 grids");
+        };
+        let base = table.as_ptr();
+        let mask = ((1u32 << INDEX_BITS) - 1) as i32;
+        unsafe {
+            let idx = _mm256_and_si256(entries_vec, _mm256_set1_epi32(mask));
+            let v512 = _mm512_i32gather_epi64::<8>(idx, base.cast());
+            let dots512 = if Self::SIGN_BITS > 0 {
+                let shifted = _mm256_srl_epi32(entries_vec, _mm_cvtsi32_si128(INDEX_BITS as i32));
+                let s_masked = _mm256_and_si256(shifted, _mm256_set1_epi32(Self::SIGN_MASK as i32));
+                // Pack the low byte of each of the 8 u32 lanes into a u64.
+                let shuf = _mm256_setr_epi8(
+                    0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                    0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                );
+                let packed = _mm256_shuffle_epi8(s_masked, shuf);
+                let lo32 = _mm_cvtsi128_si32(_mm256_castsi256_si128(packed)) as u32;
+                let hi32 = _mm_cvtsi128_si32(_mm256_extracti128_si256::<1>(packed)) as u32;
+                let signs64 = u64::from(lo32) | (u64::from(hi32) << 32);
+                let mask64 = match Self::SIGNED {
+                    GridSigns::ParityPlus7 => {
+                        let p = signs64 ^ (signs64 >> 4);
+                        let p = p ^ (p >> 2);
+                        let p = p ^ (p >> 1);
+                        signs64 | ((p & 0x0101_0101_0101_0101) << 7)
+                    }
+                    GridSigns::Explicit8 => signs64,
+                    GridSigns::None => 0,
+                };
+                let signed_act512 = _mm512_mask_mov_epi8(act512, mask64, neg_act512);
+                _mm512_dpbusd_epi32(_mm512_setzero_si512(), v512, signed_act512)
+            } else {
+                let d_mask8 = _mm256_test_epi32_mask(entries_vec, _mm256_set1_epi32(1i32 << INDEX_BITS));
+                let delta_mask64 = *EXPAND_MASK8.get_unchecked(d_mask8 as usize);
+                let mut scaled = v512;
+                for _ in 0..D::EXPONENT {
+                    scaled = _mm512_add_epi8(scaled, scaled);
+                }
+                let shifted = _mm512_add_epi8(scaled, _mm512_set1_epi8((1 - LEAST) as i8));
+                let w_u8 = _mm512_mask_sub_epi8(shifted, delta_mask64, shifted, _mm512_set1_epi8(2));
+                _mm512_dpbusd_epi32(_mm512_setzero_si512(), w_u8, act512)
+            };
+            // Zero-vphaddd 512-bit horizontal reduction of each 4-lane 128-bit chunk.
+            let t1 = _mm512_add_epi32(dots512, _mm512_shuffle_epi32::<0b01_00_11_10>(dots512));
+            let t2 = _mm512_add_epi32(t1, _mm512_shuffle_epi32::<0b10_11_00_01>(t1));
+            let perm = _mm512_permutexvar_epi32(
+                _mm512_setr_epi32(0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                t2,
+            );
+            _mm512_castsi512_si128(perm)
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn x86_records_kblock<V: Vectors>(entries: [u32; 8], act_ptr: *const i8) -> std::arch::x86_64::__m128i {
+        use std::arch::x86_64::*;
+        unsafe {
+            if V::AVX512_VNNI {
+                let entries_vec = _mm256_loadu_si256(entries.as_ptr().cast());
+                let act512 = _mm512_loadu_si512(act_ptr.cast());
+                let neg_act512 = _mm512_sub_epi8(_mm512_setzero_si512(), act512);
+                return Self::x86_records_kblock_avx512::<V>(entries_vec, act512, neg_act512);
+            }
+        }
+        let tables::GridPoints::Lanes8(table) = Self::POINTS else {
+            unreachable!("RECORDS_GRID_OFFSET is only set for Lanes8 grids");
+        };
+        let base = table.as_ptr();
+        let mask = (1u32 << INDEX_BITS) - 1;
+        let mut pts = [0u64; 8];
+        for e in 0..8 {
+            // SAFETY: `(entries[e] & mask) < (1 << INDEX_BITS) <= table.len()`.
+            pts[e] = unsafe { *base.add((entries[e] & mask) as usize) };
+        }
+        unsafe {
+            let mut dots = [_mm256_setzero_si256(); 2];
+            for p in 0..2 {
+                let v256 = _mm256_set_epi64x(
+                    pts[4 * p + 3] as i64,
+                    pts[4 * p + 2] as i64,
+                    pts[4 * p + 1] as i64,
+                    pts[4 * p] as i64,
+                );
+                let act256 = packed_x86::load(act_ptr.add(32 * p));
+                dots[p] = if Self::SIGN_BITS > 0 {
+                    let mut signs = 0u32;
+                    for e in 0..4 {
+                        signs |= ((entries[4 * p + e] >> INDEX_BITS) & Self::SIGN_MASK) << (8 * e);
+                    }
+                    let neg = packed_x86::lane_masks(Self::SIGNED.lanes4(signs));
+                    let signed_act = _mm256_sign_epi8(act256, _mm256_or_si256(neg, _mm256_set1_epi8(1)));
+                    packed_x86::dot::<V>(_mm256_setzero_si256(), v256, signed_act)
+                } else {
+                    let mut deltas = 0u32;
+                    for e in 0..4 {
+                        deltas |= ((entries[4 * p + e] >> INDEX_BITS) & 1) << (8 * e);
+                    }
+                    let w_i8 = D::x86(v256, deltas);
+                    let w_u8 = packed_x86::operands(w_i8, LEAST);
+                    packed_x86::dot::<V>(_mm256_setzero_si256(), w_u8, act256)
+                };
+            }
+            let h1 = _mm256_hadd_epi32(dots[0], dots[1]);
+            let h2 = _mm256_hadd_epi32(h1, h1);
+            _mm_unpacklo_epi32(_mm256_castsi256_si128(h2), _mm256_extracti128_si256::<1>(h2))
+        }
     }
 }
 
@@ -3355,6 +3543,18 @@ pub trait Locals: Copy + Send + Sync + 'static {
         }
         codes
     }
+
+    /// Whether [`Self::carried_packet`] decodes `GROUP == 32` carried scales
+    /// directly from already-unpacked grid entries.
+    const CARRIED_GROUP32: bool = false;
+
+    /// For carried local codes (`Carried`), decode a `GROUP == 32` packet's
+    /// `(scale, bias)` directly from its 4 already-unpacked grid entries
+    /// without re-reading memory; `None` for plane-stored scales.
+    #[inline(always)]
+    fn carried_packet<const GROUP: usize>(_entries: [u32; 4]) -> Option<(i32, i32)> {
+        None
+    }
 }
 
 /// Local codes in the scales plane: per coefficient group a `BITS`-bit
@@ -3671,6 +3871,17 @@ impl<
             }
         }
         codes
+    }
+
+    const CARRIED_GROUP32: bool = true;
+
+    #[inline(always)]
+    fn carried_packet<const GROUP: usize>(entries: [u32; 4]) -> Option<(i32, i32)> {
+        if GROUP == 32 {
+            Some(Self::codes::<GROUP>(0, |entry| entries[entry]))
+        } else {
+            None
+        }
     }
 }
 
@@ -4108,7 +4319,7 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
         // into one vector of 8 packet sums in packet order [p0..p7].
         let group = At::group(row, b);
         let (scales_plane, supers) = (group.plane(RowPlaneRole::Scales), group.plane(RowPlaneRole::Supers));
-        let mma16 = row.mma16.is_some();
+        let mma16 = row.mma16.is_some() || row.record.is_some();
         let factor_width = row.steps[RowPlaneRole::Supers as usize] / registry::MMA_TILE_ROWS as usize;
         let mut scaled = [0.0f32; 16];
         let mut minimums = [0.0f32; 16];
@@ -4307,6 +4518,287 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
         }
     }
 
+    /// Unpack one storage group's 16-row `Placement::Records` tile entries
+    /// (for `iq2xxs@mma16`, `iq2xs@mma16`, `iq1m@mma16`) in cache-line order,
+    /// sharing each 64-byte cache line between row `g` and row `g + 8`, and
+    /// dot all 16 rows against `M` quantized activation blocks (`x`).
+    ///
+    /// Bit-for-bit identical to `Hier::dot_rows`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn dot_records_tile16<C: Codes, const M: usize, V: Vectors>(
+        row: &Row,
+        b: usize,
+        packets: usize,
+        entry_group: u32,
+        entry_bits: u32,
+        x: [&Q8Block; M],
+    ) -> [[f32; M]; 16] {
+        use std::arch::x86_64::*;
+        let offset = C::RECORDS_GRID_OFFSET.expect("RECORDS_GRID_OFFSET");
+        let kblocks = packets / 2;
+        let group = At::group(row, b);
+        let entries_base = group.plane(RowPlaneRole::Codes);
+        let next_entries = At::group(row, b + 1).plane(RowPlaneRole::Codes);
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(next_entries.cast()) };
+        let mut steps = [[[[unsafe { _mm_setzero_si128() }; 4]; 16]; M]; 1][0];
+        let mut carried_scales = [[0i32; 8]; 16];
+        let carried = !L::X86_GROUPS;
+
+        // Hoist all 4 k-blocks' 512-bit activation vectors and negated vectors
+        // ONCE per storage group across all 16 rows on AVX-512 VNNI.
+        let mut act512 = [[unsafe { _mm512_setzero_si512() }; 4]; M];
+        let mut neg_act512 = [[unsafe { _mm512_setzero_si512() }; 4]; M];
+        if V::AVX512_VNNI {
+            for m in 0..M {
+                for kb in 0..kblocks {
+                    unsafe {
+                        let a = _mm512_loadu_si512(x[m].codes.as_ptr().add(64 * kb).cast());
+                        act512[m][kb] = a;
+                        neg_act512[m][kb] = _mm512_sub_epi8(_mm512_setzero_si512(), a);
+                    }
+                }
+            }
+        }
+
+        if entry_bits == 16 {
+            let halves = kblocks.div_ceil(2);
+            for h_idx in 0..halves {
+                let half_base = entries_base.wrapping_add(h_idx * 512);
+                for g in 0..8 {
+                    let line_ptr = half_base.wrapping_add(g * 64);
+                    if g + 1 < 8 {
+                        unsafe { _mm_prefetch::<_MM_HINT_T0>(line_ptr.wrapping_add(64).cast()) };
+                    }
+                    unsafe { _mm_prefetch::<_MM_HINT_T0>(next_entries.wrapping_add(h_idx * 512 + g * 64).cast()) };
+                    let mut words = [0u32; 16];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(line_ptr, words.as_mut_ptr().cast::<u8>(), 64);
+                    }
+                    for sub in 0..2 {
+                        let kb = 2 * h_idx + sub;
+                        if kb >= kblocks {
+                            break;
+                        }
+                        for half_r in 0..2 {
+                            let r = g + 8 * half_r;
+                            let w = 2 * sub + half_r;
+                            let entries: [u32; 8] = if entry_group == 32 {
+                                [
+                                    words[w] & 0xffff,
+                                    words[4 + w] & 0xffff,
+                                    words[8 + w] & 0xffff,
+                                    words[12 + w] & 0xffff,
+                                    words[w] >> 16,
+                                    words[4 + w] >> 16,
+                                    words[8 + w] >> 16,
+                                    words[12 + w] >> 16,
+                                ]
+                            } else {
+                                [
+                                    words[w] & 0xffff,
+                                    words[8 + w] & 0xffff,
+                                    words[w] >> 16,
+                                    words[8 + w] >> 16,
+                                    words[4 + w] & 0xffff,
+                                    words[12 + w] & 0xffff,
+                                    words[4 + w] >> 16,
+                                    words[12 + w] >> 16,
+                                ]
+                            };
+                            if carried {
+                                carried_scales[r][2 * kb] = L::carried_packet::<GROUP>([
+                                    entries[0], entries[1], entries[2], entries[3],
+                                ])
+                                .expect("carried packet")
+                                .0;
+                                carried_scales[r][2 * kb + 1] = L::carried_packet::<GROUP>([
+                                    entries[4], entries[5], entries[6], entries[7],
+                                ])
+                                .expect("carried packet")
+                                .0;
+                            }
+                            if V::AVX512_VNNI {
+                                let entries_vec = unsafe { _mm256_loadu_si256(entries.as_ptr().cast()) };
+                                for m in 0..M {
+                                    steps[m][r][kb] = unsafe {
+                                        C::x86_records_kblock_avx512::<V>(entries_vec, act512[m][kb], neg_act512[m][kb])
+                                    };
+                                }
+                            } else {
+                                for m in 0..M {
+                                    steps[m][r][kb] = unsafe {
+                                        C::x86_records_kblock::<V>(entries, x[m].codes.as_ptr().add(64 * kb))
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // entry_bits == 12 (`iq1m@mma16`): 512 B low bytes (64 B per row pair g) +
+            // 256 B high nibbles (32 B per row pair g).
+            for g in 0..8 {
+                let lo_ptr = entries_base.wrapping_add(g * 64);
+                let hi_ptr = entries_base.wrapping_add(512 + g * 32);
+                if g + 1 < 8 {
+                    unsafe {
+                        _mm_prefetch::<_MM_HINT_T0>(lo_ptr.wrapping_add(64).cast());
+                        _mm_prefetch::<_MM_HINT_T0>(hi_ptr.wrapping_add(32).cast());
+                    }
+                }
+                unsafe {
+                    _mm_prefetch::<_MM_HINT_T0>(next_entries.wrapping_add(g * 64).cast());
+                    _mm_prefetch::<_MM_HINT_T0>(next_entries.wrapping_add(512 + g * 32).cast());
+                }
+                let mut lo_words = [0u32; 16];
+                let mut hi_bytes = [0u8; 32];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(lo_ptr, lo_words.as_mut_ptr().cast::<u8>(), 64);
+                    std::ptr::copy_nonoverlapping(hi_ptr, hi_bytes.as_mut_ptr(), 32);
+                }
+                for kb in 0..kblocks {
+                    let h_idx = kb / 2;
+                    let sub = kb % 2;
+                    for half_r in 0..2 {
+                        let r = g + 8 * half_r;
+                        let w = 2 * sub + half_r;
+                        let even_lo = lo_words[4 * h_idx + w];
+                        let odd_lo = lo_words[4 * (2 + h_idx) + w];
+                        let hb = kb * 8 + half_r * 2;
+                        let e_hi0 = u32::from(hi_bytes[hb]);
+                        let e_hi1 = u32::from(hi_bytes[hb + 1]);
+                        let o_hi0 = u32::from(hi_bytes[hb + 4]);
+                        let o_hi1 = u32::from(hi_bytes[hb + 5]);
+                        if V::AVX512_VNNI {
+                            unsafe {
+                                // Interleave 4 even + 4 odd low bytes -> 8 u32s in 2 instructions.
+                                let lo_interleaved = _mm_unpacklo_epi8(
+                                    _mm_cvtsi32_si128(even_lo as i32),
+                                    _mm_cvtsi32_si128(odd_lo as i32),
+                                );
+                                let lo_u32 = _mm256_cvtepu8_epi32(lo_interleaved);
+                                let hi_u32 = _mm256_setr_epi32(
+                                    ((e_hi0 & 0xf) << 8) as i32,
+                                    ((o_hi0 & 0xf) << 8) as i32,
+                                    ((e_hi0 >> 4) << 8) as i32,
+                                    ((o_hi0 >> 4) << 8) as i32,
+                                    ((e_hi1 & 0xf) << 8) as i32,
+                                    ((o_hi1 & 0xf) << 8) as i32,
+                                    ((e_hi1 >> 4) << 8) as i32,
+                                    ((o_hi1 >> 4) << 8) as i32,
+                                );
+                                let entries_vec = _mm256_or_si256(lo_u32, hi_u32);
+                                for m in 0..M {
+                                    steps[m][r][kb] = C::x86_records_kblock_avx512::<V>(
+                                        entries_vec,
+                                        act512[m][kb],
+                                        neg_act512[m][kb],
+                                    );
+                                }
+                            }
+                        } else {
+                            let entries = [
+                                (even_lo & 0xff) | ((e_hi0 & 0xf) << 8),
+                                (odd_lo & 0xff) | ((o_hi0 & 0xf) << 8),
+                                ((even_lo >> 8) & 0xff) | ((e_hi0 >> 4) << 8),
+                                ((odd_lo >> 8) & 0xff) | ((o_hi0 >> 4) << 8),
+                                ((even_lo >> 16) & 0xff) | ((e_hi1 & 0xf) << 8),
+                                ((odd_lo >> 16) & 0xff) | ((o_hi1 & 0xf) << 8),
+                                (even_lo >> 24) | ((e_hi1 >> 4) << 8),
+                                (odd_lo >> 24) | ((o_hi1 >> 4) << 8),
+                            ];
+                            for m in 0..M {
+                                steps[m][r][kb] = unsafe {
+                                    C::x86_records_kblock::<V>(entries, x[m].codes.as_ptr().add(64 * kb))
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = [[0.0f32; M]; 16];
+        if !carried {
+            for m in 0..M {
+                let groups = unsafe { Self::group_sums(x[m]) };
+                let vals = unsafe { Self::combine_tile16(row, 0, b, packets, x[m], &steps[m], &groups, offset) };
+                for r in 0..16 {
+                    out[r][m] = vals[r];
+                }
+            }
+            return out;
+        }
+
+        // Carried `GROUP == 32` unbiased (`iq2xxs@mma16`): combine the 8 packet
+        // sums with their register-extracted carried scales and tile factors.
+        let supers = group.plane(RowPlaneRole::Supers);
+        let factor_width = row.steps[RowPlaneRole::Supers as usize] / registry::MMA_TILE_ROWS as usize;
+        for m in 0..M {
+            let mut scaled = [0.0f32; 16];
+            for r in 0..16 {
+                let mut s = 0.0f32;
+                for kb in 0..kblocks {
+                    let mut st = [0i32; 4];
+                    unsafe { _mm_storeu_si128(st.as_mut_ptr().cast(), steps[m][r][kb]) };
+                    let p0 = carried_scales[r][2 * kb] * (st[0] + st[1]);
+                    let p1 = carried_scales[r][2 * kb + 1] * (st[2] + st[3]);
+                    s = x[m].d[2 * kb].mul_add(p0 as f32, s);
+                    s = x[m].d[2 * kb + 1].mul_add(p1 as f32, s);
+                }
+                scaled[r] = s;
+            }
+            for eight in 0..2 {
+                unsafe {
+                    let supers_eight = supers.add(eight * factor_width);
+                    let factor = F::read8(supers_eight, 2 * factor_width);
+                    let scale = if CODE_EXPONENT == 0 && EXPONENT == 0 {
+                        factor
+                    } else {
+                        _mm256_mul_ps(factor, _mm256_set1_ps(Self::SCALE_POWER))
+                    };
+                    let value = _mm256_mul_ps(scale, _mm256_loadu_ps(scaled.as_ptr().add(8 * eight)));
+                    let mut vals = [0.0f32; 8];
+                    _mm256_storeu_ps(vals.as_mut_ptr(), value);
+                    for i in 0..8 {
+                        out[8 * eight + i][m] = vals[i];
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// [`Coefficients::dot_q8_tiles`] on x86 for `Placement::Records` tiles
+    /// (`iq2xxs@mma16`, `iq2xs@mma16`, `iq1m@mma16`).
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn tiles_records<C: Codes, V: Vectors>(
+        first: *const u8,
+        geometry: &RowGeometry,
+        entry_group: u32,
+        entry_bits: u32,
+        x: &[Q8Block],
+        k: usize,
+        out: &mut [f32],
+    ) {
+        out.fill(0.0);
+        for (tile, out) in out.chunks_exact_mut(16).enumerate() {
+            let tile_row = geometry.row(first.wrapping_add(16 * tile * geometry.stride));
+            for (b, block) in x.iter().enumerate() {
+                let packets = block_packets(b, k).len();
+                let values = unsafe {
+                    Self::dot_records_tile16::<C, 1, V>(&tile_row, b, packets, entry_group, entry_bits, [block])
+                };
+                for (sum, [value]) in out.iter_mut().zip(values) {
+                    *sum += value;
+                }
+            }
+        }
+    }
+
     /// [`Coefficients::dot_q8`] over the block's first `packets` packets.
     #[inline(always)]
     unsafe fn dot_block<C: Codes, const R: usize, const M: usize, V: Vectors>(
@@ -4315,6 +4807,26 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
         packets: usize,
         x: [&Q8Block; M],
     ) -> [[f32; M]; R] {
+        #[cfg(target_arch = "x86_64")]
+        if R == 16
+            && V::QUANTIZED_DOTS >= 1
+            && packets % 2 == 0
+            && C::RECORDS_GRID_OFFSET.is_some()
+            && (L::X86_GROUPS || (L::CARRIED_GROUP32 && GROUP == 32 && !Self::BIASED))
+        {
+            if let Some((0, entry_group, entry_bits)) = rows[0].record {
+                if (entry_bits == 16 || entry_bits == 12) && (entry_group == 32 || entry_group == 16) {
+                    let vals = unsafe {
+                        Self::dot_records_tile16::<C, M, V>(&rows[0], b, packets, entry_group, entry_bits, x)
+                    };
+                    let mut out = [[0.0f32; M]; R];
+                    for r in 0..R {
+                        out[r] = vals[r];
+                    }
+                    return out;
+                }
+            }
+        }
         let whole = const { groups_per_packet(GROUP) } == 1;
         // Each activation block's code sums, per packet and half (the whole
         // packet in both halves with one group).
@@ -4445,16 +4957,29 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
     #[inline(always)]
     unsafe fn dot_q8_tiles<C: Codes, V: Vectors>(first: *const u8, geometry: &RowGeometry, x: &[Q8Block], k: usize, out: &mut [f32]) -> bool {
         #[cfg(target_arch = "x86_64")]
-        if V::QUANTIZED_DOTS >= 1 && L::X86_GROUPS && (GROUP == 16 || GROUP == 32) && k % 64 == 0 && out.len() % 16 == 0 {
+        if V::QUANTIZED_DOTS >= 1 && (GROUP == 16 || GROUP == 32) && k % 64 == 0 && out.len() % 16 == 0 {
             match geometry.placement {
-                Placement::Mma16 { .. } if C::NIBBLE_LANES.is_some() && geometry.matrix_rows % 16 == 0 => {
+                Placement::Mma16 { .. } if L::X86_GROUPS && C::NIBBLE_LANES.is_some() && geometry.matrix_rows % 16 == 0 => {
                     let row = geometry.row(first);
                     if row.lanes_whole() && row.mma16.as_ref().is_some_and(|mma16| mma16.row == 0) {
                         unsafe { Self::tiles16::<C>(&row, geometry.stride, x, k, out) };
                         return true;
                     }
                 }
-                Placement::Rows => {
+                Placement::Records { group: entry_group, entry_bits, .. }
+                    if C::RECORDS_GRID_OFFSET.is_some()
+                        && (L::X86_GROUPS || (L::CARRIED_GROUP32 && GROUP == 32 && !Self::BIASED))
+                        && (entry_bits == 16 || entry_bits == 12)
+                        && (entry_group == 32 || entry_group == 16)
+                        && geometry.matrix_rows % 16 == 0 =>
+                {
+                    let row = geometry.row(first);
+                    if row.record.is_some_and(|(r, _, _)| r == 0) {
+                        unsafe { Self::tiles_records::<C, V>(first, geometry, entry_group, entry_bits, x, k, out) };
+                        return true;
+                    }
+                }
+                Placement::Rows if L::X86_GROUPS => {
                     if let Some(least) = const { packed_x86::shift::<C>(packed_x86::Products::Bytes16) } {
                         unsafe { Self::tiles_rows::<C>(first, geometry, x, k, out, least) };
                         return true;
