@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto"
+import { join as joinPath } from "node:path"
 import * as FileSystem from "@effect/platform/FileSystem"
 import * as HttpClient from "@effect/platform/HttpClient"
 import * as HttpClientRequest from "@effect/platform/HttpClientRequest"
@@ -9,6 +10,7 @@ import {
   defaultArtifactDownloadPolicy,
   downloadArtifact as downloadReleaseArtifact,
   partialDirectoryName,
+  type ArtifactDownloadPolicy,
 } from "./artifact-download"
 import type { ArtifactInstallationObserver } from "./installation-progress"
 import { ReleaseAcquisitionError } from "./errors"
@@ -18,6 +20,8 @@ import {
   type ReleaseArtifact,
   type ReleaseManifest,
 } from "./contracts"
+import { inferenceRequiredPaths } from "./inference-installation"
+import { hostById, type HostId } from "./targets"
 
 const MANIFEST_LIMIT = 16 * 1024 * 1024
 const MAXIMUM_DOWNLOAD_CHUNK_SIZE = 16 * 1024 * 1024
@@ -36,6 +40,7 @@ export interface ReleaseBundleSizes {
 
 export interface InstallArtifactOptions {
   readonly observer: Option.Option<ArtifactInstallationObserver>
+  readonly policy?: ArtifactDownloadPolicy
 }
 
 const NoArtifactInstallationObserver: InstallArtifactOptions = {
@@ -52,6 +57,42 @@ export const releaseBaseUrl = (): string => (
   process.env.MAGNITUDE_RELEASE_BASE_URL ??
   "https://github.com/magnitudedev/magnitude/releases/download"
 ).replace(/\/+$/, "")
+
+/** Single cache layout shared by startup resolution and background update pre-staging. */
+export const releaseManifestDirectory = (dataDir: string, version: string): string =>
+  joinPath(dataDir, "releases", "manifests", version)
+
+export const releaseArtifactRoot = (dataDir: string, version: string, host: HostId): string =>
+  joinPath(dataDir, "releases", "artifacts", version, host)
+
+export const releaseArtifactDestination = (
+  dataDir: string,
+  version: string,
+  host: HostId,
+  artifact: Pick<ReleaseArtifact, "id" | "sha256">,
+): string => joinPath(releaseArtifactRoot(dataDir, version, host), artifact.id, artifact.sha256)
+
+const isNonEmptyFile = (path: string): Effect.Effect<boolean, never, FileSystem.FileSystem> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem
+    const info = yield* fs.stat(path).pipe(Effect.option)
+    return Option.isSome(info) && info.value.type === "File" && Number(info.value.size) > 0
+  })
+
+/** The inference artifact is one complete installation layout with every backend of its host. */
+export const isCompleteInferenceArtifact = (
+  directory: string,
+  host: HostId,
+): Effect.Effect<boolean, never, FileSystem.FileSystem | Path.Path> =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path
+    const files = yield* Effect.all(
+      inferenceRequiredPaths(hostById(host)).map((required) =>
+        isNonEmptyFile(path.join(directory, required))
+      )
+    )
+    return files.every((present) => present)
+  })
 
 export const releaseUrl = (
   baseUrl: string,
@@ -354,7 +395,7 @@ export const installArtifact = (
           ),
           fallbackToSequential: true,
         },
-        policy: defaultArtifactDownloadPolicy,
+        policy: options.policy ?? defaultArtifactDownloadPolicy,
         onProgress: Option.map(
           options.observer,
           (observer) => (progress) =>

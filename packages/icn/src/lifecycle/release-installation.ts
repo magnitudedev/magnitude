@@ -12,12 +12,13 @@ import {
   currentHost,
   installArtifact,
   ICN_EXECUTABLE_NAME,
-  hostById,
-  inferenceRequiredPaths,
+  isCompleteInferenceArtifact,
   type HostId,
   NodeArchiveExtractor,
   type ReleaseAcquisitionError,
+  releaseArtifactRoot,
   releaseBundleSizes,
+  releaseManifestDirectory,
   selectArtifact,
   type ReleaseArtifact,
 } from "@magnitudedev/release"
@@ -118,33 +119,8 @@ const run = (
     }),
   )
 
-const isNonEmptyFile = (
-  path: string
-): Effect.Effect<boolean, never, FileSystem.FileSystem> =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem
-    const info = yield* fs.stat(path).pipe(Effect.option)
-    return (
-      Option.isSome(info) &&
-      info.value.type === "File" &&
-      Number(info.value.size) > 0
-    )
-  })
-
 /** The inference artifact is one complete installation layout with every backend of its host. */
-export const isCompleteArtifact = (
-  directory: string,
-  host: HostId,
-): Effect.Effect<boolean, never, FileSystem.FileSystem | Path.Path> =>
-  Effect.gen(function* () {
-    const path = yield* Path.Path
-    const files = yield* Effect.all(
-      inferenceRequiredPaths(hostById(host)).map((required) =>
-        isNonEmptyFile(path.join(directory, required))
-      )
-    )
-    return files.every((present) => present)
-  })
+export const isCompleteArtifact = isCompleteInferenceArtifact
 
 const ensureArtifact = (
   baseUrl: string,
@@ -315,14 +291,12 @@ export const resolveReleaseIcnInstallation = (
 > =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
-    const path = yield* Path.Path
     const reporter = yield* IcnPreparationReporter
     const host = currentHost()
-    const releaseRoot = path.join(dataDir, "releases")
     const release = yield* retryAcquisition(acquireRelease(
       baseUrl,
       version,
-      path.join(releaseRoot, "manifests", version)
+      releaseManifestDirectory(dataDir, version)
     ).pipe(
       Effect.mapError(acquisitionError(baseUrl))
     ))
@@ -340,7 +314,7 @@ export const resolveReleaseIcnInstallation = (
     ).pipe(
       Effect.mapError((cause) => installationError("acquire", cause.message))
     )
-    const artifactRoot = path.join(releaseRoot, "artifacts", version, host)
+    const artifactRoot = releaseArtifactRoot(dataDir, version, host)
     const prepare = Effect.suspend(() =>
       Effect.gen(function* () {
         const root = yield* retryAcquisition(ensureArtifact(baseUrl, version, artifact, artifactRoot, host))

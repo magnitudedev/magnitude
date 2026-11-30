@@ -1,5 +1,27 @@
 import { FetchHttpClient, FileSystem, Path } from "@effect/platform"
-import { checkHostedUpdate, resolveHostedDownload, downloadUpdateArtifact, updateInstallerFilename, releaseTargetOf, type HostedUpdateConnection } from "@magnitudedev/release/hosted-update"
+import {
+  acquireRelease,
+  currentHost,
+  defaultArtifactDownloadPolicy,
+  installArtifact,
+  isCompleteInferenceArtifact,
+  NodeArchiveExtractor,
+  releaseArtifactDestination,
+  releaseBaseUrl,
+  releaseManifestDirectory,
+  selectArtifact,
+  type HostId,
+  type ReleaseArtifact,
+} from "@magnitudedev/release"
+import {
+  checkHostedUpdate,
+  resolveHostedDownload,
+  downloadUpdateArtifact,
+  isGithubReleaseAssetUrl,
+  updateInstallerFilename,
+  releaseTargetOf,
+  type HostedUpdateConnection,
+} from "@magnitudedev/release/hosted-update"
 import { Effect, Option } from "effect"
 import type { KeyObject } from "node:crypto"
 import { join } from "node:path"
@@ -10,7 +32,74 @@ import { UpdateHardwareSource } from "./update-hardware"
 export type HostedUpdateSourceOptions = HostedUpdateConnection & {
   readonly trustedPublishers: ReadonlyMap<string, KeyObject>
   readonly dataDirectory: string
+  readonly releaseBaseUrl?: string
 }
+
+interface PendingInferenceArtifact {
+  readonly baseUrl: string
+  readonly host: HostId
+  readonly artifact: ReleaseArtifact
+  readonly destination: string
+}
+
+const resolveEngineBaseUrl = (downloadUrl: string, configured?: string): Option.Option<string> => {
+  if (configured !== undefined) return Option.some(configured.replace(/\/+$/, ""))
+  if (process.env.MAGNITUDE_RELEASE_BASE_URL) return Option.some(releaseBaseUrl())
+  return isGithubReleaseAssetUrl(downloadUrl) ? Option.some(releaseBaseUrl()) : Option.none()
+}
+
+/**
+ * Inspects whether the target version's inference engine needs pre-staging in the shared
+ * `<dataDirectory>/releases/` cache. Best-effort: startup always falls back to acquiring it.
+ */
+const planInferencePrestage = (
+  baseUrl: string,
+  version: string,
+  dataDirectory: string,
+) => Effect.gen(function* () {
+  const host = currentHost()
+  const release = yield* acquireRelease(baseUrl, version, releaseManifestDirectory(dataDirectory, version))
+  const artifact = yield* selectArtifact(release.manifest, "icn-base", host)
+  const destination = releaseArtifactDestination(dataDirectory, version, host, artifact)
+  if (yield* isCompleteInferenceArtifact(destination, host)) return Option.none<PendingInferenceArtifact>()
+  return Option.some<PendingInferenceArtifact>({ baseUrl, host, artifact, destination })
+}).pipe(
+  Effect.catchAll(error =>
+    Effect.logWarning(`Could not plan inference engine pre-download for Magnitude ${version}; startup will download it instead.`, error).pipe(
+      Effect.as(Option.none<PendingInferenceArtifact>()),
+    )),
+)
+
+/** Best-effort pre-staging gives up after 30s without progress so an engine host outage never stalls an app update. */
+const PRESTAGE_DOWNLOAD_POLICY = {
+  ...defaultArtifactDownloadPolicy,
+  retryWindow: "30 seconds",
+  stallTimeout: "30 seconds",
+} as const
+
+const prestageInferenceArtifact = (
+  version: string,
+  pending: PendingInferenceArtifact,
+  onDownloadBytes: (completedBytes: number) => Effect.Effect<void>,
+) => Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem
+  yield* fs.remove(pending.destination, { recursive: true, force: true }).pipe(Effect.ignore)
+  yield* installArtifact(pending.baseUrl, version, pending.artifact, pending.destination, {
+    policy: PRESTAGE_DOWNLOAD_POLICY,
+    observer: Option.some({
+      report: event => event._tag === "Downloading"
+        ? onDownloadBytes(Math.min(pending.artifact.bytes, event.progress.acceptedBytes))
+        : Effect.void,
+    }),
+  }).pipe(Effect.provide(NodeArchiveExtractor))
+  if (!(yield* isCompleteInferenceArtifact(pending.destination, pending.host))) {
+    yield* fs.remove(pending.destination, { recursive: true, force: true }).pipe(Effect.ignore)
+    yield* Effect.logWarning(`Pre-staged inference engine for Magnitude ${version} was incomplete; startup will download it instead.`)
+  }
+}).pipe(
+  Effect.catchAll(error =>
+    Effect.logWarning(`Could not pre-stage inference engine for Magnitude ${version}; startup will download it instead.`, error)),
+)
 
 /** All native installers consume the same authenticated, checksum-verified transfer. */
 export const hostedUpdateSource = (options: HostedUpdateSourceOptions, stage: ApplicationUpdateSource["stage"]) => Effect.gen(function* () {
@@ -30,18 +119,31 @@ export const hostedUpdateSource = (options: HostedUpdateSourceOptions, stage: Ap
     ),
     download: (candidate, progress) => Effect.gen(function* () {
       const url = yield* resolveHostedDownload({ ...options, release: candidate })
+      const engineBaseUrl = resolveEngineBaseUrl(String(url), options.releaseBaseUrl)
+      const pendingEngine = Option.isSome(engineBaseUrl)
+        ? yield* planInferencePrestage(engineBaseUrl.value, candidate.version, options.dataDirectory)
+        : Option.none<PendingInferenceArtifact>()
+      const totalBytes = candidate.bytes + Option.match(pendingEngine, { onNone: () => 0, onSome: engine => engine.artifact.bytes })
+      if (Option.isSome(pendingEngine)) yield* progress(0, totalBytes)
       const transfers = join(options.dataDirectory, "update-downloads")
       yield* fs.makeDirectory(transfers, { recursive: true, mode: 0o700 })
       const directory = yield* fs.makeTempDirectoryScoped({ directory: transfers, prefix: "desktop-update-" })
       const downloaded = yield* downloadUpdateArtifact({
         url, destination: join(directory, updateInstallerFilename(yield* releaseTargetOf(options.metadata))),
         release: candidate,
-        onProgress: Option.some(value => progress(value.acceptedBytes)),
+        onProgress: Option.some(value => progress(value.acceptedBytes, totalBytes)),
       })
+      if (Option.isSome(pendingEngine)) {
+        yield* prestageInferenceArtifact(
+          candidate.version,
+          pendingEngine.value,
+          completedBytes => progress(candidate.bytes + completedBytes, totalBytes),
+        )
+      }
       return downloaded.destination
-  }).pipe(Effect.mapError(error => new ApplicationUpdateFailed({ message: error._tag === "ArtifactDownloadError" && error.phase === "integrity"
-    ? `The download of Magnitude ${candidate.version} did not match its signed size and checksum, so it was not installed.`
-    : `Could not download Magnitude ${candidate.version}.` })), Effect.provideService(FileSystem.FileSystem, fs), Effect.provideService(Path.Path, path), Effect.provide(FetchHttpClient.layer)),
-  stage,
+    }).pipe(Effect.mapError(error => new ApplicationUpdateFailed({ message: error._tag === "ArtifactDownloadError" && error.phase === "integrity"
+      ? `The download of Magnitude ${candidate.version} did not match its signed size and checksum, so it was not installed.`
+      : `Could not download Magnitude ${candidate.version}.` })), Effect.provideService(FileSystem.FileSystem, fs), Effect.provideService(Path.Path, path), Effect.provide(FetchHttpClient.layer)),
+    stage,
   })
 })

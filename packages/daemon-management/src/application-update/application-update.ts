@@ -11,7 +11,7 @@ export class ApplicationUpdateFailed extends Schema.TaggedError<ApplicationUpdat
 type Candidate = typeof UpdateRelease.Type
 export interface ApplicationUpdateSource {
   readonly check: (reason: UpdateCheckReason) => Effect.Effect<Option.Option<Candidate>, ApplicationUpdateFailed>
-  readonly download: (candidate: Candidate, progress: (completed: number) => Effect.Effect<void>) => Effect.Effect<string, ApplicationUpdateFailed, Scope.Scope>
+  readonly download: (candidate: Candidate, progress: (completed: number, total?: number) => Effect.Effect<void>) => Effect.Effect<string, ApplicationUpdateFailed, Scope.Scope>
   readonly stage: (archive: string, candidate: Candidate) => Effect.Effect<void, ApplicationUpdateFailed>
 }
 export const ApplicationUpdateSource = Context.GenericTag<ApplicationUpdateSource>("@magnitudedev/daemon-management/ApplicationUpdateSource")
@@ -19,7 +19,7 @@ export const ApplicationUpdateSource = Context.GenericTag<ApplicationUpdateSourc
 const Transfer = Schema.Union(
   Schema.TaggedStruct("Idle", {}),
   Schema.TaggedStruct("Available", { candidate: UpdateRelease, failed: Schema.OptionFromSelf(UpdateFailureReason) }),
-  Schema.TaggedStruct("Downloading", { candidate: UpdateRelease, completed: Schema.Number, automatic: Schema.Boolean }),
+  Schema.TaggedStruct("Downloading", { candidate: UpdateRelease, completed: Schema.Number, total: Schema.Number, automatic: Schema.Boolean }),
   Schema.TaggedStruct("Cancelling", { candidate: UpdateRelease }),
   Schema.TaggedStruct("Staging", { candidate: UpdateRelease }),
   Schema.TaggedStruct("Ready", { version: Schema.String }),
@@ -33,7 +33,7 @@ const present = (state: State): ApplicationUpdateState => {
   const transfer = state.transfer
   switch (transfer._tag) {
     case "Available": return { ...state, transfer: { _tag: "Available", version: transfer.candidate.version, bytes: transfer.candidate.bytes, failed: transfer.failed } }
-    case "Downloading": return { ...state, transfer: { _tag: "Downloading", version: transfer.candidate.version, completed: transfer.completed, total: transfer.candidate.bytes } }
+    case "Downloading": return { ...state, transfer: { _tag: "Downloading", version: transfer.candidate.version, completed: transfer.completed, total: transfer.total } }
     case "Cancelling": return { ...state, transfer: { _tag: "Cancelling" } }
     case "Staging": return { ...state, transfer: { _tag: "Staging", version: transfer.candidate.version } }
     default: return { ...state, transfer }
@@ -84,10 +84,10 @@ export const makeApplicationUpdate = (pending: Option.Option<PreparedUpdate> = O
 
   // Caller owns the gate. Cancelling retains admission until scoped file cleanup has finished.
   const startDownload = (candidate: Candidate, automatic: boolean): Effect.Effect<void> => Effect.gen(function* () {
-    yield* SubscriptionRef.update(state, (current): State => ({ ...current, transfer: { _tag: "Downloading", candidate, completed: 0, automatic } }))
+    yield* SubscriptionRef.update(state, (current): State => ({ ...current, transfer: { _tag: "Downloading", candidate, completed: 0, total: candidate.bytes, automatic } }))
     transferWorker = Option.some(yield* Effect.scoped(Effect.gen(function* () {
-      const archive = yield* source.download(candidate, completed => SubscriptionRef.update(state, (current): State => current.transfer._tag === "Downloading"
-        ? { ...current, transfer: { ...current.transfer, completed } } : current))
+      const archive = yield* source.download(candidate, (completed, total) => SubscriptionRef.update(state, (current): State => current.transfer._tag === "Downloading"
+        ? { ...current, transfer: { ...current.transfer, completed, total: total ?? current.transfer.total } } : current))
       const admitted = yield* gate.withPermits(1)(Effect.gen(function* () {
         const current = yield* SubscriptionRef.get(state)
         if (current.transfer._tag !== "Downloading") return false
