@@ -669,6 +669,136 @@ fn causal_short_conv_fused_residual_parity() {
 }
 
 #[test]
+fn causal_short_conv_offset_bf16_and_interior_gap_parity() {
+    for device in devices() {
+        let charges = Charges::tally(&device);
+        let kernel = declared::prepared(
+            &device,
+            &causal_short_conv::native_entry_with(causal_short_conv::Elements {
+                A: Element::bf16(),
+                Y: Element::bf16(),
+            }),
+            &NativeSpecialization::new(),
+        )
+        .unwrap();
+
+        let (m, ch, banks, t, slab_banks) = (14usize, 13usize, 6usize, 2usize, 2u64);
+        let segments = vec![2i32, 6, 8, 11, 11, 11];
+        let stop = vec![4i32, 3];
+        let previous_bank = vec![1i32, 2];
+        let previous_tape = vec![0i32, 0];
+        let following_bank = vec![3i32, 4];
+
+        for &(c, accumulate) in &[(4usize, 0i32), (4usize, 1i32), (3usize, 0i32), (3usize, 1i32)] {
+            let win_rows = c - 1 + t;
+            let input: Vec<f32> = pattern(m * ch, 83, 1.5).into_iter().map(bf16_round).collect();
+            let conv = pattern(ch * c, 89, 0.5);
+            let dyn_taps = Vec::<f32>::new();
+            let mut window = vec![0.0f32; banks * win_rows * ch];
+            let hist1 = pattern((c - 1) * ch, 97, 1.0);
+            let hist2 = pattern((c - 1) * ch, 101, 1.0);
+            window[win_rows * ch..win_rows * ch + (c - 1) * ch].copy_from_slice(&hist1);
+            window[2 * win_rows * ch..2 * win_rows * ch + (c - 1) * ch].copy_from_slice(&hist2);
+
+            let out_init: Vec<f32> = pattern((m + 1) * ch, 107, 1.25).into_iter().map(bf16_round).collect();
+            let mut expected = out_init[ch..].to_vec();
+            for row in 0..m {
+                let slot = if (2..6).contains(&row) {
+                    Some((0usize, 2usize, 1usize))
+                } else if (8..11).contains(&row) {
+                    Some((1usize, 8usize, 2usize))
+                } else {
+                    None
+                };
+                for channel in 0..ch {
+                    if let Some((_s, lo, src_bank)) = slot {
+                        let local = row - lo;
+                        let mut sum = 0.0f32;
+                        for tap in 0..c {
+                            let val = if local + tap < c - 1 {
+                                window[src_bank * win_rows * ch + (local + tap) * ch + channel]
+                            } else {
+                                input[(lo + local + tap - (c - 1)) * ch + channel]
+                            };
+                            sum = conv[channel * c + tap].mul_add(val, sum);
+                        }
+                        let y = (input[row * ch + channel] + sum) * 0.5;
+                        expected[row * ch + channel] = if accumulate != 0 {
+                            bf16_round(y + out_init[(row + 1) * ch + channel])
+                        } else {
+                            bf16_round(y)
+                        };
+                    } else if accumulate == 0 {
+                        expected[row * ch + channel] = 0.0;
+                    }
+                }
+            }
+
+            let in_t = bf16_tensor(&device, &[m as u64, ch as u64], &input);
+            let conv_t = f32_tensor(&device, &[ch as u64, c as u64], &conv);
+            let dyn_t = f32_tensor(&device, &[m as u64, 0, c as u64], &dyn_taps);
+            let seg_t = i32_tensor(&device, &[3, 2], &segments);
+            let stop_t = i32_tensor(&device, &[2], &stop);
+            let pb_t = i32_tensor(&device, &[2], &previous_bank);
+            let pt_t = i32_tensor(&device, &[2], &previous_tape);
+            let fb_t = i32_tensor(&device, &[2], &following_bank);
+            let (_slabs, mut arenas) = slab_arenas(
+                &device,
+                banks,
+                slab_banks,
+                &[Arena {
+                    element: Element::f32(),
+                    bank_shape: vec![win_rows as u64, ch as u64],
+                    values: &window,
+                }],
+                false,
+            );
+            let mut win_slab = arenas.remove(0);
+            // Offset BF16 output view by 1 row of odd CH=13 (26 bytes = 2 mod 4).
+            let out_backing = bf16_tensor(&device, &[(m + 1) as u64, ch as u64], &out_init);
+            let mut out = out_backing.slice_leading(1, (m + 1) as u64).unwrap();
+
+            kernel
+                .call(
+                    &charges,
+                    causal_short_conv::Args {
+                        input: &in_t,
+                        convolution: &conv_t,
+                        dynamic_taps: &dyn_t,
+                        segments: &seg_t,
+                        stop: &stop_t,
+                        previous_bank: &pb_t,
+                        previous_tape: &pt_t,
+                        following_bank: &fb_t,
+                        window: &mut win_slab,
+                        output: &mut out,
+                        residual_scale: 0.5f32,
+                        slab_banks: slab_banks as u32,
+                        accumulate,
+                    },
+                )
+                .unwrap();
+
+            let got_backing = read_bf16(&out_backing);
+            assert_close(
+                &format!("causal_short_conv_offset_bf16_sentinel({:?}, C={c}, acc={accumulate})", device.backend()),
+                &got_backing[..ch],
+                &out_init[..ch],
+                0.0,
+                0.0,
+            );
+            assert_close(
+                &format!("causal_short_conv_offset_bf16_gap({:?}, C={c}, acc={accumulate})", device.backend()),
+                &got_backing[ch..],
+                &expected,
+                2e-2,
+                2e-2,
+            );
+        }
+    }
+}
+
+#[test]
 fn head_l2_clip_and_tau_parity() {
     for device in devices() {
         let charges = Charges::tally(&device);
