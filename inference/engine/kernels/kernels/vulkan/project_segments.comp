@@ -24,6 +24,7 @@
 #endif
 
 #define PROJECT_K uint(SEISMIC_DIM_K)
+#define PROJECTION_STAGED SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)
 
 projection_prologue project_segments_source() {
     return projection_plain(PROJECT_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SOURCE),
@@ -46,7 +47,7 @@ projection_weights project_segments_weight(uint64_t base, packets_rows16 geometr
     return projection_weights(base, geometry, PROJECT_K, 0ul, 1ul, 0u);
 }
 
-projection_epilogue project_segments_out(uint64_t out_ptr, uint64_t s0, uint64_t s1, uint64_t scale_ptr, uint64_t ws) {
+projection_epilogue project_segments_out(Out out_ptr, uint64_t s0, uint64_t s1, uint64_t scale_ptr, uint64_t ws) {
     return projection_scaled(projection_store(out_ptr, s0, s1, 0ul),
         projection_scale_factor(scale_ptr, ws, 0ul, 0ul), 1.0);
 }
@@ -54,7 +55,6 @@ projection_epilogue project_segments_out(uint64_t out_ptr, uint64_t s0, uint64_t
 #define PROJECTION_M uint(SEISMIC_DIM_M)
 #define PROJECTION_K PROJECT_K
 #define PROJECTION_NORM PROJECTION_NORM_NONE
-#define PROJECTION_STAGED SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)
 #define PROJECTION_N0 uint(SEISMIC_DIM_N0)
 #define PROJECTION_N1 uint(SEISMIC_DIM_N1)
 #define PROJECTION_N2 uint(SEISMIC_DIM_N2)

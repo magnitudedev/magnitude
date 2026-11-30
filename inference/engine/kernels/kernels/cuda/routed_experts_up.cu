@@ -179,13 +179,13 @@ __device__ void routed_experts_up_quantize_block(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_DOWN
-template <unsigned INT8, unsigned OPERAND, unsigned DOWN_BM>
+template <unsigned INT8, unsigned OPERAND, unsigned BM, unsigned DOWN_BM>
 __device__ void routed_experts_up_down_block(SEISMIC_KERNEL_PARAMS) {
     constexpr bool S8 = GROUPED_S8;
     using Operands = projection::GemmOperandsOf<OPERAND, packets::W1>;
     extern __shared__ uint4 dynamic_shared[];
-    const uint2 tile =
-        reinterpret_cast<const uint2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_TILES))[SEISMIC_DIM_B + blockIdx.z];
+    const uint2 tile = reinterpret_cast<const uint2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_TILES))
+        [(BM == DOWN_BM ? 0ul : SEISMIC_DIM_B) + blockIdx.z];
     const projection::u64 block = tile.x;
     const projection::u32 live = tile.y;
     if ((projection::u64)blockIdx.y * DOWN_BM >= live)

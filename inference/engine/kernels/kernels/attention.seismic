@@ -2043,7 +2043,7 @@ native head_l2_clip for cpu from "cpu/head_l2_clip.rs":
         threads_per_threadgroup (1, 1, 1)
         shared_bytes (W * 4)
 
-const REL_BIAS_PARTS = 32
+const REL_BIAS_PARTS = 16
 const REL_BIAS_MAX_WIDTH = 256
 
 # Attention with in-kernel relative-position bias, LSE-fused static (`SK = 1`)
@@ -2185,14 +2185,15 @@ native attention_rel_bias for metal from "metal/attention_rel_bias.metal":
 
 native attention_rel_bias for cuda from "cuda/attention_rel_bias.cu":
     params (arithmetic ACC_F16 in [0, 1] default 0)
-    scratch partials bytes (M * KV * G * REL_BIAS_PARTS * W * 4) when M <= VERIFY_ROWS
-    scratch statistics bytes (M * KV * G * REL_BIAS_PARTS * 8) when M <= VERIFY_ROWS
+    let VERIFY_PARTS = REL_BIAS_PARTS * (1 + min(1, M / 2))
+    scratch partials bytes (M * KV * G * VERIFY_PARTS * W * 4) when M <= VERIFY_ROWS
+    scratch statistics bytes (M * KV * G * VERIFY_PARTS * 8) when M <= VERIFY_ROWS
     launch attention_rel_bias_partial when M == 1 or (M <= VERIFY_ROWS and W != 128):
-        threadgroups (KV, REL_BIAS_PARTS, M)
+        threadgroups (KV, VERIFY_PARTS, M)
         threads_per_threadgroup (128, 1, 1)
         shared_bytes (min(128 * W + 2048, 20480))
     launch attention_rel_bias_partial_verify when M >= 2 and M <= VERIFY_ROWS and W == 128:
-        threadgroups (KV, REL_BIAS_PARTS, ceil_div(M * G, 32))
+        threadgroups (KV, VERIFY_PARTS, ceil_div(M * G, 32))
         threads_per_threadgroup (128, 1, 1)
         shared_bytes (32768)
     launch attention_rel_bias_merge when M <= VERIFY_ROWS:
