@@ -515,8 +515,21 @@ impl EntryTuning for PreparedProjectionTuning {
     }
 
     fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        let vocabulary = self
+            .rows
+            .or_else(|| statics.get("V").copied())
+            .unwrap_or(1)
+            .max(1);
+        let rows = if self.indexed {
+            self.columns
+                .or_else(|| statics.get("S").copied())
+                .unwrap_or(vocabulary)
+                .max(1)
+        } else {
+            vocabulary
+        };
         UnitWork::Dense {
-            rows: statics.get("V").copied().unwrap_or(1).max(1),
+            rows,
             cols: statics.get("D").copied().unwrap_or(1).max(1),
             groups: 1,
             weights: vec![self.weight],

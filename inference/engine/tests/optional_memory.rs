@@ -211,7 +211,7 @@ fn stopped_turn(
 #[ignore = "requires a CUDA or Metal device and MAGNITUDE_TEST_MTP_GGUF"]
 fn concurrent_cohort_memory_growth_and_idle_release() {
     let limits = ServiceLimits {
-        prefill_tokens: 512,
+        prefill: magnitude_scheduler::PrefillAllowance::Explicit(512),
         decode_tokens: 32,
         decode_share: 0.5,
         locality_seconds: 1.0,
@@ -303,7 +303,7 @@ fn mtp_head_charge_releases_and_reloads_after_idle() {
         },
         context_tokens: Some(1024),
         service: ServiceLimits {
-            prefill_tokens: 64,
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(64),
             decode_tokens: 16,
             decode_share: 0.5,
             locality_seconds: 1.0,
@@ -491,7 +491,7 @@ fn admission_reclaims_under_a_real_process_limit() {
         std::env::var_os("MAGNITUDE_TEST_MTP_GGUF").expect("set MAGNITUDE_TEST_MTP_GGUF"),
     );
     let limits = ServiceLimits {
-        prefill_tokens: 64,
+        prefill: magnitude_scheduler::PrefillAllowance::Explicit(64),
         decode_tokens: 16,
         decode_share: 0.5,
         locality_seconds: 1.0,
@@ -718,7 +718,7 @@ fn admission_reclaims_under_a_real_process_limit() {
 #[ignore = "requires a CUDA or Metal device and MAGNITUDE_TEST_MTP_GGUF"]
 fn idle_shrink_preserves_a_retained_session() {
     let limits = ServiceLimits {
-        prefill_tokens: 256,
+        prefill: magnitude_scheduler::PrefillAllowance::Explicit(256),
         decode_tokens: 16,
         decode_share: 0.5,
         locality_seconds: 1.0,

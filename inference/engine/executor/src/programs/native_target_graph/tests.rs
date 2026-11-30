@@ -270,6 +270,7 @@ mod shared_graph_tests {
         let (definition, load) = streamed_fixture_load();
         let limits = ResourceLimits {
             max_launch_rows: 64,
+            max_prefill_rows: 64,
             max_launch_slots: 64,
             max_selected_rows: 64,
             max_drafting_slots: 64,
@@ -312,6 +313,7 @@ mod shared_graph_tests {
         use crate::operators::attention::tests::selected::{CompressedForm, compressed};
         let limits = ResourceLimits {
             max_launch_rows: 64,
+            max_prefill_rows: 64,
             max_launch_slots: 64,
             max_selected_rows: 64,
             max_drafting_slots: 64,
@@ -543,6 +545,7 @@ mod resource_template_tests {
         let codec = KvCodec::Dense;
         let limits = ResourceLimits {
             max_launch_rows: 64,
+            max_prefill_rows: 64,
             max_launch_slots: 64,
             max_selected_rows: 64,
             max_drafting_slots: 64,
@@ -643,6 +646,7 @@ mod resource_template_tests {
     ) -> Charged {
         let limits = ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 512,
             max_selected_rows: 64,
             max_drafting_slots: 64,
@@ -860,6 +864,7 @@ mod resource_template_tests {
     fn a_chain_holds_a_graph_for_every_pass_it_runs() {
         let limits = ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 64,
             max_selected_rows: 64,
             max_drafting_slots: 64,
@@ -959,6 +964,7 @@ mod resource_template_tests {
     fn every_exact_target_class_seals_into_its_certified_layout() {
         let limits = ResourceLimits {
             max_launch_rows: 64,
+            max_prefill_rows: 64,
             max_launch_slots: 64,
             max_selected_rows: 64,
             max_drafting_slots: 64,

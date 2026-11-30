@@ -1,10 +1,10 @@
 use magnitude_scheduler::policy::{
-    AvailabilityEpoch, Operation, Phase, RequestId, Scheduler, ServiceLimits,
+    AvailabilityEpoch, Operation, Phase, PrefillAllowance, RequestId, Scheduler, ServiceLimits,
 };
 
 fn limits() -> ServiceLimits {
     ServiceLimits {
-        prefill_tokens: 8,
+        prefill: PrefillAllowance::Explicit(8),
         decode_tokens: 1,
         decode_share: 0.5,
         locality_seconds: 0.0,

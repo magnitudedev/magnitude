@@ -19,6 +19,7 @@ use magnitude_family_contracts::{
 /// The limits the fixture's loads plan with.
 pub(crate) const LIMITS: crate::ResourceLimits = crate::ResourceLimits {
     max_launch_rows: 512,
+    max_prefill_rows: 512,
     max_launch_slots: 32,
     max_selected_rows: 32,
     max_drafting_slots: 32,

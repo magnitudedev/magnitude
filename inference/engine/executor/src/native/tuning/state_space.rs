@@ -440,8 +440,11 @@ macro_rules! state_entry {
             }
 
             fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
-                UnitWork::Elementwise {
-                    width: self.0.shape.projection_width(),
+                UnitWork::MatrixState {
+                    heads: self.0.shape.heads,
+                    state_rows: self.0.shape.head_width,
+                    state_cols: self.0.shape.state,
+                    projection_width: self.0.shape.projection_width(),
                 }
             }
 

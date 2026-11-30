@@ -122,7 +122,7 @@ pub fn configuration(
         },
         context_tokens: Some(load.context_tokens),
         service: ServiceLimits {
-            prefill_tokens: PREFILL_ROWS,
+            prefill: magnitude_scheduler::PrefillAllowance::Auto,
             decode_tokens: load.decode_rows,
             decode_share: 0.5,
             locality_seconds: 1.0,
@@ -519,7 +519,7 @@ impl Engine {
     /// Rows of one prefill forward for this loaded domain (may be promoted
     /// above [`PREFILL_ROWS`] when VRAM headroom permits).
     pub fn prefill_rows(&self) -> usize {
-        self.domain.execution_limits().max_launch_rows
+        self.domain.execution_limits().max_prefill_rows
     }
 
     /// [`between_steps`] after a step, on the clock from the load's open.

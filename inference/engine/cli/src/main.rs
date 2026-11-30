@@ -42,7 +42,7 @@ struct Options {
     served_model: String,
     context_tokens: Option<usize>,
     output_capacity: usize,
-    prefill_tokens: usize,
+    prefill_tokens: Option<usize>,
     method: ModelMethod,
     mtp_proposals: Option<u8>,
     draft_policy: Option<DraftPolicy>,
@@ -109,7 +109,7 @@ fn parse() -> Result<Options, String> {
     let mut served_model = None;
     let mut context_tokens = None;
     let mut output_capacity = 256;
-    let mut prefill_tokens = standard_service_limits().prefill_tokens;
+    let mut prefill_tokens = None;
     let mut method = ModelMethod::Auto;
     let mut mtp_proposals = None;
     let mut draft_policy = None;
@@ -136,7 +136,7 @@ fn parse() -> Result<Options, String> {
             "--served-model" => served_model = Some(value(&flag, &mut args)?),
             "--context-tokens" => context_tokens = Some(number(&flag, &mut args)?),
             "--output-capacity" => output_capacity = number(&flag, &mut args)?,
-            "--prefill-tokens" => prefill_tokens = number(&flag, &mut args)?,
+            "--prefill-tokens" => prefill_tokens = Some(number(&flag, &mut args)?),
             "--method" => {
                 let name = value(&flag, &mut args)?;
                 method = ModelMethod::named(&name)
@@ -195,7 +195,7 @@ fn parse() -> Result<Options, String> {
             .map(|name| name.to_string_lossy().into_owned())
             .ok_or("--served-model is required when the model path has no file name")?,
     };
-    if context_tokens == Some(0) || output_capacity == 0 || prefill_tokens == 0 {
+    if context_tokens == Some(0) || output_capacity == 0 || prefill_tokens == Some(0) {
         return Err("context, output capacity, and prefill tokens must be positive".into());
     }
     Ok(Options {
@@ -350,7 +350,9 @@ fn run() -> Result<(), String> {
     let _telemetry = Telemetry::open(&options.telemetry_endpoint);
     log_to_stderr()?;
     let mut service = standard_service_limits();
-    service.prefill_tokens = options.prefill_tokens;
+    if let Some(prefill_tokens) = options.prefill_tokens {
+        service.prefill = magnitude_executor::PrefillAllowance::Explicit(prefill_tokens);
+    }
     // The machine's figures live in the kernel cache, keyed by its host.
     let topology = match &options.kernel_cache {
         Some(_) => Some(seismic::Devices::discover(&[]).map_err(|error| error.to_string())?.topology()),

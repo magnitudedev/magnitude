@@ -1153,6 +1153,7 @@ fn banked_target_graphs_build_on_metal() {
     let codec = magnitude_state::KvCodec::Dense;
     let limits = ResourceLimits {
         max_launch_rows: 64,
+        max_prefill_rows: 64,
         max_launch_slots: 8,
         max_selected_rows: 64,
         max_drafting_slots: 8,

@@ -2878,6 +2878,7 @@ mod resource_regime_tests {
         // over the planes' full pass.
         let limits = ResourceLimits {
             max_launch_rows: 8,
+            max_prefill_rows: 8,
             max_launch_slots: 8,
             max_selected_rows: 2,
             max_drafting_slots: 2,
@@ -3008,6 +3009,7 @@ mod resource_regime_tests {
         output.nbytes = output.shape.iter().product::<u64>() / 32 * 34;
         let served = ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 512,
             max_selected_rows: 32,
             max_drafting_slots: 32,
@@ -3138,6 +3140,7 @@ mod resource_regime_tests {
         output.nbytes = output.shape.iter().product::<u64>() / 32 * 34;
         let limits = ResourceLimits {
             max_launch_rows: 8,
+            max_prefill_rows: 8,
             max_launch_slots: 8,
             max_selected_rows: 4,
             max_drafting_slots: 4,
@@ -3221,6 +3224,7 @@ mod resource_regime_tests {
     fn a_served_readout_selects_within_the_bound_and_exports_no_logits() {
         let limits = ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 512,
             max_selected_rows: 32,
             max_drafting_slots: 32,
@@ -3358,6 +3362,7 @@ mod resource_regime_tests {
 
         let served = ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 512,
             max_selected_rows: 32,
             max_drafting_slots: 32,

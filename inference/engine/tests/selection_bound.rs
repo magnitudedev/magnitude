@@ -140,7 +140,7 @@ fn a_prefill_round_finishes_at_most_the_selection_bound_and_defers_the_rest() {
     // of the cohort in one round: five prompts would finish together.
     const BOUND: usize = 2;
     let limits = ServiceLimits {
-        prefill_tokens: 256,
+        prefill: magnitude_scheduler::PrefillAllowance::Explicit(256),
         decode_tokens: BOUND,
         decode_share: 0.5,
         locality_seconds: 1.0,
@@ -212,7 +212,7 @@ fn plain_domain(bound: usize, exported: usize) -> (Box<ExecutorDomain>, StateBin
         },
         context_tokens: Some(1024),
         service: ServiceLimits {
-            prefill_tokens: 64,
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(64),
             decode_tokens: bound,
             decode_share: 0.5,
             locality_seconds: 1.0,

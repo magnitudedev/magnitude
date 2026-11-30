@@ -59,7 +59,7 @@ pub use programs::{
     TargetProgramPlan, VisionProgramPlan,
 };
 pub use resources::{
-    ByPass, CPU_IMAGE_CELLS, EVALUATION_PREFILL_ROWS, FlightDepth, StepAllowances, GraphSlots, MAX_IMAGE_CELLS, NativeGraphCharge, ResourceBytes,
+    ByPass, CPU_IMAGE_CELLS, EVALUATION_PREFILL_ROWS, FlightDepth, StepAllowances, GraphSlots, MAX_IMAGE_CELLS, NativeGraphCharge, PrefillAllowance, ResourceBytes,
     PassLaunches, ResourceCapacity, ResourceLimits, ResourcePlan, ResourcePlanner, StartupSlots,
     StateCapacityPlan, StateResourcePlan, StateStorePlan, TensorOperations, image_cell_limit,
     max_image_cells, reads_decoded_history,
@@ -317,6 +317,7 @@ pub(crate) mod tests {
         let manifest = fixture_manifest(&definition);
         let limits = ResourceLimits {
             max_launch_rows: 2,
+            max_prefill_rows: 2,
             max_launch_slots: 2,
             max_selected_rows: 2,
             max_drafting_slots: 2,
@@ -442,6 +443,7 @@ pub(crate) mod tests {
             KvCodec::Dense,
             ResourceLimits {
                 max_launch_rows: 2,
+                max_prefill_rows: 2,
                 max_launch_slots: 2,
                 max_selected_rows: 2,
                 max_drafting_slots: 2,
@@ -566,6 +568,7 @@ pub(crate) mod tests {
             KvCodec::Dense,
             ResourceLimits {
                 max_launch_rows: 2,
+                max_prefill_rows: 2,
                 max_launch_slots: 2,
                 max_selected_rows: 2,
                 max_drafting_slots: 2,
@@ -620,6 +623,7 @@ pub(crate) mod tests {
         let manifest = fixture_manifest(&definition);
         let limits = ResourceLimits {
             max_launch_rows: 2,
+            max_prefill_rows: 2,
             max_launch_slots: 2,
             max_selected_rows: 2,
             max_drafting_slots: 2,
@@ -923,6 +927,7 @@ pub(crate) mod tests {
     ) {
         let limits = ResourceLimits {
             max_launch_rows: 2,
+            max_prefill_rows: 2,
             max_launch_slots: 2,
             max_selected_rows: 2,
             max_drafting_slots: 2,

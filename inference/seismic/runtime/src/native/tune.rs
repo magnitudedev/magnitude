@@ -2958,6 +2958,10 @@ struct Ledger {
     /// ([`Ledger::release`]). A configuration not present here owns nothing
     /// on the device; a later conversion forms it again.
     kernels: BTreeMap<Configuration, Arc<NativePrepared>>,
+    /// Set once objective weights changed after challengers were already
+    /// measured, so `best_for_expiry` compares every validated contender's
+    /// rescored cost rather than locking in an earlier promotion.
+    rescored: bool,
 }
 
 /// What a challenger gains on the served choice over the points that tell
@@ -3014,6 +3018,7 @@ impl Ledger {
             served: vec![incumbent.clone()],
             incumbent,
             failed: 0,
+            rescored: false,
         }
     }
 
@@ -3048,7 +3053,8 @@ impl Ledger {
     /// work stops early (e.g. budget expiry): prefers the top statistically
     /// leading challenger (`resolved`) whose validation evidence is complete,
     /// else the top nominally faster validated challenger (`nominal`) when
-    /// still on `default_artifact`, else the current `incumbent`.
+    /// still on `default_artifact` or after objective rescoring, else the
+    /// current `incumbent`.
     fn best_for_expiry(
         &self,
         default_artifact: &str,
@@ -3059,7 +3065,7 @@ impl Ledger {
             .map(|(_, configuration)| self.contender(configuration))
             .find(|contender| is_validated(contender))
             .or_else(|| {
-                (self.incumbent().artifact == default_artifact)
+                (self.incumbent().artifact == default_artifact || self.rescored)
                     .then(|| {
                         self.nominal
                             .iter()
@@ -3262,11 +3268,34 @@ impl Ledger {
         };
     }
 
+    /// Rescore every contender's cost under `weighing` against `canonical`,
+    /// resetting non-incumbent contenders (including previously served ones)
+    /// to be ranked afresh against the current incumbent.
+    fn rescore(&mut self, weighing: &Weighing, canonical: &[PointMeasurement]) {
+        let incumbent = self.incumbent.clone();
+        for (configuration, entry) in &mut self.entries {
+            if let EntryOutcome::Contender(contender) = &mut entry.outcome {
+                contender.cost = weighing.cost(&contender.points, canonical);
+                if *configuration != incumbent {
+                    contender.standing = ContenderStanding::Measured {
+                        against: incumbent.clone(),
+                        evidence: Tally::default(),
+                    };
+                }
+            }
+        }
+        if self.order.len() > 1 {
+            self.rescored = true;
+            self.rerank();
+        }
+    }
+
     /// Promote `leader` to be the served choice.
     fn promote(&mut self, leader: Configuration) {
         self.contender_mut(&leader).standing = ContenderStanding::Served;
         self.served.push(leader.clone());
         self.incumbent = leader;
+        self.rescored = false;
     }
 
     /// Release the kernel of every configuration that neither serves nor
@@ -5246,23 +5275,30 @@ impl<'a> UnitSearch<'a> {
         Ok(result)
     }
 
-    /// Change objective weights after baseline discovery and before any candidate.
-    /// Every later comparison uses this same measured cohort and frozen objective.
-    pub fn reweigh(&mut self, weights: &[f64]) -> bool {
+    /// Update objective weights, rescoring all retained per-point contender
+    /// measurements against the new objective and reranking contenders.
+    pub fn reweigh(&mut self, weights: &[f64]) -> Result<bool, TuneError> {
         let Progress::Grounded {
             phase: SearchPhase::Searching(searching),
             ..
         } = &mut self.progress
         else {
-            return false;
+            return Ok(false);
         };
-        if searching.ledger.order.len() > 1
-            || weights.len() != self.points.len()
+        if weights.len() != self.points.len()
             || weights
                 .iter()
                 .any(|weight| !weight.is_finite() || *weight < 0.)
         {
-            return false;
+            return Ok(false);
+        }
+        if self
+            .points
+            .iter()
+            .zip(weights)
+            .all(|(point, weight)| point.spec.weight == *weight)
+        {
+            return Ok(true);
         }
         for (point, weight) in self.points.iter_mut().zip(weights) {
             point.spec.weight = *weight;
@@ -5270,12 +5306,36 @@ impl<'a> UnitSearch<'a> {
         for (point, index) in searching.points.iter_mut().zip(&searching.timed) {
             point.reweigh(weights[*index]);
         }
-        searching.run.search.weights = searching.points.iter().map(|point| point.weight).collect();
-        let cost = Weighing::of(&searching.points).cost(&searching.canonical, &searching.canonical);
-        let incumbent = searching.ledger.incumbent.clone();
-        searching.ledger.contender_mut(&incumbent).cost = cost;
+        let weights: Vec<f64> = searching.points.iter().map(|point| point.weight).collect();
+        let search_reweighed = searching.run.search.reweigh(weights);
+        let weighing = Weighing::of(&searching.points);
+        searching.ledger.rescore(&weighing, &searching.canonical);
+        let planned = if search_reweighed {
+            searching.planned = None;
+            if !searching.run.search.exhausted() {
+                Some(plan_next(
+                    &self.implementation,
+                    &self.charges,
+                    &mut searching.run,
+                    &mut searching.planning,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         self.invalidate_offer();
-        true
+        if let Some(planned) = planned {
+            if let Progress::Grounded {
+                phase: SearchPhase::Searching(searching),
+                ..
+            } = &mut self.progress
+            {
+                searching.planned = planned?;
+            }
+        }
+        Ok(true)
     }
 
     /// All selected baseline points have been measured.
@@ -6684,6 +6744,13 @@ struct Sweep {
     /// assignment, the seed's own among equals, so an unobserved group
     /// keeps it.
     best: (Vec<u64>, f64),
+    /// Every measured assignment ranked in this sweep (`(sequence,
+    /// assignment, configuration)`), starting with the seed at `0`, so
+    /// objective reweighting can rebuild `leaders` and `best` from retained
+    /// measurements without re-asking the domain.
+    ranked: Vec<(usize, Vec<u64>, Configuration)>,
+    /// Next sequence ordinal assigned to a newly asked assignment.
+    sequence: usize,
     /// What the leaders' neighbourhoods do not reach, walked from what the
     /// domain admits as it is asked for ([`RestWalk`]) from the seed over
     /// coordinates that are not inert, initialized when the walk begins, and
@@ -6832,8 +6899,8 @@ enum Step {
 }
 
 impl Sweep {
-    /// A sweep of `group` from `seed`, which costs `cost`.
-    fn new(group: &plan::Group, seed: Vec<u64>, cost: f64) -> Self {
+    /// A sweep of `group` from `seed` (at `base`), which costs `cost`.
+    fn new(group: &plan::Group, seed: Vec<u64>, base: Configuration, cost: f64) -> Self {
         Self {
             asked: BTreeSet::from([seed.clone()]),
             pending: Vec::new(),
@@ -6842,6 +6909,8 @@ impl Sweep {
             expanded: BTreeSet::new(),
             round: None,
             best: (seed.clone(), cost),
+            ranked: vec![(0, seed.clone(), base)],
+            sequence: 1,
             rest: None,
             exhausted: false,
             resting: false,
@@ -6849,8 +6918,27 @@ impl Sweep {
         }
     }
 
-    /// `assignment`, asked for `sequence`th, measured at `cost`.
-    fn rank(&mut self, group: &plan::Group, assignment: Vec<u64>, cost: f64, sequence: usize) {
+    /// `assignment`, asked for `sequence`th at `configuration`, measured at `cost`.
+    fn rank(
+        &mut self,
+        group: &plan::Group,
+        assignment: Vec<u64>,
+        configuration: Configuration,
+        cost: f64,
+        sequence: usize,
+    ) {
+        self.ranked
+            .push((sequence, assignment.clone(), configuration));
+        self.record_rank(group, assignment, cost, sequence);
+    }
+
+    fn record_rank(
+        &mut self,
+        group: &plan::Group,
+        assignment: Vec<u64>,
+        cost: f64,
+        sequence: usize,
+    ) {
         let leader = self
             .leaders
             .entry(group.form(&assignment))
@@ -6870,6 +6958,40 @@ impl Sweep {
             .is_lt()
         {
             self.best = (assignment, cost);
+        }
+    }
+
+    /// Rebuild `leaders` and `best` from retained measurements under `weighing`.
+    fn rerank(
+        &mut self,
+        swept: &HashMap<Configuration, Option<Vec<PointMeasurement>>>,
+        reference: &[PointMeasurement],
+        seed_cfg: &Configuration,
+        group: &plan::Group,
+        weighing: &Weighing,
+    ) {
+        let cost_of = |configuration: &Configuration| {
+            let measured = if configuration == seed_cfg {
+                reference
+            } else {
+                swept
+                    .get(configuration)
+                    .and_then(Option::as_deref)
+                    .expect("sweep measurement is retained")
+            };
+            weighing.cost(measured, reference).total()
+        };
+        let base_cost = cost_of(&self.ranked[0].2);
+        self.leaders.clear();
+        self.leaders
+            .insert(group.form(&self.seed), (self.seed.clone(), base_cost, 0));
+        self.best = (self.seed.clone(), base_cost);
+        for index in 1..self.ranked.len() {
+            let (sequence, assignment, configuration) = &self.ranked[index];
+            let cost = cost_of(configuration);
+            let assignment = assignment.clone();
+            let sequence = *sequence;
+            self.record_rank(group, assignment, cost, sequence);
         }
     }
 }
@@ -7006,6 +7128,59 @@ impl GroupSearch {
         let configuration = Configuration::of(specialization);
         self.pending.remove(&configuration);
         self.swept.insert(configuration, measured);
+    }
+
+    /// Update objective weights, rebuilding active sweep leaders and best
+    /// choices from retained measurements and discarding stale unmeasured
+    /// sweep/combination queues so exploration follows the new objective.
+    pub fn reweigh(&mut self, weights: Vec<f64>) -> bool {
+        if self.weights == weights {
+            return false;
+        }
+        let newly_weighted = self
+            .weights
+            .iter()
+            .zip(&weights)
+            .any(|(old, new)| *old <= 0. && *new > 0.);
+        self.weights = weights;
+        self.pending.clear();
+        let weighing = Weighing {
+            weights: self.weights.clone(),
+        };
+        let seed_cfg = Configuration::of(&self.seed);
+        let mut reopened = false;
+        for ((_, group_index), sweep) in &mut self.sweeps {
+            let group = &self.partition.groups[*group_index];
+            let had_pending = !sweep.pending.is_empty();
+            for (_, _, specialization) in sweep.pending.drain(..) {
+                sweep.asked.remove(&group.assignment(&specialization));
+            }
+            if had_pending || newly_weighted {
+                let was_resting = sweep.resting;
+                sweep.starts = 0;
+                sweep.expanded.clear();
+                sweep.round = None;
+                sweep.resting = false;
+                if was_resting || (had_pending && sweep.rest.is_some()) || newly_weighted {
+                    sweep.rest = None;
+                }
+                sweep.exhausted = false;
+                reopened = true;
+            }
+            sweep.rerank(&self.swept, &self.reference, &seed_cfg, group, &weighing);
+            if !sweep.exhausted
+                && sweep
+                    .leaders
+                    .values()
+                    .any(|(leader, _, _)| !sweep.expanded.contains(leader))
+            {
+                reopened = true;
+            }
+        }
+        if reopened || newly_weighted {
+            self.ended = false;
+        }
+        true
     }
 
     /// The one rule for what is not worth forming: a change of `base`,
@@ -7407,13 +7582,15 @@ impl GroupSearch {
             return;
         }
         sweep.asked.insert(assignment.clone());
-        let sequence = sweep.asked.len() - 1;
+        let sequence = sweep.sequence;
+        sweep.sequence += 1;
         let configuration = Configuration::of(&specialization);
         self.generated.insert(configuration.clone());
         match self.swept.get(&configuration) {
             Some(Some(measured)) => sweep.rank(
                 group,
                 assignment,
+                configuration,
                 weighing.cost(measured, &self.reference).total(),
                 sequence,
             ),
@@ -7456,6 +7633,7 @@ impl GroupSearch {
                 Some(Some(measured)) => sweep.rank(
                     group,
                     group.assignment(&specialization),
+                    configuration,
                     weighing.cost(measured, &self.reference).total(),
                     sequence,
                 ),
@@ -7827,10 +8005,9 @@ impl GroupSearch {
                     // where the last planning left it: what was asked then
                     // is not asked again.
                     let key = (boundary.clone(), group_index);
-                    let mut sweep = self
-                        .sweeps
-                        .remove(&key)
-                        .unwrap_or_else(|| Sweep::new(group, seed.clone(), base_cost));
+                    let mut sweep = self.sweeps.remove(&key).unwrap_or_else(|| {
+                        Sweep::new(group, seed.clone(), Configuration::of(&base), base_cost)
+                    });
                     let advanced = self.advance(
                         &mut sweep,
                         domain,
@@ -9954,21 +10131,146 @@ mod tests {
         let statics = NativeSpecialization::new();
         let partition = plan::partition(&implementation, &statics, &shapes(&[4])).unwrap();
         let group = &partition.groups[0];
-        let mut sweep = Sweep::new(group, vec![2], 1.0);
-        sweep.rank(group, vec![0], 1.0, 1);
-        sweep.rank(group, vec![1], 1.0, 2);
+        let mut sweep = Sweep::new(
+            group,
+            vec![2],
+            Configuration::of(&NativeSpecialization::new().with_launch_param(0, "P", 2)),
+            1.0,
+        );
+        let cfg = |p: u64| Configuration::of(&NativeSpecialization::new().with_launch_param(0, "P", p));
+        sweep.rank(group, vec![0], cfg(0), 1.0, 1);
+        sweep.rank(group, vec![1], cfg(1), 1.0, 2);
         assert_eq!(sweep.best.0, [2]);
-        sweep.rank(group, vec![3], 0.9, 3);
+        sweep.rank(group, vec![3], cfg(3), 0.9, 3);
         assert_eq!(sweep.best.0, [3], "a measured improvement still wins");
         // Among equals a form's leader is the first asked for.
         assert_eq!(sweep.leaders[&group.form(&[3])].0, [3]);
-        sweep.rank(group, vec![1], 0.9, 4);
+        sweep.rank(group, vec![1], cfg(1), 0.9, 4);
         assert_eq!(sweep.leaders[&group.form(&[3])].0, [3]);
         assert_eq!(
             sweep.best.0,
             [1],
             "the lower assignment of equals other than the seed"
         );
+    }
+
+    #[test]
+    fn reweight_during_active_sweep_rebuilds_leaders_and_redirects_exploration() {
+        let implementation = declared(
+            "    launch gemv:\n        params (P in [2, 1, 4, 8] default 2, Q in [1, 2] default 1)\n        threadgroups (ceil_div(N, P * Q), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n",
+        );
+        let statics = NativeSpecialization::new();
+        let seed = implementation
+            .default_specialization_without_device(&statics)
+            .unwrap()
+            .unwrap();
+        let rows = [1u64, 2];
+        let partition = plan::partition(&implementation, &statics, &shapes(&rows)).unwrap();
+        let keying = launches(&partition);
+        let group = partition.groups[0].clone();
+        let measure = |specialization: &NativeSpecialization| {
+            let [p, q] = group.assignment(specialization).try_into().unwrap();
+            let (s0, s1) = match (p, q) {
+                (2, 1) => (10e-3, 10e-3), // seed
+                (1, 1) => (2e-3, 50e-3),  // wins early [100, 1], loses late [1, 100]
+                (1, 2) => (2e-3, 60e-3),  // neighbor of [1, 1]
+                (4, 1) => (12e-3, 4e-3),  // loses early, leads late
+                (4, 2) => (12e-3, 3e-3),  // neighbor of [4, 1]: 0.309 > stale 0.24, < 0.406
+                (8, 1) => (15e-3, 5e-3),
+                (2, 2) => (11e-3, 11e-3),
+                _ => (20e-3, 20e-3),
+            };
+            vec![
+                PointMeasurement {
+                    point: "m1".into(),
+                    key: keying.key(&implementation, vec![0], specialization),
+                    ..measured(s0, 0.)
+                },
+                PointMeasurement {
+                    point: "m2".into(),
+                    key: keying.key(&implementation, vec![0], specialization),
+                    ..measured(s1, 0.)
+                },
+            ]
+        };
+        let domain = Declared {
+            implementation: &implementation,
+            keying: &keying,
+        };
+
+        // Case A: Record Piece 1 (coverage) and Piece 2 ([8, 1]), then Piece 3
+        // queues [1, 1]'s neighbor [1, 2] into sweep.pending; reweigh discards
+        // stale pending/leaders and redirects next plan() to [4, 1]'s neighbor [4, 2].
+        let mut search = GroupSearch::new(
+            partition.clone(),
+            seed.clone(),
+            measure(&seed),
+            vec![100.0, 1.0],
+            Vec::new(),
+        );
+        let piece1 = search.plan(&domain).unwrap().unwrap();
+        for c in piece1.challengers() {
+            search.record(c, Some(measure(c)));
+        }
+        let piece2 = search.plan(&domain).unwrap().unwrap();
+        assert_eq!(
+            piece2.challengers().iter().map(|c| group.assignment(c)).collect::<Vec<_>>(),
+            vec![vec![8, 1]]
+        );
+        for c in piece2.challengers() {
+            search.record(c, Some(measure(c)));
+        }
+        let piece3 = search.plan(&domain).unwrap().unwrap();
+        let piece3_assignments = piece3
+            .challengers()
+            .iter()
+            .map(|c| group.assignment(c))
+            .collect::<Vec<_>>();
+        assert_eq!(piece3_assignments, vec![vec![1, 2]]);
+        let key = (search.default_boundary.clone(), 0usize);
+        assert_eq!(search.sweeps[&key].best.0, vec![1, 1]);
+
+        assert!(search.reweigh(vec![1.0, 100.0]));
+        assert_eq!(search.sweeps[&key].best.0, vec![4, 1]);
+
+        let redirected = search.plan(&domain).unwrap().unwrap();
+        let redirected_assignments = redirected
+            .challengers()
+            .iter()
+            .map(|c| group.assignment(c))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            redirected_assignments,
+            vec![vec![4, 2]],
+            "reweight must redirect active sweep from [1, 1]'s neighbor to [4, 1]'s neighbor"
+        );
+        for c in redirected.challengers() {
+            search.record(c, Some(measure(c)));
+        }
+
+        // Case B: Measure Piece 3 ([1, 2]) first so sweep.pending is empty with stale
+        // leader [1, 1] (~0.247 in early units), then reweight before planning Piece 4;
+        // [4, 2] (~0.309 in new units) must beat [4, 1] (~0.406) rather than losing to stale 0.247.
+        let mut search2 = GroupSearch::new(
+            partition,
+            seed.clone(),
+            measure(&seed),
+            vec![100.0, 1.0],
+            Vec::new(),
+        );
+        for _ in 0..3 {
+            let p = search2.plan(&domain).unwrap().unwrap();
+            for c in p.challengers() {
+                search2.record(c, Some(measure(c)));
+            }
+        }
+        assert!(search2.reweigh(vec![1.0, 100.0]));
+        while let Some(piece) = search2.plan(&domain).unwrap() {
+            for c in piece.challengers() {
+                search2.record(c, Some(measure(c)));
+            }
+        }
+        assert_eq!(search2.sweeps[&key].best.0, vec![4, 2]);
     }
 
     /// What a search of [`searched`] did.
@@ -12043,6 +12345,7 @@ mod session_golden {
             served: vec![default_cfg.clone()],
             incumbent: default_cfg.clone(),
             failed: 0,
+            rescored: false,
         };
         // With only default in ledger, best_for_expiry stays on default.
         assert_eq!(
@@ -12108,6 +12411,327 @@ mod session_golden {
             ledger.best_for_expiry("default_art", |_| false).artifact,
             "default_art",
             "expiry must fall back to default_artifact when a non-default incumbent fails validation"
+        );
+    }
+
+    #[test]
+    fn rescoring_retained_contenders_yields_order_independent_winner_across_objective_shifts() {
+        let pm = |point: &str, ksplit: u64, seconds: f64| PointMeasurement {
+            point: point.to_owned(),
+            key: LaunchKey {
+                launches: vec![0],
+                values: BTreeMap::from([("KSPLIT".to_owned(), ksplit)]),
+            },
+            median_seconds: seconds,
+            deviation_seconds: 0.0,
+            samples: vec![seconds],
+            repetitions: 1,
+            rotation_bytes: 0,
+        };
+
+        let make_points = |ksplit: u64, prefill_s: f64, verify_s: f64| {
+            vec![pm("m512", ksplit, prefill_s), pm("m8", ksplit, verify_s)]
+        };
+        let canonical = make_points(2, 10.0e-3, 10.0e-3);
+        let a_points = make_points(4, 2.0e-3, 15.0e-3); // faster at prefill, slower at verify
+        let b_points = make_points(8, 12.0e-3, 2.0e-3); // slower at prefill, faster at verify
+
+        let keys = canonical.iter().map(|p| p.key.clone()).collect::<Vec<_>>();
+        let canonical_meds = medians(&canonical);
+        let a_meds = medians(&a_points);
+        let b_meds = medians(&b_points);
+
+        let default_spec = NativeSpecialization::new().with_param("KSPLIT", 2);
+        let a_spec = NativeSpecialization::new().with_param("KSPLIT", 4);
+        let b_spec = NativeSpecialization::new().with_param("KSPLIT", 8);
+        let default_cfg = Configuration::of(&default_spec);
+        let a_cfg = Configuration::of(&a_spec);
+        let b_cfg = Configuration::of(&b_spec);
+        let settings = SearchSettings { error_rate: 0.05 };
+
+        let early_weights = [100.0, 1.0]; // heavily prefill-weighted -> A wins
+        let final_weights = [1.0, 100.0]; // heavily verify-weighted -> B wins
+
+        // Scenario 1: Early objective promotes A and marks B Trailing, then objective shifts to final_weights.
+        let early_ledger = |reverse_record_order: bool| {
+            let mut ledger = Ledger {
+                settings: settings.clone(),
+                kernels: BTreeMap::new(),
+                order: vec![default_cfg.clone()],
+                entries: BTreeMap::from([(
+                    default_cfg.clone(),
+                    Entry {
+                        formation: None,
+                        outcome: EntryOutcome::Contender(Contender {
+                            specialization: default_spec.clone(),
+                            artifact: "default".into(),
+                            launches: Vec::new(),
+                            points: canonical.clone(),
+                            confirmed: Vec::new(),
+                            cost: Cost::relative(keys.clone(), &early_weights, &canonical_meds, &canonical_meds),
+                            standing: ContenderStanding::Served,
+                        }),
+                    },
+                )]),
+                resolved: BTreeSet::new(),
+                nominal: BTreeSet::new(),
+                served: vec![default_cfg.clone()],
+                incumbent: default_cfg.clone(),
+                failed: 0,
+                rescored: false,
+            };
+            let specs = if reverse_record_order {
+                [(b_spec.clone(), "B", b_points.clone(), &b_meds), (a_spec.clone(), "A", a_points.clone(), &a_meds)]
+            } else {
+                [(a_spec.clone(), "A", a_points.clone(), &a_meds), (b_spec.clone(), "B", b_points.clone(), &b_meds)]
+            };
+            for (spec, art, pts, meds) in specs {
+                let cost = Cost::relative(keys.clone(), &early_weights, meds, &canonical_meds);
+                ledger.record(spec, None, art.into(), None, pts, cost, Tally::default());
+            }
+            // Promote A under early objective and mark B as Trailing.
+            ledger.promote(a_cfg.clone());
+            ledger.contender_mut(&b_cfg).standing = ContenderStanding::Trailing;
+            ledger.rerank();
+            assert_eq!(ledger.best_for_expiry("default", |_| true).artifact, "A");
+
+            // Rescore all retained per-point measurements against final_weights.
+            ledger.rescore(
+                &Weighing {
+                    weights: final_weights.to_vec(),
+                },
+                &canonical,
+            );
+            ledger.best_for_expiry("default", |_| true).artifact.clone()
+        };
+
+        assert_eq!(early_ledger(false), "B");
+        assert_eq!(early_ledger(true), "B");
+
+        // When final_weights instead make canonical `default` best, rescore
+        // must also demote the previously served A so `default` wins.
+        let mut ledger = Ledger {
+            settings: settings.clone(),
+            kernels: BTreeMap::new(),
+            order: vec![default_cfg.clone()],
+            entries: BTreeMap::from([(
+                default_cfg.clone(),
+                Entry {
+                    formation: None,
+                    outcome: EntryOutcome::Contender(Contender {
+                        specialization: default_spec.clone(),
+                        artifact: "default".into(),
+                        launches: Vec::new(),
+                        points: canonical.clone(),
+                        confirmed: Vec::new(),
+                        cost: Cost::relative(
+                            keys.clone(),
+                            &early_weights,
+                            &canonical_meds,
+                            &canonical_meds,
+                        ),
+                        standing: ContenderStanding::Served,
+                    }),
+                },
+            )]),
+            resolved: BTreeSet::new(),
+            nominal: BTreeSet::new(),
+            served: vec![default_cfg.clone()],
+            incumbent: default_cfg.clone(),
+            failed: 0,
+            rescored: false,
+        };
+        let slow_everywhere_verify = make_points(4, 2.0e-3, 30.0e-3);
+        let cost_a = Cost::relative(
+            keys.clone(),
+            &early_weights,
+            &medians(&slow_everywhere_verify),
+            &canonical_meds,
+        );
+        ledger.record(
+            a_spec,
+            None,
+            "A".into(),
+            None,
+            slow_everywhere_verify,
+            cost_a,
+            Tally::default(),
+        );
+        ledger.promote(a_cfg);
+        ledger.rescore(
+            &Weighing {
+                weights: final_weights.to_vec(),
+            },
+            &canonical,
+        );
+        assert_eq!(ledger.best_for_expiry("default", |_| true).artifact, "default");
+    }
+
+    #[test]
+    fn rescored_expiry_preserves_shared_key_cancellation_validation_and_incumbent_ties() {
+        let pm = |point: &str, launch: usize, param: &str, value: u64, seconds: f64| PointMeasurement {
+            point: point.to_owned(),
+            key: LaunchKey {
+                launches: vec![launch],
+                values: BTreeMap::from([(param.to_owned(), value)]),
+            },
+            median_seconds: seconds,
+            deviation_seconds: 0.0,
+            samples: vec![seconds],
+            repetitions: 1,
+            rotation_bytes: 0,
+        };
+        let make_points = |a: u64, b: u64, diff_s: f64, shared_s: f64| {
+            vec![pm("p0", 0, "A", a, diff_s), pm("p1", 1, "B", b, shared_s)]
+        };
+
+        // Shared-key cancellation witness from search.rs:
+        // incumbent differing/shared = .1000 / .90, challenger = .1005 / .50
+        // with the SAME shared LaunchKey on p1 (`B = 1`).
+        let canonical = make_points(1, 1, 0.1000, 0.90);
+        let slower_challenger = make_points(2, 1, 0.1005, 0.50);
+        let tied_challenger = make_points(0, 1, 0.1000, 0.50);
+        let canonical_meds = medians(&canonical);
+        let keys = canonical.iter().map(|p| p.key.clone()).collect::<Vec<_>>();
+
+        let default_spec = NativeSpecialization::new().with_param("A", 1).with_param("B", 1);
+        let slower_spec = NativeSpecialization::new().with_param("A", 2).with_param("B", 1);
+        let tied_spec = NativeSpecialization::new().with_param("A", 0).with_param("B", 1);
+        let default_cfg = Configuration::of(&default_spec);
+        let slower_cfg = Configuration::of(&slower_spec);
+        let settings = SearchSettings { error_rate: 0.05 };
+        let initial_weights = [1.0, 1.0];
+        let shifted_weights = [1.0, 2.0];
+
+        let mut ledger = Ledger {
+            settings: settings.clone(),
+            kernels: BTreeMap::new(),
+            order: vec![default_cfg.clone()],
+            entries: BTreeMap::from([(
+                default_cfg.clone(),
+                Entry {
+                    formation: None,
+                    outcome: EntryOutcome::Contender(Contender {
+                        specialization: default_spec.clone(),
+                        artifact: "default".into(),
+                        launches: Vec::new(),
+                        points: canonical.clone(),
+                        confirmed: Vec::new(),
+                        cost: Cost::relative(keys.clone(), &initial_weights, &canonical_meds, &canonical_meds),
+                        standing: ContenderStanding::Served,
+                    }),
+                },
+            )]),
+            resolved: BTreeSet::new(),
+            nominal: BTreeSet::new(),
+            served: vec![default_cfg.clone()],
+            incumbent: default_cfg.clone(),
+            failed: 0,
+            rescored: false,
+        };
+        let slower_cost = Cost::relative(
+            keys.clone(),
+            &initial_weights,
+            &medians(&slower_challenger),
+            &canonical_meds,
+        );
+        ledger.record(
+            slower_spec,
+            None,
+            "slower_shared".into(),
+            None,
+            slower_challenger,
+            slower_cost,
+            Tally::default(),
+        );
+        let tied_cost = Cost::relative(
+            keys.clone(),
+            &initial_weights,
+            &medians(&tied_challenger),
+            &canonical_meds,
+        );
+        ledger.record(
+            tied_spec,
+            None,
+            "tied_smaller_cfg".into(),
+            None,
+            tied_challenger,
+            tied_cost,
+            Tally::default(),
+        );
+
+        ledger.rescore(&Weighing { weights: shifted_weights.to_vec() }, &canonical);
+        // Raw total of slower_shared (0.1005 + 2*0.50) and tied_smaller_cfg
+        // (0.1000 + 2*0.50) are both lower than default (0.1000 + 2*0.90), yet
+        // shared-key cancellation and incumbent tie preservation must keep default.
+        assert_eq!(ledger.best_for_expiry("default", |_| true).artifact, "default");
+
+        // Uncertainty & validation rules on the rescored path:
+        // A validated nominal contender wins when unvalidated/resolved rules permit,
+        // a statistically resolved contender beats a nominal contender, a Trailing
+        // contender is excluded, and unvalidated contenders fall back to default.
+        let fast_nominal_spec = NativeSpecialization::new().with_param("A", 3).with_param("B", 1);
+        let fast_nominal_pts = make_points(3, 1, 0.0500, 0.90);
+        let fast_nominal_keys = fast_nominal_pts.iter().map(|p| p.key.clone()).collect::<Vec<_>>();
+        let fast_nominal_cost = Cost::relative(
+            fast_nominal_keys,
+            &shifted_weights,
+            &medians(&fast_nominal_pts),
+            &canonical_meds,
+        );
+        ledger.record(
+            fast_nominal_spec,
+            None,
+            "fast_nominal".into(),
+            None,
+            fast_nominal_pts,
+            fast_nominal_cost,
+            Tally::default(),
+        );
+
+        let resolved_spec = NativeSpecialization::new().with_param("A", 4).with_param("B", 1);
+        let resolved_pts = make_points(4, 1, 0.0800, 0.90);
+        let resolved_keys = resolved_pts.iter().map(|p| p.key.clone()).collect::<Vec<_>>();
+        let resolved_cost = Cost::relative(
+            resolved_keys,
+            &shifted_weights,
+            &medians(&resolved_pts),
+            &canonical_meds,
+        );
+        let mut leads = Tally::default();
+        for _ in 0..leads.fewest(settings.error_rate) {
+            leads.observe(-0.2);
+        }
+        ledger.record(
+            resolved_spec,
+            None,
+            "resolved".into(),
+            None,
+            resolved_pts,
+            resolved_cost,
+            leads,
+        );
+        assert_eq!(ledger.best_for_expiry("default", |_| true).artifact, "resolved");
+        assert_eq!(
+            ledger
+                .best_for_expiry("default", |c| c.artifact != "resolved")
+                .artifact,
+            "fast_nominal"
+        );
+        // Trailing contenders after rescore must not be picked.
+        let mut trails = Tally::default();
+        for _ in 0..trails.fewest(settings.error_rate) {
+            trails.observe(0.2);
+        }
+        ledger.contender_mut(&slower_cfg).standing = ContenderStanding::Measured {
+            against: default_cfg,
+            evidence: trails,
+        };
+        ledger.rerank();
+        assert_eq!(ledger.contender(&slower_cfg).standing, ContenderStanding::Trailing);
+        assert_eq!(
+            ledger.best_for_expiry("default", |_| false).artifact,
+            "default"
         );
     }
 }

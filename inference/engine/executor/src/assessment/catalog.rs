@@ -78,6 +78,7 @@ fn support_levels() -> BTreeMap<String, String> {
 /// The standard service's limits, as assessment plans them.
 pub(super) const LIMITS: ResourceLimits = ResourceLimits {
     max_launch_rows: 512,
+    max_prefill_rows: 512,
     max_launch_slots: 8,
     max_selected_rows: 8,
     max_drafting_slots: 8,

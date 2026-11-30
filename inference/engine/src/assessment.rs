@@ -661,26 +661,23 @@ pub fn finish_model_assessment(
             Some(bank) => {
                 let shares = ExpertShares::of(bank);
                 let floor_held = bank.held_slots_runtime(bank.floor(), bank.host_slots);
-                let fallback_held = bank.held_slots_runtime(bank.slots, bank.host_slots);
                 let (performance, floor_performance) = streamed_performance_pair(
                     &setup.measurements,
                     execution,
                     bank,
                     &request,
                     |depth| {
-                        Ok([
-                            execution
-                                .projected_held_slots_at_depth(
-                                    bank,
-                                    u64::from(depth),
-                                    request.sequences,
-                                    pricing,
-                                    &structure.topology,
-                                    &structure.status,
-                                )?
-                                .unwrap_or_else(|| fallback_held.clone()),
-                            floor_held.clone(),
-                        ])
+                        let Some(projected) = execution.projected_held_slots_at_depth(
+                            bank,
+                            u64::from(depth),
+                            request.sequences,
+                            pricing,
+                            &structure.topology,
+                            &structure.status,
+                        )? else {
+                            return Ok(None);
+                        };
+                        Ok(Some([projected, floor_held.clone()]))
                     },
                     priced_bank.as_ref(),
                 )?;
@@ -773,7 +770,7 @@ fn streamed_estimates<const N: usize>(
     preparation: &PreparedExecutionAssessment,
     bank: &ExpertBankPlan,
     request: &AssessmentRequest,
-    mut holdings_for_depth: impl FnMut(u32) -> Result<[magnitude_cost_model::HeldSlots; N], AssessmentError>,
+    mut holdings_for_depth: impl FnMut(u32) -> Result<Option<[magnitude_cost_model::HeldSlots; N]>, AssessmentError>,
     priced_bank: Option<&PricedBankContext>,
 ) -> Result<[Performance; N], AssessmentError> {
     let target = preparation.target_census();
@@ -811,7 +808,15 @@ fn streamed_estimates<const N: usize>(
     let mut unique_holdings: Vec<magnitude_cost_model::HeldSlots> = Vec::with_capacity(N);
     let mut depth_holdings: Vec<(u32, [usize; N])> = Vec::with_capacity(depths.len());
     for &depth in &depths {
-        let per_series = holdings_for_depth(depth)?;
+        let Some(per_series) = holdings_for_depth(depth)? else {
+            let reason = format!(
+                "depth {depth} with {} sequences exceeds available memory even at the minimum expert bank",
+                request.sequences
+            );
+            return Ok(std::array::from_fn(|_| Performance::Unavailable {
+                reason: reason.clone(),
+            }));
+        };
         let mut indices = [0usize; N];
         for (dst, held) in indices.iter_mut().zip(per_series) {
             *dst = if let Some(pos) = unique_holdings.iter().position(|h| h == &held) {
@@ -895,7 +900,7 @@ fn streamed_performance_pair(
     preparation: &PreparedExecutionAssessment,
     bank: &ExpertBankPlan,
     request: &AssessmentRequest,
-    holdings_for_depth: impl FnMut(u32) -> Result<[magnitude_cost_model::HeldSlots; 2], AssessmentError>,
+    holdings_for_depth: impl FnMut(u32) -> Result<Option<[magnitude_cost_model::HeldSlots; 2]>, AssessmentError>,
     priced_bank: Option<&PricedBankContext>,
 ) -> Result<(Performance, Performance), AssessmentError> {
     match measurements {
@@ -944,7 +949,7 @@ pub fn streamed_estimate(
     held: magnitude_cost_model::HeldSlots,
 ) -> Result<Performance, ModelAssessmentError> {
     let [performance] =
-        streamed_estimates(costs, figures, preparation, bank, request, |_| Ok([held.clone()]), None)
+        streamed_estimates(costs, figures, preparation, bank, request, |_| Ok(Some([held.clone()])), None)
             .map_err(ModelAssessmentError::Assessment)?;
     Ok(performance)
 }

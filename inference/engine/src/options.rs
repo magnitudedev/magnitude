@@ -27,7 +27,7 @@ use std::{
 /// assessment use the same token and time-share policy.
 pub fn standard_service_limits() -> ServiceLimits {
     ServiceLimits {
-        prefill_tokens: 512,
+        prefill: magnitude_scheduler::PrefillAllowance::Auto,
         decode_tokens: 32,
         decode_share: 0.5,
         locality_seconds: 1.0,

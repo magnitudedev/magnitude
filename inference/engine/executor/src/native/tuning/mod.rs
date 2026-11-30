@@ -1041,9 +1041,8 @@ pub(crate) trait EntrySearch<E: seismic::Entry> {
     /// What building the inputs the unit holds took.
     fn inputs_built(&self) -> seismic::Quote;
     fn service_measurements(&self) -> Vec<seismic::PointMeasurement>;
-    /// Weigh the points by `weights` before anything of the search is
-    /// measured against its first weights; false once it has.
-    fn reweigh(&mut self, weights: &[f64]) -> bool;
+    /// Weigh the points by `weights` ([`seismic::NativeSearch::reweigh`]).
+    fn reweigh(&mut self, weights: &[f64]) -> Result<bool, TuneError>;
     /// Whether the defaults are measured at every discovery point.
     fn discovered(&self) -> bool;
     fn standing(&self) -> Standing;
@@ -1114,7 +1113,7 @@ impl<E: seismic::Entry> EntrySearch<E> for seismic::NativeSearch<'static, E> {
     fn service_measurements(&self) -> Vec<seismic::PointMeasurement> {
         seismic::NativeSearch::service_measurements(self)
     }
-    fn reweigh(&mut self, weights: &[f64]) -> bool {
+    fn reweigh(&mut self, weights: &[f64]) -> Result<bool, TuneError> {
         seismic::NativeSearch::reweigh(self, weights)
     }
     fn discovered(&self) -> bool {
@@ -1162,6 +1161,9 @@ pub(crate) enum UnitWork {
         kv_heads: u64,
         group_size: u64,
         head_dim: u64,
+        /// Physical bytes stored per `(history row, kv_head)` across all
+        /// KV planes of the chosen codec (`CodecSpec::bytes_per_head`).
+        kv_bytes_per_head_token: u64,
     },
     /// Multi-segment dense projection (`project_segments`) with per-segment
     /// `(output_width, weight_element)`.
@@ -1178,7 +1180,15 @@ pub(crate) enum UnitWork {
         groups: u64,
         weights: Vec<Element>,
     },
-    /// Weightless elementwise / state / index kernel over `width` elements per row.
+    /// State-update kernel (recurrent / state-space) advancing per-sequence
+    /// FP32 matrix state `(heads, state_rows, state_cols)` plus projection I/O.
+    MatrixState {
+        heads: u64,
+        state_rows: u64,
+        state_cols: u64,
+        projection_width: u64,
+    },
+    /// Weightless elementwise / index kernel over `width` elements per row.
     Elementwise { width: u64 },
 }
 
@@ -3050,9 +3060,10 @@ trait SearchedUnit<'a> {
     /// The unit's launch counts in each of the objective's `terms`.
     fn launches(&self, terms: usize) -> Vec<f64>;
     /// Weigh the unit's points again under `objective`, whose terms' times
-    /// now stand on measurements, once its discovery is complete and
-    /// before anything of its search is measured against those weights.
-    fn reweigh(&mut self, _objective: &Objective) {}
+    /// now stand on measurements.
+    fn reweigh(&mut self, _objective: &Objective) -> Result<(), CatalogFailure> {
+        Ok(())
+    }
     /// Whether the unit's defaults are measured at every discovery point,
     /// so its times ([`SearchedUnit::times`]) are whole.
     fn discovered(&self) -> bool;
@@ -3139,11 +3150,15 @@ impl<'a> allocation::Unit for Box<dyn SearchedUnit<'a> + 'a> {
     /// contribute their physics-based estimates calibrated to the measured
     /// units' timescale so discovered and undiscovered units compete on a
     /// single continuous scale from t=0.
-    fn refresh(units: &mut [Self], members: &[bool], tuner: &mut Tuner<'a>) {
+    fn refresh(
+        units: &mut [Self],
+        members: &[bool],
+        tuner: &mut Tuner<'a>,
+    ) -> Result<(), CatalogFailure> {
         let objective = &mut tuner.invocations.objective;
         let terms = objective.terms.len();
         if terms == 0 {
-            return;
+            return Ok(());
         }
         // Calibrate estimated times to this device's measured timescale using
         // the geometric mean of (measured / estimated) across discovered units.
@@ -3216,8 +3231,9 @@ impl<'a> allocation::Unit for Box<dyn SearchedUnit<'a> + 'a> {
             .map(|(unit, _)| unit);
         for (unit, share) in units.zip(shares(&times, &weights)) {
             unit.set_share(share);
-            unit.reweigh(objective);
+            unit.reweigh(objective)?;
         }
+        Ok(())
     }
     fn prerequisites(&self) -> Vec<usize> {
         (**self).prerequisites()
@@ -3465,11 +3481,12 @@ struct CaseUnit<'a, T: EntryTuning> {
     /// Its implementation as the device offers it ([`offered`]).
     implementation: seismic::OnDevice,
     statics: NativeSpecialization,
+    /// Full unfiltered logical statics derived directly from the model
+    /// (`EntryTuning::statics`), independent of which axes a backend's
+    /// specialization declares.
+    logical_statics: BTreeMap<String, u64>,
     /// The unit's points, ascending in cost.
     shapes: Vec<PointShape>,
-    /// Its points were weighed again once its discovery was complete
-    /// ([`SearchedUnit::reweigh`]).
-    reweighed: bool,
     /// The inputs built so far, kept for the unit's later work.
     cases: UnitCases<T::Case>,
     search: Box<dyn EntrySearch<T::Entry>>,
@@ -3527,7 +3544,7 @@ impl<'a, T: EntryTuning> SearchedUnit<'a> for CaseUnit<'a, T> {
     }
 
     fn estimated_times(&self, terms: usize) -> Vec<f64> {
-        let work = self.case.unit_work(&self.key.2.statics);
+        let work = self.case.unit_work(&self.logical_statics);
         term_times(&self.shapes, terms, |shape| {
             Some(estimated_point_seconds(&work, shape))
         })
@@ -3537,11 +3554,11 @@ impl<'a, T: EntryTuning> SearchedUnit<'a> for CaseUnit<'a, T> {
         term_times(&self.shapes, terms, |_| Some(1.))
     }
 
-    /// Freeze this unit's objective after the load's complete baseline
-    /// census and before measuring any challenger.
-    fn reweigh(&mut self, objective: &Objective) {
-        if self.reweighed || !self.search.discovered() {
-            return;
+    /// Re-apply the served objective weights whenever discovery or active
+    /// peer refreshes update the objective.
+    fn reweigh(&mut self, objective: &Objective) -> Result<(), CatalogFailure> {
+        if !self.search.discovered() {
+            return Ok(());
         }
         for point in &mut self.shapes {
             point.weight = point
@@ -3554,7 +3571,10 @@ impl<'a, T: EntryTuning> SearchedUnit<'a> for CaseUnit<'a, T> {
             .into_iter()
             .map(|spec| spec.weight)
             .collect::<Vec<_>>();
-        self.reweighed = self.search.reweigh(&weights);
+        self.search
+            .reweigh(&weights)
+            .map(|_| ())
+            .map_err(|error| unit_failure(&self.key, error))
     }
 
     fn discovered(&self) -> bool {
@@ -3602,6 +3622,7 @@ impl<'a, T: EntryTuning> SearchedUnit<'a> for CaseUnit<'a, T> {
         if !self.unpublished {
             return Ok(());
         }
+        self.reweigh(&tuner.invocations.objective)?;
         let began = Instant::now();
         let began_seconds = tuner.started.elapsed().as_secs_f64();
         let owed = self.owed(false);
@@ -3789,10 +3810,12 @@ impl<'a, T: EntryTuning> SearchedUnit<'a> for CaseUnit<'a, T> {
         // that owed no publication then, its record as it stands.
         let result = match self.settled.take() {
             Some(result) => result,
-            None => self
-                .search
-                .terminal_best()
-                .map_err(|error| unit_failure(&self.key, error))?,
+            None => {
+                self.reweigh(&tuner.invocations.objective)?;
+                self.search
+                    .terminal_best()
+                    .map_err(|error| unit_failure(&self.key, error))?
+            }
         };
         let mut tuned = searched_entry(self.key.0, self.key.1.clone(), result, tuner.budget(), Instant::now());
         if tuner.without_room.contains(&self.key) {
@@ -3876,14 +3899,18 @@ fn estimated_point_work(work: &UnitWork, point: &PointShape) -> (f64, f64) {
             kv_heads,
             group_size,
             head_dim,
+            kv_bytes_per_head_token,
         } => {
+            let seq = point.sequences.max(1) as f64;
             let ctx = point.context.unwrap_or(0) as f64;
             let kv = (*kv_heads).max(1) as f64;
             let g = (*group_size).max(1) as f64;
             let d = (*head_dim).max(1) as f64;
+            let bpt = (*kv_bytes_per_head_token).max(1) as f64;
             let heads = kv * g;
-            let effective_ctx = ctx + 0.5 * m;
-            let kv_bytes = kv * effective_ctx * d * 4.0;
+            let rows_per_seq = m / seq;
+            let effective_ctx = ctx + 0.5 * rows_per_seq;
+            let kv_bytes = kv * seq * effective_ctx * bpt;
             let q_bytes = m * heads * d * 2.0;
             let flops = 4.0 * m * heads * effective_ctx * d;
             (kv_bytes + q_bytes, flops)
@@ -3921,6 +3948,22 @@ fn estimated_point_work(work: &UnitWork, point: &PointShape) -> (f64, f64) {
             let bytes = g * weight_bytes + m * g * (r + c) * 2.0;
             let flops = 2.0 * p * m * g * r * c;
             (bytes, flops)
+        }
+        UnitWork::MatrixState {
+            heads,
+            state_rows,
+            state_cols,
+            projection_width,
+        } => {
+            let seq = point.sequences.max(1) as f64;
+            let h = (*heads).max(1) as f64;
+            let r = (*state_rows).max(1) as f64;
+            let c = (*state_cols).max(1) as f64;
+            let pw = (*projection_width).max(1) as f64;
+            let state_bytes = 2.0 * seq * h * r * c * 4.0;
+            let io_bytes = m * pw * 4.0;
+            let flops = 4.0 * m * h * r * c + 4.0 * m * pw;
+            (state_bytes + io_bytes, flops)
         }
         UnitWork::Elementwise { width } => {
             let d = (*width).max(1) as f64;
@@ -4000,6 +4043,7 @@ trait CanonicalUnit: std::any::Any {
 
 struct PreparedUnit<T: EntryTuning> {
     case: T,
+    logical_statics: BTreeMap<String, u64>,
     shapes: Vec<PointShape>,
     search: Box<dyn EntrySearch<T::Entry>>,
     cases: UnitCases<T::Case>,
@@ -5168,10 +5212,20 @@ impl<'a> Tuner<'a> {
                     points: shapes.iter().map(|_| None).collect(),
                     guard: None,
                 };
+                let logical_statics = case
+                    .statics(&self.model())
+                    .map(|entries| {
+                        entries
+                            .into_iter()
+                            .map(|(name, value)| (name.to_owned(), value))
+                            .collect::<BTreeMap<_, _>>()
+                    })
+                    .map_err(failure)?;
                 self.prepared.insert(
                     key.clone(),
                     Box::new(PreparedUnit {
                         case: case.clone(),
+                        logical_statics,
                         shapes: shapes.to_vec(),
                         search,
                         cases,
@@ -5228,6 +5282,7 @@ impl<'a> Tuner<'a> {
             .remove(&key)
             .ok_or_else(|| failure("canonical preparation missing".into()))?;
         let PreparedUnit {
+            logical_statics,
             search,
             cases,
             mandatory,
@@ -5241,8 +5296,8 @@ impl<'a> Tuner<'a> {
             key: key.clone(),
             implementation: offered,
             statics: statics.clone(),
+            logical_statics,
             shapes,
-            reweighed: false,
             cases,
             search,
             share: 0.,
@@ -6238,6 +6293,8 @@ mod estimated_times_tests {
 
         // Dense expand / up / output also declare typed projections without entry-name checks.
         let dense_expand = cases::DenseExpandTuning {
+            hidden: 2304,
+            features: 1152,
             norm: bf16,
             gate: nvfp4,
             up: nvfp4,
@@ -6250,6 +6307,8 @@ mod estimated_times_tests {
             epsilon: 1e-6,
         };
         let dense_up = cases::DenseUpTuning {
+            hidden: 2304,
+            features: 1152,
             norm: bf16,
             up: nvfp4,
             activation: bf16,
@@ -6399,6 +6458,164 @@ mod estimated_times_tests {
             estimated_point_work(&rel_bias_8x3.unit_work(&empty_statics), &rel_point),
             estimated_point_work(&wrapped_rel_bias.unit_work(&empty_statics), &rel_point)
         );
+    }
+
+    #[test]
+    fn cpu_dense_expand_uses_logical_geometry_when_backend_statics_omit_hidden_and_features() {
+        let bf16 = Element::bf16();
+        let expand = cases::DenseExpandTuning {
+            hidden: 4096,
+            features: 14336,
+            norm: bf16,
+            gate: bf16,
+            up: bf16,
+            activation: bf16,
+            gate_kind: magnitude_family_contracts::WeightKind::DenseGate,
+            up_kind: magnitude_family_contracts::WeightKind::DenseUp,
+            limit: None,
+            function: 0,
+            scopes: Vec::new(),
+            epsilon: 1e-6,
+        };
+        // Simulate CPU specialization statics (`GS`, `US` only — no `H` or `F`).
+        let cpu_statics = BTreeMap::from([("GS".into(), 0), ("US".into(), 0)]);
+        let work = expand.unit_work(&cpu_statics);
+        let (_, flops) = estimated_point_work(&work, &shape(1));
+        assert_eq!(flops, 234_881_024.0);
+    }
+
+    #[test]
+    fn prepared_projection_shortlist_prices_shortlist_columns_instead_of_full_vocab() {
+        let bf16 = Element::bf16();
+        let statics = BTreeMap::from([("V".into(), 131_072), ("D".into(), 4096), ("S".into(), 64)]);
+        let full = readout::PreparedProjectionTuning {
+            scope: WeightScope::Target,
+            kind: WeightKind::Output,
+            weight: bf16,
+            activation: bf16,
+            rows: Some(131_072),
+            columns: None,
+            indexed: false,
+            softcap: 0.0,
+        };
+        let shortlist = readout::PreparedProjectionTuning {
+            columns: Some(64),
+            indexed: true,
+            ..full.clone()
+        };
+        let point = shape(1);
+        let (full_bytes, full_flops) = estimated_point_work(&full.unit_work(&statics), &point);
+        let (short_bytes, short_flops) =
+            estimated_point_work(&shortlist.unit_work(&statics), &point);
+        assert_eq!(full_flops, 2.0 * 131_072.0 * 4096.0);
+        assert_eq!(short_flops, 2.0 * 64.0 * 4096.0);
+        assert!((full_flops / short_flops - 2048.0).abs() < 1e-9);
+        assert!(short_bytes * 1000.0 < full_bytes);
+    }
+
+    #[test]
+    fn attention_cache_scales_with_sequence_count_and_kv_codec() {
+        let dense_codec =
+            magnitude_state::KvCodec::Dense.spec(DType::BF16, 128, 128);
+        let affine_codec =
+            magnitude_state::KvCodec::AffineK8V4.spec(DType::BF16, 128, 128);
+        let dense_bpt = dense_codec.bytes_per_head().unwrap() as u64;
+        let affine_bpt = affine_codec.bytes_per_head().unwrap() as u64;
+        assert_eq!(dense_bpt, 512);
+        assert!(affine_bpt < dense_bpt);
+
+        let dense_work = UnitWork::AttentionCache {
+            kv_heads: 8,
+            group_size: 4,
+            head_dim: 128,
+            kv_bytes_per_head_token: dense_bpt,
+        };
+        let affine_work = UnitWork::AttentionCache {
+            kv_heads: 8,
+            group_size: 4,
+            head_dim: 128,
+            kv_bytes_per_head_token: affine_bpt,
+        };
+        let verify_pt = PointShape {
+            label: "m8_s1_c1024".into(),
+            weight: 1.0,
+            terms: vec![(0, 1.0)],
+            rows: 8,
+            sequences: 1,
+            context: Some(1024),
+            class: None,
+        };
+        let decode_pt = PointShape {
+            label: "m8_s8_c1024".into(),
+            sequences: 8,
+            ..verify_pt.clone()
+        };
+        let (verify_bytes, verify_flops) = estimated_point_work(&dense_work, &verify_pt);
+        let (decode_bytes, decode_flops) = estimated_point_work(&dense_work, &decode_pt);
+        let (affine_decode_bytes, affine_decode_flops) =
+            estimated_point_work(&affine_work, &decode_pt);
+        // 8 independent decode histories read ~8x the KV cache of 1 verify history.
+        assert!(decode_bytes > verify_bytes * 7.5);
+        assert!((decode_flops - verify_flops).abs() / verify_flops < 0.01);
+        assert!(affine_decode_bytes < decode_bytes * 0.6);
+        assert_eq!(affine_decode_flops, decode_flops);
+    }
+
+    #[test]
+    fn recurrent_and_state_space_price_matrix_state_traffic() {
+        let bf16 = Element::bf16();
+        let make_rec = |width: u64| {
+            let shape = recurrent::RecurrentShape {
+                key_heads: 8,
+                value_heads: 16,
+                width,
+                convolution_width: 4,
+                decay_width: 1,
+                scopes: Vec::new(),
+            };
+            let state = recurrent::RecurrentState {
+                recurrent_norm: bf16,
+                activation: bf16,
+                shape,
+                epsilon: 1e-6,
+            };
+            recurrent::RecurrentStepTuning(state)
+        };
+        let empty = BTreeMap::new();
+        let rec_128 = make_rec(128).unit_work(&empty);
+        let rec_256 = make_rec(256).unit_work(&empty);
+        let (bytes_128, flops_128) = estimated_point_work(&rec_128, &shape(1));
+        let (bytes_256, flops_256) = estimated_point_work(&rec_256, &shape(1));
+        assert!(
+            bytes_128 >= (2u64 << 20) as f64,
+            "NV=16, W=128 FP32 state matrix R+W must be >= 2 MiB, got {bytes_128}"
+        );
+        assert!((bytes_256 / bytes_128 - 4.0).abs() < 0.05);
+        assert!((flops_256 / flops_128 - 4.0).abs() < 0.05);
+
+        let make_ssm = |state_dim: u64| {
+            let shape = crate::operators::state_space::StateSpaceShape {
+                hidden: 2048,
+                heads: 16,
+                head_width: 64,
+                state: state_dim,
+                groups: 1,
+                convolution_width: 4,
+                norm_heads: 16,
+            };
+            let inner = state_space::StateSpaceState {
+                activation: bf16,
+                shape,
+                scopes: Vec::new(),
+            };
+            state_space::StateSpaceStepTuning(inner)
+        };
+        let ssm_64 = make_ssm(64).unit_work(&empty);
+        let ssm_128 = make_ssm(128).unit_work(&empty);
+        let (ssm_bytes_64, ssm_flops_64) = estimated_point_work(&ssm_64, &shape(1));
+        let (ssm_bytes_128, ssm_flops_128) = estimated_point_work(&ssm_128, &shape(1));
+        assert!(ssm_bytes_128 > ssm_bytes_64 * 1.9);
+        assert!(ssm_flops_128 > ssm_flops_64 * 1.9);
     }
 }
 

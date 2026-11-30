@@ -15,4 +15,4 @@ pub mod serving;
 pub mod worker;
 pub use magnitude_executor::workload;
 
-pub use policy::ServiceLimits;
+pub use policy::{PrefillAllowance, ServiceLimits};

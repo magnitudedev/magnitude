@@ -2896,9 +2896,8 @@ impl<'a, E: Entry> NativeSearch<'a, E> {
     }
 
     /// Weigh the unit's points by `weights`, in the order its source gave
-    /// them, before anything of its search is measured against the weights
-    /// it opened with ([`UnitSearch::reweigh`]). False once it has.
-    pub fn reweigh(&mut self, weights: &[f64]) -> bool {
+    /// them ([`UnitSearch::reweigh`]).
+    pub fn reweigh(&mut self, weights: &[f64]) -> Result<bool, TuneError> {
         self.inner.reweigh(weights)
     }
 

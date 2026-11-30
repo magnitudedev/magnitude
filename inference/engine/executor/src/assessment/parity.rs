@@ -58,6 +58,7 @@ struct Workload {
 fn service(backend: BackendName, definition: &ModelDefinition) -> ResourceLimits {
     ResourceLimits {
         max_launch_rows: 512,
+        max_prefill_rows: 512,
         max_launch_slots: 512,
         max_selected_rows: 32,
         max_drafting_slots: 32,
@@ -77,6 +78,7 @@ fn kl(conversations: usize) -> ResourceLimits {
     let rows = KL_BATCH * KL_VERIFY;
     ResourceLimits {
         max_launch_rows: 512,
+        max_prefill_rows: 512,
         max_launch_slots: 512,
         max_selected_rows: rows,
         max_drafting_slots: rows,

@@ -392,7 +392,7 @@ mod tests {
         let (pricing, device) = LoadPricing::fixture(magnitude_executor::platform::DeviceRequest::Backend(backend), true, Some(cache.path().to_owned()));
         crate::execution::store_fixed_costs(device.topology(), device.info(), cache.path());
         let limits = ServiceLimits {
-            prefill_tokens: 2,
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(2),
             decode_tokens: 2,
             decode_share: 0.5,
             locality_seconds: 1.0,

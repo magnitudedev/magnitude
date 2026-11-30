@@ -1386,8 +1386,8 @@ impl EntrySearch<dense_output::Entry> for FakeSearch {
         self.measurements(self.discovered, self.case.defaults_seconds)
     }
 
-    fn reweigh(&mut self, _: &[f64]) -> bool {
-        !self.measured
+    fn reweigh(&mut self, _: &[f64]) -> Result<bool, TuneError> {
+        Ok(!self.measured)
     }
 
     fn discovered(&self) -> bool {
@@ -2833,6 +2833,8 @@ fn the_count_forms_nothing_and_a_weight_without_its_import_entry_is_a_typed_fail
             spec.with_static(name.clone(), if name == "DS" || name == "DB" { 0 } else { 8 })
         });
     let case = DenseOutputTuning {
+        hidden: 8,
+        features: 8,
         down: Element::bf16(),
         activation: Element::bf16(),
         down_kind: WeightKind::DenseDown,
@@ -3774,6 +3776,8 @@ fn cpu_projection_default_form_follows_the_tier_integer_dots() {
             spec.with_static(name.clone(), if name == "DS" || name == "DB" { 0 } else { 8 })
         });
     let case = |down| DenseOutputTuning {
+        hidden: 8,
+        features: 8,
         down,
         activation: Element::bf16(),
         down_kind: WeightKind::DenseDown,
@@ -4040,6 +4044,7 @@ fn a_streamed_load_searches_every_streamed_case_on_the_device() {
                 magnitude_state::KvCodec::Dense,
                 crate::ResourceLimits {
                     max_launch_rows: 2,
+                    max_prefill_rows: 2,
                     max_launch_slots: 2,
                     max_selected_rows: 2,
                     max_drafting_slots: 2,

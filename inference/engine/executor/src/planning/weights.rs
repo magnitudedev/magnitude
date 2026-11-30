@@ -5334,7 +5334,7 @@ mod stored_table_tests {
     fn imported_table_shared_state_uses_upload_but_slots_and_record_table_use_device() {
         let definition = crate::planning::fixtures::fixture_definition();
         let manifest = crate::planning::fixtures::fixture_manifest(&definition);
-        let limits = crate::ResourceLimits { max_launch_rows: 2, max_launch_slots: 2, max_selected_rows: 2,
+        let limits = crate::ResourceLimits { max_launch_rows: 2, max_prefill_rows: 2, max_launch_slots: 2, max_selected_rows: 2,
             max_drafting_slots: 2, exported_logits_rows: 0, max_images_per_request: 1, max_image_cells: 0,
             lookahead: false, chain_capacity: std::num::NonZeroUsize::MIN, conversations: std::num::NonZeroUsize::MIN };
         let mut load = ModelLoadPlan::derive(&manifest, &definition,

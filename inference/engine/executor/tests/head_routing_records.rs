@@ -30,6 +30,7 @@ use std::path::PathBuf;
 fn limits() -> ResourceLimits {
     ResourceLimits {
         max_launch_rows: 512,
+        max_prefill_rows: 512,
         max_launch_slots: 16,
         max_selected_rows: 16,
         max_drafting_slots: 16,
