@@ -1512,7 +1512,7 @@ fn scan(
     live_models: &BTreeMap<InventoryEntryId, InventoryModel>,
     scanned: &ScannedRoots,
 ) -> Result<InventoryScan, InventoryError> {
-    let declared = DeclaredProjectors::new(local);
+    let declared = DeclaredProjectors::new(local, &config.catalog_models);
     let mut discovered = Vec::new();
     scan_managed(config, &declared, cache, &mut discovered)?;
 
@@ -1742,7 +1742,7 @@ fn scan_managed(
                 else {
                     continue;
                 };
-                if package_repository != &repository {
+                if !package_repository.eq_ignore_ascii_case(&repository) {
                     continue;
                 }
                 let components = components_for_catalog_package(&package)?;
@@ -1933,6 +1933,7 @@ fn append_discovered_groups(
         snapshot,
         repository_root,
         LinkedFiles::WithinRoot,
+        ProjectorScope::WithinRepository(snapshot),
         cache,
         architectures,
         declared,
@@ -2017,6 +2018,7 @@ pub(crate) fn scan_hf_cache(
                 &snapshot,
                 cache,
                 LinkedFiles::WithinRoot,
+                ProjectorScope::WithinRepository(&snapshot),
                 inspections,
                 architectures,
                 &declared.for_snapshot(&repository, &commit, &snapshot),
@@ -2388,24 +2390,104 @@ pub(crate) struct ModelGroup {
     pub(crate) projector: Option<PathBuf>,
 }
 
-/// Projectors that added models pair with their targets, by absolute path. An added model names
-/// its projector, so it wins over guessing from the directory.
+/// Projectors that catalog models and user-added models pair with their targets, by absolute path.
+/// Explicit declarations win over directory-level guessing, and repository lookup is ASCII
+/// case-insensitive to match Hugging Face repository identifiers.
 pub(crate) struct DeclaredProjectors {
-    added: BTreeMap<(String, String), Vec<(String, String)>>,
+    /// `(repository.to_ascii_lowercase(), commit)` -> `target_posix_path -> projector_posix_path`.
+    by_snapshot: BTreeMap<(String, String), BTreeMap<String, String>>,
 }
 
 impl DeclaredProjectors {
-    pub(crate) fn new(configuration: &LocalModelsConfiguration) -> Self {
-        let mut added = BTreeMap::<(String, String), Vec<(String, String)>>::new();
+    pub(crate) fn new(
+        configuration: &LocalModelsConfiguration,
+        catalog_models: &[RecommendableModel],
+    ) -> Self {
+        let mut by_snapshot = BTreeMap::<(String, String), BTreeMap<String, String>>::new();
+        for definition in catalog_models {
+            let target = catalog_target(definition);
+            let ModelPackageSource::HuggingFace {
+                repository,
+                revision,
+            } = &target.source
+            else {
+                continue;
+            };
+            let Some(primary) = target.primary_weights() else {
+                continue;
+            };
+            let Some(projector) = target
+                .files
+                .iter()
+                .find(|file| file.role == ModelFileRole::Projector)
+            else {
+                continue;
+            };
+            by_snapshot
+                .entry((repository.to_ascii_lowercase(), revision.clone()))
+                .or_default()
+                .insert(
+                    crate::identity::normalize_relative_posix(&primary.path),
+                    crate::identity::normalize_relative_posix(&projector.path),
+                );
+        }
+        // User-added models override catalog defaults for the same `(repository, commit, target)`.
         for model in &configuration.added {
             if let Some(projector) = &model.projector {
-                added
-                    .entry((model.repository.as_str().to_owned(), model.revision.clone()))
+                by_snapshot
+                    .entry((
+                        model.repository.as_str().to_ascii_lowercase(),
+                        model.revision.clone(),
+                    ))
                     .or_default()
-                    .push((model.path.as_str().to_owned(), projector.clone()));
+                    .insert(
+                        model.path.as_str().to_owned(),
+                        crate::identity::normalize_relative_posix(Path::new(projector)),
+                    );
             }
         }
-        Self { added }
+        Self { by_snapshot }
+    }
+
+    /// Declared `(target -> projector)` pairings for `repository` that agree across all declared
+    /// commits of that repository, used when no commit-exact declaration exists (such as LM Studio
+    /// layouts or another commit of the same repository).
+    fn repository_pairings(&self, repository: &str) -> BTreeMap<String, String> {
+        let repo_lower = repository.to_ascii_lowercase();
+        let mut agreed = BTreeMap::<String, Option<String>>::new();
+        for ((repo, _), entries) in self
+            .by_snapshot
+            .range((repo_lower.clone(), String::new())..)
+        {
+            if repo != &repo_lower {
+                break;
+            }
+            for (target, projector) in entries {
+                agreed
+                    .entry(target.clone())
+                    .and_modify(|existing| {
+                        if existing.as_deref() != Some(projector.as_str()) {
+                            *existing = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(projector.clone()));
+            }
+        }
+        agreed
+            .into_iter()
+            .filter_map(|(target, projector)| Some((target, projector?)))
+            .collect()
+    }
+
+    pub(crate) fn for_repository(
+        &self,
+        repository: &str,
+        repository_root: &Path,
+    ) -> BTreeMap<PathBuf, PathBuf> {
+        self.repository_pairings(repository)
+            .into_iter()
+            .map(|(target, projector)| (repository_root.join(target), repository_root.join(projector)))
+            .collect()
     }
 
     pub(crate) fn for_snapshot(
@@ -2414,12 +2496,64 @@ impl DeclaredProjectors {
         commit: &str,
         snapshot: &Path,
     ) -> BTreeMap<PathBuf, PathBuf> {
-        self.added
-            .get(&(repository.to_owned(), commit.to_owned()))
-            .into_iter()
-            .flatten()
-            .map(|(target, projector)| (snapshot.join(target), snapshot.join(projector)))
-            .collect()
+        let mut resolved = self.for_repository(repository, snapshot);
+        if let Some(exact) = self
+            .by_snapshot
+            .get(&(repository.to_ascii_lowercase(), commit.to_owned()))
+        {
+            for (target, projector) in exact {
+                resolved.insert(snapshot.join(target), snapshot.join(projector));
+            }
+        }
+        resolved
+    }
+
+    /// Declared pairings for every `<publisher>/<repository>` directory present under an LM Studio
+    /// models root.
+    pub(crate) fn for_lm_studio(&self, root: &Path) -> BTreeMap<PathBuf, PathBuf> {
+        if self.by_snapshot.is_empty() {
+            return BTreeMap::new();
+        }
+        let mut resolved = BTreeMap::new();
+        let Ok(publishers) = fs::read_dir(root) else {
+            return resolved;
+        };
+        for publisher_entry in publishers.flatten() {
+            if !publisher_entry
+                .file_type()
+                .is_ok_and(|file_type| file_type.is_dir())
+            {
+                continue;
+            }
+            let publisher = publisher_entry.file_name();
+            let Some(publisher_str) = publisher.to_str() else {
+                continue;
+            };
+            if publisher_str.starts_with('.') {
+                continue;
+            }
+            let Ok(repos) = fs::read_dir(publisher_entry.path()) else {
+                continue;
+            };
+            for repo_entry in repos.flatten() {
+                if !repo_entry
+                    .file_type()
+                    .is_ok_and(|file_type| file_type.is_dir())
+                {
+                    continue;
+                }
+                let repo = repo_entry.file_name();
+                let Some(repo_str) = repo.to_str() else {
+                    continue;
+                };
+                if repo_str.starts_with('.') {
+                    continue;
+                }
+                let repository = format!("{publisher_str}/{repo_str}");
+                resolved.extend(self.for_repository(&repository, &repo_entry.path()));
+            }
+        }
+        resolved
     }
 }
 
@@ -2539,15 +2673,33 @@ pub(crate) enum LinkedFiles {
     Anywhere,
 }
 
+/// How far from a model's directory a single unambiguous projector may sit when no declaration
+/// names one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectorScope<'a> {
+    /// Only in the model's immediate directory (arbitrary user folders and flat caches, so a loose
+    /// top-level projector never attaches to an unrelated model in a subfolder).
+    SameDirectory,
+    /// Anywhere inside a single repository root (a Hugging Face or llama.cpp hub snapshot),
+    /// preferring the closest ancestor directory up to the repository root before falling back to
+    /// a sole projector elsewhere in that repository.
+    WithinRepository(&'a Path),
+    /// Per `<publisher>/<repository>` directory under an LM Studio models root; files shallower
+    /// than `<publisher>/<repository>/<file>` stay scoped to their own directory.
+    LmStudioRoot(&'a Path),
+}
+
 /// Every complete GGUF group under `root`. Projectors are recognized from their headers and pair
-/// with a model by declaration, else as the only projector in its directory. Drafters and
+/// with a model by declaration, else as the unique projector within `projector_scope`. Drafters and
 /// unreadable files form their own groups; what they are is decided from their headers later,
 /// never from their names. A directory that can't be read is recorded in `unreadable` and the
 /// rest of `root` is still discovered.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn discover_groups(
     root: &Path,
     containment_root: &Path,
     linked_files: LinkedFiles,
+    projector_scope: ProjectorScope<'_>,
     cache: &ModelCache,
     architectures: &RecognizedArchitectures,
     declared: &BTreeMap<PathBuf, PathBuf>,
@@ -2602,7 +2754,7 @@ pub(crate) fn discover_groups(
             .get(path)
             .filter(|projector| projectors.contains(projector))
             .cloned()
-            .or_else(|| unique_projector_for(path, &projectors)),
+            .or_else(|| unique_projector_for(path, &projectors, projector_scope)),
         _ => None,
     };
     let output = candidates
@@ -2730,13 +2882,50 @@ fn collect_gguf(
     }
 }
 
-fn unique_projector_for(model: &Path, projectors: &[PathBuf]) -> Option<PathBuf> {
+fn lm_studio_repository_root(root: &Path, path: &Path) -> Option<PathBuf> {
+    let mut components = path.strip_prefix(root).ok()?.components();
+    let (
+        Some(std::path::Component::Normal(publisher)),
+        Some(std::path::Component::Normal(repository)),
+        Some(std::path::Component::Normal(_)),
+    ) = (components.next(), components.next(), components.next())
+    else {
+        return None;
+    };
+    Some(root.join(publisher).join(repository))
+}
+
+fn unique_projector_for(
+    model: &Path,
+    projectors: &[PathBuf],
+    scope: ProjectorScope<'_>,
+) -> Option<PathBuf> {
     let parent = model.parent()?;
-    let matches = projectors
+    let repo_root = match scope {
+        ProjectorScope::SameDirectory => None,
+        ProjectorScope::WithinRepository(root) => {
+            parent.starts_with(root).then(|| root.to_path_buf())
+        }
+        ProjectorScope::LmStudioRoot(root) => lm_studio_repository_root(root, model),
+    };
+    let stop = repo_root.as_deref().unwrap_or(parent);
+    let mut current = Some(parent);
+    while let Some(dir) = current.filter(|dir| dir.starts_with(stop)) {
+        let matches = projectors
+            .iter()
+            .filter(|path| path.parent() == Some(dir))
+            .collect::<Vec<_>>();
+        if !matches.is_empty() {
+            return (matches.len() == 1).then(|| matches[0].clone());
+        }
+        current = dir.parent();
+    }
+    let repo_root = repo_root?;
+    let in_repo = projectors
         .iter()
-        .filter(|path| path.parent() == Some(parent))
+        .filter(|path| path.starts_with(&repo_root))
         .collect::<Vec<_>>();
-    (matches.len() == 1).then(|| matches[0].clone())
+    (in_repo.len() == 1).then(|| in_repo[0].clone())
 }
 
 fn primary_weight_component(components: &[ModelComponent]) -> Option<&ModelComponent> {
@@ -4129,6 +4318,7 @@ mod tests {
                 .canonicalize()
                 .expect("canonical temporary root"),
             LinkedFiles::WithinRoot,
+            ProjectorScope::WithinRepository(&snapshot),
             &ModelCache::new(&temporary.path().join("cache")).unwrap(),
             &RecognizedArchitectures::default(),
             &BTreeMap::new(),
@@ -4155,6 +4345,7 @@ mod tests {
             &folder,
             &folder,
             LinkedFiles::WithinRoot,
+            ProjectorScope::SameDirectory,
             &ModelCache::new(&temporary.path().join("cache")).unwrap(),
             &RecognizedArchitectures::default(),
             &BTreeMap::new(),
@@ -4190,6 +4381,7 @@ mod tests {
             &models,
             &models,
             LinkedFiles::WithinRoot,
+            ProjectorScope::SameDirectory,
             &cache,
             &crate::test_gguf::engine_architectures(),
             &BTreeMap::new(),
@@ -4243,6 +4435,7 @@ mod tests {
             &models,
             &models,
             LinkedFiles::WithinRoot,
+            ProjectorScope::SameDirectory,
             &cache,
             &RecognizedArchitectures::default(),
             &BTreeMap::new(),
@@ -4259,6 +4452,7 @@ mod tests {
             &models,
             &models,
             LinkedFiles::WithinRoot,
+            ProjectorScope::SameDirectory,
             &cache,
             &RecognizedArchitectures::default(),
             &declared,
@@ -4266,6 +4460,342 @@ mod tests {
         )
         .unwrap();
         assert_eq!(groups[0].projector, Some(models.join("mmproj-q8.gguf")));
+    }
+
+    /// Writes a blob into a Hugging Face cache repository's `blobs/` and links `relative` inside
+    /// `snapshots/<commit>/` to it, returning `(sha256, size_bytes)`.
+    #[cfg(unix)]
+    fn write_hf_blob_link(
+        repo_root: &Path,
+        commit: &str,
+        relative: &str,
+        bytes: &[u8],
+    ) -> (String, u64) {
+        let sha256 = format!("{:x}", Sha256::digest(bytes));
+        let blobs = repo_root.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::write(blobs.join(&sha256), bytes).unwrap();
+        let entry = repo_root.join("snapshots").join(commit).join(relative);
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        let depth = Path::new(relative).components().count();
+        let mut target = PathBuf::new();
+        for _ in 0..depth {
+            target.push("..");
+        }
+        target.push("..");
+        target.push("blobs");
+        target.push(&sha256);
+        std::os::unix::fs::symlink(target, &entry).unwrap();
+        (sha256, bytes.len() as u64)
+    }
+
+    /// Builds a catalog `ModelPackage` for a two-shard subdirectory model paired with a root
+    /// projector.
+    fn sharded_vlm_catalog_package(
+        repository: &str,
+        commit: &str,
+        shard1: (&str, &str, u64),
+        shard2: (&str, &str, u64),
+        projector: (&str, &str, u64),
+    ) -> ModelPackage {
+        let shard1_file = ModelFile {
+            id: ModelFileId(format!("file_{}", shard1.1)),
+            path: PathBuf::from(shard1.0),
+            role: ModelFileRole::Weights,
+            size_bytes: shard1.2,
+            tensor_storage_bytes: None,
+            sha256: shard1.1.to_owned(),
+        };
+        let shard2_file = ModelFile {
+            id: ModelFileId(format!("file_{}", shard2.1)),
+            path: PathBuf::from(shard2.0),
+            role: ModelFileRole::Weights,
+            size_bytes: shard2.2,
+            tensor_storage_bytes: None,
+            sha256: shard2.1.to_owned(),
+        };
+        let projector_file = ModelFile {
+            id: ModelFileId(format!("file_{}", projector.1)),
+            path: PathBuf::from(projector.0),
+            role: ModelFileRole::Projector,
+            size_bytes: projector.2,
+            tensor_storage_bytes: None,
+            sha256: projector.1.to_owned(),
+        };
+        let mut files = vec![shard1_file.clone(), shard2_file.clone(), projector_file.clone()];
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+        let mut relationships = vec![
+            ModelFileRelationship::Shard {
+                file_id: shard1_file.id.clone(),
+                index: 1,
+                count: 2,
+            },
+            ModelFileRelationship::Shard {
+                file_id: shard2_file.id.clone(),
+                index: 2,
+                count: 2,
+            },
+            ModelFileRelationship::ProjectorFor {
+                projector_file_id: projector_file.id.clone(),
+                weights_file_id: shard1_file.id.clone(),
+            },
+        ];
+        relationships.sort_by_key(|relationship| format!("{relationship:?}"));
+        ModelPackage {
+            id: crate::package_service::canonical_package_id(&files, &relationships),
+            source: ModelPackageSource::HuggingFace {
+                repository: repository.to_owned(),
+                revision: commit.to_owned(),
+            },
+            files,
+            relationships,
+            properties: ModelPackageProperties {
+                format: "gguf".to_owned(),
+                quantization: "unknown".to_owned(),
+                quantization_name: "unknown".to_owned(),
+                architecture: "llama".to_owned(),
+                maximum_context_length: None,
+                intrinsic_model_id: None,
+                intrinsic_quality_id: None,
+            },
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_hf_subdir_shards_pair_with_single_root_projector_for_custom_and_catalog_models() {
+        use crate::test_gguf::{Meta, gguf_bytes};
+        use magnitude_service_contracts::models::{CatalogComponent, CatalogModelState};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let hf_cache = temporary.path().join("hf");
+        let repository = "unsloth/DeepSeek-V4.1-Flash-1017-GGUF";
+        let commit = "1".repeat(40);
+        let repo_root = hf_cache.join(hf_repo_dir(repository));
+        fs::create_dir_all(repo_root.join("refs")).unwrap();
+        fs::write(repo_root.join("refs/main"), &commit).unwrap();
+
+        let shard1_path = "UD-IQ3_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ3_XXS-00001-of-00002.gguf";
+        let shard2_path = "UD-IQ3_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ3_XXS-00002-of-00002.gguf";
+        let projector_path = "mmproj-BF16.gguf";
+        let shard1_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("llama")),
+                ("general.name", Meta::Str("DeepSeek-V4.1-Flash")),
+            ],
+            &["token_embd.weight", "blk.0.attn_q.weight"],
+        );
+        let shard2_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("llama")),
+                ("general.name", Meta::Str("DeepSeek-V4.1-Flash")),
+            ],
+            &["blk.1.attn_q.weight"],
+        );
+        let projector_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("clip")),
+                ("general.name", Meta::Str("mmproj-bf16")),
+            ],
+            &["v.patch_embd.weight"],
+        );
+        let (shard1_sha, shard1_size) = write_hf_blob_link(&repo_root, &commit, shard1_path, &shard1_bytes);
+        let (shard2_sha, shard2_size) = write_hf_blob_link(&repo_root, &commit, shard2_path, &shard2_bytes);
+        let (proj_sha, proj_size) = write_hf_blob_link(&repo_root, &commit, projector_path, &projector_bytes);
+
+        // 1. Custom model (no catalog entry): still pairs the sole root projector.
+        let mut custom_config = InventoryConfig::with_roots(
+            temporary.path().join("store-custom"),
+            temporary.path().join("cache-custom"),
+        )
+        .unwrap();
+        custom_config.add_hugging_face_caches([hf_cache.clone()]);
+        let custom_store = ManagedModelStore::open_unbounded(custom_config).await.unwrap();
+        custom_store.ensure_installed_model_inventory().await.unwrap();
+        let custom_packages = custom_store.list_installed().await.unwrap().packages;
+        assert_eq!(custom_packages.len(), 1);
+        assert!(
+            custom_packages[0]
+                .package
+                .files
+                .iter()
+                .any(|file| file.role == ModelFileRole::Projector
+                    && file.path == Path::new(projector_path)),
+            "custom sharded VLM in HF cache must pair root mmproj: {:?}",
+            custom_packages[0].package.files
+        );
+        assert_eq!(custom_packages[0].validation, PackageValidation::Valid);
+
+        // 2. Catalog model: exact target is matched with its projector and has no missing Projector.
+        let target = sharded_vlm_catalog_package(
+            repository,
+            &commit,
+            (shard1_path, &shard1_sha, shard1_size),
+            (shard2_path, &shard2_sha, shard2_size),
+            (projector_path, &proj_sha, proj_size),
+        );
+        let definition = catalog_model(target.clone());
+        let mut catalog_config = InventoryConfig::with_roots(
+            temporary.path().join("store-catalog"),
+            temporary.path().join("cache-catalog"),
+        )
+        .unwrap();
+        catalog_config.add_hugging_face_caches([hf_cache]);
+        catalog_config.catalog_models = vec![definition.clone()];
+        let manager = Arc::new(ManagedModelStore::open_unbounded(catalog_config).await.unwrap());
+        manager.ensure_installed_model_inventory().await.unwrap();
+        let packages = manager.list_installed().await.unwrap().packages;
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].package.id, target.id);
+        let resolver = crate::model_domains::ModelDomainResolver::new(
+            manager,
+            magnitude_service_contracts::models::RecommendableModelCatalog {
+                models: vec![definition],
+                diagnostics: Vec::new(),
+            },
+        );
+        let snapshot = resolver.catalog_snapshot().unwrap();
+        match &snapshot.models[0].local_state {
+            CatalogModelState::Installed {
+                missing_components, ..
+            } => {
+                assert!(
+                    !missing_components
+                        .iter()
+                        .any(|missing| missing.component == CatalogComponent::Projector),
+                    "external sharded VLM with root mmproj must not report missing projector: {missing_components:?}"
+                );
+            }
+            other => panic!("expected Installed state, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_hf_subdir_shards_pair_with_declared_catalog_projector_among_multiple_root_projectors_case_insensitively() {
+        use crate::test_gguf::{Meta, gguf_bytes};
+        use magnitude_service_contracts::models::{
+            AddedModel, CatalogComponent, CatalogModelState, HuggingFaceArtifactSelector,
+            HuggingFaceRepositoryId,
+        };
+
+        let temporary = tempfile::tempdir().unwrap();
+        let hf_cache = temporary.path().join("hf");
+        // Disk uses mixed case while catalog/added declarations use lowercase owner.
+        let disk_repository = "Unsloth/DeepSeek-V4.1-Flash-1017-GGUF";
+        let catalog_repository = "unsloth/DeepSeek-V4.1-Flash-1017-GGUF";
+        let commit = "2".repeat(40);
+        let repo_root = hf_cache.join(hf_repo_dir(disk_repository));
+        fs::create_dir_all(repo_root.join("refs")).unwrap();
+        fs::write(repo_root.join("refs/main"), &commit).unwrap();
+
+        let shard1_path = "UD-IQ3_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ3_XXS-00001-of-00002.gguf";
+        let shard2_path = "UD-IQ3_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ3_XXS-00002-of-00002.gguf";
+        let bf16_path = "mmproj-BF16.gguf";
+        let f16_path = "mmproj-F16.gguf";
+        let shard1_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("llama")),
+                ("general.name", Meta::Str("DeepSeek-V4.1-Flash")),
+            ],
+            &["token_embd.weight", "blk.0.attn_q.weight"],
+        );
+        let shard2_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("llama")),
+                ("general.name", Meta::Str("DeepSeek-V4.1-Flash")),
+            ],
+            &["blk.1.attn_q.weight"],
+        );
+        let bf16_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("clip")),
+                ("general.name", Meta::Str("mmproj-bf16")),
+            ],
+            &["v.patch_embd.weight"],
+        );
+        let f16_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("clip")),
+                ("general.name", Meta::Str("mmproj-f16")),
+            ],
+            &["v.patch_embd.weight"],
+        );
+        let (shard1_sha, shard1_size) = write_hf_blob_link(&repo_root, &commit, shard1_path, &shard1_bytes);
+        let (shard2_sha, shard2_size) = write_hf_blob_link(&repo_root, &commit, shard2_path, &shard2_bytes);
+        let (bf16_sha, bf16_size) = write_hf_blob_link(&repo_root, &commit, bf16_path, &bf16_bytes);
+        write_hf_blob_link(&repo_root, &commit, f16_path, &f16_bytes);
+
+        // 1. Catalog model disambiguates between mmproj-BF16.gguf and mmproj-F16.gguf despite repo case difference.
+        let target = sharded_vlm_catalog_package(
+            catalog_repository,
+            &commit,
+            (shard1_path, &shard1_sha, shard1_size),
+            (shard2_path, &shard2_sha, shard2_size),
+            (bf16_path, &bf16_sha, bf16_size),
+        );
+        let definition = catalog_model(target.clone());
+        let mut config = InventoryConfig::with_roots(
+            temporary.path().join("store-catalog"),
+            temporary.path().join("cache-catalog"),
+        )
+        .unwrap();
+        config.add_hugging_face_caches([hf_cache.clone()]);
+        config.catalog_models = vec![definition.clone()];
+        let manager = Arc::new(ManagedModelStore::open_unbounded(config).await.unwrap());
+        manager.ensure_installed_model_inventory().await.unwrap();
+        let packages = manager.list_installed().await.unwrap().packages;
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].package.id, target.id);
+        let resolver = crate::model_domains::ModelDomainResolver::new(
+            manager,
+            magnitude_service_contracts::models::RecommendableModelCatalog {
+                models: vec![definition],
+                diagnostics: Vec::new(),
+            },
+        );
+        let snapshot = resolver.catalog_snapshot().unwrap();
+        match &snapshot.models[0].local_state {
+            CatalogModelState::Installed {
+                missing_components, ..
+            } => {
+                assert!(
+                    !missing_components
+                        .iter()
+                        .any(|missing| missing.component == CatalogComponent::Projector),
+                    "declared catalog projector must pair across multiple root projectors: {missing_components:?}"
+                );
+            }
+            other => panic!("expected Installed state, got {other:?}"),
+        }
+
+        // 2. AddedModel declaration also matches repository case-insensitively and disambiguates.
+        let mut added_config = InventoryConfig::with_roots(
+            temporary.path().join("store-added"),
+            temporary.path().join("cache-added"),
+        )
+        .unwrap();
+        added_config.add_hugging_face_caches([hf_cache]);
+        added_config.local_models.added.push(AddedModel {
+            repository: HuggingFaceRepositoryId::new(catalog_repository).unwrap(),
+            path: HuggingFaceArtifactSelector::new(shard1_path).unwrap(),
+            revision: commit,
+            projector: Some(f16_path.to_owned()),
+        });
+        let added_store = ManagedModelStore::open_unbounded(added_config).await.unwrap();
+        added_store.ensure_installed_model_inventory().await.unwrap();
+        let added_packages = added_store.list_installed().await.unwrap().packages;
+        assert_eq!(added_packages.len(), 1);
+        assert!(
+            added_packages[0]
+                .package
+                .files
+                .iter()
+                .any(|file| file.role == ModelFileRole::Projector
+                    && file.path == Path::new(f16_path)),
+            "added model must pair declared projector case-insensitively: {:?}",
+            added_packages[0].package.files
+        );
     }
 
     #[test]

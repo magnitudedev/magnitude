@@ -8430,8 +8430,8 @@ mod tests {
 
     /// The Arch round 3b setup: the catalog model installed (UD-Q6_K_XL with built-in heads and
     /// mmproj-BF16, plus the catalog DFlash), then the non-target Q6_K added from the same snapshot
-    /// with mmproj-F16. With two projectors in the snapshot, the catalog weights are also found
-    /// on their own, as a second package of the same file.
+    /// with mmproj-F16. Because catalog targets declare their projectors, UD-Q6_K_XL keeps its
+    /// mmproj-BF16 pairing cleanly without spawning a duplicate weights-only package.
     async fn catalog_with_an_added_sibling() -> CatalogSibling {
         use magnitude_service_contracts::models::{InstalledModelPackages as _, ModelFileRole};
         let commit = "8".repeat(40);
@@ -8558,10 +8558,10 @@ mod tests {
     }
 
     /// The Arch round 3b BLOCKER: turning the added Q6_K's drafter off (or to its built-in heads)
-    /// deleted the catalog model's UD-Q6_K_XL. Catalog maintenance took the weights found on their
-    /// own (with two projectors in the snapshot they pair with neither) for a superseded revision
-    /// of the catalog model and deleted the file the catalog target serves from. The catalog
-    /// target's files are never deleted, whatever the sibling's drafter.
+    /// deleted the catalog model's UD-Q6_K_XL. Catalog targets now pair their declared projector
+    /// even with multiple projectors in the snapshot, and even when a second package genuinely
+    /// shares the catalog target's weights file (e.g. an added entry naming a different projector),
+    /// neither catalog maintenance nor drafter pruning ever deletes the catalog target's files.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_added_siblings_drafter_change_never_deletes_the_catalog_target() {
         use magnitude_service_contracts::models::InstalledModelPackages as _;
@@ -8576,14 +8576,14 @@ mod tests {
             setup.choose_sibling_drafter(drafter.clone()).await;
             let packages = setup.fixture.inventory().list_installed().await.unwrap().packages;
             assert!(
-                packages.iter().any(|installed| installed.package.id != setup.target.id
+                !packages.iter().any(|installed| installed.package.id != setup.target.id
                     && installed
                         .package
                         .files
                         .iter()
                         .any(|file| setup.target.files.iter().any(|held| held.id == file.id
                             && file.role == ModelFileRole::Weights))),
-                "the catalog weights are also found on their own"
+                "catalog target pairs its declared projector instead of spawning a weights-only duplicate"
             );
             assert!(
                 setup.catalog_weights.exists(),
@@ -8595,6 +8595,51 @@ mod tests {
                 packages.iter().any(|installed| installed.package.id == setup.draft.id),
                 "the installed catalog model's drafter is kept"
             );
+
+            // Even when a second package genuinely shares the catalog target's weights file (via an
+            // explicit added entry pairing a different projector), catalog cleanup and drafter
+            // pruning never delete the shared weights file.
+            let alternate = AddedModel {
+                projector: Some("mmproj-F16.gguf".to_owned()),
+                ..added(
+                    SIBLING_REPOSITORY,
+                    "Qwen3.5-4B-UD-Q6_K_XL.gguf",
+                    &"8".repeat(40),
+                )
+            };
+            setup
+                .fixture
+                .apply(LocalModelsConfiguration {
+                    added: vec![setup.sibling.clone(), alternate],
+                    drafters: vec![DrafterAttachment {
+                        model_id: setup.sibling.model_id(),
+                        drafter: drafter.clone(),
+                    }],
+                    ..LocalModelsConfiguration::default()
+                })
+                .await;
+            let shared_packages = setup.fixture.inventory().list_installed().await.unwrap().packages;
+            assert!(
+                shared_packages.iter().any(|installed| installed.package.id != setup.target.id
+                    && installed
+                        .package
+                        .files
+                        .iter()
+                        .any(|file| setup.target.files.iter().any(|held| held.id == file.id
+                            && file.role == ModelFileRole::Weights))),
+                "explicit alternate-projector entry creates a second package sharing the weights"
+            );
+            setup
+                .installations
+                .cleanup_model(&setup.catalog_model)
+                .await
+                .unwrap();
+            setup.fixture.local.prune_drafters().await.unwrap();
+            assert!(
+                setup.catalog_weights.exists(),
+                "shared catalog weights stay after cleanup and pruning ({drafter:?})"
+            );
+            assert!(setup.catalog_installed(), "{drafter:?}");
         }
     }
 
@@ -8612,6 +8657,24 @@ mod tests {
                 ..LocalModelsConfiguration::default()
             })
             .await;
+        let refusal =
+            |package: &ModelPackage| setup.fixture.resolver.drafter_prune_refusal(&package.id).unwrap();
+        assert_eq!(refusal(&setup.target), Some("it is not a drafter-only package"));
+        assert_eq!(refusal(&setup.draft), Some("an installed catalog model uses it"));
+        let pruned = setup.fixture.local.prune_drafters().await.unwrap();
+        assert!(pruned.removed.is_empty(), "{pruned:?}");
+        assert!(setup.catalog_weights.exists());
+
+        // When the catalog target's weights sit on their own in a snapshot without its projector,
+        // drafter pruning still refuses that weights-only package.
+        let weights_only_commit = "7".repeat(40);
+        publish_managed(
+            &setup.fixture.store,
+            SIBLING_REPOSITORY,
+            &weights_only_commit,
+            &[("Qwen3.5-4B-UD-Q6_K_XL.gguf", qwen35_mtp_quant("UD-Q6_K_XL"))],
+        );
+        setup.fixture.local.refresh_local().await.unwrap();
         let weights_alone = setup
             .fixture
             .inventory()
@@ -8623,17 +8686,15 @@ mod tests {
             .map(|installed| installed.package)
             .find(|package| {
                 package.id != setup.target.id
-                    && package.files.iter().any(|file| {
-                        file.role == ModelFileRole::Weights
-                            && setup.target.files.iter().any(|held| held.id == file.id)
-                    })
+                    && package.files.len() == 1
+                    && package.files[0].role == ModelFileRole::Weights
+                    && package.files[0].path == Path::new("Qwen3.5-4B-UD-Q6_K_XL.gguf")
             })
             .expect("the catalog weights found on their own");
-        let refusal =
-            |package: &ModelPackage| setup.fixture.resolver.drafter_prune_refusal(&package.id).unwrap();
-        assert_eq!(refusal(&setup.target), Some("it is not a drafter-only package"));
-        assert_eq!(refusal(&weights_alone), Some("it is not a drafter-only package"));
-        assert_eq!(refusal(&setup.draft), Some("an installed catalog model uses it"));
+        assert_eq!(
+            refusal(&weights_alone),
+            Some("it is not a drafter-only package")
+        );
         let pruned = setup.fixture.local.prune_drafters().await.unwrap();
         assert!(pruned.removed.is_empty(), "{pruned:?}");
         assert!(setup.catalog_weights.exists());

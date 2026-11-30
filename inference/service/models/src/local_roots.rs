@@ -20,7 +20,7 @@ use crate::candidate_files::RecognizedArchitectures;
 use crate::identity::{content_id, inventory_entry_id};
 use crate::inventory::{
     ArtifactCandidate, DeclaredProjectors, DiscoveryCandidate, LinkedFiles, LocationScan,
-    ModelGroup, UnreadableDirectories, components_for_group, discover_groups,
+    ModelGroup, ProjectorScope, UnreadableDirectories, components_for_group, discover_groups,
     inspect_cached, io_error, modified_seconds, now, primary_path, read_dir_sorted,
     readable_entries, scan_hf_cache,
 };
@@ -83,7 +83,9 @@ pub(crate) fn scan_root(
             architectures,
             &mut output,
         ),
-        ModelRootKind::LmStudio => scan_lm_studio(&root.path, cache, architectures, &mut output),
+        ModelRootKind::LmStudio => {
+            scan_lm_studio(&root.path, declared, cache, architectures, &mut output)
+        }
         ModelRootKind::LlamaCpp => {
             scan_llama_cpp(&root.path, declared, cache, architectures, &mut output)
         }
@@ -175,17 +177,20 @@ fn relative_parts(root: &Path, path: &Path) -> Option<Vec<String>> {
 /// LM Studio keeps models as `<publisher>/<repository>/<file>.gguf`, the Hub's own names.
 fn scan_lm_studio(
     root: &Path,
+    declared: &DeclaredProjectors,
     cache: &ModelCache,
     architectures: &RecognizedArchitectures,
     output: &mut LocationScan,
 ) -> Result<(), InventoryError> {
+    let lm_declared = declared.for_lm_studio(root);
     for group in discover_groups(
         root,
         root,
         LinkedFiles::Anywhere,
+        ProjectorScope::LmStudioRoot(root),
         cache,
         architectures,
-        &BTreeMap::new(),
+        &lm_declared,
         &mut output.unreadable,
     )? {
         let hub = lm_studio_hub_file(root, &group.paths[0]);
@@ -261,6 +266,7 @@ fn scan_llama_cpp(
         root,
         root,
         LinkedFiles::WithinRoot,
+        ProjectorScope::SameDirectory,
         cache,
         architectures,
         &declared,
@@ -711,6 +717,7 @@ fn scan_folder(
         root,
         root,
         LinkedFiles::Anywhere,
+        ProjectorScope::SameDirectory,
         cache,
         architectures,
         &BTreeMap::new(),
@@ -1450,7 +1457,7 @@ mod tests {
                 path: path.to_path_buf(),
                 enabled: true,
             },
-            &DeclaredProjectors::new(&LocalModelsConfiguration::default()),
+            &DeclaredProjectors::new(&LocalModelsConfiguration::default(), &[]),
             cache,
             &RecognizedArchitectures::default(),
         )
@@ -1516,7 +1523,7 @@ mod tests {
                     path: folder.clone(),
                     enabled: true,
                 },
-                &DeclaredProjectors::new(&LocalModelsConfiguration::default()),
+                &DeclaredProjectors::new(&LocalModelsConfiguration::default(), &[]),
                 &ModelCache::new(&temporary.path().join("cache")).unwrap(),
                 &RecognizedArchitectures::default(),
             )
@@ -1567,5 +1574,184 @@ mod tests {
 
         assert_eq!(names, ["qwen3.5:0.8b"]);
         assert_eq!(unreadable.into_keys().collect::<Vec<_>>(), [namespace]);
+    }
+
+    /// Arbitrary user folders never attach a loose top-level projector to an unrelated model in a
+    /// subfolder, while a projector inside the model's own folder still pairs.
+    #[test]
+    fn folder_scan_never_attaches_root_projector_to_subfolder_model() {
+        let temporary = tempfile::tempdir().unwrap();
+        let cache = ModelCache::new(&temporary.path().join("cache")).unwrap();
+        let folder = temporary.path().join("models");
+        crate::test_gguf::write_projector(&folder.join("mmproj-loose.gguf"), "loose");
+        crate::test_gguf::write_model(&folder.join("unrelated/model.gguf"), "unrelated");
+        crate::test_gguf::write_model(&folder.join("vlm/model.gguf"), "vlm");
+        crate::test_gguf::write_projector(&folder.join("vlm/mmproj-vlm.gguf"), "vlm-proj");
+
+        let found = scan(ModelRootKind::Folder, &folder, &cache);
+        let projectors = found
+            .candidates
+            .iter()
+            .map(|DiscoveryCandidate::Artifact(artifact)| {
+                let projector = artifact
+                    .location
+                    .components()
+                    .iter()
+                    .find(|component| component.role == ComponentRole::Projector)
+                    .map(|component| component.path.clone());
+                (
+                    artifact
+                        .primary
+                        .strip_prefix(&folder)
+                        .unwrap()
+                        .to_path_buf(),
+                    projector,
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+
+        assert_eq!(
+            projectors,
+            BTreeMap::from([
+                (PathBuf::from("unrelated/model.gguf"), None),
+                (
+                    PathBuf::from("vlm/model.gguf"),
+                    Some(PathBuf::from("vlm/mmproj-vlm.gguf"))
+                ),
+            ])
+        );
+    }
+
+    /// LM Studio keeps each Hugging Face repository under `<publisher>/<repo>/...`. Shards in a
+    /// quant subdirectory pair with their own repository's root projector, while stray top-level
+    /// or other-repository projectors never leak across repository boundaries.
+    #[test]
+    fn lm_studio_subdir_shards_pair_with_repository_root_projector_without_cross_repo_leak() {
+        let temporary = tempfile::tempdir().unwrap();
+        let cache = ModelCache::new(&temporary.path().join("cache")).unwrap();
+        let root = temporary.path().join("lmstudio");
+
+        // Stray top-level projector and publisher-level projector must never leak into repos.
+        crate::test_gguf::write_projector(&root.join("mmproj-stray.gguf"), "stray");
+        crate::test_gguf::write_projector(&root.join("other/mmproj-publisher.gguf"), "pub");
+
+        // Subdirectory-sharded VLM with root projector inside `<publisher>/<repo>/`.
+        let vlm_repo = root.join("unsloth/DeepSeek-V4.1-Flash-1017-GGUF");
+        crate::test_gguf::write_model(
+            &vlm_repo.join("UD-IQ3_XXS/model-00001-of-00002.gguf"),
+            "deepseek-s1",
+        );
+        crate::test_gguf::write_model(
+            &vlm_repo.join("UD-IQ3_XXS/model-00002-of-00002.gguf"),
+            "deepseek-s2",
+        );
+        crate::test_gguf::write_projector(&vlm_repo.join("mmproj-BF16.gguf"), "bf16");
+
+        // Separate text-only repo under the same LM Studio root must stay without a projector.
+        let text_repo = root.join("other/TextOnly-GGUF");
+        crate::test_gguf::write_model(&text_repo.join("Q4_K_M/text-00001-of-00002.gguf"), "text-1");
+        crate::test_gguf::write_model(&text_repo.join("Q4_K_M/text-00002-of-00002.gguf"), "text-2");
+
+        let found = scan(ModelRootKind::LmStudio, &root, &cache);
+        let projectors = found
+            .candidates
+            .iter()
+            .map(|DiscoveryCandidate::Artifact(artifact)| {
+                let projector = artifact
+                    .location
+                    .components()
+                    .iter()
+                    .find(|component| component.role == ComponentRole::Projector)
+                    .map(|component| component.path.clone());
+                (
+                    artifact.primary.strip_prefix(&root).unwrap().to_path_buf(),
+                    projector,
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+
+        assert_eq!(
+            projectors,
+            BTreeMap::from([
+                (
+                    PathBuf::from(
+                        "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ3_XXS/model-00001-of-00002.gguf"
+                    ),
+                    Some(PathBuf::from(
+                        "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/mmproj-BF16.gguf"
+                    )),
+                ),
+                (
+                    PathBuf::from("other/TextOnly-GGUF/Q4_K_M/text-00001-of-00002.gguf"),
+                    None,
+                ),
+            ])
+        );
+    }
+
+    /// An LM Studio repository holding multiple root projectors disambiguates via
+    /// `DeclaredProjectors` (case-insensitively on `<publisher>/<repository>`).
+    #[test]
+    fn lm_studio_multiple_root_projectors_disambiguate_via_declared_projectors() {
+        use magnitude_service_contracts::models::AddedModel;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let cache = ModelCache::new(&temporary.path().join("cache")).unwrap();
+        let root = temporary.path().join("lmstudio");
+        let vlm_repo = root.join("Unsloth/DeepSeek-V4.1-Flash-1017-GGUF");
+        let shard1 = "UD-IQ3_XXS/model-00001-of-00002.gguf";
+        let shard2 = "UD-IQ3_XXS/model-00002-of-00002.gguf";
+        crate::test_gguf::write_model(&vlm_repo.join(shard1), "deepseek-s1");
+        crate::test_gguf::write_model(&vlm_repo.join(shard2), "deepseek-s2");
+        crate::test_gguf::write_projector(&vlm_repo.join("mmproj-BF16.gguf"), "bf16");
+        crate::test_gguf::write_projector(&vlm_repo.join("mmproj-F16.gguf"), "f16");
+
+        // Without declarations, two root projectors are ambiguous.
+        let undeclared = scan(ModelRootKind::LmStudio, &root, &cache);
+        assert_eq!(undeclared.candidates[0].projector_path(), None);
+
+        // With a declared projector (different repository casing), it disambiguates cleanly.
+        let mut local = LocalModelsConfiguration::default();
+        local.added.push(AddedModel {
+            repository: HuggingFaceRepositoryId::new("unsloth/DeepSeek-V4.1-Flash-1017-GGUF")
+                .unwrap(),
+            path: HuggingFaceArtifactSelector::new(shard1).unwrap(),
+            revision: "3".repeat(40),
+            projector: Some("mmproj-BF16.gguf".to_owned()),
+        });
+        let declared = DeclaredProjectors::new(&local, &[]);
+        let found = scan_root(
+            &ModelRoot {
+                kind: ModelRootKind::LmStudio,
+                path: root.clone(),
+                enabled: true,
+            },
+            &declared,
+            &cache,
+            &RecognizedArchitectures::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            found.candidates[0].projector_path(),
+            Some(PathBuf::from(
+                "Unsloth/DeepSeek-V4.1-Flash-1017-GGUF/mmproj-BF16.gguf"
+            ))
+        );
+    }
+
+    trait CandidateProjectorExt {
+        fn projector_path(&self) -> Option<PathBuf>;
+    }
+
+    impl CandidateProjectorExt for DiscoveryCandidate {
+        fn projector_path(&self) -> Option<PathBuf> {
+            let DiscoveryCandidate::Artifact(artifact) = self;
+            artifact
+                .location
+                .components()
+                .iter()
+                .find(|component| component.role == ComponentRole::Projector)
+                .map(|component| component.path.clone())
+        }
     }
 }
