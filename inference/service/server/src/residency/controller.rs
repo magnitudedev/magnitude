@@ -652,11 +652,14 @@ fn preview_failure<S: StoredRecords>(
         PreviewError::Unsupported(_) => ("unsupported_model", false),
         PreviewError::Device(_) => ("device_unavailable", true),
         PreviewError::MemoryObservationUnavailable { .. } => ("memory_observation_unavailable", true),
-        PreviewError::InsufficientMemory(memory) => {
-            return ModelOperationFailure::MemoryShortage(MemoryShortage::Blocked {
-                required_bytes: memory.required,
-                available_bytes: memory.available,
-            });
+        PreviewError::InsufficientMemory { store, memory } => {
+            return ModelOperationFailure::MemoryShortage {
+                store: store.clone(),
+                shortage: MemoryShortage::Blocked {
+                    required_bytes: memory.required,
+                    available_bytes: memory.available,
+                },
+            };
         }
         PreviewError::WeightBound(bound) => return ModelOperationFailure::WeightBound(*bound),
         PreviewError::PricesPending { .. } => {
@@ -679,11 +682,14 @@ fn load_failure<S: StoredRecords>(
 ) -> ModelOperationFailure {
     let retryable = error.retryable();
     let code = match &error {
-        LoadError::InsufficientMemory { memory, .. } => {
-            return ModelOperationFailure::MemoryShortage(MemoryShortage::Blocked {
-                required_bytes: memory.required,
-                available_bytes: memory.available,
-            });
+        LoadError::InsufficientMemory { store, memory, .. } => {
+            return ModelOperationFailure::MemoryShortage {
+                store: store.clone(),
+                shortage: MemoryShortage::Blocked {
+                    required_bytes: memory.required,
+                    available_bytes: memory.available,
+                },
+            };
         }
         LoadError::WeightBound(bound) => return ModelOperationFailure::WeightBound(*bound),
         LoadError::Artifact(_) => "invalid_model_package",
@@ -1541,12 +1547,15 @@ mod tests {
                 let busy = job_holding_vram.load(Ordering::Acquire);
                 async move {
                     if busy {
-                        Err(PreviewError::InsufficientMemory(
-                            magnitude_engine::error::InsufficientMemory {
+                        Err(PreviewError::InsufficientMemory {
+                            store: seismic::StoreIdentity::DeviceMemory(
+                                seismic::PhysicalIdentity::Uuid([7; 16]),
+                            ),
+                            memory: magnitude_engine::error::InsufficientMemory {
                                 required: 10 << 30,
                                 available: 2 << 30,
                             },
-                        ))
+                        })
                     } else {
                         Ok("clean-plan")
                     }

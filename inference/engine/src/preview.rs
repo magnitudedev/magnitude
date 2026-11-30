@@ -4,7 +4,7 @@
 //! device, reads no weight payload and allocates nothing; a load repeats
 //! device resolution and makes live claims.
 
-use crate::error::{classify_plan, classify_platform, PlanOutcome, PreviewError};
+use crate::error::{classify_plan_on, classify_platform, PlanOutcome, PreviewError};
 use crate::options::ExecutionManifest;
 use crate::planning::{plan_banked, plan_resident, ExecutionPlanningError};
 use magnitude_executor::{MemoryBudget, PlanForm};
@@ -54,12 +54,14 @@ impl ExecutionManifest {
         let backend = selected.info.backend();
         let classify = |error: ExecutionPlanningError| -> PreviewError {
             match error {
-                ExecutionPlanningError::Plan(error) => classify_plan(error, backend).into(),
+                ExecutionPlanningError::Plan(error) => {
+                    classify_plan_on(error, &selected.reading.topology, &selected.info).into()
+                }
                 error => PreviewError::from(PlanOutcome::Internal(error.to_string())),
             }
         };
         let budget = MemoryBudget::of_selected_live(&selected)
-            .map_err(|error| PreviewError::from(classify_plan(error, backend)))?;
+            .map_err(|error| PreviewError::from(classify_plan_on(error, &selected.reading.topology, &selected.info)))?;
         let resident = plan_resident(manifest, &selected).map_err(classify)?;
         let (planned, form) = plan_banked::<magnitude_executor::AssessmentMemoryCharge>(
             manifest,

@@ -782,12 +782,13 @@ mod tests {
         let outcome = crate::preview::now(run_priced(
             || {
                 if background_job_running.get() {
-                    std::future::ready(Err(PreviewError::InsufficientMemory(
-                        crate::error::InsufficientMemory {
+                    std::future::ready(Err(PreviewError::InsufficientMemory {
+                        store: seismic::StoreIdentity::HostRam,
+                        memory: crate::error::InsufficientMemory {
                             required: 10 << 30,
                             available: 2 << 30,
                         },
-                    )))
+                    }))
                 } else {
                     std::future::ready(Ok("plan-after-preempt"))
                 }
@@ -807,12 +808,13 @@ mod tests {
         let held_on_err = Cell::new(false);
         let outcome = crate::preview::now(run_priced(
             || {
-                std::future::ready(Err::<&str, _>(PreviewError::InsufficientMemory(
-                    crate::error::InsufficientMemory {
+                std::future::ready(Err::<&str, _>(PreviewError::InsufficientMemory {
+                    store: seismic::StoreIdentity::HostRam,
+                    memory: crate::error::InsufficientMemory {
                         required: 10 << 30,
                         available: 2 << 30,
                     },
-                )))
+                }))
             },
             || std::future::ready(Ok::<(), &'static str>(())),
             || {
@@ -826,7 +828,7 @@ mod tests {
         assert!(!held_on_err.get(), "device must be released on preview failure");
         assert!(matches!(
             outcome,
-            Err(PricedError::Preview(PreviewError::InsufficientMemory(_)))
+            Err(PricedError::Preview(PreviewError::InsufficientMemory { .. }))
         ));
 
         // Termination by construction (worker pending, preview not pending):

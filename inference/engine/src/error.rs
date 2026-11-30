@@ -272,8 +272,11 @@ pub enum PreviewError {
     Device(DeviceSelectionError),
     /// A required memory observation failed (Blind). Retryable.
     MemoryObservationUnavailable { reason: String },
-    /// The live memory budget cannot hold even the minimum required plan.
-    InsufficientMemory(InsufficientMemory),
+    /// The live memory budget cannot hold even the minimum required plan in `store`.
+    InsufficientMemory {
+        store: StoreIdentity,
+        memory: InsufficientMemory,
+    },
     /// The weight bound is below the load's least weights. Never retryable.
     WeightBound(WeightBoundBelowWeights),
     /// The plan prices its holdings on this machine's standing figures, which the measurement
@@ -290,7 +293,9 @@ impl fmt::Display for PreviewError {
         match self {
             Self::Unsupported(error) => error.fmt(formatter),
             Self::Device(error) => error.fmt(formatter),
-            Self::InsufficientMemory(memory) => write!(formatter, "insufficient memory: {memory}"),
+            Self::InsufficientMemory { store, memory } => {
+                write!(formatter, "insufficient memory in {store}: {memory}")
+            }
             Self::WeightBound(error) => error.fmt(formatter),
             Self::MemoryObservationUnavailable { reason } => {
                 write!(formatter, "memory observation unavailable: {reason}")
@@ -309,9 +314,9 @@ impl From<PreviewError> for LoadError {
             PreviewError::MemoryObservationUnavailable { reason } => {
                 Self::MemoryObservationUnavailable { reason }
             }
-            PreviewError::InsufficientMemory(memory) => Self::InsufficientMemory {
+            PreviewError::InsufficientMemory { store, memory } => Self::InsufficientMemory {
                 purpose: "execution planning".into(),
-                store: StoreIdentity::HostRam,
+                store,
                 memory,
             },
             PreviewError::WeightBound(bound) => Self::WeightBound(bound),
@@ -579,11 +584,50 @@ impl From<&magnitude_scheduler::publication::RequestError> for UnloadCause {
     }
 }
 
+/// The persistent store identity where `executor` places its device-only
+/// allocations (`StoreIdentity::DeviceMemory` on discrete GPUs,
+/// `StoreIdentity::HostRam` on unified/CPU executors).
+pub(crate) fn device_allocation_store(
+    topology: &seismic::DeviceTopology,
+    executor: &seismic::Executor,
+) -> StoreIdentity {
+    executor
+        .paths(seismic::Contract::DeviceOnly)
+        .first()
+        .and_then(|id| topology.access_path(*id))
+        .and_then(|path| topology.store_identity(path.store()))
+        .unwrap_or(StoreIdentity::HostRam)
+}
+
+/// Planner rejections of a recognized, validated definition on a known
+/// `(topology, executor)`: preserves the exact limiting store identity
+/// (`StoreIdentity::HostRam` for host staging / unified memory, or
+/// `StoreIdentity::DeviceMemory` for discrete GPU VRAM).
+pub(crate) fn classify_plan_on(
+    error: PlanError,
+    topology: &seismic::DeviceTopology,
+    executor: &seismic::Executor,
+) -> PlanOutcome {
+    classify_plan_for(
+        error,
+        executor.backend(),
+        device_allocation_store(topology, executor),
+    )
+}
+
 /// Planner rejections of a recognized, validated definition are properties
 /// of the material on this execution path: a form, operator, scale or
 /// layout the backend's planner does not execute. The others are arithmetic
 /// or resource failures of the engine itself.
 pub(crate) fn classify_plan(error: PlanError, backend: seismic::BackendName) -> PlanOutcome {
+    classify_plan_for(error, backend, StoreIdentity::HostRam)
+}
+
+pub(crate) fn classify_plan_for(
+    error: PlanError,
+    backend: seismic::BackendName,
+    device_store: StoreIdentity,
+) -> PlanOutcome {
     let unsupported = |detail: &dyn fmt::Display| {
         PlanOutcome::Unsupported(UnsupportedModel::reason(
             UnsupportedReason::Backend {
@@ -614,10 +658,18 @@ pub(crate) fn classify_plan(error: PlanError, backend: seismic::BackendName) -> 
                     | magnitude_executor::ResourceKind::HostStaging
             ) =>
         {
-            PlanOutcome::InsufficientMemory(InsufficientMemory {
-                required: capacity.required,
-                available: capacity.available,
-            })
+            let store = match capacity.resource {
+                magnitude_executor::ResourceKind::HostStaging => StoreIdentity::HostRam,
+                magnitude_executor::ResourceKind::DeviceMemory => device_store,
+                _ => unreachable!("matched DeviceMemory or HostStaging"),
+            };
+            PlanOutcome::InsufficientMemory {
+                store,
+                memory: InsufficientMemory {
+                    required: capacity.required,
+                    available: capacity.available,
+                },
+            }
         }
         error @ (PlanError::Arithmetic(_)
         | PlanError::ResourcePlanning(_)
@@ -670,8 +722,11 @@ fn kernel_domain(backend: &str, entry: &str, statics: Vec<(String, u64)>) -> Uns
 
 pub(crate) enum PlanOutcome {
     Unsupported(UnsupportedModel),
-    /// The live memory budget cannot hold the planned form.
-    InsufficientMemory(InsufficientMemory),
+    /// The live memory budget cannot hold the planned form in `store`.
+    InsufficientMemory {
+        store: StoreIdentity,
+        memory: InsufficientMemory,
+    },
     /// The caller's weight bound is below the load's least weights: no
     /// property of the model or the backend.
     WeightBound(WeightBoundBelowWeights),
@@ -739,7 +794,9 @@ impl From<PlanOutcome> for PreviewError {
     fn from(outcome: PlanOutcome) -> Self {
         match outcome {
             PlanOutcome::Unsupported(error) => Self::Unsupported(error),
-            PlanOutcome::InsufficientMemory(memory) => Self::InsufficientMemory(memory),
+            PlanOutcome::InsufficientMemory { store, memory } => {
+                Self::InsufficientMemory { store, memory }
+            }
             PlanOutcome::WeightBound(error) => Self::WeightBound(error),
             PlanOutcome::PricesPending(pending) => Self::PricesPending {
                 reason: pending.to_string(),
@@ -754,9 +811,9 @@ impl From<PlanOutcome> for LoadError {
     fn from(outcome: PlanOutcome) -> Self {
         match outcome {
             PlanOutcome::Unsupported(error) => Self::Unsupported(error),
-            PlanOutcome::InsufficientMemory(memory) => Self::InsufficientMemory {
+            PlanOutcome::InsufficientMemory { store, memory } => Self::InsufficientMemory {
                 purpose: "execution planning".into(),
-                store: StoreIdentity::HostRam,
+                store,
                 memory,
             },
             PlanOutcome::WeightBound(error) => Self::WeightBound(error),
@@ -790,12 +847,31 @@ mod tests {
     }
 
     /// A `PlanError::Resource` on device or host memory surfaces as typed
-    /// `InsufficientMemory` in both preview and load, never `Internal` or `Unsupported`.
+    /// `InsufficientMemory` in both preview and load, preserving which store
+    /// ran short (`HostRam` vs discrete `DeviceMemory`), never hardcoding
+    /// `HostRam` or collapsing to `Internal` / `Unsupported`.
     #[test]
     fn memory_capacity_plan_error_classifies_as_insufficient_memory() {
-        for (resource, backend) in [
-            (magnitude_executor::ResourceKind::DeviceMemory, seismic::BackendName::Metal),
-            (magnitude_executor::ResourceKind::HostStaging, seismic::BackendName::Cuda),
+        let discrete_vram = StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([7; 16]));
+        for (resource, backend, device_store, expected_store) in [
+            (
+                magnitude_executor::ResourceKind::DeviceMemory,
+                seismic::BackendName::Metal,
+                StoreIdentity::HostRam,
+                StoreIdentity::HostRam,
+            ),
+            (
+                magnitude_executor::ResourceKind::DeviceMemory,
+                seismic::BackendName::Cuda,
+                discrete_vram.clone(),
+                discrete_vram.clone(),
+            ),
+            (
+                magnitude_executor::ResourceKind::HostStaging,
+                seismic::BackendName::Cuda,
+                discrete_vram,
+                StoreIdentity::HostRam,
+            ),
         ] {
             let cap = PlanError::Resource(magnitude_executor::CapacityError::new(
                 resource,
@@ -803,14 +879,32 @@ mod tests {
                 4_000,
             ));
             let expected = InsufficientMemory { required: 10_000, available: 4_000 };
+            let preview = PreviewError::from(classify_plan_for(cap.clone(), backend, device_store.clone()));
             assert_eq!(
-                PreviewError::from(classify_plan(cap.clone(), backend)),
-                PreviewError::InsufficientMemory(expected)
+                preview,
+                PreviewError::InsufficientMemory {
+                    store: expected_store.clone(),
+                    memory: expected,
+                }
             );
-            assert!(matches!(
-                LoadError::from(classify_plan(cap, backend)),
-                LoadError::InsufficientMemory { memory, .. } if memory == expected
-            ));
+            let load_from_preview = LoadError::from(preview);
+            assert_eq!(
+                load_from_preview,
+                LoadError::InsufficientMemory {
+                    purpose: "execution planning".into(),
+                    store: expected_store.clone(),
+                    memory: expected,
+                }
+            );
+            let load = LoadError::from(classify_plan_for(cap, backend, device_store));
+            assert_eq!(
+                load,
+                LoadError::InsufficientMemory {
+                    purpose: "execution planning".into(),
+                    store: expected_store,
+                    memory: expected,
+                }
+            );
         }
     }
 

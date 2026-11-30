@@ -3,7 +3,7 @@
 //! worker that runs this.
 
 use crate::error::{
-    ArtifactError, InsufficientMemory, LoadError, classify_catalog, classify_plan,
+    ArtifactError, InsufficientMemory, LoadError, classify_catalog, classify_plan_on,
     classify_platform,
 };
 use crate::options::{ExecutionManifest, ResolvedMethod};
@@ -23,7 +23,9 @@ use magnitude_executor::{
     platform::{self, DeviceRequest, OpenedPlatform, PlatformConfig, PlatformError},
 };
 use magnitude_family_contracts::{HeadHistory, InputLayout, PreparedModelInput, TokenPlan};
-use seismic::{BackendName, Devices, ExecutorSelector};
+#[cfg(test)]
+use seismic::BackendName;
+use seismic::{Devices, ExecutorSelector};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -98,7 +100,6 @@ pub(crate) struct PreparedPrograms {
     /// Each streamed layer's request of its CPU site's verdict
     /// (`ExecutionPlanDraft::site_requests`).
     site_requests: Vec<Option<magnitude_executor::assessment::SiteRequest>>,
-    pub backend: BackendName,
     /// The load's state plan, planned once with its draft (`plan_load`).
     pub state: StateResourcePlan,
     /// The pass the load's in-process figure was priced at
@@ -123,7 +124,6 @@ struct PlannedModel {
     /// `draft` before the weight cap: every expert resident.
     resident: ExecutionPlanDraft,
     opened: OpenedPlatform,
-    backend: BackendName,
     state: StateResourcePlan,
     held_pass: magnitude_executor::PassLaunches,
     kernel_cache: Option<Arc<KernelCache>>,
@@ -208,10 +208,11 @@ struct LoadPlans {
 /// ([`magnitude_executor::PlanningRoom`], `DeviceReading::room_after`), so a
 /// plan that fits is granted at the reading.
 fn plan_load(manifest: &ExecutionManifest, selected: &platform::SelectedDevice, device: &ReadDevice) -> Result<LoadPlans, LoadError> {
-    let backend = selected.info.backend();
     let planned = |error: crate::planning::ExecutionPlanningError| -> LoadError {
         match error {
-            crate::planning::ExecutionPlanningError::Plan(error) => classify_plan(error, backend).into(),
+            crate::planning::ExecutionPlanningError::Plan(error) => {
+                classify_plan_on(error, &selected.reading.topology, &selected.info).into()
+            }
             error => internal(error.to_string()),
         }
     };
@@ -286,7 +287,6 @@ fn plan_on_device(
     // exact selector from the host is re-resolved here; a missing or
     // ambiguous match is refused, never substituted.
     let selected = crate::planning::select_load_device(&catalog, manifest).map_err(platform_error)?;
-    let backend = selected.info.backend();
     report_load_phase("device selection", &mut phase_started);
     let kernel_cache = open_kernel_cache(manifest)?;
     let read = read_device(catalog, manifest, &selected)?;
@@ -329,7 +329,6 @@ fn plan_on_device(
         draft,
         resident,
         opened,
-        backend,
         state,
         held_pass,
         kernel_cache,
@@ -528,7 +527,6 @@ fn prepare(
         draft,
         resident,
         opened,
-        backend,
         state,
         held_pass,
         kernel_cache,
@@ -585,14 +583,15 @@ fn prepare(
         AttestedPrograms::DEVICE_BYTES,
     )
     .credit_own_host_footprint(own_untracked);
+    let (draft_topology, draft_executor) = (draft.device().topology().clone(), draft.device().executor().clone());
     let draft = draft
         .finalize_readout(&manifest.definition, programs.readout_choices(), &budget)
         .and_then(|draft| draft.finalize_sites(|bank| programs.sited_layers(bank)))
-        .map_err(|error| LoadError::from(classify_plan(error, backend)))?;
+        .map_err(|error| LoadError::from(classify_plan_on(error, &draft_topology, &draft_executor)))?;
     if draft.load().readout_choices() != programs.readout_choices() {
         programs
             .discard_readout_choices()
-            .map_err(|error| LoadError::from(classify_plan(error, backend)))?;
+            .map_err(|error| LoadError::from(classify_plan_on(error, &draft_topology, &draft_executor)))?;
     }
     let site_requests = draft.site_requests(&numerical_profile).map_err(internal)?;
     let tuned = programs.tuned();
@@ -618,7 +617,6 @@ fn prepare(
         opened,
         programs,
         site_requests,
-        backend,
         state,
         held_pass,
         workers,
@@ -688,7 +686,6 @@ fn seal_graphs(
         opened,
         mut programs,
         site_requests,
-        backend,
         state,
         held_pass,
         workers,
@@ -752,7 +749,7 @@ fn seal_graphs(
     let planned = draft.clone();
     let execution_plan = draft
         .admit(resources)
-        .map_err(|error| LoadError::from(classify_plan(error, backend)))?;
+        .map_err(|error| LoadError::from(classify_plan_on(error, planned.device().topology(), planned.device().executor())))?;
     // The load's preparation off the calling thread is over: its threads
     // are taken back from the device and joined.
     opened.device().staff(None);

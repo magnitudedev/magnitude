@@ -18,7 +18,7 @@
 //! read, nothing is decoded and nothing is measured.
 
 use crate::error::{
-    classify_catalog, classify_graph, classify_plan, PlanOutcome, UnsupportedModel,
+    classify_catalog, classify_graph, classify_plan, classify_plan_on, PlanOutcome, UnsupportedModel,
     UnsupportedReason, WeightTypeCount,
 };
 use crate::fingerprint::ModelFingerprint;
@@ -1680,10 +1680,9 @@ fn target_alone(
     drafted_primary: &ExecutionPlanDraft,
     undrafted: UndraftedBounds,
 ) -> Result<(ExecutionPlanDraft, StructuralCharge), Refusal> {
-    let backend = selected.info.backend();
     let draft = drafted_primary
         .without_drafter(plain_definition)
-        .map_err(|error| Refusal::of(classify_plan(error, backend)))?;
+        .map_err(|error| Refusal::of(classify_plan_on(error, &selected.reading.topology, &selected.info)))?;
     let structure = StructuralCharge::undrafted(plain_definition, &draft, undrafted).map_err(|error| match error {
         AssessmentError::Graph(error) => Refusal::of(classify_graph(error)),
         error => Refusal::Failed(ModelAssessmentError::Assessment(error)),
@@ -1752,7 +1751,9 @@ fn inventory(
 ) -> Result<Result<Vec<seismic::KernelRequest>, UnsupportedModel>, ModelAssessmentError> {
     let refused = |outcome: PlanOutcome| match outcome {
         PlanOutcome::Unsupported(unsupported) => Ok(Err(unsupported)),
-        PlanOutcome::InsufficientMemory(memory) => Err(ModelAssessmentError::Planning(memory.to_string())),
+        PlanOutcome::InsufficientMemory { store, memory } => {
+            Err(ModelAssessmentError::Planning(format!("{store}: {memory}")))
+        }
         PlanOutcome::WeightBound(error) => Err(ModelAssessmentError::WeightBound(error)),
         PlanOutcome::PricesPending(_) => unreachable!("assessment plans without banking"),
         PlanOutcome::Internal(reason) => Err(ModelAssessmentError::Planning(reason)),
@@ -1788,7 +1789,9 @@ impl Refusal {
     fn of(outcome: PlanOutcome) -> Self {
         match outcome {
             PlanOutcome::Unsupported(unsupported) => Self::Unsupported(unsupported),
-            PlanOutcome::InsufficientMemory(memory) => Self::Failed(ModelAssessmentError::Planning(memory.to_string())),
+            PlanOutcome::InsufficientMemory { store, memory } => {
+                Self::Failed(ModelAssessmentError::Planning(format!("{store}: {memory}")))
+            }
             PlanOutcome::WeightBound(error) => Self::Failed(ModelAssessmentError::WeightBound(error)),
             PlanOutcome::PricesPending(_) => unreachable!("assessment plans without banking"),
             PlanOutcome::Internal(reason) => Self::Failed(ModelAssessmentError::Planning(reason)),
@@ -1807,9 +1810,8 @@ fn prepare_forms<T: Sync, U: Send>(
     structure: impl Fn(&ModelDefinition, &ExecutionPlanDraft) -> Result<(StructuralCharge, T), AssessmentError>,
     after_primary: impl FnOnce(&HeldForm<T>) -> U + Send,
 ) -> Result<(FloorForms<T>, U), Refusal> {
-    let backend = selected.info.backend();
     let resident = stage_timer::time_stage(|t, ns| t.plan_resident_ns += ns, || plan_resident(manifest, selected))
-        .map_err(|error| planning_refusal(error, backend))?;
+        .map_err(|error| planning_refusal(error, selected))?;
     resident
         .floor_forms_with_primary(
             &manifest.definition,
@@ -1818,7 +1820,7 @@ fn prepare_forms<T: Sync, U: Send>(
             after_primary,
         )
         .map_err(|error| match error {
-            FormError::Plan(error) => Refusal::of(classify_plan(error, backend)),
+            FormError::Plan(error) => Refusal::of(classify_plan_on(error, &selected.reading.topology, &selected.info)),
             FormError::Assessment(AssessmentError::Graph(error)) => Refusal::of(classify_graph(error)),
             FormError::Assessment(error) => Refusal::Failed(ModelAssessmentError::Assessment(error)),
         })
@@ -1839,9 +1841,11 @@ impl From<magnitude_executor::PlanError> for FormError {
 
 /// A planning failure as a refusal: the planner's refusal classified as a
 /// load's, any other the engine's.
-fn planning_refusal(error: ExecutionPlanningError, backend: seismic::BackendName) -> Refusal {
+fn planning_refusal(error: ExecutionPlanningError, selected: &SelectedDevice) -> Refusal {
     match error {
-        ExecutionPlanningError::Plan(error) => Refusal::of(classify_plan(error, backend)),
+        ExecutionPlanningError::Plan(error) => {
+            Refusal::of(classify_plan_on(error, &selected.reading.topology, &selected.info))
+        }
         error => Refusal::Failed(ModelAssessmentError::Planning(error.to_string())),
     }
 }

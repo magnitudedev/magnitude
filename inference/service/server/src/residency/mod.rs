@@ -483,7 +483,10 @@ pub enum ModelOperationFailure {
         message: String,
         retryable: bool,
     },
-    MemoryShortage(MemoryShortage),
+    MemoryShortage {
+        store: seismic::StoreIdentity,
+        shortage: MemoryShortage,
+    },
     /// The weight bound is below the load's least weights: the caller's bound, which no wait
     /// clears, so never retryable. Reported to clients as an operation failure of its own code
     /// with both numbers in its message: the bound is the service's evaluation's
@@ -491,13 +494,18 @@ pub enum ModelOperationFailure {
     WeightBound(magnitude_engine::error::WeightBoundBelowWeights),
 }
 
-fn memory_shortage_message(shortage: &MemoryShortage) -> String {
+fn memory_shortage_message(store: &seismic::StoreIdentity, shortage: &MemoryShortage) -> String {
+    let domain = match store {
+        seismic::StoreIdentity::HostRam => "host RAM",
+        seismic::StoreIdentity::DeviceMemory(_) => "GPU memory (VRAM)",
+        seismic::StoreIdentity::Volume(_) => "storage",
+    };
     match shortage {
         MemoryShortage::Blocked {
             required_bytes,
             available_bytes,
         } => format!(
-            "not enough memory right now: the model requires {required_bytes} bytes and {available_bytes} bytes are available"
+            "not enough {domain} right now: the model requires {required_bytes} bytes and {available_bytes} bytes are available"
         ),
     }
 }
@@ -514,7 +522,7 @@ impl ModelOperationFailure {
     pub fn code(&self) -> &str {
         match self {
             Self::Operation { code, .. } => code,
-            Self::MemoryShortage(_) => MEMORY_SHORTAGE_FAILURE_CODE,
+            Self::MemoryShortage { .. } => MEMORY_SHORTAGE_FAILURE_CODE,
             Self::WeightBound(_) => magnitude_serving::error::WEIGHT_BOUND_BELOW_WEIGHTS,
         }
     }
@@ -522,7 +530,7 @@ impl ModelOperationFailure {
     pub fn message(&self) -> String {
         match self {
             Self::Operation { message, .. } => message.clone(),
-            Self::MemoryShortage(shortage) => memory_shortage_message(shortage),
+            Self::MemoryShortage { store, shortage } => memory_shortage_message(store, shortage),
             Self::WeightBound(bound) => bound.to_string(),
         }
     }
@@ -530,7 +538,7 @@ impl ModelOperationFailure {
     pub fn retryable(&self) -> bool {
         match self {
             Self::Operation { retryable, .. } => *retryable,
-            Self::MemoryShortage(_) => true,
+            Self::MemoryShortage { .. } => true,
             Self::WeightBound(_) => false,
         }
     }
@@ -546,9 +554,9 @@ impl ModelOperationFailure {
                 message,
                 retryable,
             },
-            Self::MemoryShortage(shortage) => ModelInstanceFailure::MemoryShortage {
+            Self::MemoryShortage { store, shortage } => ModelInstanceFailure::MemoryShortage {
                 code: MEMORY_SHORTAGE_FAILURE_CODE.to_owned(),
-                message: memory_shortage_message(&shortage),
+                message: memory_shortage_message(&store, &shortage),
                 retryable: true,
                 shortage,
             },
@@ -1847,21 +1855,36 @@ mod tests {
     }
 
     #[test]
-    fn a_memory_shortage_keeps_its_kind_and_is_retryable() {
-        for shortage in [MemoryShortage::Blocked {
+    fn a_memory_shortage_keeps_its_kind_store_and_is_retryable() {
+        let shortage = MemoryShortage::Blocked {
             required_bytes: 10,
             available_bytes: 8,
-        }] {
-            let failure = ModelOperationFailure::MemoryShortage(shortage.clone());
+        };
+        for (store, expected_domain) in [
+            (seismic::StoreIdentity::HostRam, "host RAM"),
+            (
+                seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([9; 16])),
+                "GPU memory (VRAM)",
+            ),
+        ] {
+            let failure = ModelOperationFailure::MemoryShortage {
+                store: store.clone(),
+                shortage: shortage.clone(),
+            };
             assert_eq!(failure.code(), MEMORY_SHORTAGE_FAILURE_CODE);
             assert!(failure.retryable());
+            assert!(
+                failure.message().contains(expected_domain),
+                "expected {expected_domain:?} in {:?}",
+                failure.message()
+            );
             assert_eq!(
                 failure.into_instance_failure(),
                 ModelInstanceFailure::MemoryShortage {
                     code: MEMORY_SHORTAGE_FAILURE_CODE.to_owned(),
-                    message: memory_shortage_message(&shortage),
+                    message: memory_shortage_message(&store, &shortage),
                     retryable: true,
-                    shortage,
+                    shortage: shortage.clone(),
                 }
             );
         }
