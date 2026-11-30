@@ -165,8 +165,7 @@ describe("Generation", () => {
         expect(Option.getOrThrow(duration)).toBeGreaterThanOrEqual(0)
       }
       expect(DateTime.toEpochMillis(Option.getOrThrow(message.end).time)).toBe(times.at(-1))
-      expect(inference.usage).toEqual([expect.objectContaining({ complete: true, completedAt: times.at(-1), firstTokenMs: expect.any(Number) })])
-      expect(inference.usage[0]!.firstTokenMs).toBeGreaterThanOrEqual(0)
+      expect(inference.usage).toEqual([expect.objectContaining({ complete: true, completedAt: times.at(-1), firstTokenMs: 15 })])
     })))
   })
 })

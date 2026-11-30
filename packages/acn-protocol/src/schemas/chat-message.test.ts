@@ -47,10 +47,10 @@ const part = (tag: "text" | "reasoning", text: string, started: number, endedAt:
 describe("Response metrics", () => {
   it("derives every measurement from the transcript's times, timings and usage", () => {
     expect(responseMetrics(response())).toEqual({
-      ttftMs: Option.some(250),
+      ttftMs: Option.some(240),
       firstAnswerMs: Option.some(700),
       thoughtForMs: Option.some(500),
-      totalMs: Option.some(1_100),
+      totalMs: Option.some(740),
       generationMs: Option.some(500),
       tokensPerSecond: Option.some(38),
       // The 20 prompt tokens not found in the cache, over 50 ms.
@@ -59,6 +59,12 @@ describe("Response metrics", () => {
       cachedTokens: Option.some(40),
       outputTokens: Option.some(20),
     })
+  })
+
+  it("falls back to transcript timestamps for ttftMs and totalMs when engine timings are absent", () => {
+    const metrics = responseMetrics(ended({ type: "stopped", by: "user" }))
+    expect(metrics.ttftMs).toEqual(Option.some(250))
+    expect(metrics.totalMs).toEqual(Option.some(1_100))
   })
 
   it("gives no speed for a response of one token, which decoded nothing after the prompt", () => {
@@ -94,7 +100,7 @@ describe("Response metrics", () => {
     const metrics = responseMetrics(response({
       content: [{ type: "text", text: "Hi", time: { started: 1_300, ended: 1_400 } }],
     }))
-    expect(metrics.ttftMs).toEqual(Option.some(300))
+    expect(metrics.ttftMs).toEqual(Option.some(240))
     expect(metrics.firstAnswerMs).toEqual(Option.some(300))
     expect(metrics.thoughtForMs).toEqual(Option.none())
   })

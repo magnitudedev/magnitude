@@ -221,6 +221,8 @@ export const responseStatusText = (
 
 /** What the engine measured of a response, from its usage and timings; absent when not reported. */
 export interface EngineMetrics {
+  /** The engine's measured time from inference start to first output token. */
+  readonly ttftMs: Option.Option<number>
   /** The engine's measured decoding time, when it measured any. */
   readonly generationMs: Option.Option<number>
   readonly tokensPerSecond: Option.Option<number>
@@ -232,13 +234,13 @@ export interface EngineMetrics {
 
 /** A response's measurements, each derived from its transcript (spec section 4); absent when not observed. */
 export interface ResponseMetrics extends EngineMetrics {
-  /** From the response's start to its first delta of any part. */
+  /** From inference start to first output token (engine-reported when available, otherwise response start to first delta). */
   readonly ttftMs: Option.Option<number>
   /** From the response's start to its first answer delta. */
   readonly firstAnswerMs: Option.Option<number>
   /** The reasoning parts' durations, summed. */
   readonly thoughtForMs: Option.Option<number>
-  /** From the response's start to its end. */
+  /** Total inference duration when engine timings are available, otherwise response start to end. */
   readonly totalMs: Option.Option<number>
 }
 
@@ -274,6 +276,7 @@ export const tokensPerSecond = ({ usage, timings }: EngineReport) =>
 export const engineMetrics = (report: EngineReport): EngineMetrics => {
   const { usage, timings } = report
   return {
+    ttftMs: Option.filter(Option.map(timings, (t) => t.timeToFirstTokenMs), (ms) => ms >= 0),
     generationMs: Option.filter(Option.map(timings, (t) => t.predictedMs), (ms) => ms > 0),
     tokensPerSecond: tokensPerSecond(report),
     // The prompt's tokens processed, those found in the cache aside.
@@ -290,8 +293,16 @@ const unreported: EngineReport = { usage: Option.none(), timings: Option.none() 
 export const responseMetrics = ({ content, started, end }: ChatAssistantMessage): ResponseMetrics => {
   const sinceStart = (at: DateTime.Utc) => between(started, at)
   const reasoning = content.filter((part) => part._tag === "reasoning")
+  const report = Option.getOrElse(end, () => unreported)
+  const engine = engineMetrics(report)
+  const engineTotalMs = Option.flatMap(report.timings, (t) =>
+    t.timeToFirstTokenMs >= 0 && t.predictedMs >= 0
+      ? Option.some(t.timeToFirstTokenMs + t.predictedMs)
+      : Option.none()
+  )
   return {
-    ttftMs: Option.map(Option.fromNullable(content[0]), (part) => sinceStart(part.time.started)),
+    ...engine,
+    ttftMs: Option.orElse(engine.ttftMs, () => Option.map(Option.fromNullable(content[0]), (part) => sinceStart(part.time.started))),
     firstAnswerMs: Option.map(
       Option.fromNullable(content.find((part) => part._tag === "text")),
       (part) => sinceStart(part.time.started)
@@ -299,7 +310,6 @@ export const responseMetrics = ({ content, started, end }: ChatAssistantMessage)
     thoughtForMs: reasoning.length
       ? Option.some(reasoning.reduce((sum, part) => sum + between(part.time.started, part.time.ended), 0))
       : Option.none(),
-    totalMs: Option.map(end, (ended) => sinceStart(ended.time)),
-    ...engineMetrics(Option.getOrElse(end, () => unreported)),
+    totalMs: Option.orElse(engineTotalMs, () => Option.map(end, (ended) => sinceStart(ended.time))),
   }
 }

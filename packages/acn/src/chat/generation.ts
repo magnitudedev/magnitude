@@ -309,7 +309,7 @@ export const Generation = ChatEngine.Worker.define({
             cached: Option.getOrNull(metrics.cachedTokens),
             output: Option.getOrNull(metrics.outputTokens),
             generationMs: Option.getOrNull(metrics.generationMs),
-            firstTokenMs: Option.getOrNull(Option.map(observed.firstOutput, (first) => elapsed(begun.mono, first))),
+            firstTokenMs: Option.getOrNull(Option.orElse(metrics.ttftMs, () => Option.map(observed.firstOutput, (first) => elapsed(begun.mono, first)))),
             complete: Option.exists(ending, (decided) => ["completed", "length"].includes(outcomeStatus(decided))),
           })
         : Effect.void
