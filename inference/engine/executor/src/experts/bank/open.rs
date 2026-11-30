@@ -225,9 +225,7 @@ impl ExpertBank {
         // the fill, `ExpertBank::back_host`), claimed lowest first, so each
         // group holds records 0 onward. The pool charges their granules,
         // so the claims are one change.
-        let decode_stage_active = crate::experts::decode_dma_enabled(charges.device().backend())
-            && plan.placer() == Placer::Tier
-            && !plan.whole();
+        let decode_stage_active = plan.decode_dma(charges.device().backend());
         changes.change(|_| {
             (0..plan.groups().len()).try_for_each(|group| {
                 let claimed = |tier: BankTier| move |error: seismic::TensorError| WeightImportError::allocating(plan.host().contract(tier), &error);
@@ -388,6 +386,7 @@ impl ExpertBank {
             .has_decode_dma()
             .then(|| super::DecodeReactor::start(&charges.device(), transport.clone()))
             .transpose()?;
+        debug_assert_eq!(decode_reactor.is_some(), plan.decode_dma(charges.device().backend()));
         let bank = Self {
             layout,
             floor,

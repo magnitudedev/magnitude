@@ -2902,3 +2902,65 @@ fn strix_halo_windows_unified_bank_places_in_device_local_heap_first() {
         kinds,
     );
 }
+
+/// `ExpertBankPlan::decode_dma` must follow immutable load-time `resident`
+/// authority (`!self.resident`), never mutable `!self.whole()`: when post-upload
+/// `claim_bank_growth` (`with_load_slots`) grows a streamed CUDA bank to
+/// `max_slots`, `decode_dma(Cuda)` stays `true` so `ExpertBank::open` still
+/// starts `DecodeReactor` matching graphs already sealed before import.
+#[test]
+fn decode_dma_tracks_resident_flag_across_load_growth() {
+    use crate::planning::fixtures::{LIMITS, qwen4exp_fixture_definition_of, streamed_experts_manifest};
+
+    let definition = qwen4exp_fixture_definition_of(2, 32);
+    let manifest = streamed_experts_manifest(&definition);
+    let backend = seismic::BackendName::Cuda;
+    let resident = ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        crate::ComponentSelection { head: false, vision: false },
+        crate::resident_layout(crate::ExecutionPath::Native, backend),
+        crate::PlannedMethod::Plain,
+        LIMITS,
+    )
+    .unwrap();
+    let substrate = BankSubstrate {
+        backend,
+        allocations: seismic::NativeAllocations::EXACT,
+        host: HostTier::Linked,
+        has_side_queue: true,
+    };
+
+    // Whole resident bank (`with_whole_expert_bank`) sets `resident == true` and
+    // keeps `decode_dma` disabled on all backends.
+    let whole = resident
+        .with_whole_expert_bank(&definition, None, 1, FlightDepth::PIPELINED, substrate)
+        .unwrap();
+    let whole_bank = whole.expert_bank().unwrap();
+    assert!(whole_bank.resident);
+    assert!(whole_bank.whole());
+    assert!(!whole_bank.decode_dma(backend));
+
+    // A streamed bank planned below max_slots has `resident == false`.
+    let floor = whole_bank.floor();
+    let max_slots = whole_bank.max_slots();
+    assert!(floor < max_slots);
+    let streamed = whole.with_bank_slots(floor, max_slots).unwrap();
+    let floor_bank = streamed.expert_bank().unwrap();
+    assert!(!floor_bank.resident);
+    assert!(!floor_bank.whole());
+    assert!(floor_bank.decode_dma(backend));
+    assert!(!floor_bank.decode_dma(seismic::BackendName::Cpu));
+
+    // Post-upload `claim_bank_growth` (`with_load_slots`) grows `slots` to
+    // `max_slots` while preserving `resident == false`: `decode_dma(Cuda)`
+    // must remain `true` so `DecodeReactor` starts and matches sealed graphs.
+    let grown = streamed.with_load_slots(max_slots, 0).unwrap();
+    let grown_bank = grown.expert_bank().unwrap();
+    assert!(grown_bank.whole(), "grown bank holds every expert in VRAM");
+    assert!(!grown_bank.resident, "with_load_slots preserves streamed import authority");
+    assert!(
+        grown_bank.decode_dma(backend),
+        "decode_dma(Cuda) must stay true after with_load_slots grows to max_slots"
+    );
+}
