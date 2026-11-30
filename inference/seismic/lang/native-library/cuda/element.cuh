@@ -104,6 +104,20 @@ template <class E> __device__ __forceinline__ void put2(u8 *base, u64 index, flo
     }
 }
 
+// Maximum of (bitcast_u32(f32(v)) & 0x7fffffff) across two packed 16-bit elements.
+template <class E> __device__ __forceinline__ u32 abs_f32_pair_max_bits(u32 packed2) {
+    if constexpr (Same<E, Bf16>::value) {
+        const u32 b0 = (packed2 & 0x7fffu) << 16u;
+        const u32 b1 = ((packed2 >> 16u) & 0x7fffu) << 16u;
+        return b0 > b1 ? b0 : b1;
+    } else {
+        const float2 p = E::unpack2(packed2);
+        const u32 b0 = __float_as_uint(p.x) & 0x7fffffffu;
+        const u32 b1 = __float_as_uint(p.y) & 0x7fffffffu;
+        return b0 > b1 ? b0 : b1;
+    }
+}
+
 // How the dense surface reads its elements; kernels name what is outside it.
 namespace detail {
 // The elements of E in 32 bits (one f32 or two 16-bit elements) into `out`.
