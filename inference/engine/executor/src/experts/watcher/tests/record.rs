@@ -142,7 +142,7 @@ fn short_prompt_via_decode_route_does_not_advance_clock_or_mutate_live() {
 /// still counts its compute.
 #[test]
 fn a_groups_acknowledgement_goes_with_its_group() {
-    use super::steps::{CompletedRoute, CompletedStep};
+    use super::steps::{CompletedRoute, CompletedStep, StepTiming};
     use super::telemetry::GroupLayer;
     use crate::experts::directory::Point;
     let harness = prompted("acknowledged", EXPERTS, 4);
@@ -154,7 +154,7 @@ fn a_groups_acknowledgement_goes_with_its_group() {
     // Group B of steps 3 and 4 counted, then A's last step completes.
     let next = Point::whole(3, 0, 3);
     telemetry.group(next, 4, GroupLayer::default());
-    telemetry.complete_step(&harness.watcher.shared().steps, 2, CompletedStep { work: LaunchWork::Prompt, begun: Instant::now(), resized: false, route: CompletedRoute::Grouped }, &|_| (0, 0, Duration::ZERO), None).expect("no reads, no line");
+    telemetry.complete_step(&harness.watcher.shared().steps, 2, CompletedStep { work: LaunchWork::Prompt, begun: Instant::now(), resized: false, timing: StepTiming::timed_now(), route: CompletedRoute::Grouped }, &|_| (0, 0, Duration::ZERO), None).expect("no reads, no line");
     telemetry.served_whole(Some((next, Instant::now(), true)));
     telemetry.arrived(3, Instant::now());
     let group = harness.watcher.shared().costs().group.expect("group B is counted");
@@ -196,4 +196,72 @@ fn shadow_executed_never_regresses_epoch_across_resizes() {
     assert!(shared.time().lock().bank_epoch() >= 13, "bank_epoch advanced across resizes");
     assert!(shared.life.ended().is_none(), "expert-residency must not panic on epoch ordering");
     assert!(shared.telemetry.measured().is_some(), "regime pricing reads measured shadow gaps");
+}
+
+/// Cold `Timed::Untimed` passes (graph recording / cold prep / resize) must not
+/// enter `Passes`, and a depth-0 pass with a chained front head launch behind
+/// it (`finish_front`) must time `T(0)` to `target_ended` (excluding front-head
+/// latency), while a `depth >= 1` front pass still includes its full duration
+/// through `now`.
+#[test]
+fn untimed_cold_pass_is_excluded_and_depth_zero_excludes_front_head_latency() {
+    use super::steps::StepTiming;
+    use crate::experts::AheadOf;
+
+    let harness = harness("step-timing", EXPERTS, EXPERTS as u64);
+    let shared = harness.watcher.shared();
+
+    // 1. Cold `Timed::Untimed` depth-0 pass must not populate `Passes`.
+    let cold = harness.begun().decoding([row(0, None)].into_iter(), 0);
+    harness.route_at(&cold, 0, &[]);
+    std::thread::sleep(Duration::from_millis(25));
+    cold.complete_with(StepTiming::untimed()).unwrap();
+    assert!(
+        shared.telemetry.measured().is_none(),
+        "untimed cold pass must not poison Passes"
+    );
+
+    // 2. Warm depth-0 pass where target finishes quickly (~5 ms) and a chained
+    //    `finish_front` waits an extra 40 ms: `T(0)` must measure only the ~5 ms
+    //    target time (`target_ended`), NOT the 45 ms including `finish_front`.
+    let depth0 = harness.begun().decoding([row(1, None)].into_iter(), 0);
+    harness.route_at(&depth0, 0, &[]);
+    std::thread::sleep(Duration::from_millis(5));
+    let target_ended = Instant::now();
+    std::thread::sleep(Duration::from_millis(40));
+    depth0
+        .complete_with(StepTiming::measured(target_ended, true, true))
+        .unwrap();
+    let after_depth0 = shared
+        .telemetry
+        .measured()
+        .expect("warm depth-0 pass populates Passes");
+    let t0 = after_depth0.terms[0].expect("depth 0 compute").compute;
+    assert!(
+        t0 < 0.030,
+        "depth-0 T(0) must exclude the 40 ms finish_front delay, got {t0:.4}s"
+    );
+
+    // 3. Warm depth-1 front pass (`Front(1)`): front passes genuinely execute
+    //    `Target + FrontHead` on every step, so `T(1)` times through `now`.
+    let front_ahead = AheadOf::new(1, 0, 0);
+    let depth1 = harness
+        .begun()
+        .decoding([row(2, None), row(3, Some(front_ahead))].into_iter(), 0);
+    harness.route_at(&depth1, 0, &[]);
+    std::thread::sleep(Duration::from_millis(5));
+    let target_ended = Instant::now();
+    std::thread::sleep(Duration::from_millis(35));
+    depth1
+        .complete_with(StepTiming::measured(target_ended, true, true))
+        .unwrap();
+    let after_depth1 = shared
+        .telemetry
+        .measured()
+        .expect("warm depth-1 pass populates Passes");
+    let t1 = after_depth1.terms[1].expect("depth 1 compute").compute;
+    assert!(
+        t1 >= 0.030,
+        "depth-1 front pass T(1) must include full chained front-head time, got {t1:.4}s"
+    );
 }

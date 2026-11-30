@@ -1649,12 +1649,41 @@ pub(super) struct DecodeRouting {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Recording;
 
-/// A step completed: its launch's work, when its group began, and how its
-/// route feeds it.
+/// Timing of a completed target step as the domain observed it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StepTiming {
+    /// When the target submission itself finished (before any chained front
+    /// head launch completed), used for depth-0 passes so `T(0)` measures pure
+    /// plain target decode without front-head latency.
+    pub(crate) target_ended: Instant,
+    /// Whether the target submission alone was timed (not `Timed::Untimed`: no
+    /// cold prep, graph recording, resize, or cover transition).
+    pub(crate) target_timed: bool,
+    /// Whether the full step including any front head launch was timed.
+    pub(crate) timed: bool,
+}
+
+impl StepTiming {
+    pub(crate) fn measured(target_ended: Instant, target_timed: bool, timed: bool) -> Self {
+        Self { target_ended, target_timed, timed }
+    }
+
+    pub(crate) fn timed_now() -> Self {
+        Self { target_ended: Instant::now(), target_timed: true, timed: true }
+    }
+
+    pub(crate) fn untimed() -> Self {
+        Self { target_ended: Instant::now(), target_timed: false, timed: false }
+    }
+}
+
+/// A step completed: its launch's work, when its group began, its domain
+/// timing, and how its route feeds it.
 pub(super) struct CompletedStep {
     pub(super) work: LaunchWork,
     pub(super) begun: Instant,
     pub(super) resized: bool,
+    pub(super) timing: StepTiming,
     pub(super) route: CompletedRoute,
 }
 
@@ -1890,7 +1919,14 @@ impl ExpertStep {
     /// not [`Self::recorded`] (a load's
     /// warm-up's) is fed to the stack but not counted. Once the watcher has
     /// stopped serving every step completes with why.
-    pub fn complete(mut self) -> Result<(), StepFailure> {
+    pub fn complete(self) -> Result<(), StepFailure> {
+        self.complete_with(StepTiming::timed_now())
+    }
+
+    /// Like [`Self::complete`], passing the domain's [`StepTiming`] so
+    /// untimed cold/graph-recording steps never enter `Passes` and depth-0
+    /// passes time to target completion rather than chained front-head finish.
+    pub(crate) fn complete_with(mut self, timing: StepTiming) -> Result<(), StepFailure> {
         let shared = &self.shared;
         let (group, begun) = shared.steps.begun(self.sequence);
         let mut prompt = None;
@@ -1908,7 +1944,7 @@ impl ExpertStep {
             }),
         };
         let resized = self.resize_generation != shared.telemetry.resize_generation();
-        let completion = CompletedStep { work: self.work, begun, resized, route };
+        let completion = CompletedStep { work: self.work, begun, resized, timing, route };
         let sequence = self.sequence;
         // Told as the step ends, once its group's reads are feedable.
         let decode = match shared.telemetry.complete_step(&shared.steps, sequence, completion, &|layer| shared.compute.sited(layer, sequence), shared.priced().as_deref()) {

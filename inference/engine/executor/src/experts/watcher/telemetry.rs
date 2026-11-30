@@ -2953,7 +2953,7 @@ impl Telemetry {
         sited: &dyn Fn(usize) -> (u64, u64, Duration),
         priced: Option<&[ExpertLines]>,
     ) -> Result<Option<DecodeRouting>, CompletionError> {
-        let CompletedStep { work, begun, resized, route } = completion;
+        let CompletedStep { work, begun, resized, timing, route } = completion;
         // A decode step's routing at each streamed layer, read from its
         // records before anything is recorded.
         let decoded = match route {
@@ -3106,9 +3106,20 @@ impl Telemetry {
                 cost.experts[layer].missed.extend(served.iter().copied());
             }
         }
-        // Every step's end, from which the next decode step's time is taken.
+        // Every target/grouped step's end, from which the next decode step's
+        // time is taken. Draft-head steps (`DecodeDomain::DraftDecode`) complete
+        // inside `finish_front` before their target step completes and must not
+        // overwrite `feed.ended`.
         let now = Instant::now();
-        let ended = (feed.ended.replace(now), now);
+        let is_draft_decode = matches!(
+            &decoded,
+            Some(((decoded, _), ..)) if decoded.domain == DecodeDomain::DraftDecode
+        );
+        let ended = if is_draft_decode {
+            (feed.ended, now)
+        } else {
+            (feed.ended.replace(now), now)
+        };
         if let Some(begun_at) = seismic_io::timeline::stamp(begun) {
             let previous = ended.0.and_then(seismic_io::timeline::stamp).map_or(-1, |previous| previous as i64);
             seismic_io::timeline::note_at(now, seismic_io::timeline::Kind::Noted("step"), sequence, (begun_at as i64, previous, (work == LaunchWork::Generation) as i64));
@@ -3125,10 +3136,19 @@ impl Telemetry {
         // meanwhile no pass's drive.
         match work {
             LaunchWork::Generation => {
+                let launch = decoded.as_ref().and_then(|decoded| decoded.0.0.launch);
+                // Depth-0 non-verify passes measure pure plain target decode
+                // (`T(0)`), ending at target submission completion rather than
+                // waiting on any chained front head launch (`finish_front`).
+                // Front passes (`depth >= 1`) genuinely run `Target + FrontHead`
+                // on every step and time through `now`.
+                let depth_zero_front = launch.is_some_and(|launch| launch.depth() == 0 && !launch.verifies());
+                let pass_end = if depth_zero_front { timing.target_ended.min(ended.1) } else { ended.1 };
+                let pass_timed = if depth_zero_front { timing.target_timed } else { timing.timed };
                 let step_start = ended.0.map_or(begun, |previous| previous.max(begun));
-                cost.seconds = step_seconds(ended.0, begun, ended.1);
+                cost.seconds = step_seconds(ended.0, begun, pass_end);
                 if !layer_wait.is_empty() {
-                    cost.parked = parked_union(layer_wait, step_start, ended.1);
+                    cost.parked = parked_union(layer_wait, step_start, pass_end);
                 }
                 cost.storage = self.delivered(costs);
                 {
@@ -3194,10 +3214,11 @@ impl Telemetry {
                     let missed_total = (absent.iter().sum::<u64>() + tier + landed) as f64;
                     let depth = launch.depth();
                     let pass_rows = u32::try_from(launch.rows).expect("a launch's rows fit u32");
-                    // A pass whose wall time spanned a bank resize includes
-                    // the resize's install pause, not resident compute: do not
+                    // A pass whose wall time spanned a bank resize or was
+                    // `Timed::Untimed` (cold prep, graph recording, or cover
+                    // transition) is not steady-state resident compute: do not
                     // let it poison `Passes` (`resident[depth]`).
-                    if !resized {
+                    if !resized && pass_timed {
                         costs.passes.timed(Pass {
                             rows: pass_rows,
                             depth,

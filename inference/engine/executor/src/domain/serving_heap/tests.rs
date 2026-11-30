@@ -371,6 +371,10 @@ fn whole_bank_and_zero_miss_loads_price_verify_passes_and_transition_cleanly() {
         verify_terms: [None; crate::experts::DEPTHS],
         verify_samples: [0; crate::experts::DEPTHS],
         plain_streak: 0,
+        plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
+        verify_streak: 0,
+        verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
+        verify_reprobe_active: false,
         paths: None,
         stall: None,
         front_stall: [None; crate::experts::DEPTHS - 1],
@@ -761,6 +765,10 @@ fn two_row_pricing_scales_verify_overhead_with_depth_instead_of_collapsing_to_fr
         verify_terms,
         verify_samples,
         plain_streak: 0,
+        plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
+        verify_streak: 0,
+        verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
+        verify_reprobe_active: false,
         paths: None,
         stall: None,
         front_stall: [None; crate::experts::DEPTHS - 1],
@@ -884,6 +892,10 @@ fn single_cold_verify_sample_does_not_lock_out_drafting_and_plain_streak_reprobe
         verify_terms,
         verify_samples,
         plain_streak: 0,
+        plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
+        verify_streak: 0,
+        verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
+        verify_reprobe_active: false,
         paths: None,
         stall: None,
         front_stall: [None; crate::experts::DEPTHS - 1],
@@ -944,5 +956,196 @@ fn single_cold_verify_sample_does_not_lock_out_drafting_and_plain_streak_reprobe
     assert_eq!(
         reprobing.built(&requests, &requests).unwrap(),
         crate::FrontPass::Built { form: crate::BuiltForm::Verify, depths: std::collections::BTreeMap::from([(RequestId(1), 1)]) }
+    );
+}
+
+/// A whole banked domain holds every expert in VRAM and never reads storage, so
+/// `two_row_pricing()` must succeed even when `StorageCosts` (`experts.read`)
+/// is Pending/Unavailable. Conversely, when `two_row_pricing()` is `None` (e.g.
+/// partial bank without measured `StorageCosts`), `front_pass()` must emit
+/// `BuiltForm::Plain` rather than launching a dead depth-0 front head chain.
+#[test]
+fn whole_bank_prices_without_storage_costs_and_unpriced_front_pass_is_plain() {
+    use crate::RequestId;
+    use crate::assessment::{CostWalk, PendingPrices, PointRequest, Priced};
+    let measure_without_read = |domain: &mut crate::domain::ExecutorDomain<crate::domain::fixtures::TestFamily>,
+                                bindings: &mut crate::domain::StateBindings| {
+        let pending = || PendingPrices::standing(PointRequest::Costs(CostWalk::Required));
+        let experts = domain.family.bank.is_some().then(|| crate::ExpertMeasures {
+            lines: Priced::Measured(std::sync::Arc::from([])),
+            read: Priced::Pending(pending()),
+            pass: Priced::Pending(pending()),
+            tier_copy: Priced::Measured(None),
+            convert: Priced::Measured(None),
+        });
+        let costs = crate::domain::fixtures::load_costs(domain.expert_bank_plan());
+        domain
+            .measure_load(crate::LoadMeasures { costs: Ok(costs), experts }, bindings)
+            .unwrap();
+    };
+
+    for backend in bank_backends() {
+        // 1. Whole bank (4/4) with Pending StorageCosts still returns TwoRowPricing.
+        let (mut whole_domain, mut whole_bindings) = banked(backend, 4, 4);
+        measure_without_read(&mut whole_domain, &mut whole_bindings);
+        let pricing = whole_domain
+            .two_row_pricing()
+            .unwrap()
+            .expect("whole bank must price two-row passes without disk StorageCosts");
+        assert!(pricing.whole, "{backend:?}: 4/4 bank is whole");
+
+        // 2. Partial bank (2/4 committed) with Pending StorageCosts returns None from
+        //    two_row_pricing() and BuiltForm::Plain (not dead Front depth 0) from front_pass().
+        let (mut partial_domain, mut partial_bindings) = banked(backend, 4, 2);
+        measure_without_read(&mut partial_domain, &mut partial_bindings);
+        assert!(
+            partial_domain.two_row_pricing().unwrap().is_none(),
+            "{backend:?}: partial bank waits for StorageCosts"
+        );
+        let req = [RequestId(1)];
+        assert_eq!(
+            partial_domain.front_pass(&req, &req).unwrap(),
+            crate::FrontPass::Built {
+                form: crate::BuiltForm::Plain,
+                depths: std::collections::BTreeMap::new(),
+            },
+            "{backend:?}: unpriced front_pass must emit Plain, never dead Front depth 0"
+        );
+    }
+}
+
+/// On a whole bank where Pass 1 left an inflated `T(0)` baseline (locking
+/// `Regime::pass()` into slower `Verify`), reaching `verify_reprobe_interval`
+/// forces a `BuiltForm::Plain` re-measure; and when `Plain` is confirmed faster,
+/// `TwoRowPricing::built()` obeys the backed-off `plain_reprobe_interval` rather
+/// than re-probing every 16 passes.
+#[test]
+fn verify_streak_reprobes_plain_and_plain_reprobe_obeys_backed_off_interval() {
+    use crate::RequestId;
+    use magnitude_cost_model::{Form, Terms};
+    let requests = [RequestId(1)];
+    let prices = crate::domain::fixtures::load_costs(None).prices;
+    let compute = |seconds: f64| Terms { compute: seconds, drive: 0., link: 0., cpu: 0., memory: 0. };
+
+    // 1. Inflated T(0) = 60 ms locks whole bank into slower Verify (~49.2 ms/tok).
+    let mut terms = [None; crate::experts::DEPTHS];
+    terms[0] = Some(compute(0.060));
+    let mut verify_terms = [None; crate::experts::DEPTHS];
+    let mut verify_samples = [0; crate::experts::DEPTHS];
+    for k in 1..crate::experts::DEPTHS {
+        verify_terms[k] = Some(compute(0.050 + 0.005 * k as f64));
+        verify_samples[k] = crate::experts::MIN_VERIFY_SAMPLES;
+    }
+    let mut measured = crate::experts::Measured {
+        layers: 48,
+        depth: 1,
+        verifying: true,
+        terms,
+        verify_terms,
+        verify_samples,
+        plain_streak: 0,
+        plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
+        verify_streak: crate::experts::VERIFY_REPROBE_INTERVAL - 1,
+        verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
+        verify_reprobe_active: false,
+        paths: None,
+        stall: None,
+        front_stall: [None; crate::experts::DEPTHS - 1],
+        verify_stall: [None; crate::experts::DEPTHS - 1],
+        needed: [[None; crate::experts::DEPTHS]; 2],
+        stand: None,
+        accepts: [Some(0.30); crate::experts::DEPTHS - 1],
+        fresh: [None; crate::experts::DEPTHS - 1],
+        held: None,
+    };
+    let make_pricing = |measured: crate::experts::Measured| super::TwoRowPricing {
+        measured: Some(measured),
+        prices: prices.clone(),
+        depth: 1,
+        rows: crate::CHAINED_ROWS,
+        verifies: 4,
+        whole: true,
+        overhead: Some(magnitude_cost_model::VerifyOverhead::fixed(0.009)),
+    };
+    // Before verify_reprobe_interval: Regime chooses Verify (locked in over inflated 60 ms T(0)).
+    let before = make_pricing(measured.clone());
+    assert!(
+        matches!(before.regime(1, 1).unwrap().unwrap().pass, Form::Verify(d) if d >= 1),
+        "inflated 60 ms T(0) must lock regime into Verify"
+    );
+    assert!(matches!(
+        before.built(&requests, &requests).unwrap(),
+        crate::FrontPass::Built { form: crate::BuiltForm::Verify, .. }
+    ));
+    // At verify_reprobe_interval: built() forces BuiltForm::Plain and Pass 1 allows
+    // pipelining Pass 2 behind it (`breaks_plain_continuation == false`).
+    measured.verify_streak = crate::experts::VERIFY_REPROBE_INTERVAL;
+    let remeasure = make_pricing(measured.clone());
+    assert_eq!(
+        remeasure.built(&requests, &requests).unwrap(),
+        crate::FrontPass::Built {
+            form: crate::BuiltForm::Plain,
+            depths: std::collections::BTreeMap::new(),
+        }
+    );
+    assert!(
+        !remeasure.breaks_plain_continuation(1).unwrap(),
+        "Pass 1 of verify_reprobe must allow pipelining Pass 2 behind it"
+    );
+    // Once Pass 1 completes (`verify_reprobe_active == true`), Pass 2 still builds
+    // Plain while breaking further pipelining until Pass 2's measurement settles.
+    measured.verify_streak = 0;
+    measured.verify_reprobe_active = true;
+    let remeasure_pass2 = make_pricing(measured.clone());
+    assert_eq!(
+        remeasure_pass2.built(&requests, &requests).unwrap(),
+        crate::FrontPass::Built {
+            form: crate::BuiltForm::Plain,
+            depths: std::collections::BTreeMap::new(),
+        }
+    );
+    assert!(
+        remeasure_pass2.breaks_plain_continuation(1).unwrap(),
+        "Pass 2 of verify_reprobe must not queue Pass 3 before T(0) refreshes"
+    );
+    measured.verify_reprobe_active = false;
+
+    // 2. Once refreshed to true T(0) = 45 ms (< 49.2 ms), Plain wins; with
+    //    backed-off plain_reprobe_interval = 64, streak = 16 stays Plain.
+    measured.terms[0] = Some(compute(0.045));
+    measured.depth = 0;
+    measured.verifying = false;
+    measured.verify_streak = 0;
+    measured.plain_streak = crate::experts::PLAIN_REPROBE_INTERVAL;
+    measured.plain_reprobe_interval = 64;
+    let settled = make_pricing(measured.clone());
+    assert_eq!(settled.regime(1, 1).unwrap().unwrap().pass, Form::Front(0));
+    assert_eq!(
+        settled.built(&requests, &requests).unwrap(),
+        crate::FrontPass::Built {
+            form: crate::BuiltForm::Plain,
+            depths: std::collections::BTreeMap::new(),
+        }
+    );
+    measured.plain_streak = 64;
+    let backed_off_reprobe = make_pricing(measured);
+    assert_eq!(
+        backed_off_reprobe.built(&requests, &requests).unwrap(),
+        crate::FrontPass::Built {
+            form: crate::BuiltForm::Verify,
+            depths: std::collections::BTreeMap::from([(RequestId(1), 1)]),
+        }
+    );
+    assert!(
+        backed_off_reprobe.breaks_plain_continuation(1).unwrap(),
+        "plain_reprobe_due must break pipelined plain continuation"
+    );
+    assert!(
+        !settled.breaks_plain_continuation(1).unwrap(),
+        "settled plain regime before reprobe interval must keep pipelining"
+    );
+    assert!(
+        before.breaks_plain_continuation(1).unwrap(),
+        "verify-preferring regime must break pipelined plain continuation"
     );
 }

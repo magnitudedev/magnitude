@@ -922,6 +922,7 @@ impl TargetOutput {
         mut self,
         batch: &magnitude_batching::ValidatedTargetBatch,
         recorded: Option<crate::experts::Recording>,
+        timing: crate::experts::StepTiming,
     ) -> Result<CompletedTargetOutput, crate::InvariantError> {
         let mut reactor_error: Option<String> = None;
         for (bank, target_gate) in self.decode_reactor_banks.drain(..) {
@@ -955,7 +956,7 @@ impl TargetOutput {
             }
         });
         let expert_step = step.as_ref().map(crate::experts::ExpertStep::sequence);
-        let (experts, unread) = match step.map(crate::experts::ExpertStep::complete) {
+        let (experts, unread) = match step.map(|step| step.complete_with(timing)) {
             None | Some(Ok(())) => (ExpertStepEnd::Ran, None),
             Some(Err(
                 crate::experts::StepFailure::Read { rows, reason } | crate::experts::StepFailure::Site { rows, reason },

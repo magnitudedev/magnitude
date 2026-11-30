@@ -15,7 +15,7 @@ pub(crate) mod derived;
 pub(crate) mod cache;
 
 pub use super::watcher::{GroupLend, ExpertCosts, GroupCost, GroupLayer, LayerTimeline, Span, StepTimeline, LayerCost, LayerExperts, RecordedRoutes, RoutedStep, StepCost, STEP_TRACE};
-pub(crate) use super::watcher::{ExpertStep, PromptRoutes, Recording, StepFailure, StepRoute};
+pub(crate) use super::watcher::{ExpertStep, PromptRoutes, Recording, StepFailure, StepRoute, StepTiming};
 use super::watcher::{PlacedLayerWords, PlacedWords, Watcher};
 use super::Words;
 use crate::planning::{BankLayout, BankPart, BankTier, ExpertBankPlan, PlacedAllocations, RecordTensors, RoutedTensor};

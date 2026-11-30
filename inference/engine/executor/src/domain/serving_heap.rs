@@ -124,17 +124,48 @@ impl TwoRowPricing {
         };
         let measured = self.measured.as_ref();
         let verifying = measured.is_some_and(|measured| measured.verifying);
-        let reprobe = self.verifies > 0
-            && measured.is_some_and(|measured| measured.plain_streak >= crate::experts::PLAIN_REPROBE_INTERVAL);
+        let plain_reprobe = self.verifies > 0
+            && measured.is_some_and(crate::experts::Measured::plain_reprobe_due);
+        let verify_reprobe = measured
+            .is_some_and(|measured| measured.verify_reprobe_due() || measured.verify_reprobe_active);
         let reach = |depth: usize| if verifying { depth } else { depth.min(running + 1) };
         let (form, depth) = match pass {
-            magnitude_cost_model::Form::Front(0) if reprobe => (crate::BuiltForm::Verify, 1),
+            magnitude_cost_model::Form::Front(0) if plain_reprobe => (crate::BuiltForm::Verify, 1),
             magnitude_cost_model::Form::Front(0) => (crate::BuiltForm::Plain, 0),
             magnitude_cost_model::Form::Front(depth) => (crate::BuiltForm::Front, reach(depth)),
+            magnitude_cost_model::Form::Verify(_) if verify_reprobe => (crate::BuiltForm::Plain, 0),
             magnitude_cost_model::Form::Verify(depth) => (crate::BuiltForm::Verify, reach(depth)),
         };
         let count = crate::two_row::fronted_requests(self.rows, requests.len(), depth).min(fronted.len());
         Ok(crate::FrontPass::Built { form, depths: fronted[..count].iter().map(|&request| (request, depth)).collect() })
+    }
+
+    /// Whether a plain pipelined decode continuation (`Behind::Continuation`
+    /// without a head chain) should stop queuing so the next launch returns to
+    /// [`ExecutorDomain::front_pass`]: true once the regime prefers a non-plain
+    /// pass (`Form::Verify(_)` or `Form::Front(depth > 0)`) or a backed-off
+    /// [`crate::experts::Measured::plain_reprobe_due`] probe is ready. Returns
+    /// `false` when plain decode is optimal and no re-probe is due, before any
+    /// pass is timed, or on Pass 1 of a `verify_reprobe_due()` burst so Pass 2
+    /// pipelines right behind Pass 1 and measures true steady-state `T(0)`.
+    pub fn breaks_plain_continuation(&self, requests: usize) -> Result<bool, DomainError> {
+        if self.verifies == 0 && self.whole {
+            return Ok(false);
+        }
+        let Some(measured) = self.measured.as_ref() else {
+            return Ok(false);
+        };
+        if measured.verify_reprobe_due() {
+            // Pass 1 of a verify->plain re-probe: pipeline Pass 2 behind Pass 1
+            // so Pass 2 measures steady-state pipelined `T(0)` without unpipelined
+            // transition overhead.
+            return Ok(false);
+        }
+        let Some(regime) = self.regime(requests, requests)? else {
+            return Ok(false);
+        };
+        let reprobe = self.verifies > 0 && measured.plain_reprobe_due();
+        Ok(!matches!(regime.pass, magnitude_cost_model::Form::Front(0)) || reprobe)
     }
 
     /// The regime a launch of `requests` requests, `fronted` of them able
@@ -921,19 +952,35 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// ([`TwoRowPricing`]): none without a priced bank. Taken afresh for
     /// every launch from the bank's live size (including whether it is
     /// whole, where no front row pays and verify passes are priced against
-    /// plain decode on resident compute), its watcher's measured passes,
-    /// and the host's turns after verify passes.
+    /// plain decode on resident compute without waiting on disk
+    /// `StorageCosts`), its watcher's measured passes, and the host's turns
+    /// after verify passes.
     pub fn two_row_pricing(&self) -> Result<Option<TwoRowPricing>, DomainError> {
-        let (Some(price), Some(held), Some(prices), Some(bank)) = (self.decode_price()?, self.held_slots()?, self.launch_prices(), self.family.expert_bank()) else {
+        let (Some(prices), Some(bank)) = (self.launch_prices(), self.family.expert_bank()) else {
             return Ok(None);
+        };
+        let whole = match self.expert_bank_plan() {
+            Some(plan) => plan.whole_at(bank.slots()),
+            None => match (&self.streamed_layers, self.held_slots()?) {
+                (Some(layers), Some(held)) => layers.whole(&held),
+                _ => return Ok(None),
+            },
+        };
+        let depth = if whole {
+            bank.live().map_or(0, |live| live.depth)
+        } else {
+            let Some(price) = self.decode_price()? else {
+                return Ok(None);
+            };
+            price.depth()
         };
         Ok(Some(TwoRowPricing {
             measured: bank.measured(),
             prices: prices.clone(),
-            depth: price.depth(),
+            depth,
             rows: self.chained_rows(),
             verifies: self.execution.policy().method().draft_rows(),
-            whole: price.whole(&held),
+            whole,
             overhead: self.verify_turns.overhead(bank.regime_epoch(), bank.bank_epoch()),
         }))
     }
@@ -1025,12 +1072,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         {
             return Ok(crate::FrontPass::Claim(queued.into_iter().collect()));
         }
-        if fronted.is_empty() {
-            return Ok(crate::FrontPass::Built { form: crate::BuiltForm::Front, depths: std::collections::BTreeMap::new() });
-        }
         Ok(match self.two_row_pricing()? {
+            Some(_) if fronted.is_empty() => {
+                crate::FrontPass::Built { form: crate::BuiltForm::Front, depths: std::collections::BTreeMap::new() }
+            }
             Some(pricing) => pricing.built(requests, fronted)?,
-            None => crate::FrontPass::Built { form: crate::BuiltForm::Front, depths: std::collections::BTreeMap::new() },
+            None => crate::FrontPass::Built { form: crate::BuiltForm::Plain, depths: std::collections::BTreeMap::new() },
         })
     }
 

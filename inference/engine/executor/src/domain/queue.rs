@@ -365,7 +365,11 @@ impl<F: ProgramFamily> QueuedStep<F> {
         // failures fail nothing, as no sequence takes its outputs.
         let finished = self.flight.submission.finish().map(|completed| {
             let (core, output) = completed.into_parts();
-            let completed = output.complete(core.batch(), super::recording(experts, core.work()))?;
+            let completed = output.complete(
+                core.batch(),
+                super::recording(experts, core.work()),
+                crate::experts::StepTiming::untimed(),
+            )?;
             if let (Some(bank), Some(step)) = (bank, completed.expert_step) {
                 let discarded = requests.iter().filter(|&&(_, rows, .., committed_rows)| rows > committed_rows);
                 for &(request, ..) in discarded {
@@ -1060,15 +1064,34 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             Behind::Continuation { operations } if operations.iter().any(|operation| operation.chain().is_some()) => {
                 self.at_chain_depths(operations)?.map(|operations| (operations, TokenSource::Chain))
             }
-            Behind::Continuation { operations } => flight
-                .submission
-                .output()
-                .readout
-                .as_ref()
-                .and_then(|readout| readout.selected.clone())
-                .map(|selected| (operations, TokenSource::Selected(selected))),
+            Behind::Continuation { operations } => {
+                if self.plain_continuation_blocked(operations.len())? {
+                    return Ok(None);
+                }
+                flight
+                    .submission
+                    .output()
+                    .readout
+                    .as_ref()
+                    .and_then(|readout| readout.selected.clone())
+                    .map(|selected| (operations, TokenSource::Selected(selected)))
+            }
             Behind::NextChunk { operations } => Some((operations, TokenSource::Host)),
         })
+    }
+
+    /// Whether a plain pipelined decode continuation should pause so the next
+    /// launch returns to [`ExecutorDomain::front_pass`]: only on a fronting
+    /// load (`head_store.is_some()`) once [`TwoRowPricing`] wants a non-plain
+    /// pass or a backed-off plain-streak verify re-probe is due.
+    fn plain_continuation_blocked(&self, requests: usize) -> Result<bool, DomainError> {
+        if self.head_store.is_none() {
+            return Ok(false);
+        }
+        match self.two_row_pricing()? {
+            Some(pricing) => pricing.breaks_plain_continuation(requests),
+            None => Ok(false),
+        }
     }
 
     /// The chained decode continuation `operations` at the depths it runs,
@@ -1272,6 +1295,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let mut flight = TargetWork {
             launch_trace,
             verifies: false,
+            demands_features: operations.iter().any(|operation| {
+                matches!(operation, Operation::Forward { demand, .. } if demand.contains(crate::batching::Demand::FEATURES))
+            }),
             requests,
             submission,
             priming: None,

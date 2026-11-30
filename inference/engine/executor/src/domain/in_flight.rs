@@ -215,6 +215,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.verify_turns.owner_worked(spent);
     }
 
+    /// The owner spent `spent` on flight-boundary memory observation: excluded
+    /// from the next launch's `host_turn`, but NOT subtracted from an open
+    /// `verify_turns` gap — on unpipelined verify rounds the GPU sits idle
+    /// during flight-boundary observation, whereas pipelined plain decode
+    /// overlaps it behind the queued GPU flight.
+    pub fn boundary_owner_worked(&mut self, spent: Duration) {
+        if let Some(turn) = &mut self.host_turn {
+            turn.owner += spent;
+        }
+    }
+
     /// The owner has no work: time until its next launch is idle, not
     /// service, and no verify pass's turn.
     pub fn host_idle(&mut self) {
@@ -436,6 +447,10 @@ pub(super) struct TargetWork<F: ProgramFamily> {
     /// host's turn after it is a verify turn (`VerifyTurns`). A queued step
     /// never is.
     pub(super) verifies: bool,
+    /// Whether any forward in the flight demands features (`Demand::FEATURES`),
+    /// e.g. a 1-row `FrontEntry::Verify` re-anchor pass transitioning from
+    /// plain decode into verify (not steady-state plain decode `T(0)`).
+    pub(super) demands_features: bool,
 }
 
 /// What a claimed queued step's slot continues at finish.

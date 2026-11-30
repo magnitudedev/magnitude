@@ -2326,7 +2326,12 @@ trait MemoryStep: MemoryHost + Sized {
     fn observe(&mut self, bindings: Option<&mut StateBindings>, boundary: bool) -> Result<Observed, RequestError> {
         let began = std::time::Instant::now();
         let observed = self.observe_memory(bindings, boundary);
-        self.domain().owner_worked(began.elapsed());
+        let elapsed = began.elapsed();
+        if boundary {
+            self.domain().boundary_owner_worked(elapsed);
+        } else {
+            self.domain().owner_worked(elapsed);
+        }
         observed
     }
 

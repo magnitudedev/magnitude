@@ -788,28 +788,38 @@ impl Generation {
                         generation: self.pass_generation,
                         pass: self.next_pass_id,
                     };
+                    let effective_grant = match grant {
+                        FrontGrant::Verify(_) | FrontGrant::Mixed { .. } if remaining_after_exact == 0 => {
+                            FrontGrant::Plain
+                        }
+                        other => other,
+                    };
                     let max_drafts = self
-                        .granted(limit, allowance, grant)
+                        .granted(limit, allowance, effective_grant)
                         .min(self.method_factory.proposals());
-                    let drafts = match grant {
+                    let drafts = match effective_grant {
                         FrontGrant::Verify(_) | FrontGrant::Mixed { .. }
                             if self.method.trails() && max_drafts > 0 =>
                         {
                             let (costs, acceptance, has_real) =
                                 self.pass_cost_and_acceptance(1 + max_drafts, max_drafts);
                             if has_real {
-                                let (max_k, max_front) = match grant {
+                                let (max_k, max_front) = match effective_grant {
                                     FrontGrant::Mixed { verify, front } => {
                                         (verify.min(max_drafts), front.min(max_drafts))
                                     }
                                     _ => (max_drafts, 0),
                                 };
+                                // `TwoRowPricing` already chose Verify (or a `plain_reprobe`
+                                // Verify(1)) over Plain; never veto a positive verify grant
+                                // down to `K = 0` (which would launch a 0-proposal head).
+                                let min_k = usize::from(max_k > 0 && remaining_after_exact > 0);
                                 DecodePassScorer::seal_unchained_plan_on_widths(
                                     pass_id,
                                     max_drafts,
                                     0.0,
                                     1 + max_drafts,
-                                    0..=max_k,
+                                    min_k..=max_k,
                                     max_front,
                                     &acceptance,
                                     HorizonLimits {
@@ -828,7 +838,7 @@ impl Generation {
                     };
                     let selects = self.proposal_selects(drafts)?;
                     let mut method = self.method.fork_transition();
-                    let entry = method.front(request, pending, grant, &selects)?;
+                    let entry = method.front(request, pending, effective_grant, &selects)?;
                     let (next, sealed_pass) = match entry {
                         FrontEntry::Pending(operations) => {
                             self.validate_method_operations(request, &operations)?;
@@ -840,7 +850,7 @@ impl Generation {
                                 two_row,
                                 allowance,
                                 limit,
-                                grant,
+                                effective_grant,
                                 remaining_after_exact,
                             )?;
                             let round = RoundState::pass(
@@ -863,7 +873,7 @@ impl Generation {
                                 two_row,
                                 allowance,
                                 limit,
-                                grant,
+                                effective_grant,
                                 remaining_after_exact,
                             )?;
                             let round = RoundState::pass(
@@ -886,7 +896,7 @@ impl Generation {
                                 two_row,
                                 allowance,
                                 limit,
-                                grant,
+                                effective_grant,
                                 remaining_after_exact,
                             )?;
                             let round = RoundState::pass(
@@ -1161,12 +1171,17 @@ impl Generation {
                 };
                 let (costs, acceptance, _has_real_pricing) =
                     self.pass_cost_and_acceptance(reserved_capacity, proposals.len());
+                // `TwoRowPricing` already owns Plain vs Verify (and `plain_reprobe`
+                // `Verify(1)`): when acceptable guesses are granted and horizon allows,
+                // keep `K >= 1` so `FrontEntry::Verify` never degrades to a 1-row
+                // `Decode` that fails to judge `Stands` or reset `plain_streak`.
+                let min_k = usize::from(max_k > 0 && remaining_after_exact > 0);
                 let mut plan = DecodePassScorer::seal_unchained_plan_on_widths(
                     pass_id,
                     proposals.len(),
                     0.0,
                     reserved_capacity,
-                    0..=max_k,
+                    min_k..=max_k,
                     max_front,
                     &acceptance,
                     HorizonLimits {
@@ -2676,5 +2691,109 @@ mod seal_front_pass_real_pricing_tests {
         );
         assert_eq!(rows.acceptable().len(), plan.verify);
         assert_eq!(rows.guesses().len(), 0);
+    }
+
+    /// Reproduces the live whole-bank MTP thrash loop where `TwoRowPricing`
+    /// grants `FrontGrant::Verify(1)` (e.g. a `plain_reprobe` after a slow
+    /// verify streak) while `StreamedVerifyPrior` still shows low acceptance:
+    /// `next_round` / `seal_front_pass` must NEVER veto a positive verify grant
+    /// down to `K = 0` (which would launch a dead 0-proposal `Operation::Head`
+    /// and emit a fake 1-row `Decode` that never judges `Stands` or resets
+    /// `plain_streak`).
+    #[test]
+    fn verify_grant_never_vetoes_to_k0_or_zero_proposal_head() {
+        let chain = make_chain(1);
+        let gen = fronting_generation(15, chain);
+        // Slow verify + 0% acceptance prior (Plain would beat Verify if K=0 were allowed).
+        let compute_seconds: Vec<f64> = (0..=15).map(|m| 0.005 + 0.005 * m as f64).collect();
+        gen.observe_streamed_prior(Some(StreamedVerifyPrior {
+            regime_epoch: 1,
+            verify_seconds: compute_seconds.clone(),
+            compute_seconds,
+            io_seconds: vec![0.0; 16],
+            front_stall_saved_per_row: 0.0,
+            front_waste_per_row: vec![0.0; 15],
+            verify_host_overhead_seconds: 0.003,
+            verify_host_overhead_per_step_seconds: 0.001,
+            accepts: vec![Some(0.0); 15],
+            stand: Some(0.0),
+            ..Default::default()
+        }));
+
+        // 1. Target verify turn with FrontGrant::Verify(1): must seal K = 1, never K = 0.
+        let two_row = gen.two_row.as_ref().unwrap();
+        let (rows, (plan, _)) = gen
+            .seal_front_pass(
+                PassId {
+                    request: RequestId(1),
+                    generation: 0,
+                    pass: 0,
+                },
+                two_row,
+                16,
+                15,
+                FrontGrant::Verify(1),
+                63,
+            )
+            .unwrap();
+        assert_eq!(plan.verify, 1, "positive Verify(1) grant must not veto to K = 0: {plan:?}");
+        assert_eq!(rows.acceptable().len(), 1);
+
+        // 2. Trailing head-drafting turn with FrontGrant::Verify(1): must draft 1 proposal,
+        //    never launch a 0-proposal Operation::Head.
+        struct ZeroReader;
+        impl FeatureReader for ZeroReader {
+            fn read(
+                &mut self,
+                span: &magnitude_executor::FeatureSpan,
+            ) -> Result<magnitude_executor::FeatureRows, String> {
+                magnitude_executor::FeatureRows::new(
+                    Arc::from(vec![0u8; span.features.rows() * 4]),
+                    span.features.rows(),
+                )
+                .map_err(|error| error.to_string())
+            }
+        }
+        let trailing = fronting_generation(15, Vec::new());
+        trailing.observe_streamed_prior(Some(StreamedVerifyPrior {
+            regime_epoch: 1,
+            verify_seconds: (0..=15).map(|m| 0.005 + 0.005 * m as f64).collect(),
+            compute_seconds: (0..=15).map(|m| 0.005 + 0.005 * m as f64).collect(),
+            io_seconds: vec![0.0; 16],
+            front_stall_saved_per_row: 0.0,
+            front_waste_per_row: vec![0.0; 15],
+            verify_host_overhead_seconds: 0.003,
+            verify_host_overhead_per_step_seconds: 0.001,
+            accepts: vec![Some(0.0); 15],
+            stand: Some(0.0),
+            ..Default::default()
+        }));
+        // Drive FrontState through Plain (skipped=1) -> Verify(1) re-anchor -> trailing head draft.
+        let Ok(RoundStart::Target(plain_round)) = trailing.start_round(RequestId(1), 16, FrontGrant::Plain) else {
+            panic!("expected plain round");
+        };
+        let plain_transition = plain_round
+            .prepare_round_transition(RequestId(1), &[TokenId(11)], Vec::new(), None, &mut ZeroReader)
+            .unwrap();
+        let (trailing, _) = plain_round.commit(plain_transition);
+        let Ok(RoundStart::Target(started)) = trailing.start_round(RequestId(1), 16, FrontGrant::Verify(1)) else {
+            panic!("expected Verify(1) re-anchor target round before trailing");
+        };
+        let features = FeatureRef::logical(magnitude_executor::ResourceDomainId::new("test").unwrap(), 1, 4).unwrap();
+        let transition = started
+            .prepare_round_transition(RequestId(1), &[TokenId(12)], Vec::new(), Some(features), &mut ZeroReader)
+            .unwrap();
+        let (trailing, _effects) = started.commit(transition);
+        let Ok(RoundStart::Method(_, ops)) = trailing.start_round(RequestId(1), 16, FrontGrant::Verify(1)) else {
+            panic!("expected trailing head draft round");
+        };
+        let [Operation::Head { proposals, .. }] = ops.as_slice() else {
+            panic!("expected single Operation::Head, got {ops:?}");
+        };
+        assert_eq!(
+            proposals.len(),
+            1,
+            "trailing Verify(1) grant must draft 1 proposal, never 0"
+        );
     }
 }

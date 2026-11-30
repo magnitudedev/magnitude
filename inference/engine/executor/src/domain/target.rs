@@ -291,6 +291,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let work = TargetWork {
             runnable: self.service_start(&flight_requests, started),
             verifies: operations.iter().any(|operation| self.verify_pass(operation)),
+            demands_features: operations.iter().any(|operation| {
+                matches!(operation, Operation::Forward { demand, .. } if demand.contains(crate::batching::Demand::FEATURES))
+            }),
             requests,
             submission,
             priming: None,
@@ -872,6 +875,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 return Err(DomainError::Device(error));
             }
         };
+        let target_ended = Instant::now();
+        // A 1-row `FrontEntry::Verify` re-anchor pass (`!verifies`, no chained
+        // front head, requesting `Demand::FEATURES`) is a verify-entry setup
+        // step, not steady-state plain decode `T(0)`: keep it untimed for
+        // `Passes::sums[0][0]`.
+        let verify_reanchor = !flight.verifies && flight.front.is_none() && flight.demands_features;
+        let target_timed = if verify_reanchor {
+            Timed::Untimed
+        } else {
+            self.timed(flight.epoch.filter(|_| !cold_prep))
+        };
         // The expert bank's moves the device ran before this flight, which
         // it read: their failure is this flight's.
         if let Some(bank) = self.family.expert_bank() {
@@ -969,6 +983,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // it fail. The step's other sequences are unaffected. A step the
         // expert bank interrupted (a late beat of its load's pulse) poisons
         // nothing: every request of it is interrupted, to be re-run (below).
+        let step_timing = crate::experts::StepTiming::measured(
+            target_ended,
+            !matches!(target_timed, Timed::Untimed),
+            !matches!(timed, Timed::Untimed),
+        );
         let crate::programs::native_target::CompletedTargetOutput {
             readout: output,
             commits,
@@ -976,7 +995,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             failures,
             experts,
             expert_step,
-        } = output.complete(batch, super::recording(self.expert_measures(), core.work())).map_err(DomainError::Invariant)?;
+        } = output
+            .complete(batch, super::recording(self.expert_measures(), core.work()), step_timing)
+            .map_err(DomainError::Invariant)?;
         let interrupted = match experts {
             crate::programs::native_target::ExpertStepEnd::Ran => None,
             crate::programs::native_target::ExpertStepEnd::Interrupted(reason) => Some(reason),
