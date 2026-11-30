@@ -165,15 +165,18 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
             // The host's supply, a node's and the address space show a
             // growth in the call; a cgroup's `memory.current` charges in
             // the call too, so while `free_beyond_target > 0` (headroom
-            // below `min(memory.max, memory.high) - floor`) growth lowers
+            // below `memory.max - floor` or `memory.high`) growth lowers
             // `free_beyond_target` synchronously without evicting page
             // cache. Only when `free_beyond_target <= 0` and the binding
             // cgroup carries clean cache can growth evict file cache whose
             // drop in `memory.stat` lags within memcg's flush.
             growth: match binding.supplier.map(|index| &limits[index].kind) {
-                Some(ProcessLimitKind::CgroupV1 { .. } | ProcessLimitKind::CgroupV2 { .. })
-                    if binding.scope.supply.clean_cache > 0
-                        && binding.scope.supply.free_beyond_target <= 0 =>
+                Some(
+                    ProcessLimitKind::CgroupV1 { .. }
+                    | ProcessLimitKind::CgroupV2 { .. }
+                    | ProcessLimitKind::CgroupV2High { .. },
+                ) if binding.scope.supply.clean_cache > 0
+                    && binding.scope.supply.free_beyond_target <= 0 =>
                 {
                     FLUSH_TIME
                 }

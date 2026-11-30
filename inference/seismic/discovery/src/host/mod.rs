@@ -550,9 +550,18 @@ impl Limit {
     /// `memory.high` lets it, reclaiming and throttling past it), and the
     /// clean file cache within it, never more than its usage (the counters
     /// are read apart), so its supply never exceeds the limit.
+    ///
+    /// Soft throttle watermarks ([`ProcessLimitKind::CgroupV2High`]) bound
+    /// unthrottled supply without clamping hard capacity (`total`), because
+    /// the kernel does not cap capacity or invoke the OOM killer at
+    /// `memory.high`.
     fn scope(&self, capacity: u64) -> Scope {
+        let total = match self.kind {
+            ProcessLimitKind::CgroupV2High { .. } => capacity,
+            _ => self.limit_bytes.min(capacity),
+        };
         Scope {
-            total: self.limit_bytes.min(capacity),
+            total,
             supply: Supply {
                 free_beyond_target: beyond(self.limit_bytes, self.used_bytes),
                 clean_cache: self.reclaimable_bytes.min(self.used_bytes),
@@ -571,10 +580,16 @@ pub(crate) enum ProcessLimitKind {
     /// process's cgroup, the least limit of it and every ancestor (past any
     /// namespace), enforced against its `memory.usage_in_bytes`.
     CgroupV1 { cgroup: String },
-    /// cgroup v2 `memory.max` (or the lower `memory.high`, past which the
-    /// kernel reclaims and throttles) of this process's cgroup or a visible
-    /// ancestor, enforced against that cgroup's `memory.current`.
+    /// cgroup v2 hard limit (`memory.max`) of this process's cgroup or a
+    /// visible ancestor, enforced against that cgroup's `memory.current`
+    /// plus its OOM-safety floor.
     CgroupV2 { cgroup: String },
+    /// cgroup v2 soft throttle watermark (`memory.high`) of this process's
+    /// cgroup or a visible ancestor, past which the kernel reclaims and
+    /// throttles without invoking the OOM killer. Bounds unthrottled supply
+    /// against `memory.current` (with no OOM-safety floor) without clamping
+    /// hard host capacity (`total`).
+    CgroupV2High { cgroup: String },
     /// `RLIMIT_AS`, enforced against the process's `VmSize`.
     AddressSpace,
     /// The memory nodes `Mems_allowed` confines the process to, a strict
@@ -648,13 +663,37 @@ mod tests {
 
     /// A cgroup v2 usage past its `memory.high` is an overrun its supply
     /// shows, less its clean cache, not saturated to none: it binds below
-    /// a host with room.
+    /// a host with room, without clamping hard host capacity (`total`).
     #[test]
     fn a_cgroups_overrun_is_negative_supply() {
-        let overrun = binding(host(64 * GB, 40 * GB, 0, 0), &[cgroup(32 * GB, 35 * GB, GB)]);
+        let high = Limit {
+            kind: ProcessLimitKind::CgroupV2High { cgroup: "/load".into() },
+            limit_bytes: 32 * GB,
+            used_bytes: 35 * GB,
+            reclaimable_bytes: GB,
+        };
+        let overrun = binding(host(64 * GB, 40 * GB, 0, 0), &[high]);
         let supply = Supply { free_beyond_target: -3 * GB as i64, clean_cache: GB, cold_reclaimable: 0 };
-        assert_eq!(overrun, Binding { scope: Scope { total: 32 * GB, supply }, supplier: Some(0) });
+        assert_eq!(overrun, Binding { scope: Scope { total: 64 * GB, supply }, supplier: Some(0) });
         assert_eq!(supply.balance(), -2 * GB as i64);
+    }
+
+    /// Soft `memory.high` bounds unthrottled supply without clamping hard
+    /// host RAM capacity (`total`), whereas hard `memory.max` clamps `total`.
+    #[test]
+    fn soft_cgroup_high_bounds_supply_without_clamping_total() {
+        let high = Limit {
+            kind: ProcessLimitKind::CgroupV2High { cgroup: "/user.slice".into() },
+            limit_bytes: 14 * GB,
+            used_bytes: 10 * GB,
+            reclaimable_bytes: GB,
+        };
+        let bound = binding(host(32 * GB, 20 * GB, 0, 0), &[high]);
+        assert_eq!(bound.scope.total, 32 * GB, "soft memory.high must not clamp host RAM capacity");
+        assert_eq!(bound.scope.supply.free_beyond_target, (4 * GB) as i64);
+        assert_eq!(bound.scope.supply.clean_cache, GB);
+        assert_eq!(bound.scope.supply.total(), 5 * GB);
+        assert_eq!(bound.supplier, Some(0));
     }
 
     /// A cgroup with `cold_reclaimable = 0` must never inflate immediate

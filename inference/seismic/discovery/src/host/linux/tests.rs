@@ -60,6 +60,15 @@ fn cgroup_v2(cgroup: &str, limit_bytes: u64, used_bytes: u64) -> Limit {
     }
 }
 
+fn cgroup_v2_high(cgroup: &str, limit_bytes: u64, used_bytes: u64) -> Limit {
+    Limit {
+        kind: ProcessLimitKind::CgroupV2High { cgroup: cgroup.into() },
+        limit_bytes,
+        used_bytes,
+        reclaimable_bytes: 0,
+    }
+}
+
 /// The v1 page counter's maximum as `hierarchical_memory_limit` shows it
 /// for no limit, of 4 KiB pages.
 fn v1_unlimited() -> u64 {
@@ -256,9 +265,10 @@ fn no_cgroup_mount_gives_no_limit() {
 
 // Defects fixed.
 
-/// cgroup v2: every visible level that sets a limit is one, innermost
-/// first, each the lower of its `memory.max` and `memory.high`; the root
-/// (no `memory.max`) none.
+/// cgroup v2: every visible level that sets a limit is reported, innermost
+/// first, separating hard `memory.max` (`CgroupV2`) from soft `memory.high`
+/// (`CgroupV2High`, when strictly below `memory.max`); the root (no
+/// `memory.max` or `memory.high`) none.
 #[test]
 fn v2_reports_every_limited_level_up_to_the_root() {
     let machine = Machine::in_cgroup(
@@ -277,7 +287,8 @@ fn v2_reports_every_limited_level_up_to_the_root() {
     assert_eq!(
         limits(&*machine),
         [
-            cgroup_v2("/user.slice/user-1.slice", 4000, 900),
+            cgroup_v2("/user.slice/user-1.slice", 5000, 900),
+            cgroup_v2_high("/user.slice/user-1.slice", 4000, 900),
             cgroup_v2("/user.slice", 8000, 1200)
         ]
     );
@@ -908,5 +919,101 @@ fn linux_cma_and_swapless_host_floor_prevent_pinned_oom() {
         with_swap.supply.free_beyond_target,
         (10 * GB - 34_789 * 4096) as i64,
         "swap-backed Linux hosts keep the kernel zone low watermark"
+    );
+}
+
+/// Regression for issue #156: cgroup v2 `memory.high` is a soft kernel
+/// reclaim/throttle watermark (never OOM-killing), NOT a hard OOM ceiling:
+/// 1. When only `memory.high` is set (`memory.max = max`), `HostSample::total`
+///    stays at `MemTotal` (not clamped to `memory.high`), and `oom_floor` is
+///    NOT subtracted from `memory.high`.
+/// 2. When both `memory.max` and `memory.high` are set, `HostSample::total` is
+///    clamped to `memory.max`, `oom_floor` applies ONLY to `memory.max`, and
+///    `supply` takes the tighter of `(memory.max - oom_floor)` and `memory.high`.
+/// 3. Clear host diagnostics are emitted whenever a hard cgroup limit caps
+///    host RAM below `MemTotal` or a soft `memory.high` throttles below it.
+#[test]
+fn v2_memory_high_does_not_apply_oom_floor_or_clamp_total_and_diagnostics_report_caps() {
+    let machine = Machine::in_cgroup(
+        "v2-high-vs-max",
+        "0::/user.slice/user-1000.slice/app.scope\n",
+        V2_MOUNT,
+    );
+    // 32 GiB host with 24 GiB free and swap enabled.
+    machine.file(
+        "/proc/meminfo",
+        "MemTotal:       33554432 kB\n\
+         MemFree:        25165824 kB\n\
+         SwapTotal:       8388608 kB\n\
+         SwapFree:        8388608 kB\n",
+    );
+    machine.file("/proc/zoneinfo", "Node 0, zone Normal\n        low 1\n");
+
+    let slice = "/sys/fs/cgroup/user.slice/user-1000.slice";
+    let app = "/sys/fs/cgroup/user.slice/user-1000.slice/app.scope";
+    machine.file(&format!("{app}/memory.max"), "max\n");
+    machine.file(&format!("{app}/memory.high"), "max\n");
+    machine.file(&format!("{app}/memory.current"), &format!("{}\n", 2 * GB));
+
+    // Case 1: Soft `memory.high = 14 GiB`, `memory.max = max`, `memory.current = 10 GiB`.
+    machine.file(&format!("{slice}/memory.max"), "max\n");
+    machine.file(&format!("{slice}/memory.high"), &format!("{}\n", 14 * GB));
+    machine.file(&format!("{slice}/memory.current"), &format!("{}\n", 10 * GB));
+    machine.file(
+        &format!("{slice}/memory.stat"),
+        "active_file 0\ninactive_file 0\nfile_dirty 0\nfile_writeback 0\n",
+    );
+
+    let active = limits(&*machine);
+    assert_eq!(active, [cgroup_v2_high("/user.slice/user-1000.slice", 14 * GB, 10 * GB)]);
+    let s = sample(&*machine);
+    assert_eq!(s.total, 32 * GB, "soft memory.high must not clamp HostSample::total below MemTotal");
+    assert_eq!(
+        s.supply.free_beyond_target,
+        (4 * GB) as i64,
+        "memory.high must not subtract oom_floor (would have lost 14 GiB / 12 = 1.17 GiB)"
+    );
+    let diags = diagnostics(&*machine);
+    assert_eq!(diags.len(), 1, "expected soft memory.high diagnostic: {diags:?}");
+    assert!(
+        diags[0].message.contains("cgroup soft memory throttle active")
+            && diags[0].message.contains("/user.slice/user-1000.slice")
+            && diags[0].message.contains("memory.high"),
+        "unexpected diagnostic: {}",
+        diags[0].message
+    );
+
+    // Case 2: Hard `memory.max = 16 GiB` AND soft `memory.high = 14 GiB`, `current = 10 GiB`.
+    // `memory.max - oom_floor(16 GiB)` = 16 - 1.33 = 14.67 GiB > 14 GiB (`memory.high` binds supply),
+    // while `total` is clamped to hard `memory.max = 16 GiB`.
+    machine.file(&format!("{slice}/memory.max"), &format!("{}\n", 16 * GB));
+    let s = sample(&*machine);
+    assert_eq!(s.total, 16 * GB, "hard memory.max clamps HostSample::total");
+    assert_eq!(
+        s.supply.free_beyond_target,
+        (4 * GB) as i64,
+        "supply is 14 GiB - 10 GiB (memory.high without oom_floor), not 14 GiB - 1.17 GiB - 10 GiB"
+    );
+    let diags = diagnostics(&*machine);
+    assert_eq!(diags.len(), 2, "expected both hard cap and soft throttle diagnostics: {diags:?}");
+    assert!(
+        diags.iter().any(|d| d.message.contains("cgroup memory limit active") && d.message.contains("memory.max")),
+        "missing hard memory.max diagnostic: {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.message.contains("cgroup soft memory throttle active") && d.message.contains("memory.high")),
+        "missing soft memory.high diagnostic: {diags:?}"
+    );
+
+    // Case 3: Hard `memory.max = 15 GiB` AND soft `memory.high = 14.5 GiB`, `current = 10 GiB`.
+    // `memory.max - oom_floor(15 GiB)` = 15 - 1.25 = 13.75 GiB < 14.5 GiB (`memory.max` OOM floor binds supply).
+    machine.file(&format!("{slice}/memory.max"), &format!("{}\n", 15 * GB));
+    machine.file(&format!("{slice}/memory.high"), &format!("{}\n", 14 * GB + GB / 2));
+    let s = sample(&*machine);
+    assert_eq!(s.total, 15 * GB);
+    assert_eq!(
+        s.supply.free_beyond_target,
+        (15 * GB - 10 * GB - (15 * GB) / 12) as i64,
+        "OOM-safety floor below hard memory.max binds when tighter than memory.high"
     );
 }

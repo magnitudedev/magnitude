@@ -37,37 +37,88 @@ pub(super) fn own_cgroup(sys: &impl Sys) -> Option<PathBuf> {
     Cgroups::of_process(sys).own(sys)
 }
 
-/// "container memory limit not set", exactly where this process's cgroup
-/// v2 mount is a private cgroup namespace's root (the mount point's own
-/// `memory.max` exists: the true root has none) and no level from this
-/// process's cgroup up to it sets a limit (every `memory.max` and
-/// `memory.high` is `max`). A limit set above a namespace is invisible
-/// inside it, so the host's RAM is the bound this process sees; a cgroup
-/// v1 limit is read past namespaces (`hierarchical_memory_limit`), so
-/// needs no line.
+/// Host cgroup diagnostics:
+/// - "container memory limit not set" where this process's cgroup v2 mount
+///   is a private cgroup namespace's root (the mount point's own
+///   `memory.max` exists: the true root has none) and no level from this
+///   process's cgroup up to it sets a limit (every `memory.max` and
+///   `memory.high` is `max`). A limit set above a namespace is invisible
+///   inside it, so the host's RAM is the bound this process sees; a cgroup
+///   v1 limit is read past namespaces (`hierarchical_memory_limit`), so
+///   needs no line.
+/// - "cgroup memory limit active" where a hard cgroup limit (`memory.max` or
+///   cgroup v1 `hierarchical_memory_limit`) caps host RAM strictly below
+///   `MemTotal`.
+/// - "cgroup soft memory throttle active" where a cgroup v2 soft throttle
+///   watermark (`memory.high`) sits strictly below both `MemTotal` and any
+///   hard cgroup limit.
 pub(crate) fn diagnostics(sys: &impl Sys) -> Vec<Diagnostic> {
-    let Some(v2) = Cgroups::of_process(sys).v2 else {
-        return Vec::new();
-    };
-    let namespace = sys.text(&v2.point.join("memory.max")).is_some();
-    let unlimited = || {
-        v2.levels().all(|(directory, _)| {
-            ["memory.max", "memory.high"].iter().all(|name| {
-                sys.text(&directory.join(name))
-                    .is_none_or(|value| value.trim() == "max")
+    let cgroups = Cgroups::of_process(sys);
+    let mut reported = Vec::new();
+    if let Some(v2) = &cgroups.v2 {
+        let namespace = sys.text(&v2.point.join("memory.max")).is_some();
+        let unlimited = || {
+            v2.levels().all(|(directory, _)| {
+                ["memory.max", "memory.high"].iter().all(|name| {
+                    sys.text(&directory.join(name))
+                        .is_none_or(|value| value.trim() == "max")
+                })
             })
-        })
-    };
-    match namespace && unlimited() {
-        true => vec![Diagnostic {
-            source: DiagnosticSource::Host,
-            message: "container memory limit not set: this container's cgroup sets no memory.max or memory.high, \
-                      so any limit above it is invisible and the host's RAM is taken as the bound; set one \
-                      (Docker `--memory`, Kubernetes `resources.limits.memory`)"
-                .into(),
-        }],
-        false => Vec::new(),
+        };
+        if namespace && unlimited() {
+            reported.push(Diagnostic {
+                source: DiagnosticSource::Host,
+                message: "container memory limit not set: this container's cgroup sets no memory.max or memory.high, \
+                          so any limit above it is invisible and the host's RAM is taken as the bound; set one \
+                          (Docker `--memory`, Kubernetes `resources.limits.memory`)"
+                    .into(),
+            });
+        }
     }
+    let host_total = super::memory::host_total(sys).value;
+    let active = cgroups.limits(sys);
+    let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    let hard_cap = active
+        .iter()
+        .filter_map(|limit| match &limit.kind {
+            ProcessLimitKind::CgroupV2 { cgroup } => Some((cgroup.as_str(), "memory.max", limit.limit_bytes)),
+            ProcessLimitKind::CgroupV1 { cgroup } => {
+                Some((cgroup.as_str(), "memory.limit_in_bytes", limit.limit_bytes))
+            }
+            _ => None,
+        })
+        .min_by_key(|&(_, _, bytes)| bytes)
+        .filter(|&(_, _, bytes)| bytes < host_total);
+    if let Some((cgroup, control, limit_bytes)) = hard_cap {
+        reported.push(Diagnostic {
+            source: DiagnosticSource::Host,
+            message: format!(
+                "cgroup memory limit active: {cgroup} ({control}) caps host RAM to {limit_bytes} bytes ({:.2} GiB) below MemTotal {host_total} bytes ({:.2} GiB)",
+                gib(limit_bytes),
+                gib(host_total),
+            ),
+        });
+    }
+    let effective_hard = hard_cap.map_or(host_total, |(_, _, bytes)| bytes);
+    let soft_throttle = active
+        .iter()
+        .filter_map(|limit| match &limit.kind {
+            ProcessLimitKind::CgroupV2High { cgroup } => Some((cgroup.as_str(), limit.limit_bytes)),
+            _ => None,
+        })
+        .min_by_key(|&(_, bytes)| bytes)
+        .filter(|&(_, bytes)| bytes < effective_hard);
+    if let Some((cgroup, limit_bytes)) = soft_throttle {
+        reported.push(Diagnostic {
+            source: DiagnosticSource::Host,
+            message: format!(
+                "cgroup soft memory throttle active: {cgroup} (memory.high) throttles host RAM supply above {limit_bytes} bytes ({:.2} GiB) (MemTotal {host_total} bytes, {:.2} GiB)",
+                gib(limit_bytes),
+                gib(host_total),
+            ),
+        });
+    }
+    reported
 }
 
 /// This process's cgroups, found once: the v1 `memory` hierarchy's, where
@@ -148,23 +199,26 @@ impl Cgroups {
     }
 
     /// The cgroups' limits now, innermost first: the v1 hierarchical limit,
-    /// and each v2 level's from this process's cgroup up to the mount.
+    /// and each v2 level's hard (`memory.max`) and soft (`memory.high`) limits
+    /// from this process's cgroup up to the mount.
     fn limits(&self, sys: &impl Sys) -> Vec<Limit> {
         let v1 = self.v1.as_ref().and_then(|v1| v1_limit(sys, v1));
         let v2 = self
             .v2
             .iter()
             .flat_map(|v2| v2.levels())
-            .filter_map(|(directory, cgroup)| v2_limit(sys, &directory, cgroup));
+            .flat_map(|(directory, cgroup)| v2_limits(sys, &directory, &cgroup));
         v1.into_iter().chain(v2).collect()
     }
 }
 
-/// OOM-safety reserve below a Linux memory ceiling (a cgroup's `memory.max` /
-/// `memory.high` / `hierarchical_memory_limit`, or a swapless host's
+/// OOM-safety reserve below a hard Linux memory ceiling (a cgroup's
+/// `memory.max` / `hierarchical_memory_limit`, or a swapless host's
 /// `MemTotal` when `SwapTotal == 0`): unlike a swap-backed host where kswapd
-/// can page out anonymous spikes, a cgroup limit or a swapless host has no
-/// anonymous escape valve and OOM-kills immediately on overrun.
+/// can page out anonymous spikes, a hard cgroup limit or a swapless host has
+/// no anonymous escape valve and OOM-kills immediately on overrun. Soft
+/// `memory.high` is a kernel reclaim/throttle watermark that never invokes
+/// the OOM killer, so it does not subtract this floor.
 ///
 /// Reserves `min(limit / 12, 2 GiB)` when a cgroup can spill anonymous
 /// bursts to swap, and `min(limit / 12, 4 GiB)` when swap is explicitly
@@ -237,24 +291,33 @@ fn v1_limit(sys: &impl Sys, mount: &CgroupMount) -> Option<Limit> {
     })
 }
 
-/// A cgroup v2 level's limit: the lower of `memory.max` and `memory.high`
-/// (past which the kernel reclaims the cgroup and throttles it), enforced
-/// against its `memory.current` plus [`cgroup_floor`]; its clean file cache
-/// from its `memory.stat`, excluding mapped regular-file pages
-/// (`file_mapped − shmem`, executables and shared libraries). None where both
-/// are `max` or missing (the root, or no memory controller), or where
-/// `memory.current` is missing.
-fn v2_limit(sys: &impl Sys, directory: &Path, cgroup: String) -> Option<Limit> {
-    let limit_bytes = ["memory.max", "memory.high"]
-        .into_iter()
-        .filter_map(|name| {
-            let file = directory.join(name);
-            let value = sys.text(&file)?;
-            let value = value.trim();
-            (value != "max").then(|| parse_bytes(&file, value))
-        })
-        .min()?;
-    let raw_used = read_bytes(sys, &directory.join("memory.current"))?;
+/// A cgroup v2 level's limits:
+/// - `memory.max` (hard OOM ceiling, [`ProcessLimitKind::CgroupV2`]): caps
+///   hard capacity (`total`) and reserves [`oom_floor`] above `memory.current`.
+/// - `memory.high` (soft reclaim/throttle watermark,
+///   [`ProcessLimitKind::CgroupV2High`]), when finite and strictly below any
+///   `memory.max`: bounds unthrottled supply directly against `memory.current`
+///   without subtracting [`oom_floor`] and without clamping hard capacity.
+///
+/// Both share the level's clean file cache from `memory.stat`, excluding
+/// mapped regular-file pages (`file_mapped − shmem`, executables and shared
+/// libraries). Empty where both are `max` or missing (the root, or no memory
+/// controller), or where `memory.current` is missing.
+fn v2_limits(sys: &impl Sys, directory: &Path, cgroup: &str) -> Vec<Limit> {
+    let read_bound = |name: &str| {
+        let file = directory.join(name);
+        let value = sys.text(&file)?;
+        let value = value.trim();
+        (value != "max").then(|| parse_bytes(&file, value))
+    };
+    let max_limit = read_bound("memory.max");
+    let high_limit = read_bound("memory.high");
+    if max_limit.is_none() && high_limit.is_none() {
+        return Vec::new();
+    }
+    let Some(raw_used) = read_bytes(sys, &directory.join("memory.current")) else {
+        return Vec::new();
+    };
     let path = directory.join("memory.stat");
     let cache = ["active_file", "inactive_file", "file_dirty", "file_writeback"];
     let stat = sys.text(&path);
@@ -272,15 +335,33 @@ fn v2_limit(sys: &impl Sys, directory: &Path, cgroup: String) -> Option<Limit> {
         mapped_file,
     )
     .min(raw_used);
-    let swap_disabled = sys
-        .text(&directory.join("memory.swap.max"))
-        .is_some_and(|value| value.trim() == "0");
-    Some(Limit {
-        kind: ProcessLimitKind::CgroupV2 { cgroup },
-        limit_bytes,
-        used_bytes: raw_used.saturating_add(oom_floor(limit_bytes, swap_disabled)),
-        reclaimable_bytes,
-    })
+    let mut out = Vec::new();
+    if let Some(limit_bytes) = max_limit {
+        let swap_disabled = sys
+            .text(&directory.join("memory.swap.max"))
+            .is_some_and(|value| value.trim() == "0");
+        out.push(Limit {
+            kind: ProcessLimitKind::CgroupV2 {
+                cgroup: cgroup.to_owned(),
+            },
+            limit_bytes,
+            used_bytes: raw_used.saturating_add(oom_floor(limit_bytes, swap_disabled)),
+            reclaimable_bytes,
+        });
+    }
+    if let Some(limit_bytes) = high_limit {
+        if max_limit.is_none_or(|max_bytes| limit_bytes < max_bytes) {
+            out.push(Limit {
+                kind: ProcessLimitKind::CgroupV2High {
+                    cgroup: cgroup.to_owned(),
+                },
+                limit_bytes,
+                used_bytes: raw_used,
+                reclaimable_bytes,
+            });
+        }
+    }
+    out
 }
 
 /// `RLIMIT_AS`, enforced against the process's address space: `VmSize` of
