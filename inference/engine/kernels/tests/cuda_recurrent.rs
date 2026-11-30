@@ -291,9 +291,10 @@ fn cuda_recurrent_scoped_tuning_completes() {
         points,
         // Eight rounding steps of the `bf16` activations: the engine's
         // standard α.
-        seismic::NumericalRequirement::RoundingSteps {
-            alpha: 8.,
+        seismic::NumericalRequirement::FidelityMargin {
+            margin_bits: seismic::MARGIN_BITS,
             activation: Some(seismic::DType::BF16),
+            weight_noise: None,
         },
         search(),
     )

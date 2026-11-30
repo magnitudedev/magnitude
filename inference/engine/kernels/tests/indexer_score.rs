@@ -614,7 +614,11 @@ fn indexer_score_at_deepseek_v41_prefill_shape_times() {
             indexer_score::Elements { A: Element::bf16() },
             &statics,
             vec![point],
-            seismic::NumericalRequirement::RoundingSteps { alpha: 8., activation: Some(seismic::DType::BF16) },
+            seismic::NumericalRequirement::FidelityMargin {
+                margin_bits: seismic::MARGIN_BITS,
+                activation: Some(seismic::DType::BF16),
+                weight_noise: None,
+            },
             seismic::Strategy::Survey(seismic::SurveyPlan {
                 samples: 15,
                 min_sample_seconds: 0.001,

@@ -3078,10 +3078,14 @@ fn measurements_are_the_same_facts_under_every_alpha() {
             )
             .unwrap_or_else(|error| panic!("{:?}: {error}", device.backend()))
         };
-        let steps = |alpha, activation| NumericalRequirement::RoundingSteps { alpha, activation };
+        let margin = |margin_bits, activation| NumericalRequirement::FidelityMargin {
+            margin_bits,
+            activation,
+            weight_noise: None,
+        };
         let exact = run(NumericalRequirement::BitExact);
-        let strict = run(steps(1., None));
-        let loose = run(steps(1e9, None));
+        let strict = run(margin(10., None));
+        let loose = run(margin(-1000., None));
         // A candidate measured under two requirements was measured to the
         // same numbers under both; α alone decides which of them the
         // record admits. What a search goes on to ask for follows what it
@@ -3301,9 +3305,10 @@ fn stray_writes_are_observed_where_declared(device: Device) {
     };
     let exact = NumericalRequirement::BitExact;
     // Any finite error in a written row is within this.
-    let anything = NumericalRequirement::RoundingSteps {
-        alpha: f64::MAX,
+    let anything = NumericalRequirement::FidelityMargin {
+        margin_bits: -1000.0,
         activation: None,
+        weight_noise: None,
     };
     assert!(
         matches!(stray(Guard::None, exact.clone()), Outcome::Measured { .. }),

@@ -23,8 +23,9 @@
 //! interrupted. Expiry is neither a numerical nor an execution rejection.
 
 pub use super::admission::{
-    Constraint, GOVERNING_STEP, GoverningStep, NumericalObservation, NumericalRequirement,
-    Reselection, Violation, admit, governing_ratio, reselect,
+    BF16_ROUNDING_RMS, Constraint, GOVERNING_STEP, GoverningStep, MARGIN_BITS,
+    NumericalObservation, NumericalRequirement, Reselection, Violation, admit, governing_ratio,
+    reselect,
 };
 use super::budget::{Footprint, Linear, Observed, PointPrices, Quote};
 use seismic_lang::checked::OnDevice;

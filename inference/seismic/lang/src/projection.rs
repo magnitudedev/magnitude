@@ -564,6 +564,11 @@ fn expand_native(
     native.projected_rows = (!taking.routed).then_some(taking.rows);
     native.projected_segments = taking.segmented.then(|| taking.served.clone());
     native.projected_ordered = if taking.segmented && segment_ordered.iter().any(|&b| b) { segment_ordered } else { Vec::new() };
+    for weight in &weights {
+        if !weight.planes && !native.projected_weights.contains(&weight.element.name) {
+            native.projected_weights.push(weight.element.name.clone());
+        }
+    }
     let routed = taking.routed.then(|| Routed {
         choices: match per_row {
             Some(per_row) => per_row.choices.clone(),

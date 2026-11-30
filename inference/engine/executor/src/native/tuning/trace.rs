@@ -199,8 +199,8 @@ impl TuningTrace {
             },
             "budget_seconds": settings.budget.as_secs_f64(),
             "fresh": settings.fresh,
-            "alpha": profile.alpha(),
-            "admission": "rounding_steps",
+            "margin_bits": profile.margin_bits(),
+            "admission": "fidelity_margin",
             "governing_step": seismic::GOVERNING_STEP,
             "comparison_version": seismic::COMPARISON_VERSION,
             // A probed property not yet measured is null.

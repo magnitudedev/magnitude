@@ -176,17 +176,26 @@ fn launches_reach_the_points_at_their_rows_sequences_and_histories() {
     );
 }
 
-/// The requirement of the test units: `alpha` rounding steps of `bf16`.
-fn steps(alpha: f64) -> seismic::NumericalRequirement {
-    seismic::NumericalRequirement::RoundingSteps {
-        alpha,
+/// The requirement of the test units: `margin_bits` over `bf16` weights and
+/// `bf16` activations.
+fn steps(margin_bits: f64) -> seismic::NumericalRequirement {
+    seismic::NumericalRequirement::FidelityMargin {
+        margin_bits,
         activation: Some(DType::BF16),
+        weight_noise: Element::bf16().relative_rounding_noise(),
     }
 }
 
+fn bf16_allowance(margin_bits: f64) -> f64 {
+    let b_w = Element::bf16().relative_rounding_noise().unwrap();
+    let b_sto = (b_w * b_w + seismic::BF16_ROUNDING_RMS * seismic::BF16_ROUNDING_RMS).sqrt();
+    let b_model = b_sto.max(seismic::BF16_ROUNDING_RMS);
+    2.0f64.powf(-margin_bits) * b_model.sqrt()
+}
+
 /// A candidate's measurement at `point`, made under the key `variant`: its
-/// one `bf16` result is `ratio` rounding steps from the default's.
-fn observation(point: &str, variant: u64, ratio: f64) -> seismic::NumericalObservation {
+/// one `bf16` result has relative RMS error `eps` from the default's.
+fn observation(point: &str, variant: u64, eps: f64) -> seismic::NumericalObservation {
     seismic::NumericalObservation {
         point: point.into(),
         key: seismic::LaunchKey {
@@ -201,12 +210,12 @@ fn observation(point: &str, variant: u64, ratio: f64) -> seismic::NumericalObser
                 differing: 64,
                 exact_mismatches: 0,
                 non_finite_mismatches: 0,
-                error_power: ratio * ratio,
-                reference_power: 64.,
-                maximum_absolute_error: ratio,
+                error_power: 64.0 * eps * eps,
+                reference_power: 64.0,
+                maximum_absolute_error: eps,
                 step_power: vec![seismic::StepPower {
                     dtype: DType::BF16,
-                    power: 1.,
+                    power: 64.0 * seismic::BF16_ROUNDING_RMS * seismic::BF16_ROUNDING_RMS,
                 }],
             }),
         }]],
@@ -231,7 +240,7 @@ fn demanded_cache_requires_selected_native_default_evidence_for_every_case() {
         entry: "fixture".into(),
         backend: "fixture".into(),
         points: Vec::new(),
-        requirement: steps(8.),
+        requirement: steps(seismic::MARGIN_BITS),
         observations: Vec::new(),
         served: vec![default, overall.clone()],
         reselection: None,
@@ -262,7 +271,7 @@ fn demanded_cache_requires_selected_native_default_evidence_for_every_case() {
     assert!(ChosenEvidence::of(&result).qualified_at(&shapes, true).is_ok());
     result
         .observations
-        .push(observation(&shapes[0].label, 4, 2.));
+        .push(observation(&shapes[0].label, 4, 0.005));
     result.configurations[0].observations.push(0);
     assert!(
         ChosenEvidence::of(&result).qualified_at(&shapes, false).is_err(),
@@ -272,20 +281,20 @@ fn demanded_cache_requires_selected_native_default_evidence_for_every_case() {
     // selected one's.
     result
         .observations
-        .push(observation(&shapes[1].label, 8, 2.));
+        .push(observation(&shapes[1].label, 8, 0.005));
     assert!(ChosenEvidence::of(&result).qualified_at(&shapes, false).is_err());
     result.configurations[0].observations.push(1);
     assert!(ChosenEvidence::of(&result).qualified_at(&shapes, false).is_ok());
-    // Evidence at every case is not admission: one measurement beyond α
-    // disqualifies the choice.
-    result.observations[1] = observation(&shapes[1].label, 4, 8.5);
+    // Evidence at every case is not admission: one measurement beyond
+    // margin disqualifies the choice.
+    result.observations[1] = observation(&shapes[1].label, 4, 0.05);
     assert!(
         ChosenEvidence::of(&result)
             .qualified_at(&shapes, false)
             .unwrap_err()
-            .contains("error ratio 8.5 exceeds alpha 8")
+            .contains("exceeds allowance")
     );
-    result.observations[1] = observation(&shapes[1].label, 4, 2.);
+    result.observations[1] = observation(&shapes[1].label, 4, 0.005);
     // A choice its search never promoted has no confirmation or coverage.
     let promoted = result.served.pop().unwrap();
     assert!(ChosenEvidence::of(&result).qualified_at(&shapes, false).is_err());
@@ -502,7 +511,7 @@ fn the_tuning_cache_key_is_what_a_result_is_valid_for() {
         seismic::COMPARISON_VERSION
     )));
     assert_ne!(key(&shapes), measured(&shapes, Some(DType::F16)));
-    assert!(!key(&shapes).contains("profile") && !key(&shapes).contains("alpha"));
+    assert!(!key(&shapes).contains("profile") && !key(&shapes).contains("margin"));
 }
 
 #[test]
@@ -1057,13 +1066,18 @@ impl EntryTuning for FakeCase {
     ) -> Result<Box<dyn EntrySearch<Self::Entry>>, TuneError> {
         assert_eq!(&self.chosen.statics, statics.statics());
         // The unit's activation type is the entry's `A` binding.
-        let seismic::NumericalRequirement::RoundingSteps { alpha, activation } = validation else {
-            panic!("the engine holds candidates to rounding steps, not {validation:?}")
+        let seismic::NumericalRequirement::FidelityMargin {
+            margin_bits,
+            activation,
+            ..
+        } = validation
+        else {
+            panic!("the engine holds candidates to fidelity margin, not {validation:?}")
         };
         assert_eq!(activation, Some(DType::BF16));
         Ok(Box::new(FakeSearch {
             case: self.clone(),
-            alpha,
+            margin_bits,
             specs: Vec::new(),
             formed: false,
             discovered: 0,
@@ -1096,7 +1110,7 @@ impl EntryTuning for FakeCase {
 /// as α at its first point and is rejected there.
 struct FakeSearch {
     case: FakeCase,
-    alpha: f64,
+    margin_bits: f64,
     specs: Vec<seismic::PointSpec>,
     formed: bool,
     discovered: usize,
@@ -1188,10 +1202,11 @@ impl EntrySearch<dense_output::Entry> for FakeSearch {
         if self.measured {
             let mut rejected = self.case.chosen.clone();
             rejected.launches[0].insert("ROWS".into(), 4);
+            let allowance = bf16_allowance(self.margin_bits);
             observations.extend(
                 self.specs
                     .iter()
-                    .map(|spec| observation(&spec.label, 2, self.alpha / 4.)),
+                    .map(|spec| observation(&spec.label, 2, allowance * 0.25)),
             );
             configurations.push(ConfigurationRecord {
                 launches: Vec::new(),
@@ -1204,7 +1219,7 @@ impl EntrySearch<dense_output::Entry> for FakeSearch {
                     confirmed: Vec::new(),
                 },
             });
-            let beyond = observation(&self.specs[0].label, 4, self.alpha * 1.5);
+            let beyond = observation(&self.specs[0].label, 4, allowance * 1.5);
             configurations.push(ConfigurationRecord {
                 launches: Vec::new(),
                 formation: None,
@@ -1212,7 +1227,7 @@ impl EntrySearch<dense_output::Entry> for FakeSearch {
                 artifact: Some("c".into()),
                 observations: vec![observations.len()],
                 outcome: Outcome::Excluded(
-                    seismic::admit(&beyond, &steps(self.alpha))
+                    seismic::admit(&beyond, &steps(self.margin_bits))
                         .unwrap_err()
                         .exclusion(),
                 ),
@@ -1240,7 +1255,7 @@ impl EntrySearch<dense_output::Entry> for FakeSearch {
                     class: spec.class.clone(),
                 })
                 .collect(),
-            requirement: steps(self.alpha),
+            requirement: steps(self.margin_bits),
             observations,
             served: std::iter::once(self.case.defaults.clone())
                 .chain(self.promoted.then(|| self.case.chosen.clone()))
@@ -2492,12 +2507,12 @@ fn a_stored_record_is_served_under_another_alpha_without_forming_or_measuring() 
         context_tokens: 256,
         image_cells: 0,
     };
-    // One load under `alpha`: the unit's outcome, and its case, which
+    // One load under `margin_bits`: the unit's outcome, and its case, which
     // counts what the load formed, built and measured.
-    let load_under = |alpha: f64| -> (TunedEntry, FakeCase) {
+    let load_under = |margin_bits: f64| -> (TunedEntry, FakeCase) {
         let case = FakeCase::new(&implementation, &statics, "implementation a");
         let profile = super::precision::NumericalProfile {
-            alpha: seismic::Limit::new(alpha).unwrap(),
+            margin_bits: seismic::Finite::new(margin_bits).unwrap(),
             cpu_sites: true,
         }
         .resolve()
@@ -2534,9 +2549,9 @@ fn a_stored_record_is_served_under_another_alpha_without_forming_or_measuring() 
     };
     let stored_results = || std::fs::read_dir(root.join("tuning")).unwrap().count();
 
-    // The search: its challenger, a quarter of α from the defaults, is
-    // promoted; another candidate, half as far again as α, is rejected.
-    let (searched, first) = load_under(8.);
+    // The search: its challenger (0.25x allowance) is promoted; another
+    // candidate (1.5x allowance) is rejected.
+    let (searched, first) = load_under(seismic::MARGIN_BITS);
     assert_eq!(searched.origin, TuningOrigin::Searched);
     assert!(searched.qualified && first.formations.get() == 1);
     assert_eq!(searched.overall, first.chosen);
@@ -2547,9 +2562,9 @@ fn a_stored_record_is_served_under_another_alpha_without_forming_or_measuring() 
     );
     assert_eq!(stored_results(), 1);
 
-    // A stricter α than the challenger's ratio of 2: the same record, the
-    // choice before the challenger, no work.
-    let (strict, case) = load_under(1.);
+    // A stricter margin_bits (+2.65 bits -> 0.16x allowance < 0.25x): the
+    // same record, the choice before the challenger, no work.
+    let (strict, case) = load_under(seismic::MARGIN_BITS + 2.65);
     assert_eq!(strict.origin, TuningOrigin::Stored);
     assert!(untouched(&case), "re-selection forms and measures nothing");
     assert_eq!(strict.overall, case.defaults);
@@ -2557,11 +2572,11 @@ fn a_stored_record_is_served_under_another_alpha_without_forming_or_measuring() 
     // Chosen again from the evidence, which this load therefore holds.
     assert!(matches!(strict.receipt, Receipt::Held(_)));
     let strict_evidence = evidence(&strict);
-    assert_eq!(strict_evidence.requirement, steps(1.));
+    assert_eq!(strict_evidence.requirement, steps(seismic::MARGIN_BITS + 2.65));
     let reselection = strict_evidence.reselection.as_ref().unwrap();
-    assert_eq!(reselection.searched, steps(8.));
+    assert_eq!(reselection.searched, steps(seismic::MARGIN_BITS));
     assert!(reselection.unserved.is_empty());
-    // Both candidates are beyond this α; their measurements are unchanged.
+    // Both candidates are beyond this margin; their measurements are unchanged.
     assert_eq!(strict.rejections, 2);
     assert_eq!(
         strict_evidence.observations,
@@ -2569,11 +2584,11 @@ fn a_stored_record_is_served_under_another_alpha_without_forming_or_measuring() 
     );
     assert_eq!(stored_results(), 1);
 
-    // A looser α than the rejected candidate's ratio of 12 admits its
-    // measurements, but it has no timing, confirmation or coverage: the
-    // promoted challenger is still served, and the record says what was
-    // left unserved.
-    let (loose, case) = load_under(16.);
+    // A looser margin_bits (-1.0 bits -> 2x allowance > 1.5x) admits the
+    // rejected candidate's measurements, but it has no timing, confirmation or
+    // coverage: the promoted challenger is still served, and the record says
+    // what was left unserved.
+    let (loose, case) = load_under(seismic::MARGIN_BITS - 1.0);
     assert_eq!(loose.origin, TuningOrigin::Stored);
     assert!(untouched(&case));
     assert_eq!(loose.overall, searched.overall);
@@ -2584,8 +2599,8 @@ fn a_stored_record_is_served_under_another_alpha_without_forming_or_measuring() 
     assert_eq!(reselection.unserved[0].launches[0]["ROWS"], 4);
     assert_ne!(reselection.unserved[0], loose.overall);
 
-    // The α it was searched under again: the stored choice as it was.
-    let (again, case) = load_under(8.);
+    // The margin_bits it was searched under again: the stored choice as it was.
+    let (again, case) = load_under(seismic::MARGIN_BITS);
     assert!(untouched(&case));
     assert_eq!(again.overall, searched.overall);
     assert_eq!(
@@ -5130,12 +5145,9 @@ fn shared_project_rows_and_segments_qualify_all_callers_and_stack_real_weights()
     ));
     let _ = std::fs::remove_dir_all(&root);
     let cache = KernelCache::open(root.clone(), crate::DEFAULT_KERNEL_CACHE_BYTES).unwrap();
-    let profile = super::precision::NumericalProfile {
-        alpha: seismic::Limit::new(8.0).unwrap(),
-        cpu_sites: true,
-    }
-    .resolve()
-    .unwrap();
+    let profile = super::precision::NumericalProfile::standard()
+        .resolve()
+        .unwrap();
     let recorder = Recorder::default();
     let context = TuningContext {
         definition: &definition,

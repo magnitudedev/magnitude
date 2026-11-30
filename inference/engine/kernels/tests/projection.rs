@@ -6516,9 +6516,10 @@ fn mxfp8_attention_output_decode_row_at_deepseek_v41_wo_b_times() {
         },
         &statics,
         vec![point],
-        seismic::NumericalRequirement::RoundingSteps {
-            alpha: 8.,
+        seismic::NumericalRequirement::FidelityMargin {
+            margin_bits: seismic::MARGIN_BITS,
             activation: Some(seismic::DType::BF16),
+            weight_noise: None,
         },
         seismic::Strategy::Survey(seismic::SurveyPlan {
             samples: 15,
@@ -7642,9 +7643,10 @@ fn mxfp8_grouped_project_rows_at_deepseek_v41_prefill_wo_a_times() {
             elements(),
             &configuration,
             vec![point],
-            seismic::NumericalRequirement::RoundingSteps {
-                alpha: 8.,
+            seismic::NumericalRequirement::FidelityMargin {
+                margin_bits: seismic::MARGIN_BITS,
                 activation: Some(seismic::DType::BF16),
+                weight_noise: None,
             },
             seismic::Strategy::Survey(seismic::SurveyPlan {
                 samples: 15,
@@ -7723,7 +7725,11 @@ fn time_dense_output(
         dense_output::Elements { A: act.element(), DW: repr.resident(device) },
         &specialization,
         vec![point],
-        seismic::NumericalRequirement::RoundingSteps { alpha: 8., activation: Some(seismic::DType::BF16) },
+        seismic::NumericalRequirement::FidelityMargin {
+            margin_bits: seismic::MARGIN_BITS,
+            activation: act.element().dtype(),
+            weight_noise: repr.resident(device).relative_rounding_noise(),
+        },
         seismic::Strategy::Survey(seismic::SurveyPlan {
             samples: 15,
             min_sample_seconds: 0.05,

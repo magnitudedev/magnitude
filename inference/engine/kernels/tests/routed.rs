@@ -3658,9 +3658,10 @@ fn cuda_scoped_routed_decode_matches_reference_for_all_code_variants() {
 /// What these tests hold a tuned configuration to against its default: 8
 /// rounding steps of the `bf16` activations, the engine's standard α.
 fn tuning_requirement() -> seismic::NumericalRequirement {
-    seismic::NumericalRequirement::RoundingSteps {
-        alpha: 8.,
+    seismic::NumericalRequirement::FidelityMargin {
+        margin_bits: seismic::MARGIN_BITS,
         activation: Some(seismic::DType::BF16),
+        weight_noise: None,
     }
 }
 

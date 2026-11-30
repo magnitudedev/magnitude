@@ -75,6 +75,11 @@ impl Finite {
     pub fn get(self) -> f64 {
         self.0
     }
+    /// A finite value from a compile-time constant.
+    pub const fn from_finite(value: f64) -> Self {
+        assert!(value.is_finite());
+        Self(if value == 0.0 { 0.0 } else { value })
+    }
 }
 impl TryFrom<f64> for Finite {
     type Error = String;

@@ -540,9 +540,10 @@ mod tests {
             entry: entry.into(),
             backend: "metal".into(),
             points: Vec::new(),
-            requirement: seismic::NumericalRequirement::RoundingSteps {
-                alpha: 4.0,
+            requirement: seismic::NumericalRequirement::FidelityMargin {
+                margin_bits: seismic::MARGIN_BITS,
                 activation: None,
+                weight_noise: None,
             },
             observations: Vec::new(),
             served: Vec::new(),
