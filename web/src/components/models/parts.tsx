@@ -90,12 +90,12 @@ const tierPhrase: Record<PlacementTier["kind"], string> = {
   Lookup: "lookup table on SSD",
 }
 const tierHint: Partial<Record<PlacementTier["kind"], string>> = {
-  Lookup: "Too large to keep in memory. Each token reads only a tiny part of it, so it barely affects speed.",
+  Lookup: "Kept on SSD to save memory. Each token reads only a tiny part of it, so it barely affects speed.",
 }
 
 /**
- * How a quant runs: what stays in fast memory, what streams from the next tier while it runs, and a lookup table too
- * large to cache, which stays on disk and costs a few rows per token.
+ * How a quant runs: what stays in fast memory, what streams from the next tier while it runs, and a lookup table
+ * kept on disk to save memory, where each token reads only a few rows.
  */
 export function PlacementBar({ quant }: { quant: QuantView }) {
   const tiers = quant.placement.filter(tier => tier.bytes > 0)
