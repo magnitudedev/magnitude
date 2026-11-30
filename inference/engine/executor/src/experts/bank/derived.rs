@@ -323,7 +323,11 @@ pub fn derive<'t>(ledgers: &DeviceLedgers, targets: &'t [HoldingTarget<'t>]) -> 
                 let limit = estimate.cap().map_or(budget, |cap| budget.min(cap));
                 (estimate.pinned_hold_room(), estimate.pinned_grow_room(), limit)
             } else {
-                let budget = estimate.budget();
+                let budget = if estimate.wired_limit().is_some() {
+                    estimate.pinned_budget()
+                } else {
+                    estimate.budget()
+                };
                 let limit = estimate.cap().map_or(budget, |cap| budget.min(cap));
                 (estimate.hold_room(), estimate.grow_room(), limit)
             };

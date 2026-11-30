@@ -428,17 +428,31 @@ impl Estimate {
         self.read.cache_reserve
     }
 
+    /// Host-RAM supply ceiling for unreclaimable (pinned or wired) host
+    /// allocations: `(in_use + immediate_supply - pinned_reserve).max(0)`.
+    /// Never counts swap/compressor-backed `cold_reclaimable` pages and always
+    /// preserves the OS's active reclaim band plus one pool block
+    /// (`pinned_reserve`).
+    fn pinned_supply_budget(&self) -> u64 {
+        let supply = i128::from(self.read.immediate_supply) - i128::from(self.read.pinned_reserve);
+        u64::try_from((i128::from(self.read.in_use()) + supply).max(0)).expect("a store's bytes fit u64")
+    }
+
     /// Effective budget ceiling for elastic bank holdings (`hold_room`):
-    /// subtracts any discrete `cache_reserve`, and on a wired GPU ceiling
-    /// (`HostGrant::Wired`), keeps a dedicated `block_unit` cushion below
-    /// `grant` (which already excludes `Ceiling::execution_reserve()`) so
-    /// minor KV/scratch growth does not immediately force synchronous bank
-    /// reclaim on every turn.
+    /// - on a wired GPU ceiling (`HostGrant::Wired`, e.g. Apple Silicon Metal),
+    ///   bank buffers are unreclaimable wired host memory (`Wiring::Wired`), so
+    ///   they obey the same physical law as pinned host tiers
+    ///   ([`Self::pinned_supply_budget`]: never spending `cold_reclaimable` and
+    ///   always preserving `pinned_reserve` = `reclaim_band + unit`), bounded by
+    ///   `grant - unit` (where `grant` already excludes `Ceiling::execution_reserve()`);
+    /// - elsewhere (pageable unified or discrete VRAM), subtracts any
+    ///   `cache_reserve` from `budget()`.
     fn bank_budget(&self) -> u64 {
-        let budget = self.budget().saturating_sub(self.read.cache_reserve);
         match (self.read.ceiling, self.read.grant) {
-            (Some(_), Some(grant)) => budget.min(grant.saturating_sub(self.read.unit)),
-            _ => budget,
+            (Some(_), Some(grant)) => self
+                .pinned_supply_budget()
+                .min(grant.saturating_sub(self.read.unit)),
+            _ => self.budget().saturating_sub(self.read.cache_reserve),
         }
     }
 
@@ -447,11 +461,7 @@ impl Estimate {
     fn room_for_growth(&self, rise: u64, wired_rise: u64) -> u64 {
         match (self.read.ceiling, self.read.grant) {
             (Some(_), Some(grant)) => {
-                let supply_room = u64::try_from((i128::from(self.read.in_use()) + i128::from(self.read.supply)).max(0))
-                    .expect("a store's bytes fit u64");
-                let supply_budget = supply_room
-                    .saturating_sub(self.read.cache_reserve)
-                    .saturating_sub(rise);
+                let supply_budget = self.pinned_supply_budget().saturating_sub(rise);
                 let wired_budget = grant
                     .saturating_sub(self.read.unit)
                     .saturating_sub(wired_rise);
@@ -500,8 +510,7 @@ impl Estimate {
     /// never counting swap-backed `cold_reclaimable` pages and always keeping
     /// the OS/container clean-page-cache reserve intact.
     pub fn pinned_budget(&self) -> u64 {
-        let supply = i128::from(self.read.immediate_supply) - i128::from(self.read.pinned_reserve);
-        let room = u64::try_from((i128::from(self.read.in_use()) + supply).max(0)).expect("a store's bytes fit u64");
+        let room = self.pinned_supply_budget();
         self.read.grant.map_or(room, |grant| grant.min(room))
     }
 

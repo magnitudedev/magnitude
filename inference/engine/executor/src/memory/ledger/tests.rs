@@ -2924,11 +2924,29 @@ fn metal_wired_ceiling_reserves_command_buffer_headroom_for_elastic_bank() {
     assert_eq!(est_pool.hold_room(), WORKING_SET - reserve_16g - BLOCK_512M - COMMITTED);
     assert_eq!(est_pool.target(), WORKING_SET - reserve_16g - BLOCK_512M - COMMITTED);
 
-    // When host RAM supply is tighter than `grant - block_unit`, zero bytes are wasted.
+    // When host RAM supply is tighter than `grant - block_unit`, wired Metal
+    // banks still preserve `pinned_reserve` (`reclaim_band + unit`) in immediate
+    // host supply and never spend `cold_reclaimable`.
     let t4 = clock.next();
-    let est_tight = ledger.read(ledger.sampled(t4), Reading::unified(&sample_with(t4, COMMITTED, 3 * GB), WORKING_SET));
-    assert_eq!(est_tight.budget(), 9 * GB);
-    assert_eq!(est_tight.hold_room(), 9 * GB - COMMITTED);
+    let tight_sample = seismic::HostSample {
+        supply: seismic::Supply {
+            free_beyond_target: (3 * GB) as i64,
+            clean_cache: 0,
+            cold_reclaimable: 4 * GB,
+        },
+        cold: seismic::ColdPages { machine: 8 * GB, own: None },
+        ..sample_with(t4, COMMITTED, 3 * GB)
+    };
+    let est_tight = ledger.read(ledger.sampled(t4), Reading::unified(&tight_sample, WORKING_SET));
+    assert_eq!(est_tight.budget(), WORKING_SET - reserve_16g);
+    assert_eq!(est_tight.hold_room(), 9 * GB - BLOCK_512M - COMMITTED);
+    // One calm reading at the same immediate supply clears transient `guarantee`
+    // and confirms `import_room()` / `grow_room()` also exclude `cold_reclaimable`.
+    let t5 = clock.next();
+    let tight_calm = seismic::HostSample { at: t5, counted: seismic::Counted { at: t5, lag: Duration::ZERO }, ..tight_sample };
+    let est_tight_calm = ledger.read_after(ledger.sampled(t5), Reading::unified(&tight_calm, WORKING_SET), true);
+    assert_eq!(est_tight_calm.import_room(), 9 * GB - BLOCK_512M - COMMITTED);
+    assert_eq!(est_tight_calm.grow_room(), 9 * GB - BLOCK_512M - COMMITTED);
 
     // On a 32 GiB Metal 4 M2 Pro (`26,800,603,136` recommended working set) with
     // ~516 MB `others_wired`, execution_reserve (capped at 2 GiB) sits below `grant`
