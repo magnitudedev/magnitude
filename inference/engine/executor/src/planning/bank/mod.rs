@@ -636,10 +636,12 @@ impl ExpertBankPlan {
     }
 
     /// Whether a decode step runs the unified zero-switch 3-tier pipeline on
-    /// this bank (`experts::decode_dma_enabled`): only a tier-placed bank that
-    /// is not whole. Single owner shared by the bank's transport and graphs.
+    /// this bank (`experts::decode_dma_enabled`): only a tier-placed bank whose
+    /// load-time import is streamed (`!self.resident`), invariant across
+    /// post-upload slot growth (`with_load_slots`). Single owner shared by
+    /// graph sealing, tail-stage backing, `DecodeDmaState`, and `DecodeReactor`.
     pub fn decode_dma(&self, backend: seismic::BackendName) -> bool {
-        crate::experts::decode_dma_enabled(backend) && self.placer() == Placer::Tier && !self.whole()
+        crate::experts::decode_dma_enabled(backend) && self.placer() == Placer::Tier && !self.resident
     }
     /// The streamed layers whose CPU site their qualification refused, and
     /// why ([`LayerSite::Refused`]): each reads every miss over the link.

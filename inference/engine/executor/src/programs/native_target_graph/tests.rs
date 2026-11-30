@@ -1960,4 +1960,86 @@ mod sinkhorn_graph_tests {
         assert_eq!(wide_cert.sealed, wide_graphed_all.sealed);
         assert!(wide_cert.graphs.pinned.within(wide_graphed_all.graphs.pinned));
     }
+
+    /// Unified decode graphs (`routed_stage_host` / `unified_decode`) follow the
+    /// same `!bank.resident` authority as `ExpertBank::open`'s `DecodeReactor`:
+    /// growing a streamed bank via `with_load_slots(max_slots, 0)` keeps
+    /// `routed_stage_host` enabled, whereas a resident bank (`resident == true`)
+    /// or a backend with `decode_dma == false` never emits `routed_stage_host`.
+    #[test]
+    fn unified_decode_graph_matches_resident_authority_across_load_growth() {
+        use crate::planning::fixtures::{LIMITS, qwen4exp_fixture_definition_of, streamed_experts_manifest};
+        use crate::planning::HostTier;
+
+        let definition = qwen4exp_fixture_definition_of(2, 32);
+        let manifest = streamed_experts_manifest(&definition);
+        let codec = KvCodec::Dense;
+        let backend = BackendName::Cuda;
+        let selection = ComponentSelection { head: false, vision: false };
+        let layout = resident_layout(ExecutionPath::Native, backend);
+        let base = ModelLoadPlan::derive(&manifest, &definition, selection, layout, PlannedMethod::Plain, LIMITS).unwrap();
+        let substrate = crate::planning::bank_substrate(
+            backend,
+            seismic::NativeAllocations::EXACT,
+            Some(HostTier::Linked),
+            backend.fills_beside_compute(),
+            &definition,
+        )
+        .unwrap();
+
+        let whole = base
+            .with_whole_expert_bank(&definition, None, 1, crate::planning::FlightDepth::PIPELINED, substrate)
+            .unwrap();
+        let whole_bank = whole.expert_bank().unwrap();
+        assert!(whole_bank.resident);
+        assert!(!whole_bank.decode_dma(backend));
+
+        let max_slots = whole_bank.max_slots();
+        let floor = whole_bank.floor();
+        let streamed = whole.clone().with_bank_slots(floor, max_slots).unwrap();
+        let grown = streamed.with_load_slots(max_slots, 0).unwrap();
+        let grown_bank = grown.expert_bank().unwrap();
+        assert!(grown_bank.whole() && !grown_bank.resident && grown_bank.decode_dma(backend));
+
+        let capacity = ResourceCapacity {
+            domain_bytes: 1 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        let check_stage_host = |load: &ModelLoadPlan, expected_count: usize, label: &str| {
+            let state = ResourcePlanner::state_plan(&definition, load, PlannedMethod::Plain, codec, LIMITS, capacity).unwrap();
+            let plan = load.program_plan(&definition, codec).unwrap();
+            let certified = certify_target_family::<NativeGraphLayout>(
+                backend,
+                load,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                LIMITS,
+                crate::PassLaunches::whole_chain(LIMITS),
+            )
+            .unwrap();
+            let inputs = BlockGraphInputs::of_class(
+                load,
+                &definition.decoder,
+                &state,
+                0,
+                ((1, 1, 1, 0, 0), Stage::Run(RunStage::Whole)),
+                1,
+                BlockCarries::default(),
+                certified.outline.served(0),
+            );
+            let draft = super::super::block::checked_block_graph_audit_ports(
+                backend,
+                plan.target().blocks()[0],
+                None,
+                inputs,
+            )
+            .unwrap();
+            assert_eq!(draft.entry_count("routed_stage_host"), expected_count, "{label}");
+        };
+
+        check_stage_host(&grown, 1, "grown non-resident bank must still seal routed_stage_host");
+        check_stage_host(&whole, 0, "resident whole bank must never seal routed_stage_host");
+    }
 }

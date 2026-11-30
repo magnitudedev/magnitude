@@ -2202,7 +2202,7 @@ impl Startup {
     /// load's.
     #[inline(never)]
     fn claim_import(&mut self, execution_plan: ExecutionPlan, planned: ExecutionPlanDraft) -> Result<ImportClaim, LoadError> {
-        let streamed_bank_floor = execution_plan.load().expert_bank().filter(|bank| !bank.whole()).map(|bank| bank.floor());
+        let streamed_bank_floor = execution_plan.load().expert_bank().filter(|bank| !bank.resident).map(|bank| bank.floor());
         if let Some(floor) = streamed_bank_floor {
             let initial_plan = execution_plan.clone().with_load_slots(floor, 0).map_err(|error| internal(error.to_string()))?;
             let floor_demand = initial_plan.load().target_weight_demand().map_err(internal)?;
@@ -2249,6 +2249,7 @@ impl Startup {
         };
         let (floor, planned, most, planned_host, most_host) = match bank {
             None => (0, 0, 0, 0, 0),
+            Some(bank) if bank.resident => (bank.slots, bank.slots, bank.slots, bank.host_slots, 0),
             Some(bank) => {
                 let device = self.reader.device();
                 let at_load = self.reading.room_after(&self.ledgers);
@@ -2984,5 +2985,138 @@ mod tests {
             key_whole,
             prepared_key(&base.clone().with_plan_form(PlanForm::Whole)).unwrap()
         );
+    }
+
+    fn make_whole_resident_bank_load() -> (Rc<Devices>, seismic::Device, ModelLoadPlan) {
+        use magnitude_executor::{
+            fixtures::{self, qwen4exp_fixture_definition, streamed_experts_manifest},
+            resident_layout, BankSubstrate, ComponentSelection, ExecutionPath, HostTier,
+            PlannedMethod,
+        };
+        let catalog = Rc::new(Devices::discover(&[]).unwrap());
+        let device = catalog.open_backend(BackendName::Cpu).unwrap();
+        let definition = qwen4exp_fixture_definition();
+        let manifest = streamed_experts_manifest(&definition);
+        let limits = fixtures::limits(2, 1, false);
+        let resident = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            resident_layout(ExecutionPath::Native, BackendName::Cpu),
+            PlannedMethod::Plain,
+            limits,
+        )
+        .unwrap();
+        let substrate = BankSubstrate::new(
+            BackendName::Cpu,
+            seismic::NativeAllocations::EXACT,
+            HostTier::Linked,
+        );
+        let load = resident
+            .with_whole_expert_bank(&definition, None, 1, limits.flights(), substrate)
+            .unwrap();
+        assert!(load.expert_bank().unwrap().resident);
+        (catalog, device, load)
+    }
+
+    fn startup_with_scripted_room(
+        catalog: Rc<Devices>,
+        device: &seismic::Device,
+        total: u64,
+        target_room: u64,
+    ) -> Startup {
+        use magnitude_executor::{
+            memory::ledger::{DeviceGrant, Ledgers, Sample},
+            BankTier,
+        };
+        let now = std::time::Instant::now();
+        let lag = seismic::Lag {
+            release: std::time::Duration::ZERO,
+            growth: std::time::Duration::ZERO,
+        };
+        let make_sample = |free_beyond_target: i64| seismic::HostSample {
+            at: now,
+            page_bytes: 16_384,
+            total,
+            supply: seismic::Supply {
+                free_beyond_target,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted { at: now, lag: std::time::Duration::ZERO },
+            cold: seismic::ColdPages { machine: 0, own: None },
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: Some(seismic::PressureLevel::Normal),
+            lag,
+        };
+        let shape = Arc::new(LoadShape { stores: Vec::new() });
+        let base_free = total as i64 / 2;
+        let probe_scope = Ledgers::new();
+        let (probe_ledgers, probe_reading) =
+            DeviceLedgers::open_in(&probe_scope, device, shape.clone())
+                .read_granted(&Sample::scripted(probe_scope.changes(), make_sample(base_free)), DeviceGrant::Host);
+        let probe_room = probe_reading.room_after(&probe_ledgers).of(BankTier::Bank).room();
+        let calibrated_free = base_free + (target_room as i64 - probe_room as i64);
+
+        let scope = Ledgers::new();
+        let (ledgers, reading) = DeviceLedgers::open_in(&scope, device, shape)
+            .read_granted(&Sample::scripted(scope.changes(), make_sample(calibrated_free)), DeviceGrant::Host);
+        assert_eq!(reading.room_after(&ledgers).of(BankTier::Bank).room(), target_room);
+        let reader = DeviceReader::open(
+            Rc::new(MachineReading::new(catalog)),
+            platform::ReleaseRate::of_machine(None),
+            Rc::new(device.clone()),
+        )
+        .unwrap();
+        Startup {
+            reader,
+            reading,
+            ledgers,
+            recorded: Recorded::default(),
+        }
+    }
+
+    /// Sealed resident imports (`bank.resident == true`) claim the exact
+    /// `(bank.slots, bank.slots)` interval directly: when live room matches
+    /// `demand(full, 0)` tightly, `claim_target_import` succeeds without
+    /// running `import_slots` (which previously produced `most < least` and
+    /// panicked in `admit_most_pair`).
+    #[test]
+    fn claim_target_import_resident_tight_fit_succeeds_at_full_slots() {
+        let (catalog, device, load) = make_whole_resident_bank_load();
+        let full_bytes = load.target_weight_demand().unwrap().bytes();
+        let mut startup = startup_with_scripted_room(catalog, &device, full_bytes * 2, full_bytes);
+        match startup.claim_target_import(&load) {
+            Ok(Imported::Planned(_)) => {}
+            Ok(Imported::Fitted(slots, host, _)) => {
+                panic!("resident tight fit should admit Planned, got Fitted({slots}, {host})");
+            }
+            Err(err) => panic!("resident tight fit should succeed, got {err:?}"),
+        }
+    }
+
+    /// When live room falls one block short of `demand(full, 0)`, a sealed
+    /// resident import returns an ordinary `InsufficientMemory` refusal instead
+    /// of panicking on `least <= most`.
+    #[test]
+    fn claim_target_import_resident_one_block_short_refuses_without_panicking() {
+        let (catalog, device, load) = make_whole_resident_bank_load();
+        let full_bytes = load.target_weight_demand().unwrap().bytes();
+        let mut startup =
+            startup_with_scripted_room(catalog, &device, full_bytes * 2, full_bytes.saturating_sub(4096));
+        match startup.claim_target_import(&load) {
+            Err(LoadError::InsufficientMemory { .. }) => {}
+            other => panic!(
+                "resident import one block short must refuse with InsufficientMemory, got {}",
+                match other {
+                    Ok(Imported::Planned(_)) => "Ok(Planned)".to_owned(),
+                    Ok(Imported::Fitted(s, h, _)) => format!("Ok(Fitted({s}, {h}))"),
+                    Err(e) => format!("Err({e:?})"),
+                }
+            ),
+        }
     }
 }

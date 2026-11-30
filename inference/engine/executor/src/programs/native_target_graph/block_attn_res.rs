@@ -686,7 +686,7 @@ fn prepare_streamed_routed_blocks(
             sublayer: 1,
         });
         let has_bank = bank_plan.is_some_and(|b| b.layer(ffn_scope).is_some());
-        let has_homes = bank_plan.is_some_and(|b| b.whole() && b.layer(ffn_scope).is_some());
+        let has_homes = bank_plan.is_some_and(|b| b.resident && b.layer(ffn_scope).is_some());
         let gr_kernels = match handles
             .blocks
             .get(b_idx)
