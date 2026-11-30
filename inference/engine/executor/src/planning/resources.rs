@@ -56,6 +56,26 @@ impl StepAllowances {
     pub const EVALUATION_DRAFTING: Self =
         Self { prefill_tokens: EVALUATION_PREFILL_ROWS, decode_tokens: 16 };
 
+    /// Derive prefill and decode step allowances directly from the activation
+    /// scratch byte budget, per-row activation bytes, and hardware roofline
+    /// prefill knee (`RowClassConfig::from_hardware`).
+    pub fn from_budget(
+        scratch_budget_bytes: u64,
+        bytes_per_prefill_row: u64,
+        roofline_knee_rows: usize,
+        decode_tokens: usize,
+    ) -> Self {
+        let cfg = magnitude_batching::RowClassConfig::from_hardware(
+            roofline_knee_rows,
+            scratch_budget_bytes,
+            bytes_per_prefill_row,
+        );
+        Self {
+            prefill_tokens: cfg.max_rows,
+            decode_tokens: decode_tokens.max(1),
+        }
+    }
+
     /// The most rows one launch carries: the larger step allowance.
     pub const fn launch_rows(self) -> usize {
         if self.prefill_tokens > self.decode_tokens { self.prefill_tokens } else { self.decode_tokens }
@@ -373,7 +393,11 @@ impl ResourceLimits {
     /// holder closes its prompt in flight.
     pub fn class_slots(&self, places: usize, fronts: bool) -> StartupSlots {
         let launches = self.flights().launches(places);
-        let head = launches + usize::from(fronts);
+        // Chained prompt chunks defer their drafter entry (and closing front
+        // launch) to `claim_queued`, so at most `flights.groups` drafter
+        // launches plus one closing front launch ever run at once, whatever
+        // `places` the prompt group merges.
+        let head = self.flights().groups() + usize::from(fronts);
         StartupSlots {
             target: GraphSlots {
                 activations: launches,
@@ -383,9 +407,6 @@ impl ResourceLimits {
                 activations: launches,
                 output: 1 + launches,
             },
-            // A prompt chunk's drafter entry, or a chained step's front head
-            // launch, rides with each target launch in flight, and the
-            // closing chunk's front launch beside its drafter entry.
             head: GraphSlots {
                 activations: head,
                 output: 1 + head,
@@ -2520,9 +2541,13 @@ mod slab_plan_tests {
         };
         assert_eq!(limits(true, 128).startup_slots(false), limits(true, 128).class_slots(1, false));
         // A load that fronts holds one head launch more: the closing chunk's
-        // front launch beside its drafter entry.
+        // front launch beside its drafter entry. Head slots stay at the
+        // 1-place floor across `places` because chained chunks defer priming
+        // and closing front launches to `claim_queued`.
         for (lookahead, places) in [(false, 1), (true, 1), (true, 4)] {
             let (plain, fronting) = (limits(lookahead, 128).class_slots(places, false), limits(lookahead, 128).class_slots(places, true));
+            let floor = limits(lookahead, 128).class_slots(1, false);
+            assert_eq!(plain.head, floor.head);
             assert_eq!((fronting.head.activations, fronting.head.output), (plain.head.activations + 1, plain.head.output + 1));
             assert_eq!((fronting.target, fronting.readout), (plain.target, plain.readout));
         }

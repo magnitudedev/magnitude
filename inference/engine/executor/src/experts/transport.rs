@@ -1700,8 +1700,8 @@ impl ExpertTransport {
         }
         if let Some(p) = first {
             tracing::info!(
-                "derived TierServicePrices (layer 0): ce_rt_us={:.1}, sm_stage_ns_kb={:.2}, ce_dma_ns_kb={:.2}, ce_min_experts={}",
-                p.t_ce_round_trip_s * 1e6,
+                "derived TierServicePrices (layer 0): ce_rt={:?}, sm_stage_ns_kb={:.2}, ce_dma_ns_kb={:.2}, ce_min_experts={}",
+                p.ce_round_trip,
                 p.inv_b_sm_stage_s_per_byte * 1024.0 * 1e9,
                 p.inv_b_ce_dma_s_per_byte * 1024.0 * 1e9,
                 p.ce_min_experts(),

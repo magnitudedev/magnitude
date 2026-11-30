@@ -34,6 +34,7 @@ kernel void routed_round(
     device const ulong *up [[buffer(SEISMIC_BUFFER_UP)]],
     device const ulong *down [[buffer(SEISMIC_BUFFER_DOWN)]],
     device atomic_int *counters [[buffer(SEISMIC_BUFFER_SCRATCH_COUNTERS)]],
+    device atomic_int *entries [[buffer(SEISMIC_BUFFER_SCRATCH_ENTRIES)]],
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
     threadgroup uchar *window [[threadgroup(0)]],
     uint groups [[threadgroups_per_grid]],
@@ -50,6 +51,6 @@ kernel void routed_round(
         streaming_round_arrive(slot, SEISMIC_SCRATCH_STRIDE_1, q);
     streaming::Lander land{{conveyor_gate, conveyor_up, conveyor_down}, {gate, up, down}, SEISMIC_DIM_GV > 0,
         seismic_words, window, tid, threads, simd, simdgroups, lane};
-    streaming_land(land, landing, SEISMIC_LANDING_STRIDE_0, slot, SEISMIC_SCRATCH_STRIDE_1, q, counters,
+    streaming_land(land, landing, SEISMIC_LANDING_STRIDE_0, slot, SEISMIC_SCRATCH_STRIDE_1, q, counters, entries,
         uint(SEISMIC_DIM_L), groups, words, tid);
 }

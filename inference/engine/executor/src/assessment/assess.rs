@@ -586,6 +586,7 @@ impl PreparedExecutionAssessment {
             slots,
             fit_bank.places,
             fit_bank.paths,
+            None,
             &charge,
             &budget,
         )? {
@@ -1038,26 +1039,34 @@ impl StructuralCharge {
     /// structure's only in its pass (`ModelLoadPlan::pass`): its target
     /// family certified at that pass beside everything else as it is
     /// (`AssessmentGraphResourceBounds::at_pass_with_cache`), which no pass moves.
-    pub fn idle_class_bytes(
-        &self,
-        pass: crate::PassLaunches,
-        limits: crate::ResourceLimits,
-        fronts: bool,
-    ) -> Result<u64, AssessmentError> {
-        self.graph
-            .idle_class_bytes(pass, limits, fronts)
-            .map_err(AssessmentError::Plan)
-    }
-
-    pub(crate) fn idle_class_demand(
+    #[allow(clippy::too_many_arguments)]
+    pub fn idle_class_demand(
         &self,
         pass: crate::PassLaunches,
         limits: crate::ResourceLimits,
         fronts: bool,
         mirrors_upload: bool,
-    ) -> Result<ClaimDemand, AssessmentError> {
+        graph_cost: seismic::GraphCost,
+        bank: Option<&crate::ExpertBankPlan>,
+    ) -> Result<crate::memory::ClaimDemand, AssessmentError> {
         self.graph
-            .idle_class_demand(pass, limits, fronts, mirrors_upload)
+            .idle_class_demand(pass, limits, fronts, mirrors_upload, graph_cost, bank)
+            .map_err(AssessmentError::Plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn idle_class_bytes(
+        &self,
+        pass: crate::PassLaunches,
+        limits: crate::ResourceLimits,
+        fronts: bool,
+        graph_cost: seismic::GraphCost,
+        bank: Option<&crate::ExpertBankPlan>,
+        topology: &seismic::DeviceTopology,
+        executor: &seismic::Executor,
+    ) -> Result<u64, AssessmentError> {
+        self.graph
+            .idle_class_bytes(pass, limits, fronts, graph_cost, bank, topology, executor)
             .map_err(AssessmentError::Plan)
     }
 
@@ -1253,7 +1262,7 @@ impl StructuralCharge {
             state_bytes.1,
             self.host_table_bytes,
             deferred_bank_bytes,
-            self.graph.target.group_bytes.most(),
+            self.graph.target.group_demand.most(),
         )
         .map_err(AssessmentError::Memory)
     }
@@ -1421,6 +1430,7 @@ pub struct PricedBankContext {
     pub layers: magnitude_cost_model::StreamedLayers,
     pub figures: seismic::measure::pricing::Figures,
     pub read: magnitude_cost_model::ReadLine,
+    pub prefill_stage: Option<crate::planning::PrefillStageRates>,
     pub lookahead: bool,
     pub num_layers: u64,
     pub least_move_bytes: u64,
@@ -1458,6 +1468,7 @@ impl PricedBankContext {
             layers,
             figures: priced,
             read: figures.read,
+            prefill_stage: crate::planning::prefill_stage_rates_of(costs, figures),
             lookahead: lookahead(prepared.draft()),
             num_layers: bank_plan.layers().len() as u64,
             least_move_bytes,
@@ -1472,6 +1483,7 @@ impl PricedBankContext {
 struct BankPathPricer<'a> {
     layers: &'a magnitude_cost_model::StreamedLayers,
     read: magnitude_cost_model::ReadLine,
+    prefill_stage: Option<crate::planning::PrefillStageRates>,
     compute: magnitude_cost_model::FormSeconds,
     num_layers: u64,
     least_move_bytes: u64,
@@ -1498,6 +1510,7 @@ impl<'a> BankPathPricer<'a> {
         Ok(Self {
             layers: &context.layers,
             read: context.read,
+            prefill_stage: context.prefill_stage,
             compute,
             num_layers: context.num_layers,
             least_move_bytes: context.least_move_bytes,
@@ -1534,6 +1547,7 @@ fn size_bank_with_host_tier(
     slots: u64,
     places: u64,
     paths: crate::planning::BankPaths,
+    prefill_stage: Option<crate::planning::PrefillStageRates>,
     charge: &AssessmentMemoryCharge,
     budget: &crate::planning::MemoryBudget,
 ) -> Result<Result<crate::planning::ExpertBankPlan, crate::CapacityError>, AssessmentError> {
@@ -1546,6 +1560,7 @@ fn size_bank_with_host_tier(
         .clone();
     bank.places = places;
     bank.paths = paths;
+    bank.prefill_stage = prefill_stage;
     if slots < bank.floor() || slots > bank.max_slots() {
         return Err(AssessmentError::Plan(
             "an expert bank holds from its floor to its ceiling, at most every expert of each layer".into(),
@@ -1707,7 +1722,8 @@ fn settle_bank_rung(
     })?;
     match settled {
         Ok((slots, charge, fit)) => {
-            match size_bank_with_host_tier(draft, slots, tier_places, paths, &charge, budget)? {
+            let prefill_stage = path_pricer.and_then(|p| p.prefill_stage);
+            match size_bank_with_host_tier(draft, slots, tier_places, paths, prefill_stage, &charge, budget)? {
                 Ok(sized) => Ok(Ok((sized, charge, fit))),
                 Err(short) => {
                     let deficit_bytes = NonZeroU64::new(short.lacks())
@@ -1874,6 +1890,7 @@ pub fn assess_execution_fit_with_priced_bank(
                 bank.experts,
                 tier_places,
                 whole_paths,
+                priced_bank.and_then(|ctx| ctx.prefill_stage),
                 &charge,
                 &budget,
             )?

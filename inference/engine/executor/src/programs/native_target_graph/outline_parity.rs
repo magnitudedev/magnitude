@@ -114,11 +114,24 @@ fn compare(
     field(d, "untapped blocks", blocks(&outlined.untapped), blocks(&laid.untapped));
 }
 
-/// What its prompt groups' own buffers hold at each pass size's places
-/// (`TargetFamilyCertificate::checked`).
+/// What its prompt groups' own buffers (plus unified elastic prefill workspace
+/// arena) hold at each pass size's places (`TargetFamilyCertificate::checked`).
 fn group_bytes<L>(certificate: &TargetFamilyCertificate<L>, limits: ResourceLimits) -> Vec<Result<u64, String>> {
+    let floor_workspace = certificate.resources.storage.workspace;
     (1..=PassLaunches::whole_chain(limits).get())
-        .map(|places| certificate.group.group_bytes(&certificate.served, places))
+        .map(|places| {
+            let buffers = certificate.group.group_bytes(&certificate.served, places)?;
+            let arena = super::certify::prefill_arena_bytes(
+                floor_workspace,
+                certificate.prefill_floor_workspace,
+                certificate.passes,
+                &certificate.pass_workspaces,
+                places,
+            );
+            buffers
+                .checked_add(arena)
+                .ok_or_else(|| "group bytes overflow".to_owned())
+        })
         .collect()
 }
 

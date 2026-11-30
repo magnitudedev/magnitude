@@ -136,6 +136,11 @@ impl RowForm {
             routed_decode: routed::fused_graph::decodes(rows),
         }
     }
+
+    /// Whether this row form is a decode launch (`rows <= VERIFY_ROWS`).
+    pub(crate) fn is_decode(self) -> bool {
+        self.attention_decode
+    }
 }
 
 /// Minimum target-prefill launch row count redirected from CUDA graph capture

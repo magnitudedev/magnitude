@@ -14,7 +14,7 @@ pub(crate) use imports::ImportPlan;
 mod programs;
 mod prices;
 pub use prices::{PlanForms, PlanPrices, PlanSteps};
-pub(crate) use prices::prior;
+pub(crate) use prices::{prefill_stage_rates_of, prior};
 mod prompt_room;
 pub(crate) use prompt_room::pass_ladder;
 mod resources;
@@ -34,7 +34,7 @@ pub use bank::{
     Lender,
     PlacedAllocations, RegionWords,
     ExpertBankPlan, RecordTensor, RecordTensors, RoutedTensor, StagingPool, StoredPart, StoredStack,
-    growth_target, BankSubstrate, BankTier, HostTier, LayerSite, Parking, Placer, PoolSlab,
+    growth_target, BankSubstrate, BankTier, HostTier, LayerSite, Parking, Placer, PoolSlab, PREFILL_STAGE_SLOTS, PrefillStageRates,
 };
 pub(crate) use bank::{layer_homes, releasing};
 #[cfg(test)]
@@ -1020,7 +1020,7 @@ pub(crate) mod tests {
                 draft.load().pass(limits),
             )
             .unwrap();
-            assert_eq!(target.held_pass(), checked.group_bytes.most(), "{backend:?}");
+            assert_eq!(target.held_pass(), checked.group_demand.most(), "{backend:?}");
             // The readout the plan commits is the one the load prepares.
             let (assessed, _) = crate::programs::graph::readout::checked_readout_storage(
                 backend,

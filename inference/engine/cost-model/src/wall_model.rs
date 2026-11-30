@@ -63,29 +63,74 @@ pub fn decode_stage_slots_for(
     slots as u32
 }
 
+/// Provenance of the fixed host + Copy-Engine round-trip latency (seconds):
+/// `ready_ring` wake + `DecodeReactor` + `cuMemcpyHtoDAsync` + `land_gate`.
+///
+/// Keeping provenance explicit prevents an unmeasured or unavailable latency
+/// from collapsing to a `0.0` sentinel and trivially forcing `ce_min_experts() == 1`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum CeLatency {
+    /// Directly measured live `DecodeReactor` round-trip latency (seconds, `> 0.0`).
+    Measured(f64),
+    /// Derived from measured transfer fixed latency + step launch round-trip (seconds, `> 0.0`).
+    Estimated(f64),
+    /// No positive finite latency measurement or estimate is available.
+    #[default]
+    Unavailable,
+}
+
+impl CeLatency {
+    /// Construct a [`CeLatency::Measured`] if `seconds` is finite and strictly
+    /// positive, otherwise [`CeLatency::Unavailable`].
+    pub fn measured(seconds: f64) -> Self {
+        if seconds.is_finite() && seconds > 0.0 {
+            Self::Measured(seconds)
+        } else {
+            Self::Unavailable
+        }
+    }
+
+    /// Construct a [`CeLatency::Estimated`] if `seconds` is finite and strictly
+    /// positive, otherwise [`CeLatency::Unavailable`].
+    pub fn estimated(seconds: f64) -> Self {
+        if seconds.is_finite() && seconds > 0.0 {
+            Self::Estimated(seconds)
+        } else {
+            Self::Unavailable
+        }
+    }
+
+    /// Positive finite round-trip latency in seconds, or `None` when unavailable.
+    pub fn seconds(self) -> Option<f64> {
+        match self {
+            Self::Measured(s) | Self::Estimated(s) if s.is_finite() && s > 0.0 => Some(s),
+            _ => None,
+        }
+    }
+}
+
 /// Calibrated per-layer 3-tier decode service prices comparing coalesced SM
 /// staging (`routed_stage_host` into bounded per-flight VRAM scratch, zero host
 /// wakeup) against Copy-Engine H2D DMA (`DecodeReactor` + `cuMemcpyHtoDAsync`).
 ///
 /// For `n` unique in-RAM host-tier miss experts of `record_bytes` bytes each:
 /// - SM staging wall time: `n * record_bytes * inv_b_sm_stage_s_per_byte`
-/// - CE DMA wall time:     `t_ce_round_trip_s + n * record_bytes * inv_b_ce_dma_s_per_byte`
+/// - CE DMA wall time:     `rt_s + n * record_bytes * inv_b_ce_dma_s_per_byte`
 ///
 /// CE DMA strictly beats SM staging once `n >= ce_min_experts()`:
-/// `ce_min = ceil(t_ce_round_trip_s / (record_bytes * (inv_b_sm_stage - inv_b_ce_dma)))`.
+/// `ce_min = ceil(rt_s / (record_bytes * (inv_b_sm_stage - inv_b_ce_dma)))`.
 /// Because `routed_stage_host` checks `unique_host_ram < ce_min`, any crossover
-/// strictly greater than `stage_slots` (or `inv_b_sm_stage <= inv_b_ce_dma`)
-/// returns `stage_slots + 1` so every burst fitting in `stage_slots`
-/// (`1..=stage_slots`) stays purely on-device.
+/// strictly greater than `stage_slots` (or `inv_b_sm_stage <= inv_b_ce_dma`, or
+/// [`CeLatency::Unavailable`]) returns `stage_slots + 1` so every burst fitting
+/// in `stage_slots` (`1..=stage_slots`) stays purely on-device.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TierServicePrices {
     /// Measured per-byte cost of Copy-Engine H2D DMA (s/byte).
     pub inv_b_ce_dma_s_per_byte: f64,
     /// Measured per-byte cost of coalesced SM staging (s/byte).
     pub inv_b_sm_stage_s_per_byte: f64,
-    /// Measured fixed host + Copy-Engine round-trip latency (seconds):
-    /// `ready_ring` wake + `DecodeReactor` + `cuMemcpyHtoDAsync` + `land_gate`.
-    pub t_ce_round_trip_s: f64,
+    /// Fixed host + Copy-Engine round-trip latency with explicit provenance.
+    pub ce_round_trip: CeLatency,
     /// Per-layer expert record size (bytes), `0` if unknown.
     pub record_bytes: u64,
     /// Available per-flight VRAM scratch slots (`0` if disabled).
@@ -106,7 +151,7 @@ impl Default for TierServicePrices {
         Self {
             inv_b_ce_dma_s_per_byte: 0.0,
             inv_b_sm_stage_s_per_byte: 0.0,
-            t_ce_round_trip_s: 0.0,
+            ce_round_trip: CeLatency::Unavailable,
             record_bytes: 0,
             stage_slots: DECODE_STAGE_SLOTS_MAX,
             promotes_to_vram: false,
@@ -117,19 +162,20 @@ impl Default for TierServicePrices {
 
 impl TierServicePrices {
     /// Construct calibrated 3-tier prices from measured per-byte CE DMA rate,
-    /// coalesced SM staging rate, fixed CE round-trip latency (seconds),
-    /// per-layer expert record size (bytes), and available VRAM scratch slots.
+    /// coalesced SM staging rate, fixed CE round-trip latency with explicit
+    /// provenance ([`CeLatency`]), per-layer expert record size (bytes), and
+    /// available VRAM scratch slots.
     pub fn from_measured(
         inv_b_ce_dma_s_per_byte: f64,
         inv_b_sm_stage_s_per_byte: f64,
-        t_ce_round_trip_s: f64,
+        ce_round_trip: CeLatency,
         record_bytes: u64,
         stage_slots: u32,
     ) -> Self {
         Self {
             inv_b_ce_dma_s_per_byte,
             inv_b_sm_stage_s_per_byte,
-            t_ce_round_trip_s,
+            ce_round_trip,
             record_bytes,
             stage_slots,
             promotes_to_vram: false,
@@ -149,7 +195,8 @@ impl TierServicePrices {
     /// optional measured SM-staging rate (s/byte, falling back to the measured
     /// GPU link rate in `lines.gpu.link.weights`), optional measured live
     /// `DecodeReactor` round-trip latency (`observed_ce_rt_s`, falling back to
-    /// `transfer.latency_seconds() + launch.step_round_trip_seconds()`),
+    /// [`CeLatency::Estimated`] from `transfer.latency_seconds() + launch.step_round_trip_seconds()`,
+    /// or [`CeLatency::Unavailable`] if neither is positive and finite),
     /// per-layer [`ExpertLines`], optional [`LaunchPrices`], and available VRAM
     /// `stage_slots`.
     pub fn from_lines(
@@ -169,13 +216,14 @@ impl TierServicePrices {
             Some(measured) if measured.is_finite() && measured > 0.0 => measured,
             _ => (lines.gpu.link.weights.get() * 1e-9) / (record_bytes as f64),
         };
-        let rt_s = match observed_ce_rt_s {
-            Some(measured) if measured.is_finite() && measured > 0.0 => measured,
-            _ => (transfer.latency_seconds()
-                + launch.map_or(0.0, LaunchPrices::step_round_trip_seconds))
-                .max(0.0),
+        let ce_round_trip = match observed_ce_rt_s.map(CeLatency::measured) {
+            Some(latency @ CeLatency::Measured(_)) => latency,
+            _ => CeLatency::estimated(
+                transfer.latency_seconds()
+                    + launch.map_or(0.0, LaunchPrices::step_round_trip_seconds),
+            ),
         };
-        Self::from_measured(inv_b_ce, inv_b_sm, rt_s, record_bytes, stage_slots)
+        Self::from_measured(inv_b_ce, inv_b_sm, ce_round_trip, record_bytes, stage_slots)
     }
 
     /// Minimum number of unique in-RAM host-tier miss experts `N_ce_min` at
@@ -186,8 +234,9 @@ impl TierServicePrices {
     ///   routes to `HOST_WORK` / CE DMA.
     /// - `1..=stage_slots`: bursts with `unique_host_ram < N_ce_min` stay purely
     ///   on-device via `routed_stage_host`; bursts `>= N_ce_min` route to CE DMA.
-    /// - `stage_slots + 1`: SM staging is at least as fast per byte as CE DMA, so
-    ///   every burst fitting in `stage_slots` (`1..=stage_slots`) stays on-device.
+    /// - `stage_slots + 1`: SM staging is at least as fast per byte as CE DMA, or
+    ///   CE round-trip latency is [`CeLatency::Unavailable`], so every burst
+    ///   fitting in `stage_slots` (`1..=stage_slots`) stays on-device.
     pub fn ce_min_experts(&self) -> u32 {
         if self.stage_slots == 0 {
             return 0;
@@ -203,10 +252,8 @@ impl TierServicePrices {
         {
             return keep_all_staged;
         }
-        let rt_s = if self.t_ce_round_trip_s.is_finite() && self.t_ce_round_trip_s > 0.0 {
-            self.t_ce_round_trip_s
-        } else {
-            0.0
+        let Some(rt_s) = self.ce_round_trip.seconds() else {
+            return keep_all_staged;
         };
         // When the bank holds resident VRAM slots (`promotes_to_vram`), Copy-Engine
         // DMA lands host-RAM misses directly into `Directory`-managed VRAM slots
@@ -274,7 +321,7 @@ mod tests {
         let p5090 = TierServicePrices::from_measured(
             1.0 / 53.0e9,
             1.0 / 49.0e9,
-            25.0e-6,
+            CeLatency::measured(25.0e-6),
             3 * MIB,
             DECODE_STAGE_SLOTS_MAX,
         );
@@ -286,7 +333,7 @@ mod tests {
         let p_tiny = TierServicePrices::from_measured(
             1.0 / 53.0e9,
             1.0 / 49.0e9,
-            25.0e-6,
+            CeLatency::measured(25.0e-6),
             512 * 1024,
             DECODE_STAGE_SLOTS_MAX,
         )
@@ -299,7 +346,7 @@ mod tests {
         let p_eq_slots = TierServicePrices::from_measured(
             1.0 / 100.0e9,
             1.0 / 100.0e9 + 10.0e-6 / (MIB as f64),
-            rt_eq,
+            CeLatency::measured(rt_eq),
             MIB,
             16,
         );
@@ -309,7 +356,7 @@ mod tests {
         let p_gt_slots = TierServicePrices::from_measured(
             1.0 / 100.0e9,
             1.0 / 100.0e9 + 10.0e-6 / (MIB as f64),
-            rt_eq + 1.0e-6,
+            CeLatency::measured(rt_eq + 1.0e-6),
             MIB,
             16,
         );
@@ -320,7 +367,7 @@ mod tests {
         let p_large = TierServicePrices::from_measured(
             1.0 / 53.0e9,
             1.0 / 40.0e9,
-            15.0e-6,
+            CeLatency::measured(15.0e-6),
             8 * MIB,
             DECODE_STAGE_SLOTS_MAX,
         );
@@ -331,7 +378,7 @@ mod tests {
         let p3060 = TierServicePrices::from_measured(
             1.0 / 12.78e9,
             1.0 / 12.80e9,
-            20.0e-6,
+            CeLatency::measured(20.0e-6),
             3 * MIB,
             32,
         );
@@ -344,7 +391,13 @@ mod tests {
         );
 
         // Zero scratch slots disables SM staging completely.
-        let disabled = TierServicePrices::from_measured(1.0 / 53.0e9, 1.0 / 49.0e9, 25.0e-6, 3 * MIB, 0);
+        let disabled = TierServicePrices::from_measured(
+            1.0 / 53.0e9,
+            1.0 / 49.0e9,
+            CeLatency::measured(25.0e-6),
+            3 * MIB,
+            0,
+        );
         assert_eq!(disabled.ce_min_experts(), 0);
 
         // Dynamic `decode_stage_slots_for`:
@@ -392,10 +445,10 @@ mod tests {
 
         // 1. With no separate SM-stage probe and no observed RT:
         //    inv_b_sm comes from measured `lines.gpu.link.weights` (NOT `inv_b_ce / 0.91`),
-        //    and rt_s comes from measured `transfer.latency_seconds()` = 4 us (NOT clamped to 15 us!).
+        //    and ce_round_trip is `Estimated(4 us)` from `transfer.latency_seconds()` (NOT clamped to 15 us!).
         let p_link = TierServicePrices::from_lines(&transfer, None, None, &lines, None, 32);
         assert!((p_link.inv_b_sm_stage_s_per_byte - 100.0e-6 / (2 * MIB) as f64).abs() < 1e-18);
-        assert!((p_link.t_ce_round_trip_s - 4.0e-6).abs() < 1e-12);
+        assert_eq!(p_link.ce_round_trip, CeLatency::Estimated(4.0e-6));
 
         // 2. With explicit measured SM-stage rate and observed live CE round-trip (8 us):
         let p_obs = TierServicePrices::from_lines(
@@ -407,6 +460,40 @@ mod tests {
             32,
         );
         assert!((p_obs.inv_b_sm_stage_s_per_byte - 1.0 / 48.0e9).abs() < 1e-18);
-        assert!((p_obs.t_ce_round_trip_s - 8.0e-6).abs() < 1e-12);
+        assert_eq!(p_obs.ce_round_trip, CeLatency::Measured(8.0e-6));
+
+        // 3. Zero/unavailable latency in `from_lines` becomes `CeLatency::Unavailable`
+        //    and does NOT collapse to `0.0` or force `ce_min_experts() == 1`.
+        let zero_lat_transfer = ReadLine::new(0.0, 1.0 / 50.0e9).unwrap();
+        let p_unavail = TierServicePrices::from_lines(&zero_lat_transfer, None, None, &lines, None, 32);
+        assert_eq!(p_unavail.ce_round_trip, CeLatency::Unavailable);
+        assert_eq!(p_unavail.ce_min_experts(), 33);
+        assert_eq!(p_unavail.with_vram_promotion(true).ce_min_experts(), 33);
+    }
+
+    #[test]
+    fn unavailable_ce_latency_never_forces_ce_min_one_and_preserves_zero_slot_mandatory_ce() {
+        const MIB: u64 = 1024 * 1024;
+        // Even with CE faster than SM and `promotes_to_vram == true`, `Unavailable`
+        // (or non-positive/NaN passed to `CeLatency::measured`) must NOT coerce to
+        // `0.0` and force `ce_min_experts() == 1`.
+        for lat in [
+            CeLatency::Unavailable,
+            CeLatency::measured(0.0),
+            CeLatency::measured(-5.0e-6),
+            CeLatency::measured(f64::NAN),
+            CeLatency::estimated(0.0),
+        ] {
+            assert_eq!(lat, CeLatency::Unavailable);
+            let p = TierServicePrices::from_measured(1.0 / 53.0e9, 1.0 / 40.0e9, lat, 3 * MIB, 32);
+            assert_eq!(p.ce_min_experts(), 33);
+            assert_eq!(p.with_vram_promotion(true).ce_min_experts(), 33);
+
+            // Mandatory CE route when `stage_slots == 0` is preserved even when latency is unavailable.
+            let mandatory_ce =
+                TierServicePrices::from_measured(1.0 / 53.0e9, 1.0 / 40.0e9, lat, 3 * MIB, 0);
+            assert_eq!(mandatory_ce.ce_min_experts(), 0);
+            assert_eq!(mandatory_ce.with_vram_promotion(true).ce_min_experts(), 0);
+        }
     }
 }

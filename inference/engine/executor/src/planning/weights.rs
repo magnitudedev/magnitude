@@ -2201,6 +2201,24 @@ impl ModelLoadPlan {
         self.bank.as_ref().map_or(crate::PassLaunches::whole_chain(limits), |bank| bank.pass)
     }
 
+    /// Whether prefill-only `Stage::Once(_)` graphs submit directly without
+    /// recording per-slot device graph executables (`ExpertBankPlan::direct_prefill_once`).
+    pub fn direct_prefill_once(&self) -> bool {
+        self.bank.as_ref().is_some_and(|bank| bank.direct_prefill_once)
+    }
+
+    /// Chunk divisor (`1`, `2`, or `4`) for CUDA `routed_experts` /
+    /// `routed_experts_up` intermediate scratch (`ExpertBankPlan::pass_chunk_div`).
+    pub fn pass_chunk_div(&self) -> u64 {
+        self.bank.as_ref().map_or(1, |bank| bank.pass_chunk_div.max(1))
+    }
+
+    /// Whether `merged.experts` is placed in host-mapped shared memory
+    /// (`ExpertBankPlan::pass_experts_shared`).
+    pub fn pass_experts_shared(&self) -> bool {
+        self.bank.as_ref().is_some_and(|bank| bank.pass_experts_shared)
+    }
+
     /// Every weight byte the load holds, wherever it lies (what a weight
     /// cap bounds): each component's, the expert bank's, and its host
     /// tier's slots. The tier's landing reserve (the tier at no slots) is
@@ -2363,6 +2381,35 @@ impl ModelLoadPlan {
                 .ok_or("target import demand underflows host absent granule")?;
         }
         Ok(ClaimDemand { host: weights.host.checked_add(self.host_tier_bytes()?).ok_or("target import demand overflows")?, ..weights })
+    }
+
+    /// The non-banked target weights imported by `load_target_without_bank`
+    /// while the transient `upload_window` is held: excludes the expert bank's
+    /// `storage_demand()` (minus absent granules) and `host_tier_bytes()`, both
+    /// of which are claimed and allocated only after `release_upload()` in
+    /// `claim_bank_growth` / `open_target_bank`.
+    pub fn target_weight_demand_without_bank(&self) -> Result<ClaimDemand, String> {
+        let full = self.target_weight_demand()?;
+        let Some(bank) = &self.bank else {
+            return Ok(full);
+        };
+        let bank_demand = bank.storage_demand()?;
+        let absent = bank.absent_demand();
+        let bank_net = ClaimDemand {
+            device: bank_demand
+                .device
+                .checked_sub(absent.device)
+                .ok_or("bank demand underflows absent device granule")?,
+            host: bank_demand
+                .host
+                .checked_sub(absent.host)
+                .ok_or("bank demand underflows absent host granule")?,
+            ..bank_demand
+        };
+        let host_tier = ClaimDemand { host: self.host_tier_bytes()?, ..ClaimDemand::default() };
+        full.checked_minus(bank_net)
+            .and_then(|demand| demand.checked_minus(host_tier))
+            .ok_or_else(|| "target non-bank weight demand underflows".to_owned())
     }
 
     /// The target import's uploads: device storage staged through host
@@ -3156,13 +3203,26 @@ impl ModelLoadPlan {
     }
 
     /// Resolve how target-prefill launches of `rows` rows submit under `limits`
-    /// using this load's single stored [`PrefillSubmission`] decision.
+    /// using this load's single stored [`PrefillSubmission`] decision, folded
+    /// with `direct_prefill_once` so `block.rs`, `certify.rs`, and `prepared.rs`
+    /// share one authority for `Stage::Run` submission mode.
     pub fn target_prefill_submission(
         &self,
         rows: u64,
         limits: crate::ResourceLimits,
     ) -> crate::programs::graph::SubmissionMode {
+        if self.direct_prefill_once() && rows > magnitude_kernels::constants::VERIFY_ROWS {
+            return crate::programs::graph::SubmissionMode::Direct;
+        }
         self.prefill_submission.mode_for_target_prefill(rows, limits)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_direct_prefill_once(mut self, direct: bool) -> Self {
+        if let Some(bank) = &mut self.bank {
+            bank.direct_prefill_once = direct;
+        }
+        self
     }
 
     /// Every byte `weight`, one of this load's, holds: its allocations
@@ -4475,13 +4535,14 @@ pub(super) fn resident_dtype(role: WeightRole, activation: DType) -> DType {
     operators::resident_dtype(role.kind, activation)
 }
 
-/// Requantize oversized routed expert tensors in a draft head or separate
-/// drafter (`ExpertGate`, `ExpertUp`, `ExpertDown` stored wider than
-/// `gguf_q4_0`, such as `q8_0` or `f16`/`bf16`) to `gguf_q4_0` on import.
-/// Because draft tokens are strictly verified proposals (`precision.md` §3),
-/// narrowing draft routed layers to 4-bit per-32 symmetric quantization
-/// preserves acceptance parity while reclaiming DRAM for the target expert
-/// bank and accelerating draft passes.
+/// Requantize oversized draft tensors in a draft head or separate drafter
+/// (`ExpertGate`, `ExpertUp`, `ExpertDown`, and DSpark `MarkovProjection`
+/// stored wider than `gguf_q4_0`, such as `q8_0` or `f16`/`bf16`) to
+/// `gguf_q4_0` on import. Because draft tokens are strictly verified proposals
+/// (`precision.md` §3), narrowing draft routed layers and the Markov logit
+/// projection to 4-bit per-32 symmetric quantization preserves acceptance
+/// parity while reclaiming DRAM for the target expert bank and cutting
+/// per-step draft bandwidth by up to 3.55x.
 fn narrow_head_routed_experts(
     plans: &mut [WeightPlan],
     form: ResidentForm,
@@ -4492,11 +4553,14 @@ fn narrow_head_routed_experts(
         return Ok(());
     };
     for weight in plans.iter_mut() {
-        let is_routed = matches!(
+        let eligible = matches!(
             weight.role.kind,
-            WeightKind::ExpertGate | WeightKind::ExpertUp | WeightKind::ExpertDown
+            WeightKind::ExpertGate
+                | WeightKind::ExpertUp
+                | WeightKind::ExpertDown
+                | WeightKind::MarkovProjection
         );
-        if !is_routed
+        if !eligible
             || !weight.descriptor.transforms.is_empty()
             || weight.scale.is_some()
             || weight.upload != weight.source
@@ -6676,10 +6740,14 @@ mod draft_path_floor_tests {
                 bound: packing_bound(resident, &shape),
                 holding: Holding::Whole,
             };
+            let bf16 = Element::bf16();
+            let bf16_res =
+                resident_storage(bf16, ScaledActivations::Rounded, DType::BF16, layout).unwrap();
             let mut plans = vec![
                 make_plan(WeightKind::ExpertGate, q8, q8_res),
                 make_plan(WeightKind::ExpertUp, q4, q4_res),
                 make_plan(WeightKind::ExpertDown, q8, q8_res),
+                make_plan(WeightKind::MarkovProjection, bf16, bf16_res),
             ];
             narrow_head_routed_experts(&mut plans, form, layout).unwrap();
             assert!(plans[0].descriptor.is_draft_q4_0());
@@ -6690,6 +6758,9 @@ mod draft_path_floor_tests {
             assert!(plans[2].descriptor.is_draft_q4_0());
             assert_eq!(plans[2].upload, q4);
             assert_eq!(plans[2].resident, q4_res);
+            assert!(plans[3].descriptor.is_draft_q4_0());
+            assert_eq!(plans[3].upload, q4);
+            assert_eq!(plans[3].resident, q4_res);
         }
     }
 

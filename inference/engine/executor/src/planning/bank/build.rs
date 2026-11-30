@@ -240,6 +240,7 @@ impl ModelLoadPlan {
             resident: false,
             host_slots: 0,
             host_cap: None,
+            decode_stage_cap: None,
             places,
             head_steps,
             pass: crate::PassLaunches::new(
@@ -248,10 +249,14 @@ impl ModelLoadPlan {
                     .and_then(std::num::NonZeroUsize::new)
                     .ok_or(PlanError::Arithmetic("a bank's places are one to usize::MAX"))?,
             ),
+            direct_prefill_once: false,
+            pass_chunk_div: 1,
+            pass_experts_shared: false,
             flights,
             tables,
             sites: BankSites::Unadmitted,
             paths: BankPaths::Unpriced,
+            prefill_stage: None,
             recording: self.recorded_routes,
             residency,
         };
@@ -332,6 +337,14 @@ impl ModelLoadPlan {
         Ok(load)
     }
 
+    /// Return a clone of this load plan with its expert bank's physically
+    /// backed tail decode-stage scratch capped to at most `cap` slots/group.
+    pub fn with_decode_stage_cap(mut self, cap: u64) -> Result<Self, PlanError> {
+        let bank = self.bank.as_mut().ok_or(PlanError::Topology("a plan without a bank has no decode stage"))?;
+        bank.decode_stage_cap = Some(cap);
+        Ok(self)
+    }
+
     /// The plan with its expert bank's path `paths` (`ExpertBankPlan::paths`):
     /// its staging, its tier's reserve, and each banked stack's shape and
     /// committed records (clamped to at least the bank's floor) with them.
@@ -387,8 +400,23 @@ impl ModelLoadPlan {
             .with_bank_slots(bank.slots, bank.ceiling)?
             .with_bank_paths(bank.paths)?;
         let built = load.bank.as_mut().expect("the load was just banked");
-        (built.host_slots, built.pass, built.resident, built.head_steps) =
-            (bank.host_slots, bank.pass, bank.resident, bank.head_steps);
+        (
+            built.host_slots,
+            built.pass,
+            built.direct_prefill_once,
+            built.pass_chunk_div,
+            built.pass_experts_shared,
+            built.resident,
+            built.head_steps,
+        ) = (
+            bank.host_slots,
+            bank.pass,
+            bank.direct_prefill_once,
+            bank.pass_chunk_div,
+            bank.pass_experts_shared,
+            bank.resident,
+            bank.head_steps,
+        );
         Ok(load)
     }
 

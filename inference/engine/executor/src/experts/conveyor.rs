@@ -86,6 +86,10 @@ pub(super) struct Lending {
     /// On `Placer::Bank` (unified memory), each scratch form's layout inside
     /// `0..lent` (empty on `Placer::Tier` or tests without scratch geometry).
     pub scratch: Vec<LentPool>,
+    /// First seed-addressable record (`base_lent <= lent`) on `Placer::Bank`
+    /// when `[seeded_from, lent)` is a phase-aware bulk conveyor extension
+    /// (`None` defaults to `host_lent`).
+    pub seeded_from: Option<usize>,
 }
 
 /// A pool's conveyor in the lent records: each lent record of its routed
@@ -430,6 +434,148 @@ impl Conveyor {
         }
     }
 
+    /// Evict one `State::Held` conveyor record (not a scratch slot and not
+    /// currently landing) that is not owned by any active tier (`!is_owned`)
+    /// and whose byte range overlaps an admitted conveyor record for
+    /// `target_layer`. Prefers dead/stale/future layers (`layer != target_layer`)
+    /// first, falling back to speculative same-layer (`layer == target_layer`)
+    /// unowned records so wrong predictions filling all compatible slots can
+    /// never deadlock a mandatory expert. Returns `Some((layer, expert))` if a
+    /// compatible record was freed.
+    pub fn evict_unowned_held_for(
+        &mut self,
+        target_layer: usize,
+        admits: impl Fn(u32) -> bool,
+        is_owned: impl Fn(usize, usize) -> bool,
+    ) -> Option<(usize, usize)> {
+        let total = self.occupant.len() as u32;
+        for same_layer in [false, true] {
+            for layer in (0..self.carried.len()).rev() {
+                if (layer == target_layer) != same_layer {
+                    continue;
+                }
+                for expert in (0..self.carried[layer].len()).rev() {
+                    let Some(State::Held { record }) = self.carried[layer][expert] else {
+                        continue;
+                    };
+                    if self.slot_of(record).is_some()
+                        || self.landings.iter().any(|l| l.layer == layer && l.expert == expert)
+                        || is_owned(layer, expert)
+                    {
+                        continue;
+                    }
+                    let frees_for_target = (0..total)
+                        .any(|cand| admits(cand) && self.overlaps(target_layer, cand, layer, record));
+                    if !frees_for_target {
+                        continue;
+                    }
+                    self.yield_record(layer, expert);
+                    return Some((layer, expert));
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether lent record `lent_record` of the lender group is currently
+    /// overlapped by any occupied conveyor slot (`Reading`, `Held`, or
+    /// `Listed` for an in-flight GPU round) or any active `ConveyorLanding`.
+    pub fn lent_record_in_use(&self, lent_record: usize) -> bool {
+        let occupied = self.occupant.iter().enumerate().any(|(rec, occ)| {
+            occ.is_some_and(|(layer, _)| {
+                self.layer_pools[layer]
+                    .iter()
+                    .any(|&pool| self.carrier.lending.records(pool, rec as u32).contains(&lent_record))
+            })
+        });
+        if occupied {
+            return true;
+        }
+        self.landings.iter().any(|landing| {
+            self.layer_pools[landing.layer]
+                .iter()
+                .any(|&pool| self.carrier.lending.records(pool, landing.record).contains(&lent_record))
+        })
+    }
+
+    /// Evict every unowned `State::Held` proactive conveyor entry overlapping
+    /// any lent record in `range` (`[seeded_from, lent)`), returning the
+    /// evicted `(layer, expert)` pairs so telemetry accounts for them.
+    pub fn evict_unowned_held_in_lent_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        is_owned: impl Fn(usize, usize) -> bool,
+    ) -> Vec<(usize, usize)> {
+        let mut evicted = Vec::new();
+        for rec in 0..self.occupant.len() {
+            let Some((layer, expert)) = self.occupant[rec] else {
+                continue;
+            };
+            if !matches!(self.carried[layer][expert], Some(State::Held { record }) if record == rec as u32) {
+                continue;
+            }
+            if self.slot_of(rec as u32).is_some()
+                || self.landings.iter().any(|l| l.layer == layer && l.expert == expert)
+                || is_owned(layer, expert)
+            {
+                continue;
+            }
+            let touches = self.layer_pools[layer].iter().any(|&pool| {
+                let span = self.carrier.lending.records(pool, rec as u32);
+                *span.start() < range.end && *span.end() >= range.start
+            });
+            if touches {
+                self.yield_record(layer, expert);
+                evicted.push((layer, expert));
+            }
+        }
+        evicted
+    }
+
+    /// Atomically reserve and admit a proactive batch of `experts` for `layer`
+    /// only if compatible free conveyor records cover `reserve + experts.len()`
+    /// for `layer` AND leave at least `reserve` free, non-overlapping records
+    /// admitted for `reserve_layer` (handling heterogeneous layer formats and
+    /// admission sets). Reservation and admission share this single owner (no
+    /// racy snapshot): returns `None` without taking any record if the batch
+    /// would encroach on `reserve`.
+    pub fn try_take_proactive_batch(
+        &mut self,
+        layer: usize,
+        experts: &[usize],
+        reserve_layer: usize,
+        reserve: usize,
+        admits: impl Fn(&Self, u32) -> bool,
+        reserve_admits: impl Fn(&Self, u32) -> bool,
+    ) -> Option<Vec<(usize, u32)>> {
+        if experts.is_empty() {
+            return Some(Vec::new());
+        }
+        let free = self.free_conveyor(layer, |record| admits(self, record));
+        if free.len() < reserve.saturating_add(experts.len()) {
+            return None;
+        }
+        let chosen = &free[..experts.len()];
+        let remaining_for_reserve = self
+            .free_conveyor(reserve_layer, |record| reserve_admits(self, record))
+            .into_iter()
+            .filter(|&rec| {
+                !chosen
+                    .iter()
+                    .any(|&taken_rec| self.overlaps(reserve_layer, rec, layer, taken_rec))
+            })
+            .count();
+        if remaining_for_reserve < reserve {
+            return None;
+        }
+        let mut taken = Vec::with_capacity(experts.len());
+        for (&expert, &record) in experts.iter().zip(chosen.iter()) {
+            self.take(layer, expert, record);
+            taken.push((expert, record));
+        }
+        Some(taken)
+    }
+
     /// Expert `expert` of `layer` takes record `record` for its read: a
     /// conveyor record, or a scratch slot (one `Scratch::lendable_slot`
     /// found free of every step's use until the expert's round converts
@@ -505,6 +651,14 @@ impl Conveyor {
 
     /// List the held expert `expert` of `layer` for a round: its conveyor
     /// record.
+    /// Test helper: transition an already-taken conveyor slot to `State::Held`
+    /// (simulating completed NVMe read settlement).
+    #[cfg(test)]
+    pub fn hold_for_test(&mut self, layer: usize, expert: usize, record: u32) {
+        assert_eq!(self.occupant[record as usize], Some((layer, expert)));
+        self.carried[layer][expert] = Some(State::Held { record });
+    }
+
     pub fn list(&mut self, layer: usize, expert: usize) -> u32 {
         let (record, lists) = match self.carried[layer][expert] {
             Some(State::Held { record }) => (record, 1),
@@ -569,6 +723,23 @@ impl Conveyor {
             })
     }
 
+    /// Current `(reading, held, listed)` record counts across the conveyor for
+    /// occupancy telemetry.
+    pub fn state_counts(&self) -> (usize, usize, usize) {
+        let mut reading = 0usize;
+        let mut held = 0usize;
+        let mut listed = 0usize;
+        for &(layer, expert) in self.occupant.iter().flatten() {
+            match self.carried[layer][expert] {
+                Some(State::Reading { .. }) => reading += 1,
+                Some(State::Held { .. }) => held += 1,
+                Some(State::Listed { .. }) => listed += 1,
+                None => {}
+            }
+        }
+        (reading, held, listed)
+    }
+
     /// Empty every record, the group past and nothing of it running
     /// ([`Self::quiet`]).
     pub fn clear(&mut self) {
@@ -593,7 +764,7 @@ mod tests {
         let carrier = Carrier {
             records,
             slots: 0,
-            lending: Lending { group: 0, pools: Vec::new(), scratch: Vec::new() },
+            lending: Lending { group: 0, pools: Vec::new(), scratch: Vec::new(), seeded_from: None },
             pools: Vec::new(),
         };
         Conveyor::new(layer_pools, &experts, carrier)
@@ -668,6 +839,7 @@ mod tests {
                     LentPool { record: 1000, offset: 0, conveyor: 800 },
                 ],
                 scratch: Vec::new(),
+                seeded_from: None,
             },
             pools: Vec::new(),
         };
@@ -687,5 +859,197 @@ mod tests {
         // Layer 0 slot 3 is [1500, 2000), which overlaps layer 1 slot 2 [1600, 2400) -> blocked!
         // Layer 0 slot 0 is [0, 500), disjoint -> free!
         assert_eq!(conveyor.free_conveyor(0, |_| true), vec![0]);
+    }
+
+    /// Proactive cross-layer lookahead entries (`State::Held` not owned by any
+    /// active tier) must be reclaimed furthest-layer-first before active-tier
+    /// records are touched, without ever evicting active-tier or landing entries.
+    #[test]
+    fn evict_unowned_held_reclaims_furthest_lookahead_first_without_touching_active_tiers() {
+        let carrier = Carrier {
+            records: 3,
+            slots: 0,
+            lending: Lending {
+                group: 0,
+                pools: vec![LentPool { record: 1024, offset: 0, conveyor: 1024 }],
+                scratch: Vec::new(),
+                seeded_from: None,
+            },
+            pools: Vec::new(),
+        };
+        let mut conveyor = Conveyor::new(vec![vec![0], vec![0], vec![0]], &[4, 4, 4], carrier);
+        // Layer 0 expert 0 (active owned), Layer 1 expert 1 (proactive L+1), Layer 2 expert 2 (proactive L+2).
+        conveyor.take(0, 0, 0);
+        conveyor.carried[0][0] = Some(State::Held { record: 0 });
+        conveyor.take(1, 1, 1);
+        conveyor.carried[1][1] = Some(State::Held { record: 1 });
+        conveyor.take(2, 2, 2);
+        conveyor.carried[2][2] = Some(State::Held { record: 2 });
+
+        assert!(conveyor.free_conveyor(0, |_| true).is_empty());
+        // Only layer 0 expert 0 is owned by an active tier.
+        let is_owned = |l: usize, e: usize| l == 0 && e == 0;
+        // First eviction must free furthest lookahead (layer 2, record 2).
+        assert_eq!(conveyor.evict_unowned_held_for(0, |_| true, is_owned), Some((2, 2)));
+        assert!(conveyor.state(2, 2).is_none());
+        assert_eq!(conveyor.free_conveyor(0, |_| true), vec![2]);
+        // Second eviction frees layer 1, record 1.
+        assert_eq!(conveyor.evict_unowned_held_for(0, |_| true, is_owned), Some((1, 1)));
+        assert!(conveyor.state(1, 1).is_none());
+        // Active-tier layer 0 expert 0 is never evicted.
+        assert_eq!(conveyor.evict_unowned_held_for(0, |_| true, is_owned), None);
+        assert!(conveyor.state(0, 0).is_some());
+        // Wrong same-layer predictions filling every compatible slot still
+        // yield to a mandatory different expert on layer 0 without deadlock
+        // (other layers preferred first, then same-layer unowned fallback).
+        conveyor.take(0, 1, 1);
+        conveyor.carried[0][1] = Some(State::Held { record: 1 });
+        conveyor.take(0, 2, 2);
+        conveyor.carried[0][2] = Some(State::Held { record: 2 });
+        assert!(conveyor.free_conveyor(0, |_| true).is_empty());
+        assert_eq!(conveyor.evict_unowned_held_for(0, |_| true, is_owned), Some((0, 2)));
+        assert_eq!(conveyor.free_conveyor(0, |_| true), vec![2]);
+        // Clear leaves zero leaked records.
+        conveyor.clear();
+        assert_eq!(conveyor.free_conveyor(0, |_| true), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn try_take_proactive_batch_enforces_reserve_atomically_on_tight_conveyor() {
+        let carrier = Carrier {
+            records: 3,
+            slots: 0,
+            lending: Lending {
+                group: 0,
+                pools: vec![LentPool { record: 1024, offset: 0, conveyor: 1024 }],
+                scratch: Vec::new(),
+                seeded_from: None,
+            },
+            pools: Vec::new(),
+        };
+        let mut conveyor = Conveyor::new(vec![vec![0], vec![0]], &[4, 4], carrier);
+        // Reserve 2 records on a 3-record conveyor: batch of 2 must be rejected
+        // atomically (0 records taken), preventing tight-conveyor self-eviction.
+        assert!(conveyor.try_take_proactive_batch(1, &[0, 1], 0, 2, |_, _| true, |_, _| true).is_none());
+        assert_eq!(conveyor.free_conveyor(1, |_| true), vec![0, 1, 2]);
+        // Batch of 1 fits strictly beyond reserve=2 and is admitted atomically.
+        let taken = conveyor
+            .try_take_proactive_batch(1, &[0], 0, 2, |_, _| true, |_, _| true)
+            .expect("1 fits beyond reserve=2");
+        assert_eq!(taken, vec![(0, 0)]);
+        assert_eq!(conveyor.free_conveyor(1, |_| true), vec![1, 2]);
+        // A second batch of 1 now breaches reserve=2 and is rejected atomically.
+        assert!(conveyor.try_take_proactive_batch(1, &[1], 0, 2, |_, _| true, |_, _| true).is_none());
+        assert_eq!(conveyor.free_conveyor(1, |_| true), vec![1, 2]);
+    }
+
+    #[test]
+    fn try_take_proactive_batch_preserves_heterogeneous_current_layer_reserve() {
+        // Layer 0 (current) uses 1024-byte records; Layer 1 (next) uses 512-byte
+        // records in the same backing pool, so taking Layer 1 slots [0, 1, 2]
+        // overlaps Layer 0 slots [0, 1] and leaves only 2 of 4 Layer 0 records
+        // free even though Layer 1 still sees 1+ free slot.
+        let carrier = Carrier {
+            records: 4,
+            slots: 0,
+            lending: Lending {
+                group: 0,
+                pools: vec![
+                    LentPool { record: 1024, offset: 0, conveyor: 1024 },
+                    LentPool { record: 512, offset: 0, conveyor: 512 },
+                ],
+                scratch: Vec::new(),
+                seeded_from: None,
+            },
+            pools: Vec::new(),
+        };
+        let mut conveyor = Conveyor::new(vec![vec![0], vec![1]], &[4, 4], carrier);
+        // Reserve 3 records for Layer 0 (1024 B): taking 2 records of Layer 1
+        // (slots 0..1 = [0, 1024)) overlaps only Layer 0 slot 0, leaving Layer 0
+        // slots [1, 2, 3] (3 records >= reserve=3) if we only checked Layer 0,
+        // whereas Layer 1's own reserve=3 requires 5 records and rejects it.
+        // With reserve=2: taking Layer 1 slots [0, 1] leaves 2 Layer 1 slots AND
+        // 3 Layer 0 slots -> admitted.
+        let taken = conveyor
+            .try_take_proactive_batch(1, &[0, 1], 0, 2, |_, _| true, |_, _| true)
+            .expect("leaves >=2 free for both Layer 1 and Layer 0");
+        assert_eq!(taken, vec![(0, 0), (1, 1)]);
+        // Now test larger next_layer (2048 B) vs smaller current_layer (1024 B):
+        // taking Layer 1 slot 0 ([0, 2048)) overlaps TWO Layer 0 slots (0 & 1),
+        // leaving only 2 Layer 0 slots (< reserve=3) even though Layer 1 has
+        // 4 free records (4 >= 3 + 1). Must be rejected atomically!
+        let carrier_wide_next = Carrier {
+            records: 4,
+            slots: 0,
+            lending: Lending {
+                group: 0,
+                pools: vec![
+                    LentPool { record: 1024, offset: 0, conveyor: 1024 },
+                    LentPool { record: 2048, offset: 0, conveyor: 2048 },
+                ],
+                scratch: Vec::new(),
+                seeded_from: None,
+            },
+            pools: Vec::new(),
+        };
+        let mut wide_conveyor = Conveyor::new(vec![vec![0], vec![1]], &[4, 4], carrier_wide_next);
+        assert!(
+            wide_conveyor
+                .try_take_proactive_batch(1, &[0], 0, 3, |_, _| true, |_, _| true)
+                .is_none()
+        );
+        assert_eq!(wide_conveyor.free_conveyor(1, |_| true), vec![0, 1, 2, 3]);
+        // Now test heterogeneous admission sets: Layer 1 admits all 4 records,
+        // while Layer 0 only admits records {0, 1}. With reserve=2 for Layer 0,
+        // taking Layer 1 slot 0 would drop Layer 0's admitted free set from 2 to 1
+        // and must be rejected atomically even though Layer 1 has 4 free records.
+        conveyor.clear();
+        assert!(
+            conveyor
+                .try_take_proactive_batch(1, &[0], 0, 2, |_, _| true, |_, rec| rec < 2)
+                .is_none()
+        );
+        assert_eq!(conveyor.free_conveyor(1, |_| true), vec![0, 1, 2, 3]);
+    }
+
+    /// Physical multi-record packed overlap across heterogeneous formats:
+    /// A 1500-byte packed conveyor entry starting at byte offset 1024 (after a
+    /// 1-record scratch `[0, 1024)`) spans bank records `[1, 2]` (1024 B each),
+    /// while entry 1 at `[2524, 4024)` spans bank records `[2, 3]`, and entry 2
+    /// at `[4024, 5524)` spans `[3, 5]`. A deliberately delayed reader on entry
+    /// 1 must mark BOTH bank records 2 (`base_lent`) and 3 (`base_lent + 1`)
+    /// in use (`lent_record_in_use == true`), leaving non-overlapping record 4
+    /// free (`false`), and only releasing record 2 once the delayed reader
+    /// completes (zero overwrite of neighboring packed formats).
+    #[test]
+    fn lent_record_in_use_tracks_multi_record_packed_overlap_across_heterogeneous_formats() {
+        let carrier = Carrier {
+            records: 3,
+            slots: 0,
+            lending: Lending {
+                group: 0,
+                pools: vec![LentPool {
+                    record: 1024,
+                    offset: 1024, // scratch occupies bank record 0 ([0, 1024))
+                    conveyor: 1500,
+                }],
+                scratch: Vec::new(),
+                seeded_from: Some(2), // base_lent = 2
+            },
+            pools: Vec::new(),
+        };
+        let mut conveyor = Conveyor::new(vec![vec![0]], &[4], carrier);
+        // Entry 1 covers bytes [2524, 4024) -> bank records 2 and 3.
+        conveyor.take(0, 1, 1);
+        assert!(!conveyor.lent_record_in_use(0));
+        assert!(!conveyor.lent_record_in_use(1));
+        assert!(conveyor.lent_record_in_use(2), "packed entry 1 overlaps base_lent=2");
+        assert!(conveyor.lent_record_in_use(3), "packed entry 1 overlaps base_lent+1=3");
+        assert!(!conveyor.lent_record_in_use(4), "non-overlapping bank record 4 is idle");
+
+        // Freeing the delayed reader releases BOTH overlapped bank records.
+        conveyor.untake(1);
+        assert!(!conveyor.lent_record_in_use(2));
+        assert!(!conveyor.lent_record_in_use(3));
     }
 }

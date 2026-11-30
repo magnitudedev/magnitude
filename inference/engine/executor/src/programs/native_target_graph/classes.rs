@@ -1,6 +1,7 @@
 use super::block::{BlockCarries, CARRIED_ROWS, CarrySide};
 use super::prepared::{
     BlockGraphShape, BlockTaps, block_graph_shapes, block_taps, chain_rows, stateless_tail,
+    windowed_tail,
 };
 use crate::{
     MixerProgramSlot, ModelLoadPlan, ResourceLimits, StateResourcePlan, TargetBlockProgramSlot, TargetProgramPlan,
@@ -1084,10 +1085,12 @@ pub(super) struct FamilyOutline {
     pub(super) tapped: Vec<BlockTaps>,
     /// The first block of the stateless tail (`stateless_tail`).
     pub(super) stateless_tail: usize,
-    /// The stateless tail and operand carries of the same target without
-    /// its drafter's writes, whose taps no longer keep blocks out of its
-    /// tail (`Self::undrafted`).
-    pub(super) undrafted: (usize, Vec<BlockCarries<MixerProgramSlot>>),
+    /// Per-block trailing-token causal receptive field (`windowed_tail`).
+    pub(super) windowed_tail: Vec<Option<usize>>,
+    /// The stateless tail, windowed tail, and operand carries of the same
+    /// target without its drafter's writes, whose taps no longer keep blocks
+    /// out of its tail (`Self::undrafted`).
+    pub(super) undrafted: (usize, Vec<Option<usize>>, Vec<BlockCarries<MixerProgramSlot>>),
     /// Per block, its operand carries (`block_carries`), which its shape
     /// holds.
     pub(super) carries: Vec<BlockCarries<MixerProgramSlot>>,
@@ -1131,18 +1134,23 @@ impl FamilyOutline {
         let residual = load.residual_conditioning().map(|_| geometry.blocks.len() - 1);
         let keeps = block_keeps(geometry)?;
         let stateless_tail = stateless_tail(state, &keeps, &tapped);
+        let windowed_tail = windowed_tail(state, &keeps, &tapped);
         let carries = block_carries(backend, geometry, plan, stateless_tail)?;
-        let undrafted_tail = if tap_width.is_none() {
-            stateless_tail
+        let (undrafted_tail, undrafted_windowed) = if tap_width.is_none() {
+            (stateless_tail, windowed_tail.clone())
         } else {
-            super::prepared::stateless_tail(state, &keeps, &vec![BlockTaps::default(); keeps.len()])
+            let empty_taps = vec![BlockTaps::default(); keeps.len()];
+            (
+                super::prepared::stateless_tail(state, &keeps, &empty_taps),
+                super::prepared::windowed_tail(state, &keeps, &empty_taps),
+            )
         };
         let undrafted_carries = if undrafted_tail == stateless_tail {
             carries.clone()
         } else {
             block_carries(backend, geometry, plan, undrafted_tail)?
         };
-        let undrafted = (undrafted_tail, undrafted_carries);
+        let undrafted = (undrafted_tail, undrafted_windowed, undrafted_carries);
         let served = ServedForm::of_blocks(
             backend,
             load.expert_bank(),
@@ -1169,6 +1177,7 @@ impl FamilyOutline {
             keeps,
             tapped,
             stateless_tail,
+            windowed_tail,
             undrafted,
             carries,
             firsts: firsts(&shapes),
@@ -1184,7 +1193,7 @@ impl FamilyOutline {
     /// differed only in them is of one shape again. Every other input of
     /// the family is the target's own.
     pub(super) fn undrafted(&self) -> Self {
-        let (stateless_tail, carries) = self.undrafted.clone();
+        let (stateless_tail, windowed_tail, carries) = self.undrafted.clone();
         let shapes = self
             .shapes
             .iter()
@@ -1194,6 +1203,7 @@ impl FamilyOutline {
         Self {
             tapped: vec![BlockTaps::default(); self.tapped.len()],
             stateless_tail,
+            windowed_tail,
             carries,
             firsts: firsts(&shapes),
             shapes,

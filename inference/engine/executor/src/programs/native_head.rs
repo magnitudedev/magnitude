@@ -3142,12 +3142,14 @@ impl NativeHeadProgram {
             steps.push(first);
             steps.extend(rest.into_iter().map(|(_, step)| step));
             let bind_result: Result<(), SubmitError> = (|| {
-                for (inputs, step) in graph.step_inputs.iter().zip(&steps) {
+                let pass_actual_rows = std::iter::once(entry.actual_rows)
+                    .chain(chain.iter().map(|pass| pass.actual_rows));
+                for ((inputs, step), actual_rows) in graph.step_inputs.iter().zip(&steps).zip(pass_actual_rows) {
                     debug_assert!(
                         inputs.guesses.is_none(),
                         "banked head graphs never bind target front guesses"
                     );
-                    let bytes: Vec<u8> = magnitude_kernels::step_words(step.sequence(), 0)
+                    let bytes: Vec<u8> = magnitude_kernels::step_words_for(step.sequence(), 0, actual_rows as u32)
                         .iter()
                         .flat_map(|word| word.to_le_bytes())
                         .collect();

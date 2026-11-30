@@ -405,6 +405,9 @@ impl SealedBlockGraph {
         }
         let mode = match stage {
             Stage::Run(_) => submission,
+            Stage::Once(_) if inputs.load.direct_prefill_once() => {
+                crate::programs::graph::SubmissionMode::Direct
+            }
             Stage::Once(_) => crate::programs::graph::SubmissionMode::Graphed,
         };
         let plan = crate::programs::graph::seal_plan_with_mode(graph, mode)

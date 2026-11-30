@@ -51,7 +51,7 @@
 /// is enabled (default `true` on CUDA `Placer::Tier` partial banks; set
 /// `MAGNITUDE_DECODE_DMA=0` to measure Part A `LinkMover` lookahead alone).
 pub(crate) fn decode_dma_enabled(backend: seismic::BackendName) -> bool {
-    backend == seismic::BackendName::Cuda
+    backend.supports_async_tier_dma()
         && std::env::var_os("MAGNITUDE_DECODE_DMA").is_none_or(|v| v != "0")
 }
 
@@ -63,6 +63,7 @@ mod copies;
 mod directory;
 mod events;
 mod exchange;
+pub(crate) mod gpu_convert;
 mod horizon;
 mod host_records;
 #[allow(dead_code)]
@@ -71,6 +72,7 @@ mod landing;
 #[cfg(test)]
 pub(crate) use landing::LandingList;
 mod map;
+pub(crate) mod pool;
 mod records;
 mod reuse;
 mod site;

@@ -18,7 +18,7 @@ use crate::{
 };
 use magnitude_family_contracts::{WeightRole, WeightScope};
 use seismic::{BoundNativeGraphPlan, HostHeap, NativePort};
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
+use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
 pub(crate) struct BoundTargetGraphs {
     /// The prepared graphs these bind: the load's one copy, shared with
@@ -29,13 +29,21 @@ pub(crate) struct BoundTargetGraphs {
     pub(super) bound: Vec<BlockBindings>,
     pub(super) constants: Vec<seismic::Tensor>,
     pub per_layer: Option<BoundPerLayerEntry>,
-    /// The pass's buffers of a load with split layers.
-    pub(super) pass: Option<PassBuffers>,
-    /// The floor group's buffers, of one place: never released.
-    pub(super) floor: Rc<GroupBuffers>,
+    /// Split-layer shapes of a load with split layers; their crossing and
+    /// merged pass buffers (`merged.experts`, `merged.table`) are allocated
+    /// elastically in `held` (`hold_group`) and freed on transition to decode.
+    pub(super) split_layers: Option<super::SplitLayers>,
+    /// The floor group's buffers, of one place (decode): never released.
+    pub(super) floor: Arc<GroupBuffers>,
     /// The buffers of the group of more places held now, if any: kept while
     /// memory is Normal, released at Reclaim's surplus rung.
-    pub(super) held: RefCell<Option<Rc<GroupBuffers>>>,
+    pub(super) held: RefCell<Option<Arc<GroupBuffers>>>,
+    /// Unified elastic workspace arena for all prefill graphs (`rows > VERIFY_ROWS`,
+    /// `Fill`, and `Pass`) whose workspace exceeds the decode-only startup floor
+    /// arena. Held for the duration of a prompt group (`hold_group`) and
+    /// released with `IdleClass` (`take_group`) so decode reclaims 100% of
+    /// prefill workspace for the expert bank.
+    pub(super) prefill_arena: RefCell<Option<Arc<seismic::NativeGraphArena>>>,
     /// The token embedding as the entries gather it.
     pub embedding: ResidentTable,
     /// The stored tables the blocks read (`stored_table_rows`), by block.
@@ -64,6 +72,8 @@ pub(crate) struct BankRun {
     pub(crate) sequence: u64,
     /// The step's front rows (STEP_FRONT's bits), its step words carry.
     pub(crate) front: u32,
+    /// The step's active (non-padding) rows (STEP_ROWS), its step words carry.
+    pub(crate) actual_rows: u32,
     pub(crate) sampled: bool,
     pub(crate) serving: crate::experts::ChainServing,
 }
@@ -268,16 +278,6 @@ pub(crate) fn windowed_banks<'g, P>(
         .collect()
 }
 
-/// The merged experts and row table of a group's pass, which every group
-/// shares: a pass's backs read the merged rows before the next pass writes
-/// them; beside the split layers whose values each group's buffers hold at
-/// its rows.
-pub(crate) struct PassBuffers {
-    pub(super) experts: seismic::Tensor,
-    pub(super) table: seismic::Tensor,
-    pub(super) layers: super::SplitLayers,
-}
-
 pub(super) fn zeros(charges: &seismic::Charges, (element, extents): &Extents) -> Result<seismic::Tensor, AllocationError> {
     seismic::Tensor::zeros(charges, *element, extents).map_err(AllocationError::Tensor)
 }
@@ -372,20 +372,42 @@ pub(crate) struct GroupBuffers {
 }
 
 impl GroupBuffers {
-    /// A group of `places` places' buffers, beside the load's `pass`
-    /// buffers, which a load holds exactly where its blocks split.
-    pub(super) fn new(prepared: &PreparedTargetGraphs, charges: &seismic::Charges, places: usize, pass: Option<&PassBuffers>) -> Result<Self, AllocationError> {
+    /// A group of `places` places' buffers, allocating split crossing and
+    /// merged pass buffers (`merged.experts`, `merged.table`) elastically when
+    /// `split_layers` is `Some` (prompt groups) and zero pass storage when
+    /// `None` (decode floor).
+    pub(super) fn new(
+        prepared: &PreparedTargetGraphs,
+        charges: &seismic::Charges,
+        places: usize,
+        split_layers: Option<&super::SplitLayers>,
+    ) -> Result<Self, AllocationError> {
         let invariant = |detail: String| AllocationError::Plan(crate::InvariantError { context: "group buffers", detail });
         let extents = prepared.group_extents(places);
-        let split = pass
-            .map(|pass| {
-                let values = pass.layers.at_rows(prepared.region_start(places));
+        let split = split_layers
+            .map(|layers| {
+                let values = layers.at_rows(prepared.region_start(places));
+                let (element, table_extents) = &values.merged.table;
+                let count = i32::try_from(table_extents[0])
+                    .map_err(|_| invariant("a pass's rows exceed i32".to_owned()))?;
+                let counts = (0..count).flat_map(i32::to_le_bytes).collect::<Vec<_>>();
+                let table = seismic::Tensor::from_host(charges, *element, table_extents, &counts)
+                    .map_err(AllocationError::Tensor)?;
                 Ok::<_, AllocationError>(SplitValues {
                     crossing: values.crossing.try_map(|value| zeros(charges, value))?,
                     merged: Merged {
-                        experts: pass.experts.clone(),
+                        experts: if prepared.group.pass_experts_shared {
+                            seismic::Tensor::shared(
+                                charges,
+                                values.merged.experts.0,
+                                &values.merged.experts.1,
+                            )
+                            .map_err(AllocationError::Tensor)?
+                        } else {
+                            zeros(charges, &values.merged.experts)?
+                        },
                         inverse: zeros(charges, &values.merged.inverse)?,
-                        table: pass.table.clone(),
+                        table,
                     },
                 })
             })
@@ -544,7 +566,12 @@ impl GroupBuffers {
 
     /// The buffers the group owns.
     fn storage(&self) -> impl Iterator<Item = &seismic::Tensor> {
-        let split = self.split.iter().flat_map(|split| split.crossing.iter().chain([&split.merged.inverse]));
+        let split = self.split.iter().flat_map(|split| {
+            split
+                .crossing
+                .iter()
+                .chain([&split.merged.experts, &split.merged.inverse, &split.merged.table])
+        });
         let prompt_routes = self.prompt_routes.iter().flat_map(|slot| slot.blocks.iter().flatten());
         let operands = self.operands.iter().flatten().flatten();
         let picks = self.picks_slots.iter();
@@ -563,40 +590,93 @@ impl GroupBuffers {
 }
 
 impl BoundTargetGraphs {
-    /// The buffers of a chain of `launches` launches: the floor's alone,
-    /// the held group's otherwise, held with the class whose places bound
-    /// a chain (`ExecutorDomain::group_places`).
-    pub(crate) fn group(&self, launches: usize) -> Result<Rc<GroupBuffers>, String> {
+    /// The buffers of a chain of `launches` launches: the held elastic prompt
+    /// group when present and wide enough (covering both 1-place prefill and
+    /// multi-place chains with elastic `PassBuffers`), otherwise the decode
+    /// floor for 1 launch.
+    pub(crate) fn group(&self, launches: usize) -> Result<Arc<GroupBuffers>, String> {
+        if let Some(held) = self.held.borrow().clone() {
+            if held.places() >= launches {
+                return Ok(held);
+            }
+        }
         match launches {
             1 => Ok(self.floor.clone()),
-            _ => self
-                .held
-                .borrow()
-                .clone()
-                .ok_or_else(|| format!("a chain of {launches} launches without a group held")),
+            _ => Err(format!("a chain of {launches} launches without a group held")),
         }
     }
 
-    /// The bytes a group of `places` places' buffers hold beside the floor's
-    /// (`hold_group`): none of one place, which the floor serves.
-    pub(crate) fn group_bytes(&self, places: usize) -> Result<u64, String> {
-        self.prepared.group_bytes(places)
+    /// Per-contract demand a group of `places` places' buffers hold beside the
+    /// floor's (`hold_group`): none of one place when no block splits.
+    pub(crate) fn group_demand(&self, places: usize) -> Result<crate::memory::ClaimDemand, String> {
+        self.prepared.group_demand(places)
     }
 
-    /// Hold a group of `places` places' buffers in place of any held now
-    /// (`group_bytes`); the floor serves a group of one. A failure keeps
-    /// the buffers held before.
+    /// Startup decode-only floor workspace bytes (`PreparedTargetGraphs::workspace_bytes`).
+    pub(crate) fn workspace_bytes(&self) -> u64 {
+        self.prepared.workspace_bytes()
+    }
+
+    /// Unified elastic prefill workspace arena currently held for a prompt
+    /// group, if any.
+    pub(crate) fn prefill_arena(&self) -> Option<Arc<seismic::NativeGraphArena>> {
+        self.prefill_arena.borrow().clone()
+    }
+
+    /// Hold a group of `places` places' buffers and unified elastic prefill
+    /// workspace arena in place of any held now (`group_bytes`). A failure
+    /// keeps the buffers held before.
     pub(crate) fn hold_group(&self, charges: &seismic::Charges, places: std::num::NonZeroUsize) -> Result<(), AllocationError> {
-        let held = (places.get() > 1)
-            .then(|| GroupBuffers::new(&self.prepared, charges, places.get(), self.pass.as_ref()).map(Rc::new))
+        let held = (places.get() > 1 || self.split_layers.is_some())
+            .then(|| GroupBuffers::new(&self.prepared, charges, places.get(), self.split_layers.as_ref()).map(Arc::new))
             .transpose()?;
+        let arena_bytes = self.prepared.prefill_arena_bytes(places.get());
+        let prefill_arena = if arena_bytes > 0 {
+            let reusable = self
+                .prefill_arena
+                .borrow()
+                .as_ref()
+                .filter(|arena| arena.bytes() >= arena_bytes)
+                .cloned();
+            match reusable {
+                Some(arena) => Some(arena),
+                None => Some(Arc::new(
+                    self.prepared
+                        .family()
+                        .new_arena(charges, arena_bytes)
+                        .map_err(AllocationError::Workflow)?,
+                )),
+            }
+        } else {
+            None
+        };
         *self.held.borrow_mut() = held;
+        *self.prefill_arena.borrow_mut() = prefill_arena;
         Ok(())
     }
 
-    /// The floor's buffers alone held again: a group's released.
+    /// Detach a group's buffers and elastic prefill arena synchronously,
+    /// returning a `Send` drop closure so the caller can hand actual
+    /// deallocation (including `Contract::Shared` pinned host backing) to the
+    /// existing `Releases` worker.
+    pub(crate) fn take_group(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        let held = self.held.borrow_mut().take();
+        let prefill_arena = self.prefill_arena.borrow_mut().take();
+        if held.is_none() && prefill_arena.is_none() {
+            return None;
+        }
+        Some(Box::new(move || {
+            drop(held);
+            drop(prefill_arena);
+        }))
+    }
+
+    /// The floor's buffers alone held again: a group's buffers and elastic
+    /// prefill arena are released synchronously (error-recovery path).
     pub(crate) fn release_group(&self) {
-        *self.held.borrow_mut() = None;
+        if let Some(release) = self.take_group() {
+            release();
+        }
     }
 
     /// Visit the graph constants and buffers the bindings hold.
@@ -604,7 +684,6 @@ impl BoundTargetGraphs {
         let held = self.held.borrow();
         self.constants
             .iter()
-            .chain(self.pass.iter().flat_map(|pass| [&pass.experts, &pass.table]))
             .chain(self.floor.storage())
             .chain(held.iter().flat_map(|held| held.storage()))
             .chain(self.notice.iter().map(SelectionNotice::copies))

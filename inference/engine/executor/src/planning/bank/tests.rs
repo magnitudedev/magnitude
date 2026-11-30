@@ -185,13 +185,18 @@ fn bank_of(groups: &[usize], slots: u64, experts: impl Fn(usize) -> u64, form: R
         resident: false,
         host_slots: 0,
         host_cap: None,
+        decode_stage_cap: None,
         places: 1,
         head_steps: 1,
         pass: crate::PassLaunches::FLOOR,
+        direct_prefill_once: false,
+        pass_chunk_div: 1,
+        pass_experts_shared: false,
         flights: FlightDepth::PIPELINED,
         tables: Vec::new(),
         sites: BankSites::Unadmitted,
         paths: BankPaths::Priced { line: LINE, records: PATHS },
+        prefill_stage: None,
         recording: false,
         residency,
     }
@@ -265,7 +270,7 @@ fn the_minimum_is_what_progress_holds_at_once() {
     let request = (VERIFY_ROWS * 8).min(256);
     // The tier's reserve: its priced path's (a demand reclaims at its park).
     let reserve = PATHS.reserve;
-    assert_eq!((request, reserve, linked.tier_reserve()), (64, 16, 16));
+    assert_eq!((request, reserve, linked.tier_reserve()), (128, 16, 16));
     for group in 0..2 {
         for plan in [&linked, &unified] {
             let need = plan.decode_records(group).max(plan.prompt_records(group)).max(1);
@@ -278,21 +283,23 @@ fn the_minimum_is_what_progress_holds_at_once() {
     // holds what a decode step does.
     // Beside a host tier the scratch is one widest layer of the widest
     // form, 256 Q6_K down records, in the lender's 589,824-byte Q4_K
-    // records; on the one store it lies past the conveyor's two rounds.
+    // records; on the one store scratch lies at offset 0 and the conveyor's
+    // two rounds lie past scratch (`conveyor.bytes.down` is the combined end).
     let (q4, q6) = (tensor("gguf_q4_k", "q4k").record_bytes().unwrap(), tensor("gguf_q6_k", "q6k").record_bytes().unwrap());
     let conveyor = unified.conveyor().conveyor.bytes;
-    let (scratch, lent) = ((256 * q6).div_ceil(q4), (conveyor.down + 256 * q6).div_ceil(q4));
-    assert_eq!((scratch, lent), (374, 438));
+    let (scratch, lent) = ((256 * q6).div_ceil(q4), conveyor.down.div_ceil(q4));
+    assert_eq!((scratch, lent), (374, 502));
     assert_eq!((linked.scratch().lender.records, unified.scratch().lender.records), (scratch, lent));
     assert_eq!((linked.least_records(0), linked.least_records(1)), (scratch, 1));
-    assert_eq!((unified.least_records(0), unified.least_records(1)), (lent + reserve, request + reserve));
+    let group_reserve = unified.group_tier_reserve();
+    assert_eq!((unified.least_records(0), unified.least_records(1)), (lent + group_reserve, request + group_reserve));
     // Linked, the small group's one record holds no slot of its three
-    // layers; unified, the lender's least holds 438 / 37 = 11 slots.
-    assert_eq!((linked.needed_slots(), unified.needed_slots()), (0, 11));
+    // layers; unified, the lender's least holds 502 / 37 = 13 slots.
+    assert_eq!((linked.needed_slots(), unified.needed_slots()), (0, 13));
     // A load holds what a step needs to make progress, and no more is
     // required of it: fewer slots cost the decode reads, which the settle
     // weighs.
-    assert_eq!((linked.floor(), unified.floor()), (0, 11));
+    assert_eq!((linked.floor(), unified.floor()), (0, 13));
     for plan in [&linked, &unified] {
         for slots in 0..=plan.needed_slots() {
             assert_eq!(plan.records_at(0, slots), plan.least_records(0));
@@ -307,8 +314,8 @@ fn the_minimum_is_what_progress_holds_at_once() {
     }
     // Past the floor the large group commits its slots, the small one
     // its least records until its slots exceed them.
-    assert_eq!((unified.records_at(0, 12), unified.records_at(1, 12)), (37 * 12 + reserve, request + reserve));
-    assert_eq!(unified.records_at(1, 22), 3 * 22 + reserve);
+    assert_eq!((unified.records_at(0, 14), unified.records_at(1, 14)), (37 * 14 + group_reserve, request + group_reserve));
+    assert_eq!(unified.records_at(1, 43), 3 * 43 + group_reserve);
     // Beside a host tier the lender holds its lent scratch until its
     // slots exceed it, the other group its slots.
     assert_eq!((linked.records_at(0, 10), linked.records_at(1, 10)), (scratch, 30));
@@ -408,7 +415,9 @@ fn per_group_granules_charge_each_groups_own_slab_on_vram_and_host() {
     assert!(plan.records_at(0, slots) > plan.lent(0), "group 0 must hold pooled VRAM records at {slots} slots");
     assert!(plan.records_at(1, slots) > plan.lent(1), "group 1 must hold pooled VRAM records at {slots} slots");
     let vram_expected: u64 = (0..plan.groups().len())
-        .map(|group| (plan.records_at(group, slots) - plan.lent(group)) * plan.group_granule(group))
+        .map(|group| {
+            (plan.records_at(group, slots) - plan.lent(group)) * plan.group_granule(group)
+        })
         .sum();
     let vram_max_granule: u64 = (0..plan.groups().len())
         .map(|group| plan.records_at(group, slots) - plan.lent(group))
@@ -542,16 +551,16 @@ fn a_tiered_records_host_held_misses_are_priced_as_served() {
     let step = |held: &HeldSlots| price.step(held);
     let (bank_alone, tiered) = (step(&HeldSlots::bank(1)), step(&held));
     assert!(tiered.total_seconds < bank_alone.total_seconds, "{tiered:?} against {bank_alone:?}");
-    // Four cold tier misses of one row a step and no hit, of 1 MB
-    // records: three on the CPU after its handshake (4 + 3 · 20.7 µs)
-    // and one in place over the link (44.6 µs) end at 66.2 µs, but every
-    // one leaves host memory at its record's 19.7 µs, so the four take
-    // 78.8 µs of it.
-    let cpu = lines.host.cpu.unwrap();
-    let served = (cpu.handshake.get() + 3. * cpu.expert.nanoseconds(1.)).max(lines.gpu.link.nanoseconds(1.)) * 1e-9;
+    // Four cold tier misses of one row a step and no hit, of 1 MB records:
+    // under HostRam bus contention (`effective_cpu`), the optimal 2+2 split
+    // runs 2 on CPU (4 + 2 · 37.1 µs = 78.2 µs) and 2 over the link
+    // (2 · 44.56 µs = 89.12 µs), which bounds the 4-record memory term
+    // (4 · 19.7 µs = 78.8 µs).
+    let cpu = lines.effective_cpu().unwrap();
+    let served = (cpu.handshake.get() + 2. * cpu.expert.nanoseconds(1.)).max(2. * lines.gpu.link.nanoseconds(1.)) * 1e-9;
     let memory = 4. * lines.host.memory.unwrap().get() * 1e-9;
-    assert!(served < memory, "host memory bounds this step: {served} against {memory}");
-    assert!((tiered.exposed_seconds - memory).abs() < 1e-12, "{tiered:?}");
+    let expected = served.max(memory);
+    assert!((tiered.exposed_seconds - expected).abs() < 1e-12, "{tiered:?} vs {expected}");
 }
 
 /// A host tier is each group's record tensors again in their resident
@@ -628,8 +637,8 @@ fn a_host_tier_holds_each_groups_records_in_their_resident_form() {
         let layout = plan.layout().unwrap();
         ClaimDemand::checked_sum(layout.lent.iter().flat_map(|lent| lent.iter().map(|(_, lent)| lent.storage_demand(plan.host()).unwrap()))).unwrap()
     };
-    // Beside the commits, each placer's own records' span.
-    let commits = |plan: &ExpertBankPlan| (0..plan.groups().len()).map(|group| 4 * plan.records(group)).sum::<u64>();
+    // Beside the commits, each placer's own slab records' span.
+    let commits = |plan: &ExpertBankPlan| (0..plan.groups().len()).map(|group| 4 * plan.slab_records(group)).sum::<u64>();
     // Every landing launch declares its list, whoever places.
     assert_eq!(
         held.shared - lent(&plan).shared - commits(&plan),
@@ -637,7 +646,7 @@ fn a_host_tier_holds_each_groups_records_in_their_resident_form() {
     );
     assert_eq!(
         (held.host - lent(&plan).host) - (bare.host - lent(&without).host),
-        plan.host_charge(0).unwrap() + plan.absent_demand().host
+        plan.host_charge(0).unwrap() + plan.absent_demand().host + plan.slab_table_demand().unwrap().host
     );
     // Admission charges a site only for the layers it admitted one for,
     // and only where a tier lets the plan hold one; a refusal is kept.
@@ -749,13 +758,9 @@ fn the_scratch_lender_holds_one_widest_layer_across_forms() {
             let plan = beside(bank(groups, 26), host);
             let scratch = plan.scratch();
             assert_eq!(scratch.lender.group, 0, "the group of the most experts lends");
-            // Each tensor's region is its largest form's experts from
-            // where the region starts (past the conveyor on the one
-            // store), end to end.
-            let start = match host {
-                HostTier::Unified(_) => plan.conveyor().conveyor.bytes,
-                HostTier::Linked => plan.form().each(|_| Ok::<_, String>(0)).unwrap(),
-            };
+            // Each tensor's scratch region starts at offset 0 for both unified
+            // (conveyor follows scratch) and linked host tiers, end to end.
+            let start = plan.form().each(|_| Ok::<_, String>(0u64)).unwrap();
             let (forms, experts) = plan.structure().scratch_forms();
             for (kind, &bytes) in scratch.layout.bytes.iter() {
                 let from = *start.get(kind).unwrap();
@@ -791,7 +796,7 @@ fn the_scratch_lender_holds_one_widest_layer_across_forms() {
             // The one-layer group at 145 slots (16 GB) holds its slots and
             // the reserve beside them: no scratch, which the lender lends.
             if groups.len() == 3 && host == HostTier::Unified(Parking::InKernels) {
-                assert_eq!(plan.records_at(2, 145), 145 + plan.tier_reserve());
+                assert_eq!(plan.records_at(2, 145), 145 + plan.group_tier_reserve());
             }
         }
     }
@@ -1089,7 +1094,7 @@ fn a_bank_plans_every_routed_layer_into_its_groups_records() {
             continue;
         };
         let tensor = *bank.groups()[group].record.get(RoutedTensor::of(weight.role.kind).unwrap()).unwrap();
-        assert_eq!(bank.slab_records(group), 64 + u64::from(magnitude_cost_model::DECODE_STAGE_SLOTS));
+        assert_eq!(bank.slab_records(group), 64 + bank.decode_stage_slots(group));
         assert_eq!(weight.shape, [bank.slab_records(group), tensor.matrix[0], tensor.matrix[1]]);
         assert_eq!(weight.resident_bytes, floor * tensor.record_bytes().unwrap());
         assert_eq!(weight.source_bytes, 0);
@@ -1337,7 +1342,7 @@ fn the_conveyor_lies_in_the_store_the_host_reads_into() {
     // Gate and up have one stored form, down two: Q4_K then Q6_K.
     let q4 = tensor("gguf_q4_k", "q4k").stored_bytes().unwrap();
     let q6 = tensor("gguf_q6_k", "q6k").stored_bytes().unwrap();
-    // Both linked and unified use two rounds' records bounded by window_slots.
+    // Both linked and unified settle on the demand-only two-round baseline.
     let expected = (2 * unified.round_records()).min(unified.window_slots());
     assert_eq!((discrete.conveyor_records(), unified.conveyor_records()), (expected, expected));
     for plan in [&discrete, &unified] {
@@ -1345,10 +1350,19 @@ fn the_conveyor_lies_in_the_store_the_host_reads_into() {
         let conveyor = plan.conveyor();
         assert_eq!(conveyor.carrier.lender().group, 0, "the group of the most experts lends");
         // Each tensor's conveyor in the next tensor's records: gate's in
-        // up's, up's in down's, down's in gate's, pools sharing offset 0.
+        // up's, up's in down's, down's in gate's. On linked hosts pools share
+        // offset 0; on unified memory the conveyor follows scratch.
+        let base = match plan.host() {
+            HostTier::Linked => RecordTensors { gate: Some(0), up: 0, down: 0 },
+            HostTier::Unified(_) => plan.scratch().layout.bytes,
+        };
         assert_eq!(
             conveyor.conveyor.bytes,
-            RecordTensors { gate: Some(records * q4.max(q6)), up: records * q4, down: records * q4 }
+            RecordTensors {
+                gate: Some(base.gate.unwrap() + records * q4.max(q6)),
+                up: base.up + records * q4,
+                down: base.down + records * q4,
+            }
         );
         assert_eq!(plan.binding(0).unwrap().conveyor, records);
     }
@@ -1364,7 +1378,7 @@ fn the_conveyor_lies_in_the_store_the_host_reads_into() {
         panic!("on unified memory the one store carries the conveyor");
     };
     assert_eq!(lender, unified.scratch().lender, "one lending, the conveyor's and the scratch's");
-    assert_eq!(unified.prompt_records(0), lender.records + unified.tier_reserve());
+    assert_eq!(unified.prompt_records(0), lender.records + unified.group_tier_reserve());
     assert_eq!(unified.prompt_records(1), 0, "a group that lends nothing");
     assert!(unified.least_records(0) >= unified.prompt_records(0));
     assert!(unified.records_at(0, unified.floor()) >= unified.prompt_records(0));
@@ -1417,7 +1431,9 @@ fn a_bank_charges_every_allocation_of_its_layout() {
         .sum::<u64>()
         + plan.resident_charge(plan.slots).unwrap()
         + plan.host_charge(0).unwrap()
-        + plan.absent_demand().bytes();
+        + plan.absent_demand().bytes()
+        + plan.shared_decode_stage_bytes().unwrap()
+        + plan.slab_table_demand().unwrap().bytes();
     assert_eq!(plan.bytes().unwrap(), total);
     let records = (0..plan.layers().len()).map(|index| plan.banked_bytes(index).unwrap().into_iter().sum::<u64>());
     assert_eq!(plan.charged_beyond_records().unwrap(), total - records.sum::<u64>());
@@ -1443,6 +1459,160 @@ fn a_banks_placed_words_grow_with_its_places() {
     }
     assert!(plan.placed_bytes(places).unwrap() > plan.placed_bytes(std::num::NonZeroU64::MIN).unwrap());
     assert!(plan.placed(places.checked_add(1).unwrap()).is_err(), "beyond the plan's places");
+}
+
+/// Fixed-lifetime `BankLayout::vram_stage` single-authority admission & sizing:
+/// - Missing measurements (`prefill_stage == None`) -> `None` (`0 B` charge, SM-pull),
+/// - Tight-VRAM (`slots < 32`, e.g. 12 GB RTX 3060) -> `None` (`0 B` charge),
+/// - RTX 5090 geometry (`50.1 GB/s` CE vs `50.6 GB/s` SM-pull, `1,640 GB/s` VRAM)
+///   -> admitted (`k = 1`, exact aligned bytes `<= slot_bytes()`, CE overlaps SM compute),
+/// - RTX 3090 geometry (`21.6 GB/s` CE vs `20.0 GB/s` SM-pull, `836 GB/s` VRAM)
+///   -> admitted (CE overlaps SM compute, freeing 95% of SM transfer time),
+/// - UMA (`vram ~= sm_pull`) or severely crippled CE -> rejected (`None`, `0 B` charge).
+#[test]
+fn vram_stage_records_derives_from_link_plateau_and_residency_budget() {
+    use magnitude_cost_model::ReadLine;
+    let ds4_expert_bytes = 3 * 3_041_280u64;
+    let gen5_real = PrefillStageRates {
+        h2d: ReadLine::new(20e-6, 1.0 / 50.12e9).unwrap(),
+        sm_pull: ReadLine::new(0.0, 1.0 / 50.58e9).unwrap(),
+        vram: ReadLine::new(0.0, 1.0 / 1640e9).unwrap(),
+        stall_share: StallShare::new(0.13),
+    };
+    let gen4_3090_real = PrefillStageRates {
+        h2d: ReadLine::new(25e-6, 1.0 / 21.6e9).unwrap(),
+        sm_pull: ReadLine::new(0.0, 1.0 / 20.0e9).unwrap(),
+        vram: ReadLine::new(0.0, 1.0 / 836e9).unwrap(),
+        // Measured RTX 3090 concurrent-DMA stall ratio (`1 - 0.0275 / 0.0400 = 0.3125`).
+        stall_share: StallShare::new(0.3125),
+    };
+    let uma_like = PrefillStageRates {
+        h2d: ReadLine::new(0.0, 1.0 / 400e9).unwrap(),
+        sm_pull: ReadLine::new(0.0, 1.0 / 400e9).unwrap(),
+        vram: ReadLine::new(0.0, 1.0 / 400e9).unwrap(),
+        stall_share: None,
+    };
+    let crippled_ce = PrefillStageRates {
+        h2d: ReadLine::new(20e-6, 1.0 / 20.0e9).unwrap(),
+        sm_pull: ReadLine::new(0.0, 1.0 / 50.0e9).unwrap(),
+        vram: ReadLine::new(0.0, 1.0 / 1640e9).unwrap(),
+        stall_share: StallShare::new(0.50),
+    };
+    assert!(
+        super::layout::prefill_stage_beats_sm_pull(gen5_real, ds4_expert_bytes, 124.0 / 384.0),
+        "Gen5 RTX 5090 CE DMA + VRAM convert must beat SM-pull even when isolated sm_pull ~= h2d"
+    );
+    assert!(
+        super::layout::prefill_stage_beats_sm_pull(gen4_3090_real, ds4_expert_bytes, 130.0 / 384.0),
+        "Gen4 RTX 3090 CE DMA + VRAM convert must beat SM-pull by freeing SM compute"
+    );
+    assert!(
+        !super::layout::prefill_stage_beats_sm_pull(uma_like, ds4_expert_bytes, 0.5),
+        "UMA geometry (vram ~= sm_pull) must reject CE staging"
+    );
+    assert!(
+        !super::layout::prefill_stage_beats_sm_pull(crippled_ce, ds4_expert_bytes, 0.5),
+        "severely slower/contended CE must reject CE staging"
+    );
+    // Degenerate `>= 1.0` / non-finite values are unrepresentable in `StallShare`
+    // and rejected by `prefill_stage_rates_of`.
+    for bad_stall in [1.0, 1.5, f64::NAN, f64::INFINITY] {
+        assert!(StallShare::new(bad_stall).is_none(), "bad stall_share={bad_stall} must be rejected");
+    }
+    // Guard against inverting `ExecutorCosts::weight_rate` (bytes/sec -> seconds/byte):
+    // `prefill_stage_rates_of` must produce `vram.seconds_per_byte() == 1.0 / weight_rate`.
+    let synth_costs = crate::assessment::synthetic::costs();
+    let mut synth_figures = crate::assessment::synthetic::streamed_figures();
+    synth_figures.transfer = Some(gen5_real.h2d);
+    synth_figures.sm_pull_bulk = Some(gen5_real.sm_pull);
+    synth_figures.transfer_stall_share = Some(0.10);
+    let derived = crate::planning::prefill_stage_rates_of(&synth_costs, &synth_figures)
+        .expect("synthetic measured rates derive PrefillStageRates");
+    assert_eq!(derived.stall_share, StallShare::new(0.10));
+    let mut bad_figures = synth_figures;
+    bad_figures.transfer_stall_share = Some(1.0);
+    assert!(crate::planning::prefill_stage_rates_of(&synth_costs, &bad_figures).is_none());
+    let expected_bps = synth_costs.weight_rate(
+        seismic::measure::pricing::Storage::Device,
+        seismic::Element::bf16(),
+    );
+    assert!(
+        (derived.vram.seconds_per_byte() - 1.0 / expected_bps).abs() < 1e-18,
+        "vram rate must be 1 / weight_rate ({}), got {}",
+        1.0 / expected_bps,
+        derived.vram.seconds_per_byte()
+    );
+
+    // For tiny synthetic fixture experts in `bank(&[3, 1], 64)`, use zero-latency
+    // H2D so launch overhead does not dominate the tiny fixture record size.
+    let gen5_fixture = PrefillStageRates {
+        h2d: ReadLine::new(0.0, 1.0 / 50.12e9).unwrap(),
+        sm_pull: ReadLine::new(0.0, 1.0 / 50.58e9).unwrap(),
+        vram: ReadLine::new(0.0, 1.0 / 1640e9).unwrap(),
+        stall_share: StallShare::new(0.13),
+    };
+    let base_large = ExpertBankPlan {
+        places: 4,
+        backend: seismic::BackendName::Cuda,
+        host_slots: 64,
+        ..beside(bank(&[3, 1], 64), HostTier::Linked)
+    };
+    let cuda_unmeasured = base_large.clone();
+    let cuda_5090 = ExpertBankPlan { prefill_stage: Some(gen5_fixture), ..base_large.clone() };
+    let cuda_uma = ExpertBankPlan { prefill_stage: Some(uma_like), ..base_large };
+    let cuda_tight = ExpertBankPlan {
+        places: 4,
+        backend: seismic::BackendName::Cuda,
+        prefill_stage: Some(gen5_fixture),
+        ..beside(bank(&[3, 1], 24), HostTier::Linked)
+    };
+    let multi = std::num::NonZeroU64::new(4).unwrap();
+
+    // Missing measurements NEVER admit vram_stage (0 B charge, SM-pull).
+    assert!(cuda_unmeasured.vram_stage_half_bytes().unwrap().is_none());
+    assert!(cuda_unmeasured.layout().unwrap().vram_stage.is_none());
+    // Tight-VRAM (`slots < 32`) NEVER allocates vram_stage even with fast rates.
+    assert!(cuda_tight.vram_stage_half_bytes().unwrap().is_none());
+    assert!(cuda_tight.layout().unwrap().vram_stage.is_none());
+    // UMA geometry (`vram ~= sm_pull`) cleanly selects 0 B SM-pull fallback.
+    assert!(cuda_uma.vram_stage_half_bytes().unwrap().is_none());
+    assert!(cuda_uma.layout().unwrap().vram_stage.is_none());
+    // `placed_demand` never carries vram_stage device bytes (no `GroupClass`/`idle_class` tax).
+    assert_eq!(cuda_5090.placed_demand(multi).unwrap().device, 0);
+
+    // Gen5 RTX 5090 (`50.2 GB/s` CE vs `26.4 GB/s` SM-pull) admits `vram_stage`
+    // within exact aligned `slot_bytes()`.
+    let (stage_records, halves) = cuda_5090
+        .vram_stage_half_bytes()
+        .unwrap()
+        .expect("vram_stage admitted on Gen5 RTX 5090 geometry");
+    assert_eq!(stage_records, 1);
+    let total_stage_bytes: u64 = halves.iter().map(|(_, &h)| 2 * h).sum();
+    let slot_bytes = cuda_5090.slot_bytes().unwrap();
+    assert!(
+        total_stage_bytes <= slot_bytes,
+        "exact aligned vram_stage {total_stage_bytes} B must stay within one settled slot ({slot_bytes} B)"
+    );
+    assert!(cuda_5090.layout().unwrap().vram_stage.is_some());
+}
+
+/// Exact aligned charge boundary check: when `2 * sum(align_up(k * max_rb, align))`
+/// crosses a slot budget boundary due to carrier alignment rounding,
+/// `largest_aligned_stage_records` strictly obeys `aligned_total(k) <= budget`.
+#[test]
+fn vram_stage_aligned_budget_respects_exact_alignment_boundary() {
+    let align = 4096u64;
+    let max_rb = 4097u64; // rounds up to 8192 for k=1, 12288 for k=2
+    let carriers = [(max_rb, align), (max_rb, align), (max_rb, align)];
+    // Unaligned `2 * 3 * (2 * 4097) = 49_164`, whereas aligned `2 * 3 * 12_288 = 73_728`.
+    // At budget = 60_000, unaligned division would pick k=2 (73_728 > 60_000!),
+    // while `largest_aligned_stage_records` cleanly selects k=1 (49_152 <= 60_000).
+    assert_eq!(super::layout::largest_aligned_stage_records(18, 60_000, &carriers), Some(1));
+    assert_eq!(super::layout::largest_aligned_stage_records(18, 73_728, &carriers), Some(2));
+    assert_eq!(super::layout::largest_aligned_stage_records(18, 73_727, &carriers), Some(1));
+    // Exact boundary for k=1 (49_152 fits; 49_151 returns None -> zero staging charge).
+    assert_eq!(super::layout::largest_aligned_stage_records(18, 49_152, &carriers), Some(1));
+    assert_eq!(super::layout::largest_aligned_stage_records(18, 49_151, &carriers), None);
 }
 
 /// Layers routing over different expert counts (Nemotron 3.5 Bolt's) and
@@ -1516,12 +1686,12 @@ fn every_byte_the_bank_demands_has_its_owner() {
 fn scratch_rounds_deliver_every_expert() {
     let plan = bank(&[4], 64);
     assert_eq!(plan.staging_records(), (VERIFY_ROWS * 8).min(256) + PATHS.ahead);
-    assert_eq!(plan.round_records(), 32);
-    assert_eq!(plan.rounds(), 8);
+    assert_eq!(plan.round_records(), 64);
+    assert_eq!(plan.rounds(), 4);
     let table = plan.binding(0).unwrap().words.scratch();
-    assert_eq!(table.lanes(), constants::ROUND_LANE(8));
+    assert_eq!(table.lanes(), constants::ROUND_LANE(4));
     assert_eq!(table.width(), constants::SCRATCH_SLOT);
-    assert_eq!(table.lane(1, constants::ROUND_LANE(7)), (table.lanes() + constants::ROUND_LANE(7)) * table.width());
+    assert_eq!(table.lane(1, constants::ROUND_LANE(3)), (table.lanes() + constants::ROUND_LANE(3)) * table.width());
 }
 
 /// Every placed part's instances begin at whole u64s at any count of
@@ -2127,15 +2297,23 @@ fn whole_partial_whole_disjoint_host_tier_resize_and_shrink_safety() {
 #[test]
 fn causal_head_sublayer_banks_when_streamable_and_falls_back_when_transformed() {
     use crate::planning::fixtures::{
-        qwen4exp_fixture_definition_of, streamed_experts_manifest, with_mtp_head,
+        expert_stacks, qwen4exp_fixture_definition_of, relaid_manifest, stored_table_manifest,
+        with_mtp_head,
     };
-    let mut definition = with_mtp_head(qwen4exp_fixture_definition_of(3, 128));
+    let mut definition = with_mtp_head(qwen4exp_fixture_definition_of(2, 128));
     // Give the MTP head block a routed FFN matching the target's routed block
-    // (as on Qwen3.8-Flash-Next and GLM-5.3-Flash).
-    let target_routed = definition.decoder.blocks[0].sublayers[1].clone();
-    definition.head.as_mut().unwrap().blocks[0].blocks[0].sublayers[1] = target_routed;
+    // (as on Qwen3.8-Flash-Next and GLM-5.3-Flash), keeping the head's own
+    // `ResidualForm::Single` input norm and residual output.
+    let target_routed = definition.decoder.blocks[0].sublayers[1].op.clone();
+    definition.head.as_mut().unwrap().blocks[0].blocks[0].sublayers[1].op = target_routed;
 
-    let manifest = streamed_experts_manifest(&definition);
+    let stacks = expert_stacks(&definition).into_iter().flatten().collect::<Vec<_>>();
+    let manifest = relaid_manifest(
+        stored_table_manifest(&definition),
+        &stacks,
+        magnitude_artifacts::gguf::Encoding::Q4_0,
+        18,
+    );
     let backend = seismic::BackendName::Cuda;
     let layout = crate::resident_layout(crate::ExecutionPath::Native, backend);
     let selection = crate::ComponentSelection { head: true, vision: false };
@@ -2207,15 +2385,22 @@ fn causal_head_sublayer_banks_when_streamable_and_falls_back_when_transformed() 
 #[test]
 fn banked_mtp_head_sizes_routing_records_for_max_head_steps() {
     use crate::planning::fixtures::{
-        qwen4exp_fixture_definition_of, streamed_experts_manifest, with_mtp_head,
+        expert_stacks, qwen4exp_fixture_definition_of, relaid_manifest, stored_table_manifest,
+        with_mtp_head,
     };
     use magnitude_family_contracts::{ImportTransform, WeightKind, WeightScope};
 
-    let mut definition = with_mtp_head(qwen4exp_fixture_definition_of(3, 128));
-    let target_routed = definition.decoder.blocks[0].sublayers[1].clone();
-    definition.head.as_mut().unwrap().blocks[0].blocks[0].sublayers[1] = target_routed;
+    let mut definition = with_mtp_head(qwen4exp_fixture_definition_of(2, 128));
+    let target_routed = definition.decoder.blocks[0].sublayers[1].op.clone();
+    definition.head.as_mut().unwrap().blocks[0].blocks[0].sublayers[1].op = target_routed;
 
-    let manifest = streamed_experts_manifest(&definition);
+    let stacks = expert_stacks(&definition).into_iter().flatten().collect::<Vec<_>>();
+    let manifest = relaid_manifest(
+        stored_table_manifest(&definition),
+        &stacks,
+        magnitude_artifacts::gguf::Encoding::Q4_0,
+        18,
+    );
     let backend = seismic::BackendName::Cuda;
     let layout = crate::resident_layout(crate::ExecutionPath::Native, backend);
     let selection = crate::ComponentSelection { head: true, vision: false };
@@ -2855,6 +3040,120 @@ fn unified_staging_pool_scales_with_one_max_form_across_nine_quant_groups() {
     let addr0 = slot0.shared_address().unwrap().as_ptr() as usize;
     let addr1 = slot1.shared_address().unwrap().as_ptr() as usize;
     assert_eq!(addr1 - addr0, slot_bytes as usize, "different quant forms in distinct slots must never alias");
+}
+
+/// Non-circular capacity-neutral UMA conveyor widening:
+/// 1. With spare lender records above `scratch + reserve`, widens strictly
+///    inside that envelope without changing any group's `records_at(g, slots)`,
+///    `needed_slots() <= slots`, or total charged bank bytes.
+/// 2. At the bank's floor (zero spare lender slack) or on discrete
+///    `HostTier::Linked`, leaves `conveyor_records()` unchanged.
+#[test]
+fn capacity_neutral_uma_conveyor_uses_only_spare_envelope_and_falls_back_with_no_slack() {
+    let base_unified = beside(bank(&[37, 3], 64), HostTier::Unified(Parking::InKernels));
+    let base_records = base_unified.conveyor_records();
+    let total_charge = |plan: &ExpertBankPlan| -> u64 {
+        let lender = plan.lender_group();
+        plan.resident_charge(plan.slots).unwrap() + plan.lent(lender) * plan.group_granule(lender)
+    };
+    let widened = base_unified.with_capacity_neutral_uma_conveyor();
+    assert!(
+        widened.conveyor_records() > base_records,
+        "UMA bank with spare lender slots must widen conveyor above {base_records} (got {})",
+        widened.conveyor_records()
+    );
+    assert_eq!(widened.slots, base_unified.slots);
+    assert!(widened.needed_slots() <= base_unified.slots);
+    for g in 0..base_unified.groups().len() {
+        assert_eq!(widened.records_at(g, base_unified.slots), base_unified.records_at(g, base_unified.slots));
+    }
+    assert!(
+        total_charge(&widened) <= total_charge(&base_unified),
+        "capacity-neutral widening must never grow charged bytes ({} > {})",
+        total_charge(&widened),
+        total_charge(&base_unified)
+    );
+    // Unlent seed-destination entitlement (`decode_records(lender)`) must remain
+    // strictly preserved above `lent(lender)`, AND `seeded_from(lender)` must
+    // stay at baseline `base_unified.lent(lender)` so the bulk extension
+    // `[base_lent, wide_lent)` lives in the seed-addressable `Records` backing
+    // without duplicating memory or shrinking `Directory::seed` capacity.
+    let lender_idx = widened.lender_group();
+    assert!(
+        widened.records_at(lender_idx, widened.slots).saturating_sub(widened.lent(lender_idx))
+            >= widened.decode_records(lender_idx),
+        "widened UMA conveyor must preserve decode_records(lender) unlent seedable slots"
+    );
+    assert_eq!(
+        widened.seeded_from(lender_idx),
+        base_unified.lent(lender_idx),
+        "widened UMA conveyor must keep seeded_from at baseline lent so bulk extension is seed-addressable"
+    );
+    assert!(
+        widened.seeded_from(lender_idx) < widened.lent(lender_idx),
+        "widened UMA conveyor must have non-empty bulk extension [seeded_from, lent)"
+    );
+
+    // No-slack fallback: at floor slots, lender has zero spare records beyond
+    // `scratch + base_conveyor + reserve`, so widening must stay at baseline.
+    let floor = base_unified.floor();
+    let mut tight = base_unified.clone();
+    tight.slots = floor;
+    let tight_after = tight.with_capacity_neutral_uma_conveyor();
+    assert_eq!(tight_after.conveyor_records(), base_records, "no-slack UMA bank must keep baseline conveyor");
+
+    // High-residency UMA bank (V/E = 78%): conveyor loan must stay capped at
+    // `max(base, E - V)` and preserve exact `lent(lender)` so prefill never
+    // over-leases lender bank records and evicts additional hot decode residents.
+    let mut high_res = base_unified.clone();
+    high_res.slots = 200; // 200 / 256 = 78% resident -> E - V = 56 < base (128)
+    let high_res_after = high_res.with_capacity_neutral_uma_conveyor();
+    let lender = high_res.lender_group();
+    assert_eq!(
+        high_res_after.conveyor_records(),
+        base_records,
+        "high-residency UMA bank (E - V <= base) must not widen conveyor past baseline"
+    );
+    assert_eq!(
+        high_res_after.lent(lender),
+        high_res.lent(lender),
+        "high-residency UMA bank must retain exact baseline lender loan (zero extra hot-resident eviction)"
+    );
+
+    // Discrete `HostTier::Linked` must never widen via UMA loan.
+    let linked = beside(bank(&[37, 3], 64), HostTier::Linked);
+    assert_eq!(linked.with_capacity_neutral_uma_conveyor().conveyor_records(), linked.conveyor_records());
+}
+
+/// DGX Spark GB10 candidate geometry (`E = 384`, `V = 303/384` resident ->
+/// `E - V = 81 <= base_conveyor`): UMA conveyor must NOT widen past baseline,
+/// must preserve exact `lent(lender)`, and must keep `seeded_from(lender) == lent(lender)`
+/// (zero bulk-extension loan activation).
+#[test]
+fn dgx_spark_high_residency_uma_has_no_bulk_extension_loan() {
+    let spark = beside(
+        bank_of(&[14, 14, 14], 303, |_| 384, RecordForm::Gated),
+        HostTier::Unified(Parking::InKernels),
+    );
+    let lender = spark.lender_group();
+    let base_conveyor = spark.conveyor_records();
+    let base_lent = spark.lent(lender);
+    let after = spark.with_capacity_neutral_uma_conveyor();
+    assert_eq!(
+        after.conveyor_records(),
+        base_conveyor,
+        "DGX Spark V=303/384 (E-V=81 <= base) must keep baseline conveyor depth"
+    );
+    assert_eq!(
+        after.lent(lender),
+        base_lent,
+        "DGX Spark V=303/384 must not grow lender loan"
+    );
+    assert_eq!(
+        after.seeded_from(lender),
+        after.lent(lender),
+        "DGX Spark V=303/384 must have zero bulk-extension slice (seeded_from == wide_lent)"
+    );
 }
 
 /// On Strix Halo Windows (#322), heap 1 (96 GiB device-local) exposes

@@ -331,6 +331,7 @@ impl ExpertBank {
     /// overflow) for one unified streamed decode flight after `routed_stage_host`
     /// published `ready_ring[slot]`, preserving any SM-staged `back_sources`
     /// entries (`>= stage_base`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn land_decode_misses_unified(
         &self,
         layer: usize,
@@ -339,20 +340,12 @@ impl ExpertBank {
         prev_landings: Vec<super::transport::DecodeLanding>,
         mask_hits_back: bool,
         slot_idx: usize,
+        mut signal_host_gate: impl FnMut(bool, &[seismic::TransferSync]) -> Result<(), String>,
+        signal_file_gate: impl FnOnce(bool, &[seismic::TransferSync]) -> Result<(), String>,
     ) -> Result<super::transport::DecodeLanding, String> {
         let group = self.plan.layers()[layer].group;
         let shared = self.watcher.shared();
-        let mut prev_to_finish: Vec<super::watcher::DemandLandingToFinish> = prev_landings
-            .into_iter()
-            .filter_map(|landing| {
-                let (prev_layer, prev_sequence, slots) = landing.release_transport(&self.transport);
-                (!slots.is_empty()).then_some(super::watcher::DemandLandingToFinish {
-                    layer: prev_layer,
-                    sequence: prev_sequence,
-                    slots,
-                })
-            })
-            .collect();
+        let park_guard = seismic_io::global_plane().enter_demand_claim(super::copies::LINK_H2D);
         let result = self.transport.land_decode_misses_slot(
             group,
             layer,
@@ -362,31 +355,81 @@ impl ExpertBank {
             slot_idx,
             None,
             true,
-            true,
-            |g, tier_records, replenish_target| {
-                let finishes = std::mem::take(&mut prev_to_finish);
+            false,
+            |g, tier_records, replenish_target, nonblocking| {
+                // Keep `prev_to_finish` off the pre-gate critical path and
+                // allow `try_lock_deferred` -> lock-free tail decode-stage
+                // fallback when `Residency` is contended by the background
+                // watcher thread; `prev_to_finish` runs immediately after
+                // `signal_gate` opens while the GPU executes `DecodeBack(L)`.
                 self.watcher.claim_demand_slots(
                     g,
                     layer,
                     sequence,
                     rows,
                     tier_records,
-                    &finishes,
+                    &[],
                     replenish_target,
                     None,
+                    nonblocking,
                 )
             },
             |aborted| self.watcher.abort_demand_slots(aborted),
             || shared.wake_site_noticer(),
+            || shared.events().notify(),
             || shared.is_ended(),
             |fast_path, experts, bytes, overflow| {
                 shared.record_dma_call(fast_path, experts, bytes, overflow);
             },
+            |has_own_dma, joined_syncs| signal_host_gate(has_own_dma, joined_syncs),
         );
-        if !prev_to_finish.is_empty() {
-            self.watcher.finish_demand_landings_batch(&prev_to_finish, false);
+        let retire_prev = |prev_landings: Vec<super::transport::DecodeLanding>| {
+            if prev_landings.is_empty() {
+                return;
+            }
+            let prev_to_finish: Vec<super::watcher::DemandLandingToFinish> = prev_landings
+                .into_iter()
+                .filter_map(|prev| {
+                    let (prev_layer, prev_sequence, slots) = prev.release_transport(&self.transport);
+                    (!slots.is_empty()).then_some(super::watcher::DemandLandingToFinish {
+                        layer: prev_layer,
+                        sequence: prev_sequence,
+                        slots,
+                    })
+                })
+                .collect();
+            if !prev_to_finish.is_empty() {
+                self.watcher.finish_demand_landings_batch(&prev_to_finish, false);
+            }
+        };
+        match result {
+            Ok(landing) => {
+                let sig_t0 = std::time::Instant::now();
+                let gate_res = if mask_hits_back {
+                    signal_file_gate(landing.has_own_dma(), landing.joined_syncs())
+                } else {
+                    signal_host_gate(landing.has_own_dma(), landing.joined_syncs())
+                };
+                let sig_ns = sig_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                drop(park_guard);
+                // Wake `Requests::serve` / `LinkMover` ONCE after `land_gate`
+                // opens so background staging/prefetch overlaps with
+                // `DecodeBack(L) + DecodeFront(L+1)` without contending on
+                // `Residency` while `DecodeReactor` is parked.
+                shared.events().notify();
+                let p = landing.phases_ns;
+                shared.record_dma_wait_phases([p[0], p[1], p[2], p[3], sig_ns]);
+                retire_prev(prev_landings);
+                gate_res?;
+                Ok(landing)
+            }
+            Err(err) => {
+                drop(park_guard);
+                shared.events().notify();
+                retire_prev(prev_landings);
+                Err(err)
+            }
         }
-        result
     }
 
     /// Complete a decode DMA landing once `DecodeBack` has finished on the GPU:
@@ -446,6 +489,10 @@ impl ExpertBank {
     /// Record wall time spent waiting on `DecodeFront` + submitting M7 decode DMA.
     pub(crate) fn record_dma_host_wait(&self, elapsed: std::time::Duration) {
         self.watcher.shared().record_dma_host_wait(elapsed);
+    }
+
+    pub(crate) fn add_decode_timeline(&self, idx: usize, delta: u64) {
+        self.watcher.shared().add_decode_timeline(idx, delta);
     }
 
     /// Each bank group's device convert takes its `lines` from now on
@@ -664,6 +711,26 @@ impl ExpertBank {
             self.watcher.shared().window(sequence, layer, first);
         }
         Ok(())
+    }
+
+    /// Record each streamed layer's first active chain place for prompt group
+    /// `group` given per-place executed block counts (`windowed_tail`).
+    pub(crate) fn set_group_first_places(&self, group: u64, executed_blocks: &[usize]) {
+        let count = executed_blocks.len();
+        let first_places: Vec<usize> = self
+            .plan
+            .layers()
+            .iter()
+            .map(|layer| {
+                if layer.is_draft() {
+                    0
+                } else {
+                    let block = layer.sublayer().block as usize;
+                    executed_blocks.iter().position(|&exec| exec > block).unwrap_or(count)
+                }
+            })
+            .collect();
+        self.watcher.shared().set_group_first_places(group, first_places);
     }
 
     /// The streamed layer of `scope`: its index and its group.

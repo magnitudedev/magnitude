@@ -117,8 +117,8 @@ pub(in crate::experts) use self::core::{
 pub(crate) use parks::{ParkKind, ParkSite, Parks};
 pub(crate) use passes::{DEPTHS, Measured, MIN_VERIFY_SAMPLES, PLAIN_REPROBE_INTERVAL, VERIFY_REPROBE_INTERVAL};
 pub(in crate::experts) use link::Copier;
-pub(crate) use resize::{Candidates, Evicted, Evicting, Join};
-pub(crate) use steps::{AheadOf, DecodeRow, ExpertStep, PromptRoutes, ScratchGroup, Recording, Step, StepFailure, StepRoute, StepTiming, low_word};
+pub(crate) use resize::{Candidates, Evicted, Evicting, Join, ShrinkOutcome};
+pub(crate) use steps::{AheadOf, DecodeRow, ExpertStep, PromptRoutes, ScratchGroup, Recording, Step, StepFailure, StepRoute, low_word};
 pub use routes::{RecordedRoutes, RoutedStep};
 pub use telemetry::{ExpertCosts, GroupCost, GroupLayer, LayerTimeline, Span, StepTimeline, LayerCost, LayerExperts, StepCost, STEP_TRACE};
 
@@ -421,6 +421,13 @@ impl Shared {
     /// (`Residency::publish_lines`, `Residency::publish_policy`), this an
     /// event.
     pub fn price(&self, lines: Option<Arc<[ExpertLines]>>, passes: Option<magnitude_cost_model::ExpertPass>, prices: Option<magnitude_cost_model::LaunchPrices>) {
+        if let Some(ref launch_prices) = prices {
+            let layers = self.telemetry.layer_count();
+            if layers > 0 {
+                let per_layer = launch_prices.per_layer_decode_seconds(layers);
+                self.telemetry.engagement().set_layer_compute_bound(per_layer);
+            }
+        }
         *self.priced.lock().expect("the priced lines") = lines;
         *self.passes.lock().expect("the priced passes") = passes.map(Arc::new);
         *self.prices.lock().expect("the launch prices") = prices;
@@ -751,6 +758,12 @@ impl Shared {
         self.steps.window(sequence, layer, first);
     }
 
+    /// Record each streamed layer's first active chain place for prompt group
+    /// `group` when leading prompt chunks stop early at `windowed_tail`.
+    pub fn set_group_first_places(&self, group: Step, first_places: Vec<usize>) {
+        self.steps.set_group_first_places(group, first_places);
+    }
+
     /// What the load's counted decode read and ran so far
     /// (`Stack::live`), which prices its experts' decisions; none before it
     /// counted a step.
@@ -832,6 +845,14 @@ impl Shared {
         self.telemetry.engagement().record_dma_host_wait(elapsed);
     }
 
+    pub(in crate::experts) fn record_dma_wait_phases(&self, phases: [u64; 5]) {
+        self.telemetry.engagement().record_dma_wait_phases(phases);
+    }
+
+    pub(in crate::experts) fn add_decode_timeline(&self, idx: usize, delta: u64) {
+        self.telemetry.engagement().add_decode_timeline(idx, delta);
+    }
+
     /// Wake the CPU site's noticing worker immediately when `DecodeFront`
     /// publishes at least one CPU-sited choice (`SOURCE_SITE >= 0`).
     pub(in crate::experts) fn wake_site_noticer(&self) {
@@ -910,6 +931,9 @@ pub(super) struct WatcherParts {
     /// Unified copy-engine-first `ExpertTransport` shared with `ExpertBank`
     /// and `Copies`.
     pub transport: Arc<crate::experts::transport::ExpertTransport>,
+    /// Optional non-spinning GPU prefill converter (`routed_round` on
+    /// `NativeQueue::Fill`) for discrete CUDA `tier_copy_dma`.
+    pub prefill_converter: Option<Arc<dyn crate::experts::gpu_convert::PrefillConverter>>,
 }
 
 impl Watcher {
@@ -929,7 +953,7 @@ impl Watcher {
         parts: WatcherParts,
         bounds: Option<Box<dyn Fn() -> crate::experts::exchange::Bounds + Send>>,
     ) -> Result<Self, String> {
-        let WatcherParts { layers, footprints, group_reads, groups, load, pools, extents, slots, target_vram_slots, host_slots, whole, staging, host, carrier, source, compute, copier, steps, spans, trip, line, transport } = parts;
+        let WatcherParts { layers, footprints, group_reads, groups, load, pools, extents, slots, target_vram_slots, host_slots, whole, staging, host, carrier, source, compute, copier, steps, spans, trip, line, transport, prefill_converter } = parts;
         // The geometry every read lands by, checked once: each pool's
         // staging holds the staging records, and the conveyor lies in each
         // pool, at most a record of every expert of the widest layer.
@@ -1010,6 +1034,14 @@ impl Watcher {
             host,
             extents.decode_rows,
         );
+        if extents.placer == crate::planning::Placer::Bank {
+            if let Some(seeded_from) = carrier.lending.seeded_from {
+                directory.set_host_seeded_from(
+                    carrier.lending.group,
+                    u32::try_from(seeded_from).expect("seeded_from fits u32"),
+                );
+            }
+        }
         // A bank imported whole: every expert at its home, as its maps name
         // them, held beside a host tier and kept as the landed records
         // where the bank is the one store.
@@ -1151,19 +1183,20 @@ impl Watcher {
         let stack_visits = core.stack_visits.clone();
         let ranks = core.extents.selected;
         let (_, stands) = crate::experts::reuse::Reuse::of(&ranking).rates();
-        let ledger = crate::experts::interest::Ledger::new(visit_groups, ranks, time, stands);
+        let ledger = crate::experts::interest::Ledger::new(visit_groups, ranks, time.clone(), stands);
         let mut residency = Residency {
             homes,
             shared: shared.clone(),
             core,
             ledger,
             inbox,
-            prefetch: Prefetch::new(staging, count, stack_visits),
+            prefetch: Prefetch::new(staging, count, time, stack_visits),
             scratch: Scratch::new(
                 count,
                 flags,
                 Conveyor::new(layer_pools, &experts, carrier),
                 copier.clone(),
+                prefill_converter,
             ),
             link: LinkMover::new(),
             asked: None,
@@ -1262,6 +1295,7 @@ impl Watcher {
         finish: &[DemandLandingToFinish],
         replenish_target: Option<usize>,
         observe_misses: Option<usize>,
+        nonblocking: bool,
     ) -> Vec<crate::experts::directory::DemandSlotClaim> {
         if tier_records.is_empty()
             && finish.is_empty()
@@ -1270,18 +1304,35 @@ impl Watcher {
         {
             return Vec::new();
         }
-        let mut held = residency::lock_deferred(&self.state);
+        let mut held = if nonblocking {
+            match residency::try_lock_deferred(&self.state) {
+                Some(held) => held,
+                None => {
+                    return vec![
+                        crate::experts::directory::DemandSlotClaim::Overflow { staged: None };
+                        tier_records.len()
+                    ];
+                }
+            }
+        } else {
+            residency::lock_deferred(&self.state)
+        };
         let transport = self.shared.transport.clone();
         let core = &mut held.core;
         let visit_count = core.layers.len();
         let (directory, steps) = (&mut core.directory, &core.steps);
         let progress = steps.point(sequence, layer, sequence);
         directory.set_decode_rows(rows as usize);
+        let phase_b_fast = finish.is_empty();
         // Drain expired `Staging` slots before entering `with_slot_reuse` so
         // `try_release_hint_slot` never nests the `transport.registry` mutex.
-        directory.drain_staging_with(progress, steps, |g, slot| {
-            transport.try_release_hint_slot(crate::experts::transport::DestSlot { group: g, slot })
-        });
+        // Skip on incremental Phase B calls (`finish.is_empty()`) since Phase A
+        // just drained the directory for this `(sequence, layer)`.
+        if !phase_b_fast {
+            directory.drain_staging_with(progress, steps, |g, slot| {
+                transport.try_release_hint_slot(crate::experts::transport::DestSlot { group: g, slot })
+            });
+        }
         let mut claims = Vec::with_capacity(tier_records.len());
         let mut landed_at_home = false;
         let mut reclaimed_host_slots: Vec<(usize, usize)> = Vec::new();
@@ -1311,12 +1362,14 @@ impl Watcher {
             // Immediately reclaim any `Releasing` or deferred `DemandLanding`
             // slots already proven past by `progress` and unpinned in transport
             // instead of waiting for the background `expert-residency` thread.
-            directory.drain_with(progress, steps, |g, slot| {
-                can_reuse(crate::experts::transport::DestSlot { group: g, slot })
-            });
-            directory.drain_demand_landings(|g, slot| {
-                can_reuse(crate::experts::transport::DestSlot { group: g, slot })
-            });
+            if !phase_b_fast {
+                directory.drain_with(progress, steps, |g, slot| {
+                    can_reuse(crate::experts::transport::DestSlot { group: g, slot })
+                });
+                directory.drain_demand_landings(|g, slot| {
+                    can_reuse(crate::experts::transport::DestSlot { group: g, slot })
+                });
+            }
             let lending = steps.lending();
             let mut claimed_count = 0usize;
             let mut overflows: Vec<(usize, Option<(usize, usize)>)> = Vec::new();
@@ -1334,6 +1387,37 @@ impl Watcher {
                     crate::experts::directory::DemandSlotClaim::AlreadyHeld { .. } => {}
                 }
                 claims.push(claim);
+            }
+            if phase_b_fast && !overflows.is_empty() {
+                // Lazy fallback: drain only if Phase B actually hit `Overflow`.
+                directory.drain_with(progress, steps, |g, slot| {
+                    can_reuse(crate::experts::transport::DestSlot { group: g, slot })
+                });
+                directory.drain_demand_landings(|g, slot| {
+                    can_reuse(crate::experts::transport::DestSlot { group: g, slot })
+                });
+                let mut still_overflows = Vec::with_capacity(overflows.len());
+                for (claim_idx, staged) in overflows {
+                    let claim = directory.claim_demand_landing(
+                        group,
+                        tier_records[claim_idx],
+                        lending,
+                        |slot| can_reuse(crate::experts::transport::DestSlot { group, slot }),
+                    );
+                    match claim {
+                        crate::experts::directory::DemandSlotClaim::Allocated { .. } => {
+                            claims[claim_idx] = claim;
+                            claimed_count += 1;
+                        }
+                        crate::experts::directory::DemandSlotClaim::AlreadyHeld { .. } => {
+                            claims[claim_idx] = claim;
+                        }
+                        crate::experts::directory::DemandSlotClaim::Overflow { .. } => {
+                            still_overflows.push((claim_idx, staged));
+                        }
+                    }
+                }
+                overflows = still_overflows;
             }
             let mut remaining_overflows = overflows.len();
             if !overflows.is_empty() {
@@ -1515,6 +1599,12 @@ impl Watcher {
         let mut landed_at_home = false;
         let mut reclaimed_host_slots: Vec<(usize, usize)> = Vec::new();
         if has_finishes {
+            if let Some(last) = finishes.last() {
+                let progress = steps.point(last.sequence, last.layer, last.sequence);
+                directory.drain_staging_with(progress, steps, |g, slot| {
+                    transport.try_release_hint_slot(crate::experts::transport::DestSlot { group: g, slot })
+                });
+            }
             transport.with_slot_reuse(|mut can_reuse| {
                 let mut promoted_groups: Vec<usize> = Vec::new();
                 for prev in finishes {

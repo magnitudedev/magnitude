@@ -278,6 +278,7 @@ pub(crate) struct OperandOut<'c, F> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RoutedTopology {
     pub bank: BankForm,
+    pub chunk_div: u64,
 }
 
 /// The numbers the routed entries are specialized to: the residual's
@@ -358,7 +359,7 @@ pub(crate) fn split<G: GraphDraft>(
             bank: numbers,
         },
     };
-    Ok((RoutedTopology { bank }, shape))
+    Ok((RoutedTopology { bank, chunk_div: load.pass_chunk_div() }, shape))
 }
 
 /// Whether a `rows`-row class runs the decode form.
@@ -830,6 +831,7 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
                                 ];
                                 let mut front_sources = graph.port(Element::i32(), &source_dims)?;
                                 let mut back_sources = graph.port(Element::i32(), &source_dims)?;
+                                let mut file_sources = graph.port(Element::i32(), &source_dims)?;
                                 let mut ready_slot = graph.port(
                                     Element::i32(),
                                     &[Dim::from(magnitude_kernels::constants::READY_RING_WORDS)],
@@ -905,6 +907,7 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
                                     rows,
                                     front_sources.tensor(),
                                     back_sources.tensor_mut(),
+                                    file_sources.tensor_mut(),
                                     ready_slot.tensor_mut(),
                                     RecordTensors {
                                         gate: Some(&mut gate_records),
@@ -936,8 +939,10 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
                                 layer.record_unified_decode(
                                     front_sources,
                                     back_sources,
+                                    file_sources,
                                     ready_slot,
                                     land_gate,
+                                    None,
                                     false,
                                 );
                                 // DecodeBack: SM-staged + CE-DMA misses (`late == 4` reading `back_sources`,
@@ -1227,7 +1232,7 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
         rows,
         [&shape.count, &shape.selected],
         constants,
-        |graph, grouped| expand(graph, handle.experts, &experts, grouped, shape),
+        |graph, grouped| expand(graph, handle.experts, &experts, grouped, shape, topology.chunk_div),
     )?;
     let combined = Combined { scores: scores.tensor(), normalized: &normalized, coefficient: &coefficient };
     let output = combine(graph, &handle, &shared, &pass, combined, residual, join, rows, shape, constants)?;
@@ -1270,7 +1275,7 @@ pub(crate) fn group_pass<'a, G: GraphDraft + 'a>(
         rows,
         [&shape.count, &shape.selected],
         constants,
-        |graph, grouped| expand(graph, handle.experts, &experts, grouped, shape),
+        |graph, grouped| expand(graph, handle.experts, &experts, grouped, shape, topology.chunk_div),
     )
 }
 
@@ -1313,12 +1318,14 @@ fn expand<'a, G: GraphDraft + 'a>(
     experts: &ExpertWeights,
     grouped: Grouped<'_, [WorkflowTensor; 3]>,
     shape: &ExpertShape,
+    chunk_div: u64,
 ) -> Result<WorkflowTensor, GraphError> {
     let ExpertWeights { gate_scale, up_scale, .. } = experts;
     let Grouped { rows, blocks, first, rows_read, input, order, block_experts, used, reads } = grouped;
     let [expert_gate, expert_up, expert_down] = &reads.stacks;
     let [records_gate, records_up, records_down] = &reads.records;
     let [mapped, step_words] = reads.map_dimensions();
+    let chunk_div = chunk_div.max(1);
     let dimensions = [
         ("M", rows.clone()),
         ("H", shape.hidden.clone()),
@@ -1329,6 +1336,7 @@ fn expand<'a, G: GraphDraft + 'a>(
         ("GS", gate_scale.extent.clone()),
         ("US", up_scale.extent.clone()),
         ("LB", Dim::from(magnitude_family_contracts::GluLimit::word(None))),
+        ("CD", Dim::from(chunk_div)),
         mapped,
         step_words,
         ("R", reads.count.clone()),
@@ -1357,6 +1365,7 @@ fn expand<'a, G: GraphDraft + 'a>(
                 up_scale: (&up_scale.tensor).into(),
                 // The fused form's experts are unclamped (`is_fused`).
                 glu_limit: (&crate::operators::glu_limit(first, None)).into(),
+                chunk_div: (&crate::operators::chunk_div(first, chunk_div)).into(),
             },
         )?
         .value)

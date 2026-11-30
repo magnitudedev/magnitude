@@ -2504,7 +2504,7 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
             assert_eq!(read_i32(&native_inverse), inverse, "{label} inverse");
             assert_eq!(read_i32(&native_table)[..live], table[..live], "{label} blocks");
             let normalized = tensor(device, DType::BF16, &[m, h], &case.normalized);
-            let grouped_statics = [[("H", h), ("F", f)].as_slice(), &block.scale_statics()].concat();
+            let grouped_statics = [[("H", h), ("F", f), ("CD", 1)].as_slice(), &block.scale_statics()].concat();
             let gated_statics = [grouped_statics.as_slice(), &[("LB", shape.limit_word())]].concat();
             let gated_entry = grouped_entry(
                 routed_experts::native_entry_with(routed_experts::Elements {
@@ -2524,6 +2524,7 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
                 grouped_statics,
             );
             let glu_limit = i32_tensor(device, &[0, shape.limit_word()], &[]);
+            let chunk_div = i32_tensor(device, &[0, 1], &[]);
             // Every mapping in the default form, then each other form at the
             // first mapping: a form's launches are its own, and its other
             // GEMM's the default's, which every mapping runs.
@@ -2580,6 +2581,7 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
                                 gate_scale: &experts.gate_scale,
                                 up_scale: &experts.up_scale,
                                 glu_limit: &glu_limit,
+                                chunk_div: &chunk_div,
                             },
                             routed_experts::OutputArgs { value: output },
                         )
@@ -2605,6 +2607,7 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
                                 records_down: records[2].unwrap_or(&experts.down),
                                 up_scale: &experts.up_scale,
                                 activation: shape.activation,
+                                chunk_div: &chunk_div,
                             },
                             routed_experts_up::OutputArgs { value: output },
                         )

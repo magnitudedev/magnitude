@@ -85,6 +85,94 @@ fn prefill_hit_probability(experts: usize, selected: usize, tokens: f64) -> f64 
     1.0 - miss.powf(tokens)
 }
 
+/// Explicit causal observation state for the active prompt group's cold-tail
+/// routing rate (`routed / total` over the exact initially-cold expert set of
+/// completed layers). Starts `Unknown` on layer 0 so speculative sweeps never
+/// guess before observing actual routing skew.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TailObservation {
+    Unknown,
+    Observed { routed: u64, total: u64 },
+}
+
+/// Causal cold-tail hit probability `p_tail` derived from `obs` and capped by
+/// `uniform_p`: returns `None` while `TailObservation::Unknown` (or when zero
+/// initially-cold experts were observed), delegating admission solely to
+/// `ReadAdmission::break_even` with zero arbitrary thresholds.
+fn observed_cold_tail_hit_rate(obs: TailObservation, uniform_p: f64) -> Option<f64> {
+    match obs {
+        TailObservation::Unknown => None,
+        TailObservation::Observed { routed, total } if total > 0 => {
+            Some((routed as f64 / total as f64).clamp(0.0, 1.0).min(uniform_p))
+        }
+        TailObservation::Observed { .. } => None,
+    }
+}
+
+/// Exact empirical cold-tail observation `(routed_cold, total_cold)` computed
+/// strictly over a tier's initial uncached bitmap (`initial_cold`) and its
+/// prompt routing summary (`group_routes`), completely invariant to speculative
+/// issue, adoption, or eviction.
+fn count_initial_cold_routed(initial_cold: &[bool], group_routes: &[Option<GroupRoute>]) -> (u64, u64) {
+    let mut routed = 0u64;
+    let mut total = 0u64;
+    for (&was_cold, route) in initial_cold.iter().zip(group_routes.iter()) {
+        if was_cold {
+            total += 1;
+            if route.is_some() {
+                routed += 1;
+            }
+        }
+    }
+    (routed, total)
+}
+
+/// Maximum queued background (`ahead`) host conversions bounded by the
+/// larger of the storage volume's measured knee depth in experts
+/// (`ceil(knee / expert_bytes)`) and the host conversion pool's `workers`
+/// count, keeping both the drive and CPU conversion workers saturated without
+/// backlogging decode demand.
+fn ahead_queue_bound(knee_bytes: u64, expert_bytes: u64, workers: usize) -> usize {
+    let drive_bound = knee_bytes.div_ceil(expert_bytes.max(1)) as usize;
+    drive_bound.max(workers).max(1)
+}
+
+/// Whether a speculative cross-layer prefill prefetch with derived hit
+/// probability `hit_prob` is admitted by `admission`'s cost-model break-even
+/// (`ReadAdmission::break_even(expert_bytes, idle_s)`).
+fn admits_prefill_prefetch(
+    hit_prob: f64,
+    admission: &magnitude_cost_model::ReadAdmission,
+    expert_bytes: u64,
+    idle_s: f64,
+) -> bool {
+    hit_prob > 0.0 && hit_prob >= admission.break_even(expert_bytes, idle_s)
+}
+
+/// Build a drive-grounded [`magnitude_cost_model::ReadAdmission`] for
+/// cross-layer prefill prefetch from the calibrated `LINK_STORAGE_NVME` quote.
+fn prefill_storage_admission(expert_bytes: u64) -> magnitude_cost_model::ReadAdmission {
+    let line = seismic_io::global_plane()
+        .quote(seismic_io::LINK_STORAGE_NVME, expert_bytes)
+        .and_then(|q| {
+            let spb = if q.effective_bps.is_finite() && q.effective_bps > 0.0 {
+                1.0 / q.effective_bps
+            } else {
+                0.0
+            };
+            magnitude_cost_model::ReadLine::new(q.latency_s.max(0.0), spb).ok()
+        });
+    magnitude_cost_model::ReadAdmission::drive(
+        magnitude_cost_model::Terms {
+            drive: 1.0,
+            ..magnitude_cost_model::Terms::default()
+        },
+        line,
+        None,
+        None,
+    )
+}
+
 /// Compact FIFO ring allocator over the lender's existing `0..capacity` (`lent`)
 /// VRAM scratch slots for cross-layer pipelined prefill on `Placer::Tier`
 /// (`0 B` extra VRAM), governed by **generation-scoped reservations**.
@@ -128,6 +216,7 @@ struct GenerationState {
     producer_open: bool,
     published_any: bool,
     any_copy_posted: bool,
+    in_flight_gpu_converts: usize,
     in_flight_copies: Vec<(u64, Vec<(usize, HostRecord)>)>,
     readers_open: bool,
     active_readers: HashSet<ReaderId>,
@@ -161,6 +250,7 @@ impl ScratchRing {
                 producer_open: true,
                 published_any: false,
                 any_copy_posted: false,
+                in_flight_gpu_converts: 0,
                 in_flight_copies: Vec::new(),
                 readers_open: true,
                 active_readers: HashSet::new(),
@@ -260,7 +350,61 @@ impl ScratchRing {
     }
 
     fn has_posted_copies(&self, generation: ScratchGenId) -> bool {
-        self.generations.get(&generation).is_some_and(|gen| gen.any_copy_posted)
+        self.generations
+            .get(&generation)
+            .is_some_and(|gen| gen.any_copy_posted || gen.in_flight_gpu_converts > 0)
+    }
+
+    fn record_gpu_convert(&mut self, generation: ScratchGenId) {
+        let gen = self
+            .generations
+            .get_mut(&generation)
+            .unwrap_or_else(|| panic!("invariant violated: record_gpu_convert for unknown generation {generation:?}"));
+        assert!(
+            !gen.quarantined && !gen.retired,
+            "invariant violated: record_gpu_convert for non-live generation {generation:?}"
+        );
+        gen.any_copy_posted = true;
+        gen.in_flight_gpu_converts += 1;
+    }
+
+    fn finish_gpu_convert(&mut self, generation: ScratchGenId) -> bool {
+        let Some(gen) = self.generations.get_mut(&generation) else {
+            // Stale completion for an already-retired generation; cannot affect
+            // any current generation's lease.
+            return false;
+        };
+        assert!(
+            gen.in_flight_gpu_converts > 0,
+            "invariant violated: duplicate or unmatched finish_gpu_convert for generation {generation:?}"
+        );
+        gen.in_flight_gpu_converts -= 1;
+        self.try_retire(generation)
+    }
+
+    fn is_live(&self, generation: ScratchGenId) -> bool {
+        self.generations
+            .get(&generation)
+            .is_some_and(|gen| !gen.quarantined && !gen.retired)
+    }
+
+    /// Whether a completing GPU conversion for `generation` may credit device
+    /// landings and enqueue D2H warming: excludes quarantined, retired, AND
+    /// closed-but-still-pinned generations (`!producer_open && !readers_open`)
+    /// draining during `clear_past` / cancellation.
+    fn accepts_settlement_credit(&self, generation: ScratchGenId) -> bool {
+        self.generations
+            .get(&generation)
+            .is_some_and(|gen| !gen.quarantined && !gen.retired && (gen.producer_open || gen.readers_open))
+    }
+
+    /// True ONLY when `generation` is a live (non-quarantined, non-retired)
+    /// generation with zero in-flight `Copies` batches. Never treats a missing
+    /// or retired generation as ready for publication.
+    fn copies_empty(&self, generation: ScratchGenId) -> bool {
+        self.generations
+            .get(&generation)
+            .is_some_and(|gen| !gen.quarantined && !gen.retired && gen.in_flight_copies.is_empty())
     }
 
     /// Mark that the producer has finished posting all places/batches for
@@ -430,6 +574,7 @@ impl ScratchRing {
             !gen.retired
                 && !gen.quarantined
                 && !gen.producer_open
+                && gen.in_flight_gpu_converts == 0
                 && gen.in_flight_copies.is_empty()
                 && !gen.readers_open
                 && gen.active_readers.is_empty()
@@ -510,10 +655,27 @@ pub(super) struct Request {
     cold: Vec<usize>,
 }
 
+/// Prompt-end recency half-life in tokens (`pe128`, Strata `moe_wave_plan`):
+/// earlier prompt chunks decay by `2^{-chunk_tokens / 128}` as later chunks
+/// arrive so VRAM seeding, HostTier retention, and final-wave round placement
+/// prioritize the prompt-end experts needed for decode token 1.
+const PE128_HALF_LIFE_TOKENS: f64 = 128.0;
+
+fn pe128_decay(chunk_tokens: f64) -> f64 {
+    if chunk_tokens <= 0.0 || !chunk_tokens.is_finite() {
+        1.0
+    } else {
+        2.0_f64.powf(-chunk_tokens / PE128_HALF_LIFE_TOKENS)
+    }
+}
+
 /// Group-wide routing summary for one expert at a tier's layer.
 #[derive(Clone, Copy)]
 struct GroupRoute {
     count: u32,
+    /// Prompt-end recency weight (`pe128`, half-life 128 tokens) accumulated
+    /// across the prompt group's chunks.
+    pe_weight: f64,
     /// The last step of the group that routed this expert here.
     last: Step,
 }
@@ -727,6 +889,14 @@ struct Tier {
     served_windows: usize,
     places: Vec<Option<Request>>,
     seeds: Option<Vec<(usize, BankRecord)>>,
+    /// Bitmap of experts uncached (neither in VRAM nor HostTier) when this
+    /// tier was first published; paired with `group_routes` so empirical
+    /// `p_tail` is computed over the exact same initially-cold set and is
+    /// completely invariant to speculative issue, adoption, or eviction.
+    initial_cold: Vec<bool>,
+    /// Whether this tier's `(routed_cold, total_cold)` has been folded into
+    /// `Scratch`'s group-scoped cold-tail hit rate accumulators.
+    tail_recorded: bool,
 }
 
 /// The active prompt group's lease on `lender`'s lent host records (`0..lent`):
@@ -814,14 +984,64 @@ impl Tier {
             .unwrap_or_else(|| panic!("place {place} outside every pass set of layer {}", self.layer))
     }
 
+    fn decay_routes(&mut self, decay: f64) {
+        if !(decay.is_finite() && (0.0..1.0).contains(&decay)) {
+            return;
+        }
+        for route in self.group_routes.iter_mut().flatten() {
+            route.pe_weight *= decay;
+        }
+    }
+
     fn record_route(&mut self, expert: usize, count: u32, sequence: Step) {
         match &mut self.group_routes[expert] {
             Some(route) => {
                 route.count += count;
+                route.pe_weight += f64::from(count);
                 route.last = sequence;
             }
-            None => self.group_routes[expert] = Some(GroupRoute { count, last: sequence }),
+            None => {
+                self.group_routes[expert] = Some(GroupRoute {
+                    count,
+                    pe_weight: f64::from(count),
+                    last: sequence,
+                });
+            }
         }
+    }
+
+    /// Sort key for ascending `pe128` wave ordering (coldest experts first,
+    /// hottest prompt-end experts in the final wave).
+    fn pe_weight_bits(&self, expert: usize) -> u64 {
+        self.group_routes[expert].map_or(0, |route| route.pe_weight.max(0.0).to_bits())
+    }
+
+    /// Prompt-end recency-weighted routing tuples `(expert, pe_count, last)`
+    /// for `Directory::seed_with`: preserves the exact `pe128` relative
+    /// distribution while matching the unweighted total choice count so
+    /// `Reuse::prompt_seed_weight` sees the true prompt sample size.
+    fn pe_routed(&self) -> Vec<(usize, u32, Step)> {
+        let raw_total: f64 = self
+            .group_routes
+            .iter()
+            .filter_map(|r| r.map(|route| f64::from(route.count)))
+            .sum();
+        let pe_total: f64 = self
+            .group_routes
+            .iter()
+            .filter_map(|r| r.map(|route| route.pe_weight))
+            .sum();
+        let scale = if pe_total > 0.0 { raw_total / pe_total } else { 1.0 };
+        self.group_routes
+            .iter()
+            .enumerate()
+            .filter_map(|(expert, route)| {
+                route.map(|route| {
+                    let scaled = (route.pe_weight * scale).round().clamp(1.0, f64::from(u32::MAX)) as u32;
+                    (expert, scaled, route.last)
+                })
+            })
+            .collect()
     }
 
     /// The pass set that currently owns `expert`'s active conveyor state, if any.
@@ -966,14 +1186,54 @@ pub(super) struct Scratch {
     pending_window_resets: BTreeSet<usize>,
     /// Shared `Copies` queue handle for posting `TransferPriority::PrefillFill`.
     copier: Option<Copier>,
+    /// Optional non-spinning GPU prefill converter (`routed_round` on
+    /// `NativeQueue::Fill`) for discrete CUDA `tier_copy_dma`.
+    converter: Option<Arc<dyn crate::experts::gpu_convert::PrefillConverter>>,
+    /// In-flight `routed_round` batches on `NativeQueue::Fill`. Each entry
+    /// pins its raw `Conveyor` records until `completion.wait()` returns `Ok(())`.
+    in_flight_gpu_converts: Vec<InFlightGpuConvert>,
+    /// In-flight async D2H `ScratchRing -> HostTier` warming batches on `Copies`
+    /// (`TransferPriority::WriteBack`), whose `HostTier` records stay `Landing`
+    /// (non-readable) until their D2H ticket completes cleanly.
+    in_flight_d2h_warms: Vec<InFlightD2hWarm>,
     /// Demand-derived subset of `0..lent` leased for the active prompt group on
     /// `Placer::Bank` (`None` = full `0..lent` lease).
     lease_records: Option<Vec<u32>>,
-    /// Per-`(group, next_layer)` bitmap of experts already attempted by Pillar C
-    /// lookahead in [`Self::convey`]: guarantees each expert is prefetched at
-    /// most once per `(group, next_layer)` even if `land_conveyed` drops it on
-    /// `Claim::Short` / `ahead_queued` backpressure or `refill_tier` evicts it.
-    pillar_c_attempted: Option<(Step, usize, Vec<bool>)>,
+    /// Per-`(group, layer)` bitmaps of experts already attempted by proactive
+    /// cross-layer prefill lookahead in [`Self::convey`]: guarantees each
+    /// expert is prefetched at most once per `(group, layer)` even if active
+    /// demand later reclaims its conveyor record.
+    pillar_c_attempted: Option<(Step, BTreeMap<usize, Vec<bool>>)>,
+    /// Per-request generation-matched proactive cross-layer prefill tracking:
+    /// `proactive_live` holds every `(layer, expert)` currently in the conveyor
+    /// from a proactive read of the active group, so `issued == adopted + evicted + unused`
+    /// holds as an exact conservation identity once the group retires;
+    /// `proactive_evicted_keys` tracks evicted proactive `(layer, expert)` keys
+    /// within the active group to count exact evicted-then-demand-reread hits
+    /// and bytes.
+    proactive_live: HashSet<(usize, usize)>,
+    proactive_evicted_keys: HashSet<(usize, usize)>,
+    proactive_issued: u64,
+    proactive_adopted: u64,
+    proactive_evicted: u64,
+    proactive_unused: u64,
+    proactive_evicted_reread: u64,
+    proactive_evicted_reread_bytes: u64,
+    /// Causal group-scoped cold-tail routing accumulators across completed
+    /// layers: `tail_routed_cold / tail_total_cold` measures the empirical
+    /// fraction of uncached experts actually routed so skewed high-residency
+    /// cold tails never trigger wasteful full-layer sweeps.
+    tail_routed_cold: u64,
+    tail_total_cold: u64,
+    conveyor_peak_reading: usize,
+    conveyor_peak_held: usize,
+    conveyor_peak_listed: usize,
+    conveyor_min_free: usize,
+    conveyor_no_free_stalls: u64,
+    blocked_demand_since: Option<Instant>,
+    blocked_demand_ms: f64,
+    underfed_ssd_since: Option<Instant>,
+    underfed_ssd_ms: f64,
     pub(super) conveyor: Conveyor,
 }
 
@@ -1057,6 +1317,27 @@ enum AsyncServe {
     Waiting(bool),
 }
 
+/// One in-flight non-spinning GPU prefill conversion batch (`routed_round` on
+/// `NativeQueue::Fill`). Raw `Conveyor` records stay held until `completion`
+/// retires cleanly.
+struct InFlightGpuConvert {
+    generation: ScratchGenId,
+    layer: usize,
+    /// `(expert, ring_slot, reader_step)` pairs converted in this batch.
+    experts: Vec<(usize, usize, Option<Step>)>,
+    completion: Box<dyn crate::experts::gpu_convert::GpuConvertCompletion>,
+}
+
+/// One in-flight async D2H `ScratchRing -> HostTier` warming batch on `Copies`
+/// (`LINK_D2H`), keeping `ScratchRing` pinned via `generation` and `HostTier`
+/// records non-readable (`Landing`) until `ticket` completes cleanly.
+struct InFlightD2hWarm {
+    ticket: u64,
+    generation: ScratchGenId,
+    layer: usize,
+    experts: Vec<(usize, crate::experts::host_records::Grant, Option<Step>)>,
+}
+
 /// A request opened ([`RequestStage::Awaiting`]).
 struct Opened {
     routed: Vec<usize>,
@@ -1070,6 +1351,9 @@ struct Opened {
     /// batches as cold experts land in `HostTier` prevents pinning all `cold`
     /// records simultaneously when `host_slots < cold.len()`.
     ring_slots: Option<Vec<(usize, usize, bool)>>,
+    /// Latest `NativeQueue::Fill` `TransferSync` produced by GPU `routed_round`
+    /// batches for this `(layer, sequence, window)` pass.
+    gpu_fill_sync: Option<seismic::TransferSync>,
 }
 
 /// A request's rounds ([`RequestStage::Rounds`]): its cold experts read from the
@@ -1093,7 +1377,13 @@ struct Rounds {
 }
 
 impl Scratch {
-    pub(super) fn new(layers: usize, flags: Vec<Words>, conveyor: Conveyor, copier: Option<Copier>) -> Self {
+    pub(super) fn new(
+        layers: usize,
+        flags: Vec<Words>,
+        conveyor: Conveyor,
+        copier: Option<Copier>,
+        converter: Option<Arc<dyn crate::experts::gpu_convert::PrefillConverter>>,
+    ) -> Self {
         Self {
             published: vec![0; layers],
             flags,
@@ -1102,10 +1392,55 @@ impl Scratch {
             ring: ScratchRing::default(),
             pending_window_resets: BTreeSet::new(),
             copier,
+            converter,
+            in_flight_gpu_converts: Vec::new(),
+            in_flight_d2h_warms: Vec::new(),
             lease_records: None,
             pillar_c_attempted: None,
+            proactive_live: HashSet::new(),
+            proactive_evicted_keys: HashSet::new(),
+            proactive_issued: 0,
+            proactive_adopted: 0,
+            proactive_evicted: 0,
+            proactive_unused: 0,
+            proactive_evicted_reread: 0,
+            proactive_evicted_reread_bytes: 0,
+            tail_routed_cold: 0,
+            tail_total_cold: 0,
+            conveyor_peak_reading: 0,
+            conveyor_peak_held: 0,
+            conveyor_peak_listed: 0,
+            conveyor_min_free: usize::MAX,
+            conveyor_no_free_stalls: 0,
+            blocked_demand_since: None,
+            blocked_demand_ms: 0.0,
+            underfed_ssd_since: None,
+            underfed_ssd_ms: 0.0,
             conveyor,
         }
+    }
+
+    /// Take and reset the per-request generation-matched proactive prefill
+    /// counters `(issued, adopted, evicted, unused, evicted_reread, evicted_reread_bytes)`.
+    pub(super) fn take_proactive_summary(&mut self) -> (u64, u64, u64, u64, u64, u64) {
+        let unused = self.proactive_unused + self.proactive_live.len() as u64;
+        self.proactive_live.clear();
+        self.proactive_evicted_keys.clear();
+        let out = (
+            self.proactive_issued,
+            self.proactive_adopted,
+            self.proactive_evicted,
+            unused,
+            self.proactive_evicted_reread,
+            self.proactive_evicted_reread_bytes,
+        );
+        self.proactive_issued = 0;
+        self.proactive_adopted = 0;
+        self.proactive_evicted = 0;
+        self.proactive_unused = 0;
+        self.proactive_evicted_reread = 0;
+        self.proactive_evicted_reread_bytes = 0;
+        out
     }
 
     /// The bank holds `flags`, each place's, from now: between flights,
@@ -1135,7 +1470,7 @@ impl Scratch {
         let place = usize::try_from(sequence - at.point.group).expect("a group's places");
         let taken = match tier {
             Some(tier) if tier.group == at.point.group => tier.taken,
-            _ => 0,
+            _ => shared.steps.first_place_of(at.point.group, layer),
         };
         (place == taken).then_some((place, at))
     }
@@ -1255,6 +1590,8 @@ impl Scratch {
     /// later group's request is taken before ([`Self::clear_past`]).
     pub(super) fn clearing(&self) -> bool {
         self.conveyor.serving.is_some_and(|serving| serving.past)
+            || !self.in_flight_gpu_converts.is_empty()
+            || !self.in_flight_d2h_warms.is_empty()
     }
 
     /// Whether the conveyor holds any NVMe-read expert awaiting a `HostTier`
@@ -1396,21 +1733,166 @@ impl Scratch {
     /// (`Err`), quarantines the generation so uncertain GPU storage and source
     /// pins are never prematurely freed.
     pub(super) fn settle_prefill_copies(&mut self, core: &mut Core, shared: &Shared) -> bool {
-        let Some(copier) = &self.copier else {
-            return false;
-        };
-        let (released_records, first_error, progressed) =
-            self.ring.settle_copies(|ticket| copier.copies.completed(ticket));
-        for (layer, record) in released_records {
-            core.directory.unhold_tier(core.stack(layer), record);
+        let mut progressed = false;
+
+        // 1. Settle completed non-spinning GPU `routed_round` batches on
+        //    `NativeQueue::Fill`: release raw `Conveyor` records ONLY after
+        //    `completion.wait()` returns `Ok(())`, and optionally enqueue
+        //    async D2H `ScratchRing -> HostTier` warming on `LINK_D2H`
+        //    (0.00 s CPU repacking, keeps `HostTier` warm for Request 2).
+        if !self.in_flight_gpu_converts.is_empty() {
+            let mut still_running = Vec::new();
+            for convert in std::mem::take(&mut self.in_flight_gpu_converts) {
+                if !convert.completion.is_complete() {
+                    still_running.push(convert);
+                    continue;
+                }
+                progressed = true;
+                match convert.completion.wait() {
+                    Ok(()) => {
+                        for &(expert, _, _) in &convert.experts {
+                            self.conveyor.release(convert.layer, expert);
+                        }
+                        if self.ring.accepts_settlement_credit(convert.generation) {
+                            let completed = convert.experts.len() as u64;
+                            let completed_bytes = completed.saturating_mul(core.layers[convert.layer].expert_bytes());
+                            shared
+                                .landings
+                                .device
+                                .fetch_add(completed, std::sync::atomic::Ordering::Relaxed);
+                            shared
+                                .landings
+                                .device_bytes
+                                .fetch_add(completed_bytes, std::sync::atomic::Ordering::Relaxed);
+                            self.enqueue_d2h_warming(convert.generation, convert.layer, &convert.experts, core);
+                        }
+                        self.ring.finish_gpu_convert(convert.generation);
+                    }
+                    Err(error) => {
+                        // Uncertain GPU state: quarantine generation and do NOT
+                        // release raw conveyor records prematurely.
+                        self.ring.quarantine(convert.generation);
+                        shared.end_serving(format!("a gpu prefill conversion: {error}"));
+                    }
+                }
+            }
+            self.in_flight_gpu_converts = still_running;
         }
-        if let Some(error) = first_error {
-            shared.end_serving(format!("a prefill scratch fill copy: {error}"));
+
+        // 2. Settle in-flight `Copies` batches (`PrefillFill` H2D/seed D2D and
+        //    `WriteBack` D2H warming).
+        if let Some(copier) = &self.copier {
+            if !self.in_flight_d2h_warms.is_empty() {
+                let mut remaining_warms = Vec::new();
+                for warm in std::mem::take(&mut self.in_flight_d2h_warms) {
+                    let warm_stack = core.stack(warm.layer);
+                    match copier.copies.completed(warm.ticket) {
+                        Ok(false) => remaining_warms.push(warm),
+                        Ok(true) => {
+                            progressed = true;
+                            let ok = self.ring.is_live(warm.generation);
+                            for (expert, grant, read) in warm.experts {
+                                let tier_rec = HostRecord(grant.record());
+                                if ok {
+                                    grant.map();
+                                    core.directory.landed_prompt(warm_stack, tier_rec, expert, read);
+                                } else {
+                                    core.directory.unlanded(warm_stack, tier_rec);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            progressed = true;
+                            for (_, grant, _) in warm.experts {
+                                core.directory.unlanded(warm_stack, HostRecord(grant.record()));
+                            }
+                        }
+                    }
+                }
+                self.in_flight_d2h_warms = remaining_warms;
+            }
+            let (released_records, first_error, copy_progressed) =
+                self.ring.settle_copies(|ticket| copier.copies.completed(ticket));
+            progressed |= copy_progressed;
+            for (layer, record) in released_records {
+                core.directory.unhold_tier(core.stack(layer), record);
+            }
+            if let Some(error) = first_error {
+                shared.end_serving(format!("a prefill scratch fill copy: {error}"));
+            }
         }
+
         if progressed {
             self.flush_pending_window_resets(core);
         }
         progressed
+    }
+
+    /// Asynchronously warm `HostTier` on the idle full-duplex PCIe `LINK_D2H`
+    /// engine from already-GPU-converted `ScratchRing` slots (zero CPU
+    /// repacking). Each claimed `HostTier` slot remains `Landing` (non-readable)
+    /// until the D2H ticket completes, and the ticket pins `generation` so
+    /// `ScratchRing` slots cannot be reused until BOTH `Pass(L)` and D2H finish.
+    fn enqueue_d2h_warming(
+        &mut self,
+        generation: ScratchGenId,
+        layer: usize,
+        experts: &[(usize, usize, Option<Step>)],
+        core: &mut Core,
+    ) {
+        let Some(copier) = &self.copier else {
+            return;
+        };
+        let Some(scratch_tensors) = core.layers[layer].scratch_tensors.as_ref() else {
+            return;
+        };
+        let group = core.layers[layer].group;
+        let Some(tier_tensors) = core.groups[group].tier.as_ref() else {
+            return;
+        };
+        let mut items: Vec<BatchItem> = Vec::new();
+        let mut claimed: Vec<(usize, crate::experts::host_records::Grant, Option<Step>)> = Vec::new();
+        for &(expert, ring_slot, read) in experts {
+            let grant = match core.directory.claim_conveyed(layer, expert, read) {
+                Claim::Taken(grant) => grant,
+                Claim::Kept(_) | Claim::Landing | Claim::Short => continue,
+            };
+            let tier_rec = HostRecord(grant.record());
+            for (t_idx, (scratch_tensor, tier_tensor)) in scratch_tensors.iter().zip(tier_tensors.iter()).enumerate() {
+                let src = scratch_tensor
+                    .slice_leading(ring_slot as u64, ring_slot as u64 + 1)
+                    .unwrap_or_else(|error| panic!("layer {layer} tensor {t_idx} d2h warm scratch slice {ring_slot}: {error}"));
+                let dst = tier_tensor.records.tensor(u64::from(tier_rec.0)).clone();
+                let bytes = src.byte_len();
+                items.push(BatchItem::Run(Run {
+                    source: src,
+                    source_offset: 0,
+                    destination: dst,
+                    destination_offset: 0,
+                    bytes,
+                }));
+            }
+            claimed.push((expert, grant, read));
+        }
+        if claimed.is_empty() {
+            return;
+        }
+        match copier.copies.post_prefill_write_back(items) {
+            Ok(ticket) => {
+                self.ring.record_copy_batch(generation, ticket, Vec::new());
+                self.in_flight_d2h_warms.push(InFlightD2hWarm {
+                    ticket,
+                    generation,
+                    layer,
+                    experts: claimed,
+                });
+            }
+            Err(_) => {
+                for (_, grant, _) in claimed {
+                    core.directory.unlanded(layer, HostRecord(grant.record()));
+                }
+            }
+        }
     }
 
     /// Whether an async-DMA (`tier_copy_dma`) scratch request at `(layer,
@@ -1476,13 +1958,27 @@ impl Scratch {
                 }
             }
         }
+        // Fold any retiring tier's cold-tail routing observation before drop.
+        for tier in &mut self.tiers {
+            if progress > steps.point(tier.group, tier.layer, serving.group.last()) && !tier.tail_recorded {
+                let (routed_cold, total_cold) =
+                    count_initial_cold_routed(&tier.initial_cold, &tier.group_routes);
+                self.tail_routed_cold += routed_cold;
+                self.tail_total_cold += total_cold;
+                tier.tail_recorded = true;
+            }
+        }
         // A tier the device is past holds nothing: its slots are the
         // scratch's, which the group returns as it clears.
         self.tiers.retain(|tier| progress <= steps.point(tier.group, tier.layer, serving.group.last()));
         if !serving.past {
             // A layer every step of the group is past lists none of the
             // records carrying its experts.
-            self.conveyor.release_past(|layer| progress > steps.point(serving.group.first(), layer, serving.group.last()));
+            let is_past = |layer: usize| progress > steps.point(serving.group.first(), layer, serving.group.last());
+            self.conveyor.release_past(is_past);
+            let before = self.proactive_live.len();
+            self.proactive_live.retain(|&(layer, _)| !is_past(layer));
+            self.proactive_unused += (before - self.proactive_live.len()) as u64;
             return;
         }
         self.clear_past(core, shared);
@@ -1517,9 +2013,13 @@ impl Scratch {
         // first copy fault is never discarded and always ends serving.
         self.settle_prefill_copies(core, shared);
         // Never clear past any unretired generation (including quarantined
-        // ones): doing so would return lent scratch storage or admit another
-        // prompt group whose `publish` asserts `!has_live_layer`.
-        if self.ring.has_unretired() {
+        // ones) or in-flight GPU conversion / D2H warming batch: doing so would
+        // return lent scratch/conveyor storage or admit another prompt group
+        // whose `publish` asserts `!has_live_layer`.
+        if self.ring.has_unretired()
+            || !self.in_flight_gpu_converts.is_empty()
+            || !self.in_flight_d2h_warms.is_empty()
+        {
             return false;
         }
         self.flush_pending_window_resets(core);
@@ -1539,6 +2039,41 @@ impl Scratch {
         self.conveyor.serving = None;
         self.lease_records = None;
         self.pillar_c_attempted = None;
+        self.proactive_unused += self.proactive_live.len() as u64;
+        self.proactive_live.clear();
+        self.proactive_evicted_keys.clear();
+        self.tail_routed_cold = 0;
+        self.tail_total_cold = 0;
+        let now = Instant::now();
+        if let Some(since) = self.blocked_demand_since.take() {
+            self.blocked_demand_ms += now.saturating_duration_since(since).as_secs_f64() * 1e3;
+        }
+        if let Some(since) = self.underfed_ssd_since.take() {
+            self.underfed_ssd_ms += now.saturating_duration_since(since).as_secs_f64() * 1e3;
+        }
+        if self.conveyor_peak_reading > 0 || self.conveyor_no_free_stalls > 0 {
+            let stream_due_mib = core.table.source().stream_due() as f64 / (1024.0 * 1024.0);
+            tracing::info!(
+                group = serving.group.first(),
+                records = self.conveyor.records(),
+                stream_due_mib = format_args!("{stream_due_mib:.1}"),
+                peak_reading = self.conveyor_peak_reading,
+                peak_held = self.conveyor_peak_held,
+                peak_listed = self.conveyor_peak_listed,
+                min_free = if self.conveyor_min_free == usize::MAX { 0 } else { self.conveyor_min_free },
+                no_free_stalls = self.conveyor_no_free_stalls,
+                blocked_demand_ms = format_args!("{:.1}", self.blocked_demand_ms),
+                underfed_ssd_ms = format_args!("{:.1}", self.underfed_ssd_ms),
+                "prefill conveyor occupancy"
+            );
+        }
+        self.conveyor_peak_reading = 0;
+        self.conveyor_peak_held = 0;
+        self.conveyor_peak_listed = 0;
+        self.conveyor_min_free = usize::MAX;
+        self.conveyor_no_free_stalls = 0;
+        self.blocked_demand_ms = 0.0;
+        self.underfed_ssd_ms = 0.0;
         true
     }
 
@@ -1571,6 +2106,11 @@ impl Scratch {
         self.conveyor.serving = Some(Serving { group: scratch_group, past: false });
         self.lease_records = None;
         self.pillar_c_attempted = None;
+        self.proactive_unused += self.proactive_live.len() as u64;
+        self.proactive_live.clear();
+        self.proactive_evicted_keys.clear();
+        self.tail_routed_cold = 0;
+        self.tail_total_cold = 0;
     }
 
     /// Take the request `at` its point from chain place `place`, as its
@@ -1603,13 +2143,24 @@ impl Scratch {
                 } else {
                     Vec::new()
                 };
-                let cursor = sets.first().map(|first| (0, 0, first.range.start));
+                let first_place = shared.steps.first_place_of(group, layer).min(steps as usize);
+                let cursor = sets.iter().enumerate().find_map(|(set_idx, set)| {
+                    let start = first_place.max(set.range.start);
+                    (start < set.range.end).then_some((set_idx, 0, start))
+                });
+                let open_set = cursor.map_or(0, |(set_idx, _, _)| set_idx);
                 self.pending_window_resets.remove(&layer);
                 assert!(
                     !self.ring.has_live_layer(layer),
                     "layer {layer} WindowTable cleared for group {group} while a prior generation is still live"
                 );
                 core.layers[layer].clear_windows();
+                let initial_cold: Vec<bool> = (0..experts)
+                    .map(|e| {
+                        core.directory.held(layer, e).is_none()
+                            && core.directory.tier_record(layer, e).is_none()
+                    })
+                    .collect();
                 self.tiers.push(Tier {
                     group,
                     layer,
@@ -1617,12 +2168,14 @@ impl Scratch {
                     windows: core.extents.windows,
                     sets,
                     group_routes: vec![None; experts],
-                    open_set: 0,
+                    open_set,
                     cursor,
-                    taken: 0,
-                    served_windows: 0,
+                    taken: first_place,
+                    served_windows: first_place * core.extents.windows as usize,
                     places: vec![None; self.flags.len()],
                     seeds: None,
+                    initial_cold,
+                    tail_recorded: false,
                 });
                 self.tiers.len() - 1
             }
@@ -1631,8 +2184,19 @@ impl Scratch {
             .map(|expert| u32::try_from(self.flags[place].load(expert)).expect("a routed count"))
             .collect::<Vec<_>>();
         {
+            let total_flags: u64 = flags.iter().map(|&flag| u64::from(flag)).sum();
+            let chunk_tokens = if core.extents.selected > 0 {
+                total_flags as f64 / core.extents.selected as f64
+            } else {
+                0.0
+            };
             let tier = &mut self.tiers[index];
             let stack = core.stack(layer);
+            if tier.taken > 0 && chunk_tokens > 0.0 {
+                let decay = pe128_decay(chunk_tokens);
+                tier.decay_routes(decay);
+                core.directory.decay_prompt_layer(stack, decay);
+            }
             for (expert, &flag) in flags.iter().enumerate() {
                 if flag > 0 {
                     tier.record_route(expert, flag, sequence);
@@ -1640,14 +2204,29 @@ impl Scratch {
                     // ranking logs once the group ends: until then every
                     // taking ranks each beside this read, a use at this step,
                     // so the landings and seeds rank the layer's experts by
-                    // the prompt's use as its pass resolves, never by index.
-                    core.directory.read_pending(stack, expert, sequence);
+                    // the prompt's `pe128` recency-weighted use as its pass
+                    // resolves, never by index.
+                    core.directory.read_pending_count(stack, expert, sequence, flag);
                 }
             }
             tier.taken += 1;
         }
         let set_idx = self.tiers[index].set_of(place);
         self.ingest_place(index, set_idx, place, sequence, &flags, core);
+        let group_steps = self
+            .conveyor
+            .serving
+            .expect("the conveyor serves the group")
+            .group
+            .steps() as usize;
+        if self.tiers[index].taken >= group_steps && !self.tiers[index].tail_recorded {
+            let tier = &mut self.tiers[index];
+            let (routed_cold, total_cold) =
+                count_initial_cold_routed(&tier.initial_cold, &tier.group_routes);
+            self.tail_routed_cold += routed_cold;
+            self.tail_total_cold += total_cold;
+            tier.tail_recorded = true;
+        }
         self.convey(core, shared);
     }
 
@@ -1707,6 +2286,10 @@ impl Scratch {
                 let events = shared.events().clone();
                 ticket.on_end(move |_, _| events.notify());
                 for (set_idx, expert, record) in batch.drain(..) {
+                    if self.proactive_evicted_keys.remove(&(layer, expert)) {
+                        self.proactive_evicted_reread += 1;
+                        self.proactive_evicted_reread_bytes += core.layers[layer].expert_bytes();
+                    }
                     self.conveyor.reading(layer, expert, ticket.clone(), record);
                     self.tiers[index].sets[set_idx].mark_active(layer, expert);
                     self.mark(shared, layer, Mark::Submitted);
@@ -1792,7 +2375,11 @@ impl Scratch {
                     if owned_by_earlier_set {
                         continue;
                     }
-                    // Orphaned in the conveyor (e.g. forfeited by an earlier set): adopt it.
+                    // Orphaned in the conveyor (e.g. forfeited by an earlier set
+                    // or prefetched proactively for `L+1`): adopt it.
+                    if self.proactive_live.remove(&(layer, expert)) {
+                        self.proactive_adopted += 1;
+                    }
                     self.tiers[index].sets[set_idx].mark_active(layer, expert);
                     continue;
                 }
@@ -1809,6 +2396,35 @@ impl Scratch {
                     None => {
                         let mut records = free_conveyor(&self.conveyor, core);
                         while records.is_empty() && lack_read == 0 {
+                            // First reclaim any unowned proactive lookahead
+                            // `State::Held` record compatible with `layer`
+                            // before touching active-tier records.
+                            let conveyor = &mut self.conveyor;
+                            let tiers = &self.tiers;
+                            let evicted = {
+                                // Snapshot which records are admitted for `layer`.
+                                let total = conveyor.records() as u32;
+                                let admitted: Vec<bool> = (0..total)
+                                    .map(|r| Self::admits_conveyor(conveyor, core, layer, r))
+                                    .collect();
+                                conveyor.evict_unowned_held_for(
+                                    layer,
+                                    |r| admitted.get(r as usize).copied().unwrap_or(false),
+                                    |l, e| {
+                                        tiers.iter().any(|t| {
+                                            t.layer == l && t.sets.iter().any(|s| s.experts[e].is_cold())
+                                        })
+                                    },
+                                )
+                            };
+                            if let Some((ev_layer, ev_expert)) = evicted {
+                                if self.proactive_live.remove(&(ev_layer, ev_expert)) {
+                                    self.proactive_evicted += 1;
+                                    self.proactive_evicted_keys.insert((ev_layer, ev_expert));
+                                }
+                                records = free_conveyor(&self.conveyor, core);
+                                continue;
+                            }
                             let holds = |state: &State| {
                                 matches!(*state, State::Held { record } if self.conveyor.slot_of(record).is_none())
                             };
@@ -1824,6 +2440,7 @@ impl Scratch {
                             }
                         }
                         let Some(&record) = records.get(lack_read) else {
+                            self.conveyor_no_free_stalls += 1;
                             break;
                         };
                         record
@@ -1836,84 +2453,233 @@ impl Scratch {
             }
             self.submit_conveyor_batch(core, shared, index, layer, &mut batch, &mut batch_reads);
         }
-        // Pillar C: Continuous cross-layer NVMe prefetcher in host RAM.
-        // Once all active tiers' deferred NVMe reads are submitted, prefetch
-        // layer `L + 1`'s `!in_vram && !in_host_tier` experts whenever the
-        // derived hit probability `1 - ((E - K) / E)^M >= 0.8` so NVMe queue
-        // depth never drains to 0 between layers.
-        if core.extents.tier_copy_dma {
-            let total_lack: usize = self
+        // Track conveyor occupancy and real blocked-demand / underfed-SSD intervals.
+        {
+            let (reading, held, listed) = self.conveyor.state_counts();
+            self.conveyor_peak_reading = self.conveyor_peak_reading.max(reading);
+            self.conveyor_peak_held = self.conveyor_peak_held.max(held);
+            self.conveyor_peak_listed = self.conveyor_peak_listed.max(listed);
+            let free = self.conveyor.records().saturating_sub(reading + held + listed);
+            self.conveyor_min_free = self.conveyor_min_free.min(free);
+            let now = Instant::now();
+            let ready_demand = self.tiers.iter().any(|tier| {
+                tier.deferred_experts()
+                    .any(|(set_idx, expert)| !self.waits(core, tier, set_idx, expert))
+            });
+            let blocked_on_records = ready_demand && free == 0;
+            if blocked_on_records {
+                self.blocked_demand_since.get_or_insert(now);
+            } else if let Some(since) = self.blocked_demand_since.take() {
+                self.blocked_demand_ms += now.saturating_duration_since(since).as_secs_f64() * 1e3;
+            }
+            let expert_bytes = self
                 .tiers
-                .iter()
-                .map(|tier| {
-                    tier.deferred_experts()
-                        .filter(|&(set_idx, expert)| !self.waits(core, tier, set_idx, expert))
-                        .count()
-                })
-                .sum();
-            if total_lack == 0 {
-                if let Some(last_tier) = self.tiers.last() {
-                    let next_layer = last_tier.layer + 1;
-                    if next_layer < core.layers.len()
-                        && !self.tiers.iter().any(|t| t.layer == next_layer)
-                    {
-                        let total_choices: u64 = last_tier
-                            .group_routes
-                            .iter()
-                            .filter_map(|r| r.map(|route| u64::from(route.count)))
-                            .sum();
-                        let selected = core.extents.selected;
-                        let tokens = if selected > 0 { total_choices as f64 / selected as f64 } else { 0.0 };
-                        let next_experts = core.layers[next_layer].experts;
-                        let max_ahead = shared.compute.workers().max(1) * 2;
-                        if prefill_hit_probability(next_experts, selected, tokens) >= 0.8
-                            && shared.compute.ahead_queued() < max_ahead
-                        {
-                            let group_first = self.conveyor.serving.expect("conveyor serves group").group.first();
-                            let reset = !matches!(
-                                self.pillar_c_attempted,
-                                Some((g, l, ref bits)) if g == group_first && l == next_layer && bits.len() == next_experts
-                            );
-                            if reset {
-                                self.pillar_c_attempted = Some((group_first, next_layer, vec![false; next_experts]));
+                .first()
+                .map_or(0, |t| core.layers[t.layer].expert_bytes());
+            let outstanding_bytes = (reading as u64).saturating_mul(expert_bytes);
+            let underfed = blocked_on_records && outstanding_bytes < core.table.source().stream_due();
+            if underfed {
+                self.underfed_ssd_since.get_or_insert(now);
+            } else if let Some(since) = self.underfed_ssd_since.take() {
+                self.underfed_ssd_ms += now.saturating_duration_since(since).as_secs_f64() * 1e3;
+            }
+        }
+        // Proactive cross-layer prefill conveyor (both UMA `Placer::Bank` and
+        // discrete `Placer::Tier`): once all published tiers have submitted
+        // their own deferred NVMe reads (`total_lack == 0`), fill remaining
+        // free conveyor records with contiguous batched reads for upcoming
+        // layers `L+1..=L+2` whenever `prefill_hit_probability(E, K, M)` clears
+        // the drive's cost-model `ReadAdmission::break_even`. Active demand
+        // always has strict priority (`total_lack == 0` gate + `evict_unowned_held`),
+        // and `convey()` seamlessly adopts already-`Held` / `Reading` entries
+        // when `publish(L+1)` arrives (zero duplicate SSD reads).
+        let total_lack: usize = self
+            .tiers
+            .iter()
+            .map(|tier| {
+                tier.deferred_experts()
+                    .filter(|&(set_idx, expert)| !self.waits(core, tier, set_idx, expert))
+                    .count()
+            })
+            .sum();
+        if total_lack == 0 {
+            let group_steps = self
+                .conveyor
+                .serving
+                .expect("conveyor serves group")
+                .group
+                .steps() as usize;
+            // Only issue proactive `L+1` reads once ALL places of `last_tier`
+            // have published (`taken >= group_steps`): unpublished places of
+            // Layer `L` itself will otherwise immediately need compatible
+            // conveyor records and evict premature `L+1` reads.
+            if let Some(last_tier) = self.tiers.last().filter(|tier| tier.taken >= group_steps) {
+                let total_choices: u64 = last_tier
+                    .group_routes
+                    .iter()
+                    .filter_map(|r| r.map(|route| u64::from(route.count)))
+                    .sum();
+                let selected = core.extents.selected;
+                let tokens = if selected > 0 {
+                    total_choices as f64 / selected as f64
+                } else {
+                    0.0
+                };
+                // Cap proactive lookahead strictly to `L+1` (no `L+2`
+                // over-prefetch that can cause avoidable evictions on `L+1`
+                // arrival).
+                let start_layer = last_tier.layer + 1;
+                let end_layer = (start_layer + 1).min(core.layers.len());
+                let group_first = self
+                    .conveyor
+                    .serving
+                    .expect("conveyor serves group")
+                    .group
+                    .first();
+                if !matches!(self.pillar_c_attempted, Some((g, _)) if g == group_first) {
+                    self.pillar_c_attempted = Some((group_first, BTreeMap::new()));
+                }
+                let is_tiered = core.extents.tier_copy_dma;
+                for next_layer in start_layer..end_layer {
+                    if self.tiers.iter().any(|t| t.layer == next_layer) {
+                        continue;
+                    }
+                    let next_experts = core.layers[next_layer].experts;
+                    let expert_bytes = core.layers[next_layer].expert_bytes();
+                    let max_ahead = ahead_queue_bound(knee, expert_bytes, shared.compute.workers());
+                    let admission = prefill_storage_admission(expert_bytes);
+                    let uniform_p = prefill_hit_probability(next_experts, selected, tokens);
+                    let obs = if self.tail_total_cold > 0 {
+                        TailObservation::Observed {
+                            routed: self.tail_routed_cold,
+                            total: self.tail_total_cold,
+                        }
+                    } else {
+                        TailObservation::Unknown
+                    };
+                    // Single priced admission owner (`ReadAdmission::break_even`)
+                    // gated by explicit `TailObservation` (zero arbitrary 0.5
+                    // constants).
+                    let Some(hit_prob) = observed_cold_tail_hit_rate(obs, uniform_p) else {
+                        break;
+                    };
+                    if !admits_prefill_prefetch(hit_prob, &admission, expert_bytes, 0.0) {
+                        break;
+                    }
+                    if is_tiered && shared.compute.ahead_queued() >= max_ahead {
+                        break;
+                    }
+                    // Reserve a format-compatible mandatory demand wave
+                    // (`round_records`, or two rounds when conveyor holds >= 4
+                    // rounds); reservation and batch admission share one owner
+                    // (`Conveyor::try_take_proactive_batch`).
+                    let conveyor_len = self.conveyor.records();
+                    let round = core.extents.round_records;
+                    let demand_reserve = if conveyor_len >= 4 * round {
+                        2 * round
+                    } else {
+                        round.min(conveyor_len)
+                    };
+                    let max_batch = (16 * 1024 * 1024 / expert_bytes.max(1)).clamp(2, 8) as usize;
+                    let mut candidates: Vec<usize> = Vec::with_capacity(max_batch);
+                    let submit_proactive = |conveyor: &mut Conveyor,
+                                            attempted: &mut Option<(Step, BTreeMap<usize, Vec<bool>>)>,
+                                            live: &mut HashSet<(usize, usize)>,
+                                            issued: &mut u64,
+                                            candidates: &mut Vec<usize>|
+                     -> bool {
+                        if candidates.is_empty() {
+                            return true;
+                        }
+                        let current_layer = last_tier.layer;
+                        let Some(taken) = conveyor.try_take_proactive_batch(
+                            next_layer,
+                            candidates,
+                            current_layer,
+                            demand_reserve,
+                            |c, record| Self::admits_conveyor(c, core, next_layer, record),
+                            |c, record| Self::admits_conveyor(c, core, current_layer, record),
+                        ) else {
+                            candidates.clear();
+                            return false;
+                        };
+                        candidates.clear();
+                        let mut reads: Vec<Read> = Vec::new();
+                        for &(exp, rec) in &taken {
+                            reads.extend(core.reads_to(next_layer, exp, conveyor, rec));
+                        }
+                        if let Ok(ticket) = core.table.source().request(reads, Want::streamed()) {
+                            let events = shared.events().clone();
+                            ticket.on_end(move |_, _| events.notify());
+                            let ticket = Arc::new(ticket);
+                            let bits = attempted
+                                .as_mut()
+                                .expect("initialized above")
+                                .1
+                                .entry(next_layer)
+                                .or_insert_with(|| vec![false; next_experts]);
+                            for &(exp, rec) in &taken {
+                                conveyor.reading(next_layer, exp, Arc::clone(&ticket), rec);
+                                bits[exp] = true;
+                                live.insert((next_layer, exp));
                             }
-                            let attempted = &mut self.pillar_c_attempted.as_mut().expect("initialized above").2;
-                            let expert_bytes = core.layers[next_layer].expert_bytes();
-                            for expert in 0..next_experts {
-                                if attempted[expert] {
-                                    continue;
-                                }
-                                if self.conveyor.reads_in_flight() as u64 * expert_bytes >= knee
-                                    || shared.compute.ahead_queued() >= max_ahead
-                                {
-                                    break;
-                                }
-                                let next_stack = core.stack(next_layer);
-                                if core.directory.held(next_stack, expert).is_some()
-                                    || core.directory.tier_record(next_stack, expert).is_some()
-                                    || core.directory.lands(next_stack, expert)
-                                    || self.conveyor.state(next_layer, expert).is_some()
-                                {
-                                    continue;
-                                }
-                                let records = self.conveyor.free_conveyor(next_layer, |record| {
-                                    Self::admits_conveyor(&self.conveyor, core, next_layer, record)
-                                });
-                                let Some(&record) = records.first() else {
-                                    break;
-                                };
-                                let reads = core.reads_to(next_layer, expert, &self.conveyor, record);
-                                if let Ok(ticket) = core.table.source().request(reads, Want::streamed()) {
-                                    let events = shared.events().clone();
-                                    ticket.on_end(move |_, _| events.notify());
-                                    self.conveyor.take(next_layer, expert, record);
-                                    self.conveyor.reading(next_layer, expert, Arc::new(ticket), record);
-                                    attempted[expert] = true;
-                                } else {
-                                    break;
-                                }
+                            *issued += taken.len() as u64;
+                            true
+                        } else {
+                            // Never mark `attempted` on a refused submission so
+                            // neither lookahead nor demand is stranded.
+                            for &(_, rec) in &taken {
+                                conveyor.untake(rec);
+                            }
+                            false
+                        }
+                    };
+                    let mut out_of_records = false;
+                    let next_stack = core.stack(next_layer);
+                    for expert in 0..next_experts {
+                        let already_attempted = self
+                            .pillar_c_attempted
+                            .as_ref()
+                            .and_then(|(_, map)| map.get(&next_layer))
+                            .is_some_and(|bits| bits.get(expert).copied().unwrap_or(false));
+                        if already_attempted {
+                            continue;
+                        }
+                        if is_tiered && shared.compute.ahead_queued() >= max_ahead {
+                            out_of_records = true;
+                            break;
+                        }
+                        if core.directory.held(next_stack, expert).is_some()
+                            || core.directory.tier_record(next_stack, expert).is_some()
+                            || core.directory.lands(next_stack, expert)
+                            || self.conveyor.state(next_layer, expert).is_some()
+                        {
+                            continue;
+                        }
+                        let contiguous = candidates.last().is_some_and(|&prev| expert == prev + 1);
+                        if !candidates.is_empty() && (!contiguous || candidates.len() >= max_batch) {
+                            if !submit_proactive(
+                                &mut self.conveyor,
+                                &mut self.pillar_c_attempted,
+                                &mut self.proactive_live,
+                                &mut self.proactive_issued,
+                                &mut candidates,
+                            ) {
+                                out_of_records = true;
+                                break;
                             }
                         }
+                        candidates.push(expert);
+                    }
+                    if !submit_proactive(
+                        &mut self.conveyor,
+                        &mut self.pillar_c_attempted,
+                        &mut self.proactive_live,
+                        &mut self.proactive_issued,
+                        &mut candidates,
+                    ) || out_of_records
+                    {
+                        break;
                     }
                 }
             }
@@ -2132,6 +2898,12 @@ impl Scratch {
             })
         };
         let async_dma = core.extents.tier_copy_dma;
+        if async_dma && self.converter.is_some() {
+            // GPU-side `routed_round` converts cold conveyor reads directly on
+            // `NativeQueue::Fill` (`serve_async_dma`) and warms `HostTier` via
+            // async `LINK_D2H` write-back: burn zero CPU `HostCompute` threads.
+            return;
+        }
         let candidates = if async_dma {
             // On `tier_copy_dma`, EVERY conveyed NVMe read must be repacked on
             // the host into `HostTier` (no GPU `routed_round` exists), so also
@@ -2143,16 +2915,15 @@ impl Scratch {
         };
         let knee = core.table.source().knee();
         let total_conveyor = self.conveyor.records();
-        // Cap queued background (`ahead`) conversion jobs to `2 * workers` so
-        // prefill/ahead bursts never backlog decode demand on `HostCompute`.
-        let max_ahead = shared.compute.workers().max(1) * 2;
         for (layer, expert, record) in candidates {
+            let max_ahead = ahead_queue_bound(knee, core.layers[layer].expert_bytes(), shared.compute.workers());
             let read = reader(&self.tiers, layer, expert);
             let is_demand = read.is_some();
             if !(async_dma && is_demand) && shared.compute.ahead_queued() >= max_ahead {
-                if async_dma {
-                    self.conveyor.release_held(layer, expert);
-                }
+                // Keep the already-read expert in `State::Held` so the next
+                // tick (or `publish(L+1)`) converts it with zero duplicate NVMe
+                // read; active demand can reclaim the record via
+                // `evict_unowned_held` if needed.
                 continue;
             }
             let stack = core.stack(layer);
@@ -2173,10 +2944,14 @@ impl Scratch {
                     }
                     continue;
                 }
-                Claim::Short if async_dma && is_demand => {
-                    // Active prefill demand must always land into `HostTier`
-                    // so `PrefillFill` async DMA can deliver it to `ScratchRing`.
-                    match core.directory.claim_landing(stack, expert, 0, Taking::Out, (|_, _| (), |_, _| true)) {
+                Claim::Short if async_dma => {
+                    // Both active prefill demand and proactive cross-layer
+                    // lookahead rejected by `claim_conveyed` borrow a transient
+                    // `Ready` slot so background CPU conversion can proceed
+                    // without evicting hotter `Host::Kept` residents. If no
+                    // transient slot is free yet, keep `State::Held` in the
+                    // conveyor rather than discarding a completed NVMe read.
+                    match core.directory.claim_landing_transient(stack, expert, Taking::Out) {
                         Claim::Taken(grant) => grant,
                         Claim::Kept(_) | Claim::Landing => {
                             self.conveyor.release_held(layer, expert);
@@ -2185,15 +2960,7 @@ impl Scratch {
                         Claim::Short => continue,
                     }
                 }
-                Claim::Short => {
-                    if async_dma {
-                        // Drop speculative Pillar-C lookahead read when
-                        // `HostTier` is full so it never wedges a conveyor
-                        // record ahead of active demand.
-                        self.conveyor.release_held(layer, expert);
-                    }
-                    continue;
-                }
+                Claim::Short => continue,
             };
             let tier = grant.record();
             let pools = self.conveyor.pools();
@@ -2227,7 +2994,7 @@ impl Scratch {
         for landing in &landed {
             match landing.ended.get() {
                 Some(true) => {
-                    core.directory.landed(core.stack(landing.layer), HostRecord(landing.tier), landing.expert, landing.read);
+                    core.directory.landed_prompt(core.stack(landing.layer), HostRecord(landing.tier), landing.expert, landing.read);
                     if async_dma {
                         self.conveyor.release_held(landing.layer, landing.expert);
                     }
@@ -2299,7 +3066,20 @@ impl Scratch {
         }
         let lender = lending.group;
         let lent = core.directory.host_lent(lender) as usize;
-        if lent == 0 {
+        let seeded_from = core.directory.seeded_from(lender);
+        let one_place = self
+            .conveyor
+            .serving
+            .is_some_and(|serving| serving.group.steps() == 1);
+        // 1-place prompts bypass the bulk-prefill conveyor extension
+        // `[seeded_from, lent)`, leaving hot decode residents in that slice
+        // untouched.
+        let lease_cap = if one_place && seeded_from < lent {
+            seeded_from
+        } else {
+            lent
+        };
+        if lease_cap == 0 {
             return None;
         }
         let mut needed = std::collections::BTreeSet::<u32>::new();
@@ -2312,7 +3092,7 @@ impl Scratch {
                 if !matches!(core.directory.located(stack, expert), crate::experts::host_records::Located::Kept(_)) {
                     stack_missing[stack] += 1;
                     for r in lending.scratch_records(expert % lw) {
-                        if r < lent {
+                        if r < lease_cap {
                             needed.insert(r as u32);
                         }
                     }
@@ -2322,7 +3102,7 @@ impl Scratch {
         }
         let mut conveyor_count = max_missing.min(self.conveyor.records());
         for r in lending.conveyor_records(conveyor_count) {
-            if r < lent {
+            if r < lease_cap {
                 needed.insert(r as u32);
             }
         }
@@ -2333,6 +3113,9 @@ impl Scratch {
             if needed.len() >= lent {
                 return None;
             }
+            if needed.len() >= lease_cap && lease_cap < lent {
+                return Some((0..lease_cap as u32).collect());
+            }
             let pending: Vec<u32> = needed.difference(&inspected).copied().collect();
             if pending.is_empty() {
                 break;
@@ -2342,7 +3125,7 @@ impl Scratch {
                 if let Some((stack, expert)) = core.directory.host_kept_at(lender, r) {
                     let lw = core.layers[core.stack_rep(stack)].layer_window;
                     for sr in lending.scratch_records(expert % lw) {
-                        if sr < lent {
+                        if sr < lease_cap {
                             needed.insert(sr as u32);
                         }
                     }
@@ -2351,7 +3134,7 @@ impl Scratch {
                     if next_conveyor > conveyor_count {
                         conveyor_count = next_conveyor;
                         for cr in lending.conveyor_records(conveyor_count) {
-                            if cr < lent {
+                            if cr < lease_cap {
                                 needed.insert(cr as u32);
                             }
                         }
@@ -2427,6 +3210,15 @@ impl Scratch {
                 self.demote(visit, expert);
             }
         }
+        // Detach hint ownership and free any landed speculative `Record::Staging`
+        // slots inside `0..lent` BEFORE snapshotting `with_slot_reuse` (no
+        // nested `transport.registry` lock). Speculative hints staged for a
+        // future decode step that never ran (e.g. end of prior request) keep
+        // `hint_owner_active == true` in `ExpertTransport`, which otherwise
+        // makes `can_reuse` return `false` forever and deadlocks prefill.
+        core.directory.drain_lent_staging_with(|group, slot| {
+            shared.transport.try_release_hint_slot(DestSlot { group, slot })
+        });
         // Snapshot bank slot reuse in O(lent) under a narrow `transport.registry`
         // guard, then release the guard before exit/unmap/bank-lease work.
         if let Some((group, records)) = core.directory.bank_lent_range() {
@@ -2707,7 +3499,7 @@ impl Scratch {
         if window == 0 {
             self.mark_at(shared, layer, Mark::Arrived(sequence), arrived);
         }
-        Opened { routed, hits, cold, pass_key: None, ring_slots: None }
+        Opened { routed, hits, cold, pass_key: None, ring_slots: None, gpu_fill_sync: None }
     }
 
     /// Serve a prefill scratch request on `tier_copy_dma` (Pillars A + B):
@@ -2848,16 +3640,23 @@ impl Scratch {
             progressed = true;
         }
 
-        // 3. Stream any not-yet-posted cold experts that are ready in `HostTier`.
-        //    Posting partial `PrefillFill` DMA batches as experts arrive frees
-        //    their `HostTier` holds as soon as each batch completes, guaranteeing
-        //    deadlock-freedom even when `host_slots < opened.cold.len()`.
+        // 3. Stream any not-yet-posted cold experts:
+        //    - `HostTier` hits (`hold_tier_or_revive`): H2D DMA via `Copies`
+        //      (`PrefillFill`), zero conversion, preserves Request-2 reuse.
+        //    - Cold NVMe reads (`State::Held { record }`) when a GPU
+        //      `PrefillConverter` is present: non-spinning `routed_round` on
+        //      `NativeQueue::Fill` directly into `ScratchRing` (zero CPU
+        //      repacking, zero extra VRAM). Raw conveyor records stay held
+        //      until `routed_round` completes in `settle_prefill_copies`.
         let mut need_convey = false;
         let mut batch_ready: Vec<(usize, HostRecord, usize)> = Vec::new();
         let stack = core.stack(layer);
-        let all_posted = {
+        let mut batch_gpu: Vec<(usize, usize, u32, usize)> = Vec::new(); // (entry_idx, expert, conveyor_rec, ring_slot)
+        let mut remaining_unposted_gpu = 0usize;
+        let gpu_max = self.converter.as_ref().map_or(0, |c| c.max_batch(layer));
+        {
             let entries = opened.ring_slots.as_mut().expect("ring_slots initialized above");
-            for &mut (expert, slot, ref mut posted) in entries.iter_mut() {
+            for (entry_idx, &mut (expert, slot, ref mut posted)) in entries.iter_mut().enumerate() {
                 if *posted {
                     continue;
                 }
@@ -2871,6 +3670,24 @@ impl Scratch {
                     *posted = true;
                     batch_ready.push((expert, record, slot));
                     progressed = true;
+                } else if gpu_max > 0 {
+                    remaining_unposted_gpu += 1;
+                    if batch_gpu.len() < gpu_max
+                        && matches!(self.conveyor.state(layer, expert), Some(State::Held { .. }))
+                    {
+                        if let Some(&State::Held { record }) = self.conveyor.state(layer, expert) {
+                            batch_gpu.push((entry_idx, expert, record, slot));
+                        }
+                    } else if core.directory.located(stack, expert) == crate::experts::host_records::Located::Lacked
+                        && self.conveyor.state(layer, expert).is_none()
+                    {
+                        if let SetSlot::Cold(cold) = &mut self.tiers[index].sets[set_index].experts[expert] {
+                            if !matches!(cold.read, ColdRead::Deferred | ColdRead::Failed(_)) {
+                                cold.read = ColdRead::Deferred;
+                                need_convey = true;
+                            }
+                        }
+                    }
                 } else if core.directory.located(stack, expert) == crate::experts::host_records::Located::Lacked
                     && self.conveyor.state(layer, expert).is_none()
                 {
@@ -2884,8 +3701,92 @@ impl Scratch {
                     }
                 }
             }
-            entries.iter().all(|&(_, _, posted)| posted)
-        };
+        }
+        // Coalesce GPU conversion into full waves (`>= gpu_max`), tail wave
+        // (`batch_gpu.len() == remaining_unposted_gpu`), or conveyor-pressure
+        // flush (no free conveyor records left) so we never launch thousands of
+        // tiny 1-expert `routed_round` kernels per prefill.
+        let conveyor_full = !batch_gpu.is_empty()
+            && self.conveyor.free_conveyor(layer, |r| Self::admits_conveyor(&self.conveyor, core, layer, r)).is_empty();
+        let should_flush_gpu = !batch_gpu.is_empty()
+            && (batch_gpu.len() >= gpu_max
+                || batch_gpu.len() == remaining_unposted_gpu
+                || conveyor_full);
+        if should_flush_gpu {
+            let converter = self.converter.as_ref().expect("gpu_max > 0 implies converter");
+            let pairs: Vec<(u32, usize)> = batch_gpu.iter().map(|&(_, _, rec, slot)| (rec, slot)).collect();
+            match converter.try_submit(&crate::experts::gpu_convert::GpuConvertBatch { layer, pairs }) {
+                Ok(Some(completion)) => {
+                    let entries = opened.ring_slots.as_mut().expect("ring_slots initialized above");
+                    let tier_ref = &self.tiers[index];
+                    let mut converted = Vec::with_capacity(batch_gpu.len());
+                    for &(entry_idx, expert, _, ring_slot) in &batch_gpu {
+                        // Transition `State::Held -> State::Listed` so
+                        // `convey()` and `advance()` can NEVER steal or
+                        // overwrite the raw conveyor record while `routed_round`
+                        // is reading it on the GPU.
+                        self.conveyor.list(layer, expert);
+                        entries[entry_idx].2 = true;
+                        let read = tier_ref.sets[set_index].experts[expert]
+                            .reader()
+                            .or_else(|| tier_ref.group_routes[expert].map(|route| route.last));
+                        converted.push((expert, ring_slot, read));
+                    }
+                    self.ring.record_gpu_convert(pass_key.generation);
+                    self.in_flight_gpu_converts.push(InFlightGpuConvert {
+                        generation: pass_key.generation,
+                        layer,
+                        experts: converted,
+                        completion,
+                    });
+                    progressed = true;
+                }
+                Ok(None) => {
+                    // Both double-buffered converter slots are busy; retry once
+                    // an in-flight batch settles.
+                }
+                Err(error) => {
+                    for (_, rec, _) in batch_ready {
+                        core.directory.unhold_tier(layer, rec);
+                    }
+                    opened.ring_slots = None;
+                    // Always quarantine the generation on converter submission
+                    // or issue failure so uncertain GPU state never frees
+                    // `ScratchRing` or raw `Conveyor` records prematurely.
+                    self.ring.quarantine(pass_key.generation);
+                    fail(core, shared, sequence, format!("gpu prefill convert submit failed: {error}"));
+                    return AsyncServe::Done;
+                }
+            }
+        }
+        // Poll latest submitted `NativeQueue::Fill` fence for this generation
+        // (zero CUDA driver calls inside `no_blocking_allocation`).
+        let mut waiting_gpu_submit = false;
+        for convert in &self.in_flight_gpu_converts {
+            if convert.generation == pass_key.generation && convert.layer == layer {
+                match convert.completion.poll_submitted() {
+                    Ok(Some(Some(sync))) => opened.gpu_fill_sync = Some(sync),
+                    Ok(Some(None)) => {}
+                    Ok(None) => waiting_gpu_submit = true,
+                    Err(error) => {
+                        for (_, rec, _) in batch_ready {
+                            core.directory.unhold_tier(layer, rec);
+                        }
+                        opened.ring_slots = None;
+                        self.ring.quarantine(pass_key.generation);
+                        fail(core, shared, sequence, format!("gpu prefill convert submit failed: {error}"));
+                        return AsyncServe::Done;
+                    }
+                }
+            }
+        }
+        let all_posted = opened
+            .ring_slots
+            .as_ref()
+            .expect("ring_slots initialized above")
+            .iter()
+            .all(|&(_, _, posted)| posted)
+            && !waiting_gpu_submit;
         if need_convey {
             progressed |= self.convey(core, shared);
         }
@@ -2900,12 +3801,7 @@ impl Scratch {
         if all_posted && sequence == last {
             if window == 0 {
                 let tier = &self.tiers[index];
-                let tier_routed = tier
-                    .group_routes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(expert, route)| route.map(|route| (expert, route.count, route.last)))
-                    .collect::<Vec<_>>();
+                let tier_routed = tier.pe_routed();
                 let read = tier_routed.iter().map(|&(expert, ..)| expert).collect::<Vec<_>>();
                 let set_experts = &tier.sets[set_index].experts;
                 let filled = |expert: usize| set_experts[expert].is_cold() && !set_experts[expert].is_failed();
@@ -2913,7 +3809,32 @@ impl Scratch {
                 // without a `Compute -> Transfer` barrier against other layers'
                 // in-flight `Pass` readers: seed strictly into `Record::Free`
                 // slots that are also unpinned/unquarantined in `ExpertTransport`.
+                // On `tier_copy_dma`, `PrefillFill` runs D2D seed copies on
+                // `NativeQueue::Transfer`: allow replacing a `Record::Held`
+                // slot ONLY when it is proven reader-free (no `ExpertTransport`
+                // consumer lease, same layer so no other layer's active pass
+                // can read it, and every earlier step before `scratch_group`
+                // is already past `layer`). `pinned` (`&read`) already protects
+                // every hit of `layer` in the current prompt.
                 let (seeds, evicted) = shared.transport.with_slot_reuse(|can_reuse| {
+                    let mut bank_info = |g: usize, slot: usize| -> bool {
+                        if !can_reuse(DestSlot { group: g, slot }) {
+                            return false;
+                        }
+                        let Some((owner, exp)) = core.directory.bank_held_at(g, slot) else {
+                            return true;
+                        };
+                        owner == layer
+                            && shared.steps.served(
+                                core.directory.bank_map_from(owner, exp),
+                                scratch_group.first(),
+                                owner,
+                                at.point,
+                            )
+                    };
+                    // Snapshot reader-safety per record before borrowing `core.directory` mutably.
+                    let count = core.directory.bank_record_count(group);
+                    let safe: Vec<bool> = (0..count).map(|slot| bank_info(group, slot)).collect();
                     core.directory.seed_with(
                         at.point,
                         scratch_group,
@@ -2921,8 +3842,8 @@ impl Scratch {
                         &tier_routed,
                         &read,
                         filled,
-                        SeedMode::FreeOnly,
-                        |g, slot| can_reuse(DestSlot { group: g, slot }),
+                        SeedMode::AllowEvict,
+                        |g, slot| g == group && safe.get(slot).copied().unwrap_or(false),
                     )
                 });
                 for (owner_stack, expert) in evicted {
@@ -3009,19 +3930,43 @@ impl Scratch {
                 core.directory.unhold_tier(core.stack(l), rec);
             }
             if all_posted {
+                // If earlier partial `Copies` H2D batches (e.g. Request-2
+                // `HostTier` hits) are still in flight for this generation,
+                // wait for them to finish before publishing `PrefillReady`
+                // without a `Copies` `TransferSync` fence so `Pass(L)` can
+                // never race against in-flight `HostTier -> ScratchRing` DMA.
+                if !self.ring.copies_empty(pass_key.generation) {
+                    return AsyncServe::Waiting(progressed);
+                }
                 self.ring.mark_published(pass_key.generation);
+                let syncs = opened.gpu_fill_sync.take().into_iter().collect();
                 shared
                     .transport
-                    .publish_prefill_sync(layer, sequence, window, pass_key.generation, None);
+                    .publish_prefill_sync(layer, sequence, window, pass_key.generation, syncs);
             }
         } else {
             let copier = self.copier.as_ref().expect("tier_copy_dma holds Copies handle");
+            // If this final batch copies GPU-converted `ScratchRing` slots into
+            // `Bank` (seeds), chain `Copies` after `NativeQueue::Fill`'s
+            // `gpu_fill_sync` via `Transfer::copy_after` so every seeded slot
+            // is fully written before D2D read. Otherwise publish `gpu_fill_sync`
+            // alongside `Copies`'s sync so `Pass(L)` waits on both streams.
+            let wait_after = (!seed_copies.is_empty())
+                .then(|| opened.gpu_fill_sync.clone())
+                .flatten();
+            let extra_sync = if all_posted && wait_after.is_none() {
+                opened.gpu_fill_sync.take()
+            } else {
+                None
+            };
             let prefill_batch = crate::experts::copies::PrefillBatch {
                 layer,
                 sequence,
                 window,
                 generation: pass_key.generation,
                 publish_sync: all_posted,
+                wait_after,
+                extra_sync,
             };
             match copier.copies.post_prefill(items, prefill_batch) {
                 Ok(ticket) => {
@@ -3208,7 +4153,12 @@ impl Scratch {
                 record.is_none()
             })
             .collect::<Vec<_>>();
-        cold.sort_by_cached_key(|&expert| readiness(self.conveyor.state(layer, expert)));
+        cold.sort_by_cached_key(|&expert| {
+            (
+                readiness(self.conveyor.state(layer, expert)),
+                self.tiers[index].pe_weight_bits(expert),
+            )
+        });
         let borrowers = cold
             .iter()
             .map(|&expert| match self.conveyor.borrower(expert % lw) {
@@ -3228,13 +4178,61 @@ impl Scratch {
         let mut seed_pairs: Vec<(i32, i32)> = Vec::new();
         if sequence == last {
             if window == 0 {
+                // Phase-aware bulk conveyor extension release: on unified
+                // memory (`Placer::Bank`), when seeding a lender-group layer,
+                // evict unowned proactive holds on `[seeded_from, host_lent)`
+                // and release every idle (zero active CPU/I/O/GPU reader)
+                // extension record from `Host::Claimed` -> `Host::Ready`
+                // before `seed_with` chooses destinations. Unused `Host::Ready`
+                // extension records are reclaimed immediately after `seed_with`
+                // while seeded (`Host::Seeding` / `Host::Kept`) records stay
+                // permanently protected from the conveyor (`lent_claimed == false`).
+                let lender = self.conveyor.lending().group;
+                let host_lent = core.directory.host_lent(lender) as usize;
+                let seeded_from = core.directory.seeded_from(lender);
+                let has_extension = core.extents.placer == crate::planning::Placer::Bank
+                    && core.layers[layer].group == lender
+                    && seeded_from < host_lent;
+                if has_extension {
+                    let evicted_proactive = self.conveyor.evict_unowned_held_in_lent_range(
+                        seeded_from..host_lent,
+                        |l, e| {
+                            self.tiers
+                                .iter()
+                                .any(|t| t.layer == l && t.sets.iter().any(|s| s.experts[e].is_cold()))
+                        },
+                    );
+                    for key in evicted_proactive {
+                        if self.proactive_live.remove(&key) {
+                            self.proactive_evicted += 1;
+                            self.proactive_evicted_keys.insert(key);
+                        }
+                    }
+                    let releasable: Vec<u32> = (seeded_from..host_lent)
+                        .filter(|&r| {
+                            core.directory.lent_claimed(lender, HostRecord(r as u32))
+                                && !self.conveyor.lent_record_in_use(r)
+                        })
+                        .map(|r| r as u32)
+                        .collect();
+                    let busy_ext = (seeded_from..host_lent)
+                        .filter(|&r| {
+                            core.directory.lent_claimed(lender, HostRecord(r as u32))
+                                && self.conveyor.lent_record_in_use(r)
+                        })
+                        .count();
+                    core.directory.release_extension_records(lender, &releasable);
+                    tracing::debug!(
+                        layer,
+                        seeded_from,
+                        host_lent,
+                        released = releasable.len(),
+                        busy = busy_ext,
+                        "released idle bulk-extension records for lender-group seeding"
+                    );
+                }
                 let tier = &self.tiers[index];
-                let tier_routed = tier
-                    .group_routes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(expert, route)| route.map(|route| (expert, route.count, route.last)))
-                    .collect::<Vec<_>>();
+                let tier_routed = tier.pe_routed();
                 let read = tier_routed.iter().map(|&(expert, ..)| expert).collect::<Vec<_>>();
                 let set_experts = &tier.sets[set_index].experts;
                 let filled = |expert: usize| set_experts[expert].is_cold() && !set_experts[expert].is_failed();
@@ -3253,6 +4251,21 @@ impl Scratch {
                         |g, slot| can_reuse(DestSlot { group: g, slot }),
                     )
                 });
+                if has_extension {
+                    let ext_seeded = seeds
+                        .iter()
+                        .filter(|&&(_, rec)| rec.index() >= seeded_from && rec.index() < host_lent)
+                        .count();
+                    core.directory.reclaim_ready_extension(lender);
+                    tracing::info!(
+                        layer,
+                        seeded_from,
+                        host_lent,
+                        ext_seeded,
+                        total_seeded = seeds.len(),
+                        "lender-group prompt-end seeding completed with bulk extension"
+                    );
+                }
                 for (owner_stack, expert) in evicted {
                     for &visit in core.visits_of(owner_stack) {
                         self.demote(visit, expert);
@@ -4057,6 +5070,164 @@ mod tests {
         assert!(ring.has_live_layer(0));
     }
 
+    /// Regression test (`mgyvnk`):
+    /// - `copies_empty` must return `false` for missing, quarantined, and
+    ///   retired generations, and `true` ONLY for a live matching generation
+    ///   with zero in-flight `Copies` batches.
+    /// - `finish_gpu_convert` must keep a live generation pinned while GPU
+    ///   converts are pending, retire once drained, and ignore stale retired
+    ///   generation IDs without affecting a newer live generation's lease.
+    #[test]
+    fn scratch_ring_copies_empty_requires_live_generation_and_gpu_convert_lease_safety() {
+        let mut ring = ScratchRing::default();
+        let form = [1usize; 2];
+
+        // Missing generation is NEVER considered ready/empty.
+        assert!(!ring.copies_empty(crate::experts::transport::ScratchGenId(999)));
+
+        let gen1 = ring.begin_or_get_generation(1, 0, 0, 0);
+        let _slots = ring.alloc(gen1, &form, 4, 2);
+        assert!(ring.copies_empty(gen1.generation));
+
+        // Active Copies batch blocks copies_empty; completing it restores true.
+        ring.record_copy_batch(gen1.generation, 11, vec![(0, HostRecord(1))]);
+        assert!(!ring.copies_empty(gen1.generation));
+        let (released, err, progressed) = ring.settle_copies(|t| Ok(t == 11));
+        assert_eq!(released, vec![(0, HostRecord(1))]);
+        assert!(err.is_none());
+        assert!(progressed);
+        assert!(ring.copies_empty(gen1.generation));
+
+        // In-flight GPU convert pins gen1 even after producer + reader close.
+        ring.record_gpu_convert(gen1.generation);
+        assert!(!ring.finish_producer(gen1.generation));
+        assert!(!ring.close_group_admission(1));
+        assert!(ring.has_live_layer(0));
+        assert!(ring.finish_gpu_convert(gen1.generation), "draining last GPU convert retires gen1");
+        assert!(!ring.has_live_layer(0));
+        assert!(!ring.copies_empty(gen1.generation), "retired generation must not report copies_empty");
+
+        // Allocate a new live gen2 with its own GPU convert lease; a late
+        // completion for retired gen1 must NOT touch gen2's lease.
+        let gen2 = ring.begin_or_get_generation(2, 0, 0, 0);
+        let _slots2 = ring.alloc(gen2, &form, 4, 2);
+        ring.record_gpu_convert(gen2.generation);
+        assert!(!ring.finish_gpu_convert(gen1.generation), "stale gen1 completion is a no-op");
+        assert!(ring.is_live(gen2.generation));
+        assert!(ring.copies_empty(gen2.generation));
+
+        // Quarantined gen2 must NOT report copies_empty.
+        ring.quarantine(gen2.generation);
+        assert!(!ring.copies_empty(gen2.generation));
+    }
+
+    /// Regression test (`mgyvnk`): a duplicate `finish_gpu_convert` on a live
+    /// generation with zero pending GPU converts is an invariant violation
+    /// (never silently absorbed by `saturating_sub`).
+    #[test]
+    #[should_panic(expected = "duplicate or unmatched finish_gpu_convert")]
+    fn scratch_ring_duplicate_finish_gpu_convert_panics() {
+        let mut ring = ScratchRing::default();
+        let form = [1usize; 2];
+        let gen = ring.begin_or_get_generation(1, 0, 0, 0);
+        let _slots = ring.alloc(gen, &form, 4, 2);
+        ring.record_gpu_convert(gen.generation);
+        assert!(!ring.finish_gpu_convert(gen.generation));
+        // Second completion for the same live generation must panic.
+        let _ = ring.finish_gpu_convert(gen.generation);
+    }
+
+    /// Merged Lane A + Lane B (`Placer::Tier` + proactive `L+1` + GPU convert)
+    /// edge test (`ms6xtj`): proactive file work adopted into a `ScratchRing`
+    /// generation and handed off to GPU conversion, then cancelled and slot-
+    /// reused by a newer generation, must preserve:
+    /// 1. Exactly one owner / handoff (`State::Held -> State::Listed`),
+    /// 2. No speculative eviction of the pinned generation's conveyor record,
+    /// 3. No stale arrival credited after cancel / slot reuse (`!is_live`),
+    /// 4. No concurrent host + GPU duplicate conversion (`held_without_landing`
+    ///    excludes `State::Listed` and `land_conveyed` is disabled when
+    ///    `async_dma && converter.is_some()`).
+    #[test]
+    fn proactive_tier_adoption_and_gpu_convert_cancel_reuse_preserves_single_owner() {
+        use crate::experts::conveyor::{Carrier, Conveyor, Lending, LentPool, State};
+
+        let carrier = Carrier {
+            records: 2,
+            slots: 0,
+            lending: Lending {
+                group: 0,
+                pools: vec![LentPool { record: 1024, offset: 0, conveyor: 1024 }],
+                scratch: Vec::new(),
+                seeded_from: None,
+            },
+            pools: Vec::new(),
+        };
+        let mut conveyor = Conveyor::new(vec![vec![0], vec![0]], &[4, 4], carrier);
+        let mut ring = ScratchRing::default();
+        let form = [1usize; 2];
+
+        // 1. Proactive `L+1` file read (layer 1, expert 2) takes record 0 via
+        //    atomic reserve admission and settles into `State::Held`.
+        let taken = conveyor
+            .try_take_proactive_batch(1, &[2], 0, 1, |_, _| true, |_, _| true)
+            .expect("fits beyond reserve=1");
+        assert_eq!(taken, vec![(2, 0)]);
+        conveyor.hold_for_test(1, 2, 0);
+
+        // Adopt proactive (layer 1, expert 2) into live generation `gen1` and
+        // hand off ONCE to GPU convert (`State::Held -> State::Listed` +
+        // `record_gpu_convert`).
+        let gen1 = ring.begin_or_get_generation(1, 1, 0, 0);
+        let _slots1 = ring.alloc(gen1, &form, 4, 2);
+        assert_eq!(conveyor.list(1, 2), 0);
+        ring.record_gpu_convert(gen1.generation);
+        assert!(matches!(conveyor.state(1, 2), Some(State::Listed { record: 0, lists: 1 })));
+
+        // 2. No speculative eviction of the pinned generation's conveyor record:
+        //    even if layer 0 demands record 0 and `is_owned` were false, a
+        //    `State::Listed` GPU-converting entry is NEVER evicted.
+        assert_eq!(conveyor.evict_unowned_held_for(0, |_| true, |_, _| false), None);
+        assert!(matches!(conveyor.state(1, 2), Some(State::Listed { record: 0, .. })));
+
+        // 4. No concurrent host + GPU duplicate conversion: `held_without_landing`
+        //    never yields a `State::Listed` GPU-converting entry.
+        assert!(
+            !conveyor.held_without_landing().iter().any(|&(l, e, _)| l == 1 && e == 2),
+            "GPU-converting entry must never be eligible for host CPU conversion"
+        );
+
+        // 3. Cancel group 1 (`close_group_admission` + `finish_producer`) while
+        //    GPU convert is still in flight: gen1 stays pinned until GPU convert
+        //    finishes, but MUST NOT accept settlement credit or D2H warming
+        //    while closed-but-pinned!
+        assert!(ring.accepts_settlement_credit(gen1.generation));
+        assert!(!ring.finish_producer(gen1.generation));
+        assert!(ring.accepts_settlement_credit(gen1.generation), "open readers still accept credit");
+        assert!(!ring.close_group_admission(1));
+        assert!(ring.has_live_layer(1), "in-flight GPU convert must keep gen1 pinned across cancel");
+        assert!(
+            !ring.accepts_settlement_credit(gen1.generation),
+            "closed-but-pinned cancelled generation must never be credited or D2H-warmed"
+        );
+
+        // GPU convert completes -> releases conveyor record 0 and retires gen1.
+        conveyor.release(1, 2);
+        assert!(conveyor.state(1, 2).is_none());
+        assert!(ring.finish_gpu_convert(gen1.generation), "completing last GPU convert retires gen1");
+        assert!(!ring.is_live(gen1.generation), "retired gen1 is not live (no stale arrival credited)");
+        assert!(!ring.has_live_layer(1));
+
+        // Slot reuse by `gen2`: a late/stale completion for `gen1` must NOT
+        // be credited (`!is_live(gen1)`) and must NOT disturb `gen2`'s pin.
+        let gen2 = ring.begin_or_get_generation(2, 1, 0, 0);
+        let _slots2 = ring.alloc(gen2, &form, 4, 2);
+        ring.record_gpu_convert(gen2.generation);
+        assert!(!ring.is_live(gen1.generation));
+        assert!(!ring.finish_gpu_convert(gen1.generation));
+        assert!(ring.is_live(gen2.generation));
+        assert!(ring.has_live_layer(1));
+    }
+
     /// Derived Pillar C hit probability `1 - ((E - K) / E)^M`.
     #[test]
     fn pillar_c_hit_probability_gate() {
@@ -4071,5 +5242,182 @@ mod tests {
         assert_eq!(prefill_hit_probability(256, 8, 0.0), 0.0);
         assert_eq!(prefill_hit_probability(0, 8, 100.0), 0.0);
         assert_eq!(prefill_hit_probability(8, 8, 1.0), 1.0);
+    }
+
+    #[test]
+    fn prefill_prefetch_uses_read_admission_break_even_and_knee_bound() {
+        use magnitude_cost_model::{ReadAdmission, ReadLine, Terms};
+        let expert_bytes = 4 * 1024 * 1024;
+        // Drive-knee queue bound derives from max(workers, ceil(knee / expert_bytes)).
+        assert_eq!(super::ahead_queue_bound(32 * 1024 * 1024, expert_bytes, 4), 8);
+        assert_eq!(super::ahead_queue_bound(6 * 1024 * 1024, expert_bytes, 4), 4);
+        assert_eq!(super::ahead_queue_bound(4 * 1024 * 1024, expert_bytes, 12), 12);
+        assert_eq!(super::ahead_queue_bound(0, expert_bytes, 0), 1);
+
+        // High-latency / fast-bandwidth drive: break_even = t_bw / (lambda + t_bw)
+        // = 0.2 ms / (0.8 ms + 0.2 ms) = 0.20, admitting hit_prob = 0.30 (which
+        // the old hardcoded 0.80 threshold wrongly rejected).
+        let drive_bound = Terms { drive: 1.0, ..Terms::default() };
+        let fast_line = ReadLine::new(0.8e-3, 0.2e-3 / expert_bytes as f64).unwrap();
+        let fast_adm = ReadAdmission::drive(drive_bound, Some(fast_line), None, None);
+        assert!(super::admits_prefill_prefetch(0.30, &fast_adm, expert_bytes, 0.0));
+        assert!(!super::admits_prefill_prefetch(0.10, &fast_adm, expert_bytes, 0.0));
+
+        // Saturated low-latency drive: break_even = 0.9 ms / (0.1 ms + 0.9 ms) = 0.90,
+        // rejecting hit_prob = 0.80 when idle = 0, but admitting when idle slack covers t_bw.
+        let slow_line = ReadLine::new(0.1e-3, 0.9e-3 / expert_bytes as f64).unwrap();
+        let slow_adm = ReadAdmission::drive(drive_bound, Some(slow_line), None, None);
+        assert!(!super::admits_prefill_prefetch(0.80, &slow_adm, expert_bytes, 0.0));
+        assert!(super::admits_prefill_prefetch(0.80, &slow_adm, expert_bytes, 0.9e-3));
+
+        // Explicit `TailObservation::Unknown` defers before the first causal
+        // layer observation; once observed, `ReadAdmission::break_even` is the
+        // single priced owner (rejecting skewed 63% tail while admitting 98%
+        // dense tail, with zero arbitrary 0.5 thresholds).
+        let uniform_p = prefill_hit_probability(384, 8, 3864.0);
+        assert_eq!(super::observed_cold_tail_hit_rate(super::TailObservation::Unknown, uniform_p), None);
+        let skewed_p = super::observed_cold_tail_hit_rate(
+            super::TailObservation::Observed { routed: 630, total: 1000 },
+            uniform_p,
+        )
+        .unwrap();
+        assert!((skewed_p - 0.63).abs() < 1e-9);
+        assert!(!super::admits_prefill_prefetch(skewed_p, &slow_adm, expert_bytes, 0.0));
+        let dense_p = super::observed_cold_tail_hit_rate(
+            super::TailObservation::Observed { routed: 980, total: 1000 },
+            uniform_p,
+        )
+        .unwrap();
+        assert!((dense_p - 0.98).abs() < 1e-9);
+        assert!(super::admits_prefill_prefetch(dense_p, &slow_adm, expert_bytes, 0.0));
+        // On a fast-latency drive (`break_even = 0.20`), even a 30% observed
+        // cold tail is admitted by `ReadAdmission` without any 0.5 floor blocking it.
+        let low_p = super::observed_cold_tail_hit_rate(
+            super::TailObservation::Observed { routed: 300, total: 1000 },
+            uniform_p,
+        )
+        .unwrap();
+        assert!(super::admits_prefill_prefetch(low_p, &fast_adm, expert_bytes, 0.0));
+    }
+
+    /// An unchanged route trace with speculative issue ON (altering `SetSlot`
+    /// adoption/eviction states) vs OFF produces identical empirical `p_tail`
+    /// over the exact same initially-cold set.
+    #[test]
+    fn cold_tail_observation_invariant_to_speculative_issue() {
+        // 8 experts: 0..2 initially resident, 2..8 initially cold (6 cold).
+        let initial_cold = vec![false, false, true, true, true, true, true, true];
+        let mut tier_spec_off = super::Tier {
+            group: 1,
+            layer: 0,
+            layer_window: 8,
+            windows: 1,
+            sets: vec![super::PassSet::new(0..1, 8)],
+            group_routes: vec![None; 8],
+            open_set: 0,
+            cursor: None,
+            taken: 1,
+            served_windows: 0,
+            places: Vec::new(),
+            seeds: None,
+            initial_cold: initial_cold.clone(),
+            tail_recorded: false,
+        };
+        let mut tier_spec_on = super::Tier {
+            group: 1,
+            layer: 0,
+            layer_window: 8,
+            windows: 1,
+            sets: vec![super::PassSet::new(0..1, 8)],
+            group_routes: vec![None; 8],
+            open_set: 0,
+            cursor: None,
+            taken: 1,
+            served_windows: 0,
+            places: Vec::new(),
+            seeds: None,
+            initial_cold,
+            tail_recorded: false,
+        };
+        // Route experts 0 (resident), 2, 3, 5 (3 of 6 initially-cold -> p_tail = 0.5).
+        for e in [0usize, 2, 3, 5] {
+            tier_spec_off.record_route(e, 10, 1);
+            tier_spec_on.record_route(e, 10, 1);
+        }
+        // Simulate speculative adoption / eviction mutating `sets` differently
+        // on `tier_spec_on` vs `tier_spec_off` (e.g. cold slots marked Hit or
+        // Active after speculative adoption).
+        tier_spec_off.sets[0].experts[2] = super::SetSlot::Cold(super::ColdSlot {
+            reader: 1,
+            stage: super::ColdStage::Assigned,
+            read: super::ColdRead::Deferred,
+            ring_slot: None,
+        });
+        tier_spec_on.sets[0].experts[2] = super::SetSlot::Hit;
+        tier_spec_on.sets[0].experts[3] = super::SetSlot::Cold(super::ColdSlot {
+            reader: 1,
+            stage: super::ColdStage::Assigned,
+            read: super::ColdRead::Active,
+            ring_slot: None,
+        });
+        let obs_off = super::count_initial_cold_routed(&tier_spec_off.initial_cold, &tier_spec_off.group_routes);
+        let obs_on = super::count_initial_cold_routed(&tier_spec_on.initial_cold, &tier_spec_on.group_routes);
+        assert_eq!(obs_off, (3, 6));
+        assert_eq!(obs_on, obs_off, "empirical p_tail must be invariant to speculative issue/adoption/eviction");
+    }
+
+    /// `pe128` prompt-end recency decay (`2^{-M / 128}`) prioritizes experts
+    /// routed in later prompt chunks over equal-count experts from earlier
+    /// chunks while preserving the total unweighted prompt choice count, and
+    /// ascending `pe_weight_bits` places the hottest prompt-end experts in the
+    /// final round/wave.
+    #[test]
+    fn pe128_recency_weights_and_ascending_wave_order() {
+        assert!((super::pe128_decay(0.0) - 1.0).abs() < 1e-12);
+        assert!((super::pe128_decay(128.0) - 0.5).abs() < 1e-12);
+        assert!((super::pe128_decay(256.0) - 0.25).abs() < 1e-12);
+
+        let mut tier = super::Tier {
+            group: 1,
+            layer: 0,
+            layer_window: 4,
+            windows: 1,
+            sets: Vec::new(),
+            group_routes: vec![None; 4],
+            open_set: 0,
+            cursor: None,
+            taken: 0,
+            served_windows: 0,
+            places: Vec::new(),
+            seeds: None,
+            initial_cold: vec![true; 4],
+            tail_recorded: false,
+        };
+        // Chunk 0 (128 tokens): expert 0 routed 200 times, expert 1 routed 100 times.
+        tier.record_route(0, 200, 1);
+        tier.record_route(1, 100, 1);
+        // Chunk 1 (256 tokens): decays chunk 0 by 2^{-256/128} = 0.25 ->
+        // expert 0 has pe_weight = 50, expert 1 has pe_weight = 25;
+        // expert 2 routed 150 times (pe_weight = 150), expert 3 routed 300 times (pe_weight = 300).
+        tier.decay_routes(super::pe128_decay(256.0));
+        tier.record_route(2, 150, 2);
+        tier.record_route(3, 300, 2);
+
+        let routed = tier.pe_routed();
+        let by_expert: std::collections::HashMap<usize, u32> =
+            routed.iter().map(|&(e, c, _)| (e, c)).collect();
+        // Expert 2 (150 in final chunk) must outrank expert 0 (200 in earlier chunk).
+        assert!(by_expert[&2] > by_expert[&0], "final chunk expert must outrank earlier chunk: {by_expert:?}");
+        assert!(by_expert[&3] > by_expert[&2]);
+        assert!(by_expert[&0] > by_expert[&1]);
+        // Preserves total unweighted choice count (200 + 100 + 150 + 300 = 750) within rounding.
+        let sum: u32 = by_expert.values().sum();
+        assert!((sum as i64 - 750).abs() <= 4, "scaled total {sum} should match raw 750");
+
+        // Ascending pe_weight_bits places coldest experts first and hottest prompt-end
+        // experts in the final wave.
+        let mut wave = vec![3, 0, 2, 1];
+        wave.sort_by_key(|&e| tier.pe_weight_bits(e));
+        assert_eq!(wave, vec![1, 0, 2, 3]);
     }
 }

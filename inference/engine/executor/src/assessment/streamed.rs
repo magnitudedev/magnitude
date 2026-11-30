@@ -36,6 +36,13 @@ pub struct StreamedFigures {
     /// Measured routed quantized zero-copy read rate (`TierCopyCosts::routed_zerocopy_byte_seconds`,
     /// in seconds/byte) when already recorded on a discrete device.
     pub routed_zerocopy: Option<f64>,
+    /// Measured bulk contiguous host-mapped SM-pull rate (`TierCopyCosts::sm_pull_bulk_byte_seconds`,
+    /// `routed_copy` reading host-mapped shared memory into VRAM) when recorded
+    /// on a discrete device.
+    pub sm_pull_bulk: Option<ReadLine>,
+    /// Measured concurrent-DMA compute stall share (`TierCopyCosts::stall_share`,
+    /// `1 - alone / beside` in `[0, 1)`) when recorded on a discrete device.
+    pub transfer_stall_share: Option<f64>,
 }
 
 impl StreamedFigures {
@@ -69,17 +76,22 @@ impl StreamedFigures {
             Ok(None) => Priced::Unavailable(format!("{:?} streams nothing", executor.backend())),
             Ok(Some(form)) => ConvertCosts::priced(topology, executor, form, &reading).derive(|costs| form.stored_byte_seconds(costs.record_seconds)),
         };
-        let (transfer, routed_zerocopy) = if topology.shared_ranges_lie_in_device_memory(executor) {
-            (None, None)
+        let (transfer, routed_zerocopy, sm_pull_bulk, transfer_stall_share) = if topology.shared_ranges_lie_in_device_memory(executor) {
+            (None, None, None, None)
         } else {
             match TierCopyCosts::stored(topology, executor, &reading).ok() {
-                Some(costs) => (Some(costs.transfer), costs.routed_zerocopy_byte_seconds),
-                None => (None, None),
+                Some(costs) => {
+                    let sm_pull = costs
+                        .sm_pull_bulk_byte_seconds()
+                        .and_then(|spb| ReadLine::new(0.0, spb).ok());
+                    (Some(costs.transfer), costs.routed_zerocopy_byte_seconds, sm_pull, Some(costs.stall_share))
+                }
+                None => (None, None, None, None),
             }
         };
         let figures = match (read, memory, site, convert) {
             (Priced::Measured(read), Priced::Measured(memory), Priced::Measured(site), Priced::Measured(convert)) => {
-                Priced::Measured(Self { read, memory, site, convert, transfer, routed_zerocopy })
+                Priced::Measured(Self { read, memory, site, convert, transfer, routed_zerocopy, sm_pull_bulk, transfer_stall_share })
             }
             (read, memory, site, convert) => {
                 let mut standing = Vec::new();

@@ -761,9 +761,9 @@ pub struct TargetGraphBounds {
     pub sealed: crate::PlannedSealedGraphs,
     /// The constants and floor buffers its binding allocates.
     pub binding_constant_bytes: u64,
-    /// The bytes its own buffers of a prompt group hold beyond the floor's,
-    /// at the places each pass size merges (`CheckedTargetFamily::group_bytes`).
-    pub group_bytes: super::ByPass<u64>,
+    /// Per-contract demand its own buffers and elastic prefill workspace arena
+    /// of a prompt group hold beyond the floor's (`CheckedTargetFamily::group_demand`).
+    pub group_demand: super::ByPass<ClaimDemand>,
     /// Accumulated launch census and deduplicated kernel set recorded by
     /// `SizingDraft` during assessment.
     pub(crate) census: crate::programs::graph::sizing::TargetFamilySizingCensus,
@@ -778,7 +778,7 @@ impl TargetGraphBounds {
             charge: NativeGraphCharge::from_checked(family.resources.storage, family.upload_regions, slots, family.graphs)?,
             sealed: family.sealed,
             binding_constant_bytes: family.resources.binding_constant_bytes,
-            group_bytes: family.group_bytes,
+            group_demand: family.group_demand,
             census: family.census,
         })
     }
@@ -875,59 +875,154 @@ impl AssessmentGraphResourceBounds {
         })
     }
 
-    /// Per-contract claim demand held warm in `IdleClass` (`CacheKind::GraphSlots`)
-    /// after a prompt group of `pass` places closes, evaluated under `mirrors_upload`
-    /// from the single runtime footprint authority.
-    pub fn idle_class_demand(
+    /// Additional device graph census added to `self.recorded_graphs` when a
+    /// prompt group of `pass` places grows graph pools beyond their 1-place
+    /// floor (`NativeGraphPool::hold_graphs`).
+    pub fn idle_class_graphs(
         &self,
         pass: super::PassLaunches,
         limits: super::ResourceLimits,
         fronts: bool,
-        mirrors_upload: bool,
-    ) -> Result<ClaimDemand, String> {
+    ) -> Result<seismic::GraphCensus, String> {
         let places = pass.get();
         if places <= 1 {
-            return Ok(ClaimDemand::default());
+            return Ok(seismic::GraphCensus::default());
         }
         let floor = limits.class_slots(1, fronts);
         let grown = limits.class_slots(places, fronts);
-        let delta = |charge: &NativeGraphCharge, lo: crate::GraphSlots, hi: crate::GraphSlots| {
-            let (demand, _) = charge
-                .with_mirrors_upload(mirrors_upload)?
-                .growth_demand(lo, hi)?;
-            Ok::<_, String>(demand)
+        let delta = |charge: &NativeGraphCharge, lo: crate::GraphSlots, hi: crate::GraphSlots| -> Result<seismic::GraphCensus, String> {
+            let decode = u64::try_from(lo.activations).map_err(|_| "idle class graph slots exceed u64".to_owned())?;
+            let held = decode;
+            let next = u64::try_from(hi.activations.max(lo.activations))
+                .map_err(|_| "idle class graph slots exceed u64".to_owned())?;
+            charge
+                .graphs
+                .held_with_decode(next, decode.min(next))
+                .and_then(|after| Some((after, charge.graphs.held_with_decode(held, decode.min(held))?)))
+                .and_then(|(after, before)| after.minus(before))
+                .ok_or_else(|| "idle class graph census overflows".to_owned())
         };
         let target = delta(&self.target.charge, floor.target, grown.target)?;
         let readout = delta(&self.readout, floor.readout, grown.readout)?;
         let head = self
             .head
             .as_ref()
-            .map_or(Ok(ClaimDemand::default()), |charge| delta(charge, floor.head, grown.head))?;
-        let group = ClaimDemand {
-            device: *self.target.group_bytes.at(pass),
-            ..Default::default()
+            .map_or(Ok(seismic::GraphCensus::default()), |charge| delta(charge, floor.head, grown.head))?;
+        target
+            .plus(readout)
+            .and_then(|census| census.plus(head))
+            .ok_or_else(|| "idle class graph census overflows".to_owned())
+    }
+
+    /// Additional per-contract storage demand held warm in `IdleClass`
+    /// (`CacheKind::GraphSlots`) when a prompt group of `pass` places opens:
+    /// the extra activations and output slots beyond the 1-place floor across
+    /// target (`Outputs::Device`), readout (`Outputs::Host`), and head
+    /// (`Outputs::Host`) graph pools (under `mirrors_upload`), the incremental
+    /// recorded device graphs (`graph_demand`), `GroupBuffers` + elastic prefill
+    /// workspace arena (`target.group_demand.at(pass)`), and any streamed bank's
+    /// per-place words (`bank.placed_demand(pass)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn idle_class_demand(
+        &self,
+        pass: super::PassLaunches,
+        limits: super::ResourceLimits,
+        fronts: bool,
+        mirrors_upload: bool,
+        graph_cost: seismic::GraphCost,
+        bank: Option<&super::ExpertBankPlan>,
+    ) -> Result<ClaimDemand, String> {
+        let places = pass.get();
+        let floor = limits.class_slots(1, fronts);
+        let grown = limits.class_slots(places, fronts);
+        let delta = |charge: &NativeGraphCharge, lo: crate::GraphSlots, hi: crate::GraphSlots, host_outputs: bool| -> Result<ClaimDemand, String> {
+            let acts = hi.activations.saturating_sub(lo.activations) as u64;
+            let outs = hi.output.saturating_sub(lo.output) as u64;
+            let footprint = charge.with_mirrors_upload(mirrors_upload)?.upload_footprint()?;
+            let per_act_device = charge
+                .sync_bytes
+                .checked_add(footprint.device)
+                .ok_or_else(|| "idle class sync byte count overflows".to_owned())?;
+            let acts_device = acts
+                .checked_mul(per_act_device)
+                .ok_or_else(|| "idle class sync byte count overflows".to_owned())?;
+            let upload = acts
+                .checked_mul(footprint.upload)
+                .ok_or_else(|| "idle class upload byte count overflows".to_owned())?;
+            let output = outs
+                .checked_mul(charge.output_bytes)
+                .ok_or_else(|| "idle class output byte count overflows".to_owned())?;
+            Ok(if host_outputs {
+                ClaimDemand {
+                    device: acts_device,
+                    upload,
+                    shared: output,
+                    ..Default::default()
+                }
+            } else {
+                ClaimDemand {
+                    device: acts_device
+                        .checked_add(output)
+                        .ok_or_else(|| "idle class device byte count overflows".to_owned())?,
+                    upload,
+                    ..Default::default()
+                }
+            })
+        };
+        let target = delta(&self.target.charge, floor.target, grown.target, false)?;
+        let readout = delta(&self.readout, floor.readout, grown.readout, true)?;
+        let head = self
+            .head
+            .as_ref()
+            .map_or(Ok(ClaimDemand::default()), |charge| delta(charge, floor.head, grown.head, true))?;
+        let graphs = super::resources::graph_demand(
+            graph_cost,
+            self.recorded_graphs,
+            self.idle_class_graphs(pass, limits, fronts)?,
+        )?;
+        let group = *self.target.group_demand.at(pass);
+        let placed = match bank {
+            Some(bank) => {
+                let places = NonZeroU64::new(u64::try_from(places).map_err(|_| "pass places exceed u64")?)
+                    .ok_or("pass places must be nonzero")?;
+                bank.placed_demand(places)?
+            }
+            None => ClaimDemand::default(),
         };
         target
             .checked_plus(readout)
             .and_then(|demand| demand.checked_plus(head))
+            .and_then(|demand| demand.checked_plus(graphs))
             .and_then(|demand| demand.checked_plus(group))
+            .and_then(|demand| demand.checked_plus(placed))
             .ok_or_else(|| "idle class byte count overflows".to_owned())
     }
 
-    /// Additional device bytes held warm in `IdleClass` (`CacheKind::GraphSlots`)
-    /// after a prompt group of `pass` places closes: the extra activations and
-    /// output slots beyond the 1-place floor across target, readout, and head
-    /// graph pools, plus `GroupBuffers` and its elastic multi-launch pass
-    /// workspace arena (`target.group_bytes.at(pass)`).
+    /// Allocation-store bytes of [`Self::idle_class_demand`]: all contracts
+    /// combined on unified memory, or `DeviceOnly` bytes on split VRAM / Host
+    /// RAM devices (matching `DeviceLedgers::placed`).
+    #[allow(clippy::too_many_arguments)]
     pub fn idle_class_bytes(
         &self,
         pass: super::PassLaunches,
         limits: super::ResourceLimits,
         fronts: bool,
+        graph_cost: seismic::GraphCost,
+        bank: Option<&super::ExpertBankPlan>,
+        topology: &DeviceTopology,
+        executor: &Executor,
     ) -> Result<u64, String> {
-        self.idle_class_demand(pass, limits, fronts, false)?
-            .checked_bytes()
-            .ok_or_else(|| "idle class byte count overflows".to_owned())
+        let mirrors = seismic::mirrors_upload_to_device(topology, executor);
+        let demand = self.idle_class_demand(pass, limits, fronts, mirrors, graph_cost, bank)?;
+        let unified_host = DomainRole::of(topology, executor, topology.host_ram().id())
+            == DomainRole::Allocation;
+        if unified_host {
+            demand
+                .checked_bytes()
+                .ok_or_else(|| "idle class byte count overflows".to_owned())
+        } else {
+            Ok(demand.device)
+        }
     }
 
     pub fn derive(

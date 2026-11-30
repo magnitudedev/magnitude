@@ -930,6 +930,36 @@ impl TierCopyCosts {
         Ok(2 * one)
     }
 
+    /// Measured bulk contiguous host-mapped SM-pull seconds-per-byte
+    /// (`routed_copy` `whole_seconds` over `TIER_COPY_PROBE`), or `None` if
+    /// not positive/finite.
+    pub fn sm_pull_bulk_byte_seconds(&self) -> Option<f64> {
+        let probe_bytes = (TIER_COPY_PROBE.0 * TIER_COPY_PROBE.1) as f64;
+        if self.whole_seconds.is_finite() && self.whole_seconds > 0.0 && probe_bytes > 0.0 {
+            Some(self.whole_seconds / probe_bytes)
+        } else {
+            None
+        }
+    }
+
+    /// Measured SM-staging seconds-per-byte over the host-device link: prefers
+    /// the measured routed zero-copy probe (`routed_zerocopy_byte_seconds`),
+    /// falling back to the measured GPU-SM bulk copy probe (`whole_seconds` over
+    /// `TIER_COPY_PROBE`), or `None` if neither is positive/finite.
+    pub fn sm_stage_byte_seconds(&self) -> Option<f64> {
+        if let Some(measured) = self.routed_zerocopy_byte_seconds {
+            if measured.is_finite() && measured > 0.0 {
+                return Some(measured);
+            }
+        }
+        let probe_bytes = (TIER_COPY_PROBE.0 * TIER_COPY_PROBE.1) as f64;
+        if self.whole_seconds.is_finite() && self.whole_seconds > 0.0 && probe_bytes > 0.0 {
+            Some(self.whole_seconds / probe_bytes)
+        } else {
+            None
+        }
+    }
+
     /// Effective zero-copy seconds-per-byte for routed quantized experts over
     /// the host-device link: the slower (larger s/B) of the measured routed
     /// zero-copy kernel probe and `fallback_s_per_byte` (from `ExpertLines`),

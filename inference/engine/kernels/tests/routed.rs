@@ -321,6 +321,11 @@ fn no_limit(device: &seismic::Device) -> seismic::Tensor {
     i32_tensor(device, &[0, 0], &[])
 }
 
+/// A grouped expansion's host port `chunk_div` at `CD = 1`: `[0, 1]` i32.
+fn no_chunk_div(device: &seismic::Device) -> seismic::Tensor {
+    i32_tensor(device, &[0, 1], &[])
+}
+
 /// An absent scale port (`[0] f32`): an unscaled weight's.
 fn absent(device: &seismic::Device) -> seismic::Tensor {
     scale_port(device, &[])
@@ -4115,6 +4120,7 @@ struct GroupedPass {
     table: seismic::Tensor,
     used: seismic::Tensor,
     glu_limit: seismic::Tensor,
+    chunk_div: seismic::Tensor,
 }
 
 impl GroupedPass {
@@ -4137,6 +4143,7 @@ impl GroupedPass {
             table: fill(&[blocks]),
             used: fill(&[1]),
             glu_limit: no_limit(device),
+            chunk_div: no_chunk_div(device),
         };
         declared::prepared(device, &routed_group::native_entry(), &default_group_specialization(device, e as u64, k64))
             .unwrap()
@@ -4172,6 +4179,7 @@ impl GroupedPass {
             records_down: &block.expert_down,
             activation: 0,
             glu_limit: &self.glu_limit,
+            chunk_div: &self.chunk_div,
             gate_scale: &scales[0],
             up_scale: &scales[1],
         }
@@ -4283,7 +4291,7 @@ fn grouped_experts(
             EUW: block.expert_up.element(),
             EDW: block.expert_down.element(),
         }),
-        [[("H", h), ("F", f), ("T", 32)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0)]].concat(),
+        [[("H", h), ("F", f), ("T", 32)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0), ("CD", 1)]].concat(),
         0,
     );
     let form = GroupedForm::default();
@@ -4419,7 +4427,7 @@ fn metal_packed_experts_up_agrees_with_the_default_form_with_q2k_experts() {
             EUW: block.expert_up.element(),
             EDW: block.expert_down.element(),
         }),
-        [[("H", h), ("F", f), ("T", tile)].as_slice(), &block.routed.expansion_statics()].concat(),
+        [[("H", h), ("F", f), ("T", tile), ("CD", 1)].as_slice(), &block.routed.expansion_statics()].concat(),
         0,
     );
     let mappings = grouped_mappings(&device);
@@ -4478,6 +4486,7 @@ fn metal_packed_experts_up_agrees_with_the_default_form_with_q2k_experts() {
                         records_down: &block.expert_down,
                         up_scale: &up_scale,
                         activation: 2,
+                        chunk_div: &no_chunk_div(&device),
                     })
                     .unwrap()
                     .value,
@@ -4589,7 +4598,7 @@ fn metal_down_pack_admitted_and_agrees_with_reference_at_width_640() {
             EUW: block.expert_up.element(),
             EDW: block.expert_down.element(),
         }),
-        [[("H", h), ("F", f), ("T", tile)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0)]].concat(),
+        [[("H", h), ("F", f), ("T", tile)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0), ("CD", 1)]].concat(),
         0,
     );
     let mappings = grouped_mappings(&device);
@@ -4648,6 +4657,7 @@ fn metal_down_pack_admitted_and_agrees_with_reference_at_width_640() {
                 records_down: &block.expert_down,
                 activation: 0,
                 glu_limit: &no_limit(&device),
+                chunk_div: &no_chunk_div(&device),
                 gate_scale: &gate_scale,
                 up_scale: &up_scale,
             })
@@ -4790,7 +4800,7 @@ fn native_grouped_prefill_matches_reference_on(
             EUW: block.expert_up.element(),
             EDW: block.expert_down.element(),
         }),
-        [[("H", h), ("F", f), ("T", tile)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0)]].concat(),
+        [[("H", h), ("F", f), ("T", tile)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0), ("CD", 1)]].concat(),
         operand,
     );
     let combine = grouped_projection(
@@ -4910,6 +4920,7 @@ fn native_grouped_prefill_matches_reference_on(
                     records_down: &block.expert_down,
                     activation: 0,
                     glu_limit: &no_limit(&device),
+                    chunk_div: &no_chunk_div(&device),
                     gate_scale: &gate_scale,
                     up_scale: &up_scale,
                 })
@@ -5662,7 +5673,7 @@ fn native_35b_geometry_chain_matches_reference_on(device: &seismic::Device) {
                 EUW: element(&device, "q4k"),
                 EDW: element(&device, "q5k"),
             }),
-            [[("H", h), ("F", f), ("T", t)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0)]].concat(),
+            [[("H", h), ("F", f), ("T", t)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0), ("CD", 1)]].concat(),
             0,
         );
         let form = GroupedForm::default();
@@ -5690,6 +5701,7 @@ fn native_35b_geometry_chain_matches_reference_on(device: &seismic::Device) {
                 records_down: &block.expert_down,
                 activation: 0,
                 glu_limit: &no_limit(&device),
+                chunk_div: &no_chunk_div(&device),
                 gate_scale: &gate_scale,
                 up_scale: &up_scale,
             })
@@ -6734,7 +6746,7 @@ fn native_35b_grouped_capacity_keeps_every_bit_on(device: &seismic::Device) {
                 EUW: element(device, "q4k"),
                 EDW: element(device, "q5k"),
             }),
-            vec![("H", h), ("F", f), ("T", t), ("GS", 0), ("US", 0), ("LB", 0)],
+            vec![("H", h), ("F", f), ("T", t), ("GS", 0), ("US", 0), ("LB", 0), ("CD", 1)],
             0,
         );
         let form = GroupedForm::default();
@@ -6792,6 +6804,7 @@ fn native_35b_grouped_capacity_keeps_every_bit_on(device: &seismic::Device) {
                     records_down: &block.expert_down,
                     activation: 0,
                     glu_limit: &no_limit(device),
+                    chunk_div: &no_chunk_div(device),
                     gate_scale: &absent(device),
                     up_scale: &absent(device),
                 })
@@ -8939,7 +8952,7 @@ fn streaming_pass_reads_cold_experts_from_a_scratch_tier() {
             EUW: kinds[1].resident,
             EDW: kinds[2].resident,
         }),
-        vec![("H", h), ("F", f), ("T", t), ("GS", 0), ("US", 0), ("LB", 0)],
+        vec![("H", h), ("F", f), ("T", t), ("GS", 0), ("US", 0), ("LB", 0), ("CD", 1)],
         0,
     )
     .kernel(&device, Grouped { mapping: &grouped_mappings(&device)[0], form: &GroupedForm::default() });
@@ -8974,6 +8987,7 @@ fn streaming_pass_reads_cold_experts_from_a_scratch_tier() {
                 records_down: records[2],
                 activation: 0,
                 glu_limit: &no_limit(&device),
+                chunk_div: &no_chunk_div(&device),
                 gate_scale: &scale,
                 up_scale: &scale,
             },
@@ -9653,7 +9667,219 @@ fn streaming_overlapping_land_steps_isolate_counters_and_order_heads() {
     }
 }
 
-/// On every backend that streams, each landing launch matches its portable
+/// Delayed-publication + scratch-reuse canary test for the device-local
+/// `counters` entry cache (`streaming/land.hpp`):
+/// 1. Round 0 delays publication so non-poller waiters spin past
+///    `STREAMING_LAND_WAITER_PEEK`, publishes a partial prefix `(0 -> 1)` then
+///    `(1 -> 4)`, then closes with `SLOT_ANSWER`, leaving slot 3 unlanded.
+/// 2. Round 1 reuses the exact same `NativeGraphFamilySlot` (same device
+///    `counters` scratch) and `landing` list with different `(from, to)`
+///    mapping `(2 -> 2)` and closes with `SLOT_FAILED`, leaving slot 5
+///    unlanded.
+/// Verifies `SLOT_VIOLATED == 0`, exact `DONE` stamps, bit-exact converted
+/// bytes for every landed entry, and untouched canary bytes in every unlanded
+/// destination slot.
+#[test]
+fn streaming_land_delayed_publication_and_scratch_reuse_canaries() {
+    let Some(device) = streaming_device() else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let k = 4u64;
+    let form = ServedForm::qwen35b(&device);
+    let kernel = form.land_kernel(&device, k);
+    let staging = landed_staging(&device, &form);
+    let requested = [
+        -1 - LANDED_EXPERTS[0] as i32,
+        LANDED_EXPERTS[1] as i32,
+        LANDED_EXPERTS[2] as i32,
+        LANDED_EXPERTS[3] as i32,
+    ];
+    let in_kernels = device.backend().parks_in_kernels();
+
+    let step_proto = streaming_step(&device);
+    let (table, proto_words) = file_words(k, STREAMING_SEQUENCE as u64, &requested, &[], None);
+    let file_proto = shared_i32(&device, &table.extents(), &proto_words);
+    let sources_proto = decode_sources(&device, 1, k, &[0, -1, -1, -1]);
+    let policy = shared_i32(&device, &[constants::POLICY_WORDS], &[0; constants::POLICY_WORDS as usize]);
+    let landing_proto = shared_i32(&device, &[constants::LANDING_ENTRY(3)], &landing_words(0, 0, &[], 3));
+    let bank_proto = form.records(&device, true, 6, |_, _| None);
+    let grid = land_grid(&device, true);
+    let empty_routes = seismic::Tensor::zeros(&charges, seismic::Element::i32(), &[0, k]).unwrap();
+    let empty_weights = seismic::Tensor::zeros(&charges, seismic::Element::f32(), &[0, k]).unwrap();
+    let empty_norm = seismic::Tensor::zeros(&charges, seismic::Element::bf16(), &[0, form.down.matrix[0]]).unwrap();
+    let empty_site = seismic::Tensor::zeros(&charges, seismic::Element::i32(), &[0, 0]).unwrap();
+    let empty_site_rows =
+        seismic::Tensor::zeros(&charges, seismic::Element::f32(), &[0, constants::VERIFY_ROWS, form.down.matrix[0]])
+            .unwrap();
+
+    let mut graph = device.native_graph();
+    let park_port = graph.timeline(seismic::timeline::Park);
+    let mut port = |tensor: &seismic::Tensor| graph.port(tensor.element(), &tensor.extents()).unwrap();
+    let step_port = port(&step_proto);
+    let mut file_port = port(&file_proto);
+    let mut sources_port = port(&sources_proto);
+    let policy_port = port(&policy);
+    let mut landing_port = port(&landing_proto);
+    let grid_port = port(&grid);
+    let routes_port = port(&empty_routes);
+    let weights_port = port(&empty_weights);
+    let norm_port = port(&empty_norm);
+    let mut site_port = port(&empty_site);
+    let mut site_rows_port = port(&empty_site_rows);
+    let staging_ports = [&staging[0], &staging[1], &staging[2]].map(&mut port);
+    let bank_ports = [&bank_proto[0], &bank_proto[1], &bank_proto[2]].map(&mut port);
+    let [mut gate_port, mut up_port, mut down_port] = bank_ports.clone();
+    graph
+        .enqueue(
+            &kernel,
+            routed_land::WorkflowArgs {
+                step: step_port.tensor().into(),
+                file: file_port.tensor_mut().into(),
+                sources: sources_port.tensor_mut().into(),
+                policy: policy_port.tensor().into(),
+                landing: landing_port.tensor_mut().into(),
+                staging_gate: staging_ports[0].tensor().into(),
+                staging_up: staging_ports[1].tensor().into(),
+                staging_down: staging_ports[2].tensor().into(),
+                gate: gate_port.tensor_mut().into(),
+                up: up_port.tensor_mut().into(),
+                down: down_port.tensor_mut().into(),
+                grid: grid_port.tensor().into(),
+                routes: routes_port.tensor().into(),
+                weights: weights_port.tensor().into(),
+                normalized: norm_port.tensor().into(),
+                site: site_port.tensor_mut().into(),
+                site_rows: site_rows_port.tensor_mut().into(),
+            },
+        )
+        .unwrap();
+    let plan = graph.seal().unwrap();
+    let family = seismic::NativeGraphFamily::new(std::slice::from_ref(&plan), 1).unwrap();
+    let arena = seismic::NativeExecutionArena::new(&charges, family.workspace_bytes()).unwrap();
+    // Single slot reused across both rounds so device `counters` scratch is reused verbatim.
+    let mut slot = family.new_slot_in(&charges, &arena, &[family.upload_bytes()]).unwrap();
+    family.record_decode().unwrap();
+    let parks = seismic::Timeline::<seismic::timeline::Parks>::new(&device).unwrap();
+
+    let run_round = |slot: &mut seismic::NativeGraphFamilySlot,
+                     q: u64,
+                     entries: &[(i32, i32, u64)],
+                     fail_slot: bool,
+                     canary_slot: usize,
+                     canary_byte: u8| {
+        let step = i32_tensor(&device, &[constants::STEP_WORDS], &step_words(q));
+        let (_, words) = file_words(k, q, &requested, &[], None);
+        let file = shared_i32(&device, &table.extents(), &words);
+        let _pulse = pulse(&file, table);
+        let landing = shared_i32(&device, &[constants::LANDING_ENTRY(3)], &landing_words((q - 1) as i32, 3, &[], 3));
+        let sources = decode_sources(&device, 1, k, &[0, -1, -1, -1]);
+        let bank = form.records(&device, true, 6, |_, _| None);
+        // Write distinct canary bytes into `canary_slot` of all 3 tensors.
+        for (tensor, rec) in bank.iter().enumerate() {
+            let width = form.kind(tensor).slot_bytes();
+            let mut buf = rec.read_to_host().unwrap();
+            buf[canary_slot * width..(canary_slot + 1) * width].fill(canary_byte);
+            rec.clone().write_from_host(&buf).unwrap();
+        }
+
+        let serve = |file: &seismic::Tensor, landing: &seismic::Tensor| {
+            let low = q as i32;
+            let lane = table.lane(q, 0);
+            if in_kernels {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            for (index, &(staged, record, choice)) in entries.iter().enumerate() {
+                append_landing(landing, low, index, staged, record);
+                file.store_release(4 * (lane + constants::FILE_ENTRY(choice) + constants::FILE_RECORD), record as u32)
+                    .unwrap();
+                if in_kernels {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            let answer_word = if fail_slot {
+                q | (u64::from(constants::SLOT_FAILED as u32) << 32)
+            } else {
+                q
+            };
+            file.store_release_u64(4 * (lane + constants::SLOT_ANSWER), answer_word)
+                .unwrap();
+        };
+
+        let mut bindings = plan.bindings();
+        if in_kernels {
+            bindings.set_park(park_port, &parks).unwrap();
+        } else {
+            serve(&file, &landing);
+            bindings.set_answered(park_port).unwrap();
+        }
+        for (p, t) in [
+            (&step_port, &step),
+            (&file_port, &file),
+            (&sources_port, &sources),
+            (&policy_port, &policy),
+            (&landing_port, &landing),
+            (&staging_ports[0], &staging[0]),
+            (&staging_ports[1], &staging[1]),
+            (&staging_ports[2], &staging[2]),
+            (&bank_ports[0], &bank[0]),
+            (&bank_ports[1], &bank[1]),
+            (&bank_ports[2], &bank[2]),
+            (&grid_port, &grid),
+            (&routes_port, &empty_routes),
+            (&weights_port, &empty_weights),
+            (&norm_port, &empty_norm),
+            (&site_port, &empty_site),
+            (&site_rows_port, &empty_site_rows),
+        ] {
+            bindings.set(&charges, p, t).unwrap();
+        }
+        let mut sequence = device.native_sequence(seismic::NativeQueue::Compute);
+        let mut active = slot.activate(&plan).unwrap();
+        active
+            .attach(bindings, plan.new_outputs(&charges).unwrap())
+            .unwrap()
+            .queue(&mut sequence)
+            .unwrap();
+        let completion = sequence.submit().unwrap();
+        if in_kernels {
+            serve(&file, &landing);
+        }
+        completion.wait().unwrap();
+
+        let lane = table.lane(q, 0) as usize;
+        assert_eq!(read_i32(&file)[lane + constants::SLOT_VIOLATED as usize], 0, "step {q}: SLOT_VIOLATED set");
+        let lwords = read_i32(&landing);
+        for index in 0..entries.len() {
+            assert_eq!(lwords[landing_done(index)], q as i32, "step {q}: entry {index} DONE");
+        }
+        for index in entries.len()..3 {
+            assert_ne!(lwords[landing_done(index)], q as i32, "step {q}: unlanded entry {index} must not be DONE");
+        }
+        for (tensor, rec) in bank.iter().enumerate() {
+            let bytes = rec.read_to_host().unwrap();
+            let width = form.kind(tensor).slot_bytes();
+            for &(staged, record, _) in entries {
+                let record = record as usize;
+                let held = &bytes[record * width..(record + 1) * width];
+                assert!(
+                    held == form.import(LANDED_EXPERTS[staged as usize + 1], tensor).as_slice(),
+                    "step {q}: tensor {tensor} record {record} mismatch"
+                );
+            }
+            let canary = &bytes[canary_slot * width..(canary_slot + 1) * width];
+            assert!(
+                canary.iter().all(|&b| b == canary_byte),
+                "step {q}: unlanded canary slot {canary_slot} tensor {tensor} was clobbered"
+            );
+        }
+    };
+
+    // Round 0: delayed partial prefix (2 of 3 entries) + normal close; slot 3 canary 0xA5.
+    run_round(&mut slot, STREAMING_SEQUENCE as u64 + 20, &[(0, 1, 1), (1, 4, 2)], false, 3, 0xA5);
+    // Round 1: reuse exact same scratch & slot with different (from, to) + SLOT_FAILED; slot 5 canary 0x5A.
+    run_round(&mut slot, STREAMING_SEQUENCE as u64 + 21, &[(2, 2, 3)], true, 5, 0x5A);
+}
 /// body on the same words: dense BF16 records landed into F32 ones (the
 /// interpreter binds dense elements alone), at the smallest shapes reaching
 /// every path of the launch: a gated record (gate, up and down), an
@@ -10509,6 +10735,226 @@ fn a_streamed_route_skips_what_only_a_front_row_lacks() {
         .len();
     }
     assert!(skips > 0, "the 35B's front row skipped nothing: its rows route alike despite `diverging_residual_rows`");
+}
+
+/// Padding rows at or past STEP_ROWS (e.g. actual_rows = 6 in an M = 8 launch
+/// class) must never resolve against the bank/tier, never emit FILE_CHOICE /
+/// FILE_COUNT or land_grid[0] > 0, never appear in the routing record, and
+/// must write -1 to SOURCE_RECORD and SOURCE_SITE so downstream MoE GEMMs
+/// cleanly skip them while active rows 0..6 match an unpadded run identically.
+#[test]
+fn padding_rows_past_step_rows_emit_zero_misses_and_mask_sources() {
+    let (m, actual_rows, h, e, k) = (8u64, 6u64, 64u64, 32u64, 4u64);
+    let active_choices = (actual_rows * k) as usize;
+    let total_choices = (m * k) as usize;
+
+    // Rows 0..6 route to experts 0..14 (all held in the bank).
+    // Padding rows 6..8 route to cold experts 24..31 (absent from bank and tier).
+    let mut residual = vec![0.0f32; (m * h) as usize];
+    let mut router = vec![0.0f32; (e * h) as usize];
+    for row in 0..m as usize {
+        residual[row * h as usize + row] = 1.0;
+        let base_expert = if row < actual_rows as usize { (row * 2) % 12 } else { 24 + (row - actual_rows as usize) * 4 };
+        for rank in 0..k as usize {
+            let expert = (base_expert + rank) % e as usize;
+            router[expert * h as usize + row] = (k as usize - rank) as f32;
+        }
+    }
+
+    let mut map_all_active_held = vec![(-1i32, 0u64, 0u64); e as usize];
+    for expert in 0..14usize {
+        map_all_active_held[expert] = (expert as i32 + 10, 0, u64::MAX);
+    }
+    let mut map_one_active_miss = map_all_active_held.clone();
+    map_one_active_miss[0] = (-1, 0, 0);
+
+    let step_padded = magnitude_kernels::step_words_for(STREAMING_SEQUENCE as u64, 0, actual_rows as u32);
+    let step_unpadded = magnitude_kernels::step_words(STREAMING_SEQUENCE as u64, 0);
+    let policy = policy_words(0, 0, [0; 3]);
+    let table = SlotTable::file(FLIGHT, m * k);
+    let slot = (STREAMING_SEQUENCE as u64 % FLIGHT) as usize;
+
+    // 1. Reference (`routed.seismic` `routed_step` + `routed_select_streamed`) runs on CPU too.
+    let run_reference = |rows: u64, res: &[f32], map: &[(i32, u64, u64)], step_w: &[i32]| {
+        let (ru, hu, eu, ku) = (rows as usize, h as usize, e as usize, k as usize);
+        let choices = ru * ku;
+        let tbl = SlotTable::file(FLIGHT, rows * k);
+        let [slots, width] = tbl.extents().map(|extent| extent as usize);
+        let routing_words = constants::ROUTING_WORDS(rows * k) as usize;
+        let ring = constants::HINT_ENTRY(rows * k) as usize;
+        let inputs = vec![
+            floats(&[ru, hu], res),
+            floats(&[hu], &vec![1.0; hu]),
+            floats(&[hu], &vec![1.0; hu]),
+            floats(&[eu, hu], &router),
+            floats(&[eu], &vec![0.0; eu]),
+            floats(&[0], &[]),
+            ints(&[ru, ku], &vec![0; choices]),
+            floats(&[ru, ku], &vec![0.0; choices]),
+            Input::F32(1e-6),
+            Input::I32(0),
+            Input::I32(0),
+            Input::F32(1e-6),
+            Input::F32(1.0),
+            ints(&[eu, constants::MAP_WORDS as usize], &map_words(map)),
+            ints(&[eu], &vec![-1; eu]),
+            ints(&[constants::POLICY_WORDS as usize], &policy),
+            Input::I32(0),
+            ints(&[constants::STEP_WORDS as usize], step_w),
+            ints(&[slots, width], &vec![0; slots * width]),
+            ints(&[constants::SOURCE_ROWS as usize, ru, ku], &vec![0; constants::SOURCE_ROWS as usize * choices]),
+            ints(&[FLIGHT as usize, routing_words], &vec![0; FLIGHT as usize * routing_words]),
+            ints(&[FLIGHT as usize, constants::VERIFY_ROWS as usize, eu], &vec![0; FLIGHT as usize * constants::VERIFY_ROWS as usize * eu]),
+            ints(&[ring], &vec![0; ring]),
+            ints(&[3], &[7; 3]),
+            Input::I32(LANDING),
+        ];
+        let bindings = [("NW", DType::F32), ("RNW", DType::F32), ("RW", DType::F32), ("A", DType::BF16)];
+        let outcome = interpret(crate::common::kernels(), "routed_select_streamed", &bindings, inputs);
+        (
+            tbl,
+            as_i32(input(&outcome, 6)),
+            as_i32(input(&outcome, 18)),
+            as_i32(input(&outcome, 19)),
+            as_i32(input(&outcome, 20)),
+            as_i32(input(&outcome, 23)),
+        )
+    };
+
+    // Verify `routed_step` preserves STEP_ROWS.
+    let step_outcome = interpret(
+        crate::common::kernels(),
+        "routed_step",
+        &[],
+        vec![
+            ints(&[constants::STEP_WORDS as usize], &[0; constants::STEP_WORDS as usize]),
+            ints(&[constants::STEP_WORDS as usize], &step_padded),
+            ints(&[0, 2], &[]),
+        ],
+    );
+    assert_eq!(
+        as_i32(input(&step_outcome, 0)),
+        step_padded.to_vec(),
+        "routed_step must preserve STEP_ROWS"
+    );
+
+    let (_, _, ref_file, ref_sources, ref_routing, ref_land) =
+        run_reference(m, &residual, &map_all_active_held, &step_padded);
+    let (_, _, _, unpadded_sources, unpadded_routing, _) =
+        run_reference(actual_rows, &residual[..(actual_rows * h) as usize], &map_all_active_held, &step_unpadded);
+
+    // Zero file misses despite cold experts 24..31 on padding rows 6..8.
+    assert_eq!(ref_land[0], 0, "padding rows must not trigger landing grid");
+    let file_base = slot * table.extents()[1] as usize;
+    assert_eq!(ref_file[file_base + constants::SLOT_REQUEST as usize], 0, "padding rows must not publish a file request");
+    assert_eq!(ref_file[file_base + constants::FILE_COUNT as usize], 0, "padding rows must leave FILE_COUNT zero");
+
+    // Routing record counts only active choices (6 * 4 = 24) and matches unpadded run.
+    let routing_stride = constants::ROUTING_WORDS(m * k) as usize;
+    let routing_base = slot * routing_stride;
+    assert_eq!(ref_routing[routing_base + constants::RING_COUNT as usize], active_choices as i32);
+    let unpadded_base = slot * constants::ROUTING_WORDS(actual_rows * k) as usize;
+    for c in 0..active_choices {
+        assert_eq!(
+            ref_routing[routing_base + constants::ROUTING_EXPERT(c as u64) as usize],
+            unpadded_routing[unpadded_base + constants::ROUTING_EXPERT(c as u64) as usize],
+        );
+        assert_eq!(
+            ref_routing[routing_base + constants::ROUTING_SOURCE(m * k, c as u64) as usize],
+            unpadded_routing[unpadded_base + constants::ROUTING_SOURCE(actual_rows * k, c as u64) as usize],
+        );
+    }
+
+    // Active sources match unpadded run identically; padding sources are all -1/-1.
+    for c in 0..active_choices {
+        assert_eq!(ref_sources[c], unpadded_sources[c], "active SOURCE_RECORD mismatch at choice {c}");
+        assert_eq!(ref_sources[total_choices + c], unpadded_sources[active_choices + c], "active SOURCE_SITE mismatch at choice {c}");
+    }
+    for c in active_choices..total_choices {
+        assert_eq!(ref_sources[c], -1, "padding row SOURCE_RECORD must be -1 at choice {c}");
+        assert_eq!(ref_sources[total_choices + c], -1, "padding row SOURCE_SITE must be -1 at choice {c}");
+    }
+
+    // When an active row misses, FILE_COUNT is active_choices (24) and no padding expert appears.
+    let (_, _, miss_file, miss_sources, _, miss_land) =
+        run_reference(m, &residual, &map_one_active_miss, &step_padded);
+    assert_eq!(miss_land[0], LANDING, "active row miss must still trigger landing grid");
+    assert_eq!(miss_file[file_base + constants::FILE_COUNT as usize], active_choices as i32);
+    for c in 0..active_choices {
+        let word = miss_file[file_base + (constants::FILE_ENTRY(c as u64) + constants::FILE_CHOICE) as usize];
+        assert!(word < 24, "padding expert {word} leaked into active FILE_CHOICE {c}");
+    }
+    for c in active_choices..total_choices {
+        assert_eq!(miss_sources[c], -1);
+        assert_eq!(miss_sources[total_choices + c], -1);
+    }
+
+    // 2. Native device check (CUDA / Metal / Vulkan) matches reference bit-for-bit.
+    let Some(device) = streaming_device() else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let (f32_el, i32_el) = (seismic::Element::f32(), seismic::Element::i32());
+    let zeros = |element, shape: &[u64]| seismic::Tensor::zeros(&charges, element, shape).unwrap();
+    let words = |shape: &[u64]| shared_i32(&device, shape, &vec![0; shape.iter().product::<u64>() as usize]);
+    let entry = routed_select_streamed::native_entry_with(routed_select_streamed::Elements {
+        NW: f32_el,
+        RNW: f32_el,
+        RW: f32_el,
+        A: seismic::Element::bf16(),
+    });
+    let implementation = entry.offered(&device).unwrap().unwrap();
+    let given = [("H", h), ("E", e), ("K", k), ("ES", 0), ("AHEAD", 0), ("EN", e), ("TM", e)];
+    let statics = implementation.statics.iter().fold(seismic::NativeSpecialization::new(), |spec, name| {
+        let (_, value) = given.iter().find(|(candidate, _)| *candidate == name.as_str()).unwrap();
+        spec.with_static(name.clone(), *value)
+    });
+    let kernel = entry.prepare(&device, &implementation.default_specialization(&statics).unwrap()).unwrap();
+
+    for (label, map, expected_land, expected_file, expected_sources) in [
+        ("all_active_held", &map_all_active_held, &ref_land, &ref_file, &ref_sources),
+        ("one_active_miss", &map_one_active_miss, &miss_land, &miss_file, &miss_sources),
+    ] {
+        let mut routes = zeros(i32_el, &[m, k]);
+        let mut weights = zeros(f32_el, &[m, k]);
+        let mut file = words(&table.extents());
+        let mut sources = zeros(i32_el, &[constants::SOURCE_ROWS, m, k]);
+        let mut routing = words(&[FLIGHT, constants::ROUTING_WORDS(m * k)]);
+        let mut front_ring = words(&[constants::HINT_ENTRY(m * k)]);
+        let mut land_grid = shared_i32(&device, &[3], &[7; 3]);
+        kernel
+            .call(&charges, routed_select_streamed::Args {
+                residual: &f32_tensor(&device, &[m, h], &residual),
+                norm: &f32_tensor(&device, &[h], &vec![1.0; h as usize]),
+                router_norm: &f32_tensor(&device, &[h], &vec![1.0; h as usize]),
+                router: &f32_tensor(&device, &[e, h], &router),
+                bias: &zeros(f32_el, &[e]),
+                expert_scale: &zeros(f32_el, &[0]),
+                routes: &mut routes,
+                weights: &mut weights,
+                epsilon: 1e-6,
+                score: 0,
+                normalization: 0,
+                normalization_epsilon: 1e-6,
+                scale: 1.0,
+                map: &shared_i32(&device, &[e, constants::MAP_WORDS], &map_words(map)),
+                tier: &shared_i32(&device, &[e], &vec![-1; e as usize]),
+                policy: &shared_i32(&device, &[constants::POLICY_WORDS], &policy),
+                sited: 0,
+                step: &i32_tensor(&device, &[constants::STEP_WORDS], &step_padded),
+                file: &mut file,
+                sources: &mut sources,
+                routing: &mut routing,
+                keys: &mut key_records(&device, e),
+                front: &mut front_ring,
+                land_grid: &mut land_grid,
+                land_groups: LANDING,
+            })
+            .unwrap();
+        assert_eq!(read_i32(&land_grid), *expected_land, "{label} on {:?}: land_grid", device.backend());
+        assert_eq!(read_i32(&file), *expected_file, "{label} on {:?}: file", device.backend());
+        assert_eq!(read_i32(&sources), *expected_sources, "{label} on {:?}: sources", device.backend());
+    }
 }
 
 /// The three rows [`a_streamed_route_skips_what_only_a_front_row_lacks`]'s
@@ -12229,7 +12675,7 @@ fn metal_routed_experts_int8_partial_k_block_admitted() {
             EUW: up.element(),
             EDW: down.element(),
         });
-        let statics = [("H", h), ("F", f), ("T", 32), ("GS", 0), ("US", 0), ("LB", 0)];
+        let statics = [("H", h), ("F", f), ("T", 32), ("GS", 0), ("US", 0), ("LB", 0), ("CD", 1)];
         for (label, params) in [
             ("INT8", &[("TALL", 1u64), ("INT8", 1)][..]),
             ("DOWN_INT8", &[("DOWN_TALL", 1u64), ("DOWN_INT8", 1)][..]),

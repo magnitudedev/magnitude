@@ -33,7 +33,7 @@ use std::num::NonZeroU64;
 use table::stored_rows;
 pub use conveyor::{ConveyorCarrier, Lender, StagingPool};
 pub use counts::BankCounts;
-pub use layout::{BankAllocation, BankLayout, BankPart, BankSubstrate, BankTier, HostTier, Parking, PlacedAllocations, Placer};
+pub use layout::{BankAllocation, BankLayout, BankPart, BankSubstrate, BankTier, HostTier, Parking, PlacedAllocations, Placer, PREFILL_STAGE_SLOTS, PrefillStageRates, StallShare};
 pub use records::{PoolSlab, RecordForm, RecordTensor, RecordTensors, RoutedTensor, routed_experts};
 pub(crate) use records::routed_layers;
 pub(crate) use records::{decode_set, layer_homes};
@@ -193,6 +193,12 @@ pub struct ExpertBankPlan {
     /// the load holds, wherever it lies; none uncapped
     /// ([`Self::host_ceiling`]).
     pub host_cap: Option<u64>,
+    /// Optional per-group cap on physically backed tail decode-stage scratch
+    /// slots (`Self::decode_stage_slots`), fitted at load time when remaining
+    /// VRAM beside non-bank weights and upload reserves cannot hold the full
+    /// `Self::max_decode_stage_slots`. Logical slab extent (`Self::slab_records`)
+    /// always uses the uncapped maximum so sealed graphs remain invariant.
+    pub decode_stage_cap: Option<u64>,
     /// The host slots of the tier's load-time size: as many as the host's
     /// memory admits beside the load, up to every expert
     /// (`ExecutionPlanDraft::with_host_tier`), which the bank backs from
@@ -218,6 +224,21 @@ pub struct ExpertBankPlan {
     /// settle sizes it by what its fewer passes save
     /// (`ExecutionPlanDraft::settle_bank`).
     pub pass: crate::PassLaunches,
+    /// Whether prefill-only `Stage::Once(_)` graphs (`OnceStage::Pass` and
+    /// `OnceStage::Fill`) submit directly on the stream (`seal_launched`)
+    /// rather than recording per-slot device graph executables, chosen by
+    /// `settle_bank` only when eliding those executables unlocks a cheaper
+    /// feasible `pass` within headroom.
+    pub direct_prefill_once: bool,
+    /// Chunk divisor (`1`, `2`, or `4`) for CUDA `routed_experts` /
+    /// `routed_experts_up` intermediate product scratch (`ceil_div(B, CD)`),
+    /// derived by `settle_bank` from available VRAM headroom when `1` exceeds
+    /// the serving budget.
+    pub pass_chunk_div: u64,
+    /// Place `merged.experts` (`[B, T, width] A`) in host-mapped shared memory
+    /// (`Contract::Shared`, `Tensor::shared`) on split discrete devices when
+    /// device headroom cannot hold `merged.experts` for the settled pass.
+    pub pass_experts_shared: bool,
     /// The in-flight depth its steps fly at: the routed kernels' `FLIGHT`
     /// ([`FlightDepth::steps`]) and every exchange table's slots follow it.
     pub flights: FlightDepth,
@@ -229,6 +250,11 @@ pub struct ExpertBankPlan {
     pub sites: BankSites,
     /// Its model store's path as the plan priced it ([`BankPaths`]).
     pub paths: BankPaths,
+    /// Measured CE DMA H2D, bulk host-mapped SM-pull, and VRAM-local HBM
+    /// rates governing single-authority admission and sizing of
+    /// `BankLayout::vram_stage`. `None` (missing measurements) cleanly selects
+    /// SM-pull with zero staging VRAM charge.
+    pub prefill_stage: Option<PrefillStageRates>,
     /// Whether the load traces its routes (`ModelLoadPlan::recorded_routes`,
     /// `watcher::routes`): every layer keeps its key records beside its
     /// routing records (`BankPart::Keys`) whatever it traces, since
@@ -646,6 +672,10 @@ impl ExpertBankPlan {
         crate::experts::decode_dma_enabled(backend) && self.placer() == Placer::Tier && !self.resident
     }
 
+    pub fn backend(&self) -> seismic::BackendName {
+        self.backend
+    }
+
     /// Whether this bank can ever hold every expert at its home record
     /// (`self.resident || self.whole_at(self.ceiling)`): invariant across
     /// post-upload slot growth (`with_load_slots`). Single owner shared by
@@ -751,24 +781,124 @@ impl ExpertBankPlan {
         records.max(self.least_records(group))
     }
 
-    /// Dedicated per-flight VRAM scratch slots appended to each group's bank
-    /// `SlabTensor` for on-device 4-CTA coalesced SM staging (`routed_stage_host`)
-    /// on discrete (`Placer::Tier`) banks (`DECODE_STAGE_SLOTS = 16`).
-    /// Only physically backed when unified 3-tier decode is active (`!whole` on
-    /// CUDA); never managed by `Directory`.
-    pub fn decode_stage_slots(&self) -> u64 {
+    /// Uncapped tail decode-stage scratch slot count for group `group`'s bank
+    /// `SlabTensor` for on-device coalesced SM staging (`routed_stage_host`)
+    /// and zero-overflow `DecodeReactor` Phase A/B DMA on discrete
+    /// (`Placer::Tier`) banks, derived from the bank's active decode width
+    /// (`self.decode_rows() * top_k`, clamped by `widest_experts` and
+    /// `DECODE_STAGE_SLOTS_MAX`). Because all quant groups alias one shared
+    /// physical backing buffer (`Self::shared_decode_stage_spec`) serialized
+    /// across layers by the compute stream and `land_gate`, every group gets
+    /// the full decode-burst capacity without multiplying VRAM by `groups`.
+    pub fn max_decode_stage_slots(&self, group: usize) -> u64 {
         if self.placer() == Placer::Tier {
-            u64::from(magnitude_cost_model::DECODE_STAGE_SLOTS)
+            let top_k = self
+                .member_layers(group)
+                .map(|layer| layer.selected)
+                .max()
+                .unwrap_or(self.selected());
+            let record_bytes = self.group_granule(group);
+            u64::from(magnitude_cost_model::decode_stage_slots_for(
+                self.decode_rows(),
+                top_k,
+                self.widest_member(group),
+                record_bytes,
+                None,
+                None,
+            ))
         } else {
             0
         }
     }
 
+    /// Physically backed tail decode-stage scratch slots in `group`:
+    /// `self.max_decode_stage_slots(group)` bounded by `self.decode_stage_cap`
+    /// when fitted to tight VRAM at `claim_bank_growth`.
+    pub fn decode_stage_slots(&self, group: usize) -> u64 {
+        let desired = self.max_decode_stage_slots(group);
+        match self.decode_stage_cap {
+            Some(cap) => desired.min(cap),
+            None => desired,
+        }
+    }
+
+    /// Shared global tail decode-stage specification `(slots, slot_stride_bytes)`
+    /// for non-whole discrete (`Placer::Tier`) banks: one contiguous device
+    /// buffer of `slots * slot_stride_bytes` bytes aliased into every group's
+    /// `[stage_base .. stage_base + decode_stage_slots(group))` tail range.
+    pub fn shared_decode_stage_spec(&self) -> Option<(u64, u64)> {
+        self.shared_decode_stage_spec_at(self.whole())
+    }
+
+    /// [`Self::shared_decode_stage_spec`] evaluated for whether the bank is
+    /// `whole` (allowing `ceiling_of` to price streamed banks before resizing
+    /// away from the whole prototype).
+    pub(crate) fn shared_decode_stage_spec_at(&self, whole: bool) -> Option<(u64, u64)> {
+        if self.placer() != Placer::Tier || whole {
+            return None;
+        }
+        let slots = (0..self.groups().len())
+            .map(|group| self.decode_stage_slots(group))
+            .max()
+            .unwrap_or(0);
+        let slot_stride_bytes = (0..self.groups().len())
+            .map(|group| self.group_granule(group))
+            .max()
+            .unwrap_or(0);
+        (slots > 0 && slot_stride_bytes > 0).then_some((slots, slot_stride_bytes))
+    }
+
+    /// Physical device bytes of the shared global tail decode-stage buffer
+    /// (`0` when whole, unified, or capped to 0).
+    pub fn shared_decode_stage_bytes(&self) -> Result<u64, String> {
+        self.shared_decode_stage_bytes_at(self.whole())
+    }
+
+    /// [`Self::shared_decode_stage_bytes`] evaluated for whether the bank is `whole`.
+    pub(crate) fn shared_decode_stage_bytes_at(&self, whole: bool) -> Result<u64, String> {
+        let Some((slots, stride)) = self.shared_decode_stage_spec_at(whole) else {
+            return Ok(0);
+        };
+        slots
+            .checked_mul(stride)
+            .ok_or_else(|| "shared decode stage bytes overflow".to_owned())
+    }
+
+    /// Physical bytes of the per-group `SlabTensor` slot address tables
+    /// (`seismic::record_table_bytes(regions * capacity)`) allocated by
+    /// `SlabTensor::in_pool` during `open_expert_bank`.
+    pub fn slab_table_demand(&self) -> Result<ClaimDemand, String> {
+        let mut device = 0u64;
+        let mut host = 0u64;
+        for group in 0..self.groups().len() {
+            let regions = self.regions(group).len() as u64;
+            let bank_entries = regions
+                .checked_mul(self.slab_records(group))
+                .ok_or_else(|| "bank slab table entries overflow".to_owned())?;
+            let bank_bytes = seismic::record_table_bytes(bank_entries)
+                .ok_or_else(|| "bank slab table bytes overflow".to_owned())?;
+            device = device
+                .checked_add(bank_bytes)
+                .ok_or_else(|| "bank slab table device bytes overflow".to_owned())?;
+            if self.tiered() {
+                let host_entries = regions
+                    .checked_mul(self.host_extent(group))
+                    .ok_or_else(|| "host slab table entries overflow".to_owned())?;
+                let host_bytes = seismic::record_table_bytes(host_entries)
+                    .ok_or_else(|| "host slab table bytes overflow".to_owned())?;
+                host = host
+                    .checked_add(host_bytes)
+                    .ok_or_else(|| "host slab table host bytes overflow".to_owned())?;
+            }
+        }
+        Ok(ClaimDemand { device, host, ..ClaimDemand::default() })
+    }
+
     /// Total logical slab extent of group `group`'s bank `SlabTensor`:
-    /// `self.records(group)` (owned by `Directory`) plus `self.decode_stage_slots()`
+    /// `self.records(group)` (owned by `Directory`) plus `self.max_decode_stage_slots(group)`
     /// (tail VRAM scratch at `stage_base = self.records(group)`).
     pub fn slab_records(&self, group: usize) -> u64 {
-        self.records(group) + self.decode_stage_slots()
+        self.records(group) + self.max_decode_stage_slots(group)
     }
 
     /// Each distinct physical stack of group `group`, in its order.
@@ -1121,6 +1251,28 @@ impl ExpertBankPlan {
     /// telemetry leaves out of the records its experts are held in.
     pub fn tier_reserve(&self) -> u64 {
         self.paths.records().reserve
+    }
+
+    /// Per-group empty landing reserve derived from the global `global_reserve`
+    /// (sized for one global `StagingPool` ahead queue across all `groups`):
+    /// `ceil(global_reserve / groups)` (`0` when `global_reserve == 0`).
+    ///
+    /// Demand misses at a park reclaim kept records directly
+    /// (`HostRecords::reclaims`), so only off-park read-ahead landings
+    /// (`Taking::Ahead`) require empty reserve records. Dividing evenly across
+    /// `groups` keeps total reserve `>= global_reserve` without duplicating
+    /// the full global queue into every quant group on multi-group UMA banks.
+    pub fn group_tier_reserve_for(global_reserve: u64, groups: usize) -> u64 {
+        if global_reserve == 0 {
+            return 0;
+        }
+        global_reserve.div_ceil(groups.max(1) as u64)
+    }
+
+    /// This bank's per-group empty landing reserve
+    /// ([`Self::group_tier_reserve_for`]).
+    pub fn group_tier_reserve(&self) -> u64 {
+        Self::group_tier_reserve_for(self.tier_reserve(), self.groups().len())
     }
 
     /// Records a scratch round converts: half the decode set (the most
@@ -1507,8 +1659,12 @@ impl ExpertBankPlan {
     /// pools' granules at its load ([`Self::bytes`]).
     pub fn storage_demand(&self) -> Result<ClaimDemand, String> {
         let (layout, floor) = (self.layout()?, self.placed_allocations(NonZeroU64::MIN)?);
+        let shared_stage = ClaimDemand { device: self.shared_decode_stage_bytes()?, ..ClaimDemand::default() };
+        let slab_tables = self.slab_table_demand()?;
         self.demand(layout.iter().chain(&floor))?
             .checked_plus(self.pooled_demand()?)
+            .and_then(|d| d.checked_plus(shared_stage))
+            .and_then(|d| d.checked_plus(slab_tables))
             .ok_or_else(|| "bank storage demand overflows".to_owned())
     }
 
@@ -1711,7 +1867,7 @@ impl ExpertBankPlan {
 
     /// Group `group`'s records (`BANK`, [`Self::records`]) at `paths`.
     pub(super) fn records_with_paths(&self, group: usize, paths: BankPaths) -> u64 {
-        let reserve = paths.records().reserve;
+        let reserve = Self::group_tier_reserve_for(paths.records().reserve, self.groups().len());
         let experts = self.member_experts(group).sum::<u64>();
         let records = match self.placer() {
             Placer::Tier => experts,
@@ -1723,7 +1879,7 @@ impl ExpertBankPlan {
     /// Group `group`'s committed records ([`Self::records_at`]) at `slots`
     /// and `paths`.
     pub fn records_at_with_paths(&self, group: usize, slots: u64, paths: BankPaths) -> u64 {
-        let reserve = paths.records().reserve;
+        let reserve = Self::group_tier_reserve_for(paths.records().reserve, self.groups().len());
         let held = self.member_layers(group).map(|layer| self.layer_vram_slots(layer, slots)).sum::<u64>();
         let landing = match self.placer() {
             Placer::Tier => 0,

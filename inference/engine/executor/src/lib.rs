@@ -147,11 +147,11 @@ pub use native::tuning_survey;
 pub use native::{
     AttestedPrograms, CatalogError, CatalogFailure, MIN_SAMPLE_SECONDS, NumericalProfile,
     PinnedChoice, PointShape, QualificationCase, QualificationReport, ROTATION_LAYERS, Receipt,
-    ResolvedNumericalProfile, SEARCH_SETTINGS, SEARCH_VERSION, STANDARD_TUNING_BUDGET,
-    SearchProgress, TRACE_SCHEMA, TUNING_CONTEXTS, TUNING_ROWS, TracedWork, TunedEntry,
-    TuningContext, TuningEvent, TuningLimits, TuningObserver, TuningOrigin, TuningRoom, RoomNow,
-    TuningSettings, TuningTrace, TuningWeightSource, UnpreparedUnits, UnreportedTuning,
-    ZeroTuningWeights, attention_points, row_points,
+    ReloadableComponents, ResolvedNumericalProfile, SEARCH_SETTINGS, SEARCH_VERSION,
+    STANDARD_TUNING_BUDGET, SearchProgress, TRACE_SCHEMA, TUNING_CONTEXTS, TUNING_ROWS,
+    TracedWork, TunedEntry, TuningContext, TuningEvent, TuningLimits, TuningObserver,
+    TuningOrigin, TuningRoom, RoomNow, TuningSettings, TuningTrace, TuningWeightSource,
+    UnpreparedUnits, UnreportedTuning, ZeroTuningWeights, attention_points, row_points,
 };
 pub use operation::{
     AheadVerdict, ChainEntry, CommittedClass, DraftForm, DraftShape, ExecutableKind, FeatureReader, FeatureRows, FeatureSpan, FrontKind, FrontRow, FrontRows, Guess, GuessKind, HeadFeatures,

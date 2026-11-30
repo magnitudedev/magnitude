@@ -471,8 +471,12 @@ impl CheckedBankEntries {
 pub(crate) struct UnifiedDecodePorts {
     pub front_sources: NativePort,
     pub back_sources: NativePort,
+    pub file_sources: NativePort,
     pub ready_slot: NativePort,
     pub land_gate: NativeTimelinePort<seismic::timeline::Gate>,
+    /// Second-stage gate (`WAIT_VALUE_32`) for Phase-B NVMe misses when
+    /// `mask_hits_back` is true (`DecodeBack_Host` overlaps with Phase-B I/O).
+    pub file_gate: Option<NativeTimelinePort<seismic::timeline::Gate>>,
     pub completed_gen: Option<NativeTimelinePort<seismic::timeline::Reached>>,
     /// `true` when `DecodeHits` runs before `land_gate` and `back_sources`
     /// masks VRAM hits to `-1` (general routed with `can_split_hits()`).
@@ -625,7 +629,7 @@ pub(crate) struct BankNumbers<D = Dim> {
     /// `routed_stage_host` writes `[stage_base .. records)` as disjoint slices
     /// so `DagOrder` forks them concurrently in the CUDA graph.
     pub stage_base: D,
-    /// Tail VRAM scratch slots (`plan.decode_stage_slots()` = `16` on discrete
+    /// Tail VRAM scratch slots (`plan.decode_stage_slots(group)` on discrete
     /// `Placer::Tier`, `0` otherwise), equal to `records - stage_base`.
     pub stage_slots: D,
     pub experts: D,
@@ -721,7 +725,7 @@ pub(crate) fn split<G: GraphDraft>(
     let numbers = BankNumbers {
         records: binding.records,
         stage_base: plan.records(layer.group),
-        stage_slots: plan.decode_stage_slots(),
+        stage_slots: plan.decode_stage_slots(layer.group),
         experts: binding.experts,
         layer_experts: layer.experts,
         selected: binding.selected,
@@ -870,20 +874,25 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
 
     /// Record the unified decode ports and top-level `WAIT_VALUE_32` gate node
     /// into the block graph's `UnifiedDecodePorts` slot.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_unified_decode(
         &mut self,
         front_sources: NativePort,
         back_sources: NativePort,
+        file_sources: NativePort,
         ready_slot: NativePort,
         land_gate: NativeTimelinePort<seismic::timeline::Gate>,
+        file_gate: Option<NativeTimelinePort<seismic::timeline::Gate>>,
         mask_hits_back: bool,
     ) {
         if let Some(slot) = &mut self.unified {
             **slot = Some(UnifiedDecodePorts {
                 front_sources,
                 back_sources,
+                file_sources,
                 ready_slot,
                 land_gate,
+                file_gate,
                 completed_gen: None,
                 mask_hits_back,
             });
@@ -893,8 +902,8 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
     /// Enqueue the unified 4-CTA x 256-thread `routed_stage_host` kernel that
     /// classifies `front_sources` into `VRAM_HIT` / `HOST_STAGE` / `HOST_WORK`,
     /// copies SM-staged host-tier experts into VRAM scratch `stage_base + s`,
-    /// populates `back_sources`, and either self-gates `land_gate` (when
-    /// `host_work == 0`, zero CPU wakeup) or publishes `ready_slot`.
+    /// populates `back_sources`, clears `file_sources`, and either self-gates
+    /// `land_gate` (+ `file_gate`) when `host_work == 0` or publishes `ready_slot`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn enqueue_stage_host(
         &mut self,
@@ -903,6 +912,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         rows: &Dim,
         front_sources: &WorkflowTensor,
         back_sources: &mut WorkflowTensor,
+        file_sources: &mut WorkflowTensor,
         ready_slot: &mut WorkflowTensor,
         records: RecordTensors<&mut NativePort>,
         constants: &mut Vec<GraphConstant>,
@@ -969,6 +979,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
             routed_stage_host::WorkflowArgs {
                 front_sources: front_sources.into(),
                 back_sources: back_sources.into(),
+                file_sources: file_sources.into(),
                 policy: ports.policy.tensor().into(),
                 step: ports.step.tensor().into(),
                 land_grid: ports.land_grid.tensor().into(),

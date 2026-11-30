@@ -6057,6 +6057,7 @@ mod estimated_times_tests {
             activation: bf16,
             shape: shape_cfg,
             scopes: Vec::new(),
+            chunk_div: 1,
         };
         let expand_tuning = routed::RoutedExpandTuning {
             expert_gate: nvfp4,
@@ -6276,6 +6277,7 @@ mod estimated_times_tests {
             activation: bf16,
             shape: shape_cfg,
             scopes: Vec::new(),
+            chunk_div: 1,
         };
 
         let statics = BTreeMap::from([("H".into(), 2304), ("F".into(), 1152)]);

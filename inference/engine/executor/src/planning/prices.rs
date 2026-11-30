@@ -54,6 +54,13 @@ impl PlanPrices {
         Self { costs, figures, steps }
     }
 
+    /// Measured CE DMA H2D, bulk host-mapped SM-pull, and VRAM-local HBM rates
+    /// governing single-authority admission and sizing of
+    /// `BankLayout::vram_stage` (`None` when any measurement is missing).
+    pub(crate) fn prefill_stage_rates(&self) -> Option<super::PrefillStageRates> {
+        prefill_stage_rates_of(&self.costs, &self.figures)
+    }
+
     /// The prices of the holdings of `banked`'s bank, `definition` planned
     /// as `banked`, under its workload prior, its decode steps the step `C`
     /// in each form and its rates on the resident form's: the misses a step
@@ -155,6 +162,33 @@ impl PlanPrices {
             }
         }
     }
+}
+
+/// Derive [`super::PrefillStageRates`] from measured [`ExecutorCosts`] and
+/// [`StreamedFigures`]; returns `None` when any required rate is missing,
+/// non-finite, or non-positive so missing measurements cleanly select SM-pull
+/// with zero staging VRAM charge.
+pub(crate) fn prefill_stage_rates_of(
+    costs: &ExecutorCosts,
+    figures: &StreamedFigures,
+) -> Option<super::PrefillStageRates> {
+    let h2d = figures.transfer?;
+    let sm_pull = figures.sm_pull_bulk?;
+    let vram_bps = costs.weight_rate(seismic::measure::pricing::Storage::Device, seismic::Element::bf16());
+    if !vram_bps.is_finite() || vram_bps <= 0.0 {
+        return None;
+    }
+    let vram = magnitude_cost_model::ReadLine::new(0.0, 1.0 / vram_bps).ok()?;
+    let stall_share = match figures.transfer_stall_share {
+        None => None,
+        Some(raw) => Some(super::bank::StallShare::new(raw)?),
+    };
+    Some(super::PrefillStageRates {
+        h2d,
+        sm_pull,
+        vram,
+        stall_share,
+    })
 }
 
 /// The prices a load's settle takes of `priced`: a bank waits for prices

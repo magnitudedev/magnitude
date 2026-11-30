@@ -293,7 +293,7 @@ impl MemoryBudget {
                 })?
         };
         let wired_reserve = if unified_host && executor.backend() == seismic::BackendName::Metal {
-            crate::memory::supply::Ceiling::execution_reserve_for(device_placement.stable_bytes)
+            status.sample.host.reclaim_band.min(device_placement.stable_bytes)
         } else {
             0
         };
@@ -308,7 +308,7 @@ impl MemoryBudget {
                             seismic::WiredLimit::OsDefault => device_placement.stable_bytes,
                             seismic::WiredLimit::Set(bytes) => bytes.min(device_placement.stable_bytes),
                         };
-                        let reserve = crate::memory::supply::Ceiling::execution_reserve_for(limit);
+                        let reserve = status.sample.host.reclaim_band.min(limit);
                         live = live.min(limit.saturating_sub(wired.wire_count).saturating_sub(reserve));
                     }
                 }
