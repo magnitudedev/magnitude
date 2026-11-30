@@ -328,6 +328,12 @@ impl GraphBinding {
     }
 }
 
+/// Upper bound on reuse protection credits earned by successful replays.
+/// Caps how many unprotected evictions a retired graph can survive before
+/// decaying back to pure LRU, while comfortably covering a multi-chunk
+/// one-use prefill pass between decode turns.
+const MAX_REUSE_PROTECTION: u8 = 16;
+
 struct Instance<G> {
     /// Its identity, which a submission's replays name it by
     /// ([`Replays::record`]).
@@ -338,6 +344,13 @@ struct Instance<G> {
     bound: GraphBinding,
     /// Clock of its last replay.
     used: u64,
+    /// Bounded reuse-protection credits earned by successful replays
+    /// (`0..=MAX_REUSE_PROTECTION`). Eviction prefers unprotected graphs
+    /// (`protection == 0`, e.g. one-use prefill chunks) before protected
+    /// graphs (`protection > 0`), breaking ties by LRU (`used`), and decays
+    /// older protected graphs by 1 whenever an unprotected victim is evicted
+    /// ahead of them so a retired workload never stays pinned indefinitely.
+    protection: u8,
 }
 
 /// Result of matching a submission's runs against kept graphs.
@@ -716,6 +729,7 @@ impl<G: RecordedGraph> Replays<G> {
                     word: Vec::new(),
                 },
                 used,
+                protection: 0,
             }),
             _retained: None,
             pinned: Vec::new(),
@@ -792,7 +806,7 @@ impl<G: RecordedGraph> Replays<G> {
         entries.clock += 1;
         let used = entries.clock;
         entries.add_census(graph.census());
-        let instance = Instance { identity, graph, bound, used };
+        let instance = Instance { identity, graph, bound, used, protection: 0 };
         if let Some(replay) = entries.graphs.get_mut(key) {
             replay.graphs.push(instance);
         } else {
@@ -1037,6 +1051,9 @@ impl<G: RecordedGraph> Replays<G> {
             }
             replay(&mut instance.graph)
         })();
+        if outcome.is_ok() {
+            instance.protection = instance.protection.saturating_add(1).min(MAX_REUSE_PROTECTION);
+        }
         let after = instance.graph.census();
         entries.replace_census(before, after);
         outcome
@@ -1174,19 +1191,62 @@ impl<G: RecordedGraph> Replays<G> {
             .recompute_census()
             .plus(incoming)
             .expect("a device's recorded graphs' census fits u64");
-        let mut released = Vec::new();
         if held.within(budget) {
-            return (released, held);
+            return (Vec::new(), held);
         }
+        let released = Self::evict_until(entries, taken, |census| {
+            held = held.minus(census).expect("a kept graph is part of the census");
+            held.within(budget)
+        });
+        (released, held)
+    }
+
+    /// Evict untaken, unpinned cached graphs in victim order until the
+    /// cumulative released byte cost (or launch weight when `cost` is
+    /// `GraphCost::None`) is at least `target_weight`, or until no more
+    /// unpinned graphs remain.
+    fn release_for_weight(
+        entries: &mut ReplayEntries<G>,
+        taken: &[u64],
+        cost: GraphCost,
+        target_weight: u64,
+    ) -> Vec<Instance<G>> {
+        let mut released_weight = 0u64;
+        Self::evict_until(entries, taken, |census| {
+            released_weight = released_weight.saturating_add(graph_eviction_weight(cost, census));
+            released_weight >= target_weight
+        })
+    }
+
+    /// Single shared victim-selection and bounded-protection eviction path for
+    /// both `release_beyond` and `release_for_weight`.
+    ///
+    /// Evicts untaken, unpinned graphs ordered by `(protection > 0, used, identity)`
+    /// so single-use graphs (`protection == 0`, e.g. wide prefill chunks) are
+    /// evicted before recently replayed graphs (`protection > 0`). Whenever an
+    /// unprotected victim is evicted ahead of older protected graphs, each
+    /// older protected graph decays its `protection` by 1 so a retired working
+    /// set can never remain pinned indefinitely across a workload phase switch.
+    fn evict_until(
+        entries: &mut ReplayEntries<G>,
+        taken: &[u64],
+        mut stop: impl FnMut(GraphCensus) -> bool,
+    ) -> Vec<Instance<G>> {
         let taken_set: HashSet<u64> = taken.iter().copied().collect();
         let mut others = entries
             .graphs
             .iter()
-            .flat_map(|(key, replay)| replay.graphs.iter().map(move |instance| (instance.used, instance.identity, key.clone())))
-            .filter(|(_, identity, _)| !taken_set.contains(identity))
+            .flat_map(|(key, replay)| {
+                replay.graphs.iter().map(move |instance| {
+                    (instance.protection > 0, instance.used, instance.identity, key.clone())
+                })
+            })
+            .filter(|(_, _, identity, _)| !taken_set.contains(identity))
             .collect::<Vec<_>>();
         others.sort_unstable();
-        for (_, identity, key) in others {
+        let mut released = Vec::new();
+        let mut max_unprotected_evicted_used: Option<u64> = None;
+        for (was_protected, used, identity, key) in others {
             let Entry::Occupied(mut entry) = entries.graphs.entry(key) else {
                 unreachable!("an other graph's shape is recorded");
             };
@@ -1201,57 +1261,25 @@ impl<G: RecordedGraph> Replays<G> {
             };
             let census = instance.graph.census();
             entries.sub_census(census);
-            held = held.minus(census).expect("a kept graph is part of the census");
+            if !was_protected {
+                max_unprotected_evicted_used =
+                    Some(max_unprotected_evicted_used.map_or(used, |prev| prev.max(used)));
+            }
             released.push(instance);
-            if held.within(budget) {
+            if stop(census) {
                 break;
             }
         }
-        (released, held)
-    }
-
-    /// Evict untaken, unpinned cached graphs in LRU order until the cumulative
-    /// released byte cost (or launch weight when `cost` is `GraphCost::None`)
-    /// is at least `target_weight`, or until no more unpinned graphs remain.
-    fn release_for_weight(
-        entries: &mut ReplayEntries<G>,
-        taken: &[u64],
-        cost: GraphCost,
-        target_weight: u64,
-    ) -> Vec<Instance<G>> {
-        let taken_set: HashSet<u64> = taken.iter().copied().collect();
-        let mut others = entries
-            .graphs
-            .iter()
-            .flat_map(|(key, replay)| {
-                replay
-                    .graphs
-                    .iter()
-                    .map(move |instance| (instance.used, instance.identity, key.clone()))
-            })
-            .filter(|(_, identity, _)| !taken_set.contains(identity))
-            .collect::<Vec<_>>();
-        others.sort_unstable();
-        let mut released = Vec::new();
-        let mut released_weight = 0u64;
-        for (_, identity, key) in others {
-            let Entry::Occupied(mut entry) = entries.graphs.entry(key) else {
-                unreachable!("an other graph's shape is recorded");
-            };
-            if entry.get().graphs.len() <= entry.get().pinned() {
-                continue;
-            }
-            let instance = match entry.get_mut().graphs.take(identity) {
-                TakeOutcome::Taken(instance) => instance,
-                TakeOutcome::Last => entry.remove().graphs.first,
-                TakeOutcome::Missing => unreachable!("an other graph is kept"),
-            };
-            let census = instance.graph.census();
-            entries.sub_census(census);
-            released_weight = released_weight.saturating_add(graph_eviction_weight(cost, census));
-            released.push(instance);
-            if released_weight >= target_weight {
-                break;
+        if let Some(cutoff) = max_unprotected_evicted_used {
+            for replay in entries.graphs.values_mut() {
+                for instance in replay.graphs.iter_mut() {
+                    if !taken_set.contains(&instance.identity)
+                        && instance.protection > 0
+                        && instance.used < cutoff
+                    {
+                        instance.protection -= 1;
+                    }
+                }
             }
         }
         released
@@ -2042,5 +2070,144 @@ mod tests {
             assert_eq!(ids[0], Some(seeded_ids[shape as usize]));
         }
         assert_eq!(replays.counts().recorded, 7);
+    }
+
+    /// Bounded reuse protection: with capacity for 2 equal unpinned graphs,
+    /// replay A twice, retire A, then alternate B and C. A's protection decays
+    /// across unprotected evictions until LRU evicts A and both B and C are
+    /// served from cache with zero further misses.
+    #[test]
+    fn bounded_reuse_protection_evicts_retired_graph_on_phase_switch() {
+        let replays = Replays::<Graph<false>>::default();
+        let budget = GraphCensus { graphs: 2, launches: 100, arguments: 4096, largest: 32 };
+        let run_a = shaped(1, 10);
+        let run_b = shaped(2, 20);
+        let run_c = shaped(3, 30);
+
+        let record_and_replay = |run: &Shaped| -> u64 {
+            let ids = replays
+                .record(std::slice::from_ref(run), budget, &retained(), || Ok(()), |_| Ok(graph(1)))
+                .unwrap();
+            replays
+                .replay(run, ids[0], |g, _| Ok(g.1.clone_from(&run.launch_bound)), |_| Ok(()))
+                .unwrap();
+            ids[0]
+        };
+
+        // Record A and replay it twice -> protection = 2.
+        let id_a = record_and_replay(&run_a);
+        let id_a2 = record_and_replay(&run_a);
+        assert_eq!(id_a, id_a2);
+        assert_eq!(replays.counts().recorded, 1);
+
+        // Retire A and alternate B, C.
+        // Miss 1: record B (cache: {A(p=2), B(p=0)}).
+        // Miss 2: record C -> evicts B, decays A to p=1 (cache: {A(p=1), C(p=0)}).
+        // Miss 3: record B -> evicts C, decays A to p=0 (cache: {A(p=0), B(p=0)}).
+        // Miss 4: record C -> pure LRU evicts A (cache: {B(p=0), C(p=0)})!
+        for _ in 0..2 {
+            let _ = replays
+                .record(std::slice::from_ref(&run_b), budget, &retained(), || Ok(()), |_| Ok(graph(1)))
+                .unwrap();
+            let _ = replays
+                .record(std::slice::from_ref(&run_c), budget, &retained(), || Ok(()), |_| Ok(graph(1)))
+                .unwrap();
+        }
+        let recorded_after_switch = replays.counts().recorded;
+
+        // Now B and C must both hit cache indefinitely with zero further recordings.
+        for _ in 0..4 {
+            let _ = replays
+                .record(std::slice::from_ref(&run_b), budget, &retained(), || Ok(()), |_| {
+                    panic!("B must stay cached after retired A is evicted")
+                })
+                .unwrap();
+            let _ = replays
+                .record(std::slice::from_ref(&run_c), budget, &retained(), || Ok(()), |_| {
+                    panic!("C must stay cached after retired A is evicted")
+                })
+                .unwrap();
+        }
+        assert_eq!(replays.counts().recorded, recorded_after_switch);
+    }
+
+    /// Original one-use prefill case: hot decode graphs replayed multiple times
+    /// survive a burst of single-use prefill chunks without being evicted.
+    #[test]
+    fn reuse_protection_preserves_hot_decode_across_one_use_prefill_chunks() {
+        let replays = Replays::<Graph<false>>::default();
+        let budget = GraphCensus { graphs: 3, launches: 100, arguments: 4096, largest: 32 };
+        let decode_a = shaped(1, 10);
+        let decode_b = shaped(2, 20);
+
+        let id_a = replays
+            .record(std::slice::from_ref(&decode_a), budget, &retained(), || Ok(()), |_| Ok(graph(1)))
+            .unwrap()[0];
+        let id_b = replays
+            .record(std::slice::from_ref(&decode_b), budget, &retained(), || Ok(()), |_| Ok(graph(1)))
+            .unwrap()[0];
+        for _ in 0..6 {
+            replays.replay(&decode_a, id_a, |g, _| Ok(g.1.clone_from(&decode_a.launch_bound)), |_| Ok(())).unwrap();
+            replays.replay(&decode_b, id_b, |g, _| Ok(g.1.clone_from(&decode_b.launch_bound)), |_| Ok(())).unwrap();
+        }
+
+        // Stream 5 distinct one-use prefill chunks (never replayed -> protection = 0).
+        for chunk in 100..105u64 {
+            let prefill = shaped(chunk, chunk);
+            let _ = replays
+                .record(std::slice::from_ref(&prefill), budget, &retained(), || Ok(()), |_| Ok(graph(1)))
+                .unwrap();
+        }
+
+        // Both hot decode graphs must survive intact (zero re-recording).
+        let got_a = replays
+            .record(std::slice::from_ref(&decode_a), budget, &retained(), || Ok(()), |_| {
+                panic!("hot decode_a should survive one-use prefill chunks")
+            })
+            .unwrap()[0];
+        let got_b = replays
+            .record(std::slice::from_ref(&decode_b), budget, &retained(), || Ok(()), |_| {
+                panic!("hot decode_b should survive one-use prefill chunks")
+            })
+            .unwrap()[0];
+        assert_eq!(got_a, id_a);
+        assert_eq!(got_b, id_b);
+    }
+
+    /// Failed update or replay attempts must not earn reuse protection.
+    #[test]
+    fn failed_replay_does_not_earn_reuse_protection() {
+        let replays = Replays::<Graph<false>>::default();
+        let budget = GraphCensus { graphs: 2, launches: 100, arguments: 4096, largest: 32 };
+        let run_a = shaped(1, 10);
+        let run_b = shaped(2, 20);
+        let run_c = shaped(3, 30);
+
+        let id_a = replays
+            .record(std::slice::from_ref(&run_a), budget, &retained(), || Ok(()), |_| Ok(graph(1)))
+            .unwrap()[0];
+        // Both failed update (different binding for same shape) and failed replay
+        // must leave protection == 0.
+        let run_a_rebind = shaped(1, 99);
+        assert!(replays
+            .replay(&run_a_rebind, id_a, |_, _| Err(CallError::Workflow(crate::api::WorkflowError::Empty)), |_| Ok(()))
+            .is_err());
+        assert!(replays
+            .replay(&run_a, id_a, |_, _| Ok(()), |_| Err(CallError::Workflow(crate::api::WorkflowError::Empty)))
+            .is_err());
+
+        let id_b = replays
+            .record(std::slice::from_ref(&run_b), budget, &retained(), || Ok(()), |_| Ok(graph(1)))
+            .unwrap()[0];
+        // Recording C must evict older A (protection == 0), keeping B intact.
+        let _ = replays
+            .record(std::slice::from_ref(&run_c), budget, &retained(), || Ok(()), |_| Ok(graph(1)))
+            .unwrap();
+        let got_b = replays
+            .record(std::slice::from_ref(&run_b), budget, &retained(), || Ok(()), |_| {
+                panic!("B must survive when A only had failed replays")
+            })
+            .unwrap()[0];
+        assert_eq!(got_b, id_b);
     }
 }

@@ -986,12 +986,20 @@ impl ExpertBank {
     }
 
     /// Hold `places` (`Self::place`) for every step from now, between
+    /// flights, returning the previously held `Places` without dropping them
+    /// so the caller can release pinned host backing off the scheduler thread.
+    pub fn take_places(&self, places: Places) -> Result<Places, String> {
+        let words = placed_words(&self.plan, places.0.as_ref().unwrap_or(&self.floor))?;
+        self.watcher.shared().place(words)?;
+        let prev = std::mem::replace(&mut *self.held.lock().expect("held places"), places.0);
+        Ok(Places(prev))
+    }
+
+    /// Hold `places` (`Self::place`) for every step from now, between
     /// flights: the watcher serves each place's scratch requests, and the
     /// telemetry reads each record's group reads, from their words.
     pub fn hold_places(&self, places: Places) -> Result<(), String> {
-        let words = placed_words(&self.plan, places.0.as_ref().unwrap_or(&self.floor))?;
-        self.watcher.shared().place(words)?;
-        *self.held.lock().expect("held places") = places.0;
+        drop(self.take_places(places)?);
         Ok(())
     }
 
@@ -1144,6 +1152,10 @@ impl Places {
     /// allocated.
     pub(crate) fn floor() -> Self {
         Self(None)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_none()
     }
 }
 

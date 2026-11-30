@@ -986,14 +986,27 @@ impl ProgramFamily for NativeFamily {
     }
 
     fn release_group(&self, _quiet: super::Quiet) -> Result<Option<Box<dyn FnOnce() + Send>>, String> {
-        let retired = self.target.take_group();
+        let target_retired = self.target.take_group();
+        let mut table_retired = Vec::new();
         for table in self.device_tables() {
-            table.release_places();
+            table_retired.extend(table.take_places());
         }
-        if let Some(bank) = &self.resident.bank {
-            bank.hold_places(crate::experts::Places::floor())?;
+        let bank_retired = if let Some(bank) = &self.resident.bank {
+            let prev = bank.take_places(crate::experts::Places::floor())?;
+            (!prev.is_empty()).then_some(prev)
+        } else {
+            None
+        };
+        if target_retired.is_none() && table_retired.is_empty() && bank_retired.is_none() {
+            return Ok(None);
         }
-        Ok(retired)
+        Ok(Some(Box::new(move || {
+            if let Some(release) = target_retired {
+                release();
+            }
+            drop(table_retired);
+            drop(bank_retired);
+        })))
     }
 
     fn optional_constant_bytes(&self) -> Result<u64, &'static str> {
