@@ -15,17 +15,53 @@ use crate::launch::LaunchPrices;
 use crate::lines::ReadLine;
 use crate::regime::PathAdmission;
 
-/// Per-flight VRAM scratch capacity (in expert slots) for coalesced
-/// on-device SM staging (`routed_stage_host`, 4 CTAs x 256 threads).
-/// Sized to cover `M=1` and `Verify(1..3)` host-RAM miss bursts on-device
-/// without forcing a host `DecodeReactor` CE DMA round-trip when SM staging
-/// matches or beats CE DMA.
-pub const DECODE_STAGE_SLOTS: u32 = 16;
+/// Shared-memory ABI upper bound (in expert slots) for coalesced on-device
+/// SM staging (`routed_stage_host`), matching `SEISMIC_CONST_DECODE_STAGE_SLOTS`
+/// in `streaming_words.seismic` (256 bytes of SMEM). Runtime per-group VRAM
+/// scratch capacity is derived dynamically via [`decode_stage_slots_for`].
+pub const DECODE_STAGE_SLOTS_MAX: u32 = 64;
 
-/// Empirical efficiency ratio of 4-CTA coalesced `uint4` `__ldcs` SM staging
-/// relative to hardware Copy-Engine H2D DMA when no separate SM-staging probe
-/// is supplied (RTX 5090 measured 88.3–94.3%, midpoint ~91%).
-const DEFAULT_SM_STAGE_EFFICIENCY: f64 = 0.91;
+/// Derive the per-group VRAM decode-stage scratch slot count from model
+/// geometry, optional calibrated CE crossover (`ce_min_experts`), and optional
+/// VRAM byte budget (`vram_budget_bytes`):
+///
+/// - `max_burst = min(max_verify_rows * top_k, widest_experts)` is the maximum
+///   unique experts one decode/verify pass can touch in a layer.
+/// - When `ce_min_experts == Some(0 | 1)`, CE DMA already beats SM staging at
+///   1 expert (or SM staging is disabled): returns `0` slots (zero wasted VRAM).
+/// - When `ce_min_experts == Some(n)` (`n > 1`), SM staging only stages bursts
+///   of `< n` unique experts, bounding slots to `n - 1`.
+/// - When `vram_budget_bytes == Some(budget)` and `record_bytes > 0`, bounded
+///   by `budget / record_bytes`.
+/// - Always bounded by [`DECODE_STAGE_SLOTS_MAX`] (the kernel SMEM ABI ceiling).
+pub fn decode_stage_slots_for(
+    max_verify_rows: u64,
+    top_k: u64,
+    widest_experts: u64,
+    record_bytes: u64,
+    vram_budget_bytes: Option<u64>,
+    ce_min_experts: Option<u32>,
+) -> u32 {
+    if widest_experts == 0 || max_verify_rows == 0 || top_k == 0 {
+        return 0;
+    }
+    let mut slots = max_verify_rows
+        .saturating_mul(top_k)
+        .min(widest_experts)
+        .min(u64::from(DECODE_STAGE_SLOTS_MAX));
+    if let Some(ce_min) = ce_min_experts {
+        if ce_min <= 1 {
+            return 0;
+        }
+        slots = slots.min(u64::from(ce_min - 1));
+    }
+    if let Some(budget) = vram_budget_bytes {
+        if record_bytes > 0 {
+            slots = slots.min(budget / record_bytes);
+        }
+    }
+    slots as u32
+}
 
 /// Calibrated per-layer 3-tier decode service prices comparing coalesced SM
 /// staging (`routed_stage_host` into bounded per-flight VRAM scratch, zero host
@@ -45,29 +81,35 @@ const DEFAULT_SM_STAGE_EFFICIENCY: f64 = 0.91;
 pub struct TierServicePrices {
     /// Measured per-byte cost of Copy-Engine H2D DMA (s/byte).
     pub inv_b_ce_dma_s_per_byte: f64,
-    /// Measured per-byte cost of 4-CTA coalesced SM staging (s/byte).
+    /// Measured per-byte cost of coalesced SM staging (s/byte).
     pub inv_b_sm_stage_s_per_byte: f64,
     /// Measured fixed host + Copy-Engine round-trip latency (seconds):
     /// `ready_ring` wake + `DecodeReactor` + `cuMemcpyHtoDAsync` + `land_gate`.
     pub t_ce_round_trip_s: f64,
     /// Per-layer expert record size (bytes), `0` if unknown.
     pub record_bytes: u64,
-    /// Available per-flight VRAM scratch slots (`DECODE_STAGE_SLOTS`, or `0` if disabled).
+    /// Available per-flight VRAM scratch slots (`0` if disabled).
     pub stage_slots: u32,
+    /// Whether this layer's bank holds resident VRAM slots (`stage_base > 0`)
+    /// so Copy-Engine DMA promotes host-RAM misses into VRAM residency at zero
+    /// extra link transfer (`DemandLanding -> Held`), whereas on-device SM
+    /// staging copies into ephemeral tail scratch and discards them.
+    pub promotes_to_vram: bool,
     /// Whether this price model has been calibrated from hardware measurements.
     pub calibrated: bool,
 }
 
 impl Default for TierServicePrices {
     /// Pre-calibration model: allow SM staging for every burst fitting in
-    /// `DECODE_STAGE_SLOTS` (`ce_min_experts() == DECODE_STAGE_SLOTS + 1`).
+    /// `DECODE_STAGE_SLOTS_MAX` (`ce_min_experts() == DECODE_STAGE_SLOTS_MAX + 1`).
     fn default() -> Self {
         Self {
             inv_b_ce_dma_s_per_byte: 0.0,
             inv_b_sm_stage_s_per_byte: 0.0,
             t_ce_round_trip_s: 0.0,
             record_bytes: 0,
-            stage_slots: DECODE_STAGE_SLOTS,
+            stage_slots: DECODE_STAGE_SLOTS_MAX,
+            promotes_to_vram: false,
             calibrated: false,
         }
     }
@@ -75,7 +117,7 @@ impl Default for TierServicePrices {
 
 impl TierServicePrices {
     /// Construct calibrated 3-tier prices from measured per-byte CE DMA rate,
-    /// 4-CTA coalesced SM staging rate, fixed CE round-trip latency (seconds),
+    /// coalesced SM staging rate, fixed CE round-trip latency (seconds),
     /// per-layer expert record size (bytes), and available VRAM scratch slots.
     pub fn from_measured(
         inv_b_ce_dma_s_per_byte: f64,
@@ -90,16 +132,30 @@ impl TierServicePrices {
             t_ce_round_trip_s,
             record_bytes,
             stage_slots,
+            promotes_to_vram: false,
             calibrated: true,
         }
     }
 
+    /// Mark whether Copy-Engine DMA promotes host-RAM misses into resident VRAM
+    /// bank slots (`DemandLanding -> Held`) rather than ephemeral tail scratch.
+    #[must_use]
+    pub fn with_vram_promotion(mut self, promotes: bool) -> Self {
+        self.promotes_to_vram = promotes;
+        self
+    }
+
     /// Derive calibrated 3-tier prices from a measured Copy-Engine [`ReadLine`],
-    /// optional measured 4-CTA SM-staging rate (s/byte), per-layer [`ExpertLines`],
-    /// optional [`LaunchPrices`], and available VRAM `stage_slots`.
+    /// optional measured SM-staging rate (s/byte, falling back to the measured
+    /// GPU link rate in `lines.gpu.link.weights`), optional measured live
+    /// `DecodeReactor` round-trip latency (`observed_ce_rt_s`, falling back to
+    /// `transfer.latency_seconds() + launch.step_round_trip_seconds()`),
+    /// per-layer [`ExpertLines`], optional [`LaunchPrices`], and available VRAM
+    /// `stage_slots`.
     pub fn from_lines(
         transfer: &ReadLine,
         sm_stage_s_per_byte: Option<f64>,
+        observed_ce_rt_s: Option<f64>,
         lines: &ExpertLines,
         launch: Option<&LaunchPrices>,
         stage_slots: u32,
@@ -111,12 +167,14 @@ impl TierServicePrices {
         let inv_b_ce = transfer.seconds_per_byte();
         let inv_b_sm = match sm_stage_s_per_byte {
             Some(measured) if measured.is_finite() && measured > 0.0 => measured,
-            _ if inv_b_ce.is_finite() && inv_b_ce > 0.0 => inv_b_ce / DEFAULT_SM_STAGE_EFFICIENCY,
             _ => (lines.gpu.link.weights.get() * 1e-9) / (record_bytes as f64),
         };
-        let rt_s = (transfer.latency_seconds()
-            + launch.map_or(0.0, LaunchPrices::step_round_trip_seconds))
-        .max(15.0e-6);
+        let rt_s = match observed_ce_rt_s {
+            Some(measured) if measured.is_finite() && measured > 0.0 => measured,
+            _ => (transfer.latency_seconds()
+                + launch.map_or(0.0, LaunchPrices::step_round_trip_seconds))
+                .max(0.0),
+        };
         Self::from_measured(inv_b_ce, inv_b_sm, rt_s, record_bytes, stage_slots)
     }
 
@@ -145,17 +203,31 @@ impl TierServicePrices {
         {
             return keep_all_staged;
         }
+        let rt_s = if self.t_ce_round_trip_s.is_finite() && self.t_ce_round_trip_s > 0.0 {
+            self.t_ce_round_trip_s
+        } else {
+            0.0
+        };
+        // When the bank holds resident VRAM slots (`promotes_to_vram`), Copy-Engine
+        // DMA lands host-RAM misses directly into `Directory`-managed VRAM slots
+        // (zero-recopy promotion to `Held` + full-wire async copy overlapped with
+        // `DecodeHits + SharedExpert`), whereas `routed_stage_host` runs on a
+        // bounded <=8-CTA slice into ephemeral tail scratch and discards the
+        // expert at layer end. Whenever one expert's CE transfer time already
+        // exceeds the fixed reactor round-trip (`record_bytes * inv_b_ce > rt_s`),
+        // every non-empty host-RAM miss burst (`N >= 1`) wins on CE DMA while
+        // 100%-VRAM-hit layers (`N == 0`) still self-gate on device.
+        if self.promotes_to_vram
+            && (self.record_bytes as f64) * self.inv_b_ce_dma_s_per_byte > rt_s
+        {
+            return 1;
+        }
         let delta_per_byte = self.inv_b_sm_stage_s_per_byte - self.inv_b_ce_dma_s_per_byte;
         if delta_per_byte <= 0.0 {
             // SM staging is at least as fast per byte as CE DMA: keep every
             // burst that fits in `stage_slots` purely on-device.
             return keep_all_staged;
         }
-        let rt_s = if self.t_ce_round_trip_s.is_finite() && self.t_ce_round_trip_s > 0.0 {
-            self.t_ce_round_trip_s
-        } else {
-            0.0
-        };
         let delta_per_expert = (self.record_bytes as f64) * delta_per_byte;
         if delta_per_expert <= 0.0 || !delta_per_expert.is_finite() {
             return keep_all_staged;
@@ -197,28 +269,41 @@ mod tests {
     #[test]
     fn tier_service_prices_5090_and_3060_crossover() {
         const MIB: u64 = 1024 * 1024;
-        // RTX 5090 Gen5: CE DMA = 53.0 GB/s, 4-CTA SM staging = 49.0 GB/s (92.5%),
-        // CE round-trip = 25 us, 3 MiB expert -> delta = 4.85 us/expert -> ceil(25/4.85) = 6 <= STAGE_SLOTS.
+        // RTX 5090 Gen5: CE DMA = 53.0 GB/s, SM staging = 49.0 GB/s (92.5%),
+        // CE round-trip = 25 us, 3 MiB expert -> delta = 4.85 us/expert -> ceil(25/4.85) = 6 <= STAGE_SLOTS_MAX.
         let p5090 = TierServicePrices::from_measured(
             1.0 / 53.0e9,
             1.0 / 49.0e9,
             25.0e-6,
             3 * MIB,
-            DECODE_STAGE_SLOTS,
+            DECODE_STAGE_SLOTS_MAX,
         );
         assert_eq!(p5090.ce_min_experts(), 6);
+        // With VRAM promotion enabled (`stage_base > 0`), 3 MiB / 53 GB/s = 59.3 us > 25 us RT,
+        // so N >= 1 routes to CE DMA + free zero-recopy VRAM promotion while N == 0 still self-gates.
+        assert_eq!(p5090.with_vram_promotion(true).ce_min_experts(), 1);
+        // Tiny experts (512 KiB / 53 GB/s = 9.9 us < 25 us RT) keep the pure link crossover.
+        let p_tiny = TierServicePrices::from_measured(
+            1.0 / 53.0e9,
+            1.0 / 49.0e9,
+            25.0e-6,
+            512 * 1024,
+            DECODE_STAGE_SLOTS_MAX,
+        )
+        .with_vram_promotion(true);
+        assert!(p_tiny.ce_min_experts() > 1);
 
-        // Exact boundary: delta = 10 us/expert, stage_slots = DECODE_STAGE_SLOTS.
+        // Exact boundary: delta = 10 us/expert, stage_slots = 16.
         // crossover == stage_slots -> CE DMA wins at n = stage_slots -> returns stage_slots.
-        let rt_eq = f64::from(DECODE_STAGE_SLOTS) * 10.0e-6;
+        let rt_eq = 16.0 * 10.0e-6;
         let p_eq_slots = TierServicePrices::from_measured(
             1.0 / 100.0e9,
             1.0 / 100.0e9 + 10.0e-6 / (MIB as f64),
             rt_eq,
             MIB,
-            DECODE_STAGE_SLOTS,
+            16,
         );
-        assert_eq!(p_eq_slots.ce_min_experts(), DECODE_STAGE_SLOTS);
+        assert_eq!(p_eq_slots.ce_min_experts(), 16);
 
         // crossover == stage_slots + 1 -> SM staging still wins at n = stage_slots -> returns stage_slots + 1.
         let p_gt_slots = TierServicePrices::from_measured(
@@ -226,9 +311,9 @@ mod tests {
             1.0 / 100.0e9 + 10.0e-6 / (MIB as f64),
             rt_eq + 1.0e-6,
             MIB,
-            DECODE_STAGE_SLOTS,
+            16,
         );
-        assert_eq!(p_gt_slots.ce_min_experts(), DECODE_STAGE_SLOTS + 1);
+        assert_eq!(p_gt_slots.ce_min_experts(), 17);
 
         // Large 8 MiB expert with fast 15 us CE round-trip and slower 40 GB/s SM ->
         // delta = 8 MiB * (1/40e9 - 1/53e9) = 51.4 us/expert -> CE wins at 1 expert.
@@ -237,26 +322,91 @@ mod tests {
             1.0 / 40.0e9,
             15.0e-6,
             8 * MIB,
-            DECODE_STAGE_SLOTS,
+            DECODE_STAGE_SLOTS_MAX,
         );
         assert_eq!(p_large.ce_min_experts(), 1);
 
         // RTX 3060 Gen4: SM staging >= CE DMA (12.8 GB/s vs 12.78 GB/s) ->
-        // all bursts fitting in STAGE_SLOTS stay purely on-device (stage_slots + 1).
+        // all bursts fitting in stage_slots stay purely on-device (stage_slots + 1).
         let p3060 = TierServicePrices::from_measured(
             1.0 / 12.78e9,
             1.0 / 12.80e9,
             20.0e-6,
             3 * MIB,
-            DECODE_STAGE_SLOTS,
+            32,
         );
-        assert_eq!(p3060.ce_min_experts(), DECODE_STAGE_SLOTS + 1);
+        assert_eq!(p3060.ce_min_experts(), 33);
 
-        // Pre-calibration default keeps 1..=DECODE_STAGE_SLOTS on SM staging.
-        assert_eq!(TierServicePrices::default().ce_min_experts(), DECODE_STAGE_SLOTS + 1);
+        // Pre-calibration default keeps 1..=DECODE_STAGE_SLOTS_MAX on SM staging.
+        assert_eq!(
+            TierServicePrices::default().ce_min_experts(),
+            DECODE_STAGE_SLOTS_MAX + 1
+        );
 
         // Zero scratch slots disables SM staging completely.
         let disabled = TierServicePrices::from_measured(1.0 / 53.0e9, 1.0 / 49.0e9, 25.0e-6, 3 * MIB, 0);
         assert_eq!(disabled.ce_min_experts(), 0);
+
+        // Dynamic `decode_stage_slots_for`:
+        // 1. Wide verify burst (M=4, top_k=10, E=256) -> 40 slots (no artificial 16-slot truncation!).
+        assert_eq!(decode_stage_slots_for(4, 10, 256, 2 * MIB, None, None), 40);
+        // 2. Narrow layer (E=12 < M*top_k=40) -> 12 slots.
+        assert_eq!(decode_stage_slots_for(4, 10, 12, 2 * MIB, None, None), 12);
+        // 3. `ce_min_experts == Some(1)` (CE DMA beats SM at 1 expert) -> 0 slots (zero wasted VRAM).
+        assert_eq!(decode_stage_slots_for(4, 8, 256, 9 * MIB, None, Some(1)), 0);
+        // 4. `ce_min_experts == Some(6)` -> bounded to `ce_min - 1 = 5` slots.
+        assert_eq!(decode_stage_slots_for(4, 8, 256, 3 * MIB, None, Some(6)), 5);
+        // 5. VRAM budget cap (e.g. 60 MiB / 9 MiB = 6 slots).
+        assert_eq!(
+            decode_stage_slots_for(4, 8, 256, 9 * MIB, Some(60 * MIB), None),
+            6
+        );
+        // 6. Zero experts -> 0 slots.
+        assert_eq!(decode_stage_slots_for(4, 8, 0, 2 * MIB, None, None), 0);
+    }
+
+    #[test]
+    fn from_lines_uses_measured_sm_rate_and_observed_rt_without_magic_clamps() {
+        use crate::expert_lines::{ExpertLines, GpuLines, HostLines, Moves, PassLine};
+
+        const MIB: u64 = 1024 * 1024;
+        let transfer = ReadLine::new(4.0e-6, 1.0 / 50.0e9).unwrap();
+        let link = PassLine::of(100.0e-6, 1.0e-6).unwrap(); // 100 us / 2 MiB
+        let resident = PassLine::of(10.0e-6, 0.5e-6).unwrap();
+        let lines = ExpertLines {
+            gpu: GpuLines {
+                link,
+                resident,
+                moves: Moves::NONE,
+                baseline_dma: None,
+                contended_link: None,
+            },
+            host: HostLines {
+                cpu: None,
+                memory: None,
+                joint_memory: None,
+                landing: None,
+                record_bytes: 2 * MIB,
+            },
+        };
+
+        // 1. With no separate SM-stage probe and no observed RT:
+        //    inv_b_sm comes from measured `lines.gpu.link.weights` (NOT `inv_b_ce / 0.91`),
+        //    and rt_s comes from measured `transfer.latency_seconds()` = 4 us (NOT clamped to 15 us!).
+        let p_link = TierServicePrices::from_lines(&transfer, None, None, &lines, None, 32);
+        assert!((p_link.inv_b_sm_stage_s_per_byte - 100.0e-6 / (2 * MIB) as f64).abs() < 1e-18);
+        assert!((p_link.t_ce_round_trip_s - 4.0e-6).abs() < 1e-12);
+
+        // 2. With explicit measured SM-stage rate and observed live CE round-trip (8 us):
+        let p_obs = TierServicePrices::from_lines(
+            &transfer,
+            Some(1.0 / 48.0e9),
+            Some(8.0e-6),
+            &lines,
+            None,
+            32,
+        );
+        assert!((p_obs.inv_b_sm_stage_s_per_byte - 1.0 / 48.0e9).abs() < 1e-18);
+        assert!((p_obs.t_ce_round_trip_s - 8.0e-6).abs() < 1e-12);
     }
 }

@@ -40,6 +40,7 @@ kernel void routed_land(
     SYSTEM int *site [[buffer(SEISMIC_BUFFER_SITE)]],
     SEISMIC_OUT_SITE_ROWS_PARAM(site_rows_cells),
     device atomic_int *counters [[buffer(SEISMIC_BUFFER_SCRATCH_COUNTERS)]],
+    device atomic_int *entries [[buffer(SEISMIC_BUFFER_SCRATCH_ENTRIES)]],
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
     threadgroup uchar *window [[threadgroup(0)]],
     uint group [[threadgroup_position_in_grid]],
@@ -55,12 +56,12 @@ kernel void routed_land(
         streaming::Lander land{{staging_gate, staging_up, staging_down}, {gate, up, down}, SEISMIC_DIM_GV > 0,
             seismic_words, window, tid, threads, simd, simdgroups, lane};
         streaming_land(land, landing, SEISMIC_LANDING_STRIDE_0,
-            file + (q % ulong(SEISMIC_DIM_FLIGHT)) * SEISMIC_FILE_STRIDE_0, SEISMIC_FILE_STRIDE_1, q, counters,
+            file + (q % ulong(SEISMIC_DIM_FLIGHT)) * SEISMIC_FILE_STRIDE_0, SEISMIC_FILE_STRIDE_1, q, counters, entries,
             uint(SEISMIC_DIM_L), groups, words, tid);
     }
     if (group == 0) {
         streaming_tier_wait(step, SEISMIC_STEP_STRIDE_0, file, SEISMIC_FILE_STRIDE_0, SEISMIC_FILE_STRIDE_1, sources,
-            SEISMIC_SOURCES_STRIDE_0, SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, tid, threads, seismic_words);
+            SEISMIC_SOURCES_STRIDE_0, SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, words, tid, threads, seismic_words);
         if (SEISMIC_DIM_SF > 0) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const uint choices = uint(SEISMIC_DIM_M) * uint(SEISMIC_DIM_K);

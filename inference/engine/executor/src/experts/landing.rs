@@ -82,11 +82,33 @@ pub(in crate::experts) fn host_source(placer: crate::planning::Placer, record: u
     }
 }
 
-/// The most source bytes one piece of a landing's conversion converts: the
-/// unit the host executor's workers share a record's conversion in, the
-/// size its conversion was measured at (`seismic::cpu::repack`'s
-/// `mma16_record_rate`), whatever size the record was read in.
-const CONVERSION_PIECE: usize = 128 << 10;
+/// Derive the per-piece source byte size for host-side expert conversion from
+/// the record's byte size and available worker threads, bounded to a single
+/// L2-resident working set (`<= 256 KiB`) and aligned to at least one quant
+/// tile (`row_bytes`).
+fn conversion_piece_bytes(record_bytes: usize, worker_threads: usize, row_bytes: usize) -> usize {
+    const L2_WORKING_SET: usize = 256 << 10;
+    let workers = worker_threads.max(1);
+    let per_worker = record_bytes.div_ceil(workers).min(L2_WORKING_SET);
+    per_worker.max(row_bytes.max(1))
+}
+
+#[cfg(test)]
+mod m16_conversion_piece_tests {
+    use super::*;
+
+    #[test]
+    fn conversion_piece_scales_with_record_bytes_and_workers() {
+        // 1 MiB record across 16 workers -> 64 KiB/piece (not hardcoded 128 KiB).
+        assert_eq!(conversion_piece_bytes(1 << 20, 16, 4096), 64 << 10);
+        // 1 MiB record across 4 workers -> 256 KiB/piece (L2-bounded).
+        assert_eq!(conversion_piece_bytes(1 << 20, 4, 4096), 256 << 10);
+        // 8 MiB record across 4 workers -> capped at 256 KiB L2 working set.
+        assert_eq!(conversion_piece_bytes(8 << 20, 4, 4096), 256 << 10);
+        // Never smaller than one quant tile row.
+        assert_eq!(conversion_piece_bytes(2048, 8, 4096), 4096);
+    }
+}
 
 /// A landing launch's landing list (streaming_words.seismic's: a decode
 /// layer's, `routed_land`; a scratch round's of a layer, `routed_round`),
@@ -379,7 +401,10 @@ impl LandedRecord {
             }
             Conversion::Rows { conversion, rows, k } => {
                 let row = conversion.source_bytes(conversion.tile(), k);
-                let tiles = std::num::NonZeroUsize::new((CONVERSION_PIECE / row).max(1))
+                let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+                let record_bytes = usize::try_from(stored).unwrap_or(usize::MAX);
+                let piece_bytes = conversion_piece_bytes(record_bytes, workers, row);
+                let tiles = std::num::NonZeroUsize::new((piece_bytes / row).max(1))
                     .expect("at least one tile a piece");
                 conversion.pieces(k, rows, tiles).expect("a tier tensor's rows convert").collect()
             }
@@ -541,8 +566,10 @@ pub(in crate::experts) struct LandingAccount {
     hinted: LandingTerms,
     pub waits: std::sync::atomic::AtomicU64,
     pub waited: std::sync::atomic::AtomicU64,
-    /// The landings the device converted (`routed_land`).
+    /// The landings the device converted (`routed_land` or GPU `routed_round`).
     pub device: std::sync::atomic::AtomicU64,
+    /// Resident bytes converted on the device by completed GPU prefill batches.
+    pub device_bytes: std::sync::atomic::AtomicU64,
 }
 
 impl LandingAccount {
@@ -572,11 +599,17 @@ impl LandingAccount {
                 ms(load(&terms.worked), landings),
             )
         };
+        let device = load(&self.device);
+        let device_bytes = load(&self.device_bytes);
+        let device_str = if device_bytes > 0 {
+            format!("on the device {device} ({:.1} MB)", device_bytes as f64 / 1e6)
+        } else {
+            format!("on the device {device}")
+        };
         format!(
-            "landings, each term a landing's mean: {}; {}; on the device {}; waits for a record {} ({:.1} ms in all)",
+            "landings, each term a landing's mean: {}; {}; {device_str}; waits for a record {} ({:.1} ms in all)",
             terms("demand", &self.demand),
             terms("hinted", &self.hinted),
-            load(&self.device),
             load(&self.waits),
             ms(load(&self.waited), 1),
         )
@@ -933,12 +966,11 @@ impl Answer {
             for &choice in &self.choices {
                 self.file.store(sequence, 0, constants::FILE_ENTRY(choice as u64) + constants::FILE_RECORD, source);
             }
-            let woke_decode = self.transport.publish_decode_file_ready(self.layer, sequence, &self.choices, source);
+            let _woke_decode = self.transport.publish_decode_file_ready(self.layer, sequence, &self.choices, source);
             let slot = self.pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1;
             if slot {
                 self.file.answer(sequence, 0, false);
-            }
-            if slot || woke_decode {
+                self.transport.notify_decode_file_ready();
                 self.steps.events().notify();
             }
             seismic_io::timeline::note(seismic_io::timeline::Kind::Noted("answer"), sequence as u64, (self.layer as i64, record.is_some() as i64, slot as i64));

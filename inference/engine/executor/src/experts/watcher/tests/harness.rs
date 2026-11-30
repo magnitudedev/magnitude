@@ -554,6 +554,7 @@ pub(super) fn lending_windowed_passes(
             .map(|pool| LentPool { record: bytes, offset: 0, conveyor: pool.bytes() })
             .collect(),
         scratch: Vec::new(),
+        seeded_from: None,
     };
     // Each tensor's experts as the device's pass reads them, by window slot:
     // the scratch slots the harness's tier copy plays into.
@@ -687,6 +688,7 @@ pub(super) fn lending_windowed_passes(
         // Its bound is its own reads' line, as a plan priced on no figures.
         line: None,
         transport,
+        prefill_converter: None,
         trip: Box::new(move |report: String| *tripped.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report)),
     }, Box::new(|| crate::experts::exchange::Bounds {
         // Synthetic 48-byte fixture reads complete in nanoseconds from page

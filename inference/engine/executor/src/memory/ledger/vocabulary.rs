@@ -143,6 +143,11 @@ impl Value {
     pub fn recompute(seconds: f64, uses: u64, bytes: NonZeroU64) -> Self {
         Self::per_byte(seconds * uses as f64, bytes)
     }
+
+    /// Seconds saved per byte held.
+    pub fn seconds_per_byte(self) -> f64 {
+        self.0
+    }
 }
 
 impl PartialEq for Value {

@@ -975,18 +975,18 @@ fn multi_slot_uma_pulse_never_oscillates_and_decays_after_sustained_calm() {
     }
     assert_eq!(resizes, 0, "zero 320 <-> 323 oscillations across 10 multi-slot pulse cycles");
 
-    // 3. Sustained calm (> 10 s hold + 30 s half-life) at supply = 790 MB:
-    //    peak_rise holds flat through 10 s, then decays smoothly so a one-time
-    //    spike never permanently pins memory.
-    read_supply(&mut t, Duration::from_secs(10), 790 * MB as i64);
+    // 3. Sustained calm (2 s derived hold + 6 s half-life for 400 ms pulse interval)
+    //    at supply = 790 MB: peak_rise holds flat through 2 s, then decays smoothly
+    //    so a one-time spike never permanently pins memory.
+    read_supply(&mut t, Duration::from_secs(2), 790 * MB as i64);
     assert_eq!(ledger.estimate().guarantee(), 0);
-    assert_eq!(ledger.estimate().peak_guarantee(), PULSE_3_SLOTS, "held flat through 10 s calm hold window");
+    assert_eq!(ledger.estimate().peak_guarantee(), PULSE_3_SLOTS, "held flat through 2 s derived calm hold window");
     assert_eq!(target_for(at_slots), 320);
-    read_supply(&mut t, Duration::from_secs(30), 790 * MB as i64);
+    read_supply(&mut t, Duration::from_secs(6), 790 * MB as i64);
     let half = ledger.estimate().peak_guarantee();
     assert!(
         (340 * MB..=360 * MB).contains(&half),
-        "after one 30 s half-life past hold window, 700 MB peak must decay to ~350 MB, got {half}"
+        "after one 6 s half-life past hold window, 700 MB peak must decay to ~350 MB, got {half}"
     );
     assert!(target_for(at_slots) > 320, "decayed peak frees room to regrow after sustained calm");
 
@@ -1002,18 +1002,18 @@ fn multi_slot_uma_pulse_never_oscillates_and_decays_after_sustained_calm() {
 }
 
 /// Regression test for Linux UMA (`sparky`) compaction floor vs `cold_reclaimable`:
-/// - On a unified GPU host store without a wired ceiling (`DeviceGrant::HostLimit`
-///   / `HostBudget`, e.g. Linux unified CUDA), `Reading::cache_reserve()` reserves
-///   `unified_gpu_bank_reserve(total)` (`clamp(total / 64, 512 MiB, 2 GiB)`)
-///   below `budget()` for elastic bank sizing (`import_room`, `hold_room`,
-///   `grow_room`) so bank growth never pushes below the Linux compaction floor
-///   into direct reclaim.
-/// - Unlike pinned host tiers (`BankTier::Host`), pageable unified GPU banks do
-///   NOT exclude `cold_reclaimable` from `budget()`: when `cold_reclaimable`
-///   provides real supply above the compaction floor (e.g. ~5.1 GB on DGX Spark),
-///   the bank retains those slots instead of silently dropping ~17 slots.
+/// - On an unwired unified GPU host store (`DeviceGrant::HostLimit` / `HostBudget`,
+///   e.g. Linux unified CUDA), `Reading::cache_reserve()` reserves
+///   `unified_gpu_bank_reserve` (`/proc/zoneinfo` `high + min_free_kbytes`) plus
+///   one `pool_block` unit cushion in `immediate_supply` (`free_beyond_target +
+///   clean_cache`) for elastic bank sizing (`import_room`, `hold_room`, `grow_room`)
+///   so `cuMemAlloc` never pushes into Linux synchronous `compact_zone` / direct
+///   reclaim stalls.
+/// - `cold_reclaimable` (swap/inactive pages) is excluded from elastic bank
+///   growth on unwired unified GPU host stores: when immediate `free_beyond_target`
+///   is below `cache_reserve + unit`, the bank must not grow into `cold_reclaimable`.
 #[test]
-fn linux_uma_bank_reserves_compaction_floor_without_excluding_cold_reclaimable() {
+fn linux_uma_bank_reserves_compaction_floor_and_excludes_cold_reclaimable() {
     use crate::memory::ledger::{CacheKind, CommittedKind, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, PoolClass, Sample};
     use std::num::NonZeroU64;
     use std::time::{Duration, Instant};
@@ -1049,15 +1049,21 @@ fn linux_uma_bank_reserves_compaction_floor_without_excluding_cold_reclaimable()
     let bank_bytes = charge(bank_at) - charge(FLOOR_SLOTS);
     let committed_bytes = 5_000 * MB;
     let shape = std::sync::Arc::new(LoadShape { stores: Vec::new() });
-    let expected_reserve = crate::memory::supply::unified_gpu_bank_reserve(TOTAL);
-    assert_eq!(expected_reserve, TOTAL / 64);
+    let probe_sample = sample(start, 0, 0);
+    let expected_reserve = crate::memory::supply::unified_gpu_bank_reserve(
+        probe_sample.reclaim_band,
+        probe_sample.page_bytes,
+        TOTAL,
+    );
+    let effective_floor = expected_reserve + POOL_BLOCK;
+    let below_floor = effective_floor.saturating_sub(POOL_BLOCK / 2);
 
-    // Start with exact free_beyond_target = committed + bank + 1.9 GB and
+    // Start with exact free_beyond_target = committed + bank + below_floor and
     // cold_reclaimable = 0 so `others` stays constant (guarantee == 0,
     // peak_rise == 0) across s0 -> s1.
     let s0 = Sample::scripted(
         scope.changes(),
-        sample(start, (committed_bytes + bank_bytes + 1_900 * MB) as i64, 0),
+        sample(start, (committed_bytes + bank_bytes + below_floor) as i64, 0),
     );
     let (ledgers, _) = DeviceLedgers::unified_in(&scope, shape)
         .read_granted(&s0, DeviceGrant::HostLimit { limit: TOTAL, dedicated: 0 });
@@ -1074,10 +1080,9 @@ fn linux_uma_bank_reserves_compaction_floor_without_excluding_cold_reclaimable()
         .expect("committed allocated");
     let bank_entry = ledger.cached(CacheKind::Bank, bank_bytes).expect("bank fits");
 
-    // 1. Total supply = 1.9 GB (< unified_gpu_bank_reserve = 130 GB / 64 =
-    //    2.031 GB on 130 GB RAM): `cache_reserve()` holds the compaction floor
-    //    so `derive` refuses to grow below 2 GiB headroom.
-    let s1 = Sample::scripted(scope.changes(), sample(start + Duration::from_secs(1), 1_900 * MB as i64, 0));
+    // 1. Immediate supply < `unified_gpu_bank_reserve + unit`: `derive` refuses
+    //    to grow below the compaction floor + unit cushion.
+    let s1 = Sample::scripted(scope.changes(), sample(start + Duration::from_secs(1), below_floor as i64, 0));
     ledgers.read_granted(&s1, DeviceGrant::HostLimit { limit: TOTAL, dedicated: 0 });
     assert_eq!(ledger.estimate().cache_reserve(), expected_reserve);
     let targets = [HoldingTarget {
@@ -1091,39 +1096,44 @@ fn linux_uma_bank_reserves_compaction_floor_without_excluding_cold_reclaimable()
     assert_eq!(
         derive(&ledgers, &targets)[0].1,
         bank_at,
-        "must not grow below unified GPU 2 GiB compaction floor"
+        "must not grow below unified GPU compaction floor + unit cushion"
     );
 
-    // 2. Once total supply rises above 2.031 GB + 1 slot (2.4 GB), growth
+    // 2. Once immediate supply rises above effective_floor + 1 slot, growth
     //    proceeds cleanly by 1 slot.
-    let s2 = Sample::scripted(scope.changes(), sample(start + Duration::from_secs(2), 2_400 * MB as i64, 0));
+    let s2 = Sample::scripted(
+        scope.changes(),
+        sample(
+            start + Duration::from_secs(2),
+            (effective_floor + SLOT_BYTES + POOL_BLOCK / 2) as i64,
+            0,
+        ),
+    );
     ledgers.read_granted(&s2, DeviceGrant::HostLimit { limit: TOTAL, dedicated: 0 });
     assert_eq!(
         derive(&ledgers, &targets)[0].1,
         bank_at + 1,
-        "must grow by 1 slot once supply exceeds unified GPU compaction floor + 1 slot"
+        "must grow by 1 slot once immediate supply exceeds compaction floor + unit + 1 slot"
     );
 
-    // 3. DGX Spark scenario: free_beyond_target = 1.35 GB + cold_reclaimable =
-    //    5.10 GB (total supply = 6.45 GB). Because unified CUDA banks are
-    //    pageable (not Wiring::Pinned), `budget()` includes `cold_reclaimable`
-    //    while `cache_reserve()` still preserves the 2.031 GB compaction floor,
-    //    leaving (6.45 - 2.031) GB = 4.419 GB -> +13 slots instead of 0!
+    // 3. DGX Spark compaction scenario: immediate free_beyond_target is below
+    //    effective_floor while cold_reclaimable = 5.10 GB. Elastic bank growth
+    //    must NOT consume cold_reclaimable (which triggers 2.6-10.5s Linux
+    //    compact_zone / direct-reclaim stalls on cuMemAlloc).
     let s3 = Sample::scripted(
         scope.changes(),
-        sample(start + Duration::from_secs(3), 1_350 * MB as i64, 5_100 * MB),
+        sample(start + Duration::from_secs(3), below_floor as i64, 5_100 * MB),
     );
     ledgers.read_granted(&s3, DeviceGrant::HostLimit { limit: TOTAL, dedicated: 0 });
     let est3 = ledger.estimate();
-    let expected_extra = (1_350 * MB + 5_100 * MB - expected_reserve) / SLOT_BYTES;
     assert_eq!(
         derive(&ledgers, &targets)[0].1,
-        bank_at + expected_extra,
-        "pageable unified GPU bank must include cold_reclaimable while keeping compaction floor"
+        bank_at,
+        "unwired unified GPU bank must exclude cold_reclaimable so cuMemAlloc never triggers Linux compaction"
     );
     assert_eq!(
         est3.pinned_import_room(),
-        bank_bytes + (1_350 * MB - (RECLAIM_BAND + POOL_BLOCK)),
+        (bank_bytes + below_floor).saturating_sub(RECLAIM_BAND + POOL_BLOCK),
         "pinned host bank path must still exclude cold_reclaimable"
     );
 

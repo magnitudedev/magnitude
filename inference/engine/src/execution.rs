@@ -14,7 +14,7 @@ use magnitude_artifacts::{ArtifactIdentity, Package, PackageIdentity};
 use magnitude_batching::Demand;
 use magnitude_executor::{
     AllocatedResources, AttestedPrograms, ComponentLoader, DEFAULT_KERNEL_CACHE_BYTES, DeviceReader, MachineReading,
-    ExecutionPlan, ExecutionPlanDraft, ExecutorDomain, KernelCache, MemoryBudget, ModelLoadPlan, Operation, RequestId, ReservedResources,
+    ExecutionPlan, ExecutionPlanDraft, ExecutorDomain, KernelCache, MemoryBudget, ModelLoadPlan, Operation, ReloadableComponents, RequestId, ReservedResources,
     LoadPools, ResidencyStore, ResidentTarget, ResourceAllocator, ResourceCapacity, ResourceDomainId,
     CatalogError, CatalogFailure, ResourcePlan, ResourcePlanner, StateResourcePlan, SEARCH_VERSION, StateBindings,
     TokenId, TracedWork, TunedEntry, TuningCacheKey, TuningContext, TuningEvent, TuningObserver,
@@ -868,6 +868,43 @@ fn reserve_drafter(
     )?))
 }
 
+/// Open `ResidencyStore` for `import_target` in its own stack frame so the
+/// two-phase streamed-bank branch does not inflate `import_target`'s stack.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn open_target_residency(
+    device: &Rc<seismic::Device>,
+    programs: &Rc<magnitude_executor::AttestedPrograms>,
+    initial_plan: ExecutionPlan,
+    resource_identity: magnitude_executor::ResourceDomainId,
+    ledgers: &DeviceLedgers,
+    weights: &mut Held,
+    pools: LoadPools,
+    split_bank_now: bool,
+) -> Result<ResidencyStore, LoadError> {
+    if split_bank_now {
+        ResidencyStore::for_target(
+            device.clone(),
+            programs.clone(),
+            initial_plan,
+            resource_identity,
+            ledgers,
+            weights,
+            pools,
+        )
+    } else {
+        ResidencyStore::for_target_without_bank(
+            device.clone(),
+            programs.clone(),
+            initial_plan,
+            resource_identity,
+            ledgers,
+            pools,
+        )
+    }
+    .map_err(|error| internal(error.to_string()))
+}
+
 /// The sealed load's resources allocated and every allocation after the
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
@@ -1047,23 +1084,23 @@ fn import_target(
     // beside `upload_window`, import non-banked target weights, release
     // `upload_window`, and THEN size and open the bank's slots past floor so
     // transient `target_upload_peak_bytes` never steals bank slots.
-    let ImportClaim { mut execution_plan, mut planned, initial_plan, floor_demand, mut weights } =
+    let ImportClaim { mut execution_plan, mut planned, initial_plan, floor_demand, defer_bank_floor, mut weights } =
         startup.claim_import(execution_plan, planned)?;
     startup.recorded.record(state_tables);
     // A linked host tier backs to its load-time slots from the bank's open
     // (`ExpertBank::back_host`): its claim is split from the target import's
     // as the store is made, allocated as each slot backs, never before it
     // exists.
-    let mut residency = ResidencyStore::for_target(
-        device.clone(),
-        programs.clone(),
+    let mut residency = open_target_residency(
+        &device,
+        &programs,
         initial_plan,
         resource_identity.clone(),
         &startup.ledgers,
         &mut weights,
         pools.clone(),
-    )
-    .map_err(|error| internal(error.to_string()))?;
+        !defer_bank_floor,
+    )?;
     residency.with_upload(upload_window);
     // The rows steps name of a streamed table are kept beside the kernels,
     // for the next load of the model.
@@ -1112,28 +1149,27 @@ fn import_target(
                 )?);
             }
         }
-        let imported = startup.claim_bank_growth(execution_plan.load(), floor_demand)?;
-        let (sized_plan, sized_planned, mut bank_growth) = imported.fit(execution_plan, planned)?;
+        let (sized_plan, sized_planned, mut bank_growth) =
+            startup.claim_bank_growth(execution_plan, planned, floor_demand)?;
         execution_plan = sized_plan;
         planned = sized_planned;
-        weights.allocate(&device, |charges| {
+        residency
+            .prepare_target_bank(&startup.ledgers, execution_plan.clone(), &mut bank_growth, defer_bank_floor)
+            .map_err(|error| import_refused(&error, &device, &startup.ledgers))?;
+        let bank_claim_for_open = if defer_bank_floor { &mut bank_growth } else { &mut weights };
+        bank_claim_for_open.allocate(&device, |charges| {
             residency
-                .open_target_bank(
-                    charges,
-                    &startup.ledgers,
-                    execution_plan.clone(),
-                    &mut bank_growth,
-                    package,
-                    &mut target,
-                )
+                .open_target_bank(charges, package, &mut target)
                 .map_err(|error| import_refused(&error, &device, &startup.ledgers))
         })?;
         startup.recorded.record(bank_growth);
     }
     programs.release_target_imports(
         execution_plan.load(),
-        head_enabled,
-        manifest.definition.vision.is_some(),
+        ReloadableComponents {
+            drafter: head_enabled,
+            vision: manifest.definition.vision.is_some(),
+        },
     );
     startup.recorded.record(weights);
     startup.recorded.record(host_tables);
@@ -1333,9 +1369,12 @@ fn assemble_domain(
         startup.ledgers.changes().change(|_| drop(reserve));
     }
     if head_enabled {
-        domain
-            .bind_head()
-            .map_err(|error| domain_refused(error, &startup.ledgers))?;
+        retry_on_startup_capacity(
+            &mut domain,
+            |domain| domain.bind_head(),
+            |domain, cap| relieve_startup_capacity(domain, cap),
+        )
+        .map_err(|error| domain_refused(error, &startup.ledgers))?;
         device.release_formation_cache();
         let trimmed = seismic::return_freed_pages();
         if trimmed > 0 {
@@ -1765,12 +1804,103 @@ pub(crate) fn load_measures(pricing: &LoadPricing) -> Result<magnitude_executor:
         return Err(format!("a load priced before its executor's costs were stored, which it plans on: {reason}"));
     }
     let experts = pricing.bank.as_ref().zip(pricing.bank_plan()).map(|(bank, plan)| expert_measures(pricing, bank, plan, root, &costs, costs_outstanding));
+    let host_memory = magnitude_executor::assessment::MemoryCosts::stored(
+        pricing.device.topology(),
+        pricing.device.info(),
+        magnitude_executor::assessment::MemoryCosts::readers(pricing.device.topology()),
+        &records,
+    )
+    .ok();
+    calibrate_global_io_plane(&costs, host_memory.as_ref(), experts.as_ref());
     let own = match costs {
         Priced::Measured(costs) => magnitude_executor::LoadCosts::of(&pricing.definition, &pricing.resident, &pricing.planned, &costs).map_err(|error| error.to_string()),
         Priced::Unavailable(reason) => Err(reason),
         Priced::Pending(_) => unreachable!("pending costs returned above"),
     };
     Ok(magnitude_executor::LoadMeasures { costs: own, experts })
+}
+
+/// Push measured hardware probe rates (`StorageCosts`, `TierCopyCosts`,
+/// `MemoryCosts`, `ExecutorCosts`) into the process-wide
+/// [`seismic_io::global_plane`] so bus saturation, HoL bounds, and lock-free
+/// quotes reflect the actual machine rather than bootstrap defaults.
+fn calibrate_global_io_plane(
+    costs: &magnitude_executor::assessment::Priced<magnitude_executor::assessment::ExecutorCosts>,
+    host_memory: Option<&magnitude_executor::assessment::MemoryCosts>,
+    experts: Option<&magnitude_executor::ExpertMeasures>,
+) {
+    let plane = seismic_io::global_plane();
+
+    if let Some(exec_costs) = costs.measured() {
+        let unified_bps = exec_costs.first.activation.bytes_per_second.value;
+        if unified_bps.is_finite() && unified_bps > 0.0 {
+            let unc = plane
+                .bus_spec(seismic_io::BUS_UNIFIED_FABRIC)
+                .map_or(0.05, |s| s.uncertainty_rel);
+            let _ = plane.update_bus_spec(seismic_io::BUS_UNIFIED_FABRIC, unified_bps, unc);
+        }
+    }
+
+    if let Some(mem) = host_memory {
+        if mem.byte_seconds.is_finite() && mem.byte_seconds > 0.0 {
+            let ddr_bps = 1.0 / mem.byte_seconds;
+            if ddr_bps.is_finite() && ddr_bps > 0.0 {
+                let unc = plane
+                    .bus_spec(seismic_io::BUS_HOST_DDR)
+                    .map_or(0.05, |s| s.uncertainty_rel);
+                let _ = plane.update_bus_spec(seismic_io::BUS_HOST_DDR, ddr_bps, unc);
+            }
+        }
+    }
+
+    if let Some(experts) = experts {
+        if let Some(read) = experts.read.measured() {
+            if let Some(mut curve) = plane.link_curve(seismic_io::LINK_STORAGE_NVME) {
+                let lat = read.latency_seconds();
+                if lat.is_finite() && lat >= 0.0 {
+                    curve.latency_s = lat;
+                }
+                let spb = read.seconds_per_byte();
+                if spb.is_finite() && spb > 0.0 {
+                    let peak_bps = 1.0 / spb;
+                    if peak_bps.is_finite() && peak_bps > 0.0 {
+                        curve.peak_bps = peak_bps;
+                    }
+                }
+                let _ = plane.update_link_curve(seismic_io::LINK_STORAGE_NVME, curve);
+            }
+        }
+
+        if let Some(Some(tc)) = experts.tier_copy.measured() {
+            let mut pcie_peak_bps = 0.0_f64;
+            for (link, line) in [
+                (seismic_io::LINK_COPY_H2D, tc.transfer),
+                (seismic_io::LINK_COPY_D2H, tc.back),
+            ] {
+                if let Some(mut curve) = plane.link_curve(link) {
+                    let lat = line.latency_seconds();
+                    if lat.is_finite() && lat >= 0.0 {
+                        curve.latency_s = lat;
+                    }
+                    let spb = line.seconds_per_byte();
+                    if spb.is_finite() && spb > 0.0 {
+                        let peak_bps = 1.0 / spb;
+                        if peak_bps.is_finite() && peak_bps > 0.0 {
+                            curve.peak_bps = peak_bps;
+                            pcie_peak_bps = pcie_peak_bps.max(peak_bps);
+                        }
+                    }
+                    let _ = plane.update_link_curve(link, curve);
+                }
+            }
+            if pcie_peak_bps.is_finite() && pcie_peak_bps > 0.0 {
+                let unc = plane
+                    .bus_spec(seismic_io::BUS_PCIE_ROOT)
+                    .map_or(0.05, |s| s.uncertainty_rel);
+                let _ = plane.update_bus_spec(seismic_io::BUS_PCIE_ROOT, pcie_peak_bps, unc);
+            }
+        }
+    }
 }
 
 /// What a streamed load's experts are priced on now, by `pricing` of
@@ -2145,6 +2275,7 @@ struct ImportClaim {
     planned: ExecutionPlanDraft,
     initial_plan: ExecutionPlan,
     floor_demand: Option<ClaimDemand>,
+    defer_bank_floor: bool,
     weights: Held,
 }
 
@@ -2222,17 +2353,46 @@ impl Startup {
     /// load's.
     #[inline(never)]
     fn claim_import(&mut self, execution_plan: ExecutionPlan, planned: ExecutionPlanDraft) -> Result<ImportClaim, LoadError> {
-        let streamed_bank_floor = execution_plan.load().expert_bank().filter(|bank| !bank.resident).map(|bank| bank.floor());
-        if let Some(floor) = streamed_bank_floor {
+        let streamed_bank_floor = execution_plan
+            .load()
+            .expert_bank()
+            .filter(|bank| !bank.resident)
+            .map(|bank| (bank.floor(), bank.tiered()));
+        if let Some((floor, tiered)) = streamed_bank_floor {
             let initial_plan = execution_plan.clone().with_load_slots(floor, 0).map_err(|error| internal(error.to_string()))?;
-            let floor_demand = initial_plan.load().target_weight_demand().map_err(internal)?;
+            // On discrete GPUs (`Placer::Tier`), claim strictly the non-banked
+            // target weights beside the transient `upload_window` so VRAM
+            // upload staging and bank floor/tail-stage never overlap. On
+            // unified memory (`Placer::Bank`), `bank.floor()` covers the bulk
+            // of RAM and must be reserved upfront before post-import
+            // `settled_read()`, with elastic slots above floor claimed after
+            // `release_upload()`.
+            let floor_demand = if tiered {
+                initial_plan.load().target_weight_demand_without_bank().map_err(internal)?
+            } else {
+                initial_plan.load().target_weight_demand().map_err(internal)?
+            };
             let weights = self.claim("target import", floor_demand)?;
-            Ok(ImportClaim { execution_plan, planned, initial_plan, floor_demand: Some(floor_demand), weights })
+            Ok(ImportClaim {
+                execution_plan,
+                planned,
+                initial_plan,
+                floor_demand: Some(floor_demand),
+                defer_bank_floor: tiered,
+                weights,
+            })
         } else {
             let imported = self.claim_target_import(execution_plan.load())?;
             let (execution_plan, planned, weights) = imported.fit(execution_plan, planned)?;
             let initial_plan = execution_plan.clone();
-            Ok(ImportClaim { execution_plan, planned, initial_plan, floor_demand: None, weights })
+            Ok(ImportClaim {
+                execution_plan,
+                planned,
+                initial_plan,
+                floor_demand: None,
+                defer_bank_floor: false,
+                weights,
+            })
         }
     }
 
@@ -2305,54 +2465,112 @@ impl Startup {
         }
     }
 
-    /// Claim the streamed expert bank's slots past its floor (and host tier
-    /// slots past 0) AFTER `upload_window` has been released, `self.reading`
-    /// has been refreshed via `settled_read`, and any `head_upload_reserve` and
-    /// `floor_demand` are already held on `self.ledgers`.
-    fn claim_bank_growth(&mut self, load: &ModelLoadPlan, floor_demand: ClaimDemand) -> Result<Imported, LoadError> {
+    /// Claim the streamed expert bank (floor, tail decode-stage scratch, and
+    /// elastic VRAM / host-tier slots) AFTER `upload_window` has been released,
+    /// `self.reading` has been refreshed via `settled_read`, and any
+    /// `head_upload_reserve` and non-bank `floor_demand` are already held on
+    /// `self.ledgers`. If full tail decode-stage scratch exceeds remaining VRAM
+    /// beside the bank floor, fits the largest per-group `decode_stage_cap` in
+    /// `[0, max_stage)` that fits cleanly.
+    #[inline(never)]
+    fn claim_bank_growth(
+        &mut self,
+        mut execution_plan: ExecutionPlan,
+        mut planned: ExecutionPlanDraft,
+        floor_demand: ClaimDemand,
+    ) -> Result<(ExecutionPlan, ExecutionPlanDraft, Held), LoadError> {
         const PURPOSE: &str = "target import";
-        let bank = load
-            .expert_bank()
-            .expect("invariant violated: claim_bank_growth requires an expert bank");
-        let delta = |slots: u64, host_slots: u64| -> Result<ClaimDemand, LoadError> {
-            let full = load
-                .clone()
-                .with_load_slots(slots, host_slots)
-                .map_err(|error| internal(error.to_string()))?
-                .target_weight_demand()
-                .map_err(internal)?;
-            full.checked_minus(floor_demand)
-                .ok_or_else(|| internal("bank growth demand underflows floor demand"))
+        let try_admit = |this: &Self, load: &ModelLoadPlan| -> Result<Result<Imported, _>, LoadError> {
+            let bank = load
+                .expert_bank()
+                .expect("invariant violated: claim_bank_growth requires an expert bank");
+            let delta = |slots: u64, host_slots: u64| -> Result<ClaimDemand, LoadError> {
+                let full = load
+                    .clone()
+                    .with_load_slots(slots, host_slots)
+                    .map_err(|error| internal(error.to_string()))?
+                    .target_weight_demand()
+                    .map_err(internal)?;
+                full.checked_minus(floor_demand)
+                    .ok_or_else(|| internal("bank growth demand underflows floor demand"))
+            };
+            let device = this.reader.device();
+            let at_load = this.reading.room_after(&this.ledgers);
+            // Non-bank weights are already claimed on `self.ledgers`; `admit_most_pair`
+            // validates the exact `delta(slots, host_slots)` including the bank's
+            // floor, tail decode-stage scratch, and elastic slots.
+            let shared_stage = ClaimDemand {
+                device: bank.shared_decode_stage_bytes().map_err(internal)?,
+                ..ClaimDemand::default()
+            };
+            let most = magnitude_executor::import_slots(&at_load, &this.ledgers, device, bank, shared_stage);
+            let most_host = magnitude_executor::import_host_slots(&at_load, &this.ledgers, device, bank, ClaimDemand::default());
+            let (floor, planned_slots, planned_host) = (bank.floor(), bank.slots, bank.host_slots);
+            let admitted = this.ledgers.changes().change(|keeping| {
+                this.ledgers.admit_most_pair(
+                    &keeping.claims(),
+                    &this.reading,
+                    device,
+                    CommittedKind::Load,
+                    (floor, most),
+                    (0, most_host),
+                    delta,
+                )
+            })?;
+            Ok(match admitted {
+                Ok((slots, host_slots, held)) if slots == planned_slots && host_slots == planned_host => Ok(Imported::Planned(held)),
+                Ok((slots, host_slots, held)) => {
+                    tracing::info!(
+                        "the target import holds {slots} of the expert bank's {planned_slots} planned slots \
+                         and {host_slots} of {planned_host} planned host slots: \
+                         its derived target now, beside the allocations claimed before it and the speed guarantee",
+                    );
+                    Ok(Imported::Fitted(slots, host_slots, held))
+                }
+                Err(short) => Err(short),
+            })
         };
-        let device = self.reader.device();
-        let at_load = self.reading.room_after(&self.ledgers);
-        // `floor_demand` is already claimed on `self.ledgers`, so `beside` is 0.
-        let most = magnitude_executor::import_slots(&at_load, &self.ledgers, device, bank, ClaimDemand::default());
-        let most_host = magnitude_executor::import_host_slots(&at_load, &self.ledgers, device, bank, ClaimDemand::default());
-        let (floor, planned, planned_host) = (bank.floor(), bank.slots, bank.host_slots);
-        let admitted = self.ledgers.changes().change(|keeping| {
-            self.ledgers.admit_most_pair(
-                &keeping.claims(),
-                &self.reading,
-                device,
-                CommittedKind::Load,
-                (floor, most),
-                (0, most_host),
-                delta,
-            )
-        })?;
-        match admitted {
-            Ok((slots, host_slots, held)) if slots == planned && host_slots == planned_host => Ok(Imported::Planned(held)),
-            Ok((slots, host_slots, held)) => {
-                tracing::info!(
-                    "the target import holds {slots} of the expert bank's {planned} planned slots \
-                     and {host_slots} of {planned_host} planned host slots: \
-                     its derived target now, beside the allocations claimed before it and the speed guarantee",
-                );
-                Ok(Imported::Fitted(slots, host_slots, held))
+        let first = try_admit(self, execution_plan.load())?;
+        let imported = match first {
+            Ok(imported) => imported,
+            Err(initial_short) => {
+                let max_stage = execution_plan
+                    .load()
+                    .expert_bank()
+                    .map(|bank| (0..bank.groups().len()).map(|g| bank.decode_stage_slots(g)).max().unwrap_or(0))
+                    .unwrap_or(0);
+                let mut fitted = None;
+                let mut last_short = initial_short;
+                for cap in (0..max_stage).rev() {
+                    let capped_load = execution_plan
+                        .load()
+                        .clone()
+                        .with_decode_stage_cap(cap)
+                        .map_err(|error| internal(error.to_string()))?;
+                    match try_admit(self, &capped_load)? {
+                        Ok(imported) => {
+                            tracing::info!(
+                                "fitted decode_stage_slots cap to {cap} per group (of {max_stage}) to fit available VRAM",
+                            );
+                            execution_plan = execution_plan
+                                .with_decode_stage_cap(cap)
+                                .map_err(|error| internal(error.to_string()))?;
+                            planned = planned
+                                .with_decode_stage_cap(cap)
+                                .map_err(|error| internal(error.to_string()))?;
+                            fitted = Some(imported);
+                            break;
+                        }
+                        Err(short) => last_short = short,
+                    }
+                }
+                match fitted {
+                    Some(imported) => imported,
+                    None => return Err(refused(PURPOSE, last_short)),
+                }
             }
-            Err(short) => Err(refused(PURPOSE, short)),
-        }
+        };
+        imported.fit(execution_plan, planned)
     }
 }
 
@@ -2428,6 +2646,64 @@ fn refused(purpose: &str, short: Short) -> LoadError {
 /// its boundary feature and makes a chain (`ChainEntry`), so that path too
 /// runs before readiness. The request's state advances are aborted, so no
 /// state survives it.
+/// Synchronously relieve cache memory (e.g. elastic expert bank slots) when
+/// startup (`bind_head` or `warm_up`) hits a `DomainError::Capacity` shortage
+/// before the serving scheduler's `MemoryHost::relieve` loop exists. Returns
+/// `true` whenever physical cache bytes were reclaimed so the caller can retry.
+fn relieve_startup_capacity(
+    domain: &ExecutorDomain,
+    capacity: &magnitude_executor::CapacityError,
+) -> bool {
+    use magnitude_executor::memory::ledger::Relief;
+    let lacks = capacity.lacks();
+    if lacks == 0 {
+        return false;
+    }
+    let mut exhausted = std::collections::BTreeSet::new();
+    while let Some(plan) = domain.plan_relief_excluding(
+        capacity.resource,
+        lacks,
+        Relief::CacheOnly,
+        &exhausted,
+    ) {
+        let owed = domain.execute_relief(plan);
+        let newly_exhausted = owed
+            .exhausted
+            .iter()
+            .fold(false, |any, &id| exhausted.insert(id) || any);
+        if owed.reclaimed > 0 {
+            return true;
+        }
+        if !newly_exhausted && owed.yielded == 0 {
+            return false;
+        }
+    }
+    false
+}
+
+/// Run a fallible startup allocation/binding step (`bind_head` or `warm_up`),
+/// retrying whenever `DomainError::Capacity` is returned and `relieve`
+/// reclaims physical cache bytes.
+fn retry_on_startup_capacity<S, T, F, R>(
+    state: &mut S,
+    mut op: F,
+    mut relieve: R,
+) -> Result<T, magnitude_executor::DomainError>
+where
+    F: FnMut(&mut S) -> Result<T, magnitude_executor::DomainError>,
+    R: FnMut(&mut S, &magnitude_executor::CapacityError) -> bool,
+{
+    loop {
+        match op(state) {
+            Ok(value) => return Ok(value),
+            Err(magnitude_executor::DomainError::Capacity(ref cap)) if relieve(state, cap) => {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// The bindings travel with the forward and return with it.
 fn warm_up(
     domain: &mut ExecutorDomain,
@@ -2448,10 +2724,20 @@ fn warm_up(
     .map_err(|error| failed(error.to_string()))?;
     domain.install_input(request, input).map_err(failed)?;
     // Its one row: no chain is under way before the load's first step.
-    let unchained = domain.unchained(&mut bindings).ok_or_else(|| failed("a chain is under way before the load's first step".into()))?;
-    domain
-        .open_state(unchained, request, None, 1)
-        .map_err(|error| failed(format!("open_state: {error}")))?;
+    loop {
+        let unchained = domain
+            .unchained(&mut bindings)
+            .ok_or_else(|| failed("a chain is under way before the load's first step".into()))?;
+        match domain.open_state(unchained, request, None, 1) {
+            Ok(_) => break,
+            Err(magnitude_executor::DomainError::Capacity(ref cap))
+                if relieve_startup_capacity(domain, cap) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(failed(format!("open_state: {error}"))),
+        }
+    }
     // Its token is host-known, as an admitted prompt's are: its table rows
     // are prefetched before its step is queued, so it waits on none.
     for prefetched in domain
@@ -2503,16 +2789,31 @@ fn warm_up(
         front: Vec::new(),
         chain: closes.then_some(magnitude_executor::ChainEntry { position: 0 }),
     }];
-    let resources = domain
-        .reserve(&mut bindings, &operations)
-        .map_err(|error| failed(format!("reserve: {error}")))?
-        .into_resources();
-    let ReservedResources::Target(reservation) = resources else {
-        return Err(failed("reserved a non-target lane".into()));
+    let flight = loop {
+        let resources = match domain.reserve(&mut bindings, &operations) {
+            Ok(reserved) => reserved.into_resources(),
+            Err(magnitude_executor::DomainError::Capacity(ref cap))
+                if relieve_startup_capacity(domain, cap) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(failed(format!("reserve: {error}"))),
+        };
+        let ReservedResources::Target(reservation) = resources else {
+            return Err(failed("reserved a non-target lane".into()));
+        };
+        match domain.submit_target(bindings, &operations, reservation) {
+            Ok(flight) => break flight,
+            Err(magnitude_executor::SubmitFailure::Refused(
+                magnitude_executor::DomainError::Capacity(ref cap),
+                recovered,
+            )) if relieve_startup_capacity(domain, cap) => {
+                bindings = recovered;
+                continue;
+            }
+            Err(failure) => return Err(failed(format!("submit_target: {}", failure.error()))),
+        }
     };
-    let flight = domain
-        .submit_target(bindings, &operations, reservation)
-        .map_err(|failure| failed(format!("submit_target: {}", failure.error())))?;
     let (pending, bindings) = domain
         .finish_target(flight)
         .map_err(|error| failed(format!("finish_target: {error}")))?;
@@ -3005,6 +3306,70 @@ mod tests {
             key_whole,
             prepared_key(&base.clone().with_plan_form(PlanForm::Whole)).unwrap()
         );
+    }
+
+    /// On a tight-VRAM load (e.g. `stage_slots == 0` where startup leaves the
+    /// executor domain short by ~192 KiB during `bind_head`), reclaiming an
+    /// elastic cache slot lets `bind_head` succeed on retry; when no cache
+    /// bytes can be reclaimed (or on a non-capacity error), failure surfaces
+    /// immediately without looping.
+    #[test]
+    fn startup_bind_head_retries_after_reclaiming_tight_vram_capacity() {
+        use magnitude_executor::{CapacityError, DomainError, ResourceKind};
+
+        let tight_shortfall =
+            CapacityError::new(ResourceKind::DeviceMemory, 1_073_741_824, 1_073_545_216);
+        assert_eq!(tight_shortfall.lacks(), 196_608);
+
+        let mut attempts = 0usize;
+        let mut reliefs = 0usize;
+        let mut reclaimed_bytes = 0u64;
+        let res = retry_on_startup_capacity(
+            &mut reclaimed_bytes,
+            |reclaimed| {
+                attempts += 1;
+                if *reclaimed < tight_shortfall.lacks() {
+                    Err(DomainError::Capacity(tight_shortfall.clone()))
+                } else {
+                    Ok("bound")
+                }
+            },
+            |reclaimed, cap| {
+                reliefs += 1;
+                assert_eq!(cap.resource, ResourceKind::DeviceMemory);
+                *reclaimed += 8 * 1024 * 1024;
+                true
+            },
+        );
+        assert_eq!(res.unwrap(), "bound");
+        assert_eq!((attempts, reliefs), (2, 1));
+
+        let mut exhausted_attempts = 0usize;
+        let mut state = ();
+        let err = retry_on_startup_capacity(
+            &mut state,
+            |_| -> Result<(), DomainError> {
+                exhausted_attempts += 1;
+                Err(DomainError::Capacity(tight_shortfall.clone()))
+            },
+            |_, _| false,
+        )
+        .unwrap_err();
+        assert_eq!(exhausted_attempts, 1);
+        assert!(matches!(err, DomainError::Capacity(c) if c == tight_shortfall));
+
+        let mut relief_called = false;
+        let non_cap = retry_on_startup_capacity(
+            &mut state,
+            |_| -> Result<(), DomainError> { Err(DomainError::Input("bad head".into())) },
+            |_, _| {
+                relief_called = true;
+                true
+            },
+        )
+        .unwrap_err();
+        assert!(!relief_called);
+        assert!(matches!(non_cap, DomainError::Input(msg) if msg == "bad head"));
     }
 
     fn make_whole_resident_bank_load() -> (Rc<Devices>, seismic::Device, ModelLoadPlan) {

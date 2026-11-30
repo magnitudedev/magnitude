@@ -7,20 +7,33 @@ use crate::memory::supply::{Ceiling, HostGrant, Observed, Reading};
 
 use super::changes::Sampled;
 use super::state::{FoldedReading, State};
-use super::vocabulary::CacheKind;
+use super::vocabulary::{CacheKind, Value};
 
-/// Sustained calm window (`rise == 0`, zero active shrink) during which
-/// `peak_rise` and `peak_wired_rise` hold flat so recurring OS UMA pulses
-/// (every ~1-5 s) never trigger shrink/regrow oscillation.
-const PEAK_HOLD: Duration = Duration::from_secs(10);
+/// Derive `(peak_hold, peak_half_life)` directly from the store's measured
+/// competing-process pulse interval (`others_interval`) and OS counter lag
+/// (`lag`): holds flat across 2 full pulse intervals so recurring OS UMA
+/// pulses never oscillate, then decays smoothly with a 3× hold half-life.
+fn peak_decay_window(others_interval: Option<Duration>, lag: seismic::Lag) -> (Duration, Duration) {
+    let base = others_interval
+        .unwrap_or_else(|| lag.release.max(lag.growth))
+        .max(Duration::from_secs(1));
+    let hold = base.saturating_mul(2);
+    let half_life = hold.saturating_mul(3);
+    (hold, half_life)
+}
 
-/// Exponential half-life applied to `peak_rise` / `peak_wired_rise` once
-/// sustained calm exceeds [`PEAK_HOLD`], so a one-time transient spike decays
-/// smoothly instead of permanently pinning memory.
-const PEAK_HALF_LIFE: Duration = Duration::from_secs(30);
+#[cfg(test)]
+mod m5_estimate_derivation_tests {
+    use super::*;
 
-/// Sub-page floor below which a decayed peak envelope snaps to zero.
-const PEAK_DECAY_FLOOR: u64 = 4096;
+    #[test]
+    fn peak_decay_window_derives_from_others_interval() {
+        let lag = seismic::Lag { release: Duration::from_secs(1), growth: Duration::from_secs(1) };
+        let (hold, half_life) = peak_decay_window(Some(Duration::from_secs(4)), lag);
+        assert_eq!(hold, Duration::from_secs(8));
+        assert_eq!(half_life, Duration::from_secs(24));
+    }
+}
 
 /// Update a time-decayed high-water pulse envelope (`peak_rise` or
 /// `peak_wired_rise`):
@@ -30,8 +43,19 @@ const PEAK_DECAY_FLOOR: u64 = 4096;
 /// - While actively shrinking (`active_shrink`), holds the envelope and
 ///   refreshes the calm timer so a shrink never decays the pulse it answers.
 /// - Over sustained calm readings (`current == 0`, `!active_shrink`), holds
-///   flat for [`PEAK_HOLD`] and then decays smoothly with [`PEAK_HALF_LIFE`].
-fn update_peak(prev: Option<(u64, Instant, Instant)>, current: u64, now: Instant, settled: bool, active_shrink: bool) -> (u64, Instant) {
+///   flat for `peak_hold` and then decays smoothly with `peak_half_life` down
+///   to `decay_floor` (one hardware page / sub-granule floor).
+#[allow(clippy::too_many_arguments)]
+fn update_peak(
+    prev: Option<(u64, Instant, Instant)>,
+    current: u64,
+    now: Instant,
+    settled: bool,
+    active_shrink: bool,
+    peak_hold: Duration,
+    peak_half_life: Duration,
+    decay_floor: u64,
+) -> (u64, Instant) {
     let Some((prev_peak, prev_peak_at, prev_at)) = prev.filter(|_| !settled) else {
         return (current, now);
     };
@@ -45,17 +69,17 @@ fn update_peak(prev: Option<(u64, Instant, Instant)>, current: u64, now: Instant
         return (0, now);
     }
     let calm = now.saturating_duration_since(prev_peak_at);
-    if calm <= PEAK_HOLD {
+    if calm <= peak_hold {
         return (prev_peak, prev_peak_at);
     }
-    let hold_end = prev_peak_at + PEAK_HOLD;
+    let hold_end = prev_peak_at + peak_hold;
     let dt = now.saturating_duration_since(prev_at.max(hold_end));
-    if dt.is_zero() {
+    if dt.is_zero() || peak_half_life.is_zero() {
         return (prev_peak, prev_peak_at);
     }
-    let factor = 0.5_f64.powf(dt.as_secs_f64() / PEAK_HALF_LIFE.as_secs_f64());
+    let factor = 0.5_f64.powf(dt.as_secs_f64() / peak_half_life.as_secs_f64());
     let decayed = (prev_peak as f64 * factor).floor() as u64;
-    let next = if decayed < PEAK_DECAY_FLOOR { 0 } else { decayed };
+    let next = if decayed < decay_floor { 0 } else { decayed };
     (next, prev_peak_at)
 }
 
@@ -175,6 +199,8 @@ pub struct Estimate {
     /// the bank's slots grow into, each pool holding its own class
     /// (`PoolClass`).
     bank_spare: u64,
+    /// Highest live per-byte [`Value`] of held `CacheKind::Bank` entries.
+    bank_value: Value,
     /// Whether `CacheKind::GraphSlots` yields to `CacheKind::Bank` growth
     /// under the ledger's per-byte value comparison (`Value`).
     graph_slots_yield_to_bank: bool,
@@ -452,6 +478,24 @@ impl Estimate {
             (Some(_), Some(grant)) => self
                 .pinned_supply_budget()
                 .min(grant.saturating_sub(self.read.unit)),
+            // Unwired unified GPU host stores (e.g. Linux UMA `cuMemAlloc`
+            // with `cache_reserve` = `/proc/zoneinfo` compaction floor):
+            // high-order GPU/DMA allocations cannot safely consume swap-backed
+            // `cold_reclaimable` without triggering multi-second synchronous
+            // `compact_zone` + direct reclaim stalls. Bound elastic bank
+            // budget by `immediate_supply` (`free_beyond_target + clean_cache`)
+            // minus `cache_reserve` and one `unit` cushion so the next slot
+            // claim never straddles the compaction watermark.
+            (None, Some(_)) if self.read.cache_reserve > 0 => {
+                let budget = self.budget().saturating_sub(self.read.cache_reserve);
+                let immediate_budget = u64::try_from(
+                    (i128::from(self.read.in_use()) + i128::from(self.read.immediate_supply)).max(0),
+                )
+                .expect("a store's bytes fit u64")
+                .saturating_sub(self.read.cache_reserve)
+                .saturating_sub(self.read.unit);
+                budget.min(immediate_budget)
+            }
             _ => self.budget().saturating_sub(self.read.cache_reserve),
         }
     }
@@ -563,6 +607,12 @@ impl Estimate {
         }
     }
 
+    /// Highest live per-byte [`Value`] of held `CacheKind::Bank` entries
+    /// (seconds saved per byte held), or [`Value::NONE`] when unvalued.
+    pub fn bank_value(&self) -> Value {
+        self.bank_value
+    }
+
     /// Whether `CacheKind::GraphSlots` yields to `CacheKind::Bank` growth
     /// under the ledger's per-byte value comparison (`Value`).
     pub fn graph_slots_yield_to_bank(&self) -> bool {
@@ -633,6 +683,7 @@ impl State {
             shed: self.releasing - self.taken,
             cache_of: self.cache_of,
             bank_spare: self.spare_of(super::vocabulary::PoolClass::Records),
+            bank_value: self.bank_value(),
             graph_slots_yield_to_bank: self.graph_slots_yield_to_bank(),
             prefix_yields_to_bank: self.prefix_yields_to_bank(),
             pending: self.journal.pending(),
@@ -846,10 +897,21 @@ impl State {
                     }
                 };
                 wired_rise = rise;
-                let reserve = ceiling.execution_reserve();
+                let live_driver_delta = left
+                    .map(|l| ceiling.limit.saturating_sub(l).saturating_sub(visible_allocated))
+                    .unwrap_or(0);
+                let reserve = ceiling.execution_reserve().max(live_driver_delta);
                 let wired_grant = ceiling.limit.saturating_sub(others_wired).saturating_sub(reserve);
                 let grant = match left {
-                    Some(left) => wired_grant.min(visible_allocated.saturating_add(left).min(ceiling.limit).saturating_sub(reserve)),
+                    Some(left) => {
+                        let extra_reserve = reserve.saturating_sub(live_driver_delta);
+                        wired_grant.min(
+                            visible_allocated
+                                .saturating_add(left)
+                                .min(ceiling.limit)
+                                .saturating_sub(extra_reserve),
+                        )
+                    }
                     None => wired_grant,
                 };
                 Some(grant)
@@ -870,12 +932,17 @@ impl State {
         let (cap, grows) = (self.boundary.cap(), !paged || self.boundary.admits_growth());
         let active_shrink = self.releasing > 0;
         let now = at.at();
+        let (peak_hold, peak_half_life) = peak_decay_window(self.others_interval, lag);
+        let decay_floor = reading.paging().map_or(4096, |p| p.page_bytes.max(1));
         let (peak_rise, peak_rise_at) = update_peak(
             prev_read.map(|before| (before.peak_rise, before.peak_rise_at, before.at.at())),
             rise,
             now,
             settled,
             active_shrink,
+            peak_hold,
+            peak_half_life,
+            decay_floor,
         );
         let (peak_wired_rise, peak_wired_rise_at) = update_peak(
             prev_read.map(|before| (before.peak_wired_rise, before.peak_wired_rise_at, before.at.at())),
@@ -883,6 +950,9 @@ impl State {
             now,
             settled,
             active_shrink,
+            peak_hold,
+            peak_half_life,
+            decay_floor,
         );
         let read = Read {
             at,

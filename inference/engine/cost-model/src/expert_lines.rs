@@ -695,10 +695,12 @@ impl ExpertLines {
             return None;
         }
         // Narrow spare-headroom guard against load-time uncontended DMA: if the
-        // marginal shared-bus cost `t_spare` exceeds the serial sum
-        // `t_dma + cpu.one + handshake`, overlapping on HostRam never pays.
+        // marginal shared-bus cost `t_spare` exceeds `t_dma + min(cpu.one, t_dma) + handshake`,
+        // overlapping on HostRam never pays. Clamping `cpu.one` at `t_dma` keeps
+        // suppression monotonically non-increasing in CPU latency so a slower CPU
+        // (or contended runtime CPU sample) can never flip a suppressed site on.
         let t_spare_ns = (t_joint_ns * t_dma_ns) / (t_dma_ns - t_joint_ns);
-        if t_spare_ns > t_dma_ns + cpu.expert.one.get() + cpu.handshake.get() {
+        if t_spare_ns > t_dma_ns + cpu.expert.one.get().min(t_dma_ns) + cpu.handshake.get() {
             return None;
         }
         let t_dma_eff_ns = match self.gpu.contended_link {
@@ -1472,6 +1474,12 @@ mod tests {
         // so CPU-site must be suppressed (`None`, 0 CPU-site experts even at 20 misses/layer)!
         let gen5_54d009 = topology_lines(43.57, Some(47.83), Some(47.83), 180_000);
         assert_eq!(gen5_54d009.effective_cpu(), None);
+
+        // Even with a much slower CPU (`cpu.one = 2,000 µs` on Ryzen 9800X3D IQ2_XXS),
+        // Gen5 2-ch DDR5 must stay suppressed (`None`) — a slower CPU must never flip
+        // a suppressed shared-bus site back to enabled!
+        let gen5_slow_cpu = topology_lines(49.06, Some(54.0), Some(52.0), 2_000_000);
+        assert_eq!(gen5_slow_cpu.effective_cpu(), None);
 
         let gen5 = topology_lines(43.57, Some(47.8), Some(43.0), 75_000);
         assert_eq!(gen5.effective_cpu(), None);

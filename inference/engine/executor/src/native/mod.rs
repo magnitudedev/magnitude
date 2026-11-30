@@ -13,7 +13,7 @@ mod tuning;
 mod vision;
 
 pub(crate) use attestation::{AttestedImport, AttestedLanding};
-pub use attestation::AttestedPrograms;
+pub use attestation::{AttestedPrograms, ReloadableComponents};
 pub(crate) use attestation::QualificationPeakModel;
 pub(crate) use attestation::{
     AttestedDraft, AttestedDrafter, AttestedFeedForward, AttestedHead, AttestedHeadBlock,

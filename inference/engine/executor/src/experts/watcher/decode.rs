@@ -54,6 +54,7 @@ pub(super) struct Serving<'a> {
 pub(super) fn fail(core: &Core, shared: &Shared, layer: usize, sequence: Step, reason: String) {
     shared.steps.fail(sequence, reason);
     core.layers[layer].file.answer(sequence, 0, true);
+    shared.transport.notify_decode_file_ready();
     shared.events().notify();
     shared.parks.settle();
 }
@@ -396,17 +397,6 @@ fn demand_claim(core: &mut Core, shared: &Shared, (layer, expert): Staged, deman
     Some(claim)
 }
 
-/// A posted read's tier record for `staged`: taken, or none while the tier
-/// has none to take or once the parked step ended (`Decode::resume` gives
-/// its read up).
-fn posted_claim(core: &mut Core, shared: &Shared, staged: Staged, park: &Park) -> Option<Grant> {
-    match demand_claim(core, shared, staged, Demand::Posted, park)? {
-        Claim::Taken(grant) => Some(grant),
-        Claim::Short => None,
-        Claim::Kept(_) | Claim::Landing => unreachable!("a posted read's claim finds its expert lacked"),
-    }
-}
-
 /// Give up a posted read of `expert` at `layer` into staging record
 /// `record`, whose record was never claimed: its expert is lacked again,
 /// the read's pieces not yet taken are cancelled, and its staging frees as
@@ -422,7 +412,7 @@ fn give_up(core: &mut Core, prefetch: &Prefetch, shared: &Shared, (layer, expert
     };
     match posting {
         None => free(),
-        Some(Posting { mut ticket, join }) => {
+        Some(Posting { mut ticket, join, .. }) => {
             ticket.cancel();
             join.claimed(move |_, _| {
                 // Every request of the ticket has ended: dropping it waits
@@ -441,11 +431,34 @@ fn give_up(core: &mut Core, prefetch: &Prefetch, shared: &Shared, (layer, expert
 /// as they resume (`Decode::resume`), so they claim in the order they were
 /// read.
 fn posted_claims(core: &mut Core, shared: &Shared, layer: usize, experts: impl IntoIterator<Item = usize>, park: &Park) -> Vec<Option<Grant>> {
+    let experts: Vec<usize> = experts.into_iter().collect();
+    if experts.is_empty() {
+        return Vec::new();
+    }
+    let Some(read) = parked_reads(core, shared, layer, park.point.sequence) else {
+        return (0..experts.len()).map(|_| None).collect();
+    };
+    core.directory.release(park, &read);
+    let group = core.layers[layer].group;
     let mut short = false;
     experts
         .into_iter()
         .map(|expert| {
-            let grant = if short { None } else { posted_claim(core, shared, (layer, expert), park) };
+            if short {
+                return None;
+            }
+            let grant = match core.directory.claim_demand((layer, expert), Demand::Posted, &read, park) {
+                Claim::Taken(grant) => {
+                    shared
+                        .transport
+                        .bump_source_generation(group, grant.record() as usize);
+                    Some(grant)
+                }
+                Claim::Short => None,
+                Claim::Kept(_) | Claim::Landing => {
+                    unreachable!("a posted read's claim finds its expert lacked")
+                }
+            };
             short |= grant.is_none();
             grant
         })

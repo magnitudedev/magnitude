@@ -789,18 +789,28 @@ impl Compute {
 /// once the site's issuing closed (`HostCompute::drop`), so no request is
 /// issued after it found none but its own, which it serves first.
 fn work(inner: &Inner, worker: usize) {
+    // On Apple Silicon UMA (macOS), CPU cores share the SoC power and thermal
+    // budget with the Metal GPU; active CPU busy-spinning steals GPU power, so
+    // park passively via condvar instead of spinning.
+    #[cfg(not(target_os = "macos"))]
     const NOTICER_SPIN_LIMIT: u32 = 64;
+    #[cfg(not(target_os = "macos"))]
     const NOTICER_YIELD_LIMIT: u32 = 128;
+    #[cfg(not(target_os = "macos"))]
     const WORKER_SPIN_LIMIT: u32 = 32;
     const NOTICER_PARK_INTERVAL: std::time::Duration = std::time::Duration::from_micros(100);
     let mut seen = 0;
+    #[cfg(not(target_os = "macos"))]
     let mut idle_spins: u32 = 0;
     loop {
         let stopping = inner.stop.load(Ordering::Acquire);
         let served = inner.site.serve(worker, &mut seen);
         match served {
             WorkerTurn::Ran => {
-                idle_spins = 0;
+                #[cfg(not(target_os = "macos"))]
+                {
+                    idle_spins = 0;
+                }
                 continue;
             }
             WorkerTurn::Idle if stopping => {
@@ -812,7 +822,10 @@ fn work(inner: &Inner, worker: usize) {
         let flying = inner.flights.load(Ordering::Acquire) > 0;
         let noticing = flying && inner.site.notice(worker);
         if noticing && inner.site.take() {
-            idle_spins = 0;
+            #[cfg(not(target_os = "macos"))]
+            {
+                idle_spins = 0;
+            }
             // Wake parked sibling workers now that an actual CPU-site request
             // has been taken (`inner.site.busy()` is true).
             let _rest = inner.rest.lock().expect("compute rest");
@@ -820,11 +833,22 @@ fn work(inner: &Inner, worker: usize) {
             continue;
         }
         if served == WorkerTurn::Waiting {
-            idle_spins = idle_spins.saturating_add(1);
-            if idle_spins <= WORKER_SPIN_LIMIT {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
+            #[cfg(target_os = "macos")]
+            {
+                let rest = inner.rest.lock().expect("compute rest");
+                let _ = inner
+                    .wake
+                    .wait_timeout(rest, std::time::Duration::from_micros(50))
+                    .expect("compute rest");
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                idle_spins = idle_spins.saturating_add(1);
+                if idle_spins <= WORKER_SPIN_LIMIT {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
             }
             continue;
         }
@@ -836,19 +860,28 @@ fn work(inner: &Inner, worker: usize) {
             }
         }
         if piece(inner) {
-            idle_spins = 0;
+            #[cfg(not(target_os = "macos"))]
+            {
+                idle_spins = 0;
+            }
             continue;
         }
         if flying {
-            idle_spins = idle_spins.saturating_add(1);
+            #[cfg(not(target_os = "macos"))]
+            {
+                idle_spins = idle_spins.saturating_add(1);
+            }
             if noticing {
-                if idle_spins <= NOTICER_SPIN_LIMIT {
-                    std::hint::spin_loop();
-                    continue;
-                }
-                if idle_spins <= NOTICER_YIELD_LIMIT {
-                    std::thread::yield_now();
-                    continue;
+                #[cfg(not(target_os = "macos"))]
+                {
+                    if idle_spins <= NOTICER_SPIN_LIMIT {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    if idle_spins <= NOTICER_YIELD_LIMIT {
+                        std::thread::yield_now();
+                        continue;
+                    }
                 }
                 let rest = inner.rest.lock().expect("compute rest");
                 if !inner.stop.load(Ordering::Acquire)
@@ -860,6 +893,7 @@ fn work(inner: &Inner, worker: usize) {
                 }
                 continue;
             }
+            #[cfg(not(target_os = "macos"))]
             if idle_spins <= WORKER_SPIN_LIMIT {
                 std::hint::spin_loop();
                 continue;
@@ -872,10 +906,16 @@ fn work(inner: &Inner, worker: usize) {
                     && (inner.flights.load(Ordering::Acquire) == 0 || inner.site.has_noticer())
             };
             drop(inner.wake.wait_while(rest, idle).expect("compute rest"));
-            idle_spins = 0;
+            #[cfg(not(target_os = "macos"))]
+            {
+                idle_spins = 0;
+            }
             continue;
         }
-        idle_spins = 0;
+        #[cfg(not(target_os = "macos"))]
+        {
+            idle_spins = 0;
+        }
         inner.site.release(worker);
         let rest = inner.rest.lock().expect("compute rest");
         let idle = |_: &mut ()| {

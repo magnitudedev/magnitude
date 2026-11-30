@@ -954,9 +954,9 @@ fn param_value(params: &[(&str, u64)], name: &str) -> u64 {
 fn canonical_default_gaps_are_closed() {
     let bf16 = Element::bf16();
 
-    // 1. CUDA routed summed: GATHER_TPW defaults to 2 when 2-tile blocks still saturate
-    //    2 * device.units (halving activation row reloads in gathered down projections),
-    //    and falls back to 1 on wider-SM devices where 2-tile blocks would under-occupy.
+    // 1. CUDA routed summed/choice: GATHER_TPW defaults to 1 (matching TPW=1) so
+    //    quantized gathered decode kernels avoid 128-reg local-memory spills and
+    //    254-reg 1-block/SM cliffs across CUDA GPUs while keeping 2 in search space.
     let cuda_dev = OverrideDevice {
         backend: BackendName::Cuda,
         overrides: &[("units", 48)],
@@ -980,7 +980,7 @@ fn canonical_default_gaps_are_closed() {
         ],
     )
     .expect("CUDA routed_output defaults resolve");
-    assert_eq!(param_value(&routed_params, "GATHER_TPW"), 2);
+    assert_eq!(param_value(&routed_params, "GATHER_TPW"), 1);
 
     let cuda_wide = OverrideDevice {
         backend: BackendName::Cuda,
@@ -1165,13 +1165,18 @@ fn canonical_default_gaps_are_closed() {
     .expect("CUDA routed_gate_up defaults resolve");
     assert_eq!(param_value(&cuda_gate_up, "GATHERED"), 1);
     assert_eq!(param_value(&cuda_gate_up, "GATHER_TPW"), 1);
-    assert_eq!(param_value(&cuda_gate_up, "KSPLIT"), 4);
+    assert_eq!(param_value(&cuda_gate_up, "KSPLIT"), 2);
 
-    // 5b. CUDA routed choice with wide K (WIDTH >= 4096) defaults to KSPLIT=4 across SM counts,
-    //     while short-K choice (WIDTH < 4096) and summed (routed_down) keep the occupancy rule.
+    // 5b. CUDA routed choice with wide K (WIDTH >= 4096, dual gate+up matrices)
+    //     uses at least KSPLIT=2 (deriving 2 vs 4 from `2 * device.units`),
+    //     while short-K choice and summed derive 1/2/4 from `2 * device.units`.
     let cuda_3090 = OverrideDevice {
         backend: BackendName::Cuda,
         overrides: &[("units", 82)],
+    };
+    let cuda_5090 = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[("units", 170)],
     };
     let cuda_3060 = OverrideDevice {
         backend: BackendName::Cuda,
@@ -1195,7 +1200,27 @@ fn canonical_default_gaps_are_closed() {
         ],
     )
     .expect("CUDA routed_gate_up H=5120 defaults resolve");
-    assert_eq!(param_value(&cuda_gate_up_5120, "KSPLIT"), 4);
+    assert_eq!(param_value(&cuda_gate_up_5120, "KSPLIT"), 2);
+
+    let cuda_gate_up_5120_wide = magnitude_kernels::routed_gate_up::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_5090),
+        &[("A", bf16), ("EGW", bf16), ("EUW", bf16)],
+        &[
+            ("M", 2),
+            ("H", 5120),
+            ("E", 384),
+            ("K", 6),
+            ("F", 2304),
+            ("GS", 0),
+            ("US", 0),
+            ("XS", 0),
+            ("TR", 0),
+            ("LB", 0),
+        ],
+    )
+    .expect("CUDA routed_gate_up H=5120 wide-SM defaults resolve");
+    assert_eq!(param_value(&cuda_gate_up_5120_wide, "KSPLIT"), 2);
 
     let cuda_gate_up_2560 = magnitude_kernels::routed_gate_up::Entry::contract_default_params(
         BackendName::Cuda,
@@ -1235,7 +1260,7 @@ fn canonical_default_gaps_are_closed() {
     assert_eq!(param_value(&cuda_down, "KSPLIT"), 1);
 
     // 5c. CUDA dense single: long-K under-tiled projections (K >= 8192, GEMM_TILES * G < units)
-    //     default to SPLIT=2, and GEMV KSPLIT targets 3 * units blocks.
+    //     default to SPLIT=2, and GEMV KSPLIT targets 2 * units blocks.
     let cuda_attn_out = magnitude_kernels::attention_output::Entry::contract_default_params(
         BackendName::Cuda,
         Some(&cuda_dev),
@@ -1252,7 +1277,7 @@ fn canonical_default_gaps_are_closed() {
         &[("M", 4), ("G", 8), ("K", 4096), ("N", 1024), ("WS", 0), ("WB", 0)],
     )
     .expect("CUDA project_rows G=8 defaults resolve");
-    assert_eq!(param_value(&cuda_proj_g8, "KSPLIT"), 4);
+    assert_eq!(param_value(&cuda_proj_g8, "KSPLIT"), 2);
     assert_eq!(param_value(&cuda_proj_g8, "SPLIT"), 1);
 
     let metal_down_k8 = magnitude_kernels::routed_down::Entry::contract_default_params(

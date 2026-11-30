@@ -36,6 +36,73 @@ pub const MIN_PREFIX_HIT: usize = 64;
 /// recurrent bank; below this the recomputed prefill is cheaper.
 pub const MIN_BRANCH_GAIN: usize = 128;
 
+/// Break-even token thresholds for prefix cache hits and branch checkpoints,
+/// derived from measured restore/branch overhead and prefill throughput
+/// (`ceil(overhead_s * prefill_tokens_per_s)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefixThresholds {
+    pub min_prefix_hit: usize,
+    pub min_branch_gain: usize,
+}
+
+impl PrefixThresholds {
+    pub const fn default_unmeasured() -> Self {
+        Self {
+            min_prefix_hit: MIN_PREFIX_HIT,
+            min_branch_gain: MIN_BRANCH_GAIN,
+        }
+    }
+
+    /// Compute exact break-even thresholds from measured checkpoint/restore
+    /// overhead seconds and prefill rate (tokens/s).
+    pub fn from_measured(
+        restore_overhead_s: f64,
+        branch_overhead_s: f64,
+        prefill_tokens_per_s: f64,
+    ) -> Self {
+        let to_tokens = |overhead_s: f64, fallback: usize| -> usize {
+            if overhead_s.is_finite()
+                && prefill_tokens_per_s.is_finite()
+                && overhead_s > 0.0
+                && prefill_tokens_per_s > 0.0
+            {
+                (overhead_s * prefill_tokens_per_s).ceil().max(1.0) as usize
+            } else {
+                fallback
+            }
+        };
+        let min_prefix_hit = to_tokens(restore_overhead_s, MIN_PREFIX_HIT);
+        let min_branch_gain = to_tokens(branch_overhead_s, MIN_BRANCH_GAIN).max(min_prefix_hit);
+        Self {
+            min_prefix_hit,
+            min_branch_gain,
+        }
+    }
+}
+
+impl Default for PrefixThresholds {
+    fn default() -> Self {
+        Self::default_unmeasured()
+    }
+}
+
+#[cfg(test)]
+mod m10_threshold_tests {
+    use super::*;
+
+    #[test]
+    fn prefix_thresholds_derive_exact_breakeven_from_prefill_rate() {
+        // 2 ms restore, 5 ms branch overhead at 10,000 tok/s -> 20 and 50 tokens.
+        let fast = PrefixThresholds::from_measured(0.002, 0.005, 10_000.0);
+        assert_eq!(fast.min_prefix_hit, 20);
+        assert_eq!(fast.min_branch_gain, 50);
+        // Slow GPU (500 tok/s) -> 1 and 3 tokens.
+        let slow = PrefixThresholds::from_measured(0.002, 0.005, 500.0);
+        assert_eq!(slow.min_prefix_hit, 1);
+        assert_eq!(slow.min_branch_gain, 3);
+    }
+}
+
 /// Whether a request takes part in the prefix cache (`cache_prompt`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrefixRetention {
@@ -411,6 +478,7 @@ impl<S> CachedPrefix<S> {
 /// generation restores the owned method checkpoint.
 pub struct PrefixCache<S> {
     capacity: PrefixCacheCapacity,
+    thresholds: PrefixThresholds,
     clock: u64,
     next_id: u64,
     /// Every lookup the cache answered, hit or miss.
@@ -424,8 +492,13 @@ pub struct PrefixCache<S> {
 
 impl<S> PrefixCache<S> {
     pub const fn new(capacity: PrefixCacheCapacity) -> Self {
+        Self::with_thresholds(capacity, PrefixThresholds::default_unmeasured())
+    }
+
+    pub const fn with_thresholds(capacity: PrefixCacheCapacity, thresholds: PrefixThresholds) -> Self {
         Self {
             capacity,
+            thresholds,
             clock: 0,
             next_id: 1,
             lookups: 0,
@@ -433,6 +506,14 @@ impl<S> PrefixCache<S> {
             checkpoints: [0; 3],
             checkpoints_len: 0,
         }
+    }
+
+    pub const fn thresholds(&self) -> PrefixThresholds {
+        self.thresholds
+    }
+
+    pub fn set_thresholds(&mut self, thresholds: PrefixThresholds) {
+        self.thresholds = thresholds;
     }
 
     pub const fn max_entries(&self) -> usize {
@@ -506,10 +587,11 @@ impl<S: PrefixState> PrefixCache<S> {
         let Some(limit) = bound.checked_sub(1) else {
             return None;
         };
+        let min_hit = self.thresholds.min_prefix_hit;
         let mut best: Option<(usize, usize, u64)> = None;
         for (index, entry) in self.entries.iter().enumerate() {
             let entry_pos = entry.position();
-            if entry_pos < MIN_PREFIX_HIT {
+            if entry_pos < min_hit {
                 continue;
             }
             if let Some((_, best_position, best_last_use)) = best {
@@ -521,7 +603,7 @@ impl<S: PrefixState> PrefixCache<S> {
             }
             let lcp = path.shared_boundary(&entry.key);
             let max_pos = lcp.min(limit);
-            if max_pos < MIN_PREFIX_HIT {
+            if max_pos < min_hit {
                 continue;
             }
             let position = if entry_pos <= max_pos {
@@ -542,7 +624,7 @@ impl<S: PrefixState> PrefixCache<S> {
                 let Some(fork_pos) = entry.state.forkable_at(max_pos) else {
                     continue;
                 };
-                if fork_pos < MIN_PREFIX_HIT || fork_pos > max_pos || !path.exact_boundary(fork_pos)
+                if fork_pos < min_hit || fork_pos > max_pos || !path.exact_boundary(fork_pos)
                 {
                     continue;
                 }
@@ -784,7 +866,7 @@ impl<S> PrefixCache<S> {
     /// the deepest other entry in `entries` a hit on its path would resume
     /// from instead: one retained under the same method, at least
     /// [`MIN_PREFIX_HIT`] deep, whose path is a prefix of its own.
-    fn compute_fallback(entries: &[CachedPrefix<S>], target: &CachedPrefix<S>) -> (Option<u64>, usize) {
+    fn compute_fallback(entries: &[CachedPrefix<S>], target: &CachedPrefix<S>, min_hit: usize) -> (Option<u64>, usize) {
         let target_pos = target.position();
         let target_method = std::mem::discriminant(&target.method);
         let mut best_id = None;
@@ -792,7 +874,7 @@ impl<S> PrefixCache<S> {
         for other in entries {
             let pos = other.position();
             if other.id == target.id
-                || pos < MIN_PREFIX_HIT
+                || pos < min_hit
                 || pos >= target_pos
                 || pos <= best_pos
                 || std::mem::discriminant(&other.method) != target_method
@@ -811,12 +893,13 @@ impl<S> PrefixCache<S> {
     /// `saved_tokens` and tightening any deeper existing entries it becomes
     /// the new fallback for.
     fn push_entry(&mut self, mut entry: CachedPrefix<S>) {
-        let (fallback_id, saved_tokens) = Self::compute_fallback(&self.entries, &entry);
+        let min_hit = self.thresholds.min_prefix_hit;
+        let (fallback_id, saved_tokens) = Self::compute_fallback(&self.entries, &entry, min_hit);
         entry.fallback_id = fallback_id;
         entry.saved_tokens = saved_tokens;
         let new_pos = entry.position();
         let new_id = entry.id;
-        if new_pos >= MIN_PREFIX_HIT {
+        if new_pos >= min_hit {
             let new_method = std::mem::discriminant(&entry.method);
             for existing in &mut self.entries {
                 let candidate = existing.position().saturating_sub(new_pos);
@@ -838,9 +921,10 @@ impl<S> PrefixCache<S> {
     /// `fallback_id` was the removed entry directly to its equal-key sibling
     /// or its own fallback (zero prefix rescans because prefixes form a tree).
     fn remove_entry(&mut self, index: usize) {
+        let min_hit = self.thresholds.min_prefix_hit;
         let removed = self.entries.remove(index);
         let removed_pos = removed.position();
-        if removed_pos >= MIN_PREFIX_HIT {
+        if removed_pos >= min_hit {
             let removed_method = std::mem::discriminant(&removed.method);
             let removed_fallback_pos = removed_pos - removed.saved_tokens;
             let sibling = self
@@ -918,9 +1002,10 @@ impl<S> PrefixCache<S> {
         let before = self.entries.len();
         self.entries.retain(|entry| entry.submitted != 0);
         if self.entries.len() != before {
+            let min_hit = self.thresholds.min_prefix_hit;
             for i in 0..self.entries.len() {
                 let (fallback_id, saved_tokens) =
-                    Self::compute_fallback(&self.entries, &self.entries[i]);
+                    Self::compute_fallback(&self.entries, &self.entries[i], min_hit);
                 self.entries[i].fallback_id = fallback_id;
                 self.entries[i].saved_tokens = saved_tokens;
             }
@@ -1931,7 +2016,7 @@ mod tests {
             for entry in &cache.entries {
                 assert_eq!(
                     entry.saved_tokens,
-                    PrefixCache::compute_fallback(&cache.entries, entry).1,
+                    PrefixCache::compute_fallback(&cache.entries, entry, cache.thresholds().min_prefix_hit).1,
                     "cached saved_tokens drifted for entry id={} at position={}",
                     entry.id,
                     entry.position(),

@@ -60,10 +60,16 @@ STREAMING_FN u32 streaming_window_stored(u32 first, u32 packets, u32 source_pack
     return first >= source_packets ? 0u : (source_packets - first < packets ? source_packets - first : packets);
 }
 
-// The fewest packets whose bytes are whole 16-byte units.
-STREAMING_FN u32 streaming_window_grain(u32 packet) {
-    const u32 lowest = packet & (~packet + 1u);
-    return 16u / (lowest < 16u ? lowest : 16u);
+// The largest power of two, to 16, dividing `bytes` (16 when `bytes == 0`).
+STREAMING_FN u32 streaming_window_align(u32 bytes) {
+    const u32 lowest = bytes & (~bytes + 1u);
+    return (lowest == 0u || lowest > 16u) ? 16u : lowest;
+}
+
+// The fewest packets whose bytes are whole `align`-byte units.
+STREAMING_FN u32 streaming_window_grain_for(u32 packet, u32 align) {
+    const u32 lowest = streaming_window_align(packet);
+    return align / (lowest < align ? lowest : align);
 }
 
 // Whether a row tile is one window.
@@ -71,13 +77,17 @@ STREAMING_FN bool streaming_window_whole(u32 rows, u32 stride, u32 window) {
     return rows * stride <= window;
 }
 
-// The packets of a row a window holds.
+// The packets of a row a window holds: aligned to the widest power-of-two unit
+// (up to 16 bytes) that `stride` preserves (so e.g. 1848-byte IQ2_XXS/IQ2_XS
+// down rows align windows to 8-byte `uint2` units instead of falling back to
+// 2-byte `u16` loads).
 STREAMING_FN u32 streaming_window_packets(u32 rows, u32 row_packets, u32 packet, u32 stride, u32 window) {
     if (streaming_window_whole(rows, stride, window))
         return row_packets;
-    const u32 grain = streaming_window_grain(packet);
+    const u32 align = streaming_window_align(stride);
+    const u32 grain = streaming_window_grain_for(packet, align);
     const u32 grains = window / (rows * packet * grain);
-    if (stride % 16u == 0u && grains > 0u) {
+    if (align > 1u && grains > 0u) {
         const u32 row_grains = (row_packets + grain - 1u) / grain;
         const u32 count = (row_grains + grains - 1u) / grains;
         return (row_grains + count - 1u) / count * grain;

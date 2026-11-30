@@ -34,14 +34,16 @@ __device__ void routed_land_block(SEISMIC_KERNEL_PARAMS) {
                                SEISMIC_DIM_GV > 0, seismic_words_value, shared, {}, {}, 0};
         streaming_land(land, reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_BUFFER_LANDING)), SEISMIC_LANDING_STRIDE_0,
                        file + (q % (u64)SEISMIC_DIM_FLIGHT) * SEISMIC_FILE_STRIDE_0, SEISMIC_FILE_STRIDE_1, q,
-                       reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_COUNTERS)), (u32)SEISMIC_DIM_L,
+                       reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_COUNTERS)),
+                       reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_ENTRIES)), (u32)SEISMIC_DIM_L,
                        gridDim.x * gridDim.y * gridDim.z, shared.words.group, threadIdx.x);
     }
     if (blockIdx.x == 0) {
+        __shared__ int tier_wait_group[1];
         int *sources = reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES));
         streaming_tier_wait(step, SEISMIC_STEP_STRIDE_0, file, SEISMIC_FILE_STRIDE_0, SEISMIC_FILE_STRIDE_1,
                             sources, SEISMIC_SOURCES_STRIDE_0,
-                            SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, threadIdx.x, blockDim.x,
+                            SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, tier_wait_group, threadIdx.x, blockDim.x,
                             seismic_words_value);
         if (SEISMIC_DIM_SF > 0) {
             __syncthreads();

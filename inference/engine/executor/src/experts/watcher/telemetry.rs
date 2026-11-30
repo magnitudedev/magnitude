@@ -11,7 +11,7 @@ use crate::assessment::{GroupLayerTerms, GroupUnion, LayerStep, Notice, RequestR
 use magnitude_cost_model::{ExpertLines, ExpertPass, FileLine, Hits, Miss, ReadLine};
 use crate::experts::Words;
 use crate::experts::directory::{CountedLaunch, Point, RoutedRead, Stack};
-use crate::experts::horizon::Time;
+use crate::experts::horizon::{RegimeEpoch, RegimeWindow, Time};
 use crate::experts::interest::{Accepted, Basis, Chosen, Judged, Source, Spent, Stands};
 use crate::experts::reuse::{Gap, Ranking, Shadows, StepKeys};
 use crate::planning::RegionWords;
@@ -635,6 +635,12 @@ impl ReadPrice {
     /// (`PathAdmission::drive_binds`).
     pub(super) fn drive_binds(&self) -> bool {
         self.admission.drive_binds()
+    }
+
+    /// Whether exposed synchronous drive misses are actively parking decode
+    /// steps (`PathAdmission::has_exposed_stall`).
+    pub(super) fn has_exposed_stall(&self) -> bool {
+        self.admission.has_exposed_stall()
     }
 
     /// Whether the shared `ContentionDomain::HostMemory` bus is a binding
@@ -1261,10 +1267,34 @@ impl Default for ShadowState {
     }
 }
 
+/// Per-regime/epoch tally of inter-park per-layer compute gaps (`c_layer_tail`).
+#[derive(Clone, Copy, Debug, Default)]
+struct LayerTailTally {
+    sum_secs: f64,
+    count: u64,
+}
+
+impl crate::experts::horizon::Tally for LayerTailTally {
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
+/// Per-regime/epoch tally of decode-step volume I/O totals for `Telemetry::line()`.
+#[derive(Clone, Copy, Debug, Default)]
+struct StorageTotalsTally {
+    totals: seismic_io::Totals,
+}
+
+impl crate::experts::horizon::Tally for StorageTotalsTally {
+    fn is_empty(&self) -> bool {
+        self.totals.busy <= 0.0
+    }
+}
+
 /// Contiguous active-burst wall time and drive-active interval accumulator,
 /// locked only on `0 <-> 1` active-read transitions, burst start/end, and
 /// summary snapshots. Never counts idle server time between requests.
-#[derive(Default)]
 struct DriveClock {
     active_decode_steps: usize,
     in_draft_window: bool,
@@ -1277,18 +1307,39 @@ struct DriveClock {
     /// arrives or the decode step ends. Measuring demand-idle -> next-request
     /// avoids feedback collapse when speculative reads fill the gap.
     demand_idle_since: Option<Instant>,
-    /// Smoothed EWMA (seconds) of the per-layer inter-park compute gap between
-    /// layer `L`'s last demand read finishing and layer `L+1`'s `FILE_REQUEST`.
-    c_layer_tail_ewma: Option<f64>,
+    /// Model/step-derived upper bound (`4 * layer_compute_s`) on a single
+    /// inter-layer compute gap sample to reject scheduler pauses or inter-request
+    /// spans without dropping valid slow-GPU / large-model layer tails. `None`
+    /// before pricing or the first decode step completes (all finite positive
+    /// samples accepted).
+    max_layer_tail_secs: Option<f64>,
+    /// Current `(regime_epoch, bank_epoch)` keying `c_layer_tail`.
+    regime: RegimeEpoch,
+    bank_epoch: u64,
+    /// Regime- and bank-epoch-windowed inter-park per-layer compute gap
+    /// (`c_layer_tail`), automatically invalidated when `regime` advances.
+    c_layer_tail: RegimeWindow<LayerTailTally>,
+}
+
+impl Default for DriveClock {
+    fn default() -> Self {
+        Self {
+            active_decode_steps: 0,
+            in_draft_window: false,
+            burst_since: None,
+            burst_wall_ns: 0,
+            active_since: None,
+            active_ns: 0,
+            demand_idle_since: None,
+            max_layer_tail_secs: None,
+            regime: RegimeEpoch::ZERO,
+            bank_epoch: 0,
+            c_layer_tail: RegimeWindow::new(RegimeEpoch::ZERO, 0),
+        }
+    }
 }
 
 impl DriveClock {
-    /// EWMA smoothing factor for per-layer inter-park compute gap `c_layer_tail`.
-    const LAYER_TAIL_ALPHA: f64 = 0.25;
-    /// Upper bound (50 ms) on a single inter-layer compute gap sample to reject
-    /// scheduler pauses or inter-request spans.
-    const MAX_LAYER_TAIL_SECS: f64 = 0.050;
-
     fn is_burst_active(&self) -> bool {
         self.active_decode_steps > 0 || self.in_draft_window
     }
@@ -1300,13 +1351,26 @@ impl DriveClock {
     fn observe_layer_tail(&mut self, now: Instant) {
         if let Some(since) = self.demand_idle_since.take() {
             let gap = now.saturating_duration_since(since).as_secs_f64();
-            if gap > 0.0 && gap <= Self::MAX_LAYER_TAIL_SECS {
-                self.c_layer_tail_ewma = Some(match self.c_layer_tail_ewma {
-                    Some(prev) => prev * (1.0 - Self::LAYER_TAIL_ALPHA) + gap * Self::LAYER_TAIL_ALPHA,
-                    None => gap,
-                });
+            let within_bound = self.max_layer_tail_secs.is_none_or(|bound| gap <= bound);
+            if gap > 0.0 && gap.is_finite() && within_bound {
+                let tally = self.c_layer_tail.count(self.regime, self.bank_epoch);
+                tally.sum_secs += gap;
+                tally.count += 1;
             }
         }
+    }
+
+    fn c_layer_tail_secs(&mut self) -> f64 {
+        self.c_layer_tail
+            .read(self.regime, self.bank_epoch)
+            .map_or(0.0, |(prev, curr)| {
+                let count = prev.count + curr.count;
+                if count > 0 {
+                    (prev.sum_secs + curr.sum_secs) / count as f64
+                } else {
+                    0.0
+                }
+            })
     }
 
     fn sync_burst(&mut self, now: Instant, reads_active: bool) {
@@ -1350,9 +1414,13 @@ pub(super) struct ResidencySnapshot {
 struct RequestBaseline {
     burst_wall_ns: u64,
     active_ns: u64,
+    ssd_bytes_decode_burst: u64,
+    ssd_bytes_request_total: u64,
     bytes_hidden: u64,
     bytes_exposed: u64,
     staged_hits: u64,
+    link_staged_hits: u64,
+    link_staged_bytes: u64,
     landed_hits: u64,
     carryover_hits: u64,
     carryover_wasted: u64,
@@ -1372,9 +1440,15 @@ struct RequestBaseline {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct EngagementSnapshot {
     pub(super) drive_busy_fraction: f64,
+    pub(super) burst_wall_ns: u64,
+    pub(super) active_drive_ns: u64,
+    pub(super) ssd_bytes_decode_burst: u64,
+    pub(super) ssd_bytes_request_total: u64,
     pub(super) bytes_hidden: u64,
     pub(super) bytes_exposed: u64,
     pub(super) staged_hits: u64,
+    pub(super) link_staged_hits: u64,
+    pub(super) link_staged_bytes: u64,
     pub(super) landed_hits: u64,
     pub(super) carryover_hits: u64,
     pub(super) carryover_wasted: u64,
@@ -1392,9 +1466,13 @@ pub(super) struct EngagementSnapshot {
 impl EngagementSnapshot {
     pub(super) fn has_activity(&self) -> bool {
         self.drive_busy_fraction > 0.0
+            || self.ssd_bytes_decode_burst > 0
+            || self.ssd_bytes_request_total > 0
             || self.bytes_hidden > 0
             || self.bytes_exposed > 0
             || self.staged_hits > 0
+            || self.link_staged_hits > 0
+            || self.link_staged_bytes > 0
             || self.landed_hits > 0
             || self.carryover_hits > 0
             || self.carryover_wasted > 0
@@ -1409,13 +1487,21 @@ impl EngagementSnapshot {
     }
 
     pub(super) fn format_line(&self, residency: ResidencySnapshot) -> String {
+        let burst_wall_ms = self.burst_wall_ns as f64 / 1_000_000.0;
+        let active_drive_ms = self.active_drive_ns as f64 / 1_000_000.0;
         let dma_wait_ms = self.dma_host_wait_ns as f64 / 1_000_000.0;
         format!(
-            "drive_busy_fraction={:.3} bytes_hidden={} bytes_exposed={} staged_hits={} landed_hits={} carryover_hits={} carryover_wasted={} dma_calls={} dma_skipped_zero_miss={} dma_experts={} dma_bytes={} dma_overflow={} dma_wait_ms={:.3} growth_refusals={} cpu_site_jobs={} cpu_site_experts={} vram_slots={} host_slots={} total_experts={}",
+            "drive_busy_fraction={:.3} burst_wall_ms={:.3} active_drive_ms={:.3} ssd_bytes_decode_burst={} ssd_bytes_request_total={} bytes_hidden={} bytes_exposed={} staged_hits={} link_staged_hits={} link_staged_bytes={} landed_hits={} carryover_hits={} carryover_wasted={} dma_calls={} dma_skipped_zero_miss={} dma_experts={} dma_bytes={} dma_overflow={} dma_wait_ms={:.3} growth_refusals={} cpu_site_jobs={} cpu_site_experts={} vram_slots={} host_slots={} total_experts={}",
             self.drive_busy_fraction,
+            burst_wall_ms,
+            active_drive_ms,
+            self.ssd_bytes_decode_burst,
+            self.ssd_bytes_request_total,
             self.bytes_hidden,
             self.bytes_exposed,
             self.staged_hits,
+            self.link_staged_hits,
+            self.link_staged_bytes,
             self.landed_hits,
             self.carryover_hits,
             self.carryover_wasted,
@@ -1440,9 +1526,15 @@ impl EngagementSnapshot {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct RequestEngagementDelta {
     pub(super) drive_busy_fraction: f64,
+    pub(super) req_burst_wall_ns: u64,
+    pub(super) req_active_drive_ns: u64,
+    pub(super) req_ssd_bytes_decode_burst: u64,
+    pub(super) req_ssd_bytes_request_total: u64,
     pub(super) req_bytes_hidden: u64,
     pub(super) req_bytes_exposed: u64,
     pub(super) req_staged_hits: u64,
+    pub(super) req_link_staged_hits: u64,
+    pub(super) req_link_staged_bytes: u64,
     pub(super) req_landed_hits: u64,
     pub(super) req_carryover_hits: u64,
     pub(super) req_carryover_wasted: u64,
@@ -1460,9 +1552,13 @@ pub(super) struct RequestEngagementDelta {
 impl RequestEngagementDelta {
     pub(super) fn has_activity(&self) -> bool {
         self.drive_busy_fraction > 0.0
+            || self.req_ssd_bytes_decode_burst > 0
+            || self.req_ssd_bytes_request_total > 0
             || self.req_bytes_hidden > 0
             || self.req_bytes_exposed > 0
             || self.req_staged_hits > 0
+            || self.req_link_staged_hits > 0
+            || self.req_link_staged_bytes > 0
             || self.req_landed_hits > 0
             || self.req_carryover_hits > 0
             || self.req_carryover_wasted > 0
@@ -1477,13 +1573,21 @@ impl RequestEngagementDelta {
     }
 
     pub(super) fn format_request_line(&self, residency: ResidencySnapshot) -> String {
+        let burst_wall_ms = self.req_burst_wall_ns as f64 / 1_000_000.0;
+        let active_drive_ms = self.req_active_drive_ns as f64 / 1_000_000.0;
         let dma_wait_ms = self.req_dma_wait_ns as f64 / 1_000_000.0;
         format!(
-            "drive_busy_fraction={:.3} req_bytes_hidden={} req_bytes_exposed={} req_staged_hits={} req_landed_hits={} req_carryover_hits={} req_carryover_wasted={} req_dma_calls={} req_dma_skipped_zero_miss={} req_dma_experts={} req_dma_bytes={} req_dma_overflow={} req_dma_wait_ms={:.3} req_growth_refusals={} req_cpu_site_jobs={} req_cpu_site_experts={} vram_slots={} host_slots={} total_experts={} vram_held={}/{} vram_reserve={}",
+            "drive_busy_fraction={:.3} req_burst_wall_ms={:.3} req_active_drive_ms={:.3} req_ssd_bytes_decode_burst={} req_ssd_bytes_request_total={} req_bytes_hidden={} req_bytes_exposed={} req_staged_hits={} req_link_staged_hits={} req_link_staged_bytes={} req_landed_hits={} req_carryover_hits={} req_carryover_wasted={} req_dma_calls={} req_dma_skipped_zero_miss={} req_dma_experts={} req_dma_bytes={} req_dma_overflow={} req_dma_wait_ms={:.3} req_growth_refusals={} req_cpu_site_jobs={} req_cpu_site_experts={} vram_slots={} host_slots={} total_experts={} vram_held={}/{} vram_reserve={}",
             self.drive_busy_fraction,
+            burst_wall_ms,
+            active_drive_ms,
+            self.req_ssd_bytes_decode_burst,
+            self.req_ssd_bytes_request_total,
             self.req_bytes_hidden,
             self.req_bytes_exposed,
             self.req_staged_hits,
+            self.req_link_staged_hits,
+            self.req_link_staged_bytes,
             self.req_landed_hits,
             self.req_carryover_hits,
             self.req_carryover_wasted,
@@ -1513,11 +1617,26 @@ impl RequestEngagementDelta {
 pub(super) struct DriveEngagement {
     active_reads: AtomicUsize,
     active_demand_reads: AtomicUsize,
+    burst_active: std::sync::atomic::AtomicBool,
     clock: Mutex<DriveClock>,
     last_request: Mutex<RequestBaseline>,
+    /// Physical SSD bytes completed strictly inside the active decode/draft
+    /// burst clock window (`burst_active == true`), so
+    /// `ssd_bytes_decode_burst / active_drive_s` is an exact same-window
+    /// physical SSD service rate.
+    ssd_bytes_decode_burst: AtomicU64,
+    /// Total physical SSD bytes completed across the full request (including
+    /// inter-round gaps, straddling reads, and partial tensors completed before
+    /// cancel/failure), so `ssd_bytes_request_total / committed_tokens` tracks
+    /// true physical SSD work without allowing bytes to hide in inter-round gaps.
+    ssd_bytes_request_total: AtomicU64,
     bytes_hidden: AtomicU64,
     bytes_exposed: AtomicU64,
     staged_hits: AtomicU64,
+    /// On-time `LinkMover` RAM->VRAM `MAP_STAGE` hits and bytes (PCIe DMA only,
+    /// kept strictly separate from SSD `bytes_hidden` / `staged_hits`).
+    link_staged_hits: AtomicU64,
+    link_staged_bytes: AtomicU64,
     landed_hits: AtomicU64,
     carryover_hits: AtomicU64,
     carryover_wasted: AtomicU64,
@@ -1527,6 +1646,14 @@ pub(super) struct DriveEngagement {
     dma_bytes_landed: AtomicU64,
     dma_overflow_experts: AtomicU64,
     dma_host_wait_ns: AtomicU64,
+    /// Per-phase breakdown of `dma_host_wait_ns`:
+    /// `[phase_a_claim, phase_a_copy, phase_b_wait, phase_b_issue, signal_gate]`.
+    dma_phase_ns: [AtomicU64; 5],
+    dma_phase_last: Mutex<[u64; 5]>,
+    /// Per-layer GPU decode timeline observed lock-free by `DecodeReactor`:
+    /// `[ce_tail_file_ns, ce_tail_ram_ns, decode_back_ns, pre_ready_ns, self_gated_ns, inter_round_ns, reactor_file_cnt, reactor_ram_cnt, self_gated_cnt, self_gated_experts]`.
+    decode_timeline: [AtomicU64; 10],
+    decode_timeline_last: Mutex<[u64; 10]>,
     growth_refusals: AtomicU64,
 }
 
@@ -1535,11 +1662,16 @@ impl Default for DriveEngagement {
         Self {
             active_reads: AtomicUsize::new(0),
             active_demand_reads: AtomicUsize::new(0),
+            burst_active: std::sync::atomic::AtomicBool::new(false),
             clock: Mutex::new(DriveClock::default()),
             last_request: Mutex::new(RequestBaseline::default()),
+            ssd_bytes_decode_burst: AtomicU64::new(0),
+            ssd_bytes_request_total: AtomicU64::new(0),
             bytes_hidden: AtomicU64::new(0),
             bytes_exposed: AtomicU64::new(0),
             staged_hits: AtomicU64::new(0),
+            link_staged_hits: AtomicU64::new(0),
+            link_staged_bytes: AtomicU64::new(0),
             landed_hits: AtomicU64::new(0),
             carryover_hits: AtomicU64::new(0),
             carryover_wasted: AtomicU64::new(0),
@@ -1549,6 +1681,10 @@ impl Default for DriveEngagement {
             dma_bytes_landed: AtomicU64::new(0),
             dma_overflow_experts: AtomicU64::new(0),
             dma_host_wait_ns: AtomicU64::new(0),
+            dma_phase_ns: std::array::from_fn(|_| AtomicU64::new(0)),
+            dma_phase_last: Mutex::new([0; 5]),
+            decode_timeline: std::array::from_fn(|_| AtomicU64::new(0)),
+            decode_timeline_last: Mutex::new([0; 10]),
             growth_refusals: AtomicU64::new(0),
         }
     }
@@ -1562,6 +1698,7 @@ impl DriveEngagement {
         clock.active_decode_steps = clock.active_decode_steps.saturating_add(1);
         clock.in_draft_window = false;
         clock.sync_burst(now, self.active_reads.load(Ordering::Acquire) > 0);
+        self.burst_active.store(clock.is_burst_active(), Ordering::Release);
     }
 
     /// Mark a decode/verify burst step ending.
@@ -1569,6 +1706,7 @@ impl DriveEngagement {
         let mut clock = self.clock.lock().expect("drive engagement clock");
         clock.active_decode_steps = clock.active_decode_steps.saturating_sub(1);
         clock.sync_burst(now, self.active_reads.load(Ordering::Acquire) > 0);
+        self.burst_active.store(clock.is_burst_active(), Ordering::Release);
     }
 
     /// Mark an MTP draft window active or inactive (e.g. closed when a request
@@ -1577,6 +1715,7 @@ impl DriveEngagement {
         let mut clock = self.clock.lock().expect("drive engagement clock");
         clock.in_draft_window = active;
         clock.sync_burst(now, self.active_reads.load(Ordering::Acquire) > 0);
+        self.burst_active.store(clock.is_burst_active(), Ordering::Release);
     }
 
     /// Record a drive read starting (must be paired 1:1 with [`Self::read_finished`]).
@@ -1590,7 +1729,16 @@ impl DriveEngagement {
     }
 
     /// Record a drive read finishing (paired 1:1 with [`Self::read_started`]).
-    pub(super) fn read_finished(&self) {
+    /// `completed_bytes` is the physical on-disk byte count completed by the
+    /// drive (`0` if canceled/failed) and is credited to `ssd_bytes_decode_burst`
+    /// only when finishing inside an active decode/draft burst window.
+    pub(super) fn read_finished(&self, completed_bytes: u64) {
+        if completed_bytes > 0 {
+            self.ssd_bytes_request_total.fetch_add(completed_bytes, Ordering::Relaxed);
+            if self.burst_active.load(Ordering::Acquire) {
+                self.ssd_bytes_decode_burst.fetch_add(completed_bytes, Ordering::Relaxed);
+            }
+        }
         let prev = self.active_reads.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev > 0, "invariant violated: DriveEngagement::read_finished without matching read_started");
         if prev == 1 {
@@ -1606,6 +1754,11 @@ impl DriveEngagement {
         self.active_reads.load(Ordering::Acquire)
     }
 
+    /// Number of demand drive reads currently in flight.
+    pub(super) fn active_demand_reads(&self) -> usize {
+        self.active_demand_reads.load(Ordering::Acquire)
+    }
+
     /// Record a demand drive read starting (paired 1:1 with [`Self::demand_read_finished`]).
     pub(super) fn demand_read_started(&self) {
         self.active_demand_reads.fetch_add(1, Ordering::AcqRel);
@@ -1615,7 +1768,7 @@ impl DriveEngagement {
     /// Record a demand drive read finishing (paired 1:1 with [`Self::demand_read_started`]).
     /// When the last in-flight demand read for a layer finishes during active
     /// decode, marks the start of the inter-park compute gap `c_layer_tail`.
-    pub(super) fn demand_read_finished(&self) {
+    pub(super) fn demand_read_finished(&self, completed_bytes: u64) {
         let prev_demand = self.active_demand_reads.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev_demand > 0, "invariant violated: DriveEngagement::demand_read_finished without matching demand_read_started");
         if prev_demand == 1 {
@@ -1624,7 +1777,7 @@ impl DriveEngagement {
                 clock.demand_idle_since = Some(Instant::now());
             }
         }
-        self.read_finished();
+        self.read_finished(completed_bytes);
     }
 
     /// Record a new layer's `FILE_REQUEST` arriving at `now`, closing any
@@ -1638,10 +1791,31 @@ impl DriveEngagement {
         }
     }
 
-    /// Smoothed live per-layer inter-park compute gap `c_layer_tail` in seconds
-    /// (`0.0` before the first inter-layer gap is observed).
+    /// Update the model/step-derived outlier bound (`4 * layer_compute_secs`)
+    /// for `c_layer_tail` so slow GPUs / large models never drop valid layer
+    /// tails while scheduler pauses and inter-request spans are rejected.
+    pub(super) fn set_layer_compute_bound(&self, layer_compute_secs: f64) {
+        if layer_compute_secs.is_finite() && layer_compute_secs > 0.0 {
+            self.clock.lock().expect("drive engagement clock").max_layer_tail_secs =
+                Some(4.0 * layer_compute_secs);
+        }
+    }
+
+    /// Advance the `(regime_epoch, bank_epoch)` keying `c_layer_tail`.
+    pub(super) fn sync_regime_epoch(&self, regime: RegimeEpoch, bank_epoch: u64) {
+        let mut clock = self.clock.lock().expect("drive engagement clock");
+        if regime > clock.regime {
+            clock.regime = regime;
+            clock.bank_epoch = bank_epoch;
+        } else if regime == clock.regime && bank_epoch > clock.bank_epoch {
+            clock.bank_epoch = bank_epoch;
+        }
+    }
+
+    /// Windowed live per-layer inter-park compute gap `c_layer_tail` in seconds
+    /// (`0.0` before the first inter-layer gap is observed in the current regime).
     pub(super) fn c_layer_tail(&self) -> f64 {
-        self.clock.lock().expect("drive engagement clock").c_layer_tail_ewma.unwrap_or(0.0)
+        self.clock.lock().expect("drive engagement clock").c_layer_tail_secs()
     }
 
     /// Record a demand-stalled miss (`bytes_exposed`).
@@ -1649,13 +1823,20 @@ impl DriveEngagement {
         self.bytes_exposed.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// Record an in-flight drive prefetch hit or `LinkMover` DMA staged hit.
+    /// Record an in-flight drive prefetch hit.
     pub(super) fn record_staged_hit(&self, bytes: u64, carryover: bool) {
         self.staged_hits.fetch_add(1, Ordering::Relaxed);
         self.bytes_hidden.fetch_add(bytes, Ordering::Relaxed);
         if carryover {
             self.carryover_hits.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Record an on-time `LinkMover` RAM->VRAM `MAP_STAGE` hit (PCIe DMA only,
+    /// never credited to SSD `bytes_hidden` or `staged_hits`).
+    pub(super) fn record_link_staged_hit(&self, bytes: u64) {
+        self.link_staged_hits.fetch_add(1, Ordering::Relaxed);
+        self.link_staged_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Record a zero-park hit on a prefetched expert that landed before use.
@@ -1702,6 +1883,61 @@ impl DriveEngagement {
         self.dma_host_wait_ns.fetch_add(ns, Ordering::Relaxed);
     }
 
+    /// Record per-phase nanoseconds inside `land_decode_misses_unified`:
+    /// `[phase_a_claim, phase_a_copy, phase_b_wait, phase_b_issue, signal_gate]`.
+    pub(super) fn record_dma_wait_phases(&self, phases: [u64; 5]) {
+        for (slot, ns) in self.dma_phase_ns.iter().zip(phases) {
+            if ns > 0 {
+                slot.fetch_add(ns, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Per-request delta of `dma_phase_ns`, formatted for diagnostic logging.
+    pub(super) fn take_dma_phases_line(&self) -> Option<String> {
+        let cur: [u64; 5] = std::array::from_fn(|i| self.dma_phase_ns[i].load(Ordering::Relaxed));
+        let mut prev = self.dma_phase_last.lock().expect("dma phase baseline");
+        let delta: [u64; 5] = std::array::from_fn(|i| cur[i].saturating_sub(prev[i]));
+        *prev = cur;
+        if delta.iter().all(|&v| v == 0) {
+            return None;
+        }
+        let ms = |ns: u64| ns as f64 / 1_000_000.0;
+        Some(format!(
+            "a_claim_ms={:.3} a_copy_ms={:.3} b_wait_ms={:.3} b_issue_ms={:.3} sig_ms={:.3}",
+            ms(delta[0]),
+            ms(delta[1]),
+            ms(delta[2]),
+            ms(delta[3]),
+            ms(delta[4]),
+        ))
+    }
+
+    /// Record one counter delta into `decode_timeline[idx]`.
+    pub(super) fn add_decode_timeline(&self, idx: usize, delta: u64) {
+        if delta > 0 {
+            if let Some(slot) = self.decode_timeline.get(idx) {
+                slot.fetch_add(delta, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Per-request delta of `decode_timeline`, formatted for diagnostic logging.
+    pub(super) fn take_decode_timeline_line(&self) -> Option<String> {
+        let cur: [u64; 10] = std::array::from_fn(|i| self.decode_timeline[i].load(Ordering::Relaxed));
+        let mut prev = self.decode_timeline_last.lock().expect("decode timeline baseline");
+        let d: [u64; 10] = std::array::from_fn(|i| cur[i].saturating_sub(prev[i]));
+        *prev = cur;
+        if d.iter().all(|&v| v == 0) {
+            return None;
+        }
+        let ms = |ns: u64| ns as f64 / 1_000_000.0;
+        Some(format!(
+            "ce_tail_file_ms={:.3} ce_tail_ram_ms={:.3} decode_back_ms={:.3} pre_ready_ms={:.3} self_gated_ms={:.3} inter_round_ms={:.3} reactor_file={} reactor_ram={} self_gated={} self_gated_experts={}",
+            ms(d[0]), ms(d[1]), ms(d[2]), ms(d[3]), ms(d[4]), ms(d[5]), d[6], d[7], d[8], d[9]
+        ))
+    }
+
     /// Per-request delta of `(staged_hits, dma_calls)` since the last completed
     /// request baseline, used to detect dead link-only `routed_hint_select`
     /// (`tier_complete && req_staged_hits == 0` once decode DMA is active).
@@ -1734,9 +1970,13 @@ impl DriveEngagement {
         RequestBaseline {
             burst_wall_ns,
             active_ns,
+            ssd_bytes_decode_burst: self.ssd_bytes_decode_burst.load(Ordering::Relaxed),
+            ssd_bytes_request_total: self.ssd_bytes_request_total.load(Ordering::Relaxed),
             bytes_hidden: self.bytes_hidden.load(Ordering::Relaxed),
             bytes_exposed: self.bytes_exposed.load(Ordering::Relaxed),
             staged_hits: self.staged_hits.load(Ordering::Relaxed),
+            link_staged_hits: self.link_staged_hits.load(Ordering::Relaxed),
+            link_staged_bytes: self.link_staged_bytes.load(Ordering::Relaxed),
             landed_hits: self.landed_hits.load(Ordering::Relaxed),
             carryover_hits: self.carryover_hits.load(Ordering::Relaxed),
             carryover_wasted: self.carryover_wasted.load(Ordering::Relaxed),
@@ -1769,6 +2009,37 @@ impl DriveEngagement {
         Some((active_ns as f64 / wall_ns as f64).clamp(0.0, 1.0))
     }
 
+    /// Current request's measured idle drive fraction (`1 - active_ns / wall_ns`)
+    /// since the previous completed request baseline, falling back to cumulative
+    /// `drive_busy_fraction` when no burst wall time has elapsed in the current
+    /// request yet, and `0.0` before any burst has elapsed.
+    pub(super) fn request_drive_idle_fraction(&self) -> f64 {
+        let (wall_ns, active_ns) = {
+            let clock = self.clock.lock().expect("drive engagement clock");
+            let now = Instant::now();
+            let wall = clock.burst_wall_ns.saturating_add(
+                clock.burst_since.map_or(0, |since| now.saturating_duration_since(since).as_nanos().min(u64::MAX as u128) as u64),
+            );
+            let active = clock.active_ns.saturating_add(
+                clock.active_since.map_or(0, |since| now.saturating_duration_since(since).as_nanos().min(u64::MAX as u128) as u64),
+            );
+            (wall, active)
+        };
+        let (base_wall, base_active) = {
+            let base = self.last_request.lock().expect("drive engagement baseline");
+            (base.burst_wall_ns, base.active_ns)
+        };
+        let req_wall = wall_ns.saturating_sub(base_wall);
+        if req_wall > 0 {
+            let req_active = active_ns.saturating_sub(base_active);
+            return (1.0 - (req_active as f64 / req_wall as f64)).clamp(0.0, 1.0);
+        }
+        if wall_ns > 0 {
+            return (1.0 - (active_ns as f64 / wall_ns as f64)).clamp(0.0, 1.0);
+        }
+        0.0
+    }
+
     /// Take a consistent cumulative snapshot of all engagement counters.
     pub(super) fn snapshot_with_site(&self, cpu_site_jobs: u64, cpu_site_experts: u64) -> EngagementSnapshot {
         let cur = self.current_baseline(cpu_site_jobs, cpu_site_experts);
@@ -1779,9 +2050,15 @@ impl DriveEngagement {
         };
         EngagementSnapshot {
             drive_busy_fraction,
+            burst_wall_ns: cur.burst_wall_ns,
+            active_drive_ns: cur.active_ns,
+            ssd_bytes_decode_burst: cur.ssd_bytes_decode_burst,
+            ssd_bytes_request_total: cur.ssd_bytes_request_total,
             bytes_hidden: cur.bytes_hidden,
             bytes_exposed: cur.bytes_exposed,
             staged_hits: cur.staged_hits,
+            link_staged_hits: cur.link_staged_hits,
+            link_staged_bytes: cur.link_staged_bytes,
             landed_hits: cur.landed_hits,
             carryover_hits: cur.carryover_hits,
             carryover_wasted: cur.carryover_wasted,
@@ -1817,9 +2094,15 @@ impl DriveEngagement {
         };
         let delta = RequestEngagementDelta {
             drive_busy_fraction,
+            req_burst_wall_ns: wall_ns,
+            req_active_drive_ns: active_ns,
+            req_ssd_bytes_decode_burst: cur.ssd_bytes_decode_burst.saturating_sub(prev.ssd_bytes_decode_burst),
+            req_ssd_bytes_request_total: cur.ssd_bytes_request_total.saturating_sub(prev.ssd_bytes_request_total),
             req_bytes_hidden: cur.bytes_hidden.saturating_sub(prev.bytes_hidden),
             req_bytes_exposed: cur.bytes_exposed.saturating_sub(prev.bytes_exposed),
             req_staged_hits: cur.staged_hits.saturating_sub(prev.staged_hits),
+            req_link_staged_hits: cur.link_staged_hits.saturating_sub(prev.link_staged_hits),
+            req_link_staged_bytes: cur.link_staged_bytes.saturating_sub(prev.link_staged_bytes),
             req_landed_hits: cur.landed_hits.saturating_sub(prev.landed_hits),
             req_carryover_hits: cur.carryover_hits.saturating_sub(prev.carryover_hits),
             req_carryover_wasted: cur.carryover_wasted.saturating_sub(prev.carryover_wasted),
@@ -2152,13 +2435,10 @@ pub(super) struct Telemetry {
     /// Per-volume `seismic_io::accounting::totals` snapshot taken when
     /// `Telemetry` starts (excluding prior `ImportingWeights` I/O).
     storage_baseline: Vec<seismic_io::Totals>,
-    /// Cumulative `seismic_io::Totals` across `LaunchWork::Generation` steps
-    /// only, keeping `Telemetry::line()` pure decode bandwidth (unpolluted by
-    /// weight import or prompt prefill).
-    /// Sliding window of the last `DECODE_STORAGE_WINDOW` decode steps' volume
-    /// totals so `Telemetry::line()` tracks live active SSD throughput instead
-    /// of being anchored to stale cold-start or load-time probe rates.
-    decode_storage: Mutex<VecDeque<seismic_io::Totals>>,
+    /// Regime- and bank-epoch-windowed decode-step volume totals so
+    /// `Telemetry::line()` tracks live active SSD throughput in the current
+    /// residency regime without an arbitrary fixed step count.
+    decode_storage: Mutex<RegimeWindow<StorageTotalsTally>>,
     /// The break-even reads ahead are admitted at in place of the measured
     /// one ([`Self::admit_at`]).
     #[cfg(test)]
@@ -2462,7 +2742,7 @@ impl Telemetry {
             feedable: AtomicU64::new(0),
             resize_generation: AtomicU64::new(0),
             storage_baseline,
-            decode_storage: Mutex::new(VecDeque::with_capacity(16)),
+            decode_storage: Mutex::new(RegimeWindow::new(RegimeEpoch::ZERO, 0)),
             #[cfg(test)]
             even: Mutex::new(None),
             spans,
@@ -2475,6 +2755,10 @@ impl Telemetry {
 
     pub(super) fn engagement(&self) -> &DriveEngagement {
         &self.engagement
+    }
+
+    pub(super) fn layer_count(&self) -> usize {
+        self.routing.maps.len()
     }
 
     pub(super) fn take_route_stats_summary(&self, residency: ResidencySnapshot) -> Option<String> {
@@ -2535,14 +2819,21 @@ impl Telemetry {
     /// below none and its rate is a busy volume's, so that is an invariant
     /// violation.
     pub(super) fn line(&self) -> Option<ReadLine> {
+        let (regime, bank_epoch) = {
+            let times = self.horizon.lock();
+            (times.regime_epoch(), times.bank_epoch())
+        };
         let decode_line = self
             .decode_storage
             .lock()
             .expect("watcher decode storage")
-            .iter()
-            .copied()
-            .sum::<seismic_io::Totals>()
-            .line();
+            .read(regime, bank_epoch)
+            .and_then(|(prev, curr)| {
+                [prev.totals, curr.totals]
+                    .into_iter()
+                    .sum::<seismic_io::Totals>()
+                    .line()
+            });
         let line = decode_line.or_else(|| {
             self.routing
                 .volumes
@@ -3152,14 +3443,20 @@ impl Telemetry {
                 }
                 cost.storage = self.delivered(costs);
                 {
-                    const DECODE_STORAGE_WINDOW: usize = 16;
+                    let (regime, bank_epoch) = {
+                        let times = self.horizon.lock();
+                        (times.regime_epoch(), times.bank_epoch())
+                    };
+                    self.engagement.sync_regime_epoch(regime, bank_epoch);
+                    if !resized && cost.seconds > 0.0 && !self.routing.maps.is_empty() {
+                        self.engagement
+                            .set_layer_compute_bound(cost.seconds / self.routing.maps.len() as f64);
+                    }
                     let step_totals: seismic_io::Totals = cost.storage.iter().map(|&(_, span)| span).sum();
                     if step_totals.busy > 0.0 {
                         let mut decode_storage = self.decode_storage.lock().expect("watcher decode storage");
-                        if decode_storage.len() >= DECODE_STORAGE_WINDOW {
-                            decode_storage.pop_front();
-                        }
-                        decode_storage.push_back(step_totals);
+                        let tally = decode_storage.count(regime, bank_epoch);
+                        tally.totals = [tally.totals, step_totals].into_iter().sum();
                     }
                 }
                 let line = self.line();
@@ -3696,9 +3993,10 @@ impl Telemetry {
         self.lock().costs.passes.beside()
     }
 
-    /// The passes' mean terms and the drive's seconds a read, as the
-    /// measured passes say ([`Passes::terms`]).
-    pub(super) fn terms(&self) -> Option<(magnitude_cost_model::Terms, f64)> {
+    /// The passes' mean terms, the drive's seconds a read, and exposed
+    /// synchronous demand stall per miss, as the measured passes say
+    /// ([`Passes::terms`]).
+    pub(super) fn terms(&self) -> Option<(magnitude_cost_model::Terms, f64, f64)> {
         self.lock().costs.passes.terms()
     }
 
@@ -4319,8 +4617,8 @@ mod served_tests {
         engagement.read_started();
         engagement.read_started();
         std::thread::sleep(std::time::Duration::from_millis(5));
-        engagement.read_finished();
-        engagement.read_finished();
+        engagement.read_finished(1_410_000);
+        engagement.read_finished(1_410_000);
         engagement.on_decode_ended(std::time::Instant::now());
         // Idle gap between requests must NOT dilute drive_busy_fraction.
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -4505,17 +4803,107 @@ mod served_tests {
         engagement.on_decode_began(t0);
         // Layer L demand read starts and finishes.
         engagement.demand_read_started();
-        engagement.demand_read_finished();
+        engagement.demand_read_finished(1_000_000);
         assert_eq!(engagement.active_reads(), 0);
         // Speculative ahead read runs during the inter-layer compute gap.
         engagement.read_started();
         assert_eq!(engagement.active_reads(), 1);
         // Layer L+1 FILE_REQUEST arrives 2 ms after layer L demand finished.
         engagement.on_layer_request(std::time::Instant::now() + std::time::Duration::from_millis(2));
-        engagement.read_finished();
+        engagement.read_finished(1_000_000);
         let tail = engagement.c_layer_tail();
         assert!((1.5e-3..=5.0e-3).contains(&tail), "expected ~2 ms inter-layer tail despite overlapping ahead read, got {tail}");
         engagement.on_decode_ended(std::time::Instant::now());
+    }
+
+    #[test]
+    fn c_layer_tail_scales_bound_with_model_compute_and_resets_on_regime_epoch() {
+        let engagement = super::DriveEngagement::default();
+        // Slow GPU / large model: 80 ms/layer -> outlier bound is 4 * 80 ms = 320 ms.
+        // Old hardcoded 50 ms clamp would drop every valid 80 ms sample.
+        engagement.set_layer_compute_bound(0.080);
+        let t0 = std::time::Instant::now();
+        engagement.on_decode_began(t0);
+        engagement.demand_read_started();
+        engagement.demand_read_finished(1_000_000);
+        engagement.on_layer_request(std::time::Instant::now() + std::time::Duration::from_millis(80));
+        let tail = engagement.c_layer_tail();
+        assert!(
+            (0.075..=0.095).contains(&tail),
+            "80 ms layer tail must be accepted under 320 ms model-derived bound, got {tail}"
+        );
+
+        // Scheduler pause (500 ms > 320 ms bound) must be rejected without poisoning the window.
+        engagement.demand_read_started();
+        engagement.demand_read_finished(1_000_000);
+        engagement.on_layer_request(std::time::Instant::now() + std::time::Duration::from_millis(500));
+        let tail_after_pause = engagement.c_layer_tail();
+        assert!(
+            (tail_after_pause - tail).abs() < 1e-9,
+            "500 ms outlier above 4x bound must be ignored, got {tail_after_pause} vs {tail}"
+        );
+
+        // Advancing regime_epoch invalidates stale measurements from the old regime.
+        engagement.sync_regime_epoch(crate::experts::horizon::RegimeEpoch::ZERO.next(), 1);
+        assert_eq!(engagement.c_layer_tail(), 0.0, "regime_epoch advance must reset c_layer_tail");
+        engagement.on_decode_ended(std::time::Instant::now());
+    }
+
+    #[test]
+    fn drive_engagement_same_window_ssd_bytes_and_link_staged_separation() {
+        let engagement = super::DriveEngagement::default();
+        let residency = super::ResidencySnapshot {
+            vram_slots: 54,
+            host_slots: 128,
+            total_experts: 384,
+            vram_held: 2100,
+            vram_capacity: 2300,
+            vram_reserve: 48,
+        };
+
+        // Prefill / inter-round read outside decode burst must NOT credit ssd_bytes_decode_burst,
+        // but MUST still credit ssd_bytes_request_total so reads cannot hide in inter-round gaps.
+        engagement.read_started();
+        engagement.read_finished(8_600_000);
+        let pre = engagement.snapshot();
+        assert_eq!(pre.ssd_bytes_decode_burst, 0);
+        assert_eq!(pre.ssd_bytes_request_total, 8_600_000);
+
+        // Inside decode burst: completed demand + ahead reads credit both counters;
+        // partial-before-cancel bytes (2_100_000) credit both; 0-byte unstarted cancel credits 0;
+        // LinkMover RAM->VRAM hits stay separate from SSD bytes_hidden.
+        let t0 = std::time::Instant::now();
+        engagement.on_decode_began(t0);
+        engagement.demand_read_started();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        engagement.demand_read_finished(8_600_000);
+        engagement.read_started();
+        engagement.read_finished(4_300_000);
+        engagement.read_started();
+        engagement.read_finished(2_100_000);
+        engagement.read_started();
+        engagement.read_finished(0);
+        engagement.on_decode_ended(std::time::Instant::now());
+
+        engagement.record_link_staged_hit(8_600_000);
+        let snap = engagement.snapshot();
+        assert_eq!(snap.ssd_bytes_decode_burst, 15_000_000);
+        assert_eq!(snap.ssd_bytes_request_total, 23_600_000);
+        assert!(snap.burst_wall_ns > 0);
+        assert!(snap.active_drive_ns > 0);
+        assert_eq!(snap.link_staged_hits, 1);
+        assert_eq!(snap.link_staged_bytes, 8_600_000);
+        assert_eq!(snap.staged_hits, 0, "LinkMover hits must not pollute SSD staged_hits");
+        assert_eq!(snap.bytes_hidden, 0, "LinkMover bytes must not pollute SSD bytes_hidden");
+
+        let line = engagement.request_summary_line(0, 0, residency).expect("delta line");
+        assert!(line.contains("req_burst_wall_ms="), "{line}");
+        assert!(line.contains("req_active_drive_ms="), "{line}");
+        assert!(line.contains("req_ssd_bytes_decode_burst=15000000"), "{line}");
+        assert!(line.contains("req_ssd_bytes_request_total=23600000"), "{line}");
+        assert!(line.contains("req_link_staged_hits=1"), "{line}");
+        assert!(line.contains("req_link_staged_bytes=8600000"), "{line}");
+        assert!(line.contains("req_bytes_hidden=0"), "{line}");
     }
 
     /// Fix 3: `Feed::flush_verify` holds a completed speculative verify step

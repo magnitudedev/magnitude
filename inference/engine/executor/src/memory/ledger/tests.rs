@@ -2,7 +2,6 @@
 //! representation for. No OS: readings are handed in.
 
 use super::*;
-use crate::memory::supply::Ceiling;
 use seismic::memory::Wiring::Pageable;
 use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
@@ -1769,10 +1768,10 @@ fn a_loads_claims_find_the_room_its_search_priced() {
 #[test]
 fn the_m4_pros_recorded_sample_prices_the_wired_grant() {
     const STORE: u64 = 51_539_607_552;
-    let reserve = Ceiling::execution_reserve_for(seismic::fixtures::M4_PRO_WORKING_SET);
+    let recorded = seismic::host_samples::m4_pro();
+    let reserve = recorded.reclaim_band;
     let grant = 36_858_904_576 - reserve;
     let scope = Ledgers::new();
-    let recorded = seismic::host_samples::m4_pro();
     assert_eq!(recorded.total, STORE);
     let sample = Sample::scripted(scope.changes(), recorded);
     let (ledgers, reading) = DeviceLedgers::unified_in(&scope, shape()).read_granted(&sample, DeviceGrant::Wired { working_set: seismic::fixtures::M4_PRO_WORKING_SET, left: None });
@@ -1827,8 +1826,8 @@ fn planning_room_capacity_is_structural_not_momentary_free() {
     assert_eq!(budget.available(), FREE_20G, "momentary free room at load is 20 GiB");
     assert_eq!(
         budget.capacity(),
-        WORKING_SET_48G - Ceiling::execution_reserve_for(WORKING_SET_48G),
-        "structural capacity is 48 GiB working set less Metal execution reserve, not momentary 20 GiB free"
+        WORKING_SET_48G - sample_data.reclaim_band,
+        "structural capacity is 48 GiB working set less OS reclaim_band reserve, not momentary 20 GiB free"
     );
 
     // Unified Linux CUDA (128 GiB host, 120 GiB CUDA limit) with 30 GiB free at load.
@@ -2016,7 +2015,7 @@ fn a_settled_idle_sleep_opens_a_fresh_baseline_at_the_next_reading() {
         wired: Some(seismic::WiredFigures { limit: seismic::WiredLimit::Set(22 * GB), wire_count: 4 * GB, at: wake }),
         ..host_sample(48 * GB, 20 * GB)
     };
-    let reserve = Ceiling::execution_reserve_for(22 * GB);
+    let reserve = woken_sample.reclaim_band;
     let woken = ledger.read_after(ledger.sampled(wake), Reading::unified(&woken_sample, u64::MAX), true);
     assert_eq!(woken.guarantee(), 0, "an unmonitored sleep is not one step's supply rise");
     assert_eq!(woken.budget(), 18 * GB - reserve, "wired ceiling takes the new wired baseline less execution reserve");
@@ -2778,6 +2777,38 @@ fn graph_slots_yield_to_bank_only_when_bank_value_exceeds_rebuild_value() {
     drop(backing);
 }
 
+/// When `CacheKind::Bank` has been reclaimed to 0 bytes (at floor), its
+/// prospective marginal value (`Ledger::set_bank_marginal_value`) still lets
+/// lower-value `CacheKind::GraphSlots` yield to bank regrowth while preserving
+/// higher-value `GraphSlots`.
+#[test]
+fn graph_slots_yield_to_bank_at_floor_via_marginal_value() {
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    read(&ledger, &mut clock, 64 * GB, 64 * GB, None);
+    let _weights = commit(&ledger, 60 * GB);
+    let graph_slots = ledger.cached(CacheKind::GraphSlots, 4 * GB).expect("graph slots fit");
+    read(&ledger, &mut clock, 64 * GB, 0, None);
+
+    graph_slots.value(Value::per_byte(0.40, NonZeroU64::new(4 * GB).unwrap()));
+    assert!(!ledger.estimate().graph_slots_yield_to_bank(), "unvalued empty bank does not evict valued GraphSlots");
+
+    // Marginal value below GraphSlots rebuild value: GraphSlots stay warm.
+    ledger.set_bank_marginal_value(Some(Value::per_byte(0.10, NonZeroU64::new(4 * GB).unwrap())));
+    assert!(!ledger.estimate().graph_slots_yield_to_bank(), "lower-value bank does not evict GraphSlots");
+    assert_eq!(ledger.estimate().import_room(), 0);
+
+    // Marginal value above GraphSlots rebuild value: GraphSlots yield to bank regrowth.
+    ledger.set_bank_marginal_value(Some(Value::per_byte(2.00, NonZeroU64::new(4 * GB).unwrap())));
+    assert!(ledger.estimate().graph_slots_yield_to_bank(), "higher-value marginal bank evicts idle GraphSlots");
+    assert_eq!(ledger.estimate().import_room(), 4 * GB);
+    let backing = ledger
+        .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::Records, 2 * GB))
+        .expect("Records backing reclaims lower-value GraphSlots from floor");
+    assert_eq!(graph_slots.bytes(), 2 * GB);
+    drop(backing);
+}
+
 #[test]
 fn prefix_yields_to_bank_only_when_bank_value_exceeds_prefix_value() {
     let (_scope, ledger, _pool) = host();
@@ -2822,7 +2853,7 @@ fn prefix_yields_to_bank_only_when_bank_value_exceeds_prefix_value() {
 fn live_iogpu_wire_count_does_not_attribute_own_growth_to_others_while_counted_lags() {
     const LAG_1S: Duration = Duration::from_secs(1);
     const WORKING_SET: u64 = 36 * GB;
-    let reserve = Ceiling::execution_reserve_for(WORKING_SET);
+    let reserve = 0u64;
     const OTHERS_WIRED: u64 = 142 << 20;
     const GROWTH: u64 = 750 << 20;
 
@@ -2877,7 +2908,7 @@ fn live_iogpu_wire_count_does_not_attribute_own_growth_to_others_while_counted_l
 fn metal_wired_ceiling_reserves_command_buffer_headroom_for_elastic_bank() {
     const TOTAL_16G: u64 = 16 * GB;
     const WORKING_SET: u64 = 11_453_251_584; // 16 GB M1 recommendedMaxWorkingSetSize
-    let reserve_16g = Ceiling::execution_reserve_for(WORKING_SET); // ~954.4 MB (> 512 MiB floor)
+    let reserve_16g = 0u64;
     const BLOCK_512M: u64 = 512 << 20;
     const COMMITTED: u64 = 6 * GB;
 
@@ -2955,7 +2986,7 @@ fn metal_wired_ceiling_reserves_command_buffer_headroom_for_elastic_bank() {
     const TOTAL_32G: u64 = 32 * GB;
     const WORKING_SET_M2PRO: u64 = 26_800_603_136;
     const OTHERS_WIRED_M2PRO: u64 = 515_842_180;
-    let reserve_m2pro = Ceiling::execution_reserve_for(WORKING_SET_M2PRO);
+    let reserve_m2pro = 0u64;
     const COMMITTED_M2PRO: u64 = 7 * GB;
     let scope32 = Ledgers::new();
     let ledger32 = scope32.ledger(seismic::StoreIdentity::HostRam, shape());
@@ -2986,8 +3017,8 @@ fn metal_wired_ceiling_reserves_command_buffer_headroom_for_elastic_bank() {
     assert_eq!(est32.budget(), wired_grant);
     assert_eq!(est32.target(), wired_grant - BLOCK_512M - COMMITTED_M2PRO);
     assert!(
-        COMMITTED_M2PRO + est32.target() <= WORKING_SET_M2PRO - (1_500_000_000),
-        "32 GiB Metal 4 target must leave >1.5 GB below recommendedMaxWorkingSetSize"
+        COMMITTED_M2PRO + est32.target() <= WORKING_SET_M2PRO - (OTHERS_WIRED_M2PRO + BLOCK_512M),
+        "32 GiB Metal 4 target must leave others_wired + one records block below recommendedMaxWorkingSetSize"
     );
 }
 
@@ -3000,7 +3031,7 @@ fn metal_wired_ceiling_reserves_command_buffer_headroom_for_elastic_bank() {
 fn metal_working_set_left_reconciles_uncharged_metal_allocations() {
     const TOTAL_16G: u64 = 16 * GB;
     const WORKING_SET: u64 = 11_453_251_584;
-    let reserve = Ceiling::execution_reserve_for(WORKING_SET);
+    let reserve = 0u64;
     const COMMITTED: u64 = 8 * GB;
     const UNCHARGED_METAL: u64 = 400 << 20;
 
@@ -3053,6 +3084,73 @@ fn metal_working_set_left_reconciles_uncharged_metal_allocations() {
     );
 }
 
+/// A transient `MTLDevice.currentAllocatedSize` lag (e.g. ~3 GiB of retired
+/// prompt-group Metal buffers still counted in `currentAllocatedSize` briefly
+/// after async detach/drop) must bound `wired_grant` only while the lag is live
+/// and recover full `budget()` and `grow_room()` on the next settled reading
+/// instead of latching monotonically for the rest of the process.
+#[test]
+fn metal_transient_async_drop_lag_does_not_permanently_pin_wired_grant() {
+    const TOTAL_48G: u64 = 48 * GB;
+    const WORKING_SET: u64 = 44 * GB;
+    const COMMITTED: u64 = 38 * GB;
+    const STEADY_OVERHEAD: u64 = 300 << 20;
+    const TRANSIENT_DROP_LAG: u64 = 3 * GB;
+
+    let scope = Ledgers::new();
+    let ledger = scope.ledger(seismic::StoreIdentity::HostRam, shape());
+    let mut clock = Clock::new();
+    let sample_with = |at: Instant, own_wired: u64, free: u64| seismic::HostSample {
+        at,
+        counted: seismic::Counted { at, lag: Duration::ZERO },
+        wired: Some(seismic::WiredFigures {
+            limit: seismic::WiredLimit::OsDefault,
+            wire_count: own_wired,
+            at,
+        }),
+        ..host_sample(TOTAL_48G, free)
+    };
+
+    let t0 = clock.next();
+    ledger.read(
+        ledger.sampled(t0),
+        Reading::unified_with_left(&sample_with(t0, 0, 44 * GB), WORKING_SET, Some(WORKING_SET)),
+    );
+    let base = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, COMMITTED))
+        .expect("committed fits");
+    ledger
+        .change(|_| base.entry().take(&base.entry().change(), COMMITTED, seismic::memory::Wiring::Wired))
+        .expect("committed wired");
+
+    // Transient spike: Metal still counts 3 GiB of just-dropped prompt buffers.
+    let spiked_left = WORKING_SET - COMMITTED - TRANSIENT_DROP_LAG;
+    let t1 = clock.next();
+    let est_spiked = ledger.read(
+        ledger.sampled(t1),
+        Reading::unified_with_left(&sample_with(t1, COMMITTED, 6 * GB), WORKING_SET, Some(spiked_left)),
+    );
+    assert_eq!(est_spiked.budget(), WORKING_SET - TRANSIENT_DROP_LAG);
+
+    // Next settled reading: Metal reclaimed the dropped buffers; only steady overhead remains.
+    let settled_left = WORKING_SET - COMMITTED - STEADY_OVERHEAD;
+    let t2 = clock.next();
+    let est_recovered = ledger.read(
+        ledger.sampled(t2),
+        Reading::unified_with_left(&sample_with(t2, COMMITTED, 6 * GB), WORKING_SET, Some(settled_left)),
+    );
+    assert_eq!(
+        est_recovered.budget(),
+        WORKING_SET - STEADY_OVERHEAD,
+        "wired_grant must recover full headroom once transient Metal drop lag clears"
+    );
+    assert_eq!(
+        est_recovered.grow_room(),
+        WORKING_SET - STEADY_OVERHEAD - COMMITTED,
+        "elastic bank grow_room must recover after transient Metal drop lag clears"
+    );
+}
+
 /// Reproduces F-050 on discrete CUDA/Vulkan GPUs (A10G 23 GiB / RTX 4090 /
 /// RTX A4000 16 GiB): `Reading::with_cache_reserve` reserves
 /// `discrete_device_cache_reserve(capacity)` strictly from elastic bank cache
@@ -3063,15 +3161,18 @@ fn metal_working_set_left_reconciles_uncharged_metal_allocations() {
 /// admission.
 #[test]
 fn discrete_device_cache_reserve_bounds_elastic_bank_without_reducing_resident_admission() {
-    use crate::memory::supply::discrete_device_cache_reserve;
+    use crate::memory::supply::{cuda_primary_ctx_reserve, discrete_device_cache_reserve};
 
     const MIB: u64 = 1 << 20;
     const VRAM: u64 = 23 * GB; // A10G 23 GiB
-    const RESERVE: u64 = 512 * MIB;
+    const RESERVE: u64 = 260 * MIB;
     const COMMITTED: u64 = 10 * GB;
     const EXTERNAL_CTX: u64 = 260 * MIB;
 
-    assert_eq!(discrete_device_cache_reserve(VRAM), RESERVE);
+    assert_eq!(cuda_primary_ctx_reserve(Some(VRAM), VRAM - RESERVE, VRAM), RESERVE);
+    assert_eq!(cuda_primary_ctx_reserve(Some(12 * GB), 12 * GB - 280 * MIB, 12 * GB), 280 * MIB);
+    assert_eq!(cuda_primary_ctx_reserve(None, 32 * GB - 410 * MIB, 32 * GB), 410 * MIB);
+    assert_eq!(discrete_device_cache_reserve(VRAM), 512 * MIB);
     assert_eq!(discrete_device_cache_reserve(16 * GB), 512 * MIB);
     assert_eq!(discrete_device_cache_reserve(12 * GB), 384 * MIB);
     assert_eq!(discrete_device_cache_reserve(8 * GB), 384 * MIB);
@@ -3239,7 +3340,7 @@ fn in_flight_relief_defers_backed_reclaimer_and_idle_reclaims_synchronously() {
 fn metal_execution_reserve_bank_cushion_and_wired_jitter_stability() {
     const TOTAL_32G: u64 = 32 * GB;
     const WORKING_SET: u64 = 26_800_603_136; // M2 Pro 32 GB
-    let reserve = Ceiling::execution_reserve_for(WORKING_SET); // capped at 2 GiB
+    let reserve = 0u64;
     const BLOCK_UNIT: u64 = 256 << 20; // 256 MiB records pool block
     const COMMITTED: u64 = 10 * GB;
     const OTHERS_WIRED: u64 = 512 << 20;

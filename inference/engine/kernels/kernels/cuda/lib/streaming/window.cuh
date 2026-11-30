@@ -116,11 +116,18 @@ template <class B> struct Window {
         packets = streaming_window_packets(ROWS, row_packets, PACKET, (u32)stride, window);
         pitch = streaming_window_pitch(ROWS, PACKET, packets, (u32)stride, window);
         windows = streaming_window_count(row_packets, packets);
-        const bool aligned = B::source_matrix_bytes(seismic_words_value) % 16 == 0 &&
-                             B::out_matrix_bytes(seismic_words_value) % 16 == 0;
-        const bool wide = whole ? (stride == row ? n * row % 16 == 0 : stride % 16 == 0 && row % 16 == 0)
-                                : stride % 16 == 0 && row % 16 == 0 && pitch == packets * PACKET;
-        unit = aligned && wide ? 16u : NARROW;
+        u64 align_mask = B::source_matrix_bytes(seismic_words_value) | B::out_matrix_bytes(seismic_words_value) |
+                         (u64)pitch;
+        if (whole) {
+            if (stride == row) {
+                align_mask |= ((u64)ROWS * row) | ((n % (u64)ROWS) * row);
+            } else {
+                align_mask |= stride | row;
+            }
+        } else {
+            align_mask |= stride | row | ((u64)packets * PACKET);
+        }
+        unit = load_unit((u32)(align_mask & 15u));
         if constexpr (B::planar()) {
             // A planar record is its codes and its grid, whose bytes need not
             // fill 16-byte units: records lie only as aligned as their size

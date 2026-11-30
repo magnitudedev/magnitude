@@ -723,6 +723,65 @@ impl Hold {
 #[derive(Clone)]
 pub(crate) struct Time(Arc<Mutex<Times>>);
 
+/// Canonical Zipf harmonic sum `H(x)` for `x >= 0` (`α = 1`, matching
+/// `magnitude_cost_model::MissModel::LOCALITY_EXPONENT`), linearly interpolated
+/// on `[0, 1]` and asymptotic `ln(x + 0.5) + γ` for `x >= 1`.
+fn zipf_harmonic(x: f64) -> f64 {
+    // Euler-Mascheroni constant γ.
+    const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
+    if x <= 0.0 {
+        0.0
+    } else if x < 1.0 {
+        x
+    } else {
+        (x + 0.5).ln() + EULER_GAMMA
+    }
+}
+
+/// Canonical Zipf miss fraction `m(r, E) = 1 - H(r) / H(E)` for `r` held slots
+/// per layer out of `E` experts per layer (`MissModel::LOCALITY_EXPONENT = 1`).
+fn zipf_miss_fraction(slots_per_layer: f64, experts_per_layer: f64) -> f64 {
+    if experts_per_layer <= 0.0 || slots_per_layer >= experts_per_layer {
+        return 0.0;
+    }
+    if slots_per_layer <= 0.0 {
+        return 1.0;
+    }
+    let h_e = zipf_harmonic(experts_per_layer);
+    if h_e <= 0.0 {
+        return 0.0;
+    }
+    (1.0 - zipf_harmonic(slots_per_layer) / h_e).clamp(0.0, 1.0)
+}
+
+/// Whether growing a tier from `anchor` to `records` (across `layers` member
+/// layers of `experts_per_layer` experts each) produces a statistically
+/// distinguishable drop in Zipf miss fraction:
+/// `Δm = m(r_anchor, E) - m(r_now, E) >= 2 * sqrt(m_anchor * (1 - m_anchor) / E)`
+/// (2-sigma binomial standard error over the layer's expert space `E`).
+///
+/// At low residency every added slot slashes misses so even small grows
+/// advance `regime_epoch` immediately; near saturation the Zipf tail is flat
+/// so tiny grows preserve the epoch until `crossed_whole` triggers.
+fn material_miss_delta(anchor: u64, records: u64, layers: u64, experts_per_layer: u64) -> bool {
+    if records <= anchor {
+        return false;
+    }
+    if anchor == 0 {
+        return true;
+    }
+    let layers = layers.max(1) as f64;
+    let e = experts_per_layer as f64;
+    if e <= 0.0 {
+        return false;
+    }
+    let m_anchor = zipf_miss_fraction(anchor as f64 / layers, e);
+    let m_now = zipf_miss_fraction(records as f64 / layers, e);
+    let delta_m = (m_anchor - m_now).max(0.0);
+    let two_sigma = 2.0 * (m_anchor * (1.0 - m_anchor) / e).sqrt();
+    delta_m > 0.0 && delta_m >= two_sigma
+}
+
 /// [`Time`]'s state.
 pub(crate) struct Times {
     /// Read here; written only through [`Times::register`] and
@@ -733,13 +792,16 @@ pub(crate) struct Times {
     /// records at the last `regime_epoch` advance (its regime anchor), and
     /// whether the tier currently holds every expert (`whole`).
     tiers: Vec<Vec<(Turnover, u64, u64, bool)>>,
+    /// Per group `(layers, experts_per_layer)` geometry used to evaluate the
+    /// Zipf marginal-miss delta on elastic tier growth (`(1, 0)` when unset).
+    geometry: Vec<(u64, u64)>,
     /// Every tier-0 record of the load, every tier-0 move: global rates
     /// (σ, Δ_j, the regime's and gate's terms) roll on its epochs. Its K
     /// is the sum of the groups' tier-0 records.
     bank: (Turnover, u64),
     /// Physical tier/residency regime epoch: advances on any tier shrink,
-    /// material tier growth (>= 20% from the last regime anchor), or
-    /// [`ResidencyState`] change.
+    /// material tier growth (2-sigma Zipf miss-rate drop from the last regime
+    /// anchor), or [`ResidencyState`] / partial <-> whole change.
     regime: RegimeEpoch,
     /// Latest physical residency/tier state.
     residency: ResidencyState,
@@ -761,10 +823,12 @@ impl Time {
                     .collect()
             })
             .collect();
+        let geometry = vec![(1, 0); records.len()];
         let bank = (Turnover::new(&clock), records.iter().map(|tiers| tiers[0]).sum());
         Self(Arc::new(Mutex::new(Times {
             clock,
             tiers,
+            geometry,
             bank,
             regime: RegimeEpoch::ZERO,
             residency: ResidencyState::default(),
@@ -807,16 +871,24 @@ impl Times {
         }
     }
 
+    /// Set group `group`'s `(layers, experts_per_layer)` geometry so elastic
+    /// growth evaluates the Zipf miss-rate impact against the group's actual
+    /// expert space.
+    pub(crate) fn set_group_geometry(&mut self, group: usize, layers: u64, experts_per_layer: u64) {
+        self.geometry[group] = (layers.max(1), experts_per_layer);
+    }
+
     /// `group`'s `tier` resized to `records`: its turnover closes its epoch
     /// and restarts `Unturned`; a tier-0 resize does so for the bank-wide
     /// turnover too, at the bank's new sum.
     ///
     /// Any shrink (`records < before`) or partial <-> whole residency
     /// transition advances [`Self::regime_epoch`] immediately. Elastic growth
-    /// within partial residency advances [`Self::regime_epoch`] once
-    /// cumulative growth from the last regime anchor reaches >= 20% (or from
-    /// 0), preventing small mid-request bank grows (e.g. +2..10%) from wiping
-    /// proven target decode costs and triggering M = 1 probe storms.
+    /// within partial residency advances [`Self::regime_epoch`] once the
+    /// cumulative Zipf miss-fraction drop from the last regime anchor exceeds
+    /// 2-sigma binomial noise (`material_miss_delta`), so small grows at low
+    /// residency advance immediately while tiny grows near saturation do not
+    /// trigger gratuitous `M = 1` probe storms.
     pub(crate) fn resized(&mut self, group: usize, tier: TierId, records: u64) {
         let whole = self.tiers[group][Self::index(&self.tiers[group], group, tier)].3;
         self.resized_with_whole(group, tier, records, whole);
@@ -824,9 +896,11 @@ impl Times {
 
     /// [`Self::resized`] with the tier's updated `whole` residency status:
     /// crossing the partial <-> whole boundary always advances
-    /// [`Self::regime_epoch`] even when the slot delta is `< 20%` (e.g.
+    /// [`Self::regime_epoch`] even when the marginal miss delta is tiny (e.g.
     /// `509 -> 512`).
     pub(crate) fn resized_with_whole(&mut self, group: usize, tier: TierId, records: u64, whole: bool) {
+        let max_tier_records = self.tiers[group].iter().map(|(_, held, _, _)| *held).max().unwrap_or(0);
+        let (geom_layers, geom_experts) = self.geometry[group];
         let Self { clock, tiers, bank, regime, .. } = self;
         let (turnover, held, anchor, was_whole) = Self::tier(tiers, group, tier);
         let before = std::mem::replace(held, records);
@@ -838,8 +912,16 @@ impl Times {
         }
         if before != records || crossed_whole {
             let shrunk = records < before;
+            let (layers, experts_per_layer) = if geom_experts > 0 {
+                (geom_layers, geom_experts)
+            } else {
+                // Fallback when geometry was not explicitly set: use the group's
+                // largest tier capacity (e.g. host tier covering E experts) or
+                // the uninformative midpoint bound `2 * anchor`.
+                (1, max_tier_records.max(anchor.saturating_mul(2)).max(records))
+            };
             let material_growth = records > before
-                && (*anchor == 0 || records.saturating_sub(*anchor) >= (*anchor / 5).max(1));
+                && material_miss_delta(*anchor, records, layers, experts_per_layer);
             if shrunk || material_growth || crossed_whole {
                 *anchor = records;
                 *regime = regime.next();
@@ -1243,5 +1325,37 @@ mod tests {
         // Shrinking back to partial (512 -> 509, whole=false): must bump regime_epoch.
         times.resized_with_whole(0, Tier::COMPUTE, 509, false);
         assert_eq!(times.regime_epoch(), at_whole.next(), "leaving whole residency must advance regime_epoch");
+    }
+
+    /// With explicit group geometry (`E = 512`), small slot grows at low
+    /// residency (where every added slot slashes Zipf misses) advance
+    /// `regime_epoch` immediately, whereas larger slot grows near saturation
+    /// (flat Zipf tail) preserve `regime_epoch` until `crossed_whole`.
+    #[test]
+    fn low_residency_small_growth_advances_regime_epoch_while_near_saturation_suppresses_it() {
+        let time = Time::new(&[vec![10]], 8);
+        let mut times = time.lock();
+        times.set_group_geometry(0, 1, 512);
+        let initial = times.regime_epoch();
+
+        // Low residency: +4 slots out of 512 (+0.78% of E) cuts Zipf misses by
+        // > 2-sigma -> advances regime_epoch immediately.
+        times.resized_with_whole(0, Tier::COMPUTE, 14, false);
+        let after_low = times.regime_epoch();
+        assert_eq!(after_low, initial.next(), "low-residency 10 -> 14 must advance regime_epoch");
+
+        // Jump to near saturation (480 / 512 = 93.75%).
+        times.resized_with_whole(0, Tier::COMPUTE, 480, false);
+        let at_480 = times.regime_epoch();
+        assert_eq!(at_480, after_low.next());
+
+        // Near saturation: +25 slots (480 -> 505, still partial) has a tiny
+        // Zipf miss delta (< 2-sigma) -> preserves regime_epoch (no probe storm).
+        times.resized_with_whole(0, Tier::COMPUTE, 505, false);
+        assert_eq!(times.regime_epoch(), at_480, "near-saturation 480 -> 505 partial growth must preserve regime_epoch");
+
+        // Crossing whole (505 -> 512, whole=true) advances immediately.
+        times.resized_with_whole(0, Tier::COMPUTE, 512, true);
+        assert_eq!(times.regime_epoch(), at_480.next(), "crossing whole must advance regime_epoch");
     }
 }

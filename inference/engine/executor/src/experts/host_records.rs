@@ -377,6 +377,12 @@ struct Whole {
     read: Option<Step>,
     holds: u32,
     from: MapStep,
+    /// Borrowed from the `Ready` reserve for a single rejected `tier_copy_dma`
+    /// prefill pass (`claim_transient`, never mapped in `tier_map`): counted
+    /// in `reserved()` so `refill_tier()` never evicts hot `Host::Kept`
+    /// residents, and returned directly to `Host::Ready` once `holds` drops to
+    /// zero.
+    transient: bool,
 }
 
 /// What a host record holds.
@@ -389,7 +395,7 @@ enum Host {
     /// it, the request at `answer` (its landing launch), which the landing
     /// answers with it; the reserve's while it lands where `taking` is a
     /// read ahead's.
-    Landing { staged: Staged, answer: Option<Point>, from: MapStep, taking: Taking },
+    Landing { staged: Staged, answer: Option<Point>, from: MapStep, taking: Taking, transient: bool },
     /// Its expert whole, mapped.
     Kept(Whole),
     /// Its expert whole, mapped, and the outstanding answer of a request:
@@ -511,6 +517,12 @@ pub(super) struct HostRecords {
     landing: HashMap<Staged, u32>,
     writing_back: HashMap<Staged, u32>,
     ahead: usize,
+    /// Count of active transient prefill slots (`Landing`/`Kept`/`Answering`
+    /// with `transient == true`) and subset with `record >= self.lent`,
+    /// maintained exclusively by [`Self::set`] so `reserved()` stays invariant
+    /// while rejected prefill reads borrow `Ready` slots.
+    transient_count: usize,
+    transient_past_lent: usize,
     lacking: BTreeSet<Staged>,
     /// Experts that left the tier (`old.present() -> lacking`) since the last
     /// [`Self::take_evicted`] drain (`None` if overflowed past [`MAX_EVICTED_LOG`]).
@@ -523,6 +535,11 @@ pub(super) struct HostRecords {
     claimed: usize,
     /// The records the store holds storage for: every one but the holes.
     present: u32,
+    /// First record index a prompt group's seeds may address (`<= lent`):
+    /// equals `lent` when there is no bulk-prefill conveyor extension, or
+    /// `base_lent` (`scratch + base_conveyor`) when `[seeded_from, lent)` is
+    /// a phase-aware bulk conveyor extension released before seeding.
+    seeded_from: u32,
     /// How the steps resolving the records' map see an unmapping.
     resolution: Resolution,
     /// The device is past every point before this ([`Self::passed`]), none
@@ -614,6 +631,8 @@ impl HostRecords {
             landing: HashMap::new(),
             writing_back: HashMap::new(),
             ahead: 0,
+            transient_count: 0,
+            transient_past_lent: 0,
             lacking,
             evicted_log: Some(Vec::new()),
             experts,
@@ -621,6 +640,7 @@ impl HostRecords {
             holding: vec![0; layers],
             claimed: 0,
             present: 0,
+            seeded_from: lent,
             pool: 0,
             resolution,
             progress: None,
@@ -697,11 +717,31 @@ impl HostRecords {
         let old = std::mem::replace(&mut self.records[record as usize], content);
         // A copy held or let go, a read ranked: no index moves.
         if let (Host::Kept(was), Host::Kept(is)) | (Host::Answering(was, _), Host::Answering(is, _)) = (old, content) {
-            if (was.staged, was.kept) == (is.staged, is.kept) {
+            if (was.staged, was.kept, was.transient) == (is.staged, is.kept, is.transient) {
                 if was.holds > 0 && is.holds == 0 {
                     self.refill_cache_exhausted = false;
                 }
                 return;
+            }
+        }
+        let is_transient = |h: Host| {
+            matches!(
+                h,
+                Host::Landing { transient: true, .. }
+                    | Host::Kept(Whole { transient: true, .. })
+                    | Host::Answering(Whole { transient: true, .. }, _)
+            )
+        };
+        if is_transient(old) {
+            self.transient_count -= 1;
+            if record >= self.lent {
+                self.transient_past_lent -= 1;
+            }
+        }
+        if is_transient(content) {
+            self.transient_count += 1;
+            if record >= self.lent {
+                self.transient_past_lent += 1;
             }
         }
         match old {
@@ -1069,15 +1109,19 @@ impl HostRecords {
     /// whatever its layer. An outstanding answer, a graced record, a
     /// landing, a seed and a claimed record are never taken.
     pub fn seed_order<K: Ord + Copy>(&self, rank: impl Rank<K>, pinned: impl Fn(Staged) -> bool) -> Vec<(Option<(Kept, K, Staged)>, u32)> {
+        let ext_ready = self.ready.range(self.seeded_from..self.lent).copied().map(|record| (None, record));
         let ready = self.ready_past_lent.min(self.reserved().saturating_sub(self.reserve + self.pool));
         let free = self.ready.range(self.lent..).take(ready).map(|&record| (None, record));
-        let mut kept = (self.lent..self.extent())
+        let mut kept = (self.seeded_from..self.extent())
             .filter(|&record| self.unheld(record) && !self.layer_protected(record))
             .filter_map(|record| Some((self.place(record, &rank)?, record)))
             .filter(|&((.., staged), _)| !pinned(staged))
             .collect::<Vec<_>>();
         kept.sort_unstable();
-        free.chain(kept.into_iter().map(|(place, record)| (Some(place), record))).collect()
+        ext_ready
+            .chain(free)
+            .chain(kept.into_iter().map(|(place, record)| (Some(place), record)))
+            .collect()
     }
 
     /// Scratch group `scratch_group`'s seed of lacked `staged` takes record `record`
@@ -1093,7 +1137,7 @@ impl HostRecords {
     /// it held one.
     pub fn seed(&mut self, staged: Staged, record: u32, scratch_group: ScratchGroup) -> Option<Staged> {
         assert_eq!(self.located(staged), Located::Lacked, "a seed of {staged:?}, which the records keep or land");
-        assert!(record >= self.lent, "a seed of {staged:?} takes lent record {record}");
+        assert!(record >= self.seeded_from, "a seed of {staged:?} takes permanently lent record {record}");
         let evicted = match self.records[record as usize] {
             Host::Ready => None,
             Host::Kept(_) => {
@@ -1122,7 +1166,7 @@ impl HostRecords {
             self.set(record, Host::Ready);
             return false;
         }
-        self.set(record, Host::Kept(Whole { staged, kept: Kept::Alone, read: Some(read), holds: 0, from: at.into() }));
+        self.set(record, Host::Kept(Whole { staged, kept: Kept::Alone, read: Some(read), holds: 0, from: at.into(), transient: false }));
         if let Some(map) = &self.maps[staged.0] {
             map.store_unbegun(staged.1, Some(record), Some(at));
         }
@@ -1205,13 +1249,39 @@ impl HostRecords {
         Some(record)
     }
 
-    /// A copy that held `record` ended: once no copy holds it, the reserve
-    /// may unmap it again.
+    /// A copy that held `record` ended: once no copy holds it, a transient
+    /// prefill record (`whole.transient`, never mapped in `tier_map`) recycles
+    /// immediately to `Host::Ready` without evicting any resident; otherwise
+    /// the reserve may unmap it again.
     pub fn unhold(&mut self, record: u32) {
         let content = self.records[record as usize];
         let whole = content.whole().unwrap_or_else(|| panic!("host record {record} released, which keeps nothing"));
         let holds = whole.holds.checked_sub(1).expect("a host record released that no copy holds");
-        self.set(record, content.with(Whole { holds, ..whole }));
+        if holds == 0 && whole.transient && matches!(content, Host::Kept(_)) {
+            self.set(record, Host::Ready);
+        } else {
+            self.set(record, content.with(Whole { holds, ..whole }));
+        }
+    }
+
+    /// Return any unheld transient prefill records (`Host::Kept` with
+    /// `transient == true` and `holds == 0`) directly to `Host::Ready` when a
+    /// prompt group ends (e.g. from a cancelled pass that never called `hold`).
+    pub fn release_idle_transient(&mut self) {
+        if self.transient_count == 0 {
+            return;
+        }
+        let idle: Vec<u32> = (0..self.extent())
+            .filter(|&record| {
+                matches!(
+                    self.records[record as usize],
+                    Host::Kept(Whole { transient: true, holds: 0, .. })
+                )
+            })
+            .collect();
+        for record in idle {
+            self.set(record, Host::Ready);
+        }
     }
 
     /// Kept or graced record `record` is the answer of the request at
@@ -1316,6 +1386,44 @@ impl HostRecords {
         }
     }
 
+    /// Unconditional landing claim (e.g. a covering tier): takes a ready
+    /// record beyond `self.pool` directly in `O(1)` without scanning victims
+    /// or overwriting `self.refill_cache`.
+    pub fn claim_unconditional(&mut self, staged: Staged, taking: Taking) -> Claim {
+        match self.located(staged) {
+            Located::Kept(record) | Located::Graced(record) => Claim::Kept(record),
+            Located::Landing => Claim::Landing,
+            Located::Lacked if self.beyond(self.ready_count(taking), self.pool) => {
+                match self.inbound.claim(staged) {
+                    true => Claim::Taken(self.take_lacked(staged, None, taking)),
+                    false => Claim::Landing,
+                }
+            }
+            Located::Lacked => Claim::Short,
+        }
+    }
+
+    /// Transient `O(1)` landing claim for a cold `tier_copy_dma` prefill read
+    /// rejected by `claim_conveyed`: borrows a `Host::Ready` slot beyond
+    /// `self.pool` with `map: None` (never mapped in `tier_map`) and
+    /// `transient: true` (counted in `reserved()`, so `refill_tier()` evicts
+    /// zero hot `Host::Kept` residents, and recycled directly to `Host::Ready`
+    /// when `unhold` drops `holds` to zero).
+    pub fn claim_transient(&mut self, staged: Staged, taking: Taking) -> Claim {
+        assert_ne!(taking, Taking::Ahead, "transient claims use Taking::Out, never Taking::Ahead");
+        match self.located(staged) {
+            Located::Kept(record) | Located::Graced(record) => Claim::Kept(record),
+            Located::Landing => Claim::Landing,
+            Located::Lacked if self.beyond(self.ready_count(taking), self.pool) => {
+                match self.inbound.claim(staged) {
+                    true => Claim::Taken(self.take_lacked_inner(staged, None, taking, true)),
+                    false => Claim::Landing,
+                }
+            }
+            Located::Lacked => Claim::Short,
+        }
+    }
+
     /// Claim a ready record for a bank release's write-back of `staged`
     /// ([`Host::WritingBack`]), admitted by `admit` with `keep`: like
     /// [`Self::seed`], it leaves `staged` lacked and unclaimed in
@@ -1411,7 +1519,7 @@ impl HostRecords {
             self.set(record, Host::Ready);
             return false;
         }
-        self.set(record, Host::Kept(Whole { staged, kept, read, holds: 0, from: MapStep::EVERY }));
+        self.set(record, Host::Kept(Whole { staged, kept, read, holds: 0, from: MapStep::EVERY, transient: false }));
         true
     }
 
@@ -1431,6 +1539,10 @@ impl HostRecords {
     /// ready, as a prompt group's claim waits for a landing into it). A
     /// shrink never evicts a landing's record ([`Self::evictable`]).
     fn take_lacked(&mut self, staged: Staged, park: Option<&Park>, taking: Taking) -> Grant {
+        self.take_lacked_inner(staged, park, taking, false)
+    }
+
+    fn take_lacked_inner(&mut self, staged: Staged, park: Option<&Park>, taking: Taking, transient: bool) -> Grant {
         let record = match taking {
             Taking::Ahead => self.ready.range(self.lent..).next(),
             Taking::Out => self.ready.range(self.lent..).next().or_else(|| self.ready.first()),
@@ -1438,12 +1550,16 @@ impl HostRecords {
         .copied()
         .expect("a record taken is ready");
         let parked = park.map(|park| park.unresolved(self.last_visits[staged.0]));
-        self.set(record, Host::Landing { staged, answer: park.map(|park| park.point), from: parked.map_or(MapStep::EVERY, MapStep::from), taking });
+        self.set(record, Host::Landing { staged, answer: park.map(|park| park.point), from: parked.map_or(MapStep::EVERY, MapStep::from), taking, transient });
         let from = match parked {
             Some(from) => GrantFrom::Parked(from),
             None => GrantFrom::Reached(self.progress.unwrap_or(Point::START)),
         };
-        self.grant(staged, record, from)
+        if transient {
+            Grant { map: None, staged, last_visit: self.last_visits[staged.0], record, from, mapped: std::sync::atomic::AtomicBool::new(false) }
+        } else {
+            self.grant(staged, record, from)
+        }
     }
 
     /// Whether [`Self::claim`] of `keep` with `taking` takes a record now
@@ -1482,7 +1598,7 @@ impl HostRecords {
     /// `self.lent..` by construction (`Self::take_lacked`). `O(1)`.
     fn reserved_for(&self, taking: Taking) -> usize {
         match taking {
-            Taking::Ahead => self.ready_past_lent + self.graced_past_lent + self.ahead,
+            Taking::Ahead => self.ready_past_lent + self.graced_past_lent + self.ahead + self.transient_past_lent,
             Taking::Out => self.reserved(),
         }
     }
@@ -1507,7 +1623,7 @@ impl HostRecords {
     /// of the capacity ([`Self::capacity`]), not into the reserve, which
     /// refills beside it.
     fn reserved(&self) -> usize {
-        self.ready.len() + self.graced.len() + self.ahead
+        self.ready.len() + self.graced.len() + self.ahead + self.transient_count
     }
 
     /// The ready records a demand at `park` leaves: the pool, but where the
@@ -1549,11 +1665,11 @@ impl HostRecords {
     /// step read it); the outstanding answer of the request whose demand
     /// took it, if one did.
     pub fn landed(&mut self, record: u32, staged: Staged, read: Option<Step>, kept: Kept) {
-        let Host::Landing { staged: landing, answer, from, .. } = self.records[record as usize] else {
+        let Host::Landing { staged: landing, answer, from, transient, .. } = self.records[record as usize] else {
             panic!("{staged:?} lands into record {record}, which no landing took");
         };
         assert_eq!(landing, staged, "{staged:?} lands into the record taken for it");
-        let whole = Whole { staged, kept, read, holds: 0, from };
+        let whole = Whole { staged, kept, read, holds: 0, from, transient };
         self.set(record, self.answering(whole, answer));
     }
 
@@ -1563,7 +1679,7 @@ impl HostRecords {
     pub fn keep(&mut self, record: u32, staged: Staged) {
         assert_eq!(self.records[record as usize], Host::Ready, "a kept home is ready");
         assert!(self.inbound.claim(staged), "a home of {staged:?} is kept once, before any read");
-        self.set(record, Host::Kept(Whole { staged, kept: Kept::Alone, read: None, holds: 0, from: MapStep::EVERY }));
+        self.set(record, Host::Kept(Whole { staged, kept: Kept::Alone, read: None, holds: 0, from: MapStep::EVERY, transient: false }));
         self.store(staged, Some(record));
     }
 
@@ -2384,7 +2500,15 @@ impl HostRecords {
         let mut kept_in_lent = Vec::new();
         let records: Vec<u32> = match target_records {
             Some(subset) => subset.iter().copied().filter(|&r| r < self.lent).collect(),
-            None => (0..self.lent).collect(),
+            None => {
+                // At group start (`may_evict`), claim the full `[0, lent)`
+                // including any bulk-prefill extension `[seeded_from, lent)`.
+                // Once tiers are active (`!may_evict`), only maintain the
+                // permanently lent core `[0, seeded_from)` so released/seeded
+                // extension records are never re-claimed or evicted.
+                let cap = if may_evict { self.lent } else { self.seeded_from };
+                (0..cap).collect()
+            }
         };
         for record in records {
             match self.records[record as usize] {
@@ -2476,10 +2600,15 @@ impl HostRecords {
         (self.leased_records(target_records), unmapped)
     }
 
-    /// Whether the prompt group holds every lent record claimed: its whole
-    /// lease. True where nothing is lent.
+    /// Whether the prompt group holds every permanently lent record
+    /// (`0..self.seeded_from`) claimed: its required core lease. Equals
+    /// `self.claimed == self.lent as usize` when `seeded_from == lent`.
     pub fn leased(&self) -> bool {
-        self.claimed == self.lent as usize
+        if self.seeded_from == self.lent {
+            self.claimed == self.lent as usize
+        } else {
+            (0..self.seeded_from as usize).all(|r| self.records[r] == Host::Claimed)
+        }
     }
 
     /// Whether every record in `target_records` (or all `0..self.lent` when
@@ -2503,6 +2632,48 @@ impl HostRecords {
     /// Whether the prompt group's lease holds `record` claimed.
     pub fn is_claimed(&self, record: u32) -> bool {
         self.records[record as usize] == Host::Claimed
+    }
+
+    /// Set the first seed-addressable record (`<= self.lent`), matching
+    /// `ExpertBankPlan::seeded_from` when `[seeded_from, lent)` is a
+    /// phase-aware bulk conveyor extension.
+    pub fn set_seeded_from(&mut self, seeded_from: u32) {
+        assert!(seeded_from <= self.lent, "seeded_from {seeded_from} exceeds lent {}", self.lent);
+        self.seeded_from = seeded_from;
+    }
+
+    /// First record index a prompt group's seeds may address (`<= self.lent`).
+    pub fn seeded_from(&self) -> u32 {
+        self.seeded_from
+    }
+
+    /// Release idle bulk-extension records in `[self.seeded_from, self.lent)`
+    /// from `Host::Claimed` back to `Host::Ready` so `seed_order` / `seed` can
+    /// place prompt-end seeds in them without overlapping active readers.
+    pub fn release_claimed_records(&mut self, records: &[u32]) {
+        for &record in records {
+            assert!(
+                record >= self.seeded_from && record < self.lent,
+                "release_claimed_records({record}) outside bulk extension [{}..{})",
+                self.seeded_from,
+                self.lent
+            );
+            if self.records[record as usize] == Host::Claimed {
+                self.set(record, Host::Ready);
+            }
+        }
+    }
+
+    /// Reclaim any remaining unused `Host::Ready` records in the bulk-extension
+    /// slice `[self.seeded_from, self.lent)` back to `Host::Claimed` after a
+    /// layer's `seed_with`, leaving every `Host::Seeding` / `Host::Kept`
+    /// record untouched and permanently excluded from the conveyor.
+    pub fn reclaim_ready_extension(&mut self) {
+        for record in self.seeded_from..self.lent {
+            if self.records[record as usize] == Host::Ready {
+                self.set(record, Host::Claimed);
+            }
+        }
     }
 
     /// The prompt group returns its lease empty: every lent record it
@@ -3905,5 +4076,100 @@ mod tests {
             assert_eq!(tier.take_evicted().expect("evicted log"), vec![(0, 1)]);
             assert_eq!(tier.take_evicted().expect("empty after drain"), Vec::new());
         }
+    }
+
+    /// Phase-aware bulk conveyor extension `[seeded_from, lent)`:
+    /// 1. Boundary sentinels (`base_lent - 1` never seeded; `base_lent` excluded
+    ///    while `Host::Claimed` and admitted immediately once released).
+    /// 2. Delayed completion crossing the cut: a still-busy extension record
+    ///    stays `Host::Claimed` (zero overwrite) while idle extension records
+    ///    are released and seeded; `reclaim_ready_extension` reclaims only
+    ///    unused `Host::Ready` records and leaves seeded slots untouched.
+    /// 3. 1-place bypass: leasing `[0, base_lent)` leaves hot experts in
+    ///    `[base_lent, wide_lent)` resident and untouched.
+    /// 4. Request-2 reuse: retired seeds in `[base_lent, wide_lent)` survive
+    ///    `return_lease()` as `Located::Kept` and are cleanly handled on Req 2.
+    #[test]
+    fn phase_aware_extension_loan_sentinels_boundary_delayed_completion_one_place_bypass_and_req2_reuse() {
+        let base_lent: u32 = 2; // [0, 2): scratch + base conveyor
+        let wide_lent: u32 = 4; // [2, 4): bulk conveyor extension
+        let total: u32 = 6;     // [4, 6): always-unlent records
+        let mut host = HostRecords::new(
+            total,
+            2,
+            vec![(0, 8, None), (1, 8, None)],
+            Resolution::BeforeStamp,
+            (wide_lent, 0),
+            inbound(2),
+        );
+        host.set_seeded_from(base_lent);
+        assert_eq!(host.seeded_from(), base_lent);
+        assert_eq!(host.lent(), wide_lent);
+
+        let group1 = ScratchGroup::at(10, 2);
+        let at = Unbegun::at(20);
+        // Full bulk lease claims [0, 4).
+        assert!(host.lease(group1, |_, _| 0u64, true, None));
+        assert!(host.leased());
+        assert!(host.is_claimed(base_lent - 1));
+        assert!(host.is_claimed(base_lent));
+        assert!(host.is_claimed(base_lent + 1));
+
+        // While extension records [2, 4) are still Claimed, seed_order excludes
+        // both boundary sentinel `base_lent - 1` (1) AND claimed `base_lent` (2).
+        let order_while_claimed: Vec<u32> = host
+            .seed_order(|_, _| 0u64, |_| false)
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect();
+        assert!(!order_while_claimed.contains(&(base_lent - 1)));
+        assert!(!order_while_claimed.contains(&base_lent));
+        assert!(!order_while_claimed.contains(&(base_lent + 1)));
+
+        // Delayed completion crossing the cut: `base_lent` (2) still has an
+        // active reader so only idle `base_lent + 1` (3) is released.
+        host.release_claimed_records(&[base_lent + 1]);
+        assert!(host.is_claimed(base_lent), "busy extension record stays Claimed (zero overwrite)");
+        assert!(!host.is_claimed(base_lent + 1), "idle extension record released to Ready");
+        let order_partial: Vec<u32> = host
+            .seed_order(|_, _| 0u64, |_| false)
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect();
+        assert!(!order_partial.contains(&(base_lent - 1)), "sentinel base_lent-1 never seedable");
+        assert!(!order_partial.contains(&base_lent), "busy extension slot not seedable");
+        assert!(order_partial.contains(&(base_lent + 1)), "released extension slot immediately seedable");
+
+        // Seed expert (0, 5) into released extension slot `base_lent + 1` (3).
+        assert!(host.seed((0, 5), base_lent + 1, group1).is_none());
+        // Core lease `[0, base_lent)` remains satisfied (`leased() == true`)
+        // even after extension slot `base_lent + 1` moved to `Host::Seeding`.
+        assert!(host.leased());
+        // Delayed reader on `base_lent` (2) now completes and is released,
+        // then reclaimed as unused Ready without disturbing seeded slot 3.
+        host.release_claimed_records(&[base_lent]);
+        host.reclaim_ready_extension();
+        assert!(host.is_claimed(base_lent), "unused Ready extension slot reclaimed to Claimed");
+        assert!(!host.is_claimed(base_lent + 1), "seeded slot stays protected from conveyor");
+
+        // End prompt group 1 & retire seed into `Host::Kept`.
+        host.return_lease();
+        assert!(host.seeded(base_lent + 1, (0, 5), 11, true, &at));
+        assert_eq!(host.located((0, 5)), Located::Kept(base_lent + 1));
+
+        // 1-place bypass on Request 2: leasing `[0, base_lent)` leaves hot
+        // expert (0, 5) in `[base_lent, wide_lent)` resident and untouched!
+        let group2 = ScratchGroup::at(30, 1);
+        let core_subset: Vec<u32> = (0..base_lent).collect();
+        let (ok, unmapped) = host.lease_records(group2, Some(&core_subset), |_, _| 0u64, true, None);
+        assert!(ok);
+        assert!(unmapped.is_empty());
+        assert_eq!(
+            host.located((0, 5)),
+            Located::Kept(base_lent + 1),
+            "1-place bypass must preserve hot expert in [base_lent, wide_lent)"
+        );
+        host.return_lease();
+        assert_eq!(host.located((0, 5)), Located::Kept(base_lent + 1));
     }
 }

@@ -43,6 +43,11 @@ pub struct NativeGraphPool {
     held: GraphSlots,
     /// Activations and output slots allocated now, lent or free.
     allocated: GraphSlots,
+    /// Peak activation slots ever allocated in this pool: recorded device
+    /// graphs live in the device's replay cache across `release_idle_slots`
+    /// and remain charged to the device's committed entry, so reopening a
+    /// prompt-group class up to this width adds no new graph budget.
+    high_water_activations: usize,
     workspace: FreeSlots<NativeGraphFamilySlot>,
     output: FreeSlots<NativeGraphFamilyOutputSlot>,
 }
@@ -98,6 +103,7 @@ impl NativeGraphPool {
                 activations: 0,
                 output: 0,
             },
+            high_water_activations: 0,
             workspace: Rc::new(RefCell::new(Vec::new())),
             output: Rc::new(RefCell::new(Vec::new())),
         };
@@ -120,7 +126,8 @@ impl NativeGraphPool {
     }
 
     /// Per-contract claim demand [`Self::grow`] of `slots` allocates, from
-    /// the single runtime footprint authority (`seismic::UploadRegionFootprint`).
+    /// the single runtime footprint authority (`seismic::UploadRegionFootprint`),
+    /// routing output arenas to `DeviceOnly` or `Shared` according to `self.outputs`.
     pub(crate) fn hold_demand(&self, slots: GraphSlots) -> Result<crate::memory::ClaimDemand, &'static str> {
         let added_activations = u64::try_from(slots.activations.saturating_sub(self.allocated.activations))
             .map_err(|_| OVERFLOW)?;
@@ -132,30 +139,42 @@ impl NativeGraphPool {
             .sync_bytes
             .checked_add(footprint.device)
             .ok_or(OVERFLOW)?;
-        let device = per_activation_device
+        let acts_device = per_activation_device
             .checked_mul(added_activations)
-            .and_then(|acts| self.output_bytes.checked_mul(added_outputs)?.checked_add(acts))
+            .ok_or(OVERFLOW)?;
+        let output = self
+            .output_bytes
+            .checked_mul(added_outputs)
             .ok_or(OVERFLOW)?;
         let upload = footprint
             .upload
             .checked_mul(added_activations)
             .ok_or(OVERFLOW)?;
-        Ok(crate::memory::ClaimDemand {
-            device,
-            upload,
-            ..Default::default()
+        Ok(match self.outputs {
+            Outputs::Device => crate::memory::ClaimDemand {
+                device: acts_device.checked_add(output).ok_or(OVERFLOW)?,
+                upload,
+                ..Default::default()
+            },
+            Outputs::Host => crate::memory::ClaimDemand {
+                device: acts_device,
+                upload,
+                shared: output,
+                ..Default::default()
+            },
         })
     }
 
-    /// What the activations up to `slots`' count beyond those allocated
-    /// add to the device's graph budget: the family's hold at the larger
-    /// count beyond its hold at those allocated, with decode-capable flights
-    /// capped at `self.floor.activations` (`seismic::LaunchGraphs::held_with_decode`).
+    /// What the activations up to `slots`' count beyond the peak activations
+    /// already allocated in this pool add to the device's graph budget:
+    /// recorded device graphs persist in the device's replay cache across
+    /// `release_idle_slots`, so re-growing tensor slots up to
+    /// `self.high_water_activations` requires no new graph budget.
     pub(crate) fn hold_graphs(&self, slots: GraphSlots) -> Option<seismic::GraphCensus> {
         let graphs = self.family.graphs();
         let decode = u64::try_from(self.floor.activations).ok()?;
-        let held = u64::try_from(self.allocated.activations).ok()?;
-        let grown = u64::try_from(slots.activations.max(self.allocated.activations)).ok()?;
+        let held = u64::try_from(self.high_water_activations.max(self.allocated.activations)).ok()?;
+        let grown = u64::try_from(slots.activations.max(self.high_water_activations).max(self.allocated.activations)).ok()?;
         graphs
             .held_with_decode(grown, decode.min(grown))?
             .minus(graphs.held_with_decode(held, decode.min(held))?)
@@ -173,6 +192,7 @@ impl NativeGraphPool {
                 .map_err(super::AllocationError::Workflow)?;
             self.workspace.borrow_mut().push(Claimed::under_class(slot));
             self.allocated.activations += 1;
+            self.high_water_activations = self.high_water_activations.max(self.allocated.activations);
         }
         while self.allocated.output < slots.output {
             let slot = self.new_output(charges).map_err(super::AllocationError::Tensor)?;

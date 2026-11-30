@@ -158,7 +158,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         reservation: TargetGraphReservation,
     ) -> Result<TargetFlight<F>, SubmitFailure> {
         let (mut work, front) = match reservation {
-            TargetGraphReservation::Claim(slots) => self.claim_queued(operations, slots),
+            TargetGraphReservation::Claim(slots) => match self.claim_queued(operations, slots) {
+                Ok(claimed) => claimed,
+                Err(error) => return Err(SubmitFailure::Failed(error)),
+            },
             TargetGraphReservation::Launch(reservation) => {
                 match self.launch_target(operations, reservation) {
                     Ok(launched) => launched,
@@ -238,7 +241,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         };
         let rest = match self.behind(operations) {
             Behind::Chain { chunks } => {
-                self.build_chain(operations, &first, priming.as_ref(), chunks)
+                self.build_chain(operations, &first, chunks)
             }
             Behind::Nothing | Behind::Continuation { .. } | Behind::NextChunk { .. } => Ok((Vec::new(), Vec::new())),
         };

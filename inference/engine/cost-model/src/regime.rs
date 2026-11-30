@@ -429,19 +429,52 @@ impl Regime {
     /// Expected marginal stall seconds saved by each trailing front row
     /// `m = 0..max_front` (`depth = m + 1`) whose branch stands, derived from
     /// live single-token misses, measured stall (`stall` / `front_stall`),
-    /// placement-foresight miss reduction (`needed.front`), and route-sharing
-    /// fresh-expert ratios (`routes.fresh`). Returns an empty `Vec` when
-    /// resident (`paths.is_empty()`) or `max_front == 0`.
+    /// single-token resident compute `C_step` (`resident[0]`), placement-foresight
+    /// miss reduction (`needed.front`), and route-sharing fresh-expert ratios
+    /// (`routes.fresh`). Returns an empty `Vec` when resident (`paths.is_empty()`)
+    /// or `max_front == 0`.
     ///
     /// - When `front_stall` has measurements, depths `1..=deepest_measured`
     ///   credit only measured incremental stall reduction (never hallucinating
-    ///   savings past a measured plateau), and unexplored deeper depths split
-    ///   any remaining unhidden stall geometrically so cumulative stall credit
-    ///   never exceeds total plain exposed stall `U(0) * plain_per_miss`.
+    ///   savings past a measured plateau), and unexplored deeper depths hide
+    ///   any remaining unhidden stall using the step pipeline overlap model
+    ///   `min(remaining_exposed, step_overlap * fresh_ratio(m))` so cumulative
+    ///   stall credit never exceeds total plain exposed stall `U(0) * plain_per_miss`.
     /// - Before any front depth is measured (`front_stall` has no `Some`),
-    ///   applies [`diminishing_front_stall_saved`] from `U(0) * plain_per_miss`,
-    ///   scaled by `(routes.fresh[m] / routes.fresh[0]).clamp(0.0, 1.0)` when
-    ///   route-sharing stats are present.
+    ///   applies [`pipeline_front_stall_saved`] from `U(0) * plain_per_miss`
+    ///   and `C_step * min(1, plain_per_miss / t_read)`, weighted by
+    ///   `(routes.fresh[m] / routes.fresh[0]).clamp(0.0, 1.0)`.
+    /// Maximum single-step overlap window (in seconds) that one front row can
+    /// read in parallel with resident compute on the binding path without
+    /// extending the current pass's critical path: shared by both
+    /// [`Self::front_stall_saved_by_row`] and [`Self::front_waste_per_row`] so
+    /// unmeasured waste never exceeds the wire time a front row can issue.
+    ///
+    /// On a single path whose compulsory demand wire time is `d_wire = U(0) * t_read`,
+    /// only the idle drive slack `(C_step - d_wire)+` is free to hide future
+    /// misses. When `d_wire >= C_step` (saturated path), moving `X` seconds of
+    /// reads from the next pass into this pass adds `+X` to this pass's critical
+    /// path and subtracts at most `-X` from the next (`net <= 0` even at 100%
+    /// survival, and strictly negative when guesses fall).
+    fn front_step_overlap(&self) -> f64 {
+        let max_path_secs = self
+            .paths
+            .iter()
+            .map(|path| path.seconds)
+            .fold(0.0, f64::max)
+            .max(0.0);
+        let plain_per_miss = self.stall.unwrap_or(max_path_secs).max(0.0);
+        let c_step = self.resident.first().copied().unwrap_or(0.0).max(0.0);
+        let needed_0 = self.needed.front.first().map_or(0.0, |n| n.misses()).max(0.0);
+        let d_wire = needed_0 * max_path_secs;
+        let idle_drive = (c_step - d_wire).max(0.0);
+        if max_path_secs > 0.0 {
+            idle_drive * (plain_per_miss / max_path_secs).min(1.0)
+        } else {
+            idle_drive
+        }
+    }
+
     pub fn front_stall_saved_by_row(&self, max_front: usize) -> Vec<f64> {
         if max_front == 0 || self.paths.is_empty() || self.needed.front.is_empty() {
             return Vec::new();
@@ -454,6 +487,16 @@ impl Regime {
             .fold(0.0, f64::max)
             .max(0.0);
         let plain_per_miss = self.stall.unwrap_or(max_path_secs).max(0.0);
+        let step_overlap = self.front_step_overlap();
+        let fresh_ratios: Vec<f64> = match self.routes.fresh.first().copied().filter(|&f0| f0 > 0.0) {
+            Some(f0) => self
+                .routes
+                .fresh
+                .iter()
+                .map(|&fm| (fm / f0).clamp(0.0, 1.0))
+                .collect(),
+            None => Vec::new(),
+        };
         let deepest_measured = self
             .front_stall
             .iter()
@@ -462,18 +505,11 @@ impl Regime {
             .find_map(|(i, s)| s.map(|_| i + 1));
 
         let Some(deepest) = deepest_measured else {
-            let base_saved = needed_0 * plain_per_miss;
-            let mut saved = diminishing_front_stall_saved(base_saved, max_front);
-            if let Some(&f0) = self.routes.fresh.first().filter(|&&f| f > 0.0) {
-                let last_f = *self.routes.fresh.last().expect("non-empty");
-                for (m, s) in saved.iter_mut().enumerate().skip(1) {
-                    let fm = self.routes.fresh.get(m).copied().unwrap_or(last_f);
-                    *s *= (fm / f0).clamp(0.0, 1.0);
-                }
-            }
-            return saved;
+            let total_exposed = needed_0 * plain_per_miss;
+            return pipeline_front_stall_saved(total_exposed, step_overlap, &fresh_ratios, max_front);
         };
 
+        let last_ratio = fresh_ratios.last().copied().unwrap_or(1.0);
         let mut prev_exposed = plain_per_miss;
         let mut out = Vec::with_capacity(max_front);
         for d in 1..=max_front {
@@ -483,8 +519,15 @@ impl Regime {
                 prev_exposed = cur_exposed;
                 delta
             } else {
-                let delta = needed_0 * prev_exposed * 0.5;
-                prev_exposed *= 0.5;
+                let m = d - 1;
+                let ratio = fresh_ratios.get(m).copied().unwrap_or(last_ratio).clamp(0.0, 1.0);
+                let remaining_secs = needed_0 * prev_exposed;
+                let delta = remaining_secs.min(step_overlap * ratio).max(0.0);
+                prev_exposed = if needed_0 > 0.0 {
+                    ((remaining_secs - delta) / needed_0).max(0.0)
+                } else {
+                    0.0
+                };
                 delta
             };
             let u_prev = self.needed.front.get(d - 1).map_or(needed_0, |n| n.misses());
@@ -531,16 +574,19 @@ impl Regime {
 
     /// Expected wasted path seconds of one trailing front row at `depth >= 1`
     /// whose guess falls, derived from measured `PathTerm::wasted.front[depth]`
-    /// (falling back to the expected wasted fraction `(1 - S_depth)` of one
-    /// single-token miss burst on the binding path before waste at `depth` is
-    /// measured — an accepted front row's read is useful work for the next
-    /// round, not waste). Returns `0.0` when resident.
+    /// (falling back to the expected wasted fraction `(1 - S_depth)` of the
+    /// front row's bounded step-overlap read window
+    /// `min(needed_0 * path.seconds, step_overlap)` before waste at `depth` is
+    /// measured — matching [`Self::front_stall_saved_by_row`] so cold waste
+    /// never exceeds the wire time a front row can actually issue). Returns
+    /// `0.0` when resident.
     pub fn front_waste_per_row(&self, depth: usize) -> f64 {
         if self.paths.is_empty() || self.needed.front.is_empty() {
             return 0.0;
         }
         let needed_0 = self.needed.front[0].misses();
         let fall_prob = (1.0 - self.cumulative_stand(depth)).clamp(0.0, 1.0);
+        let step_overlap = self.front_step_overlap();
         self.paths
             .iter()
             .map(|path| {
@@ -548,7 +594,11 @@ impl Regime {
                     .front
                     .get(depth)
                     .and_then(|&w| w)
-                    .unwrap_or_else(|| fall_prob * needed_0 * path.seconds)
+                    .unwrap_or_else(|| {
+                        let full = needed_0 * path.seconds;
+                        let issued = if step_overlap > 0.0 { full.min(step_overlap) } else { full };
+                        fall_prob * issued
+                    })
             })
             .fold(0.0, f64::max)
     }
@@ -753,20 +803,46 @@ impl Regime {
     }
 }
 
-/// Diminishing marginal stall-saved curve for `max_front` front rows given
-/// the first front row's base saving `base_saved` (in seconds):
-/// `saved[m] = base_saved * 0.5^m` for `m = 0..max_front`.
+/// Step-pipeline marginal stall-saved curve for `max_front` unmeasured
+/// trailing front rows given:
+/// - `remaining_exposed`: remaining unhidden exposed stall in seconds,
+/// - `step_overlap`: stall seconds hidden by one step of pipeline compute lead
+///   (`C_step * min(1, plain_per_miss / t_read)`, equal to `C_step` when
+///   `plain_per_miss == t_read`),
+/// - `fresh_ratios`: optional per-depth fresh-expert ratios `fresh[m] / fresh[0]`
+///   in `[0, 1]` (carrying forward the last entry past `fresh_ratios.len()`, or
+///   `1.0` when empty).
 ///
-/// Monotonically non-increasing and strictly bounded (`sum < 2.0 * base_saved`).
-pub fn diminishing_front_stall_saved(base_saved: f64, max_front: usize) -> Vec<f64> {
-    if !base_saved.is_finite() || base_saved <= 0.0 || max_front == 0 {
+/// Each depth `m = 0..max_front` adds one step of compute overlap weighted by
+/// its fresh-expert ratio, bounded by `remaining_exposed`:
+/// `saved[m] = min(remaining_exposed, step_overlap * fresh_ratio(m))`.
+/// Strictly bounded (`sum <= remaining_exposed`) with zero arbitrary decay constants.
+pub fn pipeline_front_stall_saved(
+    remaining_exposed: f64,
+    step_overlap: f64,
+    fresh_ratios: &[f64],
+    max_front: usize,
+) -> Vec<f64> {
+    if !remaining_exposed.is_finite()
+        || remaining_exposed <= 0.0
+        || !step_overlap.is_finite()
+        || step_overlap < 0.0
+        || max_front == 0
+    {
         return Vec::new();
     }
-    let mut scale = 1.0;
+    let last_ratio = fresh_ratios.last().copied().unwrap_or(1.0);
+    let mut remaining = remaining_exposed;
     let mut out = Vec::with_capacity(max_front);
-    for _ in 0..max_front {
-        out.push(base_saved * scale);
-        scale *= 0.5;
+    for m in 0..max_front {
+        let ratio = fresh_ratios
+            .get(m)
+            .copied()
+            .unwrap_or(last_ratio)
+            .clamp(0.0, 1.0);
+        let saved = remaining.min(step_overlap * ratio).max(0.0);
+        remaining = (remaining - saved).max(0.0);
+        out.push(saved);
     }
     out
 }
@@ -881,6 +957,13 @@ impl PathAdmission {
     pub fn drive_binds(&self) -> bool {
         let peak = self.terms.time();
         peak > 0.0 && self.terms.drive >= peak
+    }
+
+    /// Whether exposed synchronous demand misses on this path are actively
+    /// parking decode steps (`demand_stall > 0.0`), even when pipelined
+    /// `terms.drive < terms.compute`.
+    pub fn has_exposed_stall(&self) -> bool {
+        self.demand_stall.is_some_and(|s| s > 0.0)
     }
 
     /// Remaining idle overlap window across `rem_layers` of `layers` when this
@@ -1052,55 +1135,6 @@ impl PathAdmission {
     pub fn layer_stall(&self, reads: f64) -> f64 {
         assert!(reads.is_finite() && reads >= 0.0, "layer_stall reads must be finite and non-negative, got {reads}");
         reads * self.demand_stall.or(self.plain_stall).unwrap_or(0.0)
-    }
-}
-
-/// Remaining per-path idle compute + draft-window slack during one scheduling
-/// pass: `(c_layer + draft_window_remaining - queued_on_path).max(0.0)`.
-///
-/// Feeds every streaming path (both NVMe `PathKind::Drive` and PCIe DMA
-/// `PathKind::Link`) from the same `Told::DraftWindow` and per-layer compute
-/// slack, decremented as moves are admitted in priority order.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LinkIdleBudget {
-    remaining: f64,
-}
-
-impl LinkIdleBudget {
-    /// Construct a path's idle budget from per-layer compute slack `c_layer`,
-    /// remaining `draft_window_remaining` seconds (`Told::DraftWindow`), and
-    /// `queued_on_path` seconds already committed on this path.
-    ///
-    /// # Panics
-    /// Where any input is non-finite or negative.
-    pub fn new(c_layer: f64, draft_window_remaining: f64, queued_on_path: f64) -> Self {
-        assert!(c_layer.is_finite() && c_layer >= 0.0, "c_layer must be finite and non-negative, got {c_layer}");
-        assert!(
-            draft_window_remaining.is_finite() && draft_window_remaining >= 0.0,
-            "draft_window_remaining must be finite and non-negative, got {draft_window_remaining}"
-        );
-        assert!(
-            queued_on_path.is_finite() && queued_on_path >= 0.0,
-            "queued_on_path must be finite and non-negative, got {queued_on_path}"
-        );
-        Self { remaining: (c_layer + draft_window_remaining - queued_on_path).max(0.0) }
-    }
-
-    /// Remaining idle seconds available on this path.
-    pub fn remaining(&self) -> f64 {
-        self.remaining
-    }
-
-    /// Consume `transfer_seconds` of idle slack after admitting a move.
-    ///
-    /// # Panics
-    /// Where `transfer_seconds` is non-finite or negative.
-    pub fn consume(&mut self, transfer_seconds: f64) {
-        assert!(
-            transfer_seconds.is_finite() && transfer_seconds >= 0.0,
-            "transfer_seconds must be finite and non-negative, got {transfer_seconds}"
-        );
-        self.remaining = (self.remaining - transfer_seconds).max(0.0);
     }
 }
 
@@ -1762,17 +1796,8 @@ mod tests {
         assert!(drive_ddr5.binds(), "Drive binds when shared Host DDR5 binds");
         assert!((link_ddr5.break_even(bytes, 0.0) - 0.5).abs() < 1e-9);
         assert!((drive_ddr5.break_even(bytes, 0.0) - 0.75).abs() < 1e-9);
-
-        // 3. LinkIdleBudget combines c_layer + draft_window_remaining - queued_on_path
-        // and feeds both Drive and Link paths.
-        let mut budget = LinkIdleBudget::new(0.5e-3, 15.0e-3, 1.5e-3);
-        assert!((budget.remaining() - 14.0e-3).abs() < 1e-12);
-        // DraftWindow covers Link transfer -> break_even drops to 0.0 even when Link binds.
-        assert_eq!(link_adm.break_even(bytes, budget.remaining()), 0.0);
-        budget.consume(4.0e-3);
-        assert!((budget.remaining() - 10.0e-3).abs() < 1e-12);
-        budget.consume(20.0e-3);
-        assert_eq!(budget.remaining(), 0.0);
+        // Free slack covering Link transfer drops break-even to 0.0 even when Link binds.
+        assert_eq!(link_adm.break_even(bytes, 14.0e-3), 0.0);
     }
 
     #[test]
@@ -2163,8 +2188,8 @@ mod tests {
     #[test]
     fn front_stall_saved_by_row_covers_resident_cold_measured_plateau_and_partial() {
         let depths = 6;
-        let misses = 100.0;
-        let path_secs = 0.0014; // 140 ms plain miss burst
+        let misses = 50.0;
+        let path_secs = 0.0010; // 50 ms compulsory wire time
         let drive = PathTerm {
             seconds: path_secs,
             wasted: Waste {
@@ -2172,8 +2197,9 @@ mod tests {
                 verify: vec![Some(0.0); depths],
             },
         };
+        // Compute-heavier UMA (`C_step = 70 ms > d_wire = 50 ms`, idle drive = 20 ms):
         let base_reg = Regime {
-            resident: vec![0.030, 0.032, 0.034, 0.036, 0.038, 0.040],
+            resident: vec![0.070, 0.072, 0.074, 0.076, 0.078, 0.080],
             verify_resident: Vec::new(),
             needed: NeededByForm::both(vec![Needed::Executed(misses); depths]),
             stand: Some(0.9),
@@ -2191,59 +2217,82 @@ mod tests {
         assert!(resident.front_stall_saved_by_row(4).is_empty());
         assert_eq!(resident.front_stall_saved_per_row(), 0.0);
 
-        // 2. Unmeasured `front_stall` -> geometric diminishing curve scaled by `routes.fresh`.
-        let cold = base_reg.front_stall_saved_by_row(4);
-        assert_eq!(cold.len(), 4);
-        assert!((cold[0] - 0.140).abs() < 1e-12);
-        assert!((cold[1] - 0.070).abs() < 1e-12);
-        assert!((cold[2] - 0.035).abs() < 1e-12);
-        assert!((cold[3] - 0.0175).abs() < 1e-12);
+        // 2. Saturated single drive (`d_wire = 140 ms >= C_step = 30 ms`):
+        //    zero idle drive slack -> front rows cannot hide future stall for free.
+        let saturated = Regime {
+            resident: vec![0.030; depths],
+            needed: NeededByForm::both(vec![Needed::Executed(140.0); depths]),
+            ..base_reg.clone()
+        };
+        let sat_saved = saturated.front_stall_saved_by_row(6);
+        assert!(sat_saved.iter().all(|&s| s.abs() < 1e-12), "saturated drive must not hallucinate front credit: {sat_saved:?}");
 
+        // 3. Unmeasured `front_stall` with idle drive slack (`idle_drive = 20 ms`,
+        //    `total_exposed = 50 ms`): hides 20, 20, 10, 0, 0, 0 ms.
+        let cold = base_reg.front_stall_saved_by_row(6);
+        assert_eq!(cold.len(), 6);
+        assert!((cold[0] - 0.020).abs() < 1e-12);
+        assert!((cold[1] - 0.020).abs() < 1e-12);
+        assert!((cold[2] - 0.010).abs() < 1e-12);
+        assert!(cold[3].abs() < 1e-12);
+        assert!((cold.iter().sum::<f64>() - 0.050).abs() < 1e-12);
+
+        // Compute-heavier regime where `total_exposed = 15 ms < idle_drive = 20 ms`:
+        // depth 1 hides all 15 ms, deeper depths get 0.0.
+        let fast_io = Regime {
+            stall: Some(0.0003), // 15 ms total exposed stall
+            ..base_reg.clone()
+        }
+        .front_stall_saved_by_row(4);
+        assert!(fast_io.iter().sum::<f64>() <= 0.015 + 1e-12);
+
+        // With route-sharing fresh ratios (`[8, 6, 4]` -> `[1.0, 0.75, 0.50]`):
         let cold_routed = Regime {
             routes: VerifyRoutes { layers: 48, fresh: vec![8.0, 6.0, 4.0] },
             ..base_reg.clone()
         }
         .front_stall_saved_by_row(3);
-        assert!((cold_routed[0] - 0.140).abs() < 1e-12);
-        assert!((cold_routed[1] - 0.070 * 0.75).abs() < 1e-12);
-        assert!((cold_routed[2] - 0.035 * 0.50).abs() < 1e-12);
+        assert!((cold_routed[0] - 0.020).abs() < 1e-12);
+        assert!((cold_routed[1] - 0.020 * 0.75).abs() < 1e-12);
+        assert!((cold_routed[2] - 0.020 * 0.50).abs() < 1e-12);
 
-        // 3. Measured progressive `front_stall` (`140 -> 90 -> 50 -> 30 ms`) + placement foresight:
+        // 4. Measured progressive `front_stall` (`50 -> 30 -> 15 -> 10 ms`) + placement foresight:
         let progressive = Regime {
             needed: NeededByForm {
                 front: vec![
-                    Needed::Executed(100.0),
-                    Needed::Executed(96.0), // -4 misses -> +5.6 ms placement saving
-                    Needed::Executed(94.0), // -2 misses -> +2.8 ms placement saving
-                    Needed::Executed(94.0),
-                    Needed::Executed(94.0),
-                    Needed::Executed(94.0),
+                    Needed::Executed(50.0),
+                    Needed::Executed(46.0), // -4 misses -> +4 ms placement saving
+                    Needed::Executed(44.0), // -2 misses -> +2 ms placement saving
+                    Needed::Executed(44.0),
+                    Needed::Executed(44.0),
+                    Needed::Executed(44.0),
                 ],
-                verify: vec![Needed::Executed(100.0); depths],
+                verify: vec![Needed::Executed(50.0); depths],
             },
             front_stall: vec![
-                Some(0.090 / misses),
-                Some(0.050 / misses),
                 Some(0.030 / misses),
+                Some(0.015 / misses),
+                Some(0.010 / misses),
                 None,
                 None,
             ],
             ..base_reg.clone()
         };
         let prog = progressive.front_stall_saved_by_row(5);
-        assert!((prog[0] - (0.050 + 4.0 * path_secs)).abs() < 1e-12);
-        assert!((prog[1] - (0.040 + 2.0 * path_secs)).abs() < 1e-12);
-        assert!((prog[2] - 0.020).abs() < 1e-12);
-        // Unexplored depths 4 and 5 split remaining 30 ms geometrically (`15 ms`, `7.5 ms`).
-        assert!((prog[3] - 0.015).abs() < 1e-12);
-        assert!((prog[4] - 0.0075).abs() < 1e-12);
-        // Stall component sum = 50 + 40 + 20 + 15 + 7.5 = 132.5 ms <= 140 ms (never double-counts!).
+        assert!((prog[0] - (0.020 + 4.0 * path_secs)).abs() < 1e-12);
+        assert!((prog[1] - (0.015 + 2.0 * path_secs)).abs() < 1e-12);
+        assert!((prog[2] - 0.005).abs() < 1e-12);
+        // Unexplored depths 4 and 5: remaining 10 ms is completely hidden by 1 step of idle_drive = 20 ms,
+        // leaving 0 ms for depth 5.
+        assert!((prog[3] - 0.010).abs() < 1e-12);
+        assert!(prog[4].abs() < 1e-12);
+        // Stall component sum = 20 + 15 + 5 + 10 + 0 = 50 ms <= 50 ms (never double-counts!).
         let stall_only_sum = (prog[0] - 4.0 * path_secs) + (prog[1] - 2.0 * path_secs) + prog[2] + prog[3] + prog[4];
-        assert!(stall_only_sum <= 0.140 + 1e-12);
+        assert!(stall_only_sum <= 0.050 + 1e-12);
 
-        // 4. Measured plateau (`front_stall[0] == front_stall[4]`): deeper depths get 0.0.
+        // 5. Measured plateau (`front_stall[0] == front_stall[4]`): deeper depths get 0.0.
         let plateau = Regime {
-            front_stall: vec![Some(0.130 / misses), None, None, None, Some(0.130 / misses)],
+            front_stall: vec![Some(0.040 / misses), None, None, None, Some(0.040 / misses)],
             ..base_reg
         };
         let plat = plateau.front_stall_saved_by_row(5);
@@ -2255,11 +2304,12 @@ mod tests {
 
     #[test]
     fn cold_front_waste_per_row_charges_only_expected_fall_fraction() {
-        let misses = 100.0;
-        let path_secs = 0.0014; // 140 ms full single-token miss burst
+        let misses = 30.0;
+        let path_secs = 0.0010; // 30 ms compulsory wire time
         let reg = Regime {
-            resident: vec![0.020; 6],
-            verify_resident: vec![0.020; 6],
+            // C_step = 50 ms, d_wire = 30 ms -> idle_drive = step_overlap = 20 ms.
+            resident: vec![0.050; 6],
+            verify_resident: vec![0.050; 6],
             needed: NeededByForm::both(vec![Needed::Executed(misses); 6]),
             stand: Some(0.95),
             accepts: vec![Some(0.95), Some(0.90), None, None, None],
@@ -2276,12 +2326,14 @@ mod tests {
             }],
             routes: VerifyRoutes::default(),
         };
-        // Depth 1: S_1 = 0.95 -> fall_prob = 0.05 -> waste = 0.05 * 0.140 = 7 ms (strictly < 0.95 * 140 ms credit).
+        // Depth 1: S_1 = 0.95 -> fall_prob = 0.05; issued wire time is bounded by
+        // step_overlap = idle_drive = 20 ms (matching front_stall_saved_by_row), so
+        // waste = 0.05 * 0.020 = 1 ms (strictly < 0.95 * 20 ms credit).
         let w1 = reg.front_waste_per_row(1);
-        assert!((w1 - 0.05 * misses * path_secs).abs() < 1e-12, "got {w1}");
-        // Depth 2: S_2 = 0.95 * 0.90 = 0.855 -> fall_prob = 0.145.
+        assert!((w1 - 0.05 * 0.020).abs() < 1e-12, "got {w1}");
+        // Depth 2: S_2 = 0.95 * 0.90 = 0.855 -> fall_prob = 0.145 -> 0.145 * 0.020 = 2.9 ms.
         let w2 = reg.front_waste_per_row(2);
-        assert!((w2 - (1.0 - 0.855) * misses * path_secs).abs() < 1e-12, "got {w2}");
+        assert!((w2 - (1.0 - 0.855) * 0.020).abs() < 1e-12, "got {w2}");
         // Measured waste overrides cold fallback cleanly.
         let measured_reg = Regime {
             paths: vec![PathTerm {

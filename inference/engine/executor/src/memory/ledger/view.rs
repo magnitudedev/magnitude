@@ -11,7 +11,7 @@ use super::admission::{Admit, Short};
 use super::changes::{Keeping, Sampled};
 use super::estimate::Estimate;
 use super::state::Store;
-use super::vocabulary::{CacheKind, CommittedKind, Entry, Holding, LoadShape, Need, PoolClass, size};
+use super::vocabulary::{CacheKind, CommittedKind, Entry, Holding, LoadShape, Need, PoolClass, Value, size};
 
 /// One load's view of one store's ledger: the store's one record, and the
 /// load's shape its needs are sized from ([`size`]). Clones share both.
@@ -78,6 +78,16 @@ impl Ledger {
 
     pub fn store(&self) -> seismic::StoreIdentity {
         self.store.identity.clone()
+    }
+
+    /// Record the marginal value per byte of growing `CacheKind::Bank` from
+    /// its floor when no `CacheKind::Bank` bytes are currently held.
+    pub fn set_bank_marginal_value(&self, value: Option<Value>) {
+        let mut state = self.state();
+        if state.bank_marginal_value != value {
+            state.bank_marginal_value = value;
+            state.holdings += 1;
+        }
     }
 
     /// Fold in the store's `reading`, sampled at `at` (§4.1-4.3): paired

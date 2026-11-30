@@ -355,6 +355,19 @@ impl ResolvedModelPolicy {
     /// generations decoding in front passes (`Mtp::fronting`), whatever the
     /// draft policy.
     pub fn factory(&self, artifact_identity: &str, fronts: bool) -> Result<Arc<dyn Method>, String> {
+        self.factory_with_verify_limit(artifact_identity, fronts, self.method.proposals())
+    }
+
+    /// Like [`Self::factory`], allowing adaptive block drafters (`DFlash` /
+    /// `DSpark`) to verify up to `max_verify` proposals (e.g. `15` for
+    /// zero-cost PLD leaf-grafting) when the prepared executor domain supports
+    /// that linear verify width.
+    pub fn factory_with_verify_limit(
+        &self,
+        artifact_identity: &str,
+        fronts: bool,
+        max_verify: usize,
+    ) -> Result<Arc<dyn Method>, String> {
         if fronts {
             let ResolvedMethod::Mtp { history, .. } = self.method else {
                 return Err("a load fronts only through its MTP head".into());
@@ -370,10 +383,13 @@ impl ResolvedModelPolicy {
                 }))
             }
             (ResolvedMethod::DFlash { .. }, Some(policy)) => {
-                let method = DFlash::new(artifact_identity, self.method.proposals())?;
+                let proposals = self.method.proposals();
+                let method = DFlash::new(artifact_identity, proposals)?;
                 Ok(Arc::new(match policy {
                     DraftPolicy::Fixed(budget) => method.with_budget(budget)?,
-                    DraftPolicy::Adaptive => method.adaptive(),
+                    DraftPolicy::Adaptive => method
+                        .with_max_verify_proposals(max_verify.max(proposals))?
+                        .adaptive(),
                 }))
             }
             _ => self.method.factory(artifact_identity),

@@ -432,7 +432,13 @@ impl ElasticBank for ServedBank {
         let shared = self.bank.watcher.shared();
         if let (Some(copy), Some(priced)) = (shared.copy(), lines.as_deref()) {
             let launch = prices.clone().or_else(|| shared.launch_prices());
-            self.bank.transport.update_tier_service_prices(&copy, priced, launch.as_ref());
+            self.bank.transport.update_tier_service_prices(
+                &copy,
+                priced,
+                launch.as_ref(),
+                self.bank.slots(),
+                self.bank.plan.selected(),
+            );
         }
         shared.price(lines, pass, prices);
     }
@@ -486,7 +492,13 @@ impl ElasticBank for ServedBank {
         let shared = self.bank.watcher.shared();
         if let Some(priced) = shared.priced() {
             let launch = shared.launch_prices();
-            self.bank.transport.update_tier_service_prices(costs, &priced, launch.as_ref());
+            self.bank.transport.update_tier_service_prices(
+                costs,
+                &priced,
+                launch.as_ref(),
+                self.bank.slots(),
+                self.bank.plan.selected(),
+            );
         }
         shared.price_copy(costs);
         Ok(())

@@ -933,6 +933,10 @@ pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     /// preventing repeated failing allocation calls until memory is released or
     /// `free`/`budget` genuinely increases by at least one block unit.
     growth_refused: [Option<GrowthRefusal>; crate::planning::BankTier::COUNT],
+    /// Observed one-time wall-time pause (seconds) of the most recent bank
+    /// growth per tier, used to amortize partial-grow admission against the
+    /// ledger's `CacheKind::Bank` `Value::seconds_per_byte`.
+    last_grow_seconds: [f64; crate::planning::BankTier::COUNT],
     /// A cut of the expert bank begun beside a running chain, until the
     /// owner takes it ([`Self::take_running_release`]): the storage it
     /// resizes.
@@ -3330,6 +3334,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             resize_held: ResizeHeld::default(),
             shrink_step: false,
             growth_refused: [None; crate::planning::BankTier::COUNT],
+            last_grow_seconds: [0.0; crate::planning::BankTier::COUNT],
             running_release: None,
             _owner: owner,
             teardown: Default::default(),

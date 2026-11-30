@@ -97,6 +97,9 @@ pub struct Rows {
     pub(super) experts: usize,
     pub(super) choices: usize,
     pub(super) depths: Vec<u8>,
+    /// Number of token rows contributing to this sample (`depths.len()` for
+    /// per-row `Rows::of`; `sum(count) / choices` for `Rows::union`).
+    pub(super) contributing_rows: f64,
     pub(super) verifies: bool,
     pub(super) priors: Vec<f32>,
     pub(super) chosen: Vec<bool>,
@@ -137,7 +140,15 @@ impl Rows {
                 }
             }
         }
-        Self { experts, choices, depths: depths.to_vec(), verifies: false, priors, chosen }
+        Self {
+            experts,
+            choices,
+            contributing_rows: depths.len() as f64,
+            depths: depths.to_vec(),
+            verifies: false,
+            priors,
+            chosen,
+        }
     }
 
     /// A prompt group's union of `experts` experts, whose keys are unknown:
@@ -146,6 +157,11 @@ impl Rows {
     /// own rate of choosing it.
     pub fn union(experts: usize, choices: usize, routed: &[(usize, u32)]) -> Self {
         let total = routed.iter().map(|&(_, count)| f64::from(count)).sum::<f64>();
+        let contributing_rows = if choices > 0 && total > 0.0 {
+            (total / choices as f64).max(1.0)
+        } else {
+            1.0
+        };
         let mut priors = vec![0.0f32; experts];
         let mut chosen = vec![false; experts];
         for &(expert, count) in routed {
@@ -154,7 +170,20 @@ impl Rows {
                 priors[expert] = (choices as f64 * f64::from(count) / total).min(1.0) as f32;
             }
         }
-        Self { experts, choices, depths: vec![0], verifies: false, priors, chosen }
+        Self {
+            experts,
+            choices,
+            depths: vec![0],
+            contributing_rows,
+            verifies: false,
+            priors,
+            chosen,
+        }
+    }
+
+    /// Effective number of token rows that contributed to this sample (at least 1).
+    pub(super) fn contributing_rows(&self) -> f64 {
+        self.contributing_rows.max(1.0)
     }
 
     pub(super) fn experts(&self) -> usize {
@@ -443,11 +472,24 @@ pub(super) fn lead_probs(
     rates: &StandRates,
     epoch: u64,
 ) -> [f64; DEPTHS] {
+    lead_probs_for(calibration, expert, rates, epoch, Tier::COMPUTE)
+}
+
+/// [`lead_probs`] parameterized by `tier` so host-tier rankings fall back to
+/// the host-tier (`V + H`) history calibration table when a separate host tier
+/// exists.
+pub(super) fn lead_probs_for(
+    calibration: &Calibration,
+    expert: usize,
+    rates: &StandRates,
+    epoch: u64,
+    tier: Tier,
+) -> [f64; DEPTHS] {
     let form = calibration.latest_form().unwrap_or(calibration::Form::Front);
     let d = calibration.latest_front_depth();
     assert!(d < DEPTHS, "front depth {d} must be below DEPTHS ({DEPTHS})");
     if d == 0 {
-        return std::array::from_fn(|index| calibration.route_prob(form, index + 1, 0, expert, epoch));
+        return std::array::from_fn(|index| calibration.route_prob_for(form, index + 1, 0, expert, epoch, tier));
     }
     let mut sigma = [1.0f64; DEPTHS];
     let mut fall_weight = [0.0f64; DEPTHS - 1];
@@ -470,7 +512,7 @@ pub(super) fn lead_probs(
             let e_g = if g <= d {
                 f64::from(u8::from(calibration.row_chose(g, expert)))
             } else {
-                calibration.route_prob(form, g - d, d, expert, epoch)
+                calibration.route_prob_for(form, g - d, d, expert, epoch, tier)
             };
             p += sigma[m] * e_g;
         }
@@ -540,13 +582,31 @@ pub(super) fn expected_for(
     epoch: u64,
     override_lead: Option<(usize, f64)>,
 ) -> Expected {
-    expected_for_visits(calibration, expert, rates, horizon, a_bar, epoch, 1, override_lead)
+    expected_for_visits(calibration, expert, rates, horizon, a_bar, epoch, 1, override_lead, Tier::COMPUTE)
+}
+
+/// [`expected_for`] evaluated using `tier`'s measured history half-life and
+/// calibration table (`Tier::COMPUTE` at VRAM capacity `V`, `Tier::HOST` at
+/// combined `V + H` capacity).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn expected_for_tier(
+    calibration: &Calibration,
+    expert: usize,
+    rates: &StandRates,
+    horizon: horizon::Horizon,
+    a_bar: f64,
+    epoch: u64,
+    override_lead: Option<(usize, f64)>,
+    tier: Tier,
+) -> Expected {
+    expected_for_visits(calibration, expert, rates, horizon, a_bar, epoch, 1, override_lead, tier)
 }
 
 /// Compute [`Expected`] for a physical stack visited `visits >= 1` times per
-/// decode step. A single-visit `override_lead = Some((g, p))` replaces ONE of
-/// the `visits` visits at step lead `g` with `p`, leaving the remaining
-/// `visits - 1` visits at their baseline probability `old` (`(v - 1)*old + p`).
+/// decode step using `tier`'s measured history half-life and calibration table.
+/// A single-visit `override_lead = Some((g, p))` replaces ONE of the `visits`
+/// visits at step lead `g` with `p`, leaving the remaining `visits - 1` visits
+/// at their baseline probability `old` (`(v - 1)*old + p`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn expected_for_visits(
     calibration: &Calibration,
@@ -557,9 +617,10 @@ pub(super) fn expected_for_visits(
     epoch: u64,
     visits: usize,
     override_lead: Option<(usize, f64)>,
+    tier: Tier,
 ) -> Expected {
-    let probs = lead_probs(calibration, expert, rates, epoch);
-    let p_inf = calibration.history_prob(expert, epoch);
+    let probs = lead_probs_for(calibration, expert, rates, epoch, tier);
+    let p_inf = calibration.history_prob_for(expert, epoch, tier);
     if visits <= 1 {
         return expected_from(probs, p_inf, horizon, a_bar, override_lead);
     }
@@ -765,6 +826,10 @@ pub struct Reuse {
     intra_step: Vec<HashMap<usize, (Step, usize, f64)>>,
     /// The pools of what is read.
     pools: Pools,
+    /// Per-group host-tier record count (`0` on single-store / UMA banks).
+    /// Used together with `pools.records[group]` to measure the combined
+    /// `V + H` working-set half-life for `Tier::HOST` eviction.
+    host_records: Vec<usize>,
     /// Shared time owner (clock, per-(group, tier) turnovers, epochs).
     time: horizon::Time,
     /// Cached tier-0 Move horizon per group for the latest logged step:
@@ -812,6 +877,7 @@ pub struct Ranking(Arc<Yielding<Reuse>>);
 pub struct Ranker<'a> {
     reuse: &'a Reuse,
     group: usize,
+    tier: Tier,
     horizon: horizon::Horizon,
     a_bar: f64,
     epoch: u64,
@@ -826,8 +892,28 @@ impl<'a> Ranker<'a> {
     }
 
     /// [`Reuse::expected`] for `layer` with an optional `(step, p)` lead
-    /// probability override (e.g. `p = 1.0` for unlogged future/prompt reads
-    /// or `p >= 0.70` for high-confidence `Source::Token` predictions).
+    /// probability floor: raises the expert's probability at `step`'s lead to
+    /// at least `p` (`old.max(p)`) without ever penalizing an expert whose
+    /// routing/history probability already exceeds `p`.
+    pub fn expected_with_floor(&self, layer: usize, expert: usize, read: Option<(Step, f64)>) -> Expected {
+        debug_assert_eq!(
+            self.reuse.groups[layer], self.group,
+            "ranker for group {} called on layer {layer} of group {}",
+            self.group, self.reuse.groups[layer],
+        );
+        let calibration = &self.reuse.layers[layer];
+        let probs = lead_probs_for(calibration, expert, &self.rates, self.epoch, self.tier);
+        let p_inf = calibration.history_prob_for(expert, self.epoch, self.tier);
+        let override_lead = read.and_then(|(step, p)| {
+            let lead = self.reuse.lead_of(layer, step)?;
+            let old = if lead <= DEPTHS { probs[lead - 1] } else { p_inf };
+            Some((lead, old.max(p)))
+        });
+        expected_from(probs, p_inf, self.horizon, self.a_bar, override_lead)
+    }
+
+    /// [`Reuse::expected`] for `layer` with an optional `(step, p)` lead
+    /// probability override (e.g. `p = 1.0` for unlogged future/prompt reads).
     pub fn expected_with_override(&self, layer: usize, expert: usize, read: Option<(Step, f64)>) -> Expected {
         debug_assert_eq!(
             self.reuse.groups[layer], self.group,
@@ -844,8 +930,44 @@ impl<'a> Ranker<'a> {
             self.epoch,
             self.reuse.visit_counts[layer],
             override_lead,
+            self.tier,
         )
         .with_same_step(self.reuse.same_step(layer, expert), self.horizon, self.a_bar)
+    }
+
+    /// Prompt-aware expected uses for `layer`'s `expert` during an in-flight
+    /// Expected uses of `layer`'s `expert` during an in-flight chunked
+    /// prompt group that has recency-weighted routing mass `weight` out of
+    /// `layer_weight` total recency mass at `layer` across `sample_total`
+    /// unweighted choices. Uses the same Bayesian blend
+    /// (`w * prompt_rate + (1 - w) * prior_rate`) as [`Reuse::rank_union`] and
+    /// [`Reuse::seed_held_rank`], evaluated on this ranker's `(horizon, a_bar)`
+    /// scale so experts across seen and unseen layers of the group compare
+    /// directly without flat `p = 1.0` ties.
+    pub fn prompt_expected(
+        &self,
+        layer: usize,
+        expert: usize,
+        weight: f64,
+        layer_weight: f64,
+        sample_total: f64,
+    ) -> Expected {
+        debug_assert_eq!(
+            self.reuse.groups[layer], self.group,
+            "ranker for group {} called on layer {layer} of group {}",
+            self.group, self.reuse.groups[layer],
+        );
+        let calibration = &self.reuse.layers[layer];
+        let active = calibration.active() as f64;
+        let w = Reuse::prompt_seed_weight(sample_total, active, self.horizon, calibration.decode_count());
+        let prompt_rate = if layer_weight > 0.0 {
+            (active * weight / layer_weight).min(1.0)
+        } else {
+            0.0
+        };
+        let prior_rate = calibration.history_prob_for(expert, self.epoch, self.tier);
+        let p_inf = (w * prompt_rate + (1.0 - w) * prior_rate).clamp(0.0, 1.0);
+        expected_from([p_inf; DEPTHS], p_inf, self.horizon, self.a_bar, None)
     }
 
     /// The step that last read `layer`'s `expert` in the logged history, if any.
@@ -957,6 +1079,7 @@ impl Reuse {
             cross_pass_pairs: vec![Vec::new(); experts.len()],
             intra_step: vec![HashMap::new(); experts.len()],
             pools: Pools::new(experts, records),
+            host_records: vec![0; records.len()],
             time,
             step_horizon: vec![None; records.len()],
             stands,
@@ -1046,7 +1169,7 @@ impl Reuse {
                 let visits = self.visit_counts[layer];
                 self.ranks[layer] = (0..calibration.experts())
                     .map(|expert| {
-                        let expected = expected_for_visits(calibration, expert, &rates, horizon, a_bar, epoch, visits, None)
+                        let expected = expected_for_visits(calibration, expert, &rates, horizon, a_bar, epoch, visits, None, Tier::COMPUTE)
                             .with_same_step(self.same_step(layer, expert), horizon, a_bar)
                             .normalized(footprint);
                         Rank::new(expected, calibration.last_read(expert))
@@ -1266,13 +1389,14 @@ impl Reuse {
                     calibration::Form::Front
                 };
                 let slots = self.history_slots(layer, group);
+                let host_slots = self.history_host_slots(layer, group, slots);
                 if let Some(rows) = rows.as_deref().filter(|r| r.verifies() && r.row_count() > 1) {
                     for row in 0..rows.row_count() {
                         let row_experts = rows.row_experts(row);
-                        self.history.read_decode(layer, read.sequence, &row_experts, slots);
+                        self.history.read_decode_tiered(layer, read.sequence, &row_experts, slots, host_slots);
                     }
                 } else {
-                    self.history.read_decode(layer, read.sequence, &read.experts, slots);
+                    self.history.read_decode_tiered(layer, read.sequence, &read.experts, slots, host_slots);
                 }
                 self.layers[layer].log_decode(
                     read.sequence,
@@ -1307,7 +1431,7 @@ impl Reuse {
         let visits = self.visit_counts[layer];
         let ranks: Vec<Rank> = (0..calibration.experts())
             .map(|expert| {
-                let expected = expected_for_visits(calibration, expert, &rates, horizon, a_bar, epoch, visits, None)
+                let expected = expected_for_visits(calibration, expert, &rates, horizon, a_bar, epoch, visits, None, Tier::COMPUTE)
                     .with_same_step(self.same_step(layer, expert), horizon, a_bar)
                     .normalized(footprint);
                 Rank::new(expected, calibration.last_read(expert))
@@ -1409,6 +1533,29 @@ impl Reuse {
             return 0;
         }
         self.top_count[layer].max(self.layers[layer].active()).min(cap)
+    }
+
+    /// Combined `V + H` per-layer slot budget for `Tier::HOST`'s Mattson stack.
+    /// Returns `compute_slots` when the group has no separate host tier
+    /// (`host_records[group] == 0`), keeping UMA / single-store banks free of
+    /// any second stack.
+    #[inline]
+    fn history_host_slots(&self, layer: usize, group: usize, compute_slots: usize) -> usize {
+        let host_group = self.host_records[group];
+        if host_group == 0 {
+            return compute_slots;
+        }
+        let host_per_layer = host_group / self.members[group].max(1);
+        compute_slots
+            .saturating_add(host_per_layer)
+            .min(self.layers[layer].experts())
+    }
+
+    /// Record `group`'s live host-tier record count (`0` on single-store banks)
+    /// so `History` measures the optimal decay half-life at combined `V + H`
+    /// capacity for `Tier::HOST` eviction.
+    pub fn set_host_records(&mut self, group: usize, records: usize) {
+        self.host_records[group] = records;
     }
 
     /// What the bank is asked to hold of group `group`: its most ranked as
@@ -1520,6 +1667,7 @@ impl Reuse {
             let times = self.time.lock();
             (0..self.order.len()).map(|group| times.group_epoch(group)).collect()
         };
+        let tier = if self.history.has_host_tier() { Tier::HOST } else { Tier::COMPUTE };
         let scan_limit = limit.saturating_mul(4).max(32);
         let mut best = Vec::with_capacity(scan_limit.min(256));
         for (group, group_order) in self.order.iter().enumerate() {
@@ -1535,7 +1683,7 @@ impl Reuse {
                 if !accept(layer, expert) {
                     continue;
                 }
-                let p_next = lead_probs(&self.layers[layer], expert, &rates, epoch)[0];
+                let p_next = lead_probs_for(&self.layers[layer], expert, &rates, epoch, tier)[0];
                 if p_next > 0.0 {
                     best.push(NextCandidate { layer, expert, p_next, rank });
                     taken += 1;
@@ -1594,7 +1742,7 @@ impl Reuse {
     pub fn ranker(&self, group: usize, tier: Tier, reader: Reader) -> Ranker<'_> {
         let (horizon, a_bar, epoch) = self.horizon_of(group, tier, reader);
         let rates = front_rates(&self.stands);
-        Ranker { reuse: self, group, horizon, a_bar, epoch, rates }
+        Ranker { reuse: self, group, tier, horizon, a_bar, epoch, rates }
     }
 
     /// `N` and `S` of `layer`'s `expert` at `tier`'s `τ` for `reader`
@@ -1607,7 +1755,7 @@ impl Reuse {
         let (horizon, a_bar, epoch) = self.horizon_of(group, tier, reader);
         let rates = front_rates(&self.stands);
         let override_lead = read.and_then(|read| self.lead_of(layer, read.step)).map(|lead| (lead, 1.0));
-        expected_for_visits(&self.layers[layer], expert, &rates, horizon, a_bar, epoch, self.visit_counts[layer], override_lead)
+        expected_for_visits(&self.layers[layer], expert, &rates, horizon, a_bar, epoch, self.visit_counts[layer], override_lead, tier)
             .with_same_step(self.same_step(layer, expert), horizon, a_bar)
     }
 
@@ -1621,7 +1769,7 @@ impl Reuse {
         let (horizon, a_bar, epoch) = self.horizon_of(group, tier, Reader::Move);
         let rates = front_rates(&self.stands);
         let override_lead = self.lead_of(layer, lead).map(|g| (g, p));
-        expected_for_visits(&self.layers[layer], expert, &rates, horizon, a_bar, epoch, self.visit_counts[layer], override_lead)
+        expected_for_visits(&self.layers[layer], expert, &rates, horizon, a_bar, epoch, self.visit_counts[layer], override_lead, tier)
             .with_same_step(self.same_step(layer, expert), horizon, a_bar)
     }
 
@@ -1642,21 +1790,45 @@ impl Reuse {
         Rank::new(expected.normalized(self.footprints[layer]), self.layers[layer].last_read(expert))
     }
 
-    /// Maximum weight of the current prompt's empirical routing rate vs prior
-    /// decode history when seeding a warm bank (`calibration.has_decode()`).
-    const PROMPT_SEED_MAX_WEIGHT: f64 = 0.85;
-    /// Prior pseudo-count in tokens for Bayesian prompt-vs-decode blending:
-    /// tiny 1–2 token prompts preserve warm decode holdings while multi-token
-    /// prefills converge smoothly to `PROMPT_SEED_MAX_WEIGHT`.
-    const PROMPT_SEED_PRIOR_TOKENS: f64 = 8.0;
-
+    /// Exact sample-count weight of the current prompt's empirical routing rate
+    /// against prior decode history: `prompt_tokens / (prompt_tokens + prior_tokens)`,
+    /// where `prior_tokens` is the bank's effective decode window `tau_0` bounded
+    /// by actual observed decode samples (`decode_count`) so a high-hit-rate bank
+    /// with a huge turnover horizon cannot inflate a short prior request's sample
+    /// weight. Tiny 1-token prompts preserve warm decode holdings while long
+    /// prompts converge smoothly to `1.0`.
     #[inline]
-    fn prompt_seed_weight(routed_total: f64, active: f64) -> f64 {
+    fn prompt_seed_weight(
+        routed_total: f64,
+        active: f64,
+        horizon: horizon::Horizon,
+        decode_count: u64,
+    ) -> f64 {
         if routed_total <= 0.0 || active <= 0.0 {
             return 0.0;
         }
         let prompt_tokens = routed_total / active;
-        Self::PROMPT_SEED_MAX_WEIGHT * (prompt_tokens / (prompt_tokens + Self::PROMPT_SEED_PRIOR_TOKENS))
+        let prior_tokens = match horizon {
+            horizon::Horizon::Tokens(tau) => {
+                let tau = tau.get().max(0.0);
+                if decode_count > 0 {
+                    tau.min(decode_count as f64)
+                } else {
+                    tau
+                }
+            }
+            horizon::Horizon::Unbounded => decode_count.max(1) as f64,
+        };
+        prompt_tokens / (prompt_tokens + prior_tokens)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_prompt_seed_weight(
+        routed_total: f64,
+        active: f64,
+        horizon: horizon::Horizon,
+    ) -> f64 {
+        Self::prompt_seed_weight(routed_total, active, horizon, 0)
     }
 
     /// Whether `layer`'s `in_top` pool reflects a *previous* request's decode
@@ -1674,10 +1846,7 @@ impl Reuse {
     /// (`Rows::union`); when entering a new request's prefill on a warm bank
     /// from a previous request (`has_stale_decode_pool`), blends the current
     /// prompt's empirical routing rate with prior decode history weighted by
-    /// prompt token count (`prompt_tokens / (prompt_tokens + 8)`, capped at
-    /// `0.85`) so multi-token prefills replace stale previous-request experts
-    /// while shared universal experts stay highest and 1-token prompts do not
-    /// thrash warm decode holdings.
+    /// actual sample counts (`prompt_tokens / (prompt_tokens + tau_0)`).
     pub fn rank_union(&self, layer: usize, routed: &[(usize, u32, Step)]) -> Vec<Rank> {
         if routed.is_empty() {
             return Vec::new();
@@ -1690,7 +1859,7 @@ impl Reuse {
         if calibration.has_stale_decode_pool() {
             let total: f64 = routed.iter().map(|&(_, count, _)| f64::from(count)).sum();
             let active = calibration.active() as f64;
-            let w = Self::prompt_seed_weight(total, active);
+            let w = Self::prompt_seed_weight(total, active, horizon, calibration.decode_count());
             return routed
                 .iter()
                 .map(|&(expert, count, last)| {
@@ -1742,8 +1911,13 @@ impl Reuse {
         if !calibration.has_stale_decode_pool() {
             return Rank::new(ranker.expected(owner, expert, None).normalized(footprint), last);
         }
-        let w = Self::prompt_seed_weight(routed_total, self.layers[seed_layer].active() as f64);
-        let prior_rate = calibration.history_prob(expert, ranker.epoch);
+        let w = Self::prompt_seed_weight(
+            routed_total,
+            self.layers[seed_layer].active() as f64,
+            ranker.horizon,
+            calibration.decode_count(),
+        );
+        let prior_rate = calibration.history_prob_for(expert, ranker.epoch, ranker.tier);
         let p_inf = if owner == seed_layer {
             let count = routed
                 .iter()
@@ -2761,5 +2935,19 @@ pub(super) mod tests {
             exp_hot > exp_cold,
             "high-p_inf resident expert 0 ({exp_hot:?}) must strictly outrank 1-shot cold miss 63 ({exp_cold:?}) at h_steps < DEPTHS"
         );
+    }
+
+    #[test]
+    fn prompt_seed_weight_scales_by_actual_sample_counts_against_tau() {
+        let tau_64 = horizon::Horizon::Tokens(horizon::Tokens::new(64.0));
+        // 1-token prompt (active=8 -> routed_total=8) against 64-token decode window: 1 / 65.
+        let w_tiny = Reuse::test_prompt_seed_weight(8.0, 8.0, tau_64);
+        assert!((w_tiny - 1.0 / 65.0).abs() < 1e-12);
+        // Equal sample counts (64 prompt tokens vs 64 decode tokens): 0.5.
+        let w_equal = Reuse::test_prompt_seed_weight(64.0 * 8.0, 8.0, tau_64);
+        assert!((w_equal - 0.5).abs() < 1e-12);
+        // 32K-token unrelated prompt converges to ~1.0 (no arbitrary 0.85 ceiling!).
+        let w_long = Reuse::test_prompt_seed_weight(32_768.0 * 8.0, 8.0, tau_64);
+        assert!(w_long > 0.998 && w_long < 1.0);
     }
 }

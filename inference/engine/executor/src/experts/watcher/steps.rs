@@ -226,6 +226,10 @@ enum GroupKind {
         /// Each streamed layer's merge set, the steps the group ends with
         /// whose backs run in one pass (`Telemetry::merge_sets`).
         merges: Vec<usize>,
+        /// Each streamed layer's first active chain place (`0` when every step
+        /// runs that layer; `> 0` when leading prompt chunks stop early before
+        /// `windowed_tail`).
+        first_places: Vec<usize>,
         /// Whether its steps are scratch-served (not resident).
         scratch: bool,
     },
@@ -851,6 +855,28 @@ impl Steps {
         })
     }
 
+    /// Group `group`'s first active chain place at streamed layer `layer` (`0`
+    /// when every step of the group runs `layer`; `> 0` when leading prompt
+    /// chunks stopped early at `windowed_tail`).
+    pub(super) fn first_place_of(&self, group: Step, layer: usize) -> usize {
+        let state = self.lock();
+        state.groups.get(&group).map_or(0, |begun| match &begun.kind {
+            GroupKind::Decode => 0,
+            GroupKind::Grouped { first_places, .. } => first_places.get(layer).copied().unwrap_or(0),
+        })
+    }
+
+    /// Record each streamed layer's first active chain place for prompt group
+    /// `group` before its blocks are submitted to the device.
+    pub(super) fn set_group_first_places(&self, group: Step, first_places: Vec<usize>) {
+        let mut state = self.lock();
+        if let Some(begun) = state.groups.get_mut(&group) {
+            if let GroupKind::Grouped { first_places: dst, .. } = &mut begun.kind {
+                *dst = first_places;
+            }
+        }
+    }
+
     /// Step `sequence`'s group and when it began.
     fn begun(&self, sequence: Step) -> (Step, Instant) {
         let mut state = self.lock();
@@ -1458,7 +1484,7 @@ impl Shared {
                 .collect::<Vec<_>>();
             let (index, kind) = match record {
                 None => (None, GroupKind::Decode),
-                Some(record) => (Some(record.0), GroupKind::Grouped { reads: Some(record), merges: merges.clone(), scratch }),
+                Some(record) => (Some(record.0), GroupKind::Grouped { reads: Some(record), merges: merges.clone(), first_places: Vec::new(), scratch }),
             };
             // Known to the watcher before any of its steps' requests can be.
             let pieces = state.open(first, count, before);
@@ -1585,6 +1611,7 @@ pub(crate) struct ExpertStep {
 /// to seed `TokenRoutes` before decode step 1.
 pub(crate) struct PromptRoutes {
     pub(crate) tokens: Box<[crate::operation::TokenId]>,
+    pub(crate) row_requests: Box<[Option<crate::operation::RequestId>]>,
     pub(crate) layer_routes: Vec<Vec<u16>>,
     pub(crate) selected: usize,
 }
@@ -1802,7 +1829,8 @@ impl ExpertStep {
     /// The step's decode launch: its `rows` ([`DecodeRow`]), each at its
     /// position, of its request's pass, and, an ahead row, its
     /// [`AheadOf`]; then the `padding` rows its class runs past them, which
-    /// the device routes as exact rows of the step: the interest ledger
+    /// the device masks out via STEP_ROWS so they never resolve, request, or
+    /// publish choices: the interest ledger
     /// learns them before the launch is
     /// queued (`interest::Told::Began`), by which the rings' rows name the
     /// step their names are for and the request whose pass ran them. Its
@@ -2096,9 +2124,10 @@ impl Shared {
                     layer_misses,
                 });
             }
-            if let Some(PromptRoutes { tokens, layer_routes, selected }) = prompt {
+            if let Some(PromptRoutes { tokens, row_requests, layer_routes, selected }) = prompt {
                 self.tell(crate::experts::interest::Told::PromptRoutes {
                     tokens,
+                    row_requests,
                     layer_routes,
                     selected,
                 });
@@ -2522,7 +2551,7 @@ mod order_tests {
             let mut state = steps.lock();
             let group = state.groups.get_mut(&prompt).expect("the prompt group");
             group.work = LaunchWork::Prompt;
-            group.kind = GroupKind::Grouped { reads: None, merges: Vec::new(), scratch: true };
+            group.kind = GroupKind::Grouped { reads: None, merges: Vec::new(), first_places: Vec::new(), scratch: true };
         }
         let parked = steps.at(decode, 1, LAYERS).point;
         let park = steps.park(parked, LAYERS);

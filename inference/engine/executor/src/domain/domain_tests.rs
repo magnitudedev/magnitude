@@ -557,7 +557,7 @@ fn a_groups_places_hold_what_a_prompt_chunk_exports() {
         let (mut domain, mut bindings) =
             fixture_of(tiny_definition(), limits, None, false, platform::DeviceRequest::Automatic);
         let operations = group_opening(&mut domain, &mut bindings);
-        domain.open_group(&operations).unwrap();
+        domain.open_group(&mut bindings, &operations).unwrap();
         assert_eq!(domain.group_places().get(), 3, "the group holds its chain's places");
         let floor = domain.resources.target_readout_graph(usize::MAX).committed_bytes().unwrap();
         let places = domain.resources.target_readout_graph(1).committed_bytes().unwrap();

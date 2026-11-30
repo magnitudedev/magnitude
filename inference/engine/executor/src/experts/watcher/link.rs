@@ -29,8 +29,9 @@ use crate::experts::interest::{Act, Admit, Class, Ledger, Read as ReadState, Sch
 use crate::experts::map::stage_word;
 use crate::experts::staging::Staged;
 use crate::experts::watcher::Step;
-use magnitude_cost_model::{LinkIdleBudget, PathAdmission, PathKind};
+use magnitude_cost_model::{PathAdmission, PathKind};
 use magnitude_kernels::constants::{MAP_STAGE, MAP_WORDS};
+use seismic_io::FabricHorizon;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -45,12 +46,12 @@ pub(in crate::experts) struct Copier {
 }
 
 /// Admission wrapper for Link-path staging moves inside
-/// `Ledger::schedule_for_path(PathKind::Link, ...)`: consumes from the shared
-/// `LinkIdleBudget` as moves are admitted in priority order.
+/// `Ledger::schedule_for_path(PathKind::Link, ...)`: consumes from the unified
+/// `seismic_io::FabricHorizon` as moves are admitted in priority order.
 struct LinkAdmitting<'a> {
     admission: PathAdmission,
     bytes: u64,
-    idle: &'a Cell<LinkIdleBudget>,
+    idle: &'a Cell<FabricHorizon>,
 }
 
 impl Admit for LinkAdmitting<'_> {
@@ -410,9 +411,21 @@ impl LinkMover {
 
         let layers = core.layers.len();
         // Span the remaining shared idle compute window across the active burst
-        // (`0.0` whenever Link or shared HostMemory binds).
+        // (`0.0` whenever Link or shared HostMemory binds), plus any live
+        // Phase-B NVMe-wait window (`pending_file_bytes / B_drive`) where
+        // `DecodeReactor` is blocked on storage I/O and the PCIe link is idle.
         let remaining_layers = layers.saturating_sub(progress.layer.saturating_add(1)).max(1);
         let c_window = admission.shared_idle_window(remaining_layers, layers);
+        let file_wait = seismic_io::global_plane().active_demand_phase(seismic_io::LINK_STORAGE_NVME);
+        let nvme_wait_slack = file_wait
+            .map(|phase| {
+                shared
+                    .read_line()
+                    .map(|drive| drive.transfer_seconds(phase.pending_bytes as f64))
+                    .unwrap_or(phase.estimated_wait_s)
+            })
+            .unwrap_or(0.0);
+        let active_idle_window = c_window.max(nvme_wait_slack);
         let draft_idle = ledger.draft_window_remaining(Instant::now());
         let wanted_all = ledger.wanted();
 
@@ -433,7 +446,7 @@ impl LinkMover {
             let stage_depth = copy.depth(record_bytes).max(ring_half);
             let queued_batches = core.directory.copying().len() + core.directory.backing().len() + core.directory.staging_copying().len();
             let queued_on_link = queued_batches as f64 * copy.transfer.transfer_seconds(record_bytes as f64);
-            let idle = Cell::new(LinkIdleBudget::new(c_window, draft_idle, queued_on_link));
+            let idle = Cell::new(FabricHorizon::new(active_idle_window, draft_idle, queued_on_link));
 
             // Gather wanted experts in `group` plus any currently-copying staging
             // experts (so fallen/passed unbegun staging batches can be cancelled).
@@ -456,6 +469,7 @@ impl LinkMover {
                 }
             }
 
+            let mut expected_live_hint_count = 0usize;
             if !candidates.is_empty() {
                 let states: HashMap<Staged, ReadState> = candidates
                     .iter()
@@ -485,6 +499,11 @@ impl LinkMover {
                     |layer, expert| states[&(layer, expert)],
                     |_| LinkAdmitting { admission, bytes: record_bytes, idle: &idle },
                 );
+
+                expected_live_hint_count = scheduled
+                    .iter()
+                    .filter(|s| !matches!(s.act, Act::Cancel))
+                    .count();
 
                 for Scheduled { layer, expert, act, .. } in scheduled {
                     let dir_staged = (core.stack(layer), expert);
@@ -541,15 +560,164 @@ impl LinkMover {
                 }
             }
 
-            // Cross-burst carryover on Link: during MTP `DraftWindow`
-            // (`draft_idle > 0.0`, targeting `next_step`), fill up to half of
-            // each parity ring with live-calibrated Tier-1-only `Reuse`
-            // carryover experts while keeping >= half the ring free for live
-            // within-pass `routed_hint_route` / `Source::Token` hints. Never
-            // consume `ring_half` slots for speculative carryover during active
-            // decode/verify (`draft_idle == 0.0`), leaving the full ring for
-            // live `HINT_LEADS` hints.
+            // Inter-layer HostTier -> VRAM staging during active Phase-B NVMe
+            // wait (`nvme_wait_slack > 0.0`): while `DecodeReactor` is blocked
+            // waiting on storage for `(wait_step, wait_layer)`, PCIe is idle
+            // for `pending_file_bytes / B_drive`. Predict `wait_layer + 1`'s
+            // HostTier-resident, VRAM-absent experts from `wait_layer`'s live
+            // `RoutingRecord` via online cross-layer co-activation
+            // `P(e_{L+1} | e_L)` (merged with `Reuse` fallback) and stream
+            // them into `wait_step`'s parity staging ring (`MAP_STAGE`) within
+            // the free PCIe window.
             let carryover_cap = (ring_half / 2).max(1);
+            let room_for_step = |directory: &crate::experts::directory::Directory, target_step: Step| {
+                carryover_cap.saturating_sub(directory.staged_for_step(group, target_step))
+            };
+            if nvme_wait_slack > 0.0 && idle.get().remaining() > 0.0 {
+                if let Some(phase) = file_wait {
+                    let (wait_step, wait_layer) = (phase.step, phase.layer);
+                    let next_layer = wait_layer.saturating_add(1);
+                    // Active-step NVMe-wait staging can use `stage_rings[group]`
+                    // plus currently `Record::Free` pool slots (zero permanent
+                    // `Held` VRAM cost), bounded strictly by `idle`
+                    // (`FabricHorizon = pending_file_bytes / B_drive`).
+                    let active_cap = ring_half.saturating_add(core.directory.free_count(group));
+                    let nvme_stage_depth = stage_depth.max(active_cap);
+                    let active_room =
+                        active_cap.saturating_sub(core.directory.staged_for_step(group, wait_step));
+                    if next_layer < layers
+                        && core.layers[next_layer].group == group
+                        && active_room > 0
+                        && copier.copies.flight() < nvme_stage_depth
+                        && !core.steps.step_served(wait_step, next_layer, progress)
+                    {
+                        let room = nvme_stage_depth
+                            .saturating_sub(copier.copies.flight())
+                            .min(active_room);
+                        let mut cands: Vec<(usize, f64)> = Vec::new();
+                        if let Some(routing) = shared
+                            .steps
+                            .while_owned(wait_step, |owned| {
+                                super::core::RoutingRecord::copy(
+                                    owned,
+                                    &core.layers[wait_layer].routing,
+                                    core.extents.words,
+                                )
+                            })
+                            .and_then(|copied| super::core::RoutingRecord::try_read(copied, core.extents.words))
+                        {
+                            let selected = core.extents.selected.max(1);
+                            let experts: Vec<u16> = routing
+                                .choices()
+                                .filter_map(|(expert, _)| u16::try_from(expert).ok())
+                                .collect();
+                            if !experts.is_empty() {
+                                let row_slices: Vec<&[u16]> = experts.chunks(selected).collect();
+                                cands = ledger
+                                    .predict_next_layer(wait_layer, &row_slices, |e2| {
+                                        core.directory.held(next_layer, e2).is_none()
+                                            && !core.directory.placing((next_layer, e2))
+                                            && core.directory.tier_record(next_layer, e2).is_some()
+                                            && core.directory.staged_entry(group, (next_layer, e2)).is_none()
+                                    })
+                                    .into_iter()
+                                    .take(room)
+                                    .collect();
+                            }
+                        }
+                        if cands.len() < room {
+                            let reuse = core.directory.reuse_now();
+                            for cand in reuse.next_step_candidates(room, false, |l, e| {
+                                l == next_layer
+                                    && core.directory.held(l, e).is_none()
+                                    && !core.directory.placing((l, e))
+                                    && core.directory.tier_record(l, e).is_some()
+                                    && core.directory.staged_entry(group, (l, e)).is_none()
+                            }) {
+                                if let Some(existing) = cands.iter_mut().find(|(e, _)| *e == cand.expert) {
+                                    existing.1 = existing.1.max(cand.p_next);
+                                } else {
+                                    cands.push((cand.expert, cand.p_next));
+                                }
+                            }
+                        }
+                        cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                        for (expert, p_pred) in cands {
+                            if copier.copies.flight() >= nvme_stage_depth
+                                || core.directory.staged_for_step(group, wait_step) >= active_cap
+                            {
+                                break;
+                            }
+                            let mut budget = idle.get();
+                            let t_bw = admission.transfer_seconds(record_bytes);
+                            let free_slack = budget.remaining();
+                            if free_slack <= 0.0
+                                || admission.carryover_net_benefit(p_pred, record_bytes, free_slack) <= 0.0
+                            {
+                                continue;
+                            }
+                            let Some(slot) = core.directory.free_stage_slot_or_free_with(
+                                group,
+                                wait_step,
+                                |slot| {
+                                    shared
+                                        .transport
+                                        .can_reuse_slot(crate::experts::transport::DestSlot { group, slot })
+                                },
+                            ) else {
+                                break;
+                            };
+                            let priority = TransferPriority::Stage {
+                                step: wait_step,
+                                layer: next_layer,
+                                p: p_pred.clamp(0.0, 1.0),
+                            };
+                            match post_stage(
+                                core,
+                                shared,
+                                copier,
+                                nvme_stage_depth,
+                                priority,
+                                group,
+                                slot,
+                                wait_step,
+                                (next_layer, expert),
+                            ) {
+                                Ok(Some((tier, ticket))) => {
+                                    self.stage_issued.insert((group, slot), (wait_step, Instant::now()));
+                                    core.directory.stage(
+                                        group,
+                                        slot,
+                                        (next_layer, expert),
+                                        wait_step,
+                                        tier,
+                                        ticket,
+                                        (wait_step & 1) as u8,
+                                    );
+                                    budget.consume(t_bw);
+                                    idle.set(budget);
+                                    moved = true;
+                                    if t_bw > 0.0 && budget.remaining() <= 0.0 {
+                                        break;
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(error) => {
+                                    shared.end_serving(format!("an opportunistic staging copy into the bank: {error}"));
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Cross-burst carryover on Link: during MTP `DraftWindow`
+            // (`draft_idle > 0.0`, targeting `next_step`), size carryover
+            // dynamically from `ring_half - expected_live_hint_count` (at least 1)
+            // so long draft windows utilize the full parity ring when no live
+            // hints compete, while preserving exact room for active hints.
+            let carryover_cap = ring_half.saturating_sub(expected_live_hint_count).max(1);
             let room_for_step = |directory: &crate::experts::directory::Directory, target_step: Step| {
                 carryover_cap.saturating_sub(directory.staged_for_step(group, target_step))
             };
@@ -833,7 +1001,8 @@ mod tests {
     use crate::experts::interest::{Act, Class, Ledger, Name, Read as ReadState, Source, Stands, When};
     use crate::experts::map::{decode_stage_word, stage_word};
     use crate::experts::watcher::At;
-    use magnitude_cost_model::{LinkIdleBudget, PathAdmission, PathKind, ReadLine, Terms};
+    use magnitude_cost_model::{PathAdmission, PathKind, ReadLine, Terms};
+    use seismic_io::FabricHorizon;
     use std::cell::Cell;
     use std::time::Instant;
 
@@ -993,7 +1162,7 @@ mod tests {
             Some(80e-6),
             None,
         );
-        let idle = Cell::new(LinkIdleBudget::new(0.0, 100e-6, 0.0));
+        let idle = Cell::new(FabricHorizon::new(0.0, 100e-6, 0.0));
         let scheduled = ledger.schedule_for_path(
             PathKind::Link,
             ledger.wanted(),

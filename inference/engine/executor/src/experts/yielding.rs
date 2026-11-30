@@ -84,6 +84,11 @@ impl<T> Yielding<T> {
         again(self.hold(poisoned))
     }
 
+    /// Whether any foreground holder is currently waiting for this lock.
+    pub(crate) fn has_waiters(&self) -> bool {
+        self.waiting.load(Ordering::Acquire) > 0
+    }
+
     /// The holders waiting for it now, besides the background: a test's
     /// sign that one waits.
     #[cfg(test)]

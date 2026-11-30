@@ -85,6 +85,7 @@ native routed_scratch_request for vulkan from "vulkan/routed_scratch_request.com
 native routed_round for vulkan from "vulkan/routed_round.comp":
     records (conveyor_gate, conveyor_up, conveyor_down, gate, up, down)
     scratch counters bytes (4 * (LAND_ITEMS + L)) sync
+    scratch entries bytes (4 * 5 * L)
     launch routed_round:
         threadgroups (LAND_GROUPS, 1, 1)
         grid (grid)
@@ -114,6 +115,7 @@ native routed_land for vulkan from "vulkan/routed_land.comp":
     static (K)
     records (staging_gate, staging_up, staging_down, gate, up, down)
     scratch counters bytes (4 * (LAND_ITEMS + L)) sync
+    scratch entries bytes (4 * 5 * L)
     launch routed_land:
         threadgroups (LAND_THREADGROUPS(min(V, 1)), 1, 1)
         grid (grid)

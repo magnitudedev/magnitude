@@ -386,11 +386,14 @@ fn load(
             LoadAttempt::Loaded(built) => *built,
             LoadAttempt::Unprepared => return Err(Stopped::Unprepared),
         };
-        let model = manifest
-            .model
-            .capped_to_execution_method(built.domain.execution_method());
+        let prepared_method = built.domain.execution_method();
+        let model = manifest.model.capped_to_execution_method(prepared_method);
         let method = model
-            .factory(&manifest.package.identity.to_string(), built.domain.fronts())
+            .factory_with_verify_limit(
+                &manifest.package.identity.to_string(),
+                built.domain.fronts(),
+                prepared_method.draft_rows(),
+            )
             .map_err(internal)?;
         if built.domain.execution_path() != manifest.path {
             return Err(

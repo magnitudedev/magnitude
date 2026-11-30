@@ -1929,8 +1929,9 @@ impl ProgramFamily for TestFamily {
         self.in_gap().map_err(|detail| crate::resources::AllocationError::Plan(crate::error::InvariantError { context: "a group's places", detail }))
     }
 
-    fn release_group(&self, _quiet: super::Quiet) -> Result<(), String> {
-        self.in_gap()
+    fn release_group(&self, _quiet: super::Quiet) -> Result<Option<Box<dyn FnOnce() + Send>>, String> {
+        self.in_gap()?;
+        Ok(None)
     }
 
     fn prepared_program_bytes(&self) -> u64 {

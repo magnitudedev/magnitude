@@ -502,10 +502,16 @@ impl Passes {
     /// seconds a read its exact rows needed: what a write-back into the
     /// host tier is priced on (`directory::WriteBack`). None before a pass
     /// that read is timed in the current regime.
-    pub fn terms(&mut self) -> Option<(Terms, f64)> {
+    /// The mean terms a pass over the window ([`Terms`]), the drive's
+    /// seconds a read its exact rows needed, and the exposed synchronous
+    /// stall per demand miss (`parked / misses`, `0.0` when no misses parked):
+    /// what a write-back into the host tier is priced on (`directory::WriteBack`).
+    /// None before a pass that read is timed in the current regime.
+    pub fn terms(&mut self) -> Option<(Terms, f64, f64)> {
         let all = self.all();
         let terms = all.terms()?;
-        (all.pass.reads > 0.).then(|| (terms, all.pass.drive / all.pass.reads))
+        let demand_stall = if all.pass.misses > 0. { all.pass.parked / all.pass.misses } else { 0. };
+        (all.pass.reads > 0.).then(|| (terms, all.pass.drive / all.pass.reads, demand_stall))
     }
 
     /// Per-pass cost terms whenever at least one decode pass has been timed

@@ -878,15 +878,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     }
 
     /// Build the rest of a chain behind its first launch, that of
-    /// `operations`: each planned chunk following the one before, with its
-    /// drafter entry following the one before (the first's is `priming`).
-    /// Stops at the first chunk that does not fit; the owner launches it
-    /// later.
+    /// `operations`: each planned chunk following the one before. Drafter
+    /// entries and any closing front head launch are deferred to
+    /// [`Self::claim_queued`] so head graph slots stay at the 1-place floor
+    /// regardless of chain length. Stops at the first chunk that does not
+    /// fit; the owner launches it later.
     pub(super) fn build_chain(
         &mut self,
         operations: &[Operation],
         first: &ValidatedTargetLaunch,
-        priming: Option<&PrimingReservation>,
         chunks: Vec<Operation>,
     ) -> Result<(Vec<ValidatedTargetLaunch>, Vec<Pending>), DomainError> {
         let mut launches: Vec<ValidatedTargetLaunch> = Vec::new();
@@ -894,21 +894,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let mut ahead = operations.to_vec();
         for chunk in chunks {
             let operations = vec![chunk];
-            let previous = pending.last();
-            let entry_before = |count| match previous {
-                None => priming.map_or(Ok(None), |priming| fitting(priming.advance.successor(count))),
-                Some(previous) => previous
-                    .priming
-                    .as_ref()
-                    .map_or(Ok(None), |priming| fitting(priming.advance.successor(count))),
-            };
-            let entry = self.queued_priming(&operations, entry_before)?;
-            let Some(entry) = entry else {
-                break;
-            };
-            let Some(front) = self.queued_front(&operations, None, entry.as_ref())? else {
-                break;
-            };
             let predecessor = launches.last().unwrap_or(first).advances();
             let Some(launch) =
                 self.build_successor(predecessor, &operations, Follow::Chained, &ahead)?
@@ -919,8 +904,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             launches.push(launch);
             pending.push(Pending {
                 operations,
-                priming: entry,
-                front,
+                priming: None,
+                front: None,
                 launch_trace: None,
             });
         }
@@ -1420,7 +1405,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// attaches to at finish, or, a chained chunk, the chain it joins;
     /// unclaimed slots are discarded then. With it, the front head launch
     /// due behind it, of a step whose forwards chain.
-    pub(super) fn claim_queued(&mut self, operations: &[Operation], slots: Vec<usize>) -> (TargetWork<F>, Option<DueFront>) {
+    pub(super) fn claim_queued(&mut self, operations: &[Operation], slots: Vec<usize>) -> Result<(TargetWork<F>, Option<DueFront>), DomainError> {
         assert_eq!(
             self.claim_slots(operations).as_ref(),
             Some(&slots),
@@ -1469,18 +1454,70 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         flight.continuation = Some(sources);
         // Take-out: the drafter entry's accepted head state, returned as it
-        // finishes (`finish_priming_work` attaches it).
+        // finishes (`finish_priming_work` attaches it). Chained chunks defer
+        // their drafter entry (and any closing front head launch) here so
+        // head graph slots stay at the 1-place floor across `places`.
+        let mut deferred_front = None;
         if let Some(priming) = &mut flight.priming {
             priming.continuation = match self.take_head_state(priming.request) {
                 Some(state) => PrimingContinuation::Accepted(state),
                 None => PrimingContinuation::Unclaimed,
             };
+        } else if let [chunk_op @ Operation::Forward { request, prime: Some(prime), .. }] = predicted.as_slice() {
+            if !prime.tokens.is_empty() {
+                let state = self
+                    .take_head_state(*request)
+                    .expect("invariant violated: a claimed chained chunk's drafter state is absent");
+                let advance = OwnedStateAdvance::begin(state, prime.tokens.len()).unwrap_or_else(|(_, error)| {
+                    panic!("invariant violated: a claimed chained chunk's drafter state lacks provisioned rows: {error}")
+                });
+                let head_graph = self.resources.head_graph().expect("checked head graph");
+                let graph_workspace = head_graph
+                    .acquire_workspace()
+                    .expect("invariant violated: drafter entry workspace unavailable on claim");
+                let graph_output = head_graph
+                    .acquire_output()
+                    .expect("invariant violated: drafter entry output unavailable on claim");
+                if chunk_op.chain().is_some() {
+                    let front_advance = advance.successor(1).unwrap_or_else(|error| {
+                        panic!("invariant violated: closing chained chunk's front head state lacks provisioned rows: {error}")
+                    });
+                    let front_workspace = head_graph
+                        .acquire_workspace()
+                        .expect("invariant violated: front head workspace unavailable on claim");
+                    let front_output = head_graph
+                        .acquire_output()
+                        .expect("invariant violated: front head output unavailable on claim");
+                    deferred_front = Some(DueFront::Held(HeldFront::Entry(FrontHead {
+                        slots: vec![SecuredFrontSlot {
+                            request: *request,
+                            advance: front_advance,
+                            selects: super::front_selects(chunk_op),
+                        }],
+                        graph_workspace: front_workspace,
+                        graph_output: front_output,
+                    })));
+                }
+                let previous = self
+                    .resident(*request)
+                    .and_then(|resident| resident.boundary.clone());
+                flight = self.launch_priming(
+                    flight,
+                    chunk_op,
+                    TentativeAdvance::Accepted(advance),
+                    previous,
+                    graph_workspace,
+                    graph_output,
+                )?;
+            }
         }
-        let front = front.map(|head| match heads {
-            Some(states) => DueFront::Claimed(*head, states),
-            None => DueFront::Held(HeldFront::Entry(*head)),
+        let front = deferred_front.or_else(|| {
+            front.map(|head| match heads {
+                Some(states) => DueFront::Claimed(*head, states),
+                None => DueFront::Held(HeldFront::Entry(*head)),
+            })
         });
-        (flight, front)
+        Ok((flight, front))
     }
 
     /// The binding right for work other than a chain's holder's

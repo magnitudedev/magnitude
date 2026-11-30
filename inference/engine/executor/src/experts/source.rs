@@ -248,6 +248,10 @@ pub(super) struct Read {
 }
 
 impl Read {
+    pub(super) fn tensor(&self) -> usize {
+        self.tensor
+    }
+
     /// A read of `bytes` at `offset` of file `file` into record `record` of
     /// `into` from `within` bytes into it, which holds them: a record of
     /// `into` and no more than its bytes, as the watcher's geometry
@@ -590,6 +594,12 @@ impl ExpertSource {
     /// full rate (`Reader::knee`): below them the link lacks work.
     pub fn knee(&self) -> u64 {
         self.files.iter().map(Reader::knee).max().expect("a model has a file")
+    }
+
+    /// The bulk-prefill (`Standing::Streamed`) in-flight byte depth of its
+    /// widest volume (`Reader::stream_due`).
+    pub fn stream_due(&self) -> u64 {
+        self.files.iter().map(Reader::stream_due).max().expect("a model has a file")
     }
 
     /// Build a `Range` for `read`, delegating to `seismic_io::Reader::aligned_into`

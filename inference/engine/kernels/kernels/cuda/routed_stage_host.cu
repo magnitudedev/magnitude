@@ -7,7 +7,7 @@
 //    - `HOST_STAGE` (`source <= -2`, unique host-RAM count `<= DECODE_STAGE_SLOTS`
 //      and `< policy[POLICY_CE_MIN_EXPERTS]`): deduplicated by physical
 //      `tier_record`, assigned VRAM scratch slot `stage_base + s`, copied by
-//      all 4 CTAs x 256 threads via coalesced `uint4` `__ldcs` (`UNROLL=4`).
+//      all `gridDim.x` CTAs x 256 threads via coalesced `uint4` `__ldcs` (`UNROLL=4`).
 //    - `HOST_WORK` (NVMe miss `land_grid[0] != 0`, CPU-sited `site >= 0`, or
 //      host-RAM burst `>= ce_min` / `> DECODE_STAGE_SLOTS`): wakes `DecodeReactor`
 //      via `ready_slot[READY_RING_READY_GEN]`.
@@ -35,6 +35,7 @@ extern "C" __global__ void routed_stage_host(SEISMIC_KERNEL_PARAMS) {
     const unsigned choices = static_cast<unsigned>(SEISMIC_DIM_M) * K;
     const int *front = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_FRONT_SOURCES));
     int *back = reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_BUFFER_BACK_SOURCES));
+    int *file_src = reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_BUFFER_FILE_SOURCES));
     const int *policy = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_POLICY));
     const int *step = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_STEP));
     const int *land_grid = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_LAND_GRID));
@@ -76,7 +77,15 @@ extern "C" __global__ void routed_stage_host(SEISMIC_KERNEL_PARAMS) {
         }
         const unsigned max_stage = static_cast<unsigned>(
             (SEISMIC_DIM_E < SEISMIC_CONST_DECODE_STAGE_SLOTS) ? SEISMIC_DIM_E : SEISMIC_CONST_DECODE_STAGE_SLOTS);
-        const bool use_sm_stage = (unique_host_ram > 0u) && (stage_base >= 0) &&
+        // Only SM-stage on the compute stream when `file_pending == false` and
+        // `cpu_sited == false` (so `s_flags == 0` and CTA 0 self-gates
+        // `land_gate` with zero host round-trip). Whenever `DecodeReactor` must
+        // already wake for an NVMe miss or CPU-sited expert, routing host-RAM
+        // misses to Phase A async CE DMA overlaps 100% with `DecodeHits +
+        // Shared Expert` and NVMe wait without stalling the compute stream or
+        // consuming `tail_stage_slots`.
+        const bool use_sm_stage = !file_pending && !cpu_sited &&
+                                  (unique_host_ram > 0u) && (stage_base >= 0) &&
                                   (unique_host_ram <= max_stage) &&
                                   (ce_min > 0) && (unique_host_ram < static_cast<unsigned>(ce_min));
         const bool ce_dma = (unique_host_ram > 0u) && !use_sm_stage;
@@ -125,17 +134,25 @@ extern "C" __global__ void routed_stage_host(SEISMIC_KERNEL_PARAMS) {
             }
             streaming_store(back + SEISMIC_CONST_SOURCE_RECORD * SEISMIC_BACK_SOURCES_STRIDE_0 + b_at, back_rec);
             streaming_store(back + SEISMIC_CONST_SOURCE_SITE * SEISMIC_BACK_SOURCES_STRIDE_0 + b_at, site);
+            const u64 fi_at = u64(c / K) * SEISMIC_FILE_SOURCES_STRIDE_1 + u64(c % K) * SEISMIC_FILE_SOURCES_STRIDE_2;
+            streaming_store(file_src + SEISMIC_CONST_SOURCE_RECORD * SEISMIC_FILE_SOURCES_STRIDE_0 + fi_at, -1);
+            streaming_store(file_src + SEISMIC_CONST_SOURCE_SITE * SEISMIC_FILE_SOURCES_STRIDE_0 + fi_at, -1);
         }
         __syncthreads();
         if (threadIdx.x == 0) {
             __threadfence_system();
             const u64 gen = streaming_load_u64(ready + SEISMIC_CONST_READY_RING_GEN * SEISMIC_READY_SLOT_STRIDE_0);
             if (s_flags == 0) {
+                const unsigned int g32 = static_cast<unsigned int>(gen);
                 const u64 gate_addr =
                     streaming_load_u64(ready + SEISMIC_CONST_READY_RING_GATE_ADDR * SEISMIC_READY_SLOT_STRIDE_0);
                 if (gate_addr != 0ull) {
-                    const unsigned int g32 = static_cast<unsigned int>(gen);
                     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(gate_addr), "r"(g32) : "memory");
+                }
+                const u64 file_gate_addr =
+                    streaming_load_u64(ready + SEISMIC_CONST_READY_RING_FILE_GATE_ADDR * SEISMIC_READY_SLOT_STRIDE_0);
+                if (file_gate_addr != 0ull) {
+                    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(file_gate_addr), "r"(g32) : "memory");
                 }
             } else {
                 const u64 q = streaming_step(step, SEISMIC_STEP_STRIDE_0);
@@ -152,7 +169,7 @@ extern "C" __global__ void routed_stage_host(SEISMIC_KERNEL_PARAMS) {
     if (stage_count == 0u)
         return;
 
-    // All 4 CTAs x 256 threads = 1024 threads execute coalesced uint4 __ldcs
+    // All `gridDim.x` CTAs x 256 threads execute coalesced uint4 __ldcs
     // UNROLL=4 copies from host-tier slabs into VRAM scratch `stage_base + s`.
     const u64 tid = static_cast<u64>(blockIdx.x) * static_cast<u64>(blockDim.x) + static_cast<u64>(threadIdx.x);
     const u64 total_threads = static_cast<u64>(gridDim.x) * static_cast<u64>(blockDim.x);

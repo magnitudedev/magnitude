@@ -110,6 +110,11 @@ impl Prior {
         })
     }
 
+    /// Expected decode steps per prompt in this workload prior.
+    pub fn decode_steps(&self) -> u64 {
+        self.decode_steps
+    }
+
     /// The prior's rates, its decode steps `step_seconds` each and its
     /// prefill's launches priced on the resident step `resident(rows,
     /// depth)`.
@@ -121,14 +126,15 @@ impl Prior {
 }
 
 /// Consecutive or not, the streamed layers of one routed kind: their kind
-/// ([`ExpertPass::kind`]), its experts, the experts a row selects, and how
-/// many layers are of it.
+/// ([`ExpertPass::kind`]), its experts, the experts a row selects, how many
+/// layers are of it, and the selected routed GEMM kernel's `tile_rows` (`TILE_M`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PassLayers {
     pub kind: RoutedKind,
     pub experts: u64,
     pub selected: u64,
     pub layers: u64,
+    pub tile_rows: u64,
 }
 
 impl PassLayers {
@@ -147,10 +153,23 @@ impl PassLayers {
                     assert_eq!(known.experts, experts, "invariant violated: layers of {kind:?} have other experts");
                     known.layers += 1;
                 }
-                None => kinds.push(Self { kind, experts, selected, layers: 1 }),
+                None => kinds.push(Self {
+                    kind,
+                    experts,
+                    selected,
+                    layers: 1,
+                    tile_rows: ROUTED_TILE_ROWS,
+                }),
             }
         }
         kinds
+    }
+
+    /// Override the selected routed GEMM kernel's `TILE_M` (`tile_rows`, >= 1)
+    /// for this routed kind (e.g. `1..=4` for decode, `64/128` for wide prefill).
+    pub fn with_tile_rows(mut self, tile_rows: u64) -> Self {
+        self.tile_rows = tile_rows.max(1);
+        self
     }
 }
 
@@ -160,14 +179,31 @@ pub const ROUTED_TILE_ROWS: u64 = 32;
 
 /// Expected GEMM rows executed for `choices` routed token-expert assignments
 /// across `experts` active experts when each active expert pads to a multiple
-/// of [`ROUTED_TILE_ROWS`]: at least one full tile per active expert, and half
-/// a tile of trailing zero-padding on average.
-pub(crate) fn routed_padded_choices(experts: f64, choices: f64) -> f64 {
-    let tile = ROUTED_TILE_ROWS as f64;
+/// of `tile_rows` (the selected kernel's `TILE_M`, at least 1): at least one
+/// full tile per active expert, and half a tile of trailing zero-padding on
+/// average.
+pub(crate) fn routed_padded_choices(experts: f64, choices: f64, tile_rows: u64) -> f64 {
+    let tile = tile_rows.max(1) as f64;
     if experts > 0.0 {
         (choices + experts * ((tile - 1.0) / 2.0)).max(experts * tile)
     } else {
         0.0
+    }
+}
+
+#[cfg(test)]
+mod tile_rows_tests {
+    use super::*;
+
+    #[test]
+    fn routed_padded_choices_uses_selected_kernel_tile_rows() {
+        // Decode kernel (`TILE_M = 1`): zero padding overhead.
+        assert!((routed_padded_choices(8.0, 8.0, 1) - 8.0).abs() < 1e-12);
+        // Decode verify kernel (`TILE_M = 4`): 8 * 4 = 32 rows floor.
+        assert!((routed_padded_choices(8.0, 8.0, 4) - 32.0).abs() < 1e-12);
+        // Wide prefill kernel (`TILE_M = 64`): 8 * 64 = 512 rows floor vs 256 at TILE_M = 32.
+        assert!((routed_padded_choices(8.0, 100.0, 64) - 512.0).abs() < 1e-12);
+        assert!((routed_padded_choices(8.0, 100.0, 32) - 256.0).abs() < 1e-12);
     }
 }
 
@@ -204,7 +240,13 @@ pub(crate) fn routed_prompt_seconds(
                 let union = expert_union(kind.experts, kind.selected, rows);
                 let experts = union / windows;
                 let choices = (rows * kind.selected) as f64 / windows;
-                kind.layers as f64 * windows * passes.kind_seconds(kind.kind, experts, routed_padded_choices(experts, choices))
+                kind.layers as f64
+                    * windows
+                    * passes.kind_seconds(
+                        kind.kind,
+                        experts,
+                        routed_padded_choices(experts, choices, kind.tile_rows),
+                    )
             })
             .sum::<f64>()
             + reads(rows)

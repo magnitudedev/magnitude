@@ -896,6 +896,22 @@ impl ResidencyStore {
         Self::make(device, programs, execution, domain, ledgers.changes().clone(), backing, pools)
     }
 
+    /// Construct a target residency store for the two-phase streamed-bank
+    /// import (`load_target_without_bank` -> `release_upload` ->
+    /// `prepare_target_bank` -> `open_target_bank`): `weights` holds only
+    /// non-banked target weights beside the transient upload window, so bank
+    /// record and host-tier splits happen later on the bank's own `Held` claim.
+    pub fn for_target_without_bank(
+        device: Rc<Device>,
+        programs: Rc<crate::native::AttestedPrograms>,
+        execution: ExecutionPlan,
+        domain: ResourceDomainId,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+        pools: crate::experts::LoadPools,
+    ) -> Result<Self, WeightImportError> {
+        Self::make(device, programs, execution, domain, ledgers.changes().clone(), None, pools)
+    }
+
     /// Charge temporary import workspaces to `upload` while importing weights.
     pub fn with_upload(&mut self, upload: crate::memory::ledger::Held) {
         let slot = self.upload.get_mut();
@@ -1245,11 +1261,16 @@ impl ResidencyStore {
         };
         // The bank allocates its plan's layout, which the plan charges.
         let sites = self.programs.expert_bank_sites(plan).map_err(invalid)?;
+        let rounds = if plan.tier_copy_dma() && charges.device().backend() == seismic::BackendName::Cuda && !plan.whole() {
+            Some(self.programs.expert_bank_rounds(plan).map_err(invalid)?)
+        } else {
+            None
+        };
         // Each streamed layer's bank lines, which the bank completes with its
         // CPU pool's and landings' (`ExpertBank::lines`); the load's pricing
         // adds what the measurement job stored (`assessment::host_lines`).
         let lines = crate::assessment::BankLines::of_bank(plan).map_err(|error| invalid(error.to_string()))?;
-        let bank = crate::experts::ExpertBank::open(charges, plan, artifact, draft, &sites, lines, &self.cpu_site, self.pools.clone(), (self.changes.clone(), self.host_backing.take()))?;
+        let bank = crate::experts::ExpertBank::open(charges, plan, artifact, draft, &sites, rounds.as_deref(), lines, &self.cpu_site, self.pools.clone(), (self.changes.clone(), self.host_backing.take()))?;
         // Each stack through the entry a resident load imports it with, from
         // a read around the file cache: no expert byte stays in it. For an
         // elastic bank that grew whole after `release_upload()` (`!plan.resident`),
@@ -1850,22 +1871,43 @@ impl ResidencyStore {
     /// Open the target's streamed expert bank after `release_upload()` has
     /// freed `upload_window` and `bank_growth` has claimed slots past floor,
     /// attaching it to `target`.
+    /// Split the streamed expert bank's pooled record and host-tier backing
+    /// claims out of `bank_claim` (claimed after `release_upload()`) and
+    /// install the sized `execution` plan before `open_target_bank`.
+    /// When `floor_deferred` is `true` (`Placer::Tier`), `bank_claim` holds
+    /// the entire bank; when `false` (`Placer::Bank`), `weights` already holds
+    /// the floor records and `bank_claim` holds only growth above floor.
+    pub fn prepare_target_bank(
+        &mut self,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+        execution: ExecutionPlan,
+        bank_claim: &mut crate::memory::ledger::Held,
+        floor_deferred: bool,
+    ) -> Result<(), crate::ResidencyError> {
+        self.host_backing = ledgers
+            .host_backing(bank_claim, execution.load())
+            .map_err(crate::ResidencyError::Invalid)?;
+        if floor_deferred {
+            ledgers
+                .split_records(bank_claim, execution.load())
+                .map_err(crate::ResidencyError::Invalid)?;
+        } else {
+            ledgers
+                .split_bank_growth_records(bank_claim, execution.load())
+                .map_err(crate::ResidencyError::Invalid)?;
+        }
+        self.execution = execution;
+        Ok(())
+    }
+
+    /// Open the streamed expert bank into `target.bank`, charging any
+    /// non-pooled bank allocations against `charges` (from `bank_claim`).
     pub fn open_target_bank(
         &mut self,
         charges: &seismic::Charges,
-        ledgers: &crate::memory::ledger::DeviceLedgers,
-        execution: ExecutionPlan,
-        bank_growth: &mut crate::memory::ledger::Held,
         package: &magnitude_artifacts::Package,
         target: &mut crate::ResidentTarget,
     ) -> Result<(), crate::ResidencyError> {
-        self.host_backing = ledgers
-            .host_backing(bank_growth, execution.load())
-            .map_err(crate::ResidencyError::Invalid)?;
-        ledgers
-            .split_bank_growth_records(bank_growth, execution.load())
-            .map_err(crate::ResidencyError::Invalid)?;
-        self.execution = execution;
         target.bank = self
             .open_expert_bank(charges, package.target(), package.draft())
             .map_err(crate::ResidencyError::from)?;

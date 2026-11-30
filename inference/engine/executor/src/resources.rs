@@ -416,7 +416,12 @@ impl AllocatedResources {
     /// is let go with the slots' memory, in one change with their free.
     /// None begins while one runs ([`Self::releasing_slots`]); with no slot
     /// idle, `cache` is let go as a change of its own.
-    pub(crate) fn release_idle_slots(&mut self, cache: Vec<crate::memory::ledger::Cached>, wake: crate::CompletionWake) -> bool {
+    pub(crate) fn release_idle_slots(
+        &mut self,
+        cache: Vec<crate::memory::ledger::Cached>,
+        retired: Option<Box<dyn FnOnce() + Send>>,
+        wake: crate::CompletionWake,
+    ) -> bool {
         assert!(self.releasing.is_none(), "a graph slot release begins only once the one before it finished");
         let mut idle = IdleSlots::default();
         for pool in [
@@ -435,20 +440,43 @@ impl AllocatedResources {
             vision.release_idle(&mut idle);
         }
         let slots = idle.len();
-        if slots == 0 {
+        let has_retired = retired.is_some();
+        if slots == 0 && !has_retired {
             // A claim took the cache of slots no longer idle: what it lent
             // is let go, one change on the owner's thread.
             self.ledgers.changes().clone().change(|_| drop(cache));
             return false;
         }
         let began = std::time::Instant::now();
-        // The slots' free and the release of their claims and cache, a held
-        // class's slots holding none of their own, are one change.
+        // The detached prompt group buffers / elastic prefill arena, the idle
+        // slots' free, and the release of their claims and cache are one
+        // change on the existing `Releases` worker so retiring bytes stay
+        // charged per store until actually reusable and decode proceeds without
+        // blocking on `cuMemFreeHost`.
         let changes = self.ledgers.changes().clone();
         let done = self.releases.run(wake, move || {
+            let worker_began = std::time::Instant::now();
+            let queue_delay_micros = began.elapsed().as_micros() as u64;
             changes.back(|_| {
+                let group_drop_began = std::time::Instant::now();
+                if let Some(release_group) = retired {
+                    release_group();
+                }
+                let group_drop_micros = group_drop_began.elapsed().as_micros() as u64;
+                let slots_drop_began = std::time::Instant::now();
                 let released = idle.release();
+                let slots_drop_micros = slots_drop_began.elapsed().as_micros() as u64;
                 drop(cache);
+                tracing::info!(
+                    slots,
+                    has_retired,
+                    released,
+                    queue_delay_micros,
+                    group_drop_micros,
+                    slots_drop_micros,
+                    worker_micros = worker_began.elapsed().as_micros() as u64,
+                    "release worker dropped retired group buffers and idle graph slots"
+                );
                 released
             })
         });

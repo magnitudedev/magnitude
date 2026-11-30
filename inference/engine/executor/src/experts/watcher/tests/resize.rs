@@ -897,6 +897,7 @@ fn place_completes_with_queued_promotion_and_unposted_write_back() {
             terms: Terms { compute: 1.0, drive: 4.0, link: 1.0, cpu: 0.0, memory: 0.0 },
             drive: 1.0,
             link: 0.0,
+            demand_stall: 0.0,
         };
         let core = &mut state.core;
         core.directory.price_write_backs(0, Some(wb));
@@ -948,6 +949,7 @@ fn place_completes_with_queued_promotion_and_unposted_write_back() {
             terms: Terms { compute: 1.0, drive: 4.0, link: 1.0, cpu: 0.0, memory: 0.0 },
             drive: 1.0,
             link: 0.0,
+            demand_stall: 0.0,
         };
         core.directory.price_write_backs(0, Some(wb));
         // Install an `Ask::Place` directly in `state.asked` (simulating
@@ -1103,4 +1105,61 @@ fn resize_place_drains_releasing_slots_without_copier_and_with_quarantine() {
     }
     // Discard the owed answer since we invoked `resize` directly in-lock.
     let _ = std::mem::take(&mut state.owed);
+}
+
+#[test]
+fn shrink_under_traffic_hold_drains_queued_writeback_via_wait_traffic_quiet_and_succeeds_on_retry() {
+    use crate::experts::directory::WriteBack;
+    use magnitude_cost_model::Terms;
+
+    let harness = promoting("reclaim-writeback-retry", 4, TIER);
+    harness.promoted(0, &[0, 1, 2, 3]);
+    let shared = Arc::clone(harness.watcher.shared());
+
+    // Shrink host tier by 1 record (`8 -> 7 < EXPERTS`) so `tier.covers()` is
+    // false and `surrender_banked` leaves banked experts without host copies,
+    // causing the first bank shrink to queue write-backs.
+    let _ = shared
+        .shrink(Evicting::Landed, Candidates::one((TIER - 1) as usize, vec![(TIER - 1) as usize]), None)
+        .unwrap();
+    {
+        let mut state = residency::lock(&harness.watcher.state);
+        let wb = WriteBack {
+            terms: Terms { compute: 1.0, drive: 4.0, link: 1.0, cpu: 0.0, memory: 0.0 },
+            drive: 1.0,
+            link: 0.0,
+            demand_stall: 0.0,
+        };
+        let core = &mut state.core;
+        core.directory.price_write_backs(0, Some(wb));
+        core.steps.unbegun(|at| core.directory.surrender_banked(at));
+        core.directory.retire_graces(crate::experts::directory::Point::whole(u64::MAX, 0, u64::MAX), &core.steps);
+    }
+
+    // Mirror `ExpertBank::reclaim`: hold traffic, wait quiet, loop while
+    // `ShrinkOutcome::WritingBack` drains multi-record write-back batches.
+    let _hold = shared.hold_traffic();
+    shared.wait_traffic_quiet().unwrap();
+    let mut writeback_batches = 0usize;
+    let evicted = loop {
+        match shared
+            .shrink_outcome(Evicting::Bank, Candidates::one(2, vec![2]), None)
+            .unwrap()
+        {
+            super::super::ShrinkOutcome::Evicted(evicted) => break evicted,
+            super::super::ShrinkOutcome::WritingBack => {
+                writeback_batches += 1;
+                shared.wait_traffic_quiet().unwrap();
+            }
+            super::super::ShrinkOutcome::Unavailable => {
+                panic!("unexpected ShrinkOutcome::Unavailable while evicting 2 bank records");
+            }
+        }
+    };
+    assert!(
+        writeback_batches >= 1,
+        "expected at least one ShrinkOutcome::WritingBack batch before eviction"
+    );
+    assert_eq!(evicted.slots, 2);
+    assert_eq!(evicted.records[0].len(), 2);
 }

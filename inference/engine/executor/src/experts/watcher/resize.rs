@@ -165,13 +165,35 @@ impl Ask {
     }
 }
 
+/// Outcome of a single [`Shared::shrink_outcome`] / [`Residency::serve_evict`]
+/// pass, distinguishing queued HostTier write-backs (which make strict
+/// monotonic progress once drained via [`Shared::wait_traffic_quiet`]) from a
+/// genuine inability to evict down to even the shallowest candidate.
+pub enum ShrinkOutcome {
+    /// Eviction succeeded down to `Evicted::slots`.
+    Evicted(Evicted),
+    /// One or more `Record::Held` victims needed write-back to HostTier
+    /// (`backs_queued` / `backing` non-empty); callers holding traffic should
+    /// drain via `wait_traffic_quiet` and retry.
+    WritingBack,
+    /// No candidate could be evicted (in-flight/pinned records exceed
+    /// shallowest candidate, or running chain advanced).
+    Unavailable,
+}
+
+impl ShrinkOutcome {
+    pub fn into_evicted(self) -> Option<Evicted> {
+        match self {
+            Self::Evicted(evicted) => Some(evicted),
+            Self::WritingBack | Self::Unavailable => None,
+        }
+    }
+}
+
 enum Answer {
     Done(Trip),
-    /// A shrink: evicted, none where even its shallowest candidate keeps
-    /// fewer records than those in flight (or beside a chain it may not
-    /// evict, or while a victim's write-back holds its record), or
-    /// refused.
-    Evicted(Result<Option<Evicted>, String>),
+    /// A shrink: evicted, writing back, unavailable, or refused.
+    Evicted(Result<ShrinkOutcome, String>),
 }
 
 enum Resize {
@@ -263,8 +285,16 @@ impl Shared {
     /// beside a chain it may not evict, or where a bank victim's exit
     /// writes it back, which holds its record until the copy ends.
     pub fn shrink(&self, evicting: Evicting, candidates: Candidates, chain: Option<ScratchGroup>) -> Result<Option<Evicted>, String> {
+        self.shrink_outcome(evicting, candidates, chain).map(ShrinkOutcome::into_evicted)
+    }
+
+    /// Like [`Self::shrink`], returning a typed [`ShrinkOutcome`] so
+    /// synchronous admission reclaim ([`crate::experts::bank::ExpertBank::reclaim`])
+    /// can drain queued HostTier write-backs and retry across multi-batch
+    /// evictions without race conditions or false `AtFloor` refusals.
+    pub fn shrink_outcome(&self, evicting: Evicting, candidates: Candidates, chain: Option<ScratchGroup>) -> Result<ShrinkOutcome, String> {
         match self.ask(Ask::Evict { evicting, candidates, chain })? {
-            Answer::Evicted(evicted) => evicted,
+            Answer::Evicted(outcome) => outcome,
             Answer::Done(_) => unreachable!("a shrink is answered by its evictions"),
         }
     }
@@ -532,10 +562,10 @@ impl Residency {
     /// of some group than it may evict now; nor where a bank victim's exit
     /// writes it back (`Directory::evict`), whose record the next boundary
     /// evicts once the copy ends.
-    fn serve_evict(&mut self, evicting: Evicting, candidates: &Candidates, chain: Option<ScratchGroup>, trip: impl Fn() -> Trip) -> Result<Option<Evicted>, String> {
+    fn serve_evict(&mut self, evicting: Evicting, candidates: &Candidates, chain: Option<ScratchGroup>, trip: impl Fn() -> Trip) -> Result<ShrinkOutcome, String> {
         let running = !self.shared.steps.idle();
         if chain.is_some_and(|chain| !self.shared.steps.latest(chain.last())) {
-            return Ok(None);
+            return Ok(ShrinkOutcome::Unavailable);
         }
         // Ranked by every step that ended before it, fed by `Residency::keep`
         // outside the residency lock immediately before this turn.
@@ -561,7 +591,7 @@ impl Residency {
         };
         let most = (0..groups).map(|group| evictable(group, 0).len()).collect::<Vec<_>>();
         let Some((slots, targets)) = deepest(candidates, |group, records| held(group).saturating_sub(records) <= most[group], groups) else {
-            return Ok(None);
+            return Ok(ShrinkOutcome::Unavailable);
         };
         let evicted = targets.iter().enumerate().map(|(group, &target)| evictable(group, target)).collect::<Vec<_>>();
         // An expert the chain's steps routed at its layer stays mapped for
@@ -574,9 +604,9 @@ impl Residency {
                 let (directory, steps) = (&mut self.core.directory, &self.core.steps);
                 let records = evicted.iter().map(|records| records.iter().map(|&record| record as usize).collect::<Vec<_>>()).collect::<Vec<_>>();
                 // A victim whose exit writes it back holds its record until
-                // the copy ends: the shrink waits a boundary for it.
+                // the copy ends: the shrink waits for write-backs to drain.
                 if !steps.unbegun(|at| directory.evict(&records, last_read, |staged| leaves_first(staged).map_or(at.into(), |first| first.min(at.into())), at)) {
-                    return Ok(None);
+                    return Ok(ShrinkOutcome::WritingBack);
                 }
             }
             Evicting::Landed => {
@@ -594,7 +624,7 @@ impl Residency {
             }
         }
         let decided = chain.and_then(|chain| self.scratch.decided(chain.first()));
-        Ok(Some(Evicted { slots, records: evicted, decided, trip: trip() }))
+        Ok(ShrinkOutcome::Evicted(Evicted { slots, records: evicted, decided, trip: trip() }))
     }
 }
 

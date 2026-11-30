@@ -1060,6 +1060,18 @@ pub(super) fn glu_limit(
     semantic_i32(charges, &[0, crate::operators::glu_limit_word(limit)], &[], entry, bindings)
 }
 
+/// A grouped expert pass's host port `chunk_div` for `kernel`'s `CD` static
+/// (1 when absent): no values, at extents `[0, CD]`.
+pub(super) fn chunk_div<E: seismic::Entry>(
+    charges: &seismic::Charges,
+    kernel: &NativeKernel<E>,
+    entry: &'static str,
+    bindings: &str,
+) -> Result<Tensor, CatalogFailure> {
+    let div = kernel.specialization().static_value("CD").unwrap_or(1).max(1);
+    semantic_i32(charges, &[0, div], &[], entry, bindings)
+}
+
 /// A unit accumulator scale for `kernel`'s scale port whose static is
 /// `name`: ones at its static extent (0, absent, where the native has no
 /// such static), which leave whatever a qualification binds unscaled.

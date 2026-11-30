@@ -171,7 +171,7 @@ fn a_prompts_routed_seconds_are_main_per_layer_sum() {
                 .enumerate()
                 .map(|(layer, &experts)| {
                     let active = pricing::expert_union(experts, 8, rows) / 2.;
-                    2. * pass.seconds(layer, active, routed_padded_choices(active, (rows * 8) as f64 / 2.))
+                    2. * pass.seconds(layer, active, routed_padded_choices(active, (rows * 8) as f64 / 2., crate::ROUTED_TILE_ROWS))
                 })
                 .sum::<f64>()
                 + reads(rows)

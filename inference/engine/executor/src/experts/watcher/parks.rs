@@ -78,16 +78,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Brief lock-free micro-spin budget on the first empty look at an unreached
-/// head (`Keeping::empty_polls == 0`) so active decode layers that reach their
-/// park within tens of microseconds wake without paying an OS sleep.
-const ACTIVE_SPIN: Duration = Duration::from_micros(50);
-/// Number of short `IDLE` (`20 µs`) condvar waits after `ACTIVE_SPIN` before
-/// backing off to `MAX_POLL` during longer GPU runs (e.g. heavy prefill).
-const BACKOFF_AFTER_EMPTY_POLLS: u32 = 16;
-/// Upper bound on timed condvar waits while a park head is unreached.
-/// Idle periods (`Stop::Empty`) and host-wait periods (`Stop::Unanswered`)
-/// block indefinitely on `Parks::changed` with zero wakeups.
+/// Upper bound on timed condvar waits while a park head is unreached
+/// (`10 * IDLE`), preserving the exchange watchdog's `rested` guarantee while
+/// [`Keeping`] adapts the spin budget and poll interval to measured layer duration.
 const MAX_POLL: Duration = Duration::from_micros(200);
 
 /// Which park of a streamed layer: which slot of the exchange its call
@@ -179,35 +172,106 @@ struct Pending {
     site: ParkSite,
 }
 
-/// The keeper's adaptive poll state while a head is unreached ([`Parks::look`]):
-/// micro-spin once for [`ACTIVE_SPIN`], then wait on `Parks::changed` with
-/// [`IDLE`] backing off to [`MAX_POLL`], publishing the current bound to
-/// `rested` for the exchange watchdog.
+/// Adaptive poll state while a head is unreached ([`Parks::look`]):
+/// scales its micro-spin budget (`dt / 4`) and condvar backoff ceiling
+/// (`dt / 2`, clamped within `[IDLE, IDLE * 10]`) from the measured
+/// inter-park layer duration `dt`, publishing the current bound to `rested`
+/// for the exchange watchdog.
 struct Keeping {
     empty_polls: u32,
     rested: Rested,
+    last_arrival: Option<Instant>,
+    measured_layer: Option<Duration>,
 }
 
 impl Keeping {
     fn new(rested: Rested) -> Self {
         rested.set(IDLE);
-        Self { empty_polls: 0, rested }
+        Self {
+            empty_polls: 0,
+            rested,
+            last_arrival: None,
+            measured_layer: None,
+        }
     }
 
     fn reset(&mut self) {
+        let now = Instant::now();
+        if let Some(prev) = self.last_arrival {
+            let dt = now.saturating_duration_since(prev);
+            if !dt.is_zero() {
+                self.measured_layer = Some(match self.measured_layer {
+                    Some(prev_dt) => Duration::from_secs_f64(
+                        0.75 * prev_dt.as_secs_f64() + 0.25 * dt.as_secs_f64(),
+                    ),
+                    None => dt,
+                });
+            }
+        }
+        self.last_arrival = Some(now);
         self.empty_polls = 0;
         self.rested.set(IDLE);
     }
 
+    fn active_spin_budget(&self) -> Duration {
+        #[cfg(target_os = "macos")]
+        {
+            Duration::ZERO
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let cap = self.max_poll_bound();
+            match self.measured_layer {
+                Some(dt) => (dt / 4).min(cap),
+                None => IDLE,
+            }
+        }
+    }
+
+    fn max_poll_bound(&self) -> Duration {
+        let ceiling = IDLE.saturating_mul(10);
+        match self.measured_layer {
+            Some(dt) => (dt / 2).clamp(IDLE, ceiling),
+            None => ceiling,
+        }
+    }
+
+    fn backoff_polls(&self) -> u32 {
+        let idle_ns = IDLE.as_nanos().max(1);
+        match self.measured_layer {
+            Some(dt) => ((dt.as_nanos() / idle_ns) as u32).clamp(1, 16),
+            None => 1,
+        }
+    }
+
     fn next_rest(&mut self) -> Duration {
         self.empty_polls = self.empty_polls.saturating_add(1);
-        let rest = if self.empty_polls <= BACKOFF_AFTER_EMPTY_POLLS {
+        let rest = if self.empty_polls <= self.backoff_polls() {
             IDLE
         } else {
-            MAX_POLL
+            self.max_poll_bound()
         };
         self.rested.set(rest);
         rest
+    }
+}
+
+#[cfg(test)]
+mod m20_keeping_tests {
+    use super::*;
+
+    #[test]
+    fn keeping_adapts_spin_and_poll_to_measured_layer_duration() {
+        let mut keeping = Keeping::new(Rested::fixed(IDLE));
+        // Unmeasured defaults to IDLE active spin.
+        assert_eq!(keeping.active_spin_budget(), IDLE);
+        // Fast 80 µs layer -> 20 µs active spin, 40 µs max poll.
+        keeping.measured_layer = Some(Duration::from_micros(80));
+        assert_eq!(keeping.active_spin_budget(), Duration::from_micros(20));
+        assert_eq!(keeping.max_poll_bound(), Duration::from_micros(40));
+        // Slow 2 ms prefill layer -> capped at 10 * IDLE (200 µs).
+        keeping.measured_layer = Some(Duration::from_millis(2));
+        assert_eq!(keeping.max_poll_bound(), IDLE.saturating_mul(10));
     }
 }
 
@@ -595,24 +659,28 @@ impl Parks {
                     return false;
                 }
                 if keeping.empty_polls == 0 {
-                    drop(state);
-                    let spin_until = Instant::now() + ACTIVE_SPIN;
-                    loop {
-                        match self.timeline.reached(target) {
-                            Ok(true) => return true,
-                            Ok(false) => {}
-                            Err(error) => {
-                                self.lose(&self.state(), format!("the device lost the parks' timeline: {error}"));
-                                return false;
+                    let spin_budget = keeping.active_spin_budget();
+                    if !spin_budget.is_zero() {
+                        drop(state);
+                        let spin_until = Instant::now() + spin_budget;
+                        loop {
+                            match self.timeline.reached(target) {
+                                Ok(true) => return true,
+                                Ok(false) => {}
+                                Err(error) => {
+                                    self.lose(&self.state(), format!("the device lost the parks' timeline: {error}"));
+                                    return false;
+                                }
                             }
+                            if Instant::now() >= spin_until || self.loss.get().is_some() {
+                                break;
+                            }
+                            std::hint::spin_loop();
                         }
-                        if Instant::now() >= spin_until || self.loss.get().is_some() {
-                            break;
-                        }
-                        std::hint::spin_loop();
+                        keeping.empty_polls = 1;
+                        return true;
                     }
                     keeping.empty_polls = 1;
-                    return true;
                 }
                 let rest = keeping.next_rest();
                 let _ = self.changed.wait_timeout(state, rest).expect("parks");

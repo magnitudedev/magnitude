@@ -70,6 +70,23 @@ fn a_tier_of_every_expert_is_covered_before_any_step() {
     step.complete().unwrap();
 }
 
+/// On unified memory (`Placer::Bank`), a group whose records cover every
+/// expert outside lent records (such as a 100%-resident draft group inside a
+/// partial multi-group bank) is covered from the bank's open on, before any
+/// step, reaching `POLICY_RESOLVED == 1` so serving never suffers exposed
+/// cold-storage misses on already-allocated resident slots.
+#[test]
+fn a_bank_group_of_every_expert_is_covered_before_any_step() {
+    let harness = lending("bank-covered", EXPERTS, EXPERTS as u64, 1, 3 * STAGING, DECODE, EXPERTS as u32, Placer::Bank, false);
+    harness.watcher.shared().wait_covered().expect("cover completes on Placer::Bank");
+    let policy = &harness.layers[0].5;
+    until(policy, constants::POLICY_RESOLVED as usize, 1);
+    let step = harness.step();
+    let sources = harness.route_at(&step, 0, &[1, 5, 7]);
+    assert!(sources.iter().all(|&source| source < -1), "every choice served from the covered bank: {sources:?}");
+    step.complete().unwrap();
+}
+
 /// A traffic hold cancels the cover's reads no worker has taken
 /// (`Prefetch::cancel_cover`), so it waits only for the reads that run: it
 /// turns quiet while the cover's queue stands behind others, each cancelled

@@ -13,8 +13,6 @@ use crate::memory::ledger::{CacheKind, Cached, Claim, CommittedKind, Keeping, Va
 use magnitude_cost_model::WorkloadRates;
 use std::time::Instant;
 
-const PARTIAL_GROW_MIN_CAP: u64 = 256 * (1 << 20);
-
 /// What the form and depth of a decode launch's guessed rows are decided
 /// on ([`ExecutorDomain::two_row_pricing`]): the decode's passes as the
 /// bank's watcher measured them (none before one is timed), the load's
@@ -45,6 +43,12 @@ pub struct FrontRegime {
     pub running: usize,
     pub depth: usize,
     pub pass: magnitude_cost_model::Form,
+    /// Observational shadow coverage depth count (`0..observational_coverage_depths`
+    /// observed by `Shadows`). Strictly distinct from launch feasibility
+    /// (`regime.resident.len()`): legal widths beyond `observational_coverage_depths`
+    /// remain feasible and receive explicit unmeasured priors instead of being
+    /// suppressed.
+    pub observational_coverage_depths: usize,
 }
 
 /// Prior target-launch durations for streamed decode verification at a
@@ -194,34 +198,73 @@ impl TwoRowPricing {
         let Some(measured) = self.measured.as_ref().filter(|_| fronted > 0) else {
             return Ok(None);
         };
-        let (paths, needed, stall, front_stall, verify_stall) = match (!self.whole).then(|| measured.paths.clone()).flatten() {
-            Some(paths) => {
-                let (Some(front), Some(verify)) = (
-                    measured.needed[0].into_iter().collect::<Option<Vec<_>>>(),
-                    measured.needed[1].into_iter().collect::<Option<Vec<_>>>(),
-                ) else {
-                    return Ok(None);
-                };
-                (
-                    paths,
-                    magnitude_cost_model::NeededByForm { front, verify },
-                    measured.stall,
-                    measured.front_stall.to_vec(),
-                    measured.verify_stall.to_vec(),
-                )
-            }
-            None => (
-                Vec::new(),
-                magnitude_cost_model::NeededByForm::both(vec![magnitude_cost_model::Needed::Executed(0.); crate::experts::DEPTHS]),
-                None,
-                Vec::new(),
-                Vec::new(),
-            ),
-        };
         let deepest = (1..crate::experts::DEPTHS)
             .rev()
             .find(|&depth| crate::two_row::fronted_requests(self.rows, requests, depth).min(fronted) > 0)
             .unwrap_or(0);
+        let active_depths = deepest + 1;
+        let (paths, needed, stall, front_stall, verify_stall, observational_coverage_depths) = match (!self.whole).then(|| measured.paths.clone()).flatten() {
+            Some(mut paths) => {
+                // `Shadows` depth is observational coverage, NEVER launch
+                // feasibility: depths `0..shadow_depths` carry their observed
+                // `Needed`, while legal widths beyond learned shadow depth
+                // (`shadow_depths..active_depths`) receive an explicit
+                // unmeasured prior (`Needed::Shadow(last_observed)` with
+                // `wasted = None` and `stall = None`) instead of suppressing
+                // the entire regime with `Ok(None)`.
+                let shadow_depths = measured.needed[0]
+                    .iter()
+                    .zip(measured.needed[1].iter())
+                    .take(active_depths)
+                    .take_while(|(f, v)| f.is_some() && v.is_some())
+                    .count();
+                if shadow_depths == 0 {
+                    return Ok(None);
+                }
+                let mut front: Vec<_> = measured.needed[0][..shadow_depths]
+                    .iter()
+                    .map(|n| n.expect("contiguous populated front shadow prefix"))
+                    .collect();
+                let mut verify: Vec<_> = measured.needed[1][..shadow_depths]
+                    .iter()
+                    .map(|n| n.expect("contiguous populated verify shadow prefix"))
+                    .collect();
+                if shadow_depths < active_depths {
+                    let prior_front = magnitude_cost_model::Needed::Shadow(front[shadow_depths - 1].misses());
+                    let prior_verify = magnitude_cost_model::Needed::Shadow(verify[shadow_depths - 1].misses());
+                    front.resize(active_depths, prior_front);
+                    verify.resize(active_depths, prior_verify);
+                }
+                for path in &mut paths {
+                    path.wasted.front.resize(active_depths, None);
+                    path.wasted.verify.resize(active_depths, None);
+                    for d in shadow_depths..active_depths {
+                        path.wasted.front[d] = None;
+                        path.wasted.verify[d] = None;
+                    }
+                }
+                let mut f_stall = measured.front_stall[..deepest.min(measured.front_stall.len())].to_vec();
+                f_stall.resize(deepest, None);
+                let mut v_stall = measured.verify_stall[..deepest.min(measured.verify_stall.len())].to_vec();
+                v_stall.resize(deepest, None);
+                (
+                    paths,
+                    magnitude_cost_model::NeededByForm { front, verify },
+                    measured.stall,
+                    f_stall,
+                    v_stall,
+                    shadow_depths,
+                )
+            }
+            None => (
+                Vec::new(),
+                magnitude_cost_model::NeededByForm::both(vec![magnitude_cost_model::Needed::Executed(0.); active_depths]),
+                None,
+                Vec::new(),
+                Vec::new(),
+                active_depths,
+            ),
+        };
         let rows = |rows: usize| u32::try_from(rows).map_err(|_| DomainError::invariant("a decode launch's rows exceed u32"));
         // A launch at `depth` holds its requests' exact rows and the front
         // rows of those that front at it, which read their experts as the
@@ -250,7 +293,7 @@ impl TwoRowPricing {
         };
         let resident = build_resident(false)?;
         let verify_resident = build_resident(true)?;
-        let accepts = measured.accepts[..self.verifies.min(measured.accepts.len())].to_vec();
+        let accepts = measured.accepts[..self.verifies.min(deepest).min(measured.accepts.len())].to_vec();
         let verify_routes = magnitude_cost_model::VerifyRoutes { layers: measured.layers, fresh: routes.fresh };
         let regime = magnitude_cost_model::Regime {
             resident,
@@ -266,7 +309,13 @@ impl TwoRowPricing {
             routes: verify_routes,
         };
         let (depth, pass) = (regime.depth(), regime.pass());
-        Ok(Some(FrontRegime { regime, running: measured.depth.min(deepest), depth, pass }))
+        Ok(Some(FrontRegime {
+            regime,
+            running: measured.depth.min(deepest),
+            depth,
+            pass,
+            observational_coverage_depths,
+        }))
     }
 }
 
@@ -541,7 +590,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// hysteresis.
     fn next_bank_move(&self, bank: &dyn super::ElasticBank) -> Result<Option<(BankHolding, BankMove)>, DomainError> {
         self.derive_bank(bank, |derived| {
-            select_bank_move(derived, |tier| self.resources.ledgers().of(tier), &self.growth_refused)
+            select_bank_move(
+                derived,
+                |tier| self.resources.ledgers().of(tier),
+                &self.growth_refused,
+                &self.last_grow_seconds,
+            )
         })
     }
 
@@ -555,6 +609,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         slot_wake: crate::CompletionWake,
     ) -> Result<BankStep, DomainError> {
         let started = Instant::now();
+        // On Linux CUDA unified memory (`Placer::Bank` + `BackendName::Cuda`),
+        // growing the expert bank allocates large device slabs from the shared
+        // OS page pool, which near memory capacity triggers multi-second Linux
+        // direct page reclaim and freezes active GPU decode launches (e.g.
+        // 3.76 s mid-decode stalls on DGX Spark). Defer CUDA UMA bank growth
+        // until no requests are active (load time and idle gaps); Metal UMA
+        // (e.g. Apple M5 Pro) must reclaim freed prefill arena immediately
+        // during decode, and shrinks always run immediately under pressure.
+        if holding == BankHolding::Experts
+            && !self.requests.is_empty()
+            && self.execution_backend() == seismic::BackendName::Cuda
+            && self
+                .expert_bank_plan()
+                .is_some_and(|plan| plan.placer() == crate::planning::Placer::Bank)
+        {
+            return Ok(BankStep::Deferred);
+        }
         let bank = self.family.expert_bank().expect("invariant violated: a growth of a load without a bank");
         // If the ledger derived this device-tier `Experts` growth by pricing
         // `CacheKind::GraphSlots` below `CacheKind::Bank`, release `IdleClass`
@@ -564,25 +635,40 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // `recommendedMaxWorkingSetSize`. Auxiliary `Table` holdings never
         // evict warm `GraphSlots` (only `CacheKind::Bank` is valued against it).
         if holding == BankHolding::Experts && bank.holding_storage(holding)? == crate::planning::BankTier::Bank {
+            // Wait for any in-flight async `IdleClass` slot/buffer release to
+            // finish before beginning a device-tier bank growth, even if
+            // current free headroom would cover a partial growth: otherwise
+            // `bank.grow` races the release worker, overlaps peak VRAM with
+            // retiring prompt-group buffers, and fragments growth into a
+            // smaller step that can strand slots below `block_bytes`.
+            if self.resources.releasing_slots() {
+                return Ok(BankStep::Deferred);
+            }
             let est = self.resources.ledgers().device().estimate();
             let target_bytes = bank
                 .targets()?
                 .into_iter()
                 .find(|t| t.holding == holding)
                 .map_or(0, |t| (t.charge)(to).saturating_sub((t.charge)(t.at)));
-            if target_bytes > est.free().saturating_add(est.cache_of(CacheKind::Spare)) {
-                if self.resources.releasing_slots() {
-                    return Ok(BankStep::Deferred);
-                }
+            if target_bytes > est.free().saturating_sub(est.guarantee()).saturating_add(est.cache_of(CacheKind::Spare)) {
                 if self.idle_class.bytes() > 0 && est.graph_slots_yield_to_bank() {
                     let Some(quiet) = self.quiet() else {
                         return Ok(BankStep::Deferred);
                     };
-                    if self.idle_class.held_places().is_some() {
+                    let detach_began = std::time::Instant::now();
+                    let retired = if self.idle_class.held_places().is_some() {
                         let changes = self.resources.ledgers().changes().clone();
-                        changes.change(|_| self.family.release_group(quiet).map_err(DomainError::invariant))?;
+                        changes.change(|_| self.family.release_group(quiet).map_err(DomainError::invariant))?
+                    } else {
+                        None
+                    };
+                    if retired.is_some() {
+                        tracing::info!(
+                            detach_micros = detach_began.elapsed().as_micros() as u64,
+                            "detached retired prompt group buffers for async release worker"
+                        );
                     }
-                    if self.resources.release_idle_slots(self.idle_class.release(), slot_wake) {
+                    if self.resources.release_idle_slots(self.idle_class.release(), retired, slot_wake) {
                         return Ok(BankStep::Deferred);
                     }
                 }
@@ -592,6 +678,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if let BankStep::Begun(tier) = step {
             self.resize_held.begin(tier, started);
             self.growth_refused[tier.index()] = None;
+            self.last_grow_seconds[tier.index()] = started.elapsed().as_secs_f64();
         }
         Ok(step)
     }
@@ -686,40 +773,107 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// A kind whose figures are not priced yet keeps the ledger's value of a
     /// new entry.
     pub fn value_cache(&mut self, prefix: Option<(u64, u64)>) -> Result<(), DomainError> {
-        // A bank at its floor holds no cache to value; check before pricing the step.
         let mut held_step_seconds = None;
-        if let (Some(bytes), Some(bank), Some(plan)) = (
-            std::num::NonZeroU64::new(self.resources.ledgers().device().estimate().cache_of(CacheKind::Bank)),
-            self.family.expert_bank(),
-            self.expert_bank_plan(),
-        ) {
-            if let Some(held) = self.held_slots()? {
-                let live_steps = bank.live_steps();
-                let measures_generation = self.measures_generation;
-                if let Some(cached) = self.bank_value_cache.as_ref().filter(|c| {
-                    c.measures_generation == measures_generation
-                        && c.held == held
-                        && c.live_steps == live_steps
-                }) {
-                    held_step_seconds = cached.held_step_seconds;
-                    bank.value(Value::recompute(cached.saved.max(0.0), self.served.decode_steps, bytes));
-                } else if let Some(price) = self.decode_price()? {
-                    let floor_held = plan.held_slots_runtime(plan.floor(), bank.host_slots());
-                    let saved = if floor_held == held {
-                        0.0
+        if let Some(bank) = self.family.expert_bank() {
+            let device_ledger = self.resources.ledgers().device().clone();
+            // Value the bank over at least the workload prior's expected
+            // decode steps for the prompt groups already admitted, so at
+            // decode start (`decode_steps == 0`, `prompt_groups >= 1`) and
+            // during early drafted decode `CacheKind::Bank` is compared to
+            // `CacheKind::GraphSlots` (`IdleClass`) on a commensurate
+            // per-request horizon instead of `0` uses.
+            let prior_steps = self.served.prompt_groups.saturating_mul(self.prior()?.decode_steps());
+            let bank_uses = self.served.decode_steps.max(prior_steps);
+            if let Some(bytes) = std::num::NonZeroU64::new(device_ledger.estimate().cache_of(CacheKind::Bank)) {
+                device_ledger.set_bank_marginal_value(None);
+                if let Some(held) = self.held_slots()? {
+                    let live_steps = bank.live_steps();
+                    let measures_generation = self.measures_generation;
+                    if let Some(cached) = self.bank_value_cache.as_ref().filter(|c| {
+                        c.measures_generation == measures_generation
+                            && c.held == held
+                            && c.live_steps == live_steps
+                    }) {
+                        held_step_seconds = cached.held_step_seconds;
+                        bank.value(Value::recompute(cached.saved.max(0.0), bank_uses, bytes));
+                    } else if let Some(price) = self.decode_price()? {
+                        let floor_held = match self.expert_bank_plan() {
+                            Some(plan) => plan.held_slots_runtime(plan.floor(), bank.host_slots()),
+                            None => {
+                                let floor = usize::try_from(bank.residency()?.floor)
+                                    .expect("invariant violated: a bank's floor exceeds the host's");
+                                let host = usize::try_from(bank.host_slots())
+                                    .expect("invariant violated: a bank's host slots exceed the host's");
+                                magnitude_cost_model::HeldSlots::tiered(floor, host)
+                            }
+                        };
+                        let saved = if floor_held == held {
+                            0.0
+                        } else {
+                            let at_held = price.step(&held).total_seconds;
+                            held_step_seconds = Some(at_held);
+                            price.step(&floor_held).total_seconds - at_held
+                        };
+                        bank.value(Value::recompute(saved.max(0.0), bank_uses, bytes));
+                        self.bank_value_cache = Some(super::BankValueCache {
+                            measures_generation,
+                            held,
+                            live_steps,
+                            held_step_seconds,
+                            saved,
+                        });
+                    }
+                }
+            } else if let Some(plan) = self.expert_bank_plan().filter(|plan| plan.floor() < plan.ceiling) {
+                // Bank is at floor (0 resident cache bytes, e.g. after a prompt
+                // group reclaimed it synchronously). Price the first granule
+                // growth step above floor so lower-value idle caches
+                // (`GraphSlots`, `Prefix`) still yield to bank regrowth.
+                let floor = plan.floor();
+                let charge = |slots| {
+                    plan.resident_charge(slots)
+                        .expect("invariant violated: a bank plan charges every size within its ceiling")
+                };
+                let floor_charge = charge(floor);
+                let first_delta = ((floor + 1)..=plan.ceiling)
+                    .find_map(|s| charge(s).checked_sub(floor_charge).filter(|&d| d > 0));
+                if let Some(step_bytes) = first_delta.and_then(std::num::NonZeroU64::new) {
+                    let step_slots = crate::experts::derived::slots_within(
+                        step_bytes.get(),
+                        (floor, plan.ceiling),
+                        &|s| Ok::<_, std::convert::Infallible>(charge(s)),
+                    )
+                    .unwrap_or_else(|never| match never {});
+                    let step_held = plan.held_slots_runtime(step_slots, bank.host_slots());
+                    let live_steps = bank.live_steps();
+                    let measures_generation = self.measures_generation;
+                    let saved = if let Some(cached) = self.bank_value_cache.as_ref().filter(|c| {
+                        c.measures_generation == measures_generation
+                            && c.held == step_held
+                            && c.live_steps == live_steps
+                    }) {
+                        Some(cached.saved)
+                    } else if let Some(price) = self.decode_price()? {
+                        let floor_held = plan.held_slots_runtime(floor, bank.host_slots());
+                        let saved = price.step(&floor_held).total_seconds - price.step(&step_held).total_seconds;
+                        self.bank_value_cache = Some(super::BankValueCache {
+                            measures_generation,
+                            held: step_held,
+                            live_steps,
+                            held_step_seconds: None,
+                            saved,
+                        });
+                        Some(saved)
                     } else {
-                        let at_held = price.step(&held).total_seconds;
-                        held_step_seconds = Some(at_held);
-                        price.step(&floor_held).total_seconds - at_held
+                        None
                     };
-                    bank.value(Value::recompute(saved.max(0.0), self.served.decode_steps, bytes));
-                    self.bank_value_cache = Some(super::BankValueCache {
-                        measures_generation,
-                        held,
-                        live_steps,
-                        held_step_seconds,
-                        saved,
-                    });
+                    if let Some(saved) = saved {
+                        device_ledger.set_bank_marginal_value(Some(Value::recompute(
+                            saved.max(0.0),
+                            bank_uses.max(1),
+                            step_bytes,
+                        )));
+                    }
                 }
             }
         }
@@ -813,7 +967,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             // background release or wakeup was started) so `owner.relieve()`
             // can continue to remaining cache tiers (e.g. `CacheKind::Bank`)
             // without parking an idle owner in an unwakeable `WaitsOn::Memory`.
-            if self.idle_class.held_places().is_some() {
+            let detach_began = std::time::Instant::now();
+            let retired = if self.idle_class.held_places().is_some() {
                 if self.quiet().is_none() && self.unchained(bindings).is_some() {
                     self.conclude_chain()?;
                 }
@@ -821,9 +976,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     return Ok(Yielded::Nothing);
                 };
                 let changes = self.resources.ledgers().changes().clone();
-                changes.change(|_| self.family.release_group(quiet).map_err(DomainError::invariant))?;
+                changes.change(|_| self.family.release_group(quiet).map_err(DomainError::invariant))?
+            } else {
+                None
+            };
+            if retired.is_some() {
+                tracing::info!(
+                    detach_micros = detach_began.elapsed().as_micros() as u64,
+                    "detached retired prompt group buffers for async release worker"
+                );
             }
-            return Ok(match self.resources.release_idle_slots(self.idle_class.release(), wake) {
+            return Ok(match self.resources.release_idle_slots(self.idle_class.release(), retired, wake) {
                 true => Yielded::Pending,
                 false => Yielded::Released { released: 0, returned: 0 },
             });
@@ -1164,6 +1327,7 @@ fn select_bank_move<'a>(
     derived: &[(&crate::experts::derived::HoldingTarget<'_>, u64)],
     ledger_of: impl Fn(crate::planning::BankTier) -> &'a crate::memory::ledger::Ledger,
     growth_refused: &[Option<super::GrowthRefusal>; crate::planning::BankTier::COUNT],
+    last_grow_seconds: &[f64; crate::planning::BankTier::COUNT],
 ) -> Option<(BankHolding, BankMove)> {
     let mut first_grow = None;
     for &(target, slots) in derived {
@@ -1177,6 +1341,7 @@ fn select_bank_move<'a>(
                         to,
                         ledger_of(target.tier),
                         growth_refused[target.tier.index()].as_ref(),
+                        last_grow_seconds[target.tier.index()],
                     )
                 {
                     first_grow = Some((target.holding, mv));
@@ -1187,25 +1352,38 @@ fn select_bank_move<'a>(
     first_grow
 }
 
-/// Whether a derived growth of `target` to `to` passes the sub-noise partial
-/// grow guard (saturating grows always pass; partial grows require at least
-/// one block and 1/64th of saturation up to `PARTIAL_GROW_MIN_CAP`) and the
-/// per-tier allocator-refusal latch on `ledger`.
+/// Whether a derived growth of `target` to `to` is worth taking:
+/// - Requires at least one pool block (`gained >= block_bytes`).
+/// - For partial growth (`to < sat`), when both a live ledger `CacheKind::Bank`
+///   valuation (`saved_seconds_per_byte > 0`) and an observed one-time resize
+///   pause (`grow_pause_seconds > 0`) are known, admits iff the gained bytes'
+///   expected saved seconds (`gained * saved_seconds_per_byte`) exceeds the
+///   one-time resize pause cost (`grow_pause_seconds`), with zero arbitrary
+///   byte caps (`256 MiB` / `sat_charge / 64`).
+/// - Honors the per-tier allocator-refusal latch on `ledger`.
 fn allow_bank_grow(
     target: &crate::experts::derived::HoldingTarget<'_>,
     to: u64,
     ledger: &crate::memory::ledger::Ledger,
     growth_refused: Option<&super::GrowthRefusal>,
+    grow_pause_seconds: f64,
 ) -> bool {
     let sat = target.shape.saturation_slots();
-    let sat_charge = (target.charge)(sat);
     let gained = (target.charge)(to).saturating_sub((target.charge)(target.at));
-    let min_partial = target.shape.block_bytes().max((sat_charge / 64).min(PARTIAL_GROW_MIN_CAP));
-    if to < sat && gained < min_partial {
+    if gained < target.shape.block_bytes() {
         return false;
     }
+    let est = ledger.estimate();
+    if to < sat {
+        let saved_per_byte = est.bank_value().seconds_per_byte();
+        if saved_per_byte > 0.0 && grow_pause_seconds > 0.0 {
+            let expected_saved = gained as f64 * saved_per_byte;
+            if expected_saved <= grow_pause_seconds {
+                return false;
+            }
+        }
+    }
     if let Some(refusal) = growth_refused {
-        let est = ledger.estimate();
         let unit = target.shape.block_bytes().max(1);
         let released = refusal.allocated.saturating_sub(est.allocated()) >= unit;
         let free_grew = est.free().saturating_sub(refusal.free) >= unit;

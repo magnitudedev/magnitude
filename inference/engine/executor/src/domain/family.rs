@@ -551,10 +551,11 @@ pub trait ProgramFamily: 'static {
         Ok(())
     }
 
-    /// Hold the floor's buffers alone again, a group's released: only
+    /// Detach a group's buffers and elastic prefill arena synchronously,
+    /// returning any retired backing to drop on the `Releases` worker: only
     /// between flights, as [`Self::hold_group`]. Allocates nothing.
-    fn release_group(&self, _quiet: super::Quiet) -> Result<(), String> {
-        Ok(())
+    fn release_group(&self, _quiet: super::Quiet) -> Result<Option<Box<dyn FnOnce() + Send>>, String> {
+        Ok(None)
     }
 
     /// The storage a head bound while a class of `places` places is held
@@ -927,8 +928,9 @@ impl ProgramFamily for NativeFamily {
             let grown = table.staging_bytes(places)?.saturating_sub(table.staging_bytes(1)?);
             bytes.checked_add(grown).ok_or_else(|| "a group's stagings overflow".to_owned())
         })?;
-        let device = self.target.group_bytes(places)?.checked_add(stagings).ok_or("a group's device bytes overflow")?;
-        bank.checked_plus(crate::memory::ClaimDemand { device, ..Default::default() })
+        let target = self.target.group_demand(places)?;
+        bank.checked_plus(target)
+            .and_then(|demand| demand.checked_plus(crate::memory::ClaimDemand { device: stagings, ..Default::default() }))
             .ok_or_else(|| "a group's demand overflows".to_owned())
     }
 
@@ -944,16 +946,24 @@ impl ProgramFamily for NativeFamily {
         let invariant = |detail: String| {
             crate::resources::AllocationError::Plan(crate::error::InvariantError { context: "a group's places", detail })
         };
-        let placed = match &self.resident.bank {
-            Some(bank) => Some((bank, bank.place(charges, places_of(places.get()).map_err(invariant)?)?)),
-            None => None,
+        let placed = if places.get() > 1 {
+            match &self.resident.bank {
+                Some(bank) => Some((bank, bank.place(charges, places_of(places.get()).map_err(invariant)?)?)),
+                None => None,
+            }
+        } else {
+            None
         };
         let tables = self.device_tables();
-        let staged = tables
-            .iter()
-            .map(|table| table.prepare_places(charges, places.get()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(crate::resources::AllocationError::Tensor)?;
+        let staged = if places.get() > 1 {
+            tables
+                .iter()
+                .map(|table| table.prepare_places(charges, places.get()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(crate::resources::AllocationError::Tensor)?
+        } else {
+            Vec::new()
+        };
         self.target.hold_group(charges, places)?;
         if let Some((bank, placed)) = placed {
             if let Err(detail) = bank.hold_places(placed) {
@@ -961,21 +971,23 @@ impl ProgramFamily for NativeFamily {
                 return Err(invariant(detail));
             }
         }
-        for (table, prepared) in tables.iter().zip(staged) {
-            table.install_places(prepared);
+        if places.get() > 1 {
+            for (table, prepared) in tables.iter().zip(staged) {
+                table.install_places(prepared);
+            }
         }
         Ok(())
     }
 
-    fn release_group(&self, _quiet: super::Quiet) -> Result<(), String> {
-        self.target.release_group();
+    fn release_group(&self, _quiet: super::Quiet) -> Result<Option<Box<dyn FnOnce() + Send>>, String> {
+        let retired = self.target.take_group();
         for table in self.device_tables() {
             table.release_places();
         }
         if let Some(bank) = &self.resident.bank {
             bank.hold_places(crate::experts::Places::floor())?;
         }
-        Ok(())
+        Ok(retired)
     }
 
     fn optional_constant_bytes(&self) -> Result<u64, &'static str> {

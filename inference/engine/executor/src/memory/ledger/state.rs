@@ -107,6 +107,12 @@ pub(super) struct State {
     /// Reclamation strategy for every cache and pool entry, keyed by `EntryId`,
     /// set at entry creation and removed on [`Self::release`].
     pub(super) reclaim: HashMap<EntryId, super::admission::Reclaim>,
+    /// Marginal value per byte of growing `CacheKind::Bank` from its floor
+    /// when no `CacheKind::Bank` bytes are currently held (e.g. after
+    /// synchronous reclaim for a large prompt group), so lower-value idle
+    /// caches (`GraphSlots`, `Prefix`) still yield when the bank's first
+    /// growth step is worth more per byte.
+    pub(super) bank_marginal_value: Option<Value>,
 }
 
 /// The store's latest folded reading and the per-reading state that only
@@ -411,6 +417,17 @@ impl State {
         self.taken -= bytes.min(self.taken);
     }
 
+    /// Highest live per-byte [`Value`] across held `CacheKind::Bank` entries
+    /// (seconds saved per byte held), or [`Value::NONE`] when unvalued.
+    pub(super) fn bank_value(&self) -> Value {
+        self.held
+            .values()
+            .filter(|entry| entry.bytes > 0 && entry.holding == Holding::Cache(CacheKind::Bank))
+            .map(|entry| entry.value)
+            .max()
+            .unwrap_or(Value::NONE)
+    }
+
     /// Whether idle `CacheKind::GraphSlots` should yield to `CacheKind::Bank`
     /// growth: true when the bank's value per byte meets or exceeds idle graph
     /// slots' rebuild value per byte (or when graph slots are unvalued).
@@ -445,6 +462,7 @@ impl State {
                 _ => {}
             }
         }
+        let bank = bank.or(self.bank_marginal_value);
         match (bank, target) {
             (Some(bank), Some(target)) => target <= bank,
             (None, Some(target)) => target == Value::NONE,
