@@ -198,34 +198,55 @@ describe("Chat presentation", () => {
       />
     )
     expect(html).toContain('aria-label="Compiling kernels"')
-    expect(html).toContain("Building kernels for this device (one-time)")
+    expect(html).toContain("Building kernels for this device (one-time, usually under 1 min)")
     expect(html).toContain('aria-valuenow="45"')
     expect(html).toContain("142 / 315")
     expect(html).toContain("00:01")
   })
-  it("renders the tested kernel count while optimizing, without tuning internals", () => {
+  it("renders live optimization sub-operations, budget target, and unclamped wrap-up past budget", () => {
     const html = renderToStaticMarkup(
       <ChatActivityStatus response={running()} live={live({ type: "model_loading", stage: "optimizing" }, tuning("measure"))} now={1100} />
     )
-    expect(html).toContain("Testing kernel variants (one-time, up to 1 min)")
+    expect(html).toContain("Benchmarking kernel variants (one-time, up to 1 min)")
     expect(html).toContain("155 tested")
     expect(html).toContain("00:01 / 01:00")
     expect(html).not.toContain("programs")
     expect(html).not.toContain("budget")
     expect(html).not.toContain("attention_decode")
     expect(html).not.toContain('role="progressbar"')
-    const clamped = renderToStaticMarkup(
+    const overBudget = renderToStaticMarkup(
       <ChatActivityStatus response={running()} live={live({ type: "model_loading", stage: "optimizing" }, tuning("measure"))} now={75_000} activityStartedAt={1_000} />
     )
-    expect(clamped).toContain("01:00 / 01:00")
+    expect(overBudget).toContain("Finishing optimization (one-time)")
+    expect(overBudget).toContain("01:14")
+    expect(overBudget).not.toContain("01:00 /")
   })
-  it("keeps optimization wording stable across rapid tuning operations and missing work details", () => {
+  it("shows human-readable status for each tuning operation and compiled count before measurements begin", () => {
     const render = (operation?: string) => renderToStaticMarkup(
       <ChatActivityStatus response={running()} live={live({ type: "model_loading", stage: "optimizing" }, tuning(operation))} now={1100} />
     )
-    for (const operation of ["discovery", "form", "measure", "promote", "confirm"]) {
-      expect(render(operation)).toBe(render())
-    }
+    expect(render()).toContain("Optimizing kernels for this device (one-time, up to 1 min)")
+    expect(render("discovery")).toContain("Profiling baseline kernels (one-time, up to 1 min)")
+    expect(render("form")).toContain("Compiling kernel variants (one-time, up to 1 min)")
+    expect(render("measure")).toContain("Benchmarking kernel variants (one-time, up to 1 min)")
+    expect(render("promote")).toContain("Validating fastest kernels (one-time, up to 1 min)")
+    expect(render("confirm")).toContain("Validating fastest kernels (one-time, up to 1 min)")
+    const forming = renderToStaticMarkup(
+      <ChatActivityStatus
+        response={running()}
+        live={live({ type: "model_loading", stage: "optimizing" }, {
+          type: "model_loading",
+          details: {
+            kind: "tuning", measured_configurations: 0, formed_programs: 18, elapsed_ms: 4_000, budget_ms: 60_000,
+            work: { entry: "attention_decode", operation: "form" },
+          },
+        })}
+        now={1100}
+      />
+    )
+    expect(forming).toContain("Compiling kernel variants (one-time, up to 1 min)")
+    expect(forming).toContain("18 compiled")
+    expect(forming).not.toContain("0 tested")
   })
   it("renders measured prefill counts and compact percentage without a long progress bar", () => {
     const html = renderToStaticMarkup(
