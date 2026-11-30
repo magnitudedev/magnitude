@@ -1,5 +1,19 @@
 # @magnitudedev/cli
 
+## 0.3.11
+
+### Patch Changes
+
+- [`900887a`](https://github.com/magnitudedev/magnitude/commit/900887aa123d17abf6fa316b66dd9fae7f4ac41e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix BlockAttnRes multi-domain prefill history reads past 1024 tokens and restore prefill serving after elastic expert bank shrink from whole.
+
+- [`900887a`](https://github.com/magnitudedev/magnitude/commit/900887aa123d17abf6fa316b66dd9fae7f4ac41e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Eliminate CUDA `libcuda` context rwlock deadlocks during host-gated streamed MoE decode by removing `cuLaunchHostFunc` from `TransferQueue` and pooling CUDA transfer events ([#330](https://github.com/magnitudedev/magnitude/issues/330)).
+
+- [`900887a`](https://github.com/magnitudedev/magnitude/commit/900887aa123d17abf6fa316b66dd9fae7f4ac41e) Thanks [@anerli](https://github.com/anerli)! - Bound macOS wired Metal elastic expert banks and streamable MoE whole-vs-streamed placement by immediate host supply minus XNU's active reclaim band (`reclaim_band`), preventing wired allocations from spending `cold_reclaimable`, crushing desktop apps, or driving free RAM to near zero ([#328](https://github.com/magnitudedev/magnitude/issues/328)).
+
+- [`900887a`](https://github.com/magnitudedev/magnitude/commit/900887aa123d17abf6fa316b66dd9fae7f4ac41e) Thanks [@anerli](https://github.com/anerli)! - Fix Metal 3 (`M1`-`M4`) routed-expert tuning shader compilation failures on `128x64` tiles (`projection.h` `threads == 64U * 2U` `static_assert`), restoring full NVFP4 MoE tuning on Metal 3 ([#328](https://github.com/magnitudedev/magnitude/issues/328)).
+
+- [`900887a`](https://github.com/magnitudedev/magnitude/commit/900887aa123d17abf6fa316b66dd9fae7f4ac41e) Thanks [@anerli](https://github.com/anerli)! - Flush the CUDA compute stream immediately after host-gated graph launches on Windows WDDM so queued decode flights reach the GPU before later layers wait for slot reuse ([#330](https://github.com/magnitudedev/magnitude/issues/330)).
+
 ## 0.3.10
 
 ### Patch Changes
