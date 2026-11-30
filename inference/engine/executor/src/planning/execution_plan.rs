@@ -1489,11 +1489,18 @@ impl ExecutionPlanDraft {
     /// The draft's bank (of every expert, [`Self::bank_ceiling`]) at
     /// `slots` under `ceiling`, its passes of `pass` launches.
     fn resized(&self, slots: u64, ceiling: u64, pass: PassLaunches) -> Result<Self, PlanError> {
-        self.resized_with(slots, ceiling, pass, false, 1, false)
+        let mut draft = self.with_load(self.load.clone().with_bank_slots(slots, ceiling)?);
+        let bank = draft.bank_mut();
+        bank.pass = pass;
+        bank.direct_prefill_once = false;
+        bank.pass_chunk_div = 1;
+        bank.pass_experts_shared = false;
+        Ok(draft)
     }
 
     /// [`Self::resized`], also setting `direct_prefill_once`, `pass_chunk_div`,
-    /// and `pass_experts_shared`.
+    /// `pass_experts_shared`, and optional `elide_shortlist`.
+    #[allow(clippy::too_many_arguments)]
     fn resized_with(
         &self,
         slots: u64,
@@ -1502,8 +1509,17 @@ impl ExecutionPlanDraft {
         direct_prefill_once: bool,
         pass_chunk_div: u64,
         pass_experts_shared: bool,
+        elide_shortlist: bool,
+        definition: &ModelDefinition,
     ) -> Result<Self, PlanError> {
-        let mut draft = self.with_load(self.load.clone().with_bank_slots(slots, ceiling)?);
+        let mut load = self.load.clone().with_bank_slots(slots, ceiling)?;
+        let mut draft = if elide_shortlist && load.has_draft_shortlist() {
+            load = load.without_draft_shortlist();
+            let programs = load.program_plan(definition, self.policy.codec)?;
+            self.with_load_and_programs(load, programs)
+        } else {
+            self.with_load(load)
+        };
         let bank = draft.bank_mut();
         bank.pass = pass;
         bank.direct_prefill_once = direct_prefill_once;
@@ -1553,9 +1569,9 @@ impl ExecutionPlanDraft {
         budget: &super::MemoryBudget,
         confirm: &mut impl FnMut(&Self, &AssessmentMemoryCharge) -> Result<Result<T, NonZeroU64>, E>,
     ) -> Result<Result<(Self, C, T), NoBank>, E> {
-        let stage_rates = match prices {
-            Priced::Measured(p) => p.prefill_stage_rates(),
-            _ => None,
+        let (stage_rates, device_weight_bps) = match prices {
+            Priced::Measured(p) => (p.prefill_stage_rates(), p.device_weight_bytes_per_s()),
+            _ => (None, None),
         };
         let mut whole_with_rates = bank_ceiling.whole.clone();
         whole_with_rates.bank_mut().prefill_stage = stage_rates;
@@ -1601,7 +1617,7 @@ impl ExecutionPlanDraft {
         let linked_host = mandatory.device.host == Some(HostTier::Linked);
         let graph_cost = mandatory.device.graph_cost();
         let mut most: Option<magnitude_cost_model::HeldSlots> = None;
-        let mut chosen: Option<(PassLaunches, bool, u64, bool, u64, f64)> = None;
+        let mut chosen: Option<(PassLaunches, bool, u64, bool, u64, u64, f64)> = None;
         for pass in super::pass_ladder(*places) {
             // Try the fastest configuration first: recorded prefill graphs,
             // unchunked `routed_experts`, and device-resident `merged.experts`
@@ -1638,8 +1654,16 @@ impl ExecutionPlanDraft {
                 if experts_shared && fitted.as_ref().is_some_and(|f| !f.2) {
                     break;
                 }
-                let candidate =
-                    whole.resized_with(points[0], *ceiling, pass, direct, chunk_div, experts_shared)?;
+                let candidate = whole.resized_with(
+                    points[0],
+                    *ceiling,
+                    pass,
+                    direct,
+                    chunk_div,
+                    experts_shared,
+                    false,
+                    definition,
+                )?;
                 let mirrors = seismic::mirrors_upload_to_device(
                     candidate.device.topology(),
                     candidate.device.executor(),
@@ -1797,18 +1821,93 @@ impl ExecutionPlanDraft {
             }
             let seconds = rates.decode_steps_per_s * prices.step_seconds(&held)
                 + rates.requests_per_s * prices.prompt_seconds(charge.held_pass.get() as u64, most_ref);
-            if chosen.as_ref().is_none_or(|(_, _, _, _, _, least)| seconds <= *least) {
-                chosen = Some((pass, direct, chunk_div, experts_shared, mandatory_bytes, seconds));
+            if chosen.as_ref().is_none_or(|(_, _, _, _, _, _, least)| seconds <= *least) {
+                chosen = Some((pass, direct, chunk_div, experts_shared, mandatory_bytes, serving_room, seconds));
             }
         }
-        let (pass, direct_prefill_once, pass_chunk_div, pass_experts_shared, priced, _) =
+        let (pass, direct_prefill_once, pass_chunk_div, pass_experts_shared, mut priced, chosen_serving_room, _) =
             chosen.expect("invariant violated: the ladder holds the smallest pass");
+        // Physics-priced `DraftOutput` shortlist admission on streamed banks:
+        // when the expert bank is streamed (`bank_slots < max_slots`), compare
+        // the marginal decode-step miss time saved by returning `DraftOutput`'s
+        // bytes to the bank against the maximum DRAM readout speedup of reading
+        // `DraftOutput` instead of `Target::Output`. Elide `DraftOutput` when
+        // displaced bank residency costs more per step than it saves.
+        let mut elide_shortlist = false;
+        if whole.load().has_draft_shortlist() {
+            let bank_slots = slots_within(chosen_serving_room, (points[0], *ceiling), &reserved)?;
+            if bank_slots < whole.bank().max_slots() {
+                let shortlist_bytes = whole
+                    .load()
+                    .draft_shortlist_bytes()
+                    .map_err(PlanError::ResourcePlanning)?;
+                let target_output_bytes = whole
+                    .load()
+                    .target_output_bytes()
+                    .map_err(PlanError::ResourcePlanning)?;
+                if let (Some(next_slots), Some(dram_bps)) = (
+                    points.iter().copied().find(|&s| s > bank_slots),
+                    device_weight_bps,
+                ) {
+                    let slot_delta = reserved(next_slots)?.saturating_sub(reserved(bank_slots)?);
+                    if shortlist_bytes > 0 && slot_delta > 0 {
+                        let host_cur = whole.bank().host_ceiling_at(bank_slots).unwrap_or(0);
+                        let host_next = whole.bank().host_ceiling_at(next_slots).unwrap_or(0);
+                        let held_cur = whole.bank().held_slots(bank_slots, host_cur);
+                        let held_next = whole.bank().held_slots(next_slots, host_next);
+                        let marginal_step_saving = (prices.step_seconds(&held_cur) - prices.step_seconds(&held_next)).max(0.0);
+                        let residency_penalty = marginal_step_saving * (shortlist_bytes as f64 / slot_delta as f64);
+                        // Block drafters (`DFlash`/`DSpark`) read `DraftOutput` once per
+                        // batched block pass (amortizing the weight read across `proposals`
+                        // rows), while sequential MTP reads it once per drafted token.
+                        let tokens_per_readout = match whole.policy().method {
+                            crate::PlannedMethod::DFlash { proposals, .. } => f64::from(proposals.max(1)),
+                            _ => 1.0,
+                        };
+                        let shortlist_saving =
+                            target_output_bytes.saturating_sub(shortlist_bytes) as f64 / dram_bps / tokens_per_readout;
+                        if residency_penalty > shortlist_saving {
+                            let elided_mandatory = whole.resized_with(
+                                points[0],
+                                *ceiling,
+                                pass,
+                                direct_prefill_once,
+                                pass_chunk_div,
+                                pass_experts_shared,
+                                true,
+                                definition,
+                            )?;
+                            let elided_charge = crate::assessment::StructuralCharge::of(definition, &elided_mandatory)
+                                .and_then(|s| s.charge(definition, &elided_mandatory))
+                                .map_err(charge_error)?;
+                            let elided_bytes = elided_charge
+                                .store_demands(elided_mandatory.device.topology(), elided_mandatory.device.executor())
+                                .map_err(PlanError::ResourcePlanning)?
+                                .allocation_bytes();
+                            if elided_bytes <= fits_within {
+                                tracing::info!(
+                                    shortlist_bytes,
+                                    residency_penalty_ms = residency_penalty * 1e3,
+                                    shortlist_saving_ms = shortlist_saving * 1e3,
+                                    bank_slots,
+                                    max_slots = whole.bank().max_slots(),
+                                    "eliding DraftOutput shortlist: displaced streamed bank residency outweighs readout speedup"
+                                );
+                                elide_shortlist = true;
+                                priced = elided_bytes;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Self::settle_bank_at(
             bank_ceiling,
             pass,
             direct_prefill_once,
             pass_chunk_div,
             pass_experts_shared,
+            elide_shortlist,
             priced,
             definition,
             held,
@@ -1863,6 +1962,7 @@ impl ExecutionPlanDraft {
         direct_prefill_once: bool,
         pass_chunk_div: u64,
         pass_experts_shared: bool,
+        elide_shortlist: bool,
         priced: u64,
         definition: &ModelDefinition,
         held: &mut HeldCharges<C>,
@@ -1882,6 +1982,8 @@ impl ExecutionPlanDraft {
             direct_prefill_once,
             pass_chunk_div,
             pass_experts_shared,
+            elide_shortlist,
+            definition,
         )?;
         let floor_charge = held.charge(definition, &mandatory)?.charge().clone();
         // Host memory that admits not even the tier's floor streams nothing,
@@ -1918,6 +2020,8 @@ impl ExecutionPlanDraft {
                 direct_prefill_once,
                 pass_chunk_div,
                 pass_experts_shared,
+                elide_shortlist,
+                definition,
             )?;
             let charge = held.charge(definition, &draft)?;
             let grown = charge
@@ -2430,6 +2534,7 @@ struct BankChargeKey {
     direct_prefill_once: bool,
     pass_chunk_div: u64,
     pass_experts_shared: bool,
+    has_draft_shortlist: bool,
     resident: bool,
     window_slots: u64,
     decode_rows: u64,
@@ -2511,6 +2616,7 @@ impl<C: HeldCharge> HeldCharges<C> {
             direct_prefill_once: bank.direct_prefill_once,
             pass_chunk_div: bank.pass_chunk_div,
             pass_experts_shared: bank.pass_experts_shared,
+            has_draft_shortlist: draft.load.has_draft_shortlist(),
             resident: bank.resident,
             window_slots: bank.window_slots(),
             decode_rows: bank.decode_rows(),
@@ -6076,7 +6182,7 @@ mod tests {
         // Compare direct_prefill_once=true + pass_chunk_div=2/4 + pass_experts_shared=true
         // at pass=8 to verify every headroom lever strictly reduces device idle_class
         // and conserves total bytes (device + shared) with zero double-counting.
-        let m8_direct = whole.resized_with(floor_slots, ceiling, pass8, true, 1, false).unwrap();
+        let m8_direct = whole.resized_with(floor_slots, ceiling, pass8, true, 1, false, false, &definition).unwrap();
         let s8_direct = s1.at_pass(&definition, &m8_direct).unwrap();
         let c8_direct = s8_direct.charge(&definition, &m8_direct).unwrap();
         let idle_8_direct = s8_direct
@@ -6090,7 +6196,7 @@ mod tests {
                 m8_direct.device().executor(),
             )
             .unwrap();
-        let m8_cd2 = whole.resized_with(floor_slots, ceiling, pass8, true, 2, false).unwrap();
+        let m8_cd2 = whole.resized_with(floor_slots, ceiling, pass8, true, 2, false, false, &definition).unwrap();
         let s8_cd2 = s1.at_pass(&definition, &m8_cd2).unwrap();
         let demand_8_cd2 = s8_cd2
             .idle_class_demand(
@@ -6113,7 +6219,7 @@ mod tests {
                 m8_cd2.device().executor(),
             )
             .unwrap();
-        let m8_cd4 = whole.resized_with(floor_slots, ceiling, pass8, true, 4, false).unwrap();
+        let m8_cd4 = whole.resized_with(floor_slots, ceiling, pass8, true, 4, false, false, &definition).unwrap();
         let s8_cd4 = s1.at_pass(&definition, &m8_cd4).unwrap();
         let c8_cd4 = s8_cd4.charge(&definition, &m8_cd4).unwrap();
         let demand_8_cd4 = s8_cd4
@@ -6137,7 +6243,7 @@ mod tests {
                 m8_cd4.device().executor(),
             )
             .unwrap();
-        let m8_shared = whole.resized_with(floor_slots, ceiling, pass8, true, 4, true).unwrap();
+        let m8_shared = whole.resized_with(floor_slots, ceiling, pass8, true, 4, true, false, &definition).unwrap();
         let s8_shared = s1.at_pass(&definition, &m8_shared).unwrap();
         let c8_shared = s8_shared.charge(&definition, &m8_shared).unwrap();
         let demand_8_shared = s8_shared
@@ -6751,6 +6857,8 @@ mod tests {
                 mandatory_16.policy().limits(),
                 mandatory_16.load().chains_front(),
                 mirrors,
+                mandatory_16.device().graph_cost(),
+                mandatory_16.load().expert_bank(),
             )
             .unwrap();
         let demands_16 = charge_16
@@ -6965,6 +7073,97 @@ mod tests {
         assert!(
             backed_off_host <= layer2_host_budget,
             "backed-off host demand {backed_off_host} must fit budget {layer2_host_budget}"
+        );
+    }
+
+    #[test]
+    fn streamed_bank_elides_draft_shortlist_when_displaced_residency_outweighs_readout_speedup() {
+        use crate::planning::fixtures::{LIMITS, RoutedShape, routed_fixture_definition, with_mtp_head};
+
+        // Build a routed MoE fixture on unified-memory Apple Silicon (M4 Pro,
+        // no separate host RAM tier so evicted bank slots miss to SSD) with a
+        // large vocabulary (`65_536`) and an MTP head sharing `Target::Output`
+        // so `plan_head_shortlist` plans a `DraftOutput` shortlist weight.
+        let (_, _, device) = recorded(
+            seismic::fixtures::recorded::m4_pro(),
+            BackendName::Metal,
+            0,
+            seismic::GraphCost::None,
+        );
+        let mut definition = with_mtp_head(routed_fixture_definition(RoutedShape {
+            layers: 32,
+            experts: 128,
+            selected: 32,
+            hidden: 1024,
+            intermediate: 128,
+        }));
+        let vocab = 65_536u64;
+        let hidden = definition.decoder.hidden;
+        definition.decoder.vocabulary = vocab;
+        definition.decoder.entry.embedding.shape = vec![vocab, hidden];
+        definition.decoder.exit.output.shape = vec![vocab, hidden];
+        let manifest = crate::planning::fixtures::fixture_manifest(&definition);
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: true, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Mtp {
+                greedy_proposals: 3,
+                sampled_proposals: 3,
+                widths: crate::DraftWidths::Adaptive,
+            },
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap();
+        assert!(
+            draft.load().has_draft_shortlist(),
+            "fixture must plan a DraftOutput shortlist by default"
+        );
+        let prices = synthetic();
+        let capacity = super::MemoryBudget::of_stable(draft.device()).unwrap().capacity();
+        let bound = HeldBound::of(None, capacity);
+        let ceiling = draft.bank_ceiling(&definition, bound, Some(&prices)).unwrap().unwrap();
+        let whole_bytes = ceiling.whole.allocation_bytes(&definition).unwrap();
+
+        // 1. Whole-resident bank (ample budget): `DraftOutput` displaces zero
+        //    bank slots, so it must stay enabled.
+        let ample_budget = super::MemoryBudget::fixed(whole_bytes + (4 << 30), None);
+        let (whole_planned, ()) = draft
+            .with_held_experts(&definition, bound, &prices, &ample_budget, |_, _| Ok::<_, PlanError>(Ok(())))
+            .unwrap()
+            .unwrap();
+        assert!(
+            whole_planned.draft().load().has_draft_shortlist(),
+            "whole-resident bank must retain DraftOutput shortlist"
+        );
+
+        // 2. Streamed bank (tight budget): displaced bank residency costs more
+        //    miss time per decode step than `DraftOutput` saves on DRAM readout,
+        //    so `settle_bank` must elide `DraftOutput` to return its bytes to
+        //    the streamed expert bank.
+        let floor_slots = ceiling.whole.bank().floor();
+        let floor_bytes = ceiling
+            .whole
+            .resized(floor_slots, ceiling.ceiling, PassLaunches::FLOOR)
+            .unwrap()
+            .allocation_bytes(&definition)
+            .unwrap();
+        let tight_budget = super::MemoryBudget::fixed(floor_bytes + (whole_bytes - floor_bytes) / 2, None);
+        let (streamed_planned, ()) = draft
+            .with_held_experts(&definition, bound, &prices, &tight_budget, |_, _| Ok::<_, PlanError>(Ok(())))
+            .unwrap()
+            .unwrap();
+        let streamed_bank = streamed_planned.draft().load().expert_bank().unwrap();
+        assert!(
+            streamed_bank.slots < streamed_bank.max_slots(),
+            "tight budget must settle a streamed bank"
+        );
+        assert!(
+            !streamed_planned.draft().load().has_draft_shortlist(),
+            "streamed bank must elide DraftOutput when displaced residency outweighs readout speedup"
         );
     }
 }

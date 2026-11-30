@@ -191,6 +191,15 @@ struct Durations {
     /// last confirmed slow on re-probe, preventing redundant re-probes until a
     /// newer reference shift occurs (replaces exponential `stale_probes`).
     confirmed_against_round: u64,
+    /// `StreamedVerifyPrior` duration at the regime where `samples` were last
+    /// directly measured (`0.0` when unanchored / measured in the current
+    /// regime). Kept immutable across zero-observation regime transitions so
+    /// `A -> B -> A` round-trips project from the last measured regime with
+    /// zero drift (`projection_scale == 1.0`).
+    origin_prior_seconds: f64,
+    /// Active projection factor `current_prior / origin_prior_seconds` applied
+    /// on read (`1.0` when unprojected).
+    projection_scale: f64,
 }
 
 impl Default for Durations {
@@ -201,6 +210,8 @@ impl Default for Durations {
             drift: DriftDetector::default(),
             settled_round: 0,
             confirmed_against_round: 0,
+            origin_prior_seconds: 0.0,
+            projection_scale: 1.0,
         }
     }
 }
@@ -242,6 +253,23 @@ impl Durations {
         self.record_inner(round, seconds, covering, false);
     }
 
+    fn projected_seconds(&self, sample: &Measured) -> f64 {
+        sample.seconds * self.projection_scale
+    }
+
+    /// Project this bucket from its last directly measured regime (`origin_prior_seconds`)
+    /// to `next_prior` without mutating raw `samples`, so `A -> B -> A` round-trips
+    /// without new observations restore `projection_scale == 1.0` with zero drift.
+    fn project_to(&mut self, prev_prior: f64, next_prior: f64) {
+        if prev_prior <= 0.0 || next_prior <= 0.0 {
+            return;
+        }
+        if self.origin_prior_seconds <= 0.0 {
+            self.origin_prior_seconds = prev_prior;
+        }
+        self.projection_scale = next_prior / self.origin_prior_seconds;
+    }
+
     fn record_inner(
         &mut self,
         round: u64,
@@ -249,6 +277,16 @@ impl Durations {
         covering: bool,
         corroborated_warmup: bool,
     ) {
+        if self.projection_scale != 1.0 {
+            let scale = self.projection_scale;
+            for sample in &mut self.samples[..usize::from(self.len)] {
+                sample.seconds *= scale;
+            }
+            self.drift.mean *= scale;
+            self.drift.m2 *= scale * scale;
+            self.projection_scale = 1.0;
+            self.origin_prior_seconds = 0.0;
+        }
         let was_proven = self.proven();
         let prev_cost = (self.len > 0).then(|| self.cost());
         let drifted = self.drift.observe(seconds, corroborated_warmup);
@@ -286,7 +324,7 @@ impl Durations {
         let n = usize::from(self.len);
         let mut sorted = [0.0f64; COST_SAMPLES];
         for (dst, src) in sorted[..n].iter_mut().zip(self.as_slice()) {
-            *dst = src.seconds;
+            *dst = self.projected_seconds(src);
         }
         sorted[..n].sort_by(f64::total_cmp);
         sorted[(n - 1) / 2]
@@ -1101,28 +1139,102 @@ impl<'a> RoundCosts<'a> {
         Some(last + (k - last_idx) as f64 * slope)
     }
 
+    /// Miss-normalized verify duration estimate for `rows` on streamed MoE
+    /// across all fresh pure verify samples on the same side of
+    /// `prior.vram_knee_rows` as `rows`.
+    ///
+    /// - When 2+ distinct widths have fresh samples on this knee side, fits a
+    ///   robust Theil-Sen affine model (`intercept + slope * (rows - 1)`) using
+    ///   the pairwise median exposed-miss service slope across `(r_i, t_i)` and
+    ///   `(r_j, t_j)` (`r_j > r_i`). This directly tracks the live marginal SSD
+    ///   cost per extra verify row (so flat or optimistic priors never
+    ///   over-select rejected tail positions) while remaining immune to
+    ///   single-round SSD miss bursts (`29.3%` breakdown point).
+    /// - When only 1 width has fresh samples (or the empirical slope is
+    ///   non-positive from noise), anchors `prior` by the pooled median scale
+    ///   `alpha = median(t_i / prior(r_i))`.
+    fn pooled_streamed_estimate(&self, prior: &StreamedVerifyPrior, rows: usize) -> Option<f64> {
+        let own = self.own_target()?;
+        let above_knee = prior.vram_knee_rows.is_some_and(|knee| rows > knee);
+        let mut points: Vec<(usize, f64)> = Vec::new();
+        let mut ratios: Vec<f64> = Vec::new();
+        let mut distinct_widths = 0usize;
+        let plain_rows = self.sequences.max(1);
+        for (r, d) in own.pure_verify_iter() {
+            if !d.is_fresh(self.round) {
+                continue;
+            }
+            if r > plain_rows && own.is_warmed_up(prior, self.sequences, r, d) {
+                continue;
+            }
+            if prior.vram_knee_rows.is_some_and(|knee| (r > knee) != above_knee) {
+                continue;
+            }
+            let prior_r = Self::prior_verify_seconds(prior, self.sequences, r).filter(|&p| p > 0.0);
+            let before = points.len();
+            for sample in d.as_slice() {
+                let s = d.projected_seconds(sample);
+                if s > 0.0 {
+                    points.push((r, s));
+                    if let Some(p) = prior_r {
+                        ratios.push(s / p);
+                    }
+                }
+            }
+            if points.len() > before {
+                distinct_widths += 1;
+            }
+        }
+        if distinct_widths >= 2 {
+            let mut slopes: Vec<f64> = Vec::new();
+            for i in 0..points.len() {
+                for j in (i + 1)..points.len() {
+                    let (r1, t1) = points[i];
+                    let (r2, t2) = points[j];
+                    if r1 != r2 {
+                        let (lo_r, lo_t, hi_r, hi_t) = if r1 < r2 { (r1, t1, r2, t2) } else { (r2, t2, r1, t1) };
+                        slopes.push((hi_t - lo_t) / (hi_r - lo_r) as f64);
+                    }
+                }
+            }
+            if !slopes.is_empty() {
+                slopes.sort_by(f64::total_cmp);
+                let slope = slopes[(slopes.len() - 1) / 2];
+                if slope > 0.0 {
+                    let mut intercepts: Vec<f64> = points
+                        .iter()
+                        .map(|&(r, t)| t - slope * r.saturating_sub(1) as f64)
+                        .collect();
+                    intercepts.sort_by(f64::total_cmp);
+                    let intercept = intercepts[(intercepts.len() - 1) / 2].max(0.0);
+                    let est = intercept + slope * rows.saturating_sub(1) as f64;
+                    if est > 0.0 {
+                        return Some(est);
+                    }
+                }
+            }
+        }
+        if ratios.is_empty() {
+            return None;
+        }
+        let prior_rows = Self::prior_verify_seconds(prior, self.sequences, rows).filter(|&p| p > 0.0)?;
+        ratios.sort_by(f64::total_cmp);
+        let alpha = ratios[(ratios.len() - 1) / 2];
+        let est = alpha * prior_rows;
+        (est > 0.0).then_some(est)
+    }
+
     /// Derived prior duration for plain decode (`rows == self.sequences`) from
-    /// the current regime's `StreamedVerifyPrior` (anchored to the nearest
-    /// proven, fresh measured verify width if any) or non-banked `LaunchPrices`,
-    /// without falling back to stale `lesser_target()` measurements.
+    /// the current regime's `StreamedVerifyPrior` (anchored via the pooled
+    /// miss-normalized regime estimate if any fresh samples exist) or non-banked
+    /// `LaunchPrices`, without falling back to stale `lesser_target()` measurements.
     fn derived_plain_prior(&self) -> Option<f64> {
         let rows = self.sequences.max(1);
         if let Some(prior) = self.verify_prior {
+            if let Some(est) = self.pooled_streamed_estimate(prior, rows) {
+                return Some(est);
+            }
             if let Some(prior_rows) = Self::prior_verify_seconds(prior, self.sequences, rows) {
-                if let Some((ref_rows, ref_dur)) = self.own_target().and_then(|own| {
-                    own.pure_verify_iter()
-                        .filter(|(_, d)| d.proven() && d.is_fresh(self.round))
-                        .min_by_key(|&(r, _)| r.abs_diff(rows))
-                }) {
-                    if let Some(prior_ref) =
-                        Self::prior_verify_seconds(prior, self.sequences, ref_rows).filter(|&p| p > 0.0)
-                    {
-                        let anchored = ref_dur.cost() * (prior_rows / prior_ref);
-                        if anchored > 0.0 {
-                            return Some(anchored);
-                        }
-                    }
-                }
                 if prior_rows > 0.0 {
                     return Some(prior_rows);
                 }
@@ -1176,44 +1288,55 @@ impl<'a> RoundCosts<'a> {
                 true
             })
         });
-        if !has_live {
-            if let Some(prior) = self.verify_prior {
-                if let Some(prior_rows) = Self::prior_verify_seconds(prior, self.sequences, rows) {
-                    // Anchor the streamed verify prior to the nearest proven,
-                    // fresh measured verify width in the current regime via
-                    // ratio scaling (`measured(ref) * prior(rows) / prior(ref)`),
-                    // preventing scale mismatches between live measured widths
-                    // and unmeasured wider widths from locking out exploration.
-                    if let Some((ref_rows, ref_dur)) = self.own_target().and_then(|own| {
-                        own.pure_verify_iter()
-                            .filter(|&(r, d)| r != rows && d.proven() && d.is_fresh(self.round))
-                            .min_by_key(|&(r, _)| r.abs_diff(rows))
-                    }) {
-                        if let Some(prior_ref) =
-                            Self::prior_verify_seconds(prior, self.sequences, ref_rows).filter(|&p| p > 0.0)
-                        {
-                            let anchored = ref_dur.cost() * (prior_rows / prior_ref);
-                            // When anchoring a wider width from plain `M = 1`
-                            // decode (`ref_rows == self.sequences`), if a fresh
-                            // re-probe already measured strictly faster than
-                            // the anchored prior, trust it immediately so one
-                            // successful trial exits `M = 1` without waiting
-                            // for 3 separate trials.
-                            if is_non_plain && ref_rows == self.sequences.max(1) {
-                                if let Some(live) = self
-                                    .own_target()
-                                    .and_then(|own| own.pure_verify(rows))
-                                    .filter(|d| d.measured() && d.is_fresh(self.round) && d.cost() < anchored)
-                                {
-                                    return live.cost();
-                                }
+        if let Some(prior) = self.verify_prior {
+            if let Some(prior_rows) = Self::prior_verify_seconds(prior, self.sequences, rows) {
+                let pooled = self.pooled_streamed_estimate(prior, rows);
+                if has_live {
+                    if let Some(pooled_est) = pooled {
+                        if let Some(d) = self.own_target().and_then(|own| own.pure_verify(rows)) {
+                            let samples = d.as_slice();
+                            let min_s = samples
+                                .iter()
+                                .map(|s| d.projected_seconds(s))
+                                .fold(f64::INFINITY, f64::min);
+                            let max_s = samples
+                                .iter()
+                                .map(|s| d.projected_seconds(s))
+                                .fold(0.0f64, f64::max);
+                            // Override the pooled miss-normalized physics curve only when
+                            // EVERY sample at `rows` consistently deviates from it (a true
+                            // non-miss compute/hardware cliff), never on single-round SSD
+                            // miss bursts whose min/max bracket the pooled curve.
+                            let consistent_slow_cliff = min_s > pooled_est * 1.25;
+                            let consistent_fast_regime = max_s < pooled_est * 0.80;
+                            if !consistent_slow_cliff && !consistent_fast_regime {
+                                return pooled_est;
                             }
-                            return anchored;
                         }
+                    }
+                } else {
+                    if let Some(anchored) = pooled {
+                        // When anchoring a wider width from plain `M = 1`
+                        // decode, if a fresh re-probe already measured strictly
+                        // faster than the anchored prior, trust it immediately so
+                        // one successful trial exits `M = 1` without waiting for
+                        // 3 separate trials.
+                        if is_non_plain {
+                            if let Some(live) = self
+                                .own_target()
+                                .and_then(|own| own.pure_verify(rows))
+                                .filter(|d| d.measured() && d.is_fresh(self.round) && d.cost() < anchored)
+                            {
+                                return live.cost();
+                            }
+                        }
+                        return anchored;
                     }
                     return prior_rows;
                 }
             }
+        }
+        if !has_live {
             // Only use GPU-only `LaunchPrices` resident priors on cold start (before any
             // verify launch is measured) and only for non-banked resident targets; banked
             // MoE targets include streaming miss service that `.resident` omits, and
@@ -1581,14 +1704,26 @@ impl DraftLoad {
     }
 
     /// Observe the streamed target verify prior for the current round.
-    /// Target verify/enter/leave durations are keyed directly by [`TargetRegimeId`],
-    /// so any target-bank regime change makes prior-regime target measurements
-    /// inapplicable by construction and prunes them. Resident drafter
-    /// `draft_costs` (`DraftRegimeId(None)`) are preserved across target-only
-    /// bank resizes; `draft_costs` are invalidated on regime transitions only
-    /// when the drafter itself is banked/streamed (`LaunchPrices::is_draft_banked`).
+    /// Target verify/enter/leave durations are keyed directly by [`TargetRegimeId`].
+    ///
+    /// - On a **continuous partial-residency transition** (both regimes have
+    ///   positive priors and expected miss time moved smoothly — either
+    ///   monotonic bank growth `V_new > V_old` or smooth KV-driven bank shrink
+    ///   `V_new < V_old`), carry forward widths that remained on the same side
+    ///   of `vram_knee_rows` into `next_target_regime`, projecting from their
+    ///   last directly measured regime (`next_prior(r) / origin_prior(r)`)
+    ///   without mutating raw samples (preserving `enter`/`leave`, sample
+    ///   age/count, and `A -> B -> A` zero-drift round-trips, and never wiping
+    ///   resident `draft_costs`). Widths that crossed `vram_knee_rows` are
+    ///   pruned per width.
+    /// - On a **discontinuous regime change** (tier/whole boundary, missing
+    ///   prior, or explicit epoch reset with unchanged prior), prune
+    ///   prior-regime `target_costs` (and `draft_costs` only when the
+    ///   drafter itself is banked/streamed via [`LaunchPrices::is_draft_banked`]).
     pub fn observe_streamed(&self, prior: Option<StreamedVerifyPrior>) {
         let mut state = self.lock();
+        let prev_target_regime = state.target_regime_id();
+        let prev_draft_regime = state.draft_regime_id();
         let next_target_regime = TargetRegimeId(prior.as_ref().map(|p| p.regime_epoch));
         let next_draft_regime = DraftRegimeId(
             state
@@ -1596,16 +1731,70 @@ impl DraftLoad {
                 .then_some(next_target_regime.0)
                 .flatten(),
         );
-        if state.target_regime_id() != next_target_regime {
-            state
-                .target_costs
-                .retain(|&(regime, ..), _| regime == next_target_regime);
-            state.plain_seconds = 0.0;
+        let continuous_transition = match (state.verify_prior.as_ref(), prior.as_ref()) {
+            (Some(prev), Some(next)) if prev_target_regime != next_target_regime => {
+                let prev_plain = prev.verify_seconds.first().copied().unwrap_or(0.0);
+                let next_plain = next.verify_seconds.first().copied().unwrap_or(0.0);
+                prev.structural_epoch == next.structural_epoch
+                    && prev_plain > 0.0
+                    && next_plain > 0.0
+                    && (next_plain - prev_plain).abs() > 1e-12
+            }
+            _ => false,
+        };
+        if prev_target_regime != next_target_regime {
+            if continuous_transition {
+                let old_entries = std::mem::take(&mut state.target_costs);
+                let mut carried = BTreeMap::new();
+                let prev_prior = state.verify_prior.as_ref().expect("continuous_transition requires prev prior");
+                let next_prior = prior.as_ref().expect("continuous_transition requires next prior");
+                for ((regime, ctx, seq), mut costs) in old_entries {
+                    if regime != prev_target_regime {
+                        continue;
+                    }
+                    // Check knee side per width: retain & project widths that stayed
+                    // on the same side of `vram_knee_rows`, pruning only widths that
+                    // crossed a VRAM working-set knee cliff.
+                    costs.outcomes.retain(|timing_key, durations| {
+                        let rows = timing_key.compulsory_rows.max(1);
+                        let prev_above = prev_prior.vram_knee_rows.is_some_and(|k| rows > k);
+                        let next_above = next_prior.vram_knee_rows.is_some_and(|k| rows > k);
+                        if prev_above != next_above {
+                            return false;
+                        }
+                        if let (Some(p), Some(n)) = (
+                            RoundCosts::prior_verify_seconds(prev_prior, seq, rows),
+                            RoundCosts::prior_verify_seconds(next_prior, seq, rows),
+                        ) {
+                            durations.project_to(p, n);
+                        }
+                        true
+                    });
+                    if !costs.outcomes.is_empty() {
+                        carried.insert((next_target_regime, ctx, seq), costs);
+                    }
+                }
+                state.target_costs = carried;
+            } else {
+                state
+                    .target_costs
+                    .retain(|&(regime, ..), _| regime == next_target_regime);
+                state.plain_seconds = 0.0;
+            }
         }
-        if state.draft_regime_id() != next_draft_regime {
-            state
-                .draft_costs
-                .retain(|&(regime, ..), _| regime == next_draft_regime);
+        if prev_draft_regime != next_draft_regime {
+            if continuous_transition && !state.target_costs.is_empty() {
+                let old_drafts = std::mem::take(&mut state.draft_costs);
+                for ((regime, ctx, seq), drafts) in old_drafts {
+                    if regime == prev_draft_regime {
+                        state.draft_costs.insert((next_draft_regime, ctx, seq), drafts);
+                    }
+                }
+            } else {
+                state
+                    .draft_costs
+                    .retain(|&(regime, ..), _| regime == next_draft_regime);
+            }
         }
         state.verify_prior = prior;
     }
@@ -3601,6 +3790,190 @@ mod pld_tests {
                 ctrl.timed(TimedLaunch::Target, dur(155), 1, 1);
                 ctrl.committed(&[TokenId(999)]);
             }
+        }
+    }
+
+    #[test]
+    fn miss_normalized_verify_pricing_tracks_measured_miss_slope_and_avoids_rejected_tail() {
+        // Reproduces M5 Pro `65a52b` b1 (round 65): `comp=1` `[133.8, 111.5] ms`,
+        // `comp=2` `[136.5, 109.9, 146.0] ms`, `comp=6` `[297.0, 291.5, 271.6] ms`,
+        // `comp=7` `[758.9, 394.3, 406.5] ms` (noisy spike!), `comp=8` `[464.7] ms`.
+        // Even with an overly flat `StreamedVerifyPrior` (`verify_seconds` rising
+        // only ~15 ms/row at the tail), Theil-Sen median slope (~47 ms/row)
+        // captures the true live exposed-miss service cost per row and stops
+        // verifying low-acceptance tail positions (`right[5..7] < 0.35`) instead
+        // of burning +8.5 GB of SSD reads on rejected proposals.
+        let load = Arc::new(DraftLoad::default());
+        let tokens: Vec<TokenId> = (1..=7).map(TokenId).collect();
+        {
+            let mut state = load.lock();
+            state.verify_prior = Some(StreamedVerifyPrior {
+                // Intentionally flat tail prior (would trick flat-ratio pooling into v=7).
+                verify_seconds: vec![0.100, 0.140, 0.180, 0.215, 0.245, 0.270, 0.285, 0.295],
+                ..Default::default()
+            });
+            let draft_key = (DraftRegimeId(None), 4096, 1);
+            let target_key = (TargetRegimeId(Some(0)), 4096, 1);
+            let drafts = state.draft_costs.entry(draft_key).or_default();
+            for g in 1..=7 {
+                let s = 0.0027 * g as f64;
+                drafts.insert(g, Durations::settled(&[(1, s), (2, s), (3, s)]));
+            }
+            let target = state.target_costs.entry(target_key).or_default();
+            target.outcomes.insert(
+                TargetTimingKey::pure(1),
+                Durations::settled(&[(10, 0.1338), (11, 0.1115)]),
+            );
+            target.outcomes.insert(
+                TargetTimingKey::pure(2),
+                Durations::settled(&[(10, 0.1365), (11, 0.1099), (12, 0.1460)]),
+            );
+            target.outcomes.insert(
+                TargetTimingKey::pure(6),
+                Durations::settled(&[(10, 0.2970), (11, 0.2915), (12, 0.2716)]),
+            );
+            target.outcomes.insert(
+                TargetTimingKey::pure(7),
+                Durations::settled(&[(10, 0.7589), (11, 0.3943), (12, 0.4065)]),
+            );
+            target.outcomes.insert(
+                TargetTimingKey::pure(8),
+                Durations::settled(&[(12, 0.4647)]),
+            );
+            state.rounds = 12;
+        }
+        let mut ctrl = DraftController::new(7, load.clone());
+        // Seed decaying tail acceptance matching `65a52b` b1: 3 accepted, 4th rejected.
+        for _ in 0..4 {
+            ctrl.drafted(7, &tokens, None);
+            ctrl.committed(&[TokenId(1), TokenId(2), TokenId(3), TokenId(999)]);
+        }
+        ctrl.accepted_run = 0;
+        let g = ctrl.generate(7, 4000, true);
+        ctrl.drafted(g, &tokens[..g], None);
+        let v = ctrl.verify(g);
+        assert!(
+            (2..=4).contains(&v),
+            "measured ~47 ms/row miss slope must verify high-acceptance prefix (2..=4) and never over-propose rejected tail v=6..7 (got g={g}, v={v})"
+        );
+    }
+
+    #[test]
+    fn miss_normalized_verify_pricing_prevents_plain_decode_trap_and_respects_consistent_cliff() {
+        let tokens: Vec<TokenId> = (1..=7).map(TokenId).collect();
+        // Part 1 — Reproduces M4 Pro `126a3c` b0: noisy SSD variance across
+        // `comp=1` `[121.7, 172.3, 218.8]`, `comp=4` `[574.1, 319.0, 626.5]`,
+        // `comp=8` `[1330.0, 1137.4, 902.3]` must NOT trap decode at `ver=0/1`
+        // when `StreamedVerifyPrior` shows wide drafting beats plain decode.
+        {
+            let load = Arc::new(DraftLoad::default());
+            {
+                let mut state = load.lock();
+                state.verify_prior = Some(StreamedVerifyPrior {
+                    verify_seconds: vec![
+                        0.180, // k=0 (1 row)
+                        0.320, // k=1 (2 rows)
+                        0.430, // k=2 (3 rows)
+                        0.520, // k=3 (4 rows)
+                        0.600, // k=4 (5 rows)
+                        0.670, // k=5 (6 rows)
+                        0.735, // k=6 (7 rows)
+                        0.795, // k=7 (8 rows)
+                    ],
+                    ..Default::default()
+                });
+                let draft_key = (DraftRegimeId(None), 4096, 1);
+                let target_key = (TargetRegimeId(Some(0)), 4096, 1);
+                let drafts = state.draft_costs.entry(draft_key).or_default();
+                for g in 1..=7 {
+                    let s = 0.0021 * g as f64;
+                    drafts.insert(g, Durations::settled(&[(1, s), (2, s), (3, s)]));
+                }
+                let target = state.target_costs.entry(target_key).or_default();
+                target.outcomes.insert(
+                    TargetTimingKey::pure(1),
+                    Durations::settled(&[(10, 0.1217), (11, 0.1723), (12, 0.2188)]),
+                );
+                target.outcomes.insert(
+                    TargetTimingKey::pure(4),
+                    Durations::settled(&[(10, 0.5741), (11, 0.3190), (12, 0.6265)]),
+                );
+                target.outcomes.insert(
+                    TargetTimingKey::pure(8),
+                    Durations::settled(&[(10, 1.3300), (11, 1.1374), (12, 0.9023)]),
+                );
+                state.rounds = 12;
+            }
+            let mut ctrl = DraftController::new(7, load.clone());
+            for _ in 0..4 {
+                ctrl.drafted(7, &tokens, None);
+                ctrl.committed(&[
+                    TokenId(1),
+                    TokenId(2),
+                    TokenId(3),
+                    TokenId(4),
+                    TokenId(5),
+                    TokenId(6),
+                    TokenId(999),
+                ]);
+            }
+            let g = ctrl.generate(7, 4000, true);
+            assert!(
+                g >= 3,
+                "noisy SSD bursts on slow drive must not trap decode at ver=0/1 (got g={g})"
+            );
+        }
+
+        // Part 2 — A *consistent* non-miss hardware cliff where EVERY sample at
+        // `comp=8` is > 1.25x above the pooled curve (e.g. `[2.50, 2.60, 2.55] s`
+        // vs pooled `~0.80 s`) MUST still override the pooled curve and avoid `comp=8`.
+        {
+            let load = Arc::new(DraftLoad::default());
+            {
+                let mut state = load.lock();
+                state.verify_prior = Some(StreamedVerifyPrior {
+                    verify_seconds: vec![
+                        0.180, 0.320, 0.430, 0.520, 0.600, 0.670, 0.735, 0.795,
+                    ],
+                    ..Default::default()
+                });
+                let draft_key = (DraftRegimeId(None), 4096, 1);
+                let target_key = (TargetRegimeId(Some(0)), 4096, 1);
+                let drafts = state.draft_costs.entry(draft_key).or_default();
+                for g in 1..=7 {
+                    let s = 0.0021 * g as f64;
+                    drafts.insert(g, Durations::settled(&[(1, s), (2, s), (3, s)]));
+                }
+                let target = state.target_costs.entry(target_key).or_default();
+                target.outcomes.insert(
+                    TargetTimingKey::pure(4),
+                    Durations::settled(&[(10, 0.520), (11, 0.525), (12, 0.515)]),
+                );
+                target.outcomes.insert(
+                    TargetTimingKey::pure(8),
+                    Durations::settled(&[(10, 2.500), (11, 2.600), (12, 2.550)]),
+                );
+                state.rounds = 12;
+            }
+            let mut ctrl = DraftController::new(7, load.clone());
+            for _ in 0..4 {
+                ctrl.drafted(7, &tokens, None);
+                ctrl.committed(&[
+                    TokenId(1),
+                    TokenId(2),
+                    TokenId(3),
+                    TokenId(4),
+                    TokenId(5),
+                    TokenId(6),
+                    TokenId(999),
+                ]);
+            }
+            ctrl.accepted_run = 0;
+            let g = ctrl.generate(7, 4000, true);
+            assert!(
+                g < 7,
+                "consistent hardware cliff at comp=8 (every sample >1.25x pooled) must avoid g=7 (got g={g})"
+            );
         }
     }
 }

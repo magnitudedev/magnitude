@@ -672,6 +672,10 @@ impl ElasticBank for ServedBank {
         self.bank.watcher.shared().regime_epoch()
     }
 
+    fn structural_regime_epoch(&self) -> u64 {
+        self.bank.watcher.shared().structural_regime_epoch()
+    }
+
     fn streamed_layers(&self, lines: Arc<[magnitude_cost_model::ExpertLines]>) -> magnitude_cost_model::StreamedLayers {
         self.bank.plan.streamed_layers(lines)
     }

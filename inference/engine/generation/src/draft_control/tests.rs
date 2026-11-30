@@ -1711,11 +1711,13 @@ fn observe_streamed_invalidates_target_costs_on_regime_epoch_change_preserving_d
         assert!(state.target_costs.contains_key(&(TargetRegimeId(Some(1)), ctx_b, 1)));
     }
 
-    // Target-only regime_epoch change invalidates prior-regime target_costs
-    // while preserving valid resident-drafter draft_costs.
+    // Target-only discontinuous knee/tier change (`vram_knee_rows: None -> Some(0)`)
+    // invalidates prior-regime target_costs while preserving valid resident
+    // drafter draft_costs.
     load.observe_streamed(Some(StreamedVerifyPrior {
         regime_epoch: 2,
-        verify_seconds: vec![0.040, 0.075],
+        verify_seconds: vec![0.080, 0.150],
+        vram_knee_rows: Some(0),
         ..Default::default()
     }));
     {
@@ -1726,14 +1728,14 @@ fn observe_streamed_invalidates_target_costs_on_regime_epoch_change_preserving_d
         );
         assert!(
             state.target_costs.is_empty(),
-            "prior-regime target costs must not survive regime_epoch change"
+            "prior-regime target costs must not survive shrink/degradation regime_epoch change"
         );
     }
     {
         let state = load.lock();
         let costs = RoundCosts::of(&state, ctx_a, 1, None);
         assert!(
-            (costs.verify(2) - 0.075).abs() < 1e-12,
+            (costs.verify(2) - 0.150).abs() < 1e-12,
             "new regime prior takes effect immediately"
         );
         assert!(
@@ -1819,18 +1821,284 @@ fn observe_streamed_invalidates_target_costs_on_regime_epoch_change_preserving_d
     }
     banked_load.observe_streamed(Some(StreamedVerifyPrior {
         regime_epoch: 2,
-        verify_seconds: vec![0.040, 0.075],
+        verify_seconds: vec![0.080, 0.150],
+        vram_knee_rows: Some(0),
         ..Default::default()
     }));
     let state = banked_load.lock();
     assert!(
         state.draft_costs.is_empty(),
-        "banked drafter draft_costs must be invalidated on regime_epoch change"
+        "banked drafter draft_costs must be invalidated on shrink/degradation regime_epoch change"
     );
     assert!(
         state.target_costs.is_empty(),
-        "target_costs must be invalidated on regime_epoch change"
+        "target_costs must be invalidated on shrink/degradation regime_epoch change"
     );
+}
+
+#[test]
+fn monotonic_bank_growth_carries_forward_target_costs_without_cold_plain_probe() {
+    // Reproduces M5 Pro `21b688` b1 r01 (`V: 88 -> 96` bank growth bumping
+    // `regime_epoch` 1 -> 2): carrying forward rescaled `target_costs` (and
+    // preserving `draft_costs`) avoids wiping `outcomes` to `{}` and prevents
+    // the 6 wasted `g=0/v=0/1` cold re-measurement passes.
+    let load = Arc::new(DraftLoad::default());
+    let prior_v88 = StreamedVerifyPrior {
+        regime_epoch: 1,
+        verify_seconds: vec![0.120, 0.165, 0.210, 0.255, 0.300, 0.345, 0.390, 0.435],
+        ..Default::default()
+    };
+    load.observe_streamed(Some(prior_v88));
+    let tokens: Vec<TokenId> = (1..=7).map(TokenId).collect();
+    {
+        let mut state = load.lock();
+        let draft_key = (DraftRegimeId(None), 4096, 1);
+        let target_key = (TargetRegimeId(Some(1)), 4096, 1);
+        let drafts = state.draft_costs.entry(draft_key).or_default();
+        for g in 1..=7 {
+            let s = 0.0025 * g as f64;
+            drafts.insert(g, super::Durations::settled(&[(1, s), (2, s), (3, s)]));
+        }
+        let target = state.target_costs.entry(target_key).or_default();
+        target.insert_pure(1, super::Durations::settled(&[(10, 0.115), (11, 0.125), (12, 0.120)]));
+        target.insert_pure(6, super::Durations::settled(&[(10, 0.330), (11, 0.345), (12, 0.340)]));
+        target.insert_pure(8, super::Durations::settled(&[(10, 0.420), (11, 0.440), (12, 0.430)]));
+        state.rounds = 12;
+    }
+    let mut ctrl = DraftController::new(7, load.clone());
+    for _ in 0..4 {
+        ctrl.drafted(7, &tokens, None);
+        ctrl.committed(&[
+            TokenId(1),
+            TokenId(2),
+            TokenId(3),
+            TokenId(4),
+            TokenId(5),
+            TokenId(6),
+            TokenId(999),
+        ]);
+    }
+    ctrl.accepted_run = 0;
+
+    // Elastic bank grows `V: 88 -> 96` (~10% fewer misses): regime_epoch advances 1 -> 2.
+    let prior_v96 = StreamedVerifyPrior {
+        regime_epoch: 2,
+        verify_seconds: vec![0.108, 0.148, 0.189, 0.229, 0.270, 0.310, 0.351, 0.391],
+        ..Default::default()
+    };
+    load.observe_streamed(Some(prior_v96));
+
+    {
+        let state = load.lock();
+        assert!(
+            state.draft_costs[&(DraftRegimeId(None), 4096, 1)].contains_key(&7),
+            "resident draft_costs must survive monotonic bank growth"
+        );
+        let carried = state
+            .target_costs
+            .get(&(TargetRegimeId(Some(2)), 4096, 1))
+            .expect("target_costs must carry forward to regime_epoch 2 on monotonic growth");
+        let p6 = carried.pure_verify(6).expect("comp=6 carried forward");
+        assert!(
+            p6.cost() < 0.340 && p6.cost() > 0.290,
+            "carried comp=6 must rescale by next/prev prior ratio (~0.90x), got {}",
+            p6.cost()
+        );
+    }
+
+    // Subsequent rounds immediately after growth must stay wide (`v >= 5`)
+    // with ZERO `g=0/v=0` cold re-measurement passes.
+    for step in 0..6 {
+        let g = ctrl.generate(7, 3868 + step * 6, true);
+        assert!(
+            g >= 5,
+            "monotonic bank growth must not drop to g=0/v=0 cold re-measurement (step {step}, got g={g})"
+        );
+        ctrl.timed(TimedLaunch::Draft, settled(Duration::from_millis(15)), 1, g);
+        ctrl.drafted(g, &tokens[..g], None);
+        let v = ctrl.verify(g);
+        assert!(
+            v >= 5,
+            "monotonic bank growth must keep wide verify width (step {step}, got v={v})"
+        );
+        ctrl.timed(TimedLaunch::Target, settled(Duration::from_millis(310)), 1, 1 + v);
+        ctrl.committed(&[
+            TokenId(1),
+            TokenId(2),
+            TokenId(3),
+            TokenId(4),
+            TokenId(5),
+            TokenId(6),
+            TokenId(999),
+        ]);
+    }
+}
+
+#[test]
+fn smooth_kv_driven_bank_shrink_rescales_target_costs_conservatively_without_cold_storm() {
+    // Reproduces long-context KV growth evicting 1-2 bank slots (`V: 96 -> 95`):
+    // `next_prior > prev_prior` on the same VRAM knee must carry forward
+    // `target_costs` scaled conservatively upward (`> 1.0`, zero optimism)
+    // without wiping `outcomes` or triggering `g=0/v=0` cold storms, whereas a
+    // discontinuous `vram_knee_rows` change still hard-resets `target_costs`.
+    let load = Arc::new(DraftLoad::default());
+    let prior_v96 = StreamedVerifyPrior {
+        regime_epoch: 1,
+        verify_seconds: vec![0.108, 0.148, 0.189, 0.229, 0.270, 0.310, 0.351, 0.391],
+        ..Default::default()
+    };
+    load.observe_streamed(Some(prior_v96));
+    let tokens: Vec<TokenId> = (1..=7).map(TokenId).collect();
+    {
+        let mut state = load.lock();
+        let draft_key = (DraftRegimeId(None), 16384, 1);
+        let target_key = (TargetRegimeId(Some(1)), 16384, 1);
+        let drafts = state.draft_costs.entry(draft_key).or_default();
+        for g in 1..=7 {
+            let s = 0.0025 * g as f64;
+            drafts.insert(g, super::Durations::settled(&[(1, s), (2, s), (3, s)]));
+        }
+        let target = state.target_costs.entry(target_key).or_default();
+        target.insert_pure(1, super::Durations::settled(&[(10, 0.105), (11, 0.112), (12, 0.108)]));
+        target.insert_pure(6, super::Durations::settled(&[(10, 0.305), (11, 0.315), (12, 0.310)]));
+        target.insert_pure(8, super::Durations::settled(&[(10, 0.385), (11, 0.395), (12, 0.390)]));
+        state.rounds = 12;
+    }
+    let mut ctrl = DraftController::new(7, load.clone());
+    for _ in 0..4 {
+        ctrl.drafted(7, &tokens, None);
+        ctrl.committed(&[
+            TokenId(1),
+            TokenId(2),
+            TokenId(3),
+            TokenId(4),
+            TokenId(5),
+            TokenId(6),
+            TokenId(999),
+        ]);
+    }
+    ctrl.accepted_run = 0;
+
+    // Zero-observation `A -> B -> A` shrink/grow round-trip MUST restore every
+    // eligible width price identically (zero drift) and preserve sample count & age.
+    let prices_a_before: Vec<f64> = {
+        let state = load.lock();
+        let costs = RoundCosts::of(&state, 16384, 1, None);
+        (1..=8).map(|r| costs.verify(r)).collect()
+    };
+    let prior_v95 = StreamedVerifyPrior {
+        regime_epoch: 2,
+        verify_seconds: vec![0.111, 0.152, 0.195, 0.236, 0.278, 0.320, 0.362, 0.403],
+        ..Default::default()
+    };
+    load.observe_streamed(Some(prior_v95.clone()));
+    load.observe_streamed(Some(StreamedVerifyPrior {
+        regime_epoch: 3,
+        verify_seconds: vec![0.108, 0.148, 0.189, 0.229, 0.270, 0.310, 0.351, 0.391],
+        ..Default::default()
+    }));
+    {
+        let state = load.lock();
+        let costs = RoundCosts::of(&state, 16384, 1, None);
+        for (idx, &before) in prices_a_before.iter().enumerate() {
+            let r = idx + 1;
+            let after = costs.verify(r);
+            assert!(
+                (after - before).abs() < 1e-12,
+                "zero-observation A->B->A round-trip must restore exact price for rows={r}: before={before}, after={after}"
+            );
+        }
+        let carried = state
+            .target_costs
+            .get(&(TargetRegimeId(Some(3)), 16384, 1))
+            .expect("target_costs carried through A->B->A");
+        let p6 = carried.pure_verify(6).expect("comp=6 preserved");
+        assert!(p6.proven() && p6.as_slice().len() == 3);
+        assert_eq!(p6.as_slice()[2].round, 12, "sample age must stay intact");
+    }
+
+    // Smooth KV-driven 1-slot bank shrink (`V: 96 -> 95`, ~3% slower): regime_epoch 3 -> 4.
+    load.observe_streamed(Some(StreamedVerifyPrior {
+        regime_epoch: 4,
+        ..prior_v95
+    }));
+
+    {
+        let state = load.lock();
+        let carried = state
+            .target_costs
+            .get(&(TargetRegimeId(Some(4)), 16384, 1))
+            .expect("smooth KV-driven shrink must carry forward target_costs to regime_epoch 4");
+        let p6 = carried.pure_verify(6).expect("comp=6 carried forward");
+        assert!(
+            p6.cost() > 0.310 && p6.cost() < 0.330,
+            "carried comp=6 must rescale conservatively upward (>1.0x), got {}",
+            p6.cost()
+        );
+    }
+
+    // Immediate decode after smooth shrink stays wide (`v >= 5`, ZERO `g=0/v=0` cold passes).
+    for step in 0..4 {
+        let g = ctrl.generate(7, 16000 + step * 6, true);
+        assert!(g >= 5, "smooth KV shrink must not trigger g=0/v=0 cold storm (step {step}, got g={g})");
+        ctrl.timed(TimedLaunch::Draft, settled(Duration::from_millis(15)), 1, g);
+        ctrl.drafted(g, &tokens[..g], None);
+        let v = ctrl.verify(g);
+        assert!(v >= 5, "smooth KV shrink must keep wide verify width (step {step}, got v={v})");
+        ctrl.timed(TimedLaunch::Target, settled(Duration::from_millis(320)), 1, 1 + v);
+        ctrl.committed(&[
+            TokenId(1),
+            TokenId(2),
+            TokenId(3),
+            TokenId(4),
+            TokenId(5),
+            TokenId(6),
+            TokenId(999),
+        ]);
+    }
+
+    // Per-width VRAM knee crossing (`vram_knee_rows: None -> Some(4)`): below-knee
+    // width `comp=1` stays on the same side and carries forward, while above-knee
+    // widths (`comp=6, comp=8`) crossed the knee and MUST be pruned.
+    load.observe_streamed(Some(StreamedVerifyPrior {
+        regime_epoch: 5,
+        verify_seconds: vec![0.115, 0.160, 0.205, 0.250, 0.380, 0.450, 0.520, 0.590],
+        vram_knee_rows: Some(4),
+        ..Default::default()
+    }));
+    {
+        let state = load.lock();
+        let entry = state
+            .target_costs
+            .get(&(TargetRegimeId(Some(5)), 16384, 1))
+            .expect("below-knee comp=1 must survive vram_knee_rows=Some(4)");
+        assert!(entry.pure_verify(1).is_some(), "below-knee comp=1 must carry forward");
+        assert!(entry.pure_verify(6).is_none(), "above-knee comp=6 must be pruned");
+        assert!(entry.pure_verify(8).is_none(), "above-knee comp=8 must be pruned");
+    }
+
+    // Same `vram_knee_rows` (`Some(4)`) + changed `structural_epoch` (e.g.
+    // link staging / policy / tier service-path switch in `horizon.rs`) MUST
+    // hard-reset `target_costs` even when `verify_seconds[0]` changes smoothly,
+    // while preserving resident `draft_costs`.
+    load.observe_streamed(Some(StreamedVerifyPrior {
+        regime_epoch: 6,
+        structural_epoch: 1,
+        verify_seconds: vec![0.118, 0.164, 0.210, 0.256, 0.390, 0.460, 0.530, 0.600],
+        vram_knee_rows: Some(4),
+        ..Default::default()
+    }));
+    {
+        let state = load.lock();
+        assert!(
+            state.target_costs.is_empty(),
+            "same knee + different structural_epoch (service path change) must hard-reset target_costs"
+        );
+        assert!(
+            !state.draft_costs.is_empty(),
+            "resident draft_costs must survive target structural_epoch reset"
+        );
+    }
 }
 
 /// `LaunchPrices` supplies analytical priors for both unmeasured `D(g)` and

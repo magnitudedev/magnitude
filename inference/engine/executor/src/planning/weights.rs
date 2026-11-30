@@ -3202,6 +3202,56 @@ impl ModelLoadPlan {
         self
     }
 
+    /// Whether this load carries an optional narrow `DraftOutput` coarse-shortlist
+    /// projection in its drafter head weights.
+    pub fn has_draft_shortlist(&self) -> bool {
+        self.head
+            .as_ref()
+            .is_some_and(|head| head.weights.iter().any(|w| w.role.kind == WeightKind::DraftOutput))
+    }
+
+    /// Storage bytes of any optional `DraftOutput` coarse-shortlist weight (`0` if absent).
+    pub fn draft_shortlist_bytes(&self) -> Result<u64, String> {
+        let Some(head) = &self.head else {
+            return Ok(0);
+        };
+        let mut total = 0u64;
+        for w in &head.weights {
+            if w.role.kind == WeightKind::DraftOutput {
+                total = total
+                    .checked_add(self.weight_storage_bytes(w)?)
+                    .ok_or_else(|| "draft shortlist byte count overflows".to_owned())?;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Storage bytes of the target's `Output` projection (`0` if absent).
+    pub fn target_output_bytes(&self) -> Result<u64, String> {
+        let role = WeightRole {
+            scope: WeightScope::Target,
+            kind: WeightKind::Output,
+        };
+        match self.target_weight(role) {
+            Some(weight) => self.weight_storage_bytes(weight),
+            None => Ok(0),
+        }
+    }
+
+    /// Drop any optional `DraftOutput` coarse-shortlist weight so the drafter
+    /// falls back to the target's `Output` projection when the streamed expert
+    /// bank residency it displaces outweighs its readout speedup.
+    pub fn without_draft_shortlist(mut self) -> Self {
+        if let Some(head) = &mut self.head {
+            let before = head.weights.len();
+            head.weights.retain(|w| w.role.kind != WeightKind::DraftOutput);
+            if head.weights.len() != before {
+                self.rebuild_role_index();
+            }
+        }
+        self
+    }
+
     /// Resolve how target-prefill launches of `rows` rows submit under `limits`
     /// using this load's single stored [`PrefillSubmission`] decision, folded
     /// with `direct_prefill_once` so `block.rs`, `certify.rs`, and `prepared.rs`

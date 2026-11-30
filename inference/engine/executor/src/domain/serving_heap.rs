@@ -61,6 +61,10 @@ pub struct FrontRegime {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StreamedVerifyPrior {
     pub regime_epoch: u64,
+    /// Structural service-path regime epoch from `horizon::Times`: changes on
+    /// discontinuous residency/tier/policy/link-staging or partial<->whole
+    /// transitions, stays constant across smooth partial-residency slot changes.
+    pub structural_epoch: u64,
     /// Prior target-launch seconds for `1 + k` rows per sequence:
     /// index 0 = plain decode `regime.time(0)`,
     /// index `k >= 1` = `regime.verify_pass_time(k)`.
@@ -1194,6 +1198,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let front_stall_saved_per_row = front_stall_saved_by_row.first().copied().unwrap_or(0.0);
         Ok(Some(StreamedVerifyPrior {
             regime_epoch: bank.regime_epoch(),
+            structural_epoch: bank.structural_regime_epoch(),
             verify_seconds: regime.verify_prior_in_vram(verifies, vram),
             compute_seconds: regime.resident.clone(),
             io_seconds: (0..=verifies)

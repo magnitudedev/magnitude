@@ -183,6 +183,12 @@ pub trait ElasticBank {
     /// The physical tier/residency regime epoch (`experts::horizon::Times::regime_epoch`):
     /// learned prices keyed to an older regime are inapplicable by construction.
     fn regime_epoch(&self) -> u64;
+    /// Structural service-path regime epoch (advances only on discontinuous
+    /// `ResidencyState` or partial <-> whole transitions, never on smooth
+    /// partial-residency slot growth/shrink).
+    fn structural_regime_epoch(&self) -> u64 {
+        0
+    }
 
     /// The bank's streamed layers, each priced by its `lines`, which its
     /// decode is priced on.

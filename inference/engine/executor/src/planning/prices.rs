@@ -61,6 +61,16 @@ impl PlanPrices {
         prefill_stage_rates_of(&self.costs, &self.figures)
     }
 
+    /// Measured device-memory weight-read bandwidth in bytes/second (`None`
+    /// when unmeasured or non-positive), used to price optional readout weights
+    /// (such as `DraftOutput` shortlist) against displaced expert-bank residency.
+    pub(crate) fn device_weight_bytes_per_s(&self) -> Option<f64> {
+        let bps = self
+            .costs
+            .weight_rate(seismic::measure::pricing::Storage::Device, seismic::Element::bf16());
+        (bps.is_finite() && bps > 0.0).then_some(bps)
+    }
+
     /// The prices of the holdings of `banked`'s bank, `definition` planned
     /// as `banked`, under its workload prior, its decode steps the step `C`
     /// in each form and its rates on the resident form's: the misses a step

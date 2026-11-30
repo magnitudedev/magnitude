@@ -803,6 +803,11 @@ pub(crate) struct Times {
     /// material tier growth (2-sigma Zipf miss-rate drop from the last regime
     /// anchor), or [`ResidencyState`] / partial <-> whole change.
     regime: RegimeEpoch,
+    /// Structural service-path epoch: advances ONLY on discontinuous physical
+    /// regime transitions ([`ResidencyState`] changes such as link staging,
+    /// tier/policy switches, or partial <-> whole transitions), never on
+    /// continuous partial-residency slot growth/shrink.
+    structural_regime: u64,
     /// Latest physical residency/tier state.
     residency: ResidencyState,
 }
@@ -831,6 +836,7 @@ impl Time {
             geometry,
             bank,
             regime: RegimeEpoch::ZERO,
+            structural_regime: 0,
             residency: ResidencyState::default(),
         })))
     }
@@ -925,18 +931,23 @@ impl Times {
             if shrunk || material_growth || crossed_whole {
                 *anchor = records;
                 *regime = regime.next();
+                if crossed_whole {
+                    self.structural_regime = self.structural_regime.wrapping_add(1);
+                }
             }
         }
     }
 
     /// Update the physical residency/tier state. If any field changed,
-    /// advances [`Self::regime_epoch`] and returns `true`.
+    /// advances [`Self::regime_epoch`] and [`Self::structural_regime_epoch`]
+    /// and returns `true`.
     pub(crate) fn update_residency(&mut self, update: impl FnOnce(&mut ResidencyState)) -> bool {
         let mut next = self.residency;
         update(&mut next);
         if next != self.residency {
             self.residency = next;
             self.regime = self.regime.next();
+            self.structural_regime = self.structural_regime.wrapping_add(1);
             for (_, held, anchor, _) in self.tiers.iter_mut().flatten() {
                 *anchor = *held;
             }
@@ -949,6 +960,12 @@ impl Times {
     /// The current physical tier/residency regime epoch.
     pub(crate) fn regime_epoch(&self) -> RegimeEpoch {
         self.regime
+    }
+
+    /// The current structural service-path regime epoch (only advances on
+    /// discontinuous [`ResidencyState`] or partial <-> whole transitions).
+    pub(crate) fn structural_regime_epoch(&self) -> u64 {
+        self.structural_regime
     }
 
     /// τ of `group`'s `tier` for `reader` ([`Turnover::horizon`]).

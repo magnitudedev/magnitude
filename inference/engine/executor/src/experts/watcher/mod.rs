@@ -118,7 +118,7 @@ pub(crate) use parks::{ParkKind, ParkSite, Parks};
 pub(crate) use passes::{DEPTHS, Measured, MIN_VERIFY_SAMPLES, PLAIN_REPROBE_INTERVAL, VERIFY_REPROBE_INTERVAL};
 pub(in crate::experts) use link::Copier;
 pub(crate) use resize::{Candidates, Evicted, Evicting, Join, ShrinkOutcome};
-pub(crate) use steps::{AheadOf, DecodeRow, ExpertStep, PromptRoutes, ScratchGroup, Recording, Step, StepFailure, StepRoute, low_word};
+pub(crate) use steps::{AheadOf, DecodeRow, ExpertStep, PromptRoutes, ScratchGroup, Recording, Step, StepFailure, StepRoute, StepTiming, low_word};
 pub use routes::{RecordedRoutes, RoutedStep};
 pub use telemetry::{ExpertCosts, GroupCost, GroupLayer, LayerTimeline, Span, StepTimeline, LayerCost, LayerExperts, StepCost, STEP_TRACE};
 
@@ -793,6 +793,11 @@ impl Shared {
     /// staging, or cover-read transition.
     pub fn regime_epoch(&self) -> u64 {
         self.time.lock().regime_epoch().get()
+    }
+
+    /// Structural service-path regime epoch (`horizon::Times::structural_regime_epoch`).
+    pub fn structural_regime_epoch(&self) -> u64 {
+        self.time.lock().structural_regime_epoch()
     }
 
     /// The experts each streamed layer's slot map names held, ascending.
