@@ -2520,6 +2520,7 @@ dependencies = [
  "magnitude-executor",
  "seismic-measure",
  "serde",
+ "tracing",
 ]
 
 [[package]]
