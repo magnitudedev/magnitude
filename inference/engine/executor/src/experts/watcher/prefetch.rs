@@ -664,6 +664,45 @@ thread_local! {
     static PREFETCH_PRUNE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Remaining carryover slots that may be newly issued in one `prefetch_carryover`
+/// call without double-counting already-posted carryovers:
+/// - `active_reads` (`engagement.active_reads()`) is the single-owner posted-read
+///   occupancy counter: it increments at posting before insertion into `inbound`
+///   and decrements on completion after `read_done` (covering demand, carryover,
+///   and posted-but-unstarted reads alike).
+/// - `remaining_qd = knee_cap.saturating_sub(active_reads)` is therefore the
+///   exact remaining QD capacity without an extra `inbound` scan.
+/// - When `drive_contended`, `inter_layer_idle <= 0.0` (including whenever
+///   `active_reads > 0`) permits `0` new carryovers; otherwise the fit bound
+///   `ceil(inter_layer_idle / t_ref)` is reduced once by `inflight_carryovers`
+///   and capped by `remaining_qd`.
+fn carryover_remaining_slots(
+    knee_cap: usize,
+    active_reads: usize,
+    inflight_carryovers: usize,
+    drive_contended: bool,
+    inter_layer_idle: f64,
+    t_ref: f64,
+) -> usize {
+    if drive_contended && inter_layer_idle <= 0.0 {
+        return 0;
+    }
+    let remaining_qd = knee_cap.saturating_sub(active_reads);
+    if remaining_qd == 0 {
+        return 0;
+    }
+    if drive_contended {
+        let fits = if t_ref > 0.0 {
+            (inter_layer_idle / t_ref).ceil().max(1.0) as usize
+        } else {
+            1
+        };
+        fits.saturating_sub(inflight_carryovers).min(remaining_qd)
+    } else {
+        remaining_qd
+    }
+}
+
 /// The staging records and the reads into them (Path 1: NVMe -> RAM / bank).
 /// The shared `NameLedger` (`experts::interest::Ledger`) is owned by
 /// `Residency` and passed in so both Path 1 (`Prefetch`) and Path 0
@@ -1845,7 +1884,7 @@ impl Prefetch {
                         Class::Expected { step, p: raw_p } => {
                             let p_eff = raw_p.clamp(0.0, 1.0);
                             let stall_credit = if free_slack > 0.0 {
-                                p.carryover_net_benefit(p_eff, core.layers[layer].expert_bytes(), free_slack).max(0.0)
+                                p.expected_saving_uses(p_eff, core.layers[layer].expert_bytes(), free_slack).max(0.0)
                             } else {
                                 0.0
                             };
@@ -1898,14 +1937,22 @@ impl Prefetch {
         let draft_idle = ledger.draft_window_remaining(now);
         if draft_idle > 0.0 {
             let p = price.get();
+            // Executor-owned queue snapshot: sum wire service of ALL unfinished
+            // inbound reads (mandatory demand + already-issued speculative, each
+            // counted once). When the queue is empty, charge one-shot latency `λ`
+            // once for the first read without summing `N * λ` across pipelined reads.
             let queued_secs: f64 = self
                 .inbound
                 .values()
                 .filter(|inbound| !inbound.read_done.load(Ordering::Acquire))
                 .map(|inbound| p.transfer_seconds(inbound.remaining_bytes.load(Ordering::Acquire)))
                 .sum();
-            let mut budget = FabricHorizon::new(0.0, draft_idle, queued_secs);
-            if budget.remaining() <= 0.0 {
+            let mut snapshot = magnitude_cost_model::PathQueueSnapshot::new(
+                magnitude_cost_model::Seconds::non_negative(draft_idle),
+                magnitude_cost_model::Seconds::non_negative(queued_secs),
+            );
+            let mut queue_empty = queued_secs == 0.0;
+            if snapshot.free_slack().as_f64() <= 0.0 {
                 return false;
             }
             let candidates = {
@@ -1919,23 +1966,18 @@ impl Prefetch {
                 }
                 let bytes = core.layers[core.stack_rep(cand.layer)].expert_bytes();
                 let t_bw = p.transfer_seconds(bytes);
+                let first_lat = if queue_empty { p.latency_seconds() } else { 0.0 };
+                let slack_for_wire = (snapshot.free_slack().as_f64() - first_lat).max(0.0);
                 // During `DraftWindow` the GPU touches zero routed experts, so
-                // `budget.remaining()` is genuinely idle drive time on every
-                // host. `cand.p_next` (`Reuse::next_step_candidates` ->
-                // `Calibration::route[Form::Verify][lead=1]`) is already
-                // calibrated on the full M-row verify burst union.
+                // `slack_for_wire` is genuinely idle drive time on every host.
                 let cal_factor = self.carryover_cal.factor();
                 let p_raw = cand.p_next.clamp(0.0, 1.0);
                 let p_eff = self.carryover_cal.calibrate(p_raw);
-                let net_benefit = p.carryover_net_benefit(p_eff, bytes, budget.remaining());
+                let net_benefit = p.expected_saving_uses(p_eff, bytes, slack_for_wire);
                 if net_benefit <= 0.0 {
                     continue;
                 }
                 let strict_rank = p.drive_binds() || p.has_exposed_stall();
-                // On a drive-bound host, a speculative carryover that misses on
-                // the next step (prob `1 - p_eff`) incurs 1 extra drive read
-                // beyond waiting for demand; price that exact expected extra
-                // read cost into `path_cost` alongside any unhidden read time.
                 let extra_reads = if strict_rank { (1.0 - p_eff).max(0.0) } else { 0.0 };
                 let path_cost = (p_eff - net_benefit).max(0.0) + extra_reads;
                 let target_visit = self.stack_visits[cand.layer][0];
@@ -1949,8 +1991,9 @@ impl Prefetch {
                 match self.read_ahead(core, shared, (cand.layer, cand.expert), want, Ahead::Carryover { target_step: 0, target_visit }, claim, p_raw, reserve) {
                     Ok(_) => {
                         read = true;
-                        budget.consume(t_bw);
-                        if (p.binds() || p.has_exposed_stall()) && t_bw > 0.0 && budget.remaining() <= 0.0 {
+                        snapshot.consume(magnitude_cost_model::Seconds::non_negative(first_lat + t_bw));
+                        queue_empty = false;
+                        if (p.binds() || p.has_exposed_stall()) && t_bw > 0.0 && snapshot.free_slack().as_f64() <= 0.0 {
                             break;
                         }
                     }
@@ -1979,48 +2022,36 @@ impl Prefetch {
         let active_reads = shared.telemetry.engagement().active_reads();
         let t_ref = p.transfer_seconds(ref_bytes);
         // When the drive is completely idle (`active_reads == 0`), use the
-        // measured inter-layer gap `c_layer_tail()`. When demand NVMe reads
-        // are in flight during a Phase-B `IoPlane::active_demand_phase(LINK_STORAGE_NVME)`
-        // wait but below the measured SSD saturation knee (`active_reads < knee_cap`),
-        // expose only the idle parallel queue-depth fraction
-        // `(knee_cap - active_reads) / knee_cap` so speculative carryover fills
-        // idle SSD channels without ever oversubscribing the drive past `knee_cap`.
-        let qd_headroom = if active_reads > 0
-            && seismic_io::global_plane().active_demand_phase(LINK_STORAGE_NVME).is_some()
-            && active_reads < knee_cap
-        {
-            knee_cap.saturating_sub(active_reads)
-        } else {
-            0
-        };
+        // measured inter-layer gap `c_layer_tail()`. When active demand reads
+        // occupy the path (`active_reads > 0`), the drive is NOT idle — treat
+        // `knee_cap.saturating_sub(active_reads)` strictly as a cap on
+        // outstanding requests, never as fabricated idle seconds.
         let inter_layer_idle = if active_reads == 0 {
             shared.telemetry.engagement().c_layer_tail()
-        } else if qd_headroom > 0 && knee_cap > 0 {
-            t_ref * (qd_headroom as f64 / knee_cap as f64)
         } else {
             0.0
         };
-        if drive_contended && inter_layer_idle <= 0.0 {
-            return false;
-        }
-        let max_inflight = if drive_contended {
-            if qd_headroom > 0 {
-                qd_headroom
-            } else {
-                let fits = if t_ref > 0.0 {
-                    (inter_layer_idle / t_ref).ceil().max(1.0) as usize
-                } else {
-                    1
-                };
-                fits.min(knee_cap)
-            }
+        // Single-owner occupancy accounting: `active_reads` already counts
+        // every posted (active or queued-but-unstarted) read until completion.
+        // Only scan `inbound` for `inflight_carryovers` when the separate
+        // contended fit bound applies.
+        let inflight_carryovers = if drive_contended && inter_layer_idle > 0.0 {
+            self.inflight_carryover_reads()
         } else {
-            knee_cap
+            0
         };
-        let mut inflight = self.inflight_carryover_reads();
-        if inflight >= max_inflight {
+        let remaining_slots = carryover_remaining_slots(
+            knee_cap,
+            active_reads,
+            inflight_carryovers,
+            drive_contended,
+            inter_layer_idle,
+            t_ref,
+        );
+        if remaining_slots == 0 {
             return false;
         }
+        let mut issued = 0usize;
         let binds = p.binds();
         let needs_idle_window = binds || drive_contended;
         let mut remaining_budget = if binds {
@@ -2034,13 +2065,12 @@ impl Prefetch {
         };
         let remaining_layers = layers.saturating_sub(current_layer.saturating_add(1)).max(1);
         let pass_remaining = (remaining_layers as f64 / layers as f64) * p.non_drive_pass_seconds();
+        // Always include ALL unfinished inbound reads (both active mandatory
+        // demand and already-issued speculative reads) ONCE in `queued_secs`.
         let queued_secs: f64 = self
             .inbound
             .values()
-            .filter(|inbound| {
-                !inbound.read_done.load(Ordering::Acquire)
-                    && (qd_headroom == 0 || matches!(inbound.need, Need::Ahead { .. }))
-            })
+            .filter(|inbound| !inbound.read_done.load(Ordering::Acquire))
             .map(|inbound| p.transfer_seconds(inbound.remaining_bytes.load(Ordering::Acquire)))
             .sum();
         let idle_window = if drive_contended {
@@ -2120,7 +2150,7 @@ impl Prefetch {
             let cal_factor = self.carryover_cal.factor();
             let p_raw = cand_p_next.clamp(0.0, 1.0);
             let p_eff = self.carryover_cal.calibrate(p_raw);
-            let net_benefit = p.carryover_net_benefit(p_eff, bytes, effective_slack);
+            let net_benefit = p.expected_saving_uses(p_eff, bytes, effective_slack);
             if net_benefit <= 0.0 {
                 continue;
             }
@@ -2143,9 +2173,9 @@ impl Prefetch {
                     remaining_budget = remaining_budget.saturating_sub(bytes);
                     budget.consume(t_bw);
                     consumed_secs += t_bw;
-                    inflight += 1;
+                    issued += 1;
                     read = true;
-                    if inflight >= max_inflight || (!binds && remaining_budget == 0) || (needs_idle_window && t_bw > 0.0 && budget.remaining() <= 0.0) {
+                    if issued >= remaining_slots || (!binds && remaining_budget == 0) || (needs_idle_window && t_bw > 0.0 && budget.remaining() <= 0.0) {
                         break;
                     }
                 }
@@ -2156,8 +2186,8 @@ impl Prefetch {
         read
     }
 
-    /// Number of active (uncompleted, uncancelled, non-waited) carryover reads
-    /// currently in flight on the drive.
+    /// Number of active or queued (unfinished, uncancelled, non-waited)
+    /// carryover reads currently tracked in `self.inbound`.
     fn inflight_carryover_reads(&self) -> usize {
         self.inbound
             .values()
@@ -2506,7 +2536,9 @@ mod tests {
         let drive_bound = ReadPrice::priced(passes.read_admission(Some(line)));
         assert!(drive_bound.drive_binds());
         assert!((drive_bound.transfer_seconds(bytes) - 1e-3).abs() < 1e-12, "DriveIdleBudget uses pipelined t_bw, not lambda + t_bw");
-        assert!(!drive_bound.admits_with_idle(0.30, bytes, 0.0) && !drive_bound.admits_with_idle(0.52, bytes, 0.0) && drive_bound.admits_with_idle(1.0, bytes, 0.0));
+        // `t_bw = 1.0 ms > s_demand = 0.065 / 68 ≈ 0.956 ms`: unhidden service exceeds
+        // all possible savings, so even `p = 1.0` must be rejected (`break_even == None`).
+        assert!(!drive_bound.admits_with_idle(0.30, bytes, 0.0) && !drive_bound.admits_with_idle(0.52, bytes, 0.0) && !drive_bound.admits_with_idle(1.0, bytes, 0.0));
         assert_eq!(drive_fabric_horizon(&drive_bound, layers, 20, &[], 0.0, 0.0, 0.0).remaining(), 0.0, "drive-bound pass has zero active-pass drive slack when inter_layer_idle=0");
         assert!((drive_fabric_horizon(&drive_bound, layers, 20, &[], 0.0, 1.5e-3, 0.0).remaining() - 1.5e-3).abs() < 1e-12, "drive-bound pass opens live inter-layer idle window when active_reads==0");
         assert!((drive_fabric_horizon(&drive_bound, layers, 20, &[], 5e-3, 0.0, 0.0).remaining() - 5e-3).abs() < 1e-12, "drive-bound pass still opens genuine DraftWindow slack");
@@ -2752,9 +2784,9 @@ mod tests {
         assert!(!mem_bound.admits_with_idle(0.05, bytes, idle.remaining()));
 
         // Active-step carryover with `budget.remaining()` admits SSD-only candidates
-        // whose `p_next` clears DDR contention (`> ~0.070`), while rejecting noise.
-        assert!(mem_bound.carryover_net_benefit(0.20, bytes, idle.remaining()) > 0.0);
-        assert!(mem_bound.carryover_net_benefit(0.05, bytes, idle.remaining()) < 0.0);
+        // whose `p_next` clears DDR contention (`> ~0.075`), while rejecting noise.
+        assert!(mem_bound.expected_saving_uses(0.20, bytes, idle.remaining()) > 0.0);
+        assert!(mem_bound.expected_saving_uses(0.05, bytes, idle.remaining()) < 0.0);
 
         // Urgency::hasten() records a hasten timestamp so prior hint wait is not
         // mis-billed to demand.queued, and Urgency::streamed() is non-waited.
@@ -2829,17 +2861,27 @@ mod tests {
         ));
         assert!(ssd_unified.drive_binds());
 
-        // When active_reads > 0 (`inter_layer_idle == 0.0`), zero slack -> rejects p = 0.40.
-        let busy_budget = drive_fabric_horizon(&ssd_unified, 48, 24, &[], 0.0, 0.0, 0.0);
+        // When active_reads > 0 (`inter_layer_idle == 0.0`), zero slack -> rejects p = 0.40,
+        // and active demand bytes are accounted ONCE in queued service (never excluded or
+        // turned into fabricated idle seconds).
+        let busy_budget = drive_fabric_horizon(&ssd_unified, 48, 24, &[bytes], 0.0, 0.0, 0.0);
         assert_eq!(busy_budget.remaining(), 0.0);
-        assert!(ssd_unified.carryover_net_benefit(0.40, bytes, busy_budget.remaining()) < 0.0);
+        assert!(ssd_unified.expected_saving_uses(0.40, bytes, busy_budget.remaining()) < 0.0);
+        // Active-demand arrival: even with a 1.0 ms window, 4 queued demand reads (~1.09 ms)
+        // consume the window once and collapse free_slack to 0.0.
+        let active_demand_snap = magnitude_cost_model::PathQueueSnapshot::new(
+            magnitude_cost_model::Seconds::non_negative(1.0e-3),
+            magnitude_cost_model::Seconds::non_negative(4.0 * ssd_unified.transfer_seconds(bytes)),
+        );
+        assert_eq!(active_demand_snap.free_slack(), magnitude_cost_model::Seconds::ZERO);
+        assert!(ssd_unified.expected_saving_uses(0.40, bytes, active_demand_snap.free_slack().as_f64()) < 0.0);
 
         // When active_reads == 0 and c_layer_tail = 1.0 ms >= t_bw (~0.27 ms),
         // `FabricHorizon` opens the live inter-layer window and admits p = 0.40 cleanly.
         let idle_budget = drive_fabric_horizon(&ssd_unified, 48, 24, &[], 0.0, 1.0e-3, 0.0);
         let slack = idle_budget.remaining();
         assert!((slack - 1.0e-3).abs() < 1e-12);
-        assert!((ssd_unified.carryover_net_benefit(0.40, bytes, slack) - 0.40).abs() < 1e-12);
+        assert!((ssd_unified.expected_saving_uses(0.40, bytes, slack) - 0.40).abs() < 1e-12);
 
         // Under stochastic inter-layer overlap `E[min(t_bw, X)] = c * (1 - exp(-t_bw / c))`,
         // a mean gap equal to `t_bw` still leaves `t_bw / e` (~36.8%) exposed
@@ -2849,11 +2891,11 @@ mod tests {
         let t_bw = ssd_unified.transfer_seconds(bytes);
         let stoch_slack = super::stochastic_interlayer_slack(t_bw, t_bw);
         assert!(
-            ssd_unified.carryover_net_benefit(0.15, bytes, stoch_slack) < 0.0,
+            ssd_unified.expected_saving_uses(0.15, bytes, stoch_slack) < 0.0,
             "stochastic inter-layer overlap must reject low-p carryover on contended drive"
         );
         assert!(
-            ssd_unified.carryover_net_benefit(0.60, bytes, stoch_slack) > 0.0,
+            ssd_unified.expected_saving_uses(0.60, bytes, stoch_slack) > 0.0,
             "stochastic inter-layer overlap must admit high-p carryover on contended drive"
         );
 
@@ -3003,13 +3045,13 @@ mod tests {
         let p_65 = cal.calibrate(0.65);
         assert!(p_65 < 0.45, "overconfident raw p=0.65 must deflate below 0.50 break-even, got {p_65}");
         assert!(
-            ssd_bound.carryover_net_benefit(p_65, bytes, 0.0) < 0.0,
+            ssd_bound.expected_saving_uses(p_65, bytes, 0.0) < 0.0,
             "deflated carryover (realized ~41%) must be rejected on a saturated drive"
         );
         // Genuinely high-probability candidates (`p_raw = 0.90 -> p_cal ~ 0.57 > 0.50`) still pass.
         let p_90 = cal.calibrate(0.90);
         assert!(
-            ssd_bound.carryover_net_benefit(p_90, bytes, 0.0) > 0.0,
+            ssd_bound.expected_saving_uses(p_90, bytes, 0.0) > 0.0,
             "high-precision candidate must still be admitted, got p_cal={p_90}"
         );
 
@@ -3160,5 +3202,95 @@ mod tests {
         let exact_total = c * (1.0 - (-(10.0 * t_bw) / c).exp());
         assert!((sum - exact_total).abs() < 1e-12, "sum {sum} must telescope to exact integral {exact_total}");
         assert!(sum < c, "total expected overlap across 10 reads must never exceed E[X] = c");
+    }
+
+    /// `carryover_remaining_slots` uses the single-owner posted-read counter
+    /// `active_reads` (which `engagement` increments at posting before insertion
+    /// into `inbound` and decrements after `read_done`, covering demand,
+    /// carryover, and posted-but-unstarted reads alike) without double-counting
+    /// carryovers against `knee_cap`.
+    #[test]
+    fn carryover_remaining_slots_counts_reservations_once_without_double_counting() {
+        use super::{carryover_remaining_slots, Ahead, Ended, Inbound, Need, Prefetch, Urgency};
+        use crate::experts::horizon::Time;
+        use seismic_io::Want;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use std::sync::Arc;
+
+        let events = Arc::new(Events::default());
+        let mk_carryover = || Inbound {
+            record: Some(0),
+            tier: 0,
+            bytes: 1_000_000,
+            need: Need::Ahead {
+                ticket: Ticket::empty(),
+                ahead: Ahead::Carryover { target_step: 1, target_visit: 0 },
+            },
+            ended: Ended::new(&events),
+            urgency: Urgency::ahead(Want::undated(0.5)),
+            read_done: Arc::new(AtomicBool::new(false)),
+            remaining_bytes: Arc::new(AtomicU64::new(1_000_000)),
+            counted_hit: false,
+            predicted_p: 0.5,
+        };
+        let mk_demand = || Inbound {
+            record: Some(0),
+            tier: 0,
+            bytes: 1_000_000,
+            need: Need::Due { ticket: Ticket::empty(), read: 0, device: None },
+            ended: Ended::new(&events),
+            urgency: Urgency::waited(),
+            read_done: Arc::new(AtomicBool::new(false)),
+            remaining_bytes: Arc::new(AtomicU64::new(1_000_000)),
+            counted_hit: false,
+            predicted_p: 0.0,
+        };
+
+        // (a) Noncontended, knee = 4, 2 active carryovers, 0 other reads:
+        //     `active_reads = 2`, `inflight_carryovers = 2`.
+        //     Must allow 2 new reads (previously returned 0 via double-counting!).
+        let mut prefetch_a = Prefetch::new(8, 2, Time::new(&[vec![4]], 8), vec![vec![0], vec![1]]);
+        prefetch_a.inbound.insert((0, 0), mk_carryover());
+        prefetch_a.inbound.insert((0, 1), mk_carryover());
+        assert_eq!(prefetch_a.inflight_carryover_reads(), 2);
+        assert_eq!(
+            carryover_remaining_slots(4, 2, prefetch_a.inflight_carryover_reads(), false, 0.0, 0.5e-3),
+            2,
+            "2 active carryovers with knee=4 and 0 other reads must leave 2 free slots"
+        );
+
+        // (b) Mixed demand + carryover reads:
+        //     1 demand + 1 carryover posted (`active_reads = 2`) -> 2 free slots;
+        //     plus 1 additional posted demand read (`active_reads = 3`) -> 1 free slot.
+        let mut prefetch_b = Prefetch::new(8, 2, Time::new(&[vec![4]], 8), vec![vec![0], vec![1]]);
+        prefetch_b.inbound.insert((0, 0), mk_demand());
+        prefetch_b.inbound.insert((0, 1), mk_carryover());
+        assert_eq!(prefetch_b.inflight_carryover_reads(), 1);
+        assert_eq!(
+            carryover_remaining_slots(4, 2, prefetch_b.inflight_carryover_reads(), false, 0.0, 0.5e-3),
+            2
+        );
+        assert_eq!(
+            carryover_remaining_slots(4, 3, prefetch_b.inflight_carryover_reads(), false, 0.0, 0.5e-3),
+            1
+        );
+
+        // (c) Posted-but-unstarted carryover reads: `engagement` already accounts
+        //     them in `active_reads = 2` -> 2 free slots noncontended. Under the
+        //     separate contended policy (`inter_layer_idle = 1.5 ms`, `t_ref = 0.5 ms`
+        //     -> fits = 3), 2 in-flight carryovers leave `min(3 - 2, 4 - 0) = 1`
+        //     new slot; with `inter_layer_idle = 0` (active demand), returns 0.
+        assert_eq!(
+            carryover_remaining_slots(4, 2, prefetch_a.inflight_carryover_reads(), false, 0.0, 0.5e-3),
+            2
+        );
+        assert_eq!(
+            carryover_remaining_slots(4, 0, prefetch_a.inflight_carryover_reads(), true, 1.5e-3, 0.5e-3),
+            1
+        );
+        assert_eq!(
+            carryover_remaining_slots(4, 1, prefetch_a.inflight_carryover_reads(), true, 0.0, 0.5e-3),
+            0
+        );
     }
 }

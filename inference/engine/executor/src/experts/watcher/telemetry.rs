@@ -609,7 +609,11 @@ impl ReadPrice {
         if let Some(even) = self.even {
             return p >= even;
         }
-        self.admission.admits(p, bytes, idle)
+        self.admission.admits(
+            p,
+            magnitude_cost_model::Bytes(bytes),
+            magnitude_cost_model::Seconds::non_negative(idle),
+        )
     }
 
     /// Mean resident compute seconds per decode pass (`Terms::compute`).
@@ -650,11 +654,19 @@ impl ReadPrice {
         self.admission.host_memory_binds()
     }
 
-    /// Priced net expected stall gain (in miss-equivalent units) of a
-    /// carryover prefetch with hit probability `p` and `free_slack` idle
-    /// seconds (`PathAdmission::carryover_net_benefit`).
-    pub(super) fn carryover_net_benefit(&self, p: f64, bytes: u64, free_slack: f64) -> f64 {
-        self.admission.carryover_net_benefit(p, bytes, free_slack)
+    /// Single-owner signed expected critical-path saving in miss-equivalent
+    /// uses (`PathAdmission::expected_saving_uses`).
+    pub(super) fn expected_saving_uses(&self, p: f64, bytes: u64, free_slack: f64) -> f64 {
+        self.admission.expected_saving_uses(
+            p,
+            magnitude_cost_model::Bytes(bytes),
+            magnitude_cost_model::Seconds::non_negative(free_slack),
+        )
+    }
+
+    /// One-shot latency `λ` of the measured drive line (`0.0` before measured).
+    pub(super) fn latency_seconds(&self) -> f64 {
+        self.admission.latency_seconds().as_f64()
     }
 
     /// Per-step idle drive slack `(C - U * t_bw).max(0.0)`.

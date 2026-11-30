@@ -729,28 +729,31 @@ mod tests {
             passes.read_admission(line)
         };
 
+        let bytes = magnitude_cost_model::Bytes(bytes);
+        let s = magnitude_cost_model::Seconds::non_negative;
+
         // 1. M4 Pro (bandwidth-saturated): t_bw = 0.67 ms, s_demand = 0.81 ms -> p* = 0.67 / 0.81 ≈ 0.83.
         let m4 = admission(0.20, 0.081, 100., 0.160, Some(m4_line));
-        assert!((m4.break_even(bytes, 0.) - 0.67 / 0.81).abs() < 1e-9, "{}", m4.break_even(bytes, 0.));
+        assert!((m4.break_even(bytes, s(0.)).unwrap() - 0.67 / 0.81).abs() < 1e-9, "{:?}", m4.break_even(bytes, s(0.)));
         // Partial idle overlap: idle = 0.27 ms -> w_net = 0.40 ms -> p* = 0.40 / 0.81.
-        assert!((m4.break_even(bytes, 0.27e-3) - 0.40 / 0.81).abs() < 1e-9);
-        // Full idle overlap covers t_bw -> free (0.0).
-        assert_eq!(m4.break_even(bytes, 0.67e-3), 0.);
-        assert_eq!(m4.break_even(bytes, 1.0e-3), 0.);
+        assert!((m4.break_even(bytes, s(0.27e-3)).unwrap() - 0.40 / 0.81).abs() < 1e-9);
+        // Full idle overlap covers t_bw -> free (Some(0.0)).
+        assert_eq!(m4.break_even(bytes, s(0.67e-3)), Some(0.));
+        assert_eq!(m4.break_even(bytes, s(1.0e-3)), Some(0.));
         assert!((m4.terms.compute - 0.119).abs() < 1e-9, "{}", m4.terms.compute);
 
         // 2. GB10 (latency-bound): t_bw = 0.08 ms, lambda = 0.32 ms, s_demand = 0.40 ms -> p* = 0.20.
-        let gb10_line = ReadLine::new(0.32e-3, 0.08e-3 / bytes as f64).unwrap();
+        let gb10_line = ReadLine::new(0.32e-3, 0.08e-3 / bytes.0 as f64).unwrap();
         let gb10 = admission(0.07, 0.040, 100., 0.100, Some(gb10_line));
-        assert!((gb10.break_even(bytes, 0.) - 0.20).abs() < 1e-9, "{}", gb10.break_even(bytes, 0.));
+        assert!((gb10.break_even(bytes, s(0.)).unwrap() - 0.20).abs() < 1e-9, "{:?}", gb10.break_even(bytes, s(0.)));
 
-        // 3. GPU-bound: drive does not bind -> p* = 0.0.
+        // 3. GPU-bound: drive does not bind -> p* = Some(0.0).
         let resident_bound = admission(0.05, 0.018, 21., 0.021, Some(m4_line));
-        assert_eq!(resident_bound.break_even(bytes, 0.), 0., "non-binding drive");
-        assert_eq!(resident_bound.break_even(bytes, 0.4e-3), 0., "non-binding drive with idle");
+        assert_eq!(resident_bound.break_even(bytes, s(0.)), Some(0.), "non-binding drive");
+        assert_eq!(resident_bound.break_even(bytes, s(0.4e-3)), Some(0.), "non-binding drive with idle");
 
-        // 4. Nothing timed -> p* = 0.0.
-        assert_eq!(passes().0.read_admission(Some(m4_line)).break_even(bytes, 0.), 0., "nothing timed");
+        // 4. Nothing timed -> p* = Some(0.0).
+        assert_eq!(passes().0.read_admission(Some(m4_line)).break_even(bytes, s(0.)), Some(0.), "nothing timed");
 
         // 5. 100% prefetch hit rate in later epochs: plain pass had stall = 0.81 ms,
         //    then two epochs of front passes have misses == 0 (demand_stall == None)
@@ -764,7 +767,7 @@ mod tests {
         let full_hit = p.read_admission(Some(m4_line));
         assert_eq!(full_hit.demand_stall, None);
         assert!((full_hit.plain_stall.unwrap() - 0.81e-3).abs() < 1e-12);
-        assert!((full_hit.break_even(bytes, 0.) - 0.67 / 0.81).abs() < 1e-9, "100% prefetch hit must not collapse to 1.0");
+        assert!((full_hit.break_even(bytes, s(0.)).unwrap() - 0.67 / 0.81).abs() < 1e-9, "100% prefetch hit must not collapse to 1.0");
 
         // 6. layer_stall prices queued demand reads as reads * demand_stall.or(plain_stall).
         let (mut p, _) = passes();

@@ -1021,6 +1021,161 @@ impl PathAdmission {
             0
         }
     }
+}
+
+/// Typed byte count crossing the speculative-read admission boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Bytes(pub u64);
+
+impl Bytes {
+    pub const ZERO: Self = Self(0);
+
+    #[inline]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Typed duration (or signed critical-path saving) in seconds crossing the
+/// speculative-read admission boundary. Inner value is private so callers
+/// cannot bypass finiteness / non-negativity constructors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd)]
+pub struct Seconds(f64);
+
+impl Seconds {
+    pub const ZERO: Self = Self(0.0);
+
+    #[inline]
+    pub fn new(seconds: f64) -> Self {
+        assert!(seconds.is_finite(), "seconds must be finite, got {seconds}");
+        Self(seconds)
+    }
+
+    #[inline]
+    pub fn non_negative(seconds: f64) -> Self {
+        assert!(
+            seconds.is_finite() && seconds >= 0.0,
+            "seconds must be finite and non-negative, got {seconds}"
+        );
+        Self(seconds)
+    }
+
+    #[inline]
+    pub const fn as_f64(self) -> f64 {
+        self.0
+    }
+
+    #[inline]
+    pub fn is_positive(self) -> bool {
+        self.0 > 0.0
+    }
+}
+
+/// Typed throughput in bytes per second. Inner value is private and guaranteed
+/// finite and strictly positive by [`Self::new`].
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub struct BytesPerSecond(f64);
+
+impl BytesPerSecond {
+    #[inline]
+    pub fn new(bps: f64) -> Option<Self> {
+        (bps.is_finite() && bps > 0.0).then_some(Self(bps))
+    }
+
+    #[inline]
+    pub const fn as_f64(self) -> f64 {
+        self.0
+    }
+
+    #[inline]
+    pub fn to_seconds_per_byte(self) -> SecondsPerByte {
+        SecondsPerByte(1.0 / self.0)
+    }
+}
+
+/// Typed marginal wire time in seconds per byte (`1 / BytesPerSecond`). Inner
+/// value is private and guaranteed finite and non-negative by [`Self::new`].
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub struct SecondsPerByte(f64);
+
+impl SecondsPerByte {
+    #[inline]
+    pub fn new(spb: f64) -> Option<Self> {
+        (spb.is_finite() && spb >= 0.0).then_some(Self(spb))
+    }
+
+    #[inline]
+    pub const fn as_f64(self) -> f64 {
+        self.0
+    }
+
+    #[inline]
+    pub fn for_bytes(self, bytes: Bytes) -> Seconds {
+        Seconds::non_negative(bytes.0 as f64 * self.0)
+    }
+}
+
+/// Executor-owned snapshot of a streaming path's remaining idle window and
+/// already-queued mandatory + speculative wire service.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PathQueueSnapshot {
+    /// Remaining idle window on the path (e.g. `DraftWindow` or measured
+    /// inter-layer compute gap when no active demand reads occupy the path).
+    pub idle_window: Seconds,
+    /// Total remaining wire service of ALL unfinished inbound reads on the
+    /// path (both active mandatory demand and already-issued speculative reads,
+    /// each counted once).
+    pub queued_service: Seconds,
+}
+
+impl PathQueueSnapshot {
+    #[inline]
+    pub fn new(idle_window: Seconds, queued_service: Seconds) -> Self {
+        assert!(idle_window.0 >= 0.0 && queued_service.0 >= 0.0);
+        Self { idle_window, queued_service }
+    }
+
+    /// Remaining free slack after all already-queued mandatory and speculative
+    /// service drains (`(idle_window - queued_service).max(0.0)`).
+    #[inline]
+    pub fn free_slack(&self) -> Seconds {
+        Seconds((self.idle_window.0 - self.queued_service.0).max(0.0))
+    }
+
+    /// Consume `service` seconds of newly-admitted speculative wire time.
+    #[inline]
+    pub fn consume(&mut self, service: Seconds) {
+        assert!(service.0.is_finite() && service.0 >= 0.0);
+        self.queued_service = Seconds(self.queued_service.0 + service.0);
+    }
+}
+
+/// Expected critical-path stall saved by avoiding one demand miss of
+/// `bytes`: live `demand_stall`, falling back to `plain_stall` (so 100%
+/// prefetch hit rate never collapses to `break_even == 1.0`), then to the
+/// unpipelined path transfer time `λ + b / P_peak`.
+impl PathAdmission {
+    /// Unhidden critical-path service in seconds incurred by issuing a
+    /// speculative transfer of `bytes` given `free_slack`:
+    /// - `0.0` when `!self.binds()` (another resource dominates the pass).
+    /// - Otherwise `w_path.max(w_mem)` where `w_path = (t_bw - min(t_bw, free_slack))`
+    ///   is the unhidden wire transfer on this path and `w_mem` is the
+    ///   unavoidable shared `HostMemory` bus service when `PathKind::Drive`
+    ///   shares a binding `ContentionDomain::HostMemory`.
+    pub fn unhidden_service_seconds(&self, bytes: Bytes, free_slack: Seconds) -> Seconds {
+        let free_slack = Seconds::non_negative(free_slack.0);
+        if !self.binds() {
+            return Seconds::ZERO;
+        }
+        let t_bw = self.transfer_seconds(bytes.0);
+        let w_path = (t_bw - t_bw.min(free_slack.0)).max(0.0);
+        let w_mem = if self.path == PathKind::Drive && self.host_memory_binds() {
+            self.host_memory_seconds(bytes.0)
+        } else {
+            0.0
+        };
+        Seconds::non_negative(w_path.max(w_mem))
+    }
 
     /// Expected critical-path stall saved by avoiding one demand miss of
     /// `bytes`: live `demand_stall`, falling back to `plain_stall` (so 100%
@@ -1032,100 +1187,92 @@ impl PathAdmission {
             .or_else(|| self.line.map(|line| line.seconds(bytes)))
     }
 
-    /// The probability of use at which a speculative transfer of `bytes`
-    /// breaks even given `idle` seconds of remaining idle compute / draft
-    /// window slack.
+    /// Single-owner signed expected critical-path saving in seconds of issuing
+    /// a speculative read of `bytes` with calibrated hit probability `p`,
+    /// compared against waiting for demand, given `free_slack` seconds of
+    /// remaining idle path time:
     ///
-    /// When `PathKind::Drive` shares a binding `ContentionDomain::HostMemory`
-    /// bus, even a drive-idle transfer (`w_path == 0`) still incurs the
-    /// measured host DDR contention cost `w_mem = bytes / B_host` against the
-    /// exposed drive demand stall `s_demand`.
+    ///   `saving = p * s_demand - w_net`
     ///
-    /// # Panics
-    /// Where `idle` is non-finite or negative.
-    pub fn break_even(&self, bytes: u64, idle: f64) -> f64 {
-        assert!(idle.is_finite() && idle >= 0.0, "idle compute window must be finite and non-negative, got {idle}");
-        if !self.binds() {
-            return 0.0;
-        }
-        let t_bw = self.transfer_seconds(bytes);
-        let overlap = t_bw.min(idle.max(0.0));
-        let w_path = (t_bw - overlap).max(0.0);
-        let w_mem = if self.path == PathKind::Drive && self.host_memory_binds() {
-            self.host_memory_seconds(bytes)
-        } else {
-            0.0
-        };
-        let w_net = w_path.max(w_mem);
-        if w_net == 0.0 {
-            return 0.0;
-        }
-        match self.effective_stall(bytes) {
-            Some(s_demand) if s_demand > 0.0 => (w_net / s_demand).min(1.0),
-            _ => 1.0,
-        }
+    /// where `w_net = self.unhidden_service_seconds(bytes, free_slack)` is the
+    /// unhidden critical-path service consumed on the binding resource whether
+    /// the read hits or misses (conservation of bytes), and `s_demand` is
+    /// `effective_stall(bytes)`.
+    ///
+    /// Both [`Self::admits`] and [`Self::break_even`] are derived directly from
+    /// this single score.
+    pub fn expected_saving_seconds(&self, p: f64, bytes: Bytes, free_slack: Seconds) -> Seconds {
+        let p = p.clamp(0.0, 1.0);
+        let w_net = self.unhidden_service_seconds(bytes, free_slack).0;
+        let s_demand = self
+            .effective_stall(bytes.0)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(0.0);
+        Seconds::new(p * s_demand - w_net)
     }
 
-    /// Whether a speculative transfer of `bytes` used with probability `p` is
-    /// admitted given `idle` seconds of remaining idle compute / draft window.
-    pub fn admits(&self, p: f64, bytes: u64, idle: f64) -> bool {
-        p >= self.break_even(bytes, idle)
-    }
-
-    /// Priced net expected stall gain (in miss-equivalent units) of
-    /// speculatively prefetching `bytes` with live-calibrated hit probability
-    /// `p`, given `free_slack` seconds of genuinely idle path time (e.g. an
-    /// active MTP `DraftWindow` or remaining non-drive pass overlap window):
-    /// - When `PathKind::Drive && self.drive_binds()` (bandwidth-saturated
-    ///   drive), any unhidden speculative read time `w_net` consumes
-    ///   critical-path drive bandwidth whether it hits or misses, so net
-    ///   expected savings is `(p * s_demand - w_net) / s_demand` (matching
-    ///   [`Self::break_even`] = `w_net / s_demand`).
-    /// - Otherwise, a hit avoids a demand read that would have paid `w_net`
-    ///   anyway, so only misses waste `w_net`:
-    ///   `(p * s_demand - (1 - p) * w_net) / s_demand`.
+    /// Single-owner signed expected critical-path saving normalized into
+    /// miss-equivalent uses (`expected_saving_seconds / s_demand`), for
+    /// victim-eviction comparison in `Directory::claim_carryover`.
     ///
-    /// When `PathKind::Drive` shares a binding `ContentionDomain::HostMemory`
-    /// bus, `w_net` floors at the measured host DDR contention cost
-    /// `bytes / B_host` even when `free_slack` hides the NVMe transfer itself.
-    ///
-    /// Returns `<= 0.0` when expected wasted path/DDR time exceeds expected
-    /// stall saved (zero magic cutoff); when positive, the move pays iff it
-    /// also exceeds any victim eviction loss
-    /// `max(0, E[victim; τ] - E[candidate; τ])`.
-    pub fn carryover_net_benefit(&self, p: f64, bytes: u64, free_slack: f64) -> f64 {
-        assert!(free_slack.is_finite() && free_slack >= 0.0, "free_slack must be finite and non-negative, got {free_slack}");
+    /// Strictly positive iff `expected_saving_seconds(p, bytes, free_slack) > 0`
+    /// (and `p > 0.0`).
+    pub fn expected_saving_uses(&self, p: f64, bytes: Bytes, free_slack: Seconds) -> f64 {
         let p = p.clamp(0.0, 1.0);
         if p <= 0.0 {
             return 0.0;
         }
-        let t_bw = self.transfer_seconds(bytes);
-        let w_path = (t_bw - t_bw.min(free_slack)).max(0.0);
-        let w_mem = if self.path == PathKind::Drive && self.host_memory_binds() {
-            self.host_memory_seconds(bytes)
-        } else {
-            0.0
-        };
-        let w_net = w_path.max(w_mem);
+        let w_net = self.unhidden_service_seconds(bytes, free_slack).0;
         if w_net == 0.0 {
             return p;
         }
-        match self.effective_stall(bytes) {
-            Some(s_demand) if s_demand > 0.0 => {
-                if self.path == PathKind::Drive && self.drive_binds() {
-                    // On a bandwidth-saturated drive, any unhidden speculative
-                    // read time `w_net` consumes critical-path drive bandwidth
-                    // whether it hits or misses, so net expected savings is
-                    // `(p * s_demand - w_net) / s_demand` (matching
-                    // `PathAdmission::break_even` = `w_net / s_demand`).
-                    (p * s_demand - w_net) / s_demand
-                } else {
-                    p - (1.0 - p) * (w_net / s_demand)
-                }
+        match self.effective_stall(bytes.0) {
+            Some(s_demand) if s_demand.is_finite() && s_demand > 0.0 => {
+                self.expected_saving_seconds(p, bytes, free_slack).0 / s_demand
             }
-            _ => 0.0,
+            _ => -1.0,
         }
     }
+
+    /// Minimum hit probability `p ∈ [0.0, 1.0]` at which issuing a speculative
+    /// read of `bytes` achieves `expected_saving_seconds >= 0.0`, derived from
+    /// [`Self::expected_saving_seconds`].
+    ///
+    /// Returns `None` when the read is **never profitable** even at `p = 1.0`
+    /// (unhidden critical-path service `w_net` strictly exceeds `s_demand`, or
+    /// `s_demand <= 0.0` while `w_net > 0.0`). Never clamps an unprofitable
+    /// ratio down to `1.0`.
+    pub fn break_even(&self, bytes: Bytes, free_slack: Seconds) -> Option<f64> {
+        let w_net = self.unhidden_service_seconds(bytes, free_slack).0;
+        if w_net == 0.0 {
+            return Some(0.0);
+        }
+        match self.effective_stall(bytes.0) {
+            Some(s_demand) if s_demand.is_finite() && s_demand > 0.0 && w_net <= s_demand => {
+                Some(w_net / s_demand)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a speculative transfer of `bytes` used with probability `p` is
+    /// admitted given `free_slack` seconds of remaining idle path time:
+    /// exact single-owner decision `break_even(bytes, free_slack).is_some_and(|be| p >= be)`.
+    /// Rejects `p = 1.0` whenever `w_net > s_demand` (`break_even == None`).
+    pub fn admits(&self, p: f64, bytes: Bytes, free_slack: Seconds) -> bool {
+        let p = p.clamp(0.0, 1.0);
+        self.break_even(bytes, free_slack).is_some_and(|be| p >= be)
+    }
+
+    /// One-shot latency `λ` of this path's measured `ReadLine` (`Seconds::ZERO`
+    /// before the line is measured). Used by `executor` once when starting from
+    /// an empty queue, never summed across pipelined reads.
+    pub fn latency_seconds(&self) -> Seconds {
+        Seconds::non_negative(self.line.map_or(0.0, |line| line.latency_seconds()))
+    }
+}
+
+impl PathAdmission {
 
     /// Critical-path stall of `reads` demand misses fetched together at a
     /// layer (`reads * demand_stall.or(plain_stall).unwrap_or(0.0)`).
@@ -1671,39 +1818,39 @@ mod tests {
     /// (GB10), discrete (RTX 3090), GPU-bound, and 100%-prefetch-hit regimes.
     #[test]
     fn read_admission_prices_every_hardware_regime_without_cliff() {
-        let bytes = 3_090_000_u64;
+        let bytes = Bytes(3_090_000_u64);
         let drive_bound = Terms { compute: 0.032, drive: 0.160, ..Terms::default() };
 
         // 1. M4 Pro (bandwidth-saturated): t_bw = 0.67 ms, s_demand = 0.81 ms -> p* = 0.67 / 0.81 ≈ 0.827.
-        let m4_line = ReadLine::new(0.14e-3, 0.67e-3 / bytes as f64).unwrap();
+        let m4_line = ReadLine::new(0.14e-3, 0.67e-3 / bytes.0 as f64).unwrap();
         let m4 = PathAdmission::drive(drive_bound, Some(m4_line), Some(0.81e-3), Some(0.81e-3));
         assert!(m4.binds());
-        assert!((m4.transfer_seconds(bytes) - 0.67e-3).abs() < 1e-12);
-        let p_m4 = m4.break_even(bytes, 0.0);
+        assert!((m4.transfer_seconds(bytes.0) - 0.67e-3).abs() < 1e-12);
+        let p_m4 = m4.break_even(bytes, Seconds::ZERO).unwrap();
         assert!((p_m4 - 0.67 / 0.81).abs() < 1e-9, "M4 Pro p* = {p_m4}");
-        assert!(m4.admits(0.83, bytes, 0.0) && !m4.admits(0.82, bytes, 0.0));
+        assert!(m4.admits(0.83, bytes, Seconds::ZERO) && !m4.admits(0.82, bytes, Seconds::ZERO));
         // Partial idle compute overlap reduces w_net = 0.67 - 0.27 = 0.40 ms -> p* = 0.40 / 0.81.
-        assert!((m4.break_even(bytes, 0.27e-3) - 0.40 / 0.81).abs() < 1e-9);
+        assert!((m4.break_even(bytes, Seconds(0.27e-3)).unwrap() - 0.40 / 0.81).abs() < 1e-9);
         // Full idle overlap covers t_bw -> free (p* = 0.0).
-        assert_eq!(m4.break_even(bytes, 0.67e-3), 0.0);
-        assert_eq!(m4.break_even(bytes, 1.0e-3), 0.0);
+        assert_eq!(m4.break_even(bytes, Seconds(0.67e-3)), Some(0.0));
+        assert_eq!(m4.break_even(bytes, Seconds(1.0e-3)), Some(0.0));
 
         // 2. GB10 (latency-bound): t_bw = 0.08 ms, lambda = 0.32 ms, s_demand = 0.40 ms -> p* = 0.20.
-        let gb10_line = ReadLine::new(0.32e-3, 0.08e-3 / bytes as f64).unwrap();
+        let gb10_line = ReadLine::new(0.32e-3, 0.08e-3 / bytes.0 as f64).unwrap();
         let gb10 = PathAdmission::drive(drive_bound, Some(gb10_line), Some(0.40e-3), None);
-        let p_gb10 = gb10.break_even(bytes, 0.0);
+        let p_gb10 = gb10.break_even(bytes, Seconds::ZERO).unwrap();
         assert!((p_gb10 - 0.20).abs() < 1e-9, "GB10 p* = {p_gb10}");
-        assert!(gb10.admits(0.20, bytes, 0.0) && !gb10.admits(0.19, bytes, 0.0));
+        assert!(gb10.admits(0.20, bytes, Seconds::ZERO) && !gb10.admits(0.19, bytes, Seconds::ZERO));
 
         // 3. RTX 3090: t_bw = 0.40 ms, s_demand = 0.60 ms -> p* = 2/3 ≈ 0.667.
-        let rtx_line = ReadLine::new(0.20e-3, 0.40e-3 / bytes as f64).unwrap();
+        let rtx_line = ReadLine::new(0.20e-3, 0.40e-3 / bytes.0 as f64).unwrap();
         let rtx = PathAdmission::drive(
             Terms { compute: 0.020, drive: 0.090, link: 0.040, cpu: 0.025, memory: 0.015 },
             Some(rtx_line),
             Some(0.60e-3),
             None,
         );
-        let p_rtx = rtx.break_even(bytes, 0.0);
+        let p_rtx = rtx.break_even(bytes, Seconds::ZERO).unwrap();
         assert!((p_rtx - 2.0 / 3.0).abs() < 1e-9, "RTX 3090 p* = {p_rtx}");
 
         // 4. GPU-bound: drive does not bind -> p* = 0.0.
@@ -1712,30 +1859,38 @@ mod tests {
             ..m4
         };
         assert!(!gpu_bound.binds());
-        assert_eq!(gpu_bound.break_even(bytes, 0.0), 0.0);
+        assert_eq!(gpu_bound.break_even(bytes, Seconds::ZERO), Some(0.0));
 
         // 5. 100% prefetch hit: demand_stall = None falls back to plain_stall, never collapsing to 1.0.
         let full_hit = PathAdmission { demand_stall: None, ..m4 };
-        assert!((full_hit.break_even(bytes, 0.0) - 0.67 / 0.81).abs() < 1e-9);
+        assert!((full_hit.break_even(bytes, Seconds::ZERO).unwrap() - 0.67 / 0.81).abs() < 1e-9);
         assert!((full_hit.layer_stall(3.0) - 3.0 * 0.81e-3).abs() < 1e-12);
 
         // 6. Both stalls None: falls back to line.seconds(bytes) = lambda + t_bw.
         let line_only = PathAdmission { demand_stall: None, plain_stall: None, ..m4 };
-        assert!((line_only.break_even(bytes, 0.0) - 0.67 / 0.81).abs() < 1e-9);
+        assert!((line_only.break_even(bytes, Seconds::ZERO).unwrap() - 0.67 / 0.81).abs() < 1e-9);
         assert_eq!(line_only.layer_stall(3.0), 0.0);
 
         // 7. Default (unmeasured): admits everything, layer_stall = 0.
         let default = PathAdmission::default();
-        assert_eq!(default.break_even(bytes, 0.0), 0.0);
+        assert_eq!(default.break_even(bytes, Seconds::ZERO), Some(0.0));
         assert_eq!(default.layer_stall(4.0), 0.0);
+
+        // 8. Unprofitable even at p = 1.0 (unhidden service w_net > s_demand):
+        //    never clamp break_even to 1.0; break_even == None and admits(1.0) == false!
+        let unprofitable = PathAdmission::drive(drive_bound, Some(m4_line), Some(0.50e-3), None);
+        assert_eq!(unprofitable.break_even(bytes, Seconds::ZERO), None);
+        assert!(!unprofitable.admits(1.0, bytes, Seconds::ZERO));
+        assert!(unprofitable.expected_saving_seconds(1.0, bytes, Seconds::ZERO).as_f64() < 0.0);
+        assert!(unprofitable.expected_saving_uses(1.0, bytes, Seconds::ZERO) < 0.0);
     }
 
     #[test]
     fn read_admission_slack_and_prefetch_byte_budget() {
         // 4.6 GB/s SSD, 3.09 MB expert -> t_bw ≈ 0.6717 ms.
-        let bytes = 3_090_000_u64;
-        let peak_bps = 4.6e9_f64;
-        let line = ReadLine::new(0.14e-3, 1.0 / peak_bps).unwrap();
+        let bytes = Bytes(3_090_000_u64);
+        let peak_bps = BytesPerSecond::new(4.6e9_f64).unwrap();
+        let line = ReadLine::new(0.14e-3, peak_bps.to_seconds_per_byte().as_f64()).unwrap();
 
         // Compute-bound verify step: C_verify = 75 ms, U * t_bw = 35 ms -> slack = 40 ms.
         // Per-layer idle over 48 layers = 40 ms / 48 ≈ 0.833 ms.
@@ -1752,7 +1907,10 @@ mod tests {
         assert_eq!(slack_regime.layer_idle(0), 0.0);
         let budget = slack_regime.prefetch_byte_budget();
         assert!((budget as f64 - 184_000_000.0).abs() <= 1.0, "expected ~184 MB budget, got {budget}");
-        assert_eq!(slack_regime.break_even(bytes, slack_regime.layer_idle(48)), 0.0);
+        assert_eq!(
+            slack_regime.break_even(bytes, Seconds(slack_regime.layer_idle(48))),
+            Some(0.0)
+        );
 
         // Drive-bound step: C = 32 ms, U * t_bw = 100 ms -> slack = 0, budget = 0.
         let drive_bound = PathAdmission {
@@ -1763,9 +1921,9 @@ mod tests {
         assert_eq!(drive_bound.slack_seconds(), 0.0);
         assert_eq!(drive_bound.layer_idle(48), 0.0);
         assert_eq!(drive_bound.prefetch_byte_budget(), 0);
-        // During a 19 ms MTP DraftWindow, idle = 0.019 >= t_bw -> break_even = 0.0 even when drive binds.
-        assert_eq!(drive_bound.break_even(bytes, 0.019), 0.0);
-        assert!(drive_bound.admits(0.0, bytes, 0.019));
+        // During a 19 ms MTP DraftWindow, idle = 0.019 >= t_bw -> break_even = Some(0.0).
+        assert_eq!(drive_bound.break_even(bytes, Seconds(0.019)), Some(0.0));
+        assert!(drive_bound.admits(0.0, bytes, Seconds(0.019)));
     }
 
     /// `PathAdmission` generalizes Drive + Link + shared Host DDR5 contention:
@@ -1774,9 +1932,9 @@ mod tests {
     /// `Link` binds alone, `Link` binds while `Drive` does not.
     #[test]
     fn path_admission_handles_drive_link_and_shared_ddr5_contention() {
-        let bytes = 2_000_000_u64;
-        let pcie_line = ReadLine::new(5e-6, 40e-6 / bytes as f64).unwrap(); // 50 GB/s PCIe 5
-        let nvme_line = ReadLine::new(100e-6, 300e-6 / bytes as f64).unwrap();
+        let bytes = Bytes(2_000_000_u64);
+        let pcie_line = ReadLine::new(5e-6, 40e-6 / bytes.0 as f64).unwrap(); // 50 GB/s PCIe 5
+        let nvme_line = ReadLine::new(100e-6, 300e-6 / bytes.0 as f64).unwrap();
 
         // 1. 100%-RAM discrete GPU: Link binds (45 ms), Drive idle (0 ms), DDR5 (12 ms).
         let link_bound = Terms { compute: 0.020, drive: 0.0, link: 0.045, cpu: 0.030, memory: 0.012 };
@@ -1784,8 +1942,8 @@ mod tests {
         let drive_adm = PathAdmission::drive(link_bound, Some(nvme_line), Some(400e-6), None);
         assert!(link_adm.binds(), "Link binds on 100%-RAM discrete GPU");
         assert!(!drive_adm.binds(), "Drive does not bind when Link is the bottleneck");
-        assert!((link_adm.break_even(bytes, 0.0) - 0.5).abs() < 1e-9, "40 us / 80 us = 0.5");
-        assert_eq!(drive_adm.break_even(bytes, 0.0), 0.0);
+        assert!((link_adm.break_even(bytes, Seconds::ZERO).unwrap() - 0.5).abs() < 1e-9, "40 us / 80 us = 0.5");
+        assert_eq!(drive_adm.break_even(bytes, Seconds::ZERO), Some(0.0));
 
         // 2. Shared Host DDR5 binds (55 ms > Link 35 ms > Compute 20 ms > Drive 15 ms):
         // BOTH Link and Drive share HostMemory, so BOTH bind!
@@ -1794,54 +1952,51 @@ mod tests {
         let drive_ddr5 = PathAdmission::drive(ddr5_bound, Some(nvme_line), Some(400e-6), None);
         assert!(link_ddr5.binds(), "Link binds when shared Host DDR5 binds");
         assert!(drive_ddr5.binds(), "Drive binds when shared Host DDR5 binds");
-        assert!((link_ddr5.break_even(bytes, 0.0) - 0.5).abs() < 1e-9);
-        assert!((drive_ddr5.break_even(bytes, 0.0) - 0.75).abs() < 1e-9);
+        assert!((link_ddr5.break_even(bytes, Seconds::ZERO).unwrap() - 0.5).abs() < 1e-9);
+        assert!((drive_ddr5.break_even(bytes, Seconds::ZERO).unwrap() - 0.75).abs() < 1e-9);
         // Free slack covering Link transfer drops break-even to 0.0 even when Link binds.
-        assert_eq!(link_adm.break_even(bytes, 14.0e-3), 0.0);
+        assert_eq!(link_adm.break_even(bytes, Seconds(14.0e-3)), Some(0.0));
     }
 
     #[test]
     fn carryover_net_benefit_prices_drive_waste_without_magic_cutoff() {
-        let bytes = 8_800_000u64;
-        // Gen4/Gen5 NVMe: t_bw = 0.50 ms, demand stall = 1.00 ms -> t_bw / s_demand = 0.50,
-        // exact zero-slack break-even p* = 0.50 / (1.00 + 0.50) = 1/3.
-        let line = ReadLine::new(0.50e-3, 0.50e-3 / bytes as f64).unwrap();
+        let bytes = Bytes(8_800_000u64);
+        // Gen4/Gen5 NVMe: t_bw = 0.50 ms, demand stall = 1.00 ms -> break_even = 0.50.
+        let line = ReadLine::new(0.50e-3, 0.50e-3 / bytes.0 as f64).unwrap();
         let drive_bound = Terms { compute: 0.030, drive: 0.120, link: 0.0, cpu: 0.0, memory: 0.0 };
         let adm = PathAdmission::drive(drive_bound, Some(line), Some(1.00e-3), None);
         assert!(adm.binds());
 
-        // On a bandwidth-saturated drive (`drive_binds()` with `free_slack == 0.0`),
-        // every speculative read consumes `t_bw` of critical-path drive bandwidth
-        // whether it hits or misses, so net savings is `(p * s_demand - t_bw) / s_demand`
-        // (matching `break_even(bytes, 0.0) = t_bw / s_demand = 0.50`).
-        assert!(adm.carryover_net_benefit(0.09, bytes, 0.0) < 0.0);
-        assert!(adm.carryover_net_benefit(0.40, bytes, 0.0) < 0.0);
-        assert!(adm.carryover_net_benefit(0.50, bytes, 0.0).abs() < 1e-12);
-        assert!((adm.carryover_net_benefit(0.60, bytes, 0.0) - 0.10).abs() < 1e-12);
+        // Single-owner critical-path saving: `(p * s_demand - w_net) / s_demand`
+        // matches `break_even(bytes, 0.0) = Some(0.50)` identically.
+        assert!(adm.expected_saving_uses(0.09, bytes, Seconds::ZERO) < 0.0);
+        assert!(adm.expected_saving_uses(0.40, bytes, Seconds::ZERO) < 0.0);
+        assert!(adm.expected_saving_uses(0.50, bytes, Seconds::ZERO).abs() < 1e-12);
+        assert!((adm.expected_saving_uses(0.60, bytes, Seconds::ZERO) - 0.10).abs() < 1e-12);
 
         // When demand reads are already pipelined (`s_demand == t_bw`), break-even
-        // is `1.0` so no speculative carryover with `p < 1.0` can beat demand fetch.
+        // is `Some(1.0)` so no speculative carryover with `p < 1.0` can beat demand fetch.
         let pipelined_adm = PathAdmission::drive(drive_bound, Some(line), Some(0.50e-3), None);
-        assert!(pipelined_adm.carryover_net_benefit(0.60, bytes, 0.0) < 0.0);
-        assert!(pipelined_adm.carryover_net_benefit(0.90, bytes, 0.0) < 0.0);
-        assert!(pipelined_adm.carryover_net_benefit(1.0, bytes, 0.0).abs() < 1e-12);
+        assert_eq!(pipelined_adm.break_even(bytes, Seconds::ZERO), Some(1.0));
+        assert!(pipelined_adm.expected_saving_uses(0.60, bytes, Seconds::ZERO) < 0.0);
+        assert!(pipelined_adm.expected_saving_uses(0.90, bytes, Seconds::ZERO) < 0.0);
+        assert!(pipelined_adm.expected_saving_uses(1.0, bytes, Seconds::ZERO).abs() < 1e-12);
         // Genuine free slack (`DraftWindow >= t_bw`) still admits cleanly.
-        assert!((pipelined_adm.carryover_net_benefit(0.25, bytes, 1.0e-3) - 0.25).abs() < 1e-12);
+        assert!((pipelined_adm.expected_saving_uses(0.25, bytes, Seconds(1.0e-3)) - 0.25).abs() < 1e-12);
 
-        // During genuine free slack (e.g. MTP DraftWindow >= t_bw), w_net = 0 -> net_benefit == p.
-        assert!((adm.carryover_net_benefit(0.25, bytes, 1.0e-3) - 0.25).abs() < 1e-12);
+        // During genuine free slack (e.g. MTP DraftWindow >= t_bw), w_net = 0 -> saving_uses == p.
+        assert!((adm.expected_saving_uses(0.25, bytes, Seconds(1.0e-3)) - 0.25).abs() < 1e-12);
 
-        // On a 3-tier link-bound / compute-bound host (`!drive_binds`),
-        // active-step carryover (`free_slack == 0.0`) still prices drive waste
-        // against `s_demand` (`t_bw / s_demand = 0.50`, exact break-even `p* = 1/3`),
-        // while genuine DraftWindow slack (`free_slack >= t_bw`) sets w_net = 0.
+        // On a 3-tier link-bound host where Drive does NOT bind (`!binds()`),
+        // `w_net == 0.0` so `break_even == Some(0.0)` and `expected_saving_uses(p) == p`
+        // agree identically (zero self-contradiction between `admits` and `expected_saving_uses`).
         let link_bound = Terms { compute: 0.050, drive: 0.015, link: 0.080, cpu: 0.0, memory: 0.0 };
         let non_binding_adm = PathAdmission::drive(link_bound, Some(line), Some(1.00e-3), None);
         assert!(!non_binding_adm.binds());
-        assert!(non_binding_adm.carryover_net_benefit(0.09, bytes, 0.0) < 0.0);
-        assert!(non_binding_adm.carryover_net_benefit(1.0 / 3.0, bytes, 0.0).abs() < 1e-12);
-        assert!((non_binding_adm.carryover_net_benefit(0.60, bytes, 0.0) - 0.40).abs() < 1e-12);
-        assert!((non_binding_adm.carryover_net_benefit(0.25, bytes, 1.0e-3) - 0.25).abs() < 1e-12);
+        assert_eq!(non_binding_adm.break_even(bytes, Seconds::ZERO), Some(0.0));
+        assert!((non_binding_adm.expected_saving_uses(0.09, bytes, Seconds::ZERO) - 0.09).abs() < 1e-12);
+        assert!((non_binding_adm.expected_saving_uses(0.60, bytes, Seconds::ZERO) - 0.60).abs() < 1e-12);
+        assert!((non_binding_adm.expected_saving_uses(0.25, bytes, Seconds(1.0e-3)) - 0.25).abs() < 1e-12);
     }
 
     #[test]
@@ -1900,7 +2055,7 @@ mod tests {
 
     #[test]
     fn drive_under_host_memory_binds_prices_actual_ddr_contention_against_drive_stall() {
-        let bytes = 9_000_000u64;
+        let bytes = Bytes(9_000_000u64);
         // 6 GB/s NVMe (t_drive = 1.5 ms, s_demand = 1.5 ms) vs 80 GB/s DDR5 (t_mem = 0.1125 ms).
         let drive_bw = 6.0e9;
         let host_bw = 80.0e9;
@@ -1912,21 +2067,32 @@ mod tests {
         assert!((mem_bound.non_drive_time() - 0.060).abs() < 1e-12);
 
         // When NVMe has idle overlap window (>= t_drive), w_net = t_mem = 0.1125 ms,
-        // so break_even = t_mem / s_demand = drive_bw / host_bw = 0.075 (zero magic constants).
+        // so break_even = Some(t_mem / s_demand) = Some(0.075) (zero magic constants).
         let expected_be = drive_bw / host_bw;
-        assert!((adm.break_even(bytes, 5.0e-3) - expected_be).abs() < 1e-12);
-        assert!(adm.admits(0.10, bytes, 5.0e-3));
-        assert!(!adm.admits(0.05, bytes, 5.0e-3));
+        assert!((adm.break_even(bytes, Seconds(5.0e-3)).unwrap() - expected_be).abs() < 1e-12);
+        assert!(adm.admits(0.10, bytes, Seconds(5.0e-3)));
+        assert!(!adm.admits(0.05, bytes, Seconds(5.0e-3)));
 
-        // Carryover with NVMe idle window: p - (1 - p) * (t_mem / s_demand).
-        assert!(adm.carryover_net_benefit(0.05, bytes, 5.0e-3) < 0.0);
-        let expected_benefit = 0.20 - 0.80 * expected_be;
-        assert!((adm.carryover_net_benefit(0.20, bytes, 5.0e-3) - expected_benefit).abs() < 1e-12);
+        // Unified single-owner score with NVMe idle window: (p - t_mem / s_demand).
+        assert!(adm.expected_saving_uses(0.05, bytes, Seconds(5.0e-3)) < 0.0);
+        let expected_benefit = 0.20 - expected_be;
+        assert!((adm.expected_saving_uses(0.20, bytes, Seconds(5.0e-3)) - expected_benefit).abs() < 1e-12);
 
-        // When NVMe is saturated (idle = 0), w_path = t_drive > t_mem, so break_even = 1.0.
-        assert!((adm.break_even(bytes, 0.0) - 1.0).abs() < 1e-12);
-        assert!(adm.carryover_net_benefit(0.40, bytes, 0.0) < 0.0);
-        assert!(adm.carryover_net_benefit(0.60, bytes, 0.0) > 0.0);
+        // Discriminating test (host-memory-bound p = 0.60 at zero slack):
+        // w_net = t_drive = s_demand -> break_even = Some(1.0). BOTH `admits(0.60)`
+        // AND `expected_saving_uses(0.60)` MUST reject `p = 0.60` (single owner,
+        // no self-contradiction!).
+        assert_eq!(adm.break_even(bytes, Seconds::ZERO), Some(1.0));
+        assert!(!adm.admits(0.60, bytes, Seconds::ZERO));
+        assert!(adm.expected_saving_seconds(0.60, bytes, Seconds::ZERO).as_f64() < 0.0);
+        assert!(adm.expected_saving_uses(0.60, bytes, Seconds::ZERO) < 0.0);
+        assert!(adm.expected_saving_uses(0.40, bytes, Seconds::ZERO) < 0.0);
+
+        // PathQueueSnapshot accounts mandatory + speculative service once.
+        let mut snap = PathQueueSnapshot::new(Seconds(5.0e-3), Seconds(4.0e-3));
+        assert!((snap.free_slack().as_f64() - 1.0e-3).abs() < 1e-12);
+        snap.consume(Seconds(1.5e-3));
+        assert_eq!(snap.free_slack(), Seconds::ZERO);
 
         // SSD-bound: drive itself is the bottleneck (both unified and discrete).
         let ssd_unified = PathAdmission::drive(

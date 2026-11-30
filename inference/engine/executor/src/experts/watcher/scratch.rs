@@ -146,7 +146,12 @@ fn admits_prefill_prefetch(
     expert_bytes: u64,
     idle_s: f64,
 ) -> bool {
-    hit_prob > 0.0 && hit_prob >= admission.break_even(expert_bytes, idle_s)
+    hit_prob > 0.0
+        && admission.admits(
+            hit_prob,
+            magnitude_cost_model::Bytes(expert_bytes),
+            magnitude_cost_model::Seconds::non_negative(idle_s),
+        )
 }
 
 /// Build a drive-grounded [`magnitude_cost_model::ReadAdmission`] for

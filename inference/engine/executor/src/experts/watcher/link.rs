@@ -57,7 +57,11 @@ struct LinkAdmitting<'a> {
 impl Admit for LinkAdmitting<'_> {
     fn admits(&self, p: f64) -> bool {
         let mut budget = self.idle.get();
-        let admitted = self.admission.admits(p, self.bytes, budget.remaining());
+        let admitted = self.admission.admits(
+            p,
+            magnitude_cost_model::Bytes(self.bytes),
+            magnitude_cost_model::Seconds::non_negative(budget.remaining()),
+        );
         if admitted {
             budget.consume(self.admission.transfer_seconds(self.bytes));
             self.idle.set(budget);
@@ -652,7 +656,11 @@ impl LinkMover {
                             let t_bw = admission.transfer_seconds(record_bytes);
                             let free_slack = budget.remaining();
                             if free_slack <= 0.0
-                                || admission.carryover_net_benefit(p_pred, record_bytes, free_slack) <= 0.0
+                                || admission.expected_saving_uses(
+                                    p_pred,
+                                    magnitude_cost_model::Bytes(record_bytes),
+                                    magnitude_cost_model::Seconds::non_negative(free_slack),
+                                ) <= 0.0
                             {
                                 continue;
                             }
@@ -750,7 +758,12 @@ impl LinkMover {
                     let mut budget = idle.get();
                     let t_bw = admission.transfer_seconds(record_bytes);
                     let free_slack = budget.remaining();
-                    if admission.carryover_net_benefit(cand.p_next, record_bytes, free_slack) <= 0.0 {
+                    if admission.expected_saving_uses(
+                        cand.p_next,
+                        magnitude_cost_model::Bytes(record_bytes),
+                        magnitude_cost_model::Seconds::non_negative(free_slack),
+                    ) <= 0.0
+                    {
                         continue;
                     }
                     let Some(slot) = core.directory.free_stage_slot_with(group, target_step, |slot| {
