@@ -2964,3 +2964,71 @@ fn decode_dma_tracks_resident_flag_across_load_growth() {
         "decode_dma(Cuda) must stay true after with_load_slots grows to max_slots"
     );
 }
+
+/// Repricing a whole two-group mixed-quant bank from tied default residency
+/// (`max_slots == 128`) to untied measured costs (`max_slots == 256`) via
+/// `with_bank_residency` must keep `(slots, ceiling)` at `(256, 256)` (`whole()`)
+/// rather than clamping stale coordinate `128` (`64/128` per group) in the
+/// expanded schedule, and must reject partial banks.
+#[test]
+fn with_bank_residency_untied_schedule_preserves_whole_and_rejects_partial() {
+    use crate::planning::fixtures::{LIMITS, RoutedShape, mixed_quant_moe_fixture_manifest, routed_fixture_definition};
+
+    let definition = routed_fixture_definition(RoutedShape {
+        layers: 2,
+        experts: 128,
+        selected: 4,
+        hidden: 512,
+        intermediate: 512,
+    });
+    let manifest = mixed_quant_moe_fixture_manifest(&definition);
+    let backend = seismic::BackendName::Cuda;
+    let base = ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        crate::ComponentSelection { head: false, vision: false },
+        crate::resident_layout(crate::ExecutionPath::Native, backend),
+        crate::PlannedMethod::Plain,
+        LIMITS,
+    )
+    .unwrap();
+    let substrate = BankSubstrate {
+        backend,
+        allocations: seismic::NativeAllocations::EXACT,
+        host: HostTier::Linked,
+        has_side_queue: true,
+    };
+
+    let tied_whole = base
+        .with_whole_expert_bank(&definition, None, 1, FlightDepth::PIPELINED, substrate)
+        .unwrap();
+    let tied_bank = tied_whole.expert_bank().unwrap();
+    assert_eq!(tied_bank.groups().len(), 2);
+    assert_eq!(tied_bank.max_slots(), 128);
+    assert_eq!((tied_bank.slots, tied_bank.ceiling), (128, 128));
+    assert!(tied_bank.whole());
+
+    // Distinct per-layer miss costs break the lockstep tie so `max_slots` jumps
+    // from 128 to 256.
+    let repriced = tied_whole
+        .with_bank_residency(&[1.0 / 50e9, 1.5 / 50e9])
+        .unwrap();
+    let bank = repriced.expert_bank().unwrap();
+    assert_eq!(bank.max_slots(), 256);
+    assert_eq!((bank.slots, bank.ceiling), (256, 256), "whole bank must translate to new max_slots");
+    assert!(bank.whole() && bank.resident);
+    for (idx, layer) in bank.layers().iter().enumerate() {
+        assert_eq!(
+            bank.layer_vram_slots(layer, bank.slots),
+            128,
+            "layer {idx} must hold 128/128 VRAM slots at whole coordinate {}",
+            bank.slots,
+        );
+    }
+
+    // Repricing a non-whole bank must be refused instead of reusing a stale coordinate.
+    let (floor, ceiling) = (bank.floor(), bank.ceiling);
+    let partial = repriced.with_bank_slots(floor, ceiling).unwrap();
+    assert!(!partial.expert_bank().unwrap().whole());
+    assert!(partial.with_bank_residency(&[1.0 / 50e9, 1.5 / 50e9]).is_err());
+}

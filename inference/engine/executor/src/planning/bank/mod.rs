@@ -1244,6 +1244,16 @@ impl ExpertBankPlan {
         (0..=self.max_slots()).map(|s| self.target_vram_slots(s)).collect::<Vec<_>>().into()
     }
 
+    /// The 1D marginal-value residency schedule mapping bank coordinates
+    /// `0..=max_slots()` to per-group VRAM slot counts.
+    pub fn residency(&self) -> &ResidencyOrder {
+        &self.residency
+    }
+
+    pub(in crate::planning) fn set_residency(&mut self, residency: ResidencyOrder) {
+        self.residency = residency;
+    }
+
     /// Recompute the 1D marginal-value residency schedule from measured
     /// per-layer miss costs (seconds per byte) before `settle_bank` / `open`.
     pub fn set_residency_costs(&mut self, miss_s_per_byte: &[f64]) {
