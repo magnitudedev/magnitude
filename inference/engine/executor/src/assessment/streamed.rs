@@ -177,7 +177,7 @@ pub fn streamed_layers(bank: &ExpertBankPlan, costs: &ExecutorCosts, figures: &S
     };
     match parts() {
         Ok((pass, host)) => super::cost::expert_lines(&host, &pass)
-            .and_then(|lines| Priced::Measured(StreamedLayers::new(bank.layers().iter().map(|layer| layer.experts).collect(), bank.selected(), lines))),
+            .and_then(|lines| Priced::Measured(bank.streamed_layers(lines))),
         Err(error) => Priced::Unavailable(error.to_string()),
     }
 }

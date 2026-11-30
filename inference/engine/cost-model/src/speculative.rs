@@ -23,7 +23,7 @@ use crate::census::Census;
 use crate::compute::launch_terms;
 use crate::launch::TargetCensus;
 use crate::lines::ReadLine;
-use crate::streamed::{HeldSlots, StreamedLayers};
+use crate::streamed::{FormSeconds, HeldSlots, StreamedLayers};
 use seismic_measure::pricing::{Figures, PriceError, Pricing};
 
 /// Structural class of a speculative drafter, governing both its execution
@@ -167,15 +167,17 @@ impl SpeculativePrice {
     /// Single-owner pricing loop over `(g, v)` on the ladder against plain
     /// decode.
     ///
-    /// `target_seconds(rows, lookahead)` returns the target launch wall-clock
-    /// seconds for `rows` total rows of `sequences` sequences under `lookahead`
-    /// (`plain_lookahead` for plain decode, `false` for unpipelined verify).
+    /// - `draft_seconds(width)` returns the wall-clock seconds of one drafter
+    ///   launch generating `width.proposals` proposals (including any banked
+    ///   drafter streaming misses).
+    /// - `target_seconds(rows, lookahead)` returns the target launch wall-clock
+    ///   seconds for `rows` total rows of `sequences` sequences under `lookahead`
+    ///   (`plain_lookahead` for plain decode, `false` for unpipelined verify).
     pub fn price_with(
         draft: &DraftCensus,
-        figures: &Figures,
         sequences: u64,
-        depth: u32,
         plain_lookahead: bool,
+        mut draft_seconds: impl FnMut(&DraftWidthCensus) -> Result<f64, PriceError>,
         mut target_seconds: impl FnMut(u64, bool) -> Result<f64, PriceError>,
     ) -> Result<SpeculativeRate, PriceError> {
         let plain_seconds = target_seconds(sequences, plain_lookahead)?;
@@ -188,7 +190,7 @@ impl SpeculativePrice {
             if g == 0 {
                 continue;
             }
-            let d_g = Self::draft_launch(width, figures, sequences, depth)?;
+            let d_g = draft_seconds(width)?;
             for v in 1..=g {
                 if !((usize::from(v) + 1).is_power_of_two() || v == g) {
                     continue;
@@ -223,10 +225,9 @@ impl SpeculativePrice {
         target.decode_step(sequences)?;
         Self::price_with(
             draft,
-            pricing.figures,
             sequences,
-            depth,
             pricing.lookahead,
+            |width| Self::draft_launch(width, pricing.figures, sequences, depth),
             |rows, lookahead| {
                 let p = Pricing { figures: pricing.figures, lookahead };
                 Ok(launch_terms(target, &p, sequences, rows, depth)?.total())
@@ -236,6 +237,17 @@ impl SpeculativePrice {
 
     /// Price a streamed target with `draft` holding `held` slots at `sequences`
     /// sequences and `depth` tokens.
+    ///
+    /// When `layers` contains banked drafter layers (`draft: true`), target and
+    /// drafter layers are partitioned so that:
+    /// - plain decode `V_plain(1)` and target verify `V(v + 1)` pay streaming
+    ///   misses only for target layers (plain decode never runs the drafter);
+    /// - a banked drafter (`draft.banked`) pays its own draft-layer streaming
+    ///   misses during `D(g)` at its true execution shape (one parallel pass of
+    ///   `sequences * width.rows_per_sequence` rows for [`DraftMethod::Block`],
+    ///   or `g` sequential passes of `sequences * width.rows_per_sequence` rows
+    ///   each for [`DraftMethod::Mtp`]), with zero misses when all draft
+    ///   experts fit in VRAM (`draft_layers.whole(&draft_held)`).
     #[allow(clippy::too_many_arguments)]
     pub fn streamed(
         target: &TargetCensus,
@@ -247,16 +259,48 @@ impl SpeculativePrice {
         sequences: u64,
         depth: u32,
     ) -> Result<SpeculativeRate, PriceError> {
+        let partition = layers.has_draft().then(|| layers.partition_draft(held));
+        let (target_layers, target_held) = match &partition {
+            Some(part) => match &part.target {
+                Some((tl, th)) => (Some(tl), th),
+                None => (None, held),
+            },
+            None => (Some(layers), held),
+        };
+        let draft_owned = partition.as_ref().and_then(|part| part.draft.as_ref());
         Self::price_with(
             draft,
-            pricing.figures,
             sequences,
-            depth,
             pricing.lookahead,
+            |width| {
+                let compute = Self::draft_launch(width, pricing.figures, sequences, depth)?;
+                let Some((draft_layers, draft_held)) = draft_owned.filter(|_| draft.banked) else {
+                    return Ok(compute);
+                };
+                if draft_layers.whole(draft_held) {
+                    return Ok(compute);
+                }
+                let rows = (sequences * width.rows_per_sequence) as f64;
+                Ok(match draft.method {
+                    DraftMethod::Block => {
+                        let form = FormSeconds { resident: compute, streamed: compute };
+                        draft_layers.step_seconds(None, read, draft_held, rows, form).total_seconds
+                    }
+                    DraftMethod::Mtp => {
+                        let steps = f64::from(width.proposals);
+                        let per_step = compute / steps;
+                        let form = FormSeconds { resident: per_step, streamed: per_step };
+                        steps * draft_layers.step_seconds(None, read, draft_held, rows, form).total_seconds
+                    }
+                })
+            },
             |rows, lookahead| {
                 let p = Pricing { figures: pricing.figures, lookahead };
                 let compute = target.each(|census| launch_terms(census, &p, sequences, rows, depth))?;
-                Ok(layers.step_seconds(None, read, held, rows as f64, compute).total_seconds)
+                Ok(match target_layers {
+                    Some(tl) => tl.step_seconds(None, read, target_held, rows as f64, compute).total_seconds,
+                    None => compute.resident,
+                })
             },
         )
     }
@@ -390,5 +434,254 @@ mod tests {
         // Verify unpipelined round trip > pipelined lookahead step.
         let v1_unpipelined = prices.verify_seconds(1, 1, 1024).unwrap().resident;
         assert!(v1_unpipelined > plain);
+    }
+
+    fn unified_expert_line(record_bytes: u64) -> crate::expert_lines::ExpertLines {
+        use crate::expert_lines::{ExpertLines, GpuLines, HostLines, Moves, PassLine};
+        let gpu = GpuLines {
+            link: PassLine::of(1e-4, 0.0).unwrap(),
+            resident: PassLine::of(1e-5, 0.0).unwrap(),
+            moves: Moves::NONE,
+            baseline_dma: None,
+            contended_link: None,
+        };
+        let host = HostLines {
+            cpu: None,
+            memory: None,
+            joint_memory: None,
+            landing: None,
+            record_bytes,
+        };
+        ExpertLines { host, gpu }
+    }
+
+    /// On a streamed MoE model with a banked block drafter (e.g. DSpark),
+    /// `SpeculativePrice::streamed` partitions target and draft layers so:
+    /// 1. Plain decode `V_plain(1)` never pays phantom draft-layer SSD misses.
+    /// 2. Drafter `D(g)` pays draft-layer SSD misses at `block_rows = rows_per_sequence`
+    ///    (not 0 and not `verify_rows`).
+    /// 3. Verify `V(v + 1)` pays target-layer SSD misses only.
+    /// 4. When draft layers are 100% resident in VRAM (`v_d == E_d`), `D(g)`
+    ///    pays 0 streaming misses.
+    /// 5. When target layers are 100% resident (`v_t == E_t`) while draft
+    ///    layers are partial, `V_plain(1)` uses resident compute with 0 misses.
+    #[test]
+    fn banked_block_drafter_prices_draft_misses_at_block_rows_and_excludes_from_plain() {
+        use crate::streamed::StreamedLayer;
+
+        let figures = test_figures();
+        let pricing = Pricing { figures: &figures, lookahead: true };
+        // Target: resident 15 ms (4.5 GB), streamed 20 ms (6.0 GB) so whole vs partial is distinguishable.
+        let target_res = single_weight_census(4_500_000_000, 9_000_000_000);
+        let target_str = single_weight_census(6_000_000_000, 12_000_000_000);
+        let target = TargetCensus::Banked { resident: target_res, streamed: target_str };
+        // Drafter compute: ~3 ms (0.9 GB), block width g = 7 -> rows_per_sequence = 8.
+        let draft_w = single_weight_census(900_000_000, 1_800_000_000);
+        let draft = DraftCensus {
+            method: DraftMethod::Block,
+            widths: vec![
+                DraftWidthCensus { proposals: 3, rows_per_sequence: 4, census: draft_w.clone() },
+                DraftWidthCensus { proposals: 7, rows_per_sequence: 8, census: draft_w },
+            ],
+            max_proposals: 7,
+            banked: true,
+        };
+
+        // SSD read line: 5 GB/s, 40 us latency.
+        let read = ReadLine::new(40e-6, 1.0 / 5e9).unwrap();
+        // 40 target layers (E=384, k=6, 8.8 MB/record) + 3 DSpark draft layers (E=128, k=6, 18.8 MB/record).
+        let target_line = unified_expert_line(8_800_000);
+        let draft_line = unified_expert_line(18_800_000);
+        let mut specs = vec![StreamedLayer { experts: 384, choices: 6, draft: false }; 40];
+        specs.extend(std::iter::repeat_n(
+            StreamedLayer { experts: 128, choices: 6, draft: true },
+            3,
+        ));
+        let mut lines = vec![target_line; 40];
+        lines.extend(std::iter::repeat_n(draft_line, 3));
+        let combined = StreamedLayers::of_layers(specs, std::sync::Arc::from(lines));
+
+        let target_only = StreamedLayers::new(vec![384; 40], 6, std::sync::Arc::from(vec![target_line; 40]));
+        let draft_only = StreamedLayers::new(vec![128; 3], 6, std::sync::Arc::from(vec![draft_line; 3]));
+
+        // Case 1: partial target (300/384) + partial draft (32/128).
+        let mut per_layer = vec![(300usize, 0usize); 40];
+        per_layer.extend(std::iter::repeat_n((32usize, 0usize), 3));
+        let held_partial = HeldSlots::per_layer(per_layer);
+
+        let rate_partial =
+            SpeculativePrice::streamed(&target, &draft, &pricing, &combined, read, &held_partial, 1, 1024)
+                .unwrap();
+
+        // Plain decode must match target-only exactly (no phantom draft SSD misses).
+        let plain_compute = target
+            .each(|c| launch_terms(c, &pricing, 1, 1, 1024))
+            .unwrap();
+        let expected_plain =
+            target_only.step_seconds(None, read, &HeldSlots::bank(300), 1.0, plain_compute).total_seconds;
+        assert!(
+            (rate_partial.plain_tokens_per_second - 1.0 / expected_plain).abs() < 1e-12,
+            "plain decode {:.4} tok/s must match target-only {:.4} tok/s without draft misses",
+            rate_partial.plain_tokens_per_second,
+            1.0 / expected_plain,
+        );
+
+        // Compare against manual exact round pricing for every (g, v):
+        // D(g) uses draft_only at width.rows_per_sequence; V(v+1) uses target_only at v+1.
+        let unpipelined = Pricing { figures: &figures, lookahead: false };
+        let mut expected_best = 1.0 / expected_plain;
+        let mut expected_pair = None;
+        for w in &draft.widths {
+            let d_comp = SpeculativePrice::draft_launch(w, &figures, 1, 1024).unwrap();
+            let d_streamed = draft_only
+                .step_seconds(
+                    None,
+                    read,
+                    &HeldSlots::bank(32),
+                    w.rows_per_sequence as f64,
+                    FormSeconds { resident: d_comp, streamed: d_comp },
+                )
+                .total_seconds;
+            assert!(
+                d_streamed > d_comp + 0.05,
+                "partial banked DSpark must add substantial SSD miss time (got {d_streamed:.4}s vs compute {d_comp:.4}s)"
+            );
+            for v in 1..=w.proposals {
+                if !((usize::from(v) + 1).is_power_of_two() || v == w.proposals) {
+                    continue;
+                }
+                let v_rows = u64::from(v) + 1;
+                let v_comp = target
+                    .each(|c| launch_terms(c, &unpipelined, 1, v_rows, 1024))
+                    .unwrap();
+                let v_streamed = target_only
+                    .step_seconds(None, read, &HeldSlots::bank(300), v_rows as f64, v_comp)
+                    .total_seconds;
+                let tok_s = prior_expected_tokens(DraftMethod::Block, usize::from(v))
+                    / (d_streamed + v_streamed);
+                if tok_s > expected_best {
+                    expected_best = tok_s;
+                    expected_pair = Some((w.proposals, v));
+                }
+            }
+        }
+        assert!((rate_partial.tokens_per_second - expected_best).abs() < 1e-12);
+        assert_eq!(rate_partial.best_pair, expected_pair);
+
+        // Case 2: partial target (300/384) + whole draft (128/128) -> strictly faster than partial draft.
+        let mut per_layer_whole_draft = vec![(300usize, 0usize); 40];
+        per_layer_whole_draft.extend(std::iter::repeat_n((128usize, 0usize), 3));
+        let held_whole_draft = HeldSlots::per_layer(per_layer_whole_draft);
+        let rate_whole_draft = SpeculativePrice::streamed(
+            &target,
+            &draft,
+            &pricing,
+            &combined,
+            read,
+            &held_whole_draft,
+            1,
+            1024,
+        )
+        .unwrap();
+        assert!(
+            rate_whole_draft.tokens_per_second > rate_partial.tokens_per_second,
+            "whole draft ({:.2} tok/s) must be faster than SSD-streaming draft ({:.2} tok/s)",
+            rate_whole_draft.tokens_per_second,
+            rate_partial.tokens_per_second,
+        );
+        assert!(
+            (rate_whole_draft.plain_tokens_per_second - rate_partial.plain_tokens_per_second).abs() < 1e-12,
+            "plain decode must not depend on draft VRAM holdings",
+        );
+
+        // Case 3: whole target (384/384) + partial draft (16/128) -> plain decode runs resident form!
+        let mut per_layer_whole_target = vec![(384usize, 0usize); 40];
+        per_layer_whole_target.extend(std::iter::repeat_n((16usize, 0usize), 3));
+        let held_whole_target = HeldSlots::per_layer(per_layer_whole_target);
+        let rate_whole_target = SpeculativePrice::streamed(
+            &target,
+            &draft,
+            &pricing,
+            &combined,
+            read,
+            &held_whole_target,
+            1,
+            1024,
+        )
+        .unwrap();
+        assert!(
+            (rate_whole_target.plain_tokens_per_second - 1.0 / plain_compute.resident).abs() < 1e-12,
+            "whole target must price plain decode at resident compute ({:.2} tok/s), not streamed",
+            1.0 / plain_compute.resident,
+        );
+        // With a very cold draft (16/128 on 5 GB/s SSD) against a 15ms resident target,
+        // plain decode beats speculative drafting!
+        assert_eq!(rate_whole_target.best_pair, None);
+    }
+
+    /// A banked chained MTP drafter (`DraftMethod::Mtp`) prices its `g`
+    /// sequential single-row passes' streaming misses across all `g` steps.
+    #[test]
+    fn banked_mtp_drafter_prices_chained_step_misses() {
+        use crate::streamed::StreamedLayer;
+
+        let figures = test_figures();
+        let pricing = Pricing { figures: &figures, lookahead: true };
+        let target_c = single_weight_census(9_000_000_000, 18_000_000_000);
+        let target = TargetCensus::Banked { resident: target_c.clone(), streamed: target_c };
+        let draft_w3 = single_weight_census(900_000_000, 1_800_000_000);
+        let draft = DraftCensus {
+            method: DraftMethod::Mtp,
+            widths: vec![DraftWidthCensus {
+                proposals: 3,
+                rows_per_sequence: 1,
+                census: draft_w3.clone(),
+            }],
+            max_proposals: 3,
+            banked: true,
+        };
+
+        let read = ReadLine::new(40e-6, 1.0 / 5e9).unwrap();
+        let line = unified_expert_line(16_000_000);
+        // 8 target layers (whole in VRAM: 64/64) + 1 banked MTP head layer (partial: 16/64).
+        let mut specs = vec![StreamedLayer { experts: 64, choices: 4, draft: false }; 8];
+        specs.push(StreamedLayer { experts: 64, choices: 4, draft: true });
+        let combined = StreamedLayers::of_layers(specs, std::sync::Arc::from(vec![line; 9]));
+        let draft_only = StreamedLayers::new(vec![64], 4, std::sync::Arc::from(vec![line]));
+
+        let mut per_layer = vec![(64usize, 0usize); 8];
+        per_layer.push((16usize, 0usize));
+        let held = HeldSlots::per_layer(per_layer);
+
+        let rate = SpeculativePrice::streamed(&target, &draft, &pricing, &combined, read, &held, 1, 1024).unwrap();
+
+        let d_comp = SpeculativePrice::draft_launch(&draft.widths[0], &figures, 1, 1024).unwrap();
+        let per_step = d_comp / 3.0;
+        let d_streamed = 3.0
+            * draft_only
+                .step_seconds(
+                    None,
+                    read,
+                    &HeldSlots::bank(16),
+                    1.0,
+                    FormSeconds { resident: per_step, streamed: per_step },
+                )
+                .total_seconds;
+        let unpipelined = Pricing { figures: &figures, lookahead: false };
+        let v4 = target
+            .each(|c| launch_terms(c, &unpipelined, 1, 4, 1024))
+            .unwrap()
+            .resident;
+        let v2 = target
+            .each(|c| launch_terms(c, &unpipelined, 1, 2, 1024))
+            .unwrap()
+            .resident;
+        let best_spec = (prior_expected_tokens(DraftMethod::Mtp, 3) / (d_streamed + v4))
+            .max(prior_expected_tokens(DraftMethod::Mtp, 1) / (d_streamed + v2));
+        let expected = best_spec.max(rate.plain_tokens_per_second);
+        assert!((rate.tokens_per_second - expected).abs() < 1e-12);
+        // Must be strictly slower than ignoring draft misses (d_comp alone).
+        let unbanked_best = prior_expected_tokens(DraftMethod::Mtp, 3) / (d_comp + v4);
+        assert!(rate.tokens_per_second < unbanked_best);
     }
 }

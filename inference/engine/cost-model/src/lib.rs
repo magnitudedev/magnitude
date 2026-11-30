@@ -59,7 +59,7 @@ pub use speculative::{
 };
 pub use step::{LayerLoad, LayerRun, Lead, ReadAhead, StepInputs, StepTime};
 pub use terms::{ContentionDomain, PathKind, ResourceTerms, Terms};
-pub use streamed::{step_inputs, DecodePrice, FormSeconds, HeldSlots, LayerReads, LiveDecode, StreamedLayers, StreamedStep};
+pub use streamed::{step_inputs, DecodePrice, FormSeconds, HeldSlots, LayerReads, LiveDecode, StreamedLayer, StreamedLayers, StreamedPartition, StreamedStep};
 pub use wall_model::{DECODE_STAGE_SLOTS, TierServicePrices, WallModel};
 
 #[cfg(test)]

@@ -3045,3 +3045,29 @@ fn with_bank_residency_untied_schedule_preserves_whole_and_rejects_partial() {
     assert!(!partial.expert_bank().unwrap().whole());
     assert!(partial.with_bank_residency(&[1.0 / 50e9, 1.5 / 50e9]).is_err());
 }
+
+/// `ExpertBankPlan::streamed_layers` tags banked drafter layers (`draft: true`)
+/// separately from target layers (`draft: false`) so `partition_draft` splits
+/// target and drafter holdings accurately.
+#[test]
+fn bank_streamed_layers_tags_draft_layers_for_speculative_partition() {
+    use magnitude_cost_model::ExpertLines;
+
+    let plan = target_and_draft_bank(10, 3, BankPaths::Unpriced);
+    let lines: std::sync::Arc<[ExpertLines]> =
+        vec![ExpertLines::reference(1_000_000); plan.layers().len()].into();
+    let streamed = plan.streamed_layers(lines);
+    assert!(streamed.has_draft(), "bank with draft layers must set has_draft()");
+    assert_eq!(streamed.layers(), 13);
+
+    let held = plan.held_slots(plan.floor(), 0);
+    let part = streamed.partition_draft(&held);
+    let (target_layers, target_held) = part.target.expect("target layers present");
+    let (draft_layers, draft_held) = part.draft.expect("draft layers present");
+    assert_eq!(target_layers.layers(), 10);
+    assert_eq!(draft_layers.layers(), 3);
+    assert!(!target_layers.has_draft());
+    assert!(draft_layers.has_draft());
+    assert!(!target_layers.whole(&target_held));
+    assert!(!draft_layers.whole(&draft_held));
+}

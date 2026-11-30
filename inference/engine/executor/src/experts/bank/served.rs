@@ -661,8 +661,7 @@ impl ElasticBank for ServedBank {
     }
 
     fn streamed_layers(&self, lines: Arc<[magnitude_cost_model::ExpertLines]>) -> magnitude_cost_model::StreamedLayers {
-        let plan = &self.bank.plan;
-        magnitude_cost_model::StreamedLayers::new(plan.layers().iter().map(|layer| layer.experts).collect(), plan.selected(), lines)
+        self.bank.plan.streamed_layers(lines)
     }
 
     fn grow(&self, ledgers: &DeviceLedgers, holding: BankHolding, to: u64, wake: CompletionWake) -> Result<BankStep, DomainError> {

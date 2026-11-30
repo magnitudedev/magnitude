@@ -1277,6 +1277,25 @@ impl ExpertBankPlan {
         );
     }
 
+    /// Build the cost-model [`magnitude_cost_model::StreamedLayers`] for this
+    /// bank's streamed layers, preserving each layer's expert count, routed
+    /// selection count, and target-vs-draft role against its per-layer `lines`.
+    pub fn streamed_layers(
+        &self,
+        lines: std::sync::Arc<[magnitude_cost_model::ExpertLines]>,
+    ) -> magnitude_cost_model::StreamedLayers {
+        let specs = self
+            .layers()
+            .iter()
+            .map(|layer| magnitude_cost_model::StreamedLayer {
+                experts: layer.experts,
+                choices: layer.selected,
+                draft: layer.is_draft(),
+            })
+            .collect();
+        magnitude_cost_model::StreamedLayers::of_layers(specs, lines)
+    }
+
     /// Per-layer `(vram, host)` disjoint holdings at `(device_slots, host_slots)`
     /// for cost-model pricing (`BankPrices`, `DecodePrice`, `assessment`).
     pub fn held_slots(&self, device_slots: u64, host_slots: u64) -> magnitude_cost_model::HeldSlots {

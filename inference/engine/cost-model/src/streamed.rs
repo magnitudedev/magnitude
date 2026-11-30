@@ -156,44 +156,142 @@ pub struct FormSeconds {
     pub streamed: f64,
 }
 
+/// One streamed layer's structural parameters: its expert count `E`, its
+/// routed experts selected per row `k`, and whether it belongs to a banked
+/// drafter rather than the target model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamedLayer {
+    pub experts: u64,
+    pub choices: u64,
+    pub draft: bool,
+}
+
+/// Target-only and drafter-only projections of a bank's [`StreamedLayers`] and
+/// [`HeldSlots`], returned by [`StreamedLayers::partition_draft`].
+pub struct StreamedPartition {
+    pub target: Option<(StreamedLayers, HeldSlots)>,
+    pub draft: Option<(StreamedLayers, HeldSlots)>,
+}
+
 /// A streamed plan's layers as the estimate prices them, in decoder order,
-/// as runs of consecutive layers alike: each run's `E`, its generic model,
-/// its lines and its layers, and the plan's `k`.
+/// as runs of consecutive layers alike: each run's `E`, `k`, role (target vs
+/// draft), generic miss model, lines, and layer count.
 #[derive(Clone)]
 pub struct StreamedLayers {
     runs: Vec<StreamedRun>,
     /// Each layer's lines, in decoder order.
     lines: std::sync::Arc<[ExpertLines]>,
-    choices: u64,
 }
 
-/// Consecutive streamed layers of one kind: `experts` each, priced by one
-/// line, `layers` of them.
+/// Consecutive streamed layers of one kind: `experts` each, `choices` per row,
+/// priced by one line, `layers` of them.
 #[derive(Clone)]
 struct StreamedRun {
     experts: u64,
+    choices: u64,
+    draft: bool,
     model: MissModel,
     layers: usize,
 }
 
 impl StreamedLayers {
-    /// Layers of `experts` experts each, routing `choices` a row, each
+    /// Target layers of `experts` experts each, routing `choices` a row, each
     /// priced by its `lines` (a load's own), in decoder order: consecutive
     /// layers of equal experts and lines one run.
     ///
     /// # Panics
     /// Where there is no layer, or a layer has no lines of its own.
     pub fn new(experts: Vec<u64>, choices: u64, lines: std::sync::Arc<[ExpertLines]>) -> Self {
-        assert!(!experts.is_empty(), "a streamed plan streams a layer");
-        assert_eq!(lines.len(), experts.len(), "a streamed layer's lines are its own");
+        let specs = experts
+            .into_iter()
+            .map(|experts| StreamedLayer { experts, choices, draft: false })
+            .collect();
+        Self::of_layers(specs, lines)
+    }
+
+    /// Streamed layers with per-layer `(experts, choices, draft)` descriptors,
+    /// each priced by its `lines`, in decoder order: consecutive layers with
+    /// identical descriptors and lines merge into one run.
+    ///
+    /// # Panics
+    /// Where there is no layer, or `lines.len() != layers.len()`.
+    pub fn of_layers(layers: Vec<StreamedLayer>, lines: std::sync::Arc<[ExpertLines]>) -> Self {
+        assert!(!layers.is_empty(), "a streamed plan streams a layer");
+        assert_eq!(lines.len(), layers.len(), "a streamed layer's lines are its own");
         let mut runs = Vec::<StreamedRun>::new();
-        for (layer, &experts) in experts.iter().enumerate() {
+        for (idx, layer) in layers.iter().enumerate() {
             match runs.last_mut() {
-                Some(run) if run.experts == experts && lines[layer - 1] == lines[layer] => run.layers += 1,
-                _ => runs.push(StreamedRun { experts, model: MissModel::of(experts, choices), layers: 1 }),
+                Some(run)
+                    if run.experts == layer.experts
+                        && run.choices == layer.choices
+                        && run.draft == layer.draft
+                        && lines[idx - 1] == lines[idx] =>
+                {
+                    run.layers += 1;
+                }
+                _ => runs.push(StreamedRun {
+                    experts: layer.experts,
+                    choices: layer.choices,
+                    draft: layer.draft,
+                    model: MissModel::of(layer.experts, layer.choices),
+                    layers: 1,
+                }),
             }
         }
-        Self { runs, lines, choices }
+        Self { runs, lines }
+    }
+
+    /// Whether any streamed layer belongs to a banked drafter.
+    pub fn has_draft(&self) -> bool {
+        self.runs.iter().any(|run| run.draft)
+    }
+
+    /// Project this bank's streamed layers and `held` holdings onto either its
+    /// target layers (`want_draft == false`) or its banked drafter layers
+    /// (`want_draft == true`). Returns `None` if no layer matches `want_draft`.
+    fn filter_draft(&self, held: &HeldSlots, want_draft: bool) -> Option<(Self, HeldSlots)> {
+        let mut runs = Vec::<StreamedRun>::new();
+        let mut lines = Vec::<ExpertLines>::new();
+        let mut per_layer_held = held.is_per_layer().then(Vec::new);
+        let mut layer_idx = 0usize;
+        for run in &self.runs {
+            if run.draft == want_draft {
+                let slice = &self.lines[layer_idx..layer_idx + run.layers];
+                match runs.last_mut() {
+                    Some(prev)
+                        if prev.experts == run.experts
+                            && prev.choices == run.choices
+                            && prev.draft == run.draft
+                            && lines.last() == slice.first() =>
+                    {
+                        prev.layers += run.layers;
+                    }
+                    _ => runs.push(run.clone()),
+                }
+                lines.extend_from_slice(slice);
+                if let Some(ref mut held_layers) = per_layer_held {
+                    held_layers.extend((layer_idx..layer_idx + run.layers).map(|i| held.layer(i)));
+                }
+            }
+            layer_idx += run.layers;
+        }
+        if runs.is_empty() {
+            return None;
+        }
+        let filtered_held = match per_layer_held {
+            Some(layers) => HeldSlots::per_layer(layers),
+            None => held.clone(),
+        };
+        Some((Self { runs, lines: std::sync::Arc::from(lines) }, filtered_held))
+    }
+
+    /// Partition this bank's streamed layers and `held` holdings into its
+    /// target-only layers (`!draft`) and drafter-only layers (`draft`).
+    pub fn partition_draft(&self, held: &HeldSlots) -> StreamedPartition {
+        StreamedPartition {
+            target: self.filter_draft(held, false),
+            draft: self.filter_draft(held, true),
+        }
     }
 
     /// The streamed layers.
@@ -292,7 +390,7 @@ impl StreamedLayers {
                 for (col, &(run_idx, layers, pair)) in sub_runs.iter().enumerate() {
                     let run = &self.runs[run_idx];
                     let model = |slots: usize| generic_shares(&run.model, slots as f64 / run.experts as f64, rows);
-                    fill_layer_period(&model, run.model.routed(rows), self.choices, pair, rows, period, layers, &mut flat, width, col);
+                    fill_layer_period(&model, run.model.routed(rows), run.choices, pair, rows, period, layers, &mut flat, width, col);
                 }
             }
             Some(live) => {
@@ -302,7 +400,7 @@ impl StreamedLayers {
                     let model = |slots: usize| generic_shares(&run.model, slots as f64 / run.experts as f64, rows);
                     for at in layer..layer + run.layers {
                         let routed = live.routed(at).unwrap_or_else(|| run.model.routed(rows));
-                        fill_layer_period(&|slots| live.shares(at, slots, || model(slots)), routed, self.choices, held.layer(at), rows, period, 1, &mut flat, width, col);
+                        fill_layer_period(&|slots| live.shares(at, slots, || model(slots)), routed, run.choices, held.layer(at), rows, period, 1, &mut flat, width, col);
                         col += 1;
                     }
                     layer += run.layers;
