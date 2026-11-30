@@ -3204,6 +3204,45 @@ impl ModelLoadPlan {
         self.parks_drafter_for_prefill
     }
 
+    /// Additional device staging bytes held by streamed tables when a prompt
+    /// group opens at `places` beyond the 1-place floor, matching runtime
+    /// `ProgramFamily::group_demand` (`DeviceTable::staging_bytes`). Excludes
+    /// tables owned by the expert bank (whose stagings are accounted in
+    /// `ExpertBankPlan::placed_demand`) and deduplicates tied weights.
+    pub fn streamed_table_staging_delta(&self, places: usize) -> Result<u64, String> {
+        if places <= 1 {
+            return Ok(0);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut total = 0u64;
+        for weight in self
+            .target
+            .iter()
+            .chain(self.head.iter().flat_map(|head| head.weights.iter()))
+        {
+            if weight.streamed().is_none() {
+                continue;
+            }
+            if self
+                .bank
+                .as_ref()
+                .is_some_and(|bank| bank.tables.iter().any(|table| table.has_role(weight.role)))
+            {
+                continue;
+            }
+            if !seen.insert((&weight.component.identity, &weight.descriptor.name)) {
+                continue;
+            }
+            let grown = weight
+                .staging_bytes(places)?
+                .saturating_sub(weight.staging_bytes(1)?);
+            total = total
+                .checked_add(grown)
+                .ok_or_else(|| "a group's streamed table stagings overflow".to_owned())?;
+        }
+        Ok(total)
+    }
+
     /// Bind the target-prefill submission policy once from the target device's
     /// capabilities ([`ExecutionPlanDraft::prepare`]).
     pub fn with_prefill_submission(
@@ -6995,6 +7034,78 @@ mod draft_path_floor_tests {
                 "DraftOutput repack slot must be retained for eviction/reimport on {layout:?}"
             );
         }
+    }
+
+    #[test]
+    fn streamed_table_staging_delta_matches_weight_staging_bytes_and_deduplicates_tied_tables() {
+        let flights = TableFlights {
+            flights: super::super::FlightDepth::SERIAL,
+            lanes: 2,
+            fronts: false,
+        };
+        let make_streamed = |name: &str, role: WeightRole| WeightPlan {
+            component: ArtifactComponent {
+                kind: ArtifactComponentKind::Target,
+                identity: ArtifactIdentity([0; 32]),
+            },
+            role,
+            descriptor: WeightDescriptor::stored(name, [65536, 2048]),
+            shape: vec![4096, 2048],
+            source: Element::f16(),
+            upload: Element::f16(),
+            resident: Element::f16(),
+            source_bytes: 65536 * 2048 * 2,
+            resident_bytes: 4096 * 2048 * 2,
+            scale: None,
+            bound: 0,
+            holding: Holding::Streamed(StreamedRows {
+                table_rows: 65536,
+                staging_rows: 512,
+                landing_rows: 16,
+                directory: DirectoryForm::Dense,
+                fill: TableFill::Imported(flights),
+            }),
+        };
+        let table = make_streamed(
+            "engram.weight",
+            WeightRole {
+                scope: WeightScope::Target,
+                kind: WeightKind::Embedding,
+            },
+        );
+        let tied = make_streamed(
+            "engram.weight",
+            WeightRole {
+                scope: WeightScope::Target,
+                kind: WeightKind::Output,
+            },
+        );
+        let expected_delta = table.staging_bytes(8).unwrap() - table.staging_bytes(1).unwrap();
+        assert!(expected_delta > 0, "streamed table must grow staging bytes with places");
+        let load = ModelLoadPlan {
+            target: vec![table, tied],
+            head: None,
+            vision: None,
+            host_tables: Vec::new(),
+            readout_candidates: Vec::new(),
+            readout_choices: Vec::new(),
+            unplaced_output: Vec::new(),
+            bank: None,
+            record_ports: None,
+            recorded_routes: false,
+            decode_rows: magnitude_kernels::constants::VERIFY_ROWS,
+            head_steps: 1,
+            prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
+            parks_drafter_for_prefill: false,
+            role_index: FxHashMap::default(),
+            bank_table_index: FxHashMap::default(),
+        };
+        assert_eq!(load.streamed_table_staging_delta(1).unwrap(), 0);
+        assert_eq!(
+            load.streamed_table_staging_delta(8).unwrap(),
+            expected_delta,
+            "tied streamed tables must be counted once and match WeightPlan::staging_bytes delta"
+        );
     }
 }
 

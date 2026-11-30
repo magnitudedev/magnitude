@@ -920,19 +920,21 @@ impl AssessmentGraphResourceBounds {
     /// target (`Outputs::Device`), readout (`Outputs::Host`), and head
     /// (`Outputs::Host`) graph pools (under `mirrors_upload`), the incremental
     /// recorded device graphs (`graph_demand`), `GroupBuffers` + elastic prefill
-    /// workspace arena (`target.group_demand.at(pass)`), and any streamed bank's
-    /// per-place words (`bank.placed_demand(pass)`).
+    /// workspace arena (`target.group_demand.at(pass)`), any streamed bank's
+    /// per-place words (`bank.placed_demand(pass)`), and any non-banked
+    /// streamed table's per-place staging buffers
+    /// (`ModelLoadPlan::streamed_table_staging_delta`).
     #[allow(clippy::too_many_arguments)]
     pub fn idle_class_demand(
         &self,
         pass: super::PassLaunches,
         limits: super::ResourceLimits,
-        fronts: bool,
+        load: &super::ModelLoadPlan,
         mirrors_upload: bool,
         graph_cost: seismic::GraphCost,
-        bank: Option<&super::ExpertBankPlan>,
     ) -> Result<ClaimDemand, String> {
         let places = pass.get();
+        let fronts = load.chains_front();
         let floor = limits.class_slots(1, fronts);
         let grown = limits.class_slots(places, fronts);
         let delta = |charge: &NativeGraphCharge, lo: crate::GraphSlots, hi: crate::GraphSlots, host_outputs: bool| -> Result<ClaimDemand, String> {
@@ -981,7 +983,7 @@ impl AssessmentGraphResourceBounds {
             self.idle_class_graphs(pass, limits, fronts)?,
         )?;
         let group = *self.target.group_demand.at(pass);
-        let placed = match bank {
+        let placed = match load.expert_bank() {
             Some(bank) => {
                 let places = NonZeroU64::new(u64::try_from(places).map_err(|_| "pass places exceed u64")?)
                     .ok_or("pass places must be nonzero")?;
@@ -989,12 +991,17 @@ impl AssessmentGraphResourceBounds {
             }
             None => ClaimDemand::default(),
         };
+        let stagings = ClaimDemand {
+            device: load.streamed_table_staging_delta(places)?,
+            ..Default::default()
+        };
         target
             .checked_plus(readout)
             .and_then(|demand| demand.checked_plus(head))
             .and_then(|demand| demand.checked_plus(graphs))
             .and_then(|demand| demand.checked_plus(group))
             .and_then(|demand| demand.checked_plus(placed))
+            .and_then(|demand| demand.checked_plus(stagings))
             .ok_or_else(|| "idle class byte count overflows".to_owned())
     }
 
@@ -1006,14 +1013,13 @@ impl AssessmentGraphResourceBounds {
         &self,
         pass: super::PassLaunches,
         limits: super::ResourceLimits,
-        fronts: bool,
+        load: &super::ModelLoadPlan,
         graph_cost: seismic::GraphCost,
-        bank: Option<&super::ExpertBankPlan>,
         topology: &DeviceTopology,
         executor: &Executor,
     ) -> Result<u64, String> {
         let mirrors = seismic::mirrors_upload_to_device(topology, executor);
-        let demand = self.idle_class_demand(pass, limits, fronts, mirrors, graph_cost, bank)?;
+        let demand = self.idle_class_demand(pass, limits, load, mirrors, graph_cost)?;
         let unified_host = DomainRole::of(topology, executor, topology.host_ram().id())
             == DomainRole::Allocation;
         if unified_host {

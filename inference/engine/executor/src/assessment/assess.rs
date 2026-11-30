@@ -1044,13 +1044,12 @@ impl StructuralCharge {
         &self,
         pass: crate::PassLaunches,
         limits: crate::ResourceLimits,
-        fronts: bool,
+        load: &crate::ModelLoadPlan,
         mirrors_upload: bool,
         graph_cost: seismic::GraphCost,
-        bank: Option<&crate::ExpertBankPlan>,
     ) -> Result<crate::memory::ClaimDemand, AssessmentError> {
         self.graph
-            .idle_class_demand(pass, limits, fronts, mirrors_upload, graph_cost, bank)
+            .idle_class_demand(pass, limits, load, mirrors_upload, graph_cost)
             .map_err(AssessmentError::Plan)
     }
 
@@ -1059,14 +1058,13 @@ impl StructuralCharge {
         &self,
         pass: crate::PassLaunches,
         limits: crate::ResourceLimits,
-        fronts: bool,
+        load: &crate::ModelLoadPlan,
         graph_cost: seismic::GraphCost,
-        bank: Option<&crate::ExpertBankPlan>,
         topology: &seismic::DeviceTopology,
         executor: &seismic::Executor,
     ) -> Result<u64, AssessmentError> {
         self.graph
-            .idle_class_bytes(pass, limits, fronts, graph_cost, bank, topology, executor)
+            .idle_class_bytes(pass, limits, load, graph_cost, topology, executor)
             .map_err(AssessmentError::Plan)
     }
 

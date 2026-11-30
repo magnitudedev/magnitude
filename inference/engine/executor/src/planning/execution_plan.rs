@@ -1681,19 +1681,17 @@ impl ExecutionPlanDraft {
                             .idle_class_demand(
                                 pass,
                                 candidate.policy().limits(),
-                                candidate.load().chains_front(),
+                                candidate.load(),
                                 mirrors,
                                 graph_cost,
-                                candidate.load().expert_bank(),
                             )
                             .map_err(charge_error)?;
                         let idle = pass_structure
                             .idle_class_bytes(
                                 pass,
                                 candidate.policy().limits(),
-                                candidate.load().chains_front(),
+                                candidate.load(),
                                 graph_cost,
-                                candidate.load().expert_bank(),
                                 candidate.device.topology(),
                                 candidate.device.executor(),
                             )
@@ -6073,9 +6071,8 @@ mod tests {
             .idle_class_bytes(
                 pass16,
                 mandatory_16.policy().limits(),
-                mandatory_16.load().chains_front(),
+                mandatory_16.load(),
                 mandatory_16.device().graph_cost(),
-                mandatory_16.load().expert_bank(),
                 &topology,
                 mandatory_16.device().executor(),
             )
@@ -6186,9 +6183,8 @@ mod tests {
             .idle_class_bytes(
                 pass4,
                 mandatory_4.policy().limits(),
-                false,
+                mandatory_4.load(),
                 mandatory_4.device().graph_cost(),
-                mandatory_4.load().expert_bank(),
                 &topology,
                 mandatory_4.device().executor(),
             )
@@ -6197,9 +6193,8 @@ mod tests {
             .idle_class_bytes(
                 pass8,
                 mandatory_8.policy().limits(),
-                false,
+                mandatory_8.load(),
                 mandatory_8.device().graph_cost(),
-                mandatory_8.load().expert_bank(),
                 &topology,
                 mandatory_8.device().executor(),
             )
@@ -6208,10 +6203,9 @@ mod tests {
             .idle_class_demand(
                 pass8,
                 mandatory_8.policy().limits(),
-                false,
+                mandatory_8.load(),
                 seismic::mirrors_upload_to_device(&topology, mandatory_8.device().executor()),
                 mandatory_8.device().graph_cost(),
-                mandatory_8.load().expert_bank(),
             )
             .unwrap();
         // Compare direct_prefill_once=true + pass_chunk_div=2/4 + pass_experts_shared=true
@@ -6224,9 +6218,8 @@ mod tests {
             .idle_class_bytes(
                 pass8,
                 m8_direct.policy().limits(),
-                false,
+                m8_direct.load(),
                 m8_direct.device().graph_cost(),
-                m8_direct.load().expert_bank(),
                 &topology,
                 m8_direct.device().executor(),
             )
@@ -6237,19 +6230,17 @@ mod tests {
             .idle_class_demand(
                 pass8,
                 m8_cd2.policy().limits(),
-                false,
+                m8_cd2.load(),
                 seismic::mirrors_upload_to_device(&topology, m8_cd2.device().executor()),
                 m8_cd2.device().graph_cost(),
-                m8_cd2.load().expert_bank(),
             )
             .unwrap();
         let idle_8_cd2 = s8_cd2
             .idle_class_bytes(
                 pass8,
                 m8_cd2.policy().limits(),
-                false,
+                m8_cd2.load(),
                 m8_cd2.device().graph_cost(),
-                m8_cd2.load().expert_bank(),
                 &topology,
                 m8_cd2.device().executor(),
             )
@@ -6261,19 +6252,17 @@ mod tests {
             .idle_class_demand(
                 pass8,
                 m8_cd4.policy().limits(),
-                false,
+                m8_cd4.load(),
                 seismic::mirrors_upload_to_device(&topology, m8_cd4.device().executor()),
                 m8_cd4.device().graph_cost(),
-                m8_cd4.load().expert_bank(),
             )
             .unwrap();
         let idle_8_cd4 = s8_cd4
             .idle_class_bytes(
                 pass8,
                 m8_cd4.policy().limits(),
-                false,
+                m8_cd4.load(),
                 m8_cd4.device().graph_cost(),
-                m8_cd4.load().expert_bank(),
                 &topology,
                 m8_cd4.device().executor(),
             )
@@ -6285,19 +6274,17 @@ mod tests {
             .idle_class_demand(
                 pass8,
                 m8_shared.policy().limits(),
-                false,
+                m8_shared.load(),
                 seismic::mirrors_upload_to_device(&topology, m8_shared.device().executor()),
                 m8_shared.device().graph_cost(),
-                m8_shared.load().expert_bank(),
             )
             .unwrap();
         let idle_8_shared = s8_shared
             .idle_class_bytes(
                 pass8,
                 m8_shared.policy().limits(),
-                false,
+                m8_shared.load(),
                 m8_shared.device().graph_cost(),
-                m8_shared.load().expert_bank(),
                 &topology,
                 m8_shared.device().executor(),
             )
@@ -6507,9 +6494,8 @@ mod tests {
             .idle_class_bytes(
                 pass8,
                 m8.policy().limits(),
-                m8.load().chains_front(),
+                m8.load(),
                 m8.device().graph_cost(),
-                m8.load().expert_bank(),
                 &topology,
                 m8.device().executor(),
             )
@@ -6521,9 +6507,8 @@ mod tests {
             .idle_class_bytes(
                 pass16,
                 m16.policy().limits(),
-                m16.load().chains_front(),
+                m16.load(),
                 m16.device().graph_cost(),
-                m16.load().expert_bank(),
                 &topology,
                 m16.device().executor(),
             )
