@@ -6,14 +6,35 @@ for checks and measurements on hardware. See `inference/AGENTS.md` for engine wo
 
 ## Engineering principles
 
-1. **Widest first.** Solve the root cause, never the symptom; the class of issues, not the one
-   instance; structure before detail.
-2. **Minimal entropy.** No more parts, and no more ways of doing the same thing, than needed. Each
-   responsibility has a single owner. Logic and data must earn their existence.
-3. **Correct by construction.** Invalid states have no representation. Paths believed impossible are
-   eliminated by construction, or treated as invariant violations (panic), never hidden.
-4. **Strict upgrade.** Every change is equal or better on every axis it touches: correctness,
-   performance, cleanliness. Trade-offs are presumed avoidable until proven otherwise.
+These must hold for every design and every change.
+
+1. **Widest first.** Solve a problem at the widest scope it actually has.
+   - The root cause, never the symptom.
+   - The class of issues, not the one instance observed.
+   - Structure before detail: detail built on structure that changes is
+     wasted work.
+2. **Minimal entropy.** The system holds no more parts, and no more ways of
+   doing the same thing, than it needs.
+   - Responsibilities that should have a single owner have a single owner,
+     never competing or separately maintained implementations.
+   - What can be a clean abstraction is built as one, with deliberate
+     ownership, dependencies and surface area, and integrated so that it
+     fully eliminates competing authorities.
+   - Logic and data must earn their existence.
+3. **Correct by construction.** States that should not be valid have no
+   representation, in data, logical paths or errors.
+   - Invariants live in the fundamental structure — types, ownership,
+     logic and control flow. Layers of validation, guards or ceremony must
+     not exist where the structure itself can forbid the state.
+   - Paths believed impossible are eliminated by construction as far as
+     possible. Where their existence is outside our control, they are
+     treated as invariant violations (panic), never swept away or hidden.
+4. **Strict upgrade.** Every change is equal or better on every axis it
+   touches: correctness, performance, cleanliness.
+   - Trade-offs are presumed avoidable until proven otherwise; most are an
+     engineering problem not yet solved, not a choice with a downside.
+   - The only exception is an exchange the change's stated requirements
+     explicitly call for, which is rare.
 
 ## Running checks and measurements
 
