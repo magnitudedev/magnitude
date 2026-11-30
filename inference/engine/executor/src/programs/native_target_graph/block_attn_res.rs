@@ -43,6 +43,7 @@ use magnitude_kernels::{
     attention_rel_bias, block_attn_res_mix, causal_short_conv, embedding_rows, feature_copy,
     head_l2_clip, inkling_head_prep, message_gate_mix, message_gate_mix_norm, post_norm_residual,
     project_rows, project_segments, readout_features_rows, rel_bias_project, rms_concat,
+    rms_concat_project,
     stream_join, tap_rows, vision_norm,
 };
 #[cfg(test)]
@@ -214,6 +215,7 @@ pub(crate) struct PreparedBlockAttnRes {
     pub(crate) tap_points: Vec<TapPoint>,
     pub(super) mix: NativeKernel<block_attn_res_mix::Entry>,
     pub(super) rms_concat: NativeKernel<rms_concat::Entry>,
+    pub(super) rms_concat_project: Option<NativeKernel<rms_concat_project::Entry>>,
     pub(super) message_gate_mix: HashMap<Element, NativeKernel<message_gate_mix::Entry>>,
     pub(super) message_gate_mix_norm:
         HashMap<(Element, Element), NativeKernel<message_gate_mix_norm::Entry>>,
@@ -1209,6 +1211,18 @@ impl PreparedBlockAttnRes {
             &[],
         )?;
         let fuse_controller_gates = device.backend() == seismic::BackendName::Cuda;
+        let rms_concat_project = if fuse_controller_gates && activation == Element::bf16() {
+            Some(prepare_kernel(
+                device,
+                rms_concat_project::native_entry_with(rms_concat_project::Elements {
+                    A: activation,
+                    W: activation,
+                }),
+                &[],
+            )?)
+        } else {
+            None
+        };
         let mut message_gate_mix_map = HashMap::new();
         let mut message_gate_mix_norm_map = HashMap::new();
         let mut ensure_message_gate_mix = |w_elem: Element| -> Result<(), String> {
@@ -1684,6 +1698,7 @@ impl PreparedBlockAttnRes {
             tap_points,
             mix,
             rms_concat,
+            rms_concat_project,
             message_gate_mix: message_gate_mix_map,
             message_gate_mix_norm: message_gate_mix_norm_map,
             conv_aa,

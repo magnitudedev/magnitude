@@ -125,6 +125,71 @@ native rms_concat for cpu from "cpu/rms_concat.rs":
         threadgroups (M, 1, 1)
         threads_per_threadgroup (1, 1, 1)
 
+# Fused unweighted RMSNorm + concatenation of two F32 streams `[QA, M, H]` and
+# `[Q, M, H]` projected through `[Q, R, K2] W` (`K2 == 2 * H`) into `[M, Q * R] A`
+# (`QA == 1` broadcasts `a[0]` across all `Q` streams):
+#   out[m, q * R + r] = sum_h A(a[q % QA, m, h] * inv_a) * f32(weight[q, r, h])
+#                     + sum_h A(b[q, m, h] * inv_b)      * f32(weight[q, r, H + h])
+# Eliminates materializing `[M, Q * 2 * H]` between `rms_concat` and `W_down`.
+fn rms_concat_project[QA, Q, M, H, R, K2](
+    a: &tensor[QA, M, H] f32, b: &tensor[Q, M, H] f32,
+    weight: &tensor[Q, R, K2] W, epsilon: f32) -> tensor[M, Q * R] A
+    where Q >= 1 and (QA == 1 or QA == Q) and H >= 1 and R >= 1 and K2 == 2 * H:
+    let mut result = tensor[M, Q * R] A
+    parallel for q in 0..Q:
+        parallel for row in 0..M:
+            let mut sq_a = f32(0.0)
+            let mut sq_b = f32(0.0)
+            for h in 0..H:
+                let va = a[q % QA, row, h]
+                let vb = b[q, row, h]
+                sq_a = fma(va, va, sq_a)
+                sq_b = fma(vb, vb, sq_b)
+            let inv_a = rsqrt(sq_a / f32(H) + epsilon)
+            let inv_b = rsqrt(sq_b / f32(H) + epsilon)
+            let mut na = tensor[H] A
+            let mut nb = tensor[H] A
+            for h in 0..H:
+                na[h] = a[q % QA, row, h] * inv_a
+                nb[h] = b[q, row, h] * inv_b
+            for r in 0..R:
+                let mut acc = f32(0.0)
+                for h in 0..H:
+                    acc = fma(f32(na[h]), f32(weight[q, r, h]), acc)
+                    acc = fma(f32(nb[h]), f32(weight[q, r, H + h]), acc)
+                result[row, q * R + r] = acc
+    return result
+
+native rms_concat_project for metal from "metal/rms_concat_project.metal":
+    where dense_bytes(A) > 0 and dense_bytes(W) > 0
+    launch rms_concat_project:
+        threadgroups (M, Q, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native rms_concat_project for cuda from "cuda/rms_concat_project.cu":
+    where dense_bytes(A) > 0 and dense_bytes(W) > 0
+    launch rms_concat_project when dense_kind(A) == 2 and dense_kind(W) == 2:
+        threadgroups (ceil_div(R, 64), min(ceil_div(M, 32), 65535), (Q - 1) * min(1, QA - 1) + 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (12288)
+    launch rms_concat_project when dense_kind(A) != 2 or dense_kind(W) != 2:
+        threadgroups (ceil_div(R, 64), min(ceil_div(M, 32), 65535), (Q - 1) * min(1, QA - 1) + 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native rms_concat_project for vulkan from "vulkan/rms_concat_project.comp":
+    where dense_bytes(A) > 0 and dense_bytes(W) > 0
+    launch rms_concat_project:
+        threadgroups (M, Q, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (128)
+
+native rms_concat_project for cpu from "cpu/rms_concat_project.rs":
+    where dense_bytes(A) > 0 and dense_bytes(W) > 0
+    launch rms_concat_project:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes (H * 16)
+
 # Cross-pass MessageController elementwise gate:
 #   out = (1 - tanh(forget)) * dest + tanh(gain) * msg
 # using stable `tanh(x) = 2 / (1 + exp(-2x)) - 1`, all in F32.

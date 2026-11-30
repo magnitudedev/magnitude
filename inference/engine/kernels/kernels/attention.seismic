@@ -2203,12 +2203,12 @@ native attention_rel_bias for cuda from "cuda/attention_rel_bias.cu":
         reads (ACC_F16)
         threadgroups (KV * G, min(ceil_div(M, 64), 65535), 1)
         threads_per_threadgroup (128, 1, 1)
-        shared_bytes (32768)
+        shared_bytes ((1 - min(1, dense_bytes(A) / 4)) * 49152)
     launch attention_rel_bias_prefill when M > VERIFY_ROWS and W != 128:
         reads (ACC_F16)
         threadgroups (KV * G, min(ceil_div(M, 64), 65535), 1)
         threads_per_threadgroup (128, 1, 1)
-        shared_bytes (min(256 * W, 32768))
+        shared_bytes ((1 - min(1, dense_bytes(A) / 4)) * (min(1, W / 64) - min(1, W / 65)) * 24576)
 
 native attention_rel_bias for vulkan from "vulkan/attention_rel_bias.comp":
     scratch partials bytes (M * KV * G * REL_BIAS_PARTS * W * 4) when M <= VERIFY_ROWS

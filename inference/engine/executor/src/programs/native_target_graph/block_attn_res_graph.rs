@@ -33,7 +33,8 @@ use magnitude_family_contracts::{
 use magnitude_kernels::{
     attention_rel_bias, block_attn_res_mix, causal_short_conv, feature_copy, head_l2_clip,
     inkling_head_prep, message_gate_mix, message_gate_mix_norm, post_norm_residual, project_rows,
-    project_segments, readout_features_rows, rel_bias_project, rms_concat, stream_join, tap_rows,
+    project_segments, readout_features_rows, rel_bias_project, rms_concat, rms_concat_project,
+    stream_join, tap_rows,
     vision_norm,
 };
 use seismic::{
@@ -1034,27 +1035,53 @@ fn enqueue_cross_pass_one(
 
     let dest_3d = dest.reshape(&[1, m, h]);
     let msg_3d = msg.reshape(&[1, m, h]);
-    let cat = graph
-        .enqueue(
-            &prepared.rms_concat,
-            rms_concat::WorkflowArgs {
-                a: (&dest_3d).into(),
-                b: (&msg_3d).into(),
-                epsilon: (prepared.plan.norm_epsilon as f32).into(),
-            },
-        )
-        .map_err(|e| format!("enqueue rms_concat: {e}"))?
-        .value;
-    let low = enqueue_project(
-        prepared,
-        graph,
-        sc,
-        m,
-        (&cat).into(),
-        prepared.activation,
-        down,
-        prepared.activation,
-    )?;
+    let low = if let Some(rcp) = prepared.rms_concat_project.as_ref().filter(|_| {
+        m > 16
+            && h % 64 == 0
+            && down.tensor.element() == prepared.activation
+            && down.scale.is_none()
+            && down.tensor.extents()[1] == 2 * h
+    }) {
+        let down_3d = down
+            .tensor
+            .reshape(&[1, down.tensor.extents()[0], down.tensor.extents()[1]])
+            .map_err(|e| e.to_string())?;
+        let down_port = sc.bind_tensor(graph, &down_3d)?;
+        graph
+            .enqueue(
+                rcp,
+                rms_concat_project::WorkflowArgs {
+                    a: (&dest_3d).into(),
+                    b: (&msg_3d).into(),
+                    weight: down_port.tensor().into(),
+                    epsilon: (prepared.plan.norm_epsilon as f32).into(),
+                },
+            )
+            .map_err(|e| format!("enqueue rms_concat_project: {e}"))?
+            .value
+    } else {
+        let cat = graph
+            .enqueue(
+                &prepared.rms_concat,
+                rms_concat::WorkflowArgs {
+                    a: (&dest_3d).into(),
+                    b: (&msg_3d).into(),
+                    epsilon: (prepared.plan.norm_epsilon as f32).into(),
+                },
+            )
+            .map_err(|e| format!("enqueue rms_concat: {e}"))?
+            .value;
+        enqueue_project(
+            prepared,
+            graph,
+            sc,
+            m,
+            (&cat).into(),
+            prepared.activation,
+            down,
+            prepared.activation,
+        )?
+    };
 
     let enqueue_gate = |graph: &mut NativeGraph,
                         sc: &mut StaticCollector<'_, '_>,
@@ -1353,19 +1380,6 @@ fn enqueue_cross_pass_split_qkv(
                     x_q.reshape(&[1, m, h])
                 };
                 let m3 = msg3.reshape(&[3, m, h]);
-                let cat_g3 = graph
-                    .enqueue(
-                        &prepared.rms_concat,
-                        rms_concat::WorkflowArgs {
-                            a: (&d_in).into(),
-                            b: (&m3).into(),
-                            epsilon: (prepared.plan.norm_epsilon as f32).into(),
-                        },
-                    )
-                    .map_err(|e| format!("enqueue Q=3 rms_concat: {e}"))?
-                    .value;
-
-                let empty_f32 = sc.bind_empty(graph, Element::f32(), &[0])?;
                 let down3_port = sc.bind_fused_weights(
                     graph,
                     &[
@@ -1376,18 +1390,49 @@ fn enqueue_cross_pass_split_qkv(
                     d0_elem,
                     &[3 * r, k_down],
                 )?;
-                let low3 = graph
-                    .enqueue(
-                        down_k,
-                        project_rows::WorkflowArgs {
-                            source: (&cat_g3).into(),
-                            weight: down3_port.tensor().into(),
-                            weight_scale: empty_f32.tensor().into(),
-                            weight_bound: empty_f32.tensor().into(),
-                        },
-                    )
-                    .map_err(|e| format!("enqueue G=3 W_down project_rows: {e}"))?
-                    .value;
+                let low3 = if let Some(rcp) = prepared.rms_concat_project.as_ref().filter(|_| {
+                    m > 16 && h % 64 == 0 && d0_elem == prepared.activation && k_down == 2 * h
+                }) {
+                    let down3_3d = down3_port.tensor().reshape(&[3, r, k_down]);
+                    graph
+                        .enqueue(
+                            rcp,
+                            rms_concat_project::WorkflowArgs {
+                                a: (&d_in).into(),
+                                b: (&m3).into(),
+                                weight: (&down3_3d).into(),
+                                epsilon: (prepared.plan.norm_epsilon as f32).into(),
+                            },
+                        )
+                        .map_err(|e| format!("enqueue Q=3 rms_concat_project: {e}"))?
+                        .value
+                } else {
+                    let cat_g3 = graph
+                        .enqueue(
+                            &prepared.rms_concat,
+                            rms_concat::WorkflowArgs {
+                                a: (&d_in).into(),
+                                b: (&m3).into(),
+                                epsilon: (prepared.plan.norm_epsilon as f32).into(),
+                            },
+                        )
+                        .map_err(|e| format!("enqueue Q=3 rms_concat: {e}"))?
+                        .value;
+
+                    let empty_f32 = sc.bind_empty(graph, Element::f32(), &[0])?;
+                    graph
+                        .enqueue(
+                            down_k,
+                            project_rows::WorkflowArgs {
+                                source: (&cat_g3).into(),
+                                weight: down3_port.tensor().into(),
+                                weight_scale: empty_f32.tensor().into(),
+                                weight_bound: empty_f32.tensor().into(),
+                            },
+                        )
+                        .map_err(|e| format!("enqueue G=3 W_down project_rows: {e}"))?
+                        .value
+                };
 
                 let gf3_port = sc.bind_fused_weights(
                     graph,
@@ -1447,6 +1492,7 @@ fn enqueue_cross_pass_split_qkv(
                         .value
                 } else {
                     let gf_k = gf_ranged_opt.unwrap().for_static_rows(m);
+                    let empty_f32 = sc.bind_empty(graph, Element::f32(), &[0])?;
                     let gf3 = graph
                         .enqueue(
                             gf_k,

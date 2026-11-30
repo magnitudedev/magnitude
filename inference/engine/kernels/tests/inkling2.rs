@@ -14,7 +14,8 @@ mod versions_common;
 use magnitude_kernels::{
     attention_decode, attention_rel_bias, block_attn_res_mix, causal_short_conv, dense_expand,
     head_l2_clip, inkling_head_prep, message_gate_mix, message_gate_mix_norm, project_rows,
-    project_segments, rms_concat, rnn_markov_gate, situ_limit_word, vision_norm,
+    project_segments, rms_concat, rms_concat_project, rnn_markov_gate, situ_limit_word,
+    vision_norm,
 };
 use seismic::{BackendName, Charges, Device, Element, NativeSpecialization, Tensor};
 use versions_common::{slab_arenas, Arena};
@@ -1222,6 +1223,11 @@ fn attention_rel_bias_and_dynamic_sink_parity() {
             let mut hk_slab = arenas.remove(0);
             let mut hv_slab = arenas.remove(0);
 
+            let trace = if m > 16 && device.backend() == BackendName::Cuda {
+                Some(device.trace_submissions(seismic::TraceDetail::Launches).unwrap())
+            } else {
+                None
+            };
             let out = kernel
                 .call(&charges, attention_rel_bias::Args {
                     query: &q_t,
@@ -1243,6 +1249,23 @@ fn attention_rel_bias_and_dynamic_sink_parity() {
                 })
                 .unwrap()
                 .value;
+            if let Some(trace) = trace {
+                let subs = trace.collect().unwrap();
+                let mut checked = 0usize;
+                for sub in &subs {
+                    for l in &sub.launches {
+                        if let Some(geom) = &l.geometry {
+                            checked += 1;
+                            assert_eq!(
+                                geom.shared_bytes, 0,
+                                "CUDA F32 attention_rel_bias prefill should reserve 0 B shared_bytes, got {}",
+                                geom.shared_bytes
+                            );
+                        }
+                    }
+                }
+                assert!(checked > 0, "expected at least one CUDA attention_rel_bias prefill launch with geometry");
+            }
 
             assert_close(
                 &format!("attention_rel_bias({:?}, M={m}, SK={sk}, U={u})", device.backend()),
@@ -4448,6 +4471,77 @@ fn cuda_operand1_f16_acc_mma_parity() {
                 assert!(r_bf16 <= 8.0, "seg_qkv.s{s}: r_bf16={r_bf16:.4} > 8.0");
             }
         }
+
+        // 3. Multi-kblock cancellation witness (SPLIT=1, STAGE_DENSE, OPERAND=1):
+        // With BF16 A=16 and W=+16 for cols [0..512) and -16 for cols [512..1024),
+        // each 64-product k-block accumulates +-16384 (exact in FP16) before widening
+        // to FP32, so the full dot product cancels exactly to 0.0 instead of
+        // overflowing FP16 (65504) across multiple k-blocks.
+        {
+            let (m, k, n) = (256usize, 1024u64, 256u64);
+            let entry = project_rows::native_entry_with(project_rows::Elements {
+                A: Element::bf16(),
+                W: Element::bf16(),
+                Y: Element::bf16(),
+            });
+            let imp = entry.offered(&device).unwrap().expect("cuda project_rows");
+            let base_statics = NativeSpecialization::new()
+                .with_static("G", 1)
+                .with_static("K", k)
+                .with_static("N", n)
+                .with_static("WS", 0);
+            let ref_spec = imp
+                .default_specialization(&base_statics)
+                .unwrap()
+                .with_param("OPERAND", 0)
+                .with_param("SPLIT", 1);
+            let cand_spec = imp
+                .default_specialization(&base_statics)
+                .unwrap()
+                .with_param("OPERAND", 1)
+                .with_param("SPLIT", 1);
+            let k_ref = entry.prepare(&device, &ref_spec).unwrap();
+            let k_cand = entry.prepare(&device, &cand_spec).unwrap();
+
+            let src_vals = vec![16.0f32; m * k as usize];
+            let mut w_vals = vec![0.0f32; (n * k) as usize];
+            for row in 0..n as usize {
+                let row_off = row * k as usize;
+                for col in 0..512 {
+                    w_vals[row_off + col] = 16.0;
+                }
+                for col in 512..1024 {
+                    w_vals[row_off + col] = -16.0;
+                }
+            }
+            let src_t = bf16_tensor(&device, &[m as u64, k], &src_vals);
+            let w_t = bf16_tensor(&device, &[n, k], &w_vals);
+            let ref_vals = read_bf16_or_f32(
+                &k_ref
+                    .call(&charges, project_rows::Args {
+                        source: &src_t,
+                        weight: &w_t,
+                        weight_scale: &empty_f32,
+                        weight_bound: &empty_f32,
+                    })
+                    .unwrap()
+                    .value,
+            );
+            let cand_vals = read_bf16_or_f32(
+                &k_cand
+                    .call(&charges, project_rows::Args {
+                        source: &src_t,
+                        weight: &w_t,
+                        weight_scale: &empty_f32,
+                        weight_bound: &empty_f32,
+                    })
+                    .unwrap()
+                    .value,
+            );
+            for (i, (&c, &r)) in cand_vals.iter().zip(ref_vals.iter()).enumerate() {
+                assert!(r == 0.0 && c == 0.0, "cancellation_witness idx={i} c={c} r={r}");
+            }
+        }
     }
 }
 
@@ -4607,6 +4701,189 @@ fn cuda_message_gate_bench() {
                 1e6 * seconds[7],
                 1e6 * seconds[0],
             );
+        }
+    }
+}
+
+#[test]
+fn rms_concat_project_parity() {
+    let to_bf16 = |v: f32| -> u16 {
+        let bits = v.to_bits();
+        let lsb = (bits >> 16) & 1;
+        ((bits.wrapping_add(0x7fff + lsb)) >> 16) as u16
+    };
+    let from_bf16 = |b: u16| -> f32 { f32::from_bits((b as u32) << 16) };
+    let bf16_tensor = |device: &Device, shape: &[u64], values: &[f32]| -> Tensor {
+        let charges = Charges::tally(device);
+        let bytes: Vec<u8> = values.iter().flat_map(|&v| to_bf16(v).to_le_bytes()).collect();
+        Tensor::from_host(&charges, Element::bf16(), shape, &bytes).unwrap()
+    };
+    let read_bf16 = |tensor: &Tensor| -> Vec<f32> {
+        tensor
+            .read_to_host()
+            .unwrap()
+            .chunks_exact(2)
+            .map(|b| from_bf16(u16::from_le_bytes([b[0], b[1]])))
+            .collect()
+    };
+
+    let eps = 1e-6f32;
+    for device in devices() {
+        let charges = Charges::tally(&device);
+        let k = declared::prepared(
+            &device,
+            &rms_concat_project::native_entry_with(rms_concat_project::Elements {
+                A: Element::bf16(),
+                W: Element::bf16(),
+            }),
+            &NativeSpecialization::new(),
+        )
+        .unwrap();
+        for &(qa, q, m, h, r) in &[(1usize, 1, 37, 256, 64), (1, 3, 37, 256, 64), (3, 3, 21, 128, 64)] {
+            let a_vals = pattern(qa * m * h, 101 + (q as u32), 1.5);
+            let b_vals = pattern(q * m * h, 203 + (qa as u32), 1.5);
+            let w_vals = pattern(q * r * 2 * h, 307 + (h as u32), 0.2);
+
+            let mut expected = vec![0.0f32; m * q * r];
+            for qi in 0..q {
+                let qai = if qa == 1 { 0 } else { qi };
+                for row in 0..m {
+                    let a_off = (qai * m + row) * h;
+                    let b_off = (qi * m + row) * h;
+                    let sq_a: f32 = a_vals[a_off..a_off + h].iter().map(|v| v * v).sum();
+                    let sq_b: f32 = b_vals[b_off..b_off + h].iter().map(|v| v * v).sum();
+                    let inv_a = 1.0f32 / (sq_a / h as f32 + eps).sqrt();
+                    let inv_b = 1.0f32 / (sq_b / h as f32 + eps).sqrt();
+                    for ri in 0..r {
+                        let w_off = (qi * r + ri) * 2 * h;
+                        let mut acc = 0.0f32;
+                        for hi in 0..h {
+                            let na = from_bf16(to_bf16(a_vals[a_off + hi] * inv_a));
+                            let nb = from_bf16(to_bf16(b_vals[b_off + hi] * inv_b));
+                            let wa = from_bf16(to_bf16(w_vals[w_off + hi]));
+                            let wb = from_bf16(to_bf16(w_vals[w_off + h + hi]));
+                            acc += na * wa + nb * wb;
+                        }
+                        expected[row * q * r + qi * r + ri] = from_bf16(to_bf16(acc));
+                    }
+                }
+            }
+
+            let a_t = f32_tensor(&device, &[qa as u64, m as u64, h as u64], &a_vals);
+            let b_t = f32_tensor(&device, &[q as u64, m as u64, h as u64], &b_vals);
+            let w_t = bf16_tensor(&device, &[q as u64, r as u64, (2 * h) as u64], &w_vals);
+            let out_t = k
+                .call(&charges, rms_concat_project::Args { a: &a_t, b: &b_t, weight: &w_t, epsilon: eps })
+                .unwrap()
+                .value;
+            assert_close(
+                &format!("rms_concat_project({:?}, QA={qa}, Q={q}, M={m}, H={h}, R={r})", device.backend()),
+                &read_bf16(&out_t),
+                &expected,
+                5e-2,
+                2e-2,
+            );
+        }
+
+        // Edge case (a): large-magnitude overflow guard (`a ~ 1e17, b = 0, W_a ~ 1e22`).
+        // Unnormalized `a @ W_a^T` would overflow F32 (`1e39 -> +inf`), whereas
+        // normalizing before BF16 quantization produces finite exact output.
+        {
+            let (qa, q, m, h, r) = (1usize, 1usize, 4usize, 64usize, 64usize);
+            let a_vals = vec![1.0e17f32; qa * m * h];
+            let b_vals = vec![0.0f32; q * m * h];
+            let mut w_vals = vec![0.0f32; q * r * 2 * h];
+            for ri in 0..r {
+                w_vals[ri * 2 * h] = 1.0e22f32;
+            }
+            let a_t = f32_tensor(&device, &[qa as u64, m as u64, h as u64], &a_vals);
+            let b_t = f32_tensor(&device, &[q as u64, m as u64, h as u64], &b_vals);
+            let w_t = bf16_tensor(&device, &[q as u64, r as u64, (2 * h) as u64], &w_vals);
+            let out_t = k
+                .call(&charges, rms_concat_project::Args { a: &a_t, b: &b_t, weight: &w_t, epsilon: eps })
+                .unwrap()
+                .value;
+            let got = read_bf16(&out_t);
+            let exp_val = from_bf16(to_bf16(1.0e22f32));
+            for (idx, &v) in got.iter().enumerate() {
+                assert!(v.is_finite(), "overflow case produced non-finite value at {idx}: {v}");
+                assert!(
+                    (v - exp_val).abs() <= exp_val.abs() * 2e-2,
+                    "overflow case mismatch at {idx}: got={v}, expected={exp_val}"
+                );
+            }
+        }
+
+        // Edge case (b): ordinary-magnitude post-normalization BF16 cancellation
+        // (`a = [1.0, 1.004, 0.8 x 62], b = 0, W_a = [1.0, -1.0, 0 x 62], H = 64, eps = 1e-5`).
+        {
+            let (qa, q, m, h, r) = (1usize, 1usize, 2usize, 64usize, 64usize);
+            let mut a_vals = vec![0.8f32; qa * m * h];
+            for row in 0..m {
+                a_vals[row * h] = 1.0f32;
+                a_vals[row * h + 1] = 1.004f32;
+            }
+            let b_vals = vec![0.0f32; q * m * h];
+            let mut w_vals = vec![0.0f32; q * r * 2 * h];
+            for ri in 0..r {
+                w_vals[ri * 2 * h] = 1.0f32;
+                w_vals[ri * 2 * h + 1] = -1.0f32;
+            }
+            let a_t = f32_tensor(&device, &[qa as u64, m as u64, h as u64], &a_vals);
+            let b_t = f32_tensor(&device, &[q as u64, m as u64, h as u64], &b_vals);
+            let w_t = bf16_tensor(&device, &[q as u64, r as u64, (2 * h) as u64], &w_vals);
+            let out_t = k
+                .call(&charges, rms_concat_project::Args { a: &a_t, b: &b_t, weight: &w_t, epsilon: 1e-5f32 })
+                .unwrap()
+                .value;
+            let got = read_bf16(&out_t);
+            let sq_a: f32 = a_vals[..h].iter().map(|v| v * v).sum();
+            let inv_a = 1.0f32 / (sq_a / h as f32 + 1e-5f32).sqrt();
+            let na0 = from_bf16(to_bf16(1.0f32 * inv_a));
+            let na1 = from_bf16(to_bf16(1.004f32 * inv_a));
+            let exp_val = from_bf16(to_bf16(na0 - na1));
+            for (idx, &v) in got.iter().enumerate() {
+                assert!(
+                    (v - exp_val).abs() <= 1e-6,
+                    "cancellation case mismatch on {:?} at {idx}: got={v}, expected={exp_val} (na0={na0}, na1={na1})",
+                    device.backend()
+                );
+            }
+        }
+
+        // Edge case (c): alternating A/B cancellation at large weight magnitude
+        // (`H = 64`, all-one `a` and `b`, `eps = 1e-5`, `W_a = +BF16(1e38)`,
+        // `W_b = -BF16(1e38)` -> semantic output `0.0`). Running all 64 A
+        // products before any B product overflows F32 (`64 * 1e38 > 3.4e38`),
+        // whereas interleaving A/B pairs cancels within every MMA tile.
+        {
+            let (qa, q, m, h, r) = (1usize, 1usize, 2usize, 64usize, 64usize);
+            let a_vals = vec![1.0f32; qa * m * h];
+            let b_vals = vec![1.0f32; q * m * h];
+            let mut w_vals = vec![0.0f32; q * r * 2 * h];
+            let w_pos = from_bf16(to_bf16(1.0e38f32));
+            let w_neg = -w_pos;
+            for ri in 0..r {
+                for hi in 0..h {
+                    w_vals[ri * 2 * h + hi] = w_pos;
+                    w_vals[ri * 2 * h + h + hi] = w_neg;
+                }
+            }
+            let a_t = f32_tensor(&device, &[qa as u64, m as u64, h as u64], &a_vals);
+            let b_t = f32_tensor(&device, &[q as u64, m as u64, h as u64], &b_vals);
+            let w_t = bf16_tensor(&device, &[q as u64, r as u64, (2 * h) as u64], &w_vals);
+            let out_t = k
+                .call(&charges, rms_concat_project::Args { a: &a_t, b: &b_t, weight: &w_t, epsilon: 1e-5f32 })
+                .unwrap()
+                .value;
+            let got = read_bf16(&out_t);
+            for (idx, &v) in got.iter().enumerate() {
+                assert!(
+                    v == 0.0,
+                    "alternating A/B 1e38 cancellation mismatch on {:?} at {idx}: got={v}, expected=0.0",
+                    device.backend()
+                );
+            }
         }
     }
 }
