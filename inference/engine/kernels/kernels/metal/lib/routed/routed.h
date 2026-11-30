@@ -820,13 +820,7 @@ struct gemm_coalesce<gemm_store<routed::BlockOutput<A>>> {
         const uint row = f.m0 + m;
         const ulong base = ulong(row / f.out.tile_rows) * f.out.stride0
             + ulong(row % f.out.tile_rows) * f.out.stride1 + ulong(f.first + c);
-        if (((f.out.stride0 & 7ul) == 0ul) && ((f.out.stride1 & 7ul) == 0ul) && ((f.first & 7u) == 0u)
-            && c + 8u <= valid_cols) {
-            f.out.y.put_raw8(base, *reinterpret_cast<threadgroup const uint4 *>(slm_row + c));
-        } else {
-            for (uint j = 0u; j < 8u && c + j < valid_cols; ++j)
-                f.out.y.put_raw(base + j, as_type<typename A::storage>(slm_row[c + j]));
-        }
+        gemm_flush8(f.out.y, base, c, valid_cols, slm_row);
     }
 };
 } // namespace projection

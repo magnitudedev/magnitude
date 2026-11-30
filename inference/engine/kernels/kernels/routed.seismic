@@ -542,7 +542,7 @@ projection routed for cuda:
     scratch expand_partials bytes (SPLIT * 2 * M * N * 4) when STACKED == 0 and SPLIT > 1 for grouped
     scratch product_codes bytes (PRODUCT_ROWS * N) when INT8 == 1 for grouped
     scratch product_groups bytes (PRODUCT_ROWS * N / 4) when INT8 == 1 for grouped
-    scratch tiles bytes (B * 16) when STACKED == 1 for grouped
+    scratch tiles bytes (B * (8 + 8 * min(1, DOWN_BM - BM))) when STACKED == 1 for grouped
     scratch stage_grid bytes (12) when STACKED == 1 for grouped
     scratch expand_grid bytes (12) when STACKED == 1 for grouped
     scratch quantize_grid bytes (12) when STACKED == 1 for grouped
@@ -614,7 +614,7 @@ projection routed for cuda:
         grid (quantize_grid)
         threads_per_threadgroup (256, 1, 1)
     launch down for grouped when STACKED == 1:
-        reads (INT8, OPERAND, DOWN_BM)
+        reads (INT8, OPERAND, BM, DOWN_BM)
         threadgroups (ceil_div(ceil_div(WIDTH, 16), 8), ceil_div(T, DOWN_BM), TILE_BLOCKS)
         grid (down_grid)
         threads_per_threadgroup (256, 1, 1)

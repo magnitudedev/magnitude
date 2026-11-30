@@ -1444,6 +1444,20 @@ struct gemm_store_part {
     }
 };
 
+// Flushes up to 8 16-bit elements from SLM to device output `y` at `base`,
+// emitting a 16-byte vector store only when the destination pointer itself is
+// 16-byte aligned and all 8 columns are valid.
+template <typename A>
+inline void gemm_flush8(element::Out<A> y, ulong base, uint c, uint valid_cols,
+    threadgroup const ushort *slm_row) {
+    if (((reinterpret_cast<ulong>(y.stored(base)) & 15ul) == 0ul) && c + 8u <= valid_cols) {
+        y.put_raw8(base, *reinterpret_cast<threadgroup const uint4 *>(slm_row + c));
+    } else {
+        for (uint j = 0u; j < 8u && c + j < valid_cols; ++j)
+            y.put_raw(base + j, as_type<typename A::storage>(slm_row[c + j]));
+    }
+}
+
 // Trait for SLM-coalesced 16-byte epilogue stores in `gemm_tensor::emit`.
 // Enabled for contiguous 16-bit (BF16/F16) epilogues; all other epilogues fall
 // back to direct scalar `f(m, n, first, second)`.
@@ -1468,12 +1482,7 @@ struct gemm_coalesce<gemm_store<Store<A>>> {
     static void flush8(thread const gemm_store<Store<A>> &f, uint m, uint c, uint valid_cols,
         threadgroup const ushort *slm_row) {
         const ulong base = ulong(f.m0 + m) * f.out.stride0 + f.out.column + ulong(f.first + c);
-        if (((f.out.stride0 & 7ul) == 0ul) && (((f.out.column + f.first) & 7ul) == 0ul) && c + 8u <= valid_cols) {
-            f.out.y.put_raw8(base, *reinterpret_cast<threadgroup const uint4 *>(slm_row + c));
-        } else {
-            for (uint j = 0u; j < 8u && c + j < valid_cols; ++j)
-                f.out.y.put_raw(base + j, as_type<typename A::storage>(slm_row[c + j]));
-        }
+        gemm_flush8(f.out.y, base, c, valid_cols, slm_row);
     }
 };
 
@@ -1493,12 +1502,7 @@ struct gemm_coalesce<gemm_store<Activated<A>>> {
     static void flush8(thread const gemm_store<Activated<A>> &f, uint m, uint c, uint valid_cols,
         threadgroup const ushort *slm_row) {
         const ulong base = ulong(f.m0 + m) * f.out.stride0 + ulong(f.first + c);
-        if (((f.out.stride0 & 7ul) == 0ul) && ((f.first & 7u) == 0u) && c + 8u <= valid_cols) {
-            f.out.y.put_raw8(base, *reinterpret_cast<threadgroup const uint4 *>(slm_row + c));
-        } else {
-            for (uint j = 0u; j < 8u && c + j < valid_cols; ++j)
-                f.out.y.put_raw(base + j, as_type<typename A::storage>(slm_row[c + j]));
-        }
+        gemm_flush8(f.out.y, base, c, valid_cols, slm_row);
     }
 };
 
@@ -1537,12 +1541,7 @@ struct gemm_coalesce<gemm_store_pair<Glu<A>>> {
     static void flush8(thread const gemm_store_pair<Glu<A>> &f, uint m, uint c, uint valid_cols,
         threadgroup const ushort *slm_row) {
         const ulong base = ulong(f.m0 + m) * f.out.stride0 + ulong(f.first + c);
-        if (((f.out.stride0 & 7ul) == 0ul) && ((f.first & 7u) == 0u) && c + 8u <= valid_cols) {
-            f.out.y.put_raw8(base, *reinterpret_cast<threadgroup const uint4 *>(slm_row + c));
-        } else {
-            for (uint j = 0u; j < 8u && c + j < valid_cols; ++j)
-                f.out.y.put_raw(base + j, as_type<typename A::storage>(slm_row[c + j]));
-        }
+        gemm_flush8(f.out.y, base, c, valid_cols, slm_row);
     }
 };
 
@@ -1562,12 +1561,7 @@ struct gemm_coalesce<gemm_store_pair<SiluMul<A>>> {
     static void flush8(thread const gemm_store_pair<SiluMul<A>> &f, uint m, uint c, uint valid_cols,
         threadgroup const ushort *slm_row) {
         const ulong base = ulong(f.m0 + m) * f.out.stride0 + ulong(f.first + c);
-        if (((f.out.stride0 & 7ul) == 0ul) && ((f.first & 7u) == 0u) && c + 8u <= valid_cols) {
-            f.out.y.put_raw8(base, *reinterpret_cast<threadgroup const uint4 *>(slm_row + c));
-        } else {
-            for (uint j = 0u; j < 8u && c + j < valid_cols; ++j)
-                f.out.y.put_raw(base + j, as_type<typename A::storage>(slm_row[c + j]));
-        }
+        gemm_flush8(f.out.y, base, c, valid_cols, slm_row);
     }
 };
 

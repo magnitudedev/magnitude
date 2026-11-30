@@ -37,6 +37,10 @@ constexpr float LN2 = 0.6931471805599453f;
 constexpr float NEG_INF = -3.402823466e38f;
 constexpr int MAX_RQ_REGS = 32;
 
+__device__ __forceinline__ u64 split_parts(u64 m) {
+    return m > 1u ? u64(SEISMIC_CONST_REL_BIAS_PARTS) * 2u : u64(SEISMIC_CONST_REL_BIAS_PARTS);
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
     v += __shfl_xor_sync(0xffffffffu, v, 16);
     v += __shfl_xor_sync(0xffffffffu, v, 8);
@@ -2017,7 +2021,7 @@ extern "C" __launch_bounds__(128) __global__ void attention_rel_bias_partial_ver
     const u64 EXT = SEISMIC_DIM_EXT;
     const u64 DR = SEISMIC_DIM_DR;
     const u64 RE = SEISMIC_DIM_RE;
-    const u64 parts = SEISMIC_CONST_REL_BIAS_PARTS;
+    const u64 parts = rel_bias_attn::split_parts(M);
     const float scale = __uint_as_float((unsigned)SEISMIC_PARAM_SCALE);
 
     seismic_dependency_start();
@@ -2134,7 +2138,7 @@ extern "C" __launch_bounds__(128) __global__ void attention_rel_bias_partial(SEI
     const u64 EXT = SEISMIC_DIM_EXT;
     const u64 DR = SEISMIC_DIM_DR;
     const u64 RE = SEISMIC_DIM_RE;
-    const u64 parts = SEISMIC_CONST_REL_BIAS_PARTS;
+    const u64 parts = rel_bias_attn::split_parts(M);
     const float scale = __uint_as_float((unsigned)SEISMIC_PARAM_SCALE);
 
     seismic_dependency_start();
@@ -2196,7 +2200,7 @@ extern "C" __launch_bounds__(32) __global__ void attention_rel_bias_merge(SEISMI
     const u64 W = SEISMIC_DIM_W;
     const u64 U = SEISMIC_DIM_U;
     const u64 SK = SEISMIC_DIM_SK;
-    const u64 parts = SEISMIC_CONST_REL_BIAS_PARTS;
+    const u64 parts = rel_bias_attn::split_parts(SEISMIC_DIM_M);
     const int gate_function = static_cast<int>(SEISMIC_PARAM_GATE_FUNCTION);
     const u64 base_slot = (row * (SEISMIC_DIM_KV * SEISMIC_DIM_G) + q_head) * parts;
     const int regs = static_cast<int>((W + 31u) / 32u);

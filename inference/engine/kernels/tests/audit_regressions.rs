@@ -1,0 +1,634 @@
+//! Regression checks for the 4 cross-backend kernel/shader fixes from the
+//! 85128d67c8 audit:
+//! 1. Vulkan `project_segments` NVFP4 operand recipe 1 (`PROJECTION_STAGED` order + `Out` parameter).
+//! 2. Metal `projection.h` 16-byte pointer alignment before `uint4` stores on 4-byte views.
+//! 3. CUDA `routed_experts` / `routed_experts_up` single descriptor list when `BM == DOWN_BM`.
+//! 4. `attention_rel_bias` partition doubling scoped to CUDA verify (`M > 1`).
+
+use magnitude_kernels::{
+    attention_rel_bias, dense_expand, dense_up, project_rows, project_segments, routed_experts,
+    routed_experts_up,
+};
+use seismic::coverage::{form_requests, InProcess, Progress, Toolchain};
+use seismic::{BackendName, Charges, Element, Entry as _, EntryContract, KernelRequest, NativeSpecialization};
+use seismic_lang::registry::{self, Layout};
+
+struct OverrideDevice {
+    backend: BackendName,
+    overrides: &'static [(&'static str, u64)],
+}
+
+impl seismic::device::DeviceValues for OverrideDevice {
+    fn value(&self, name: &str) -> u64 {
+        self.overrides
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| *v)
+            .unwrap_or_else(|| seismic::device::BackendFloor(self.backend).value(name))
+    }
+
+    fn measured(&self, name: &str) -> Option<u64> {
+        seismic::device::BackendFloor(self.backend).measured(name)
+    }
+}
+
+#[test]
+fn vulkan_project_segments_nvfp4_recipe1_compiles() {
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let nvfp4 = Element::stored("nvfp4g16", Layout::Rows16).unwrap();
+    let q8 = Element::stored("q8g32s", Layout::Rows16).unwrap();
+    let bf16 = Element::bf16();
+    let implementation =
+        seismic::generated::native_implementation_for_backend::<project_segments::Entry>(
+            BackendName::Vulkan,
+        )
+        .unwrap()
+        .expect("project_segments has a Vulkan implementation");
+    let mut requests = Vec::new();
+    for (weight, ws) in [(nvfp4, 0u64), (q8, 0u64), (nvfp4, 1u64)] {
+        let values = [
+            ("K", 64u64),
+            ("N0", 32),
+            ("N1", 32),
+            ("N2", 32),
+            ("N3", 32),
+            ("WS0", ws),
+            ("WS1", ws),
+            ("WS2", ws),
+            ("WS3", ws),
+        ];
+        let statics = implementation
+            .statics
+            .iter()
+            .map(|name| {
+                let (_, v) = values
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .unwrap_or_else(|| panic!("missing static `{name}`"));
+                (name.clone(), *v)
+            })
+            .collect();
+        requests.push(KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: project_segments::Entry::NAME,
+            elements: [
+                ("A".to_owned(), bf16),
+                ("Y".to_owned(), bf16),
+                ("W0".to_owned(), weight),
+                ("W1".to_owned(), weight),
+                ("W2".to_owned(), weight),
+                ("W3".to_owned(), weight),
+            ]
+            .into_iter()
+            .collect(),
+            statics,
+        });
+    }
+    let results = form_requests(&module, &toolchain, &InProcess, &requests, &Progress::default());
+    assert_eq!(results.len(), requests.len());
+    for (req, res) in requests.iter().zip(results) {
+        if let Err(err) = res {
+            panic!("Vulkan project_segments failed to form ({req}): {err}");
+        }
+    }
+}
+
+fn encode_16bit(element: Element, values: &[f32]) -> Vec<u8> {
+    if element == Element::bf16() {
+        values
+            .iter()
+            .flat_map(|v| ((registry::bf16_round(*v).to_bits() >> 16) as u16).to_le_bytes())
+            .collect()
+    } else if element == Element::f16() {
+        values
+            .iter()
+            .flat_map(|v| registry::f16_bits(*v).to_le_bytes())
+            .collect()
+    } else {
+        panic!("expected bf16 or f16, got {element:?}");
+    }
+}
+
+fn decode_16bit(element: Element, bytes: &[u8]) -> Vec<f32> {
+    if element == Element::bf16() {
+        bytes
+            .chunks_exact(2)
+            .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
+            .collect()
+    } else if element == Element::f16() {
+        bytes
+            .chunks_exact(2)
+            .map(|b| registry::f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
+            .collect()
+    } else {
+        panic!("expected bf16 or f16, got {element:?}");
+    }
+}
+
+fn round_16bit(element: Element, value: f32) -> f32 {
+    if element == Element::bf16() {
+        registry::bf16_round(value)
+    } else if element == Element::f16() {
+        registry::f16_round(value)
+    } else {
+        panic!("expected bf16 or f16, got {element:?}");
+    }
+}
+
+#[test]
+fn metal_gemm_4byte_offset_subviews_match_scalar_reference() {
+    let Some(device) = seismic_native_tests::fresh_device(BackendName::Metal) else {
+        return;
+    };
+    let charges = Charges::tally(&device);
+    let m = 65usize;
+    let k = 64usize;
+    let n = 16usize;
+
+    let src_vals: Vec<f32> = (0..m * k)
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.125)
+        .collect();
+    let w_vals: Vec<f32> = (0..n * k)
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.0625)
+        .collect();
+    let u_vals: Vec<f32> = (0..n * k)
+        .map(|i| ((i % 13) as f32 - 6.0) * 0.0625)
+        .collect();
+    let empty_f32 = seismic::Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap();
+    let empty_glu = seismic::Tensor::from_host(&charges, Element::i32(), &[0, 0], &[]).unwrap();
+    let out_rows_bytes: Vec<u8> = (0..m as i32).flat_map(|r| r.to_le_bytes()).collect();
+    let out_rows =
+        seismic::Tensor::from_host(&charges, Element::i32(), &[m as u64], &out_rows_bytes).unwrap();
+    let ones_f32 = vec![1.0f32; k];
+    let norm_f32 = seismic::Tensor::from_host(
+        &charges,
+        Element::f32(),
+        &[k as u64],
+        &ones_f32
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+
+    for elem in [Element::bf16(), Element::f16()] {
+        let src_host: Vec<f32> = src_vals.iter().map(|&v| round_16bit(elem, v)).collect();
+        let w_host: Vec<f32> = w_vals.iter().map(|&v| round_16bit(elem, v)).collect();
+        let u_host: Vec<f32> = u_vals.iter().map(|&v| round_16bit(elem, v)).collect();
+
+        let src_tensor = seismic::Tensor::from_host(
+            &charges,
+            elem,
+            &[m as u64, k as u64],
+            &encode_16bit(elem, &src_host),
+        )
+        .unwrap();
+        let residual_tensor = seismic::Tensor::from_host(
+            &charges,
+            Element::f32(),
+            &[m as u64, k as u64],
+            &src_host
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let w_tensor = seismic::Tensor::from_host(
+            &charges,
+            elem,
+            &[n as u64, k as u64],
+            &encode_16bit(elem, &w_host),
+        )
+        .unwrap();
+        let u_tensor = seismic::Tensor::from_host(
+            &charges,
+            elem,
+            &[n as u64, k as u64],
+            &encode_16bit(elem, &u_host),
+        )
+        .unwrap();
+
+        let mut expected_store = vec![0.0f32; m * n];
+        let mut expected_silu = vec![0.0f32; m * n];
+        let mut expected_glu = vec![0.0f32; m * n];
+        for r in 0..m {
+            let sq_sum: f32 = src_host[r * k..(r + 1) * k].iter().map(|v| v * v).sum();
+            let inv = 1.0f32 / (sq_sum / k as f32 + 1e-5f32).sqrt();
+            for c in 0..n {
+                let mut acc_plain = 0.0f32;
+                let mut acc_w = 0.0f32;
+                let mut acc_u = 0.0f32;
+                for j in 0..k {
+                    acc_plain += src_host[r * k + j] * w_host[c * k + j];
+                    let x = round_16bit(elem, src_host[r * k + j] * inv);
+                    acc_w += x * w_host[c * k + j];
+                    acc_u += x * u_host[c * k + j];
+                }
+                expected_store[r * n + c] = round_16bit(elem, acc_plain);
+                let rw = round_16bit(elem, acc_w);
+                let ru = round_16bit(elem, acc_u);
+                let silu_w = rw / (1.0f32 + (-rw).exp());
+                expected_silu[r * n + c] = round_16bit(elem, silu_w);
+                expected_glu[r * n + c] = round_16bit(elem, round_16bit(elem, silu_w) * ru);
+            }
+        }
+
+        // Test Store<A> (`project_rows`), Activated<A> (`dense_up`), Glu<A> (`dense_expand`)
+        // across both TALL=0 (gemm_tensor/gemm_coalesce path on Metal 4) and TALL=1.
+        for tall in [0u64, 1u64] {
+            let proj_entry = project_rows::native_entry_with(project_rows::Elements {
+                A: elem,
+                W: elem,
+                Y: elem,
+            });
+            let proj_on = proj_entry.offered(&device).unwrap().unwrap();
+            let proj_statics = NativeSpecialization::new()
+                .with_static("G", 1)
+                .with_static("K", k as u64)
+                .with_static("N", n as u64)
+                .with_static("WS", 0)
+                .with_static("WB", 0);
+            let mut proj_spec = proj_on.default_specialization(&proj_statics).unwrap();
+            proj_spec = proj_spec.with_param("TALL", tall).with_param("PACK", 0);
+            if proj_on.validate(&proj_spec).is_ok() {
+                let kernel = proj_entry.prepare(&device, &proj_spec).unwrap();
+                let mut results = Vec::new();
+                for offset in [0u64, 4u64] {
+                    let backing =
+                        seismic::Tensor::zeros(&charges, elem, &[m as u64 * n as u64 + 4]).unwrap();
+                    let mut out_view = backing.region(elem, &[m as u64, n as u64], offset).unwrap();
+                    kernel
+                        .call_into(
+                            &charges,
+                            project_rows::Args {
+                                source: &src_tensor,
+                                weight: &w_tensor,
+                                weight_scale: &empty_f32,
+                                weight_bound: &empty_f32,
+                            },
+                            project_rows::OutputArgs {
+                                value: &mut out_view,
+                            },
+                        )
+                        .unwrap();
+                    let got = decode_16bit(elem, &out_view.read_to_host().unwrap());
+                    for (idx, (&actual, &exp)) in got.iter().zip(&expected_store).enumerate() {
+                        let tol = 0.05 + 0.02 * exp.abs();
+                        assert!(
+                            (actual - exp).abs() <= tol,
+                            "project_rows {elem:?} tall={tall} offset={offset} idx={idx}: got {actual}, expected {exp}"
+                        );
+                    }
+                    results.push(got);
+                }
+                assert_eq!(
+                    results[0], results[1],
+                    "project_rows {elem:?} tall={tall} offset 0 vs 4"
+                );
+            }
+
+            let up_entry = dense_up::native_entry_with(dense_up::Elements {
+                A: elem,
+                NW: Element::f32(),
+                UW: elem,
+            });
+            let up_on = up_entry.offered(&device).unwrap().unwrap();
+            let up_statics = NativeSpecialization::new()
+                .with_static("H", k as u64)
+                .with_static("F", n as u64)
+                .with_static("US", 0);
+            let mut up_spec = up_on.default_specialization(&up_statics).unwrap();
+            up_spec = up_spec.with_param("TALL", tall).with_param("PACK", 0);
+            if up_on.validate(&up_spec).is_ok() {
+                let kernel = up_entry.prepare(&device, &up_spec).unwrap();
+                let mut results = Vec::new();
+                for offset in [0u64, 4u64] {
+                    let backing =
+                        seismic::Tensor::zeros(&charges, elem, &[m as u64 * n as u64 + 4]).unwrap();
+                    let mut out_view = backing.region(elem, &[m as u64, n as u64], offset).unwrap();
+                    kernel
+                        .call_into(
+                            &charges,
+                            dense_up::Args {
+                                residual: &residual_tensor,
+                                norm: &norm_f32,
+                                up_weight: &w_tensor,
+                                out_rows: &out_rows,
+                                eps: 1e-5,
+                                activation: 0,
+                                up_scale: &empty_f32,
+                            },
+                            dense_up::OutputArgs {
+                                value: &mut out_view,
+                            },
+                        )
+                        .unwrap();
+                    let got = decode_16bit(elem, &out_view.read_to_host().unwrap());
+                    for (idx, (&actual, &exp)) in got.iter().zip(&expected_silu).enumerate() {
+                        let tol = 0.05 + 0.02 * exp.abs();
+                        assert!(
+                            (actual - exp).abs() <= tol,
+                            "dense_up {elem:?} tall={tall} offset={offset} idx={idx}: got {actual}, expected {exp}"
+                        );
+                    }
+                    results.push(got);
+                }
+                assert_eq!(
+                    results[0], results[1],
+                    "dense_up {elem:?} tall={tall} offset 0 vs 4"
+                );
+            }
+
+            let exp_entry = dense_expand::native_entry_with(dense_expand::Elements {
+                A: elem,
+                NW: Element::f32(),
+                GW: elem,
+                UW: elem,
+            });
+            let exp_on = exp_entry.offered(&device).unwrap().unwrap();
+            let exp_statics = NativeSpecialization::new()
+                .with_static("H", k as u64)
+                .with_static("F", n as u64)
+                .with_static("GS", 0)
+                .with_static("US", 0)
+                .with_static("GB", 0)
+                .with_static("UB", 0)
+                .with_static("LB", 0);
+            let mut exp_spec = exp_on.default_specialization(&exp_statics).unwrap();
+            exp_spec = exp_spec.with_param("TALL", tall).with_param("PACK", 0);
+            if exp_on.validate(&exp_spec).is_ok() {
+                let kernel = exp_entry.prepare(&device, &exp_spec).unwrap();
+                let mut results = Vec::new();
+                for offset in [0u64, 4u64] {
+                    let backing =
+                        seismic::Tensor::zeros(&charges, elem, &[m as u64 * n as u64 + 4]).unwrap();
+                    let mut out_view = backing.region(elem, &[m as u64, n as u64], offset).unwrap();
+                    kernel
+                        .call_into(
+                            &charges,
+                            dense_expand::Args {
+                                residual: &residual_tensor,
+                                norm: &norm_f32,
+                                gate_weight: &w_tensor,
+                                up_weight: &u_tensor,
+                                out_rows: &out_rows,
+                                eps: 1e-5,
+                                activation: 0,
+                                gate_scale: &empty_f32,
+                                up_scale: &empty_f32,
+                                gate_bound: &empty_f32,
+                                up_bound: &empty_f32,
+                                glu_limit: &empty_glu,
+                            },
+                            dense_expand::OutputArgs {
+                                value: &mut out_view,
+                            },
+                        )
+                        .unwrap();
+                    let got = decode_16bit(elem, &out_view.read_to_host().unwrap());
+                    for (idx, (&actual, &exp)) in got.iter().zip(&expected_glu).enumerate() {
+                        let tol = 0.05 + 0.02 * exp.abs();
+                        assert!(
+                            (actual - exp).abs() <= tol,
+                            "dense_expand {elem:?} tall={tall} offset={offset} idx={idx}: got {actual}, expected {exp}"
+                        );
+                    }
+                    results.push(got);
+                }
+                assert_eq!(
+                    results[0], results[1],
+                    "dense_expand {elem:?} tall={tall} offset 0 vs 4"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cuda_routed_experts_equal_tile_uses_single_descriptor_list() {
+    let bf16 = Element::bf16();
+    let nvfp4 = Element::stored("nvfp4g16", Layout::Rows16).unwrap();
+    let cuda_dev = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[
+            ("units", 128),
+            ("shared_bytes_per_group", 101376),
+            ("shared_bytes_per_unit", 101376),
+            ("fp4_mma", 1),
+        ],
+    };
+    let b = 1024u64;
+    let dims = [
+        ("H", 2304u64),
+        ("F", 1152),
+        ("E", 128),
+        ("GS", 0),
+        ("US", 0),
+        ("X", 0),
+        ("QS", 0),
+        ("R", 1),
+        ("LB", 0),
+        ("M", 512),
+        ("B", b),
+        ("T", 64),
+    ];
+    let elements = [
+        ("A", bf16),
+        ("EGW", nvfp4),
+        ("EUW", nvfp4),
+        ("EDW", nvfp4),
+    ];
+    let tiles_bytes = |elems: &[(&str, Element)], bm: u64, down_bm: u64| -> u64 {
+        let sizing = routed_experts::Entry::contract_sizing(
+            BackendName::Cuda,
+            Some(&cuda_dev),
+            elems,
+            &dims,
+            &[("INT8", 0), ("OPERAND", 0), ("BM", bm), ("DOWN_BM", down_bm)],
+        )
+        .unwrap();
+        // `tiles` is the B * 8 or B * 16 scratch buffer.
+        sizing
+            .scratch
+            .iter()
+            .find(|s| s.bytes == b * 8 || s.bytes == b * 16)
+            .expect("tiles scratch present")
+            .bytes
+    };
+    assert_eq!(tiles_bytes(&elements, 64, 64), b * 8);
+    assert_eq!(tiles_bytes(&elements, 32, 32), b * 8);
+    assert_eq!(tiles_bytes(&elements, 64, 128), b * 16);
+    let bf16_elements = [("A", bf16), ("EGW", bf16), ("EUW", bf16), ("EDW", bf16)];
+    assert_eq!(tiles_bytes(&bf16_elements, 128, 128), b * 8);
+
+    let up_dims = [
+        ("H", 2304u64),
+        ("F", 1152),
+        ("E", 128),
+        ("US", 0),
+        ("X", 0),
+        ("QS", 0),
+        ("R", 1),
+        ("M", 512),
+        ("B", b),
+        ("T", 64),
+    ];
+    let up_elements = [("A", bf16), ("EUW", nvfp4), ("EDW", nvfp4)];
+    let up_equal = routed_experts_up::Entry::contract_sizing(
+        BackendName::Cuda,
+        Some(&cuda_dev),
+        &up_elements,
+        &up_dims,
+        &[("INT8", 0), ("OPERAND", 0), ("BM", 64), ("DOWN_BM", 64)],
+    )
+    .unwrap();
+    assert!(up_equal.scratch.iter().any(|s| s.bytes == b * 8));
+    assert!(!up_equal.scratch.iter().any(|s| s.bytes == b * 16));
+
+    // Both CUDA down launches must read BM and DOWN_BM so equal-tile indexing uses list [0..B).
+    for cuda_impl in [
+        seismic::generated::native_implementation_for_backend::<routed_experts::Entry>(
+            BackendName::Cuda,
+        )
+        .unwrap()
+        .unwrap(),
+        seismic::generated::native_implementation_for_backend::<routed_experts_up::Entry>(
+            BackendName::Cuda,
+        )
+        .unwrap()
+        .unwrap(),
+    ] {
+        let down = cuda_impl
+            .launches
+            .iter()
+            .find(|l| l.kernel.ends_with("_down"))
+            .unwrap();
+        assert!(down.reads.iter().any(|r| r == "BM"));
+        assert!(down.reads.iter().any(|r| r == "DOWN_BM"));
+    }
+}
+
+#[test]
+fn attention_rel_bias_partition_doubling_scoped_to_cuda_verify() {
+    let bf16 = Element::bf16();
+    let elements = [("A", bf16)];
+    let m1_dims = [
+        ("M", 1u64),
+        ("T", 1024),
+        ("KV", 8),
+        ("G", 3),
+        ("W", 128),
+        ("EXT", 0),
+        ("DR", 0),
+        ("RE", 0),
+        ("U", 0),
+        ("SK", 0),
+        ("R", 1),
+    ];
+    for backend in [BackendName::Vulkan, BackendName::Metal, BackendName::Cuda] {
+        let params: &[(&str, u64)] = if backend == BackendName::Cuda {
+            &[("ACC_F16", 0)]
+        } else {
+            &[]
+        };
+        let sizing = attention_rel_bias::Entry::contract_sizing(
+            backend,
+            None,
+            &elements,
+            &m1_dims,
+            params,
+        )
+        .unwrap();
+        let total: u64 = sizing.scratch.iter().map(|s| s.bytes).sum();
+        assert_eq!(
+            total, 199_680,
+            "{backend:?} M=1 small decode must reserve 199,680 B, got {total}"
+        );
+    }
+
+    // Verify Vulkan launch grid at M=1 uses 16 partitions (8 * 3 * 16 * 1 = 384 workgroups)
+    // and at M=4 still uses 16 partitions; CUDA verify (M=4) doubles to 32 partitions.
+    let m4_dims = [
+        ("M", 4u64),
+        ("T", 1024),
+        ("KV", 8),
+        ("G", 3),
+        ("W", 128),
+        ("EXT", 0),
+        ("DR", 0),
+        ("RE", 0),
+        ("U", 0),
+        ("SK", 0),
+        ("R", 1),
+    ];
+    let vk_m4 = attention_rel_bias::Entry::contract_sizing(
+        BackendName::Vulkan,
+        None,
+        &elements,
+        &m4_dims,
+        &[],
+    )
+    .unwrap();
+    let vk_m4_total: u64 = vk_m4.scratch.iter().map(|s| s.bytes).sum();
+    assert_eq!(vk_m4_total, 4 * 199_680);
+
+    let cuda_m4 = attention_rel_bias::Entry::contract_sizing(
+        BackendName::Cuda,
+        None,
+        &elements,
+        &m4_dims,
+        &[("ACC_F16", 0)],
+    )
+    .unwrap();
+    let cuda_m4_total: u64 = cuda_m4.scratch.iter().map(|s| s.bytes).sum();
+    assert_eq!(cuda_m4_total, 4 * 199_680 * 2);
+
+    // Check Vulkan partial launch threadgroups at M=1, KV=8, G=3: 24 * 16 * 1 = 384 workgroups.
+    let vk_impl = seismic::generated::native_implementation_for_backend::<attention_rel_bias::Entry>(
+        BackendName::Vulkan,
+    )
+    .unwrap()
+    .unwrap();
+    let vk_partial = vk_impl
+        .launches
+        .iter()
+        .find(|l| l.kernel == "attention_rel_bias_partial")
+        .unwrap();
+    fn dim_lookup<'a>(dims: &'a [(&str, u64)]) -> impl Fn(&str) -> Option<u64> + 'a {
+        move |name: &str| dims.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
+    }
+    let no_params = |_: &str| None;
+    let wg_m1: u64 = vk_partial
+        .groups
+        .iter()
+        .map(|e| e.evaluate(&dim_lookup(&m1_dims), &no_params).unwrap())
+        .product();
+    assert_eq!(wg_m1, 384, "Vulkan M=1 partial workgroups must be 384");
+
+    // Check CUDA partial_verify launch y-extent at M=4 is 32, and M=1 partial launch y-extent is 16.
+    let cuda_impl =
+        seismic::generated::native_implementation_for_backend::<attention_rel_bias::Entry>(
+            BackendName::Cuda,
+        )
+        .unwrap()
+        .unwrap();
+    let cuda_partial = cuda_impl
+        .launches
+        .iter()
+        .find(|l| l.kernel == "attention_rel_bias_partial")
+        .unwrap();
+    let cuda_m1_y = cuda_partial.groups[1]
+        .evaluate(&dim_lookup(&m1_dims), &no_params)
+        .unwrap();
+    assert_eq!(cuda_m1_y, 16, "CUDA M=1 partial partitions must be 16");
+    let cuda_verify = cuda_impl
+        .launches
+        .iter()
+        .find(|l| l.kernel == "attention_rel_bias_partial_verify")
+        .unwrap();
+    let cuda_m4_y = cuda_verify.groups[1]
+        .evaluate(&dim_lookup(&m4_dims), &no_params)
+        .unwrap();
+    assert_eq!(cuda_m4_y, 32, "CUDA M=4 verify partitions must be 32");
+}
