@@ -1089,10 +1089,10 @@ fn unit_column_reads(native: &NativeImplementation) -> Vec<String> {
         if let Some(w) = &s.when {
             visit_cond(w, &mut reads);
         }
-        if let Some(NativeOperand::Formed { pairs, formed, nvfp4, .. }) = &s.operand {
+        if let Some(NativeOperand::Formed { pairs, formed, recipe, .. }) = &s.operand {
             visit_cond(pairs, &mut reads);
             visit_cond(formed, &mut reads);
-            visit_cond(nvfp4, &mut reads);
+            visit_expr(recipe, &mut reads);
         }
     }
     for l in &native.launches {
@@ -1865,14 +1865,14 @@ fn render_contract_sizing_helpers(
                             rows,
                             norm,
                             formed,
-                            nvfp4,
+                            recipe,
                         } => {
                             let pairs_expr = ctx.lower_cond(pairs);
                             let formed_expr = ctx.lower_cond(formed);
-                            let nvfp4_expr = ctx.lower_cond(nvfp4);
+                            let recipe_expr = ctx.lower_nat(recipe);
                             (
                                 format!(
-                                    "seismic::OperandRole::Formed {{ parameter: {parameter}u32, formation: {formation}u32, pairs: {pairs_expr}, formed: {formed_expr}, nvfp4: {nvfp4_expr} }}"
+                                    "seismic::OperandRole::Formed {{ parameter: {parameter}u32, formation: {formation}u32, pairs: {pairs_expr}, formed: {formed_expr}, recipe: seismic::OperandRecipe::from_code({recipe_expr}).expect(\"valid operand recipe code\") }}"
                                 ),
                                 *rows,
                                 *norm,
@@ -2971,11 +2971,11 @@ fn render_contract_sizing_bound_helpers(
         // independent/unreferenced components bind a defaults-first witness for them.
         let mut used_by_meta = vec![false; slots.len()];
         for scratch in &native.scratch {
-            if let Some(NativeOperand::Formed { pairs, formed, nvfp4, .. }) = &scratch.operand {
+            if let Some(NativeOperand::Formed { pairs, formed, recipe, .. }) = &scratch.operand {
                 let mut names = Vec::new();
                 pairs.parameters(&mut names);
                 formed.parameters(&mut names);
-                nvfp4.parameters(&mut names);
+                recipe.parameters(&mut names);
                 for n in &names {
                     used_by_meta[ctx.expect_param_index(n)] = true;
                 }
@@ -3169,14 +3169,14 @@ fn render_contract_sizing_bound_helpers(
                             rows,
                             norm,
                             formed,
-                            nvfp4,
+                            recipe,
                         } => {
                             let pairs_expr = ctx.lower_cond(pairs);
                             let formed_expr = ctx.lower_cond(formed);
-                            let nvfp4_expr = ctx.lower_cond(nvfp4);
+                            let recipe_expr = ctx.lower_nat(recipe);
                             (
                                 format!(
-                                    "seismic::OperandRole::Formed {{ parameter: {parameter}u32, formation: {formation}u32, pairs: {pairs_expr}, formed: {formed_expr}, nvfp4: {nvfp4_expr} }}"
+                                    "seismic::OperandRole::Formed {{ parameter: {parameter}u32, formation: {formation}u32, pairs: {pairs_expr}, formed: {formed_expr}, recipe: seismic::OperandRecipe::from_code({recipe_expr}).expect(\"valid operand recipe code\") }}"
                                 ),
                                 *rows,
                                 *norm,

@@ -12,7 +12,7 @@
 // forms its Q8 blocks and NVFP4 operand rows) for the output projection
 // (`attention_output`), in the forms its graph pairs
 // (`emits_result_0_rows()`, `emits_result_0_quantized()`,
-// `nvfp4_result_0_rows()`).
+// `recipe_result_0_rows()`).
 
 use lib::attention::attention::{self, Form, Layout, Online, BLOCK};
 use lib::core::{arrive, spans};
@@ -225,7 +225,7 @@ fn merge<E: Elements>(cx: &Context<'_, E>, form: Form, kv_head: usize, row: usiz
             projection::emit(
                 cx.scratch_result_0_rows(),
                 cx.emits_result_0_quantized().then(|| cx.scratch_result_0_quantized()),
-                cx.nvfp4_result_0_rows(),
+                cx.recipe_result_0_rows(),
                 cx.scratch_result_0_arrivals(),
                 width,
                 row,

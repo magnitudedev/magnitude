@@ -243,13 +243,13 @@ impl Printer {
         }
         // An expanded operand (`Formed`, `Emitted`) has no text of its own:
         // its `project` line and its projection's buffer write it.
-        if let Some(ScratchOperandDecl::Declared { rows, when, formed, nvfp4 }) = &scratch.operand {
+        if let Some(ScratchOperandDecl::Declared { rows, when, formed, recipe }) = &scratch.operand {
             self.out.push_str(if *rows { " operand rows" } else { " operand" });
             if let Some(when) = when {
                 self.out.push_str(" when ");
                 self.expr(when, 0);
             }
-            for (word, clause) in [("formed", formed), ("nvfp4", nvfp4)] {
+            for (word, clause) in [("formed", formed), ("recipe", recipe)] {
                 if let Some(clause) = clause {
                     let _ = write!(self.out, " {word} (");
                     self.expr(clause, 0);

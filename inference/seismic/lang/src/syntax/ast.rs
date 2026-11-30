@@ -656,20 +656,20 @@ pub struct NativeScratchDecl {
 /// tensor parameters or the producer of that tensor writes in its epilogue.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScratchOperandDecl {
-    /// `operand [rows] [when PAIRS] [formed (COND)] [nvfp4 (COND)]`, as a
+    /// `operand [rows] [when PAIRS] [formed (COND)] [recipe (EXPR)]`, as a
     /// projection or a consumer writes it on a buffer. On a consumer's
     /// buffer: `when`, the condition under which a producer's operand stands
     /// for the one the entry forms (absent: always); `formed`, when the
-    /// entry's formation writes this form (absent: always); `nvfp4`, on a
-    /// rows form, when the formation applies the NVFP4 operand transform to
-    /// the rows (absent: never). On an `emits` buffer, none: the form a
-    /// producer writes.
-    Declared { rows: bool, when: Option<Expr>, formed: Option<Expr>, nvfp4: Option<Expr> },
+    /// entry's formation writes this form (absent: always); `recipe`, on a
+    /// rows form, the operand recipe code (`OperandRecipe::code`) the
+    /// formation applies to the rows (absent: 0, rounded). On an `emits`
+    /// buffer, none: the form a producer writes.
+    Declared { rows: bool, when: Option<Expr>, formed: Option<Expr>, recipe: Option<Expr> },
     /// Expanded on a consumer (`project .. operand (PARAMETER, ..)`): the
     /// operand of tensor parameter `parameter`, which the entry's launch
     /// `formation` forms unless a producer emits it and `pairs` holds; the
-    /// launch writes this form where `formed` holds, its rows as NVFP4
-    /// operands where `nvfp4` holds (a Q8 form's is `false`).
+    /// launch writes this form where `formed` holds, its rows under `recipe`
+    /// (a Q8 form's is `0`).
     Formed {
         parameter: Ident,
         formation: Ident,
@@ -677,7 +677,7 @@ pub enum ScratchOperandDecl {
         rows: bool,
         norm: Option<OperandNormDecl>,
         formed: Expr,
-        nvfp4: Expr,
+        recipe: Expr,
     },
     /// Expanded on a producer (`project .. emits (RESULT over (..), ..)`): the
     /// operand of its result (the buffer's `emission`), which its launches

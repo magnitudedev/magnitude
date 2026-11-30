@@ -100,7 +100,6 @@ __device__ __forceinline__ void block_attn_res_mix_fast(
 
     float q_reg[Q_CNT][4][4];
     int n_chunks = 0;
-    // Static query weights: overlap loads with predecessor tail before PDL wait.
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
         const u64 v_idx = static_cast<u64>(threadIdx.x) + static_cast<u64>(c) * 256u;
@@ -115,8 +114,6 @@ __device__ __forceinline__ void block_attn_res_mix_fast(
             n_chunks = c + 1;
         }
     }
-
-    seismic_dependency_start();
 
     for (u64 s = 0; s < S; ++s) {
         const float *src = sources + s * src_s0 + src_row_off;
@@ -257,6 +254,8 @@ extern "C" __global__ void block_attn_res_mix(SEISMIC_KERNEL_PARAMS) {
         && ((res_s0 & 3u) == 0u)
         && ((res_s1 & 3u) == 0u);
 
+    seismic_dependency_start();
+
     if (fast_vec) {
         switch (q_cnt) {
         case 1:
@@ -286,7 +285,6 @@ extern "C" __global__ void block_attn_res_mix(SEISMIC_KERNEL_PARAMS) {
         }
     }
 
-    seismic_dependency_start();
     const unsigned warp = threadIdx.x >> 5;
     const unsigned lane = threadIdx.x & 31u;
     for (u64 s = 0; s < S; ++s) {

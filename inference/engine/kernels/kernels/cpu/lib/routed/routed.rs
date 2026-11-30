@@ -223,8 +223,7 @@ pub fn expert_grids(
 /// The arrival of `arrived` features an expand work item stored into
 /// product row `row` (of `width` values, in `rows`): the row's last arrival
 /// forms the down projection's operand of it in place, its Q8 blocks into
-/// `quantized` where the INT8 form reads them and the NVFP4 transform where
-/// `nvfp4` (the down weight takes NVFP4 operands), as
+/// `quantized` where the INT8 form reads them and `recipe` in place, as
 /// `projection::emit` forms an operand; a row that needs neither arrives
 /// nowhere, nor does an item that stored none of it (a counter it would
 /// read at its completed value).
@@ -245,7 +244,7 @@ pub unsafe fn product_arrival(
 ) {
     if (quantized.is_some() || recipe.transforms_rows()) && arrived > 0 {
         // SAFETY: the caller's.
-        unsafe { projection::emit_recipe(rows, quantized, recipe, arrivals, width, row, arrived, |_| {}) };
+        unsafe { projection::emit(rows, quantized, recipe, arrivals, width, row, arrived, |_| {}) };
     }
 }
 

@@ -34,7 +34,7 @@ fn kimi_delta_step_gate<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: 
             projection::emit(
                 cx.scratch_result_0_rows(),
                 cx.emits_result_0_quantized().then(|| cx.scratch_result_0_quantized()),
-                cx.nvfp4_result_0_rows(),
+                cx.recipe_result_0_rows(),
                 cx.scratch_result_0_arrivals(),
                 width,
                 row,

@@ -24,9 +24,10 @@ extern "C" __global__ void head_l2_clip(SEISMIC_KERNEL_PARAMS) {
     const float *scale = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCALE));
     const int *coordinates = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_COORDINATES));
 
+    seismic_dependency_start();
+
     const bool cache_w = W <= 256u;
     float s_reg[4];
-    // Static channel scale weights: overlap loads with predecessor tail before PDL wait.
     if (cache_w && has_scale) {
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -35,7 +36,6 @@ extern "C" __global__ void head_l2_clip(SEISMIC_KERNEL_PARAMS) {
                 s_reg[k] = scale[scale_base + c * SEISMIC_SCALE_STRIDE_1];
         }
     }
-    seismic_dependency_start();
 
     for (u64 row = blockIdx.y; row < SEISMIC_DIM_M; row += gridDim.y) {
         float tau = 1.0f;

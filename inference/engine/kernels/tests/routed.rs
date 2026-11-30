@@ -3149,7 +3149,7 @@ fn cpu_decode_carries_operands_across_block_graphs() {
     let tier = no_tier(&block.expert_down);
     let statics = [("H", h), ("K", k), ("F", f), ("S", s)];
     for int8 in [0u64, 1] {
-        let forms = seismic::OperandForms { quantized: int8 == 1, nvfp4: false };
+        let forms = seismic::OperandForms { quantized: int8 == 1, recipe: seismic::OperandRecipe::Rounded };
         let expansion = [statics.as_slice(), &block.routed.expansion_statics()].concat();
         for mapping in decode_mappings(&device) {
             let label = format!("INT8 {int8} mapping {mapping:?}");

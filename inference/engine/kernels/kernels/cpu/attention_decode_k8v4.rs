@@ -11,7 +11,7 @@
 // forms its Q8 blocks and NVFP4 operand rows) for the output projection
 // (`attention_output`), in the forms its graph pairs
 // (`emits_result_0_rows()`, `emits_result_0_quantized()`,
-// `nvfp4_result_0_rows()`). Head widths are whole affine groups (the
+// `recipe_result_0_rows()`). Head widths are whole affine groups (the
 // declaration's `where`), so every vector has at least one group.
 
 use lib::attention::attention::{self, Form, Layout, Online, BLOCK, KEY_BITS, VALUE_BITS};
@@ -223,7 +223,7 @@ fn merge<E: Elements>(cx: &Context<'_, E>, form: Form, kv_head: usize, row: usiz
             projection::emit(
                 cx.scratch_result_0_rows(),
                 cx.emits_result_0_quantized().then(|| cx.scratch_result_0_quantized()),
-                cx.nvfp4_result_0_rows(),
+                cx.recipe_result_0_rows(),
                 cx.scratch_result_0_arrivals(),
                 width,
                 row,

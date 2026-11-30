@@ -282,7 +282,7 @@ fn assert_contract_parity<E: EntryContract>(
                         rows,
                         norm,
                         formed,
-                        nvfp4,
+                        recipe,
                     } => OperandFormSpec {
                         scratch_index,
                         role: OperandRole::Formed {
@@ -290,7 +290,10 @@ fn assert_contract_parity<E: EntryContract>(
                             formation: *formation,
                             pairs: pairs.holds(&dim_lookup, &param_lookup).unwrap(),
                             formed: formed.holds(&dim_lookup, &param_lookup).unwrap(),
-                            nvfp4: nvfp4.holds(&dim_lookup, &param_lookup).unwrap(),
+                            recipe: seismic_lang::registry::OperandRecipe::from_code(
+                                recipe.evaluate(&dim_lookup, &param_lookup).unwrap(),
+                            )
+                            .expect("valid operand recipe code"),
                         },
                         rows: *rows,
                         norm: *norm,

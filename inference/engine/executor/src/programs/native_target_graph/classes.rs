@@ -901,7 +901,7 @@ pub(super) fn run_task_classes(
 /// The forms block `block`'s input projection reads its operand in at the
 /// rows a carry exists at (`CARRIED_ROWS`), as its prepared kernels
 /// (`target`) take it there: Q8 blocks where its kernel is of `INT8 == 1`,
-/// and rows under the NVFP4 operand transform where its weight's are. The
+/// and rows under its weight's operand recipe (`OperandRecipe`). The
 /// forms of the carry into the block, which the graphs of kernels on both
 /// of its sides name (`BlockCarries::formed`).
 pub(super) fn carried_forms(
@@ -925,7 +925,7 @@ pub(super) fn carried_forms(
         }
         _ => return Err(format!("{reader} projects no input")),
     };
-    Ok(OperandForms { quantized, nvfp4: weight.operand_recipe() != OperandRecipe::Rounded })
+    Ok(OperandForms { quantized, recipe: weight.operand_recipe() })
 }
 
 /// The INT8 form of `project`'s kernel at the carried rows.

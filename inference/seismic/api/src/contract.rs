@@ -94,7 +94,7 @@ pub enum OperandRole {
         formation: u32,
         pairs: bool,
         formed: bool,
-        nvfp4: bool,
+        recipe: crate::OperandRecipe,
     },
     /// Emitted for tensor result `result`.
     Emitted { result: u32 },
