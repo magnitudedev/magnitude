@@ -3590,7 +3590,8 @@ mod internals {
         // One word per emitted operand buffer, after the schema's words, in
         // buffer order (`abi::emitted_words`), set when a graph is sealed
         // from the forms of the consumer it pairs the buffer with: bit 0,
-        // the call emits it; on the rows, bit 1, as NVFP4 operand rows.
+        // the call emits it; on the rows, bits 1.., the consumer's
+        // `OperandRecipe::code`.
         for scratch in &definition.scratch {
             if let Some(seismic_lang::checked::NativeOperand::Emitted { result, rows, .. }) = &scratch.operand {
                 let name = ident_fragment(&scratch.name).to_lowercase();
@@ -3599,7 +3600,7 @@ mod internals {
                 ));
                 if *rows {
                     out.push_str(&format!(
-                        "      /// Whether the emitted rows in `scratch_{name}` are NVFP4 operand rows: its consumer's are.\n      pub fn nvfp4_{name}(&self) -> bool {{ self.invocation.word({word}) & 2 != 0 }}\n"
+                        "      /// The operand recipe of the emitted rows in `scratch_{name}`: its consumer's.\n      pub fn recipe_{name}(&self) -> seismic::OperandRecipe {{ seismic::OperandRecipe::from_code(self.invocation.word({word}) >> 1).expect(\"emitted operand recipe\") }}\n"
                     ));
                 }
                 word += 1;

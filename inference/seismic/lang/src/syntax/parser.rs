@@ -871,7 +871,7 @@ impl Parser {
     }
 
     /// A buffer of a projection: a native one (`native_scratch`), then
-    /// `operand [rows] [when PAIRS] [formed (COND)] [nvfp4 (COND)]` where it
+    /// `operand [rows] [when PAIRS] [formed (COND)] [recipe (EXPR)]` where it
     /// holds a form of an operand of the entry (`ScratchOperandDecl`). An
     /// entry's own buffers hold none: the operator owns every form.
     fn projection_scratch(&mut self) -> PResult<NativeScratchDecl> {
@@ -884,8 +884,8 @@ impl Parser {
             }
             let when = self.native_when()?;
             let formed = self.operand_clause("formed")?;
-            let nvfp4 = self.operand_clause("nvfp4")?;
-            scratch.operand = Some(ScratchOperandDecl::Declared { rows, when, formed, nvfp4 });
+            let recipe = self.operand_clause("recipe")?;
+            scratch.operand = Some(ScratchOperandDecl::Declared { rows, when, formed, recipe });
             scratch.span = scratch.span.to(self.prev_span());
         }
         Ok(scratch)
@@ -2506,12 +2506,12 @@ mod tests {
     }
 
     /// An operand buffer's clauses (`operand [rows] [when PAIRS] [formed
-    /// (COND)] [nvfp4 (COND)]`), on a projection's buffers alone, and the
+    /// (COND)] [recipe (EXPR)]`), on a projection's buffers alone, and the
     /// `operand`/`emits` of a `project` line.
     #[test]
     fn operand_clauses_round_trip() {
         let file = round_trip(
-            "projection quantized for cpu:\n    scratch quantized bytes (M * K) operand when (G * M == 1) formed (INT8 == 1) for tiled\n    scratch staged bytes (M * K * 4) when M > 0 operand rows when (NM > 0) nvfp4 (operands(W) == 1) for tiled\n    scratch rows bytes (M * K * 4) operand rows for emits\n\nnative rows for cpu from \"rows.rs\":\n    project quantized rows (W, V over (R, N)) over (M, K) operand (x at (picked) within (first, count) normed (norm, eps) tiles (M == 1), emitted) emits (result 0 over (M, N))\n    launch rows_project:\n        threadgroups (M, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n",
+            "projection quantized for cpu:\n    scratch quantized bytes (M * K) operand when (G * M == 1) formed (INT8 == 1) for tiled\n    scratch staged bytes (M * K * 4) when M > 0 operand rows when (NM > 0) recipe (operands(W)) for tiled\n    scratch rows bytes (M * K * 4) operand rows for emits\n\nnative rows for cpu from \"rows.rs\":\n    project quantized rows (W, V over (R, N)) over (M, K) operand (x at (picked) within (first, count) normed (norm, eps) tiles (M == 1), emitted) emits (result 0 over (M, N))\n    launch rows_project:\n        threadgroups (M, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n",
         );
         let [Decl::Projection(projection), Decl::Native(native)] = file.decls.as_slice() else {
             panic!("expected a projection and a native implementation")
@@ -2519,12 +2519,12 @@ mod tests {
         let ProjectionScratchDecl::One(quantized) = &projection.scratch[0] else { panic!("one buffer") };
         assert!(matches!(
             &quantized.item.operand,
-            Some(ScratchOperandDecl::Declared { rows: false, when: Some(_), formed: Some(_), nvfp4: None })
+            Some(ScratchOperandDecl::Declared { rows: false, when: Some(_), formed: Some(_), recipe: None })
         ));
         let ProjectionScratchDecl::One(staged) = &projection.scratch[1] else { panic!("one buffer") };
         assert!(matches!(
             &staged.item.operand,
-            Some(ScratchOperandDecl::Declared { rows: true, when: Some(_), formed: None, nvfp4: Some(_) })
+            Some(ScratchOperandDecl::Declared { rows: true, when: Some(_), formed: None, recipe: Some(_) })
         ));
         let project = native.project.as_ref().expect("a project line");
         assert!(matches!(

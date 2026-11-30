@@ -109,8 +109,9 @@ extern "C" __global__ void inkling_head_prep(SEISMIC_KERNEL_PARAMS) {
     const bool cache128 = !fast128 && (dim <= 128u);
     const u64 c_base = static_cast<u64>(lane) * 4u;
 
+    seismic_dependency_start();
+
     float s_reg[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    // Static channel scale weights: overlap loads with predecessor tail before PDL wait.
     if (has_scale) {
         if (fast128) {
             if (scale_s1 == 1u) {
@@ -129,8 +130,6 @@ extern "C" __global__ void inkling_head_prep(SEISMIC_KERNEL_PARAMS) {
             }
         }
     }
-
-    seismic_dependency_start();
 
     const u64 row_stride = static_cast<u64>(gridDim.y) * 4u;
     for (u64 row = static_cast<u64>(blockIdx.y) * 4u + static_cast<u64>(warp);

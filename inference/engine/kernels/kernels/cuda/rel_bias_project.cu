@@ -32,7 +32,8 @@ extern "C" __global__ void rel_bias_project(SEISMIC_KERNEL_PARAMS) {
     const int *coordinates = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_COORDINATES));
     const u64 w_base = ext * SEISMIC_WEIGHT_STRIDE_0;
 
-    // Static projection and scale weights: overlap loads with predecessor tail before PDL wait.
+    seismic_dependency_start();
+
     const bool cache_w16 = D <= 16ull;
     float w_reg[16];
     if (cache_w16 && ext < E) {
@@ -50,7 +51,6 @@ extern "C" __global__ void rel_bias_project(SEISMIC_KERNEL_PARAMS) {
         if ((u64)threadIdx.x + 32ull < D)
             s1 = scale[scale_base + ((u64)threadIdx.x + 32ull) * SEISMIC_SCALE_STRIDE_1];
     }
-    seismic_dependency_start();
 
     for (u64 row = blockIdx.y; row < SEISMIC_DIM_M; row += gridDim.y) {
         const u64 r_base = row * SEISMIC_R_STRIDE_0 + head * SEISMIC_R_STRIDE_1;

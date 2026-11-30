@@ -1858,44 +1858,28 @@ fn check_natives_against(
     assert!(failures.is_empty(), "failed: {failures:?}");
 }
 
-/// The decode and the output projection as one CPU graph, under the INT8
-/// form at one row: the decode's merge emits the attended row's operand (its
-/// staged rows and their Q8 blocks, formed by the row's last merge) in its
-/// epilogue, and the output projection reads it in place of forming its own.
-/// The attended row, the histories and the output have the bits of the two
-/// entries called alone, the output forming its own operand: at every CPU
-/// decode configuration.
-#[test]
-fn cpu_output_reads_the_operand_the_decode_emits() {
-    let device = &seismic_native_tests::cpu();
-    let charges = seismic::Charges::tally(device);
-    let case = Case::new(QWEN_SMALL, 64, decode_rows(5)[..1].to_vec(), 16, 1.0, 1.0 / (32f32).sqrt(), 11);
-    let (heads, w, d) = (case.form.heads(), case.form.w(), 64usize);
-    let q8 = Element::stored("q8g32s", device.backend().resident_layout()).unwrap();
-    let output_weight = {
-        let external = Element::named("gguf_q8_0").unwrap();
-        let mut bytes = Vec::new();
-        for block in 0..d * heads * w / 32 {
-            bytes.extend_from_slice(&seismic_lang::registry::f16_bits(1.0 / 64.0).to_le_bytes());
-            bytes.extend((0..32).map(|value| ((((block * 32 + value) * 29 + 7) % 61) as i8 - 30) as u8));
-        }
-        let source = Tensor::from_host(&charges, external, &[1, d as u64, (heads * w) as u64], &bytes).unwrap();
-        let entry = repack_weight::native_entry_with(repack_weight::Elements { E: external, U: q8 });
-        let specialization = declared::declared(device, &entry, |name| panic!("unexpected static {name}"), &[]).unwrap();
-        entry
-            .prepare(device, &specialization)
-            .unwrap()
-            .call(&charges, repack_weight::Args { source: &source })
-            .unwrap()
-            .value
-            .reshape(&[d as u64, (heads * w) as u64])
-            .unwrap()
-    };
+/// Runs `attention_decode -> attention_output` both standalone and as one fused
+/// CPU graph for `output_weight`, asserting bit-identical decode outputs,
+/// KV history updates, and final projected outputs, and returns the standalone
+/// output bytes.
+fn check_cpu_decode_to_output_fusion(
+    device: &seismic::Device,
+    charges: &seismic::Charges,
+    case: &Case,
+    d: usize,
+    output_weight: &Tensor,
+    int8: u64,
+    configs: &[Vec<(&'static str, u64)>],
+) -> Vec<u8> {
+    let (heads, w) = (case.form.heads(), case.form.w());
     let hidden = f32_tensor(device, &[1, d], &(0..d).map(|index| index as f32 / 32.0 - 1.0).collect::<Vec<_>>());
-    let inject = Tensor::zeros(&charges, Element::f32(), &[1, 0]).unwrap();
+    let inject = Tensor::zeros(charges, Element::f32(), &[1, 0]).unwrap();
     let absent = f32_tensor(device, &[0], &[]);
     let output = {
-        let entry = attention_output::native_entry_with(attention_output::Elements { OW: q8, A: Element::bf16() });
+        let entry = attention_output::native_entry_with(attention_output::Elements {
+            OW: output_weight.element(),
+            A: Element::bf16(),
+        });
         let specialization = declared::declared(
             device,
             &entry,
@@ -1905,13 +1889,14 @@ fn cpu_output_reads_the_operand_the_decode_emits() {
                 "OS" => 0,
                 _ => panic!("unexpected static {name}"),
             },
-            &[("INT8", 1)],
+            &[("INT8", int8)],
         )
         .unwrap();
         entry.prepare(device, &specialization).unwrap()
     };
     let rounding = case.rounding_scalars();
-    for config in configurations(device, true, case.form) {
+    let mut last_alone = Vec::new();
+    for config in configs {
         let label = format!("{config:?}");
         let specialization = config
             .iter()
@@ -1926,9 +1911,9 @@ fn cpu_output_reads_the_operand_the_decode_emits() {
         .unwrap();
 
         // Alone, the output forms its own operand.
-        let mut bound = Bound::new(device, &case);
+        let mut bound = Bound::new(device, case);
         let attended = decode
-            .call(&charges, attention_decode::Args {
+            .call(charges, attention_decode::Args {
                 query: &bound.query,
                 gate: &bound.gate,
                 key: &bound.key,
@@ -1962,11 +1947,11 @@ fn cpu_output_reads_the_operand_the_decode_emits() {
             .unwrap()
             .value;
         let alone = output
-            .call(&charges, attention_output::Args {
+            .call(charges, attention_output::Args {
                 hidden: &hidden,
                 inject: &inject,
                 gated: &attended,
-                output_weight: &output_weight,
+                output_weight,
                 output_scale: &absent,
                 output_bound: &absent,
             })
@@ -1974,7 +1959,7 @@ fn cpu_output_reads_the_operand_the_decode_emits() {
             .value;
 
         // In one graph, the output reads the operand the decode emits.
-        let graph_bound = Bound::new(device, &case);
+        let graph_bound = Bound::new(device, case);
         let mut graph = device.native_graph();
         let mut port = |tensor: &Tensor| graph.port(tensor.element(), &tensor.extents()).unwrap();
         let inputs = [
@@ -2000,13 +1985,13 @@ fn cpu_output_reads_the_operand_the_decode_emits() {
             &graph_bound.form,
             &hidden,
             &inject,
-            &output_weight,
+            output_weight,
             &absent,
         ];
         let mut ports = inputs.map(&mut port);
         let stored = [
-            Tensor::zeros(&charges, attended.element(), &attended.extents()).unwrap(),
-            Tensor::zeros(&charges, alone.element(), &alone.extents()).unwrap(),
+            Tensor::zeros(charges, attended.element(), &attended.extents()).unwrap(),
+            Tensor::zeros(charges, alone.element(), &alone.extents()).unwrap(),
         ];
         let stored_ports = [&stored[0], &stored[1]].map(&mut port);
         let [
@@ -2092,17 +2077,111 @@ fn cpu_output_reads_the_operand_the_decode_emits() {
         let plan = graph.seal().unwrap();
         let mut bindings = plan.bindings();
         for (port, tensor) in ports.iter().zip(inputs).chain(stored_ports.iter().zip(&stored)) {
-            bindings.set(&charges, port, tensor).unwrap();
+            bindings.set(charges, port, tensor).unwrap();
         }
         let (_, completion) =
-            plan.new_slot(&charges).unwrap().attach(bindings, plan.new_outputs(&charges).unwrap()).unwrap().submit().unwrap();
+            plan.new_slot(charges).unwrap().attach(bindings, plan.new_outputs(charges).unwrap()).unwrap().submit().unwrap();
         completion.wait().unwrap();
         let bytes = |tensor: &Tensor| tensor.read_to_host().unwrap();
         assert_eq!(bytes(&stored[0]), bytes(&attended), "{label} attended row");
         assert_eq!(bytes(&graph_bound.history_key), bytes(&bound.history_key), "{label} history keys");
         assert_eq!(bytes(&graph_bound.history_value), bytes(&bound.history_value), "{label} history values");
-        assert_eq!(bytes(&stored[1]), bytes(&alone), "{label} output");
+        last_alone = bytes(&alone);
+        assert_eq!(bytes(&stored[1]), last_alone, "{label} output");
     }
+    last_alone
+}
+
+/// The decode and the output projection as one CPU graph, under the INT8
+/// form at one row: the decode's merge emits the attended row's operand (its
+/// staged rows and their Q8 blocks, formed by the row's last merge) in its
+/// epilogue, and the output projection reads it in place of forming its own.
+/// The attended row, the histories and the output have the bits of the two
+/// entries called alone, the output forming its own operand: at every CPU
+/// decode configuration.
+#[test]
+fn cpu_output_reads_the_operand_the_decode_emits() {
+    let device = &seismic_native_tests::cpu();
+    let charges = seismic::Charges::tally(device);
+    let case = Case::new(QWEN_SMALL, 64, decode_rows(5)[..1].to_vec(), 16, 1.0, 1.0 / (32f32).sqrt(), 11);
+    let (heads, w, d) = (case.form.heads(), case.form.w(), 64usize);
+    let q8 = Element::stored("q8g32s", device.backend().resident_layout()).unwrap();
+    let output_weight = {
+        let external = Element::named("gguf_q8_0").unwrap();
+        let mut bytes = Vec::new();
+        for block in 0..d * heads * w / 32 {
+            bytes.extend_from_slice(&seismic_lang::registry::f16_bits(1.0 / 64.0).to_le_bytes());
+            bytes.extend((0..32).map(|value| ((((block * 32 + value) * 29 + 7) % 61) as i8 - 30) as u8));
+        }
+        let source = Tensor::from_host(&charges, external, &[1, d as u64, (heads * w) as u64], &bytes).unwrap();
+        let entry = repack_weight::native_entry_with(repack_weight::Elements { E: external, U: q8 });
+        let specialization = declared::declared(device, &entry, |name| panic!("unexpected static {name}"), &[]).unwrap();
+        entry
+            .prepare(device, &specialization)
+            .unwrap()
+            .call(&charges, repack_weight::Args { source: &source })
+            .unwrap()
+            .value
+            .reshape(&[d as u64, (heads * w) as u64])
+            .unwrap()
+    };
+    let configs = configurations(device, true, case.form);
+    check_cpu_decode_to_output_fusion(device, &charges, &case, d, &output_weight, 1, &configs);
+}
+
+/// CPU `attention_decode -> attention_output` fusion preserves the exact
+/// `OperandRecipe` of `Nvfp4FourOverSixMae` (`nvfp4g16a4f`) and `Mxfp8Rows`
+/// (`mxfp8g32a8`), producing bit-identical results to standalone
+/// `attention_output` (and distinct from `Nvfp4Rows` on the same NVFP4 weight).
+#[test]
+fn cpu_output_preserves_operand_recipe_from_decode() {
+    let device = &seismic_native_tests::cpu();
+    let charges = seismic::Charges::tally(device);
+    let case = Case::new(QWEN_SMALL, 64, decode_rows(5)[..1].to_vec(), 16, 1.0, 1.0 / (32f32).sqrt(), 11);
+    let (heads, w, d) = (case.form.heads(), case.form.w(), 64usize);
+    let cols = heads * w;
+    let layout = device.backend().resident_layout();
+    let configs = configurations(device, true, case.form);
+    let configs = &configs[..1];
+
+    let nvfp4_packet_bytes = {
+        let mut bytes = Vec::new();
+        for block in 0..d * cols / 64 {
+            bytes.extend_from_slice(&[0x30, 0x38, 0x34, 0x3c]);
+            bytes.extend((0..32).map(|i| (((block * 32 + i) * 37 + 11) % 256) as u8));
+        }
+        bytes
+    };
+    let make_placed = |storage: &str, packet_bytes: &[u8]| -> Tensor {
+        let id = seismic_lang::registry::storage(storage, layout).unwrap();
+        let seismic_lang::registry::RepresentationKind::PackedRows(rows) = &seismic_lang::registry::representation_info(id).kind else {
+            panic!("{storage} resident storage is a row layout")
+        };
+        let placed = rows.place(&[d as u64, cols as u64], packet_bytes);
+        let element = Element::named(seismic_lang::registry::representation_info(id).name).unwrap();
+        Tensor::from_host(&charges, element, &[d as u64, cols as u64], &placed).unwrap()
+    };
+
+    let nvfp4_a4 = make_placed("nvfp4g16a4", &nvfp4_packet_bytes);
+    let nvfp4_a4f = make_placed("nvfp4g16a4f", &nvfp4_packet_bytes);
+    let out_a4 = check_cpu_decode_to_output_fusion(device, &charges, &case, d, &nvfp4_a4, 0, configs);
+    let out_a4f = check_cpu_decode_to_output_fusion(device, &charges, &case, d, &nvfp4_a4f, 0, configs);
+    assert_ne!(
+        out_a4f, out_a4,
+        "Nvfp4FourOverSixMae must not collapse to Nvfp4Rows on the same weights"
+    );
+
+    let mxfp8_packet_bytes = {
+        let mut bytes = Vec::new();
+        for block in 0..d * cols / 32 {
+            bytes.push(124);
+            bytes.extend((0..32).map(|i| (((block * 32 + i) * 29 + 7) % 112) as u8));
+        }
+        bytes
+    };
+    let mxfp8 = make_placed("mxfp8g32a8", &mxfp8_packet_bytes);
+    let out_mxfp8 = check_cpu_decode_to_output_fusion(device, &charges, &case, d, &mxfp8, 0, configs);
+    assert_ne!(out_mxfp8, out_a4, "Mxfp8Rows must not collapse to Nvfp4Rows");
 }
 
 // ---------------------------------------------------------------------------

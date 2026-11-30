@@ -6,9 +6,9 @@
 // Two CUDA launches:
 // - `causal_short_conv_small` (M <= VERIFY_ROWS): one 128-thread CTA per
 //   channel tile fuses all M rows and successor window publication into a
-//   single pass, loading slot metadata once into shared memory, static weights
-//   once via `float4` before the PDL wait, initial history once into registers,
-//   and each input row once.
+//   single pass, loading slot metadata once into shared memory, weights once
+//   via `float4`, initial history once into registers, and each input row
+//   once.
 // - `causal_short_conv` (M > VERIFY_ROWS): prefill grid-stride over M + B
 //   items with `float4` static/dynamic weight loads when C == 4.
 
@@ -165,8 +165,9 @@ extern "C" __global__ void causal_short_conv_small(SEISMIC_KERNEL_PARAMS) {
     const u64 channel = static_cast<u64>(blockIdx.x) * blockDim.x + threadIdx.x;
     const bool valid_ch = channel < SEISMIC_DIM_CH;
     const bool has_c4 = (SEISMIC_DIM_C == 4u);
+    seismic_dependency_start();
+
     float4 c = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    // Static convolution weights: overlap float4 loads with predecessor tail before PDL wait.
     if (valid_ch) {
         const u64 conv_base = channel * SEISMIC_CONVOLUTION_STRIDE_0;
         if (has_c4)
@@ -174,8 +175,6 @@ extern "C" __global__ void causal_short_conv_small(SEISMIC_KERNEL_PARAMS) {
         else
             seismic_prefetch_l2(in.convolution + conv_base);
     }
-
-    seismic_dependency_start();
 
     // Load active slot metadata once per CTA into shared memory.
     // All threads participate in __syncthreads() before early-returning on !valid_ch.
@@ -343,8 +342,8 @@ extern "C" __global__ void causal_short_conv(SEISMIC_KERNEL_PARAMS) {
         ? static_cast<u64>(static_cast<unsigned>(channel) / static_cast<unsigned>(SEISMIC_DIM_CH / hd))
         : 0ull;
     const bool has_c4 = (SEISMIC_DIM_C == 4u) && (blockIdx.y < row_tiles);
+    seismic_dependency_start();
     float4 c = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    // Static convolution weights: overlap float4 loads with predecessor tail before PDL wait.
     if (channel < SEISMIC_DIM_CH && blockIdx.y < row_tiles) {
         const u64 conv_base = channel * SEISMIC_CONVOLUTION_STRIDE_0;
         if (has_c4)
@@ -352,7 +351,6 @@ extern "C" __global__ void causal_short_conv(SEISMIC_KERNEL_PARAMS) {
         else
             seismic_prefetch_l2(in.convolution + conv_base);
     }
-    seismic_dependency_start();
     if (channel >= SEISMIC_DIM_CH)
         return;
 

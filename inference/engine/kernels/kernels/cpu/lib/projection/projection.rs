@@ -125,11 +125,11 @@ pub unsafe fn quantized<'a>(scratch: Scratch<'a>, at: usize, m: usize, k: usize,
 /// tensor's row. `form(out)` writes the row's formed values into `rows`
 /// (`form_input` under the operand's norm, else the stored values staged,
 /// `stage`); where `quantized` (the consumer forms Q8 blocks), their Q8
-/// blocks without tiles ([`quantize_row`]) follow; then, where `nvfp4`
-/// (the consumer's rows are NVFP4 operands), the rows in place as NVFP4
-/// operands ([`quant::nvfp4::row`]). The same calls in the same order on
-/// the same row, so the operand has the bits of the consumer's own. A
-/// paired consumer always forms its rows, so the rows' word gates the call.
+/// blocks without tiles ([`quantize_row`]) follow; then, `recipe` is
+/// applied to the rows in place ([`quant::nvfp4::apply_recipe`]). The same
+/// calls in the same order on the same row, so the operand has the bits of
+/// the consumer's own. A paired consumer always forms its rows, so the
+/// rows' word gates the call.
 ///
 /// One counter a row (`arrivals`' word `row`) counts columns, not work
 /// items, so what completes the row is independent of how a launch's items
@@ -146,27 +146,6 @@ pub unsafe fn quantized<'a>(scratch: Scratch<'a>, at: usize, m: usize, k: usize,
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn emit(
-    rows: Scratch<'_>,
-    quantized: Option<Scratch<'_>>,
-    nvfp4: bool,
-    arrivals: Scratch<'_>,
-    width: usize,
-    row: usize,
-    arrived: usize,
-    form: impl FnOnce(&mut [f32]),
-) {
-    let recipe = if nvfp4 { OperandRecipe::Nvfp4Rows } else { OperandRecipe::Rounded };
-    unsafe { emit_recipe(rows, quantized, recipe, arrivals, width, row, arrived, form) }
-}
-
-/// Like [`emit`], applying any [`OperandRecipe`] in place once the row's last
-/// column arrives.
-///
-/// # Safety
-/// Same invariants as [`emit`].
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn emit_recipe(
     rows: Scratch<'_>,
     quantized: Option<Scratch<'_>>,
     recipe: OperandRecipe,

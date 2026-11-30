@@ -1329,6 +1329,7 @@ fn native_operand(
     buffer: &ast::NativeScratchDecl,
     errors: &mut Vec<(Span, String)>,
     condition: &mut dyn FnMut(&str, &ast::Expr, &mut Vec<(Span, String)>) -> Option<crate::checked::NativeCondition>,
+    expression: &mut dyn FnMut(&ast::Expr, &mut Vec<(Span, String)>) -> Option<crate::checked::NativeNatExpr>,
 ) -> Option<(Option<crate::checked::NativeOperand>, Option<u32>)> {
     use crate::checked::{NativeOperand, ParameterSummaryKind, ResultSummaryKind};
     fn refuse<T>(errors: &mut Vec<(Span, String)>, span: Span, message: String) -> Option<T> {
@@ -1357,7 +1358,7 @@ fn native_operand(
                 "only a projection's buffer is declared an operand; an entry takes it with `project .. operand (..)`".to_owned(),
             );
         }
-        Some(ast::ScratchOperandDecl::Formed { parameter, formation, pairs, rows, norm, formed, nvfp4 }) => {
+        Some(ast::ScratchOperandDecl::Formed { parameter, formation, pairs, rows, norm, formed, recipe }) => {
             let ordinal = entry.parameters.iter().position(|candidate| {
                 candidate.name == parameter.name
                     && matches!(candidate.kind, ParameterSummaryKind::Tensor { .. })
@@ -1400,7 +1401,7 @@ fn native_operand(
             let norm = operand_norm(backend, entry, norm.as_ref(), errors);
             let pairs = condition("operand when", pairs, errors);
             let formed = condition("formed", formed, errors);
-            let nvfp4 = condition("nvfp4", nvfp4, errors);
+            let recipe = expression(recipe, errors);
             Some(NativeOperand::Formed {
                 parameter: ordinal as u32,
                 formation: launch as u32,
@@ -1408,7 +1409,7 @@ fn native_operand(
                 rows: *rows,
                 norm: norm?,
                 formed: formed?,
-                nvfp4: nvfp4?,
+                recipe: recipe?,
             })
         }
         Some(ast::ScratchOperandDecl::Emitted { rows, norm }) => {
@@ -1963,9 +1964,15 @@ fn check_native(
         }
         let bytes = expression(&buffer.bytes, &mut errors);
         let when = condition("when", &buffer.when, &mut errors);
-        let operand = native_operand(backend, native, entry, buffer, &mut errors, &mut |clause, expr, errors| {
-            condition(clause, &Some(expr.clone()), errors).flatten()
-        });
+        let operand = native_operand(
+            backend,
+            native,
+            entry,
+            buffer,
+            &mut errors,
+            &mut |clause, expr, errors| condition(clause, &Some(expr.clone()), errors).flatten(),
+            &mut |expr, errors| expression(expr, errors),
+        );
         if let (Some(bytes), Some(when), Some((operand, emission))) = (bytes, when, operand) {
             let mut device_reads = Vec::new();
             bytes.device_reads(&mut device_reads);

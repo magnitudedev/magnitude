@@ -10,8 +10,8 @@
 // The row's last item then forms the next projection's operand from the
 // whole row under `operand_norm` (`projection::emit`), in the forms its
 // graph pairs (`emits_result_0_rows()`, `emits_result_0_quantized()`,
-// `nvfp4_result_0_rows()`): the normalized rows, their Q8 blocks and their
-// NVFP4 operand rows, which that projection's form launch would otherwise
+// `recipe_result_0_rows()`): the normalized rows, their Q8 blocks and their
+// operand-recipe rows, which that projection's form launch would otherwise
 // form.
 
 use lib::core::activation;
@@ -118,7 +118,7 @@ fn routed_output_rows<L: Isa, E: Elements>(
             projection::emit(
                 cx.scratch_result_0_rows(),
                 cx.emits_result_0_quantized().then(|| cx.scratch_result_0_quantized()),
-                cx.nvfp4_result_0_rows(),
+                cx.recipe_result_0_rows(),
                 cx.scratch_result_0_arrivals(),
                 h,
                 row,

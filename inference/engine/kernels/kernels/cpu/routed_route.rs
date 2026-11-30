@@ -5,7 +5,7 @@
 // staged, its Q8 blocks, its NVFP4 operand rows) for the projection that
 // reads `normalized` (`routed_expand`), in the forms its graph pairs
 // (`emits_result_0_rows()`, `emits_result_0_quantized()`,
-// `nvfp4_result_0_rows()`).
+// `recipe_result_0_rows()`).
 // `routed_route_logits` splits the router rows evenly over its grid (the
 // pool's participants, at most E), each work item projecting its rows against
 // every normalized row into the `logits` scratch [M, E].
@@ -41,7 +41,7 @@ fn routed_route_normalize<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group
             projection::emit(
                 cx.scratch_result_0_rows(),
                 cx.emits_result_0_quantized().then(|| cx.scratch_result_0_quantized()),
-                cx.nvfp4_result_0_rows(),
+                cx.recipe_result_0_rows(),
                 cx.scratch_result_0_arrivals(),
                 h,
                 row,

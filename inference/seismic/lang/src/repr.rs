@@ -2302,6 +2302,17 @@ impl OperandRecipe {
         }
     }
 
+    /// The recipe for `code` ([`Self::code`]), or `None` if unrecognized.
+    pub const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            0 => Some(Self::Rounded),
+            1 => Some(Self::Nvfp4Rows),
+            2 => Some(Self::Nvfp4FourOverSixMae),
+            3 => Some(Self::Mxfp8Rows),
+            _ => None,
+        }
+    }
+
     /// What names an element of this recipe after its storage: nothing for
     /// the rounded activation, `a4` for NVFP4 amax6 (`nvfp4g16a4`), `a4f`
     /// for NVFP4 four-over-six MAE (`nvfp4g16a4f`), `a8` for MXFP8 rows

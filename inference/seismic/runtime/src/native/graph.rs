@@ -378,35 +378,35 @@ fn validate_stores<R: AsRef<[Option<NativeTensorSpec>]>>(
 }
 
 /// The forms of an operand a carry holds ([`OperandCarry`]): its formed
-/// F32 rows always, under the NVFP4 operand transform where `nvfp4`, and its
-/// Q8 blocks where `quantized`. They are the forms its readers' kernels
-/// take, so only a graph of kernels names them
-/// (`NativeGraphDraft::carry_out`, `carry_in`): its seal writes them into
-/// its producers' emission words and holds its readers to them. A carry's
-/// ports, and every byte a graph reserves for it, are the same in each
-/// ([`operand_carry_ports`]), so a graph built to be sized names none.
+/// F32 rows always, under operand recipe `recipe`, and its Q8 blocks where
+/// `quantized`. They are the forms its readers' kernels take, so only a
+/// graph of kernels names them (`NativeGraphDraft::carry_out`, `carry_in`):
+/// its seal writes them into its producers' emission words and holds its
+/// readers to them. A carry's ports, and every byte a graph reserves for
+/// it, are the same in each ([`operand_carry_ports`]), so a graph built to
+/// be sized names none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OperandForms {
     pub quantized: bool,
-    pub nvfp4: bool,
+    pub recipe: seismic_lang::registry::OperandRecipe,
 }
 
 impl OperandForms {
     /// The emission word (`abi::emitted_word`) of a producer's buffer of
     /// these forms: its rows (`rows`) or its Q8 blocks.
     fn word(self, rows: bool) -> u64 {
-        emission_word(rows, rows || self.quantized, self.nvfp4)
+        emission_word(rows, rows || self.quantized, self.recipe)
     }
 
     /// Whether a reader's buffer of a carry in these forms, its rows
     /// (`rows`) or its Q8 blocks, standing as `at` at its call, reads what
-    /// the carry holds: its rows formed under the same transform, by a
-    /// reader that also reads the carry's Q8 blocks where it holds them
-    /// (`blocks`: whether the reader reads any); its Q8 blocks formed
-    /// exactly where the carry holds them.
+    /// the carry holds: its rows formed under the same recipe, by a reader
+    /// that also reads the carry's Q8 blocks where it holds them (`blocks`:
+    /// whether the reader reads any); its Q8 blocks formed exactly where the
+    /// carry holds them.
     fn read_by(self, rows: bool, at: FormedAt, blocks: bool) -> bool {
         match rows {
-            true => at.formed && at.nvfp4 == self.nvfp4 && (blocks || !self.quantized),
+            true => at.formed && at.recipe == self.recipe && (blocks || !self.quantized),
             false => at.formed == self.quantized,
         }
     }
@@ -414,13 +414,13 @@ impl OperandForms {
 
 /// The emission word of a producer's operand buffer, its rows (`rows`) or
 /// its Q8 blocks, which a consumer reads: 0 where the consumer does not
-/// form it (`formed`); Q8 blocks 1; rows bit 0 to emit, bit 1 where they
-/// take the NVFP4 operand transform (`nvfp4`).
-fn emission_word(rows: bool, formed: bool, nvfp4: bool) -> u64 {
+/// form it (`formed`); Q8 blocks 1; rows bit 0 to emit, bits 1.. for the
+/// operand recipe code (`OperandRecipe::code`).
+fn emission_word(rows: bool, formed: bool, recipe: seismic_lang::registry::OperandRecipe) -> u64 {
     match (formed, rows) {
         (false, _) => 0,
         (true, false) => 1,
-        (true, true) => 1 | (u64::from(nvfp4) << 1),
+        (true, true) => 1 | (recipe.code() << 1),
     }
 }
 
@@ -1019,7 +1019,7 @@ impl NativeGraphDraft {
                     unreachable!("a paired consumer's buffer is a formed operand");
                 };
                 if left_out.contains(&(formation as usize)) {
-                    emitting.push((pair.producer, pair.emitted, emission_word(rows, at.formed, at.nvfp4)));
+                    emitting.push((pair.producer, pair.emitted, emission_word(rows, at.formed, at.recipe)));
                 }
             }
             for &launch in &left_out {
@@ -8717,7 +8717,7 @@ mod operand_pairing_tests {
     }
 
     fn at(pairs: bool, formed: bool) -> Option<FormedAt> {
-        Some(FormedAt { pairs, formed, nvfp4: false })
+        Some(FormedAt { pairs, formed, recipe: seismic_lang::registry::OperandRecipe::Rounded })
     }
 
     /// A producer of node 0 emitting both forms of its result's operand
@@ -9067,28 +9067,39 @@ mod operand_pairing_tests {
     }
 
     /// A reader's kernel reads a carry only in the forms the carry holds:
-    /// its rows formed under the carry's transform, its Q8 blocks formed
+    /// its rows formed under the carry's recipe, its Q8 blocks formed
     /// exactly where the carry holds them, and never rows alone of a carry
     /// of Q8 blocks.
     #[test]
     fn a_carry_is_read_in_the_forms_it_holds() {
-        let at = |formed, nvfp4| FormedAt { pairs: true, formed, nvfp4 };
-        let rows_only = OperandForms { quantized: false, nvfp4: false };
-        let quantized = OperandForms { quantized: true, nvfp4: false };
-        let transformed = OperandForms { quantized: false, nvfp4: true };
+        use seismic_lang::registry::OperandRecipe;
+        let at = |formed, recipe| FormedAt { pairs: true, formed, recipe };
+        let rows_only = OperandForms { quantized: false, recipe: OperandRecipe::Rounded };
+        let quantized = OperandForms { quantized: true, recipe: OperandRecipe::Rounded };
+        let nvfp4 = OperandForms { quantized: false, recipe: OperandRecipe::Nvfp4Rows };
+        let fouroversix = OperandForms { quantized: false, recipe: OperandRecipe::Nvfp4FourOverSixMae };
+        let mxfp8 = OperandForms { quantized: false, recipe: OperandRecipe::Mxfp8Rows };
         for blocks in [false, true] {
-            assert!(rows_only.read_by(true, at(true, false), blocks));
-            assert!(!rows_only.read_by(true, at(false, false), blocks), "its rows are always formed");
-            assert!(!rows_only.read_by(true, at(true, true), blocks));
-            assert!(transformed.read_by(true, at(true, true), blocks));
-            assert!(!transformed.read_by(true, at(true, false), blocks));
+            assert!(rows_only.read_by(true, at(true, OperandRecipe::Rounded), blocks));
+            assert!(!rows_only.read_by(true, at(false, OperandRecipe::Rounded), blocks), "its rows are always formed");
+            assert!(!rows_only.read_by(true, at(true, OperandRecipe::Nvfp4Rows), blocks));
+            assert!(nvfp4.read_by(true, at(true, OperandRecipe::Nvfp4Rows), blocks));
+            assert!(!nvfp4.read_by(true, at(true, OperandRecipe::Rounded), blocks));
+            assert!(!nvfp4.read_by(true, at(true, OperandRecipe::Nvfp4FourOverSixMae), blocks));
+            assert!(fouroversix.read_by(true, at(true, OperandRecipe::Nvfp4FourOverSixMae), blocks));
+            assert!(!fouroversix.read_by(true, at(true, OperandRecipe::Mxfp8Rows), blocks));
+            assert!(mxfp8.read_by(true, at(true, OperandRecipe::Mxfp8Rows), blocks));
         }
-        assert!(quantized.read_by(true, at(true, false), true));
-        assert!(!quantized.read_by(true, at(true, false), false), "a reader of rows alone leaves its blocks unread");
-        assert!(quantized.read_by(false, at(true, false), true));
-        assert!(!quantized.read_by(false, at(false, false), true));
-        assert!(rows_only.read_by(false, at(false, false), true));
-        assert!(!rows_only.read_by(false, at(true, false), true));
+        assert_eq!(emission_word(true, true, OperandRecipe::Rounded), 1);
+        assert_eq!(emission_word(true, true, OperandRecipe::Nvfp4Rows), 3);
+        assert_eq!(emission_word(true, true, OperandRecipe::Nvfp4FourOverSixMae), 5);
+        assert_eq!(emission_word(true, true, OperandRecipe::Mxfp8Rows), 7);
+        assert!(quantized.read_by(true, at(true, OperandRecipe::Rounded), true));
+        assert!(!quantized.read_by(true, at(true, OperandRecipe::Rounded), false), "a reader of rows alone leaves its blocks unread");
+        assert!(quantized.read_by(false, at(true, OperandRecipe::Rounded), true));
+        assert!(!quantized.read_by(false, at(false, OperandRecipe::Rounded), true));
+        assert!(rows_only.read_by(false, at(false, OperandRecipe::Rounded), true));
+        assert!(!rows_only.read_by(false, at(true, OperandRecipe::Rounded), true));
     }
 
     /// A producer's operand formed under a norm stands for a consumer's only

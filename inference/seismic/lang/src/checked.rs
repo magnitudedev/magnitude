@@ -1609,10 +1609,10 @@ impl NativeImplementation {
         for scratch in &self.scratch {
             expression(&scratch.bytes);
             scratch.when.iter().for_each(&mut *condition);
-            if let Some(NativeOperand::Formed { pairs, formed, nvfp4, .. }) = &scratch.operand {
+            if let Some(NativeOperand::Formed { pairs, formed, recipe, .. }) = &scratch.operand {
                 condition(pairs);
                 condition(formed);
-                condition(nvfp4);
+                expression(recipe);
             }
         }
         for launch in &self.launches {
@@ -1656,7 +1656,7 @@ impl NativeImplementation {
                     bytes: expression(&scratch.bytes),
                     when: scratch.when.as_ref().map(condition),
                     operand: scratch.operand.as_ref().map(|operand| match operand {
-                        NativeOperand::Formed { parameter, formation, pairs, rows, norm, formed, nvfp4 } => {
+                        NativeOperand::Formed { parameter, formation, pairs, rows, norm, formed, recipe } => {
                             NativeOperand::Formed {
                                 parameter: *parameter,
                                 formation: *formation,
@@ -1664,7 +1664,7 @@ impl NativeImplementation {
                                 rows: *rows,
                                 norm: *norm,
                                 formed: condition(formed),
-                                nvfp4: condition(nvfp4),
+                                recipe: expression(recipe),
                             }
                         }
                         NativeOperand::Emitted { result, rows, norm } => {
@@ -2173,10 +2173,10 @@ pub struct NativeScratch {
 ///
 /// A consumer's operand is every form its formation writes: the Q8 blocks
 /// where `formed` holds (`INT8 == 1`), and its rows, always, which take the
-/// NVFP4 operand transform where `nvfp4` holds. A producer writes the forms
-/// a graph pairs it with, each as the consumer's formation would: the rows
-/// (`form_input` under the norm, else the stored values staged), the Q8
-/// blocks quantized from them, then the NVFP4 transform of the rows.
+/// operand recipe `recipe` (`OperandRecipe::code`). A producer writes the
+/// forms a graph pairs it with, each as the consumer's formation would: the
+/// rows (`form_input` under the norm, else the stored values staged), the Q8
+/// blocks quantized from them, then the operand recipe applied to the rows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NativeOperand {
     /// The operand of tensor parameter `parameter` (its ordinal in the
@@ -2186,8 +2186,8 @@ pub enum NativeOperand {
     /// every operand form it writes with an emitting producer under the same
     /// norm and `pairs` holds of each: the call then reads only the operands,
     /// in the producer's layout. The launch writes this form only where
-    /// `formed` holds; a rows form's rows are NVFP4 operands where `nvfp4`
-    /// holds (a Q8 form's `nvfp4` never holds).
+    /// `formed` holds; a rows form's rows are transformed under `recipe`
+    /// (`OperandRecipe::code`, 0 for a Q8 form).
     Formed {
         parameter: u32,
         formation: u32,
@@ -2195,7 +2195,7 @@ pub enum NativeOperand {
         rows: bool,
         norm: Option<NativeOperandNorm>,
         formed: NativeCondition,
-        nvfp4: NativeCondition,
+        recipe: NativeNatExpr,
     },
     /// The operand of result `result` (the buffer's `emission`), which the
     /// call's launches write: its Q8 blocks, or its rows, formed under `norm`

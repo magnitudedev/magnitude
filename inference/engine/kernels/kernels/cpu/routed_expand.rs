@@ -11,7 +11,7 @@
 // shared expert. Each item emits the operands of the products it stored
 // (`projection::emit`) toward `routed_output`, in the forms its graph pairs
 // (`emits_result_N_rows()`, `emits_result_N_quantized()`,
-// `nvfp4_result_N_rows()`): the choice rows' and the shared rows'.
+// `recipe_result_N_rows()`): the choice rows' and the shared rows'.
 
 use lib::core::functions;
 use lib::projection::projection;
@@ -81,7 +81,7 @@ fn routed_expand_rows<L: Isa, E: Elements>(
                 projection::emit(
                     cx.scratch_result_0_rows(),
                     cx.emits_result_0_quantized().then(|| cx.scratch_result_0_quantized()),
-                    cx.nvfp4_result_0_rows(),
+                    cx.recipe_result_0_rows(),
                     cx.scratch_result_0_arrivals(),
                     f,
                     choice,
@@ -122,7 +122,7 @@ fn routed_expand_rows<L: Isa, E: Elements>(
                 projection::emit(
                     cx.scratch_result_1_rows(),
                     cx.emits_result_1_quantized().then(|| cx.scratch_result_1_quantized()),
-                    cx.nvfp4_result_1_rows(),
+                    cx.recipe_result_1_rows(),
                     cx.scratch_result_1_arrivals(),
                     s,
                     row,

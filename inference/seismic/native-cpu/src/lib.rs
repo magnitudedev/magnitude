@@ -112,12 +112,6 @@ impl WeightOperand {
     pub fn operand_recipe(&self) -> registry::OperandRecipe {
         self.operand_recipe
     }
-
-    /// Whether the operand multiplies NVFP4 operand rows (the weight's W4A4
-    /// recipe).
-    pub fn nvfp4_operands(&self) -> bool {
-        self.operand_recipe == registry::OperandRecipe::Nvfp4Rows
-    }
 }
 
 /// A bound weight operand: a tensor of a weight representation whose rows
@@ -291,15 +285,9 @@ impl<'a> Weights<'a> {
         self.k
     }
 
-    /// Whether a product over these weights takes its activation rows as
-    /// NVFP4 operands (`WeightOperand`).
     /// The activation operand recipe products over this weight take.
     pub fn operand_recipe(&self) -> registry::OperandRecipe {
         self.operand_recipe
-    }
-
-    pub fn nvfp4_operands(&self) -> bool {
-        self.operand_recipe == registry::OperandRecipe::Nvfp4Rows
     }
 
     /// Whether a product over these weights takes quantized activation rows

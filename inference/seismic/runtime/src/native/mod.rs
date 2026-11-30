@@ -664,13 +664,13 @@ pub const OPERAND_ACTIVATION: &str = "A";
 
 /// How a formed operand buffer (`NativeOperand::Formed`) stands at one
 /// call: whether a producer's operand stands for it (`pairs`), whether its
-/// formation writes it (`formed`), and whether its rows take the NVFP4
-/// operand transform (`nvfp4`).
+/// formation writes it (`formed`), and the operand recipe (`recipe`) its
+/// rows take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FormedAt {
     pub(crate) pairs: bool,
     pub(crate) formed: bool,
-    pub(crate) nvfp4: bool,
+    pub(crate) recipe: seismic_lang::registry::OperandRecipe,
 }
 
 /// The operand form a buffer holds (`checked::NativeOperand`), as storage
@@ -2874,9 +2874,12 @@ impl NativePrepared {
             .scratch
             .iter()
             .map(|scratch| match &scratch.operand {
-                Some(seismic_lang::checked::NativeOperand::Formed { pairs, formed, nvfp4, .. }) => {
+                Some(seismic_lang::checked::NativeOperand::Formed { pairs, formed, recipe, .. }) => {
                     let holds = |condition: &NativeCondition| self.active(&Some(condition.clone()), &values, None);
-                    Ok(Some(FormedAt { pairs: holds(pairs)?, formed: holds(formed)?, nvfp4: holds(nvfp4)? }))
+                    let code = self.evaluate(recipe, &values, None)?;
+                    let recipe = seismic_lang::registry::OperandRecipe::from_code(code)
+                        .unwrap_or_else(|| panic!("invalid operand recipe code {code}"));
+                    Ok(Some(FormedAt { pairs: holds(pairs)?, formed: holds(formed)?, recipe }))
                 }
                 _ => Ok(None),
             })
