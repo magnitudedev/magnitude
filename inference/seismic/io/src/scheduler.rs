@@ -17,7 +17,7 @@ mod uring;
 pub use engine::{engine_work, io_uring_active, read_buffers, read_workers, EngineWork, Flight, Outstanding};
 pub use handle::{Ending, Handle};
 
-pub(crate) use engine::{need, reading, totals, Buffers, Need, Reading};
+pub(crate) use engine::{need, reading, totals, Buffers, Need, Reading, MAX_WORKERS};
 pub(crate) use handle::RequestState;
 pub(crate) use queue::{pieces, Part, Piece, Queued, Span};
 #[cfg(test)]
@@ -25,12 +25,31 @@ pub(crate) use {engine::Engine, queue::Queue};
 
 use engine::engine;
 
-/// Ranges whose aligned blocks are at most this far apart are read in one.
-/// A gap costs at most its own bytes, `COALESCE_GAP / D` = 43 µs at the
-/// pool volume's measured D = 3.03 GB/s, and saves a separate read's fixed
-/// cost, λ = 0.26 ms there (2026-10-22, an M4 Pro): joining is cheaper
-/// while `λ · D` (≈ 790 KB) exceeds the gap read.
-const COALESCE_GAP: u64 = 128 * 1024;
+/// Power-of-two `io_uring` ring and in-flight sizing derived directly from a
+/// volume's queue depth (`max_qd`):
+/// - `max_inflight = max_qd.clamp(1, 255)` (fits 8-bit `user_data` slot index)
+/// - `ring_entries = (2 * max_inflight + 2).next_power_of_two()` (headroom for
+///   `POLL_ADD` + `ASYNC_CANCEL` SQEs)
+/// - `max_local_scratch = (max_inflight / 4).max(1)`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UringSizing {
+    pub max_inflight: usize,
+    pub ring_entries: u32,
+    pub max_local_scratch: usize,
+}
+
+impl UringSizing {
+    pub fn for_queue_depth(max_qd: u64) -> Self {
+        let max_inflight = (max_qd as usize).clamp(1, 255);
+        let ring_entries = (max_inflight.saturating_mul(2).saturating_add(2)).next_power_of_two() as u32;
+        let max_local_scratch = (max_inflight / 4).max(1);
+        Self {
+            max_inflight,
+            ring_entries,
+            max_local_scratch,
+        }
+    }
+}
 
 /// How a request's consumer waits on it: a step parked on it since an
 /// instant; a stream consuming it at the link's rate since an instant (a
@@ -377,7 +396,8 @@ pub(crate) unsafe fn request(
     }
     order.sort_by_key(|(_, span)| span.offset);
     let read = volume.shape.read(want.standing());
-    let pieces = pieces(&order, file.size, read);
+    let coalesce_gap = volume.shape.coalesce_gap().min(read);
+    let pieces = pieces(&order, file.size, read, coalesce_gap);
     // The pool holds a worker for each piece its link may admit, up to its
     // device's queue depth, before any is queued.
     need.submitted(&pieces)?;
@@ -396,4 +416,24 @@ pub(crate) unsafe fn request(
     let (id, woken) = engine.queue().push(queued, want);
     engine.wake(woken);
     Ok(Handle { id, ending: handle::Ending(state), engine })
+}
+
+#[cfg(test)]
+mod m8_derivation_tests {
+    use super::*;
+
+    #[test]
+    fn uring_sizing_derives_from_hardware_qd() {
+        // Power-of-two ring >= 2 * max_inflight + 2:
+        let s32 = UringSizing::for_queue_depth(32);
+        assert_eq!(s32.max_inflight, 32);
+        assert!(s32.ring_entries.is_power_of_two());
+        assert!(s32.ring_entries as usize >= 2 * s32.max_inflight + 2);
+        assert_eq!(s32.max_local_scratch, 8);
+
+        let s128 = UringSizing::for_queue_depth(128);
+        assert_eq!(s128.max_inflight, 128);
+        assert_eq!(s128.ring_entries, 512);
+        assert_eq!(s128.max_local_scratch, 32);
+    }
 }

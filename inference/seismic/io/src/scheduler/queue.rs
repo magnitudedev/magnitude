@@ -1,6 +1,6 @@
 use super::engine::Need;
 use super::handle::{first_failures, RequestState};
-use super::{Deadline, Ended, Standing, Want, COALESCE_GAP};
+use super::{Deadline, Ended, Standing, Want};
 use crate::accounting::{Book, Wait};
 use crate::disk::{Shape, SourceFile, VolumeReads};
 use crate::{IoPlane, PriorityClass, Volume, ALIGNMENT, LINK_STORAGE_NVME};
@@ -29,6 +29,30 @@ pub(crate) struct Part {
 }
 
 impl Piece {
+    /// Coalesce an immediately contiguous `next` piece (`next.start == self.end`)
+    /// into `self`, merging adjacent contiguous parts of the same range so a
+    /// single-tensor read stays 1-part (`lands_straight == true`, zero bounce copy).
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn absorb(&mut self, next: Piece) {
+        assert_eq!(next.start, self.end, "only immediately contiguous pieces may coalesce");
+        let old_span = (self.end - self.start) as usize;
+        self.end = next.end;
+        for mut part in next.parts {
+            part.from += old_span;
+            if let Some(prev) = self.parts.last_mut() {
+                let contiguous_file = prev.range == part.range && prev.from + prev.length == part.from;
+                // SAFETY: comparing end of previous part's sink with next part's sink
+                // within the same destination range.
+                let contiguous_sink = unsafe { prev.sink.as_ptr().add(prev.length) } == part.sink.as_ptr();
+                if contiguous_file && contiguous_sink {
+                    prev.length += part.length;
+                    continue;
+                }
+            }
+            self.parts.push(part);
+        }
+    }
+
     /// Each part as a piece of its own: the aligned span of its own bytes, within this piece's,
     /// so a read that fails for this piece is told apart by part.
     pub(crate) fn parts_alone(&self) -> impl Iterator<Item = Piece> + '_ {
@@ -64,7 +88,7 @@ unsafe impl Send for Part {}
 /// documentation says, each split into pieces of at most `read` bytes (its
 /// volume's read size). A read's end may pass the file's end by less than
 /// a block.
-pub(crate) fn pieces(ranges: &[(usize, Span)], size: u64, read: u64) -> Vec<Piece> {
+pub(crate) fn pieces(ranges: &[(usize, Span)], size: u64, read: u64, coalesce_gap: u64) -> Vec<Piece> {
     let aligned = |offset: u64, length: usize| {
         let start = offset - offset % ALIGNMENT;
         let end = (offset + length as u64).div_ceil(ALIGNMENT) * ALIGNMENT;
@@ -76,7 +100,7 @@ pub(crate) fn pieces(ranges: &[(usize, Span)], size: u64, read: u64) -> Vec<Piec
     for (at, (_, range)) in ranges.iter().enumerate() {
         let (start, end) = aligned(range.offset, range.length);
         match reads.last_mut() {
-            Some(read) if start <= read.1 + COALESCE_GAP => {
+            Some(read) if start <= read.1.saturating_add(coalesce_gap) => {
                 read.1 = read.1.max(end);
                 read.2.push(at);
             }
@@ -257,6 +281,9 @@ impl Queue {
 pub(crate) struct Link {
     requests: BTreeMap<(Want, u64), Queued>,
     streamed: BTreeMap<(Want, u64), Queued>,
+    /// Total remaining bytes of queued due (`Parked` + `Streamed`) requests on
+    /// this link, maintained O(1) across `push`, `take`, `reprice`, and `cancel`.
+    queued_due_bytes: u64,
     pub(crate) flight: InFlight,
     pub(crate) book: Book,
 }
@@ -298,7 +325,13 @@ impl InFlight {
 impl Link {
     /// A link holding nothing, counted from `now`.
     fn new(now: Instant) -> Self {
-        Self { requests: BTreeMap::new(), streamed: BTreeMap::new(), flight: InFlight::default(), book: Book::new(now) }
+        Self {
+            requests: BTreeMap::new(),
+            streamed: BTreeMap::new(),
+            queued_due_bytes: 0,
+            flight: InFlight::default(),
+            book: Book::new(now),
+        }
     }
 
     fn map(&mut self, want: &Want) -> &mut BTreeMap<(Want, u64), Queued> {
@@ -379,7 +412,8 @@ fn admits(flight: InFlight, shape: &Shape, bytes: u64, standing: Standing) -> bo
         return false;
     }
     let (counted, depth) = match standing {
-        Standing::Parked | Standing::Streamed => (flight.parked + flight.streamed, shape.due),
+        Standing::Parked => (flight.parked + flight.streamed, shape.due),
+        Standing::Streamed => (flight.parked + flight.streamed, shape.stream_due),
         Standing::Ahead => (flight.parked + flight.ahead, shape.knee),
     };
     counted == 0 || counted + bytes <= depth
@@ -426,6 +460,9 @@ impl Queue {
             crate::timeline::note(crate::timeline::Kind::Submit, id, (i64::from(!want.due()), request.pieces.len() as i64, bytes as i64));
         }
         self.wants.insert(id, (volume, want));
+        if want.due() {
+            link.queued_due_bytes = link.queued_due_bytes.saturating_add(request.remaining_bytes);
+        }
         link.map(&want).insert((want, id), request);
         (id, link.room(&self.plane))
     }
@@ -445,12 +482,59 @@ impl Queue {
             .min_by_key(|(_, key, _)| *key)?;
         let link = self.links.get_mut(&volume).expect("a ready link");
         let flight = link.flight.total();
+        let link_flight = link.flight;
+        #[cfg(not(target_os = "linux"))]
+        let total_due_bytes = link.flight.parked + link.flight.streamed + link.queued_due_bytes;
         let map = link.map(&key.0);
         let request = map.get_mut(&key).expect("the chosen request");
-        let piece = request.pieces.pop_front().expect("a queued request has a piece");
+        #[allow(unused_mut)]
+        let mut piece = request.pieces.pop_front().expect("a queued request has a piece");
+        let class = key.0.to_schedule_key(key.1).class;
+        // On synchronous worker-pool platforms (macOS / Windows, where io_uring
+        // is unavailable), dynamically coalesce contiguous `Standing::Parked`
+        // pieces up to `ceil_align(total_due_bytes / MAX_WORKERS, ALIGNMENT)`
+        // clamped to `[due_read, ahead_read]`:
+        // - Light misses (1–3 experts) stay at `due_read` (1 MiB) so all
+        //   workers stay busy for minimum latency.
+        // - Heavy misses (5+ experts) coalesce into whole-tensor reads
+        //   (2.5–4 MiB) so `MAX_WORKERS` reaches the full NVMe knee with 3×
+        //   fewer syscalls and zero bounce copy.
+        #[cfg(not(target_os = "linux"))]
+        if standing == Standing::Parked {
+            let shape = &request.volume.shape;
+            let max_piece = shape.ahead_read.max(shape.due_read);
+            let target = total_due_bytes
+                .div_ceil(super::MAX_WORKERS as u64)
+                .next_multiple_of(ALIGNMENT)
+                .min(max_piece);
+            let mut absorbed = 0usize;
+            if target > shape.due_read {
+                while piece.end - piece.start < target {
+                    let can_merge = match request.pieces.front() {
+                        Some(next) if next.start == piece.end => {
+                            let merged = next.end - piece.start;
+                            merged <= max_piece && admits(link_flight, shape, merged, standing)
+                        }
+                        _ => false,
+                    };
+                    if !can_merge {
+                        break;
+                    }
+                    let next = request.pieces.pop_front().expect("checked front");
+                    piece.absorb(next);
+                    absorbed += 1;
+                }
+            }
+            if absorbed > 0 {
+                request.need.ended(absorbed);
+                self.plane.direct_cancel(LINK_STORAGE_NVME, class, absorbed as u32, 0);
+                self.waits.get_mut(&key.1).expect("a queued request is waited").absorb(absorbed);
+                request.state.absorb_pieces(absorbed);
+            }
+        }
+        let _ = link_flight;
         let bytes = piece.end - piece.start;
         request.remaining_bytes = request.remaining_bytes.saturating_sub(bytes.max(1));
-        let class = key.0.to_schedule_key(key.1).class;
         self.plane.direct_begin(LINK_STORAGE_NVME, class, bytes.max(1));
         crate::timeline::note_at(now, crate::timeline::Kind::Take, key.1, (piece.start as i64, bytes as i64, flight as i64));
         request.state.started.get_or_init(|| now);
@@ -468,6 +552,9 @@ impl Queue {
         if request.pieces.is_empty() {
             map.remove(&key);
             self.wants.remove(&key.1);
+        }
+        if standing.due() {
+            link.queued_due_bytes = link.queued_due_bytes.saturating_sub(bytes.max(1));
         }
         link.flight.take(standing, bytes);
         link.book.began(standing.due(), now);
@@ -512,11 +599,20 @@ impl Queue {
         if *current == want {
             return 0;
         }
+        let old_due = current.due();
+        let new_due = want.due();
         let old_class = current.to_schedule_key(id).class;
         let new_class = want.to_schedule_key(id).class;
         let link = self.links.get_mut(volume).expect("a queued request's link");
         let request = link.map(current).remove(&(*current, id)).expect("a queued request");
         *current = want;
+        if old_due != new_due {
+            if new_due {
+                link.queued_due_bytes = link.queued_due_bytes.saturating_add(request.remaining_bytes);
+            } else {
+                link.queued_due_bytes = link.queued_due_bytes.saturating_sub(request.remaining_bytes);
+            }
+        }
         if old_class != new_class {
             self.plane.direct_reprice(
                 LINK_STORAGE_NVME,
@@ -537,6 +633,9 @@ impl Queue {
         let (volume, want) = self.wants.remove(&id)?;
         let link = self.links.get_mut(&volume).expect("a queued request's link");
         let request = link.map(&want).remove(&(want, id)).expect("a queued request");
+        if want.due() {
+            link.queued_due_bytes = link.queued_due_bytes.saturating_sub(request.remaining_bytes);
+        }
         self.plane.direct_cancel(
             LINK_STORAGE_NVME,
             want.to_schedule_key(id).class,
@@ -580,7 +679,7 @@ mod work_bound_tests {
             let size = (num_ranges as u64) * ALIGNMENT;
             let read = 16 * ALIGNMENT; // 16 ranges per piece -> P = num_ranges / 16
             PIECES_RANGE_VISITS.with(|c| c.set(0));
-            let out = pieces(&ranges, size, read);
+            let out = pieces(&ranges, size, read, 128 * 1024);
             let visits = PIECES_RANGE_VISITS.with(|c| c.get());
             // Verify every range is covered exactly once with exact offsets.
             let total_parts: usize = out.iter().map(|p| p.parts.len()).sum();
@@ -602,5 +701,91 @@ mod work_bound_tests {
             v_large <= p_large + 512,
             "expected O(P+R) visits for R=512, got {v_large}"
         );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn dynamic_dispatch_coalescing_scales_with_queued_demand() {
+        use crate::disk::{Shape, SourceFile, Through, VolumeReads};
+        use std::sync::atomic::AtomicUsize;
+
+        const MIB: u64 = 1024 * 1024;
+        // 2.58 MiB aligned to 16 KiB = 165 * 16 KiB = 2,703,360 bytes (3 pieces at 1 MiB: 1 + 1 + 0.58 MiB).
+        let tensor_bytes: usize = 165 * 16_384;
+        let shape = Shape {
+            due: 64 * MIB,
+            stream_due: 64 * MIB,
+            knee: 64 * MIB,
+            ahead_read: 4 * MIB,
+            due_read: MIB,
+            cores: 0.25,
+        };
+        let volume = VolumeReads { id: Volume(777), shape };
+        let exe = std::env::current_exe().expect("current_exe");
+        let file = Arc::new(SourceFile {
+            path: Arc::from(exe.as_path()),
+            size: 64 * MIB,
+            through: Through::Cache(std::fs::File::open(&exe).expect("open current_exe")),
+        });
+        let mut backing = vec![0u8; tensor_bytes];
+        let sink = NonNull::new(backing.as_mut_ptr()).expect("non-null");
+
+        let push_tensor = |queue: &mut Queue, offset: u64| -> (u64, Arc<RequestState>) {
+            let span = Span { offset, length: tensor_bytes, sink };
+            let cut = pieces(&[(0, span)], 64 * MIB, shape.due_read, shape.coalesce_gap());
+            assert_eq!(cut.len(), 3, "2.58 MiB at 1 MiB due_read must cut into 3 pieces");
+            let need = crate::scheduler::engine::need(&volume);
+            need.submitted(&cut).expect("claim workers");
+            let outstanding = Arc::new(AtomicUsize::new(1));
+            let state = RequestState::new(cut.len(), Vec::new(), outstanding, Vec::new());
+            let queued = Queued::new(state.clone(), file.clone(), volume.clone(), need, cut.into());
+            let (id, _) = queue.push(queued, Want::now());
+            (id, state)
+        };
+
+        // 1) Light demand (1 tensor = 2.58 MiB <= 16 * 1 MiB): stays un-coalesced at 1 MiB.
+        let mut queue = Queue::default();
+        let (id_light, state_light) = push_tensor(&mut queue, 0);
+        let t0 = queue.take().expect("piece 0");
+        let t1 = queue.take().expect("piece 1");
+        let t2 = queue.take().expect("piece 2");
+        assert_eq!(t0.piece.end - t0.piece.start, MIB);
+        assert_eq!(t1.piece.end - t1.piece.start, MIB);
+        assert_eq!(t2.piece.end - t2.piece.start, tensor_bytes as u64 - 2 * MIB);
+        assert!(queue.take().is_none());
+        let now = Instant::now();
+        for t in [t0, t1, t2] {
+            queue.ended(t.returned(now, true));
+            state_light.pieces_ended(1, [], None);
+        }
+        assert!(state_light.is_ended());
+        let _ = id_light;
+
+        // 2) Heavy demand (16 tensors = 41.3 MiB): target = ceil_align(41.3 / 16) ~= 2.58 MiB
+        // -> coalesces all 3 contiguous pieces into 1 single-part 2.58 MiB read!
+        let mut ids = Vec::new();
+        let mut first_state = None;
+        for i in 0..16u64 {
+            let (id, state) = push_tensor(&mut queue, i * (3 * MIB));
+            if i == 0 {
+                first_state = Some(state);
+            }
+            ids.push(id);
+        }
+        let coalesced = queue.take().expect("coalesced heavy piece");
+        assert_eq!(coalesced.piece.end - coalesced.piece.start, tensor_bytes as u64);
+        assert_eq!(coalesced.piece.parts.len(), 1, "contiguous same-range parts must merge into 1 part");
+        assert_eq!(coalesced.piece.parts[0].from, 0);
+        assert_eq!(coalesced.piece.parts[0].length, tensor_bytes);
+        let first_state = first_state.unwrap();
+        queue.ended(coalesced.returned(Instant::now(), true));
+        first_state.pieces_ended(1, [], None);
+        assert!(first_state.is_ended(), "request must end after its single coalesced piece completes");
+
+        // Cancel remaining queued requests and verify queued_due_bytes returns to 0.
+        for id in ids.into_iter().skip(1) {
+            assert!(queue.cancel(id).is_some());
+        }
+        assert_eq!(queue.links.get(&volume.id).unwrap().queued_due_bytes, 0);
     }
 }

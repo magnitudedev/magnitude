@@ -17,7 +17,8 @@
 
 use super::engine::{Engine, Flight};
 use super::queue::Taken;
-use crate::disk::{build_iovecs, refuses_direct, refuses_direct_sink, truncated};
+use super::UringSizing;
+use crate::disk::{build_iovecs, refuses_direct, refuses_direct_sink, truncated, Shape};
 use crate::{Buffer, Error, ALIGNMENT};
 use std::collections::{BTreeSet, HashSet};
 use std::io;
@@ -46,16 +47,8 @@ const IORING_OP_POLL_ADD: u8 = 6;
 const IORING_OP_ASYNC_CANCEL: u8 = 14;
 const IORING_OP_READ: u8 = 22;
 
-/// Ring capacity (SQ entries; kernel allocates `2 * RING_ENTRIES` CQ entries).
-const RING_ENTRIES: u32 = 256;
-
-/// Maximum concurrent in-flight read operations on the ring.
-/// Sustain QD = 16–32 (up to 64) with ample SQ headroom for `POLL_ADD` and
-/// `ASYNC_CANCEL` SQEs.
-const MAX_INFLIGHT: usize = 64;
-
-/// Maximum bounce buffers retained locally by the ring thread between ops.
-const MAX_LOCAL_SCRATCH: usize = 8;
+/// Minimum power-of-two ring size used strictly for kernel `IORING_REGISTER_PROBE`.
+const PROBE_RING_ENTRIES: u32 = 8;
 
 /// Reserved `user_data` sentinels (in-flight read ops keep generation < 2^55,
 /// so `user_data` never collides with these).
@@ -246,7 +239,7 @@ impl IoUring {
     /// with the ops we require (verifying both kernel support and `RLIMIT_MEMLOCK`).
     pub(crate) fn probe() -> io::Result<()> {
         let mut params = IoUringParams::default();
-        let fd = sys_io_uring_setup(RING_ENTRIES, &mut params)?;
+        let fd = sys_io_uring_setup(PROBE_RING_ENTRIES, &mut params)?;
         probe_supports_required_ops(fd.as_raw_fd())
     }
 
@@ -358,11 +351,12 @@ impl IoUring {
         self.pending_sqes > 0
     }
 
-    fn push_sqe(&mut self, sqe: IoUringSqe) -> bool {
+    fn push_sqe(&mut self, sqe: IoUringSqe) -> Option<u32> {
         if self.sq_space() == 0 {
-            return false;
+            return None;
         }
-        let idx = (self.sq_tail & self.sq_mask) as usize;
+        let sq_seq = self.sq_tail;
+        let idx = (sq_seq & self.sq_mask) as usize;
         // SAFETY: `idx < sq_entries`; we are the sole producer of SQEs.
         unsafe {
             ptr::write(self.sqes_ptr.add(idx), sqe);
@@ -370,7 +364,42 @@ impl IoUring {
         }
         self.sq_tail = self.sq_tail.wrapping_add(1);
         self.pending_sqes += 1;
-        true
+        Some(sq_seq)
+    }
+
+    /// Whether the kernel has consumed the SQE written at `sq_seq` from the SQ ring.
+    fn sq_consumed(&self, sq_seq: u32) -> bool {
+        // SAFETY: `sq_head` points into the live SQ ring mapping.
+        let head = unsafe { (*self.sq_head).load(Ordering::Acquire) };
+        let unconsumed = self.sq_tail.wrapping_sub(head);
+        sq_seq.wrapping_sub(head) >= unconsumed
+    }
+
+    /// Wait for at least one already-submitted CQE without submitting any
+    /// staged SQEs (`to_submit = 0, min_complete = 1`).
+    fn wait_for_cqe(&self) -> io::Result<()> {
+        loop {
+            // SAFETY: valid `io_uring_enter` syscall on our owned `fd`.
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_io_uring_enter,
+                    self.fd.as_raw_fd(),
+                    0u32,
+                    1u32,
+                    IORING_ENTER_GETEVENTS,
+                    ptr::null::<libc::sigset_t>(),
+                    0usize,
+                )
+            };
+            if ret >= 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err);
+        }
     }
 
     fn cq_ready(&self) -> u32 {
@@ -455,6 +484,7 @@ impl Drop for IoUring {
 
 /// Producer-facing control handle for the Linux `io_uring` ring thread.
 pub(crate) struct UringCtl {
+    sizing: UringSizing,
     eventfd: OwnedFd,
     wake_pending: AtomicBool,
     failed: AtomicBool,
@@ -497,12 +527,14 @@ impl UringCtl {
         }
         // SAFETY: `efd` is a valid fd owned exclusively by `UringCtl`.
         let eventfd = unsafe { OwnedFd::from_raw_fd(efd) };
+        let sizing = UringSizing::for_queue_depth(Shape::PENDING.queue_depth());
         Some(Self {
+            sizing,
             eventfd,
             wake_pending: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             cancel_ids: Mutex::new(Vec::new()),
-            flights: Mutex::new(vec![None; MAX_INFLIGHT].into_boxed_slice()),
+            flights: Mutex::new(vec![None; sizing.max_inflight].into_boxed_slice()),
         })
     }
 
@@ -516,7 +548,7 @@ impl UringCtl {
 
     /// Create a fresh `IoUring` for the ring thread.
     pub(crate) fn open_ring(&self) -> io::Result<IoUring> {
-        IoUring::new(RING_ENTRIES)
+        IoUring::new(self.sizing.ring_entries)
     }
 
     /// Coalesced wakeup: signals `eventfd` at most once until the ring thread
@@ -587,6 +619,16 @@ enum OpMode {
 // destinations owned by `InFlightOp::taken.state` until the request ends.
 unsafe impl Send for OpMode {}
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum OpSubmission {
+    /// No SQE currently staged or in flight (awaiting re-queue or CQE observed).
+    Idle,
+    /// SQE written at `sq_seq`; kernel has not been observed consuming it yet.
+    Staged { sq_seq: u32 },
+    /// Kernel has consumed this op's SQE; buffers/sinks are pinned until its CQE arrives.
+    InFlight,
+}
+
 struct InFlightOp {
     user_data: u64,
     taken: Taken,
@@ -597,7 +639,32 @@ struct InFlightOp {
     direct: bool,
     drop_after: bool,
     cancelling: bool,
+    submission: OpSubmission,
     mode: OpMode,
+}
+
+/// Backing retained indefinitely when a fatal `io_uring_enter` error prevents
+/// proving kernel quiescence for an already-submitted operation.
+#[allow(dead_code)]
+enum Quarantined {
+    Bounce(Buffer),
+    DirectOp(InFlightOp),
+}
+
+static QUARANTINE: Mutex<Vec<Quarantined>> = Mutex::new(Vec::new());
+
+fn quarantine(item: Quarantined) {
+    QUARANTINE.lock().unwrap_or_else(|e| e.into_inner()).push(item);
+}
+
+fn promote_consumed_sqes(ring: &IoUring, slots: &mut [Option<InFlightOp>]) {
+    for op in slots.iter_mut().flatten() {
+        if let OpSubmission::Staged { sq_seq } = op.submission {
+            if ring.sq_consumed(sq_seq) {
+                op.submission = OpSubmission::InFlight;
+            }
+        }
+    }
 }
 
 impl InFlightOp {
@@ -676,8 +743,8 @@ fn take_scratch(local: &mut Vec<Buffer>, engine: &Engine, span: usize) -> Buffer
     engine.buffers.take(span)
 }
 
-fn return_scratch(local: &mut Vec<Buffer>, engine: &Engine, buffer: Buffer) {
-    if local.len() < MAX_LOCAL_SCRATCH {
+fn return_scratch(local: &mut Vec<Buffer>, engine: &Engine, buffer: Buffer, max_local_scratch: usize) {
+    if local.len() < max_local_scratch {
         local.push(buffer);
     } else {
         engine.buffers.give(buffer);
@@ -715,7 +782,7 @@ fn complete_success(engine: &Engine, ctl: &UringCtl, op: InFlightOp, local_scrat
                     }
                 }
             });
-            return_scratch(local_scratch, engine, buffer);
+            return_scratch(local_scratch, engine, buffer, ctl.sizing.max_local_scratch);
             res
         }
     };
@@ -727,7 +794,7 @@ fn complete_success(engine: &Engine, ctl: &UringCtl, op: InFlightOp, local_scrat
 
 fn complete_cancelled(engine: &Engine, ctl: &UringCtl, op: InFlightOp, local_scratch: &mut Vec<Buffer>) {
     if let OpMode::Bounced(buffer) = op.mode {
-        return_scratch(local_scratch, engine, buffer);
+        return_scratch(local_scratch, engine, buffer, ctl.sizing.max_local_scratch);
     }
     let now = Instant::now();
     let piece = &op.taken.piece;
@@ -756,7 +823,7 @@ fn complete_failure(
     local_scratch: &mut Vec<Buffer>,
 ) {
     if let OpMode::Bounced(buffer) = op.mode {
-        return_scratch(local_scratch, engine, buffer);
+        return_scratch(local_scratch, engine, buffer, ctl.sizing.max_local_scratch);
     }
     let piece = &op.taken.piece;
     let file = &op.taken.file;
@@ -776,7 +843,7 @@ fn complete_failure(
                 })
                 .collect();
             if let Some(buf) = single_scratch {
-                return_scratch(local_scratch, engine, buf);
+                return_scratch(local_scratch, engine, buf, ctl.sizing.max_local_scratch);
             }
             failed
         }
@@ -797,12 +864,224 @@ fn complete_failure(
     }));
 }
 
+/// Fail an operation terminally without retrying multi-part pieces via `pread`.
+///
+/// When `quarantine_bounce` is true, any `OpMode::Bounced(buffer)` is retained
+/// in [`QUARANTINE`] instead of being returned to `local_scratch` /
+/// `engine.buffers` so a potentially still-running kernel write cannot race
+/// buffer reuse.
+fn complete_terminal_failure(
+    engine: &Engine,
+    ctl: &UringCtl,
+    mut op: InFlightOp,
+    error: Error,
+    local_scratch: &mut Vec<Buffer>,
+    quarantine_bounce: bool,
+) {
+    match std::mem::replace(
+        &mut op.mode,
+        OpMode::DirectSingle {
+            sink: NonNull::dangling(),
+        },
+    ) {
+        OpMode::Bounced(buffer) => {
+            if quarantine_bounce {
+                quarantine(Quarantined::Bounce(buffer));
+            } else {
+                return_scratch(local_scratch, engine, buffer, ctl.sizing.max_local_scratch);
+            }
+        }
+        OpMode::DirectSingle { .. } | OpMode::DirectVectored { .. } => {}
+    }
+    let now = Instant::now();
+    let piece = &op.taken.piece;
+    crate::timeline::note_at(
+        now,
+        crate::timeline::Kind::Read,
+        0,
+        (piece.start as i64, (piece.end - piece.start) as i64, 0),
+    );
+    engine.read_returned_uring(op.taken.returned(now, false));
+    ctl.remove_flight((op.user_data & 0xFF) as usize);
+
+    let shared_err = Arc::new(error);
+    let failed: Vec<(usize, Arc<Error>)> = piece
+        .parts
+        .iter()
+        .map(|part| part.range)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|range| (range, shared_err.clone()))
+        .collect();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        op.taken.state.pieces_ended(1, failed, None);
+    }));
+}
+
+/// Attempt to cancel and drain all already-submitted (`OpSubmission::InFlight`)
+/// operations to proven CQE quiescence without submitting any never-submitted
+/// (`OpSubmission::Staged`) read SQEs.
+fn quiesce_ring_for_fatal(ring: &mut IoUring, slots: &mut [Option<InFlightOp>]) {
+    promote_consumed_sqes(ring, slots);
+
+    let mut cqe_buf: Vec<IoUringCqe> = Vec::with_capacity(64);
+    let drain_inflight_cqes =
+        |ring: &mut IoUring, slots: &mut [Option<InFlightOp>], cqe_buf: &mut Vec<IoUringCqe>| {
+            ring.drain_cqes(cqe_buf);
+            for cqe in cqe_buf.drain(..) {
+                if cqe.user_data == WAKE_USER_DATA || cqe.user_data == CANCEL_USER_DATA {
+                    continue;
+                }
+                let slot_idx = (cqe.user_data & 0xFF) as usize;
+                if let Some(op) = slots.get_mut(slot_idx).and_then(Option::as_mut) {
+                    if op.user_data == cqe.user_data && op.submission == OpSubmission::InFlight {
+                        // CQE observed: kernel has finished touching this op's backing.
+                        op.submission = OpSubmission::Idle;
+                    }
+                }
+            }
+        };
+
+    drain_inflight_cqes(ring, slots, &mut cqe_buf);
+
+    let has_inflight = |slots: &[Option<InFlightOp>]| -> bool {
+        slots
+            .iter()
+            .flatten()
+            .any(|op| op.submission == OpSubmission::InFlight)
+    };
+
+    let mut cancel_submit_failed = false;
+    while has_inflight(slots) {
+        // Only issue `ASYNC_CANCEL` SQEs if no unsubmitted `Staged` read SQEs sit
+        // ahead of them in the SQ ring; otherwise wait with `to_submit = 0` so
+        // never-submitted ops are never accidentally submitted.
+        if !ring.has_pending_sqes() && !cancel_submit_failed {
+            let mut pushed_cancel = false;
+            for op in slots.iter_mut().flatten() {
+                if op.submission == OpSubmission::InFlight && !op.cancelling {
+                    let cancel_sqe = IoUringSqe {
+                        opcode: IORING_OP_ASYNC_CANCEL,
+                        addr: op.user_data,
+                        user_data: CANCEL_USER_DATA,
+                        ..IoUringSqe::default()
+                    };
+                    if ring.push_sqe(cancel_sqe).is_some() {
+                        op.cancelling = true;
+                        pushed_cancel = true;
+                    }
+                }
+            }
+            if pushed_cancel {
+                match ring.submit_and_wait(1) {
+                    Ok(_) => {
+                        drain_inflight_cqes(ring, slots, &mut cqe_buf);
+                        continue;
+                    }
+                    Err(_) => {
+                        cancel_submit_failed = true;
+                    }
+                }
+            }
+        }
+        if ring.wait_for_cqe().is_err() {
+            break;
+        }
+        drain_inflight_cqes(ring, slots, &mut cqe_buf);
+    }
+}
+
+/// Quiesce or quarantine all tracked operations after a fatal `io_uring_enter`
+/// error, drop `ring` before any buffer reuse or fallback, and only then signal
+/// terminal failure for proven-quiescent / never-submitted ops (plus bounced ops
+/// whose bounce buffer was quarantined).
+fn abort_ring_fatal(
+    engine: &'static Engine,
+    ctl: &'static UringCtl,
+    mut ring: IoUring,
+    mut slots: Vec<Option<InFlightOp>>,
+    mut local_scratch: Vec<Buffer>,
+    err: io::Error,
+) {
+    tracing::error!(
+        error = %err,
+        "fatal io_uring_enter error; quiescing ring and falling back to thread pool"
+    );
+    ctl.mark_failed();
+
+    // 1. Drive already-submitted ops to proven CQE quiescence if possible.
+    quiesce_ring_for_fatal(&mut ring, &mut slots);
+
+    // 2. Drop the ring (unmapping rings and closing `ring.fd`) BEFORE returning
+    //    any scratch buffers, signalling terminal failure, or starting fallback.
+    drop(ring);
+
+    // 3. Retire proven-quiescent / never-submitted ops, and quarantine any
+    //    unquiesced `InFlight` backing so kernel writes can never race reuse.
+    let kind = err.kind();
+    let msg = format!("io_uring_enter failed: {err}");
+    let mut quarantined_bounced = 0usize;
+    let mut quarantined_direct = 0usize;
+    for slot in &mut slots {
+        let Some(op) = slot.take() else {
+            continue;
+        };
+        match op.submission {
+            OpSubmission::Idle | OpSubmission::Staged { .. } => {
+                complete_terminal_failure(
+                    engine,
+                    ctl,
+                    op,
+                    io::Error::new(kind, msg.clone()).into(),
+                    &mut local_scratch,
+                    false,
+                );
+            }
+            OpSubmission::InFlight => match &op.mode {
+                OpMode::Bounced(_) => {
+                    // Kernel only received the bounce buffer, never `part.sink`:
+                    // quarantine the bounce buffer and signal terminal failure.
+                    quarantined_bounced += 1;
+                    complete_terminal_failure(
+                        engine,
+                        ctl,
+                        op,
+                        io::Error::new(kind, msg.clone()).into(),
+                        &mut local_scratch,
+                        true,
+                    );
+                }
+                OpMode::DirectSingle { .. } | OpMode::DirectVectored { .. } => {
+                    // Kernel received raw pointers directly into `part.sink` (and
+                    // `iovecs`): retain the entire op without signalling
+                    // `pieces_ended` so the destination cannot be freed or reused.
+                    quarantined_direct += 1;
+                    quarantine(Quarantined::DirectOp(op));
+                }
+            },
+        }
+    }
+    if quarantined_bounced > 0 || quarantined_direct > 0 {
+        tracing::error!(
+            quarantined_bounced,
+            quarantined_direct,
+            "io_uring fatal teardown quarantined unquiesced in-flight operations"
+        );
+    }
+
+    // 4. Return only safe local scratch buffers and start the thread-pool fallback.
+    drain_scratch(&mut local_scratch, engine);
+    engine.fallback_from_uring();
+}
+
 /// Main loop for the dedicated `seismic-uring` thread.
 pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring: IoUring) {
     crate::waited_on();
 
-    let mut slots: Vec<Option<InFlightOp>> = (0..MAX_INFLIGHT).map(|_| None).collect();
-    let mut free_slots: Vec<usize> = (0..MAX_INFLIGHT).rev().collect();
+    let max_inflight = ctl.sizing.max_inflight;
+    let max_local_scratch = ctl.sizing.max_local_scratch;
+    let mut slots: Vec<Option<InFlightOp>> = (0..max_inflight).map(|_| None).collect();
+    let mut free_slots: Vec<usize> = (0..max_inflight).rev().collect();
     let mut inflight_count: usize = 0;
     let mut generation: u64 = 1;
     let mut poll_armed = false;
@@ -811,8 +1090,8 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
     let mut resubmit: Vec<usize> = Vec::with_capacity(16);
     let mut cancels: Vec<u64> = Vec::with_capacity(16);
     let mut cancel_set: HashSet<u64> = HashSet::new();
-    let mut batch_taken: Vec<Taken> = Vec::with_capacity(MAX_INFLIGHT);
-    let mut local_scratch: Vec<Buffer> = Vec::with_capacity(MAX_LOCAL_SCRATCH);
+    let mut batch_taken: Vec<Taken> = Vec::with_capacity(max_inflight);
+    let mut local_scratch: Vec<Buffer> = Vec::with_capacity(max_local_scratch);
 
     loop {
         // 1. Drain all completed CQEs from the ring (zero syscalls).
@@ -838,6 +1117,9 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
             }
 
             if cqe.res == -libc::EINTR || cqe.res == -libc::EAGAIN {
+                if let Some(op) = slots[slot_idx].as_mut() {
+                    op.submission = OpSubmission::Idle;
+                }
                 resubmit.push(slot_idx);
                 continue;
             }
@@ -874,6 +1156,7 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
                     let buf = take_scratch(&mut local_scratch, engine, op.span);
                     op.mode = OpMode::Bounced(buf);
                     op.done = 0;
+                    op.submission = OpSubmission::Idle;
                     resubmit.push(slot_idx);
                     continue;
                 }
@@ -885,6 +1168,7 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
                             op.direct = false;
                             op.drop_after = true;
                             op.done = 0;
+                            op.submission = OpSubmission::Idle;
                             if matches!(op.mode, OpMode::DirectVectored { .. }) {
                                 let (arr, count) = build_iovecs(&op.taken.piece.parts);
                                 op.mode = OpMode::DirectVectored {
@@ -932,6 +1216,7 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
             op.done += n;
             op.advance_vectored(n);
             if op.done < op.wanted {
+                op.submission = OpSubmission::Idle;
                 resubmit.push(slot_idx);
             } else {
                 let op = slots[slot_idx].take().expect("matched slot");
@@ -946,10 +1231,21 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
             if let Some(op) = slots[slot_idx].as_ref() {
                 match op.build_sqe() {
                     Ok(sqe) => {
-                        if !ring.push_sqe(sqe) {
-                            let _ = ring.submit_and_wait(0);
-                            assert!(ring.push_sqe(sqe), "io_uring SQ remained full after flush");
-                        }
+                        let sq_seq = match ring.push_sqe(sqe) {
+                            Some(seq) => seq,
+                            None => {
+                                let res = ring.submit_and_wait(0);
+                                promote_consumed_sqes(&ring, &mut slots);
+                                if let Err(err) = res {
+                                    abort_ring_fatal(engine, ctl, ring, slots, local_scratch, err);
+                                    return;
+                                }
+                                ring.push_sqe(sqe)
+                                    .expect("io_uring SQ remained full after flush")
+                            }
+                        };
+                        slots[slot_idx].as_mut().expect("slot present").submission =
+                            OpSubmission::Staged { sq_seq };
                     }
                     Err(err) => {
                         let op = slots[slot_idx].take().expect("slot present");
@@ -966,18 +1262,29 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
         if !cancels.is_empty() {
             cancel_set.clear();
             cancel_set.extend(cancels.drain(..));
-            for op in slots.iter_mut().flatten() {
-                if !op.cancelling && cancel_set.contains(&op.taken.id) {
-                    let cancel_sqe = IoUringSqe {
-                        opcode: IORING_OP_ASYNC_CANCEL,
-                        addr: op.user_data,
-                        user_data: CANCEL_USER_DATA,
-                        ..IoUringSqe::default()
-                    };
-                    if ring.sq_space() < 2 {
-                        let _ = ring.submit_and_wait(0);
+            for slot_idx in 0..slots.len() {
+                let cancel_ud = slots[slot_idx].as_ref().and_then(|op| {
+                    (!op.cancelling && cancel_set.contains(&op.taken.id)).then_some(op.user_data)
+                });
+                let Some(user_data) = cancel_ud else {
+                    continue;
+                };
+                let cancel_sqe = IoUringSqe {
+                    opcode: IORING_OP_ASYNC_CANCEL,
+                    addr: user_data,
+                    user_data: CANCEL_USER_DATA,
+                    ..IoUringSqe::default()
+                };
+                if ring.sq_space() < 2 {
+                    let res = ring.submit_and_wait(0);
+                    promote_consumed_sqes(&ring, &mut slots);
+                    if let Err(err) = res {
+                        abort_ring_fatal(engine, ctl, ring, slots, local_scratch, err);
+                        return;
                     }
-                    if ring.push_sqe(cancel_sqe) {
+                }
+                if ring.push_sqe(cancel_sqe).is_some() {
+                    if let Some(op) = slots[slot_idx].as_mut() {
                         op.cancelling = true;
                     }
                 }
@@ -989,7 +1296,7 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
         let mut should_drain_scratch = false;
         {
             let mut queue = engine.queue();
-            let room = MAX_INFLIGHT.saturating_sub(inflight_count);
+            let room = max_inflight.saturating_sub(inflight_count);
             let sq_budget = ring.sq_space().saturating_sub(2);
             let take_limit = room.min(sq_budget);
             while batch_taken.len() < take_limit {
@@ -1048,16 +1355,16 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
                 volume: taken.volume.id,
                 offset: taken.piece.start,
                 bytes: taken.piece.end - taken.piece.start,
-                window: if taken.standing.due() {
-                    taken.volume.shape.due
-                } else {
-                    taken.volume.shape.knee
+                window: match taken.standing {
+                    super::Standing::Parked => taken.volume.shape.due,
+                    super::Standing::Streamed => taken.volume.shape.stream_due,
+                    super::Standing::Ahead => taken.volume.shape.knee,
                 },
                 since: Instant::now(),
             };
             ctl.insert_flight(slot_idx, flight);
 
-            let op = InFlightOp {
+            let mut op = InFlightOp {
                 user_data,
                 taken,
                 fd,
@@ -1067,6 +1374,7 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
                 direct,
                 drop_after,
                 cancelling: false,
+                submission: OpSubmission::Idle,
                 mode,
             };
 
@@ -1078,7 +1386,8 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
 
             match op.build_sqe() {
                 Ok(sqe) => {
-                    assert!(ring.push_sqe(sqe), "sq_budget guaranteed SQ space");
+                    let sq_seq = ring.push_sqe(sqe).expect("sq_budget guaranteed SQ space");
+                    op.submission = OpSubmission::Staged { sq_seq };
                     slots[slot_idx] = Some(op);
                     inflight_count += 1;
                 }
@@ -1098,7 +1407,7 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
                 user_data: WAKE_USER_DATA,
                 ..IoUringSqe::default()
             };
-            if ring.push_sqe(poll_sqe) {
+            if ring.push_sqe(poll_sqe).is_some() {
                 poll_armed = true;
             }
         }
@@ -1107,21 +1416,11 @@ pub(crate) fn run_ring(engine: &'static Engine, ctl: &'static UringCtl, mut ring
         //    (unless CQEs are already sitting in the CQ ring).
         let min_complete = u32::from(ring.cq_ready() == 0);
         if min_complete > 0 || ring.has_pending_sqes() {
-            if let Err(err) = ring.submit_and_wait(min_complete) {
-                tracing::error!(error = %err, "fatal io_uring_enter error; quiescing ring and falling back to thread pool");
-                ctl.mark_failed();
-                let kind = err.kind();
-                let msg = format!("io_uring_enter failed: {err}");
-                for slot in &mut slots {
-                    if let Some(op) = slot.take() {
-                        complete_failure(engine, ctl, op, io::Error::new(kind, msg.clone()).into(), &mut local_scratch);
-                    }
-                }
-                for buf in local_scratch.drain(..) {
-                    engine.buffers.give(buf);
-                }
-                engine.fallback_from_uring();
-                break;
+            let res = ring.submit_and_wait(min_complete);
+            promote_consumed_sqes(&ring, &mut slots);
+            if let Err(err) = res {
+                abort_ring_fatal(engine, ctl, ring, slots, local_scratch, err);
+                return;
             }
         }
     }
@@ -1172,7 +1471,7 @@ mod tests {
                 user_data: (i as u64) + 100,
                 ..IoUringSqe::default()
             };
-            assert!(ring.push_sqe(sqe));
+            assert!(ring.push_sqe(sqe).is_some());
         }
 
         let mut completed = 0usize;
@@ -1190,6 +1489,84 @@ mod tests {
             let got = unsafe { buf.bytes() };
             assert_eq!(got, &payload[i * 4096..(i + 1) * 4096]);
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn io_uring_sq_consumed_separates_staged_from_inflight_and_wait_for_cqe_preserves_staged() {
+        if IoUring::probe().is_err() {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!(
+            "seismic-uring-quiesce-{}.bin",
+            std::process::id()
+        ));
+        let payload = vec![0x5Au8; 8192];
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&payload).unwrap();
+            f.sync_all().unwrap();
+        }
+        let file = std::fs::File::open(&path).unwrap();
+        let mut ring = IoUring::new(32).unwrap();
+
+        // 1. Submit read #1 to the kernel (becomes InFlight).
+        let mut buf1 = Buffer::new(4096);
+        let sqe1 = IoUringSqe {
+            opcode: IORING_OP_READ,
+            fd: file.as_raw_fd(),
+            off: 0,
+            addr: buf1.bytes_mut().as_mut_ptr() as u64,
+            len: 4096,
+            user_data: 1001,
+            ..IoUringSqe::default()
+        };
+        let seq1 = ring.push_sqe(sqe1).expect("sq space for read 1");
+        assert!(!ring.sq_consumed(seq1), "staged SQE must not appear consumed before enter");
+        ring.submit_and_wait(0).unwrap();
+        assert!(ring.sq_consumed(seq1), "submitted SQE must be observed consumed after enter");
+
+        // 2. Stage read #2 WITHOUT submitting it (remains Staged / never-submitted).
+        let mut buf2 = Buffer::new(4096);
+        buf2.bytes_mut().fill(0xA5);
+        let sqe2 = IoUringSqe {
+            opcode: IORING_OP_READ,
+            fd: file.as_raw_fd(),
+            off: 4096,
+            addr: buf2.bytes_mut().as_mut_ptr() as u64,
+            len: 4096,
+            user_data: 1002,
+            ..IoUringSqe::default()
+        };
+        let seq2 = ring.push_sqe(sqe2).expect("sq space for read 2");
+        assert!(!ring.sq_consumed(seq2), "never-submitted SQE must remain unconsumed");
+        assert!(ring.has_pending_sqes());
+
+        // 3. Drain in-flight read #1 via `wait_for_cqe()` (`to_submit = 0`):
+        //    must retire read #1 without submitting or touching staged read #2.
+        let mut cqes = Vec::new();
+        loop {
+            ring.drain_cqes(&mut cqes);
+            if !cqes.is_empty() {
+                break;
+            }
+            ring.wait_for_cqe().unwrap();
+        }
+        assert_eq!(cqes.len(), 1);
+        assert_eq!(cqes[0].user_data, 1001);
+        assert_eq!(cqes[0].res, 4096);
+        assert!(
+            !ring.sq_consumed(seq2),
+            "wait_for_cqe(to_submit=0) must never submit staged SQEs"
+        );
+        // SAFETY: read #1 completed and read #2 was never submitted.
+        unsafe {
+            assert_eq!(buf1.bytes(), &payload[..4096]);
+            assert!(buf2.bytes().iter().all(|&b| b == 0xA5));
+        }
+
+        // 4. Drop ring before cleanup.
+        drop(ring);
         let _ = std::fs::remove_file(&path);
     }
 }

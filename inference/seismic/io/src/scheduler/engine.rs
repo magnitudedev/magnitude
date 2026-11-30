@@ -452,15 +452,15 @@ struct Device {
 /// concurrent threads; spawning 65–256 blocking threads oversubscribes
 /// runtime cores and stalls decode.
 #[cfg(target_os = "macos")]
-const MAX_WORKERS: usize = 16;
+pub(crate) const MAX_WORKERS: usize = 16;
 #[cfg(not(target_os = "macos"))]
-const MAX_WORKERS: usize = 32;
+pub(crate) const MAX_WORKERS: usize = 32;
 
 impl Device {
     /// A device read by a link of `shape`, nothing yet submitted.
     fn of(shape: &crate::Shape) -> Self {
         Device {
-            due: shape.due,
+            due: shape.due.max(shape.stream_due),
             knee: shape.knee,
             smallest: shape.due_read.min(shape.ahead_read),
             depth: shape.queue_depth(),
@@ -694,7 +694,11 @@ fn work(engine: &'static Engine, slot: FlightSlot) {
             volume: taken.volume.id,
             offset: piece.start,
             bytes: piece.end - piece.start,
-            window: if taken.standing.due() { taken.volume.shape.due } else { taken.volume.shape.knee },
+            window: match taken.standing {
+                super::Standing::Parked => taken.volume.shape.due,
+                super::Standing::Streamed => taken.volume.shape.stream_due,
+                super::Standing::Ahead => taken.volume.shape.knee,
+            },
             since: Instant::now(),
         }));
         // A panic is the request's, ending as one on its submitter would:
@@ -903,7 +907,7 @@ mod tests {
     fn decode(volume: u64) -> VolumeReads {
         VolumeReads {
             id: Volume(volume),
-            shape: Shape { due: 32 * MIB, knee: 5200 * KIB, due_read: 512 * KIB, ahead_read: 2 * MIB, cores: 0.25 },
+            shape: Shape { due: 32 * MIB, stream_due: 32 * MIB, knee: 5200 * KIB, due_read: 512 * KIB, ahead_read: 2 * MIB, cores: 0.25 },
         }
     }
 
@@ -990,7 +994,7 @@ mod tests {
         let mut pool = Pool::default();
         let small_volume = VolumeReads {
             id: Volume(1),
-            shape: Shape { due: 2 * MIB, knee: 2 * MIB, due_read: 512 * KIB, ahead_read: 2 * MIB, cores: 0.25 },
+            shape: Shape { due: 2 * MIB, stream_due: 2 * MIB, knee: 2 * MIB, due_read: 512 * KIB, ahead_read: 2 * MIB, cores: 0.25 },
         };
         let (big_live, small_live) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let big = pool.claim(&decode(1), big_live.clone());
@@ -1029,7 +1033,7 @@ mod tests {
         let live = Arc::new(AtomicUsize::new(0));
         let small = VolumeReads {
             id: Volume(1),
-            shape: Shape { due: 2 * MIB, knee: 2 * MIB, due_read: 512 * KIB, ahead_read: 2 * MIB, cores: 0.25 },
+            shape: Shape { due: 2 * MIB, stream_due: 2 * MIB, knee: 2 * MIB, due_read: 512 * KIB, ahead_read: 2 * MIB, cores: 0.25 },
         };
         let claim = pool.claim(&small, live);
         let (gen1, budget1) = pool.budget_update();
@@ -1061,11 +1065,11 @@ mod tests {
         let mut pool = Pool::default();
         let vol_a = VolumeReads {
             id: Volume(1),
-            shape: Shape { due: 2 * MIB, knee: 2 * MIB, due_read: 512 * KIB, ahead_read: 2 * MIB, cores: 0.25 },
+            shape: Shape { due: 2 * MIB, stream_due: 2 * MIB, knee: 2 * MIB, due_read: 512 * KIB, ahead_read: 2 * MIB, cores: 0.25 },
         };
         let vol_b = VolumeReads {
             id: Volume(2),
-            shape: Shape { due: 4 * MIB, knee: 4 * MIB, due_read: 512 * KIB, ahead_read: 2 * MIB, cores: 0.25 },
+            shape: Shape { due: 4 * MIB, stream_due: 4 * MIB, knee: 4 * MIB, due_read: 512 * KIB, ahead_read: 2 * MIB, cores: 0.25 },
         };
 
         let claim_a = pool.claim(&vol_a, Arc::new(AtomicUsize::new(0)));
