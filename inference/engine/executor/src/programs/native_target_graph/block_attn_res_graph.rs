@@ -161,7 +161,7 @@ pub(crate) fn block_attn_res_runtime_scratch_bytes(
         .saturating_mul(decode_row_f32);
     let decode_workspace_per_slot = 20u64.saturating_mul(decode_row_f32);
     let decode_ctrl_per_slot = decode_m
-        .saturating_mul(21)
+        .saturating_mul(30)
         .saturating_add(2)
         .saturating_mul(4);
     let decode_ring = 2u64.saturating_mul(
@@ -568,7 +568,7 @@ impl BarStepScratch {
         h: u64,
         slots: u64,
         spans: u64,
-        max_vis_tables: usize,
+        max_history_reads: usize,
     ) -> Result<Self, String> {
         let bufs = BarStepBuffers::allocate(charges, schedule, m, h)?;
         let coords_shape = [m, 4];
@@ -577,17 +577,18 @@ impl BarStepScratch {
         let conv_seg_shape = [slots + 1, 2];
         let conv_slot_shape = [slots];
         let vis_shape = [m, spans, 2];
-        let mut layouts: Vec<(Element, &[u64])> = Vec::with_capacity(8 + max_vis_tables.max(1));
+        let reads = max_history_reads.max(1);
+        let mut layouts: Vec<(Element, &[u64])> = Vec::with_capacity(6 + 3 * reads);
         layouts.push((Element::i32(), &coords_shape));
-        layouts.push((Element::i32(), &fresh_shape));
-        layouts.push((Element::i32(), &dest_shape));
         layouts.push((Element::i32(), &conv_seg_shape));
         layouts.push((Element::i32(), &conv_slot_shape));
         layouts.push((Element::i32(), &conv_slot_shape));
         layouts.push((Element::i32(), &conv_slot_shape));
         layouts.push((Element::i32(), &conv_slot_shape));
-        for _ in 0..max_vis_tables.max(1) {
+        for _ in 0..reads {
             layouts.push((Element::i32(), &vis_shape));
+            layouts.push((Element::i32(), &fresh_shape));
+            layouts.push((Element::i32(), &dest_shape));
         }
         let ctrl_upload_bytes =
             seismic::upload_region_bytes(&layouts).map_err(|e| e.to_string())?;
@@ -4178,6 +4179,23 @@ fn get_or_build_family(
     }
 }
 
+/// Per-history-domain control slices (`visible`, `fresh`, `destinations`) for
+/// one step inside `queue_sealed_chain`. Each history domain (e.g. full
+/// `Token` attention vs. sliding-window `Window(W)`) owns independent arena
+/// row destinations, fresh causal ranges, and visible spans.
+pub(crate) struct BarHistoryRead<'a> {
+    pub visible: &'a [i32],
+    pub fresh: &'a [i32],
+    pub destinations: &'a [i32],
+}
+
+/// Uploaded device control tensors for one [`BarHistoryRead`].
+struct UploadedBarHistoryRead {
+    visible_t: Tensor,
+    fresh_t: Tensor,
+    dest_t: Tensor,
+}
+
 /// One step inside a `queue_sealed_chain` wavefront.
 pub(crate) struct BarChainStep<'a> {
     pub routed_slot: &'a mut NativeGraphFamilySlot,
@@ -4191,10 +4209,11 @@ pub(crate) struct BarChainStep<'a> {
     pub entry_hidden: Tensor,
     pub coordinates: &'a [i32],
     pub media_overlays: Vec<(usize, usize, Vec<f32>)>,
-    pub visible_per_layer: Vec<&'a [i32]>,
+    /// One entry per distinct history domain referenced by `layers`.
+    pub history_reads: Vec<BarHistoryRead<'a>>,
+    /// Index into `history_reads` for each block `0..layers.len()`.
+    pub history_read_for_layer: Vec<usize>,
     pub spans: u64,
-    pub fresh: &'a [i32],
-    pub destinations: &'a [i32],
     pub conv_segments: &'a [i32],
     pub conv_stop: &'a [i32],
     pub conv_prev_bank: &'a [i32],
@@ -4212,15 +4231,13 @@ struct PreparedChainStep {
     prefill_idx: Option<usize>,
     ring_idx: Option<usize>,
     coords_t: Tensor,
-    fresh_t: Tensor,
-    dest_t: Tensor,
     conv_seg_t: Tensor,
     conv_stop_t: Tensor,
     conv_prev_bank_t: Tensor,
     conv_prev_tape_t: Tensor,
     conv_next_bank_t: Tensor,
-    vis_cache: Vec<Tensor>,
-    vis_for_layer: Vec<usize>,
+    history_reads: Vec<UploadedBarHistoryRead>,
+    history_read_for_layer: Vec<usize>,
 }
 
 /// Queue a chain of 1 or more `BlockAttnRes` steps onto `queue_compute` (the
@@ -4272,31 +4289,29 @@ fn prepare_chain_step(
         layer_shapes,
     };
     let (family, cold_prep) = get_or_build_family(bound_bar, decoder, &step.layers, &key)?;
-    let mut vis_keys: Vec<&[i32]> = Vec::new();
-    let mut vis_for_layer: Vec<usize> = Vec::with_capacity(step.visible_per_layer.len());
-    for &vis in &step.visible_per_layer {
-        if let Some(idx) = vis_keys.iter().position(|prev| *prev == vis) {
-            vis_for_layer.push(idx);
-        } else {
-            let idx = vis_keys.len();
-            vis_keys.push(vis);
-            vis_for_layer.push(idx);
-        }
+    if step.history_read_for_layer.len() != decoder.blocks.len() {
+        return Err("history_read_for_layer length disagrees with decoder blocks".into());
     }
+    if step
+        .history_read_for_layer
+        .iter()
+        .any(|&idx| idx >= step.history_reads.len())
+    {
+        return Err("history_read_for_layer index out of bounds".into());
+    }
+    let history_read_for_layer = step.history_read_for_layer.clone();
 
     let (
         bufs,
         prefill_idx,
         ring_idx,
         coords_t,
-        fresh_t,
-        dest_t,
         conv_seg_t,
         conv_stop_t,
         conv_prev_bank_t,
         conv_prev_tape_t,
         conv_next_bank_t,
-        vis_cache,
+        history_reads,
     ) = if decodes(m) && total_steps == 1 {
         let mut g = family.decode_ring.lock().expect("bar decode ring lock");
         let idx = if let Some(pos) = g.iter().position(|(id, _)| *id == Some(step.routed_slot_id)) {
@@ -4320,14 +4335,22 @@ fn prepare_chain_step(
         };
         let sc = &mut g[idx].1;
         let coords_bytes = i32_le_bytes(step.coordinates);
-        let fresh_bytes = i32_le_bytes(step.fresh);
-        let dest_bytes = i32_le_bytes(step.destinations);
         let conv_seg_bytes = i32_le_bytes(step.conv_segments);
         let conv_stop_bytes = i32_le_bytes(step.conv_stop);
         let conv_prev_bank_bytes = i32_le_bytes(step.conv_prev_bank);
         let conv_prev_tape_bytes = i32_le_bytes(step.conv_prev_tape);
         let conv_next_bank_bytes = i32_le_bytes(step.conv_next_bank);
-        let vis_bytes: Vec<_> = vis_keys.iter().map(|v| i32_le_bytes(v)).collect();
+        let read_bytes: Vec<_> = step
+            .history_reads
+            .iter()
+            .map(|r| {
+                (
+                    i32_le_bytes(r.visible),
+                    i32_le_bytes(r.fresh),
+                    i32_le_bytes(r.destinations),
+                )
+            })
+            .collect();
 
         let coords_shape = [m, 4];
         let fresh_shape = [m, 2];
@@ -4335,41 +4358,45 @@ fn prepare_chain_step(
         let conv_seg_shape = [slots + 1, 2];
         let conv_slot_shape = [slots];
         let vis_shape = [m, step.spans, 2];
-        let mut upload_specs: Vec<(Element, &[u64], &[u8])> = Vec::with_capacity(8 + vis_bytes.len());
+        let mut upload_specs: Vec<(Element, &[u64], &[u8])> =
+            Vec::with_capacity(6 + 3 * read_bytes.len());
         upload_specs.push((Element::i32(), &coords_shape, &coords_bytes));
-        upload_specs.push((Element::i32(), &fresh_shape, &fresh_bytes));
-        upload_specs.push((Element::i32(), &dest_shape, &dest_bytes));
         upload_specs.push((Element::i32(), &conv_seg_shape, &conv_seg_bytes));
         upload_specs.push((Element::i32(), &conv_slot_shape, &conv_stop_bytes));
         upload_specs.push((Element::i32(), &conv_slot_shape, &conv_prev_bank_bytes));
         upload_specs.push((Element::i32(), &conv_slot_shape, &conv_prev_tape_bytes));
         upload_specs.push((Element::i32(), &conv_slot_shape, &conv_next_bank_bytes));
-        for vb in &vis_bytes {
+        for (vb, fb, db) in &read_bytes {
             upload_specs.push((Element::i32(), &vis_shape, vb.as_ref()));
+            upload_specs.push((Element::i32(), &fresh_shape, fb.as_ref()));
+            upload_specs.push((Element::i32(), &dest_shape, db.as_ref()));
         }
         let mut uploaded = sc.slot.upload(&upload_specs).map_err(|e| e.to_string())?.into_iter();
         let coords_t = uploaded.next().unwrap();
-        let fresh_t = uploaded.next().unwrap();
-        let dest_t = uploaded.next().unwrap();
         let conv_seg_t = uploaded.next().unwrap();
         let conv_stop_t = uploaded.next().unwrap();
         let conv_prev_bank_t = uploaded.next().unwrap();
         let conv_prev_tape_t = uploaded.next().unwrap();
         let conv_next_bank_t = uploaded.next().unwrap();
-        let vis_cache: Vec<Tensor> = uploaded.collect();
+        let mut history_reads = Vec::with_capacity(read_bytes.len());
+        for _ in 0..read_bytes.len() {
+            history_reads.push(UploadedBarHistoryRead {
+                visible_t: uploaded.next().unwrap(),
+                fresh_t: uploaded.next().unwrap(),
+                dest_t: uploaded.next().unwrap(),
+            });
+        }
         (
             None,
             None,
             Some(idx),
             coords_t,
-            fresh_t,
-            dest_t,
             conv_seg_t,
             conv_stop_t,
             conv_prev_bank_t,
             conv_prev_tape_t,
             conv_next_bank_t,
-            vis_cache,
+            history_reads,
         )
     } else {
         let (bufs, prefill_idx) = if m == bound_bar.prefill_rows && s_idx < bound_bar.prefill_bufs.len() {
@@ -4387,30 +4414,30 @@ fn prepare_chain_step(
             (Some(allocated), None)
         };
         let coords_t = upload_i32(&[m, 4], step.coordinates)?;
-        let fresh_t = upload_i32(&[m, 2], step.fresh)?;
-        let dest_t = upload_i32(&[m], step.destinations)?;
         let conv_seg_t = upload_i32(&[slots + 1, 2], step.conv_segments)?;
         let conv_stop_t = upload_i32(&[slots], step.conv_stop)?;
         let conv_prev_bank_t = upload_i32(&[slots], step.conv_prev_bank)?;
         let conv_prev_tape_t = upload_i32(&[slots], step.conv_prev_tape)?;
         let conv_next_bank_t = upload_i32(&[slots], step.conv_next_bank)?;
-        let mut vis_cache: Vec<Tensor> = Vec::with_capacity(vis_keys.len());
-        for &vis in &vis_keys {
-            vis_cache.push(upload_i32(&[m, step.spans, 2], vis)?);
+        let mut history_reads = Vec::with_capacity(step.history_reads.len());
+        for r in &step.history_reads {
+            history_reads.push(UploadedBarHistoryRead {
+                visible_t: upload_i32(&[m, step.spans, 2], r.visible)?,
+                fresh_t: upload_i32(&[m, 2], r.fresh)?,
+                dest_t: upload_i32(&[m], r.destinations)?,
+            });
         }
         (
             bufs,
             prefill_idx,
             None,
             coords_t,
-            fresh_t,
-            dest_t,
             conv_seg_t,
             conv_stop_t,
             conv_prev_bank_t,
             conv_prev_tape_t,
             conv_next_bank_t,
-            vis_cache,
+            history_reads,
         )
     };
     Ok((
@@ -4421,15 +4448,13 @@ fn prepare_chain_step(
             prefill_idx,
             ring_idx,
             coords_t,
-            fresh_t,
-            dest_t,
             conv_seg_t,
             conv_stop_t,
             conv_prev_bank_t,
             conv_prev_tape_t,
             conv_next_bank_t,
-            vis_cache,
-            vis_for_layer,
+            history_reads,
+            history_read_for_layer,
         },
         cold_prep,
     ))
@@ -4521,17 +4546,20 @@ pub(crate) enum BarComputeAction<'a> {
         layer: usize,
         max_sequence: u64,
     },
-    /// Wait for the `Copies` `PrefillFill` DMA transfer for `(layer, sequence,
-    /// window)`, queue `Pass`, and flush with tracked generation retirement.
-    DmaPass {
+    /// Wait for the `Copies` `PrefillFill` DMA transfer(s) for `(layer, set, window)`
+    /// across all `sequences` in the merge set and attach their transfer syncs
+    /// before queuing each step's `Pass` (matching `NativeTargetProgram::run_pass`).
+    BeginDmaPassSet {
         bank: Arc<crate::experts::ExpertBank>,
         group: u64,
         layer: usize,
-        place: usize,
-        sequence: u64,
+        set_start: usize,
         window: u64,
-        ready: ReadyNativeGraphRun<'a>,
+        sequences: Vec<u64>,
     },
+    /// Flush the queued `Pass` runs for the active `BeginDmaPassSet` and track
+    /// completion once against their shared `ScratchGenId`.
+    EndDmaPassSet,
 }
 
 #[inline(never)]
@@ -4576,10 +4604,11 @@ fn queue_attn_and_mix_step(
             bindings.set(charges, p, ffn_in_buf).map_err(|e| e.to_string())?;
         }
     }
+    let read = &ps.history_reads[ps.history_read_for_layer[b_idx]];
     bindings.set(charges, &a.coords, &ps.coords_t).map_err(|e| e.to_string())?;
-    bindings.set(charges, &a.visible, &ps.vis_cache[ps.vis_for_layer[b_idx]]).map_err(|e| e.to_string())?;
-    bindings.set(charges, &a.fresh, &ps.fresh_t).map_err(|e| e.to_string())?;
-    bindings.set(charges, &a.destinations, &ps.dest_t).map_err(|e| e.to_string())?;
+    bindings.set(charges, &a.visible, &read.visible_t).map_err(|e| e.to_string())?;
+    bindings.set(charges, &a.fresh, &read.fresh_t).map_err(|e| e.to_string())?;
+    bindings.set(charges, &a.destinations, &read.dest_t).map_err(|e| e.to_string())?;
     if let Some(p) = &a.conv_segments {
         bindings.set(charges, p, &ps.conv_seg_t).map_err(|e| e.to_string())?;
     }
@@ -4774,6 +4803,8 @@ pub(crate) fn queue_sealed_chain(
     bound_bar: &BoundBlockAttnRes,
     decoder: &Decoder,
     steps: &mut [BarChainStep<'_>],
+    passes: Option<super::Passes>,
+    sets: &[usize],
     mut on_compute: impl FnMut(BarComputeAction<'_>) -> Result<(), String>,
 ) -> Result<(Vec<Tensor>, Box<dyn std::any::Any + Send>, bool), String> {
     macro_rules! queue_compute {
@@ -4825,7 +4856,7 @@ pub(crate) fn queue_sealed_chain(
     let mut cached_grouped_bufs: Option<(
         crate::operators::routed::split::SplitLayer<u64>,
         Vec<(GroupedStepBuf, bool)>,
-        HashMap<usize, (Arc<BoundBarFamily>, GroupedMergedBuf, bool)>,
+        HashMap<(usize, usize), (Arc<BoundBarFamily>, GroupedMergedBuf, bool)>,
     )> = None;
     let mut shared_slots: HashMap<usize, (Arc<BoundBarFamily>, NativeGraphFamilySlot)> =
         HashMap::new();
@@ -4969,11 +5000,10 @@ pub(crate) fn queue_sealed_chain(
                 block: b_idx as u32,
                 sublayer: 1,
             });
+            let first_br = steps.first().and_then(|s| s.bank_run.as_ref());
             let use_resident = !bound_routed.resident.is_empty()
-                && steps
-                    .first()
-                    .and_then(|s| s.bank_run.as_ref())
-                    .is_some_and(|br| br.all_whole);
+                && first_br.is_some_and(|br| br.block_decode_resident(b_idx));
+            let block_whole = first_br.is_some_and(|br| br.block_whole(b_idx));
             let any_streamed_grouped = !use_resident
                 && bound_routed.fill.is_some()
                 && prepped.iter().any(|ps| !decodes(ps.m));
@@ -5008,12 +5038,16 @@ pub(crate) fn queue_sealed_chain(
                 let (split_form, split_layer) = split_shape(routed, decoder);
                 let split_layer_dim = constant(split_layer.clone());
 
-                // Reuse per-step crossing buffers AND a single shared merged
-                // buffer per family across all layers with the same `split_layer`
+                let pass_ranges: Vec<std::ops::Range<usize>> = match passes {
+                    Some(p) => p
+                        .sets(steps.len(), sets.get(b_idx).copied().unwrap_or(1))
+                        .collect(),
+                    None => vec![0..steps.len()],
+                };
+
+                // Reuse per-step crossing buffers AND per-(family, slot_in_set)
+                // merged buffers across all layers with the same `split_layer`
                 // and across prefills via `BoundBarFamily`'s persistent pools.
-                // Sharing one `merged_experts` per family (since `Pass -> Back`
-                // runs sequentially per step on the compute stream) avoids
-                // allocating N * ~37 MiB per prefill chain.
                 if cached_grouped_bufs.as_ref().is_none_or(|(sl, _, _)| *sl != split_layer) {
                     if let Some((old_sl, old_vec, old_merged)) = cached_grouped_bufs.take() {
                         for (ps, (buf, owned)) in prepped.iter().zip(old_vec.into_iter()) {
@@ -5028,8 +5062,10 @@ pub(crate) fn queue_sealed_chain(
                         }
                     }
                     let mut bufs = Vec::with_capacity(steps.len());
-                    let mut merged_map: HashMap<usize, (Arc<BoundBarFamily>, GroupedMergedBuf, bool)> =
-                        HashMap::new();
+                    let merged_map: HashMap<
+                        (usize, usize),
+                        (Arc<BoundBarFamily>, GroupedMergedBuf, bool),
+                    > = HashMap::new();
                     let mut floor_grouped_taken = false;
                     for ps in &prepped {
                         let m = ps.m;
@@ -5063,48 +5099,64 @@ pub(crate) fn queue_sealed_chain(
                             (b, true)
                         };
                         bufs.push((crossing_bufs, crossing_owned));
-                        let fid = Arc::as_ptr(&ps.family) as usize;
-                        if !merged_map.contains_key(&fid) {
-                            let (mbuf, merged_owned) = if m == bound_bar.prefill_rows
-                                && bound_bar.prefill_floor_merged.contains_key(&split_layer)
-                            {
-                                (bound_bar.prefill_floor_merged[&split_layer].clone(), false)
-                            } else {
-                                let reused = ps
-                                    .family
-                                    .prefill_merged_pool
-                                    .lock()
-                                    .expect("bar prefill_merged_pool lock")
-                                    .get_mut(&split_layer)
-                                    .and_then(Vec::pop);
-                                let b = match reused {
-                                    Some(b) => b,
-                                    None => {
-                                        let merged_ext = Merged::of(routed, decoder, m)?;
-                                        let merged_experts = Tensor::zeros(
-                                            charges,
-                                            merged_ext.experts.0,
-                                            &merged_ext.experts.1,
-                                        )
-                                        .map_err(|e| format!("bar merged_experts(m={m}): {e}"))?;
-                                        let merged_inverse = Tensor::zeros(
-                                            charges,
-                                            merged_ext.inverse.0,
-                                            &merged_ext.inverse.1,
-                                        )
-                                        .map_err(|e| format!("bar merged_inverse(m={m}): {e}"))?;
-                                        let table_vals: Vec<i32> = (0..=m as i32).collect();
-                                        let merged_table =
-                                            upload_i32(&merged_ext.table.1, &table_vals)?;
-                                        (merged_experts, merged_inverse, merged_table)
-                                    }
-                                };
-                                (b, true)
-                            };
-                            merged_map.insert(fid, (ps.family.clone(), mbuf, merged_owned));
-                        }
                     }
                     cached_grouped_bufs = Some((split_layer.clone(), bufs, merged_map));
+                }
+                // Ensure every `(fid, slot_in_set)` needed by this layer's
+                // `pass_ranges` has a distinct `GroupedMergedBuf` so all steps
+                // in one merge set accumulate windows `0..windows` without
+                // aliasing before `Back` runs, while subsequent merge sets
+                // reuse the same buffers.
+                {
+                    let (_, _, merged_map) = cached_grouped_bufs.as_mut().unwrap();
+                    for set in &pass_ranges {
+                        for (slot_in_set, s_idx) in set.clone().enumerate() {
+                            let ps = &prepped[s_idx];
+                            let m = ps.m;
+                            let fid = Arc::as_ptr(&ps.family) as usize;
+                            let key = (fid, slot_in_set);
+                            if !merged_map.contains_key(&key) {
+                                let (mbuf, merged_owned) = if slot_in_set == 0
+                                    && m == bound_bar.prefill_rows
+                                    && bound_bar.prefill_floor_merged.contains_key(&split_layer)
+                                {
+                                    (bound_bar.prefill_floor_merged[&split_layer].clone(), false)
+                                } else {
+                                    let reused = ps
+                                        .family
+                                        .prefill_merged_pool
+                                        .lock()
+                                        .expect("bar prefill_merged_pool lock")
+                                        .get_mut(&split_layer)
+                                        .and_then(Vec::pop);
+                                    let b = match reused {
+                                        Some(b) => b,
+                                        None => {
+                                            let merged_ext = Merged::of(routed, decoder, m)?;
+                                            let merged_experts = Tensor::zeros(
+                                                charges,
+                                                merged_ext.experts.0,
+                                                &merged_ext.experts.1,
+                                            )
+                                            .map_err(|e| format!("bar merged_experts(m={m}): {e}"))?;
+                                            let merged_inverse = Tensor::zeros(
+                                                charges,
+                                                merged_ext.inverse.0,
+                                                &merged_ext.inverse.1,
+                                            )
+                                            .map_err(|e| format!("bar merged_inverse(m={m}): {e}"))?;
+                                            let table_vals: Vec<i32> = (0..=m as i32).collect();
+                                            let merged_table =
+                                                upload_i32(&merged_ext.table.1, &table_vals)?;
+                                            (merged_experts, merged_inverse, merged_table)
+                                        }
+                                    };
+                                    (b, true)
+                                };
+                                merged_map.insert(key, (ps.family.clone(), mbuf, merged_owned));
+                            }
+                        }
+                    }
                 }
                 let (_, per_step_bufs, shared_merged_bufs) = cached_grouped_bufs.as_ref().unwrap();
 
@@ -5205,123 +5257,255 @@ pub(crate) fn queue_sealed_chain(
                         }),
                     })?;
                 }
-                // Flush every step's `Front` to the device before queuing any
-                // `Fill`/`Pass` (and expose `Front` on boundary-parked backends
-                // under `tier_copy_dma`).
-                if let Some(first_br) = steps.first().and_then(|s| s.bank_run.as_ref()) {
-                    let layer_idx = first_br.bank.streamed_layer(ffn_scope)?;
-                    let max_sequence = steps
-                        .iter()
-                        .filter_map(|s| s.bank_run.as_ref().map(|br| br.sequence))
-                        .max()
-                        .unwrap_or(first_br.sequence);
-                    on_compute(BarComputeAction::FlushFront {
-                        bank: first_br.bank.clone(),
-                        layer: layer_idx,
-                        max_sequence,
-                    })?;
+                // When this layer is whole (`POLICY_WHOLE == 1`, `block_whole`),
+                // `routed_scratch_request` is skipped on the device so no
+                // `SCRATCH_ASK` is posted: skip `FlushFront`, `Fill`, and
+                // `DmaPass` and run a single `Pass` window reading directly from
+                // the bank (matching `NativeTargetProgram::run_sets`).
+                let filled = !block_whole;
+                if filled {
+                    if let Some(first_br) = steps.first().and_then(|s| s.bank_run.as_ref()) {
+                        let layer_idx = first_br.bank.streamed_layer(ffn_scope)?;
+                        let max_sequence = steps
+                            .iter()
+                            .filter_map(|s| s.bank_run.as_ref().map(|br| br.sequence))
+                            .max()
+                            .unwrap_or(first_br.sequence);
+                        on_compute(BarComputeAction::FlushFront {
+                            bank: first_br.bank.clone(),
+                            layer: layer_idx,
+                            max_sequence,
+                        })?;
+                    }
                 }
 
-                // Phase (ii) + (iii): Per-step per-window Fill + Pass, followed
-                // immediately by Back for that step so every step in the chain
-                // shares one `merged_experts` buffer per family on the compute stream.
-                for (s_idx, step) in steps.iter_mut().enumerate() {
-                    let ps = &mut prepped[s_idx];
-                    let m = ps.m;
-                    let fid = Arc::as_ptr(&ps.family) as usize;
-                    let br = step.bank_run.as_ref().ok_or("missing BlockAttnResBankRun")?;
-                    let (_, pass_s, back_s) = prep_routed.grouped.get(&m).unwrap();
-                    let (_, pass_b, back_b) = bound_routed.grouped.get(&m).unwrap();
-                    let (crossing_bufs, _) = &per_step_bufs[s_idx];
-                    let (_, (ref merged_experts, ref merged_inverse, ref merged_table), _) =
-                        shared_merged_bufs[&fid];
-                    let layer_idx = br.bank.streamed_layer(ffn_scope)?;
-                    let tier_copy_dma = br.bank.tier_copy_dma();
-                    let pass_place = br
-                        .group_reads
-                        .map_or(br.place, |record| br.bank.group_reads_at(record, br.place));
-                    for window in 0..br.bank.plan().windows() {
-                        if !tier_copy_dma {
-                            br.bank.fill_followed(br.sequence, layer_idx, window, false);
-                            // Non-DMA Fill (`OnceStage::Fill`).
-                            let fill_prep = prep_routed.fill.as_ref().ok_or("missing fill plan")?;
-                            let fill_bound = bound_routed.fill.as_ref().ok_or("missing fill bound")?;
-                            let mut bindings = fill_bound.bindings();
-                            bind_dynamic(br, fill_prep, br.place, Some(window), &mut bindings)?;
-                            let mut active = step.routed_slot.activate(&fill_prep.plan).map_err(|e| e.to_string())?;
-                            let ready = active
-                                .attach(bindings, fill_prep.plan.new_outputs(charges).map_err(|e| e.to_string())?)
-                                .map_err(|e| e.to_string())?;
-                            if device.backend() == seismic::BackendName::Cuda && device.has_side_queue() {
-                                let mut seq = device.native_sequence(NativeQueue::Fill);
-                                let outputs = ready.queue(&mut seq).map_err(|e| e.to_string())?;
-                                register_grouped_parks(br, fill_prep, Some(window), &outputs)?;
-                                let _ = seq.submit().map_err(|e| e.to_string())?;
-                            } else {
-                                queue_compute!(
-                                    ready,
-                                    Box::new(move |outputs| {
-                                        register_grouped_parks(br, fill_prep, Some(window), outputs)
-                                    }),
-                                )?;
+                // Phase (ii) + (iii): Execute in `(set, window, place)` order
+                // matching `Scratch::unserved` and `NativeTargetProgram::run_sets`.
+                // Every step in a merge set shares one `ScratchGenId` per window
+                // and retires it once after all steps in `set` have queued `Pass`
+                // for that window; `Back` then runs for each step in `set`.
+                for set in pass_ranges {
+                    if set.is_empty() {
+                        continue;
+                    }
+                    let (bank_arc, group_id, layer_idx, tier_copy_dma, windows) = {
+                        let first_step_br = steps[set.start]
+                            .bank_run
+                            .as_ref()
+                            .ok_or("missing BlockAttnResBankRun")?;
+                        let layer_idx = first_step_br.bank.streamed_layer(ffn_scope)?;
+                        let windows = if filled {
+                            first_step_br.bank.plan().windows()
+                        } else {
+                            1
+                        };
+                        (
+                            first_step_br.bank.clone(),
+                            first_step_br
+                                .sequence
+                                .saturating_sub(first_step_br.place as u64),
+                            layer_idx,
+                            first_step_br.bank.tier_copy_dma(),
+                            windows,
+                        )
+                    };
+                    let set_len = set.len();
+                    for window in 0..windows {
+                        if filled && !tier_copy_dma {
+                            for (slot_in_set, s_idx) in set.clone().enumerate() {
+                                let step = &mut steps[s_idx];
+                                let br = step
+                                    .bank_run
+                                    .as_ref()
+                                    .ok_or("missing BlockAttnResBankRun")?;
+                                br.bank.fill_followed(
+                                    br.sequence,
+                                    layer_idx,
+                                    window,
+                                    slot_in_set + 1 < set_len,
+                                );
+                                // Non-DMA Fill (`OnceStage::Fill`).
+                                let fill_prep =
+                                    prep_routed.fill.as_ref().ok_or("missing fill plan")?;
+                                let fill_bound =
+                                    bound_routed.fill.as_ref().ok_or("missing fill bound")?;
+                                let mut bindings = fill_bound.bindings();
+                                bind_dynamic(br, fill_prep, br.place, Some(window), &mut bindings)?;
+                                let mut active = step
+                                    .routed_slot
+                                    .activate(&fill_prep.plan)
+                                    .map_err(|e| e.to_string())?;
+                                let ready = active
+                                    .attach(
+                                        bindings,
+                                        fill_prep
+                                            .plan
+                                            .new_outputs(charges)
+                                            .map_err(|e| e.to_string())?,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                if device.backend() == seismic::BackendName::Cuda
+                                    && device.has_side_queue()
+                                {
+                                    let mut seq = device.native_sequence(NativeQueue::Fill);
+                                    let outputs =
+                                        ready.queue(&mut seq).map_err(|e| e.to_string())?;
+                                    register_grouped_parks(br, fill_prep, Some(window), &outputs)?;
+                                    let _ = seq.submit().map_err(|e| e.to_string())?;
+                                } else {
+                                    queue_compute!(
+                                        ready,
+                                        Box::new(move |outputs| {
+                                            register_grouped_parks(
+                                                br,
+                                                fill_prep,
+                                                Some(window),
+                                                outputs,
+                                            )
+                                        }),
+                                    )?;
+                                }
                             }
                         }
-                        // Pass
-                        {
+                        if filled && tier_copy_dma {
+                            let sequences: Vec<u64> = steps[set.clone()]
+                                .iter()
+                                .map(|s| s.bank_run.as_ref().unwrap().sequence)
+                                .collect();
+                            on_compute(BarComputeAction::BeginDmaPassSet {
+                                bank: bank_arc.clone(),
+                                group: group_id,
+                                layer: layer_idx,
+                                set_start: set.start,
+                                window,
+                                sequences,
+                            })?;
+                        }
+                        // Queue `Pass` for every step in `set` for this `window`.
+                        for (slot_in_set, step) in steps[set.clone()].iter_mut().enumerate() {
+                            let s_idx = set.start + slot_in_set;
+                            let ps = &prepped[s_idx];
+                            let m = ps.m;
+                            let fid = Arc::as_ptr(&ps.family) as usize;
+                            let br = step
+                                .bank_run
+                                .as_ref()
+                                .ok_or("missing BlockAttnResBankRun")?;
+                            let (_, pass_s, _) = prep_routed.grouped.get(&m).unwrap();
+                            let (_, pass_b, _) = bound_routed.grouped.get(&m).unwrap();
+                            let (crossing_bufs, _) = &per_step_bufs[s_idx];
+                            let (_, (ref merged_experts, ref merged_inverse, ref merged_table), _) =
+                                shared_merged_bufs[&(fid, slot_in_set)];
+                            let pass_place = br.group_reads.map_or(br.place, |record| {
+                                br.bank.group_reads_at(record, set.start)
+                            });
                             let mut bindings = pass_b.bindings();
                             if let Some(into) = &pass_s.pass_ports {
-                                for (port, buf) in into.crossing.iter().zip(crossing_bufs.pass().iter()) {
-                                    bindings.set(charges, port, buf).map_err(|e| e.to_string())?;
+                                for (port, buf) in
+                                    into.crossing.iter().zip(crossing_bufs.pass().iter())
+                                {
+                                    bindings
+                                        .set(charges, port, buf)
+                                        .map_err(|e| e.to_string())?;
                                 }
-                                bindings.set(charges, &into.experts, merged_experts).map_err(|e| e.to_string())?;
-                                bindings.set(charges, &into.inverse, merged_inverse).map_err(|e| e.to_string())?;
-                                let rows_t = merged_table.slice_leading(m, m + 1).map_err(|e| e.to_string())?;
-                                let first_t = merged_table.slice_leading(0, 1).map_err(|e| e.to_string())?;
-                                bindings.set(charges, &into.rows, &rows_t).map_err(|e| e.to_string())?;
-                                bindings.set(charges, &into.first, &first_t).map_err(|e| e.to_string())?;
+                                bindings
+                                    .set(charges, &into.experts, merged_experts)
+                                    .map_err(|e| e.to_string())?;
+                                bindings
+                                    .set(charges, &into.inverse, merged_inverse)
+                                    .map_err(|e| e.to_string())?;
+                                let rows_t = merged_table
+                                    .slice_leading(m, m + 1)
+                                    .map_err(|e| e.to_string())?;
+                                let first_t = merged_table
+                                    .slice_leading(0, 1)
+                                    .map_err(|e| e.to_string())?;
+                                bindings
+                                    .set(charges, &into.rows, &rows_t)
+                                    .map_err(|e| e.to_string())?;
+                                bindings
+                                    .set(charges, &into.first, &first_t)
+                                    .map_err(|e| e.to_string())?;
                             }
                             bind_dynamic(br, pass_s, pass_place, Some(window), &mut bindings)?;
-                            let mut active = step.routed_slot.activate(&pass_s.plan).map_err(|e| e.to_string())?;
-                            let ready = active
-                                .attach(bindings, pass_s.plan.new_outputs(charges).map_err(|e| e.to_string())?)
+                            let mut active = step
+                                .routed_slot
+                                .activate(&pass_s.plan)
                                 .map_err(|e| e.to_string())?;
-                            if tier_copy_dma {
-                                on_compute(BarComputeAction::DmaPass {
-                                    bank: br.bank.clone(),
-                                    group: br.sequence.saturating_sub(br.place as u64),
-                                    layer: layer_idx,
-                                    place: br.place,
-                                    sequence: br.sequence,
-                                    window,
-                                    ready,
-                                })?;
-                            } else {
-                                queue_compute!(ready, Box::new(|_| Ok(())))?;
+                            let ready = active
+                                .attach(
+                                    bindings,
+                                    pass_s
+                                        .plan
+                                        .new_outputs(charges)
+                                        .map_err(|e| e.to_string())?,
+                                )
+                                .map_err(|e| e.to_string())?;
+                            queue_compute!(ready, Box::new(|_| Ok(())))?;
+                        }
+                        if filled && tier_copy_dma {
+                            on_compute(BarComputeAction::EndDmaPassSet)?;
+                        }
+                    }
+                    // Phase (iii): Back for every step in `set`, consuming its
+                    // `(fid, slot_in_set)` `merged_experts` once all windows finish.
+                    for (slot_in_set, s_idx) in set.clone().enumerate() {
+                        let step = &mut steps[s_idx];
+                        let ps = &mut prepped[s_idx];
+                        let m = ps.m;
+                        let fid = Arc::as_ptr(&ps.family) as usize;
+                        let br = step
+                            .bank_run
+                            .as_ref()
+                            .ok_or("missing BlockAttnResBankRun")?;
+                        let (_, _, back_s) = prep_routed.grouped.get(&m).unwrap();
+                        let (_, _, back_b) = bound_routed.grouped.get(&m).unwrap();
+                        let (crossing_bufs, _) = &per_step_bufs[s_idx];
+                        let (_, (ref merged_experts, ref merged_inverse, _), _) =
+                            shared_merged_bufs[&(fid, slot_in_set)];
+                        let (_, ffn_in_buf, ffn_out_buf, _) = step_parts!(ps);
+                        let mut bindings = back_b.bindings();
+                        if let Some(port) = &back_s.residual {
+                            bindings
+                                .set(charges, port, ffn_in_buf)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        if let Some(port) = &back_s.output {
+                            bindings
+                                .set(charges, port, ffn_out_buf)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        if let Some(SplitPorts::Back(ports)) = &back_s.split {
+                            for (port, buf) in
+                                ports.crossing.iter().zip(crossing_bufs.back().iter())
+                            {
+                                bindings
+                                    .set(charges, port, buf)
+                                    .map_err(|e| e.to_string())?;
                             }
+                            bindings
+                                .set(charges, &ports.experts, merged_experts)
+                                .map_err(|e| e.to_string())?;
+                            bindings
+                                .set(charges, &ports.inverse, merged_inverse)
+                                .map_err(|e| e.to_string())?;
                         }
+                        bind_dynamic(br, back_s, br.place, None, &mut bindings)?;
+                        let mut active = step
+                            .routed_slot
+                            .activate(&back_s.plan)
+                            .map_err(|e| e.to_string())?;
+                        let ready = active
+                            .attach(
+                                bindings,
+                                back_s
+                                    .plan
+                                    .new_outputs(charges)
+                                    .map_err(|e| e.to_string())?,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        queue_compute!(ready, Box::new(|_| Ok(())))?;
                     }
-                    // Back for this step immediately consumes `merged_experts`.
-                    let (_, ffn_in_buf, ffn_out_buf, _) = step_parts!(ps);
-                    let mut bindings = back_b.bindings();
-                    if let Some(port) = &back_s.residual {
-                        bindings.set(charges, port, ffn_in_buf).map_err(|e| e.to_string())?;
-                    }
-                    if let Some(port) = &back_s.output {
-                        bindings.set(charges, port, ffn_out_buf).map_err(|e| e.to_string())?;
-                    }
-                    if let Some(SplitPorts::Back(ports)) = &back_s.split {
-                        for (port, buf) in ports.crossing.iter().zip(crossing_bufs.back().iter()) {
-                            bindings.set(charges, port, buf).map_err(|e| e.to_string())?;
-                        }
-                        bindings.set(charges, &ports.experts, merged_experts).map_err(|e| e.to_string())?;
-                        bindings.set(charges, &ports.inverse, merged_inverse).map_err(|e| e.to_string())?;
-                    }
-                    bind_dynamic(br, back_s, br.place, None, &mut bindings)?;
-                    let mut active = step.routed_slot.activate(&back_s.plan).map_err(|e| e.to_string())?;
-                    let ready = active
-                        .attach(bindings, back_s.plan.new_outputs(charges).map_err(|e| e.to_string())?)
-                        .map_err(|e| e.to_string())?;
-                    queue_compute!(ready, Box::new(|_| Ok(())))?;
                 }
             }
         }

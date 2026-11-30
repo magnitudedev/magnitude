@@ -2083,7 +2083,7 @@ impl NativeTargetProgram {
         submitter: &mut StepSubmitter,
     ) -> Result<Branded<'b, QueuedRuns>, SubmitError> {
         if let Some(bar) = &self.graphs.block_attn_res {
-            return self.queue_block_attn_res_runs(bar, steps, serving, submitter);
+            return self.queue_block_attn_res_runs(bar, steps, sets, serving, submitter);
         }
         let scratch = serving.is_some_and(crate::experts::ChainServing::scratch);
         let group = self.graphs.group(steps.len()).map_err(invalid)?;
@@ -2193,14 +2193,21 @@ impl NativeTargetProgram {
         &self,
         bar: &super::native_target_graph::block_attn_res::BoundBlockAttnRes,
         steps: Branded<'b, &'b mut (ValidatedTargetLaunch, Option<(Arc<crate::experts::ExpertBank>, crate::experts::ExpertStep)>)>,
+        sets: &[usize],
         serving: Option<&crate::experts::ChainServing>,
         submitter: &mut StepSubmitter,
     ) -> Result<Branded<'b, QueuedRuns>, SubmitError> {
         use super::native_target_graph::block_attn_res::BlockAttnResLayerState;
         use super::native_target_graph::block_attn_res_graph::{
-            BarChainStep, queue_sealed_chain,
+            BarChainStep, BarHistoryRead, queue_sealed_chain,
         };
         let group = self.graphs.group(steps.len()).map_err(invalid)?;
+
+        struct OwnedBarHistoryRead<'l> {
+            visible: Cow<'l, [i32]>,
+            fresh: &'l [i32],
+            destinations: &'l [i32],
+        }
 
         struct StepSetup<'l> {
             first_commit: Instant,
@@ -2216,10 +2223,8 @@ impl NativeTargetProgram {
             entry_hidden: Tensor,
             overlay_bufs: Vec<(usize, usize, Vec<f32>)>,
             layers: Vec<BlockAttnResLayerState>,
-            vis_reads: Vec<Option<Cow<'l, [i32]>>>,
-            vis_read_for_layer: Vec<usize>,
-            fresh: &'l [i32],
-            destinations: &'l [i32],
+            history_reads: Vec<OwnedBarHistoryRead<'l>>,
+            history_read_for_layer: Vec<usize>,
             conv_segments: &'l [i32],
             host_guesses: Vec<[i32; 2]>,
             banked_info: Option<(Arc<crate::experts::ExpertBank>, u64, u32, Option<usize>)>,
@@ -2364,11 +2369,11 @@ impl NativeTargetProgram {
             let arenas = state.recurrent_arenas().unwrap_or(&[]);
             let mut arena_cursor = 0usize;
             let mut layers = Vec::with_capacity(self.geometry.blocks.len());
-            let mut vis_reads: Vec<Option<Cow<'_, [i32]>>> = vec![None; batch.histories.len()];
-            let mut vis_read_for_layer = Vec::with_capacity(self.geometry.blocks.len());
-            let mut spans = 1u64;
-            let mut fresh: &[i32] = &[];
-            let mut destinations: &[i32] = &[];
+            let mut domain_to_read: Vec<Option<usize>> = vec![None; batch.histories.len()];
+            let mut history_reads: Vec<OwnedBarHistoryRead<'_>> =
+                Vec::with_capacity(batch.histories.len());
+            let mut history_read_for_layer = Vec::with_capacity(self.geometry.blocks.len());
+            let mut spans: Option<u64> = None;
 
             for (b_idx, block) in self.geometry.blocks.iter().enumerate() {
                 let layer_ref = LayerRef::Target(b_idx as u32);
@@ -2390,26 +2395,46 @@ impl NativeTargetProgram {
                     .histories
                     .get(read_idx)
                     .ok_or_else(|| invalid("missing history read for BlockAttnRes layer"))?;
-                if vis_reads[read_idx].is_none() {
-                    let vis_cow: Cow<'_, [i32]> = match hist_read.visible.as_slice() {
-                        [single] => Cow::Borrowed(single.as_flattened()),
-                        multi => Cow::Owned(
-                            multi
-                                .iter()
-                                .flat_map(|row| row.as_flattened().iter().copied())
-                                .collect(),
-                        ),
-                    };
-                    vis_reads[read_idx] = Some(vis_cow);
-                }
-                let vis_len = vis_reads[read_idx].as_deref().unwrap().len();
-                let layer_spans = (vis_len as u64) / (2 * rows).max(1);
-                if b_idx == 0 {
-                    spans = layer_spans.max(1);
-                    fresh = hist_read.fresh.as_flattened();
-                    destinations = &hist_read.destinations;
-                }
-                vis_read_for_layer.push(read_idx);
+                let dense_idx = match domain_to_read[read_idx] {
+                    Some(idx) => idx,
+                    None => {
+                        let vis_cow: Cow<'_, [i32]> = match hist_read.visible.as_slice() {
+                            [single] => Cow::Borrowed(single.as_flattened()),
+                            multi => Cow::Owned(
+                                multi
+                                    .iter()
+                                    .flat_map(|row| row.as_flattened().iter().copied())
+                                    .collect(),
+                            ),
+                        };
+                        let vis_len = vis_cow.len() as u64;
+                        let row_stride = (2 * rows).max(1);
+                        let layer_spans = (vis_len / row_stride).max(1);
+                        if vis_len != layer_spans * 2 * rows {
+                            return Err(invalid(
+                                "BlockAttnRes visible table length disagrees with [M, R, 2]",
+                            ));
+                        }
+                        match spans {
+                            None => spans = Some(layer_spans),
+                            Some(expected) if expected != layer_spans => {
+                                return Err(invalid(
+                                    "BlockAttnRes history domains disagree on visible span count",
+                                ));
+                            }
+                            Some(_) => {}
+                        }
+                        let idx = history_reads.len();
+                        history_reads.push(OwnedBarHistoryRead {
+                            visible: vis_cow,
+                            fresh: hist_read.fresh.as_flattened(),
+                            destinations: &hist_read.destinations,
+                        });
+                        domain_to_read[read_idx] = Some(idx);
+                        idx
+                    }
+                };
+                history_read_for_layer.push(dense_idx);
 
                 let mut take_conv = |present: bool| -> Result<Option<Tensor>, SubmitError> {
                     if !present {
@@ -2487,14 +2512,12 @@ impl NativeTargetProgram {
                 output,
                 rows,
                 slots,
-                spans,
+                spans: spans.unwrap_or(1),
                 entry_hidden,
                 overlay_bufs,
                 layers,
-                vis_reads,
-                vis_read_for_layer,
-                fresh,
-                destinations,
+                history_reads,
+                history_read_for_layer,
                 conv_segments,
                 host_guesses,
                 banked_info,
@@ -2514,7 +2537,6 @@ impl NativeTargetProgram {
                         } => Some(g.tensor()),
                         _ => None,
                     };
-                    let all_whole = serving.is_some_and(|sv| sv.has_homes && sv.all_whole());
                     let bar_bank_run = s.banked_info.as_ref().map(|(bank, seq, front, gr)| {
                         super::native_target_graph::block_attn_res::BlockAttnResBankRun {
                             bank,
@@ -2524,14 +2546,18 @@ impl NativeTargetProgram {
                             group_reads: *gr,
                             guesses: selected_guesses,
                             host_guesses: &s.host_guesses,
-                            all_whole,
+                            serving: serving.expect("a banked chain has its serving state"),
                         }
                     });
                     let routed_slot_id = s.graph_workspace.slot_id();
-                    let visible_per_layer = s
-                        .vis_read_for_layer
+                    let history_reads = s
+                        .history_reads
                         .iter()
-                        .map(|&ri| s.vis_reads[ri].as_deref().unwrap())
+                        .map(|r| BarHistoryRead {
+                            visible: r.visible.as_ref(),
+                            fresh: r.fresh,
+                            destinations: r.destinations,
+                        })
                         .collect();
                     BarChainStep {
                         routed_slot: s.graph_workspace.slot_mut(),
@@ -2540,10 +2566,9 @@ impl NativeTargetProgram {
                         entry_hidden: s.entry_hidden.clone(),
                         coordinates: s.batch.coordinates.as_flattened(),
                         media_overlays: std::mem::take(&mut s.overlay_bufs),
-                        visible_per_layer,
+                        history_reads,
+                        history_read_for_layer: std::mem::take(&mut s.history_read_for_layer),
                         spans: s.spans,
-                        fresh: s.fresh,
-                        destinations: s.destinations,
                         conv_segments: s.conv_segments,
                         conv_stop: &s.batch.stop[..s.slots],
                         conv_prev_bank: &s.batch.bank[..s.slots],
@@ -2554,10 +2579,13 @@ impl NativeTargetProgram {
                     }
                 })
                 .collect();
+            let mut active_dma_pass: Option<TrackedPrefillPass> = None;
             queue_sealed_chain(
                 bar,
                 &self.geometry,
                 &mut chain_steps,
+                Some(self.graphs.passes()),
+                sets,
                 |action| {
                     use super::native_target_graph::block_attn_res_graph::BarComputeAction;
                     match action {
@@ -2614,36 +2642,57 @@ impl NativeTargetProgram {
                             }
                             Ok(())
                         }
-                        BarComputeAction::DmaPass {
+                        BarComputeAction::BeginDmaPassSet {
                             bank,
                             group,
                             layer,
-                            place,
-                            sequence,
+                            set_start,
                             window,
-                            ready,
+                            sequences,
                         } => {
-                            let dma_ready = bank
-                                .transport()
-                                .take_prefill_sync(layer, sequence, window)
-                                .map_err(|e| e.to_string())?;
-                            let tracked = TrackedPrefillPass::new(
-                                bank,
-                                crate::experts::transport::PassKey {
-                                    generation: dma_ready.generation,
-                                    group,
-                                    layer,
-                                    set_start: place,
-                                    window,
-                                },
+                            debug_assert!(
+                                active_dma_pass.is_none(),
+                                "nested BeginDmaPassSet before EndDmaPassSet"
                             );
-                            if let Some(sync) = dma_ready.sync {
-                                submitter.follow_transfer(sync).map_err(|e| e.to_string())?;
+                            let mut tracked: Option<TrackedPrefillPass> = None;
+                            for sequence in sequences {
+                                let dma_ready = bank
+                                    .transport()
+                                    .take_prefill_sync(layer, sequence, window)
+                                    .map_err(|e| e.to_string())?;
+                                match &tracked {
+                                    Some(existing) => {
+                                        debug_assert_eq!(
+                                            existing.key.generation, dma_ready.generation,
+                                            "all steps in BlockAttnRes pass set ({layer}, {set_start}, {window}) share one ScratchGenId",
+                                        );
+                                    }
+                                    None => {
+                                        tracked = Some(TrackedPrefillPass::new(
+                                            bank.clone(),
+                                            crate::experts::transport::PassKey {
+                                                generation: dma_ready.generation,
+                                                group,
+                                                layer,
+                                                set_start,
+                                                window,
+                                            },
+                                        ));
+                                    }
+                                }
+                                if let Some(sync) = dma_ready.sync {
+                                    submitter.follow_transfer(sync).map_err(|e| e.to_string())?;
+                                }
                             }
-                            submitter.queue(ready, |_| {}).map_err(|e| e.to_string())?;
-                            submitter
-                                .flush_tracked_pass(tracked)
-                                .map_err(|e| e.to_string())?;
+                            active_dma_pass = tracked;
+                            Ok(())
+                        }
+                        BarComputeAction::EndDmaPassSet => {
+                            if let Some(tracked) = active_dma_pass.take() {
+                                submitter
+                                    .flush_tracked_pass(tracked)
+                                    .map_err(|e| e.to_string())?;
+                            }
                             Ok(())
                         }
                     }

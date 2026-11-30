@@ -175,7 +175,29 @@ pub(crate) struct BlockAttnResBankRun<'a> {
     pub group_reads: Option<usize>,
     pub guesses: Option<&'a Tensor>,
     pub host_guesses: &'a [[i32; 2]],
-    pub all_whole: bool,
+    pub serving: &'a crate::experts::ChainServing,
+}
+
+impl BlockAttnResBankRun<'_> {
+    /// Whether block `index`'s streamed layer runs its fused `Home` resident
+    /// graph in this chain, matching [`super::bound::BankRun::block_decode_resident`].
+    pub(crate) fn block_decode_resident(&self, index: usize) -> bool {
+        let Some(layer) = self.bank.plan().block_layer(index) else {
+            return false;
+        };
+        self.serving.decode_resident(layer, self.bank.plan().sets_step(layer))
+    }
+
+    /// Whether block `index`'s streamed layer is whole (`POLICY_WHOLE == 1`)
+    /// in this chain, so a grouped prompt skips `routed_scratch_request`,
+    /// `FlushFront`, `Fill`, and `DmaPass` on it, matching
+    /// [`super::bound::BankRun::block_whole`].
+    pub(crate) fn block_whole(&self, index: usize) -> bool {
+        let Some(layer) = self.bank.plan().block_layer(index) else {
+            return false;
+        };
+        self.serving.layer_whole(layer)
+    }
 }
 
 /// Prepared kernels for live execution of a `ResidualForm::BlockAttention`
@@ -2169,6 +2191,22 @@ impl BoundBlockAttnRes {
         } else {
             None
         };
+        let mut history_reads: Vec<super::block_attn_res_graph::BarHistoryRead<'_>> = Vec::new();
+        let mut history_read_for_layer: Vec<usize> = Vec::with_capacity(input.visible_per_layer.len());
+        for vis in input.visible_per_layer {
+            let vis_slice = vis.as_slice();
+            if let Some(idx) = history_reads.iter().position(|prev| prev.visible == vis_slice) {
+                history_read_for_layer.push(idx);
+            } else {
+                let idx = history_reads.len();
+                history_reads.push(super::block_attn_res_graph::BarHistoryRead {
+                    visible: vis_slice,
+                    fresh: input.fresh,
+                    destinations: input.destinations,
+                });
+                history_read_for_layer.push(idx);
+            }
+        }
         let mut step = BarChainStep {
             routed_slot: &mut dummy_slot,
             routed_slot_id: 0,
@@ -2180,10 +2218,9 @@ impl BoundBlockAttnRes {
                 .iter()
                 .map(|&(s, e, d)| (s, e, d.to_vec()))
                 .collect(),
-            visible_per_layer: input.visible_per_layer.iter().map(Vec::as_slice).collect(),
+            history_reads,
+            history_read_for_layer,
             spans: input.spans,
-            fresh: input.fresh,
-            destinations: input.destinations,
             conv_segments: input.conv_segments,
             conv_stop: input.conv_stop,
             conv_prev_bank: input.conv_prev_bank,
@@ -2197,6 +2234,8 @@ impl BoundBlockAttnRes {
             self,
             decoder,
             std::slice::from_mut(&mut step),
+            None,
+            &[],
             |action| match action {
                 super::block_attn_res_graph::BarComputeAction::Queue { ready, register } => {
                     let outputs = ready.queue(&mut seq).map_err(|e| e.to_string())?;
