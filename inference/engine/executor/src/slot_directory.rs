@@ -744,7 +744,7 @@ mod tests {
             None
         );
         assert_eq!(
-            baseline.free(|slot| !backed[slot / record_rows] || true),
+            baseline.free(|_| true),
             None
         );
         assert_eq!(fast.hand, baseline.hand);

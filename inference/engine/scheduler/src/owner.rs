@@ -5785,6 +5785,66 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
     /// the lone request on an unwakeable memory wait and panicked in
     /// `check_no_unwakeable_wait`). Instead it retries and reclaims the expert
     /// bank's cache above floor so the group provisions cleanly.
+    #[inline(never)]
+    fn advance_to_reservation(
+        domain: &mut magnitude_executor::ExecutorDomain<magnitude_executor::fixtures::TestFamily>,
+        mut bindings: StateBindings,
+        request: RequestId,
+        target_rows: usize,
+    ) -> StateBindings {
+        let mut pos = 0usize;
+        while pos < target_rows {
+            let chunk = (target_rows - pos).min(512);
+            let step = Operation::Forward {
+                request,
+                kind: magnitude_executor::WorkKind::Prefill,
+                tokens: vec![TokenId(1); chunk],
+                position: pos,
+                conditioning: None,
+                demand: magnitude_executor::batching::Demand::NONE,
+                select: Vec::new(),
+                committed: chunk,
+                prime: None,
+                front: Vec::new(),
+                chain: None,
+            };
+            let reservation = domain.reserve(&mut bindings, std::slice::from_ref(&step)).unwrap();
+            let magnitude_executor::ReservedResources::Target(reservation) = reservation.into_resources() else {
+                panic!("target reservation");
+            };
+            let flight = domain
+                .submit_target(bindings, &[step], reservation)
+                .unwrap_or_else(|err| panic!("submit failed: {}", err.error()));
+            let (outcomes, next) = domain.finish_target(flight).unwrap();
+            bindings = next;
+            for item in outcomes {
+                domain.reconcile(item, PhysicalDecision::rows(chunk)).unwrap();
+            }
+            pos += chunk;
+        }
+        bindings
+    }
+
+    #[inline(never)]
+    fn make_gen_for(vocabulary: usize, prompt_len: usize, max_tokens: usize) -> Generation {
+        let options = Options {
+            max_tokens,
+            output_capacity: 4,
+            context_limit: 4096,
+            vocabulary,
+            stop_tokens: BTreeSet::new(),
+            suppressed_tokens: BTreeSet::new(),
+            sampling: Sampling::Greedy,
+            shaping: Shaping { temperature: 0.0, ..Default::default() },
+            seed: 0,
+            forced_quantum: 0,
+            method: MethodChoice::Plain,
+            end_of_generation: EndOfGeneration::Stop,
+            reasoning_budget: None,
+        };
+        Generation::new(vec![TokenId(1); prompt_len], InputLayout::new(prompt_len, vec![]).unwrap(), options, None).unwrap()
+    }
+
     #[test]
     fn lone_request_reclaims_expert_bank_when_state_pool_owed_cannot_vacate() {
         let backend = fixtures::bank_backends()
@@ -5811,24 +5871,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             conversations: std::num::NonZeroUsize::MIN,
         };
         let mut owner = Owner::new(domain, bindings, limits, Arc::new(NoWakes)).unwrap();
-        let make_gen = |prompt_len: usize, max_tokens: usize| {
-            let options = Options {
-                max_tokens,
-                output_capacity: 4,
-                context_limit: 4096,
-                vocabulary,
-                stop_tokens: BTreeSet::new(),
-                suppressed_tokens: BTreeSet::new(),
-                sampling: Sampling::Greedy,
-                shaping: Shaping { temperature: 0.0, ..Default::default() },
-                seed: 0,
-                forced_quantum: 0,
-                method: MethodChoice::Plain,
-                end_of_generation: EndOfGeneration::Stop,
-                reasoning_budget: None,
-            };
-            Generation::new(vec![TokenId(1); prompt_len], InputLayout::new(prompt_len, vec![]).unwrap(), options, None).unwrap()
-        };
+        let make_gen = |prompt_len: usize, max_tokens: usize| make_gen_for(vocabulary, prompt_len, max_tokens);
 
         // Turn 1: open with a 2048-row reservation (backing slabs inside a
         // multi-granule state pool block) and close so those slabs remain as
@@ -5860,37 +5903,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         };
         assert_eq!(residency(&mut service, &mut bindings, turn2), Some(true));
         let initial_reservation = fixtures::reservation_rows(&service.domain, turn2).unwrap();
-        let mut pos = 0usize;
-        while pos < initial_reservation as usize {
-            let chunk = ((initial_reservation as usize) - pos).min(512);
-            let step = Operation::Forward {
-                request: turn2,
-                kind: magnitude_executor::WorkKind::Prefill,
-                tokens: vec![TokenId(1); chunk],
-                position: pos,
-                conditioning: None,
-                demand: magnitude_executor::batching::Demand::NONE,
-                select: Vec::new(),
-                committed: chunk,
-                prime: None,
-                front: Vec::new(),
-                chain: None,
-            };
-            let reservation = service.domain.reserve(&mut bindings, std::slice::from_ref(&step)).unwrap();
-            let magnitude_executor::ReservedResources::Target(reservation) = reservation.into_resources() else {
-                panic!("target reservation");
-            };
-            let flight = service
-                .domain
-                .submit_target(bindings, &[step], reservation)
-                .unwrap_or_else(|err| panic!("submit failed: {}", err.error()));
-            let (outcomes, next) = service.domain.finish_target(flight).unwrap();
-            bindings = next;
-            for item in outcomes {
-                service.domain.reconcile(item, PhysicalDecision::rows(chunk)).unwrap();
-            }
-            pos += chunk;
-        }
+        bindings = advance_to_reservation(&mut service.domain, bindings, turn2, initial_reservation as usize);
         // Exhaust all free room while leaving the expert bank above its floor.
         let _room = fixtures::take_non_bank_room(&service.domain);
 
@@ -5993,24 +6006,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             conversations: std::num::NonZeroUsize::MIN,
         };
         let mut owner = Owner::new(domain, bindings, limits, Arc::new(NoWakes)).unwrap();
-        let make_gen = |prompt_len: usize, max_tokens: usize| {
-            let options = Options {
-                max_tokens,
-                output_capacity: 4,
-                context_limit: 4096,
-                vocabulary,
-                stop_tokens: BTreeSet::new(),
-                suppressed_tokens: BTreeSet::new(),
-                sampling: Sampling::Greedy,
-                shaping: Shaping { temperature: 0.0, ..Default::default() },
-                seed: 0,
-                forced_quantum: 0,
-                method: MethodChoice::Plain,
-                end_of_generation: EndOfGeneration::Stop,
-                reasoning_budget: None,
-            };
-            Generation::new(vec![TokenId(1); prompt_len], InputLayout::new(prompt_len, vec![]).unwrap(), options, None).unwrap()
-        };
+        let make_gen = |prompt_len: usize, max_tokens: usize| make_gen_for(vocabulary, prompt_len, max_tokens);
 
         // Turn 1 populates block 0 with slabs that become spare upon close.
         let now = 0u64;
@@ -6038,37 +6034,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         };
         assert_eq!(residency(&mut service, &mut bindings, turn2), Some(true));
         let initial_reservation = fixtures::reservation_rows(&service.domain, turn2).unwrap();
-        let mut pos = 0usize;
-        while pos < initial_reservation as usize {
-            let chunk = ((initial_reservation as usize) - pos).min(512);
-            let step = Operation::Forward {
-                request: turn2,
-                kind: magnitude_executor::WorkKind::Prefill,
-                tokens: vec![TokenId(1); chunk],
-                position: pos,
-                conditioning: None,
-                demand: magnitude_executor::batching::Demand::NONE,
-                select: Vec::new(),
-                committed: chunk,
-                prime: None,
-                front: Vec::new(),
-                chain: None,
-            };
-            let reservation = service.domain.reserve(&mut bindings, std::slice::from_ref(&step)).unwrap();
-            let magnitude_executor::ReservedResources::Target(reservation) = reservation.into_resources() else {
-                panic!("target reservation");
-            };
-            let flight = service
-                .domain
-                .submit_target(bindings, &[step], reservation)
-                .unwrap_or_else(|err| panic!("submit failed: {}", err.error()));
-            let (outcomes, next) = service.domain.finish_target(flight).unwrap();
-            bindings = next;
-            for item in outcomes {
-                service.domain.reconcile(item, PhysicalDecision::rows(chunk)).unwrap();
-            }
-            pos += chunk;
-        }
+        bindings = advance_to_reservation(&mut service.domain, bindings, turn2, initial_reservation as usize);
         let _room = fixtures::take_non_bank_room(&service.domain);
 
         service.memory.reading = ReadingState::Active;

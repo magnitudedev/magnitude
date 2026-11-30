@@ -348,41 +348,39 @@ impl SwappableRuntime {
         Box::pin(futures_util::stream::unfold(
             (runtime, generation, initial, make_stream, make_reset),
             |(runtime, mut generation, mut stream, make_stream, make_reset)| async move {
-                loop {
-                    tokio::select! {
-                        biased;
-                        changed = generation.changed() => {
-                            if changed.is_err() {
-                                return None;
-                            }
-                            let rev = *generation.borrow_and_update();
-                            let next_stream = make_stream(&runtime.active());
-                            return Some((
-                                make_reset(rev),
-                                (runtime, generation, next_stream, make_stream, make_reset),
-                            ));
+                tokio::select! {
+                    biased;
+                    changed = generation.changed() => {
+                        if changed.is_err() {
+                            return None;
                         }
-                        item = stream.next() => {
-                            match item {
-                                Some(event) => {
-                                    return Some((
-                                        event,
-                                        (runtime, generation, stream, make_stream, make_reset),
-                                    ));
+                        let rev = *generation.borrow_and_update();
+                        let next_stream = make_stream(&runtime.active());
+                        Some((
+                            make_reset(rev),
+                            (runtime, generation, next_stream, make_stream, make_reset),
+                        ))
+                    }
+                    item = stream.next() => {
+                        match item {
+                            Some(event) => {
+                                Some((
+                                    event,
+                                    (runtime, generation, stream, make_stream, make_reset),
+                                ))
+                            }
+                            None => {
+                                // Old runtime stream closed during a swap; wait for generation
+                                // change to pivot cleanly instead of terminating the SSE client.
+                                if generation.changed().await.is_err() {
+                                    return None;
                                 }
-                                None => {
-                                    // Old runtime stream closed during a swap; wait for generation
-                                    // change to pivot cleanly instead of terminating the SSE client.
-                                    if generation.changed().await.is_err() {
-                                        return None;
-                                    }
-                                    let rev = *generation.borrow_and_update();
-                                    let next_stream = make_stream(&runtime.active());
-                                    return Some((
-                                        make_reset(rev),
-                                        (runtime, generation, next_stream, make_stream, make_reset),
-                                    ));
-                                }
+                                let rev = *generation.borrow_and_update();
+                                let next_stream = make_stream(&runtime.active());
+                                Some((
+                                    make_reset(rev),
+                                    (runtime, generation, next_stream, make_stream, make_reset),
+                                ))
                             }
                         }
                     }

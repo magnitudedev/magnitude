@@ -21,7 +21,7 @@
 //! states.
 
 use magnitude_artifacts::gguf::Directory;
-use magnitude_family_common::{ProjectorMetadata, projector_type};
+use magnitude_family_common::{ProjectorMetadata, Tensors, projector_type};
 use magnitude_family_contracts::{
     checked_product, ActivationDType, CellReduction, FamilyError, ImportTransform, MergerStage,
     RmsNorm, VisionActivation, VisionAttention, VisionAttentionScale,
@@ -176,6 +176,63 @@ pub fn describe_projector(
         });
     }
 
+    let merger = build_merger(&mut tensors, hidden, output_hidden, merge, epsilon, limit)?;
+    tensors.finish()?;
+    let description = Box::new(VisionDescription {
+        // F16 intermediates around an F32 residual stream, as the Qwen3-VL
+        // tower the vision kernels were measured on: the clamps bound the
+        // feed-forward products, and the norms bound the rest.
+        activation_dtype: ActivationDType::F16,
+        hidden,
+        output_hidden,
+        preprocessing: VisionPreprocessing {
+            resize: VisionResize::PaddedCanvas {
+                min_pixels,
+                max_pixels,
+            },
+            resampling: VisionResampling::Bicubic,
+            mean: meta.f64_array("clip.vision.image_mean")?,
+            std: meta.f64_array("clip.vision.image_std")?,
+            channels: 3,
+            patch,
+            merge,
+        },
+        stem,
+        window: None,
+        blocks,
+        merger,
+    });
+    meta.finish()?;
+    description
+        .validate()
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(description)
+}
+
+#[inline(never)]
+fn build_merger(
+    tensors: &mut Tensors<'_>,
+    hidden: u64,
+    output_hidden: u64,
+    merge: u64,
+    epsilon: f64,
+    limit: f64,
+) -> Result<VisionMerger, FamilyError> {
+    let rms = |weight: WeightDescriptor| VisionNorm::Rms {
+        weight: Some(weight),
+        epsilon,
+    };
+    let biased = |weight: WeightDescriptor, bias: WeightDescriptor| VisionLinear {
+        weight,
+        bias: Some(bias),
+        clamp: None,
+    };
+    let unbiased = |weight: WeightDescriptor| VisionLinear {
+        weight,
+        bias: None,
+        clamp: None,
+    };
+
     // The downsample convolution `[out, in, merge, merge]` as the matrix of
     // its flattened windows, `in`-major: the cell's rows interleaved channel
     // by channel.
@@ -184,11 +241,10 @@ pub fn describe_projector(
         &[output_hidden, hidden, merge, merge],
         vec![ImportTransform::MergeTrailingAxes],
     )?;
-    let mut tensor = |name: &str, shape: &[u64]| tensors.bind(name, shape);
-    let projection = tensor("mm.model.fc.weight", &[output_hidden, output_hidden])?;
+    let projection = tensors.bind("mm.model.fc.weight", &[output_hidden, output_hidden])?;
     let merger_intermediate = tensors.rows("mm.gate.weight")?;
     let mut tensor = |name: &str, shape: &[u64]| tensors.bind(name, shape);
-    let merger = VisionMerger {
+    Ok(VisionMerger {
         norm: Some(rms(tensor("v.post_ln.weight", &[hidden])?)),
         reduction: CellReduction::Interleave,
         standardize: None,
@@ -225,35 +281,5 @@ pub fn describe_projector(
             )?),
         }),
         output_norm: None,
-    };
-    tensors.finish()?;
-    let description = Box::new(VisionDescription {
-        // F16 intermediates around an F32 residual stream, as the Qwen3-VL
-        // tower the vision kernels were measured on: the clamps bound the
-        // feed-forward products, and the norms bound the rest.
-        activation_dtype: ActivationDType::F16,
-        hidden,
-        output_hidden,
-        preprocessing: VisionPreprocessing {
-            resize: VisionResize::PaddedCanvas {
-                min_pixels,
-                max_pixels,
-            },
-            resampling: VisionResampling::Bicubic,
-            mean: meta.f64_array("clip.vision.image_mean")?,
-            std: meta.f64_array("clip.vision.image_std")?,
-            channels: 3,
-            patch,
-            merge,
-        },
-        stem,
-        window: None,
-        blocks,
-        merger,
-    });
-    meta.finish()?;
-    description
-        .validate()
-        .map_err(|error| invalid(error.to_string()))?;
-    Ok(description)
+    })
 }

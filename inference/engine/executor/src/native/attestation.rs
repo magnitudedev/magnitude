@@ -945,6 +945,35 @@ impl AttestedPrograms {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn prepare_programs_boxed(
+        path: ExecutionPath,
+        planned_device: &PlannedDevice,
+        topology: &ProgramPlan,
+        load: &crate::ModelLoadPlan,
+        limits: TuningLimits,
+        selection_limits: crate::ResourceLimits,
+        method: crate::PlannedMethod,
+        charges: &seismic::Charges,
+        tuning: TuningContext<'_>,
+        unprepared: super::tuning::UnpreparedUnits,
+    ) -> Result<Box<NativePreparationCache>, CatalogFailure> {
+        let inputs = Self::preparation_inputs(
+            path,
+            planned_device,
+            topology,
+            load,
+            limits,
+            selection_limits,
+            method,
+            charges,
+            tuning,
+            None,
+        )?;
+        Ok(Box::new(NativePreparationCache::prepare_programs(inputs, unprepared)?))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn prepare_for(
         path: ExecutionPath,
         planned_device: &PlannedDevice,
@@ -958,19 +987,16 @@ impl AttestedPrograms {
         unprepared: super::tuning::UnpreparedUnits,
     ) -> Result<Self, CatalogFailure> {
         let definition = tuning.definition;
-        let mut prepared = NativePreparationCache::prepare_programs(
-            Self::preparation_inputs(
-                path,
-                planned_device,
-                topology,
-                load,
-                limits,
-                selection_limits,
-                method,
-                charges,
-                tuning,
-                None,
-            )?,
+        let mut prepared = Self::prepare_programs_boxed(
+            path,
+            planned_device,
+            topology,
+            load,
+            limits,
+            selection_limits,
+            method,
+            charges,
+            tuning,
             unprepared,
         )?;
         let tuned = std::mem::take(&mut prepared.tuned);

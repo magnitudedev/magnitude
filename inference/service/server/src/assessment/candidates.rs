@@ -1178,11 +1178,12 @@ impl ManagedModelCandidates {
         let (prepared, fallback_context) = if let Some(bundle) =
             bundle_for_assessment(target, drafter, method)
         {
-            let prepared = self
-                .assessor
-                .prepare_bundle_cached(&environment, bundle)
-                .await
-                .map_err(|failure| InventoryError::ModelOperation {
+            let prepared = Box::pin(
+                self.assessor
+                    .prepare_bundle_cached(&environment, bundle),
+            )
+            .await
+            .map_err(|failure| InventoryError::ModelOperation {
                     code: failure.code,
                     message: failure.message,
                     retryable: failure.retryable,

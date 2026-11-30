@@ -4438,6 +4438,7 @@ dependencies = [
  "seismic-lang",
  "seismic-memory",
  "seismic-native-target",
+ "seismic-threads",
  "seismic-topology",
  "serde",
  "serde_json",

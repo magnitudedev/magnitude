@@ -13551,7 +13551,7 @@ fn operand_recipes_a4f_and_a8_parity() {
             let mut norm_host = pattern(m * h, 817, x_scale);
             for blk in 0..(h / 16) {
                 for j in 0..16 {
-                    norm_host[0 * h + blk * 16 + j] = if j == 0 { 6.0 } else { 1.25 };
+                    norm_host[blk * 16 + j] = if j == 0 { 6.0 } else { 1.25 };
                     norm_host[1 * h + blk * 16 + j] = if j == 0 { 6.0 } else { 2.25 };
                     norm_host[2 * h + blk * 16 + j] = 0.0;
                     norm_host[3 * h + blk * 16 + j] = if blk % 2 == 0 { 0.0 } else if j == 0 { 12.0 } else { -0.75 };
@@ -15145,7 +15145,7 @@ fn routed_experts_packed_quantize_adversarial_parity() {
                 // row 0: exact MAE tie (15x 1.25 + 6.0 per 16-block)
                 for blk in 0..(h / 16) {
                     for j in 0..16 {
-                        norm_host[0 * h + blk * 16 + j] = if j == 0 { 6.0 } else { 1.25 };
+                        norm_host[blk * 16 + j] = if j == 0 { 6.0 } else { 1.25 };
                     }
                 }
                 // row 1: peak-block saturation (15x 768 + 2048 per 16-block)

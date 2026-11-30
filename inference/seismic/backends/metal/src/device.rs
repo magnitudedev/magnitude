@@ -274,9 +274,7 @@ impl Residency {
                 if state.renewer.is_none() {
                     let residency = Arc::clone(self);
                     let generation = state.generation;
-                    let renewer = std::thread::Builder::new()
-                        .name("metal-residency".into())
-                        .spawn(move || residency.renew(generation))
+                    let renewer = seismic_threads::spawn("metal-residency", move || residency.renew(generation))
                         .expect("could not start the Metal residency renewer");
                     state.renewer = Some(renewer);
                 }

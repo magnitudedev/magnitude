@@ -872,6 +872,42 @@ fn reserve_drafter(
 }
 
 /// The sealed load's resources allocated and every allocation after the
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn allocate_target_resources(
+    scratch: &mut Held,
+    device: &seismic::Device,
+    execution_plan: &ExecutionPlan,
+    resource_identity: ResourceDomainId,
+    programs: &AttestedPrograms,
+    ledgers: &DeviceLedgers,
+) -> Result<AllocatedResources, LoadError> {
+    let target_graphs = programs
+        .target_graphs()
+        .ok_or_else(|| internal("qualified program set has no target graphs"))?;
+    let target_readout_graphs = programs
+        .target_readout_graphs()
+        .ok_or_else(|| internal("qualified program set has no target readout graphs"))?;
+    let state_graphs = programs
+        .state_graphs()
+        .ok_or_else(|| internal("qualified program set has no state graphs"))?;
+    scratch
+        .allocate(device, |charges| {
+            ResourceAllocator::allocate(
+                execution_plan,
+                charges,
+                resource_identity,
+                target_graphs,
+                target_readout_graphs,
+                programs.drafter_graphs(),
+                programs.vision_graphs().map(|graphs| graphs.as_ref()),
+                state_graphs.as_ref(),
+                ledgers,
+            )
+        })
+        .map_err(|error| internal(error.to_string()))
+}
+
 /// target import claimed, then the target imported at what its claim admits.
 fn import_target(
     sealed: Box<SealedLoad>,
@@ -897,12 +933,6 @@ fn import_target(
         .target_graphs()
         .ok_or_else(|| internal("qualified program set has no target graphs"))?;
     let target_binding_constants = target_graphs.binding_constant_bytes().map_err(internal)?;
-    let target_readout_graphs = programs
-        .target_readout_graphs()
-        .ok_or_else(|| internal("qualified program set has no target readout graphs"))?;
-    let state_graphs = programs
-        .state_graphs()
-        .ok_or_else(|| internal("qualified program set has no state graphs"))?;
     // A tiered bank prices and paces every promotion by the transfer queue's
     // line (`PointRequest::TierCopy`). Measure it before the post-sealing
     // reading and before `claim_target_import` fills VRAM with the expert
@@ -923,21 +953,14 @@ fn import_target(
         CommittedKind::Arena,
         scratch_demand,
     )?;
-    let resources = scratch
-        .allocate(&device, |charges| {
-            ResourceAllocator::allocate(
-                &execution_plan,
-                charges,
-                resource_identity.clone(),
-                target_graphs,
-                target_readout_graphs,
-                programs.drafter_graphs(),
-                programs.vision_graphs().map(|graphs| graphs.as_ref()),
-                state_graphs.as_ref(),
-                &startup.ledgers,
-            )
-        })
-        .map_err(|error| internal(error.to_string()))?;
+    let resources = allocate_target_resources(
+        &mut scratch,
+        &device,
+        &execution_plan,
+        resource_identity.clone(),
+        &programs,
+        &startup.ledgers,
+    )?;
     startup.recorded.record(scratch);
     report_load_phase("resource allocation", &mut phase_started);
     report_load_memory("resources allocated", &device);

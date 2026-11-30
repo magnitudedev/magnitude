@@ -529,7 +529,8 @@ projection routed for cuda:
     where (STACKED == 1 or BM != 128) for grouped
     where (DOWN_BM == BM or (STACKED == 1 and BM == 64 and DOWN_BM == 128 and DOWN_SHARED_128 + 1024 <= HALF_SM_SHARED)) for grouped
     where (SPLIT == 1 or (STACKED == 0 and WIDTH >= SPLIT * 256)) for grouped
-    where max(EXPAND_SHARED, DOWN_SHARED) <= device.shared_bytes_per_group for grouped
+    where EXPAND_SHARED <= device.shared_bytes_per_group for grouped
+    where DOWN_SHARED <= device.shared_bytes_per_group for grouped
     where (OPERAND == 0 or INT8 == 0) for grouped
     where (INT8 == 0 or each(W, form(W, INT8) == 1)) for grouped
     scratch operands bytes (M * WIDTH * 2) when (SHARED == 1 or ((GATHERED == 1 or M >= 4) and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0)) and any(W, (operands(W) == 1 or operands(W) == 2) or operands(W) == 3) for choice

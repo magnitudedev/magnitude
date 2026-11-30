@@ -557,7 +557,7 @@ projection dense for cuda:
     where (OPERAND == 0 or (INT8 == 0 and PARTED == 0))
     where (INT8 == 0 or (each(W, form(W, INT8) == 1 or dense_bytes(W) == 2) and (each(W, form(W, INT8) == 0 or form(W, S8_ENTRIES) == 0) or each(W, form(W, INT8) == 0 or form(W, S8_ENTRIES) == 1)))) for paired | single
     where (INT8 == 0 or (PARTED == 0 and any(W, N > 0 and (form(W, INT8) == 1 or dense_bytes(W) == 2)) and (each(W, N == 0 or form(W, INT8) == 0 or form(W, S8_ENTRIES) == 0) or each(W, N == 0 or form(W, INT8) == 0 or form(W, S8_ENTRIES) == 1)))) for segmented
-    where (BLOCKS == 1 or (SERVED == 1 and ((INT8 == 1 and SEG_MIXED_INT8 == 0 and DENSE16_ANY == 0 and each(W, N == 0 or form(W, INT8) == 1 or dense_bytes(W) > 0)) or (INT8 == 0 and DENSE_ALL == 1 and (DENSE16_ALL == 1 or DENSE16_ANY == 0))) and BLOCKS2_LAYOUT <= HALF_SM_SHARED))
+    where (BLOCKS == 1 or (SERVED == 1 and ((INT8 == 1 and each(W, N == 0 or dense_bytes(W) != 2) and (each(W, N == 0 or form(W, INT8) == 1) or each(W, N == 0 or (form(W, INT8) == 0 and dense_bytes(W) > 0)))) or (INT8 == 0 and each(W, dense_bytes(W) > 0) and (each(W, N == 0 or dense_bytes(W) == 2) or each(W, N == 0 or dense_bytes(W) != 2)))) and BLOCKS2_LAYOUT <= HALF_SM_SHARED))
     where (STAGING == 0 or PARTED == 0)
     where (RESIDENCY != 2 or each(W, form(W, GEMV_RECORDS) == 0))
     where (G == 1 or (N % 16 == 0 and INT8 == 0 and OPERAND == 0 and each(W, operands(W) == 0))) for single
