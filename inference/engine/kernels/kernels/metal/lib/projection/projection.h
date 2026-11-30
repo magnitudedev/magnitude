@@ -883,6 +883,9 @@ struct gemm_tile {
     static constant constexpr uint wm = TM / (8u * fm);
     static constant constexpr uint wn = TN / (8u * fn);
     static constant constexpr uint threads = wm * wn * 32u;
+    // Whether the one-row fast path (`gemm_row_run`) applies to this tile:
+    // simdgroup-matrix devices only, where every simdgroup owns 16 weight rows.
+    static constant constexpr bool one_row = !SEISMIC_HAS_TENSOR_OPS && threads == TN * 2u;
     // 8-column activation words one thread stages per step.
     static constant constexpr uint a_items = (TM * (gemm_k / 8u) + threads - 1u) / threads;
     static constant constexpr uint bytes = (TM + TN) * gemm_lda * 2u;

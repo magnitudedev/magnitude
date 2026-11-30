@@ -2684,6 +2684,7 @@ fn grouped_mappings(device: &seismic::Device) -> Vec<Vec<(&'static str, u64)>> {
         _ => vec![
             vec![("TILE_M", 32), ("TILE_N", 128)],
             vec![("TILE_M", 64), ("TILE_N", 64)],
+            vec![("TILE_M", 128), ("TILE_N", 64)],
             vec![("TILE_M", 32), ("TILE_N", 64)],
         ],
     }
@@ -3895,6 +3896,52 @@ fn native_routed_experts_match_reference_with_nvfp4_experts() {
                 native_grouped_prefill_matches_reference_on(&device, block, 0);
             }
         }
+    }
+}
+
+#[test]
+fn native_routed_experts_nvfp4_grouped_tile_128x64_matches_reference() {
+    for device in seismic_native_tests::every_device() {
+        if device.backend() != seismic::BackendName::Metal {
+            continue;
+        }
+        let block = PackedBlock::new(&device, Experts::Fp4A4).scaled();
+        let (h, f) = (PackedBlock::HIDDEN as u64, block.routed.features as u64);
+        let pass = grouped_projection(
+            routed_experts::native_entry_with(routed_experts::Elements {
+                A: seismic::Element::bf16(),
+                EGW: block.expert_gate.element(),
+                EUW: block.expert_up.element(),
+                EDW: block.expert_down.element(),
+            }),
+            [[("H", h), ("F", f), ("T", 32)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0)]].concat(),
+            0,
+        );
+        let mapping = [("TILE_M", 128), ("TILE_N", 64)];
+        let form = GroupedForm {
+            params: vec![
+                ("TALL", 0),
+                ("DOWN_TALL", 0),
+                ("PACK", 0),
+                ("DOWN_PACK", 0),
+                ("INT8", 0),
+                ("DOWN_INT8", 0),
+            ],
+            quantized: false,
+        };
+        let case_128 = Grouped { mapping: &mapping, form: &form };
+        assert!(pass.admits(&device, case_128), "Metal routed_experts admits TILE_M=128, TILE_N=64");
+        let kernel_128 = pass.kernel(&device, case_128);
+        let mapping_32 = [("TILE_M", 32), ("TILE_N", 64)];
+        let kernel_32 = pass.kernel(&device, Grouped { mapping: &mapping_32, form: &form });
+        let charges = seismic::Charges::tally(&device);
+        let routing = PackedBlock::routing(160, 128);
+        let (scales, map) = (block.routed.expansion_scales(&device), [absent_map(&device), absent_step(&device)]);
+        let run = |kernel: &seismic::NativeKernel<routed_experts::Entry>| {
+            let gp = GroupedPass::new(&device, &routing, 0..160, 0, 160);
+            gp.rows(&kernel.call(&charges, gp.args(&block, &map, &scales)).unwrap().value)
+        };
+        assert_eq!(run(&kernel_128), run(&kernel_32), "TILE_M=128, TILE_N=64 matches TILE_M=32, TILE_N=64");
     }
 }
 

@@ -762,10 +762,12 @@ inline void expert_paired(thread const In &in, thread const Out &out, thread con
     thread const projection::Weights<U> &up, uint live, uint m_rows, uint rows, uint k, uint tm, uint tn,
     threadgroup uchar *shared, uint sg, uint lane) {
 #if !SEISMIC_HAS_TENSOR_OPS
-    if (live <= projection::gemm_row_rows) {
-        if (tm == 0)
-            projection::gemm_row_paired<G, U, TM, TN>(in, out, gate, up, live, rows, k, tn, shared, sg, lane);
-        return;
+    if constexpr (projection::gemm_tile<TM, TN>::one_row) {
+        if (live <= projection::gemm_row_rows) {
+            if (tm == 0)
+                projection::gemm_row_paired<G, U, TM, TN>(in, out, gate, up, live, rows, k, tn, shared, sg, lane);
+            return;
+        }
     }
 #endif
     projection::gemm_paired<G, U, TM, TN>(in, out, gate, up, m_rows, rows, k, tm, tn, shared, sg, lane, live);
@@ -775,10 +777,12 @@ template <typename W, uint TM, uint TN, typename In, typename Out>
 inline void expert_plain(thread const In &in, thread const Out &out, thread const projection::Weights<W> &w,
     uint live, uint m_rows, uint rows, uint k, uint tm, uint tn, threadgroup uchar *shared, uint sg, uint lane) {
 #if !SEISMIC_HAS_TENSOR_OPS
-    if (live <= projection::gemm_row_rows) {
-        if (tm == 0)
-            projection::gemm_row<W, TM, TN>(in, out, w, live, rows, k, tn, shared, sg, lane);
-        return;
+    if constexpr (projection::gemm_tile<TM, TN>::one_row) {
+        if (live <= projection::gemm_row_rows) {
+            if (tm == 0)
+                projection::gemm_row<W, TM, TN>(in, out, w, live, rows, k, tn, shared, sg, lane);
+            return;
+        }
     }
 #endif
     projection::gemm<W, TM, TN>(in, out, w, m_rows, rows, k, tm, tn, shared, sg, lane, live);
