@@ -449,6 +449,15 @@ struct NoWeight {
     __device__ __forceinline__ Block block(u64, u64, u32) const { return Block{}; }
 };
 
+// Restrict a sliced weight view (e.g., one group's N rows inside a [G * N, K]
+// weight) to its own row count so dense bounds checks never read into the next
+// group or past the end of the weight buffer.
+template <class W> __device__ __forceinline__ W slice_rows(W w, u64 count) {
+    if constexpr (W::DENSE)
+        w.rows = count < w.rows ? count : w.rows;
+    return w;
+}
+
 // ---------------------------------------------------------------------------
 // GEMV (M <= GEMV_ROWS).
 
@@ -4134,13 +4143,14 @@ __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32
     }
     auto load_dense_b = [&](u8 *b_base, u64 kb) {
         if constexpr (Weights::STAGE_DENSE) {
+            const u64 b_rows = rows < wa.rows ? rows : wa.rows;
             if (wide_b) {
                 const u8 *src = b_ptr0 + kb * 128;
                 u64 row = (u64)tile0 * 16 + b_local_row0;
                 u8 *dst = b_base + b_local_row0 * Shape::DENSE_PITCH + b_swizzled_col_bytes;
 #pragma unroll
                 for (int i = 0; i < B_CHUNKS; ++i) {
-                    const bool ok = row < wa.rows;
+                    const bool ok = row < b_rows;
                     seismic_cp_async_16_zfill(dst, ok ? src : wa.base, ok ? 16u : 0u);
                     src += b_row_step_bytes;
                     dst += (LOADERS / 8) * Shape::DENSE_PITCH;
@@ -4152,7 +4162,7 @@ __device__ __forceinline__ void gemm_segment(u8 *shared, const Rows &source, u32
 #pragma unroll
                 for (int i = 0; i < B_CHUNKS; ++i) {
                     u32 w[4] = {0u, 0u, 0u, 0u};
-                    if (row < wa.rows) {
+                    if (row < b_rows) {
                         const u8 *line = wa.base + row * wa.stride * 2;
                         const u64 k0 = kb * 64 + (u32)(loader % 8) * 8;
 #pragma unroll

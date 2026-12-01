@@ -39,7 +39,9 @@ using Scaling = projection::scaling<(SEISMIC_DIM_WS != 0)>;
     (reinterpret_cast<float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS)) +                            \
      (projection::u64)(group) * (parts) * SEISMIC_DIM_M * SEISMIC_DIM_N)
 #define PROJECTION_WEIGHTS(group)                                                                         \
-    KERNEL_W0_AT(SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT) + (projection::u64)(group) * SEISMIC_DIM_N * KERNEL_W0_ROW_BYTES), \
+    projection::slice_rows(                                                                               \
+        KERNEL_W0_AT(SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT) + (projection::u64)(group) * SEISMIC_DIM_N * KERNEL_W0_ROW_BYTES), \
+        SEISMIC_DIM_N),                                                                                   \
         projection::NoWeight{}
 #define PROJECTION_EPILOGUE(group)                                                                        \
     Scaling::wrap(projection::Store<ELEMENT_OF(SEISMIC_ELEMENT_Y)>{SEISMIC_RESULT_0_OUT,   \
