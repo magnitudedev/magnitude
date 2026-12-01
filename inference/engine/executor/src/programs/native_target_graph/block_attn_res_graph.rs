@@ -4854,23 +4854,9 @@ fn queue_routed_decode_step(
                 .bank
                 .prepare_unified_decode_flight(layer, br.sequence, m, unified.mask_hits_back)?;
             let guard = ReservedUnifiedFlight::new(br.bank.clone(), flight.gen);
-            bindings
-                .set(charges, &unified.front_sources, &flight.front_sources)
+            unified
+                .bind_flight(charges, &flight, &mut bindings)
                 .map_err(|e| e.to_string())?;
-            bindings
-                .set(charges, &unified.back_sources, &flight.back_sources)
-                .map_err(|e| e.to_string())?;
-            bindings
-                .set(charges, &unified.ready_slot, &flight.ready_slot)
-                .map_err(|e| e.to_string())?;
-            bindings
-                .set_timeline(unified.land_gate, &flight.land_gate, flight.gen)
-                .map_err(|e| e.to_string())?;
-            if let Some(completed_gen) = unified.completed_gen {
-                bindings
-                    .set_timeline(completed_gen, &flight.completed_gen, flight.gen)
-                    .map_err(|e| e.to_string())?;
-            }
             reserved_unified = Some(guard);
         }
         if let Some(inputs) = &stage.step_inputs {

@@ -3628,17 +3628,9 @@ impl NativeTargetProgram {
                     gen: flight.gen,
                     committed: false,
                 };
-                bindings.set(&self.unallocating(), &unified.front_sources, &flight.front_sources).map_err(device)?;
-                bindings.set(&self.unallocating(), &unified.back_sources, &flight.back_sources).map_err(device)?;
-                bindings.set(&self.unallocating(), &unified.file_sources, &flight.file_sources).map_err(device)?;
-                bindings.set(&self.unallocating(), &unified.ready_slot, &flight.ready_slot).map_err(device)?;
-                bindings.set_timeline(unified.land_gate, &flight.land_gate, flight.gen).map_err(device)?;
-                if let Some(file_gate) = unified.file_gate {
-                    bindings.set_timeline(file_gate, &flight.file_gate, flight.gen).map_err(device)?;
-                }
-                if let Some(completed_gen) = unified.completed_gen {
-                    bindings.set_timeline(completed_gen, &flight.completed_gen, flight.gen).map_err(device)?;
-                }
+                unified
+                    .bind_flight(&self.unallocating(), &flight, &mut bindings)
+                    .map_err(device)?;
                 reserved_unified = Some(guard);
             }
             if let Some(ports) = &graph.ports {

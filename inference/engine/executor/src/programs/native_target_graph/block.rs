@@ -1626,10 +1626,21 @@ pub(super) fn checked_block_graph_audit_ports(
             bound.insert(p.first.ordinal());
         }
     }
-    if let Some(unified) = &unified_decode {
-        bound.insert(unified.front_sources.ordinal());
-        bound.insert(unified.back_sources.ordinal());
-        bound.insert(unified.ready_slot.ordinal());
+    if let Some(crate::operators::routed::streamed::UnifiedDecodePorts {
+        front_sources,
+        back_sources,
+        file_sources,
+        ready_slot,
+        land_gate: _,
+        completed_gen: _,
+        mask_hits_back: _,
+        file_gate: _,
+    }) = &unified_decode
+    {
+        bound.insert(front_sources.ordinal());
+        bound.insert(back_sources.ordinal());
+        bound.insert(file_sources.ordinal());
+        bound.insert(ready_slot.ordinal());
     }
     if let Some(history) = &parts.state.history {
         for p in &history.planes {
