@@ -252,6 +252,7 @@ impl ModelLoadPlan {
             direct_prefill_once: false,
             pass_chunk_div: 1,
             pass_experts_shared: false,
+            prefill_idle_class_bytes: 0,
             flights,
             tables,
             sites: BankSites::Unadmitted,

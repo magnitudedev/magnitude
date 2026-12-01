@@ -1567,6 +1567,44 @@ impl ResourcePlan {
         &self.state_graph
     }
 
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn with_vision_weights_for_test(state: StateResourcePlan, vision_weights: u64) -> Self {
+        let empty_graph = NativeGraphCharge {
+            workspace_bytes: 0,
+            sync_bytes: 0,
+            output_bytes: 0,
+            upload_regions: Vec::new(),
+            mirrors_upload: false,
+            activations: 1,
+            output_slots: 1,
+            committed_bytes: 0,
+            graphs: seismic::LaunchGraphs::default(),
+        };
+        Self {
+            domain_capacity_bytes: state.capacity_bytes.domain_bytes,
+            capacity: state.capacity,
+            target_state: state.target_state,
+            head_state: state.head_state,
+            retained_entry_bytes: state.retained_entry_bytes,
+            request_slot_bytes: state.request_slot_bytes,
+            bytes: ResourceBytes {
+                target_weights: 1,
+                head_weights: 0,
+                vision_weights,
+                history: state.history_bytes,
+                recurrent_banks: state.recurrent_banks_bytes,
+                prepared_programs: 0,
+                scratch: 0,
+            },
+            target_graph: empty_graph.clone(),
+            target_readout_graph: empty_graph.clone(),
+            target_readout_chunk_graph: empty_graph.clone(),
+            head_graph: None,
+            vision_graph: None,
+            state_graph: empty_graph,
+        }
+    }
+
     pub fn allocate_target_state(&self, charges: &seismic::Charges, pools: impl Into<magnitude_state::StatePools>) -> Result<StoreBindings, String> {
         self.target_state.allocate(charges, pools)
     }

@@ -1599,7 +1599,7 @@ impl ExecutionPlanDraft {
         let linked_host = mandatory.device.host == Some(HostTier::Linked);
         let graph_cost = mandatory.device.graph_cost();
         let mut most: Option<magnitude_cost_model::HeldSlots> = None;
-        let mut chosen: Option<(PassLaunches, bool, u64, bool, u64, u64, bool, f64)> = None;
+        let mut chosen: Option<(PassLaunches, bool, u64, bool, u64, u64, bool, u64, f64)> = None;
         for pass in super::pass_ladder(*places) {
             // Try the fastest configuration first: recorded prefill graphs,
             // unchunked `routed_experts`, and device-resident `merged.experts`
@@ -1630,7 +1630,7 @@ impl ExecutionPlanDraft {
                 &[(false, 1, false)]
             };
             let slot_margin = bank.slot_bytes().unwrap_or(0);
-            let mut fitted: Option<(bool, u64, bool, AssessmentMemoryCharge, u64, u64, bool, u64, Option<u64>)> = None;
+            let mut fitted: Option<(bool, u64, bool, AssessmentMemoryCharge, u64, u64, bool, u64, u64, Option<u64>)> = None;
             for &(direct, chunk_div, experts_shared) in candidates {
                 // Always retain `Store::Device` wherever it fits.
                 if experts_shared && fitted.as_ref().is_some_and(|f| !f.2) {
@@ -1767,7 +1767,7 @@ impl ExecutionPlanDraft {
                     fits_within,
                     "settle_bank pass candidate fitted"
                 );
-                fitted = Some((direct, chunk_div, experts_shared, charge, mandatory_bytes, serving_room, parks_drafter, park_host, total_host));
+                fitted = Some((direct, chunk_div, experts_shared, charge, mandatory_bytes, serving_room, parks_drafter, park_host, idle_class, total_host));
                 // Keep stepping `chunk_div` while headroom above `idle_class` is
                 // tighter than one bank slot, while keeping `(false, 1, false)`
                 // on ample VRAM and never stepping into `experts_shared` once
@@ -1776,7 +1776,7 @@ impl ExecutionPlanDraft {
                     break;
                 }
             }
-            let Some((direct, chunk_div, experts_shared, charge, mandatory_bytes, serving_room, parks_drafter, park_host, total_host)) = fitted else {
+            let Some((direct, chunk_div, experts_shared, charge, mandatory_bytes, serving_room, parks_drafter, park_host, idle_class, total_host)) = fitted else {
                 // A larger pass leaves no more room.
                 break;
             };
@@ -1828,11 +1828,11 @@ impl ExecutionPlanDraft {
             let park_seconds = park_restore_s(park_host);
             let seconds = rates.decode_steps_per_s * prices.step_seconds(&held)
                 + rates.requests_per_s * (prices.prompt_seconds(charge.held_pass.get() as u64, most_ref) + park_seconds);
-            if chosen.as_ref().is_none_or(|(_, _, _, _, _, _, _, least)| seconds <= *least) {
-                chosen = Some((pass, direct, chunk_div, experts_shared, mandatory_bytes, serving_room, parks_drafter, seconds));
+            if chosen.as_ref().is_none_or(|(_, _, _, _, _, _, _, _, least)| seconds <= *least) {
+                chosen = Some((pass, direct, chunk_div, experts_shared, mandatory_bytes, serving_room, parks_drafter, idle_class, seconds));
             }
         }
-        let (pass, direct_prefill_once, pass_chunk_div, pass_experts_shared, mut priced, chosen_serving_room, parks_drafter_for_prefill, _) =
+        let (pass, direct_prefill_once, pass_chunk_div, pass_experts_shared, mut priced, chosen_serving_room, parks_drafter_for_prefill, chosen_idle_class, _) =
             chosen.expect("invariant violated: the ladder holds the smallest pass");
         // Physics-priced `DraftOutput` shortlist admission on streamed banks:
         // when the expert bank is streamed (`bank_slots < max_slots`), compare
@@ -1923,6 +1923,7 @@ impl ExecutionPlanDraft {
         )?;
         Ok(settled.map(|(mut draft, charge, confirmed)| {
             draft.load.parks_drafter_for_prefill = parks_drafter_for_prefill;
+            draft.bank_mut().prefill_idle_class_bytes = chosen_idle_class;
             (draft, charge, confirmed)
         }))
     }
@@ -2371,6 +2372,11 @@ impl ExecutionPlanDraft {
             load: Box::new(self.load.with_decode_stage_cap(cap)?),
             ..self
         })
+    }
+
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn with_load_for_test(self, load: ModelLoadPlan) -> Self {
+        Self { load: Box::new(load), ..self }
     }
 
     pub fn admit(self, resources: ResourcePlan) -> Result<ExecutionPlan, PlanError> {

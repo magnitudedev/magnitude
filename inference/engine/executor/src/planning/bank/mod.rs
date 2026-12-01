@@ -239,6 +239,15 @@ pub struct ExpertBankPlan {
     /// (`Contract::Shared`, `Tensor::shared`) on split discrete devices when
     /// device headroom cannot hold `merged.experts` for the settled pass.
     pub pass_experts_shared: bool,
+    /// Incremental allocation-store bytes claimed when opening a `pass`-place
+    /// prompt group beyond the 1-place startup slots (`idle_class`, settled by
+    /// `ExecutionPlanDraft::settle_bank`; `0` when `pass == PassLaunches::FLOOR`).
+    /// On unwired unified GPU host stores (e.g. Linux CUDA/Vulkan UMA), load
+    /// import and pre-warmup bank growth reserve the unallocated portion of this
+    /// working set (`prefill_idle_class_bytes.saturating_sub(cache_of(GraphSlots))`)
+    /// so bank slots never consume the RAM that the first wide prefill pass must
+    /// claim before slots can be surrendered.
+    pub prefill_idle_class_bytes: u64,
     /// The in-flight depth its steps fly at: the routed kernels' `FLIGHT`
     /// ([`FlightDepth::steps`]) and every exchange table's slots follow it.
     pub flights: FlightDepth,

@@ -163,6 +163,8 @@ pub(super) struct Read {
     /// Whether the reading shows every change of the process's: others'
     /// rise is judged only between two such readings.
     shown: bool,
+    /// OS memory pressure level at the reading, if reported.
+    pressure: Option<seismic::PressureLevel>,
     /// The boundary B the reading left standing (`memory::supply`).
     cap: Option<u64>,
     /// Growth is admissible at the reading: the store reads no paging
@@ -607,6 +609,168 @@ impl Estimate {
         }
     }
 
+    /// Whether this store is an unwired unified GPU host store (e.g. Linux
+    /// CUDA/Vulkan UMA with `HostGrant::Limit` / `HostGrant::Budget` and a
+    /// non-zero `/proc/zoneinfo` compaction `cache_reserve`, as distinct from
+    /// discrete VRAM or wired Apple Metal `recommendedMaxWorkingSetSize`).
+    pub fn is_unwired_unified_host(&self) -> bool {
+        self.read.ceiling.is_none() && self.read.grant.is_some() && self.read.cache_reserve > 0
+    }
+
+    /// Single-owner unwired-UMA HostRam-ledger admission calculation for
+    /// optional bank growth across load import (`unwired_uma_import_room`),
+    /// runtime derivation (`unwired_uma_grow_room`), and per-OS-block growth
+    /// guards (`live_uma_bank_headroom`):
+    /// - vetoes optional growth under `PressureLevel::Critical`;
+    /// - prices incremental backing directly against `immediate_supply`
+    ///   (`free_beyond_target + clean_cache`), never consuming swap-backed
+    ///   `cold_reclaimable`, never adding uncharged `rest_bytes` as bank room,
+    ///   and never double-subtracting `rest_bytes` already reflected in
+    ///   `immediate_supply`;
+    /// - reserves `cache_reserve`, one `unit` cushion, `rise` (`guarantee` /
+    ///   `peak_guarantee`), competing unbacked ledger commitments
+    ///   (`(held_now - allocated) - self_reserved_unbacked`, where
+    ///   `self_reserved_unbacked` credits only the still-unbacked portion of
+    ///   THIS growth already claimed on the ledger before backing), unallocated
+    ///   `planned_prefill_reserve` (crediting `GraphSlots` only when retained
+    ///   and excluded from bank room, i.e. `!graph_slots_yield_to_bank()`), and
+    ///   any unclaimed `remaining_non_bank_load`;
+    /// - bounds by any standing `grant` and pressure `cap`.
+    fn unwired_uma_incremental_headroom(
+        &self,
+        immediate_supply: i64,
+        pressure: Option<seismic::PressureLevel>,
+        rise: u64,
+        planned_prefill_reserve: u64,
+        remaining_non_bank_load: u64,
+        self_reserved_unbacked: u64,
+    ) -> u64 {
+        if pressure == Some(seismic::PressureLevel::Critical) {
+            return 0;
+        }
+        let competing_unbacked = self
+            .held_now()
+            .saturating_sub(self.allocated)
+            .saturating_sub(self_reserved_unbacked);
+        let unallocated_prefill = if self.graph_slots_yield_to_bank() {
+            planned_prefill_reserve
+        } else {
+            planned_prefill_reserve.saturating_sub(self.cache_of(CacheKind::GraphSlots))
+        };
+        let demand = competing_unbacked
+            .saturating_add(unallocated_prefill)
+            .saturating_add(remaining_non_bank_load);
+        let reserve = i128::from(self.read.cache_reserve)
+            .saturating_add(i128::from(self.read.unit))
+            .saturating_add(i128::from(rise))
+            .saturating_add(i128::from(demand));
+        let mut live = u64::try_from((i128::from(immediate_supply) - reserve).max(0))
+            .expect("a store's bytes fit u64");
+        let used_and_demand = self
+            .allocated
+            .saturating_add(self.read.credited)
+            .saturating_add(demand);
+        if let Some(grant) = self.read.grant {
+            let grant_room = grant
+                .saturating_sub(self.read.cache_reserve)
+                .saturating_sub(self.read.unit)
+                .saturating_sub(used_and_demand);
+            live = live.min(grant_room);
+        }
+        if let Some(cap) = self.read.cap {
+            let cap_room = cap.saturating_sub(used_and_demand);
+            live = live.min(cap_room);
+        }
+        live
+    }
+
+    /// Total non-displacing settlement room on an unwired unified host store
+    /// (`planning::Budget::live_ledger`): reclaimable caches (`self.cache()`,
+    /// which already includes `PoolClass::Records` spare blocks via
+    /// `State::count(Holding::Pool(_))`) plus
+    /// [`Self::unwired_uma_incremental_headroom`] (the planner prices non-bank
+    /// load and `prefill_idle_class_bytes` out of this room itself). Does not
+    /// apply the optional-growth `PressureLevel::Critical` veto so transient
+    /// PSI ticks during startup cannot zero out mandatory load settlement while
+    /// `immediate_supply` is abundant.
+    pub fn unwired_uma_settlement_room(&self) -> u64 {
+        self.cache()
+            .saturating_add(self.unwired_uma_incremental_headroom(
+                self.read.immediate_supply,
+                None,
+                self.guarantee(),
+                0,
+                0,
+                0,
+            ))
+    }
+
+    /// Total elastic bank room (current bank holdings plus admissible
+    /// incremental growth) at load import on an unwired unified host store.
+    pub fn unwired_uma_import_room(
+        &self,
+        planned_prefill_reserve: u64,
+        remaining_non_bank_load: u64,
+    ) -> u64 {
+        let bank = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
+        bank.saturating_add(self.unwired_uma_incremental_headroom(
+            self.read.immediate_supply,
+            self.read.pressure,
+            self.guarantee(),
+            planned_prefill_reserve,
+            remaining_non_bank_load,
+            0,
+        ))
+    }
+
+    /// Total elastic bank growth room (current bank holdings plus admissible
+    /// incremental growth, gated by `grows`) for `derived::derive` on an
+    /// unwired unified host store.
+    pub fn unwired_uma_grow_room(
+        &self,
+        planned_prefill_reserve: u64,
+        remaining_non_bank_load: u64,
+    ) -> u64 {
+        let bank = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
+        let room = bank.saturating_add(self.unwired_uma_incremental_headroom(
+            self.read.immediate_supply,
+            self.read.pressure,
+            self.peak_guarantee(),
+            planned_prefill_reserve,
+            remaining_non_bank_load,
+            0,
+        ));
+        self.gate_growth(room)
+    }
+
+    /// Live incremental headroom for `BankTier::Bank` growth on an unwired
+    /// unified GPU host store (`Self::is_unwired_unified_host`), evaluated
+    /// against a fresh `sample` taken before each OS block on the resize
+    /// thread. `self_reserved_unbacked` is the still-unbacked portion of THIS
+    /// growth already claimed on the ledger before backing began, credited so
+    /// the growth does not double-count itself while still deducting all
+    /// competing unrelated unbacked commitments. Delegates to the single-owner
+    /// [`Self::unwired_uma_incremental_headroom`].
+    pub fn live_uma_bank_headroom(
+        &self,
+        sample: &seismic::HostSample,
+        planned_prefill_reserve: u64,
+        remaining_non_bank_load: u64,
+        self_reserved_unbacked: u64,
+    ) -> u64 {
+        if !self.read.grows {
+            return 0;
+        }
+        self.unwired_uma_incremental_headroom(
+            Reading::host(sample).immediate_supply(),
+            sample.pressure,
+            self.guarantee(),
+            planned_prefill_reserve,
+            remaining_non_bank_load,
+            self_reserved_unbacked,
+        )
+    }
+
     /// Highest live per-byte [`Value`] of held `CacheKind::Bank` entries
     /// (seconds saved per byte held), or [`Value::NONE`] when unvalued.
     pub fn bank_value(&self) -> Value {
@@ -979,6 +1143,7 @@ impl State {
             unwired,
             lag,
             shown,
+            pressure: reading.paging().and_then(|p| p.pressure),
             cap,
             grows,
         };

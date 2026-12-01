@@ -518,6 +518,7 @@ fn sub_noise_experts_grow_does_not_starve_host_grow() {
         tier: BankTier::Bank,
         at: 100,
         owed: 0,
+        prefill_reserve: 0,
         shape: BankShape::new(block_bytes, 8, 512, 512),
         charge: Box::new(move |slots| slots * slot_bytes),
     };
@@ -526,6 +527,7 @@ fn sub_noise_experts_grow_does_not_starve_host_grow() {
         tier: BankTier::Host,
         at: 146,
         owed: 0,
+        prefill_reserve: 0,
         shape: BankShape::new(block_bytes, 0, 512, 512),
         charge: Box::new(move |slots| slots * slot_bytes),
     };
@@ -625,6 +627,7 @@ fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_oth
         tier: BankTier::Bank,
         at: 57,
         owed: 0,
+        prefill_reserve: 0,
         shape: BankShape::new(block_bytes, 8, 512, 512),
         charge: Box::new(move |slots| slots * slot_bytes),
     };
@@ -633,6 +636,7 @@ fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_oth
         tier: BankTier::Host,
         at: 98,
         owed: 0,
+        prefill_reserve: 0,
         shape: BankShape::new(block_bytes, 0, 512, 512),
         charge: Box::new(move |slots| slots * slot_bytes),
     };

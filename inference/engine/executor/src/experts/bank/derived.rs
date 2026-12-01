@@ -107,6 +107,77 @@ pub fn target_slots(room: u64, shape: &BankShape, charge: &dyn Fn(u64) -> u64) -
         .unwrap_or_else(|never| match never {})
 }
 
+fn import_slots_in_estimate<E>(
+    estimate: &Estimate,
+    (floor, ceiling): (u64, u64),
+    prefill_idle_class_bytes: u64,
+    remaining_non_bank_load: u64,
+    charge: &dyn Fn(u64) -> Result<u64, E>,
+) -> Result<u64, E> {
+    assert!(floor <= ceiling, "invariant violated: slots from {floor} past {ceiling}");
+    let room = if estimate.is_unwired_unified_host() {
+        estimate.unwired_uma_import_room(prefill_idle_class_bytes, remaining_non_bank_load)
+    } else {
+        estimate.import_room().saturating_sub(remaining_non_bank_load)
+    };
+    if ceiling == floor {
+        return Ok(floor);
+    }
+    // Check the `whole` (`ceiling`) endpoint first: exact candidate demand can
+    // drop at `whole` when tail decode-stage scratch disappears.
+    if charge(ceiling)? <= room {
+        return Ok(ceiling);
+    }
+    // Search strictly partial candidates `(floor, ceiling)` directly against
+    // `room`, falling back to mandatory `floor` if no optional slot fits
+    // (never raising the optional limit to `charge(floor)` when `floor` itself
+    // exceeds `room`).
+    if floor + 1 >= ceiling || charge(floor + 1)? > room {
+        return Ok(floor);
+    }
+    let (mut fits, mut over) = (floor + 1, ceiling);
+    while over - fits > 1 {
+        let middle = fits + (over - fits) / 2;
+        match charge(middle)? <= room {
+            true => fits = middle,
+            false => over = middle,
+        }
+    }
+    Ok(fits)
+}
+
+/// Largest bank slot count in `[plan.floor(), plan.ceiling]` whose exact
+/// incremental `demand(slots)` mapped onto `BankTier::Bank` fits the bank
+/// store's import room, retaining mandatory `plan.floor()` handling when no
+/// optional slot above the floor fits.
+///
+/// On unwired unified host stores (`Estimate::is_unwired_unified_host`),
+/// prices the full `demand(slots)` (including deferred bank floor, elastic
+/// records, shared decode stage, layout, placed allocations, slab tables, and
+/// pooled tables) against
+/// `Estimate::unwired_uma_import_room(prefill, remaining_non_bank_load)` so
+/// optional bank slots never spend `cache_reserve`, `unit`, `guarantee`,
+/// competing unbacked claims, unclaimed non-bank load bytes (such as vision
+/// weights or unclaimed head upload peak), or `prefill_idle_class_bytes`.
+pub fn import_slots_with_demand<E>(
+    at_load: &crate::memory::ledger::LoadEstimate,
+    ledgers: &DeviceLedgers,
+    device: &seismic::Device,
+    plan: &crate::planning::ExpertBankPlan,
+    remaining_non_bank_load: u64,
+    demand: &dyn Fn(u64) -> Result<crate::memory::ClaimDemand, E>,
+) -> Result<u64, E> {
+    let estimate = at_load.of(BankTier::Bank);
+    let charge = |slots: u64| Ok(ledgers.placed_in(device, demand(slots)?, BankTier::Bank));
+    import_slots_in_estimate(
+        estimate,
+        (plan.floor(), plan.ceiling),
+        plan.prefill_idle_class_bytes,
+        remaining_non_bank_load,
+        &charge,
+    )
+}
+
 /// The experts' slots a load imports its bank `plan` at, `floor` the
 /// import's weights with the bank at its floor: [`import_target`] in the
 /// bank's store at the load's estimate `at_load`
@@ -124,8 +195,13 @@ pub fn import_slots(
 ) -> u64 {
     let shape = BankShape::new(plan.tier_block_bytes(BankTier::Bank), plan.floor(), plan.ceiling, plan.ceiling);
     let charge = |slots| plan.resident_charge(slots).expect("invariant violated: a bank plan charges every size within its ceiling");
+    let estimate = at_load.of(BankTier::Bank);
     let beside = ledgers.placed_in(device, floor, BankTier::Bank);
-    import_target(at_load.of(BankTier::Bank), beside, &shape, &charge)
+    if estimate.is_unwired_unified_host() {
+        let room = estimate.unwired_uma_import_room(plan.prefill_idle_class_bytes, beside);
+        return target_slots(room, &shape, &charge);
+    }
+    import_target(estimate, beside, &shape, &charge)
 }
 
 /// The host tier's slots a load imports its bank `plan` at, in `[0, plan.host_slots]`,
@@ -293,6 +369,7 @@ pub struct HoldingTarget<'a> {
     pub tier: BankTier,
     pub at: u64,
     pub owed: u64,
+    pub prefill_reserve: u64,
     pub shape: BankShape,
     pub charge: Box<dyn Fn(u64) -> u64 + 'a>,
 }
@@ -329,7 +406,13 @@ pub fn derive<'t>(ledgers: &DeviceLedgers, targets: &'t [HoldingTarget<'t>]) -> 
                     estimate.budget()
                 };
                 let limit = estimate.cap().map_or(budget, |cap| budget.min(cap));
-                (estimate.hold_room(), estimate.grow_room(), limit)
+                let grow_room = if estimate.is_unwired_unified_host() {
+                    let planned = members.iter().map(|target| target.prefill_reserve).max().unwrap_or(0);
+                    estimate.unwired_uma_grow_room(planned, 0)
+                } else {
+                    estimate.grow_room()
+                };
+                (estimate.hold_room(), grow_room, limit)
             };
             let external_over = estimate.held().saturating_sub(limit);
             let slots = shared_targets_with_pressure(hold_room, grow_room, external_over, &shapes);

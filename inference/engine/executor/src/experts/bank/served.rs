@@ -599,6 +599,7 @@ impl ElasticBank for ServedBank {
             tier: self.storage(BankHolding::Experts)?,
             at,
             owed: owed_for(BankHolding::Experts, self.above_floor(BankHolding::Experts, at)?, bank_block),
+            prefill_reserve: plan.prefill_idle_class_bytes,
             shape: BankShape::new(bank_block, floor, plan.ceiling, plan.ceiling),
             charge: Box::new(move |slots| counts.resident_charge(slots)),
         }];
@@ -618,6 +619,7 @@ impl ElasticBank for ServedBank {
                 tier: self.storage(BankHolding::Host)?,
                 at: host,
                 owed: owed_for(BankHolding::Host, self.above_floor(BankHolding::Host, host)?, host_block),
+                prefill_reserve: 0,
                 shape: BankShape::host(host_block, ceiling, bound, plan.whole_at(at)),
                 charge: Box::new(move |slots| counts.host_charge(slots)),
             });
@@ -634,6 +636,7 @@ impl ElasticBank for ServedBank {
                 tier,
                 at: records,
                 owed: owed_for(holding, self.above_floor(holding, records)?, block.held),
+                prefill_reserve: 0,
                 shape: BankShape::new(block.held, table_floor, ceiling, ceiling),
                 charge: Box::new(move |records| {
                     crate::planning::BankTable::charge(block, granule, records).expect("invariant violated: a table's charge fits u64 at every size it holds")
@@ -707,7 +710,7 @@ impl ElasticBank for ServedBank {
         // its resize ([`Self::resize_table`]).
         self.bank.cache.grow(holding, claim);
         let step = match holding {
-            BankHolding::Experts => self.bank.grow(to, wake),
+            BankHolding::Experts => self.bank.grow(to, ledger.clone(), wake),
             BankHolding::Table { table: index } => self.resize_table(index, to, Instant::now(), Duration::ZERO, wake),
             BankHolding::Host => self.bank.grow_host(to, ledger.clone(), wake),
         };

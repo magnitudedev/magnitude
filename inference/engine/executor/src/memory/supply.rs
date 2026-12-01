@@ -252,12 +252,21 @@ pub(crate) fn parse_linux_uma_reserve(
 pub(crate) fn unified_gpu_bank_reserve(reclaim_band: u64, page_bytes: u64, total: u64) -> u64 {
     #[cfg(target_os = "linux")]
     {
+        // On Linux unwired unified GPU hosts (e.g. CUDA/Vulkan UMA), unswappable
+        // GPU-mapped allocations (`cuMemAlloc` / `DEVICE_LOCAL`) also carry kernel
+        // IOMMU/GPU page-table and driver overhead (~1.5% of mapped RAM, up to
+        // 2 GiB on 128 GB hosts) beyond `/proc/zoneinfo` `high + min` (~140-350 MB).
+        // Preserving `max(os_watermarks, min(total / 64, 2 GiB))` strictly on the
+        // Linux `/proc/zoneinfo` unwired-UMA path keeps the host clear of kernel
+        // OOM-kill during `bind_head` and `pass=P` prefill graph instantiation
+        // without altering the non-Linux / Windows fallback.
         if let Ok(zoneinfo) = std::fs::read_to_string("/proc/zoneinfo") {
             let min_free_kbytes = std::fs::read_to_string("/proc/sys/vm/min_free_kbytes")
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok());
             if let Some(reserve) = parse_linux_uma_reserve(&zoneinfo, min_free_kbytes, page_bytes) {
-                return reserve.min(total);
+                let driver_overhead_floor = (total / 64).min(2u64 << 30);
+                return reserve.max(driver_overhead_floor).min(total);
             }
         }
     }

@@ -155,7 +155,11 @@ impl MemoryBudget {
                 .expect("invariant violated: executor has no device storage path")
         });
         let device_store = device_path.map_or(host_ram, |path| path.store());
-        let device_available = at.device.room().saturating_add(held);
+        let device_available = if at.device.is_unwired_unified_host() {
+            at.device.unwired_uma_settlement_room().saturating_add(held)
+        } else {
+            at.device.room().saturating_add(held)
+        };
         let device_capacity = match device_path.and_then(|path| path.grant()) {
             Some(grant) => at.device.capacity().min(grant.bytes.value).max(device_available),
             None => at.device.capacity(),

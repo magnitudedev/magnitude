@@ -2473,14 +2473,7 @@ impl Startup {
         let (floor, planned, most, planned_host, most_host) = match bank {
             None => (0, 0, 0, 0, 0),
             Some(bank) if bank.resident => (bank.slots, bank.slots, bank.slots, bank.host_slots, 0),
-            Some(bank) => {
-                let device = self.reader.device();
-                let at_load = self.reading.room_after(&self.ledgers);
-                let floor_demand = demand(bank.floor(), 0)?;
-                let most = magnitude_executor::import_slots(&at_load, &self.ledgers, device, bank, floor_demand);
-                let most_host = magnitude_executor::import_host_slots(&at_load, &self.ledgers, device, bank, floor_demand);
-                (bank.floor(), bank.slots, most, bank.host_slots, most_host)
-            }
+            Some(_) => unreachable!("invariant violated: non-resident bank imports route through claim_bank_growth"),
         };
         let device = self.reader.device();
         let admitted = self.ledgers.changes().change(|keeping| {
@@ -2508,6 +2501,95 @@ impl Startup {
         }
     }
 
+    /// Admit a streamed expert bank (`load`) for `claim_bank_growth`: prices
+    /// `delta(slots, host_slots)` (including deferred floor when
+    /// `defer_bank_floor`, elastic records, tail decode-stage scratch, layout,
+    /// placed allocations, and tables) through `import_slots_with_demand`
+    /// alongside any still-unclaimed `vision_weights`, then claims the fitted
+    /// `(slots, host_slots)` pair via `admit_most_pair`.
+    fn admit_bank_growth(
+        &self,
+        load: &ModelLoadPlan,
+        floor_demand: ClaimDemand,
+        defer_bank_floor: bool,
+        vision_weights: u64,
+    ) -> Result<Result<Imported, Short>, LoadError> {
+        let bank = load
+            .expert_bank()
+            .expect("invariant violated: claim_bank_growth requires an expert bank");
+        let floor_load = load
+            .clone()
+            .with_load_slots(bank.floor(), 0)
+            .map_err(|error| internal(error.to_string()))?;
+        let floor_bank = floor_load
+            .expert_bank()
+            .expect("invariant violated: floor_load has an expert bank");
+        let backend = self.reader.device().backend();
+        let live_room = self.reading.room_after(&self.ledgers).device.room();
+        let delta = |slots: u64, host_slots: u64| -> Result<ClaimDemand, LoadError> {
+            let candidate = load
+                .clone()
+                .with_load_slots(slots, host_slots)
+                .map_err(|error| internal(error.to_string()))?;
+            let full = candidate.target_weight_demand().map_err(internal)?;
+            let mut growth = full
+                .checked_minus(floor_demand)
+                .ok_or_else(|| internal("bank growth demand underflows floor demand"))?;
+            let candidate_bank = candidate
+                .expert_bank()
+                .expect("invariant violated: claim_bank_growth requires an expert bank");
+            growth.device = magnitude_executor::bank_growth_device_claim_bytes(
+                backend,
+                candidate_bank,
+                floor_bank,
+                growth.device,
+                defer_bank_floor,
+                live_room,
+            )
+            .map_err(internal)?;
+            Ok(growth)
+        };
+        let device = self.reader.device();
+        let at_load = self.reading.room_after(&self.ledgers);
+        // Non-bank weights (and `drafter_reserve`, `head_upload_reserve`,
+        // `recorded_graphs_reserve`, plus the bank floor when `!defer_bank_floor`)
+        // are already claimed on `self.ledgers`; pass any remaining unclaimed
+        // `vision_weights` alongside `delta(slots, 0)`.
+        let most = magnitude_executor::import_slots_with_demand(
+            &at_load,
+            &self.ledgers,
+            device,
+            bank,
+            vision_weights,
+            &|slots| delta(slots, 0),
+        )?;
+        let most_host = magnitude_executor::import_host_slots(&at_load, &self.ledgers, device, bank, ClaimDemand::default());
+        let (floor, planned_slots, planned_host) = (bank.floor(), bank.slots, bank.host_slots);
+        let admitted = self.ledgers.changes().change(|keeping| {
+            self.ledgers.admit_most_pair(
+                &keeping.claims(),
+                &self.reading,
+                device,
+                CommittedKind::Load,
+                (floor, most),
+                (0, most_host),
+                delta,
+            )
+        })?;
+        Ok(match admitted {
+            Ok((slots, host_slots, held)) if slots == planned_slots && host_slots == planned_host => Ok(Imported::Planned(held)),
+            Ok((slots, host_slots, held)) => {
+                tracing::info!(
+                    "the target import holds {slots} of the expert bank's {planned_slots} planned slots \
+                     and {host_slots} of {planned_host} planned host slots: \
+                     its derived target now, beside the allocations claimed before it and the speed guarantee",
+                );
+                Ok(Imported::Fitted(slots, host_slots, held))
+            }
+            Err(short) => Err(short),
+        })
+    }
+
     /// Claim the streamed expert bank (floor, tail decode-stage scratch, and
     /// elastic VRAM / host-tier slots) AFTER `upload_window` has been released,
     /// `self.reading` has been refreshed via `settled_read`, and any
@@ -2524,77 +2606,9 @@ impl Startup {
         defer_bank_floor: bool,
     ) -> Result<(ExecutionPlan, ExecutionPlanDraft, Held), LoadError> {
         const PURPOSE: &str = "target import";
+        let vision_weights = execution_plan.resources().bytes().vision_weights;
         let try_admit = |this: &Self, load: &ModelLoadPlan| -> Result<Result<Imported, _>, LoadError> {
-            let bank = load
-                .expert_bank()
-                .expect("invariant violated: claim_bank_growth requires an expert bank");
-            let floor_load = load
-                .clone()
-                .with_load_slots(bank.floor(), 0)
-                .map_err(|error| internal(error.to_string()))?;
-            let floor_bank = floor_load
-                .expert_bank()
-                .expect("invariant violated: floor_load has an expert bank");
-            let backend = this.reader.device().backend();
-            let live_room = this.reading.room_after(&this.ledgers).device.room();
-            let delta = |slots: u64, host_slots: u64| -> Result<ClaimDemand, LoadError> {
-                let candidate = load
-                    .clone()
-                    .with_load_slots(slots, host_slots)
-                    .map_err(|error| internal(error.to_string()))?;
-                let full = candidate.target_weight_demand().map_err(internal)?;
-                let mut growth = full
-                    .checked_minus(floor_demand)
-                    .ok_or_else(|| internal("bank growth demand underflows floor demand"))?;
-                let candidate_bank = candidate
-                    .expert_bank()
-                    .expect("invariant violated: claim_bank_growth requires an expert bank");
-                growth.device = magnitude_executor::bank_growth_device_claim_bytes(
-                    backend,
-                    candidate_bank,
-                    floor_bank,
-                    growth.device,
-                    defer_bank_floor,
-                    live_room,
-                )
-                .map_err(internal)?;
-                Ok(growth)
-            };
-            let device = this.reader.device();
-            let at_load = this.reading.room_after(&this.ledgers);
-            // Non-bank weights are already claimed on `self.ledgers`; `admit_most_pair`
-            // validates the exact `delta(slots, host_slots)` including the bank's
-            // floor, tail decode-stage scratch, and elastic slots.
-            let shared_stage = ClaimDemand {
-                device: bank.shared_decode_stage_bytes().map_err(internal)?,
-                ..ClaimDemand::default()
-            };
-            let most = magnitude_executor::import_slots(&at_load, &this.ledgers, device, bank, shared_stage);
-            let most_host = magnitude_executor::import_host_slots(&at_load, &this.ledgers, device, bank, ClaimDemand::default());
-            let (floor, planned_slots, planned_host) = (bank.floor(), bank.slots, bank.host_slots);
-            let admitted = this.ledgers.changes().change(|keeping| {
-                this.ledgers.admit_most_pair(
-                    &keeping.claims(),
-                    &this.reading,
-                    device,
-                    CommittedKind::Load,
-                    (floor, most),
-                    (0, most_host),
-                    delta,
-                )
-            })?;
-            Ok(match admitted {
-                Ok((slots, host_slots, held)) if slots == planned_slots && host_slots == planned_host => Ok(Imported::Planned(held)),
-                Ok((slots, host_slots, held)) => {
-                    tracing::info!(
-                        "the target import holds {slots} of the expert bank's {planned_slots} planned slots \
-                         and {host_slots} of {planned_host} planned host slots: \
-                         its derived target now, beside the allocations claimed before it and the speed guarantee",
-                    );
-                    Ok(Imported::Fitted(slots, host_slots, held))
-                }
-                Err(short) => Err(short),
-            })
+            this.admit_bank_growth(load, floor_demand, defer_bank_floor, vision_weights)
         };
         let first = try_admit(self, execution_plan.load())?;
         let imported = match first {
@@ -3569,5 +3583,127 @@ mod tests {
                 }
             ),
         }
+    }
+
+    /// Startup-path boundary test calling `Startup::claim_bank_growth` directly
+    /// with a real streamed `ExecutionPlan` whose `resources().bytes().vision_weights`
+    /// differs by 1 byte (`0` vs `1`): held `drafter_reserve` and
+    /// `head_upload_reserve` on `startup.ledgers` are counted once (admitting
+    /// `bank.slots` at `vision_weights = 0`), while `vision_weights = 1` on
+    /// `execution_plan.resources()` reduces the returned plan's bank slots
+    /// strictly below `bank.slots` (changing `claim_bank_growth` to pass `0`
+    /// fails this test).
+    #[test]
+    fn claim_bank_growth_slot_selection_reserves_unclaimed_vision_without_double_counting_held_reserves() {
+        use magnitude_executor::{
+            fixtures::{self, qwen4exp_fixture_definition, streamed_experts_manifest},
+            platform::{self, DeviceRequest, ReleaseRate},
+            BankSubstrate, ComponentSelection, ExecutionPath, ExecutionPlanner, HostTier,
+            PlannedMethod, ResourceCapacity, ResourcePlan, ResourcePlanner,
+        };
+        let catalog = Rc::new(Devices::discover(&[]).unwrap());
+        let release = ReleaseRate::of_machine(None);
+        let selected = platform::select_device(
+            &catalog,
+            ExecutionPath::Native,
+            DeviceRequest::Backend(BackendName::Cpu),
+            &release,
+        )
+        .unwrap();
+        let opened = catalog.open_backend(BackendName::Cpu).unwrap();
+        let definition = qwen4exp_fixture_definition();
+        let manifest = streamed_experts_manifest(&definition);
+        let limits = fixtures::limits(2, 1, false);
+        let resident_draft = ExecutionPlanner::prepare(
+            &selected,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            magnitude_state::KvCodec::Dense,
+            limits,
+        )
+        .unwrap();
+        let substrate = BankSubstrate::new(
+            BackendName::Cpu,
+            seismic::NativeAllocations::EXACT,
+            HostTier::Linked,
+        );
+        let load = resident_draft
+            .load()
+            .clone()
+            .with_whole_expert_bank(&definition, None, 1, limits.flights(), substrate)
+            .unwrap();
+        let planned = resident_draft.with_load_for_test(load.clone());
+        let bank = load.expert_bank().expect("banked fixture has expert bank");
+        let floor = bank.floor();
+        let next = (floor + 1).min(bank.ceiling);
+        assert!(next > floor, "fixture bank must have at least one optional slot above floor");
+
+        let floor_demand = load.target_weight_demand_without_bank().unwrap();
+        let whole_full = load.target_weight_demand().unwrap();
+        let whole_delta = whole_full.checked_minus(floor_demand).unwrap();
+        let whole_delta_bytes = whole_delta.bytes();
+        assert!(whole_delta_bytes > 0, "whole bank above non-bank floor must add positive demand");
+
+        let state_plan = ResourcePlanner::state_plan(
+            &definition,
+            &load,
+            planned.policy().method(),
+            magnitude_state::KvCodec::Dense,
+            planned.policy().limits(),
+            ResourceCapacity {
+                domain_bytes: 32u64 << 30,
+                tensor_operations: magnitude_executor::TensorOperations::of(selected.info.forms_tensor_operations()),
+                allocations: selected.info.limits().allocations(),
+            },
+        )
+        .unwrap();
+
+        let held_drafter = 64 * 1024u64;
+        let held_head_upload = 32 * 1024u64;
+        let target_room = held_drafter + held_head_upload + whole_delta_bytes;
+        let admitted_slots = |vision_weights: u64| -> u64 {
+            let mut startup = startup_with_scripted_room(catalog.clone(), &opened, target_room * 4, target_room);
+            let _drafter_reserve = startup
+                .claim_as(
+                    "drafter reserve",
+                    CommittedKind::Component,
+                    ClaimDemand { device: held_drafter, ..ClaimDemand::default() },
+                )
+                .expect("drafter reserve fits");
+            let _head_upload_reserve = startup
+                .claim_as(
+                    "the drafter head upload",
+                    CommittedKind::Upload,
+                    ClaimDemand { device: held_head_upload, ..ClaimDemand::default() },
+                )
+                .expect("head upload reserve fits");
+            let resources = ResourcePlan::with_vision_weights_for_test(state_plan.clone(), vision_weights);
+            let execution_plan = planned.clone().admit(resources).unwrap();
+            let (sized_plan, _sized_planned, _held) = startup
+                .claim_bank_growth(execution_plan, planned.clone(), floor_demand, true)
+                .expect("claim_bank_growth succeeds");
+            sized_plan.load().expert_bank().unwrap().slots
+        };
+
+        // With `drafter_reserve` + `head_upload_reserve` held on `ledgers` and
+        // `vision_weights = 0`, exact room for `whole_delta` admits `bank.slots`
+        // (proving held reserves are counted once, never double-counted).
+        let without_vision = admitted_slots(0);
+        assert_eq!(
+            without_vision, bank.slots,
+            "held reserves must be counted once and admit whole bank ({}) through claim_bank_growth",
+            bank.slots
+        );
+
+        // Adding 1 byte of still-unclaimed `vision_weights` on `execution_plan.resources()`
+        // drops the returned plan's bank slots strictly below `bank.slots`.
+        let with_vision = admitted_slots(1);
+        assert!(
+            with_vision < without_vision,
+            "1 byte of unclaimed vision_weights must reduce admitted slots below {without_vision}, got {with_vision}"
+        );
     }
 }
