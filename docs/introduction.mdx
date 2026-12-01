@@ -1,9 +1,9 @@
 ---
 title: Introduction
-description: "Run open models as fast as your hardware allows"
+description: "Run powerful open models on the hardware you already own"
 ---
 
-Magnitude is an open source inference engine that tunes its kernels on your hardware to find the fastest way to run each model. It's over 2x faster than Ollama and works on Apple Silicon, NVIDIA, AMD, Intel, or just a CPU. One click connects it to the agent you already use (Pi, OpenCode, Hermes, Codex, and more).
+Magnitude is an open source inference engine that spreads models across your GPU, RAM, and SSD so they run on everyday Macs and PCs. It works on Apple Silicon, NVIDIA, AMD, Intel, or just a CPU. One click connects it to the agent you already use (Pi, OpenCode, Hermes, Codex, and more).
 
 <video
   controls
@@ -19,10 +19,9 @@ Magnitude is an open source inference engine that tunes its kernels on your hard
 
 ## Why Magnitude?
 
-- **2x faster than Ollama:** on average across popular local models, on Mac and NVIDIA
-- **Tuned on your hardware:** kernels are tuned for each model when you download it
-- **Best drafter built in:** each model ships with the fastest speculative decoding drafter
-- **Memory that flexes:** quantized KV halves memory per agent, freed when agents stop
-- **Fast concurrent sessions:** sessions share prefix caches to prevent slowdown
-- **Works with your agent:** one click to connect Pi, OpenCode, Hermes, Codex, and more
+- **Use your whole machine:** streams experts from RAM and SSD, not just your GPU
+- **Tuned to your chip:** compiles and optimizes kernels per model on your exact hardware
+- **Works out of the box:** configures itself for your machine, no flags or manual tuning
+- **Built for concurrent agents:** flexing KV memory and shared prefix caches
+- **Works with your agent:** one click connects Pi, OpenCode, Hermes, Codex, and more
 - **Free, private, open source:** no token costs, nothing leaves your machine, Apache 2.0

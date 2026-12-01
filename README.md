@@ -43,7 +43,7 @@ For more info, see [CLI only](https://docs.magnitude.dev/installation/cli-only).
 ## Why Magnitude?
 
 - **Use your whole machine:** streams experts from RAM and SSD, not just your GPU
-- **Tuned to your chip:** optimizes kernels per model, over 2x faster than Ollama
+- **Tuned to your chip:** compiles and optimizes kernels per model on your exact hardware
 - **Works out of the box:** configures itself for your machine, no flags or manual tuning
 - **Built for concurrent agents:** flexing KV memory and shared prefix caches
 - **Works with your agent:** one click connects Pi, OpenCode, Hermes, Codex, and more
@@ -66,7 +66,7 @@ Most large open models today are ultra sparse MoEs: they are split into hundreds
 
 ### Why is it faster than other local engines?
 
-Other engines ship one-size-fits-all kernels, because tuning each model for each chip by hand would take forever. Magnitude tunes kernels automatically on your actual chip when you download a model, pairs each model with its best speculative decoding drafter, and predicts and prefetches streamed experts off RAM and SSD ahead of time. [See the full benchmarks against Ollama.](https://magnitude.dev/benchmarks#ollama)
+Other engines ship one-size-fits-all kernels, because tuning each model for each chip by hand would take forever. Magnitude tunes kernels automatically on your actual chip when you download a model, pairs each model with its best speculative decoding drafter, and predicts and prefetches streamed experts off RAM and SSD ahead of time. [See the full benchmarks.](https://magnitude.dev/benchmarks)
 
 ### What hardware do I need?
 
