@@ -342,3 +342,286 @@ fn a_request_between_a_turns_jobs_finds_residency_as_at_a_turns_end() {
     drop(grants);
     step.complete().unwrap();
 }
+
+/// Production `Residency::publish_lines()` refreshes `POLICY_CE_MIN_EXPERTS`
+/// from observed counterfactual VRAM survival (`Reuse::compute_saved_reads`):
+/// - At cold start and under cold one-shot traffic (`hits == 0`), near-parity
+///   Gen5 link rates (`60.0` vs `60.4 GB/s`) retain `POLICY_CE_MIN_EXPERTS == 33`.
+/// - Once repeated demand survives in the layer's live VRAM Mattson stack
+///   (even under staged-only cold start), `publish_lines()` refreshes
+///   `POLICY_CE_MIN_EXPERTS` from `33` to `1`.
+/// - Asymmetric V710 link rates (`3.39` vs `26.70 GB/s`) stay at `33` even
+///   under identical repeated demand.
+#[test]
+fn policy_ce_min_experts_refreshes_from_observed_counterfactual_reuse() {
+    use crate::experts::directory::RoutedRead;
+    use crate::experts::reuse::{Evidence, Reuse};
+    use magnitude_cost_model::{CeLatency, TierServicePrices};
+
+    const MIB: u64 = 1024 * 1024;
+    let device = cpu();
+    let p5090_noise = TierServicePrices::from_measured(
+        1.0 / 60.0e9,
+        1.0 / 60.4e9,
+        CeLatency::measured(25.0e-6),
+        3 * MIB,
+        32,
+    );
+    let pv710 = TierServicePrices::from_measured(
+        1.0 / 3.39e9,
+        1.0 / 26.70e9,
+        CeLatency::measured(125.0e-6),
+        MIB,
+        32,
+    );
+    let transport = crate::experts::transport::ExpertTransport::with_test_decode_prices(
+        &device,
+        vec![p5090_noise, pv710],
+    );
+    // Two layers in one partial VRAM group (`records = 8` -> `4` slots per layer
+    // < `EXPERTS = 8`), so `has_decode_dma` is true and each layer's Mattson
+    // stack tracks counterfactual survival at 4 VRAM slots.
+    let harness = lending_windowed_passes_with_stacks_and_transport(
+        "ce-min-refresh",
+        EXPERTS,
+        8,
+        2,
+        2,
+        3 * STAGING,
+        DECODE,
+        EXPERTS as u32 * 2,
+        Placer::Tier,
+        false,
+        0,
+        false,
+        EXPERTS,
+        1,
+        Some(transport),
+    );
+    let ce_min = |layer: usize| harness.layers[layer].5.load(constants::POLICY_CE_MIN_EXPERTS as usize);
+
+    // 1. Cold start (zero decode steps): both layers start at 33 (`keep_all_staged`).
+    until(&harness.layers[0].5, constants::POLICY_CE_MIN_EXPERTS as usize, 33);
+    assert_eq!(ce_min(1), 33);
+
+    let ranking = {
+        let state = residency::lock(&harness.watcher.state);
+        state.core.directory.ranking()
+    };
+
+    // 2. Cold one-shot traffic (disjoint non-repeating pairs across 4 steps):
+    //    zero counterfactual hits -> both layers stay at 33 after `publish_lines()`.
+    for (step_idx, pair) in [[0usize, 1], [2, 3], [4, 5], [6, 7]].into_iter().enumerate() {
+        let sequence = (step_idx + 1) as u64;
+        let mut reuse = Reuse::of(&ranking);
+        for layer in 0..2 {
+            reuse.read(
+                &RoutedRead { sequence, layer, choices: 2, experts: vec![pair[0], pair[1]] },
+                None,
+                Evidence::Decode,
+            );
+        }
+        assert_eq!(reuse.compute_saved_reads(0), 0.0, "cold one-shot traffic has zero saved reads");
+    }
+    {
+        let mut state = residency::lock(&harness.watcher.state);
+        state.publish_lines();
+    }
+    assert_eq!(ce_min(0), 33, "cold one-shot traffic must keep near-parity Gen5 at 33");
+    assert_eq!(ce_min(1), 33, "V710 must stay at 33");
+
+    // 3. Hot baseline resident A (expert 0) + fresh one-shot B each step
+    //    (rotating experts 1..7 across 64 steps with capacity = 4 slots; after
+    //    A is resident, every B is evicted before reuse): baseline hits on A
+    //    must NOT be credited to promoting one-shot B -> `compute_saved_reads`
+    //    decays toward 0 (< 0.02) and `POLICY_CE_MIN_EXPERTS` stays 33!
+    for step_idx in 0..64 {
+        let sequence = (step_idx + 10) as u64;
+        let fresh_b = 1 + (step_idx % 7);
+        let mut reuse = Reuse::of(&ranking);
+        for layer in 0..2 {
+            reuse.read(
+                &RoutedRead { sequence, layer, choices: 2, experts: vec![0, fresh_b] },
+                None,
+                Evidence::Decode,
+            );
+        }
+    }
+    {
+        let reuse = Reuse::of(&ranking);
+        assert!(
+            reuse.compute_saved_reads(0) < 0.02,
+            "hot resident A + non-repeating B must decay saved_reads toward 0, got {}",
+            reuse.compute_saved_reads(0)
+        );
+    }
+    {
+        let mut state = residency::lock(&harness.watcher.state);
+        state.publish_lines();
+    }
+    assert_eq!(ce_min(0), 33, "hot resident A + one-shot B must keep Gen5 POLICY_CE_MIN_EXPERTS at 33");
+    drop(harness);
+
+    // 4. Staged-repeat win on a fresh partial-VRAM watcher (`4` slots/layer):
+    //    `{0, 1}` and `{2, 3}` enter as misses and each repeats while surviving
+    //    in 4 VRAM slots (0 displaced baseline hits -> `compute_saved_reads ≈ 1.0`),
+    //    refreshing layer 0 (Gen5 60.0 vs 60.4 GB/s) from 33 -> 1 while layer 1
+    //    (V710) remains at 33.
+    let transport_win = crate::experts::transport::ExpertTransport::with_test_decode_prices(
+        &device,
+        vec![p5090_noise, pv710],
+    );
+    let harness_win = lending_windowed_passes_with_stacks_and_transport(
+        "ce-min-refresh-win",
+        EXPERTS,
+        8,
+        2,
+        2,
+        3 * STAGING,
+        DECODE,
+        EXPERTS as u32 * 2,
+        Placer::Tier,
+        false,
+        0,
+        false,
+        EXPERTS,
+        1,
+        Some(transport_win),
+    );
+    let ce_min_win = |layer: usize| harness_win.layers[layer].5.load(constants::POLICY_CE_MIN_EXPERTS as usize);
+    until(&harness_win.layers[0].5, constants::POLICY_CE_MIN_EXPERTS as usize, 33);
+    assert_eq!(ce_min_win(1), 33);
+    let ranking_win = {
+        let state = residency::lock(&harness_win.watcher.state);
+        state.core.directory.ranking()
+    };
+    for (seq, pair) in [
+        (1u64, [0usize, 1]),
+        (2, [0, 1]),
+        (3, [2, 3]),
+        (4, [2, 3]),
+    ] {
+        let mut reuse = Reuse::of(&ranking_win);
+        for layer in 0..2 {
+            reuse.read(
+                &RoutedRead { sequence: seq, layer, choices: 2, experts: vec![pair[0], pair[1]] },
+                None,
+                Evidence::Decode,
+            );
+        }
+    }
+    {
+        let reuse = Reuse::of(&ranking_win);
+        assert!(
+            reuse.compute_saved_reads(0) > 0.5,
+            "surviving repeated misses in 4 slots must yield saved_reads > 0.5, got {}",
+            reuse.compute_saved_reads(0)
+        );
+    }
+    {
+        let mut state = residency::lock(&harness_win.watcher.state);
+        state.publish_lines();
+    }
+    assert_eq!(ce_min_win(0), 1, "profitable counterfactual survival must refresh Gen5 POLICY_CE_MIN_EXPERTS from 33 to 1");
+    assert_eq!(ce_min_win(1), 33, "asymmetric V710 link must remain at 33 even under repeated demand");
+
+    // 5. Live promotable capacity check: shrinking VRAM compute slots to 0
+    //    immediately revokes promotion credit regardless of decayed history,
+    //    returning `POLICY_CE_MIN_EXPERTS` to 33. Hold `state` across the
+    //    check and restore `reuse` before releasing so the background watcher
+    //    thread never observes a desynced directory/reuse record count.
+    {
+        let mut state = residency::lock(&harness_win.watcher.state);
+        {
+            let mut reuse = Reuse::of(&ranking_win);
+            reuse.resize(0, 0);
+            assert_eq!(
+                reuse.compute_saved_reads(0),
+                0.0,
+                "zero live VRAM slots must immediately return 0.0 saved reads"
+            );
+        }
+        state.publish_lines();
+        assert_eq!(
+            ce_min_win(0),
+            33,
+            "shrinking VRAM slots to 0 must immediately revert Gen5 POLICY_CE_MIN_EXPERTS to 33"
+        );
+        Reuse::of(&ranking_win).resize(0, 8);
+    }
+    drop(harness_win);
+
+    // 6. Delayed-first-hit cohort aging (`2` slots/layer): `A, A, B`, then
+    //    `1024` hits on `A`, then `B`. No eviction occurs; the two original
+    //    misses have decayed by >8 half-lives (`< 0.008`), so attributing `B`'s
+    //    late first reuse to its insertion cohort keeps `compute_saved_reads`
+    //    strictly in `[0.0, 1.0]` instead of spiking to `> 128`, preserving
+    //    asymmetric V710's `POLICY_CE_MIN_EXPERTS == 33`.
+    let transport_delayed = crate::experts::transport::ExpertTransport::with_test_decode_prices(
+        &device,
+        vec![p5090_noise, pv710],
+    );
+    let harness_delayed = lending_windowed_passes_with_stacks_and_transport(
+        "ce-min-delayed-cohort",
+        EXPERTS,
+        4,
+        2,
+        2,
+        3 * STAGING,
+        DECODE,
+        EXPERTS as u32 * 2,
+        Placer::Tier,
+        false,
+        0,
+        false,
+        EXPERTS,
+        1,
+        Some(transport_delayed),
+    );
+    let ce_min_delayed =
+        |layer: usize| harness_delayed.layers[layer].5.load(constants::POLICY_CE_MIN_EXPERTS as usize);
+    until(&harness_delayed.layers[0].5, constants::POLICY_CE_MIN_EXPERTS as usize, 33);
+    assert_eq!(ce_min_delayed(1), 33);
+    let ranking_delayed = {
+        let state = residency::lock(&harness_delayed.watcher.state);
+        state.core.directory.ranking()
+    };
+    let mut seq = 0u64;
+    let mut feed_both = |expert: usize| {
+        seq += 1;
+        let mut reuse = Reuse::of(&ranking_delayed);
+        for layer in 0..2 {
+            reuse.read(
+                &RoutedRead { sequence: seq, layer, choices: 2, experts: vec![expert] },
+                None,
+                Evidence::Decode,
+            );
+        }
+    };
+    feed_both(0); // A (miss)
+    feed_both(0); // A (first reuse)
+    feed_both(1); // B (miss)
+    for _ in 0..1024 {
+        feed_both(0); // 1024 baseline hits on A
+    }
+    feed_both(1); // delayed first reuse of B after 8 half-lives
+    {
+        let reuse = Reuse::of(&ranking_delayed);
+        for layer in 0..2 {
+            let saved = reuse.compute_saved_reads(layer);
+            assert!(
+                (0.9..=1.0).contains(&saved),
+                "layer {layer}: cohort-aligned delayed first reuse must stay in [0.9, 1.0], got {saved}"
+            );
+        }
+    }
+    {
+        let mut state = residency::lock(&harness_delayed.watcher.state);
+        state.publish_lines();
+    }
+    assert_eq!(
+        ce_min_delayed(1),
+        33,
+        "delayed first reuse after 1024 steps must never flip asymmetric V710 from 33"
+    );
+}

@@ -458,6 +458,43 @@ pub(super) fn lending_windowed_passes_with_stacks(
     window_slots: usize,
     pass_launches: usize,
 ) -> Harness {
+    lending_windowed_passes_with_stacks_and_transport(
+        name,
+        stored,
+        records,
+        layers,
+        stacks,
+        staging_records,
+        conveying,
+        tier,
+        placer,
+        promotes,
+        bank_lent,
+        whole,
+        window_slots,
+        pass_launches,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lending_windowed_passes_with_stacks_and_transport(
+    name: &str,
+    stored: usize,
+    records: u64,
+    layers: usize,
+    stacks: usize,
+    staging_records: u32,
+    conveying: Conveying,
+    tier: u32,
+    placer: Placer,
+    promotes: bool,
+    bank_lent: usize,
+    whole: bool,
+    window_slots: usize,
+    pass_launches: usize,
+    transport_override: Option<Arc<crate::experts::transport::ExpertTransport>>,
+) -> Harness {
     let layer_window = EXPERTS.min(window_slots);
     let window_count = EXPERTS.div_ceil(window_slots) as u64;
     let window_rounds = (window_slots as u64).div_ceil(ROUND_RECORDS);
@@ -535,7 +572,7 @@ pub(super) fn lending_windowed_passes_with_stacks(
     // (the CPU's, complete as queued), from each tensor's tier records into
     // its bank records, wired to the same `ExpertTransport` so `Copies::watch`
     // transitions registered hints to `Landed` before `LinkMover::settle`.
-    let transport = crate::experts::transport::ExpertTransport::new_registry_only();
+    let transport = transport_override.unwrap_or_else(crate::experts::transport::ExpertTransport::new_registry_only);
     let copies = crate::experts::copies::Copies::with_transport(
         seismic::Transfer::new(&device).unwrap(),
         steps.events().clone(),

@@ -114,7 +114,23 @@ thread_local! {
 struct TierStack {
     heaps: Vec<Vec<usize>>,
     pos: Vec<Vec<u32>>,
+    /// Insertion `token_step` of an expert currently in `heaps[layer]` that
+    /// entered via a miss and has not yet earned its incremental first-reuse
+    /// credit (`None` for baseline already-resident hits, so promoting
+    /// unrelated one-shot misses never gets credited for baseline resident
+    /// hits). Storing the insertion step attributes a delayed first-reuse hit
+    /// at `now` with `0.5^((now - insert_step) / MISS_HALF_LIFE_STEPS)`,
+    /// matching the exact decayed weight of its own insertion miss in `misses`.
+    promoted: Vec<Vec<Option<u64>>>,
+    /// Displacement `token_step` of a baseline resident expert (`promoted ==
+    /// None`) evicted by an entering miss; a subsequent miss on it charges a
+    /// cohort-aligned debit `0.5^((now - disp_step) / MISS_HALF_LIFE_STEPS)`
+    /// against incremental promotion savings.
+    displaced: Vec<Vec<Option<u64>>>,
     misses: Vec<f64>,
+    promoted_hits: Vec<f64>,
+    displaced_hits: Vec<f64>,
+    live_slots: Vec<usize>,
 }
 
 impl TierStack {
@@ -122,8 +138,18 @@ impl TierStack {
         Self {
             heaps: experts.iter().map(|&n| Vec::with_capacity(n)).collect(),
             pos: experts.iter().map(|&n| vec![NOT_IN_HEAP; n]).collect(),
+            promoted: experts.iter().map(|&n| vec![None; n]).collect(),
+            displaced: experts.iter().map(|&n| vec![None; n]).collect(),
             misses: vec![0.0; experts.len()],
+            promoted_hits: vec![0.0; experts.len()],
+            displaced_hits: vec![0.0; experts.len()],
+            live_slots: vec![0; experts.len()],
         }
+    }
+
+    #[inline]
+    fn cohort_weight(now: u64, cohort_step: u64) -> f64 {
+        0.5_f64.powf(now.saturating_sub(cohort_step) as f64 / MISS_HALF_LIFE_STEPS)
     }
 
     #[inline]
@@ -199,7 +225,7 @@ impl TierStack {
     }
 
     #[inline]
-    fn heap_pop_min(&mut self, layers: &[Vec<Logged>], layer: usize) {
+    fn heap_pop_min(&mut self, layers: &[Vec<Logged>], layer: usize) -> usize {
         let popped = self.heaps[layer].swap_remove(0);
         self.pos[layer][popped] = NOT_IN_HEAP;
         if !self.heaps[layer].is_empty() {
@@ -207,6 +233,7 @@ impl TierStack {
             self.pos[layer][moved] = 0;
             self.sift_down(layers, layer, 0);
         }
+        popped
     }
 
     #[inline]
@@ -230,21 +257,34 @@ impl TierStack {
         &mut self,
         layers: &[Vec<Logged>],
         layer: usize,
+        token_step: u64,
         experts: &[usize],
         slots: usize,
         miss_decay: f64,
         reinsert: &mut Vec<usize>,
     ) {
+        self.live_slots[layer] = slots;
         while self.heaps[layer].len() > slots {
-            self.heap_pop_min(layers, layer);
+            let popped = self.heap_pop_min(layers, layer);
+            self.promoted[layer][popped] = None;
+            self.displaced[layer][popped] = None;
         }
         let mut misses = 0u64;
+        let mut promoted_hits = 0.0f64;
+        let mut displaced_hits = 0.0f64;
         for &expert in experts {
             if self.pos[layer][expert] == NOT_IN_HEAP {
                 misses += 1;
+                if let Some(disp_step) = self.displaced[layer][expert].take() {
+                    displaced_hits += Self::cohort_weight(token_step, disp_step);
+                }
+            } else if let Some(ins_step) = self.promoted[layer][expert].take() {
+                promoted_hits += Self::cohort_weight(token_step, ins_step);
             }
         }
         self.misses[layer] = self.misses[layer] * miss_decay + misses as f64;
+        self.promoted_hits[layer] = self.promoted_hits[layer] * miss_decay + promoted_hits;
+        self.displaced_hits[layer] = self.displaced_hits[layer] * miss_decay + displaced_hits;
         reinsert.clear();
         for &expert in experts {
             if self.pos[layer][expert] != NOT_IN_HEAP {
@@ -258,6 +298,7 @@ impl TierStack {
         &mut self,
         layers: &[Vec<Logged>],
         layer: usize,
+        token_step: u64,
         slots: usize,
         reinsert: &[usize],
         entering: &[usize],
@@ -271,9 +312,16 @@ impl TierStack {
         for &expert in entering {
             if self.pos[layer][expert] == NOT_IN_HEAP {
                 if self.heaps[layer].len() >= slots {
-                    self.heap_pop_min(layers, layer);
+                    let evicted = self.heap_pop_min(layers, layer);
+                    if self.promoted[layer][evicted].is_none() {
+                        // Displaced a baseline resident expert that had already hit.
+                        self.displaced[layer][evicted] = Some(token_step);
+                    }
+                    self.promoted[layer][evicted] = None;
                 }
                 self.heap_push(layers, layer, expert);
+                self.promoted[layer][expert] = Some(token_step);
+                self.displaced[layer][expert] = None;
             }
         }
     }
@@ -281,8 +329,18 @@ impl TierStack {
     fn bytes(&self) -> u64 {
         let heaps: usize = self.heaps.iter().map(|h| h.capacity() * size_of::<usize>()).sum();
         let pos: usize = self.pos.iter().map(|p| p.capacity() * size_of::<u32>()).sum();
-        let misses = self.misses.capacity() * size_of::<f64>();
-        (size_of::<Self>() + heaps + pos + misses) as u64
+        let cohorts: usize = self
+            .promoted
+            .iter()
+            .chain(self.displaced.iter())
+            .map(|v| v.capacity() * size_of::<Option<u64>>())
+            .sum();
+        let scalars = (self.misses.capacity()
+            + self.promoted_hits.capacity()
+            + self.displaced_hits.capacity())
+            * size_of::<f64>()
+            + self.live_slots.capacity() * size_of::<usize>();
+        (size_of::<Self>() + heaps + pos + cohorts + scalars) as u64
     }
 }
 
@@ -354,6 +412,7 @@ impl Measure {
         self.compute.prepare_step(
             &self.layers,
             layer,
+            token_step,
             experts,
             compute_slots,
             self.miss_decay,
@@ -366,6 +425,7 @@ impl Measure {
             host.prepare_step(
                 &self.layers,
                 layer,
+                token_step,
                 experts,
                 host_slots,
                 self.miss_decay,
@@ -408,6 +468,7 @@ impl Measure {
         self.compute.finish_step(
             &self.layers,
             layer,
+            token_step,
             compute_slots,
             &self.scratch_reinsert,
             &self.scratch_entering,
@@ -416,6 +477,7 @@ impl Measure {
             host.finish_step(
                 &self.layers,
                 layer,
+                token_step,
                 host_slots,
                 &self.scratch_host_reinsert,
                 &self.scratch_entering,
@@ -579,6 +641,29 @@ impl History {
     #[inline]
     pub(super) fn decode_steps(&self, layer: usize) -> u64 {
         self.decode_steps[layer]
+    }
+
+    /// Observed incremental counterfactual VRAM reuse
+    /// `max(0, promoted_hits - displaced_hits) / misses` at `layer`'s winning
+    /// half-life Mattson stack (`compute` tier at live VRAM `slots`).
+    ///
+    /// Credits only first-reuse hits on experts that entered via a miss
+    /// (excluding baseline already-resident hits), subtracts misses on
+    /// baseline resident experts displaced by promoted misses, and returns
+    /// `0.0` immediately whenever `live_slots[layer] == 0`.
+    #[inline]
+    pub(super) fn compute_saved_reads(&self, layer: usize) -> f64 {
+        let stack = &self.live_measure(layer).compute;
+        if stack.live_slots[layer] == 0 {
+            return 0.0;
+        }
+        let misses = stack.misses[layer];
+        let net_hits = (stack.promoted_hits[layer] - stack.displaced_hits[layer]).max(0.0);
+        if misses > 0.0 && net_hits > 0.0 {
+            (net_hits / misses).min(1.0)
+        } else {
+            0.0
+        }
     }
 
     pub(super) fn bytes(&self) -> u64 {
@@ -868,5 +953,53 @@ mod tests {
         uma.read_decode(0, 1, &[0, 1], 4);
         assert!(!uma.has_host_tier());
         assert!(uma.measures.iter().all(|m| m.host.is_none()));
+    }
+
+    #[test]
+    fn delayed_first_reuse_is_attributed_to_insertion_cohort_and_bounded_by_one() {
+        // 2 slots: A, A, B, then 1024 hits on A, then delayed first reuse of B.
+        // Both original misses decay by >8 half-lives (< 0.008), so attributing
+        // B's delayed first reuse to its insertion cohort keeps saved_reads at
+        // ~1.0 instead of spiking > 128.
+        let mut h2 = History::new(&[4]);
+        let mut step = 0u64;
+        let mut feed2 = |e: usize| {
+            step += 1;
+            h2.read_decode(0, step, &[e], 2);
+        };
+        feed2(0); // A (miss)
+        feed2(0); // A (first reuse)
+        feed2(1); // B (miss)
+        for _ in 0..1024 {
+            feed2(0); // 1024 baseline hits on A
+        }
+        feed2(1); // delayed first reuse of B
+        let s2 = h2.compute_saved_reads(0);
+        assert!(
+            (0.99..=1.0).contains(&s2),
+            "2-slot A,A,B,1024xA,B must yield cohort-aligned saved_reads in [0.99, 1.0], got {s2}"
+        );
+
+        // 3 slots: A, A, B, C (C never reused), then 1024 hits on A, then B.
+        // Only 2 of 3 promoted misses are ever reused -> ~2/3, never > 1.0.
+        let mut h3 = History::new(&[4]);
+        step = 0;
+        let mut feed3 = |e: usize| {
+            step += 1;
+            h3.read_decode(0, step, &[e], 3);
+        };
+        feed3(0); // A (miss)
+        feed3(0); // A (first reuse)
+        feed3(1); // B (miss)
+        feed3(2); // C (miss, never reused)
+        for _ in 0..1024 {
+            feed3(0);
+        }
+        feed3(1); // delayed first reuse of B
+        let s3 = h3.compute_saved_reads(0);
+        assert!(
+            (0.65..=0.68).contains(&s3),
+            "3-slot A,A,B,C,1024xA,B must yield cohort-aligned saved_reads near 2/3, got {s3}"
+        );
     }
 }

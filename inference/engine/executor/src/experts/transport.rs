@@ -1907,8 +1907,8 @@ impl ExpertTransport {
         copy: &crate::assessment::TierCopyCosts,
         lines: &[magnitude_cost_model::ExpertLines],
         launch: Option<&magnitude_cost_model::LaunchPrices>,
-        vram_slots: u64,
-        top_k: u64,
+        _vram_slots: u64,
+        _top_k: u64,
     ) {
         let Some(dma) = &self.decode else {
             return;
@@ -1924,11 +1924,9 @@ impl ExpertTransport {
                 .get(layer)
                 .copied()
                 .unwrap_or(magnitude_cost_model::DECODE_STAGE_SLOTS_MAX);
-            // Pigeonhole rule: promoting a host-tier expert into resident VRAM
-            // only yields cross-step reuse when VRAM holds strictly more than
-            // one token's active routing set (`vram_slots > top_k`).
-            let promotes_to_vram =
-                dma.stage_bases.iter().any(|&base| base > 0) && vram_slots > top_k;
+            // Without observed per-layer promotion survival/reuse evidence,
+            // `promotion_saved_reads` stays 0.0 so `ce_min_experts()` prices
+            // strictly from measured immediate burst cost.
             let p = magnitude_cost_model::TierServicePrices::from_lines(
                 &copy.transfer,
                 copy.sm_stage_byte_seconds(),
@@ -1936,8 +1934,7 @@ impl ExpertTransport {
                 layer_lines,
                 launch,
                 stage_slots,
-            )
-            .with_vram_promotion(promotes_to_vram);
+            );
             *slot = p;
             if layer == 0 {
                 first = Some(p);
@@ -1955,8 +1952,10 @@ impl ExpertTransport {
     }
 
     /// Per-layer `N_ce_min` crossover threshold (`POLICY_CE_MIN_EXPERTS`) for
-    /// the device-side 3-way classifier (`routed_stage_host`).
-    pub(crate) fn tier_ce_min_experts(&self, layer: usize) -> u32 {
+    /// the device-side 3-way classifier (`routed_stage_host`), crediting
+    /// observed avoided future SM-staged reads (`saved_reads`) per CE-promoted
+    /// landing.
+    pub(crate) fn tier_ce_min_experts_with_saved_reads(&self, layer: usize, saved_reads: f64) -> u32 {
         let default = magnitude_cost_model::TierServicePrices::default().ce_min_experts();
         let Some(dma) = &self.decode else {
             return default;
@@ -1965,7 +1964,86 @@ impl ExpertTransport {
             .lock()
             .expect("tier service prices")
             .get(layer)
-            .map_or(default, |p| p.ce_min_experts())
+            .map_or(default, |p| p.with_promotion_saved_reads(saved_reads).ce_min_experts())
+    }
+
+    /// Per-layer `N_ce_min` crossover threshold (`POLICY_CE_MIN_EXPERTS`) at
+    /// zero observed promotion reuse (immediate burst cost only).
+    #[allow(dead_code)]
+    pub(crate) fn tier_ce_min_experts(&self, layer: usize) -> u32 {
+        self.tier_ce_min_experts_with_saved_reads(layer, 0.0)
+    }
+
+    /// Test-only constructor wiring a minimal `DecodeDmaState` with pre-populated
+    /// `TierServicePrices` so watcher `publish_lines()` policy-refresh tests can
+    /// exercise the production `POLICY_CE_MIN_EXPERTS` path on CPU.
+    #[cfg(test)]
+    pub(in crate::experts) fn with_test_decode_prices(
+        device: &seismic::Device,
+        prices: Vec<magnitude_cost_model::TierServicePrices>,
+    ) -> Arc<Self> {
+        let charges = seismic::Charges::tally(device);
+        let mk = |n: u64| {
+            let t = seismic::Tensor::words(&charges, seismic::Element::i32(), &[n]).expect("words");
+            let w = crate::experts::Words::new(t.clone(), n, 0).expect("words");
+            (t, w)
+        };
+        let words_count = magnitude_kernels::constants::SOURCE_ROWS * 4;
+        let (front_sources, front_sources_words) = mk(words_count);
+        let (back_sources, back_sources_words) = mk(words_count);
+        let (file_sources, file_sources_words) = mk(words_count);
+        let (ready_slot, ready_slot_words) = mk(magnitude_kernels::constants::READY_RING_WORDS);
+        let slot = DecodeSourceSlot {
+            front_sources,
+            front_sources_words,
+            back_sources,
+            back_sources_words,
+            back_sources_dev: None,
+            file_sources,
+            file_sources_words,
+            file_sources_dev: None,
+            ready_slot,
+            ready_slot_words,
+        };
+        let n_layers = prices.len().max(1);
+        let file_desc = magnitude_kernels::SlotTable::file(4, 2);
+        let files = (0..n_layers)
+            .map(|_| {
+                let t = seismic::Tensor::words(&charges, seismic::Element::i32(), &[file_desc.words()]).expect("file");
+                crate::experts::ExchangeTable::new(
+                    t,
+                    file_desc,
+                    &crate::experts::exchange::Pulse::of(seismic::BackendName::Cpu),
+                )
+                .expect("file")
+            })
+            .collect();
+        let transfer = seismic::Transfer::new(device).expect("transfer");
+        let regions = [seismic::SlabRegion { element: seismic::Element::bool(), row_shape: vec![64] }];
+        let layout = seismic::SlabLayout::for_regions(1, 4, &regions).expect("slab layout");
+        let granule = layout.slab_bytes.next_multiple_of(layout.slab_alignment);
+        let pool_charges = seismic::PoolCharges::one(&charges);
+        let pool = seismic::Pool::open(&pool_charges, seismic::Contract::Shared, granule, granule).expect("pool");
+        let slab = seismic::SlabTensor::in_pool(&charges, &pool, 1, 4, &regions).expect("slab");
+        let empty_stores = Arc::new(Stores::new(
+            vec![(pool, seismic::BlockSize { bytes: granule, held: granule, absent: granule })],
+            vec![0],
+            vec![(slab, 0, vec![64])],
+        ));
+        let dma = DecodeDmaState::new(
+            transfer,
+            empty_stores.clone(),
+            empty_stores,
+            vec![slot],
+            vec![4],
+            vec![32; n_layers],
+            &vec![2; n_layers],
+            &vec![false; n_layers],
+            files,
+            Arc::new(crate::experts::events::Events::default()),
+        );
+        *dma.tier_prices.lock().expect("tier service prices") = prices;
+        Self::new(Some(dma))
     }
 
     /// Whether unified zero-switch 3-tier decode DMA is active on this transport.

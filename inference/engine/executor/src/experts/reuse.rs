@@ -1602,6 +1602,17 @@ impl Reuse {
         self.layers[layer].latest_step().is_some()
     }
 
+    /// Observed incremental counterfactual VRAM reuse at `layer`'s live VRAM
+    /// Mattson stack (`History::compute_saved_reads`), qualified by current
+    /// promotable VRAM capacity (`history_slots(layer, group) > 0`).
+    pub fn compute_saved_reads(&self, layer: usize) -> f64 {
+        let group = self.groups[layer];
+        if self.history_slots(layer, group) == 0 {
+            return 0.0;
+        }
+        self.history.compute_saved_reads(layer)
+    }
+
     /// Group `group`'s ranked `(rank, layer, expert)` entries in ascending rank
     /// order (highest-ranked at the end).
     pub fn top_order(&self, group: usize) -> &[(Rank, usize, usize)] {

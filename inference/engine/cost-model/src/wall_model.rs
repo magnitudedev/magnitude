@@ -137,9 +137,12 @@ pub struct TierServicePrices {
     pub stage_slots: u32,
     /// Whether this layer's bank holds resident VRAM slots (`stage_base > 0`)
     /// so Copy-Engine DMA promotes host-RAM misses into VRAM residency at zero
-    /// extra link transfer (`DemandLanding -> Held`), whereas on-device SM
-    /// staging copies into ephemeral tail scratch and discards them.
-    pub promotes_to_vram: bool,
+    /// Expected future SM-staged reads avoided per Copy-Engine promoted expert
+    /// (`DemandLanding -> Held`) based on observed reuse/survival evidence.
+    /// Zero (`0.0`) when VRAM promotion is inactive or no reuse evidence has
+    /// been observed, causing [`Self::ce_min_experts`] to fall back strictly
+    /// to measured immediate burst cost.
+    pub promotion_saved_reads: f64,
     /// Whether this price model has been calibrated from hardware measurements.
     pub calibrated: bool,
 }
@@ -154,7 +157,7 @@ impl Default for TierServicePrices {
             ce_round_trip: CeLatency::Unavailable,
             record_bytes: 0,
             stage_slots: DECODE_STAGE_SLOTS_MAX,
-            promotes_to_vram: false,
+            promotion_saved_reads: 0.0,
             calibrated: false,
         }
     }
@@ -178,16 +181,21 @@ impl TierServicePrices {
             ce_round_trip,
             record_bytes,
             stage_slots,
-            promotes_to_vram: false,
+            promotion_saved_reads: 0.0,
             calibrated: true,
         }
     }
 
-    /// Mark whether Copy-Engine DMA promotes host-RAM misses into resident VRAM
-    /// bank slots (`DemandLanding -> Held`) rather than ephemeral tail scratch.
+    /// Credit observed expected future SM-staged reads avoided per CE-promoted
+    /// expert (`DemandLanding -> Held`). Non-finite or non-positive values
+    /// clamp to `0.0` (falling back strictly to immediate burst cost).
     #[must_use]
-    pub fn with_vram_promotion(mut self, promotes: bool) -> Self {
-        self.promotes_to_vram = promotes;
+    pub fn with_promotion_saved_reads(mut self, saved_reads: f64) -> Self {
+        self.promotion_saved_reads = if saved_reads.is_finite() && saved_reads > 0.0 {
+            saved_reads
+        } else {
+            0.0
+        };
         self
     }
 
@@ -255,27 +263,20 @@ impl TierServicePrices {
         let Some(rt_s) = self.ce_round_trip.seconds() else {
             return keep_all_staged;
         };
-        // When the bank holds resident VRAM slots (`promotes_to_vram`), Copy-Engine
-        // DMA lands host-RAM misses directly into `Directory`-managed VRAM slots
-        // (zero-recopy promotion to `Held` + full-wire async copy overlapped with
-        // `DecodeHits + SharedExpert`), whereas `routed_stage_host` runs on a
-        // bounded <=8-CTA slice into ephemeral tail scratch and discards the
-        // expert at layer end. Whenever one expert's CE transfer time already
-        // exceeds the fixed reactor round-trip (`record_bytes * inv_b_ce > rt_s`),
-        // every non-empty host-RAM miss burst (`N >= 1`) wins on CE DMA while
-        // 100%-VRAM-hit layers (`N == 0`) still self-gate on device.
-        if self.promotes_to_vram
-            && (self.record_bytes as f64) * self.inv_b_ce_dma_s_per_byte > rt_s
-        {
-            return 1;
-        }
-        let delta_per_byte = self.inv_b_sm_stage_s_per_byte - self.inv_b_ce_dma_s_per_byte;
-        if delta_per_byte <= 0.0 {
-            // SM staging is at least as fast per byte as CE DMA: keep every
-            // burst that fits in `stage_slots` purely on-device.
-            return keep_all_staged;
-        }
-        let delta_per_expert = (self.record_bytes as f64) * delta_per_byte;
+        // Net per-expert service advantage of Copy-Engine DMA over on-device
+        // SM staging: immediate link savings `(t_sm_xfer - t_ce_xfer)` plus
+        // observed avoided future SM-staged service `saved_reads * t_sm_xfer`
+        // when CE promotes misses into resident VRAM (`DemandLanding -> Held`).
+        // With zero reuse evidence (`saved_reads == 0.0`), this reduces
+        // strictly to measured immediate burst cost `(t_sm_xfer - t_ce_xfer)`.
+        let t_ce_xfer = (self.record_bytes as f64) * self.inv_b_ce_dma_s_per_byte;
+        let t_sm_xfer = (self.record_bytes as f64) * self.inv_b_sm_stage_s_per_byte;
+        let saved_reads = if self.promotion_saved_reads.is_finite() && self.promotion_saved_reads > 0.0 {
+            self.promotion_saved_reads
+        } else {
+            0.0
+        };
+        let delta_per_expert = (1.0 + saved_reads) * t_sm_xfer - t_ce_xfer;
         if delta_per_expert <= 0.0 || !delta_per_expert.is_finite() {
             return keep_all_staged;
         }
@@ -326,10 +327,11 @@ mod tests {
             DECODE_STAGE_SLOTS_MAX,
         );
         assert_eq!(p5090.ce_min_experts(), 6);
-        // With VRAM promotion enabled (`stage_base > 0`), 3 MiB / 53 GB/s = 59.3 us > 25 us RT,
-        // so N >= 1 routes to CE DMA + free zero-recopy VRAM promotion while N == 0 still self-gates.
-        assert_eq!(p5090.with_vram_promotion(true).ce_min_experts(), 1);
-        // Tiny experts (512 KiB / 53 GB/s = 9.9 us < 25 us RT) keep the pure link crossover.
+        // With observed reuse of 1.0 saved SM read per promoted expert,
+        // delta = 2 * 64.2 us - 59.3 us = 69.1 us > 25 us RT -> N >= 1 routes to CE DMA.
+        assert_eq!(p5090.with_promotion_saved_reads(1.0).ce_min_experts(), 1);
+        // Tiny experts (512 KiB: t_sm = 10.7 us, t_ce = 9.9 us) even with 1.0 saved read
+        // have delta = 11.5 us < 25 us RT -> ceil(25 / 11.5) = 3 > 1.
         let p_tiny = TierServicePrices::from_measured(
             1.0 / 53.0e9,
             1.0 / 49.0e9,
@@ -337,8 +339,8 @@ mod tests {
             512 * 1024,
             DECODE_STAGE_SLOTS_MAX,
         )
-        .with_vram_promotion(true);
-        assert!(p_tiny.ce_min_experts() > 1);
+        .with_promotion_saved_reads(1.0);
+        assert_eq!(p_tiny.ce_min_experts(), 3);
 
         // Exact boundary: delta = 10 us/expert, stage_slots = 16.
         // crossover == stage_slots -> CE DMA wins at n = stage_slots -> returns stage_slots.
@@ -373,8 +375,31 @@ mod tests {
         );
         assert_eq!(p_large.ce_min_experts(), 1);
 
-        // RTX 3060 Gen4: SM staging >= CE DMA (12.8 GB/s vs 12.78 GB/s) ->
-        // all bursts fitting in stage_slots stay purely on-device (stage_slots + 1).
+        // Identical near-parity link rates (e.g. RTX 5090 Gen5: CE = 60.0 GB/s vs
+        // SM = 60.4 GB/s, 3 MiB, 25 us RT -> t_ce = 52.4 us, t_sm = 52.1 us):
+        // - Zero reuse evidence (0.0): falls back strictly to immediate burst cost
+        //   (t_ce >= t_sm -> keep_all_staged = 33).
+        // - Sub-break-even reuse (0.3 < ~0.49): delta = 15.3 us -> N >= 2 on CE,
+        //   single-miss cold one-shots stay SM-staged.
+        // - Profitable reuse (0.6 > ~0.49): delta = 31.0 us > 25 us RT -> N >= 1 on CE.
+        let p5090_noise = TierServicePrices::from_measured(
+            1.0 / 60.0e9,
+            1.0 / 60.4e9,
+            CeLatency::measured(25.0e-6),
+            3 * MIB,
+            32,
+        );
+        assert_eq!(p5090_noise.ce_min_experts(), 33);
+        assert_eq!(p5090_noise.with_promotion_saved_reads(0.0).ce_min_experts(), 33);
+        assert_eq!(p5090_noise.with_promotion_saved_reads(-1.0).ce_min_experts(), 33);
+        assert_eq!(p5090_noise.with_promotion_saved_reads(f64::NAN).ce_min_experts(), 33);
+        assert_eq!(p5090_noise.with_promotion_saved_reads(0.3).ce_min_experts(), 2);
+        assert_eq!(p5090_noise.with_promotion_saved_reads(0.6).ce_min_experts(), 1);
+
+        // RTX 3060 Gen4 (CE = 12.78 GB/s vs SM = 12.80 GB/s, 3 MiB, 20 us RT):
+        // without reuse evidence, SM staging keeps all bursts on-device (33);
+        // with profitable reuse evidence (0.5 saved read: delta = 122.5 us > 20 us),
+        // CE DMA wins at N >= 1.
         let p3060 = TierServicePrices::from_measured(
             1.0 / 12.78e9,
             1.0 / 12.80e9,
@@ -383,6 +408,20 @@ mod tests {
             32,
         );
         assert_eq!(p3060.ce_min_experts(), 33);
+        assert_eq!(p3060.with_promotion_saved_reads(0.5).ce_min_experts(), 1);
+
+        // Virtualized / asymmetric link (e.g. Radeon Pro V710 MxGPU: 3.39 GB/s
+        // SDMA vs 26.70 GB/s compute SM pull -> t_ce = 309 us vs t_sm = 39 us):
+        // never route to slower SDMA even with 1.0 saved read per landing.
+        let pv710 = TierServicePrices::from_measured(
+            1.0 / 3.39e9,
+            1.0 / 26.70e9,
+            CeLatency::measured(125.0e-6),
+            MIB,
+            32,
+        )
+        .with_promotion_saved_reads(1.0);
+        assert_eq!(pv710.ce_min_experts(), 33);
 
         // Pre-calibration default keeps 1..=DECODE_STAGE_SLOTS_MAX on SM staging.
         assert_eq!(
@@ -468,13 +507,13 @@ mod tests {
         let p_unavail = TierServicePrices::from_lines(&zero_lat_transfer, None, None, &lines, None, 32);
         assert_eq!(p_unavail.ce_round_trip, CeLatency::Unavailable);
         assert_eq!(p_unavail.ce_min_experts(), 33);
-        assert_eq!(p_unavail.with_vram_promotion(true).ce_min_experts(), 33);
+        assert_eq!(p_unavail.with_promotion_saved_reads(1.0).ce_min_experts(), 33);
     }
 
     #[test]
     fn unavailable_ce_latency_never_forces_ce_min_one_and_preserves_zero_slot_mandatory_ce() {
         const MIB: u64 = 1024 * 1024;
-        // Even with CE faster than SM and `promotes_to_vram == true`, `Unavailable`
+        // Even with CE faster than SM and observed promotion reuse, `Unavailable`
         // (or non-positive/NaN passed to `CeLatency::measured`) must NOT coerce to
         // `0.0` and force `ce_min_experts() == 1`.
         for lat in [
@@ -487,13 +526,13 @@ mod tests {
             assert_eq!(lat, CeLatency::Unavailable);
             let p = TierServicePrices::from_measured(1.0 / 53.0e9, 1.0 / 40.0e9, lat, 3 * MIB, 32);
             assert_eq!(p.ce_min_experts(), 33);
-            assert_eq!(p.with_vram_promotion(true).ce_min_experts(), 33);
+            assert_eq!(p.with_promotion_saved_reads(1.0).ce_min_experts(), 33);
 
             // Mandatory CE route when `stage_slots == 0` is preserved even when latency is unavailable.
             let mandatory_ce =
                 TierServicePrices::from_measured(1.0 / 53.0e9, 1.0 / 40.0e9, lat, 3 * MIB, 0);
             assert_eq!(mandatory_ce.ce_min_experts(), 0);
-            assert_eq!(mandatory_ce.with_vram_promotion(true).ce_min_experts(), 0);
+            assert_eq!(mandatory_ce.with_promotion_saved_reads(1.0).ce_min_experts(), 0);
         }
     }
 }

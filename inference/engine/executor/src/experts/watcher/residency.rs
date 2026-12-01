@@ -1206,6 +1206,12 @@ impl Residency {
             self.core.directory.set_group_splitting(group, active);
         }
         let mut initial_log = None;
+        let saved_reads_per_layer: Vec<f64> = {
+            let reuse = self.core.directory.reuse_now();
+            (0..self.core.layers.len())
+                .map(|index| reuse.compute_saved_reads(self.core.stack(index)))
+                .collect()
+        };
         let words = self
             .core
             .layers
@@ -1220,7 +1226,12 @@ impl Residency {
                     (Some(_), Some(cpu)) => SiteLines::Measured(cpu),
                 };
                 let mut policy_words = ExpertLines::policy(&crate::assessment::POLICY_LAYOUT, site, adjusted.as_ref());
-                let ce_min = self.shared.transport.tier_ce_min_experts(index) as i32;
+                let saved_reads = if layer_decode_dma {
+                    saved_reads_per_layer[index]
+                } else {
+                    0.0
+                };
+                let ce_min = self.shared.transport.tier_ce_min_experts_with_saved_reads(index, saved_reads) as i32;
                 policy_words.push((magnitude_kernels::constants::POLICY_CE_MIN_EXPERTS as usize, ce_min));
                 if index == 0 && !self.logged_initial_lines && adjusted.is_some() {
                     let word = |of: usize| policy_words.iter().find_map(|&(word, value)| (word == of).then_some(value));
