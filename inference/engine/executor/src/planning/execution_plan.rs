@@ -1341,51 +1341,33 @@ impl ExecutionPlanDraft {
         // grows to it as memory frees, whatever the room at the load
         // (`settle_bank`).
         let device = bound.device();
+        let whole_at_top = top >= floor && self.bank().whole_at(top);
         let (ceiling, ceiling_bytes, ceiling_paths) = match mode {
             CeilingPaths::Fixed => {
                 // Paths are fixed at `self.bank().paths`, so borrow `self.load`
                 // directly without cloning `ModelLoadPlan` or `ExpertBankPlan`,
-                // and binary-search the monotone `resident_charge` curve.
+                // and binary-search the monotone partial `resident_charge` curve.
                 let bank = self.bank();
+                let paths = bank.paths;
                 let base = weight_bytes(&self.load)?
                     .checked_sub(bank.resident_charge(experts).map_err(PlanError::ResourcePlanning)?)
                     .and_then(|bytes| bytes.checked_sub(bank.shared_decode_stage_bytes().ok()?))
                     .ok_or(PlanError::Arithmetic("a bank's weights hold less than its record reservations' charge"))?;
-                let bytes_at = |slots: u64| -> Result<u64, PlanError> {
+                let bytes_at = |slots: u64| -> Result<(u64, super::BankPaths), PlanError> {
                     let reserved = bank.resident_charge(slots).map_err(PlanError::ResourcePlanning)?;
                     let stage = bank
                         .shared_decode_stage_bytes_at(bank.whole_at(slots))
                         .map_err(PlanError::ResourcePlanning)?;
-                    base.checked_add(reserved)
+                    let bytes = base
+                        .checked_add(reserved)
                         .and_then(|bytes| bytes.checked_add(stage))
-                        .ok_or(PlanError::Arithmetic("a bank's weights overflow"))
+                        .ok_or(PlanError::Arithmetic("a bank's weights overflow"))?;
+                    Ok((bytes, paths))
                 };
-                let needed = bytes_at(floor)?;
-                if let Some(limit) = bound.limit.filter(|limit| needed > limit.bytes()) {
-                    return Ok(Err((self, NoBank::Bound { bound: limit, needed })));
+                match resolve_ceiling(floor, top, whole_at_top, bound, device, true, bytes_at)? {
+                    Ok(found) => found,
+                    Err(no) => return Ok(Err((self, no))),
                 }
-                let (ceiling, ceiling_bytes) = if floor >= top || needed > device {
-                    (floor, needed)
-                } else {
-                    let hi_bytes = bytes_at(top)?;
-                    if hi_bytes <= device {
-                        (top, hi_bytes)
-                    } else {
-                        let (mut lo, mut lo_bytes, mut hi) = (floor, needed, top);
-                        while lo + 1 < hi {
-                            let mid = lo + (hi - lo) / 2;
-                            let mid_bytes = bytes_at(mid)?;
-                            if mid_bytes <= device {
-                                lo = mid;
-                                lo_bytes = mid_bytes;
-                            } else {
-                                hi = mid;
-                            }
-                        }
-                        (lo, lo_bytes)
-                    }
-                };
-                (ceiling, ceiling_bytes, bank.paths)
             }
             CeilingPaths::Priced(prices) => {
                 // The weights of the bank at `slots` with its path records at those
@@ -1393,7 +1375,7 @@ impl ExecutionPlanDraft {
                 // across only a handful of levels). Borrow `self.load` when `paths`
                 // matches `self.bank().paths` to avoid cloning `ModelLoadPlan`.
                 let mut cached: Option<(super::BankPaths, Option<super::ExpertBankPlan>, u64)> = None;
-                let mut weights_at = |slots: u64| -> Result<(u64, super::BankPaths), PlanError> {
+                let weights_at = |slots: u64| -> Result<(u64, super::BankPaths), PlanError> {
                     let paths = bank_paths(prices, self.bank(), slots)?;
                     if cached.as_ref().is_none_or(|(of, _, _)| *of != paths) {
                         if paths == self.bank().paths {
@@ -1425,23 +1407,10 @@ impl ExecutionPlanDraft {
                         .ok_or(PlanError::Arithmetic("a bank's weights overflow"))?;
                     Ok((bytes, paths))
                 };
-                let (needed, floor_paths) = weights_at(floor)?;
-                if let Some(limit) = bound.limit.filter(|limit| needed > limit.bytes()) {
-                    return Ok(Err((self, NoBank::Bound { bound: limit, needed })));
+                match resolve_ceiling(floor, top, whole_at_top, bound, device, false, weights_at)? {
+                    Ok(found) => found,
+                    Err(no) => return Ok(Err((self, no))),
                 }
-                let mut ceiling = floor;
-                let mut ceiling_bytes = needed;
-                let mut ceiling_paths = floor_paths;
-                while ceiling < top {
-                    let (bytes, paths) = weights_at(ceiling + 1)?;
-                    if bytes > device {
-                        break;
-                    }
-                    ceiling += 1;
-                    ceiling_bytes = bytes;
-                    ceiling_paths = paths;
-                }
-                (ceiling, ceiling_bytes, ceiling_paths)
             }
         };
         if self.bank().paths != ceiling_paths {
@@ -3472,6 +3441,113 @@ impl ExecutionPlanDraft {
             }
             (Err(reason), false) => Err(PlanError::Unstreamed(reason).into()),
         }
+    }
+}
+
+/// Resolve a bank's `(ceiling, ceiling_bytes, ceiling_paths)` over `[floor, top]`
+/// under `bound`, evaluating an admissible whole endpoint (`whole_at_top`) with
+/// its own paths before rejecting the staged floor or searching the partial
+/// interval. Because `shared_decode_stage_bytes_at` drops to zero at `whole`
+/// while `resident_charge` is block-rounded, `whole` can cost less than partial
+/// candidates (including `floor` on a final block plateau).
+fn resolve_ceiling<P>(
+    floor: u64,
+    top: u64,
+    whole_at_top: bool,
+    bound: HeldBound,
+    device: u64,
+    binary_partial: bool,
+    mut price: P,
+) -> Result<Result<(u64, u64, super::BankPaths), NoBank>, PlanError>
+where
+    P: FnMut(u64) -> Result<(u64, super::BankPaths), PlanError>,
+{
+    let whole = if whole_at_top {
+        let (whole_bytes, whole_paths) = price(top)?;
+        if whole_bytes <= device {
+            return Ok(Ok((top, whole_bytes, whole_paths)));
+        }
+        Some((whole_bytes, whole_paths))
+    } else {
+        None
+    };
+    if floor >= top {
+        let (needed, paths) = match whole {
+            Some(whole) => whole,
+            None => price(floor)?,
+        };
+        if let Some(limit) = bound.limit.filter(|limit| needed > limit.bytes()) {
+            return Ok(Err(NoBank::Bound { bound: limit, needed }));
+        }
+        return Ok(Ok((floor, needed, paths)));
+    }
+    let partial_top = if whole.is_some() { top - 1 } else { top };
+    if binary_partial {
+        let (needed, floor_paths) = price(floor)?;
+        if let Some(limit) = bound.limit.filter(|limit| needed > limit.bytes()) {
+            if let Some((whole_bytes, whole_paths)) = whole {
+                if whole_bytes <= limit.bytes() {
+                    return Ok(Ok((top, whole_bytes, whole_paths)));
+                }
+                return Ok(Err(NoBank::Bound { bound: limit, needed: needed.min(whole_bytes) }));
+            }
+            return Ok(Err(NoBank::Bound { bound: limit, needed }));
+        }
+        if floor >= partial_top || needed > device {
+            return Ok(Ok((floor, needed, floor_paths)));
+        }
+        let (mut lo, mut lo_bytes, mut lo_paths, mut hi) = (floor, needed, floor_paths, partial_top + 1);
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (mid_bytes, mid_paths) = price(mid)?;
+            if mid_bytes <= device {
+                lo = mid;
+                lo_bytes = mid_bytes;
+                lo_paths = mid_paths;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(Ok((lo, lo_bytes, lo_paths)))
+    } else {
+        // In `Priced` mode, path reserve can decrease across a resident-charge
+        // plateau, so partial cost is not monotone: scan `[floor, partial_top]`
+        // to find the highest feasible candidate before rejecting or falling back.
+        let mut floor_entry = None;
+        let mut best_device = None;
+        let mut first_limit = None;
+        let mut min_bytes = whole.map_or(u64::MAX, |(bytes, _)| bytes);
+        for slots in floor..=partial_top {
+            let (bytes, paths) = price(slots)?;
+            if floor_entry.is_none() {
+                floor_entry = Some((bytes, paths));
+            }
+            min_bytes = min_bytes.min(bytes);
+            if bytes <= device {
+                best_device = Some((slots, bytes, paths));
+            }
+            if let Some(limit) = bound.limit {
+                if first_limit.is_none() && bytes <= limit.bytes() {
+                    first_limit = Some((slots, bytes, paths));
+                }
+            }
+        }
+        if let Some(found) = best_device {
+            return Ok(Ok(found));
+        }
+        if let Some(limit) = bound.limit {
+            if let Some(found) = first_limit {
+                return Ok(Ok(found));
+            }
+            if let Some((whole_bytes, whole_paths)) = whole {
+                if whole_bytes <= limit.bytes() {
+                    return Ok(Ok((top, whole_bytes, whole_paths)));
+                }
+            }
+            return Ok(Err(NoBank::Bound { bound: limit, needed: min_bytes }));
+        }
+        let (needed, floor_paths) = floor_entry.expect("floor <= partial_top");
+        Ok(Ok((floor, needed, floor_paths)))
     }
 }
 
@@ -7457,5 +7533,211 @@ mod tests {
             via_at_pass.store_demands(&topology, mandatory_10.device().executor()).unwrap(),
             via_fresh.store_demands(&topology, mandatory_10.device().executor()).unwrap(),
         );
+    }
+
+    /// Because `shared_decode_stage_bytes_at` drops to zero when `whole_at(top)`
+    /// is true while `resident_charge` is block-rounded, an admissible whole
+    /// bank can cost `R` while partial slots on the final block plateau cost
+    /// `R + S`. Both `Fixed` and `Priced` modes of `ceiling_of_under` must
+    /// admit the whole bank for `room` in `[R, R + S)` and under hard bounds
+    /// that admit whole (`R`) but not the staged floor (`R + S`), matching
+    /// direct pricing.
+    #[test]
+    fn ceiling_of_under_admits_unstaged_whole_bank_before_staged_partial_and_floor() {
+        use crate::planning::fixtures::{LIMITS, RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition};
+
+        let (_, _, device) = recorded(
+            seismic::fixtures::recorded::rtx3090(),
+            BackendName::Cuda,
+            64 << 30,
+            RTX3090_CUDA_GRAPHS,
+        );
+        let prices = synthetic();
+        let direct_price = |whole: &ExecutionPlanDraft,
+                            def: &ModelDefinition,
+                            slots: u64,
+                            priced: Option<&Priced<crate::planning::PlanPrices>>|
+         -> u64 {
+            let paths = match priced {
+                Some(Priced::Measured(p)) => {
+                    let bp = crate::planning::prices::measured(p.of_bank(whole, def).unwrap()).unwrap();
+                    bank_paths(&bp, whole.bank(), slots).unwrap()
+                }
+                _ => whole.bank().paths,
+            };
+            let load = (*whole.load)
+                .clone()
+                .with_bank_paths(paths)
+                .unwrap()
+                .with_bank_slots(slots, slots)
+                .unwrap();
+            weight_bytes(&load).unwrap()
+        };
+
+        // 1. Final block plateau: partial penultimate (`experts - 1`) costs `R + S`
+        //    while whole (`experts`) costs `R < R + S`.
+        let mut def = routed_fixture_definition(RoutedShape {
+            layers: 8,
+            experts: 64,
+            selected: 4,
+            hidden: 2048,
+            intermediate: 1024,
+        });
+        def.decoder.context_limit = 8192;
+        let manifest = gemma_moe_fixture_manifest(&def);
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &def,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap();
+        let capacity = super::MemoryBudget::of_stable(draft.device()).unwrap().capacity();
+        let BankCeiling { whole, ceiling, .. } = draft.bank_ceiling(&def, HeldBound::room(capacity), None).unwrap().unwrap();
+        let experts = whole.bank().max_slots();
+        assert_eq!(ceiling, experts);
+        assert!(whole.bank().shared_decode_stage_bytes_at(false).unwrap() > 0);
+
+        for mode_prices in [None, Some(&prices)] {
+            let whole_bytes = direct_price(&whole, &def, experts, mode_prices);
+            let penultimate_bytes = direct_price(&whole, &def, experts - 1, mode_prices);
+            assert!(
+                whole_bytes < penultimate_bytes,
+                "expected final block plateau: whole ({whole_bytes}) < penultimate ({penultimate_bytes})"
+            );
+            for room in [whole_bytes, whole_bytes + (penultimate_bytes - whole_bytes) / 2] {
+                for bound in [
+                    HeldBound::room(room),
+                    HeldBound::of(Some(WeightBound::Cap(room)), capacity),
+                    HeldBound::of(Some(WeightBound::Room(room)), capacity),
+                ] {
+                    let found = draft.bank_ceiling(&def, bound, mode_prices).unwrap().unwrap();
+                    assert_eq!(found.ceiling, experts, "bound={bound:?} in [R, R+S) must admit whole bank");
+                    assert_eq!(weight_bytes(&found.whole.load).unwrap(), whole_bytes);
+                    assert!(whole_bytes <= room);
+                }
+            }
+            let below = draft.bank_ceiling(&def, HeldBound::room(whole_bytes - 1), mode_prices).unwrap().unwrap();
+            assert!(below.ceiling < experts, "room below R cannot admit whole bank");
+            assert!(
+                direct_price(&whole, &def, below.ceiling, mode_prices) <= whole_bytes - 1,
+                "partial ceiling must fit below R"
+            );
+        }
+
+        // 2. Hard bound on staged floor: `floor < top`, `whole_at_top == true`,
+        //    and staged floor (`R + S`) exceeds unstaged whole (`R`). Both
+        //    `Fixed` (`binary_partial = true`) and `Priced` (`binary_partial = false`)
+        //    must evaluate `whole` before rejecting on staged floor.
+        let r = 100u64 << 20;
+        let s = 20u64 << 20;
+        let floor = 4u64;
+        let top = 8u64;
+        let whole_paths = crate::planning::BankPaths::Unpriced;
+        let partial_paths = crate::planning::BankPaths::Unpriced;
+        let price = |slots: u64| -> Result<(u64, crate::planning::BankPaths), PlanError> {
+            if slots == top {
+                Ok((r, whole_paths))
+            } else {
+                Ok((r + s, partial_paths))
+            }
+        };
+        for binary_partial in [true, false] {
+            let limit_bytes = r + s / 2;
+            // Hard bound in [R, R + S) with ample room: admits whole (top).
+            for limit in [WeightBound::Cap(limit_bytes), WeightBound::Room(limit_bytes)] {
+                let bound = HeldBound::of(Some(limit), r + 2 * s);
+                let (c, bytes, _) =
+                    resolve_ceiling(floor, top, true, bound, bound.device(), binary_partial, price)
+                        .unwrap()
+                        .unwrap();
+                assert_eq!((c, bytes), (top, r), "hard bound {limit} admitting whole must not reject on staged floor");
+            }
+            // Device room below whole while hard cap admits whole (but not staged floor).
+            let cap_only = HeldBound::of(Some(WeightBound::Cap(limit_bytes)), r - 1);
+            let (c, bytes, _) =
+                resolve_ceiling(floor, top, true, cap_only, cap_only.device(), binary_partial, price)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!((c, bytes), (top, r));
+            // Hard bound below both whole and floor reports the true minimum (`R`).
+            let too_small = HeldBound::of(Some(WeightBound::Cap(r - 1)), r + 2 * s);
+            let err = resolve_ceiling(floor, top, true, too_small, too_small.device(), binary_partial, price)
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                matches!(err, NoBank::Bound { needed, .. } if needed == r),
+                "expected NoBank::Bound with needed={r}, got {err:?}"
+            );
+        }
+
+        // 3. Non-monotone `Priced` partial curve on a resident-charge plateau
+        //    (e.g. path reserve decreases at higher slots so partial cost dips
+        //    back under the bound: 100 / 110 / 98 under 105, and over-budget
+        //    floor 110 / 98 under Cap(105)).
+        {
+            let line = magnitude_cost_model::ReadLine::new(9.2222412109375e-5, 1.425463706254959e-10).unwrap();
+            let p = |reserve: u64| {
+                crate::planning::BankPaths::Priced {
+                    line,
+                    records: magnitude_cost_model::PathRecords { ahead: 1, reserve },
+                }
+            };
+            let curve = |slots: u64| -> Result<(u64, crate::planning::BankPaths), PlanError> {
+                Ok(match slots {
+                    4 => (100, p(4)),
+                    5 => (110, p(4)),
+                    6 => (98, p(1)),
+                    7 => (120, p(0)),
+                    _ => unreachable!(),
+                })
+            };
+            // Room 105: must pick highest feasible partial slot (6 @ 98), not break at 5 (110) -> 4.
+            let room_105 = HeldBound::room(105);
+            let (c, bytes, paths) =
+                resolve_ceiling(4, 7, true, room_105, room_105.device(), false, curve)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!((c, bytes, paths), (6, 98, p(1)));
+
+            // Over-budget floor (4 @ 110, 5 @ 98) under hard Cap(105): must not
+            // reject early on floor, must admit 5 @ 98.
+            let dip_from_floor = |slots: u64| -> Result<(u64, crate::planning::BankPaths), PlanError> {
+                Ok(match slots {
+                    4 => (110, p(4)),
+                    5 => (98, p(1)),
+                    6 => (120, p(0)),
+                    _ => unreachable!(),
+                })
+            };
+            let cap_105 = HeldBound::of(Some(WeightBound::Cap(105)), 200);
+            let (c, bytes, paths) =
+                resolve_ceiling(4, 6, true, cap_105, cap_105.device(), false, dip_from_floor)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!((c, bytes, paths), (5, 98, p(1)));
+
+            // Soft-room semantics preserved when bound.limit is None and nothing fits room.
+            let soft_90 = HeldBound::room(90);
+            let (c, bytes, paths) =
+                resolve_ceiling(4, 7, true, soft_90, soft_90.device(), false, curve)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!((c, bytes, paths), (4, 100, p(4)));
+
+            // Hard bound below every partial and whole candidate reports the true minimum (98).
+            let cap_90 = HeldBound::of(Some(WeightBound::Cap(90)), 200);
+            let err = resolve_ceiling(4, 7, true, cap_90, cap_90.device(), false, curve)
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                matches!(err, NoBank::Bound { needed: 98, .. }),
+                "expected NoBank::Bound with needed=98, got {err:?}"
+            );
+        }
     }
 }
