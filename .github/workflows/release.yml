@@ -200,6 +200,7 @@ jobs:
         with:
           scope: inference-clippy
           source_commit: ${{ needs.preflight.outputs.source_commit }}
+          cache_size: "1G"
       - if: matrix.os == 'linux'
         uses: ./.github/actions/linux-build-tools
         with:

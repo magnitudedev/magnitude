@@ -28,7 +28,13 @@ runs:
         digest="$(sha256sum "$RUNNER_TEMP/build-tools-plan" | cut -d ' ' -f 1)"
         echo "key=apt-build-tools-v1-${ID}-${VERSION_ID}-${{ runner.arch }}-${digest}" >> "$GITHUB_OUTPUT"
         mkdir -p "$RUNNER_TEMP/apt-build-tools"
-    - uses: actions/cache@v4
+    - if: github.ref == 'refs/heads/main'
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/apt-build-tools/*.deb
+        key: ${{ steps.packages.outputs.key }}
+    - if: github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@v4
       with:
         path: ${{ runner.temp }}/apt-build-tools/*.deb
         key: ${{ steps.packages.outputs.key }}
