@@ -1253,54 +1253,16 @@ impl PreparedTargetGraphs {
     /// hold beside the floor's (`GroupRows::group_demand`).
     pub(crate) fn group_demand(&self, places: usize) -> Result<crate::memory::ClaimDemand, String> {
         let buffers = self.group.group_demand(&self.served, places)?;
-        let bar_group_bytes = if places <= 1 {
-            0
-        } else {
-            match &self.block_attn_res {
-                Some(bar) => {
-                    let exts = super::block_attn_res_graph::BarStepBuffers::extents(
-                        bar.schedule.max_sources,
-                        bar.schedule.max_bank,
-                        self.passes.region,
-                        bar.hidden,
-                    );
-                    let slot_bytes = super::extents_bytes(exts.iter())?;
-                    let mut split_bytes = 0u64;
-                    if self.passes.region > 0 {
-                        use crate::operators::routed::split::Crossing;
-                        let rows_dim = seismic::Dim::from(self.passes.region);
-                        let extra_places = (places - 1) as u64;
-                        for (split_layer, split_form) in &bar.split_shapes {
-                            let split_layer_dim = crate::programs::graph::facts::constant(split_layer.clone());
-                            let crossing_ext = Crossing::at(split_form, &split_layer_dim, &rows_dim);
-                            let mut one_crossing = 0u64;
-                            for (elem, dims) in crossing_ext.iter() {
-                                let shape: Vec<u64> = dims.iter().map(seismic::Dim::fixed).collect();
-                                let b = super::extents_bytes(std::iter::once(&(*elem, shape)))?;
-                                one_crossing = one_crossing
-                                    .checked_add(b)
-                                    .ok_or_else(|| "BlockAttnRes crossing bytes overflow".to_string())?;
-                            }
-                            let extra_crossings = one_crossing
-                                .checked_mul(extra_places)
-                                .ok_or_else(|| "BlockAttnRes crossing bytes overflow".to_string())?;
-                            split_bytes = split_bytes
-                                .checked_add(extra_crossings)
-                                .ok_or_else(|| "BlockAttnRes split bytes overflow".to_string())?;
-                        }
-                    }
-                    // Reserve 2 step-equivalents for lazy `BoundBarFamily` prefill
-                    // + tail workspace slots, plus exact crossing/merged buffers
-                    // and CUDA allocator slab + fused-weight headroom so admission
-                    // reclaims enough 64 MiB slabs on tight-VRAM GPUs (e.g. 12 GB).
-                    slot_bytes
-                        .checked_mul(2)
-                        .and_then(|v| v.checked_add(split_bytes))
-                        .and_then(|v| v.checked_add(576 << 20))
-                        .ok_or_else(|| "BlockAttnRes group bytes overflow".to_string())?
-                }
-                None => 0,
-            }
+        let bar_group_bytes = match &self.block_attn_res {
+            Some(bar) => super::block_attn_res_graph::bar_group_elastic_bytes(
+                bar.schedule.max_sources,
+                bar.schedule.max_bank,
+                self.passes.region,
+                bar.hidden,
+                &bar.split_shapes,
+                places,
+            )?,
+            None => 0,
         };
         let extra_device = self
             .prefill_arena_bytes(places)
@@ -1384,24 +1346,8 @@ impl PreparedTargetGraphs {
                 tap_points,
             )?;
             let max_rows = limits.max_launch_rows as u64;
-            let tap_count = plan.taps().map_or(0, |t| t.points.len() as u64);
-            let taps_spec = (tap_count > 0).then(|| {
-                (
-                    Element::dense(crate::planning::activation_dtype(geometry.activation_dtype)),
-                    [max_rows, tap_count * geometry.hidden],
-                )
-            });
-            let group = GroupRows {
-                taps: taps_spec,
-                per_layer: None,
-                tokens: None,
-                guesses: load.fronts_target().then_some([max_rows, 2]),
-                operand_carry: None,
-                picked: super::PickedBuffers::default(),
-                pass_experts_shared: false,
-                max_segments: 0,
-                region_rows: max_rows,
-            };
+            let group =
+                super::block_attn_res_graph::bar_group_rows(load, geometry, plan, max_rows);
             let served = (0..geometry.blocks.len())
                 .map(|index| BlockServed {
                     form: super::classes::ServedForm {
@@ -2526,5 +2472,71 @@ mod state_shape_tests {
         assert_ne!(base, different_page_rows);
         assert_ne!(base, different_span_limit);
         assert_ne!(base, different_codec);
+    }
+}
+
+#[cfg(test)]
+impl PreparedTargetGraphs {
+    /// Minimal `PreparedTargetGraphs` wrapping a `PreparedBlockAttnRes` so
+    /// tests can exercise the real `PreparedTargetGraphs::group_demand(places)`
+    /// against `certify::checked_target_family`.
+    pub(super) fn for_bar_group_demand_test(
+        device: &Device,
+        load: &ModelLoadPlan,
+        geometry: &Decoder,
+        plan: &TargetProgramPlan,
+        max_rows: u64,
+        pass: crate::planning::PassLaunches,
+        prepared_bar: Arc<super::block_attn_res::PreparedBlockAttnRes>,
+    ) -> Result<Self, String> {
+        let family = prepared_bar.minimal_family(device, geometry.hidden, &BTreeMap::new())?;
+        let group = super::block_attn_res_graph::bar_group_rows(load, geometry, plan, max_rows);
+        Ok(Self {
+            entries: BTreeMap::new(),
+            blocks_by_class: Vec::new(),
+            listings: Vec::new(),
+            controls: LaunchControlLayout {
+                padded: Vec::new(),
+                picked: Vec::new(),
+                units: Vec::new(),
+                max_segments: 1,
+                region_bytes: 0,
+            },
+            windows: 0,
+            upload_regions: vec![1],
+            max_segments: 1,
+            keeps: Vec::new(),
+            stage_axes: super::classes::StageAxes::new(Vec::new()),
+            untapped_rows: 0,
+            selections: vec![None; geometry.blocks.len()],
+            family,
+            floor_workspace_bytes: 0,
+            prefill_floor_workspace_bytes: 0,
+            pass_workspaces: BTreeMap::new(),
+            max_output_bytes: max_rows * geometry.hidden * 4,
+            taps: vec![BlockTaps::default(); geometry.blocks.len()],
+            pooled: vec![None; geometry.blocks.len()],
+            stateless_tail: geometry.blocks.len(),
+            windowed_tail: vec![None; geometry.blocks.len()],
+            per_layer_entries: BTreeMap::new(),
+            notice_rows: None,
+            group,
+            served: Vec::new(),
+            passes: Passes {
+                region: max_rows,
+                launches: pass.get(),
+            },
+            seal: SealReport {
+                classes: 0,
+                sealed_graphs: 0,
+                seconds: 0.0,
+                planned: PlannedSealedGraphs::default(),
+                heap: HostHeap::default(),
+                storage: HostHeap::default(),
+                owned: HostHeap::default(),
+                constants: HostHeap::default(),
+            },
+            block_attn_res: Some(prepared_bar),
+        })
     }
 }

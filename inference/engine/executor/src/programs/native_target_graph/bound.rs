@@ -650,6 +650,9 @@ impl BoundTargetGraphs {
         } else {
             None
         };
+        if let Some(bar) = &self.block_attn_res {
+            bar.hold_group(charges, places)?;
+        }
         *self.held.borrow_mut() = held;
         *self.prefill_arena.borrow_mut() = prefill_arena;
         Ok(())
@@ -662,12 +665,14 @@ impl BoundTargetGraphs {
     pub(crate) fn take_group(&self) -> Option<Box<dyn FnOnce() + Send>> {
         let held = self.held.borrow_mut().take();
         let prefill_arena = self.prefill_arena.borrow_mut().take();
-        if held.is_none() && prefill_arena.is_none() {
+        let bar_group = self.block_attn_res.as_ref().and_then(|bar| bar.take_group());
+        if held.is_none() && prefill_arena.is_none() && bar_group.is_none() {
             return None;
         }
         Some(Box::new(move || {
             drop(held);
             drop(prefill_arena);
+            drop(bar_group);
         }))
     }
 

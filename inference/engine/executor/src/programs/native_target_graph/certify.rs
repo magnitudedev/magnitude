@@ -165,19 +165,6 @@ fn checked_block_attn_res_family(
     let max_rows = limits.max_launch_rows as u64;
     let hidden = geometry.hidden;
     let output_bytes = max_rows.saturating_mul(hidden).saturating_mul(4);
-    let tap_count = plan.taps().map_or(0, |t| t.points.len() as u64);
-    let tap_bytes = if tap_count > 0 {
-        let act_bytes = match geometry.activation_dtype {
-            magnitude_family_contracts::ActivationDType::F16
-            | magnitude_family_contracts::ActivationDType::BF16 => 2u64,
-        };
-        max_rows
-            .saturating_mul(tap_count)
-            .saturating_mul(hidden)
-            .saturating_mul(act_bytes)
-    } else {
-        0
-    };
     let upload_bytes = max_rows.saturating_mul(64);
     let prefill_exts = super::block_attn_res_graph::BarStepBuffers::extents(
         bar.max_sources as u64,
@@ -185,8 +172,9 @@ fn checked_block_attn_res_family(
         max_rows,
         hidden,
     );
+    let split_shapes = super::block_attn_res_graph::bar_split_shapes(load, geometry);
     let floor_split_bytes = super::block_attn_res_graph::bar_floor_split_bytes(
-        &super::block_attn_res_graph::bar_split_shapes(load, geometry),
+        &split_shapes,
         max_rows,
     )
     .map_err(GraphError::from)?;
@@ -218,11 +206,26 @@ fn checked_block_attn_res_family(
         binding_constant_bytes,
         host_heap: HostHeap::default(),
     };
+    let group_rows = super::block_attn_res_graph::bar_group_rows(load, geometry, plan, max_rows);
     let group_demand = crate::planning::ByPass::of(pass, |places| {
-        Ok::<crate::memory::ClaimDemand, GraphError>(crate::memory::ClaimDemand {
-            device: tap_bytes.saturating_mul(places.get() as u64),
-            ..Default::default()
-        })
+        let buffers = group_rows
+            .group_demand(&[], places.get())
+            .map_err(GraphError::from)?;
+        let bar_elastic = super::block_attn_res_graph::bar_group_elastic_bytes(
+            bar.max_sources as u64,
+            bar.max_bank as u64,
+            max_rows,
+            hidden,
+            &split_shapes,
+            places.get(),
+        )
+        .map_err(GraphError::from)?;
+        buffers
+            .checked_plus(crate::memory::ClaimDemand {
+                device: bar_elastic,
+                ..Default::default()
+            })
+            .ok_or_else(|| GraphError::from("BlockAttnRes group bytes overflow".to_string()))
     })?;
     let resolve_weight = |role: WeightRole| -> Option<&crate::WeightPlan> {
         load.weight_by_role(role)

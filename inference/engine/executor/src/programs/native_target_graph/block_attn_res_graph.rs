@@ -244,6 +244,338 @@ pub(crate) fn bar_floor_split_bytes(
     Ok(total)
 }
 
+/// Shared `GroupRows` layout for `BlockAttnRes` (used by both certification and
+/// preparation so `group_demand` agrees identically).
+pub(crate) fn bar_group_rows(
+    load: &crate::ModelLoadPlan,
+    geometry: &Decoder,
+    plan: &crate::planning::TargetProgramPlan,
+    max_rows: u64,
+) -> super::GroupRows {
+    let tap_count = plan.taps().map_or(0, |t| t.points.len() as u64);
+    let taps = (tap_count > 0).then(|| {
+        (
+            Element::dense(crate::planning::activation_dtype(geometry.activation_dtype)),
+            [max_rows, tap_count * geometry.hidden],
+        )
+    });
+    super::GroupRows {
+        taps,
+        per_layer: None,
+        tokens: None,
+        guesses: load.fronts_target().then_some([max_rows, 2]),
+        operand_carry: None,
+        picked: super::PickedBuffers::default(),
+        pass_experts_shared: false,
+        max_segments: 0,
+        region_rows: max_rows,
+    }
+}
+
+/// Single authoritative elastic device-byte demand for growing a `BlockAttnRes`
+/// prompt-group class from the 1-place floor (`binding_constant_bytes`) to
+/// `places` (used by both `certify.rs` and `PreparedTargetGraphs::group_demand`):
+/// - `places <= 1`: `0` (the 1-place floor `prefill_floor_grouped` +
+///   `prefill_floor_merged` is already charged once in `binding_constant_bytes`).
+/// - `places > 1`: `(places - 1) * bar_floor_split_bytes` for the extra
+///   `GroupClass`-owned `Crossing` + `Merged` buffers held by
+///   `BoundBlockAttnRes::hold_group`, plus 2 step-equivalents for lazy
+///   `BoundBarFamily` prefill + tail workspace slots and CUDA allocator slab +
+///   fused-weight headroom so admission reclaims enough slabs on tight-VRAM GPUs.
+pub(crate) fn bar_group_elastic_bytes(
+    max_sources: u64,
+    max_bank: u64,
+    max_rows: u64,
+    hidden: u64,
+    split_shapes: &HashMap<
+        crate::operators::routed::split::SplitLayer<u64>,
+        crate::operators::routed::split::SplitForm,
+    >,
+    places: usize,
+) -> Result<u64, String> {
+    if places <= 1 {
+        return Ok(0);
+    }
+    let exts = BarStepBuffers::extents(max_sources, max_bank, max_rows, hidden);
+    let slot_bytes = super::extents_bytes(exts.iter())?;
+    let split_bytes = bar_floor_split_bytes(split_shapes, max_rows)?
+        .checked_mul((places - 1) as u64)
+        .ok_or_else(|| "BlockAttnRes split bytes overflow".to_string())?;
+    slot_bytes
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(split_bytes))
+        .and_then(|v| v.checked_add(576 << 20))
+        .ok_or_else(|| "BlockAttnRes group bytes overflow".to_string())
+}
+
+/// Elastic `places - 1` streamed grouped-prefill `Crossing` + `Merged` buffers
+/// allocated in `BoundBlockAttnRes::hold_group` against the `GroupClass`
+/// `Charges` and released in `BoundBlockAttnRes::take_group`.
+pub(super) struct BarGroupSplitBuffers {
+    pub(super) grouped: HashMap<crate::operators::routed::split::SplitLayer<u64>, Vec<GroupedStepBuf>>,
+    pub(super) merged: HashMap<crate::operators::routed::split::SplitLayer<u64>, Vec<GroupedMergedBuf>>,
+}
+
+/// Allocate `count` sets of `Crossing` + `Merged` buffers at `rows` for every
+/// distinct `(SplitLayer, SplitForm)` in `split_shapes`, charged to `charges`.
+/// Single owner shared by `BoundBlockAttnRes::bind` (`count = 1`, load-time
+/// floor) and `BoundBlockAttnRes::hold_group` (`count = places - 1`, elastic
+/// `GroupClass`).
+pub(super) fn allocate_bar_split_buffers(
+    charges: &Charges,
+    split_shapes: &HashMap<
+        crate::operators::routed::split::SplitLayer<u64>,
+        crate::operators::routed::split::SplitForm,
+    >,
+    rows: u64,
+    count: usize,
+) -> Result<BarGroupSplitBuffers, crate::resources::AllocationError> {
+    let mut grouped = HashMap::new();
+    let mut merged = HashMap::new();
+    if rows == 0 || count == 0 || split_shapes.is_empty() {
+        return Ok(BarGroupSplitBuffers { grouped, merged });
+    }
+    let rows_dim = Dim::from(rows);
+    let table_vals: Vec<i32> = (0..=rows as i32).collect();
+    let table_bytes: Vec<u8> = table_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let exts_of = |dims: &[Dim]| -> Vec<u64> { dims.iter().map(Dim::fixed).collect() };
+    for (split_layer, split_form) in split_shapes {
+        let split_layer_dim = constant(split_layer.clone());
+        let crossing_ext = Crossing::at(split_form, &split_layer_dim, &rows_dim);
+        let merged_ext = Merged::at(split_form, &split_layer_dim, &rows_dim).map_err(|detail| {
+            crate::resources::AllocationError::Plan(crate::error::InvariantError {
+                context: "BlockAttnRes split buffers",
+                detail,
+            })
+        })?;
+        let mut g_vec = Vec::with_capacity(count);
+        let mut m_vec = Vec::with_capacity(count);
+        for _ in 0..count {
+            let crossing_bufs = crossing_ext
+                .try_map(|(elem, dims)| Tensor::zeros(charges, *elem, &exts_of(dims)))
+                .map_err(crate::resources::AllocationError::Tensor)?;
+            g_vec.push(crossing_bufs);
+
+            let merged_experts =
+                Tensor::zeros(charges, merged_ext.experts.0, &exts_of(&merged_ext.experts.1))
+                    .map_err(crate::resources::AllocationError::Tensor)?;
+            let merged_inverse =
+                Tensor::zeros(charges, merged_ext.inverse.0, &exts_of(&merged_ext.inverse.1))
+                    .map_err(crate::resources::AllocationError::Tensor)?;
+            let merged_table = Tensor::from_host(
+                charges,
+                merged_ext.table.0,
+                &exts_of(&merged_ext.table.1),
+                &table_bytes,
+            )
+            .map_err(crate::resources::AllocationError::Tensor)?;
+            m_vec.push((merged_experts, merged_inverse, merged_table));
+        }
+        grouped.insert(split_layer.clone(), g_vec);
+        merged.insert(split_layer.clone(), m_vec);
+    }
+    Ok(BarGroupSplitBuffers { grouped, merged })
+}
+
+/// Zero-allocation prefix view of a reserved `Crossing` buffer for `m <= prefill_rows`.
+fn slice_crossing_prefix(buf: &GroupedStepBuf, m: u64) -> Result<GroupedStepBuf, String> {
+    buf.try_map(|t| {
+        t.slice_leading(0, m)
+            .map_err(|e| format!("bar crossing prefix(m={m}): {e}"))
+    })
+}
+
+/// Zero-allocation prefix view of a reserved `Merged` buffer for `m <= prefill_rows`:
+/// `experts` sliced to `grouped_blocks(m)`, `inverse` to `m`, and `table` (holding
+/// `0..=prefill_rows`) to `m + 1` (holding `0..=m`).
+fn slice_merged_prefix(
+    buf: &GroupedMergedBuf,
+    routed: &magnitude_family_contracts::RoutedFfn,
+    decoder: &Decoder,
+    m: u64,
+) -> Result<GroupedMergedBuf, String> {
+    let merged_ext = Merged::of(routed, decoder, m)?;
+    let blocks_m = merged_ext.experts.1[0];
+    let experts = buf
+        .0
+        .slice_leading(0, blocks_m)
+        .map_err(|e| format!("bar merged_experts prefix(m={m}, blocks={blocks_m}): {e}"))?;
+    let inverse = buf
+        .1
+        .slice_leading(0, m)
+        .map_err(|e| format!("bar merged_inverse prefix(m={m}): {e}"))?;
+    let table = buf
+        .2
+        .slice_leading(0, m + 1)
+        .map_err(|e| format!("bar merged_table prefix(m={m}): {e}"))?;
+    Ok((experts, inverse, table))
+}
+
+/// Per-step split-buffer view passed by `queue_sealed_chain` into
+/// `acquire_chain_crossing_bufs` and `ensure_chain_merged_bufs`.
+pub(super) struct ChainStepSplit<'a, F> {
+    pub(super) m: u64,
+    pub(super) fid: usize,
+    pub(super) family: &'a F,
+    pub(super) grouped_pool:
+        &'a Mutex<HashMap<crate::operators::routed::split::SplitLayer<u64>, Vec<GroupedStepBuf>>>,
+    pub(super) merged_pool:
+        &'a Mutex<HashMap<crate::operators::routed::split::SplitLayer<u64>, Vec<GroupedMergedBuf>>>,
+}
+
+/// Acquire per-step `Crossing` buffers for a streamed grouped prefill chain on
+/// `split_layer`. For any `m <= bound_bar.prefill_rows` (both full chunks and
+/// short tails), borrows shape-correct prefix views of the 1-place floor
+/// (`prefill_floor_grouped`) and elastic `GroupClass` (`prefill_group_split`)
+/// buffers without allocating from `bound_bar.charges`.
+pub(super) fn acquire_chain_crossing_bufs<F>(
+    bound_bar: &BoundBlockAttnRes,
+    group_split: Option<&BarGroupSplitBuffers>,
+    charges: &Charges,
+    split_form: &crate::operators::routed::split::SplitForm,
+    split_layer: &crate::operators::routed::split::SplitLayer<u64>,
+    steps: &[ChainStepSplit<'_, F>],
+) -> Result<Vec<(GroupedStepBuf, bool)>, String> {
+    let split_layer_dim = constant(split_layer.clone());
+    let mut bufs = Vec::with_capacity(steps.len());
+    let mut floor_grouped_taken = false;
+    let mut group_grouped_idx = 0usize;
+    for step in steps {
+        let m = step.m;
+        let (crossing_bufs, crossing_owned) = if m <= bound_bar.prefill_rows
+            && !floor_grouped_taken
+            && bound_bar.prefill_floor_grouped.contains_key(split_layer)
+        {
+            floor_grouped_taken = true;
+            (
+                slice_crossing_prefix(&bound_bar.prefill_floor_grouped[split_layer], m)?,
+                false,
+            )
+        } else if let Some(b) = (m <= bound_bar.prefill_rows)
+            .then(|| {
+                group_split
+                    .and_then(|g| g.grouped.get(split_layer))
+                    .and_then(|v| v.get(group_grouped_idx))
+            })
+            .flatten()
+        {
+            group_grouped_idx += 1;
+            (slice_crossing_prefix(b, m)?, false)
+        } else {
+            let reused = step
+                .grouped_pool
+                .lock()
+                .expect("bar prefill_grouped_pool lock")
+                .get_mut(split_layer)
+                .and_then(Vec::pop);
+            let b = match reused {
+                Some(b) => b,
+                None => {
+                    let crossing_ext = Crossing::at(split_form, &split_layer_dim, &Dim::from(m));
+                    crossing_ext.try_map(|(elem, dims)| {
+                        let exts: Vec<u64> = dims.iter().map(Dim::fixed).collect();
+                        Tensor::zeros(charges, *elem, &exts)
+                            .map_err(|e| format!("bar crossing(m={m}, exts={exts:?}): {e}"))
+                    })?
+                }
+            };
+            (b, true)
+        };
+        bufs.push((crossing_bufs, crossing_owned));
+    }
+    Ok(bufs)
+}
+
+/// Ensure every `(fid, slot_in_set)` needed by `pass_ranges` has a `Merged`
+/// buffer in `merged_map`. For any `m <= bound_bar.prefill_rows` (both full
+/// chunks and short tails), borrows shape-correct prefix views of the 1-place
+/// floor (`prefill_floor_merged`) for `slot_in_set == 0` and elastic
+/// `GroupClass` (`prefill_group_split`) for `slot_in_set > 0`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ensure_chain_merged_bufs<F: Clone>(
+    bound_bar: &BoundBlockAttnRes,
+    group_split: Option<&BarGroupSplitBuffers>,
+    charges: &Charges,
+    routed: &magnitude_family_contracts::RoutedFfn,
+    decoder: &Decoder,
+    split_layer: &crate::operators::routed::split::SplitLayer<u64>,
+    pass_ranges: &[std::ops::Range<usize>],
+    steps: &[ChainStepSplit<'_, F>],
+    merged_map: &mut HashMap<(usize, usize), (F, GroupedMergedBuf, bool)>,
+) -> Result<(), String> {
+    for set in pass_ranges {
+        for (slot_in_set, s_idx) in set.clone().enumerate() {
+            let step = &steps[s_idx];
+            let m = step.m;
+            let key = (step.fid, slot_in_set);
+            if !merged_map.contains_key(&key) {
+                let (mbuf, merged_owned) = if slot_in_set == 0
+                    && m <= bound_bar.prefill_rows
+                    && bound_bar.prefill_floor_merged.contains_key(split_layer)
+                {
+                    (
+                        slice_merged_prefix(
+                            &bound_bar.prefill_floor_merged[split_layer],
+                            routed,
+                            decoder,
+                            m,
+                        )?,
+                        false,
+                    )
+                } else if let Some(b) = (slot_in_set > 0 && m <= bound_bar.prefill_rows)
+                    .then(|| {
+                        group_split
+                            .and_then(|g| g.merged.get(split_layer))
+                            .and_then(|v| v.get(slot_in_set - 1))
+                    })
+                    .flatten()
+                {
+                    (slice_merged_prefix(b, routed, decoder, m)?, false)
+                } else {
+                    let reused = step
+                        .merged_pool
+                        .lock()
+                        .expect("bar prefill_merged_pool lock")
+                        .get_mut(split_layer)
+                        .and_then(Vec::pop);
+                    let b = match reused {
+                        Some(b) => b,
+                        None => {
+                            let merged_ext = Merged::of(routed, decoder, m)?;
+                            let merged_experts = Tensor::zeros(
+                                charges,
+                                merged_ext.experts.0,
+                                &merged_ext.experts.1,
+                            )
+                            .map_err(|e| format!("bar merged_experts(m={m}): {e}"))?;
+                            let merged_inverse = Tensor::zeros(
+                                charges,
+                                merged_ext.inverse.0,
+                                &merged_ext.inverse.1,
+                            )
+                            .map_err(|e| format!("bar merged_inverse(m={m}): {e}"))?;
+                            let table_vals: Vec<i32> = (0..=m as i32).collect();
+                            let table_bytes: Vec<u8> =
+                                table_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                            let merged_table = Tensor::from_host(
+                                charges,
+                                Element::i32(),
+                                &merged_ext.table.1,
+                                &table_bytes,
+                            )
+                            .map_err(|e| format!("bar merged_table(m={m}): {e}"))?;
+                            (merged_experts, merged_inverse, merged_table)
+                        }
+                    };
+                    (b, true)
+                };
+                merged_map.insert(key, (step.family.clone(), mbuf, merged_owned));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Static residual-bank slot schedule for one block, derived once from
 /// `BlockAttnResPlan`.
 #[derive(Clone, Copy, Debug)]
@@ -5168,7 +5500,6 @@ pub(crate) fn queue_sealed_chain(
                     return Err("expected RoutedFfn".into());
                 };
                 let (split_form, split_layer) = split_shape(routed, decoder);
-                let split_layer_dim = constant(split_layer.clone());
 
                 let pass_ranges: Vec<std::ops::Range<usize>> = match passes {
                     Some(p) => p
@@ -5179,7 +5510,23 @@ pub(crate) fn queue_sealed_chain(
 
                 // Reuse per-step crossing buffers AND per-(family, slot_in_set)
                 // merged buffers across all layers with the same `split_layer`
-                // and across prefills via `BoundBarFamily`'s persistent pools.
+                // and across prefills via reserved floor + `GroupClass` prefix
+                // views (with `BoundBarFamily` pools only for `m > prefill_rows`).
+                let step_specs: Vec<ChainStepSplit<'_, Arc<BoundBarFamily>>> = prepped
+                    .iter()
+                    .map(|ps| ChainStepSplit {
+                        m: ps.m,
+                        fid: Arc::as_ptr(&ps.family) as usize,
+                        family: &ps.family,
+                        grouped_pool: &ps.family.prefill_grouped_pool,
+                        merged_pool: &ps.family.prefill_merged_pool,
+                    })
+                    .collect();
+                let group_split = bound_bar
+                    .prefill_group_split
+                    .lock()
+                    .expect("bar prefill_group_split lock")
+                    .clone();
                 if cached_grouped_bufs.as_ref().is_none_or(|(sl, _, _)| *sl != split_layer) {
                     if let Some((old_sl, old_vec, old_merged)) = cached_grouped_bufs.take() {
                         for (ps, (buf, owned)) in prepped.iter().zip(old_vec.into_iter()) {
@@ -5193,102 +5540,29 @@ pub(crate) fn queue_sealed_chain(
                             }
                         }
                     }
-                    let mut bufs = Vec::with_capacity(steps.len());
-                    let merged_map: HashMap<
-                        (usize, usize),
-                        (Arc<BoundBarFamily>, GroupedMergedBuf, bool),
-                    > = HashMap::new();
-                    let mut floor_grouped_taken = false;
-                    for ps in &prepped {
-                        let m = ps.m;
-                        let (crossing_bufs, crossing_owned) = if m == bound_bar.prefill_rows
-                            && !floor_grouped_taken
-                            && bound_bar.prefill_floor_grouped.contains_key(&split_layer)
-                        {
-                            floor_grouped_taken = true;
-                            (bound_bar.prefill_floor_grouped[&split_layer].clone(), false)
-                        } else {
-                            let reused = ps
-                                .family
-                                .prefill_grouped_pool
-                                .lock()
-                                .expect("bar prefill_grouped_pool lock")
-                                .get_mut(&split_layer)
-                                .and_then(Vec::pop);
-                            let b = match reused {
-                                Some(b) => b,
-                                None => {
-                                    let crossing_ext =
-                                        Crossing::at(&split_form, &split_layer_dim, &Dim::from(m));
-                                    crossing_ext.try_map(|(elem, dims)| {
-                                        let exts: Vec<u64> = dims.iter().map(Dim::fixed).collect();
-                                        Tensor::zeros(charges, *elem, &exts).map_err(|e| {
-                                            format!("bar crossing(m={m}, exts={exts:?}): {e}")
-                                        })
-                                    })?
-                                }
-                            };
-                            (b, true)
-                        };
-                        bufs.push((crossing_bufs, crossing_owned));
-                    }
-                    cached_grouped_bufs = Some((split_layer.clone(), bufs, merged_map));
+                    let bufs = acquire_chain_crossing_bufs(
+                        bound_bar,
+                        group_split.as_deref(),
+                        charges,
+                        &split_form,
+                        &split_layer,
+                        &step_specs,
+                    )?;
+                    cached_grouped_bufs = Some((split_layer.clone(), bufs, HashMap::new()));
                 }
-                // Ensure every `(fid, slot_in_set)` needed by this layer's
-                // `pass_ranges` has a distinct `GroupedMergedBuf` so all steps
-                // in one merge set accumulate windows `0..windows` without
-                // aliasing before `Back` runs, while subsequent merge sets
-                // reuse the same buffers.
                 {
                     let (_, _, merged_map) = cached_grouped_bufs.as_mut().unwrap();
-                    for set in &pass_ranges {
-                        for (slot_in_set, s_idx) in set.clone().enumerate() {
-                            let ps = &prepped[s_idx];
-                            let m = ps.m;
-                            let fid = Arc::as_ptr(&ps.family) as usize;
-                            let key = (fid, slot_in_set);
-                            if !merged_map.contains_key(&key) {
-                                let (mbuf, merged_owned) = if slot_in_set == 0
-                                    && m == bound_bar.prefill_rows
-                                    && bound_bar.prefill_floor_merged.contains_key(&split_layer)
-                                {
-                                    (bound_bar.prefill_floor_merged[&split_layer].clone(), false)
-                                } else {
-                                    let reused = ps
-                                        .family
-                                        .prefill_merged_pool
-                                        .lock()
-                                        .expect("bar prefill_merged_pool lock")
-                                        .get_mut(&split_layer)
-                                        .and_then(Vec::pop);
-                                    let b = match reused {
-                                        Some(b) => b,
-                                        None => {
-                                            let merged_ext = Merged::of(routed, decoder, m)?;
-                                            let merged_experts = Tensor::zeros(
-                                                charges,
-                                                merged_ext.experts.0,
-                                                &merged_ext.experts.1,
-                                            )
-                                            .map_err(|e| format!("bar merged_experts(m={m}): {e}"))?;
-                                            let merged_inverse = Tensor::zeros(
-                                                charges,
-                                                merged_ext.inverse.0,
-                                                &merged_ext.inverse.1,
-                                            )
-                                            .map_err(|e| format!("bar merged_inverse(m={m}): {e}"))?;
-                                            let table_vals: Vec<i32> = (0..=m as i32).collect();
-                                            let merged_table =
-                                                upload_i32(&merged_ext.table.1, &table_vals)?;
-                                            (merged_experts, merged_inverse, merged_table)
-                                        }
-                                    };
-                                    (b, true)
-                                };
-                                merged_map.insert(key, (ps.family.clone(), mbuf, merged_owned));
-                            }
-                        }
-                    }
+                    ensure_chain_merged_bufs(
+                        bound_bar,
+                        group_split.as_deref(),
+                        charges,
+                        routed,
+                        decoder,
+                        &split_layer,
+                        &pass_ranges,
+                        &step_specs,
+                        merged_map,
+                    )?;
                 }
                 let (_, per_step_bufs, shared_merged_bufs) = cached_grouped_bufs.as_ref().unwrap();
 
