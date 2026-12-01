@@ -726,6 +726,9 @@ pub struct AssessmentMemoryCharge {
     /// Per-owner device binding-constant allocation extents `(owner, bytes)`
     /// included in `bounds.device_process` alongside `ModelLoadPlan::device_allocations()`.
     pub binding_constant_allocations: Vec<(usize, u64)>,
+    /// Elastic `IdleClass` (`GraphSlots` + `prefill_arena` + merged-pass)
+    /// demand for `held_pass` beyond the decode-only startup floor.
+    pub idle_class_demand: ClaimDemand,
     /// The pass its certified family holds, within the arena's cap
     /// (`TargetGraphBounds::group_bytes`): the most places a prompt group's
     /// class claims as it opens (`ExecutorDomain::open_group`), part of no
@@ -2215,6 +2218,7 @@ impl AssessmentMemoryCharge {
             weight_demand,
             deferred_bank_bytes,
             binding_constant_allocations: Vec::new(),
+            idle_class_demand: ClaimDemand::default(),
             held_pass,
         })
     }
@@ -2224,6 +2228,11 @@ impl AssessmentMemoryCharge {
         binding_constant_allocations: Vec<(usize, u64)>,
     ) -> Self {
         self.binding_constant_allocations = binding_constant_allocations;
+        self
+    }
+
+    pub(crate) fn with_idle_class_demand(mut self, idle_class_demand: ClaimDemand) -> Self {
+        self.idle_class_demand = idle_class_demand;
         self
     }
 
@@ -2276,7 +2285,11 @@ impl AssessmentMemoryCharge {
             deferred,
             self.held_pass,
         )
-        .map(|charge| charge.with_binding_constant_allocations(self.binding_constant_allocations))
+        .map(|charge| {
+            charge
+                .with_binding_constant_allocations(self.binding_constant_allocations)
+                .with_idle_class_demand(self.idle_class_demand)
+        })
     }
 
     /// The charge with `more` weight storage held beside its own: what
@@ -2302,7 +2315,11 @@ impl AssessmentMemoryCharge {
             self.deferred_bank_bytes,
             self.held_pass,
         )
-        .map(|charge| charge.with_binding_constant_allocations(self.binding_constant_allocations))
+        .map(|charge| {
+            charge
+                .with_binding_constant_allocations(self.binding_constant_allocations)
+                .with_idle_class_demand(self.idle_class_demand)
+        })
     }
 
 
@@ -2382,32 +2399,96 @@ impl AssessmentMemoryCharge {
         topology: &DeviceTopology,
         executor: &Executor,
     ) -> Result<StoreDemands, String> {
+        self.store_demands_inner(topology, executor, false)
+    }
+
+    /// Per-store memory demand for a whole-resident plan, optionally including
+    /// serving-only elastic [`Self::idle_class_demand`] (`prefill_arena` +
+    /// merged-pass buffers) under actual executor store contracts:
+    /// computes `serving + idle` per store first, then takes
+    /// `max(qualification, loading, serving + idle)` so serving-only `IdleClass`
+    /// is never charged beside earlier non-coexisting `qualification` or
+    /// `loading` peaks, while split-store `Upload`/`HostShared`/`Host` idle
+    /// demand is properly placed on its target store.
+    pub fn resident_store_demands(
+        &self,
+        topology: &DeviceTopology,
+        executor: &Executor,
+        include_idle: bool,
+    ) -> Result<StoreDemands, String> {
+        self.store_demands_inner(topology, executor, include_idle)
+    }
+
+    fn store_demands_inner(
+        &self,
+        topology: &DeviceTopology,
+        executor: &Executor,
+        include_idle: bool,
+    ) -> Result<StoreDemands, String> {
         let host_bytes = self.host_bytes()?;
+        let idle_placed = if include_idle {
+            StoreDemands::from_claim_demand(topology, executor, self.idle_class_demand)?
+        } else {
+            StoreDemands::Unified { device: 0, host: 0 }
+        };
+        let idle_device = idle_placed.device_bytes();
+        let idle_host = idle_placed.host_store_bytes().unwrap_or(0);
+        let serving_phase_bytes = self
+            .serving_bytes
+            .checked_add(self.bounds.component_upload_bytes)
+            .ok_or_else(|| "assessment serving peak overflow".to_owned())?;
+        let qualification_phase_bytes = self.bounds.qualification_phase_bytes()?;
         let unified_host = DomainRole::of(topology, executor, topology.host_ram().id())
             == DomainRole::Allocation;
         if unified_host {
-            let _ = self
-                .allocation_bytes
+            let serving_with_idle = serving_phase_bytes
+                .checked_add(idle_device)
+                .ok_or_else(|| "unified serving idle charge overflows".to_owned())?;
+            let device = qualification_phase_bytes
+                .max(self.phase_b_allocation_bytes.max(serving_with_idle));
+            let _ = device
                 .checked_add(host_bytes)
                 .ok_or_else(|| "unified allocation charge overflows".to_owned())?;
             Ok(StoreDemands::Unified {
-                device: self.allocation_bytes,
+                device,
                 host: host_bytes,
             })
         } else {
             let host_weights = self.split_host_weight_bytes(topology, executor)?;
             let (graph_device_reduction, graph_host_addition) =
                 self.split_graph_upload_adjustment(topology, executor)?;
+            let serving_device = serving_phase_bytes
+                .checked_sub(host_weights)
+                .and_then(|bytes| bytes.checked_sub(graph_device_reduction))
+                .ok_or_else(|| "host weight storage exceeds serving charge".to_owned())?;
+            let serving_device_with_idle = serving_device
+                .checked_add(idle_device)
+                .ok_or_else(|| "split serving idle device charge overflows".to_owned())?;
             let phase_b_device = self
                 .phase_b_allocation_bytes
                 .checked_sub(host_weights)
                 .and_then(|bytes| bytes.checked_sub(graph_device_reduction))
-                .ok_or_else(|| "host weight storage exceeds allocation charge".to_owned())?;
-            let device = self.bounds.qualification_phase_bytes()?.max(phase_b_device);
+                .ok_or_else(|| "host weight storage exceeds allocation charge".to_owned())?
+                .max(serving_device_with_idle);
+            let device = qualification_phase_bytes.max(phase_b_device);
+            let host_peak_staging = if include_idle {
+                let loading_staging = self
+                    .bounds
+                    .target_upload_peak_bytes
+                    .max(self.bounds.head_upload_peak_bytes);
+                let serving_staging = self
+                    .bounds
+                    .component_upload_bytes
+                    .checked_add(idle_host)
+                    .ok_or_else(|| "split serving host idle charge overflows".to_owned())?;
+                loading_staging.max(serving_staging)
+            } else {
+                self.staging_bytes
+            };
             let host = host_bytes
                 .checked_add(host_weights)
                 .and_then(|bytes| bytes.checked_add(graph_host_addition))
-                .and_then(|bytes| bytes.checked_add(self.staging_bytes))
+                .and_then(|bytes| bytes.checked_add(host_peak_staging))
                 .ok_or_else(|| "host charge overflows".to_owned())?;
             Ok(StoreDemands::Split { device, host })
         }

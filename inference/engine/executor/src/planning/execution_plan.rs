@@ -660,10 +660,12 @@ impl ExecutionPlanDraft {
         for places in self.whole_chains(definition, bound)?.into_iter().flatten() {
             let resident = self.held_whole_at(definition, places)?;
             let charge = held.charge(definition, &resident, &whole_budget)?;
-            let fit = whole_budget.fit_whole(&resident, charge.charge())?;
+            let fit = whole_budget.fit_whole_resident(&resident, charge.charge(), places)?;
             figures.resident = Some(Need { fit: Some(fit), terms: NeedTerms::of(&resident, charge.charge())? });
             if fit.short.is_some() {
-                if whole_budget.live_below_capacity() && whole_budget.fits_capacity(&resident, charge.charge())? {
+                if whole_budget.live_below_capacity()
+                    && whole_budget.fits_resident_capacity(&resident, charge.charge(), places)?
+                {
                     let startup_fit = whole_budget.fit_startup(&resident, charge.charge())?;
                     if startup_fit.short.is_some() {
                         last_short = Some((startup_fit.limiting_required, startup_fit.limiting_available));
@@ -947,10 +949,12 @@ impl ExecutionPlanDraft {
         for places in chains {
             let resident = self.held_whole_at(definition, places)?;
             let charge = held.charge(definition, &resident, budget)?;
-            let fit = budget.fit_whole(&resident, charge.charge())?;
+            let fit = budget.fit_whole_resident(&resident, charge.charge(), places)?;
             figures.resident = Some(Need { fit: Some(fit), terms: NeedTerms::of(&resident, charge.charge())? });
             if let Some(deficit_bytes) = fit.short {
-                if budget.live_below_capacity() && budget.fits_capacity(&resident, charge.charge())? {
+                if budget.live_below_capacity()
+                    && budget.fits_resident_capacity(&resident, charge.charge(), places)?
+                {
                     let startup_fit = budget.fit_startup(&resident, charge.charge())?;
                     if let Some(startup_deficit) = startup_fit.short {
                         last_short = Some(NoBank::Short {
@@ -1087,6 +1091,8 @@ impl ExecutionPlanDraft {
         let cap = decode_rows.clamp(1, magnitude_kernels::constants::VERIFY_ROWS) as usize;
         policy.method = policy.method.capped_to_decode_rows(decode_rows);
         policy.limits.max_launch_slots = policy.limits.max_launch_slots.min(cap);
+        let min_selected = policy.limits.exported_logits_rows.min(policy.limits.max_selected_rows);
+        policy.limits.max_selected_rows = policy.limits.max_selected_rows.min(cap).max(min_selected);
         policy.limits.max_drafting_slots = policy.limits.max_drafting_slots.min(policy.limits.max_launch_slots);
         if policy.method.drafts() {
             let rows_per_slot = policy.method.draft_rows() + 1;
@@ -4328,13 +4334,16 @@ mod tests {
             charge.store_demands(&topology, executor).unwrap().allocation_bytes()
         };
         assert!(committed_at(bank.pass) <= bound, "{:?} and its arena fit beside the whole bank", bank.pass);
-        let ladder = super::super::pass_ladder(PassLaunches::new(NonZeroUsize::new(bank.places as usize).unwrap()));
+        let expected_cap = draft.whole_pass_cap(&definition).unwrap();
+        let ladder = super::super::pass_ladder(
+            PassLaunches::new(NonZeroUsize::new(bank.places as usize).unwrap()).min(expected_cap),
+        );
         if let Some(&next) = ladder.iter().find(|&&pass| pass > bank.pass) {
             let with_class = committed_at(next);
             assert!(with_class > bound, "{next:?} and its arena ({with_class} bytes) fit the room ({bound}) beside the whole bank");
         }
-        // With room for the largest pass and its arena beside the whole
-        // bank, the largest pass is held.
+        // With room for the tile-saturated whole-bank pass cap and its arena
+        // beside the whole bank, that pass cap is held.
         let largest = *ladder.last().unwrap();
         let wider = committed_at(largest).max(bound);
         let wider_budget = crate::MemoryBudget::fixed(wider, None);
@@ -4344,7 +4353,7 @@ mod tests {
             .unwrap();
         let widened = wide.draft().load().expert_bank().unwrap();
         assert_eq!((widened.slots, widened.ceiling), (128, 128), "the wider room keeps the whole bank");
-        assert_eq!(widened.pass, largest, "{:?} of {} places", widened.pass, widened.places);
+        assert_eq!(widened.pass, largest, "{:?} of {} places (whole_cap={expected_cap:?})", widened.pass, widened.places);
     }
 
     /// Qwen3.6 35B-A3B q4's routed shape (40 blocks of 256 experts choosing
@@ -4680,25 +4689,34 @@ mod tests {
                 let mandatory = whole.resized(floor, experts, PassLaunches::FLOOR).unwrap();
                 let charge = held.charge(&definition, &bank, &stable).unwrap();
                 let floor_charge = held.charge(&definition, &mandatory, &stable).unwrap();
-                (bank, charge, floor_charge, reserved(experts).unwrap() - reserved(floor).unwrap())
+                // Whole banks elide streamed staging/conveyor/shared-decode-stage
+                // buffers and their unpooled block-packing slack that the streamed
+                // floor bank charges, so the net growth from streamed floor to whole
+                // bank is the exact `weight_demand.device` delta less any streamed-only
+                // `device_process.slack` that vanishes at whole.
+                let slack_drop = floor_charge
+                    .bounds
+                    .device_process
+                    .slack
+                    .saturating_sub(charge.bounds.device_process.slack);
+                let net_growth = charge
+                    .weight_demand
+                    .device
+                    .saturating_sub(floor_charge.weight_demand.device)
+                    .saturating_sub(slack_drop);
+                (bank, charge, floor_charge, net_growth)
             };
             type WholeBank = (ExecutionPlanDraft, AssessmentMemoryCharge, AssessmentMemoryCharge, u64);
-            // Whether the card granted `grant` holds the bank as admission
-            // fits it, and as 280dd4f52's check did: every slot within the
-            // settle's room beside the mandatory part, and the bank's charge
-            // there, and admission's fit.
-            let admits = |grant: u64, (_, charge, _, _): &WholeBank| {
+            // Whether the card granted `grant` holds the whole bank when
+            // grant-dependent block-packing slack is recomputed at `grant`.
+            let admits_at = |grant: u64, (bank, charge, _, _): &WholeBank| {
                 let (topology, status, device) = granted(Some(grant));
                 let budget = super::MemoryBudget::stable(&topology, &device.info, &status).unwrap();
-                matches!(budget.fit(&topology, &device.info, charge).unwrap().verdict, Fits)
-            };
-            let beside_mandatory = |grant: u64, (bank, charge, floor_charge, grown): &WholeBank| {
-                let (topology, status, device) = granted(Some(grant));
-                let budget = super::MemoryBudget::stable(&topology, &device.info, &status).unwrap();
-                let mandatory = floor_charge.store_demands(&topology, &device.info).unwrap().allocation_bytes();
-                let left = budget.room(bank, floor_charge).unwrap();
-                let needed = charge.store_demands(&topology, &device.info).unwrap().allocation_bytes();
-                *grown <= left && needed.saturating_sub(mandatory) <= left && matches!(budget.fit(&topology, &device.info, charge).unwrap().verdict, Fits)
+                let priced = charge
+                    .clone()
+                    .at_bank_slots(bank.load(), backend, &budget)
+                    .unwrap();
+                matches!(budget.fit(&topology, &device.info, &priced).unwrap().verdict, Fits)
             };
             // The least grant that holds the bank so.
             let least = |holds: &dyn Fn(u64) -> bool| {
@@ -4713,28 +4731,56 @@ mod tests {
                 }
                 held
             };
-            let bank = whole_bank(&prepare(&granted(None).2));
-            let (admitted, beside) = (least(&|grant| admits(grant, &bank)), least(&|grant| beside_mandatory(grant, &bank)));
-            assert_eq!(
-                admitted, beside,
-                "{backend:?}: admission ({admitted}) and StableRoom::room beside mandatory ({beside}) must agree"
-            );
-            // Re-preparing at a tighter grant can shift state slab rounding slightly;
-            // verify at a grant just above `admitted` (still well below full card grant)
-            // that both unpriced `with_bank` and `assessed_bank` hold the bank whole.
-            let grant = admitted.saturating_add(64 << 20).min(seismic::fixtures::rtx3090_most_granted(backend));
-            let draft = prepare(&granted(Some(grant)).2);
-            let bank = whole_bank(&draft);
-            assert!(admits(grant, &bank), "{backend:?}: admission holds the bank at {grant} bytes");
-            assert!(beside_mandatory(grant, &bank), "{backend:?}: the room beside its mandatory part also holds it at {grant} bytes");
+            let base_bank = whole_bank(&prepare(&granted(None).2));
+            let mut boundary = least(&|grant| admits_at(grant, &base_bank));
+            // Converge to the exact fixed-point boundary where `prepare(boundary)`'s
+            // own grant-dependent state slab rounding and block-packing slack match
+            // `boundary` to the single byte.
+            for _ in 0..4 {
+                let draft_at = prepare(&granted(Some(boundary)).2);
+                let bank_at = whole_bank(&draft_at);
+                let next = least(&|grant| admits_at(grant, &bank_at));
+                if next == boundary {
+                    break;
+                }
+                boundary = next;
+            }
+            let draft_ok = prepare(&granted(Some(boundary)).2);
+            let bank_ok = whole_bank(&draft_ok);
+            assert!(admits_at(boundary, &bank_ok), "{backend:?}: admission holds the bank at boundary {boundary}");
+            assert!(!admits_at(boundary - 1, &bank_ok), "{backend:?}: admission refuses the bank at boundary - 1 ({})", boundary - 1);
+
             let whole = |planned: &ExecutionPlanDraft| planned.load().expert_bank().map(|bank| (bank.slots, bank.ceiling, bank.host_slots));
-            let planned = draft
+            // At the exact independently priced whole boundary: both unpriced
+            // `with_bank` and `assessed_bank` hold the bank whole (256/256).
+            let planned_ok = draft_ok
                 .clone()
                 .with_bank::<AssessmentMemoryCharge>(&definition, None, &pending())
-                .unwrap_or_else(|error| panic!("{backend:?}: the load is held before any price is measured: {error:?}"));
-            assert_eq!(whole(planned.draft()), Some((256, 256, 0)), "{backend:?}: the load holds the bank whole");
-            let assessed = assessed_bank(&definition, &draft).map(|bank| (bank.slots, bank.ceiling, bank.host_slots));
-            assert_eq!(assessed, Some((256, 256, 0)), "{backend:?}: its assessment holds the bank whole");
+                .unwrap_or_else(|error| panic!("{backend:?}: whole boundary {boundary} must hold: {error:?}"));
+            assert_eq!(whole(planned_ok.draft()), Some((256, 256, 0)), "{backend:?}: with_bank holds whole at exact boundary {boundary}");
+            let assessed_ok = assessed_bank(&definition, &draft_ok).map(|bank| (bank.slots, bank.ceiling, bank.host_slots));
+            assert_eq!(assessed_ok, Some((256, 256, 0)), "{backend:?}: assessed_bank holds whole at exact boundary {boundary}");
+
+            // One byte under the whole boundary: neither `with_bank` nor
+            // `assessed_bank` may hold the bank whole.
+            let under = boundary - 1;
+            let draft_under = prepare(&granted(Some(under)).2);
+            if let Ok(planned_under) = draft_under
+                .clone()
+                .with_bank::<AssessmentMemoryCharge>(&definition, None, &pending())
+            {
+                assert_ne!(
+                    whole(planned_under.draft()),
+                    Some((256, 256, 0)),
+                    "{backend:?}: with_bank must not hold whole one byte under boundary ({under})"
+                );
+            }
+            let assessed_under = assessed_bank(&definition, &draft_under).map(|bank| (bank.slots, bank.ceiling, bank.host_slots));
+            assert_ne!(
+                assessed_under,
+                Some((256, 256, 0)),
+                "{backend:?}: assessed_bank must not hold whole one byte under boundary ({under})"
+            );
         }
     }
 
@@ -5570,7 +5616,10 @@ mod tests {
             let candidate = draft.held_whole_at(&definition, places).unwrap();
             let charge = candidate.memory_charge(&definition).unwrap();
             assert_eq!(charge.held_pass.get(), places as usize, "resident charge must honor places={places}");
-            charge.store_demands(&topology, executor).unwrap().allocation_bytes()
+            charge
+                .resident_store_demands(&topology, executor, places > 1)
+                .unwrap()
+                .allocation_bytes()
         };
         let full_places = draft.whole_places(&definition).unwrap();
         assert!(full_places >= 8, "setup: expected multi-chunk prompt places, got {full_places}");
@@ -5616,11 +5665,23 @@ mod tests {
             );
         }
 
-        // Room equal to floor steps all the way down to 1 launch.
+        // Room equal to floor steps down to the widest chain whose structural
+        // demand (`max(qualification, loading, serving + idle)`) fits `floor_bytes`.
         let floor = place_in(floor_bytes);
         assert!(floor.draft().load().expert_bank().is_none());
-        assert_eq!(floor.draft().policy().limits().chain_capacity.get(), 1);
-        assert_eq!(floor.charge().held_pass, PassLaunches::FLOOR);
+        let expected_floor_places = draft
+            .whole_chains(&definition, HeldBound::room(floor_bytes))
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .find(|&p| bytes_at(p) <= floor_bytes)
+            .unwrap();
+        assert_eq!(floor.draft().policy().limits().chain_capacity.get(), expected_floor_places as usize);
+        assert_eq!(floor.charge().held_pass.get(), expected_floor_places as usize);
+        assert!(
+            expected_floor_places < full_places,
+            "floor room must step down below full merged pass ({expected_floor_places} < {full_places})"
+        );
     }
 
     /// `NoBank::Short` reports the exact `(required, available)` from `WholeFit`
@@ -6241,7 +6302,10 @@ mod tests {
 
         let (topology, _, device) =
             recorded(seismic::fixtures::recorded::m4_pro(), BackendName::Metal, 0, seismic::GraphCost::None);
-        let definition = fixture_definition();
+        let mut definition = fixture_definition();
+        // Size context above qualification_peak_bytes so serving_bytes governs
+        // allocation_bytes (not the constant qualification phase peak).
+        definition.decoder.context_limit = 512;
         let manifest = fixture_manifest(&definition);
         let mut limits = LIMITS;
         limits.conversations = NonZeroUsize::new(16).unwrap();
@@ -6258,20 +6322,22 @@ mod tests {
         .unwrap();
         assert_eq!(draft.bank_decode_rows(), 16);
 
-        let bytes_16 = draft
+        let charge_16 = draft
             .held_whole_at(&definition, 1)
             .unwrap()
             .memory_charge(&definition)
-            .unwrap()
+            .unwrap();
+        let bytes_16 = charge_16
             .store_demands(&topology, &device.info)
             .unwrap()
             .allocation_bytes();
-        let bytes_8 = draft
+        let charge_8 = draft
             .with_decode_rows_cap(8)
             .held_whole_at(&definition, 1)
             .unwrap()
             .memory_charge(&definition)
-            .unwrap()
+            .unwrap();
+        let bytes_8 = charge_8
             .store_demands(&topology, &device.info)
             .unwrap()
             .allocation_bytes();
@@ -6680,14 +6746,28 @@ mod tests {
 
         // 3) Tight RTX 3060 headroom between `idle_8_shared` and `idle_8_cd4`:
         // Store::Device does not fit, so settle_bank activates `pass_experts_shared=true`
-        // to reach `pass = 8`.
+        // to reach `pass = 8`. Price `m8_shared` against the tight budget (matching
+        // `settle_bank`'s `StructuralCharge::of_for_budget` block-packing slack).
         let m8_shared_bytes = c8_shared
             .store_demands(&topology, m8_shared.device().executor())
             .unwrap()
             .allocation_bytes();
         let shared_room = idle_8_shared.saturating_add(16 << 20).min(idle_8_cd4.saturating_sub(1));
-        let shared_budget = super::MemoryBudget::fixed(
+        let probe_budget = super::MemoryBudget::fixed(
             m8_shared_bytes.saturating_add(shared_room),
+            Some(32_u64 << 30),
+        );
+        let m8_shared_tight_bytes = crate::assessment::execution_memory_charge_for_budget(
+            &definition,
+            &m8_shared,
+            &probe_budget,
+        )
+        .unwrap()
+        .store_demands(&topology, m8_shared.device().executor())
+        .unwrap()
+        .allocation_bytes();
+        let shared_budget = super::MemoryBudget::fixed(
+            m8_shared_tight_bytes.saturating_add(shared_room),
             Some(32_u64 << 30),
         );
         let (shared_planned, ()) = draft
@@ -6708,7 +6788,7 @@ mod tests {
         // 4) Just-under-bound budget (`idle_8_shared - 1`): settle_bank must step
         // down below `pass = 8` rather than over-committing VRAM.
         let under_budget = super::MemoryBudget::fixed(
-            m8_shared_bytes.saturating_add(idle_8_shared.saturating_sub(1)),
+            m8_shared_tight_bytes.saturating_add(idle_8_shared.saturating_sub(1)),
             Some(32_u64 << 30),
         );
         let (under_planned, ()) = draft

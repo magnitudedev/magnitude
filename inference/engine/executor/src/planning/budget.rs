@@ -523,7 +523,27 @@ impl MemoryBudget {
         let demands = charge
             .store_demands(draft.device().topology(), draft.device().executor())
             .map_err(PlanError::ResourcePlanning)?;
-        Ok(match demands {
+        Ok(self.fits_demands_capacity(demands))
+    }
+
+    /// Whether a whole-resident plan's structural demand (including serving-only
+    /// `idle_class_demand` for multi-place `places > 1` under actual store
+    /// contracts, maxed against qualification/loading peaks) fits every store's
+    /// structural `capacity`.
+    pub fn fits_resident_capacity(
+        &self,
+        draft: &ExecutionPlanDraft,
+        charge: &AssessmentMemoryCharge,
+        places: u64,
+    ) -> Result<bool, PlanError> {
+        let demands = charge
+            .resident_store_demands(draft.device().topology(), draft.device().executor(), places > 1)
+            .map_err(PlanError::ResourcePlanning)?;
+        Ok(self.fits_demands_capacity(demands))
+    }
+
+    fn fits_demands_capacity(&self, demands: StoreDemands) -> bool {
+        match demands {
             StoreDemands::Unified { device, host } => match self.unified_host_ram {
                 Some(ram) => {
                     device <= self.device.capacity
@@ -534,7 +554,7 @@ impl MemoryBudget {
             StoreDemands::Split { device, host } => {
                 device <= self.device.capacity && self.host.is_none_or(|h| host <= h.capacity)
             }
-        })
+        }
     }
 
     /// Fit of `draft` charged `charge` as a whole plan against this budget.
@@ -545,6 +565,21 @@ impl MemoryBudget {
     ) -> Result<WholeFit, PlanError> {
         let demands = charge
             .store_demands(draft.device().topology(), draft.device().executor())
+            .map_err(PlanError::ResourcePlanning)?;
+        Ok(self.fit_demands(demands))
+    }
+
+    /// Fit of a whole-resident plan against this budget using
+    /// [`AssessmentMemoryCharge::resident_store_demands`] (pricing
+    /// `max(qualification, loading, serving + idle)` per store for `places > 1`).
+    pub fn fit_whole_resident(
+        &self,
+        draft: &ExecutionPlanDraft,
+        charge: &AssessmentMemoryCharge,
+        places: u64,
+    ) -> Result<WholeFit, PlanError> {
+        let demands = charge
+            .resident_store_demands(draft.device().topology(), draft.device().executor(), places > 1)
             .map_err(PlanError::ResourcePlanning)?;
         Ok(self.fit_demands(demands))
     }
@@ -563,7 +598,7 @@ impl MemoryBudget {
         Ok(self.fit_demands(demands))
     }
 
-    fn fit_demands(&self, demands: StoreDemands) -> WholeFit {
+    pub(crate) fn fit_demands(&self, demands: StoreDemands) -> WholeFit {
         let device_avail = self.device.available;
         match demands {
             StoreDemands::Unified { device, host } => {

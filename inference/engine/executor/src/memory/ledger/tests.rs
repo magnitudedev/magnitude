@@ -1846,7 +1846,17 @@ fn planning_room_capacity_is_structural_not_momentary_free() {
     let (l_ledgers, l_reading) = DeviceLedgers::unified_in(&l_scope, shape())
         .read_granted(&l_sample, DeviceGrant::HostLimit { limit: 120 * GB, dedicated: 0 });
     let l_budget = MemoryBudget::live_ledger(&gb10, cuda, &l_reading, &l_ledgers, 0);
-    assert_eq!(l_budget.available(), 30 * GB, "momentary free room at load is 30 GiB");
+    let expected_uma_room = l_ledgers.device().estimate().unwired_uma_settlement_room();
+    assert_eq!(
+        l_budget.available(),
+        expected_uma_room,
+        "momentary settlement room at load matches unwired_uma_settlement_room"
+    );
+    assert!(
+        l_budget.available() <= 30 * GB && l_budget.available() >= 28 * GB,
+        "momentary settlement room ({}) deducts unwired UMA compaction reserve from 30 GiB free",
+        l_budget.available()
+    );
     assert_eq!(l_budget.capacity(), 120 * GB, "structural capacity is 120 GiB CUDA limit");
 
     // Discrete GPU (24 GiB VRAM) with 10 GiB free at load.

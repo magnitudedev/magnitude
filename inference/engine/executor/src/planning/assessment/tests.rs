@@ -1859,6 +1859,7 @@ fn fixture_charge(allocation_bytes: u64, staging_bytes: u64) -> AssessmentMemory
         weight_demand: ClaimDemand::default(),
         deferred_bank_bytes: 0,
         binding_constant_allocations: Vec::new(),
+        idle_class_demand: ClaimDemand::default(),
         held_pass: crate::PassLaunches::FLOOR,
     }
 }
@@ -3898,4 +3899,114 @@ fn wired_metal_streamable_whole_excludes_cold_reclaimable_and_preserves_reclaim_
         26 * GIB - 544 * MIB,
         "streamable MoE Whole decision must stay inside immediate supply minus reclaim_band"
     );
+}
+
+#[test]
+fn resident_store_demands_maxes_serving_plus_idle_against_qualification_and_places_split_host_idle() {
+    // 1. Unified store: qualification=100, serving=70, idle=20 -> max(100, 70+20) = 100
+    // (fits at capacity=100; serving-only idle is never stacked atop qualification peak).
+    // When serving=85, idle=20 -> max(100, 85+20) = 105 (exceeds capacity=100).
+    let metal_topo = recorded::m4_pro();
+    let metal_exec = executor(&metal_topo, BackendName::Metal);
+
+    let mut fits_charge = fixture_charge(70, 0);
+    fits_charge.bounds.qualification_peak_bytes = 100;
+    fits_charge.allocation_bytes = 100;
+    fits_charge.idle_class_demand = ClaimDemand {
+        device: 20,
+        ..Default::default()
+    };
+    let base_unified = fits_charge
+        .store_demands(&metal_topo, metal_exec)
+        .unwrap()
+        .allocation_bytes();
+    let fits_demands = fits_charge
+        .resident_store_demands(&metal_topo, metal_exec, true)
+        .unwrap();
+    assert_eq!(
+        fits_demands.allocation_bytes(),
+        base_unified,
+        "serving (70) + idle (20) = 90 <= qualification (100) must stay at base ({base_unified})"
+    );
+
+    let mut over_charge = fixture_charge(90, 0);
+    over_charge.bounds.qualification_peak_bytes = 100;
+    over_charge.allocation_bytes = 100;
+    over_charge.idle_class_demand = ClaimDemand {
+        device: 20,
+        ..Default::default()
+    };
+    let over_demands = over_charge
+        .resident_store_demands(&metal_topo, metal_exec, true)
+        .unwrap();
+    assert_eq!(
+        over_demands.allocation_bytes(),
+        110,
+        "serving (90) + idle (20) = 110 > qualification phase ({base_unified}) must report 110"
+    );
+
+    // 2. Split store (discrete CUDA): serving `component_upload_bytes + idle_host`
+    // is maxed against loading staging (`target_upload_peak_bytes`, `head_upload_peak_bytes`),
+    // never stacked on top of the loading staging peak.
+    let cuda_topo = recorded::rtx3090();
+    let cuda_exec = executor(&cuda_topo, BackendName::Cuda);
+
+    // 2a. Loading dominant: target_upload_peak=100, component_upload=10, idle_host=50
+    // -> host peak = H + max(100, 10 + 50) = H + 100 (fits at H + 100, short at H + 99).
+    let mut load_dom = fixture_charge(70, 100);
+    load_dom.bounds.qualification_peak_bytes = 100;
+    load_dom.bounds.component_upload_bytes = 10;
+    load_dom.allocation_bytes = 100;
+    load_dom.idle_class_demand = ClaimDemand {
+        device: 20,
+        shared: 50,
+        ..Default::default()
+    };
+    let common_host = load_dom.host_bytes().unwrap();
+    let base_split_dev = load_dom
+        .store_demands(&cuda_topo, cuda_exec)
+        .unwrap()
+        .device_bytes();
+    let load_dom_demands = load_dom
+        .resident_store_demands(&cuda_topo, cuda_exec, true)
+        .unwrap();
+    let expected_load_host = common_host + 100;
+    assert_eq!(
+        load_dom_demands,
+        StoreDemands::Split {
+            device: base_split_dev,
+            host: expected_load_host,
+        },
+        "loading-dominant split host peak must be H + max(100, 10 + 50) = H + 100"
+    );
+
+    // 2b. Serving dominant: target_upload_peak=100, component_upload=10, idle_host=120
+    // -> host peak = H + max(100, 10 + 120) = H + 130 (fits at H + 130, short at H + 129).
+    let mut serve_dom = load_dom;
+    serve_dom.idle_class_demand.shared = 120;
+    let serve_dom_demands = serve_dom
+        .resident_store_demands(&cuda_topo, cuda_exec, true)
+        .unwrap();
+    let expected_serve_host = common_host + 130;
+    assert_eq!(
+        serve_dom_demands,
+        StoreDemands::Split {
+            device: base_split_dev,
+            host: expected_serve_host,
+        },
+        "serving-dominant split host peak must be H + max(100, 10 + 120) = H + 130"
+    );
+    // Verify MemoryBudget fit/reject at exact host boundary and 1 byte short
+    // under both loading-dominant and serving-dominant regimes.
+    let fit_load = crate::MemoryBudget::fixed(base_split_dev, Some(expected_load_host)).fit_demands(load_dom_demands);
+    let short_load = crate::MemoryBudget::fixed(base_split_dev, Some(expected_load_host - 1)).fit_demands(load_dom_demands);
+    assert_eq!(fit_load.short, None, "loading-dominant split host fits at exact H + 100");
+    assert_eq!(short_load.short, std::num::NonZeroU64::new(1), "loading-dominant split host rejects 1 byte short");
+    assert_eq!(short_load.limiting, Some(DomainRole::Staging));
+
+    let fit_serve = crate::MemoryBudget::fixed(base_split_dev, Some(expected_serve_host)).fit_demands(serve_dom_demands);
+    let short_serve = crate::MemoryBudget::fixed(base_split_dev, Some(expected_serve_host - 1)).fit_demands(serve_dom_demands);
+    assert_eq!(fit_serve.short, None, "serving-dominant split host fits at exact H + 130");
+    assert_eq!(short_serve.short, std::num::NonZeroU64::new(1), "serving-dominant split host rejects 1 byte short");
+    assert_eq!(short_serve.limiting, Some(DomainRole::Staging));
 }

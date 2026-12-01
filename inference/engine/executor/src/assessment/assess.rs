@@ -1433,6 +1433,19 @@ impl StructuralCharge {
                     .map_err(AssessmentError::Memory)?;
                 (weight_demand, qualification_peak_bytes, deferred_bank_bytes)
             };
+        let idle_class_demand = self
+            .graph
+            .idle_class_demand(
+                self.graph.target.group_demand.most(),
+                draft.policy().limits(),
+                load,
+                seismic::mirrors_upload_to_device(
+                    draft.device().topology(),
+                    draft.device().executor(),
+                ),
+                pricing.cost(),
+            )
+            .map_err(AssessmentError::Plan)?;
         self.compose_charge(
             state_bytes,
             weight_demand,
@@ -1440,6 +1453,7 @@ impl StructuralCharge {
             deferred_bank_bytes,
             pricing.cost(),
         )
+        .map(|charge| charge.with_idle_class_demand(idle_class_demand))
     }
 
     /// The charge of this banked structure at `(slots, places, paths)` and
