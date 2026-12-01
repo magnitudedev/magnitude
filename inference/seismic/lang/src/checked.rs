@@ -364,6 +364,22 @@ pub fn check_source(sources: SourceSet) -> Result<CheckedModule, SourceError> {
 /// generated code is derived from the source read, and every declared
 /// parameter must be read by it or by the declaration. The only
 /// source-side constructor of a [`CheckedModule`].
+/// Like [`check_source_with`], but skips reading and source-deriving GPU
+/// native implementations (checking only `.seismic` declarations and CPU
+/// native assets). Used by `source::NativeAssets::CpuOnly`.
+pub(crate) fn check_source_cpu_only<E>(
+    sources: SourceSet,
+    read: &mut NativeReader<'_, E>,
+) -> Result<CheckedModule, CheckFailure<E>> {
+    let sources = sources
+        .canonicalized()
+        .map_err(|diagnostics| CheckFailure::Source(SourceError::new(diagnostics)))?;
+    let (module, assets) = internals::check_cpu_only(sources, read)?;
+    let mut checked = CheckedModule::decoded(module);
+    checked.assets = assets;
+    Ok(checked)
+}
+
 pub fn check_source_with<E>(
     sources: SourceSet,
     read: &mut NativeReader<'_, E>,
@@ -4961,7 +4977,15 @@ pub(crate) mod internals {
         read: &mut super::NativeReader<'_, E>,
     ) -> Result<(Module, super::NativeSources), super::CheckFailure<E>> {
         let id = ModuleId::fresh();
-        crate::check::check_closed(sources, id, ProgramId::fresh(), read)
+        crate::check::check_closed(sources, id, ProgramId::fresh(), read, false)
+    }
+
+    pub(crate) fn check_cpu_only<E>(
+        sources: SourceSet,
+        read: &mut super::NativeReader<'_, E>,
+    ) -> Result<(Module, super::NativeSources), super::CheckFailure<E>> {
+        let id = ModuleId::fresh();
+        crate::check::check_closed(sources, id, ProgramId::fresh(), read, true)
     }
 
     impl Module {

@@ -49,6 +49,7 @@ members = [
   "service/kernel-formation",
   "seismic-std",
   "seismic/lang",
+  "seismic/native-library",
   "seismic/ir",
   "seismic/native-target",
   "seismic/cpu-tiers",
@@ -90,6 +91,7 @@ default-members = [
   "service/server",
   "seismic-std",
   "seismic/lang",
+  "seismic/native-library",
   "seismic/ir",
   "seismic/native-target",
   "seismic/cpu-tiers",
@@ -145,6 +147,7 @@ serde = { version = "=1.0.229", features = ["derive"] }
 postcard = { version = "=1.1.3", default-features = false, features = ["use-std"] }
 seismic-std = { path = "seismic-std" }
 seismic-lang = { path = "seismic/lang" }
+seismic-native-library = { path = "seismic/native-library" }
 magnitude-ggml = { path = "ggml" }
 magnitude-kernels-bundle = { path = "engine/kernels-bundle" }
 magnitude-kernels-contracts = { path = "engine/kernels-contracts" }

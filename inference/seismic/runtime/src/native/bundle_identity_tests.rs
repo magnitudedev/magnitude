@@ -166,7 +166,7 @@ const VALUES: [u64; 15] = [
 #[ignore]
 fn decoded_kernel_bundle_forms_identical_native_sources() {
     let kernels = super::engine_kernels();
-    let checked = seismic_lang::source::load(&[kernels], seismic_std::sources())
+    let checked = seismic_native_library::load(&[kernels], seismic_std::sources())
         .expect("the engine kernel library checks")
         .module;
     // Held for the process, as a build embeds a bundle.
@@ -325,7 +325,7 @@ const RENDERED_ENTRIES: usize = 4;
 #[ignore]
 fn kernel_sources_render_their_named_constants_in_one_pass() {
     let kernels = super::engine_kernels();
-    let checked = seismic_lang::source::load(&[kernels], seismic_std::sources())
+    let checked = seismic_native_library::load(&[kernels], seismic_std::sources())
         .expect("the engine kernel library checks")
         .module;
     let dialects = [

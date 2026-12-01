@@ -39,14 +39,14 @@ pub mod repack;
 pub mod size;
 
 mod check;
-mod external_tables;
+pub mod external_tables;
 pub mod initialization;
 pub mod intrinsics;
 pub mod lattice;
 pub mod native_name;
 pub mod native_parameter;
 pub mod producers;
-mod producer_decl;
+pub mod producer_decl;
 pub mod native_source;
 pub mod precision;
 mod projection;

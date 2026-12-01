@@ -4,11 +4,12 @@
 //! producer enters the weight's codes ([`lanes`]).
 //!
 //! A format reaches a backend's fast path when, and only when, a producer of
-//! the form decodes its axis values. Each backend's `producers.decl`
-//! (`native-library/<backend>/`) is the one statement of that reach: form
+//! the form decodes its axis values. Each backend's producer declaration
+//! (`producers/<backend>.decl`) is the one statement of that reach: form
 //! admission asks [`covers`] and then states only the form's own arithmetic
-//! over `Profile`, and the build renders the backend's predicates from the
-//! same text (`build.rs`), which its decode functions are dispatched by
+//! over `Profile`, and `seismic-native-library/build.rs` renders the GPU
+//! backends' predicates from the same text, which their decode functions are
+//! dispatched by
 //! (C++ functions on Metal and CUDA; on Vulkan the preprocessor macro a
 //! bound slot is held to, whose `DECODED` form admits the same weights,
 //! requirements included). The CPU's library is Rust and reads admission
@@ -306,14 +307,21 @@ fn declarations(backend: BackendName, text: &str) -> Declarations {
         .collect()
 }
 
+/// Raw producer declaration texts, read by both admission (`seismic-lang`)
+/// and GPU predicate header generation (`seismic-native-library/build.rs`).
+pub const METAL_DECL: &str = include_str!("../producers/metal.decl");
+pub const CUDA_DECL: &str = include_str!("../producers/cuda.decl");
+pub const VULKAN_DECL: &str = include_str!("../producers/vulkan.decl");
+pub const CPU_DECL: &str = include_str!("../producers/cpu.decl");
+
 static METAL: LazyLock<Declarations> =
-    LazyLock::new(|| declarations(BackendName::Metal, include_str!("../native-library/metal/producers.decl")));
+    LazyLock::new(|| declarations(BackendName::Metal, METAL_DECL));
 static CUDA: LazyLock<Declarations> =
-    LazyLock::new(|| declarations(BackendName::Cuda, include_str!("../native-library/cuda/producers.decl")));
+    LazyLock::new(|| declarations(BackendName::Cuda, CUDA_DECL));
 static VULKAN: LazyLock<Declarations> =
-    LazyLock::new(|| declarations(BackendName::Vulkan, include_str!("../native-library/vulkan/producers.decl")));
+    LazyLock::new(|| declarations(BackendName::Vulkan, VULKAN_DECL));
 static CPU: LazyLock<Declarations> =
-    LazyLock::new(|| declarations(BackendName::Cpu, include_str!("../native-library/cpu/producers.decl")));
+    LazyLock::new(|| declarations(BackendName::Cpu, CPU_DECL));
 
 /// The declaration of `form`'s producers; `form` must be one the backend's
 /// table declares (every form whose reach its producers bound).

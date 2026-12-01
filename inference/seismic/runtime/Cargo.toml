@@ -11,6 +11,7 @@ seismic-io.workspace = true
 seismic-measure.workspace = true
 seismic-ir.workspace = true
 seismic-lang.workspace = true
+seismic-native-library.workspace = true
 seismic-compiler.workspace = true
 seismic-native-target.workspace = true
 seismic-metal.workspace = true

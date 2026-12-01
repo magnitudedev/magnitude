@@ -103,7 +103,7 @@ impl Module {
         } else {
             SourceSet::default()
         };
-        let checked = seismic_lang::source::load(paths, prelude)?.module;
+        let checked = seismic_native_library::load(paths, prelude)?.module;
         Ok(Self {
             checked: Arc::new(checked),
         })
@@ -129,7 +129,7 @@ impl Module {
             Some(base) => seismic_lang::source::source_roots(&[base.to_path_buf()])?,
             None => Vec::new(),
         };
-        let (checked, _) = seismic_lang::source::check_with_assets(sources, base, &roots)?;
+        let (checked, _) = seismic_native_library::check_with_assets(sources, base, &roots)?;
         Ok(Self {
             checked: Arc::new(checked),
         })

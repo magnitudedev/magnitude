@@ -10425,7 +10425,7 @@ mod tests {
     fn the_dense_output_search_reaches_the_packing_form_first() {
         // The engine's kernel sources as its build loads them.
         let kernels = crate::native::engine_kernels();
-        let module = seismic_lang::source::load(&[kernels], seismic_std::sources())
+        let module = seismic_native_library::load(&[kernels], seismic_std::sources())
             .unwrap_or_else(|_| panic!("the engine's kernel sources load"))
             .module;
         let entry = module

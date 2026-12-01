@@ -578,7 +578,15 @@ mod tests {
             Workspace::read(target).closure(package).into_iter().map(|locked| locked.name.clone()).collect()
         };
         let executor = names(&linux(), "magnitude-executor");
-        for built in ["magnitude-executor", "magnitude-kernels", "seismic", "seismic-std", "seismic-vulkan", "magnitude-ggml"] {
+        for built in [
+            "magnitude-executor",
+            "magnitude-kernels",
+            "seismic",
+            "seismic-std",
+            "seismic-vulkan",
+            "seismic-native-library",
+            "magnitude-ggml",
+        ] {
             assert!(executor.contains(built), "{built} builds the executor");
         }
         // Above it, or only its tests'.

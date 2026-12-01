@@ -961,6 +961,7 @@ pub(crate) fn check_closed<E>(
     module_id: ModuleId,
     program: ProgramId,
     read: &mut crate::checked::NativeReader<'_, E>,
+    skip_gpu_sources: bool,
 ) -> Result<
     (crate::checked::internals::Module, crate::checked::NativeSources),
     crate::checked::CheckFailure<E>,
@@ -1191,6 +1192,10 @@ pub(crate) fn check_closed<E>(
                 &sources.files()[*file].path,
             ) {
                 Ok(mut implementation) => {
+                    if skip_gpu_sources && backend != crate::registry::BackendName::Cpu {
+                        native_implementations.push(implementation);
+                        continue;
+                    }
                     let source = read(&entry.name, &implementation).map_err(CheckFailure::Read)?;
                     if let (Some(kind), Some(text), crate::registry::BackendName::Cuda) =
                         (native.projected_rows, source.as_deref(), backend)

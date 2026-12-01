@@ -244,6 +244,7 @@ pub struct Build {
     include_std: bool,
     out_dir: Option<PathBuf>,
     mode: EmitMode,
+    native_library: &'static [(&'static str, &'static str)],
 }
 
 impl Build {
@@ -255,7 +256,14 @@ impl Build {
             include_std: true,
             out_dir: None,
             mode: EmitMode::Monolith,
+            native_library: &[],
         }
+    }
+    /// Supply the embedded GPU native shader library (`seismic_native_library::NATIVE_LIBRARY`)
+    /// for modes that expand GPU native assets (`EmitMode::Bundle` and `EmitMode::Monolith`).
+    pub fn native_library(mut self, library: &'static [(&'static str, &'static str)]) -> Self {
+        self.native_library = library;
+        self
     }
     /// Select which slice of the generated module to emit.
     pub fn mode(mut self, mode: EmitMode) -> Self {
@@ -298,6 +306,9 @@ impl Build {
     }
     pub(crate) fn emit_mode(&self) -> &EmitMode {
         &self.mode
+    }
+    pub(crate) fn embedded_native_library(&self) -> &'static [(&'static str, &'static str)] {
+        self.native_library
     }
 }
 
@@ -460,13 +471,21 @@ mod internals {
         } else {
             SourceSet::default()
         };
-        let loaded = seismic_lang::source::load(build.sources(), prelude).map_err(|e| match e {
+        let mode = build.emit_mode();
+        let native_assets = match mode {
+            EmitMode::Monolith | EmitMode::Bundle | EmitMode::Contracts => {
+                seismic_lang::source::NativeAssets::All(build.embedded_native_library())
+            }
+            EmitMode::CpuNative | EmitMode::Facade { .. } => {
+                seismic_lang::source::NativeAssets::CpuOnly
+            }
+        };
+        let loaded = seismic_lang::source::load(build.sources(), prelude, native_assets).map_err(|e| match e {
             seismic_lang::source::LoadError::Io(e) => BuildError::Io(e),
             seismic_lang::source::LoadError::Source(e) => BuildError::Source(e),
             seismic_lang::source::LoadError::Invalid(e) => BuildError::Environment(e),
             seismic_lang::source::LoadError::NativeInclude(e) => BuildError::NativeInclude(e),
         })?;
-        let mode = build.emit_mode();
         let deps: Vec<PathBuf> = loaded.dependencies().map(std::path::Path::to_path_buf).collect();
         for path in rerun_watch_paths(mode, build.sources(), &deps)? {
             println!("cargo:rerun-if-changed={}", path.display());
@@ -646,14 +665,14 @@ mod internals {
                 };
                 any = true;
                 tuned |= definition.has_tuning_parameters();
-                let source = module
-                    .native_asset(entry.id, backend)
-                    .expect("shared loader captures native assets")
-                    .text;
                 // CPU assets are Rust, compiled into the embedding crate from
                 // their authored path, so compiler diagnostics and tools point
                 // at the authored file.
                 let Some(dialect) = backend.source_dialect() else {
+                    let source = module
+                        .native_asset(entry.id, backend)
+                        .expect("shared loader captures native assets")
+                        .text;
                     let files = captured
                         .iter()
                         .find(|asset| asset.entry == entry.id && asset.backend == backend)
@@ -668,6 +687,10 @@ mod internals {
                 if !validate_gpu {
                     continue;
                 }
+                let source = module
+                    .native_asset(entry.id, backend)
+                    .expect("shared loader captures native assets")
+                    .text;
                 let extension = match dialect {
                     SourceDialect::Metal => "metal",
                     SourceDialect::Cuda => "cu",
