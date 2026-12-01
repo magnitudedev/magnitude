@@ -392,7 +392,7 @@ jobs:
       - name: Install Linux consumer tools
         uses: ./.github/actions/linux-build-tools
         with:
-          packages: rpm libarchive-tools xvfb dbus-x11 xfwm4 x11-utils xauth desktop-file-utils libglib2.0-bin
+          packages: binutils rpm libarchive-tools xvfb dbus-x11 xfwm4 x11-utils xauth desktop-file-utils libglib2.0-bin
       - run: bun install --frozen-lockfile
       - uses: actions/download-artifact@v4
         with:
@@ -412,6 +412,37 @@ jobs:
           tar -xzf "release/${{ matrix.id }}/magnitude-acn-${{ matrix.id }}.tar.gz" -C "$RUNNER_TEMP/magnitude-release-cli"
           cmp "$RUNNER_TEMP/magnitude-release-cli/bin/magnitude-service" /usr/lib/magnitude-desktop/resources/magnitude-service
           xvfb-run -a dbus-run-session -- node desktop/src/fixtures/linux-installed-lifecycle.mjs
+
+      - name: Accept Linux x64 release candidate in parallel
+        id: linux-candidate-acceptance
+        if: matrix.id == 'linux-x64-gnu'
+        shell: bash
+        env:
+          MAGNITUDE_RELEASE_VERSION: ${{ needs.matrix.outputs.version }}
+          MAGNITUDE_SOURCE_COMMIT: ${{ inputs.source_commit }}
+          MAGNITUDE_CANDIDATE_DIAGNOSTICS: ${{ runner.temp }}/release-candidate-diagnostics
+        run: |
+          bun run packages/release/scripts/assemble.ts "release/${{ matrix.id }}" "$RUNNER_TEMP/linux-candidate" --host "${{ matrix.id }}"
+          mkdir -p "$MAGNITUDE_CANDIDATE_DIAGNOSTICS" || echo "::warning::Cannot create candidate diagnostics directory"
+          set +e
+          set +o pipefail
+          bun run scripts/accept-release-candidate.ts "$RUNNER_TEMP/linux-candidate" 2>&1 | tee "$MAGNITUDE_CANDIDATE_DIAGNOSTICS/acceptance.log"
+          status="${PIPESTATUS[0]}"
+          set -e
+          if [ "$status" -eq 0 ]; then
+            rm -rf "$RUNNER_TEMP/linux-candidate"
+          fi
+          exit "$status"
+      - name: Retain failed Linux candidate diagnostics
+        if: failure() && matrix.id == 'linux-x64-gnu' && steps.linux-candidate-acceptance.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-candidate-diagnostics
+          path: |
+            ${{ runner.temp }}/release-candidate-diagnostics/acceptance.log
+            ${{ runner.temp }}/release-candidate-diagnostics/mag-candidate-headless-*/*.json
+            ${{ runner.temp }}/release-candidate-diagnostics/mag-candidate-headless-*/*.txt
+          if-no-files-found: warn
 
       - name: Install the accepted RPM in Fedora and exercise desktop ownership
         timeout-minutes: 15
@@ -561,7 +592,7 @@ jobs:
       - name: Install candidate validation tools
         uses: ./.github/actions/linux-build-tools
         with:
-          packages: binutils rpm libarchive-tools xvfb dbus-x11 xfwm4 x11-utils xauth desktop-file-utils libglib2.0-bin
+          packages: binutils rpm libarchive-tools
       - run: bun install --frozen-lockfile
       - uses: actions/download-artifact@v4
         with:
@@ -579,7 +610,7 @@ jobs:
           mkdir -p "$MAGNITUDE_CANDIDATE_DIAGNOSTICS" || echo "::warning::Cannot create candidate diagnostics directory"
           set +e
           set +o pipefail
-          bun run scripts/accept-release-candidate.ts release-candidate 2>&1 | tee "$MAGNITUDE_CANDIDATE_DIAGNOSTICS/acceptance.log"
+          bun run scripts/accept-release-candidate.ts release-candidate --manifest-only 2>&1 | tee "$MAGNITUDE_CANDIDATE_DIAGNOSTICS/acceptance.log"
           exit "${PIPESTATUS[0]}"
       - name: Retain failed candidate diagnostics
         if: failure()
