@@ -31,7 +31,8 @@ use magnitude_family_contracts::{
     RowProducer, SublayerIndex, TapPoint, ValueNorm, WeightKind, WeightRole, WeightScope,
 };
 use magnitude_kernels::{
-    attention_rel_bias, block_attn_res_mix, causal_short_conv, feature_copy, head_l2_clip,
+    attention_rel_bias, block_attn_res_mix, block_attn_res_mix_norm, causal_short_conv,
+    feature_copy, head_l2_clip,
     inkling_head_prep, message_gate_mix, message_gate_mix_norm, post_norm_residual, project_rows,
     project_segments, readout_features_rows, rel_bias_project, rms_concat, rms_concat_project,
     stream_join, tap_rows,
@@ -2257,13 +2258,161 @@ fn enqueue_attn_mix_and_norm(
         .slice_leading(sched.attn_partial_in_slot, sched.attn_partial_in_slot + 1)
         .reshape(&[m, h]);
 
+    let bind_queries = |sc: &mut StaticCollector<'_, '_>,
+                        graph: &mut NativeGraph|
+     -> Result<Option<(NativePort, bool)>, String> {
+        match &attn_in.queries {
+            BlockAttentionQueries::Partial => Ok(None),
+            BlockAttentionQueries::Single(_) => {
+                let q_w = weights
+                    .get(&WeightRole {
+                        scope: attn_scope,
+                        kind: WeightKind::BlockAttentionQuery(BlockAttentionStream::Shared),
+                    })
+                    .ok_or("missing shared attn res query")?;
+                let q_2d = q_w.tensor.reshape(&[1, h]).map_err(|e| e.to_string())?;
+                Ok(Some((sc.bind_tensor(graph, &q_2d)?, false)))
+            }
+            BlockAttentionQueries::SplitQkv { .. } => {
+                let roles = [
+                    (
+                        WeightRole {
+                            scope: attn_scope,
+                            kind: WeightKind::BlockAttentionQuery(BlockAttentionStream::Query),
+                        },
+                        "missing Q attn res query",
+                    ),
+                    (
+                        WeightRole {
+                            scope: attn_scope,
+                            kind: WeightKind::BlockAttentionQuery(BlockAttentionStream::Key),
+                        },
+                        "missing K attn res query",
+                    ),
+                    (
+                        WeightRole {
+                            scope: attn_scope,
+                            kind: WeightKind::BlockAttentionQuery(BlockAttentionStream::Value),
+                        },
+                        "missing V attn res query",
+                    ),
+                ];
+                let mut parts = Vec::with_capacity(3);
+                for (role, err) in roles {
+                    parts.push((role, &weights.get(&role).ok_or(err)?.tensor));
+                }
+                Ok(Some((
+                    sc.bind_fused_weights(graph, &parts, Element::f32(), &[3, h])?,
+                    true,
+                )))
+            }
+        }
+    };
+
+    // Consumer fusion: when there is no cross-pass injection and `H <= 4096`
+    // (mixed values retained on-chip in registers across RMSNorm on all backends),
+    // fuse `block_attn_res_mix` + `InputNorm` directly into activation element `A`,
+    // eliminating the `[Q, M, H]` F32 round-trip and `readout_features_rows`.
+    if h <= 4096
+        && matches!(attn_in.cross_pass, CrossPassInput::None)
+        && !matches!(attn_in.queries, BlockAttentionQueries::Partial)
+    {
+        let fused_norm: Option<(NativePort, f32)> = match &attn_in.norm {
+            BlockAttentionNorm::Shared(norm) => {
+                let nw = weights
+                    .get(&WeightRole {
+                        scope: attn_scope,
+                        kind: WeightKind::InputNorm,
+                    })
+                    .ok_or("missing shared attn InputNorm")?;
+                if nw.tensor.element() == prepared.mix_norm_elem {
+                    let nw2 = nw.tensor.reshape(&[1, h]).map_err(|e| e.to_string())?;
+                    Some((sc.bind_tensor(graph, &nw2)?, norm.epsilon as f32))
+                } else {
+                    None
+                }
+            }
+            BlockAttentionNorm::SplitQkv { query, key, value }
+                if matches!(attn_in.queries, BlockAttentionQueries::SplitQkv { .. })
+                    && query.epsilon == key.epsilon
+                    && key.epsilon == value.epsilon =>
+            {
+                let roles = [
+                    (
+                        WeightRole {
+                            scope: attn_scope,
+                            kind: WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Query),
+                        },
+                        "missing split Q InputNorm",
+                    ),
+                    (
+                        WeightRole {
+                            scope: attn_scope,
+                            kind: WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Key),
+                        },
+                        "missing split K InputNorm",
+                    ),
+                    (
+                        WeightRole {
+                            scope: attn_scope,
+                            kind: WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Value),
+                        },
+                        "missing split V InputNorm",
+                    ),
+                ];
+                let mut parts = Vec::with_capacity(3);
+                for (role, err) in roles {
+                    parts.push((role, &weights.get(&role).ok_or(err)?.tensor));
+                }
+                let elem = parts[0].1.element();
+                if elem == prepared.mix_norm_elem
+                    && parts[1].1.element() == elem
+                    && parts[2].1.element() == elem
+                {
+                    let nw3_port = sc.bind_fused_weights(graph, &parts, elem, &[3, h])?;
+                    Some((nw3_port, query.epsilon as f32))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((nw_port, input_norm_eps)) = fused_norm {
+            let (q_port, split_streams) = bind_queries(sc, graph)?.expect("non-partial queries");
+            let normed = graph
+                .enqueue(
+                    &prepared.mix_norm,
+                    block_attn_res_mix_norm::WorkflowArgs {
+                        sources: (&attn_sources).into(),
+                        queries: q_port.tensor().into(),
+                        norm: nw_port.tensor().into(),
+                        mix_epsilon: norm_eps.into(),
+                        scale: scale_mix.into(),
+                        normalize_values: norm_values.into(),
+                        norm_epsilon: input_norm_eps.into(),
+                    },
+                )
+                .map_err(|e| format!("enqueue attn mix_norm: {e}"))?
+                .value;
+            return if split_streams {
+                let xq_norm = normed.slice_leading(0, 1).reshape(&[m, h]);
+                let xk_norm = normed.slice_leading(1, 2).reshape(&[m, h]);
+                let xv_norm = normed.slice_leading(2, 3).reshape(&[m, h]);
+                Ok((xq_norm, xk_norm, xv_norm, true, None))
+            } else {
+                let x_norm = normed.reshape(&[m, h]);
+                Ok((x_norm.clone(), x_norm.clone(), x_norm, false, None))
+            };
+        }
+    }
+
     let (mut x_q, mut x_k, mut x_v, split_streams): (
         WorkflowTensor,
         WorkflowTensor,
         WorkflowTensor,
         bool,
-    ) = match &attn_in.queries {
-        BlockAttentionQueries::Partial => {
+    ) = match bind_queries(sc, graph)? {
+        None => {
             let z = sc.bind_zeros(graph, Element::f32(), &[m, h])?;
             let empty_inj = sc.bind_empty(graph, Element::f32(), &[m, 0])?;
             let p = graph
@@ -2279,15 +2428,7 @@ fn enqueue_attn_mix_and_norm(
                 .value;
             (p.clone(), p.clone(), p, false)
         }
-        BlockAttentionQueries::Single(_) => {
-            let q_w = weights
-                .get(&WeightRole {
-                    scope: attn_scope,
-                    kind: WeightKind::BlockAttentionQuery(BlockAttentionStream::Shared),
-                })
-                .ok_or("missing shared attn res query")?;
-            let q_2d = q_w.tensor.reshape(&[1, h]).map_err(|e| e.to_string())?;
-            let q_port = sc.bind_tensor(graph, &q_2d)?;
+        Some((q_port, is_split)) => {
             let mixed = graph
                 .enqueue(
                     &prepared.mix,
@@ -2299,50 +2440,9 @@ fn enqueue_attn_mix_and_norm(
                         normalize_values: norm_values.into(),
                     },
                 )
-                .map_err(|e| format!("enqueue attn single mix: {e}"))?
+                .map_err(|e| format!("enqueue attn mix: {e}"))?
                 .value;
-            (mixed.clone(), mixed.clone(), mixed, false)
-        }
-        BlockAttentionQueries::SplitQkv { .. } => {
-            let qq_role = WeightRole {
-                scope: attn_scope,
-                kind: WeightKind::BlockAttentionQuery(BlockAttentionStream::Query),
-            };
-            let qk_role = WeightRole {
-                scope: attn_scope,
-                kind: WeightKind::BlockAttentionQuery(BlockAttentionStream::Key),
-            };
-            let qv_role = WeightRole {
-                scope: attn_scope,
-                kind: WeightKind::BlockAttentionQuery(BlockAttentionStream::Value),
-            };
-            let qq = weights.get(&qq_role).ok_or("missing Q attn res query")?;
-            let qk = weights.get(&qk_role).ok_or("missing K attn res query")?;
-            let qv = weights.get(&qv_role).ok_or("missing V attn res query")?;
-            let q3_port = sc.bind_fused_weights(
-                graph,
-                &[
-                    (qq_role, &qq.tensor),
-                    (qk_role, &qk.tensor),
-                    (qv_role, &qv.tensor),
-                ],
-                Element::f32(),
-                &[3, h],
-            )?;
-            let mixed3 = graph
-                .enqueue(
-                    &prepared.mix,
-                    block_attn_res_mix::WorkflowArgs {
-                        sources: (&attn_sources).into(),
-                        queries: q3_port.tensor().into(),
-                        epsilon: norm_eps.into(),
-                        scale: scale_mix.into(),
-                        normalize_values: norm_values.into(),
-                    },
-                )
-                .map_err(|e| format!("enqueue attn splitQKV mix: {e}"))?
-                .value;
-            (mixed3.clone(), mixed3.clone(), mixed3, true)
+            (mixed.clone(), mixed.clone(), mixed, is_split)
         }
     };
 

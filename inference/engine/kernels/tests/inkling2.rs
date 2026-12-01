@@ -12,10 +12,10 @@ mod declared;
 mod versions_common;
 
 use magnitude_kernels::{
-    attention_decode, attention_rel_bias, block_attn_res_mix, causal_short_conv, dense_expand,
-    head_l2_clip, inkling_head_prep, message_gate_mix, message_gate_mix_norm, project_rows,
-    project_segments, rms_concat, rms_concat_project, rnn_markov_gate, situ_limit_word,
-    vision_norm,
+    attention_decode, attention_rel_bias, block_attn_res_mix, block_attn_res_mix_norm,
+    causal_short_conv, dense_expand, head_l2_clip, inkling_head_prep, message_gate_mix,
+    message_gate_mix_norm, project_rows, project_segments, rms_concat, rms_concat_project,
+    rnn_markov_gate, situ_limit_word, vision_norm,
 };
 use seismic::{BackendName, Charges, Device, Element, NativeSpecialization, Tensor};
 use versions_common::{slab_arenas, Arena};
@@ -4882,6 +4882,252 @@ fn rms_concat_project_parity() {
                     v == 0.0,
                     "alternating A/B 1e38 cancellation mismatch on {:?} at {idx}: got={v}, expected=0.0",
                     device.backend()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn block_attn_res_mix_multi_query_and_norm_parity() {
+    for device in devices() {
+        let charges = Charges::tally(&device);
+        let mix_k = declared::prepared(
+            &device,
+            &block_attn_res_mix::native_entry(),
+            &NativeSpecialization::new(),
+        )
+        .unwrap();
+        let mix_norm_k = declared::prepared(
+            &device,
+            &block_attn_res_mix_norm::native_entry_with(block_attn_res_mix_norm::Elements {
+                NW: Element::f32(),
+                A: Element::bf16(),
+            }),
+            &NativeSpecialization::new(),
+        )
+        .unwrap();
+
+        // 1. Multi-query single-CTA SMEM-cached `block_attn_res_mix` (Q = 16 > 4).
+        {
+            let (s, m, h, q) = (8usize, 4usize, 256usize, 16usize);
+            let eps = 1e-6f32;
+            let scale = 1.0f32;
+            let sources = pattern(s * m * h, 101, 1.3);
+            let queries = pattern(q * h, 103, 0.9);
+            let mut expected = vec![0.0f32; q * m * h];
+            for qi in 0..q {
+                for row in 0..m {
+                    let mut inv = vec![0.0f64; s];
+                    let mut logits = vec![0.0f64; s];
+                    let mut max_l = f64::NEG_INFINITY;
+                    for si in 0..s {
+                        let mut sq = 0.0f64;
+                        let mut dot = 0.0f64;
+                        for hi in 0..h {
+                            let v = f64::from(sources[(si * m + row) * h + hi]);
+                            let qv = f64::from(queries[qi * h + hi]);
+                            sq += v * v;
+                            dot += qv * v;
+                        }
+                        inv[si] = 1.0 / (sq / h as f64 + f64::from(eps)).sqrt();
+                        logits[si] = dot * inv[si] * f64::from(scale);
+                        max_l = max_l.max(logits[si]);
+                    }
+                    let mut total = 0.0f64;
+                    let mut w = vec![0.0f64; s];
+                    for si in 0..s {
+                        w[si] = (logits[si] - max_l).exp();
+                        total += w[si];
+                    }
+                    for hi in 0..h {
+                        let mut acc = 0.0f64;
+                        for si in 0..s {
+                            acc += (w[si] / total) * f64::from(sources[(si * m + row) * h + hi]);
+                        }
+                        expected[(qi * m + row) * h + hi] = acc as f32;
+                    }
+                }
+            }
+            let src_t = f32_tensor(&device, &[s as u64, m as u64, h as u64], &sources);
+            let q_t = f32_tensor(&device, &[q as u64, h as u64], &queries);
+            let out_t = mix_k
+                .call(
+                    &charges,
+                    block_attn_res_mix::Args {
+                        sources: &src_t,
+                        queries: &q_t,
+                        epsilon: eps,
+                        scale,
+                        normalize_values: 0,
+                    },
+                )
+                .unwrap()
+                .value;
+            let got = read_f32(&out_t);
+            assert_close(
+                &format!("block_attn_res_mix_q16({:?})", device.backend()),
+                &got,
+                &expected,
+                1e-4,
+                1e-4,
+            );
+        }
+
+        let mix_norm_bf16_bf16 = declared::prepared(
+            &device,
+            &block_attn_res_mix_norm::native_entry_with(block_attn_res_mix_norm::Elements {
+                NW: Element::bf16(),
+                A: Element::bf16(),
+            }),
+            &NativeSpecialization::new(),
+        )
+        .unwrap();
+        let mix_norm_f32_f16 = declared::prepared(
+            &device,
+            &block_attn_res_mix_norm::native_entry_with(block_attn_res_mix_norm::Elements {
+                NW: Element::f32(),
+                A: Element::f16(),
+            }),
+            &NativeSpecialization::new(),
+        )
+        .unwrap();
+
+        // 2. Fused `block_attn_res_mix_norm`: fast aligned shapes (H=256, H=2304),
+        // non-fast unaligned shape (H=65), and multiple (NW, A) element pairs.
+        for &(s, m, h, q, ng, norm_v) in &[
+            (6usize, 4usize, 256usize, 1usize, 1usize, 0i32),
+            (8, 4, 256, 3, 1, 0),
+            (10, 4, 256, 3, 3, 1),
+            (10, 3, 2304, 3, 3, 0),
+            (6, 3, 65, 1, 1, 0),
+            (8, 3, 65, 3, 3, 1),
+        ] {
+            let mix_eps = 1e-6f32;
+            let norm_eps = 1e-5f32;
+            let scale = 0.5f32;
+            let sources = pattern(s * m * h, 107 + q as u32, 1.4);
+            let queries = pattern(q * h, 109 + ng as u32, 0.8);
+            let norm = pattern(ng * h, 113 + s as u32, 1.2);
+
+            let mut expected = vec![0.0f32; q * m * h];
+            for qi in 0..q {
+                let nr = if ng == 1 { 0 } else { qi };
+                for row in 0..m {
+                    let mut inv = vec![0.0f64; s];
+                    let mut logits = vec![0.0f64; s];
+                    let mut max_l = f64::NEG_INFINITY;
+                    for si in 0..s {
+                        let mut sq = 0.0f64;
+                        let mut dot = 0.0f64;
+                        for hi in 0..h {
+                            let v = f64::from(sources[(si * m + row) * h + hi]);
+                            let qv = f64::from(queries[qi * h + hi]);
+                            sq += v * v;
+                            dot += qv * v;
+                        }
+                        inv[si] = 1.0 / (sq / h as f64 + f64::from(mix_eps)).sqrt();
+                        logits[si] = dot * inv[si] * f64::from(scale);
+                        max_l = max_l.max(logits[si]);
+                    }
+                    let mut total = 0.0f64;
+                    let mut w = vec![0.0f64; s];
+                    for si in 0..s {
+                        w[si] = (logits[si] - max_l).exp();
+                        total += w[si];
+                    }
+                    let mut mixed = vec![0.0f64; h];
+                    let mut sq_out = 0.0f64;
+                    for hi in 0..h {
+                        let mut acc = 0.0f64;
+                        for si in 0..s {
+                            let c = if norm_v != 0 { (w[si] / total) * inv[si] } else { w[si] / total };
+                            acc += c * f64::from(sources[(si * m + row) * h + hi]);
+                        }
+                        mixed[hi] = acc;
+                        sq_out += acc * acc;
+                    }
+                    let inv_out = 1.0 / (sq_out / h as f64 + f64::from(norm_eps)).sqrt();
+                    for hi in 0..h {
+                        let val = (mixed[hi] * inv_out) * f64::from(norm[nr * h + hi]);
+                        expected[(qi * m + row) * h + hi] = val as f32;
+                    }
+                }
+            }
+
+            let src_t = f32_tensor(&device, &[s as u64, m as u64, h as u64], &sources);
+            let q_t = f32_tensor(&device, &[q as u64, h as u64], &queries);
+            let n_t = f32_tensor(&device, &[ng as u64, h as u64], &norm);
+            let out_t = mix_norm_k
+                .call(
+                    &charges,
+                    block_attn_res_mix_norm::Args {
+                        sources: &src_t,
+                        queries: &q_t,
+                        norm: &n_t,
+                        mix_epsilon: mix_eps,
+                        scale,
+                        normalize_values: norm_v,
+                        norm_epsilon: norm_eps,
+                    },
+                )
+                .unwrap()
+                .value;
+            let got = read_bf16(&out_t);
+            assert_close(
+                &format!("block_attn_res_mix_norm_f32_bf16({:?}, H={h}, Q={q}, NG={ng}, nv={norm_v})", device.backend()),
+                &got,
+                &expected,
+                2e-2,
+                2e-2,
+            );
+
+            if h == 65 && q == 3 {
+                let n_bf16 = bf16_tensor(&device, &[ng as u64, h as u64], &norm);
+                let out_bb = mix_norm_bf16_bf16
+                    .call(
+                        &charges,
+                        block_attn_res_mix_norm::Args {
+                            sources: &src_t,
+                            queries: &q_t,
+                            norm: &n_bf16,
+                            mix_epsilon: mix_eps,
+                            scale,
+                            normalize_values: norm_v,
+                            norm_epsilon: norm_eps,
+                        },
+                    )
+                    .unwrap()
+                    .value;
+                assert_close(
+                    &format!("block_attn_res_mix_norm_bf16_bf16({:?}, H={h}, Q={q})", device.backend()),
+                    &read_bf16(&out_bb),
+                    &expected,
+                    3e-2,
+                    3e-2,
+                );
+
+                let out_f16 = mix_norm_f32_f16
+                    .call(
+                        &charges,
+                        block_attn_res_mix_norm::Args {
+                            sources: &src_t,
+                            queries: &q_t,
+                            norm: &n_t,
+                            mix_epsilon: mix_eps,
+                            scale,
+                            normalize_values: norm_v,
+                            norm_epsilon: norm_eps,
+                        },
+                    )
+                    .unwrap()
+                    .value;
+                assert_close(
+                    &format!("block_attn_res_mix_norm_f32_f16({:?}, H={h}, Q={q})", device.backend()),
+                    &read_f16(&out_f16),
+                    &expected,
+                    2e-2,
+                    2e-2,
                 );
             }
         }

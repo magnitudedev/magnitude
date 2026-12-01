@@ -40,11 +40,11 @@ use magnitude_family_contracts::{
     SublayerIndex, TapPoint, WeightKind, WeightRole, WeightScope,
 };
 use magnitude_kernels::{
-    attention_rel_bias, block_attn_res_mix, causal_short_conv, embedding_rows, feature_copy,
-    head_l2_clip, inkling_head_prep, message_gate_mix, message_gate_mix_norm, post_norm_residual,
-    project_rows, project_segments, readout_features_rows, rel_bias_project, rms_concat,
-    rms_concat_project,
-    stream_join, tap_rows, vision_norm,
+    attention_rel_bias, block_attn_res_mix, block_attn_res_mix_norm, causal_short_conv,
+    embedding_rows, feature_copy, head_l2_clip, inkling_head_prep, message_gate_mix,
+    message_gate_mix_norm, post_norm_residual, project_rows, project_segments,
+    readout_features_rows, rel_bias_project, rms_concat, rms_concat_project, stream_join,
+    tap_rows, vision_norm,
 };
 #[cfg(test)]
 use seismic::NativeGraphFamilySlot;
@@ -214,6 +214,8 @@ pub(crate) struct PreparedBlockAttnRes {
     pub(super) schedule: super::block_attn_res_graph::BarSchedule,
     pub(crate) tap_points: Vec<TapPoint>,
     pub(super) mix: NativeKernel<block_attn_res_mix::Entry>,
+    pub(super) mix_norm: NativeKernel<block_attn_res_mix_norm::Entry>,
+    pub(super) mix_norm_elem: Element,
     pub(super) rms_concat: NativeKernel<rms_concat::Entry>,
     pub(super) rms_concat_project: Option<NativeKernel<rms_concat_project::Entry>>,
     pub(super) message_gate_mix: HashMap<Element, NativeKernel<message_gate_mix::Entry>>,
@@ -1205,6 +1207,14 @@ impl PreparedBlockAttnRes {
         })?;
 
         let mix = prepare_kernel(device, block_attn_res_mix::native_entry(), &[])?;
+        let mix_norm = prepare_kernel(
+            device,
+            block_attn_res_mix_norm::native_entry_with(block_attn_res_mix_norm::Elements {
+                NW: out_norm_elem,
+                A: activation,
+            }),
+            &[],
+        )?;
         let rms_concat = prepare_kernel(
             device,
             rms_concat::native_entry_with(rms_concat::Elements { A: activation }),
@@ -1697,6 +1707,8 @@ impl PreparedBlockAttnRes {
             schedule,
             tap_points,
             mix,
+            mix_norm,
+            mix_norm_elem: out_norm_elem,
             rms_concat,
             rms_concat_project,
             message_gate_mix: message_gate_mix_map,

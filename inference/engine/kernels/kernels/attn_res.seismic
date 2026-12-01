@@ -79,6 +79,86 @@ native block_attn_res_mix for cpu from "cpu/block_attn_res_mix.rs":
         threads_per_threadgroup (1, 1, 1)
         shared_bytes (S * 8)
 
+# Fused depth-wise softmax attention over S F32 residual sources `[S, M, H]`
+# followed by per-stream RMSNorm into `[Q, M, H] A` (`NG == 1` shares one norm
+# weight across all `Q` streams; `NG == Q` uses per-stream weights):
+#   mixed[q, m, h] = sum_s coeff[q, s] * sources[s, m, h]
+#   inv_out[q, m]  = rsqrt(mean_h(mixed[q, m, h]^2) + norm_epsilon)
+#   out[q, m, h]   = A((mixed[q, m, h] * inv_out[q, m]) * norm[q % NG, h])
+# Eliminates writing and re-reading the F32 `[Q, M, H]` intermediate between
+# `block_attn_res_mix` and `readout_features_rows`.
+fn block_attn_res_mix_norm[S, M, H, Q, NG](sources: &tensor[S, M, H] f32,
+    queries: &tensor[Q, H] f32, norm: &tensor[NG, H] NW, mix_epsilon: f32,
+    scale: f32, normalize_values: i32, norm_epsilon: f32) -> tensor[Q, M, H] A
+    where S >= 1 and S <= 64 and Q >= 1 and (NG == 1 or NG == Q) and H >= 1 and H <= 4096:
+    let mut result = tensor[Q, M, H] A
+    parallel for q in 0..Q:
+        parallel for row in 0..M:
+            let mut inv = tensor[S] f32
+            let mut logits = tensor[S] f32
+            let mut maximum = -inf
+            for s in 0..S:
+                let mut sq = f32(0.0)
+                let mut dot = f32(0.0)
+                for h in 0..H:
+                    let v = sources[s, row, h]
+                    sq = fma(v, v, sq)
+                    dot = fma(queries[q, h], v, dot)
+                let r = rsqrt(sq / f32(H) + mix_epsilon)
+                inv[s] = r
+                let l = dot * r * scale
+                logits[s] = l
+                maximum = max(maximum, l)
+            let mut total = f32(0.0)
+            let mut weights = tensor[S] f32
+            for s in 0..S:
+                let e = exp(logits[s] - maximum)
+                weights[s] = e
+                total = total + e
+            let mut coeff = tensor[S] f32
+            for s in 0..S:
+                let w = weights[s] / total
+                if normalize_values != 0:
+                    coeff[s] = w * inv[s]
+                else:
+                    coeff[s] = w
+            let mut mixed = tensor[H] f32
+            let mut sq_out = f32(0.0)
+            for h in 0..H:
+                let mut acc = f32(0.0)
+                for s in 0..S:
+                    acc = fma(coeff[s], sources[s, row, h], acc)
+                mixed[h] = acc
+                sq_out = fma(acc, acc, sq_out)
+            let inv_out = rsqrt(sq_out / f32(H) + norm_epsilon)
+            for h in 0..H:
+                result[q, row, h] = (mixed[h] * inv_out) * f32(norm[q % NG, h])
+    return result
+
+native block_attn_res_mix_norm for metal from "metal/block_attn_res_mix_norm.metal":
+    launch block_attn_res_mix_norm:
+        threadgroups (M, Q, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (S * 17 * 4)
+
+native block_attn_res_mix_norm for cuda from "cuda/block_attn_res_mix_norm.cu":
+    launch block_attn_res_mix_norm:
+        threadgroups (M, ceil_div(Q, 4), 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (min(S * (8 + min(Q, 4) * 9) * 4 + min(Q, 4) * 8 * 4 + 16 + S * H * 4, device.shared_bytes_per_group))
+
+native block_attn_res_mix_norm for vulkan from "vulkan/block_attn_res_mix_norm.comp":
+    launch block_attn_res_mix_norm:
+        threadgroups (M, Q, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes ((64 * 2 + 32) * 4)
+
+native block_attn_res_mix_norm for cpu from "cpu/block_attn_res_mix_norm.rs":
+    launch block_attn_res_mix_norm:
+        threadgroups (M * Q, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes ((S * 2 + H * 2) * 4)
+
 # Unweighted RMSNorm and concatenation of two F32 streams `[QA, M, H]` and
 # `[Q, M, H]` into `[M, Q * 2 * H] A` (`QA == 1` broadcasts `a[0]` across all
 # `Q` streams): `out[m, q * 2*H + 0..H] = RMS(a[qa, m], eps)` and
