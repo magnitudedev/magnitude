@@ -2618,8 +2618,8 @@ dependencies = [
 name = "magnitude-kernels-cpu"
 version = "0.1.0"
 dependencies = [
- "seismic",
  "seismic-build",
+ "seismic-native-cpu",
 ]
 
 [[package]]

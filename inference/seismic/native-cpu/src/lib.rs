@@ -28,6 +28,7 @@
     )
 )]
 
+pub mod abi;
 pub(crate) mod components;
 pub mod element;
 pub mod isa;
@@ -42,6 +43,7 @@ pub(crate) mod weights;
 pub use element::{Bf16, Dense, Element, F16, F32, I32, Slot, Store, Stored, U32, U64};
 pub use isa::{Isa, Tier};
 pub use repack::{External, Packed};
+pub use seismic_lang::registry::OperandRecipe;
 pub use tensor::{Scalars, Scratch, Tensor};
 #[cfg(target_arch = "x86_64")]
 pub use weights::{quantized_dot, quantized_dot_wide};

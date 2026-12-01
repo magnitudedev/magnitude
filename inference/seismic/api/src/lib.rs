@@ -336,7 +336,7 @@ pub enum NativeTensorResultsCheck {
 /// The CPU native ABI that generated bindings wrap. Kernel authors use the
 /// generated `Context` of their entry instead.
 pub mod native_cpu {
-    pub use seismic_runtime::native::{
+    pub use seismic_native_cpu::abi::{
         CpuInvocation, CpuKernelFn, CpuLaunchVariants, CpuNativeKernels, CpuVariant,
     };
 }
