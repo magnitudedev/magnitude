@@ -33,7 +33,7 @@ RUN --mount=type=bind,target=/context <<'EOF'
 set -eu
 test "$(dpkg --print-architecture)" = "${TARGETARCH}"
 if [ "${TARGETARCH}" = "amd64" ] && [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
-  sed -i 's|http://archive.ubuntu.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources
+  sed -i -E 's|http://(azure\.)?archive\.ubuntu\.com/ubuntu|http://mirrors.edge.kernel.org/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources
 fi
 apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=15 update
 DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=15 install --yes --no-install-recommends \

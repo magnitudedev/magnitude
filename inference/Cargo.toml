@@ -234,6 +234,15 @@ opt-level = 3
 [profile.release]
 debug = 1
 
+# CPU SIMD kernel crates contain tens of thousands of lines of generated intrinsics whose
+# debuginfo bloats .rlib files and triggers severe LLVM CodeView overhead on Windows.
+# Keep symbol names (.symtab) and stack unwinding (.eh_frame) without per-line debug tables.
+[profile.release.package.magnitude-kernels-cpu]
+debug = 0
+
+[profile.release.package.seismic-native-cpu]
+debug = 0
+
 # Optimize build scripts, proc-macros, and build-dependencies (seismic-build, postcard, sha2, etc.)
 # in release builds too; Cargo otherwise builds them at opt-level 0.
 [profile.release.build-override]
