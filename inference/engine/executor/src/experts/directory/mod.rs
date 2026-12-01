@@ -1520,11 +1520,11 @@ impl Directory {
     /// `step`'s lead term by `p`, never mixing) tested against the victim
     /// at the host records' move τ ([`outranking`]).
     ///
-    /// When `stall_credit > 0.0` (non-drive-bound free drive slack hides the
-    /// read), credits the avoided exposed synchronous stall against the
-    /// victim's long-horizon turnover margin while preserving `token_reads`
-    /// eviction protection so a prefetch never evicts another expert needed
-    /// in the same upcoming burst.
+    /// When `path_cost_uses > 0.0` (unhidden wire cost plus expected
+    /// replacement miss cost `1 - p`), evicting a non-banked resident requires
+    /// `candidate.expected().uses() > victim.expected().uses() + path_cost_uses / footprint`,
+    /// preventing low-probability speculative guesses from churning warm
+    /// residents on a full tier.
     #[allow(clippy::too_many_arguments)]
     pub fn claim_ahead(
         &mut self,
@@ -1534,7 +1534,7 @@ impl Directory {
         taking: Taking,
         step: Step,
         p: f64,
-        stall_credit: f64,
+        path_cost_uses: f64,
     ) -> Claim {
         let (group, tier) = (self.bank.group(layer), self.host_tier());
         if !self.host[group].covers() && self.in_bank(layer, expert) {
@@ -1544,11 +1544,15 @@ impl Directory {
         let candidate = reuse.rank_of(layer, expert, reuse.expected_with(layer, expert, tier, step, p));
         let ranker = reuse.ranker(group, tier, Reader::Move);
         let at = self.host[group].progress().map(|p| (p.sequence, p.layer));
-        let credit = if stall_credit.is_finite() && stall_credit > 0.0 { stall_credit } else { 0.0 };
-        if credit > 0.0 {
-            let effective_uses = candidate.expected().uses() + credit / ranker.footprint(layer) as f64;
+        let path_cost = if path_cost_uses.is_finite() && path_cost_uses > 0.0 {
+            path_cost_uses / ranker.footprint(layer) as f64
+        } else {
+            0.0
+        };
+        if path_cost > 0.0 {
+            let cand_uses = candidate.expected().uses();
             let admit = (store_rank(ranker, &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at), move |kept: Kept, victim: Rank| {
-                kept == Kept::Banked || victim < candidate || effective_uses > victim.expected().uses()
+                kept == Kept::Banked || cand_uses > victim.expected().uses() + path_cost
             });
             self.host[group].claim((layer, expert), keep, taking, admit)
         } else {
@@ -1558,16 +1562,10 @@ impl Directory {
 
     /// Claim a carryover prefetch landing of `layer`'s `expert` in its group's
     /// host tier, leaving `keep` reserve records, admitted iff `net_benefit_uses > 0`
-    /// and (when the tier is full and evicting a non-banked resident):
-    /// - Online-calibrated expected turnover uses (`cand_uses * cal_factor`)
-    ///   strictly exceed the victim's expected turnover uses plus unhidden
-    ///   path cost (`victim_uses + path_cost_uses`) when `strict_rank` is true
-    ///   (`drive_binds() || has_exposed_stall()`), preventing overconfident
-    ///   absent-expert predictions from churning warm residents.
-    /// - When `!strict_rank` (non-drive-bound free slack hides the read),
-    ///   credit the avoided exposed synchronous stall against the victim's
-    ///   turnover margin in footprint-normalized units
-    ///   (`cand_uses * cal_factor + net_benefit_uses / footprint > victim_uses + path_cost_uses`).
+    /// and (when the tier is full and evicting a non-banked resident)
+    /// online-calibrated expected turnover uses (`cand_uses * cal_factor`)
+    /// strictly exceed the victim's expected turnover uses plus unhidden path
+    /// and expected replacement miss cost (`victim_uses + path_cost_uses / footprint`).
     #[allow(clippy::too_many_arguments)]
     pub fn claim_carryover(
         &mut self,
@@ -1578,7 +1576,6 @@ impl Directory {
         net_benefit_uses: f64,
         cal_factor: f64,
         path_cost_uses: f64,
-        strict_rank: bool,
     ) -> Claim {
         if !(net_benefit_uses.is_finite() && net_benefit_uses > 0.0) {
             return Claim::Short;
@@ -1598,17 +1595,12 @@ impl Directory {
             0.0
         };
         let cand_uses = candidate.expected().uses() * cal;
-        let effective_uses = if strict_rank {
-            cand_uses
-        } else {
-            cand_uses + net_benefit_uses / ranker.footprint(layer) as f64
-        };
         let admit = (store_rank(ranker, &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at), move |kept: Kept, victim: Rank| {
             if kept == Kept::Banked {
                 return true;
             }
             let victim_uses = victim.expected().uses();
-            effective_uses > victim_uses + path_cost
+            cand_uses > victim_uses + path_cost
         });
         self.host[group].claim((layer, expert), keep, taking, admit)
     }

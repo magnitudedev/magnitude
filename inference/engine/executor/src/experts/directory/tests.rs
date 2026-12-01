@@ -1834,18 +1834,18 @@ fn claim_carryover_prices_eviction_on_full_two_tier_bank() {
     }
 
     // 1. Non-positive net_benefit is ALWAYS rejected (even if reserve slots exist).
-    assert!(matches!(directory.claim_carryover(0, 2, 1, Taking::Ahead, 0.0, 1.0, 0.0, true), Claim::Short));
-    assert!(matches!(directory.claim_carryover(0, 2, 1, Taking::Ahead, -0.25, 1.0, 0.0, true), Claim::Short));
+    assert!(matches!(directory.claim_carryover(0, 2, 1, Taking::Ahead, 0.0, 1.0, 0.0), Claim::Short));
+    assert!(matches!(directory.claim_carryover(0, 2, 1, Taking::Ahead, -0.25, 1.0, 0.0), Claim::Short));
 
-    // 2. On a full bank (`keep = 2`, zero free slots), `strict_rank = true`
-    // rejects tied candidates (`cand_uses == victim_uses`) to prevent tie-churn.
+    // 2. On a full bank (`keep = 2`, zero free slots), tied candidates
+    // (`cand_uses == victim_uses`) are rejected to prevent tie-churn.
     assert!(
-        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, 0.5, 1.0, 0.0, true), Claim::Short),
-        "strict_rank carryover must reject tied eviction on full 2-tier bank"
+        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, 0.5, 1.0, 0.0), Claim::Short),
+        "carryover must reject tied eviction on full 2-tier bank"
     );
 
     // 3. When a free slot is available (`keep = 1`), positive net_benefit admits without evicting.
-    let claim = directory.claim_carryover(0, 2, 1, Taking::Ahead, 0.5, 1.0, 0.0, true);
+    let claim = directory.claim_carryover(0, 2, 1, Taking::Ahead, 0.5, 1.0, 0.0);
     assert!(matches!(claim, Claim::Taken(_)), "profitable carryover must admit into free slot");
 }
 
@@ -2219,7 +2219,7 @@ fn claim_ahead_and_carryover_skip_non_lent_vram_experts_on_non_covering_tier() {
     assert!(directory.held(0, 0).is_some() && !directory.in_tier(0, 0));
 
     assert!(matches!(directory.claim_ahead(0, 0, 0, Taking::Ahead, 4, 1.0, 0.0), Claim::Short));
-    assert!(matches!(directory.claim_carryover(0, 0, 0, Taking::Ahead, 1.0, 1.0, 0.0, false), Claim::Short));
+    assert!(matches!(directory.claim_carryover(0, 0, 0, Taking::Ahead, 1.0, 1.0, 0.0), Claim::Short));
     // Cold expert 1 (not in VRAM) is still admitted normally.
     assert!(matches!(directory.claim_ahead(0, 1, 0, Taking::Ahead, 4, 1.0, 0.0), Claim::Taken(_)));
 }
@@ -3973,7 +3973,7 @@ fn claim_ahead_and_carryover_compare_footprint_normalized_units() {
     };
     directory2.landed(0, HostRecord(g3.record()), 0, Some(20));
     assert!(
-        matches!(directory2.claim_carryover(1, 6, 1, Taking::Ahead, 0.01, 1.0, 0.0, false), Claim::Short),
+        matches!(directory2.claim_carryover(1, 6, 1, Taking::Ahead, 0.01, 1.0, 0.0), Claim::Short),
         "cold 2 MB carryover with tiny net_benefit must not displace hot 1 MB resident"
     );
 }
@@ -4013,21 +4013,12 @@ fn claim_carryover_never_evicts_hotter_resident_for_colder_candidate() {
 
     // Cold candidate 2 has lower expected uses than hotter residents 0 & 1:
     // with `keep = 2` (matching the 2 reserve slots so zero free slots remain),
-    // strict_rank rejects it, and small net_benefit (0.15) that does not
-    // overcome the victim's expected-uses margin also rejects it.
+    // carryover must never evict a strictly hotter resident regardless of
+    // how large `net_benefit` is (no `!strict_rank` inflation).
     assert!(
-        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, 0.15, 1.0, 0.0, true), Claim::Short),
-        "strict_rank carryover must never evict a strictly hotter resident"
+        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, 0.15, 1.0, 0.0), Claim::Short),
+        "carryover must never evict a strictly hotter resident"
     );
-    assert!(
-        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, 0.15, 1.0, 0.0, false), Claim::Short),
-        "small net_benefit must not evict a much hotter resident"
-    );
-
-    // When `!strict_rank` (free drive slack hides the read) and the avoided
-    // exposed stall (`net_benefit`) exceeds the victim's turnover margin,
-    // `claim_carryover` admits on a full UMA bank (while `strict_rank = true`
-    // still rejects it to protect drive-bound hosts).
     let tier = directory.host_tier();
     let victim_uses = directory
         .reuse_now()
@@ -4035,17 +4026,40 @@ fn claim_carryover_never_evicts_hotter_resident_for_colder_candidate() {
         .uses();
     let stall_benefit = victim_uses + 0.5;
     assert!(
-        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, stall_benefit, 1.0, 0.0, true), Claim::Short),
-        "drive-bound strict_rank must still reject colder carryover"
+        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, stall_benefit, 1.0, 0.0), Claim::Short),
+        "large net_benefit must not inflate a colder speculative candidate past a hotter resident"
+    );
+
+    // Even when candidate 3 becomes slightly hotter than resident 0, charging
+    // expected replacement cost `path_cost = 1.0 - p_eff` must block marginal
+    // eviction while allowing it once candidate 3 clears `victim_uses + path_cost`.
+    for _ in 0..9 {
+        let s = steps.begin_group(1, None);
+        log(&directory, s, 0, &[3]);
+    }
+    assert!(directory.settle_changes());
+    let cand3_uses = directory
+        .reuse_now()
+        .expected(0, 3, tier, crate::experts::horizon::Reader::Move, None)
+        .uses();
+    let res0_uses = directory
+        .reuse_now()
+        .expected(0, 0, tier, crate::experts::horizon::Reader::Move, None)
+        .uses();
+    assert!(cand3_uses > res0_uses, "candidate 3 should be strictly hotter than resident 0");
+    let blocking_path_cost = (cand3_uses - res0_uses) + 0.05;
+    assert!(
+        matches!(directory.claim_carryover(0, 3, 2, Taking::Ahead, 0.5, 1.0, blocking_path_cost), Claim::Short),
+        "replacement path_cost must block marginal carryover eviction"
     );
     assert!(
-        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, stall_benefit, 1.0, 0.0, false), Claim::Taken(_)),
-        "non-drive-bound free-slack carryover must credit avoided exposed stall on full UMA bank"
+        matches!(directory.claim_carryover(0, 3, 2, Taking::Ahead, 0.5, 1.0, 0.0), Claim::Taken(_)),
+        "strictly hotter candidate clearing path_cost must be admitted"
     );
 }
 
 #[test]
-fn claim_ahead_stall_credit_admits_on_full_bank_while_preserving_token_protection() {
+fn claim_ahead_charges_replacement_path_cost_and_preserves_token_protection() {
     use crate::experts::host_records::{Claim, Taking};
     use crate::experts::horizon::{Advance, Reader, Tokens};
 
@@ -4081,21 +4095,172 @@ fn claim_ahead_stall_credit_admits_on_full_bank_while_preserving_token_protectio
     // Protect resident 0 as needed in the upcoming burst (`token_reads`, p = 0.90).
     directory.set_token_reads([((0, 0), next_step, 0.90)]);
 
-    let tier = directory.host_tier();
-    let victim_uses = directory.reuse_now().expected(0, 1, tier, Reader::Move, None).uses();
-    let cand_uses = directory.reuse_now().expected_with(0, 2, tier, next_step, 0.5).uses();
-    let credit = (victim_uses - cand_uses).max(0.0) + 0.25;
-
-    // With stall_credit = 0.0 (drive-bound), candidate 2 (p = 0.5) cannot beat
-    // warmer residents 0 (protected) or 1 (keep = 1 matches the 1 ready reserve).
+    // Low-probability speculative candidate 2 (p = 0.5, replacement path_cost = 0.5)
+    // must NOT evict warmer residents 0 or 1 on a full bank (`keep = 1`).
+    assert!(matches!(directory.claim_ahead(0, 2, 1, Taking::Ahead, next_step, 0.5, 0.5), Claim::Short));
     assert!(matches!(directory.claim_ahead(0, 2, 1, Taking::Ahead, next_step, 0.5, 0.0), Claim::Short));
 
-    // With stall_credit > 0.0 (free drive slack), candidate 2 is admitted and
-    // leaves token-protected resident 0 intact.
-    let Claim::Taken(_) = directory.claim_ahead(0, 2, 1, Taking::Ahead, next_step, 0.5, credit) else {
-        panic!("free-slack claim_ahead with stall_credit must admit on full bank");
+    // A high-probability candidate 3 (p = 0.95) that outranks resident 1 is blocked
+    // if `path_cost` exceeds its margin, and admitted once it clears `path_cost`,
+    // leaving token-protected resident 0 intact.
+    let tier = directory.host_tier();
+    let victim_uses = directory.reuse_now().expected(0, 1, tier, Reader::Move, None).uses();
+    let cand3_uses = directory.reuse_now().expected_with(0, 3, tier, next_step, 0.95).uses();
+    assert!(cand3_uses > victim_uses);
+    let blocking_cost = (cand3_uses - victim_uses) + 0.05;
+    assert!(
+        matches!(directory.claim_ahead(0, 3, 1, Taking::Ahead, next_step, 0.95, blocking_cost), Claim::Short),
+        "replacement path_cost must block marginal speculative eviction"
+    );
+    let Claim::Taken(_) = directory.claim_ahead(0, 3, 1, Taking::Ahead, next_step, 0.95, 0.0) else {
+        panic!("high-confidence candidate clearing path_cost must admit on full bank");
     };
     assert!(directory.in_tier(0, 0), "token_reads-protected resident 0 must remain resident");
+}
+
+/// Real `Directory` claim test proving nonnegative move cost prevents `A -> B -> A`
+/// thrashing under unchanged predictions for both `claim_carryover` and `claim_ahead`:
+/// - Equal-footprint, equal-rank absent `A` cannot displace resident `B` (even at
+///   zero or small nonnegative uncontended move cost `0.02`).
+/// - Strictly hotter absent `C` can displace `B` at nonnegative uncontended move
+///   cost `0.02`, and once `C` is resident, `B` cannot displace `C` back.
+#[test]
+fn equal_rank_candidates_cannot_form_eviction_cycle_in_claim_carryover_or_claim_ahead() {
+    use crate::experts::host_records::{Claim, Taking};
+    use crate::experts::horizon::{Advance, Tokens};
+
+    let experts = 8usize;
+    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let steps = std::sync::Arc::new(steps());
+    let host = HostTier {
+        records: vec![3],
+        lent: vec![0],
+        reserve: 1,
+        placement: Placement::Bank {
+            landing_maps: vec![LandingMap::Bank {
+                map: std::sync::Arc::new(StampedMap::new(cpu_words(&[experts as u64, map_words], 0))),
+                steps: std::sync::Arc::clone(&steps),
+            }],
+        },
+    };
+    let mut directory = Directory::new(&[0], &[0], &[experts], host);
+
+    // Residents B0 (expert 0) and B1 (expert 1) fill the 2 resident records,
+    // leaving exactly 1 ready reserve slot (`ready == reserve == keep == 1`),
+    // so every speculative claim (`keep = 1`) must beat the coldest resident.
+    for expert in 0..2 {
+        let Claim::Taken(grant) = directory.claim_landing(0, expert, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+            panic!("expert {expert} must claim initial slot");
+        };
+        directory.landed(0, HostRecord(grant.record()), expert, None);
+    }
+
+    // Give residents B0/B1 (0, 1) and absent A (expert 2) identical hit histories;
+    // give absent C (expert 3) strictly higher hit history (10 hits vs 2).
+    let s1 = steps.begin_group(1, None);
+    log(&directory, s1, 0, &[0, 1, 2, 3]);
+    let s2 = steps.begin_group(1, None);
+    log(&directory, s2, 0, &[0, 1, 2, 3]);
+    for _ in 0..8 {
+        let s = steps.begin_group(1, None);
+        log(&directory, s, 0, &[3]);
+    }
+    assert!(directory.settle_changes());
+    let next_step = s2 + 9;
+    directory.time().lock().register(next_step, Advance::Known(Tokens::new(1.0)));
+    directory.set_token_reads([
+        ((0, 0), next_step, 0.90),
+        ((0, 1), next_step, 0.90),
+        ((0, 2), next_step, 0.90),
+        ((0, 3), next_step, 0.90),
+    ]);
+
+    // Equal-rank A (expert 2) cannot displace resident B0/B1 in either
+    // `claim_carryover` or `claim_ahead` with nonnegative move cost (0.02 or 0.0).
+    assert!(
+        matches!(directory.claim_carryover(0, 2, 1, Taking::Ahead, 0.88, 1.0, 0.02), Claim::Short),
+        "equal-rank A must not displace B via claim_carryover (uncontended move cost 0.02)"
+    );
+    assert!(
+        matches!(directory.claim_carryover(0, 2, 1, Taking::Ahead, 0.88, 1.0, 0.0), Claim::Short),
+        "equal-rank A must not displace B via claim_carryover even at zero move cost"
+    );
+    assert!(
+        matches!(directory.claim_ahead(0, 2, 1, Taking::Ahead, next_step, 0.90, 0.02), Claim::Short),
+        "equal-rank A must not displace B via claim_ahead"
+    );
+
+    // Strictly hotter C (expert 3, 10 hits vs B0/B1's 2 hits) displaces one of
+    // B0/B1 at nonnegative move cost 0.02; refilling the reserve evicts the
+    // coldest resident (`displaced`).
+    directory.set_token_reads([]);
+    let Claim::Taken(c_grant) = directory.claim_carryover(0, 3, 1, Taking::Ahead, 0.88, 1.0, 0.02) else {
+        panic!("strictly hotter C must displace colder B at uncontended move cost 0.02");
+    };
+    directory.landed(0, HostRecord(c_grant.record()), 3, None);
+    let victims = directory.refill_victims(false);
+    directory.refill_with(victims, &crate::experts::watcher::Unbegun::lending_at(next_step), true);
+    assert!(directory.in_tier(0, 3));
+    let displaced = if !directory.in_tier(0, 0) { 0 } else { 1 };
+    assert!(!directory.in_tier(0, displaced), "refill must evict one of B0/B1 to restore reserve");
+
+    // Under unchanged symmetric predictions, displaced B cannot displace hotter
+    // C (or the remaining equal-rank B) back: strict Lyapunov ordering makes
+    // A -> B -> A impossible.
+    assert!(
+        matches!(directory.claim_carryover(0, displaced, 1, Taking::Ahead, 0.88, 1.0, 0.02), Claim::Short),
+        "displaced B must not displace hotter C back (no A->B->A cycle)"
+    );
+    directory.set_token_reads([((0, 0), next_step, 0.90), ((0, 1), next_step, 0.90), ((0, 3), next_step, 0.90)]);
+    assert!(
+        matches!(directory.claim_ahead(0, displaced, 1, Taking::Ahead, next_step, 0.90, 0.02), Claim::Short),
+        "displaced B must not displace hotter C back via claim_ahead with token_reads"
+    );
+
+    // Symmetric equal `Ahead` predictions with EMPTY `token_reads`:
+    // Once A (expert 1) displaces equal-history B (expert 0) on the strength of
+    // `(next_step, p=0.90)` and lands with `Some(next_step)`, B calling
+    // `claim_ahead` with the exact same `(next_step, p=0.90)` and empty
+    // `token_reads` MUST NOT displace A back (`A -> B -> A` cycle forbidden).
+    let steps2 = std::sync::Arc::new(self::steps());
+    let host2 = HostTier {
+        records: vec![2],
+        lent: vec![0],
+        reserve: 1,
+        placement: Placement::Bank {
+            landing_maps: vec![LandingMap::Bank {
+                map: std::sync::Arc::new(StampedMap::new(cpu_words(&[experts as u64, map_words], 0))),
+                steps: std::sync::Arc::clone(&steps2),
+            }],
+        },
+    };
+    let mut dir2 = Directory::new(&[0], &[0], &[experts], host2);
+    let Claim::Taken(b_grant) = dir2.claim_landing(0, 0, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+        panic!("expert 0 must claim initial slot");
+    };
+    dir2.landed(0, HostRecord(b_grant.record()), 0, None);
+    let g1 = steps2.begin_group(1, None);
+    log(&dir2, g1, 0, &[0, 1]);
+    let g2 = steps2.begin_group(1, None);
+    log(&dir2, g2, 0, &[2, 3]);
+    assert!(dir2.settle_changes());
+    let target_step = g2 + 1;
+    dir2.time().lock().register(target_step, Advance::Known(Tokens::new(1.0)));
+    // token_reads is intentionally EMPTY!
+    // Force forward displacement at GB10 zero uncontended move cost (`0.0`),
+    // land A with `Some(target_step)`, evict B on refill, and assert reverse
+    // displacement of A by B is refused even at `cost = 0.0`.
+    let Claim::Taken(a_grant) = dir2.claim_ahead(0, 1, 1, Taking::Ahead, target_step, 0.90, 0.0) else {
+        panic!("absent A with upcoming Ahead prediction must displace equal-history B at cost 0.0");
+    };
+    dir2.landed(0, HostRecord(a_grant.record()), 1, Some(target_step));
+    let victims = dir2.refill_victims(false);
+    dir2.refill_with(victims, &crate::experts::watcher::Unbegun::lending_at(target_step), true);
+    assert!(dir2.in_tier(0, 1) && !dir2.in_tier(0, 0));
+    assert!(
+        matches!(dir2.claim_ahead(0, 0, 1, Taking::Ahead, target_step, 0.90, 0.0), Claim::Short),
+        "with empty token_reads, displaced B must not displace newly-landed A back via claim_ahead at cost 0.0"
+    );
 }
 
 #[test]

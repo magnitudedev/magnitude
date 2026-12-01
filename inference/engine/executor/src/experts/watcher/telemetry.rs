@@ -616,6 +616,12 @@ impl ReadPrice {
         )
     }
 
+    /// Whether a test-only fixed break-even override (`Telemetry::admit_at`) is active.
+    #[cfg(test)]
+    pub(super) fn has_test_even(&self) -> bool {
+        self.even.is_some()
+    }
+
     /// Mean resident compute seconds per decode pass (`Terms::compute`).
     #[cfg(test)]
     pub(super) fn compute(&self) -> f64 {
@@ -664,16 +670,15 @@ impl ReadPrice {
     /// Single-owner signed expected critical-path saving in miss-equivalent
     /// uses (`PathAdmission::expected_saving_uses`).
     pub(super) fn expected_saving_uses(&self, p: f64, bytes: u64, free_slack: f64) -> f64 {
+        #[cfg(test)]
+        if let Some(even) = self.even {
+            return if p >= even { p } else { 0.0 };
+        }
         self.admission.expected_saving_uses(
             p,
             magnitude_cost_model::Bytes(bytes),
             magnitude_cost_model::Seconds::non_negative(free_slack),
         )
-    }
-
-    /// One-shot latency `λ` of the measured drive line (`0.0` before measured).
-    pub(super) fn latency_seconds(&self) -> f64 {
-        self.admission.latency_seconds().as_f64()
     }
 
     /// Per-step idle drive slack `(C - U * t_bw).max(0.0)`.
@@ -695,6 +700,35 @@ impl ReadPrice {
     /// `bytes` on the measured drive line; `0.0` before the line is measured.
     pub(super) fn transfer_seconds(&self, bytes: u64) -> f64 {
         self.admission.transfer_seconds(bytes)
+    }
+
+    /// Measured per-expert drive service time for speculative budget
+    /// accounting: live `effective_stall(bytes)` (capturing scattered read
+    /// latency + filesystem overhead such as APFS `F_NOCACHE`), floored at
+    /// `transfer_seconds(bytes)` so pipelined bandwidth is never underpriced.
+    pub(super) fn measured_read_seconds(&self, bytes: u64) -> f64 {
+        let t_bw = self.admission.transfer_seconds(bytes);
+        self.admission
+            .effective_stall(bytes)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(t_bw)
+            .max(t_bw)
+    }
+
+    /// Remaining physical drive service time for an inbound read with
+    /// `remaining_bytes` left out of `total_bytes`: scales
+    /// `measured_read_seconds(total_bytes)` linearly by
+    /// `remaining_bytes / total_bytes`, so an unstarted read
+    /// (`remaining_bytes == total_bytes`) carries the exact same physical
+    /// service cost as when newly admitted, and completed progress is credited
+    /// once.
+    pub(super) fn remaining_read_seconds(&self, total_bytes: u64, remaining_bytes: u64) -> f64 {
+        if total_bytes == 0 || remaining_bytes == 0 {
+            return 0.0;
+        }
+        let full = self.measured_read_seconds(total_bytes);
+        let frac = (remaining_bytes.min(total_bytes) as f64) / (total_bytes as f64);
+        full * frac
     }
 }
 
@@ -2462,6 +2496,9 @@ pub(super) struct Telemetry {
     /// one ([`Self::admit_at`]).
     #[cfg(test)]
     even: Mutex<Option<f64>>,
+    /// Test-only explicit [`magnitude_cost_model::ReadAdmission`] override.
+    #[cfg(test)]
+    test_admission: Mutex<Option<magnitude_cost_model::ReadAdmission>>,
     /// Whether a block's span is the device's cost of its work: its backend
     /// times spans of a graph run (`seismic::BackendName::times_spans`) and
     /// its parks wait inside kernels (`parks_in_kernels`). Where parks are
@@ -2764,6 +2801,8 @@ impl Telemetry {
             decode_storage: Mutex::new(RegimeWindow::new(RegimeEpoch::ZERO, 0)),
             #[cfg(test)]
             even: Mutex::new(None),
+            #[cfg(test)]
+            test_admission: Mutex::new(None),
             spans,
             sampled: Mutex::new(BTreeMap::new()),
             engagement: DriveEngagement::default(),
@@ -3888,6 +3927,13 @@ impl Telemetry {
     /// costs over the measured passes' window and the drive's line, read
     /// once for a pass over the interests.
     pub(super) fn price(&self) -> ReadPrice {
+        #[cfg(test)]
+        if let Some(admission) = self.test_admission.lock().expect("test admission").clone() {
+            return ReadPrice {
+                admission,
+                even: *self.even.lock().expect("the admitted break-even"),
+            };
+        }
         let line = self.line();
         let mut recorded = self.lock();
         let costs = &mut recorded.costs;
@@ -3899,6 +3945,14 @@ impl Telemetry {
             #[cfg(test)]
             even: *self.even.lock().expect("the admitted break-even"),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_admission(&self, admission: Option<magnitude_cost_model::ReadAdmission>) {
+        if admission.is_some() {
+            *self.even.lock().expect("the admitted break-even") = None;
+        }
+        *self.test_admission.lock().expect("test admission") = admission;
     }
 
     /// Admit reads ahead at break-even `even` in place of the measured one:

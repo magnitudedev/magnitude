@@ -2961,18 +2961,22 @@ impl Ledger {
                 (layer, expert, state, tier, step, p, first)
             })
             .collect();
-        // Layer-EDF ordering on both `PathKind::Drive` and `PathKind::Link`:
-        // evaluate unbegun queued moves first, then order by `(step, layer, -p, first)`
-        // so early layers (0..5) always race ahead of `routed_land` parks instead
-        // of late layers starving Layer 0.
-        let _ = path;
+        // On `PathKind::Drive` (scarce NVMe budget), order by `(tier, step, -p, layer, first)`
+        // so highest-probability reads take the finite window first, breaking ties by
+        // earliest layer. On `PathKind::Link` (fast RAM -> VRAM staging), order by
+        // `(tier, step, layer, -p, first)` so early layers race ahead of `routed_land` parks.
         candidates.sort_by(|left, right| {
-            left.3
-                .cmp(&right.3)
-                .then(left.4.cmp(&right.4))
-                .then(left.0.cmp(&right.0))
-                .then(right.5.total_cmp(&left.5))
-                .then(left.6.cmp(&right.6))
+            let base = left.3.cmp(&right.3).then(left.4.cmp(&right.4));
+            match path {
+                magnitude_cost_model::PathKind::Drive => base
+                    .then(right.5.total_cmp(&left.5))
+                    .then(left.0.cmp(&right.0))
+                    .then(left.6.cmp(&right.6)),
+                magnitude_cost_model::PathKind::Link => base
+                    .then(left.0.cmp(&right.0))
+                    .then(right.5.total_cmp(&left.5))
+                    .then(left.6.cmp(&right.6)),
+            }
         });
         let mut scheduled = candidates
             .into_iter()
@@ -3000,13 +3004,17 @@ impl Ledger {
                 Act::Issue(Class::Due) | Act::Keep => (4, 0, 0, 0.),
             };
             let (left_rank, right_rank) = (rank(left), rank(right));
-            left_rank
-                .0
-                .cmp(&right_rank.0)
-                .then(left_rank.1.cmp(&right_rank.1))
-                .then(left_rank.2.cmp(&right_rank.2))
-                .then(left_rank.3.total_cmp(&right_rank.3))
-                .then(left.first.cmp(&right.first))
+            let base = left_rank.0.cmp(&right_rank.0).then(left_rank.1.cmp(&right_rank.1));
+            match path {
+                magnitude_cost_model::PathKind::Drive => base
+                    .then(left_rank.3.total_cmp(&right_rank.3))
+                    .then(left_rank.2.cmp(&right_rank.2))
+                    .then(left.first.cmp(&right.first)),
+                magnitude_cost_model::PathKind::Link => base
+                    .then(left_rank.2.cmp(&right_rank.2))
+                    .then(left_rank.3.total_cmp(&right_rank.3))
+                    .then(left.first.cmp(&right.first)),
+            }
         });
         scheduled
     }
@@ -4433,10 +4441,50 @@ mod tests {
             |_| Flat { even: 0.0 },
         );
         assert_eq!(scheduled.len(), 2);
-        assert_eq!(scheduled[0].layer, 0, "Layer-EDF Drive sort must schedule Layer 0 ahead of Layer 39");
+        assert_eq!(scheduled[0].layer, 0, "Equal-p Drive sort breaks ties by earliest layer");
         assert_eq!(scheduled[0].expert, 5);
         assert_eq!(scheduled[1].layer, 39);
         assert_eq!(scheduled[1].expert, 10);
+
+        // When calibrated probabilities differ, `PathKind::Drive` must schedule
+        // higher-`p` experts first (spending scarce NVMe budget on hits instead of
+        // Layer-0 low-`p` noise), while `PathKind::Link` keeps Layer-EDF order.
+        let mut low_ledger = Ledger::new(vec![0; layers], 4, Time::new(&[vec![4, 4]], 32), Stands::new(Time::new(&[vec![4, 4]], 32)));
+        // Calibrate rank-1 Token to ~0.20 (1 hit, 4 misses) while rank-0 stays uncalibrated (1.0).
+        let rank1_combo = Combination { nearest: Look::of(Source::Token), rank: 1, looks: 1 };
+        low_ledger.calibration.count(0, rank1_combo, 0, true);
+        for _ in 0..4 {
+            low_ledger.calibration.count(0, rank1_combo, 0, false);
+        }
+        low_ledger.publish(
+            0,
+            5,
+            Name { source: Source::Token, when: When::Step(2), rank: 1, from: At::whole(1, 0), candidate: true, lineage: None },
+            now,
+        );
+        low_ledger.publish(
+            39,
+            10,
+            Name { source: Source::Token, when: When::Step(2), rank: 0, from: At::whole(1, 0), candidate: true, lineage: None },
+            now,
+        );
+        let drive_sched = low_ledger.schedule_for_path(
+            magnitude_cost_model::PathKind::Drive,
+            [(0, 5), (39, 10)],
+            |_, _| Read::Absent,
+            |_| Flat { even: 0.0 },
+        );
+        assert_eq!(drive_sched[0].layer, 39, "Drive path must prioritize higher-p expert ahead of low-p Layer 0");
+        assert_eq!(drive_sched[1].layer, 0);
+
+        let link_sched = low_ledger.schedule_for_path(
+            magnitude_cost_model::PathKind::Link,
+            [(0, 5), (39, 10)],
+            |_, _| Read::Absent,
+            |_| Flat { even: 0.0 },
+        );
+        assert_eq!(link_sched[0].layer, 0, "Link path must keep Layer-EDF order ahead of late layers");
+        assert_eq!(link_sched[1].layer, 39);
     }
 
     #[test]
