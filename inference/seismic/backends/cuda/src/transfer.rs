@@ -270,10 +270,10 @@ impl TransferQueue {
     }
 
     /// Synchronize the transfer stream (`cuStreamSynchronize`), blocking until
-    /// every copy queued before this call has landed on the GPU. On Windows
-    /// WDDM, calling `cuStreamSynchronize` invokes WDDM's KMD wait so VidSch
-    /// schedules and completes `copy_stream` even while the compute stream is
-    /// parked on `BatchMemOp(WAIT_VALUE_32)`.
+    /// every copy queued before this call has landed on the GPU without
+    /// creating or destroying any CUDA event handles (`cuEventCreate` /
+    /// `cuEventDestroy_v2` take the driver context write-lock and deadlock
+    /// against host-gated `WAIT_VALUE_32` graphs on WDDM).
     pub fn synchronize(&self) -> Result<(), ExecutionError> {
         if self.faulted() {
             let state = self.state.lock().expect("transfer queue lock is never poisoned");
@@ -283,7 +283,7 @@ impl TransferQueue {
                 )));
             }
         }
-        self.stream.synchronize().map_err(submission)
+        self.stream.synchronize_direct().map_err(submission)
     }
 
     /// Write `value` to mapped/device 32-bit word `device_address` on this

@@ -15,16 +15,25 @@
 //! threads, which is why the handles below are `Send + Sync`.
 
 use libloading::Library;
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_void, CStr};
 use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
+
+type DeferredFlightDone = Box<dyn Fn() -> bool + Send>;
 
 #[derive(Default)]
 struct MemoryGateState {
     /// Active compute-stream flights that may park on a host-signaled
     /// `WAIT_VALUE_32` (`DecodeReactor` unified decode flights).
     active_host_gated: u32,
+    /// Event-backed completion predicates for launched host-gated flights,
+    /// drained lock-free via `cuEventQuery` instead of `cuLaunchHostFunc`
+    /// (which takes the CUDA driver's context write-lock and can deadlock
+    /// against parked `WAIT_VALUE_32` graphs on WDDM).
+    deferred_flights: VecDeque<DeferredFlightDone>,
     /// Threads waiting to enter `Context::changing_memory()`.
     changing_memory_waiting: u32,
     /// True while a thread holds `Context::changing_memory()`.
@@ -39,6 +48,36 @@ struct MemoryGate {
     /// (such as `EventPool` drop/release) can defer `cuEventDestroy_v2`
     /// without touching the gate mutex while a host-gated flight is active.
     active_host_gated: AtomicU32,
+}
+
+impl MemoryGate {
+    /// Pop any completed `deferred_flights`, updating `active_host_gated` and
+    /// returning the completed closures so callers drop them OUTSIDE
+    /// `self.state` (avoiding re-entering `MemoryGate` from `PooledEvent::drop`).
+    fn prune_deferred_locked(&self, state: &mut MemoryGateState) -> Vec<DeferredFlightDone> {
+        if state.deferred_flights.is_empty() {
+            return Vec::new();
+        }
+        let mut done = Vec::new();
+        let mut remaining = VecDeque::with_capacity(state.deferred_flights.len());
+        while let Some(pred) = state.deferred_flights.pop_front() {
+            if pred() {
+                done.push(pred);
+            } else {
+                remaining.push_back(pred);
+            }
+        }
+        state.deferred_flights = remaining;
+        if !done.is_empty() {
+            state.active_host_gated = state.active_host_gated.saturating_sub(done.len() as u32);
+            self.active_host_gated
+                .store(state.active_host_gated, AtomicOrdering::Release);
+            if state.active_host_gated == 0 && state.changing_memory_waiting > 0 {
+                self.changed.notify_all();
+            }
+        }
+        done
+    }
 }
 
 pub(crate) struct ChangingMemoryGuard<'a> {
@@ -64,10 +103,33 @@ impl Drop for ChangingMemoryGuard<'_> {
 /// signaled or self-gated, preventing `libcuda.so` context-lock deadlocks.
 pub struct HostGatedFlightGuard {
     stack: Arc<StackGrowth>,
+    released: bool,
+}
+
+impl HostGatedFlightGuard {
+    /// Transfer this flight permit to `MemoryGate` to be retired automatically
+    /// once `done()` returns `true` (e.g. a recorded `PooledEvent::query()`),
+    /// eliminating `cuLaunchHostFunc` from the decode hot path.
+    pub(crate) fn release_when(mut self, done: impl Fn() -> bool + Send + 'static) {
+        self.released = true;
+        let gate = &self.stack.memory_gate;
+        let retired = {
+            let mut state = gate
+                .state
+                .lock()
+                .expect("a device's driver memory gate lock is never poisoned");
+            state.deferred_flights.push_back(Box::new(done));
+            gate.prune_deferred_locked(&mut state)
+        };
+        drop(retired);
+    }
 }
 
 impl Drop for HostGatedFlightGuard {
     fn drop(&mut self) {
+        if self.released {
+            return;
+        }
         let mut state = self
             .stack
             .memory_gate
@@ -568,11 +630,32 @@ impl Context {
             .lock()
             .expect("a device's driver memory gate lock is never poisoned");
         state.changing_memory_waiting += 1;
-        while state.changing_memory_active || state.active_host_gated > 0 {
-            state = gate
-                .changed
-                .wait(state)
-                .expect("a device's driver memory gate lock is never poisoned");
+        loop {
+            let retired = gate.prune_deferred_locked(&mut state);
+            if !retired.is_empty() {
+                drop(state);
+                drop(retired);
+                state = gate
+                    .state
+                    .lock()
+                    .expect("a device's driver memory gate lock is never poisoned");
+                continue;
+            }
+            if !state.changing_memory_active && state.active_host_gated == 0 {
+                break;
+            }
+            if state.active_host_gated > 0 && !state.deferred_flights.is_empty() {
+                let (guard, _) = gate
+                    .changed
+                    .wait_timeout(state, Duration::from_micros(200))
+                    .expect("a device's driver memory gate lock is never poisoned");
+                state = guard;
+            } else {
+                state = gate
+                    .changed
+                    .wait(state)
+                    .expect("a device's driver memory gate lock is never poisoned");
+            }
         }
         state.changing_memory_waiting -= 1;
         state.changing_memory_active = true;
@@ -583,37 +666,58 @@ impl Context {
     /// Acquire a shared permit before submitting a compute-stream flight that
     /// may park on a host-signaled `WAIT_VALUE_32` gate. Waits for any active
     /// or waiting `changing_memory()` call first, then blocks subsequent
-    /// `changing_memory()` calls until this guard is dropped (when the gate is
-    /// signaled on the Copy stream or self-gated on GPU).
+    /// `changing_memory()` calls until this guard is dropped (or its deferred
+    /// completion predicate retires).
     pub(crate) fn begin_host_gated_flight(&self) -> HostGatedFlightGuard {
         let gate = &self.stack.memory_gate;
-        let mut state = gate
-            .state
-            .lock()
-            .expect("a device's driver memory gate lock is never poisoned");
-        while state.changing_memory_active || state.changing_memory_waiting > 0 {
-            state = gate
-                .changed
-                .wait(state)
+        let retired = {
+            let mut state = gate
+                .state
+                .lock()
                 .expect("a device's driver memory gate lock is never poisoned");
-        }
-        state.active_host_gated += 1;
-        gate.active_host_gated
-            .store(state.active_host_gated, AtomicOrdering::Release);
-        drop(state);
+            while state.changing_memory_active || state.changing_memory_waiting > 0 {
+                let pruned = gate.prune_deferred_locked(&mut state);
+                if !pruned.is_empty() {
+                    drop(state);
+                    drop(pruned);
+                    state = gate
+                        .state
+                        .lock()
+                        .expect("a device's driver memory gate lock is never poisoned");
+                    continue;
+                }
+                state = gate
+                    .changed
+                    .wait(state)
+                    .expect("a device's driver memory gate lock is never poisoned");
+            }
+            let pruned = gate.prune_deferred_locked(&mut state);
+            state.active_host_gated += 1;
+            gate.active_host_gated
+                .store(state.active_host_gated, AtomicOrdering::Release);
+            pruned
+        };
+        drop(retired);
         HostGatedFlightGuard {
             stack: Arc::clone(&self.stack),
+            released: false,
         }
     }
 
     /// Whether any compute-stream flight that may park on a host-signaled
     /// `WAIT_VALUE_32` gate is currently active on this device.
     pub(crate) fn has_active_host_gated_flight(&self) -> bool {
-        self.stack
-            .memory_gate
-            .active_host_gated
-            .load(AtomicOrdering::Acquire)
-            > 0
+        let gate = &self.stack.memory_gate;
+        if gate.active_host_gated.load(AtomicOrdering::Acquire) == 0 {
+            return false;
+        }
+        let retired = if let Ok(mut state) = gate.state.try_lock() {
+            gate.prune_deferred_locked(&mut state)
+        } else {
+            Vec::new()
+        };
+        drop(retired);
+        gate.active_host_gated.load(AtomicOrdering::Acquire) > 0
     }
 
     /// Charge the driver memory of this context's device that no
@@ -849,15 +953,6 @@ pub(crate) const NOT_READY: c_int = 600;
 pub(crate) struct Stream {
     raw: Handle,
     context: Arc<Context>,
-    /// Where the host's wakes behind this stream's writes of host words run
-    /// (`direct::HostWord`), made at its first such write. Each wake waits
-    /// there for its write, so this stream's work waits for no host
-    /// function, and a stream runs its work in order, so the only wakes
-    /// ahead of one are behind writes that landed before its own. No other
-    /// stream's unfinished work can hold it, as one wake stream for all
-    /// writers would: a wake queued behind a running kernel's later write
-    /// held every wake queued after it.
-    wakes: OnceLock<Arc<Stream>>,
 }
 
 unsafe impl Send for Stream {}
@@ -879,22 +974,11 @@ impl Stream {
         Ok(Arc::new(Self {
             raw,
             context: context.clone(),
-            wakes: OnceLock::new(),
         }))
     }
 
     pub fn raw(&self) -> Handle {
         self.raw
-    }
-
-    /// The stream the host's wakes behind this stream's writes run on
-    /// ([`Self::wakes`]).
-    pub(crate) fn wakes(&self) -> Result<&Stream, DriverError> {
-        if let Some(wakes) = self.wakes.get() {
-            return Ok(wakes);
-        }
-        let made = Self::new(&self.context)?;
-        Ok(self.wakes.get_or_init(|| made))
     }
 
     pub fn context(&self) -> &Arc<Context> {
@@ -903,6 +987,20 @@ impl Stream {
 
     pub fn synchronize(&self) -> Result<(), DriverError> {
         self.context.synchronize(self.raw, "stream synchronization")
+    }
+
+    /// Synchronize the stream directly via `cuStreamSynchronize`, without
+    /// creating or destroying any CUDA event handles (`cuEventCreate` /
+    /// `cuEventDestroy_v2` take the driver's context write-lock and deadlock
+    /// against parked `WAIT_VALUE_32` host-gated compute graphs on WDDM).
+    pub fn synchronize_direct(&self) -> Result<(), DriverError> {
+        let _current = self.context.enter()?;
+        unsafe {
+            self.context.driver.check(
+                (self.context.driver.stream_synchronize)(self.raw),
+                "stream synchronization",
+            )
+        }
     }
 
     /// `true` once every command queued on the stream has completed; it
