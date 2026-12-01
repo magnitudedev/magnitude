@@ -978,12 +978,17 @@ impl AdoptFence {
     }
 }
 
+static NEXT_SLAB_HOLD_ID: AtomicU64 = AtomicU64::new(1);
+
 /// A slab's place, held by the slab and by every view of its regions
 /// (`TensorInner::in_slab`): its store's slot, and its granule where it is
 /// a pool's. A view's bytes are that slot's slab's, which no other store
 /// holds, so binding's no-alias check finds the slot a view lies in without
 /// a search (`api::tensor::Reaching`).
 pub(crate) struct SlabHold {
+    /// Monotonic lease identity unique to this slab hold (never reused even if
+    /// the granule is later reassigned inside the same live `PoolBlock`).
+    id: u64,
     /// The store's identity ([`Slots::id`]).
     store: u64,
     slot: usize,
@@ -995,6 +1000,31 @@ pub(crate) struct SlabHold {
 }
 
 impl SlabHold {
+    fn new(
+        store: u64,
+        slot: usize,
+        granule: Option<GranuleHold>,
+        adopt: Option<Arc<AdoptFence>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            id: NEXT_SLAB_HOLD_ID.fetch_add(1, Ordering::Relaxed),
+            store,
+            slot,
+            granule,
+            adopt,
+        })
+    }
+
+    /// Monotonic identity of this slab lease.
+    pub(crate) fn identity(&self) -> u64 {
+        self.id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(store: u64, slot: usize) -> Arc<Self> {
+        Self::new(store, slot, None, None)
+    }
+
     /// The identity of the store whose slot holds the slab.
     pub(crate) fn store(&self) -> u64 {
         self.store
@@ -1503,12 +1533,12 @@ impl Slots {
                     let adopt_fence = fence.get_or_insert_with(|| Arc::new(AdoptFence::pending())).clone();
                     let new_slab = Slab::new(
                         self.offsets.iter().map(|offset| (to.clone(), at(m.to) + offset)).collect(),
-                        Arc::new(SlabHold {
-                            store: self.id,
-                            slot: m.holder.slot,
-                            granule: Some(GranuleHold { pool: pool.clone(), granule: m.to }),
-                            adopt: Some(adopt_fence),
-                        }),
+                        SlabHold::new(
+                            self.id,
+                            m.holder.slot,
+                            Some(GranuleHold { pool: pool.clone(), granule: m.to }),
+                            Some(adopt_fence),
+                        ),
                     );
                     let old_slab = std::mem::replace(
                         slabs.slots.get_mut(&m.holder.slot).expect("checked above"),
@@ -1633,7 +1663,7 @@ impl Slots {
                         let slab = TensorInner::from_host_in(charges, representation, extents, bytes, Some(table.access_group().clone()))?;
                         Ok::<_, TensorError>(Slab::new(
                             vec![(slab.allocation().clone(), 0)],
-                            Arc::new(SlabHold { store: id, slot, granule: None, adopt: None }),
+                            SlabHold::new(id, slot, None, None),
                         ))
                     })
                     .transpose()
@@ -1792,7 +1822,7 @@ impl SlabStore {
                             Ok::<_, TensorError>((tensor.allocation().clone(), tensor.byte_offset() + slot as u64 * bytes))
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    slabs.insert(slot, Slab::new(regions, Arc::new(SlabHold { store: id, slot, granule: None, adopt: None })));
+                    slabs.insert(slot, Slab::new(regions, SlabHold::new(id, slot, None, None)));
                 }
                 count
             }
@@ -2023,12 +2053,12 @@ impl SlabStore {
                         break;
                     };
                     let block = state.granules.block(granule.block).allocation.clone();
-                    let hold = Arc::new(SlabHold {
-                        store: slots.id,
+                    let hold = SlabHold::new(
+                        slots.id,
                         slot,
-                        granule: Some(GranuleHold { pool: pool.clone(), granule }),
-                        adopt: None,
-                    });
+                        Some(GranuleHold { pool: pool.clone(), granule }),
+                        None,
+                    );
                     let base = u64::from(granule.index) * pool.granule;
                     claimed.push(ClaimedSlab { slot, address, base, fresh, block, hold });
                     next += 1;
@@ -2185,12 +2215,7 @@ impl SlabStore {
             for i in 0..count {
                 let slot = start_slot + i;
                 let base = backing_offset + (i as u64) * slot_stride_bytes;
-                let hold = Arc::new(SlabHold {
-                    store: slots.id,
-                    slot,
-                    granule: None,
-                    adopt: None,
-                });
+                let hold = SlabHold::new(slots.id, slot, None, None);
                 slabs.insert(
                     slot,
                     Slab::new(

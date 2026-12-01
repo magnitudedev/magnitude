@@ -40,7 +40,7 @@
 //! on its gates'. The calls between boundaries are recorded and divided as
 //! a submission of their own.
 
-use super::graph_replays::{Replays, Shaped};
+use super::graph_replays::{Replays, Shaped, WeakDep};
 use super::hazard::{self, LevelLaunch, PlacementScratch};
 use super::timeline::{TimelineAction, TimelineKind, TimelineOperation, VulkanTimeline};
 use super::{graph_segments, DispatchList, EncodeFailure, Encoding, NativeRoute, ReplayKeys};
@@ -250,6 +250,10 @@ struct Divided {
     /// (`Replays::replay`): its argument blocks are rewritten before its
     /// first part runs, unless it is recorded again.
     stale: bool,
+    /// Non-owning weak dependencies of every indirect-dispatch grid allocation
+    /// whose raw `vk::Buffer` handle is baked into `graph`'s secondary command
+    /// buffers. If any retires, `refresh` discards `graph` and re-records.
+    indirect_deps: Vec<WeakDep>,
 }
 
 /// A range of a division's launches and its distinct launch kinds with how
@@ -397,25 +401,30 @@ pub(super) fn encode(
     };
     let segments = graph_segments(list, Some(&runs));
     let keys = ReplayKeys { runs, encoded: Some(&encoded) };
-    let (graphed, shaped): (Vec<Range<usize>>, Vec<Shaped>) = {
+    let (graphed, shaped, indirect_deps): (Vec<Range<usize>>, Vec<Shaped>, Vec<Vec<WeakDep>>) = {
         let mut scratch = replays
             .placement
             .lock()
             .expect("vulkan placement scratch is never poisoned");
-        segments
-            .iter()
-            .filter(|(calls, _)| !calls.is_empty())
-            .map(|(calls, _)| {
-                let (bound, grids) = bindings(list, calls.clone(), &encoded);
-                let placement = hazard::relative_placement_with(&mut scratch, list, calls.clone());
-                (calls.clone(), keys.shaped(calls, grids.into_iter().chain(placement), bound, Vec::new()))
-            })
-            .unzip()
+        let mut graphed = Vec::new();
+        let mut shaped = Vec::new();
+        let mut indirect_deps = Vec::new();
+        for (calls, _) in &segments {
+            if calls.is_empty() {
+                continue;
+            }
+            let (bound, grids, deps, ind_deps) = bindings(list, calls.clone(), &encoded);
+            let placement = hazard::relative_placement_with(&mut scratch, list, calls.clone());
+            graphed.push(calls.clone());
+            shaped.push(keys.shaped(calls, grids.into_iter().chain(placement), bound, Vec::new(), deps));
+            indirect_deps.push(ind_deps);
+        }
+        (graphed, shaped, indirect_deps)
     };
     // Recording a division takes nothing a park's answer needs (a Vulkan
     // park is a submission boundary, and recording command buffers holds
     // no device-wide lock), so it waits for nothing.
-    let taken = replays.graphs.record(&shaped, budget, retained, || Ok(()), |index| {
+    let (taken, _taken_guard) = replays.graphs.record(&shaped, budget, retained, || Ok(()), |index| {
         let marks_in: Vec<usize> = keys.marks(&graphed[index]).collect();
         let (schedule, marks) = hazard::schedule_calls(list, graphed[index].clone(), &encoded, &marks_in);
         let mut launches = Vec::with_capacity(schedule.len());
@@ -433,16 +442,17 @@ pub(super) fn encode(
             graph: None,
             measured: false,
             stale: false,
+            indirect_deps: indirect_deps[index].clone(),
         })
     })
     .map_err(EncodeFailure::uncommitted)?;
     let mut queued = Queued::new(device, &replays.costs, observed, device_waits);
     let issued = (|| {
         for _ in 0..repetitions {
-            let mut graphs = graphed.iter().zip(&shaped).zip(&taken);
+            let mut graphs = graphed.iter().zip(&shaped).zip(&indirect_deps).zip(&taken);
             for (calls, boundary) in &segments {
                 if !calls.is_empty() {
-                    let ((calls, shaped), &identity) = graphs.next().expect("a graph per segment of calls");
+                    let (((calls, shaped), ind_deps), &identity) = graphs.next().expect("a graph per segment of calls");
                     replays.graphs.replay(
                         shaped,
                         identity,
@@ -451,7 +461,7 @@ pub(super) fn encode(
                             Ok(())
                         },
                         |divided| {
-                            if divided.refresh(device, list, calls.start, &replays.costs)? {
+                            if divided.refresh(device, list, calls.start, &replays.costs, ind_deps)? {
                                 replays.graphs.count_recorded(&shaped.key);
                             }
                             // The launches' argument blocks as this run
@@ -514,7 +524,15 @@ impl Divided {
         list: &impl DispatchList,
         calls_start: usize,
         costs: &LaunchCosts<LaunchKind>,
+        indirect_deps: &[WeakDep],
     ) -> Result<bool, CallError> {
+        let indirect_retired = self.indirect_deps.iter().any(|dep| dep.strong_count() == 0);
+        if indirect_retired {
+            // An indirect-dispatch grid buffer baked as a raw `vk::Buffer`
+            // into the secondary command buffers has been freed; discard the
+            // recorded graph so it is re-recorded with the live `vk::Buffer`.
+            self.graph = None;
+        }
         let budget = WatchdogBudget::current();
         let current = self.measured
             && self.graph.is_some()
@@ -562,8 +580,10 @@ impl Divided {
             builder.segment().map_err(CallError::Execution)?;
         }
         let graph = builder.instantiate().map_err(CallError::Execution)?;
-        // Recorded from this replay's launches: it binds their storage.
+        // Recorded from this replay's launches: it binds their storage and live
+        // indirect-grid `vk::Buffer` handles.
         self.stale = false;
+        self.indirect_deps = indirect_deps.to_vec();
         self.parts = ranges
             .into_iter()
             .zip(located)
@@ -1813,29 +1833,96 @@ fn each_launch(
     Ok(())
 }
 
-/// Every buffer address `calls` of `list` bind, in dispatch order, which
-/// with the sealed plans fix every argument block of their graph; and where
-/// the indirect grid of every launch they encode that reads one lies, in
-/// launch order: an indirect dispatch names its grid's buffer in the
-/// graph's commands, so that is part of the graph's shape.
-fn bindings(list: &impl DispatchList, calls: Range<usize>, encoded: &[Vec<bool>]) -> (Vec<u64>, Vec<u64>) {
+/// Every buffer `(identity, offset, extent, address)` `calls` of `list` bind,
+/// in dispatch order, which with the sealed plans fix every argument block of
+/// their graph; every indirect grid `(identity, offset, extent, address)` in
+/// launch order (an indirect dispatch bakes its grid's `vk::Buffer` into the
+/// secondary command buffers, so that is part of the graph's shape); plus
+/// deduplicated non-owning weak dependencies for all bound allocations and for
+/// indirect-grid allocations specifically.
+fn bindings(
+    list: &impl DispatchList,
+    calls: Range<usize>,
+    encoded: &[Vec<bool>],
+) -> (Vec<u64>, Vec<u64>, Vec<WeakDep>, Vec<WeakDep>) {
     let mut bound = Vec::new();
     let mut grids = Vec::new();
+    let mut deps = Vec::new();
+    let mut seen_deps = std::collections::HashSet::new();
+    let mut indirect_deps = Vec::new();
+    let mut seen_indirect = std::collections::HashSet::new();
     let mut buffers: Vec<(&Allocation, u64)> = Vec::new();
+    let mut views: Vec<(u64, Option<(u64, WeakDep)>)> = Vec::new();
     for index in calls {
         buffers.clear();
+        views.clear();
         let dispatch = list.dispatch(index, &mut buffers);
-        let address = |(allocation, offset): &(&Allocation, u64)| vulkan_buffer(allocation).address() + offset;
-        bound.extend(buffers.iter().map(address));
+        list.buffer_views(index, &mut views);
+        for (i, &(allocation, offset)) in buffers.iter().enumerate() {
+            let dep: WeakDep = allocation.weak();
+            if seen_deps.insert(dep.as_ptr() as *const () as usize) {
+                deps.push(dep);
+            }
+            let (view_bytes, suballoc_id) = match views.get(i) {
+                Some((bytes, Some((lease_id, sub_dep)))) => {
+                    if seen_deps.insert(sub_dep.as_ptr() as *const () as usize) {
+                        deps.push(sub_dep.clone());
+                    }
+                    (*bytes, *lease_id)
+                }
+                Some((bytes, None)) => (*bytes, 0),
+                None => (allocation.bytes(), 0),
+            };
+            bound.extend([
+                allocation.identity(),
+                suballoc_id,
+                offset,
+                view_bytes,
+                vulkan_buffer(allocation).address() + offset,
+            ]);
+        }
+        if let Some(slots) = dispatch.kernel.scalar_slots() {
+            let dep: WeakDep = slots.weak();
+            if seen_deps.insert(dep.as_ptr() as *const () as usize) {
+                deps.push(dep);
+            }
+            bound.extend([
+                slots.identity(),
+                slots.bytes(),
+                vulkan_buffer(slots).address(),
+            ]);
+        }
         for ordinal in dispatch.kernel.implementation.dispatch_order(dispatch.rounds) {
             if let Some(grid) =
                 encoded_launch(dispatch.launches[ordinal], encoded, index, ordinal).and_then(|launch| launch.grid)
             {
-                grids.push(address(&buffers[dispatch.kernel.argument(grid)]));
+                let arg = dispatch.kernel.argument(grid);
+                let (allocation, offset) = buffers[arg];
+                let dep: WeakDep = allocation.weak();
+                if seen_indirect.insert(dep.as_ptr() as *const () as usize) {
+                    indirect_deps.push(dep);
+                }
+                let (view_bytes, suballoc_id) = match views.get(arg) {
+                    Some((bytes, Some((lease_id, sub_dep)))) => {
+                        if seen_indirect.insert(sub_dep.as_ptr() as *const () as usize) {
+                            indirect_deps.push(sub_dep.clone());
+                        }
+                        (*bytes, *lease_id)
+                    }
+                    Some((bytes, None)) => (*bytes, 0),
+                    None => (allocation.bytes(), 0),
+                };
+                grids.extend([
+                    allocation.identity(),
+                    suballoc_id,
+                    offset,
+                    view_bytes,
+                    vulkan_buffer(allocation).address() + offset,
+                ]);
             }
         }
     }
-    (bound, grids)
+    (bound, grids, deps, indirect_deps)
 }
 
 #[cfg(test)]

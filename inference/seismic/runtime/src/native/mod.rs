@@ -219,6 +219,12 @@ pub(crate) struct NativeState {
     metal_placement: Mutex<hazard::PlacementScratch>,
     /// What the graphs the device keeps may be made of.
     graph_budget: Mutex<GraphBudget>,
+    /// Permanent 256-byte zeroed device allocation reused by CUDA layout graph
+    /// recording (`over_placeholders`), allocated and accounted once to the
+    /// device's own entry so newly instantiated graphs never reference an
+    /// immediately freed placeholder address. Holds no `DeviceInner` reference
+    /// (zero ownership cycle).
+    recording_placeholder: Mutex<Option<Arc<Allocation>>>,
 }
 
 /// The device's graph budget: the sum of every live [`GraphHold`]'s census
@@ -256,6 +262,25 @@ impl NativeState {
         #[cfg(not(target_os = "macos"))]
         let counts = counts.plus(self.vulkan_replays.counts());
         counts
+    }
+
+    /// Return the device's permanent recording placeholder allocation,
+    /// allocating and accounting it once on first use.
+    pub(super) fn recording_placeholder(
+        &self,
+        device: &Arc<DeviceInner>,
+    ) -> Result<Arc<Allocation>, ExecutionError> {
+        let mut slot = self
+            .recording_placeholder
+            .lock()
+            .expect("recording placeholder lock is never poisoned");
+        if let Some(existing) = &*slot {
+            return Ok(existing.clone());
+        }
+        let allocated = crate::memory::Charges::recording(device)
+            .allocate_zeroed(BUFFER_ALIGNMENT, BUFFER_ALIGNMENT)?;
+        *slot = Some(allocated.clone());
+        Ok(allocated)
     }
 
     /// Cumulative host wall time (seconds) spent recording/instantiating graphs.
@@ -3677,6 +3702,12 @@ pub(crate) trait DispatchList {
     fn upload_mirror(&self, _call: usize) -> Option<(&Allocation, &Allocation, u64)> {
         None
     }
+    /// True view extent (`site_bytes`) and optional suballocation owner
+    /// `(lease_identity, WeakDep)` (e.g. [`crate::pool::SlabHold`] for pooled
+    /// views inside a shared `PoolBlock`) for each buffer bound by call
+    /// `index`, in the exact order appended by [`Self::dispatch`]. Empty for
+    /// lists that do not distinguish sub-views from their parent allocation.
+    fn buffer_views(&self, _index: usize, _views: &mut Vec<(u64, Option<(u64, graph_replays::WeakDep)>)>) {}
 }
 
 /// One entry per access group with merged write access, in group order:
@@ -3705,10 +3736,9 @@ pub struct NativeSubmission {
     gates: Vec<(Arc<timeline::TimelineInner>, u64)>,
     /// Each resident launch's barrier, whose give-up fails the work.
     barriers: Vec<ResidentBarrier>,
-    /// Immutable read-only allocations whose per-submission mutex locks were
-    /// skipped; kept alive until `Drop` retires `route` first.
-    _read_only_held: Vec<Arc<Allocation>>,
-    _retained: Arc<dyn std::any::Any + Send + Sync>,
+    /// Completion-owned resource lease acquired before matching, updating, or
+    /// issuing work; dropped only after `Drop` retires `route` first.
+    _lease: graph_replays::BindingLease,
 }
 
 impl Drop for NativeSubmission {
@@ -3823,19 +3853,20 @@ pub(crate) fn submit(
     observed: bool,
     queue: NativeQueue,
 ) -> Result<NativeSubmission, CallError> {
-    submit_after_transfers(list, access, retained, repetitions, observed, queue, &[])
+    submit_after_transfers(list, access, retained, graph_replays::BindingLease::new(), repetitions, observed, queue, &[])
 }
 
 pub(crate) fn submit_after_transfers(
     list: &impl DispatchList,
     access: &[(Arc<Allocation>, bool)],
     retained: Arc<dyn std::any::Any + Send + Sync>,
+    lease: graph_replays::BindingLease,
     repetitions: usize,
     observed: bool,
     queue: NativeQueue,
     after_transfers: &[transfer::TransferSync],
 ) -> Result<NativeSubmission, CallError> {
-    submit_after_transfers_inner(list, access, retained, repetitions, observed, queue, after_transfers, false)
+    submit_after_transfers_inner(list, access, retained, lease, repetitions, observed, queue, after_transfers, false)
         .map(|(sub, _)| sub)
 }
 
@@ -3843,12 +3874,13 @@ fn submit_signaled_after_transfers(
     list: &impl DispatchList,
     access: &[(Arc<Allocation>, bool)],
     retained: Arc<dyn std::any::Any + Send + Sync>,
+    lease: graph_replays::BindingLease,
     repetitions: usize,
     observed: bool,
     queue: NativeQueue,
     after_transfers: &[transfer::TransferSync],
 ) -> Result<(NativeSubmission, transfer::TransferSync), CallError> {
-    submit_after_transfers_inner(list, access, retained, repetitions, observed, queue, after_transfers, true)
+    submit_after_transfers_inner(list, access, retained, lease, repetitions, observed, queue, after_transfers, true)
         .map(|(sub, fence)| (sub, fence.expect("signal=true always produces a TransferSync")))
 }
 
@@ -3856,6 +3888,7 @@ fn submit_after_transfers_inner(
     list: &impl DispatchList,
     access: &[(Arc<Allocation>, bool)],
     retained: Arc<dyn std::any::Any + Send + Sync>,
+    mut lease: graph_replays::BindingLease,
     repetitions: usize,
     observed: bool,
     queue: NativeQueue,
@@ -3865,24 +3898,37 @@ fn submit_after_transfers_inner(
     if list.count() == 0 {
         return Err(CallError::Workflow(crate::api::WorkflowError::Empty));
     }
-    // Immutable read-only allocations kept alive until after `issued` retires
-    // (declared before `issued` so unwind drops `issued` first).
-    let mut read_only_held = Vec::new();
-    // Owns retirement until the submission takes it. Declared before the
-    // submission's permits and order lock so that unwinding releases them
-    // before it waits.
+    // Acquire the complete binding lease BEFORE matching, updating, or issuing
+    // any replay (declared before `issued` so unwind retires `issued` before
+    // dropping `lease`). Every referenced allocation, timeline, stamp, and
+    // static plan stays alive until proven completion or quarantine on an
+    // unfenced partial issue.
+    lease.push(retained.clone());
+    for (allocation, _) in access {
+        lease.push(allocation.clone());
+    }
+    for boundary in 0..=list.count() {
+        for operation in list.timelines(boundary) {
+            lease.push(operation.timeline.clone());
+        }
+        for stamp in list.stamps(boundary) {
+            lease.push(stamp.stamps.clone());
+        }
+    }
+    // Owns retirement until the submission takes it. Declared after `lease`
+    // and before the submission's permits and order lock so that unwinding
+    // releases permits before retiring work, and retires work before dropping
+    // `lease`.
     let mut issued = IssuedWork(None);
     // Host access is excluded while the work is encoded. Immutable read-only
     // allocations cannot conflict with host or device writes and stay alive via
-    // `read_only_held` until after retirement, so they skip all three access
-    // mutexes.
+    // `lease` until after retirement, so they skip all three access mutexes.
     let mut permits = Vec::with_capacity(access.len());
     for (allocation, write) in access {
         if !*write && allocation.storage().read_only() {
-            read_only_held.push(allocation.clone());
-        } else {
-            permits.push(allocation.acquire_for_device(*write));
+            continue;
         }
+        permits.push(allocation.acquire_for_device(*write));
     }
     let first = list.dispatch(0, &mut Vec::new()).kernel;
     for sync in after_transfers {
@@ -3950,11 +3996,18 @@ fn submit_after_transfers_inner(
         #[cfg(target_os = "macos")]
         signal_metal: metal_signal_event.as_deref().map(|ev| (ev, 1u64)),
     };
-    let route = Arc::new(
-        encode(first, &work)
-            .map(RouteSubmission::Committed)
-            .or_else(EncodeFailure::completion)?,
-    );
+    let route = match encode(first, &work)
+        .map(RouteSubmission::Committed)
+        .or_else(EncodeFailure::completion)
+    {
+        Ok(route) => Arc::new(route),
+        Err(err) => {
+            if matches!(err, CallError::Unfenced { .. }) {
+                lease.quarantine();
+            }
+            return Err(err);
+        }
+    };
     let route = issued.0.insert(route);
     // Fences are published before any trace allocation that could unwind:
     // later host access and the storage's release order after the work.
@@ -3999,8 +4052,7 @@ fn submit_after_transfers_inner(
             route,
             gates,
             barriers,
-            _read_only_held: read_only_held,
-            _retained: retained,
+            _lease: lease,
         },
         fence,
     ))
@@ -4118,20 +4170,30 @@ pub fn submit_fill_copies(
             runs,
         ),
     };
-    let route = Arc::new(encoded.map(RouteSubmission::Committed).or_else(EncodeFailure::completion)?);
+    let mut lease = graph_replays::BindingLease::new();
+    for (allocation, _) in &access {
+        lease.push(allocation.clone());
+    }
+    let route = match encoded.map(RouteSubmission::Committed).or_else(EncodeFailure::completion) {
+        Ok(route) => Arc::new(route),
+        Err(err) => {
+            if matches!(err, CallError::Unfenced { .. }) {
+                lease.quarantine();
+            }
+            return Err(err);
+        }
+    };
     let route = issued.0.insert(route);
     let completion: Arc<dyn DeviceCompletion> = route.clone();
     for (allocation, write) in &access {
         allocation.record_device_use(crate::driver::DeviceQueue::Native(queue), completion.clone(), *write);
     }
     drop(permits);
-    let retained: Vec<Arc<Allocation>> = access.into_iter().map(|(allocation, _)| allocation).collect();
     Ok(graph::NativeGraphCompletion::from_submission(NativeSubmission {
         route: issued.take(),
         gates: Vec::new(),
         barriers: Vec::new(),
-        _read_only_held: Vec::new(),
-        _retained: Arc::new(retained),
+        _lease: lease,
     }))
 }
 
@@ -4973,11 +5035,13 @@ impl ReplayKeys<'_> {
         form: impl IntoIterator<Item = u64>,
         launch_bound: Vec<u64>,
         word_bound: Vec<u64>,
+        deps: Vec<graph_replays::WeakDep>,
     ) -> graph_replays::Shaped {
         graph_replays::Shaped {
             key: self.key(calls, form),
             launch_bound,
             word_bound,
+            deps,
         }
     }
 

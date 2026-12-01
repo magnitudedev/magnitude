@@ -7361,6 +7361,7 @@ impl ReadyNativeGraphRun<'_> {
                     condition_allocation: bound.tensor.condition_allocation().clone(),
                     offset: bound.tensor.byte_offset(),
                     records: bound.records.clone(),
+                    slab_hold: bound.tensor.slab_hold().cloned(),
                 })
             })
             .collect::<Vec<_>>();
@@ -7639,21 +7640,25 @@ impl NativeGraphSequence {
         for (_, operation) in &self.gate_waits {
             operation.timeline.await_at(operation.value);
         }
-        // The work keeps its plans and the timelines it waits on or signals.
-        let retained: Arc<dyn std::any::Any + Send + Sync> = Arc::new((
+        // Static plan retention for replay caches (loaded kernel modules only;
+        // never pins dynamic timelines or per-run storage in `Replay._retained`).
+        let plan_retained: Arc<dyn std::any::Any + Send + Sync> = Arc::new(
             self.runs
                 .iter()
                 .map(|run| run.plan.clone())
                 .collect::<Vec<_>>(),
-            self.runs
-                .iter()
-                .flat_map(|run| run.timelines.iter())
-                .map(|(_, operation)| operation.timeline.clone())
-                .chain(self.gate_waits.iter().map(|(_, op)| op.timeline.clone()))
-                .collect::<Vec<_>>(),
-        ));
-        let nodes = self
-            .runs
+        );
+        // Transfer the runs' storage, timelines, and stamps into the
+        // completion-owned `BindingLease` BEFORE matching/updating/issuing so
+        // they stay alive through proven completion (or quarantine on an
+        // unfenced partial issue) without ever entering replay caches.
+        let runs = Arc::new(self.runs);
+        let mut lease = super::graph_replays::BindingLease::new();
+        lease.push(runs.clone());
+        for (_, op) in &self.gate_waits {
+            lease.push(op.timeline.clone());
+        }
+        let nodes = runs
             .iter()
             .enumerate()
             .flat_map(|(run, queued)| {
@@ -7664,9 +7669,9 @@ impl NativeGraphSequence {
         // that node's dispatch; the runs' dispatches follow one another.
         let mut boundaries = vec![Vec::new(); nodes.len() + 1];
         let mut stamps = vec![Vec::new(); nodes.len() + 1];
-        let mut run_starts = Vec::with_capacity(self.runs.len() + 1);
+        let mut run_starts = Vec::with_capacity(runs.len() + 1);
         let mut first = 0;
-        for run in &self.runs {
+        for run in runs.iter() {
             run_starts.push(first);
             for (position, operation) in &run.timelines {
                 boundaries[first + position].push(operation.clone());
@@ -7678,21 +7683,22 @@ impl NativeGraphSequence {
         }
         run_starts.push(first);
         for (run_idx, operation) in &self.gate_waits {
-            let boundary = run_starts[(*run_idx).min(self.runs.len())];
+            let boundary = run_starts[(*run_idx).min(runs.len())];
             boundaries[boundary].push(operation.clone());
         }
         let list = SequenceList {
-            runs: &self.runs,
+            runs: &runs,
             nodes,
             boundaries,
             stamps,
             access_summary: std::sync::OnceLock::new(),
         };
-        let (mut submission, fence) = if signal {
+        let (submission, fence) = if signal {
             let (sub, fence) = super::submit_signaled_after_transfers(
                 &list,
                 &access,
-                retained,
+                plan_retained,
+                lease,
                 1,
                 observed,
                 self.queue,
@@ -7703,7 +7709,8 @@ impl NativeGraphSequence {
             let sub = super::submit_after_transfers(
                 &list,
                 &access,
-                retained,
+                plan_retained,
+                lease,
                 1,
                 observed,
                 self.queue,
@@ -7711,22 +7718,12 @@ impl NativeGraphSequence {
             )?;
             (sub, None)
         };
-        // The runs own the storage their work reaches; it retires with this
-        // completion, never with the replay caches the plans' retention
-        // reaches, GraphPoint conversion included. The binding leases only
-        // fixed placement until the submission recorded its fences: they
-        // end here, and a slab freed or a region shrunk from now on is
-        // released physically once the work completes (allocation fences).
-        submission._retained = Arc::new(GraphRetention { _runs: self.runs });
+        // The binding leases only fixed placement until the submission
+        // recorded its fences: they end here, and a slab freed or a region
+        // shrunk from now on is released physically once the work completes.
         drop(self.binding_leases);
         Ok((NativeGraphCompletion { submission }, fence))
     }
-}
-
-/// The storage a sequence's runs reach, transferred to its completion
-/// alone. Replay caches must never retain it.
-struct GraphRetention {
-    _runs: Vec<QueuedRun>,
 }
 
 /// One queued run: its plan's sealed nodes over the storage it binds.
@@ -7759,6 +7756,110 @@ struct QueuedRun {
     cross_port_alias: bool,
 }
 
+/// Physical ABI binding resolved for one site of a [`QueuedRun`].
+struct ResolvedSite<'s> {
+    allocation: &'s Allocation,
+    offset: u64,
+    abi_bytes: u64,
+    lease: Option<(u64, super::graph_replays::WeakDep)>,
+}
+
+/// Single-owner physical site resolution shared by [`QueuedRun::dispatch`] and
+/// [`QueuedRun::buffer_views`]: derives `(allocation, offset, physical ABI
+/// extent, lease)` together so dispatch and replay-binding metadata never
+/// disagree. Record-port and workspace-record sites bind their address table
+/// with extent `record_table_bytes(count)` (keeping payload reach/lifetime
+/// separate via `Records`); direct views bind their payload allocation with
+/// extent `site_bytes` and carry any pooled `SlabHold`.
+fn resolve_site_binding<'s>(
+    externals: &'s [Option<External>],
+    workspace: &'s Option<Arc<Allocation>>,
+    workspace_records: &'s Option<Arc<Allocation>>,
+    sync: &'s Option<Arc<Allocation>>,
+    upload: &'s Option<UploadRegion>,
+    outputs: &'s Option<Arc<Allocation>>,
+    region: Region,
+    offset: u64,
+    site_bytes: u64,
+    records: SiteRecords,
+) -> ResolvedSite<'s> {
+    let alloc = |slot: &'s Option<Arc<Allocation>>| {
+        &**slot
+            .as_ref()
+            .expect("a planned graph storage region is present")
+    };
+    let external = |port: u32| {
+        externals[port as usize]
+            .as_ref()
+            .expect("attach bound every external port")
+    };
+    match (region, records) {
+        (Region::External(port), SiteRecords::Port(count)) => {
+            let records = external(port)
+                .records
+                .as_ref()
+                .expect("binding a record port forms its records");
+            let entry = offset / records.record;
+            ResolvedSite {
+                allocation: &*records.table,
+                offset: records.table_offset + seismic_lang::registry::record_table_entry(entry),
+                abi_bytes: seismic_lang::registry::record_table_bytes(count)
+                    .expect("sealed record port count fits u64"),
+                lease: None,
+            }
+        }
+        (Region::Workspace, SiteRecords::Workspace { records, table }) => ResolvedSite {
+            allocation: alloc(workspace_records),
+            offset: table,
+            abi_bytes: seismic_lang::registry::record_table_bytes(records.get())
+                .expect("sealed workspace record count fits u64"),
+            lease: None,
+        },
+        (Region::External(port), SiteRecords::None) => {
+            let ext = external(port);
+            ResolvedSite {
+                allocation: &*ext.allocation,
+                offset: ext.offset + offset,
+                abi_bytes: site_bytes,
+                lease: ext.slab_hold.as_ref().map(|hold| {
+                    (
+                        hold.identity(),
+                        Arc::downgrade(hold) as super::graph_replays::WeakDep,
+                    )
+                }),
+            }
+        }
+        (Region::Workspace, SiteRecords::None) => ResolvedSite {
+            allocation: alloc(workspace),
+            offset,
+            abi_bytes: site_bytes,
+            lease: None,
+        },
+        (Region::Sync, SiteRecords::None) => ResolvedSite {
+            allocation: alloc(sync),
+            offset,
+            abi_bytes: site_bytes,
+            lease: None,
+        },
+        (Region::Upload, SiteRecords::None) => ResolvedSite {
+            allocation: &**upload
+                .as_ref()
+                .expect("a planned graph storage region is present")
+                .kernel_allocation(),
+            offset,
+            abi_bytes: site_bytes,
+            lease: None,
+        },
+        (Region::Outputs, SiteRecords::None) => ResolvedSite {
+            allocation: alloc(outputs),
+            offset,
+            abi_bytes: site_bytes,
+            lease: None,
+        },
+        (region, records) => unreachable!("a {records:?} record site in {region:?}"),
+    }
+}
+
 /// The tensor a queued run binds to an external port.
 struct External {
     allocation: Arc<Allocation>,
@@ -7769,6 +7870,12 @@ struct External {
     offset: u64,
     /// Where a record port binds the port, the view's records.
     records: Option<Arc<Records>>,
+    /// Pooled slab lease (`SlabHold`) when the bound view lies inside a shared
+    /// `PoolBlock` allocation. Kept alive inside `QueuedRun` (owned by
+    /// `BindingLease` through submission completion) so the granule cannot be
+    /// reassigned while in flight, and exposed as a `WeakDep` + monotonic
+    /// lease identity to graph replay caches.
+    slab_hold: Option<Arc<crate::pool::SlabHold>>,
 }
 
 impl QueuedRun {
@@ -7796,49 +7903,39 @@ impl QueuedRun {
             .expect("binding a record port forms its records")
     }
 
+    fn resolve_site<'s>(&'s self, region: Region, offset: u64, site_bytes: u64, records: SiteRecords) -> ResolvedSite<'s> {
+        resolve_site_binding(
+            &self.externals,
+            &self.workspace,
+            &self.workspace_records,
+            &self.sync,
+            &self.upload,
+            &self.outputs,
+            region,
+            offset,
+            site_bytes,
+            records,
+        )
+    }
+
     /// Node `node`; the buffers its kernel binds are appended to `buffers`
     /// (`DispatchList::dispatch`).
     fn dispatch<'s>(&'s self, node_idx: usize, buffers: &mut Vec<(&'s Allocation, u64)>) -> Dispatch<'s> {
-        let run = self;
         let node = &self.plan.topology.nodes[node_idx];
         let kernel = &self.plan.kernels[node_idx];
-        let region = |region: &'s Option<Arc<Allocation>>| {
-            &**region
-                .as_ref()
-                .expect("a planned graph storage region is present")
-        };
-        kernel.bind(node.sites.iter().enumerate().map(|(i, site)| {
-            let idx = node.site_base + i;
-            let offset = self.plan.site_offsets[idx];
-            let records = self.plan.site_records[idx];
-            match (site.region, records) {
-                (Region::External(port), SiteRecords::Port(_)) => {
-                    let records = run.records(port);
-                    let entry = offset / records.record;
-                    (
-                        &*records.table,
-                        records.table_offset + seismic_lang::registry::record_table_entry(entry),
-                    )
-                }
-                (Region::Workspace, SiteRecords::Workspace { table, .. }) => (region(&run.workspace_records), table),
-                (Region::External(port), SiteRecords::None) => {
-                    let external = run.external(port);
-                    (&*external.allocation, external.offset + offset)
-                }
-                (Region::Workspace, SiteRecords::None) => (region(&run.workspace), offset),
-                (Region::Sync, SiteRecords::None) => (region(&run.sync), offset),
-                (Region::Upload, SiteRecords::None) => (
-                    &**run
-                        .upload
-                        .as_ref()
-                        .expect("a planned graph storage region is present")
-                        .kernel_allocation(),
-                    offset,
-                ),
-                (Region::Outputs, SiteRecords::None) => (region(&run.outputs), offset),
-                (region, records) => unreachable!("a {records:?} record site in {region:?}"),
-            }
-        }), buffers);
+        kernel.bind(
+            node.sites.iter().enumerate().map(|(i, site)| {
+                let idx = node.site_base + i;
+                let resolved = self.resolve_site(
+                    site.region,
+                    self.plan.site_offsets[idx],
+                    self.plan.site_bytes[idx],
+                    self.plan.site_records[idx],
+                );
+                (resolved.allocation, resolved.offset)
+            }),
+            buffers,
+        );
         Dispatch {
             kernel,
             words: self.plan.node_words(node_idx),
@@ -7846,6 +7943,30 @@ impl QueuedRun {
             rounds: self.plan.rounds[node_idx],
             representations: &node.representations,
         }
+    }
+
+    /// Physical ABI buffer extent and optional suballocation lease
+    /// `(SlabHold::identity(), WeakDep)` for each ABI-bound buffer of `node_idx`.
+    fn buffer_views(
+        &self,
+        node_idx: usize,
+        views: &mut Vec<(u64, Option<(u64, super::graph_replays::WeakDep)>)>,
+    ) {
+        let node = &self.plan.topology.nodes[node_idx];
+        let kernel = &self.plan.kernels[node_idx];
+        kernel.bind(
+            node.sites.iter().enumerate().map(|(i, site)| {
+                let idx = node.site_base + i;
+                let resolved = self.resolve_site(
+                    site.region,
+                    self.plan.site_offsets[idx],
+                    self.plan.site_bytes[idx],
+                    self.plan.site_records[idx],
+                );
+                (resolved.abi_bytes, resolved.lease)
+            }),
+            views,
+        );
     }
 
     /// The launches, (node, ordinal), whose launch conditions' words, as
@@ -8057,9 +8178,10 @@ fn over_placeholders<R>(
     let crate::backends::OpenedKind::Cuda(opened) = &device.kind else {
         unreachable!("only CUDA records a layout's graph");
     };
-    // The device's own: recording is caused by no holder's allocation, and
-    // runs on whatever thread first submits the layout.
-    let placeholder = Charges::recording(device).allocate_zeroed(BUFFER_ALIGNMENT, BUFFER_ALIGNMENT)?;
+    // Reuse the device's permanent recording placeholder (allocated and
+    // accounted once on `NativeState`), so newly instantiated graphs never
+    // hold an immediately freed device pointer in disabled or upload nodes.
+    let placeholder = device.native.recording_placeholder(device)?;
     let runs = plans
         .iter()
         .map(|plan| PlaceholderRun { plan, placeholder: &placeholder, layout })
@@ -8357,6 +8479,15 @@ impl DispatchList for SequenceList<'_> {
         let upload = run.upload.as_ref()?;
         let device = upload.device.as_ref()?;
         Some((&upload.host, device, run.plan.upload_bytes))
+    }
+
+    fn buffer_views(
+        &self,
+        index: usize,
+        views: &mut Vec<(u64, Option<(u64, super::graph_replays::WeakDep)>)>,
+    ) {
+        let (run, node) = self.nodes[index];
+        self.runs[run].buffer_views(node, views);
     }
 }
 
@@ -10539,5 +10670,114 @@ mod condition_tests {
             draft.seal(),
             Err(CallError::Workflow(WorkflowError::ConditionWord { node: 0 }))
         ));
+    }
+}
+
+#[cfg(test)]
+mod site_resolution_tests {
+    use super::*;
+
+    /// Record-port and workspace-record sites bind their address table with
+    /// physical ABI extent `record_table_bytes(count)` at the exact table
+    /// offset (not the payload `site_bytes`), while direct external views bind
+    /// their payload allocation with extent `site_bytes` and retain any pooled
+    /// `SlabHold` lease.
+    #[test]
+    fn resolve_site_uses_record_table_bytes_at_nonzero_offset_and_keeps_payload_lease_separate() {
+        let device = crate::devices::Devices::discover(&[])
+            .expect("device discovery")
+            .open_backend(BackendName::Cpu)
+            .expect("CPU device");
+        let payload_alloc = Charges::recording(&device).allocate_zeroed(16_384, BUFFER_ALIGNMENT).unwrap();
+        let table_alloc = Charges::recording(&device).allocate_zeroed(256, BUFFER_ALIGNMENT).unwrap();
+        let workspace_records = Charges::recording(&device).allocate_zeroed(256, BUFFER_ALIGNMENT).unwrap();
+        let hold = crate::pool::SlabHold::new_for_test(7, 3);
+        let records = Arc::new(Records {
+            table: table_alloc.clone(),
+            table_offset: 24,
+            count: 4,
+            record: 4096,
+            storage: Some((payload_alloc.clone(), 0)),
+        });
+
+        let externals = vec![
+            Some(External {
+                allocation: payload_alloc.clone(),
+                condition_allocation: payload_alloc.clone(),
+                offset: 0,
+                records: Some(records),
+                slab_hold: Some(hold.clone()),
+            }),
+            Some(External {
+                allocation: payload_alloc.clone(),
+                condition_allocation: payload_alloc.clone(),
+                offset: 512,
+                records: None,
+                slab_hold: Some(hold.clone()),
+            }),
+        ];
+        let ws_rec = Some(workspace_records.clone());
+        let resolve = |region, offset, site_bytes, site_records| {
+            resolve_site_binding(
+                &externals,
+                &None,
+                &ws_rec,
+                &None,
+                &None,
+                &None,
+                region,
+                offset,
+                site_bytes,
+                site_records,
+            )
+        };
+
+        // 1) External record port: 2 x 4 KiB records (8192 payload bytes) at
+        //    site offset 4096 (entry 1) on a table starting at nonzero offset 24
+        //    -> physical ABI slice is `table_alloc` at offset 24 + 8 = 32 with
+        //    extent `record_table_bytes(2) == 16`, NOT 8192, and no payload lease.
+        let resolved_port = resolve(
+            Region::External(0),
+            4096,
+            8192,
+            SiteRecords::Port(2),
+        );
+        assert_eq!(resolved_port.allocation.identity(), table_alloc.identity());
+        assert_eq!(resolved_port.offset, 24 + seismic_lang::registry::record_table_entry(1));
+        assert_eq!(resolved_port.abi_bytes, seismic_lang::registry::record_table_bytes(2).unwrap());
+        assert_eq!(resolved_port.abi_bytes, 16);
+        assert!(resolved_port.lease.is_none());
+
+        // 2) Workspace record site: 3 records at table offset 16 -> physical
+        //    ABI extent is `record_table_bytes(3) == 24`, NOT payload 12288.
+        let resolved_ws = resolve(
+            Region::Workspace,
+            0,
+            12_288,
+            SiteRecords::Workspace {
+                records: NonZeroU64::new(3).unwrap(),
+                table: 16,
+            },
+        );
+        assert_eq!(resolved_ws.allocation.identity(), workspace_records.identity());
+        assert_eq!(resolved_ws.offset, 16);
+        assert_eq!(resolved_ws.abi_bytes, seismic_lang::registry::record_table_bytes(3).unwrap());
+        assert_eq!(resolved_ws.abi_bytes, 24);
+        assert!(resolved_ws.lease.is_none());
+
+        // 3) Direct pooled external view: payload offset 512 + 64 = 576,
+        //    physical ABI extent 256, carrying the live `SlabHold` lease.
+        let resolved_direct = resolve(
+            Region::External(1),
+            64,
+            256,
+            SiteRecords::None,
+        );
+        assert_eq!(resolved_direct.allocation.identity(), payload_alloc.identity());
+        assert_eq!(resolved_direct.offset, 576);
+        assert_eq!(resolved_direct.abi_bytes, 256);
+        let (lease_id, lease_dep) = resolved_direct.lease.expect("direct pooled view carries SlabHold lease");
+        assert_eq!(lease_id, hold.identity());
+        assert_eq!(lease_dep.strong_count(), 3, "hold + two externals keep SlabHold live");
     }
 }
