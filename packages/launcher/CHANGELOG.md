@@ -1,5 +1,13 @@
 # @magnitudedev/cli
 
+## 0.3.13
+
+### Patch Changes
+
+- [`da548ed`](https://github.com/magnitudedev/magnitude/commit/da548ed103dd19e71e35b53e082cff8d58f5333c) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Vulkan GLSL empty `struct packets_packet` syntax error (`packets.glsl:602`) that prevented vision-enabled (`vision_norm`) and banked MoE (`routed_output_sited`) models from compiling on Vulkan.
+
+- [`829c293`](https://github.com/magnitudedev/magnitude/commit/829c293c8236d7d93df38c521f4181758780623f) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows WDDM CUDA streamed-MoE decode deadlocks by synchronizing the transfer stream directly with `cuStreamSynchronize` without holding `TransferInner::issuing`, removing `cuLaunchHostFunc` from host-gated CUDA graph replays, and pre-warming `EventPool` for multi-step 40+ layer overlap.
+
 ## 0.3.12
 
 ### Patch Changes
