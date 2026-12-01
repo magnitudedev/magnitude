@@ -505,15 +505,32 @@ impl Estimate {
     /// Room available to elastic bank growth under `rise` (host supply pulse)
     /// and `wired_rise` (wired ceiling pulse).
     fn room_for_growth(&self, rise: u64, wired_rise: u64) -> u64 {
+        let graph_slots = if self.graph_slots_yield_to_bank {
+            self.cache_of(CacheKind::GraphSlots)
+        } else {
+            0
+        };
+        let prefix = if self.prefix_yields_to_bank {
+            self.cache_of(CacheKind::Prefix)
+        } else {
+            0
+        };
+        self.room_for_growth_with(rise, wired_rise, graph_slots.saturating_add(prefix))
+    }
+
+    /// Single-owner growth-room calculation under `rise`, `wired_rise`, and
+    /// `reclaimed_cache` bytes of non-bank cache treated as available to bank
+    /// growth.
+    fn room_for_growth_with(&self, rise: u64, wired_rise: u64, reclaimed_cache: u64) -> u64 {
         match (self.read.ceiling, self.read.grant) {
             (Some(_), Some(grant)) => {
                 let supply_budget = self.pinned_supply_budget().saturating_sub(rise);
                 let wired_budget = grant
                     .saturating_sub(self.read.unit)
                     .saturating_sub(wired_rise);
-                self.room_in(supply_budget.min(wired_budget), 0)
+                self.room_in_with(supply_budget.min(wired_budget), 0, reclaimed_cache)
             }
-            _ => self.room_in(self.bank_budget(), rise),
+            _ => self.room_in_with(self.bank_budget(), rise, reclaimed_cache),
         }
     }
 
@@ -800,14 +817,95 @@ impl Estimate {
         } else {
             0
         };
+        self.room_in_with(budget, reserve, graph_slots.saturating_add(prefix))
+    }
+
+    fn room_in_with(&self, budget: u64, reserve: u64, reclaimed_cache: u64) -> u64 {
         let bank = self.cache_of(CacheKind::Bank)
             + self.cache_of(CacheKind::Table)
-            + graph_slots
-            + prefix
-            + self.bank_spare;
-        let beside = self.committed.saturating_add(self.cache - bank).saturating_add(self.shed);
+            + self.bank_spare
+            + reclaimed_cache;
+        let beside = self.committed.saturating_add(self.cache.saturating_sub(bank)).saturating_add(self.shed);
         let room = budget.saturating_sub(beside.saturating_add(reserve));
         self.read.cap.map_or(room, |cap| room.min(cap.saturating_sub(beside)))
+    }
+
+    /// Additional admissible bytes available to elastic bank growth above
+    /// current bank/table/bank-spare holdings if `reclaimed_cache` bytes of
+    /// non-bank cache (`GraphSlots` or `Prefix`) were evicted.
+    ///
+    /// On unwired unified host stores (`Self::is_unwired_unified_host`),
+    /// delegates directly to the single-owner [`Self::unwired_uma_grow_room`]
+    /// on the counterfactual store state (with `reclaimed_cache` released,
+    /// `Critical` pressure veto, competing unbacked commitments, and retained
+    /// `GraphSlots` credited against `prefill_reserve` unless evicted). On
+    /// discrete and wired stores, reuses [`Self::room_for_growth_with`] gated
+    /// by `read.grows`.
+    pub fn bank_growth_room(&self, reclaimed_cache: u64, evicts_graph_slots: bool, prefill_reserve: u64) -> u64 {
+        let held = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
+        let total = if self.is_unwired_unified_host() {
+            let mut counterfactual = self.clone();
+            let clamped = reclaimed_cache.min(counterfactual.cache.saturating_sub(held));
+            let physical = clamped.min(counterfactual.allocated);
+            counterfactual.cache = counterfactual.cache.saturating_sub(clamped);
+            counterfactual.allocated = counterfactual.allocated.saturating_sub(physical);
+            counterfactual.read.immediate_supply = counterfactual
+                .read
+                .immediate_supply
+                .saturating_add(i64::try_from(physical).unwrap_or(i64::MAX));
+            counterfactual.graph_slots_yield_to_bank = false;
+            if evicts_graph_slots {
+                let gs = counterfactual.cache_of[CacheKind::GraphSlots.index()];
+                counterfactual.cache_of[CacheKind::GraphSlots.index()] = gs.saturating_sub(clamped);
+            }
+            counterfactual.unwired_uma_grow_room(prefill_reserve, 0)
+        } else {
+            if !self.read.grows {
+                return 0;
+            }
+            let rise = self.read.rise.max(self.read.peak_rise);
+            let wired_rise = self.read.wired_rise.max(self.read.peak_wired_rise);
+            self.room_for_growth_with(rise, wired_rise, reclaimed_cache)
+        };
+        total.saturating_sub(held)
+    }
+
+    /// Least physical release (whole multiples of `release_unit`, capped at
+    /// `victim_bytes`) of non-`GraphSlots` cache (`Prefix`) whose admissible
+    /// bank growth room reaches `needed_growth`, or `None` when even releasing
+    /// all `victim_bytes` cannot fund `needed_growth`.
+    ///
+    /// Binary-searches `1..=max_units` against [`Self::bank_growth_room`]
+    /// (monotone non-decreasing in `reclaimed_cache`) so any deficit below the
+    /// store's reserve (where `bank_growth_room(0, ..) == 0`) is charged into
+    /// the surrendered bytes rather than lost to zero-clamping.
+    pub fn min_prefix_release(
+        &self,
+        needed_growth: u64,
+        victim_bytes: u64,
+        release_unit: u64,
+        prefill_reserve: u64,
+    ) -> Option<u64> {
+        if needed_growth == 0 || victim_bytes == 0 {
+            return None;
+        }
+        if self.bank_growth_room(victim_bytes, false, prefill_reserve) < needed_growth {
+            return None;
+        }
+        let unit = release_unit.max(1).min(victim_bytes);
+        let max_units = victim_bytes.div_ceil(unit);
+        let release_for = |units: u64| units.saturating_mul(unit).min(victim_bytes);
+        let mut lo = 1u64;
+        let mut hi = max_units;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.bank_growth_room(release_for(mid), false, prefill_reserve) >= needed_growth {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        Some(release_for(lo))
     }
 
     pub fn target(&self) -> u64 {

@@ -80,12 +80,20 @@ impl Ledger {
         self.store.identity.clone()
     }
 
-    /// Record the marginal value per byte of growing `CacheKind::Bank` from
-    /// its floor when no `CacheKind::Bank` bytes are currently held.
+    /// Record the marginal value per byte of growing `CacheKind::Bank` into
+    /// each evictable cache kind (`GraphSlots` and `Prefix`), setting both to
+    /// `value`.
     pub fn set_bank_marginal_value(&self, value: Option<Value>) {
+        self.set_bank_marginal_values(value, value);
+    }
+
+    /// Record distinct marginal values per byte of growing `CacheKind::Bank`
+    /// into `CacheKind::GraphSlots` and `CacheKind::Prefix` respectively.
+    pub fn set_bank_marginal_values(&self, graph_slots: Option<Value>, prefix: Option<Value>) {
         let mut state = self.state();
-        if state.bank_marginal_value != value {
-            state.bank_marginal_value = value;
+        if state.bank_marginal_graph_slots != graph_slots || state.bank_marginal_prefix != prefix {
+            state.bank_marginal_graph_slots = graph_slots;
+            state.bank_marginal_prefix = prefix;
             state.holdings += 1;
         }
     }

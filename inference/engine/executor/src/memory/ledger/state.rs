@@ -107,12 +107,14 @@ pub(super) struct State {
     /// Reclamation strategy for every cache and pool entry, keyed by `EntryId`,
     /// set at entry creation and removed on [`Self::release`].
     pub(super) reclaim: HashMap<EntryId, super::admission::Reclaim>,
-    /// Marginal value per byte of growing `CacheKind::Bank` from its floor
-    /// when no `CacheKind::Bank` bytes are currently held (e.g. after
-    /// synchronous reclaim for a large prompt group), so lower-value idle
-    /// caches (`GraphSlots`, `Prefix`) still yield when the bank's first
-    /// growth step is worth more per byte.
-    pub(super) bank_marginal_value: Option<Value>,
+    /// Marginal value per byte of growing `CacheKind::Bank` into the bytes
+    /// actually freed by evicting `CacheKind::GraphSlots`, priced at
+    /// `free_room -> free_room + graph_slots_bytes`.
+    pub(super) bank_marginal_graph_slots: Option<Value>,
+    /// Marginal value per byte of growing `CacheKind::Bank` into the bytes
+    /// actually freed by evicting `CacheKind::Prefix`, priced at
+    /// `free_room -> free_room + prefix_bytes`.
+    pub(super) bank_marginal_prefix: Option<Value>,
 }
 
 /// The store's latest folded reading and the per-reading state that only
@@ -462,7 +464,15 @@ impl State {
                 _ => {}
             }
         }
-        let bank = bank.or(self.bank_marginal_value);
+        // Prefer the victim-specific marginal value of the bank's growth into
+        // `other`'s actual releasable bytes over the average value of its
+        // already-held hot slots.
+        let marginal = match other {
+            CacheKind::GraphSlots => self.bank_marginal_graph_slots,
+            CacheKind::Prefix => self.bank_marginal_prefix,
+            _ => None,
+        };
+        let bank = marginal.or(bank);
         match (bank, target) {
             (Some(bank), Some(target)) => target <= bank,
             (None, Some(target)) => target == Value::NONE,

@@ -856,7 +856,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let prior_steps = self.served.prompt_groups.saturating_mul(self.prior()?.decode_steps());
             let bank_uses = self.served.decode_steps.max(prior_steps);
             if let Some(bytes) = std::num::NonZeroU64::new(device_ledger.estimate().cache_of(CacheKind::Bank)) {
-                device_ledger.set_bank_marginal_value(None);
                 if let Some(held) = self.held_slots()? {
                     let live_steps = bank.live_steps();
                     let measures_generation = self.measures_generation;
@@ -895,58 +894,93 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         });
                     }
                 }
-            } else if let Some(plan) = self.expert_bank_plan().filter(|plan| plan.floor() < plan.ceiling) {
-                // Bank is at floor (0 resident cache bytes, e.g. after a prompt
-                // group reclaimed it synchronously). Price the first granule
-                // growth step above floor so lower-value idle caches
-                // (`GraphSlots`, `Prefix`) still yield to bank regrowth.
-                let floor = plan.floor();
+            }
+            // Price the marginal value of bank growth separately for each
+            // evictable cache kind (`GraphSlots` and `Prefix`) on the device
+            // store, using `Estimate::bank_growth_room` (the exact admissible
+            // growth room including unwired-UMA immediate supply, critical/harm
+            // `grows` gate, peak guarantee, and `prefill_idle_class_bytes`).
+            // Published unconditionally once per valuation so unavailable
+            // observations (`decode_price == None`) never leave a stale price.
+            let (gs_marginal, prefix_marginal) = if let Some(plan) = self.expert_bank_plan() {
                 let charge = |slots| {
                     plan.resident_charge(slots)
                         .expect("invariant violated: a bank plan charges every size within its ceiling")
                 };
-                let floor_charge = charge(floor);
-                let first_delta = ((floor + 1)..=plan.ceiling)
-                    .find_map(|s| charge(s).checked_sub(floor_charge).filter(|&d| d > 0));
-                if let Some(step_bytes) = first_delta.and_then(std::num::NonZeroU64::new) {
-                    let step_slots = crate::experts::derived::slots_within(
-                        step_bytes.get(),
-                        (floor, plan.ceiling),
-                        &|s| Ok::<_, std::convert::Infallible>(charge(s)),
-                    )
-                    .unwrap_or_else(|never| match never {});
-                    let step_held = plan.held_slots_runtime(step_slots, bank.host_slots());
-                    let live_steps = bank.live_steps();
-                    let measures_generation = self.measures_generation;
-                    let saved = if let Some(cached) = self.bank_value_cache.as_ref().filter(|c| {
-                        c.measures_generation == measures_generation
-                            && c.held == step_held
-                            && c.live_steps == live_steps
-                    }) {
-                        Some(cached.saved)
-                    } else if let Some(price) = self.decode_price()? {
-                        let floor_held = plan.held_slots_runtime(floor, bank.host_slots());
-                        let saved = price.step(&floor_held).total_seconds - price.step(&step_held).total_seconds;
-                        self.bank_value_cache = Some(super::BankValueCache {
-                            measures_generation,
-                            held: step_held,
-                            live_steps,
-                            held_step_seconds: None,
-                            saved,
-                        });
-                        Some(saved)
+                let est = device_ledger.estimate();
+                let prefill_reserve = plan.prefill_idle_class_bytes;
+                let base_room = est.bank_growth_room(0, false, prefill_reserve);
+                let current = bank.slots().max(plan.floor());
+                let free_base = crate::experts::derived::slots_within(
+                    base_room,
+                    (current, plan.ceiling),
+                    &|s| Ok::<_, std::convert::Infallible>(charge(s)),
+                )
+                .unwrap_or_else(|never| match never {});
+                if free_base >= plan.ceiling {
+                    (Some(Value::NONE), Some(Value::NONE))
+                } else if let Some(price) = self.decode_price()? {
+                    // On discrete tiered devices, device-store eviction leaves
+                    // `host_slots` fixed; on UMA (`!plan.tiered()`), `host_slots`
+                    // is 0 (`HeldSlots::unified`).
+                    let host_slots = if plan.tiered() { bank.host_slots() } else { 0 };
+                    let base_held = plan.held_slots_runtime(free_base, host_slots);
+                    let at_base = if free_base == current {
+                        held_step_seconds.unwrap_or_else(|| price.step(&base_held).total_seconds)
                     } else {
-                        None
+                        price.step(&base_held).total_seconds
                     };
-                    if let Some(saved) = saved {
-                        device_ledger.set_bank_marginal_value(Some(Value::recompute(
-                            saved.max(0.0),
-                            bank_uses.max(1),
-                            step_bytes,
-                        )));
-                    }
+                    let current_charge = charge(current);
+                    // Price the physically surrendered victim extent:
+                    // - `GraphSlots` (`evicts_graph_slots = true`) releases whole
+                    //   (`release_unit == victim_bytes`).
+                    // - `Prefix` (`evicts_graph_slots = false`) uses `Reclaim::Deferred`
+                    //   and drops whole retained prefix entries (`release_unit`), so even
+                    //   a 1-byte shortfall pays at least one full `release_unit`!
+                    let marginal_for = |victim_bytes: u64, release_unit: u64, evicts_graph_slots: bool| -> Value {
+                        if victim_bytes == 0 {
+                            return Value::NONE;
+                        }
+                        let with_victim_room =
+                            est.bank_growth_room(victim_bytes, evicts_graph_slots, prefill_reserve);
+                        let with_victim = crate::experts::derived::slots_within(
+                            with_victim_room,
+                            (current, plan.ceiling),
+                            &|s| Ok::<_, std::convert::Infallible>(charge(s)),
+                        )
+                        .unwrap_or_else(|never| match never {});
+                        if with_victim <= free_base {
+                            return Value::NONE;
+                        }
+                        let needed_growth = charge(with_victim).saturating_sub(current_charge);
+                        let surrendered = if evicts_graph_slots {
+                            victim_bytes
+                        } else {
+                            est.min_prefix_release(needed_growth, victim_bytes, release_unit, prefill_reserve)
+                                .unwrap_or(0)
+                        };
+                        let Some(bytes) = std::num::NonZeroU64::new(surrendered) else {
+                            return Value::NONE;
+                        };
+                        let victim_held = plan.held_slots_runtime(with_victim, host_slots);
+                        let saved = (at_base - price.step(&victim_held).total_seconds).max(0.0);
+                        Value::recompute(saved, bank_uses.max(1), bytes)
+                    };
+                    let releasable_gs = self.idle_class.bytes().min(est.cache_of(CacheKind::GraphSlots));
+                    let prefix_total = est.cache_of(CacheKind::Prefix);
+                    let prefix_entry = self.retained_entry_bytes().min(prefix_total);
+                    let prefix_unit = if prefix_entry > 0 { prefix_entry } else { prefix_total };
+                    (
+                        Some(marginal_for(releasable_gs, releasable_gs, true)),
+                        Some(marginal_for(prefix_total, prefix_unit, false)),
+                    )
+                } else {
+                    (Some(Value::NONE), Some(Value::NONE))
                 }
-            }
+            } else {
+                (None, None)
+            };
+            device_ledger.set_bank_marginal_values(gs_marginal, prefix_marginal);
         }
         self.value_idle_class();
         if let (Some((tokens, hits)), Some(bytes)) = (prefix, std::num::NonZeroU64::new(self.retained_entry_bytes())) {
