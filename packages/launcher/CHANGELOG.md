@@ -1,5 +1,11 @@
 # @magnitudedev/cli
 
+## 0.3.14
+
+### Patch Changes
+
+- [`054cfb0`](https://github.com/magnitudedev/magnitude/commit/054cfb06e70afda203a108b9c0105eaee7839474) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows WDDM CUDA streamed-MoE decode deadlocks by detecting WDDM via `cuDeviceGetLuid` (`Executor::is_wddm`) and gating unified `decode_dma` (`BatchMemOp(WAIT_VALUE_32)` compute-stream parks) off on WDDM while keeping Linux, Windows TCC, and prefill `tier_copy_dma` intact.
+
 ## 0.3.13
 
 ### Patch Changes
