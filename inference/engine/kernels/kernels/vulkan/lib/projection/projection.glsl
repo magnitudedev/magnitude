@@ -703,55 +703,6 @@ void projection_gemv_stage(projection_prologue in_, const int norm, const uint m
     }
 }
 
-// One packet of the R weight rows (and, paired, of the second tensor).
-void projection_gemv_load_of(const int wk, const int uk, const bool paired, const uint r_rows, projection_weights w,
-    projection_weights u, uint first_row, uint rows, uint p, out packets_packet a[PROJECTION_GEMV_MAX_R],
-    out packets_packet b[PROJECTION_GEMV_MAX_R]) {
-    [[unroll]] for (uint r = 0u; r < r_rows; ++r) {
-        const uint n = min(first_row + r, rows - 1u);
-        a[r] = projection_packet(wk, w, n, p);
-        if (paired)
-            b[r] = projection_packet(uk, u, n, p);
-    }
-}
-
-#define PROJECTION_GEMV_LOAD(KIND) \
-    else if (wk == KIND) { \
-        projection_gemv_load_of(KIND, KIND, false, r_rows, w, u, first_row, rows, p, a, b); \
-    }
-
-void projection_gemv_load(const int wk, const int uk, const bool paired, const uint r_rows, projection_weights w,
-    projection_weights u, uint first_row, uint rows, uint p, out packets_packet a[PROJECTION_GEMV_MAX_R],
-    out packets_packet b[PROJECTION_GEMV_MAX_R]) {
-    if (paired) {
-        projection_gemv_load_of(wk, uk, true, r_rows, w, u, first_row, rows, p, a, b);
-    }
-#if defined(KERNEL_W0)
-    PROJECTION_GEMV_LOAD(PACKETS_W0)
-#endif
-#if defined(KERNEL_W1) && PACKETS_W1 != PACKETS_W0
-    PROJECTION_GEMV_LOAD(PACKETS_W1)
-#endif
-#if defined(KERNEL_W2) && PACKETS_W2 != PACKETS_W0 && PACKETS_W2 != PACKETS_W1
-    PROJECTION_GEMV_LOAD(PACKETS_W2)
-#endif
-#if defined(KERNEL_W3) && PACKETS_W3 != PACKETS_W0 && PACKETS_W3 != PACKETS_W1 && PACKETS_W3 != PACKETS_W2
-    PROJECTION_GEMV_LOAD(PACKETS_W3)
-#endif
-#if defined(KERNEL_W4) && PACKETS_W4 != PACKETS_W0 && PACKETS_W4 != PACKETS_W1 && PACKETS_W4 != PACKETS_W2 && PACKETS_W4 != PACKETS_W3
-    PROJECTION_GEMV_LOAD(PACKETS_W4)
-#endif
-#if defined(KERNEL_W5) && PACKETS_W5 != PACKETS_W0 && PACKETS_W5 != PACKETS_W1 && PACKETS_W5 != PACKETS_W2 && PACKETS_W5 != PACKETS_W3 && PACKETS_W5 != PACKETS_W4
-    PROJECTION_GEMV_LOAD(PACKETS_W5)
-#endif
-#if defined(KERNEL_W6) && PACKETS_W6 != PACKETS_W0 && PACKETS_W6 != PACKETS_W1 && PACKETS_W6 != PACKETS_W2 && PACKETS_W6 != PACKETS_W3 && PACKETS_W6 != PACKETS_W4 && PACKETS_W6 != PACKETS_W5
-    PROJECTION_GEMV_LOAD(PACKETS_W6)
-#endif
-#if defined(KERNEL_W7) && PACKETS_W7 != PACKETS_W0 && PACKETS_W7 != PACKETS_W1 && PACKETS_W7 != PACKETS_W2 && PACKETS_W7 != PACKETS_W3 && PACKETS_W7 != PACKETS_W4 && PACKETS_W7 != PACKETS_W5 && PACKETS_W7 != PACKETS_W6
-    PROJECTION_GEMV_LOAD(PACKETS_W7)
-#endif
-}
-
 // The dot product of eight codes (even, odd) with eight activations, in
 // column order: one multiply, then fused multiply-adds (`dot()` under
 // NoContraction would lower to separate multiplies and adds).
@@ -784,120 +735,92 @@ float projection_code_dot8(const int kind, packets_packet packet, uint step, con
     return projection_dot8(ce, co, xe, xo);
 }
 
-// Accumulate one loaded packet (chunk-local `local`) for every activation row
-// of the staging from uvec4 `word` (as F32 where `f32`), its codes decoded by
-// `arithmetic` where asked (`packets_codes`).
-void projection_gemv_accumulate_of(const int wk, const int uk, const bool paired, const uint r_rows, const uint maxm,
-    const bool f32, const bool arithmetic, const int act, inout float acc[PROJECTION_GEMV_SUMS],
-    inout float acc2[PROJECTION_GEMV_SUMS], packets_packet a[PROJECTION_GEMV_MAX_R],
-    packets_packet b[PROJECTION_GEMV_MAX_R], uint local, uint m_rows, uint chunk, uint word) {
+// Load and accumulate packet `p` (chunk-local `local`) of one weight tensor
+// across `r_rows` weight rows and every activation row of the staging from
+// uvec4 `word` (as F32 where `f32`), one weight row at a time so at most one
+// `packets_packet` and one sub-step's decoded codes are live in registers.
+void projection_gemv_step_of(const int kind, const uint r_rows, const uint maxm, const bool f32,
+    const bool arithmetic, const int act, projection_weights w, uint first_row, uint rows, uint p,
+    uint local, uint m_rows, uint chunk, uint word, inout float acc[PROJECTION_GEMV_SUMS]) {
     const uint sums = projection_gemv_sums_float(f32, word, maxm, chunk);
-    [[unroll]] for (uint step = 0u; step < 4u; ++step) {
-        if (maxm == 1u) {
-            // One activation row: each weight row's codes are decoded where
-            // they are used, never held for all R rows at once.
-            if (m_rows > 0u) {
-                vec4 xe, xo;
-                projection_gemv_x8(act, f32, projection_gemv_x_word(f32, word, 0u, step, chunk, local), chunk, xe, xo);
-                [[unroll]] for (uint r = 0u; r < r_rows; ++r) {
+    [[unroll]] for (uint r = 0u; r < r_rows; ++r) {
+        const uint n = min(first_row + r, rows - 1u);
+        const packets_packet packet = projection_packet(kind, w, n, p);
+        [[unroll]] for (uint step = 0u; step < 4u; ++step) {
+            const float scale = packets_scale(kind, packet, step);
+            if (maxm == 1u) {
+                if (m_rows > 0u) {
+                    vec4 xe, xo;
+                    projection_gemv_x8(act, f32, projection_gemv_x_word(f32, word, 0u, step, chunk, local), chunk, xe, xo);
                     const uint at = r * PROJECTION_GEMV_MAX_M;
-                    acc[at] = seismic_fma_rn(packets_scale(wk, a[r], step),
-                        projection_code_dot8(wk, a[r], step, arithmetic, xe, xo), acc[at]);
-                    if (paired)
-                        acc2[at] = seismic_fma_rn(packets_scale(uk, b[r], step),
-                            projection_code_dot8(uk, b[r], step, arithmetic, xe, xo), acc2[at]);
+                    acc[at] = seismic_fma_rn(scale, projection_code_dot8(kind, packet, step, arithmetic, xe, xo), acc[at]);
+                }
+            } else {
+                vec4 ce, co;
+                packets_codes(kind, packet, step, arithmetic, ce, co);
+                [[unroll]] for (uint m = 0u; m < maxm; ++m) {
+                    if (m < m_rows) {
+                        vec4 xe, xo;
+                        projection_gemv_x8(act, f32, projection_gemv_x_word(f32, word, m, step, chunk, local), chunk, xe, xo);
+                        const uint at = r * PROJECTION_GEMV_MAX_M + m;
+                        acc[at] = seismic_fma_rn(scale, projection_dot8(ce, co, xe, xo), acc[at]);
+                    }
                 }
             }
-        } else {
-            vec4 ae[PROJECTION_GEMV_MAX_R], ao[PROJECTION_GEMV_MAX_R], be[PROJECTION_GEMV_MAX_R], bo[PROJECTION_GEMV_MAX_R];
-            [[unroll]] for (uint r = 0u; r < r_rows; ++r) {
-                packets_codes(wk, a[r], step, arithmetic, ae[r], ao[r]);
-                if (paired)
-                    packets_codes(uk, b[r], step, arithmetic, be[r], bo[r]);
-            }
+        }
+#if PACKETS_ANY_BIASED
+        if (packets_biased(kind)) {
             [[unroll]] for (uint m = 0u; m < maxm; ++m) {
                 if (m < m_rows) {
-                    vec4 xe, xo;
-                    projection_gemv_x8(act, f32, projection_gemv_x_word(f32, word, m, step, chunk, local), chunk, xe,
-                        xo);
-                    [[unroll]] for (uint r = 0u; r < r_rows; ++r) {
-                        const uint at = r * PROJECTION_GEMV_MAX_M + m;
-                        acc[at] = seismic_fma_rn(packets_scale(wk, a[r], step), projection_dot8(ae[r], ao[r], xe, xo), acc[at]);
-                        if (paired)
-                            acc2[at] = seismic_fma_rn(packets_scale(uk, b[r], step), projection_dot8(be[r], bo[r], xe, xo), acc2[at]);
-                    }
-                }
-            }
-        }
-    }
-#if PACKETS_ANY_BIASED
-    if (packets_biased(wk) || (paired && packets_biased(uk))) {
-        [[unroll]] for (uint m = 0u; m < maxm; ++m) {
-            if (m < m_rows) {
-                const vec2 s = vec2(seismic_shared_f32[sums + 2u * (m * chunk + local)],
-                    seismic_shared_f32[sums + 2u * (m * chunk + local) + 1u]);
-                [[unroll]] for (uint r = 0u; r < r_rows; ++r) {
+                    const vec2 s = vec2(seismic_shared_f32[sums + 2u * (m * chunk + local)],
+                        seismic_shared_f32[sums + 2u * (m * chunk + local) + 1u]);
                     const uint at = r * PROJECTION_GEMV_MAX_M + m;
-                    if (packets_biased(wk)) {
-                        if (packets_groups(wk) == 1u) {
-                            acc[at] = seismic_fma_rn(packets_bias(wk, a[r], 0u), s.x + s.y, acc[at]);
-                        } else {
-                            acc[at] = seismic_fma_rn(packets_bias(wk, a[r], 0u), s.x, acc[at]);
-                            acc[at] = seismic_fma_rn(packets_bias(wk, a[r], 1u), s.y, acc[at]);
-                        }
-                    }
-                    if (paired && packets_biased(uk)) {
-                        if (packets_groups(uk) == 1u) {
-                            acc2[at] = seismic_fma_rn(packets_bias(uk, b[r], 0u), s.x + s.y, acc2[at]);
-                        } else {
-                            acc2[at] = seismic_fma_rn(packets_bias(uk, b[r], 0u), s.x, acc2[at]);
-                            acc2[at] = seismic_fma_rn(packets_bias(uk, b[r], 1u), s.y, acc2[at]);
-                        }
+                    if (packets_groups(kind) == 1u) {
+                        acc[at] = seismic_fma_rn(packets_bias(kind, packet, 0u), s.x + s.y, acc[at]);
+                    } else {
+                        acc[at] = seismic_fma_rn(packets_bias(kind, packet, 0u), s.x, acc[at]);
+                        acc[at] = seismic_fma_rn(packets_bias(kind, packet, 1u), s.y, acc[at]);
                     }
                 }
             }
         }
-    }
 #endif
+    }
 }
 
-#define PROJECTION_GEMV_ACCUMULATE(KIND) \
-    else if (wk == KIND) { \
-        projection_gemv_accumulate_of(KIND, KIND, false, r_rows, maxm, f32, arithmetic, act, acc, acc2, \
-            a, b, local, m_rows, chunk, word); \
+#define PROJECTION_GEMV_STEP(KIND) \
+    else if (kind == KIND) { \
+        projection_gemv_step_of(KIND, r_rows, maxm, f32, arithmetic, act, w, first_row, rows, p, \
+            local, m_rows, chunk, word, acc); \
     }
 
-void projection_gemv_accumulate(const int wk, const int uk, const bool paired, const uint r_rows, const uint maxm,
-    const bool f32, const bool arithmetic, const int act, inout float acc[PROJECTION_GEMV_SUMS],
-    inout float acc2[PROJECTION_GEMV_SUMS], packets_packet a[PROJECTION_GEMV_MAX_R],
-    packets_packet b[PROJECTION_GEMV_MAX_R], uint local, uint m_rows, uint chunk, uint word) {
-    if (paired) {
-        projection_gemv_accumulate_of(wk, uk, true, r_rows, maxm, f32, arithmetic, act, acc, acc2,
-            a, b, local, m_rows, chunk, word);
-    }
+void projection_gemv_step(const int kind, const uint r_rows, const uint maxm, const bool f32,
+    const bool arithmetic, const int act, projection_weights w, uint first_row, uint rows, uint p,
+    uint local, uint m_rows, uint chunk, uint word, inout float acc[PROJECTION_GEMV_SUMS]) {
+    if (false) {}
 #if defined(KERNEL_W0)
-    PROJECTION_GEMV_ACCUMULATE(PACKETS_W0)
+    PROJECTION_GEMV_STEP(PACKETS_W0)
 #endif
 #if defined(KERNEL_W1) && PACKETS_W1 != PACKETS_W0
-    PROJECTION_GEMV_ACCUMULATE(PACKETS_W1)
+    PROJECTION_GEMV_STEP(PACKETS_W1)
 #endif
 #if defined(KERNEL_W2) && PACKETS_W2 != PACKETS_W0 && PACKETS_W2 != PACKETS_W1
-    PROJECTION_GEMV_ACCUMULATE(PACKETS_W2)
+    PROJECTION_GEMV_STEP(PACKETS_W2)
 #endif
 #if defined(KERNEL_W3) && PACKETS_W3 != PACKETS_W0 && PACKETS_W3 != PACKETS_W1 && PACKETS_W3 != PACKETS_W2
-    PROJECTION_GEMV_ACCUMULATE(PACKETS_W3)
+    PROJECTION_GEMV_STEP(PACKETS_W3)
 #endif
 #if defined(KERNEL_W4) && PACKETS_W4 != PACKETS_W0 && PACKETS_W4 != PACKETS_W1 && PACKETS_W4 != PACKETS_W2 && PACKETS_W4 != PACKETS_W3
-    PROJECTION_GEMV_ACCUMULATE(PACKETS_W4)
+    PROJECTION_GEMV_STEP(PACKETS_W4)
 #endif
 #if defined(KERNEL_W5) && PACKETS_W5 != PACKETS_W0 && PACKETS_W5 != PACKETS_W1 && PACKETS_W5 != PACKETS_W2 && PACKETS_W5 != PACKETS_W3 && PACKETS_W5 != PACKETS_W4
-    PROJECTION_GEMV_ACCUMULATE(PACKETS_W5)
+    PROJECTION_GEMV_STEP(PACKETS_W5)
 #endif
 #if defined(KERNEL_W6) && PACKETS_W6 != PACKETS_W0 && PACKETS_W6 != PACKETS_W1 && PACKETS_W6 != PACKETS_W2 && PACKETS_W6 != PACKETS_W3 && PACKETS_W6 != PACKETS_W4 && PACKETS_W6 != PACKETS_W5
-    PROJECTION_GEMV_ACCUMULATE(PACKETS_W6)
+    PROJECTION_GEMV_STEP(PACKETS_W6)
 #endif
 #if defined(KERNEL_W7) && PACKETS_W7 != PACKETS_W0 && PACKETS_W7 != PACKETS_W1 && PACKETS_W7 != PACKETS_W2 && PACKETS_W7 != PACKETS_W3 && PACKETS_W7 != PACKETS_W4 && PACKETS_W7 != PACKETS_W5 && PACKETS_W7 != PACKETS_W6
-    PROJECTION_GEMV_ACCUMULATE(PACKETS_W7)
+    PROJECTION_GEMV_STEP(PACKETS_W7)
 #endif
 }
 
@@ -915,20 +838,18 @@ void projection_gemv_sums(const int wk, const int uk, const bool paired, const u
     // LANES of them.
     const uint staged = projection_gemv_stage_packets(in_, f32) / maxm;
     const uint chunk = staged >= packets ? packets : staged / lanes * lanes;
-    const bool double_buffer = !paired || maxm == 1u;
-    packets_packet current_a[PROJECTION_GEMV_MAX_R], current_b[PROJECTION_GEMV_MAX_R];
-    if (double_buffer) {
-        const uint first_row = projection_gemv_first_row(r_rows, lanes, tile);
-        if (first_row < rows && sub < packets)
-            projection_gemv_load(wk, uk, paired, r_rows, w, u, first_row, rows, sub, current_a, current_b);
-    }
     if (in_.operands == PROJECTION_OPERANDS_NVFP4)
         projection_gemv_globals(in_, norm, m_rows);
     float acc[PROJECTION_GEMV_SUMS], acc2[PROJECTION_GEMV_SUMS];
-    [[unroll]] for (uint i = 0u; i < PROJECTION_GEMV_SUMS; ++i) {
-        acc[i] = 0.0;
-        acc2[i] = 0.0;
+    [[unroll]] for (uint r = 0u; r < r_rows; ++r) {
+        [[unroll]] for (uint m = 0u; m < maxm; ++m) {
+            const uint at = r * PROJECTION_GEMV_MAX_M + m;
+            acc[at] = 0.0;
+            if (paired)
+                acc2[at] = 0.0;
+        }
     }
+    const uint word = projection_gemv_stage_word(in_);
     for (uint first = 0u; first < packets; first += chunk) {
         const uint count = min(chunk, packets - first);
         // The previous chunk's or call's reads of the staging finish before
@@ -942,49 +863,35 @@ void projection_gemv_sums(const int wk, const int uk, const bool paired, const u
             // Every lane of a group runs the same iterations (chunk is a
             // multiple of LANES, so aligned packets keep count aligned too);
             // only the last of an unaligned count skips its lanes past it.
-            for (uint base = 0u; base < count; base += lanes) {
+            // Keep the packet loop rolled: when count/lanes is small (e.g. MoE
+            // experts with H=2048/LANES=32 or F=512/LANES=8), unrolling flattens
+            // multiple packets into one mega-block and causes heavy GRF spilling.
+            // For paired projections, sweep `w` then `u` over the same staged
+            // activations so `w` and `u` are never live in registers together.
+            [[dont_unroll]] for (uint base = 0u; base < count; base += lanes) {
                 const uint local = base + sub;
                 if (packets % lanes == 0u || local < count) {
-                    if (double_buffer) {
-                        // The next packet is copied only when it was loaded:
-                        // copying the unwritten registers past the last
-                        // packet is undefined (the NVIDIA driver then zeroed
-                        // paired dense sums). With aligned packets the whole
-                        // group has a next packet or none.
-                        packets_packet next_a[PROJECTION_GEMV_MAX_R], next_b[PROJECTION_GEMV_MAX_R];
-                        const bool more = packets % lanes == 0u ? first + base + lanes < packets
-                                                                : first + local + lanes < packets;
-                        if (more)
-                            projection_gemv_load(wk, uk, paired, r_rows, w, u, first_row, rows, first + local + lanes,
-                                next_a, next_b);
-                        projection_gemv_accumulate(wk, uk, paired, r_rows, maxm, f32, arithmetic, in_.act, acc, acc2,
-                            current_a, current_b, local, m_rows, chunk, projection_gemv_stage_word(in_));
-                        if (more) {
-                            current_a = next_a;
-                            current_b = next_b;
-                        }
-                    } else {
-                        packets_packet a[PROJECTION_GEMV_MAX_R], b[PROJECTION_GEMV_MAX_R];
-                        projection_gemv_load(wk, uk, paired, r_rows, w, u, first_row, rows, first + local, a, b);
-                        projection_gemv_accumulate(wk, uk, paired, r_rows, maxm, f32, arithmetic, in_.act, acc, acc2,
-                            a, b, local, m_rows, chunk, projection_gemv_stage_word(in_));
+                    projection_gemv_step(wk, r_rows, maxm, f32, arithmetic, in_.act, w, first_row, rows,
+                        first + local, local, m_rows, chunk, word, acc);
+                }
+            }
+            if (paired) {
+                [[dont_unroll]] for (uint base = 0u; base < count; base += lanes) {
+                    const uint local = base + sub;
+                    if (packets % lanes == 0u || local < count) {
+                        projection_gemv_step(uk, r_rows, maxm, f32, arithmetic, in_.act, u, first_row, rows,
+                            first + local, local, m_rows, chunk, word, acc2);
                     }
                 }
             }
         }
     }
-    [[unroll]] for (uint i = 0u; i < PROJECTION_GEMV_SUMS; ++i) {
-        totals[i] = 0.0;
-        totals2[i] = 0.0;
-    }
     [[unroll]] for (uint r = 0u; r < r_rows; ++r) {
         [[unroll]] for (uint m = 0u; m < maxm; ++m) {
             const uint at = r * PROJECTION_GEMV_MAX_M + m;
-            if (m < m_rows) {
-                totals[at] = reduce_lanes_sum(acc[at], lanes);
-                if (paired)
-                    totals2[at] = reduce_lanes_sum(acc2[at], lanes);
-            }
+            totals[at] = m < m_rows ? reduce_lanes_sum(acc[at], lanes) : 0.0;
+            if (paired)
+                totals2[at] = m < m_rows ? reduce_lanes_sum(acc2[at], lanes) : 0.0;
         }
     }
 }

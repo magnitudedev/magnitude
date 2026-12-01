@@ -548,10 +548,22 @@ struct packets_rows16 {
 // readers had.
 #define packets_row(base, geometry, r) ((base) + (r) * (geometry).stride)
 
+// Whether slot axes `AXES` have a second low-code word (8-bit non-grid codes).
+#define PACKETS_DETAIL_SECOND_WORD(AXES) (AXES(SEISMIC_AXIS_FORM) == SEISMIC_FORM_ROWS \
+    && AXES(SEISMIC_AXIS_CODE_LOW_BITS) == 8 && AXES(SEISMIC_AXIS_CODES) != SEISMIC_CODES_GRID)
+// Whether slot axes `AXES` carry a high code plane or grid-entry rest bits.
+#define PACKETS_DETAIL_HIGH_PLANE(AXES) (AXES(SEISMIC_AXIS_FORM) == SEISMIC_FORM_ROWS \
+    && AXES(SEISMIC_AXIS_CODE_HIGH_BITS) != 0)
+// Whether slot axes `AXES` have two coefficient groups per packet.
+#define PACKETS_DETAIL_TWO_SCALES(AXES) (AXES(SEISMIC_AXIS_FORM) == SEISMIC_FORM_ROWS \
+    && AXES(SEISMIC_AXIS_COEFF_GROUP) < 32)
+// Whether slot axes `AXES` store a bias (a minimum or stored/signed bias).
+#define PACKETS_DETAIL_STORED_BIAS(AXES) (AXES(SEISMIC_AXIS_FORM) == SEISMIC_FORM_ROWS \
+    && AXES(SEISMIC_AXIS_COEFF_BIAS) != 0)
 // Whether slot axes `AXES` have two biased coefficient groups a packet. A
-// packet holds a second bias only where a bound slot does: a launch whose
-// slots bind several kinds holds one packet for all of them (a staged GEMM
-// holds several), and a bias none of them has would be a register each.
+// packet holds each optional field only where a bound slot needs it: a launch
+// whose slots bind several kinds holds one packet for all of them (a staged
+// GEMM holds several), and an unused field would be a register each.
 #define PACKETS_DETAIL_TWO_BIASES(AXES) (AXES(SEISMIC_AXIS_FORM) == SEISMIC_FORM_ROWS \
     && AXES(SEISMIC_AXIS_COEFF_BIAS) != 0 && AXES(SEISMIC_AXIS_COEFF_GROUP) < 32)
 
@@ -561,47 +573,75 @@ struct packets_rows16 {
 // staged GEMM to 32 bytes of local memory instead of 16 and slowed it 3%
 // (NVIDIA GB10, driver 580.159.03).
 struct packets_packet {
+#if PACKETS_DETAIL_ANY_PACKED
     uvec4 low;       // the low plane's codes (8-bit: the first 16; 2-bit: .xy; 1-bit: .x), or the
                      // grid entries' whole bytes
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_SECOND_WORD)
     uvec4 second;    // 8-bit codes: the last 16
+#endif
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_HIGH_PLANE)
     uvec2 high;      // the high plane's codes: one bit in .x, two in .xy; the grid entries' rest in .x
+#endif
     float scale0;    // the scales of the packet's (one or two) coefficient groups
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_TWO_SCALES)
     float scale1;
+#endif
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_STORED_BIAS)
     float bias0;     // their biases (a minimum or stored bias)
+#endif
 #if PACKETS_DETAIL_SOME(PACKETS_DETAIL_TWO_BIASES)
     float bias1;
 #endif
+#endif
+#if PACKETS_DETAIL_ANY_DENSE
     uint64_t values; // dense: the packet's first element
     uint valid;      // dense: elements of this packet inside the row
     bool aligned;    // dense: `values` is 16-byte aligned, so every whole
                      // 8-element step of it may load as one vec4 pair
+#endif
 };
 
 // Coefficient group `g`'s scale and bias (a group's bias is the first's
 // where no bound slot has a second).
-float packets_detail_group_scale(packets_packet packet, uint g) { return g == 0u ? packet.scale0 : packet.scale1; }
+float packets_detail_group_scale(packets_packet packet, uint g) {
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_TWO_SCALES)
+    return g == 0u ? packet.scale0 : packet.scale1;
+#elif PACKETS_DETAIL_ANY_PACKED
+    return packet.scale0;
+#else
+    return 1.0;
+#endif
+}
 
 float packets_detail_group_bias(packets_packet packet, uint g) {
 #if PACKETS_DETAIL_SOME(PACKETS_DETAIL_TWO_BIASES)
     return g == 0u ? packet.bias0 : packet.bias1;
-#else
+#elif PACKETS_DETAIL_SOME(PACKETS_DETAIL_STORED_BIAS)
     return packet.bias0;
+#else
+    return 0.0;
 #endif
 }
 
 // Set coefficient group `g`'s scale, and its bias where `biased`.
 void packets_detail_set_group(inout packets_packet packet, uint g, float scale, const bool biased, float bias) {
+#if PACKETS_DETAIL_ANY_PACKED
     if (g == 0u) {
         packet.scale0 = scale;
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_STORED_BIAS)
         if (biased)
             packet.bias0 = bias;
+#endif
     } else {
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_TWO_SCALES)
         packet.scale1 = scale;
+#endif
 #if PACKETS_DETAIL_SOME(PACKETS_DETAIL_TWO_BIASES)
         if (biased)
             packet.bias1 = bias;
 #endif
     }
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1064,6 +1104,7 @@ void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 ge
         // keeps a compiler from folding it).
         const uint group = uint(PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_COEFF_GROUP));
         const uint first = group < 32u ? p * (32u / group) : p / (group / 32u);
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_TWO_SCALES)
         if (groups == 2u && !minimum) {
             // The packet's two scales are adjacent: one load.
             const vec2 stored = packets_detail_scale_pair_at(scale, row + geometry.supers + uint64_t(first * bytes));
@@ -1072,6 +1113,7 @@ void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 ge
             packet.scale1 = scales.y;
             return;
         }
+#endif
         [[unroll]] for (uint g = 0u; g < 2u; ++g) {
             if (g < groups) {
                 // A group's scale, then its bias (a storage group is one
@@ -1121,28 +1163,19 @@ void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 ge
         } else
 #endif
         {
-            // A factor group's fields fill whole words, so the packet's field
-            // is at bit `width groups` p of the plane, addressed by `p`
-            // itself (see above): a 16-bit field is one aligned load, any
-            // other the bytes its widest span reaches. A field starts at a
-            // multiple of its width's lowest set bit (at most 8) within a
-            // byte, so it reaches 8 less that bit past its width.
+            // Each `rows16` plane starts on a 16-byte boundary and is padded
+            // to a 16-byte multiple (`registry.rs`), so every field bit lies
+            // inside 4-byte aligned words of the scales plane: one aligned
+            // u32 load for power-of-two widths (4, 8, 16) and 75% of 12-bit
+            // fields, two only when a non-power-of-two field crosses a 32-bit
+            // word boundary.
             const uint field_bits = width * groups;
-            const uint bit = p * field_bits, shift = bit & 7u;
-            const uint reach = field_bits + 8u - min(field_bits & (0u - field_bits), 8u);
-            const uint64_t at = row + geometry.scales + uint64_t(bit >> 3);
-            if (field_bits == 16u) {
-                field = element_u16_at(at);
-            } else {
-                field = element_u8_at(at);
-                if (reach > 8u)
-                    field |= element_u8_at(at + 1ul) << 8;
-                if (reach > 16u)
-                    field |= element_u8_at(at + 2ul) << 16;
-                if (reach > 24u)
-                    field |= element_u8_at(at + 3ul) << 24;
-                field >>= shift;
-            }
+            const uint bit = p * field_bits;
+            const uint word_shift = bit & 31u;
+            const uint64_t word_at = row + geometry.scales + uint64_t((bit >> 5) * 4u);
+            field = element_u32_at(word_at) >> word_shift;
+            if ((field_bits & (field_bits - 1u)) != 0u && word_shift + field_bits > 32u)
+                field |= element_u32_at(word_at + 4ul) << (32u - word_shift);
         }
 #if PACKETS_DETAIL_SOME(PACKETS_DETAIL_SIGNED_BIAS)
         if (PACKETS_DETAIL_OF(kind, PACKETS_DETAIL_SIGNED_BIAS)) {
@@ -1176,18 +1209,30 @@ void packets_detail_coefficients(const int kind, uint64_t row, packets_rows16 ge
 // partial; packed kinds ignore it).
 packets_packet packets_load(const int kind, uint64_t row, packets_rows16 geometry, uint p, uint k) {
     packets_packet packet;
+#if PACKETS_DETAIL_ANY_PACKED
     packet.low = uvec4(0u);
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_SECOND_WORD)
     packet.second = uvec4(0u);
+#endif
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_HIGH_PLANE)
     packet.high = uvec2(0u);
+#endif
     packet.scale0 = 0.0;
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_TWO_SCALES)
     packet.scale1 = 0.0;
+#endif
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_STORED_BIAS)
     packet.bias0 = 0.0;
+#endif
 #if PACKETS_DETAIL_SOME(PACKETS_DETAIL_TWO_BIASES)
     packet.bias1 = 0.0;
 #endif
+#endif
+#if PACKETS_DETAIL_ANY_DENSE
     packet.values = 0ul;
     packet.valid = 0u;
     packet.aligned = false;
+#endif
 #if PACKETS_DETAIL_ANY_DENSE
     if (packets_detail_dense(kind)) {
         packet.values = row + geometry.codes + uint64_t(p) * 32ul * ELEMENT_BYTES(PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_DTYPE));
@@ -1239,7 +1284,7 @@ packets_packet packets_load(const int kind, uint64_t row, packets_rows16 geometr
 #endif
         packet.low = element_uvec4_at(codes);
 #endif
-#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 8)
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_SECOND_WORD)
 #if PACKETS_DETAIL_SOME(PACKETS_DETAIL_GRID_BYTE)
     if (low == 8u && !grid)
 #else
@@ -1272,7 +1317,11 @@ packets_packet packets_load(const int kind, uint64_t row, packets_rows16 geometr
 
 // Element `i` of a dense packet (zero past the row).
 float packets_detail_dense_element(const int kind, packets_packet packet, uint i) {
+#if PACKETS_DETAIL_ANY_DENSE
     return i < packet.valid ? element_at(PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_DTYPE), packet.values, i) : 0.0;
+#else
+    return 0.0;
+#endif
 }
 
 #if (PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 1) || PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 2)) \
@@ -1342,7 +1391,7 @@ void packets_detail_decode(const int kind, packets_packet packet, uint step, con
         return;
     }
 #endif
-#if PACKETS_DETAIL_ANY(SEISMIC_AXIS_CODE_LOW_BITS, 8)
+#if PACKETS_DETAIL_SOME(PACKETS_DETAIL_SECOND_WORD)
     if (PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_CODE_LOW_BITS) == 8) {
         const uvec4 words = step < 2u ? packet.low : packet.second;
         const uint base = (step & 1u) * 2u;
@@ -1415,15 +1464,24 @@ bool packets_signs(const int kind) {
 // (1,3,5,7): bit 31 where the code is -1, so that a value XORed with it is
 // the value times the code, exactly (element i is the sub-step's bit i).
 void packets_sign_masks(packets_packet packet, uint step, out uvec4 even, out uvec4 odd) {
+#if PACKETS_DETAIL_ANY_PACKED
     const uint negative = ~(packet.low.x >> (8u * step));
     even = (uvec4(negative) << uvec4(31u, 29u, 27u, 25u)) & 0x80000000u;
     odd = (uvec4(negative) << uvec4(30u, 28u, 26u, 24u)) & 0x80000000u;
+#else
+    even = uvec4(0u);
+    odd = uvec4(0u);
+#endif
 }
 
 float packets_scale(const int kind, packets_packet packet, uint step) {
+#if PACKETS_DETAIL_ANY_PACKED
     if (packets_groups(kind) == 2u)
         return packets_detail_group_scale(packet, step >> 1);
     return packets_detail_dense(kind) ? 1.0 : packet.scale0;
+#else
+    return 1.0;
+#endif
 }
 
 // The bias of coefficient group `group` in factored dot products,

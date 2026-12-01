@@ -23,7 +23,7 @@
 // choice's own row) and publishes at `outputs[r]` (0: the choice's
 // product), at activation-row bound `maxm`.
 void routed_gate_up_rows(const uint64_t choice, uint64_t rows, uint64_t outputs, uint count, const uint maxm) {
-    const uint rows_per_tile = SEISMIC_SUBGROUPS * SEISMIC_TUNE_ROWS;
+    const uint rows_per_tile = SEISMIC_SUBGROUPS * SEISMIC_TUNE_ROWS * (32u / SEISMIC_TUNE_LANES);
     const uint tile = gl_WorkGroupID.x;
     const uint hidden = uint(SEISMIC_DIM_H);
     uint64_t m, k;
@@ -56,7 +56,7 @@ void routed_gate_up_rows(const uint64_t choice, uint64_t rows, uint64_t outputs,
         routed_zero_features(out_, count, tile * rows_per_tile, rows_per_tile, uint(SEISMIC_DIM_F));
         return;
     }
-    projection_gemv(PACKETS_W0, PACKETS_W1, true, SEISMIC_TUNE_ROWS, 32u, maxm, false, false,
+    projection_gemv(PACKETS_W0, PACKETS_W1, true, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES, maxm, false, false,
         PROJECTION_NORM_NONE, x, out_, gate, up, count, uint(SEISMIC_DIM_F), hidden, tile);
 }
 
@@ -66,7 +66,7 @@ void routed_gate_up_rows(const uint64_t choice, uint64_t rows, uint64_t outputs,
 void routed_gate_up_gathered_bounded(const uint maxm) {
     const routed_work_entry entry =
         routed_worklist_entry(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_WORKLIST), gl_WorkGroupID.y);
-    const uint rows_per_tile = SEISMIC_SUBGROUPS * SEISMIC_TUNE_ROWS;
+    const uint rows_per_tile = SEISMIC_SUBGROUPS * SEISMIC_TUNE_ROWS * (32u / SEISMIC_TUNE_LANES);
     const uint tile = gl_WorkGroupID.x;
     const uint hidden = uint(SEISMIC_DIM_H);
     const uint64_t expert = uint64_t(entry.expert);
@@ -94,7 +94,7 @@ void routed_gate_up_gathered_bounded(const uint maxm) {
             slice_x.rows += uint64_t(row_base) * 4ul;
             slice_out.outputs += uint64_t(row_base) * 4ul;
         }
-        projection_gemv(PACKETS_W0, PACKETS_W1, true, SEISMIC_TUNE_ROWS, 32u, maxm, false, false,
+        projection_gemv(PACKETS_W0, PACKETS_W1, true, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES, maxm, false, false,
             PROJECTION_NORM_NONE, slice_x, slice_out, gate, up, slice_m, uint(SEISMIC_DIM_F), hidden, tile);
         if (row_base + maxm < entry.count)
             barrier();

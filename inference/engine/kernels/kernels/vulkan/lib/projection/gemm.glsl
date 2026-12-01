@@ -330,7 +330,10 @@ void projection_gemm_multiply(uint live) {
         if (live <= 2u * bi || (live == 2u * bi + 1u && r0 >= row0 + 32u * bi + 16u))
             continue;
         // Pairs of K (one f16x2 word per row) keep the reads vectorized.
-        [[unroll]] for (uint kk = 0u; kk < PROJECTION_GEMM_K; kk += 2u) {
+        // Kept rolled over K: unrolling all 16 pairs expands to 1024 FMAs per
+        // block, causing 50k-60k instructions, heavy spilling, and >10s
+        // pipeline compiles on non-matrix Vulkan drivers (e.g. Intel ANV).
+        for (uint kk = 0u; kk < PROJECTION_GEMM_K; kk += 2u) {
             vec2 a[4], b[8];
             [[unroll]] for (uint i = 0u; i < 4u; ++i)
                 a[i] = seismic_unpack_f16x2(seismic_shared_u32[((r0 + i) * PROJECTION_GEMM_LDA + kk) / 2u]);
@@ -375,6 +378,7 @@ void projection_gemm_accumulate(const int wk, const int uk, const bool paired, p
         barrier();
         projection_gemm_scan_rows(in_, m0, m_rows);
     }
+#if SEISMIC_HAS_MATRIX
     uint k0 = step_begin * PROJECTION_GEMM_K;
     projection_gemm_load_a(in_, m0, m_rows, k0);
     projection_gemm_load_b(wk, false, w, first, count, rows, k0, k);
@@ -406,6 +410,26 @@ void projection_gemm_accumulate(const int wk, const int uk, const bool paired, p
         }
         barrier();
     }
+#else
+    // Without cooperative-matrix fragments, `projection_gemm_c` already holds
+    // 32+ scalar accumulators per invocation; stage each step directly before
+    // multiplying so `projection_gemm_a/w/u` are never live across the multiply.
+    for (uint t = step_begin; t < step_end; ++t) {
+        const uint kt = t * PROJECTION_GEMM_K;
+        projection_gemm_load_a(in_, m0, m_rows, kt);
+        projection_gemm_load_b(wk, false, w, first, count, rows, kt, k);
+        if (paired)
+            projection_gemm_load_b(uk, true, u, first, count, rows, kt, k);
+        // A previous tile's epilogue or step's multiply may still read the region.
+        barrier();
+        projection_gemm_store_a();
+        projection_gemm_store_b(wk, false, count, 0u, spacing, b_word);
+        if (paired)
+            projection_gemm_store_b(uk, true, count, 1u, spacing, b_word);
+        barrier();
+        projection_gemm_multiply(live);
+    }
+#endif
     if (in_.act == ELEMENT_BF16) {
         // The scales of the lane's output rows, read before the pairs reuse
         // the region.

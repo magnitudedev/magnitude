@@ -2505,9 +2505,9 @@ fn decode_mappings(device: &seismic::Device) -> Vec<Vec<(&'static str, u64)>> {
             vec![("TPW", 2), ("KSPLIT", 4)],
         ],
         seismic::BackendName::Vulkan => vec![
-            vec![("SIMDGROUPS", 2), ("ROWS", 1)],
-            vec![("SIMDGROUPS", 4), ("ROWS", 2)],
-            vec![("SIMDGROUPS", 8), ("ROWS", 4)],
+            vec![("SIMDGROUPS", 2), ("ROWS", 1), ("LANES", 32)],
+            vec![("SIMDGROUPS", 4), ("ROWS", 2), ("LANES", 16)],
+            vec![("SIMDGROUPS", 8), ("ROWS", 4), ("LANES", 16)],
         ],
         seismic::BackendName::Cpu => vec![vec![("ROWS", 8)], vec![("ROWS", 4)], vec![("ROWS", 1)]],
         seismic::BackendName::Metal => vec![
@@ -2540,7 +2540,12 @@ fn output_mapping(
         seismic::BackendName::Metal => METAL[index % METAL.len()].to_vec(),
         seismic::BackendName::Vulkan => {
             const LANES: [u64; 3] = [32, 16, 8];
-            [mapping, &[("LANES", LANES[index % LANES.len()])]].concat()
+            mapping
+                .iter()
+                .copied()
+                .filter(|(name, _)| *name != "LANES")
+                .chain([("LANES", LANES[index % LANES.len()])])
+                .collect()
         }
         _ => mapping.to_vec(),
     }

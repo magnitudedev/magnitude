@@ -162,25 +162,13 @@ void projection_load8(projection_prologue in_, uint m, uint k, float inverse, ou
         vec4 xe, xo;
         projection_load8_strided(in_.x, row + uint64_t(k) * in_.x1, in_.x1, valid,
             in_.x1 == 1ul && stored_aligned16(stored_offset(in_.x, row)), xe, xo);
-        if (valid == 8u) {
-            vec4 ne, no;
-            projection_load8_strided(in_.norm_kind, in_.norm, uint64_t(k) * in_.norm_stride, in_.norm_stride, 8u,
-                in_.norm_stride == 1ul && (in_.norm & 15ul) == 0ul, ne, no);
-            const vec4 e = xe * inverse * ne, o = xo * inverse * no;
-            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-                even[i] = element_round(in_.act, e[i]);
-                odd[i] = element_round(in_.act, o[i]);
-            }
-        } else {
-            float v[8];
-            [[unroll]] for (uint i = 0u; i < 8u; ++i) {
-                const float x = (i & 1u) != 0u ? xo[i >> 1] : xe[i >> 1];
-                v[i] = i < valid
-                    ? element_round(in_.act, x * inverse * element_at(in_.norm_kind, in_.norm, uint64_t(k + i) * in_.norm_stride))
-                    : 0.0;
-            }
-            even = vec4(v[0], v[2], v[4], v[6]);
-            odd = vec4(v[1], v[3], v[5], v[7]);
+        vec4 ne, no;
+        projection_load8_strided(in_.norm_kind, in_.norm, uint64_t(k) * in_.norm_stride, in_.norm_stride, valid,
+            in_.norm_stride == 1ul && (in_.norm & 15ul) == 0ul, ne, no);
+        const vec4 e = xe * inverse * ne, o = xo * inverse * no;
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            even[i] = 2u * i < valid ? element_round(in_.act, e[i]) : 0.0;
+            odd[i] = 2u * i + 1u < valid ? element_round(in_.act, o[i]) : 0.0;
         }
     }
 }

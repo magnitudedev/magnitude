@@ -352,50 +352,6 @@ uint attention_partition_span(uint total, uint span, uint parts) {
 // -inf, so it adds nothing and a batch of none leaves the state as it is.
 // `live` may differ across the hardware subgroup: a key's score is reduced
 // where any of its logical subgroups attends it.
-void attention_absorb(const uint n, uint live, float q[ATTENTION_HEADS][ATTENTION_E], float k[4][ATTENTION_E],
-    float v[4][ATTENTION_E], inout float maximum[ATTENTION_HEADS], inout float denominator[ATTENTION_HEADS],
-    inout float result[ATTENTION_HEADS][ATTENTION_E]) {
-    [[unroll]] for (uint g = 0u; g < ATTENTION_HEADS; ++g) {
-        float score[4];
-        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-            if (j < n) {
-                float partial = 0.0;
-                [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i)
-                    partial = seismic_fma_rn(q[g][i], k[j][i], partial);
-                bool attended;
-                if (seismic_steer(attended, ((live >> j) & 1u) != 0u)) {
-                    const float sum = seismic_subgroup_sum_f32(partial);
-                    score[j] = attended ? sum : -ATTENTION_INF;
-                } else {
-                    score[j] = -ATTENTION_INF;
-                }
-            }
-        }
-        float next = maximum[g];
-        [[unroll]] for (uint j = 0u; j < 4u; ++j)
-            if (j < n)
-                next = max(next, score[j]);
-        const float carry = next == maximum[g] ? 1.0 : exp2(maximum[g] - next);
-        float probability[4];
-        float sum = 0.0;
-        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-            if (j < n) {
-                probability[j] = score[j] == -ATTENTION_INF ? 0.0 : exp2(score[j] - next);
-                sum += probability[j];
-            }
-        }
-        denominator[g] = seismic_fma_rn(denominator[g], carry, sum);
-        [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i) {
-            float o = result[g][i] * carry;
-            [[unroll]] for (uint j = 0u; j < 4u; ++j)
-                if (j < n)
-                    o = seismic_fma_rn(probability[j], v[j][i], o);
-            result[g][i] = o;
-        }
-        maximum[g] = next;
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The key-parallel decode form (`attention_decode_k8v4`'s KEYWISE parameter;
 // its history part is `history_keywise_absorb`): a subgroup absorbs up to

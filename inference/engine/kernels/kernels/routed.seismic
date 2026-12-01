@@ -646,7 +646,7 @@ projection routed for cuda:
 # (`dense.seismic`). Every record is read with plain loads: a
 # Vulkan device reads a host write across a submission boundary.
 projection routed for vulkan:
-    let CHOICE_GROUPS = ceil_div(most(W, N), SIMDGROUPS * ROWS) for choice
+    let CHOICE_GROUPS = ceil_div(most(W, N), SIMDGROUPS * ROWS * 32 / LANES) for choice
     let CHOICE_SHARED = 256 + 32 * most(W, operands(W)) + min(8 * ceil_div(WIDTH, 32), 288) * 72 for choice
     let SUMMED_GROUPS = ceil_div(most(W, N), SIMDGROUPS * ROWS * 32 / LANES) for summed
     let SUMMED_SHARED = 256 + 32 * most(W, operands(W)) + min(ceil_div(most(W, WIDTH), 32), 288) * 72 for summed
@@ -658,8 +658,9 @@ projection routed for vulkan:
     let TABLE_REGION = min(1, TABLE_SUM) * (8 * ceil_div(TABLE_SUM, 8) + 4) for grouped
     let GEMM_HELD = GEMM_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(GEMM_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1))) for grouped
     params (SIMDGROUPS in [2, 4, 8] default greatest where SIMDGROUPS * 32 <= device.max_group_threads and (SIMDGROUPS == 2 or ceil_div(most(W, N), SIMDGROUPS) * (K + SHARED) >= 2 * device.units) for choice | summed,
-        ROWS in [1, 2, 4] default 1 for choice, ROWS in [2, 1, 4] default 2 for summed,
+        ROWS in [1, 2, 4] default 1 for choice | summed,
         form GATHERED in [0, 1] default 1 for choice | summed,
+        arithmetic LANES in [16, 32] default 16 for choice,
         arithmetic LANES in [8, 16, 32] default least where LANES == 32 or most(W, WIDTH) / (32 * LANES) <= 4 reference 32 for summed,
         TILE_M in [32, 64, 128] default 32 for grouped, TILE_N in [128, 64] default 128 for grouped,
         SUB_M in [32, 64] default 32 for grouped, SUB_N in [32, 64] default 32 for grouped)

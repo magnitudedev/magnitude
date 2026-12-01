@@ -36,7 +36,7 @@
 void routed_gate_up_part_choice() { routed_gate_up_rows(gl_WorkGroupID.y, 0ul, 0ul, 1u, 1u); }
 
 void routed_gate_up_part_gather() {
-    const uint per_group = SEISMIC_TUNE_SIMDGROUPS * SEISMIC_TUNE_ROWS;
+    const uint per_group = SEISMIC_TUNE_SIMDGROUPS * SEISMIC_TUNE_ROWS * (32u / SEISMIC_TUNE_LANES);
     const uint x_groups = (uint(SEISMIC_DIM_F) + per_group - 1u) / per_group;
     routed_build_worklist(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES), SEISMIC_ROUTES_STRIDE_0, SEISMIC_ROUTES_STRIDE_1,
         SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), SEISMIC_CONST_SOURCE_ROWS,

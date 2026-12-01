@@ -41,10 +41,56 @@
 #error "the vector attention form requires a bf16 or f16 activation"
 #endif
 
-// Keys each subgroup loads before scoring them, so their loads are in flight
-// together (fewer for wide heads, whose key and value columns fill the
-// registers next to the queries and outputs).
-#define VECTOR_BATCH (ATTENTION_E >= 16u ? 2u : 4u)
+// Keys each subgroup loads before scoring them, sized so key and value arrays
+// fit alongside queries and outputs without overflowing 128-GRF register files
+// (such as SIMD32 on Intel Xe-LPG+) or duplicating `vector_read` excessively.
+#define VECTOR_BATCH (ATTENTION_E >= 8u ? 1u : ATTENTION_E >= 4u ? 2u : 4u)
+
+// Absorb `n` (`<= VECTOR_BATCH`) keys/values into each head's online softmax state.
+void attention_absorb(const uint n, uint live, float q[ATTENTION_HEADS][ATTENTION_E],
+    float k[VECTOR_BATCH][ATTENTION_E], float v[VECTOR_BATCH][ATTENTION_E],
+    inout float maximum[ATTENTION_HEADS], inout float denominator[ATTENTION_HEADS],
+    inout float result[ATTENTION_HEADS][ATTENTION_E]) {
+    [[unroll]] for (uint g = 0u; g < ATTENTION_HEADS; ++g) {
+        float score[VECTOR_BATCH];
+        [[unroll]] for (uint j = 0u; j < VECTOR_BATCH; ++j) {
+            if (j < n) {
+                float partial = 0.0;
+                [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i)
+                    partial = seismic_fma_rn(q[g][i], k[j][i], partial);
+                bool attended;
+                if (seismic_steer(attended, ((live >> j) & 1u) != 0u)) {
+                    const float sum = seismic_subgroup_sum_f32(partial);
+                    score[j] = attended ? sum : -ATTENTION_INF;
+                } else {
+                    score[j] = -ATTENTION_INF;
+                }
+            }
+        }
+        float next = maximum[g];
+        [[unroll]] for (uint j = 0u; j < VECTOR_BATCH; ++j)
+            if (j < n)
+                next = max(next, score[j]);
+        const float carry = next == maximum[g] ? 1.0 : exp2(maximum[g] - next);
+        float probability[VECTOR_BATCH];
+        float sum = 0.0;
+        [[unroll]] for (uint j = 0u; j < VECTOR_BATCH; ++j) {
+            if (j < n) {
+                probability[j] = score[j] == -ATTENTION_INF ? 0.0 : exp2(score[j] - next);
+                sum += probability[j];
+            }
+        }
+        denominator[g] = seismic_fma_rn(denominator[g], carry, sum);
+        [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i) {
+            float o = result[g][i] * carry;
+            [[unroll]] for (uint j = 0u; j < VECTOR_BATCH; ++j)
+                if (j < n)
+                    o = seismic_fma_rn(probability[j], v[j][i], o);
+            result[g][i] = o;
+        }
+        maximum[g] = next;
+    }
+}
 
 // A WorkList prefill (the entry's PREFILL_SELECTED) attends a key of a row
 // only where the row's block bitmap has its block's bit (`prefill_reads`, the
@@ -308,8 +354,8 @@ void vector_partial(attention_history h, uint kv_head, uint group, uint part, ui
     // `batching` is also the last round's: a key group out of batches stays.
     bool batching = true;
     while (seismic_steer(batching, vector_batch(row, first, last, visible_keys, batching, position))) {
-        float k[4][ATTENTION_E];
-        float v[4][ATTENTION_E];
+        float k[VECTOR_BATCH][ATTENTION_E];
+        float v[VECTOR_BATCH][ATTENTION_E];
         uint live = 0u;
         [[unroll]] for (uint j = 0u; j < VECTOR_BATCH; ++j)
             live |= uint(vector_read(h, c, keys, values, row, kv_head, picks, position + j, batching, k[j], v[j])) << j;
@@ -317,13 +363,16 @@ void vector_partial(attention_history h, uint kv_head, uint group, uint part, ui
         position += batching ? VECTOR_BATCH : 0u;
     }
     // A key group past its keys stays (`vector_next` of no visible keys).
-    bool single;
-    for (position = vector_next(row, position, visible_keys); seismic_steer(single, position < last);
-         position = vector_next(row, single ? position + 1u : position, single ? visible_keys : 0u)) {
-        float k[4][ATTENTION_E];
-        float v[4][ATTENTION_E];
-        const uint live = uint(vector_read(h, c, keys, values, row, kv_head, picks, position, single, k[0], v[0]));
-        attention_absorb(1u, live, q, k, v, maximum, denominator, result);
+    // When VECTOR_BATCH == 1, the batch loop above already consumed every key.
+    if (VECTOR_BATCH > 1u) {
+        bool single;
+        for (position = vector_next(row, position, visible_keys); seismic_steer(single, position < last);
+             position = vector_next(row, single ? position + 1u : position, single ? visible_keys : 0u)) {
+            float k[VECTOR_BATCH][ATTENTION_E];
+            float v[VECTOR_BATCH][ATTENTION_E];
+            const uint live = uint(vector_read(h, c, keys, values, row, kv_head, picks, position, single, k[0], v[0]));
+            attention_absorb(1u, live, q, k, v, maximum, denominator, result);
+        }
     }
 
     attention_publish(maximum, denominator, result, states, columns, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS),

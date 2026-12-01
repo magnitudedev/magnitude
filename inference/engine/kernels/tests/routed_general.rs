@@ -1772,8 +1772,8 @@ fn decode_mappings(device: &seismic::Device) -> Vec<Vec<(&'static str, u64)>> {
             ]
         }
         seismic::BackendName::Vulkan => vec![
-            vec![("SIMDGROUPS", 2), ("ROWS", 1)],
-            vec![("SIMDGROUPS", 8), ("ROWS", 4)],
+            vec![("SIMDGROUPS", 2), ("ROWS", 1), ("LANES", 32)],
+            vec![("SIMDGROUPS", 8), ("ROWS", 4), ("LANES", 16)],
         ],
         seismic::BackendName::Cpu => vec![vec![("ROWS", 8)], vec![("ROWS", 1)]],
         seismic::BackendName::Metal => vec![
