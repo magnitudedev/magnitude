@@ -2287,7 +2287,7 @@ fn weight_word(weight: f32) -> i32:
 # names each choice's source as its home record.
 #
 # Routing record: `routing[q mod FLIGHT]`, a ring's words over P choices,
-# takes every choice as routed (`routes`, M K of them), then the count, the
+# takes each live choice as routed (`routes`), then the count, the
 # step's guesses' kinds and the sequence, then at ROUTING_SOURCE(P, c) each
 # choice c's source as resolved,
 # before its assignment (a hit's record, a miss's -2 - t, an absent one's
@@ -2318,7 +2318,8 @@ fn weight_word(weight: f32) -> i32:
 # ahead where absent for the step the front row's token is exact in. An
 # absent expert an exact row chooses is requested and waited for as any, its
 # front choices served with it. A step with no front row writes no front
-# ring.
+# ring. Trailing padding takes no source and neither requests nor names an
+# expert.
 fn resolve[M, K, E, FW, FLIGHT, P, GM, TM, RING](routes: &tensor[M, K] i32, weights: &tensor[M, K] f32,
     ranked: &tensor[M, E] f32, map: &tensor[GM, MAP_WORDS] i32,
     tier: &tensor[TM] i32, policy: &tensor[POLICY_WORDS] i32, sited: i32,
@@ -2330,19 +2331,33 @@ fn resolve[M, K, E, FW, FLIGHT, P, GM, TM, RING](routes: &tensor[M, K] i32, weig
     let home = policy[POLICY_HOME]
     let q = step_sequence(step)
     let record = flight_slot[FLIGHT = FLIGHT](q)
+    let rows_front = step_front_rows(step[STEP_FRONT])
+    let rows_padding = u32(step[STEP_FRONT]) >> u32(STEP_PADDING_SHIFT)
+    let mut rows = 0..M
+    let mut padding = M..M
+    let mut row_count = i32(M)
+    for row in 0..M:
+        if ((rows_padding >> u32(row)) & u32(1)) != u32(0) and i32(row) < row_count:
+            rows = 0..row
+            padding = row..M
+            row_count = i32(row)
+    for row in padding:
+        for choice in 0..K:
+            sources[SOURCE_RECORD, row, choice] = -1
+            sources[SOURCE_SITE, row, choice] = -1
     land_grid[0] = 0
     land_grid[1] = 1
     land_grid[2] = 1
     if policy[POLICY_WHOLE] != 0:
-        for row in 0..M:
+        for row in rows:
             for choice in 0..K:
                 sources[SOURCE_RECORD, row, choice] = -1
-                if computes(routes, step[STEP_FRONT], i32(row), i32(choice), home + routes[row, choice]):
+                if computes(routes, rows_front, rows, i32(row), i32(choice), home + routes[row, choice]):
                     sources[SOURCE_RECORD, row, choice] = home + routes[row, choice]
                 sources[SOURCE_SITE, row, choice] = -1
                 routing[record, ROUTING_SOURCE(P, row * K + choice)] = home + routes[row, choice]
                 routing[record, ROUTING_EXPERT(row * K + choice)] = routes[row, choice]
-        routing[record, RING_COUNT] = i32(M * K)
+        routing[record, RING_COUNT] = row_count * i32(K)
         routing[record, RING_GUESSES] = step[STEP_GUESSES]
         routing[record, RING_SEQUENCE] = step[STEP_LOW]
     for row in 0..M:
@@ -2350,7 +2365,7 @@ fn resolve[M, K, E, FW, FLIGHT, P, GM, TM, RING](routes: &tensor[M, K] i32, weig
             keys[record, row, expert] = i32(bitcast_u32(ranked[row, expert]))
     if policy[POLICY_WHOLE] == 0:
         let mut absent = i32(0)
-        for row in 0..M:
+        for row in rows:
             for choice in 0..K:
                 let expert = routes[row, choice]
                 let first = first_of(routes, i32(row), i32(choice))
@@ -2368,54 +2383,54 @@ fn resolve[M, K, E, FW, FLIGHT, P, GM, TM, RING](routes: &tensor[M, K] i32, weig
                             source = -2 - tiered
                 else:
                     source = sources[SOURCE_RECORD, first / i32(K), first % i32(K)]
-                if source == -1 and computes(routes, step[STEP_FRONT], i32(row), i32(choice), source):
+                if source == -1 and computes(routes, rows_front, rows, i32(row), i32(choice), source):
                     absent = 1
                 sources[SOURCE_RECORD, row, choice] = source
                 sources[SOURCE_SITE, row, choice] = -1
                 routing[record, ROUTING_SOURCE(P, row * K + choice)] = source
                 routing[record, ROUTING_EXPERT(row * K + choice)] = expert
-        routing[record, RING_COUNT] = i32(M * K)
+        routing[record, RING_COUNT] = row_count * i32(K)
         routing[record, RING_GUESSES] = step[STEP_GUESSES]
         routing[record, RING_SEQUENCE] = step[STEP_LOW]
         if TM > 0 and sited != 0 and policy[POLICY_PRICED] != 0:
-            assign(routes, policy, step[STEP_FRONT], sources)
-        for row in 0..M:
+            assign(routes, policy, rows_front, rows, sources)
+        for row in rows:
             for choice in 0..K:
-                if not computes(routes, step[STEP_FRONT], i32(row), i32(choice), routing[record, ROUTING_SOURCE(P, row * K + choice)]):
+                if not computes(routes, rows_front, rows, i32(row), i32(choice), routing[record, ROUTING_SOURCE(P, row * K + choice)]):
                     sources[SOURCE_RECORD, row, choice] = -1
                     sources[SOURCE_SITE, row, choice] = -1
         if absent != 0:
-            for row in 0..M:
+            for row in rows:
                 for choice in 0..K:
                     let expert = routes[row, choice]
                     let source = routing[record, ROUTING_SOURCE(P, row * K + choice)]
                     let entry = FILE_ENTRY(row * K + choice)
                     file[record, entry + FILE_CHOICE] = -1 - expert
-                    if source == -1 and computes(routes, step[STEP_FRONT], i32(row), i32(choice), source):
+                    if source == -1 and computes(routes, rows_front, rows, i32(row), i32(choice), source):
                         file[record, entry + FILE_CHOICE] = expert
-            file[record, FILE_COUNT] = i32(M * K)
+            file[record, FILE_COUNT] = row_count * i32(K)
             request_slot(file, record, 0, q)
             land_grid[0] = land_groups
-        if step[STEP_FRONT] != 0:
-            publish_front(routes, weights, step, front)
+        if rows_front != 0:
+            publish_front(routes, weights, step, rows_front, rows, front)
 
 # Whether choice (row, choice) of `routes`, its expert of source `source`
 # as resolved (-1 absent), is computed: any choice of a row that is not a
 # front row (bit `row` of `rows_front`, STEP_FRONT's); a front row's where
 # the step holds its expert (`source` not -1) or an exact row chooses it.
-fn computes[M, K](routes: &tensor[M, K] i32, rows_front: i32, row: i32, choice: i32, source: i32) -> bool:
+fn computes[M, K](routes: &tensor[M, K] i32, rows_front: i32, rows: range[M], row: i32, choice: i32, source: i32) -> bool:
     let mut computed = ((rows_front >> row) & 1) == 0
     if not computed and source != -1:
         computed = true
     if not computed:
-        computed = exact_chooses(routes, rows_front, routes[row, choice])
+        computed = exact_chooses(routes, rows_front, rows, routes[row, choice])
     return computed
 
 # Whether a row of `routes` that is not a front row (bit `row` of
 # `rows_front`, STEP_FRONT's) chooses `expert`.
-fn exact_chooses[M, K](routes: &tensor[M, K] i32, rows_front: i32, expert: i32) -> bool:
+fn exact_chooses[M, K](routes: &tensor[M, K] i32, rows_front: i32, rows: range[M], expert: i32) -> bool:
     let mut chosen = false
-    for row in 0..M:
+    for row in rows:
         if ((rows_front >> i32(row)) & 1) == 0:
             for choice in 0..K:
                 if routes[row, choice] == expert:
@@ -2432,11 +2447,10 @@ fn exact_chooses[M, K](routes: &tensor[M, K] i32, rows_front: i32, expert: i32) 
 # reads the absent ones that pay, and the bank's ranking holds the ones it
 # wants until that step has logged its own read of the layer.
 fn publish_front[M, K, RING](routes: &tensor[M, K] i32, weights: &tensor[M, K] f32, step: &tensor[STEP_WORDS] i32,
-    ring: &mut tensor[RING] i32) where RING >= HINT_ENTRY(M * K):
-    let rows_front = step[STEP_FRONT]
+    rows_front: i32, rows: range[M], ring: &mut tensor[RING] i32) where RING >= HINT_ENTRY(M * K):
     let mut count = i32(0)
     for rank in 0..K:
-        for row in 0..M:
+        for row in rows:
             if ((rows_front >> i32(row)) & 1) != 0:
                 name_entry(ring, count, routes[row, K - 1 - rank], i32(rank), i32(row), weights[row, K - 1 - rank])
                 count = count + 1
@@ -2457,14 +2471,14 @@ fn first_of[M, K](routes: &tensor[M, K] i32, row: i32, choice: i32) -> i32:
 
 # The exact rows (not of `rows_front`) naming expert `expert`: its choices,
 # one a row at most.
-fn exact_rows[M, K](routes: &tensor[M, K] i32, rows_front: i32, expert: i32) -> i32:
-    let mut rows = i32(0)
-    for row in 0..M:
+fn exact_rows[M, K](routes: &tensor[M, K] i32, rows_front: i32, rows: range[M], expert: i32) -> i32:
+    let mut count = i32(0)
+    for row in rows:
         if ((rows_front >> i32(row)) & 1) == 0:
             for choice in 0..K:
                 if routes[row, choice] == expert:
-                    rows = rows + 1
-    return rows
+                    count = count + 1
+    return count
 
 # Whether choice (row, choice) is its expert's first among the exact rows'
 # choices (`rows_front`'s complement): the one that stands for the expert in
@@ -2494,7 +2508,7 @@ fn stands[M, K](routes: &tensor[M, K] i32, rows_front: i32, row: i32, choice: i3
 # row: their experts' rows, their hits and their order of choices. An expert
 # only front rows choose is no part of it: an absent one is skipped, which
 # neither side serves, and a tier-held one keeps its source in place.
-fn assign[M, K](routes: &tensor[M, K] i32, policy: &tensor[POLICY_WORDS] i32, rows_front: i32,
+fn assign[M, K](routes: &tensor[M, K] i32, policy: &tensor[POLICY_WORDS] i32, rows_front: i32, live_rows: range[M],
     sources: &mut tensor[SOURCE_ROWS, M, K] i32):
     # The lines are whole nanoseconds; the queues are u64, so no sum of
     # them wraps.
@@ -2506,10 +2520,10 @@ fn assign[M, K](routes: &tensor[M, K] i32, policy: &tensor[POLICY_WORDS] i32, ro
     let mut total_uncontended = u64(0)
     let mut total_contended = u64(0)
     let mut total_misses = i32(0)
-    for row in 0..M:
+    for row in live_rows:
         for choice in 0..K:
             if stands(routes, rows_front, i32(row), i32(choice)):
-                let rows = u64(exact_rows(routes, rows_front, routes[row, choice]))
+                let rows = u64(exact_rows(routes, rows_front, live_rows, routes[row, choice]))
                 if sources[SOURCE_RECORD, row, choice] >= 0:
                     hit = hit + max(u64(policy[POLICY_HIT_NS]), rows * u64(policy[POLICY_HIT_ROW_NS]))
                 else:
@@ -2523,13 +2537,13 @@ fn assign[M, K](routes: &tensor[M, K] i32, policy: &tensor[POLICY_WORDS] i32, ro
         let mut cpu = u64(0)
         let mut rem_contended = total_contended
         let mut count = i32(0)
-        for pass in 0..M:
+        for pass in live_rows:
             let wanted = i32(pass + 1)
-            for row in 0..M:
+            for row in live_rows:
                 for choice in 0..K:
                     let source = sources[SOURCE_RECORD, row, choice]
                     let expert = routes[row, choice]
-                    if source < 0 and stands(routes, rows_front, i32(row), i32(choice)) and exact_rows(routes, rows_front, expert) == wanted:
+                    if source < 0 and stands(routes, rows_front, i32(row), i32(choice)) and exact_rows(routes, rows_front, live_rows, expert) == wanted:
                         let rows = u64(wanted)
                         count = count + 1
                         cpu = cpu + u64(policy[POLICY_CPU_NS]) + (rows - u64(1)) * u64(policy[POLICY_CPU_ROW_NS])
@@ -2545,19 +2559,19 @@ fn assign[M, K](routes: &tensor[M, K] i32, policy: &tensor[POLICY_WORDS] i32, ro
                             best_c = count
         if best_c > 0:
             let mut assigned = i32(0)
-            for pass in 0..M:
+            for pass in live_rows:
                 let wanted = i32(pass + 1)
-                for row in 0..M:
+                for row in live_rows:
                     for choice in 0..K:
                         if assigned < best_c:
                             let source = sources[SOURCE_RECORD, row, choice]
                             let expert = routes[row, choice]
-                            if source < 0 and stands(routes, rows_front, i32(row), i32(choice)) and exact_rows(routes, rows_front, expert) == wanted:
+                            if source < 0 and stands(routes, rows_front, i32(row), i32(choice)) and exact_rows(routes, rows_front, live_rows, expert) == wanted:
                                 assigned = assigned + 1
                                 let mut site = -2
                                 if source <= -2:
                                     site = -2 - source
-                                for other_row in 0..M:
+                                for other_row in live_rows:
                                     for other_choice in 0..K:
                                         if routes[other_row, other_choice] == expert:
                                             sources[SOURCE_SITE, other_row, other_choice] = site
@@ -2969,11 +2983,14 @@ fn routed_land[M, K, FW, FLIGHT, L, V, GV, S, GS, F, H, SM, SF, SR](step: &tenso
             file[slot, SLOT_VIOLATED] = i32(u32(q & u64(4294967295)) | u32(VIOLATED_STAMP))
 
 
+fn step_front_rows(row_masks: i32) -> i32:
+    return i32(u32(row_masks) & ((u32(1) << u32(STEP_PADDING_SHIFT)) - u32(1)))
+
 # Expert streaming, a step's words: `sequence[STEP_WORDS]`, its pair and
-# front rows the host wrote before submitting the step, into its chain
+# row masks the host wrote before submitting the step, into its chain
 # place's `step`, at its first streamed layer, before any streamed entry of
 # the step reads it; then its guesses' kinds (STEP_GUESSES, the device's
-# alone): for each front row r (bit r of STEP_FRONT, paired with exact row
+# alone): for each front row r (low bit r of STEP_FRONT, paired with exact row
 # r - 1; the host sets bit 0 never, nor a bit at or past VERIFY_ROWS or the
 # graph's T rows, which `NativeTargetProgram` asserts as it writes the
 # step), the kind `guesses[r - 1]` gives the guess it runs on, a GUESS_*
@@ -2981,11 +2998,12 @@ fn routed_land[M, K, FW, FLIGHT, L, V, GV, S, GS, F, H, SM, SF, SR](step: &tenso
 # step's head launch's next guesses, which this step's token rows follow),
 # or the host where it holds the guess (a (guess, kind) row at each front
 # row's exact row). A graph whose steps never run a front row (a prompt's)
-# binds none (T = 0) and its host sets no STEP_FRONT bit.
+# binds none (T = 0) and its host sets no low STEP_FRONT bit.
 fn routed_step[T](step: &mut tensor[STEP_WORDS] i32, sequence: &tensor[STEP_WORDS] i32,
     guesses: &tensor[T, 2] i32)
     where T >= 0 and T <= 32:
-    let front = sequence[STEP_FRONT]
+    let row_masks = sequence[STEP_FRONT]
+    let front = step_front_rows(row_masks)
     let mut kinds = u32(0)
     if T >= 1:
         for row in 1..T:
@@ -2993,7 +3011,7 @@ fn routed_step[T](step: &mut tensor[STEP_WORDS] i32, sequence: &tensor[STEP_WORD
                 kinds = kinds | (u32(guesses[row - 1, 1]) << u32(STEP_GUESS_SHIFT(row)))
     step[STEP_LOW] = sequence[STEP_LOW]
     step[STEP_HIGH] = sequence[STEP_HIGH]
-    step[STEP_FRONT] = front
+    step[STEP_FRONT] = row_masks
     step[STEP_GUESSES] = i32(kinds)
 
 

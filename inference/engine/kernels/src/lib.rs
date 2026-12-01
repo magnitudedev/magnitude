@@ -52,10 +52,18 @@ pub fn land_groups(staged: bool) -> i32 {
 /// `sequence` as its pair (STEP_LOW, STEP_HIGH), and the rows of the step
 /// that are front rows as STEP_FRONT's bits (bit r: row r).
 pub fn step_words(sequence: u64, front: u32) -> [i32; constants::STEP_WORDS as usize] {
+    step_words_with_padding(sequence, front, 0)
+}
+
+/// A decode step with padding at the end of its row class. STEP_FRONT packs
+/// the actual front rows in its low half and the padding mask in its high half.
+pub fn step_words_with_padding(sequence: u64, front: u32, padding: u32) -> [i32; constants::STEP_WORDS as usize] {
+    debug_assert!((front | padding) < 1 << constants::STEP_PADDING_SHIFT);
+    debug_assert_eq!(front & padding, 0);
     let mut words = [0; constants::STEP_WORDS as usize];
     words[constants::STEP_LOW as usize] = sequence as u32 as i32;
     words[constants::STEP_HIGH as usize] = (sequence >> 32) as u32 as i32;
-    words[constants::STEP_FRONT as usize] = front as i32;
+    words[constants::STEP_FRONT as usize] = (front | (padding << constants::STEP_PADDING_SHIFT)) as i32;
     words
 }
 
@@ -117,6 +125,8 @@ pub fn source_words(records: &[i32], sites: &[i32]) -> Vec<i32> {
 // window's round-0 lane: SCRATCH_STAGED, then SCRATCH_FOLLOWED), and a
 // scratch lane is SCRATCH_SLOT words: the slot's words and its payload, even.
 const _: () = {
+    assert!(constants::VERIFY_ROWS <= constants::STEP_PADDING_SHIFT && constants::STEP_PADDING_SHIFT + constants::VERIFY_ROWS <= 32,
+        "a step's STEP_FRONT word holds disjoint front and padding masks");
     assert!(constants::STEP_GUESS_SHIFT(constants::VERIFY_ROWS) <= 32, "a step's STEP_GUESSES word holds a kind field per front row");
     assert!(
         constants::GUESS_CHAINED < 1 << constants::STEP_GUESS_BITS && constants::GUESS_HEAD < 1 << constants::STEP_GUESS_BITS,

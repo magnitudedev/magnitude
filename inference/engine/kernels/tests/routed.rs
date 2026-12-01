@@ -10405,7 +10405,7 @@ fn a_streamed_route_skips_what_only_a_front_row_lacks() {
     let (m, h, e, k) = THREE_ROWS;
     let (residual, router) = three_rows();
     for front in [0b110, 0b000] {
-        let ThreeRowResolve { table, routes, weights, sources, file, routing, front: front_ring, land_grid } =
+        let StreamedResolve { table, routes, weights, sources, file, routing, front: front_ring, land_grid } =
             resolve_three_rows(&device, &policy_words(0, 0, [0; 3]), front, &one_held(e));
         let case = format!("routed_select_streamed on {:?}, front rows {front:#b}", device.backend());
         let routes = read_i32(&routes);
@@ -10521,13 +10521,16 @@ const THREE_ROW_ROUTES: [[i32; 4]; 3] = [[1, 6, 2, 3], [5, 6, 1, 7], [6, 5, 4, 1
 /// [`THREE_ROWS`]' residual and router: each row's residual names its own
 /// router column, which ranks the row's experts.
 fn three_rows() -> (Vec<f32>, Vec<f32>) {
-    let (m, h, e, k) = THREE_ROWS;
-    let mut residual = vec![0.0; (m * h) as usize];
-    let mut router = vec![0.0; (e * h) as usize];
-    for (row, experts) in THREE_ROW_ROUTES.iter().enumerate() {
-        residual[row * h as usize + row] = 1.0;
+    routed_row_inputs(&THREE_ROW_ROUTES)
+}
+
+fn routed_row_inputs(rows: &[[i32; K]]) -> (Vec<f32>, Vec<f32>) {
+    let mut residual = vec![0.0; rows.len() * H];
+    let mut router = vec![0.0; E * H];
+    for (row, experts) in rows.iter().enumerate() {
+        residual[row * H + row] = 1.0;
         for (rank, &expert) in experts.iter().enumerate() {
-            router[expert as usize * h as usize + row] = (k as usize - rank) as f32;
+            router[expert as usize * H + row] = (K - rank) as f32;
         }
     }
     (residual, router)
@@ -10558,11 +10561,9 @@ fn one_held(e: u64) -> Vec<(i32, u64, u64)> {
     map
 }
 
-/// What `routed_select_streamed` resolved of [`three_rows`] at step
-/// [`guessed_step`]`(front)` under the layer's `policy`, its map rows `map`
-/// and a tier holding none, from zeroed words and a landing grid each of
-/// whose words is 7: the file table's slots, and the words it wrote.
-struct ThreeRowResolve {
+/// What `routed_select_streamed` resolved under the layer's policy and map,
+/// with a tier holding none: the file table's slots and the words it wrote.
+struct StreamedResolve {
     table: SlotTable,
     routes: seismic::Tensor,
     weights: seismic::Tensor,
@@ -10573,10 +10574,20 @@ struct ThreeRowResolve {
     land_grid: seismic::Tensor,
 }
 
-fn resolve_three_rows(device: &seismic::Device, policy: &[i32], front: i32, map: &[(i32, u64, u64)]) -> ThreeRowResolve {
+fn resolve_three_rows(device: &seismic::Device, policy: &[i32], front: i32, map: &[(i32, u64, u64)]) -> StreamedResolve {
+    resolve_streamed_rows(device, policy, &guessed_step(front), map, &THREE_ROW_ROUTES)
+}
+
+fn resolve_streamed_rows(
+    device: &seismic::Device,
+    policy: &[i32],
+    step: &[i32],
+    map: &[(i32, u64, u64)],
+    rows: &[[i32; K]],
+) -> StreamedResolve {
     let charges = seismic::Charges::tally(device);
-    let (m, h, e, k) = THREE_ROWS;
-    let (residual, router) = three_rows();
+    let (m, h, e, k) = (rows.len() as u64, H as u64, E as u64, K as u64);
+    let (residual, router) = routed_row_inputs(rows);
     let (f32, i32) = (seismic::Element::f32(), seismic::Element::i32());
     let zeros = |element, shape: &[u64]| seismic::Tensor::zeros(&charges, element, shape).unwrap();
     let words = |shape: &[u64]| shared_i32(device, shape, &vec![0; shape.iter().product::<u64>() as usize]);
@@ -10595,7 +10606,7 @@ fn resolve_three_rows(device: &seismic::Device, policy: &[i32], front: i32, map:
     let kernel = entry.prepare(device, &implementation.default_specialization(&statics).unwrap()).unwrap();
     let choices = m * k;
     let table = SlotTable::file(FLIGHT, choices);
-    let mut resolved = ThreeRowResolve {
+    let mut resolved = StreamedResolve {
         file: words(&table.extents()),
         table,
         routes: zeros(i32, &[m, k]),
@@ -10624,7 +10635,7 @@ fn resolve_three_rows(device: &seismic::Device, policy: &[i32], front: i32, map:
             tier: &shared_i32(device, &[e], &vec![-1; e as usize]),
             policy: &shared_i32(device, &[constants::POLICY_WORDS], policy),
             sited: 0,
-            step: &i32_tensor(device, &[constants::STEP_WORDS], &guessed_step(front)),
+            step: &i32_tensor(device, &[constants::STEP_WORDS], step),
             file: &mut resolved.file,
             sources: &mut resolved.sources,
             routing: &mut resolved.routing,
@@ -10641,12 +10652,67 @@ fn resolve_three_rows(device: &seismic::Device, policy: &[i32], front: i32, map:
         experts
     };
     let expected = |row: usize| {
-        let mut experts = THREE_ROW_ROUTES[row].to_vec();
+        let mut experts = rows[row].to_vec();
         experts.sort_unstable();
         experts
     };
     assert_eq!((0..m as usize).map(row_experts).collect::<Vec<_>>(), (0..m as usize).map(expected).collect::<Vec<_>>(), "routes");
     resolved
+}
+
+/// Five active decode rows in an eight-row bucket: a genuine front row
+/// names its experts, but three padded rows publish neither reads nor hints.
+#[test]
+fn a_streamed_route_ignores_bucket_padding_and_keeps_front_hints() {
+    let Some(device) = streaming_device() else {
+        return;
+    };
+    let rows = [
+        [1, 6, 2, 3],
+        [1, 6, 2, 3],
+        [1, 6, 2, 3],
+        [1, 6, 2, 3],
+        [5, 6, 1, 7],
+        [8, 1, 6, 9],
+        [10, 11, 12, 13],
+        [14, 15, 16, 17],
+    ];
+    let front = 1 << 4;
+    let padding = 0b111 << 5;
+    let sequence = STREAMING_SEQUENCE as u64;
+    let mut step = magnitude_kernels::step_words_with_padding(sequence, front, padding);
+    step[constants::STEP_GUESSES as usize] = front_kinds(front as i32);
+    let resolved = resolve_streamed_rows(&device, &policy_words(0, 0, [0; 3]), &step, &one_held(E as u64), &rows);
+
+    let active_choices = 5 * K;
+    let file = read_i32(&resolved.file);
+    let slot = resolved.table.lane(sequence, 0) as usize;
+    assert_eq!(file[slot + constants::FILE_COUNT as usize] as usize, active_choices);
+    let demand = (0..active_choices as u64)
+        .map(|choice| file[slot + (constants::FILE_ENTRY(choice) + constants::FILE_CHOICE) as usize])
+        .filter(|&expert| expert >= 0)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(demand, std::collections::BTreeSet::from([2, 3, 6]));
+    assert_eq!(read_i32(&resolved.land_grid), [LANDING, 1, 1]);
+
+    let choices = rows.len() * K;
+    let record = (sequence % FLIGHT * constants::ROUTING_WORDS(choices as u64)) as usize;
+    assert_eq!(read_i32(&resolved.routing)[record + constants::RING_COUNT as usize] as usize, active_choices);
+    for plane in read_i32(&resolved.sources).chunks_exact(choices) {
+        assert!(plane[active_choices..].iter().all(|&source| source == -1), "padding has no source");
+    }
+
+    let ring = read_i32(&resolved.front);
+    assert_eq!(ring[constants::RING_COUNT as usize] as usize, K);
+    let mut hints = (0..K as u64)
+        .map(|index| {
+            let entry = constants::HINT_ENTRY(index) as usize;
+            assert_eq!(ring[entry + constants::HINT_ROW as usize], 4);
+            ring[entry + constants::HINT_EXPERT as usize]
+        })
+        .collect::<Vec<_>>();
+    hints.sort_unstable();
+    assert_eq!(hints, [1, 5, 6, 7]);
 }
 
 /// A whole layer (POLICY_WHOLE) holds every expert at home (POLICY_HOME +

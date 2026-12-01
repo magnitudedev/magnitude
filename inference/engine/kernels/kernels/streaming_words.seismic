@@ -28,12 +28,14 @@
 # The step word `step[STEP_WORDS]`: the step's sequence (`routed_step`, from
 # the host's `sequence[STEP_WORDS]`, written before the step is submitted),
 # its low word (STEP_LOW) then its high word (STEP_HIGH), then the step's
-# front rows (STEP_FRONT): bit r set where decode row r is a front row, the
+# row masks (STEP_FRONT). In the low half bit r marks a front row, the
 # provisional row of a two-row decode pass, which computes only the choices
 # of an expert the step holds or an exact row chooses and reads ahead the
 # rest (`resolve`); 0 for a step without one. A front row r is paired with the
 # exact row r - 1 before it (a two-row slot's rows are its exact row, then
-# its front row), so bit 0 is never set. Then the kind of each front row's
+# its front row), so bit 0 is never set. Starting at STEP_PADDING_SHIFT,
+# bit r marks a trailing padding row that takes no expert source and
+# contributes no routing record or hint. Then the kind of each front row's
 # guess (STEP_GUESSES), the device's alone (`routed_step`, at the step's
 # first streamed layer, before any ring of the step is written; the host's
 # `sequence` word there is never read): front row r's field, the
@@ -52,6 +54,7 @@ const STEP_HIGH = 1
 const STEP_FRONT = 2
 const STEP_GUESSES = 3
 const STEP_WORDS = 4
+const STEP_PADDING_SHIFT = 16
 
 # A front row's field of STEP_GUESSES: its bits, and row `R`'s first bit.
 const STEP_GUESS_BITS = 2
