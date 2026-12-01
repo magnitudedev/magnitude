@@ -1360,3 +1360,124 @@ fn device_bank_growth_defers_while_async_slot_release_is_in_flight() {
         );
     }
 }
+
+/// WholeForm::Bank + MTP width selection with high acceptance (~95%):
+/// 1. With clean unobserved `fresh = [None; ...]` (no corrupt `0.0` prefix from
+///    empty whole-bank route reads), `TwoRowPricing::regime()` extrapolates
+///    unmeasured deeper verify depths smoothly and expands `K` past `2..3`
+///    whenever wider `K` lowers `ms/tok` over `K=0` and `K=2..3`.
+/// 2. Under `whole -> partial` (when streaming miss cost returns) or when
+///    per-depth survival drops, the exact same `TwoRowPricing` narrows `K`.
+#[test]
+fn whole_bank_mtp_expands_without_empty_fresh_cliff_and_narrows_on_partial_or_drop() {
+    use magnitude_cost_model::{Form, Needed, PathTerm, Terms, VerifyOverhead, Waste};
+    let prices = crate::domain::fixtures::load_costs(None).prices;
+    let compute = |seconds| Terms { compute: seconds, drive: 0., link: 0., cpu: 0., memory: 0. };
+
+    // Measured compute through k=3 (modeled on sparky/M4 Pro Qwen3.8 Q2):
+    // k=0: 31.6 ms, k=1: 38.3 ms, k=2: 50.3 ms, k=3: 50.5 ms;
+    // overhead: 5.2 ms fixed + 3.0 ms/step; ~95% conditional acceptance on 1..=3.
+    let mut terms = [None; crate::experts::DEPTHS];
+    terms[0] = Some(compute(0.0316));
+    let mut verify_terms = [None; crate::experts::DEPTHS];
+    verify_terms[1] = Some(compute(0.0383));
+    verify_terms[2] = Some(compute(0.0503));
+    verify_terms[3] = Some(compute(0.0505));
+    let mut verify_samples = [0u64; crate::experts::DEPTHS];
+    verify_samples[1] = 4;
+    verify_samples[2] = 4;
+    verify_samples[3] = 20;
+    let mut accepts = [None; crate::experts::DEPTHS - 1];
+    accepts[0] = Some(0.98);
+    accepts[1] = Some(0.98);
+    accepts[2] = Some(0.95);
+
+    let base_measured = crate::experts::Measured {
+        layers: 48,
+        depth: 3,
+        verifying: true,
+        terms,
+        verify_terms,
+        verify_samples,
+        plain_streak: 0,
+        plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
+        verify_streak: 0,
+        verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
+        verify_reprobe_active: false,
+        paths: None,
+        stall: None,
+        front_stall: [None; crate::experts::DEPTHS - 1],
+        verify_stall: [None; crate::experts::DEPTHS - 1],
+        needed: [[None; crate::experts::DEPTHS]; 2],
+        stand: None,
+        accepts,
+        fresh: [None; crate::experts::DEPTHS - 1],
+        held: None,
+    };
+
+    let make_pricing = |measured: crate::experts::Measured, whole: bool| super::TwoRowPricing {
+        measured: Some(measured),
+        prices: prices.clone(),
+        depth: 4096,
+        rows: crate::CHAINED_ROWS,
+        verifies: 15,
+        whole,
+        overhead: Some(VerifyOverhead { fixed: 0.0052, per_step: 0.0030 }),
+    };
+
+    // 1. Clean unobserved `fresh = [None; ...]`: smooth scaling, expands past k=3!
+    let clean = make_pricing(base_measured.clone(), true)
+        .regime(1, 1)
+        .unwrap()
+        .expect("clean whole-bank regime");
+    let Form::Verify(clean_k) = clean.pass else {
+        panic!("expected Verify on high-acceptance whole bank, got {:?}", clean.pass);
+    };
+    assert!(
+        clean_k >= 5,
+        "clean whole-bank MTP with 95% acceptance must expand past k=3, got k={clean_k} (vtime 1..=7: {:?})",
+        (1..=7).map(|k| clean.regime.verify_time(k)).collect::<Vec<_>>()
+    );
+    assert!(
+        clean.regime.verify_time(clean_k) < clean.regime.verify_time(3)
+            && clean.regime.verify_time(clean_k) < clean.regime.time(0),
+        "chosen wider k={clean_k} must strictly beat both k=3 and plain k=0 in ms/tok"
+    );
+
+    // 2. Acceptance drop at depth 3 (e.g. hard passage -> 5% at depth 3):
+    //    same scorer immediately narrows K back down.
+    let mut dropped = base_measured.clone();
+    dropped.accepts[2] = Some(0.05);
+    let dropped_regime = make_pricing(dropped, true).regime(1, 1).unwrap().unwrap();
+    let Form::Verify(dropped_k) = dropped_regime.pass else {
+        panic!("expected Verify on partial acceptance drop, got {:?}", dropped_regime.pass);
+    };
+    assert!(
+        dropped_k <= 2,
+        "acceptance drop at depth 3 must narrow K to <=2, got k={dropped_k}"
+    );
+
+    // 3. `whole -> partial` transition (streaming miss cost returns):
+    //    heavy drive miss cost per additional verify row narrows K relative to whole bank.
+    let mut partial = base_measured;
+    let mut needed = [[None; crate::experts::DEPTHS]; 2];
+    for d in 0..crate::experts::DEPTHS {
+        needed[0][d] = Some(Needed::Executed(40.0));
+        needed[1][d] = Some(Needed::Shadow(40.0));
+    }
+    partial.needed = needed;
+    partial.paths = Some(vec![PathTerm {
+        seconds: 0.0025, // 100 ms/tok drive-bound
+        wasted: Waste {
+            front: vec![Some(0.0); crate::experts::DEPTHS],
+            verify: vec![Some(0.0); crate::experts::DEPTHS],
+        },
+    }]);
+    partial.stall = Some(0.0025);
+    let partial_regime = make_pricing(partial, false).regime(1, 1).unwrap().unwrap();
+    assert!(
+        partial_regime.pass.depth() < clean_k,
+        "whole -> partial with heavy miss cost must narrow depth below whole-bank k={clean_k}, got {:?}",
+        partial_regime.pass
+    );
+}

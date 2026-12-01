@@ -870,8 +870,14 @@ fn lagged(
     }
     let mut push_token = |token_experts: Vec<Vec<usize>>| {
         for (layer, experts) in token_experts.iter().enumerate() {
+            if experts.is_empty() {
+                continue;
+            }
             let mut seen = Vec::<usize>::new();
             for (lag, before) in recent.iter().enumerate() {
+                if before[layer].is_empty() {
+                    break;
+                }
                 seen.extend(&before[layer]);
                 lags.fresh[lag] += experts.iter().filter(|expert| !seen.contains(*expert)).count() as f64;
                 lags.layers[lag] += 1.;
@@ -3524,7 +3530,7 @@ impl Telemetry {
                     let absent = &decoded.4;
                     // One sequence's exact row (and its verify/front rows when
                     // per-row keys are present) lags against its tokens before.
-                    let routed = match launch.rows - launch.front().count_ones() as usize {
+                    let routed = match launch.rows - launch.guessed.mask().count_ones() as usize {
                         1 => lagged(&mut costs.recent, &decoded.1, absent, decoded.0.1.as_deref()),
                         _ => {
                             costs.recent.clear();
@@ -5057,5 +5063,84 @@ mod served_tests {
         discarded_feed.flush_verify();
         assert!(discarded_feed.pending_verify.is_none());
         assert!(discarded_feed.pending.is_empty(), "discarded verify step must not retain depth 0");
+    }
+
+    /// On a whole-resident bank (`WholeForm::Bank`), `RoutedRead.experts` is empty
+    /// because routing is not read back to the host. `lagged()` must treat empty
+    /// expert lists as unobserved (preserving explicit unknown token positions in
+    /// `recent` and stopping each layer's cumulative lag loop at the first unknown
+    /// intervening token) rather than fabricating `fresh = 0.0` or collapsing lags
+    /// across an unknown gap.
+    #[test]
+    fn lagged_ignores_unobserved_whole_bank_empty_routes() {
+        use super::{lagged, RoutedRead};
+        let mut recent = std::collections::VecDeque::new();
+        let empty_routed = vec![
+            RoutedRead { sequence: 1, layer: 0, experts: Vec::new(), choices: 0 },
+            RoutedRead { sequence: 1, layer: 1, experts: Vec::new(), choices: 0 },
+        ];
+        let absent = vec![0u64; 2];
+        for _ in 0..5 {
+            let lags = lagged(&mut recent, &empty_routed, &absent, None);
+            assert!(lags.layers.iter().all(|&l| l == 0.0), "unobserved layers must not record 0-fresh samples");
+            assert!(lags.fresh.iter().all(|&f| f == 0.0));
+        }
+
+        // Case 1: observed({1,2}) -> unknown -> observed({1,2}) -> observed({2,5})
+        // - Token 3 ({1,2}) immediately follows unknown, so it must record 0 samples
+        //   at all lags (must not compare against token 1 across the unknown gap).
+        // - Token 4 ({2,5}) sees token 3 ({1,2}) at lag 0 (1 fresh per layer) and
+        //   stops at the unknown token at lag 1 (0 samples at lag >= 1).
+        let mut seq_recent = std::collections::VecDeque::new();
+        let obs_a = vec![
+            RoutedRead { sequence: 1, layer: 0, experts: vec![1, 2], choices: 2 },
+            RoutedRead { sequence: 1, layer: 1, experts: vec![3, 4], choices: 2 },
+        ];
+        let obs_b = vec![
+            RoutedRead { sequence: 4, layer: 0, experts: vec![2, 5], choices: 2 },
+            RoutedRead { sequence: 4, layer: 1, experts: vec![3, 6], choices: 2 },
+        ];
+        let _ = lagged(&mut seq_recent, &obs_a, &absent, None);
+        let l_unk = lagged(&mut seq_recent, &empty_routed, &absent, None);
+        assert!(l_unk.layers.iter().all(|&l| l == 0.0));
+        let l_after_unk = lagged(&mut seq_recent, &obs_a, &absent, None);
+        assert!(
+            l_after_unk.layers.iter().all(|&l| l == 0.0),
+            "observed token right after unknown must not record lag samples across the gap"
+        );
+        let l_next = lagged(&mut seq_recent, &obs_b, &absent, None);
+        assert_eq!(l_next.layers[0], 2.0, "lag 1 sees immediately preceding observed token");
+        assert_eq!(l_next.fresh[0], 2.0, "1 fresh expert per layer at lag 1");
+        assert!(
+            l_next.layers[1..].iter().all(|&l| l == 0.0),
+            "cumulative lag sampling must break at the first unknown intervening token"
+        );
+
+        // Case 2: mixed-layer gap — layer 0 has an unknown gap on token 2 while
+        // layer 1 stays continuously observed across tokens 1, 2, 3.
+        let mut mixed_recent = std::collections::VecDeque::new();
+        let t1 = vec![
+            RoutedRead { sequence: 1, layer: 0, experts: vec![1, 2], choices: 2 },
+            RoutedRead { sequence: 1, layer: 1, experts: vec![10, 11], choices: 2 },
+        ];
+        let t2_gap_l0 = vec![
+            RoutedRead { sequence: 2, layer: 0, experts: Vec::new(), choices: 0 },
+            RoutedRead { sequence: 2, layer: 1, experts: vec![11, 12], choices: 2 },
+        ];
+        let t3 = vec![
+            RoutedRead { sequence: 3, layer: 0, experts: vec![1, 2], choices: 2 },
+            RoutedRead { sequence: 3, layer: 1, experts: vec![10, 13], choices: 2 },
+        ];
+        let _ = lagged(&mut mixed_recent, &t1, &absent, None);
+        let m2 = lagged(&mut mixed_recent, &t2_gap_l0, &absent, None);
+        assert_eq!(m2.layers[0], 1.0, "only continuously observed layer 1 samples lag 1");
+        assert_eq!(m2.fresh[0], 1.0); // expert 12
+        let m3 = lagged(&mut mixed_recent, &t3, &absent, None);
+        // Layer 0 hits unknown at lag 0 and breaks (0 samples at any lag).
+        // Layer 1 sees t2 ({11,12}) at lag 0 (fresh: 10, 13 -> 2) and t2 U t1 ({10,11,12}) at lag 1 (fresh: 13 -> 1).
+        assert_eq!(m3.layers[0], 1.0, "only unaffected layer 1 retains lag 1 continuity");
+        assert_eq!(m3.fresh[0], 2.0);
+        assert_eq!(m3.layers[1], 1.0, "unaffected layer 1 retains lag 2 continuity");
+        assert_eq!(m3.fresh[1], 1.0);
     }
 }

@@ -1287,7 +1287,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             regime_epoch: bank.regime_epoch(),
             structural_epoch: bank.structural_regime_epoch(),
             verify_seconds: regime.verify_prior_in_vram(verifies, vram),
-            compute_seconds: regime.resident.clone(),
+            compute_seconds: if regime.verify_resident.is_empty() {
+                regime.resident.clone()
+            } else {
+                regime.verify_resident.clone()
+            },
             io_seconds: (0..=verifies)
                 .map(|k| regime.verify_io_seconds_in_vram(k, vram))
                 .collect(),
