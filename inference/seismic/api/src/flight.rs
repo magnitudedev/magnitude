@@ -94,6 +94,30 @@ impl<T, C: FlightCompletion> FlightRing<T, C> {
         Ok(())
     }
 
+    /// Shrink the ring to at most `target` entries, preferring to release
+    /// entries for which `release_first` returns `true` (least recently used
+    /// first) before falling back to the front of the ring. Entries whose work
+    /// is still in flight retire once it completes.
+    pub fn shrink_where(&mut self, target: usize, mut release_first: impl FnMut(&T) -> bool) {
+        self.retire_completed();
+        while self.entries.len() > target {
+            let index = self
+                .entries
+                .iter()
+                .position(|entry| release_first(&entry.value))
+                .unwrap_or(0);
+            let released = self
+                .entries
+                .remove(index)
+                .expect("a ring longer than its target has an entry");
+            if released.complete() {
+                self.record_completion(released);
+            } else {
+                self.retiring.push(released);
+            }
+        }
+    }
+
     /// The next entry in turn, the work that last used it observed: its
     /// outcome is returned before the entry is.
     ///
@@ -305,5 +329,27 @@ mod tests {
         done_later.set(true);
         assert_eq!(ring.next().err(), Some("retired fault"));
         assert!(ring.retiring.is_empty());
+    }
+
+    #[test]
+    fn shrink_where_releases_matching_entries_first_after_rotation() {
+        let mut ring = FlightRing::<(usize, bool), Work>::default();
+        // Two floor entries (true), then two class entries (false).
+        ring.resize::<()>(2, || Ok((0, true))).unwrap();
+        let mut id = 1;
+        ring.resize::<()>(4, || {
+            let cur = id;
+            id += 1;
+            Ok((cur, false))
+        })
+        .unwrap();
+        // Rotate the ring so a class entry is at the back and floor entries
+        // are at the front (the exact order `resize()` would have dropped!).
+        for _ in 0..3 {
+            let _ = ring.next().unwrap();
+        }
+        ring.shrink_where(2, |(_, floor)| !floor);
+        assert_eq!(ring.len(), 2);
+        assert!(ring.values().all(|(_, floor)| *floor), "only floor entries remain");
     }
 }

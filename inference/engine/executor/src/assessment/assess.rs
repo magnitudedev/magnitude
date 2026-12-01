@@ -640,6 +640,17 @@ pub fn execution_memory_charge(
     StructuralCharge::of(definition, draft)?.charge(definition, draft)
 }
 
+/// [`execution_memory_charge`] priced against a specific [`crate::planning::MemoryBudget`]
+/// (e.g. live status headroom or opened-device ledger room with concurrent
+/// commitments) rather than structural capacity.
+pub fn execution_memory_charge_for_budget(
+    definition: &ModelDefinition,
+    draft: &ExecutionPlanDraft,
+    budget: &crate::planning::MemoryBudget,
+) -> Result<AssessmentMemoryCharge, AssessmentError> {
+    StructuralCharge::of_for_budget(definition, draft, budget)?.charge(definition, draft)
+}
+
 /// The terms of a draft's charge that its expert bank's slots and the
 /// served context leave as they are: its graph resource bound, which
 /// outlines every graph a load prepares (no layout built), and its process
@@ -914,9 +925,35 @@ impl StructuralCharge {
         self.target_cache = None;
     }
 
-    /// The structure of `draft`'s charge.
+    /// The structure of `draft`'s charge under structural capacity (static
+    /// catalog assessment).
     pub fn of(definition: &ModelDefinition, draft: &ExecutionPlanDraft) -> Result<Self, AssessmentError> {
         Self::of_with_cache(definition, draft, None)
+    }
+
+    /// The structure of `draft`'s charge priced against a live
+    /// [`crate::planning::MemoryBudget`] (actual available ledger/status room
+    /// and concurrent commitments).
+    pub fn of_for_budget(
+        definition: &ModelDefinition,
+        draft: &ExecutionPlanDraft,
+        budget: &crate::planning::MemoryBudget,
+    ) -> Result<Self, AssessmentError> {
+        Self::with_graph(definition, draft, true, Some(budget), |state| {
+            let policy = draft.policy();
+            AssessmentGraphResourceBounds::derive_with_cache(
+                definition,
+                draft.load(),
+                draft.programs(),
+                state,
+                policy.method(),
+                policy.limits(),
+                draft.device().backend(),
+                None,
+            )
+            .map(|(graph, cache)| (graph, Some(cache), ()))
+        })
+        .map(|(structure, ())| structure)
     }
 
     /// [`Self::of`], optionally reusing a target-family layout cache from
@@ -926,7 +963,7 @@ impl StructuralCharge {
         draft: &ExecutionPlanDraft,
         cache: Option<&TargetLayoutCache>,
     ) -> Result<Self, AssessmentError> {
-        Self::with_graph(definition, draft, true, |state| {
+        Self::with_graph(definition, draft, true, None, |state| {
             let policy = draft.policy();
             AssessmentGraphResourceBounds::derive_with_cache(
                 definition,
@@ -960,7 +997,7 @@ impl StructuralCharge {
         draft: &ExecutionPlanDraft,
         cache: Option<&TargetLayoutCache>,
     ) -> Result<(Self, UndraftedBounds), AssessmentError> {
-        Self::with_graph(definition, draft, true, |state| {
+        Self::with_graph(definition, draft, true, None, |state| {
             let policy = draft.policy();
             AssessmentGraphResourceBounds::derive_with_undrafted_and_cache(
                 definition,
@@ -986,7 +1023,7 @@ impl StructuralCharge {
         plain: &ExecutionPlanDraft,
         undrafted: UndraftedBounds,
     ) -> Result<Self, AssessmentError> {
-        Self::with_graph(definition, plain, false, |state| {
+        Self::with_graph(definition, plain, false, None, |state| {
             let policy = plain.policy();
             AssessmentGraphResourceBounds::of_target(
                 definition,
@@ -1017,7 +1054,7 @@ impl StructuralCharge {
         definition: &ModelDefinition,
         draft: &ExecutionPlanDraft,
     ) -> Result<Self, AssessmentError> {
-        Self::with_graph(definition, draft, true, |state| {
+        Self::with_graph(definition, draft, true, None, |state| {
             let policy = draft.policy();
             self.graph
                 .derive_reusing_non_target_with_cache(
@@ -1112,6 +1149,7 @@ impl StructuralCharge {
         definition: &ModelDefinition,
         draft: &ExecutionPlanDraft,
         build_fit_models: bool,
+        budget: Option<&crate::planning::MemoryBudget>,
         graph: impl FnOnce(
             &crate::StateResourcePlan,
         ) -> Result<
@@ -1150,16 +1188,27 @@ impl StructuralCharge {
         let host_process =
             HostProcessBytes::from_graph_bounds(definition, draft.programs(), &graph, backend)
                 .map_err(AssessmentError::Memory)?;
-        let device_process = load
-            .device_allocations()
-            .and_then(|allocations| DeviceProcessBytes::derive(backend, host_process.kernels, allocations))
-            .map_err(AssessmentError::Memory)?;
         let host_table_bytes = load.host_table_bytes().map_err(AssessmentError::Memory)?;
         let header = AssessmentHeaderBounds::derive(load).map_err(AssessmentError::Memory)?;
         let prepared_weight_demand = load
             .weight_demands()
             .and_then(|demands| {
                 ClaimDemand::checked_sum(demands).ok_or_else(|| "weight demand overflows".to_owned())
+            })
+            .map_err(AssessmentError::Memory)?;
+        let device_spare_budget = budget
+            .copied()
+            .or_else(|| crate::planning::MemoryBudget::of_stable(draft.device()).ok())
+            .map(|budget| {
+                let committed = prepared_weight_demand
+                    .device
+                    .saturating_add(prepared_state_bytes.1);
+                budget.device_spare_budget(committed)
+            });
+        let device_process = load
+            .device_allocations()
+            .and_then(|allocations| {
+                DeviceProcessBytes::derive(backend, host_process.kernels, allocations, device_spare_budget)
             })
             .map_err(AssessmentError::Memory)?;
         let bank_slot_model = if build_fit_models && load.expert_bank().is_some() {

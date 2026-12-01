@@ -137,6 +137,15 @@ impl seismic::memory::Entry for Record {
             state.entry_freed(self.id, bytes, wiring);
         }
     }
+
+    fn remaining_claim_bytes(&self) -> Option<u64> {
+        let mut state = self.ledger.state();
+        let entry = *state.entry(self.id);
+        if matches!(entry.holding, Holding::Committed(CommittedKind::Device | CommittedKind::Measurement)) {
+            return None;
+        }
+        Some(entry.bytes.saturating_sub(entry.allocated))
+    }
 }
 
 impl State {

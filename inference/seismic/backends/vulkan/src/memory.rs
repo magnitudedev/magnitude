@@ -25,13 +25,13 @@ use crate::device::Inner;
 use crate::instance::Instance;
 use ash::vk;
 use seismic_compiler::blocks::{
-    charge_block, charge_block_for, first_fit, largest_shared, takes_own_block, FreeRanges,
-    PackedBlock, BLOCK_CAP_BYTES,
+    charge_block, charge_block_for, first_fit_where, largest_shared_where, takes_own_block,
+    FreeRanges, PackedBlock, BLOCK_CAP_BYTES,
 };
 use seismic_compiler::errors::ExecutionError;
 use seismic_memory::entry::{CarvableCharge, Carved, Change, Charge, Entry, Store, Wiring};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 /// Every allocation starts at least this aligned.
 const MINIMUM_ALIGNMENT: u64 = 16;
 
@@ -92,9 +92,24 @@ pub(crate) struct Block {
     allocated_bytes: u64,
     /// Base of the persistent mapping; null for unmapped memory.
     mapped: *mut u8,
+    /// The ledger entry whose allocations share this block (`None` for
+    /// unowned/own-charged pool blocks): ranges from different entries never
+    /// share a block so releasing an ephemeral entry always empties and frees
+    /// its blocks immediately.
+    owner: Option<Weak<dyn Entry>>,
     dedicated: bool,
     free: Mutex<FreeRanges>,
     held: Held,
+}
+
+impl Block {
+    fn belongs_to(&self, entry: Option<&Arc<dyn Entry>>) -> bool {
+        match (&self.owner, entry) {
+            (Some(owner), Some(entry)) => owner.upgrade().is_some_and(|o| Arc::ptr_eq(&o, entry)),
+            (None, None) => true,
+            _ => false,
+        }
+    }
 }
 
 /// What a block's memory is held as.
@@ -799,7 +814,7 @@ impl Memory {
         let bytes = bytes.max(1);
         let alignment = alignment.max(MINIMUM_ALIGNMENT);
         let mut blocks = pool.blocks.lock().expect("pool lock is never poisoned");
-        let found = first_fit(&blocks, bytes, alignment)
+        let found = first_fit_where(&blocks, bytes, alignment, |block| block.belongs_to(entry))
             .map(|(index, offset)| (blocks[index].clone(), offset));
         let (block, offset, carved) = match found {
             Some((block, offset)) => {
@@ -807,8 +822,9 @@ impl Memory {
                 (block, offset, carved)
             }
             None => {
+                let largest = largest_shared_where(&blocks, |block| block.belongs_to(entry));
                 let (block, carved) =
-                    self.create(device, pool, largest_shared(&blocks), bytes, stores, entry)?;
+                    self.create(device, pool, largest, bytes, stores, entry)?;
                 let offset = block
                     .take(bytes, alignment)
                     .expect("a new block holds its first allocation");
@@ -899,7 +915,15 @@ impl Memory {
                 Err(error) if error.capacity_refusal().is_some() => continue,
                 Err(error) => return Err(error),
             };
-            match create_block(self, device, *candidate, dedicated, shader_addressable, holding) {
+            match create_block(
+                self,
+                device,
+                *candidate,
+                dedicated,
+                shader_addressable,
+                entry.map(Arc::downgrade),
+                holding,
+            ) {
                 Ok(created) => return Ok(created),
                 Err(error) if error.capacity_refusal().is_some() => {}
                 Err(error) => return Err(error),
@@ -908,7 +932,15 @@ impl Memory {
         let heap = budgets[pool.last.heap as usize];
         let room = heap.budget.saturating_sub(heap.usage);
         let holding = charge(&pool.last, room)?;
-        create_block(self, device, pool.last, dedicated, shader_addressable, holding)
+        create_block(
+            self,
+            device,
+            pool.last,
+            dedicated,
+            shader_addressable,
+            entry.map(Arc::downgrade),
+            holding,
+        )
     }
 
     /// Live headroom for additional dedicated pool blocks on any
@@ -980,8 +1012,15 @@ impl Memory {
         // The charge, the memory and the record of it are one change.
         let change = entry.change();
         let charge = Charge::take(&change, entry, bytes, Wiring::Pageable)?;
-        let (block, carved) =
-            create_block(self, device, pool, true, true, Holding::Charged(&change, charge))?;
+        let (block, carved) = create_block(
+            self,
+            device,
+            pool,
+            true,
+            true,
+            Some(Arc::downgrade(entry)),
+            Holding::Charged(&change, charge),
+        )?;
         debug_assert!(carved.is_none());
         Ok(Range { pool: None, block, offset: 0, bytes })
     }
@@ -992,7 +1031,7 @@ impl Memory {
     /// ([`Held::Driver`]), freed when its range is released.
     pub(crate) fn driver_block(&self, device: &ash::Device, kind: u32, bytes: u64) -> Result<Range, ExecutionError> {
         let (bytes, pool) = self.own_block(kind, bytes)?;
-        let (block, carved) = create_block(self, device, pool, true, true, Holding::Driver(bytes))?;
+        let (block, carved) = create_block(self, device, pool, true, true, None, Holding::Driver(bytes))?;
         debug_assert!(carved.is_none());
         Ok(Range { pool: None, block, offset: 0, bytes })
     }
@@ -1232,6 +1271,7 @@ fn create_block(
     pool: PoolType,
     dedicated: bool,
     shader_addressable: bool,
+    owner: Option<Weak<dyn Entry>>,
     mut holding: Holding<'_>,
 ) -> Result<(Arc<Block>, Option<Carved>), ExecutionError> {
     // Every memory object holds at least the device's least
@@ -1330,6 +1370,7 @@ fn create_block(
         bytes,
         allocated_bytes,
         mapped,
+        owner,
         dedicated,
         free: Mutex::new(FreeRanges::new(bytes)),
         held,

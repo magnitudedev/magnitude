@@ -256,7 +256,7 @@ impl ExecutionPlanDraft {
                 .map_err(PlanError::InvalidDefinition)?,
         );
         *self.programs = self.load.program_plan(definition, self.policy.codec)?;
-        if !choices.is_empty() && budget.fit_whole(&self, &self.memory_charge(definition)?)?.short.is_some() {
+        if !choices.is_empty() && budget.fit_whole(&self, &self.memory_charge_for_budget(definition, budget)?)?.short.is_some() {
             return canonical.finalize_readout(definition, &[], budget);
         }
         Ok(self)
@@ -341,9 +341,18 @@ impl ExecutionPlanDraft {
             .collect()
     }
 
-    /// The draft's assessment charge at the model's context.
+    /// The draft's assessment charge at the model's context under structural capacity.
     fn memory_charge(&self, definition: &ModelDefinition) -> Result<AssessmentMemoryCharge, PlanError> {
         crate::assessment::execution_memory_charge(definition, self).map_err(charge_error)
+    }
+
+    /// The draft's assessment charge at the model's context priced against `budget`.
+    fn memory_charge_for_budget(
+        &self,
+        definition: &ModelDefinition,
+        budget: &super::MemoryBudget,
+    ) -> Result<AssessmentMemoryCharge, PlanError> {
+        crate::assessment::execution_memory_charge_for_budget(definition, self, budget).map_err(charge_error)
     }
 
     /// What the draft allocates in the device's allocation domain at the
@@ -625,7 +634,7 @@ impl ExecutionPlanDraft {
             let mut fitting = Vec::new();
             for pass in super::pass_ladder(ceiling.places.min(whole_cap)) {
                 let draft = ceiling.whole.resized(experts, experts, pass)?;
-                let charge = held.charge(definition, &draft)?;
+                let charge = held.charge(definition, &draft, &whole_budget)?;
                 let fit = whole_budget.fit_whole(&draft, charge.charge())?;
                 figures.bank = Some(Need { fit: Some(fit), terms: NeedTerms::of(&draft, charge.charge())? });
                 if fit.short.is_some() {
@@ -650,7 +659,7 @@ impl ExecutionPlanDraft {
         let mut startup_fallback: Option<Box<(Self, C, super::WholeFit)>> = None;
         for places in self.whole_chains(definition, bound)?.into_iter().flatten() {
             let resident = self.held_whole_at(definition, places)?;
-            let charge = held.charge(definition, &resident)?;
+            let charge = held.charge(definition, &resident, &whole_budget)?;
             let fit = whole_budget.fit_whole(&resident, charge.charge())?;
             figures.resident = Some(Need { fit: Some(fit), terms: NeedTerms::of(&resident, charge.charge())? });
             if fit.short.is_some() {
@@ -760,7 +769,7 @@ impl ExecutionPlanDraft {
         };
         for places in chains {
             let resident = ceiling.whole.held_whole_at(definition, places)?;
-            let charge = held.charge(definition, &resident)?;
+            let charge = held.charge(definition, &resident, budget)?;
             if let Ok(found) = confirm(&resident, charge.charge())? {
                 return Ok(Ok((resident, charge, found)));
             }
@@ -937,7 +946,7 @@ impl ExecutionPlanDraft {
         let mut startup_fallback: Option<Box<(Self, C, super::WholeFit)>> = None;
         for places in chains {
             let resident = self.held_whole_at(definition, places)?;
-            let charge = held.charge(definition, &resident)?;
+            let charge = held.charge(definition, &resident, budget)?;
             let fit = budget.fit_whole(&resident, charge.charge())?;
             figures.resident = Some(Need { fit: Some(fit), terms: NeedTerms::of(&resident, charge.charge())? });
             if let Some(deficit_bytes) = fit.short {
@@ -1590,7 +1599,7 @@ impl ExecutionPlanDraft {
         let reserved = |slots| bank.resident_charge(slots).map_err(PlanError::ResourcePlanning);
         let points = rising(bank.floor(), *ceiling, &reserved)?;
         let mandatory = whole.resized(points[0], *ceiling, PassLaunches::FLOOR)?;
-        let structure = crate::assessment::StructuralCharge::of(definition, &mandatory).map_err(charge_error)?;
+        let structure = crate::assessment::StructuralCharge::of_for_budget(definition, &mandatory, budget).map_err(charge_error)?;
         let floor_charge = structure.charge(definition, &mandatory).map_err(charge_error)?;
         if let Some(short) = mandatory.host_short(&floor_charge, budget)? {
             return Ok(Err(short));
@@ -1906,7 +1915,7 @@ impl ExecutionPlanDraft {
                                 true,
                                 definition,
                             )?;
-                            let elided_charge = crate::assessment::StructuralCharge::of(definition, &elided_mandatory)
+                            let elided_charge = crate::assessment::StructuralCharge::of_for_budget(definition, &elided_mandatory, budget)
                                 .and_then(|s| s.charge(definition, &elided_mandatory))
                                 .map_err(charge_error)?;
                             let elided_bytes = elided_charge
@@ -1960,6 +1969,7 @@ impl ExecutionPlanDraft {
         charge: C,
         definition: &ModelDefinition,
         held: &mut HeldCharges<C>,
+        budget: &super::MemoryBudget,
     ) -> Result<(Self, C), PlanError> {
         let widened_bank = draft.bank().with_capacity_neutral_uma_conveyor();
         if widened_bank.conveyor_records() == draft.bank().conveyor_records() {
@@ -1975,7 +1985,7 @@ impl ExecutionPlanDraft {
         load.bank = Some(widened_bank);
         let programs = load.program_plan(definition, draft.policy.codec)?;
         let widened_draft = draft.with_load_and_programs(load, programs).with_chain(places)?;
-        let widened_charge = held.charge(definition, &widened_draft)?;
+        let widened_charge = held.charge(definition, &widened_draft, budget)?;
         let widened_bytes = widened_charge
             .charge()
             .store_demands(widened_draft.device.topology(), widened_draft.device.executor())
@@ -2018,7 +2028,7 @@ impl ExecutionPlanDraft {
             elide_shortlist,
             definition,
         )?;
-        let floor_charge = held.charge(definition, &mandatory)?.charge().clone();
+        let floor_charge = held.charge(definition, &mandatory, budget)?.charge().clone();
         // Host memory that admits not even the tier's floor streams nothing,
         // whatever the device holds.
         if let Some(short) = mandatory.host_short(&floor_charge, budget)? {
@@ -2056,7 +2066,7 @@ impl ExecutionPlanDraft {
                 elide_shortlist,
                 definition,
             )?;
-            let charge = held.charge(definition, &draft)?;
+            let charge = held.charge(definition, &draft, budget)?;
             let grown = charge
                 .charge()
                 .store_demands(draft.device.topology(), draft.device.executor())
@@ -2093,7 +2103,7 @@ impl ExecutionPlanDraft {
                     continue;
                 }
             };
-            let (draft, charge) = Self::widen_uma_conveyor_capacity_neutral(draft, charge, definition, held)?;
+            let (draft, charge) = Self::widen_uma_conveyor_capacity_neutral(draft, charge, definition, held, budget)?;
             let deficit = match confirm(&draft, charge.charge())? {
                 Ok(found) => return Ok(Ok((draft, charge, found))),
                 Err(deficit) if at == 0 => {
@@ -2581,6 +2591,7 @@ struct BankChargeKey {
 struct WholeChargeKey {
     limits: ResourceLimits,
     method: PlannedMethod,
+    device_available: u64,
 }
 
 /// The charge of each way [`ExecutionPlanDraft::with_held_experts`] holds
@@ -2608,8 +2619,8 @@ impl<C> Default for HeldCharges<C> {
 /// What a search keeps of each way's charge ([`HeldCharges`]): the charge,
 /// and what else its structure's one certification gives.
 pub trait HeldCharge: Clone {
-    /// The charge of `draft`, from its structure.
-    fn of(definition: &ModelDefinition, draft: &ExecutionPlanDraft) -> Result<Self, PlanError>;
+    /// The charge of `draft`, from its structure, priced against `budget`.
+    fn of(definition: &ModelDefinition, draft: &ExecutionPlanDraft, budget: &super::MemoryBudget) -> Result<Self, PlanError>;
 
     fn charge(&self) -> &AssessmentMemoryCharge;
 
@@ -2618,8 +2629,8 @@ pub trait HeldCharge: Clone {
 }
 
 impl HeldCharge for AssessmentMemoryCharge {
-    fn of(definition: &ModelDefinition, draft: &ExecutionPlanDraft) -> Result<Self, PlanError> {
-        draft.memory_charge(definition)
+    fn of(definition: &ModelDefinition, draft: &ExecutionPlanDraft, budget: &super::MemoryBudget) -> Result<Self, PlanError> {
+        draft.memory_charge_for_budget(definition, budget)
     }
 
     fn charge(&self) -> &AssessmentMemoryCharge {
@@ -2632,16 +2643,17 @@ impl HeldCharge for AssessmentMemoryCharge {
 }
 
 impl<C: HeldCharge> HeldCharges<C> {
-    /// The charge of `draft`, of its way of holding its experts.
-    fn charge(&mut self, definition: &ModelDefinition, draft: &ExecutionPlanDraft) -> Result<C, PlanError> {
+    /// The charge of `draft`, of its way of holding its experts, priced against `budget`.
+    fn charge(&mut self, definition: &ModelDefinition, draft: &ExecutionPlanDraft, budget: &super::MemoryBudget) -> Result<C, PlanError> {
         let Some(bank) = draft.load.bank.as_ref() else {
             let structure = WholeChargeKey {
                 limits: draft.policy.limits,
                 method: draft.policy.method,
+                device_available: budget.available(),
             };
             return match &self.whole {
                 Some((of, whole)) if *of == structure => Ok(whole.clone()),
-                _ => Ok(self.whole.insert((structure, C::of(definition, draft)?)).1.clone()),
+                _ => Ok(self.whole.insert((structure, C::of(definition, draft, budget)?)).1.clone()),
             };
         };
         let structure = BankChargeKey {
@@ -2659,10 +2671,14 @@ impl<C: HeldCharge> HeldCharges<C> {
         };
         match &self.banked {
             Some((of, held)) if *of == structure => {
-                let charge = held.charge().clone().at_bank_slots(&draft.load).map_err(PlanError::ResourcePlanning)?;
+                let charge = held
+                    .charge()
+                    .clone()
+                    .at_bank_slots(&draft.load, draft.device.backend(), budget)
+                    .map_err(PlanError::ResourcePlanning)?;
                 Ok(held.clone().at(charge))
             }
-            _ => Ok(self.banked.insert((structure, C::of(definition, draft)?)).1.clone()),
+            _ => Ok(self.banked.insert((structure, C::of(definition, draft, budget)?)).1.clone()),
         }
     }
 }
@@ -4316,8 +4332,9 @@ mod tests {
         // way of holding them is, fit the budget's stable room.
         let whole = draft.held_whole(&definition).unwrap();
         let mut held = HeldCharges::<AssessmentMemoryCharge>::default();
-        let charge = held.charge(&definition, &whole).unwrap().charge().clone();
-        let fit = super::MemoryBudget::of_stable(&whole.device).unwrap().fit(whole.device.topology(), whole.device.executor(), &charge).unwrap();
+        let stable_budget = super::MemoryBudget::of_stable(&whole.device).unwrap();
+        let charge = held.charge(&definition, &whole, &stable_budget).unwrap().charge().clone();
+        let fit = stable_budget.fit(whole.device.topology(), whole.device.executor(), &charge).unwrap();
         assert!(
             matches!(fit.verdict, super::super::AssessmentFitVerdict::Fits),
             "the experts held whole fit the card's budget: {:?}",
@@ -4362,7 +4379,8 @@ mod tests {
             )
             .unwrap();
             let whole = draft.held_whole(&definition).unwrap();
-            let charge = HeldCharges::<AssessmentMemoryCharge>::default().charge(&definition, &whole).unwrap().charge().clone();
+            let stable_budget = super::MemoryBudget::of_stable(&whole.device).unwrap();
+            let charge = HeldCharges::<AssessmentMemoryCharge>::default().charge(&definition, &whole, &stable_budget).unwrap().charge().clone();
             let room = |grant| {
                 let (topology, status, device) = granted(grant);
                 super::MemoryBudget::stable(&topology, &device.info, &status)
@@ -4453,7 +4471,8 @@ mod tests {
         let (_, _, card) = granted(most);
         let (definition, draft) = prepare(&card, 4097, kl);
         let whole = draft.held_whole(&definition).unwrap();
-        let charge = HeldCharges::<AssessmentMemoryCharge>::default().charge(&definition, &whole).unwrap().charge().clone();
+        let stable_budget = super::MemoryBudget::of_stable(&whole.device).unwrap();
+        let charge = HeldCharges::<AssessmentMemoryCharge>::default().charge(&definition, &whole, &stable_budget).unwrap().charge().clone();
         let state = crate::ResourcePlanner::state_plan(
             &definition,
             whole.load(),
@@ -4568,7 +4587,8 @@ mod tests {
             // the floor's.
             let whole_bank = |draft: &ExecutionPlanDraft| {
                 let mut held = HeldCharges::<AssessmentMemoryCharge>::default();
-                let bound = HeldBound::of(None, super::MemoryBudget::of_stable(&draft.device).unwrap().capacity());
+                let stable = super::MemoryBudget::of_stable(&draft.device).unwrap();
+                let bound = HeldBound::of(None, stable.capacity());
                 let BankCeiling { whole, ceiling, .. } = draft.bank_ceiling(&definition, bound, None).unwrap().unwrap();
                 let experts = whole.bank().slots;
                 assert_eq!(ceiling, experts, "{backend:?}: the bound holds a bank of every expert");
@@ -4576,8 +4596,8 @@ mod tests {
                 let floor = rising(whole.bank().floor(), experts, &reserved).unwrap()[0];
                 let bank = whole.resized(experts, experts, PassLaunches::FLOOR).unwrap();
                 let mandatory = whole.resized(floor, experts, PassLaunches::FLOOR).unwrap();
-                let charge = held.charge(&definition, &bank).unwrap();
-                let floor_charge = held.charge(&definition, &mandatory).unwrap();
+                let charge = held.charge(&definition, &bank, &stable).unwrap();
+                let floor_charge = held.charge(&definition, &mandatory, &stable).unwrap();
                 (bank, charge, floor_charge, reserved(experts).unwrap() - reserved(floor).unwrap())
             };
             type WholeBank = (ExecutionPlanDraft, AssessmentMemoryCharge, AssessmentMemoryCharge, u64);
@@ -5605,7 +5625,12 @@ mod tests {
         .unwrap();
 
         let whole_resident = draft.held_whole_at(&definition, 1).unwrap();
-        let whole_charge = AssessmentMemoryCharge::of(&definition, &whole_resident).unwrap();
+        let whole_charge = AssessmentMemoryCharge::of(
+            &definition,
+            &whole_resident,
+            &super::MemoryBudget::of_stable(whole_resident.device()).unwrap(),
+        )
+        .unwrap();
         let whole_device = whole_charge
             .store_demands(draft.device().topology(), draft.device().executor())
             .unwrap()
@@ -5630,6 +5655,181 @@ mod tests {
             err.required > live_host_room,
             "required ({}) must exceed live_host_room ({live_host_room})",
             err.required,
+        );
+    }
+
+    /// Static catalog assessment (`StructuralCharge::of`) stays capacity-based
+    /// regardless of live CUDA grants, while live admission
+    /// (`StructuralCharge::of_for_budget` / `AssessmentMemoryCharge::of`) uses
+    /// the budget's actual available room when pricing block-packing slack.
+    #[test]
+    fn structural_charge_stays_static_while_budgeted_charge_uses_live_room() {
+        use crate::planning::fixtures::{LIMITS, RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition};
+
+        let definition = routed_fixture_definition(RoutedShape {
+            layers: 4,
+            experts: 32,
+            selected: 4,
+            hidden: 1024,
+            intermediate: 512,
+        });
+        let manifest = gemma_moe_fixture_manifest(&definition);
+        let (_, _, roomy_device) = recorded(seismic::fixtures::recorded::rtx3090(), BackendName::Cuda, 64 << 30, RTX3090_CUDA_GRAPHS);
+        let roomy_draft = ExecutionPlanner::prepare(
+            &roomy_device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap()
+        .held_whole_at(&definition, 1)
+        .unwrap();
+
+        let static_roomy = crate::assessment::StructuralCharge::of(&definition, &roomy_draft)
+            .unwrap()
+            .charge(&definition, &roomy_draft)
+            .unwrap();
+        let roomy_budget = super::MemoryBudget::of_stable(roomy_draft.device()).unwrap();
+        let budgeted_roomy = AssessmentMemoryCharge::of(&definition, &roomy_draft, &roomy_budget).unwrap();
+        assert_eq!(
+            static_roomy.bounds.device_process,
+            budgeted_roomy.bounds.device_process,
+            "static StructuralCharge::of must match stable capacity budget",
+        );
+
+        let committed_weights = roomy_draft
+            .load()
+            .weight_demands()
+            .unwrap()
+            .into_iter()
+            .fold(0_u64, |acc, d| acc.saturating_add(d.device));
+        let tight_grant = committed_weights.saturating_add(512 << 10);
+        let mut tight_device = roomy_device.clone();
+        let device_path = tight_device.info.paths(seismic::Contract::DeviceOnly)[0];
+        tight_device.reading.status.sample.grants.push((
+            device_path,
+            Ok(seismic::Reported::new(tight_grant, seismic::ReportedBy::CudaFree)),
+        ));
+        let tight_draft = ExecutionPlanner::prepare(
+            &tight_device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap()
+        .held_whole_at(&definition, 1)
+        .unwrap();
+
+        let static_tight = crate::assessment::StructuralCharge::of(&definition, &tight_draft)
+            .unwrap()
+            .charge(&definition, &tight_draft)
+            .unwrap();
+        assert_eq!(
+            static_tight.bounds.device_process,
+            static_roomy.bounds.device_process,
+            "static catalog assessment must stay static across equal-capacity devices with different live grants",
+        );
+
+        let tight_live = super::MemoryBudget::live_status(
+            tight_draft.device().topology(),
+            tight_draft.device().executor(),
+            tight_draft.device().status(),
+        )
+        .unwrap();
+        assert_eq!(tight_live.capacity(), roomy_budget.capacity());
+        assert_eq!(tight_live.available(), tight_grant);
+        let budgeted_tight = AssessmentMemoryCharge::of(&definition, &tight_draft, &tight_live).unwrap();
+        assert!(
+            budgeted_tight.bounds.device_process.bytes().unwrap()
+                > budgeted_roomy.bounds.device_process.bytes().unwrap(),
+            "tight live budget ({} B) must price more block-packing slack than roomy budget ({} B)",
+            budgeted_tight.bounds.device_process.bytes().unwrap(),
+            budgeted_roomy.bounds.device_process.bytes().unwrap(),
+        );
+    }
+
+    /// A floor-primed `HeldCharges::charge` cache hit for a larger resident
+    /// bank must reprice `device_process` (block-packing slack) against the
+    /// larger bank's remaining live spare, matching a fresh
+    /// `StructuralCharge::of_for_budget` byte-for-byte even when bank growth
+    /// crosses a CUDA block-halving boundary.
+    #[test]
+    fn held_charges_reprices_packing_slack_when_bank_growth_crosses_halving_boundary() {
+        use crate::planning::fixtures::{LIMITS, RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition};
+
+        let definition = routed_fixture_definition(RoutedShape {
+            layers: 4,
+            experts: 32,
+            selected: 4,
+            hidden: 1536,
+            intermediate: 1024,
+        });
+        let manifest = gemma_moe_fixture_manifest(&definition);
+        let (_, _, device) = recorded(seismic::fixtures::recorded::rtx3090(), BackendName::Cuda, 64 << 30, RTX3090_CUDA_GRAPHS);
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap();
+
+        let stable = super::MemoryBudget::of_stable(draft.device()).unwrap();
+        let BankCeiling { whole, ceiling, .. } = draft
+            .bank_ceiling(&definition, HeldBound::of(None, stable.capacity()), None)
+            .unwrap()
+            .unwrap();
+        let floor_slots = whole.bank().floor();
+        assert!(ceiling > floor_slots, "fixture must allow growing bank slots above floor");
+        let floor_draft = whole.resized(floor_slots, ceiling, PassLaunches::FLOOR).unwrap();
+        let larger_draft = whole.resized(ceiling, ceiling, PassLaunches::FLOOR).unwrap();
+
+        let larger_fresh_stable = crate::assessment::StructuralCharge::of(&definition, &larger_draft)
+            .unwrap()
+            .charge(&definition, &larger_draft)
+            .unwrap();
+        let larger_committed = larger_fresh_stable
+            .weight_demand
+            .device
+            .saturating_add(larger_fresh_stable.startup_state_bytes);
+        // Live room leaves 512 KiB spare beside the larger bank (forcing
+        // tight block-halving) while leaving roomy spare beside the floor bank.
+        let straddling_budget = super::MemoryBudget::fixed(
+            larger_committed.saturating_add(512 << 10),
+            Some(64 << 30),
+        );
+
+        let mut held = HeldCharges::<AssessmentMemoryCharge>::default();
+        let floor_cached = held.charge(&definition, &floor_draft, &straddling_budget).unwrap();
+        let larger_cached = held.charge(&definition, &larger_draft, &straddling_budget).unwrap();
+        let larger_fresh = crate::assessment::StructuralCharge::of_for_budget(&definition, &larger_draft, &straddling_budget)
+            .unwrap()
+            .charge(&definition, &larger_draft)
+            .unwrap();
+
+        assert_eq!(
+            larger_cached.bounds.device_process,
+            larger_fresh.bounds.device_process,
+            "floor-primed cache hit must match fresh budgeted packing slack at larger bank slots",
+        );
+        assert!(
+            larger_cached.bounds.device_process.bytes().unwrap()
+                > floor_cached.bounds.device_process.bytes().unwrap(),
+            "straddling live budget must cross halving boundary between floor ({} B) and larger bank ({} B)",
+            floor_cached.bounds.device_process.bytes().unwrap(),
+            larger_cached.bounds.device_process.bytes().unwrap(),
         );
     }
 
@@ -5879,8 +6079,9 @@ mod tests {
         // Direct HeldCharges regression check: same (pass, resident, window_slots)
         // across different decode_rows/limits must miss the cache and match fresh charge.
         let mut held = HeldCharges::<AssessmentMemoryCharge>::default();
-        let cached_16 = held.charge(&definition, &floor_16_draft).unwrap();
-        let cached_8 = held.charge(&definition, &floor_8_draft).unwrap();
+        let stable_16 = super::MemoryBudget::of_stable(floor_16_draft.device()).unwrap();
+        let cached_16 = held.charge(&definition, &floor_16_draft, &stable_16).unwrap();
+        let cached_8 = held.charge(&definition, &floor_8_draft, &stable_16).unwrap();
         let fresh_8 = floor_8_draft.memory_charge(&definition).unwrap();
         let bytes_16 = cached_16.store_demands(&topology, &device.info).unwrap().allocation_bytes();
         let bytes_8 = cached_8.store_demands(&topology, &device.info).unwrap().allocation_bytes();
@@ -6875,10 +7076,9 @@ mod tests {
             .idle_class_demand(
                 pass16,
                 mandatory_16.policy().limits(),
-                mandatory_16.load().chains_front(),
+                mandatory_16.load(),
                 mirrors,
                 mandatory_16.device().graph_cost(),
-                mandatory_16.load().expert_bank(),
             )
             .unwrap();
         let demands_16 = charge_16

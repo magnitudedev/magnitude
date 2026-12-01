@@ -268,6 +268,14 @@ impl MemoryBudget {
         self.device.available
     }
 
+    /// Remaining spare bytes in the device allocation store beside
+    /// `committed_device_bytes`: uses `capacity` under [`Self::stable`]
+    /// (static catalog) and actual live available room under
+    /// [`Self::live_status`] / [`Self::live_ledger`] (live admission).
+    pub fn device_spare_budget(&self, committed_device_bytes: u64) -> u64 {
+        self.device.available.saturating_sub(committed_device_bytes)
+    }
+
     fn from_fit(
         topology: &DeviceTopology,
         executor: &Executor,

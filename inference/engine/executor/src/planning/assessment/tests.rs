@@ -1750,7 +1750,7 @@ fn header_terms_include_exact_selected_weights_history_and_bounds() {
     )
     .unwrap();
     let device_process =
-        DeviceProcessBytes::derive(BackendName::Cpu, host_process.kernels, load.device_allocations().unwrap()).unwrap();
+        DeviceProcessBytes::derive(BackendName::Cpu, host_process.kernels, load.device_allocations().unwrap(), None).unwrap();
     // The CPU records no graphs: its startup graphs hold nothing.
     let bounds = header
         .with_graph_resource_bound(&graph, seismic::GraphCost::None, host_process, device_process)
@@ -2348,26 +2348,129 @@ fn worker_host_bytes_are_charged_to_host_ram() {
 #[test]
 fn block_free_space_is_the_allowance_or_the_stranded_tails_whichever_is_more() {
     let mib = 1u64 << 20;
-    let stacks = std::iter::repeat_n(343 * mib + mib / 2, 46);
-    let stranded = replayed_stranded_bytes(BackendName::Cuda, stacks).unwrap();
+    let stacks = std::iter::repeat_n((0, 343 * mib + mib / 2), 46);
+    let stranded = replayed_stranded_bytes(BackendName::Cuda, stacks, None).unwrap();
     assert_eq!(stranded, 46 * (mib / 2));
-    let granules = std::iter::repeat_n(33 * mib + 1, 2_000);
-    let stranded = replayed_stranded_bytes(BackendName::Cuda, granules).unwrap();
+    let granules = std::iter::repeat_n((0, 33 * mib + 1), 2_000);
+    let stranded = replayed_stranded_bytes(BackendName::Cuda, granules, None).unwrap();
     assert_eq!(stranded, 2_000 * (mib - 1));
-    // 1.2 GB of 14 MiB matrices fill 64, 128, 256 and 512 MiB blocks
-    // and leave most of a fifth, 1 GiB, block free.
-    let small = std::iter::repeat_n(14 * mib, 80);
+    // 1.2 GB of 14 MiB matrices for one owner fill 64, 128, 256 and 512 MiB
+    // blocks and leave most of a fifth, 1 GiB, block free, with 0 unavoidable
+    // granularity tail because 80 * 14 MiB is a whole multiple of 2 MiB.
+    let small = std::iter::repeat_n((0, 14 * mib), 80);
     let mut packing = seismic::device_block_packing(BackendName::Cuda).unwrap();
-    for bytes in small.clone() {
-        packing.allocate(bytes, 1).unwrap();
+    for (owner, bytes) in small.clone() {
+        packing.allocate_for_owner(owner, bytes, 1).unwrap();
     }
     assert!(packing.free_bytes() > 800 * mib);
-    assert_eq!(replayed_stranded_bytes(BackendName::Cuda, small).unwrap(), 0);
-    let weights = DeviceProcessBytes::derive(BackendName::Cuda, 40, []).unwrap();
+    assert_eq!(replayed_stranded_bytes(BackendName::Cuda, small, None).unwrap(), 0);
+    // Distinct owners on 2 MiB CUDA granules each pay their unavoidable
+    // shared-block granularity tail (2 * 1 MiB = 2 MiB), whereas the same
+    // two 1 MiB allocations under one owner pack into one 2 MiB granule (0).
+    assert_eq!(
+        replayed_stranded_bytes(BackendName::Cuda, [(0, mib), (1, mib)], None).unwrap(),
+        2 * mib
+    );
+    assert_eq!(
+        replayed_stranded_bytes(BackendName::Cuda, [(0, mib), (0, mib)], None).unwrap(),
+        0
+    );
+    // Production `DeviceProcessBytes::derive` with real store spare budget:
+    // - Tight store (0.5 MiB spare) + four 1.5 MiB allocations (6 MiB claim):
+    //   each block halves to 2 MiB -> 4 blocks (8 MiB backed, 2 MiB stranded).
+    // - Roomy store (64 MiB spare): packs into one 6 MiB claim-capped block -> 0.
+    // - Tight store (1 MiB spare) + 1 MiB then 33 MiB (34 MiB claim):
+    //   2 MiB shared + 34 MiB dedicated -> 2 MiB stranded; roomy -> 0.
+    assert_eq!(
+        DeviceProcessBytes::derive(BackendName::Cuda, 0, [(0, mib + mib / 2); 4], Some(mib / 2))
+            .unwrap()
+            .bytes()
+            .unwrap(),
+        2 * mib
+    );
+    assert_eq!(
+        DeviceProcessBytes::derive(BackendName::Cuda, 0, [(0, mib + mib / 2); 4], Some(64 * mib))
+            .unwrap()
+            .bytes()
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        DeviceProcessBytes::derive(BackendName::Cuda, 0, [(0, mib), (0, 33 * mib)], Some(mib))
+            .unwrap()
+            .bytes()
+            .unwrap(),
+        2 * mib
+    );
+    assert_eq!(
+        DeviceProcessBytes::derive(BackendName::Cuda, 0, [(0, mib), (0, 33 * mib)], Some(64 * mib))
+            .unwrap()
+            .bytes()
+            .unwrap(),
+        0
+    );
+    // Equal-capacity discrete CUDA budgets with different live available room:
+    // static catalog (`MemoryBudget::stable`) stays capacity-based (0 stranded),
+    // while live admission (`MemoryBudget::live_status`) uses actual live room
+    // (0.5 MiB spare beside 6 MiB committed -> 2 MiB stranded vs 0 when roomy).
+    let rtx3090 = recorded::rtx3090();
+    let cuda = executor(&rtx3090, BackendName::Cuda);
+    let device_path = cuda.paths(seismic::Contract::DeviceOnly)[0];
+    let roomy_status = unopened(&rtx3090);
+    let mut tight_status = unopened(&rtx3090);
+    tight_status.sample.grants.push((
+        device_path,
+        Ok(seismic::Reported::new(6 * mib + mib / 2, seismic::ReportedBy::CudaFree)),
+    ));
+    let cap = crate::MemoryBudget::stable(&rtx3090, cuda, &tight_status).unwrap();
+    let roomy_live = crate::MemoryBudget::live_status(&rtx3090, cuda, &roomy_status).unwrap();
+    let tight_live = crate::MemoryBudget::live_status(&rtx3090, cuda, &tight_status).unwrap();
+    assert_eq!(tight_live.capacity(), roomy_live.capacity());
+    assert_eq!(tight_live.capacity(), cap.capacity());
+    assert_eq!(tight_live.device_spare_budget(6 * mib), mib / 2);
+    assert!(roomy_live.device_spare_budget(6 * mib) >= 64 * mib);
+    assert!(cap.device_spare_budget(6 * mib) >= 64 * mib);
+    assert_eq!(
+        DeviceProcessBytes::derive(
+            BackendName::Cuda,
+            0,
+            [(0, mib + mib / 2); 4],
+            Some(tight_live.device_spare_budget(6 * mib)),
+        )
+        .unwrap()
+        .bytes()
+        .unwrap(),
+        2 * mib
+    );
+    assert_eq!(
+        DeviceProcessBytes::derive(
+            BackendName::Cuda,
+            0,
+            [(0, mib + mib / 2); 4],
+            Some(roomy_live.device_spare_budget(6 * mib)),
+        )
+        .unwrap()
+        .bytes()
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        DeviceProcessBytes::derive(
+            BackendName::Cuda,
+            0,
+            [(0, mib + mib / 2); 4],
+            Some(cap.device_spare_budget(6 * mib)),
+        )
+        .unwrap()
+        .bytes()
+        .unwrap(),
+        0
+    );
+    let weights = DeviceProcessBytes::derive(BackendName::Cuda, 40, [], None).unwrap();
     assert_eq!(weights.bytes().unwrap(), 0);
     for unified in [BackendName::Cpu, BackendName::Metal] {
         assert_eq!(
-            replayed_stranded_bytes(unified, std::iter::repeat_n(33 * mib + 1, 2_000)).unwrap(),
+            replayed_stranded_bytes(unified, std::iter::repeat_n((0, 33 * mib + 1), 2_000), None).unwrap(),
             0
         );
     }
@@ -2385,7 +2488,7 @@ fn worker_device_bytes_price_the_context_and_kernels() {
         BackendName::Cuda,
     ] {
         let costs = DeviceProcessCosts::of(backend);
-        let device = DeviceProcessBytes::derive(backend, 40, []).unwrap();
+        let device = DeviceProcessBytes::derive(backend, 40, [], None).unwrap();
         assert_eq!(
             device,
             DeviceProcessBytes {
@@ -2400,17 +2503,17 @@ fn worker_device_bytes_price_the_context_and_kernels() {
         );
     }
     for unified in [BackendName::Cpu, BackendName::Metal] {
-        let device = DeviceProcessBytes::derive(unified, 40, []).unwrap();
+        let device = DeviceProcessBytes::derive(unified, 40, [], None).unwrap();
         assert_eq!(device.bytes().unwrap(), 0);
     }
     // A CUDA context is outside the usable capacity, and its blocks'
     // free space beyond the weights' stranded tails is taken from room
     // no charge needs.
-    let cuda = DeviceProcessBytes::derive(BackendName::Cuda, 40, []).unwrap();
+    let cuda = DeviceProcessBytes::derive(BackendName::Cuda, 40, [], None).unwrap();
     assert_eq!(cuda.bytes().unwrap(), 0);
-    let vulkan = DeviceProcessBytes::derive(BackendName::Vulkan, 40, []).unwrap();
+    let vulkan = DeviceProcessBytes::derive(BackendName::Vulkan, 40, [], None).unwrap();
     assert!(vulkan.context > 0 && vulkan.programs > 0 && vulkan.slack > 0);
-    assert!(DeviceProcessBytes::derive(BackendName::Vulkan, u64::MAX, []).is_err());
+    assert!(DeviceProcessBytes::derive(BackendName::Vulkan, u64::MAX, [], None).is_err());
 }
 
 /// The worker's host bytes are counts the plan fixes times the costs

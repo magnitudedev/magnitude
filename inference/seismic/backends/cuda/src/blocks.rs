@@ -8,12 +8,12 @@
 
 use crate::driver::{self, Allocation, Context, DriverError};
 use seismic_compiler::blocks::{
-    charge_block_for, first_fit, largest_shared, takes_own_block, FreeRanges, PackedBlock,
-    BLOCK_CAP_BYTES,
+    charge_block_for, first_fit_where, largest_shared_where, takes_own_block, FreeRanges,
+    PackedBlock, BLOCK_CAP_BYTES,
 };
 use seismic_compiler::errors::ExecutionError;
 use seismic_memory::entry::{Backed, CarvableCharge, Carved, Entry, Wiring};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 /// Every range starts at least this aligned.
 const MINIMUM_ALIGNMENT: u64 = 256;
@@ -22,6 +22,12 @@ struct Block {
     /// The driver's allocation with its bytes, on the device store's own
     /// entry, which its ranges are carved from.
     backed: Backed<Allocation, CarvableCharge>,
+    /// The ledger entry whose allocations share this block: ranges from
+    /// different entries never share a block so releasing an ephemeral entry
+    /// (e.g. a parked drafter or closed prompt-group class) always empties and
+    /// frees its blocks immediately without leaving uncarved slack pinned by
+    /// longer-lived entries.
+    owner: Weak<dyn Entry>,
     dedicated: bool,
     free: Mutex<FreeRanges>,
 }
@@ -31,6 +37,10 @@ impl Block {
         self.free
             .lock()
             .expect("block free list lock is never poisoned")
+    }
+
+    fn belongs_to(&self, entry: &Arc<dyn Entry>) -> bool {
+        self.owner.upgrade().is_some_and(|owner| Arc::ptr_eq(&owner, entry))
     }
 }
 
@@ -83,7 +93,7 @@ impl Blocks {
         let bytes = bytes.max(1);
         let alignment = alignment.max(MINIMUM_ALIGNMENT);
         let mut blocks = self.blocks();
-        let found = first_fit(&blocks, bytes, alignment)
+        let found = first_fit_where(&blocks, bytes, alignment, |block| block.belongs_to(entry))
             .map(|(index, offset)| (blocks[index].clone(), offset));
         let (block, offset, carved) = match found {
             Some((block, offset)) => {
@@ -99,7 +109,7 @@ impl Blocks {
                     &change,
                     &self.own,
                     entry,
-                    largest_shared(&blocks),
+                    largest_shared_where(&blocks, |block| block.belongs_to(entry)),
                     BLOCK_CAP_BYTES,
                     bytes,
                     self.granularity,
@@ -118,6 +128,7 @@ impl Blocks {
                 let size = backed.charge().bytes();
                 let block = Arc::new(Block {
                     backed,
+                    owner: Arc::downgrade(entry),
                     dedicated: takes_own_block(bytes, BLOCK_CAP_BYTES),
                     free: Mutex::new(FreeRanges::new(size)),
                 });

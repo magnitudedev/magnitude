@@ -231,10 +231,11 @@ impl DeviceProcessBytes {
     pub fn derive(
         backend: BackendName,
         kernels: u64,
-        allocations: impl IntoIterator<Item = u64>,
+        allocations: impl IntoIterator<Item = (usize, u64)>,
+        spare_budget: Option<u64>,
     ) -> Result<Self, String> {
         let costs = DeviceProcessCosts::of(backend);
-        let stranded = replayed_stranded_bytes(backend, allocations)?;
+        let stranded = replayed_stranded_bytes(backend, allocations, spare_budget)?;
         Ok(Self {
             context: costs.context,
             programs: costs
@@ -253,20 +254,31 @@ impl DeviceProcessBytes {
     }
 }
 
-/// What `backend`'s blocks holding `allocations`, in order, placed by its own
-/// block rule, leave free where no later allocation can use it
-/// (`seismic::DeviceBlockPacking::stranded_bytes`); 0 where the device's
-/// memory is the host's.
+/// What `backend`'s blocks holding `(owner, bytes)` allocations, in order,
+/// placed by its own per-entry block rule with per-owner claim bounds and
+/// optional store `spare_budget`, leave stranded (`DeviceBlockPacking::stranded_bytes`):
+/// 0 where the device's memory is the host's.
 fn replayed_stranded_bytes(
     backend: BackendName,
-    allocations: impl IntoIterator<Item = u64>,
+    allocations: impl IntoIterator<Item = (usize, u64)>,
+    spare_budget: Option<u64>,
 ) -> Result<u64, String> {
     let Some(mut packing) = seismic::device_block_packing(backend) else {
         return Ok(0);
     };
-    for bytes in allocations {
+    let allocations: Vec<(usize, u64)> = allocations.into_iter().collect();
+    let mut owner_claims: std::collections::BTreeMap<usize, u64> = std::collections::BTreeMap::new();
+    for &(owner, bytes) in &allocations {
+        let total = owner_claims.entry(owner).or_insert(0);
+        *total = total.saturating_add(bytes);
+    }
+    packing = packing.with_owner_claims(owner_claims);
+    if let Some(spare) = spare_budget {
+        packing = packing.with_spare_budget(spare);
+    }
+    for (owner, bytes) in allocations {
         packing
-            .allocate(bytes, 1)
+            .allocate_for_owner(owner, bytes, 1)
             .map_err(|error| error.to_string())?;
     }
     Ok(packing.stranded_bytes())
@@ -365,7 +377,7 @@ impl HostProcessCosts {
 /// storage is host RAM (`host`, a unified device), its runtime and programs' host bytes
 /// (`HostProcessCosts`), which a load's worker is charged for the same.
 pub fn measurement_process_bytes(backend: BackendName, kernels: u64, host: bool) -> Result<u64, String> {
-    let device = DeviceProcessBytes::derive(backend, kernels, [])?.bytes()?;
+    let device = DeviceProcessBytes::derive(backend, kernels, [], None)?.bytes()?;
     if !host {
         return Ok(device);
     }
@@ -2088,18 +2100,38 @@ impl AssessmentMemoryCharge {
 
     /// The charge of `load`, a load that differs from this charge's only in
     /// its expert bank's slots: of its weight demand (all of its weights, a
-    /// bank's committed records among them), its deferred bank bytes, and its
-    /// header bounds' qualification peak, the terms a bank's slots move. Every
-    /// other term is of the bank's structure alone (`assessment::StructuralCharge`);
-    /// its upload windows are, which `load`'s must agree with.
-    pub fn at_bank_slots(self, load: &ModelLoadPlan) -> Result<Self, String> {
+    /// bank's committed records among them), its deferred bank bytes, its
+    /// header bounds' qualification peak, and its budget-dependent device
+    /// block-packing slack (`device_process`), the terms a bank's slots move.
+    /// Every other term is of the bank's structure alone
+    /// (`assessment::StructuralCharge`); its upload windows are, which
+    /// `load`'s must agree with.
+    pub fn at_bank_slots(
+        self,
+        load: &ModelLoadPlan,
+        backend: BackendName,
+        budget: &super::MemoryBudget,
+    ) -> Result<Self, String> {
         let weight_demand = ClaimDemand::checked_sum(load.weight_demands()?).ok_or("weight demand overflows")?;
         let qualification_peak_bytes = AttestedPrograms::qualification_peak_bytes(load)?;
         let deferred = deferred_bank_bytes(load)?;
+        let committed = weight_demand
+            .device
+            .saturating_add(self.startup_state_bytes);
+        let device_process = DeviceProcessBytes::derive(
+            backend,
+            self.bounds.host_process.kernels,
+            load.device_allocations()?,
+            Some(budget.device_spare_budget(committed)),
+        )?;
         Self::compose(
             weight_demand.checked_bytes().ok_or("weight demand overflows")?,
             weight_demand,
-            AssessmentMemoryBounds { qualification_peak_bytes, ..self.bounds },
+            AssessmentMemoryBounds {
+                qualification_peak_bytes,
+                device_process,
+                ..self.bounds
+            },
             self.state_bytes,
             self.startup_state_bytes,
             self.host_table_bytes,

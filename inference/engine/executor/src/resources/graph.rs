@@ -114,7 +114,7 @@ impl NativeGraphPool {
         pool.family
             .cap_decode_flights(floor.activations)
             .map_err(super::AllocationError::Tensor)?;
-        pool.grow(charges, floor)?;
+        pool.grow_with_floor(charges, floor, true)?;
         // Record each floor flight's decode graphs at load time while memory
         // serves them so no decode step records a graph (including a bank
         // shrink's under pressure). Extra slots grown later for prompt-group
@@ -185,18 +185,29 @@ impl NativeGraphPool {
     /// [`Self::hold_demand`] across this call. On a failure what was
     /// allocated idles until released.
     pub(crate) fn grow(&mut self, charges: &seismic::Charges, slots: GraphSlots) -> Result<(), super::AllocationError> {
+        self.grow_with_floor(charges, slots, false)
+    }
+
+    fn grow_with_floor(
+        &mut self,
+        charges: &seismic::Charges,
+        slots: GraphSlots,
+        floor: bool,
+    ) -> Result<(), super::AllocationError> {
         while self.allocated.activations < slots.activations {
             let slot = self
                 .family
                 .new_slot_in_bounded(charges, &self.arena, &self.upload_regions, self.workspace_bytes)
                 .map_err(super::AllocationError::Workflow)?;
-            self.workspace.borrow_mut().push(Claimed::under_class(slot));
+            let claimed = if floor { Claimed::floor(slot) } else { Claimed::under_class(slot) };
+            self.workspace.borrow_mut().push(claimed);
             self.allocated.activations += 1;
             self.high_water_activations = self.high_water_activations.max(self.allocated.activations);
         }
         while self.allocated.output < slots.output {
             let slot = self.new_output(charges).map_err(super::AllocationError::Tensor)?;
-            self.push_output(Claimed::under_class(slot));
+            let claimed = if floor { Claimed::floor(slot) } else { Claimed::under_class(slot) };
+            self.push_output(claimed);
         }
         Ok(())
     }
@@ -275,14 +286,24 @@ impl NativeGraphPool {
         self.allocated.output += 1;
     }
 
-    /// Take the free activations and output slots beyond the held class's
-    /// counts into `idle`, which releases them where it drops. Lent slots
-    /// stay until their last view drops.
+    /// Take the free non-floor activations and output slots beyond the held
+    /// class's counts into `idle`, which releases them where it drops. Floor
+    /// slots (charged to `ArenaClaim`) are never dropped in place of class
+    /// slots (charged to `GroupClass`/`CacheKind::GraphSlots`), even after
+    /// acquisition/recycling reorders `free`. Lent slots stay until their last
+    /// view drops.
     pub(crate) fn release_idle(&mut self, idle: &mut IdleSlots) {
-        fn release<T>(free: &mut Vec<T>, allocated: &mut usize, kept: usize, into: &mut Vec<T>) {
-            let releasable = allocated.saturating_sub(kept).min(free.len());
-            into.extend(free.drain(free.len() - releasable..));
-            *allocated -= releasable;
+        fn release<S>(free: &mut Vec<Claimed<S>>, allocated: &mut usize, kept: usize, into: &mut Vec<Claimed<S>>) {
+            let mut releasable = allocated.saturating_sub(kept);
+            let mut i = free.len();
+            while releasable > 0 && i > 0 {
+                i -= 1;
+                if !free[i].floor {
+                    into.push(free.swap_remove(i));
+                    *allocated -= 1;
+                    releasable -= 1;
+                }
+            }
         }
         release(&mut self.workspace.borrow_mut(), &mut self.allocated.activations, self.held.activations, &mut idle.activations);
         release(&mut self.output.borrow_mut(), &mut self.allocated.output, self.held.output, &mut idle.outputs);
@@ -307,12 +328,13 @@ impl NativeGraphPool {
             .borrow_mut()
             .pop()
             .ok_or_else(|| CapacityError::new(ResourceKind::Output, 1, 0))?;
-        let Claimed { slot_id, slot, claims } = slot;
+        let Claimed { slot_id, slot, claims, floor } = slot;
         Ok(NativeGraphOutputLease {
             domain: self.domain.clone(),
             slot_id,
             slot: LeaseSlot::Free(slot),
             claims,
+            floor,
             free: self.output.clone(),
         })
     }
@@ -493,12 +515,13 @@ impl VisionGraphPool {
             .borrow_mut()
             .pop()
             .ok_or_else(|| CapacityError::new(ResourceKind::Output, 1, 0))?;
-        let Claimed { slot_id, slot, claims } = slot;
+        let Claimed { slot_id, slot, claims, floor } = slot;
         Ok(NativeGraphOutputLease {
             domain: self.domain.clone(),
             slot_id,
             slot: LeaseSlot::Free(slot),
             claims,
+            floor,
             free: class.output.clone(),
         })
     }
@@ -566,6 +589,8 @@ pub(crate) struct Claimed<S> {
     slot_id: u64,
     slot: S,
     claims: Vec<crate::memory::ledger::Claim>,
+    /// Floor slot charged to `ArenaClaim`: never released by `release_idle`.
+    floor: bool,
 }
 
 impl<S> Claimed<S> {
@@ -581,7 +606,18 @@ impl<S> Claimed<S> {
             slot_id: NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed),
             slot,
             claims: held.into_claims(),
+            floor: false,
         })
+    }
+
+    /// A permanent floor slot charged to `ArenaClaim`.
+    fn floor(slot: S) -> Self {
+        Self {
+            slot_id: NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed),
+            slot,
+            claims: Vec::new(),
+            floor: true,
+        }
     }
 
     /// A slot of a held class, under its class's claim.
@@ -590,13 +626,14 @@ impl<S> Claimed<S> {
             slot_id: NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed),
             slot,
             claims: Vec::new(),
+            floor: false,
         }
     }
 
     /// Release the slot's storage by `release`, then its claims, within
     /// the change its release runs in (`AllocatedResources::release_idle_slots`).
     fn release(self, release: impl FnOnce(S) -> u64) -> u64 {
-        let Self { slot_id: _, slot, claims } = self;
+        let Self { slot_id: _, slot, claims, floor: _ } = self;
         let released = release(slot);
         drop(claims);
         released
@@ -657,6 +694,7 @@ pub struct NativeGraphOutputLease {
     slot: LeaseSlot,
     /// The slot's claims, kept while it is free or held active.
     claims: Vec<crate::memory::ledger::Claim>,
+    floor: bool,
     free: FreeSlots<NativeGraphFamilyOutputSlot>,
 }
 
@@ -667,6 +705,7 @@ pub struct ActiveGraphOutput {
     slot_id: u64,
     outputs: Option<NativeGraphOutputs>,
     claims: Vec<crate::memory::ledger::Claim>,
+    floor: bool,
     free: FreeSlots<NativeGraphFamilyOutputSlot>,
 }
 
@@ -705,6 +744,7 @@ impl ActiveGraphOutput {
                 slot_id: self.slot_id,
                 outputs: Some(outputs),
                 claims: std::mem::take(&mut self.claims),
+                floor: self.floor,
                 free: self.free.clone(),
             }),
         }
@@ -723,6 +763,7 @@ impl Drop for ActiveGraphOutput {
             slot_id: self.slot_id,
             slot,
             claims: std::mem::take(&mut self.claims),
+            floor: self.floor,
         });
     }
 }
@@ -748,6 +789,7 @@ impl NativeGraphOutputLease {
             slot_id: self.slot_id,
             outputs: Some(outputs),
             claims,
+            floor: self.floor,
             free: self.free.clone(),
         })
     }
@@ -767,6 +809,7 @@ impl NativeGraphOutputLease {
         self.slot_id = active.slot_id;
         self.slot = LeaseSlot::Active(outputs);
         self.claims = std::mem::take(&mut active.claims);
+        self.floor = active.floor;
     }
 
     pub fn active_outputs(&self) -> Option<&NativeGraphOutputs> {
@@ -808,6 +851,7 @@ impl Drop for NativeGraphOutputLease {
             slot_id: self.slot_id,
             slot,
             claims: std::mem::take(&mut self.claims),
+            floor: self.floor,
         });
     }
 }
@@ -816,6 +860,7 @@ struct GraphOutputClaim {
     slot_id: u64,
     outputs: Option<NativeGraphOutputs>,
     claims: Vec<crate::memory::ledger::Claim>,
+    floor: bool,
     free: FreeSlots<NativeGraphFamilyOutputSlot>,
 }
 
@@ -831,6 +876,7 @@ impl Drop for GraphOutputClaim {
             slot_id: self.slot_id,
             slot,
             claims: std::mem::take(&mut self.claims),
+            floor: self.floor,
         });
     }
 }
@@ -878,6 +924,7 @@ impl GraphOutputTensor {
                 slot_id: 0,
                 outputs: None,
                 claims: Vec::new(),
+                floor: false,
                 free: Rc::new(RefCell::new(Vec::new())),
             }),
         }

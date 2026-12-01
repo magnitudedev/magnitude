@@ -92,23 +92,42 @@ impl<B: PackedBlock> PackedBlock for std::sync::Arc<B> {
     }
 }
 
-/// Where an allocation goes among `blocks`, in order: the first shared block
-/// with a free range that fits it, and the range's offset.
-pub fn first_fit<B: PackedBlock>(blocks: &[B], bytes: u64, alignment: u64) -> Option<(usize, u64)> {
+/// Where an allocation goes among `blocks` matching `eligible`, in order:
+/// the first shared block with a free range that fits it, and the range's offset.
+pub fn first_fit_where<B: PackedBlock>(
+    blocks: &[B],
+    bytes: u64,
+    alignment: u64,
+    mut eligible: impl FnMut(&B) -> bool,
+) -> Option<(usize, u64)> {
     blocks
         .iter()
         .enumerate()
-        .filter(|(_, block)| !block.own())
+        .filter(|(_, block)| !block.own() && eligible(block))
         .find_map(|(index, block)| block.take(bytes, alignment).map(|offset| (index, offset)))
+}
+
+/// Where an allocation goes among `blocks`, in order: the first shared block
+/// with a free range that fits it, and the range's offset.
+pub fn first_fit<B: PackedBlock>(blocks: &[B], bytes: u64, alignment: u64) -> Option<(usize, u64)> {
+    first_fit_where(blocks, bytes, alignment, |_| true)
+}
+
+/// The largest shared block matching `eligible`, the one a new shared block doubles.
+pub fn largest_shared_where<B: PackedBlock>(
+    blocks: &[B],
+    mut eligible: impl FnMut(&B) -> bool,
+) -> Option<u64> {
+    blocks
+        .iter()
+        .filter(|block| !block.own() && eligible(block))
+        .map(PackedBlock::bytes)
+        .max()
 }
 
 /// The largest shared block, the one a new shared block doubles.
 pub fn largest_shared<B: PackedBlock>(blocks: &[B]) -> Option<u64> {
-    blocks
-        .iter()
-        .filter(|block| !block.own())
-        .map(PackedBlock::bytes)
-        .max()
+    largest_shared_where(blocks, |_| true)
 }
 
 /// A replay of the packing rule over a sequence of allocations, holding
@@ -121,12 +140,29 @@ pub struct Packing {
     cap: u64,
     granularity: u64,
     minimum_alignment: u64,
+    /// Optional remaining spare budget on `own` (`None` = roomy, nominal
+    /// `block_bytes`; `Some(spare)` = pressure-limited, applying the exact
+    /// same halving rule as `charge_block_for`). Signed so mandatory
+    /// granularity slack exceeding available spare is retained as debt across
+    /// later carves rather than saturated to 0 and wrongly credited back.
+    spare_budget: Option<i128>,
+    /// Optional remaining unallocated claim bytes per owner, mirroring runtime
+    /// `Entry::remaining_claim_bytes()` to cap new shared blocks before halving.
+    owner_remaining: std::collections::BTreeMap<usize, u64>,
     blocks: Vec<ReplayedBlock>,
+    /// Cumulative bytes placed into unclamped shared blocks per distinct live
+    /// ledger-entry owner.
+    owner_shared: std::collections::BTreeMap<usize, u64>,
 }
 
 struct ReplayedBlock {
+    owner: usize,
     bytes: u64,
     own: bool,
+    /// True when `spare_budget` halved this shared block below its nominal
+    /// `block_bytes`, so its uncarved remainder cannot be assumed reusable by
+    /// later allocations.
+    clamped: bool,
     free: std::cell::RefCell<FreeRanges>,
 }
 
@@ -150,30 +186,103 @@ impl Packing {
             cap,
             granularity,
             minimum_alignment,
+            spare_budget: None,
+            owner_remaining: std::collections::BTreeMap::new(),
             blocks: Vec::new(),
+            owner_shared: std::collections::BTreeMap::new(),
         }
     }
 
+    /// Constrain new shared blocks to `spare` bytes of uncarved slack on the
+    /// store's own entry, applying the exact same halving rule as
+    /// [`charge_block_for`].
+    pub fn with_spare_budget(mut self, spare: u64) -> Self {
+        self.spare_budget = Some(i128::from(spare));
+        self
+    }
+
+    /// Supply each owner's total pre-claimed bytes so new shared blocks are
+    /// capped against remaining claim bytes before halving, matching runtime
+    /// `Entry::remaining_claim_bytes()` in [`charge_block_for`].
+    pub fn with_owner_claims(mut self, claims: impl IntoIterator<Item = (usize, u64)>) -> Self {
+        self.owner_remaining = claims.into_iter().collect();
+        self
+    }
+
     /// Place an allocation of `bytes` aligned to `alignment`, as the
-    /// backend's blocks would.
+    /// backend's blocks would, under owner `0`.
     pub fn allocate(&mut self, bytes: u64, alignment: u64) -> Result<(), ExecutionError> {
+        self.allocate_for_owner(0, bytes, alignment)
+    }
+
+    /// Place an allocation of `bytes` aligned to `alignment` for ledger-entry
+    /// `owner`, matching the exact runtime placement, claim-bounding, and
+    /// halving rules of CUDA and Vulkan (`first_fit_where`,
+    /// `largest_shared_where`, `Entry::remaining_claim_bytes`, and
+    /// [`charge_block_for`] halving when [`Self::with_spare_budget`] is set).
+    pub fn allocate_for_owner(
+        &mut self,
+        owner: usize,
+        bytes: u64,
+        alignment: u64,
+    ) -> Result<(), ExecutionError> {
         let bytes = bytes.max(1);
         let alignment = alignment.max(self.minimum_alignment);
-        if first_fit(&self.blocks, bytes, alignment).is_some() {
+        let remaining_after = self.owner_remaining.get_mut(&owner).map(|rem| {
+            *rem = rem.saturating_sub(bytes);
+            *rem
+        });
+        if let Some((index, _)) =
+            first_fit_where(&self.blocks, bytes, alignment, |block| block.owner == owner)
+        {
+            if let Some(spare) = &mut self.spare_budget {
+                *spare += i128::from(bytes);
+            }
+            if !self.blocks[index].clamped {
+                let total = self.owner_shared.entry(owner).or_insert(0);
+                *total = total.saturating_add(bytes);
+            }
             return Ok(());
         }
-        let size = block_bytes(
-            largest_shared(&self.blocks),
+        let own = takes_own_block(bytes, self.cap);
+        let needed = bytes.next_multiple_of(self.granularity);
+        let mut nominal = block_bytes(
+            largest_shared_where(&self.blocks, |block| block.owner == owner),
             self.cap,
             bytes,
             self.granularity,
         );
+        if let Some(remaining) = remaining_after {
+            let entry_cap = bytes
+                .saturating_add(remaining)
+                .checked_next_multiple_of(self.granularity)
+                .unwrap_or(u64::MAX);
+            nominal = nominal.min(entry_cap).max(needed);
+        }
+        let size = match &mut self.spare_budget {
+            Some(spare) => {
+                let mut candidate = nominal;
+                while i128::from(candidate - bytes) > *spare && candidate > needed {
+                    candidate = halve_block_candidate(candidate, needed, self.granularity);
+                }
+                *spare -= i128::from(candidate - bytes);
+                candidate
+            }
+            None => nominal,
+        };
+        let clamped = !own && size < nominal;
+        if !own && !clamped {
+            let total = self.owner_shared.entry(owner).or_insert(0);
+            *total = total.saturating_add(bytes);
+        }
         let mut free = FreeRanges::new(size);
         free.take(bytes, alignment)
             .expect("a new block holds its first allocation");
         self.blocks.push(ReplayedBlock {
+            owner,
             bytes: size,
-            own: takes_own_block(bytes, self.cap),
+            own,
+            clamped,
             free: std::cell::RefCell::new(free),
         });
         Ok(())
@@ -192,17 +301,31 @@ impl Packing {
             .sum()
     }
 
-    /// What of the blocks no later allocation can use: the free space of
-    /// the blocks allocations hold as their own, which `first_fit` never
-    /// offers again. A shared block's free space is where the next
-    /// allocation that fits it goes.
+    /// Unavoidable stranded bytes under the active placement regime:
+    /// dedicated (`own`) block tails + pressure-clamped shared block tails +
+    /// each distinct owner's unavoidable granularity tail over its unclamped
+    /// shared blocks.
     pub fn stranded_bytes(&self) -> u64 {
-        self.blocks
+        let block_tails: u64 = self
+            .blocks
             .iter()
-            .filter(|block| block.own)
+            .filter(|block| block.own || block.clamped)
             .map(|block| block.free.borrow().free_bytes())
-            .sum()
+            .sum();
+        let per_owner_tail: u64 = self
+            .owner_shared
+            .values()
+            .map(|&shared| shared.next_multiple_of(self.granularity) - shared)
+            .sum();
+        block_tails.saturating_add(per_owner_tail)
     }
+}
+
+/// One halving step toward `needed` in whole `granularity` multiples, shared
+/// by [`charge_block_for`] and [`Packing::allocate_for_owner`].
+fn halve_block_candidate(candidate: u64, needed: u64, granularity: u64) -> u64 {
+    let halved = (candidate / 2).next_multiple_of(granularity).max(needed);
+    if halved < candidate { halved } else { needed }
 }
 
 /// Whether an allocation of `bytes` takes a block of its own, which nothing
@@ -274,8 +397,15 @@ pub fn charge_block_for(
     granularity: u64,
 ) -> Result<(Charge, Charge), ExecutionError> {
     let first = Charge::take(change, entry, bytes, Wiring::Pageable).map_err(ExecutionError::from)?;
-    let size = block_bytes(largest, cap, bytes, granularity);
     let needed = bytes.next_multiple_of(granularity);
+    let mut size = block_bytes(largest, cap, bytes, granularity);
+    if let Some(remaining) = entry.remaining_claim_bytes() {
+        let entry_cap = bytes
+            .saturating_add(remaining)
+            .checked_next_multiple_of(granularity)
+            .unwrap_or(u64::MAX);
+        size = size.min(entry_cap).max(needed);
+    }
     let take_slack = |total: u64| {
         let slack = total - bytes;
         if slack == 0 {
@@ -292,8 +422,7 @@ pub fn charge_block_for(
                 // Step down by half (whole granules) so a tight store still
                 // opens a shared block that fits its room instead of falling
                 // straight to per-tensor dedicated granules.
-                let halved = (candidate / 2).next_multiple_of(granularity).max(needed);
-                candidate = if halved < candidate { halved } else { needed };
+                candidate = halve_block_candidate(candidate, needed, granularity);
             }
             Err(_) => {
                 // Mandatory driver granularity rounding (`needed - bytes < granularity`)
@@ -380,8 +509,9 @@ mod tests {
             packing.free_bytes(),
             46 * (MIB / 2) + FIRST_BLOCK_BYTES - 25 * MIB
         );
-        // The shared block's tail is the next small allocation's.
-        assert_eq!(packing.stranded_bytes(), 46 * (MIB / 2));
+        // Dedicated stack tails (`46 * 0.5 MiB`) plus this owner's unavoidable
+        // 2 MiB shared-block granularity tail (`25 MiB -> 26 MiB` = `+1 MiB`).
+        assert_eq!(packing.stranded_bytes(), 46 * (MIB / 2) + MIB);
     }
 
     /// An allocation of more than half the first block takes a block of its
@@ -438,5 +568,209 @@ mod tests {
             charge_block_for(&own.change(), &own, &entry, Some(64 * MIB), cap, MIB / 4, g).unwrap();
         assert_eq!(first.bytes(), MIB / 4);
         assert_eq!(remainder.bytes(), g - MIB / 4);
+    }
+
+    /// A per-entry shared block is bounded by the entry's remaining claim so a
+    /// small entry (e.g. 1.3 MiB binding constants) never opens a 64 MiB block
+    /// whose remainder no other entry can share.
+    #[test]
+    fn charge_block_for_caps_shared_block_to_entry_remaining_claim() {
+        struct BoundedEntry {
+            tally: seismic_memory::entry::Tally,
+            claim: u64,
+        }
+        impl Entry for BoundedEntry {
+            fn store(&self) -> &seismic_topology::StoreIdentity {
+                self.tally.store()
+            }
+            fn change(&self) -> Change {
+                self.tally.change()
+            }
+            fn on_close(&self, closed: Box<dyn FnOnce() + Send>) {
+                self.tally.on_close(closed)
+            }
+            fn closed(&self) -> bool {
+                self.tally.closed()
+            }
+            fn take(
+                &self,
+                change: &Change,
+                bytes: u64,
+                wiring: Wiring,
+            ) -> Result<(), seismic_memory::entry::Refused> {
+                self.tally.take(change, bytes, wiring)
+            }
+            fn took(&self, change: &Change, bytes: u64, wiring: Wiring) {
+                self.tally.took(change, bytes, wiring)
+            }
+            fn freed(&self, change: &Change, bytes: u64, wiring: Wiring) {
+                self.tally.freed(change, bytes, wiring)
+            }
+            fn remaining_claim_bytes(&self) -> Option<u64> {
+                Some(self.claim.saturating_sub(self.tally.held()))
+            }
+        }
+
+        let cap = 1024 * MIB;
+        let g = 2 * MIB;
+        let identity = seismic_topology::StoreIdentity::HostRam;
+        let own_tally = seismic_memory::entry::Tally::unbounded(identity.clone());
+        let own: Arc<dyn Entry> = Arc::new(own_tally.clone());
+        let small: Arc<dyn Entry> = Arc::new(BoundedEntry {
+            tally: seismic_memory::entry::Tally::unbounded(identity.clone()),
+            claim: MIB + MIB / 2,
+        });
+
+        let (remainder, first) =
+            charge_block_for(&own.change(), &own, &small, None, cap, MIB + MIB / 2, g).unwrap();
+        assert_eq!(first.bytes(), MIB + MIB / 2);
+        assert_eq!(remainder.bytes(), MIB / 2);
+        assert_eq!(first.bytes() + remainder.bytes(), 2 * MIB);
+        drop((remainder, first));
+
+        // Larger entry (10 MiB remaining) caps to 10 MiB instead of 64 MiB.
+        let medium: Arc<dyn Entry> = Arc::new(BoundedEntry {
+            tally: seismic_memory::entry::Tally::unbounded(identity),
+            claim: 10 * MIB,
+        });
+        let (remainder, first) =
+            charge_block_for(&own.change(), &own, &medium, None, cap, 2 * MIB, g).unwrap();
+        assert_eq!(first.bytes() + remainder.bytes(), 10 * MIB);
+    }
+
+    /// Exercise the real `charge_block_for` + owner-matched `first_fit_where`
+    /// allocator alongside `Packing` replay in BOTH regimes (roomy AND
+    /// pressure-limited):
+    /// 1. Four `1.5 MiB` allocations (`6 MiB` claim, `2 MiB` granules):
+    ///    - Tight (`0.5 MiB` spare): each block halves to `2 MiB`, leaving
+    ///      `0.5 MiB` that cannot fit the next `1.5 MiB` → 4 blocks (`8 MiB`
+    ///      backed, `2 MiB` stranded). Replay with `with_spare_budget(0.5 MiB)`
+    ///      matches `8 MiB` held and `2 MiB` stranded!
+    ///    - Roomy (unbounded spare): 1 `64 MiB` block → `0` stranded (preserves
+    ///      roomy admissions!).
+    /// 2. `1 MiB` then `33 MiB` (`34 MiB` claim, `2 MiB` granules):
+    ///    - Tight (`1 MiB` spare): `2 MiB` shared + `34 MiB` dedicated = `36 MiB`
+    ///      backed, `2 MiB` stranded. Replay with `with_spare_budget(1 MiB)`
+    ///      matches `36 MiB` held and `2 MiB` stranded!
+    ///    - Roomy: 1 `64 MiB` block → `0` stranded!
+    ///    - Split owners (`1 MiB` owner 0, `33 MiB` owner 1): `2 MiB` stranded!
+    #[test]
+    fn replay_matches_charge_block_for_across_roomy_and_pressure_limited_regimes() {
+        let g = 2 * MIB;
+        let run_real = |spare: u64, claim: u64, sizes: &[u64]| -> (u64, u64) {
+            let identity = seismic_topology::StoreIdentity::HostRam;
+            let own_tally = seismic_memory::entry::Tally::limited(identity.clone(), spare);
+            let entry_tally = seismic_memory::entry::Tally::limited(identity, claim);
+            let own: Arc<dyn Entry> = Arc::new(own_tally.clone());
+            let entry: Arc<dyn Entry> = Arc::new(entry_tally.clone());
+            let mut blocks: Vec<(ReplayedBlock, seismic_memory::entry::CarvableCharge)> = Vec::new();
+            let mut carved_handles = Vec::new();
+            for &bytes in sizes {
+                let placed = blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (b, _))| !b.own())
+                    .find_map(|(i, (b, _))| b.take(bytes, 256).map(|_| i));
+                if let Some(i) = placed {
+                    carved_handles.push(blocks[i].1.carve(&entry, bytes));
+                    continue;
+                }
+                let largest = blocks
+                    .iter()
+                    .filter(|(b, _)| !b.own())
+                    .map(|(b, _)| b.bytes())
+                    .max();
+                let (rem, first) = charge_block_for(
+                    &own.change(),
+                    &own,
+                    &entry,
+                    largest,
+                    BLOCK_CAP_BYTES,
+                    bytes,
+                    g,
+                )
+                .unwrap();
+                let total = first.bytes() + rem.bytes();
+                let (carvable, carved) = rem.into_carvable_with_first(first);
+                let mut free = FreeRanges::new(total);
+                free.take(bytes, 256).unwrap();
+                blocks.push((
+                    ReplayedBlock {
+                        owner: 0,
+                        bytes: total,
+                        own: takes_own_block(bytes, BLOCK_CAP_BYTES),
+                        clamped: false,
+                        free: std::cell::RefCell::new(free),
+                    },
+                    carvable,
+                ));
+                carved_handles.push(carved);
+            }
+            let backed: u64 = blocks.iter().map(|(b, _)| b.bytes).sum();
+            let used: u64 = sizes.iter().sum();
+            drop(carved_handles);
+            drop(blocks);
+            (backed, backed - used)
+        };
+
+        // Case 1: Four 1.5 MiB allocations (6 MiB total) under 0.5 MiB spare.
+        let four_small = [MIB + MIB / 2; 4];
+        let (backed, stranded) = run_real(MIB / 2, 6 * MIB, &four_small);
+        assert_eq!((backed, stranded), (8 * MIB, 2 * MIB));
+        let mut tight_replay = Packing::new(BLOCK_CAP_BYTES, g, 256).with_spare_budget(MIB / 2);
+        for &b in &four_small {
+            tight_replay.allocate_for_owner(0, b, 256).unwrap();
+        }
+        assert_eq!(tight_replay.held_bytes(), backed);
+        assert_eq!(tight_replay.stranded_bytes(), stranded);
+
+        // Roomy regime preserves 0 stranded for the same four 1.5 MiB allocations.
+        let (roomy_backed, _) = run_real(u64::MAX, 6 * MIB, &four_small);
+        assert_eq!(roomy_backed, FIRST_BLOCK_BYTES);
+        let mut roomy_replay = Packing::new(BLOCK_CAP_BYTES, g, 256);
+        for &b in &four_small {
+            roomy_replay.allocate_for_owner(0, b, 256).unwrap();
+        }
+        assert_eq!(roomy_replay.held_bytes(), roomy_backed);
+        assert_eq!(roomy_replay.stranded_bytes(), 0);
+
+        // Case 2: 1 MiB then 33 MiB (34 MiB total) under 1 MiB spare.
+        let one_plus_33 = [MIB, 33 * MIB];
+        let (backed2, stranded2) = run_real(MIB, 34 * MIB, &one_plus_33);
+        assert_eq!((backed2, stranded2), (36 * MIB, 2 * MIB));
+        let mut tight_replay2 = Packing::new(BLOCK_CAP_BYTES, g, 256).with_spare_budget(MIB);
+        for &b in &one_plus_33 {
+            tight_replay2.allocate_for_owner(0, b, 256).unwrap();
+        }
+        assert_eq!(tight_replay2.held_bytes(), backed2);
+        assert_eq!(tight_replay2.stranded_bytes(), stranded2);
+
+        // Roomy regime preserves 0 stranded for same-owner 1 + 33 MiB.
+        let mut roomy_replay2 = Packing::new(BLOCK_CAP_BYTES, g, 256);
+        for &b in &one_plus_33 {
+            roomy_replay2.allocate_for_owner(0, b, 256).unwrap();
+        }
+        assert_eq!(roomy_replay2.held_bytes(), FIRST_BLOCK_BYTES);
+        assert_eq!(roomy_replay2.stranded_bytes(), 0);
+
+        // Split-owner control: 1 MiB (owner 0) + 33 MiB (owner 1) = 2 MiB stranded.
+        let mut split = Packing::new(BLOCK_CAP_BYTES, g, 256);
+        split.allocate_for_owner(0, MIB, 256).unwrap();
+        split.allocate_for_owner(1, 33 * MIB, 256).unwrap();
+        assert_eq!(split.stranded_bytes(), 2 * MIB);
+
+        // Mandatory slack debt is retained across carves (signed spare_budget):
+        // With 0 initial spare, allocating 1 MiB incurs -1 MiB debt in a 2 MiB
+        // block; carving 0.5 MiB leaves -0.5 MiB debt (still negative!), so a
+        // subsequent 1.5 MiB allocation opens a clamped 2 MiB block rather than
+        // wrongly treating +0.5 MiB as free spare.
+        let mut debt = Packing::new(BLOCK_CAP_BYTES, g, 256)
+            .with_owner_claims([(0, 3 * MIB)])
+            .with_spare_budget(0);
+        debt.allocate_for_owner(0, MIB, 256).unwrap();
+        debt.allocate_for_owner(0, MIB / 2, 256).unwrap();
+        debt.allocate_for_owner(0, MIB + MIB / 2, 256).unwrap();
+        assert_eq!(debt.held_bytes(), 4 * MIB);
+        assert_eq!(debt.stranded_bytes(), MIB);
     }
 }

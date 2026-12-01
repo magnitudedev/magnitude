@@ -3421,18 +3421,19 @@ impl ModelLoadPlan {
     }
 
     /// Every device allocation of the load's weights
-    /// ([`Self::weight_device_allocations`]) in the order the load imports
-    /// them, each storage once: what a replay of the device's block
+    /// ([`Self::weight_device_allocations`]) tagged with its owning component
+    /// index (`0` target, `1` head, `2` vision) in the order the load imports
+    /// them, each storage once: what a replay of the device's per-entry block
     /// allocator places.
-    pub fn device_allocations(&self) -> Result<Vec<u64>, String> {
+    pub fn device_allocations(&self) -> Result<Vec<(usize, u64)>, String> {
         let capacity = self.target.len()
             + self.head().map_or(0, <[WeightPlan]>::len)
             + self.vision.as_ref().map_or(0, Vec::len);
         let mut allocations = Vec::with_capacity(capacity * 2);
-        visit_weight_storages(self, |_, weight| {
+        visit_weight_storages(self, |owner, weight| {
             for bytes in self.weight_device_allocation_sizes(weight)? {
                 if bytes > 0 {
-                    allocations.push(bytes);
+                    allocations.push((owner, bytes));
                 }
             }
             Ok(())
