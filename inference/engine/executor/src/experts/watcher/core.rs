@@ -189,10 +189,14 @@ pub(super) struct RoutingRecord {
 }
 
 /// Whether choice `index` of a routing record (`selected` choices a row, in
-/// row order as the route writes them) is a front row's (`front`,
-/// STEP_FRONT's bits).
-fn front_choice(front: u32, selected: usize, index: usize) -> bool {
-    front >> (index / selected) & 1 == 1
+/// row order as the route writes them) belongs to a front row (`front`,
+/// STEP_FRONT's bits) or a power-of-2 bucket padding row (`>= actual_rows`).
+fn excluded_choice(front: u32, actual_rows: Option<usize>, selected: usize, index: usize) -> bool {
+    let row = index / selected;
+    if actual_rows.is_some_and(|rows| row >= rows) {
+        return true;
+    }
+    row < u32::BITS as usize && (front >> row) & 1 == 1
 }
 
 /// A routing record's words as they were while its step held its slot
@@ -266,10 +270,11 @@ impl RoutingRecord {
         self.choices.iter().copied()
     }
 
-    /// `(row, expert)` pairs for every non-front choice (`front`, STEP_FRONT's
-    /// bits; `selected` choices per row, in row order). Used by `NameLedger`
-    /// to learn live per-token and bigram routing patterns (`Source::Token`).
-    pub(super) fn row_experts(&self, front: u32, selected: usize) -> Vec<(u8, u16)> {
+    /// `(row, expert)` pairs for every non-front, non-padding choice (`front`,
+    /// STEP_FRONT's bits; `actual_rows` active decode rows; `selected` choices
+    /// per row, in row order). Used by `NameLedger` to learn live per-token
+    /// and bigram routing patterns (`Source::Token`).
+    pub(super) fn row_experts(&self, front: u32, actual_rows: Option<usize>, selected: usize) -> Vec<(u8, u16)> {
         if selected == 0 {
             return Vec::new();
         }
@@ -277,7 +282,7 @@ impl RoutingRecord {
             .iter()
             .enumerate()
             .filter_map(|(index, &(expert, _))| {
-                if front_choice(front, selected, index) {
+                if excluded_choice(front, actual_rows, selected, index) {
                     return None;
                 }
                 let row = u8::try_from(index / selected).ok()?;
@@ -287,14 +292,15 @@ impl RoutingRecord {
             .collect()
     }
 
-    /// Its choices of rows that are not front rows (`front`, STEP_FRONT's
-    /// bits; `selected` choices a row, in row order as the route writes
-    /// them).
-    pub(super) fn exact(mut self, front: u32, selected: usize) -> Self {
+    /// Its choices of active rows that are not front or padding rows (`front`,
+    /// STEP_FRONT's bits; `actual_rows` active decode rows; `selected` choices
+    /// a row, in row order as the route writes them).
+    pub(super) fn exact(mut self, front: u32, actual_rows: Option<usize>, selected: usize) -> Self {
         let mut index = 0;
         self.choices.retain(|_| {
+            let current = index;
             index += 1;
-            !front_choice(front, selected, index - 1)
+            !excluded_choice(front, actual_rows, selected, current)
         });
         self
     }
@@ -699,5 +705,27 @@ impl Core {
                     .collect()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routing_record_exact_and_row_experts_exclude_front_and_padding_rows() {
+        // 16-row bucket holding 10 active rows: rows 0..7 exact+verify, rows 7..10 front, rows 10..16 padding.
+        let selected = 2;
+        let choices = (0..16 * selected).map(|i| (i as i32, -1)).collect();
+        let record = RoutingRecord { choices, guesses: Some(0) };
+        let front = (1u32 << 7) | (1u32 << 8) | (1u32 << 9);
+
+        let pairs = record.row_experts(front, Some(10), selected);
+        assert_eq!(pairs.len(), 7 * selected);
+        assert!(pairs.iter().all(|&(row, _)| row < 7));
+
+        let exact = record.exact(front, Some(10), selected);
+        assert_eq!(exact.count(), 7 * selected);
+        assert!(exact.choices().all(|(expert, _)| expert < (7 * selected) as i32));
     }
 }

@@ -39,8 +39,9 @@
 // landing launch's grid (`land_grid`, `routed_land`'s): `land_groups`
 // threadgroups where the step requested, else none.
 //
-// Front rows (the step's STEP_FRONT bits) compute only the choices of an
-// expert the step holds or an exact row chooses (`streaming_computes`),
+// Bucket padding is a trailing span (the high STEP_FRONT bits). It leaves
+// no sources, demands or routing records. Front rows (the low bits) compute
+// only the choices of an expert the step holds or an exact row chooses (`streaming_computes`),
 // whose bytes are on the device or read anyway: any other keeps
 // source -1 in the snapshot alone (no record, so it contributes nothing;
 // the routing record keeps its source as resolved), and is no miss of the
@@ -105,7 +106,7 @@ STREAMING_FN u64 streaming_line(u32 choices, int word, STREAMING_GROUP_PARAM) {
     return u64(STREAMING_GROUP(STREAMING_RESOLVE_POLICY(choices, word)));
 }
 
-// Whether row `row` is a front row of `front_rows` (STEP_FRONT's bits).
+// Whether row `row` is a front row of `front_rows` (the low STEP_FRONT bits).
 STREAMING_FN bool streaming_front_row(int front_rows, u32 row) {
     return ((u32(front_rows) >> row) & 1u) != 0u;
 }
@@ -331,7 +332,28 @@ STREAMING_FN void streaming_resolve(STREAMING_DEVICE_READ routes, u64 routes0, u
     STREAMING_SYSTEM_READ policy, STREAMING_SYSTEM_WORDS front, u64 front0,
     STREAMING_DEVICE_WORDS land_grid, u64 land_grid0, int land_groups, STREAMING_GROUP_PARAM, u32 tid, u32 threads) {
     const u32 K = u32(SEISMIC_DIM_K);
-    const int front_rows = streaming_device_load(STREAMING_AT(step, SEISMIC_CONST_STEP_FRONT * step0));
+    const u32 row_masks = u32(streaming_device_load(STREAMING_AT(step, SEISMIC_CONST_STEP_FRONT * step0)));
+    const int front_rows = int(row_masks & ((1u << SEISMIC_CONST_STEP_PADDING_SHIFT) - 1u));
+    const u32 padding = row_masks >> SEISMIC_CONST_STEP_PADDING_SHIFT;
+    if (padding != 0u) {
+#ifdef STREAMING_ROUTES_GROUPED
+        // Selection's last writes to the padded group words must precede
+        // their reuse by the smaller resolve's scratch layout.
+        streaming_barrier();
+#endif
+        // Resolve only the leading live rows. The later launches still see
+        // the bucket's full sources tensor, including its inert tail.
+        const u32 bucket_choices = choices;
+        u32 first_padding = 0;
+        while ((padding >> first_padding & 1u) == 0u)
+            ++first_padding;
+        choices = min(choices, first_padding * K);
+        for (u32 c = choices + tid; c < bucket_choices; c += threads) {
+            const u64 at = u64(c / K) * sources1 + u64(c % K) * sources2;
+            streaming_device_store(STREAMING_AT(sources, SEISMIC_CONST_SOURCE_RECORD * sources0 + at), -1);
+            streaming_device_store(STREAMING_AT(sources, SEISMIC_CONST_SOURCE_SITE * sources0 + at), -1);
+        }
+    }
     if (tid == 0)
         STREAMING_GROUP(0) = 0;
     // Load the entire policy table once into group memory (one coalesced

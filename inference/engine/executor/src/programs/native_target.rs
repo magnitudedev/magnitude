@@ -91,8 +91,8 @@ fn i32_bytes(values: &[i32]) -> Vec<u8> {
 }
 
 /// Step `sequence`'s words (`routed_step`'s `sequence`) as bytes.
-fn step_bytes(step: u64, front: u32) -> Vec<u8> {
-    magnitude_kernels::step_words(step, front).iter().flat_map(|word| word.to_le_bytes()).collect()
+fn step_bytes(step: u64, front: u32, padding: u32) -> Vec<u8> {
+    magnitude_kernels::step_words_with_padding(step, front, padding).iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
 /// Observe every run, even after a failure, so none is still executing when
@@ -3492,7 +3492,13 @@ impl NativeTargetProgram {
                     bank.sequence,
                     bank.front
                 );
-                active.write_input(&inputs.sequence, &step_bytes(bank.sequence, bank.front)).map_err(device)?;
+                let active_rows = batch.actual_rows as u64;
+                let padding = if active_rows > 0 && active_rows < rows && rows <= magnitude_kernels::constants::VERIFY_ROWS {
+                    (1u32 << rows) - (1u32 << active_rows)
+                } else {
+                    0
+                };
+                active.write_input(&inputs.sequence, &step_bytes(bank.sequence, bank.front, padding)).map_err(device)?;
                 match &inputs.guesses {
                     Some(port) => {
                         let guesses = match state.tokens() {

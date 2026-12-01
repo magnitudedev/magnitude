@@ -2963,6 +2963,7 @@ impl Telemetry {
                 // Its exact rows' choices: a front row's are the next
                 // step's, which its exact row routes again.
                 let front = decoded.launch.map_or(0, |launch| launch.front());
+                let actual_rows = decoded.launch.map(|launch| launch.rows);
                 // Its rows' keys, which placement ranks by and a recording
                 // load traces.
                 let keys = decoded.launch.map(|launch| std::sync::Arc::new(self.keys.read(steps, sequence, launch)));
@@ -2995,9 +2996,9 @@ impl Telemetry {
                 });
                 let row_experts = records
                     .iter()
-                    .map(|record| record.row_experts(front, selected))
+                    .map(|record| record.row_experts(front, actual_rows, selected))
                     .collect::<Vec<_>>();
-                let records = records.into_iter().map(|record| record.exact(front, selected)).collect::<Vec<_>>();
+                let records = records.into_iter().map(|record| record.exact(front, actual_rows, selected)).collect::<Vec<_>>();
                 if seismic_io::timeline::recording() {
                     for (layer, record) in records.iter().enumerate() {
                         for (expert, source) in record.choices() {
