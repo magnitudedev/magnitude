@@ -12,8 +12,16 @@ runs:
       shell: bash
       env:
         PACKAGES: ${{ inputs.packages }}
+        RUNNER_ARCH: ${{ runner.arch }}
       run: |
-        sudo apt-get update
+        if [ "$RUNNER_ARCH" = "X64" ]; then
+          for sources in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+            if [ -f "$sources" ]; then
+              sudo sed -i 's|http://archive.ubuntu.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' "$sources"
+            fi
+          done
+        fi
+        sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=15 update
         read -r -a packages <<< "$PACKAGES"
         sudo apt-get --print-uris --download-only --yes install "${packages[@]}" > "$RUNNER_TEMP/build-tools-plan"
         . /etc/os-release
@@ -31,6 +39,8 @@ runs:
       run: |
         read -r -a packages <<< "$PACKAGES"
         sudo apt-get --yes \
+          -o Acquire::Retries=5 \
+          -o Acquire::http::Timeout=15 \
           -o "Dir::Cache::archives=$RUNNER_TEMP/apt-build-tools" \
           -o APT::Keep-Downloaded-Packages=true \
           install "${packages[@]}"

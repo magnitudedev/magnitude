@@ -90,7 +90,7 @@ log "Downloaded $model"
 
 response=$(curl --silent --show-error --fail --max-time 900 \
   -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
-  -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word ready.\"}],\"max_tokens\":32,\"reasoning_effort\":\"none\"}" \
+  -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word ready.\"}],\"max_tokens\":4,\"reasoning_effort\":\"none\"}" \
   "$origin/inference/v1/chat/completions") || fail 'chat completion failed'
 grep -Eq '"completion_tokens":[1-9]' <<<"$response" || fail "chat completion produced no tokens: $response"
 log "Chat completion answered"

@@ -24,7 +24,6 @@ permissions:
 env:
   BUN_VERSION: "1.4.2"
   RUST_VERSION: "1.91.1"
-  NPM_VERSION: "11.6.2"
 
 jobs:
   preflight:
@@ -238,7 +237,6 @@ jobs:
         with:
           pattern: apple-consumer-*
           path: release-artifacts
-      - run: npm install --global "npm@${NPM_VERSION}"
       - run: bun run packages/release/scripts/assemble.ts release-artifacts release-candidate
         env:
           MAGNITUDE_RELEASE_VERSION: ${{ needs.preflight.outputs.version }}

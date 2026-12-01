@@ -31,6 +31,9 @@ try {
     throw 'Node import library integrity check failed.'
   }
   $env:MAGNITUDE_NODE_LIBRARY = $library
+  if (Get-Command sccache -ErrorAction SilentlyContinue) {
+    try { & sccache --start-server } catch {}
+  }
   & bun.exe (Join-Path $PSScriptRoot 'host.ts') windows-x64-msvc $CatalogDirectory $OutputDirectory
   if ($LASTEXITCODE -ne 0) { throw "Windows host build failed with exit $LASTEXITCODE." }
 } finally {
