@@ -2834,6 +2834,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.bind_component(ReservationLane::Head)
     }
 
+    /// Take a settled post-startup reading (`after_idle = true`) so one-time
+    /// uncharged `open_target_bank` / driver / graph host RSS is absorbed into
+    /// `others` without poisoning `guarantee` (`read.rise`) before startup
+    /// component binding (`bind_head`).
+    pub fn settle_startup_memory(&self) {
+        self.memory.borrow().settled_read_after(self.resources.ledgers(), true);
+    }
+
     /// Take a settled post-startup `HostRam` reading (`after_idle = true`) and
     /// begin background backing of the linked host tier, clamped to live pinned
     /// host room.

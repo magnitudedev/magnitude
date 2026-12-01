@@ -185,6 +185,11 @@ impl BankCache {
         }
     }
 
+    /// Whether the host tier's open backing has been registered via [`Self::open_host`].
+    pub(crate) fn host_opened(&self) -> bool {
+        self.host_opened.load(Ordering::Acquire)
+    }
+
     /// The cache as a served bank takes it on `ledgers`: of the scope it
     /// opened on, with its host tier's open backing registered if and only if
     /// `host_slots > 0`.
@@ -834,5 +839,41 @@ mod tests {
         assert_eq!(cache.owed(holding, above), 0, "100%-yielded bank cache restores completely once claim drops");
         assert_eq!(ledger.estimate().cache_of(CacheKind::Bank), above);
         assert_eq!(ledger.estimate().allocated(), allocated_before);
+    }
+
+    /// Deferring `open_host` until `begin_host_backing` (after `bind_head`
+    /// releases `head_upload_peak_bytes`) guarantees unbacked elastic host
+    /// slots never starve a startup `HostRam` upload claim even when one-time
+    /// bank-open host RSS reduces headroom after target import.
+    #[test]
+    fn deferred_host_backing_leaves_head_upload_unstarved() {
+        let scope = Ledgers::new();
+        let ledgers = device_ledgers(&scope);
+        let host = ledgers.host();
+        let cache = cache_with_reclaimers(scope.changes().clone());
+        assert!(!cache.host_opened(), "deferred host tier starts unopened");
+        // ServedBank::new checks `served_on(..., 0)` when deferred.
+        cache.served_on(&ledgers, 0);
+
+        // Simulate startup head upload claiming 472 MiB on HostRam after
+        // target bank open (no unbacked elastic host-slot claim competes).
+        let head_upload_peak = 472 * 1024 * 1024u64;
+        let upload = host
+            .change(|keeping| {
+                host.claim_at(&keeping.claims(), None, crate::memory::ledger::CommittedKind::Upload, head_upload_peak)
+            })
+            .expect("head upload fits HostRam without competing unbacked host-slot claim");
+        drop(upload);
+
+        // Once `bind_head` releases its upload peak, `begin_host_backing`
+        // claims and opens host-tier backing as the single owner.
+        let backing_bytes = 512 * 1024 * 1024u64;
+        let claim = host
+            .change(|keeping| host.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, backing_bytes))
+            .expect("host backing fits after head upload release");
+        cache.open_host(8, Some(claim));
+        assert!(cache.host_opened());
+        cache.served_on(&ledgers, 8);
+        assert_eq!(host.estimate().cache_of(CacheKind::Bank), backing_bytes);
     }
 }

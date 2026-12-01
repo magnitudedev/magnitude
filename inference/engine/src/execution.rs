@@ -1412,6 +1412,9 @@ fn assemble_domain(
         startup.ledgers.changes().change(|_| drop(reserve));
     }
     if head_enabled {
+        // Absorb one-time `open_target_bank` / driver / graph host RSS into
+        // `others` before `bind_head()` claims `head_upload_peak_bytes`.
+        domain.settle_startup_memory();
         retry_on_startup_capacity(
             &mut domain,
             |domain| domain.bind_head(),
@@ -2554,7 +2557,11 @@ impl Startup {
         // Non-bank weights (and `drafter_reserve`, `head_upload_reserve`,
         // `recorded_graphs_reserve`, plus the bank floor when `!defer_bank_floor`)
         // are already claimed on `self.ledgers`; pass any remaining unclaimed
-        // `vision_weights` alongside `delta(slots, 0)`.
+        // `vision_weights` alongside `delta(slots, 0)`. Elastic host-tier slots
+        // are NOT pre-committed here: physical host backing starts only in
+        // `ExecutorDomain::begin_host_backing()` AFTER `bind_head()` releases
+        // `head_upload_peak_bytes`, so unbacked host slots cannot starve startup
+        // head binding on `HostRam`.
         let most = magnitude_executor::import_slots_with_demand(
             &at_load,
             &self.ledgers,
@@ -2563,7 +2570,6 @@ impl Startup {
             vision_weights,
             &|slots| delta(slots, 0),
         )?;
-        let most_host = magnitude_executor::import_host_slots(&at_load, &self.ledgers, device, bank, ClaimDemand::default());
         let (floor, planned_slots, planned_host) = (bank.floor(), bank.slots, bank.host_slots);
         let admitted = self.ledgers.changes().change(|keeping| {
             self.ledgers.admit_most_pair(
@@ -2572,19 +2578,19 @@ impl Startup {
                 device,
                 CommittedKind::Load,
                 (floor, most),
-                (0, most_host),
+                (0, 0),
                 delta,
             )
         })?;
         Ok(match admitted {
-            Ok((slots, host_slots, held)) if slots == planned_slots && host_slots == planned_host => Ok(Imported::Planned(held)),
-            Ok((slots, host_slots, held)) => {
+            Ok((slots, _, held)) if slots == planned_slots => Ok(Imported::Planned(held)),
+            Ok((slots, _, held)) => {
                 tracing::info!(
                     "the target import holds {slots} of the expert bank's {planned_slots} planned slots \
-                     and {host_slots} of {planned_host} planned host slots: \
+                     (deferring up to {planned_host} planned host slots to post-bind backing): \
                      its derived target now, beside the allocations claimed before it and the speed guarantee",
                 );
-                Ok(Imported::Fitted(slots, host_slots, held))
+                Ok(Imported::Fitted(slots, planned_host, held))
             }
             Err(short) => Err(short),
         })

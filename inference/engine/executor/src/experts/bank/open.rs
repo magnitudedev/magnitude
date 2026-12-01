@@ -520,11 +520,14 @@ impl ExpertBank {
         if bank.host.is_some() {
             bank.cache.set_reclaimer(BankTier::Host, super::resize::BankReclaimer::new(&bank, BankTier::Host));
         }
-        // Register the open host-tier backing claim now so `ServedBank::new`
-        // finds it; actual background slot allocation (`ExpertBank::back_host_to`)
-        // starts only after domain allocation and its fresh post-domain `HostRam`
-        // reading (`ServedBank::begin_host_backing`), clamped to live host room.
-        bank.cache.open_host(plan.host_slots, host_backing);
+        // Register any pre-claimed host-tier backing now (`ResidencyStore::new`
+        // and legacy paths). When deferred (`host_backing.is_none()`),
+        // `ServedBank::begin_host_backing()` is the single owner that claims,
+        // opens, and backs host-tier slots AFTER `bind_head()` releases
+        // `head_upload_peak_bytes`.
+        if host_backing.is_some() {
+            bank.cache.open_host(plan.host_slots, host_backing);
+        }
         Ok(bank)
     }
 }

@@ -1989,9 +1989,11 @@ impl ResidencyStore {
         bank_claim: &mut crate::memory::ledger::Held,
         floor_deferred: bool,
     ) -> Result<(), crate::ResidencyError> {
-        self.host_backing = ledgers
-            .host_backing(bank_claim, execution.load())
-            .map_err(crate::ResidencyError::Invalid)?;
+        // Elastic host-tier slots are claimed and opened by
+        // `ServedBank::begin_host_backing()` AFTER `bind_head()` releases
+        // `head_upload_peak_bytes`, so `prepare_target_bank` holds no unbacked
+        // host-tier backing claim.
+        self.host_backing = None;
         if floor_deferred {
             ledgers
                 .split_records(bank_claim, execution.load())

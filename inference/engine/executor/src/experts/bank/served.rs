@@ -124,7 +124,7 @@ impl ServedBank {
         ledgers: &DeviceLedgers,
         recorded: &mut Recorded,
     ) -> Result<Self, DomainError> {
-        bank.cache.served_on(ledgers, bank.plan.host_slots);
+        bank.cache.served_on(ledgers, if bank.cache.host_opened() { bank.plan.host_slots } else { 0 });
         for (index, held) in tables.iter().enumerate() {
             bank.cache.set_table_reclaimer(
                 index,
@@ -218,7 +218,23 @@ impl ServedBank {
         if let Some(device_room) = device_room {
             clamped = clamped.min(self.device_host_slots(planned, device_room));
         }
-        self.bank.cache.fit(BankHolding::Host, self.above_floor(BankHolding::Host, clamped)?);
+        if self.bank.cache.host_opened() {
+            self.bank.cache.fit(BankHolding::Host, self.above_floor(BankHolding::Host, clamped)?);
+        } else if clamped > 0 {
+            let ledger = ledgers.host();
+            while clamped > 0 {
+                let bytes = self.above_floor(BankHolding::Host, clamped)?;
+                match ledger.change(|keeping| {
+                    ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, bytes)
+                }) {
+                    Ok(claim) => {
+                        self.bank.cache.open_host(clamped, Some(claim));
+                        break;
+                    }
+                    Err(_) => clamped -= 1,
+                }
+            }
+        }
         if clamped < planned {
             tracing::info!(
                 "host tier backing clamped from {planned} to {clamped} host slots after domain allocation \
@@ -228,7 +244,10 @@ impl ServedBank {
             );
         }
         if clamped > 0 {
-            self.bank.back_host_to(clamped, ledgers.host().clone())?;
+            if let Err(error) = self.bank.back_host_to(clamped, ledgers.host().clone()) {
+                self.bank.cache.fit(BankHolding::Host, 0);
+                return Err(error);
+            }
         }
         Ok(())
     }
