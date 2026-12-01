@@ -1855,10 +1855,11 @@ impl Scratch {
         let Some(tier_tensors) = core.groups[group].tier.as_ref() else {
             return;
         };
+        let stack = core.stack(layer);
         let mut items: Vec<BatchItem> = Vec::new();
         let mut claimed: Vec<(usize, crate::experts::host_records::Grant, Option<Step>)> = Vec::new();
         for &(expert, ring_slot, read) in experts {
-            let grant = match core.directory.claim_conveyed(layer, expert, read) {
+            let grant = match core.directory.claim_conveyed(stack, expert, read) {
                 Claim::Taken(grant) => grant,
                 Claim::Kept(_) | Claim::Landing | Claim::Short => continue,
             };
@@ -1893,8 +1894,9 @@ impl Scratch {
                 });
             }
             Err(_) => {
+                let stack = core.stack(layer);
                 for (_, grant, _) in claimed {
-                    core.directory.unlanded(layer, HostRecord(grant.record()));
+                    core.directory.unlanded(stack, HostRecord(grant.record()));
                 }
             }
         }
@@ -2160,10 +2162,11 @@ impl Scratch {
                     "layer {layer} WindowTable cleared for group {group} while a prior generation is still live"
                 );
                 core.layers[layer].clear_windows();
+                let stack = core.stack(layer);
                 let initial_cold: Vec<bool> = (0..experts)
                     .map(|e| {
-                        core.directory.held(layer, e).is_none()
-                            && core.directory.tier_record(layer, e).is_none()
+                        core.directory.held(stack, e).is_none()
+                            && core.directory.tier_record(stack, e).is_none()
                     })
                     .collect();
                 self.tiers.push(Tier {
@@ -3752,7 +3755,7 @@ impl Scratch {
                 }
                 Err(error) => {
                     for (_, rec, _) in batch_ready {
-                        core.directory.unhold_tier(layer, rec);
+                        core.directory.unhold_tier(stack, rec);
                     }
                     opened.ring_slots = None;
                     // Always quarantine the generation on converter submission
@@ -3775,7 +3778,7 @@ impl Scratch {
                     Ok(None) => waiting_gpu_submit = true,
                     Err(error) => {
                         for (_, rec, _) in batch_ready {
-                            core.directory.unhold_tier(layer, rec);
+                            core.directory.unhold_tier(stack, rec);
                         }
                         opened.ring_slots = None;
                         self.ring.quarantine(pass_key.generation);
@@ -3829,13 +3832,15 @@ impl Scratch {
                         let Some((owner, exp)) = core.directory.bank_held_at(g, slot) else {
                             return true;
                         };
-                        owner == layer
-                            && shared.steps.served(
-                                core.directory.bank_map_from(owner, exp),
-                                scratch_group.first(),
-                                owner,
-                                at.point,
-                            )
+                        owner == stack
+                            && core.visits_of(owner).iter().all(|&visit| {
+                                shared.steps.served(
+                                    core.directory.bank_map_from(owner, exp),
+                                    scratch_group.first(),
+                                    visit,
+                                    at.point,
+                                )
+                            })
                     };
                     // Snapshot reader-safety per record before borrowing `core.directory` mutably.
                     let count = core.directory.bank_record_count(group);

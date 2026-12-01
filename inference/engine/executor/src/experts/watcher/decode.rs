@@ -447,7 +447,7 @@ fn posted_claims(core: &mut Core, shared: &Shared, layer: usize, experts: impl I
             if short {
                 return None;
             }
-            let grant = match core.directory.claim_demand((layer, expert), Demand::Posted, &read, park) {
+            let grant = match core.directory.claim_demand((core.stack(layer), expert), Demand::Posted, &read, park) {
                 Claim::Taken(grant) => {
                     shared
                         .transport

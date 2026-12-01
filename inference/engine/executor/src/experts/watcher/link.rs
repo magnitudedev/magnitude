@@ -598,6 +598,7 @@ impl LinkMover {
                         let room = nvme_stage_depth
                             .saturating_sub(copier.copies.flight())
                             .min(active_room);
+                        let next_stack = core.stack(next_layer);
                         let mut cands: Vec<(usize, f64)> = Vec::new();
                         if let Some(routing) = shared
                             .steps
@@ -619,10 +620,10 @@ impl LinkMover {
                                 let row_slices: Vec<&[u16]> = experts.chunks(selected).collect();
                                 cands = ledger
                                     .predict_next_layer(wait_layer, &row_slices, |e2| {
-                                        core.directory.held(next_layer, e2).is_none()
-                                            && !core.directory.placing((next_layer, e2))
-                                            && core.directory.tier_record(next_layer, e2).is_some()
-                                            && core.directory.staged_entry(group, (next_layer, e2)).is_none()
+                                        core.directory.held(next_stack, e2).is_none()
+                                            && !core.directory.placing((next_stack, e2))
+                                            && core.directory.tier_record(next_stack, e2).is_some()
+                                            && core.directory.staged_entry(group, (next_stack, e2)).is_none()
                                     })
                                     .into_iter()
                                     .take(room)
@@ -632,7 +633,7 @@ impl LinkMover {
                         if cands.len() < room {
                             let reuse = core.directory.reuse_now();
                             for cand in reuse.next_step_candidates(room, false, |l, e| {
-                                l == next_layer
+                                l == next_stack
                                     && core.directory.held(l, e).is_none()
                                     && !core.directory.placing((l, e))
                                     && core.directory.tier_record(l, e).is_some()
@@ -689,14 +690,14 @@ impl LinkMover {
                                 group,
                                 slot,
                                 wait_step,
-                                (next_layer, expert),
+                                (next_stack, expert),
                             ) {
                                 Ok(Some((tier, ticket))) => {
                                     self.stage_issued.insert((group, slot), (wait_step, Instant::now()));
                                     core.directory.stage(
                                         group,
                                         slot,
-                                        (next_layer, expert),
+                                        (next_stack, expert),
                                         wait_step,
                                         tier,
                                         ticket,

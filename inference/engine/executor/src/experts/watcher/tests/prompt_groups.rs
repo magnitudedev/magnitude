@@ -1,6 +1,39 @@
 use super::*;
 use crate::assessment::Notice;
 
+/// A looped model with 24 physical stacks and 48 logical visit layers (e.g.
+/// Inkling-2-Mini Varloop) indexes `Directory` by physical `core.stack(layer)`
+/// on logical layers `>= 24` instead of panicking on `records.held(24, e)`.
+#[test]
+fn looped_24_physical_48_logical_scratch_uses_physical_stack() {
+    let harness = lending_windowed_passes_with_stacks(
+        "varloop-24x48",
+        EXPERTS,
+        48,
+        48,
+        24,
+        STAGING,
+        Conveying::of(EXPERTS as u64),
+        TIER,
+        Placer::Tier,
+        true,
+        0,
+        false,
+        EXPERTS,
+        PLACES as usize,
+    );
+    // Seed expert 2 on physical stack 0 (shared by logical layers 0 and 24).
+    harness.seeded(0, &[2]);
+    let step = harness.prompt_step();
+    // Logical layer 24 maps to physical stack 0: expert 2 is held, 0/1/4 are cold.
+    let listed_24 = harness.scratch(&step, 24, &[0, 1, 2, 4]);
+    assert_eq!(harness.from_conveyor(&listed_24.concat()), [0, 1, 4]);
+    // Logical layer 47 maps to physical stack 23: all 4 experts are cold.
+    let listed_47 = harness.scratch(&step, 47, &[0, 1, 2, 4]);
+    assert_eq!(harness.from_conveyor(&listed_47.concat()), [0, 1, 2, 4]);
+    step.complete().unwrap();
+}
+
 /// A scratch request lists none of the bank's hits, which its back reads in
 /// place, and converts the rest a round at a time from the conveyor records
 /// they were read into; every unused round's list is empty for the step.
