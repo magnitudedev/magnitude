@@ -289,7 +289,13 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
                         }
                     }
                 },
-                Execution::Stopped { cause, ended } => {
+                Execution::Stopped { cause, mut ended } => {
+                    if let Some(owner) = ended.as_mut() {
+                        match cause {
+                            UnloadCause::Shutdown => owner.flush_disk_prefix_cache(),
+                            _ => owner.skip_shutdown_disk_flush(),
+                        }
+                    }
                     // Before the stop is announced, every durable effect of
                     // the load is made (`magnitude_executor::settle`).
                     magnitude_executor::settle::settle();
@@ -297,6 +303,13 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
                     return Err(cause);
                 }
             }
+        }
+    }
+
+    fn idle_flush_after(&self, now: u64) -> Option<std::time::Duration> {
+        match &self.execution {
+            Execution::Serving(owner) => owner.idle_flush_after(now),
+            Execution::Draining(..) | Execution::Stopped { .. } => None,
         }
     }
 }

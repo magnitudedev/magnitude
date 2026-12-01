@@ -358,6 +358,31 @@ impl<'a> PrefixPath<'a> {
     }
 }
 
+/// A retained prefix evicted from RAM [`PrefixCache`], handed back to the
+/// scheduler so eligible entries can lazily spill to [`crate::disk_prefix_cache::DiskPrefixStore`]
+/// before their device slabs are dropped.
+pub struct EvictedPrefix<S> {
+    pub id: u64,
+    pub key: PrefixKey,
+    pub point: CachePoint,
+    pub state: S,
+    pub method: MethodCheckpoint,
+    pub hits: u64,
+}
+
+impl<S> From<CachedPrefix<S>> for EvictedPrefix<S> {
+    fn from(entry: CachedPrefix<S>) -> Self {
+        Self {
+            id: entry.id,
+            key: entry.key,
+            point: entry.point,
+            state: entry.state,
+            method: entry.method,
+            hits: entry.hits,
+        }
+    }
+}
+
 /// Which caching point an entry was retained at (scheduler policy).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CachePoint {
@@ -639,11 +664,26 @@ impl<S> PrefixCache<S> {
         state: S,
         method: MethodCheckpoint,
     ) -> Result<RetainOutcome, String> {
+        let (outcome, _evicted) =
+            self.retain_collecting_evicted(path, position, point, state, method)?;
+        Ok(outcome)
+    }
+
+    /// Like [`Self::retain`], also returning any entries evicted to stay within
+    /// `max_entries` so the scheduler can lazily spill eligible ones to SSD.
+    pub fn retain_collecting_evicted(
+        &mut self,
+        path: PrefixPath,
+        position: usize,
+        point: CachePoint,
+        state: S,
+        method: MethodCheckpoint,
+    ) -> Result<(RetainOutcome, Vec<EvictedPrefix<S>>), String> {
         if position == 0 || !path.exact_boundary(position) {
             return Err("a cached prefix must end at an exact boundary of its path".into());
         }
         if self.capacity.max_entries == 0 {
-            return Ok(RetainOutcome::Skipped);
+            return Ok((RetainOutcome::Skipped, Vec::new()));
         }
         let key = path.key(position);
         let compatibility = method.compatibility();
@@ -661,7 +701,7 @@ impl<S> PrefixCache<S> {
                 self.entries[existing].point = CachePoint::UserBranch;
                 self.refresh_checkpoints();
             }
-            return Ok(RetainOutcome::Refreshed(existing_id));
+            return Ok((RetainOutcome::Refreshed(existing_id), Vec::new()));
         }
         let last_use = self.tick()?;
         let id = self.next_id;
@@ -682,15 +722,48 @@ impl<S> PrefixCache<S> {
             lookups_at_retain: self.lookups,
             hits: 0,
         });
+        let mut evicted = Vec::new();
         while self.entries.len() > self.capacity.max_entries {
-            if !self.evict_one_except(id) {
+            if let Some(removed) = self.evict_one_except(id) {
+                evicted.push(removed.into());
+            } else {
                 if let Some(index) = self.entries.iter().position(|entry| entry.id == id) {
-                    self.remove_entry(index);
+                    let _ = self.remove_entry(index);
                 }
-                return Ok(RetainOutcome::Skipped);
+                return Ok((RetainOutcome::Skipped, evicted));
             }
         }
-        Ok(RetainOutcome::Inserted(id))
+        Ok((RetainOutcome::Inserted(id), evicted))
+    }
+
+    /// Inspect a cached entry by its `id` for deferred SSD persistence (idle
+    /// debounce or proven repeated-anchor flush).
+    pub fn entry_for_disk(
+        &self,
+        id: u64,
+    ) -> Option<(&PrefixKey, CachePoint, &S, &MethodCheckpoint, u64)> {
+        self.entries.iter().find(|e| e.id == id).map(|e| {
+            (&e.key, e.point, &e.state, &e.method, e.hits)
+        })
+    }
+
+    /// Snapshot all currently cached entries ordered by descending `(position,
+    /// hits, id)` for bounded graceful-shutdown flushing.
+    pub fn flush_candidates(
+        &self,
+    ) -> Vec<(u64, &PrefixKey, CachePoint, &S, &MethodCheckpoint, u64)> {
+        let mut out: Vec<_> = self
+            .entries
+            .iter()
+            .map(|e| (e.id, &e.key, e.point, &e.state, &e.method, e.hits))
+            .collect();
+        out.sort_by(|a, b| {
+            b.1.position()
+                .cmp(&a.1.position())
+                .then(b.5.cmp(&a.5))
+                .then(b.0.cmp(&a.0))
+        });
+        out
     }
 
     pub fn begin_submitted(&mut self, id: u64) -> Result<(), String> {
@@ -744,14 +817,16 @@ impl<S> PrefixCache<S> {
     /// resume from. Returns whether an entry was eligible; the slabs settle
     /// with what the drop released.
     pub fn evict_one(&mut self, held: &BTreeSet<u64>) -> bool {
+        self.evict_one_returning(held).is_some()
+    }
+
+    /// Like [`Self::evict_one`], returning the evicted entry so the scheduler
+    /// can spill eligible states to SSD before dropping them.
+    pub fn evict_one_returning(&mut self, held: &BTreeSet<u64>) -> Option<EvictedPrefix<S>> {
         let unused = self.victim(|entry| !held.contains(&entry.id));
-        match unused.or_else(|| self.victim(|_| true)) {
-            Some(index) => {
-                self.remove_entry(index);
-                true
-            }
-            None => false,
-        }
+        unused
+            .or_else(|| self.victim(|_| true))
+            .map(|index| self.remove_entry(index).into())
     }
 
     /// Hold cached prefixes within the state the memory plan charges: while
@@ -763,11 +838,43 @@ impl<S> PrefixCache<S> {
     /// conversation (see [`Self::conversation_checkpoints`]). Returns how
     /// many entries were dropped.
     pub fn release_beyond_workload(&mut self, held: &BTreeSet<u64>, occupied: impl Fn() -> u64) -> usize {
+        self.release_beyond_workload_collecting(held, occupied).len()
+    }
+
+    /// Like [`Self::release_beyond_workload`], invoking `on_evict` for each
+    /// evicted entry (dropping it before re-measuring `occupied()` so memory
+    /// accounting reflects the freed state immediately) and returning how many
+    /// entries were dropped.
+    pub fn release_beyond_workload_with(
+        &mut self,
+        held: &BTreeSet<u64>,
+        occupied: impl Fn() -> u64,
+        mut on_evict: impl FnMut(EvictedPrefix<S>),
+    ) -> usize {
         let mut released = 0;
-        while occupied() > self.capacity.workload_state_bytes && self.release_unspared(held) {
+        while occupied() > self.capacity.workload_state_bytes {
+            let Some(evicted) = self.release_unspared_returning(held) else {
+                break;
+            };
+            on_evict(evicted);
             released += 1;
         }
         released
+    }
+
+    fn release_beyond_workload_collecting(
+        &mut self,
+        held: &BTreeSet<u64>,
+        occupied: impl Fn() -> u64,
+    ) -> Vec<EvictedPrefix<S>> {
+        let mut evicted = Vec::new();
+        while occupied() > self.capacity.workload_state_bytes {
+            let Some(removed) = self.release_unspared_returning(held) else {
+                break;
+            };
+            evicted.push(removed);
+        }
+        evicted
     }
 
     /// Whether an entry beyond the latest conversation's checkpoints, in no
@@ -785,11 +892,12 @@ impl<S> PrefixCache<S> {
     /// the next request sharing its prefix, resumes. Returns whether one was
     /// dropped.
     pub fn release_unspared(&mut self, held: &BTreeSet<u64>) -> bool {
-        let Some(index) = self.unspared(held) else {
-            return false;
-        };
-        self.remove_entry(index);
-        true
+        self.release_unspared_returning(held).is_some()
+    }
+
+    pub fn release_unspared_returning(&mut self, held: &BTreeSet<u64>) -> Option<EvictedPrefix<S>> {
+        let index = self.unspared(held)?;
+        Some(self.remove_entry(index).into())
     }
 
     fn unspared(&self, held: &BTreeSet<u64>) -> Option<usize> {
@@ -880,7 +988,7 @@ impl<S> PrefixCache<S> {
     /// Remove `self.entries[index]` and re-parent any remaining entry whose
     /// `fallback_id` was the removed entry directly to its equal-key sibling
     /// or its own fallback (zero prefix rescans because prefixes form a tree).
-    fn remove_entry(&mut self, index: usize) {
+    fn remove_entry(&mut self, index: usize) -> CachedPrefix<S> {
         let removed = self.entries.remove(index);
         let removed_pos = removed.position();
         if removed_pos >= MIN_PREFIX_HIT {
@@ -907,6 +1015,7 @@ impl<S> PrefixCache<S> {
             }
         }
         self.refresh_checkpoints();
+        removed
     }
 
     /// The checkpoints the plan charges the most recently cached
@@ -971,12 +1080,9 @@ impl<S> PrefixCache<S> {
         }
     }
 
-    fn evict_one_except(&mut self, keep: u64) -> bool {
-        let Some(index) = self.victim(|entry| entry.id != keep) else {
-            return false;
-        };
-        self.remove_entry(index);
-        true
+    fn evict_one_except(&mut self, keep: u64) -> Option<CachedPrefix<S>> {
+        let index = self.victim(|entry| entry.id != keep)?;
+        Some(self.remove_entry(index))
     }
 
     fn tick(&mut self) -> Result<u64, String> {

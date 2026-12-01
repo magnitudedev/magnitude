@@ -17,8 +17,8 @@ use super::{
         ServiceLimits,
     },
     prefix_cache::{
-        CachePoint, MIN_BRANCH_GAIN, MIN_PREFIX_HIT, PrefixCache, PrefixCacheCapacity, PrefixHit,
-        PrefixPath, PrefixRetention,
+        CachePoint, EvictedPrefix, MIN_BRANCH_GAIN, MIN_PREFIX_HIT, PrefixCache,
+        PrefixCacheCapacity, PrefixHit, PrefixPath, PrefixRetention,
     },
     protocol::{RequestSnapshot, RoomGrant, RoomRefusal, WorkerReply},
     publication::{
@@ -1348,6 +1348,19 @@ fn trace_flights_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("MAGNITUDE_TRACE_FLIGHTS").is_some())
 }
 
+/// Maximum number of top-value unpersisted RAM prefix checkpoints flushed to
+/// SSD during graceful model unload / server shutdown.
+const MAX_SHUTDOWN_FLUSH_ENTRIES: usize = 4;
+
+/// A RAM prefix entry eligible for deferred SSD persistence (coalesced per
+/// session lineage and flushed once idle or once proven as a repeated anchor).
+#[derive(Clone, Copy, Debug)]
+struct DirtyDiskEntry {
+    last_touched_ns: u64,
+    estimated_prefill_secs: Option<f64>,
+    repeated_anchor: bool,
+}
+
 /// Everything the owner holds except its pipeline.
 struct Service<F: ProgramFamily> {
     /// Boxed as it is made (`ExecutorDomain::with_family`).
@@ -1359,6 +1372,12 @@ struct Service<F: ProgramFamily> {
     now: u64,
     prefix_cache: PrefixCache<ResumeState>,
     disk_prefix_cache: Option<DiskPrefixStore>,
+    /// Coalesced RAM prefix entry IDs waiting for lazy SSD flush (idle
+    /// debounce or proven repeated-anchor flush when the pipeline is idle).
+    dirty_disk_entries: BTreeMap<u64, DirtyDiskEntry>,
+    /// Guard so graceful shutdown flush runs at most once (and is skipped on
+    /// OOM memory-pressure unloads).
+    disk_shutdown_flushed: bool,
     /// What the owner holds of memory between flights ([`between_flights`]).
     memory: BetweenFlights,
     /// The model unloaded for memory since the run last asked
@@ -1581,6 +1600,8 @@ impl<F: ProgramFamily> Owner<F> {
                 now: 0,
                 prefix_cache: PrefixCache::new(capacity),
                 disk_prefix_cache: None,
+                dirty_disk_entries: BTreeMap::new(),
+                disk_shutdown_flushed: false,
                 memory: BetweenFlights::new(),
                 unloaded: false,
                 reread: Reread::Unread,
@@ -1612,6 +1633,28 @@ impl<F: ProgramFamily> Owner<F> {
     pub fn with_disk_prefix_cache(mut self, store: DiskPrefixStore) -> Self {
         self.service.disk_prefix_cache = Some(store);
         self
+    }
+
+    /// Delay until the earliest dirty RAM prefix entry is due for idle SSD
+    /// flushing, or `None` when no idle flush is pending or work is active.
+    pub fn idle_flush_after(&self, now: u64) -> Option<std::time::Duration> {
+        if !matches!(self.pipeline, Pipeline::Idle(_)) || !self.service.requests.is_empty() {
+            return None;
+        }
+        self.service.idle_flush_after(now)
+    }
+
+    /// Flush top-value unpersisted RAM prefix entries to SSD and wait for the
+    /// background writer thread to finish renaming them (called on graceful
+    /// shutdown / model unload).
+    pub fn flush_disk_prefix_cache(&mut self) {
+        self.service.flush_disk_prefix_cache_for_shutdown();
+    }
+
+    /// Suppress the shutdown flush on drop (used when unloading under an
+    /// active memory shortage so teardown never allocates host export buffers).
+    pub fn skip_shutdown_disk_flush(&mut self) {
+        self.service.disk_shutdown_flushed = true;
     }
 
     /// Logical admission: record the request and hand the host its stream.
@@ -1810,6 +1853,227 @@ impl<F: ProgramFamily> Owner<F> {
         };
         self.service.terminalize_all(error, members);
     }
+}
+
+/// Estimate cold prefill time (in seconds) for `position` tokens from the
+/// domain's measured [`magnitude_cost_model::LaunchPrices`], returning `None`
+/// before pricing is available.
+fn estimate_prefill_seconds_for<F: ProgramFamily>(
+    domain: &ExecutorDomain<F>,
+    position: usize,
+) -> Option<f64> {
+    let prices = domain.launch_prices()?;
+    let rows = u32::try_from(position).ok()?;
+    if rows == 0 {
+        return Some(0.0);
+    }
+    if let Ok(form) = prices.launch(rows, 0) {
+        return Some(form.resident);
+    }
+    const CHUNK: u32 = 512;
+    let mut total = 0.0f64;
+    let mut depth = 0u32;
+    while depth < rows {
+        let step = (rows - depth).min(CHUNK);
+        let form = prices.launch(step, depth).ok()?;
+        total += form.resident;
+        depth += step;
+    }
+    Some(total)
+}
+
+fn spill_one_to_disk<F: ProgramFamily>(
+    domain: &ExecutorDomain<F>,
+    disk: &mut DiskPrefixStore,
+    evicted: EvictedPrefix<ResumeState>,
+) {
+    let position = evicted.key.position();
+    let est = estimate_prefill_seconds_for(domain, position);
+    if !disk.admits_candidate(position, est, None) || disk.has_exact_persisted(&evicted.key) {
+        return;
+    }
+    if let Err(reason) = disk.save_async_with_meta(
+        evicted.key,
+        evicted.point,
+        &evicted.state,
+        &evicted.method,
+        est,
+        evicted.hits,
+    ) {
+        tracing::warn!(
+            position,
+            reason,
+            "failed to spill evicted prefix checkpoint to SSD"
+        );
+    }
+}
+
+impl<F: ProgramFamily> Drop for Service<F> {
+    fn drop(&mut self) {
+        self.flush_disk_prefix_cache_for_shutdown();
+    }
+}
+
+impl<F: ProgramFamily> Service<F> {
+    fn spill_evicted_to_disk(&mut self, evicted: Vec<EvictedPrefix<ResumeState>>) {
+        for entry in evicted {
+            let dirty = self.dirty_disk_entries.remove(&entry.id).is_some();
+            if dirty || entry.hits >= 2 {
+                if let Some(disk) = self.disk_prefix_cache.as_mut() {
+                    spill_one_to_disk(&self.domain, disk, entry);
+                }
+            }
+        }
+    }
+
+    fn idle_flush_after(&self, now: u64) -> Option<std::time::Duration> {
+        let disk = self.disk_prefix_cache.as_ref()?;
+        if self.dirty_disk_entries.is_empty() || disk.is_write_paused() {
+            return None;
+        }
+        let idle_ns = disk
+            .idle_flush_duration()
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        let mut earliest: Option<u64> = None;
+        for entry in self.dirty_disk_entries.values() {
+            if entry.repeated_anchor {
+                return Some(std::time::Duration::ZERO);
+            }
+            if let Some(idle_ns) = idle_ns {
+                let elapsed = now.saturating_sub(entry.last_touched_ns);
+                let rem = idle_ns.saturating_sub(elapsed);
+                earliest = Some(earliest.map_or(rem, |best| best.min(rem)));
+            }
+        }
+        earliest.map(std::time::Duration::from_nanos)
+    }
+
+    /// Flush dirty RAM prefix entries that are proven repeated anchors or whose
+    /// idle debounce window has elapsed. Called only when the pipeline is idle
+    /// so writes never compete with active decode I/O.
+    fn flush_ready_disk_entries(&mut self, now: u64) {
+        if self.dirty_disk_entries.is_empty() || self.disk_prefix_cache.is_none() {
+            return;
+        }
+        let idle_ns = self
+            .disk_prefix_cache
+            .as_ref()
+            .and_then(DiskPrefixStore::idle_flush_duration)
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        let due_ids: Vec<(u64, DirtyDiskEntry)> = self
+            .dirty_disk_entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry.repeated_anchor
+                    || idle_ns.is_some_and(|w| now.saturating_sub(entry.last_touched_ns) >= w)
+            })
+            .map(|(&id, &entry)| (id, entry))
+            .collect();
+        if due_ids.is_empty() {
+            return;
+        }
+        let domain = &self.domain;
+        let prefix_cache = &self.prefix_cache;
+        let Some(disk) = self.disk_prefix_cache.as_mut() else {
+            return;
+        };
+        let mut to_flush = Vec::with_capacity(due_ids.len());
+        for (id, meta) in due_ids {
+            self.dirty_disk_entries.remove(&id);
+            if let Some((key, point, state, method, hits)) = prefix_cache.entry_for_disk(id) {
+                to_flush.push((key, point, state, method, hits, meta));
+            }
+        }
+        // Flush shorter boundaries before a same-lineage Terminal so
+        // `min_delta` skips writing a redundant recurrent bank for tiny replies.
+        to_flush.sort_by_key(|(key, _, _, _, _, _)| key.position());
+        for (key, point, state, method, hits, meta) in to_flush {
+            let est = meta
+                .estimated_prefill_secs
+                .or_else(|| estimate_prefill_seconds_for(domain, key.position()));
+            if let Err(reason) =
+                disk.save_async_with_meta(key.clone(), point, state, method, est, hits)
+            {
+                tracing::warn!(
+                    position = key.position(),
+                    reason,
+                    "failed to flush idle/anchor prefix checkpoint to SSD"
+                );
+            }
+        }
+    }
+
+    /// Bounded flush of top-value unpersisted RAM prefix checkpoints on
+    /// graceful unload / server shutdown, skipping superseded linear ancestors
+    /// and joining the writer thread so files are durably renamed before exit.
+    fn flush_disk_prefix_cache_for_shutdown(&mut self) {
+        if self.disk_shutdown_flushed {
+            return;
+        }
+        self.disk_shutdown_flushed = true;
+        self.dirty_disk_entries.clear();
+        let domain = &self.domain;
+        let prefix_cache = &self.prefix_cache;
+        let Some(disk) = self.disk_prefix_cache.as_mut() else {
+            return;
+        };
+        let candidates = prefix_cache.flush_candidates();
+        let mut selected = Vec::new();
+        for (id, key, point, state, method, hits) in candidates {
+            if selected.len() >= MAX_SHUTDOWN_FLUSH_ENTRIES {
+                break;
+            }
+            let compat = method.compatibility();
+            // Skip superseded linear ancestors of the same cache point (e.g.
+            // an older Turn-1 Terminal covered by Turn-2 Terminal), while
+            // preserving PromptBoundary / UserBranch resume points needed when
+            // a restarted caller replays the same prompt or branches.
+            let superseded = selected.iter().any(
+                |&(_, deeper_key, deeper_pt, _, deeper_compat, _, _): &(
+                    u64,
+                    &crate::prefix_cache::PrefixKey,
+                    CachePoint,
+                    &ResumeState,
+                    magnitude_generation::CheckpointCompatibility,
+                    &MethodCheckpoint,
+                    u64,
+                )| {
+                    deeper_pt == point
+                        && deeper_key.position() >= key.position()
+                        && deeper_compat.subsumes(compat)
+                        && key.is_prefix_of(deeper_key)
+                },
+            );
+            if superseded {
+                continue;
+            }
+            let est = estimate_prefill_seconds_for(domain, key.position());
+            if !disk.admits_candidate(key.position(), est, None) {
+                continue;
+            }
+            selected.push((id, key, point, state, compat, method, hits));
+        }
+        // Flush shorter boundaries before a same-lineage Terminal so
+        // `min_delta` automatically skips writing a second recurrent bank for
+        // tiny-tail replies (< min_delta tokens past PromptBoundary).
+        selected.sort_by_key(|(_, key, ..)| key.position());
+        for (_, key, point, state, _, method, hits) in selected {
+            let est = estimate_prefill_seconds_for(domain, key.position());
+            if let Err(reason) =
+                disk.save_async_with_meta(key.clone(), point, state, method, est, hits)
+            {
+                tracing::warn!(
+                    position = key.position(),
+                    reason,
+                    "failed to flush prefix checkpoint to SSD during shutdown"
+                );
+            }
+        }
+        disk.flush_async();
+    }
+}
+
+impl<F: ProgramFamily> Owner<F> {
 
     /// Run every transition that is possible now. An error is fatal: every
     /// request has been terminated with it and execution must stop.
@@ -2291,6 +2555,7 @@ impl<F: ProgramFamily> Service<F> {
                         Selected::Empty => {
                             // Waiting for work is no launch's service.
                             self.domain.host_idle();
+                            self.flush_ready_disk_entries(now);
                             self.pre_submit = None;
                             let ran = self.ran(false, unload);
                             if ran.reread == Reread::Settled {
@@ -3461,6 +3726,27 @@ impl<F: ProgramFamily> Service<F> {
         if let Some(prefix) = &mut record.prefix {
             prefix.source = hit.map(|hit| hit.id());
         }
+        // A RAM prefix entry hit multiple times (`hits >= 2`, i.e. reused across
+        // distinct branches or repeated requests rather than a single linear
+        // turn step) is a proven repeated anchor: mark it for one-time deferred
+        // persistence once the pipeline goes idle.
+        if let (Some(hit), Some(disk)) = (hit, self.disk_prefix_cache.as_ref()) {
+            if let Some((key, _, _, _, hits)) = self.prefix_cache.entry_for_disk(hit.id()) {
+                if hits >= 2 && !disk.has_exact_persisted(key) {
+                    let est = estimate_prefill_seconds_for(&self.domain, key.position());
+                    if disk.admits_candidate(key.position(), est, None) {
+                        self.dirty_disk_entries.insert(
+                            hit.id(),
+                            DirtyDiskEntry {
+                                last_touched_ns: self.now,
+                                estimated_prefill_secs: est,
+                                repeated_anchor: true,
+                            },
+                        );
+                    }
+                }
+            }
+        }
         // Its host answers it admitted only now: one refused before this
         // never was.
         if let Some(publication) = &record.publication {
@@ -4256,38 +4542,131 @@ impl<F: ProgramFamily> Service<F> {
             .method_checkpoint()
             .map_err(invariant("prefix retention"))?;
         let path = PrefixPath::of(generation);
-        let disk_key = self
-            .disk_prefix_cache
-            .is_some()
-            .then(|| path.key(position));
-        if let (Some(disk), Some(key)) = (self.disk_prefix_cache.as_mut(), disk_key) {
-            if let Err(reason) = disk.save_async(key, point, &state, &method) {
-                tracing::warn!(
-                    position,
-                    reason,
-                    "failed to persist prefix checkpoint to SSD"
-                );
-            }
-        }
-        let outcome = self
+        let (outcome, evicted_by_cap) = self
             .prefix_cache
-            .retain(path, position, point, state, method)
+            .retain_collecting_evicted(path, position, point, state, method)
             .map_err(invariant("prefix retention"))?;
-        if let Some(retained_id) = outcome.id() {
-            if let Some(prefix) = self
-                .requests
-                .get_mut(&id)
-                .and_then(|request| request.record.prefix.as_mut())
-            {
+        self.spill_evicted_to_disk(evicted_by_cap);
+        let (prev_source, prev_retained) = if let Some(prefix) = self
+            .requests
+            .get_mut(&id)
+            .and_then(|request| request.record.prefix.as_mut())
+        {
+            let prev = (prefix.source, prefix.last_retained);
+            if let Some(retained_id) = outcome.id() {
                 prefix.last_retained = Some(retained_id);
+            }
+            prev
+        } else {
+            (None, None)
+        };
+        if let Some(retained_id) = outcome.id() {
+            if let Some(disk) = self.disk_prefix_cache.as_ref() {
+                // Coalesce linear session turns into the latest turn's dirty
+                // entries so an active multi-turn loop never writes
+                // intermediate turns to SSD while hot in RAM. Keep proven
+                // repeated anchors (`repeated_anchor`) and keep the current
+                // turn's PromptBoundary alongside its Terminal (min_delta skips
+                // writing a tiny-tail Terminal once PromptBoundary is flushed).
+                if let Some(src_id) = prev_source.filter(|&src| src != retained_id) {
+                    if self
+                        .dirty_disk_entries
+                        .get(&src_id)
+                        .is_some_and(|e| !e.repeated_anchor)
+                    {
+                        self.dirty_disk_entries.remove(&src_id);
+                    }
+                }
+                if point == CachePoint::Terminal {
+                    if let Some(old_id) = prev_retained.filter(|&old| old != retained_id) {
+                        // Drop an earlier same-request Branch/Terminal, while
+                        // preserving PromptBoundary/UserBranch for same-prompt
+                        // restart recovery.
+                        let keep_boundary = self
+                            .prefix_cache
+                            .entry_for_disk(old_id)
+                            .is_some_and(|(_, pt, _, _, _)| {
+                                matches!(pt, CachePoint::PromptBoundary | CachePoint::UserBranch)
+                            });
+                        if !keep_boundary
+                            && self
+                                .dirty_disk_entries
+                                .get(&old_id)
+                                .is_some_and(|e| !e.repeated_anchor)
+                        {
+                            self.dirty_disk_entries.remove(&old_id);
+                        }
+                    }
+                }
+                if matches!(
+                    point,
+                    CachePoint::PromptBoundary | CachePoint::UserBranch | CachePoint::Terminal
+                ) {
+                    // Also coalesce any earlier non-repeated dirty ancestor of
+                    // the same CachePoint (e.g. Turn 1 PromptBoundary superseded
+                    // by Turn 2 PromptBoundary on the same linear session).
+                    if let Some((new_key, _, _, new_method, _)) =
+                        self.prefix_cache.entry_for_disk(retained_id)
+                    {
+                        let new_compat = new_method.compatibility();
+                        let superseded_ids: Vec<u64> = self
+                            .dirty_disk_entries
+                            .iter()
+                            .filter(|&(&other_id, meta)| {
+                                other_id != retained_id
+                                    && !meta.repeated_anchor
+                                    && self.prefix_cache.entry_for_disk(other_id).is_some_and(
+                                        |(old_key, old_pt, _, old_method, _)| {
+                                            old_pt == point
+                                                && old_key.position() < new_key.position()
+                                                && new_compat.subsumes(old_method.compatibility())
+                                                && old_key.is_prefix_of(new_key)
+                                        },
+                                    )
+                            })
+                            .map(|(&other_id, _)| other_id)
+                            .collect();
+                        for old_id in superseded_ids {
+                            self.dirty_disk_entries.remove(&old_id);
+                        }
+                    }
+                    let est = estimate_prefill_seconds_for(&self.domain, position);
+                    if disk.admits_candidate(position, est, None) {
+                        let entry = self
+                            .dirty_disk_entries
+                            .entry(retained_id)
+                            .or_insert(DirtyDiskEntry {
+                                last_touched_ns: self.now,
+                                estimated_prefill_secs: est,
+                                repeated_anchor: false,
+                            });
+                        entry.last_touched_ns = self.now;
+                        if est.is_some() {
+                            entry.estimated_prefill_secs = est;
+                        }
+                    }
+                }
             }
         }
         if outcome.inserted() {
             let held = self.held_entries(None);
             let domain = &self.domain;
+            let disk = &mut self.disk_prefix_cache;
+            let dirty = &mut self.dirty_disk_entries;
             // The state every holder occupies, the cached prefixes included,
             // read from the stores as each release drops its entry.
-            self.prefix_cache.release_beyond_workload(&held, || domain.state_bytes().occupied());
+            self.prefix_cache.release_beyond_workload_with(
+                &held,
+                || domain.state_bytes().occupied(),
+                |evicted| {
+                    let was_dirty = dirty.remove(&evicted.id).is_some();
+                    if was_dirty || evicted.hits >= 2 {
+                        if let Some(disk) = disk.as_mut() {
+                            spill_one_to_disk(domain, disk, evicted);
+                        }
+                    }
+                },
+            );
         }
         Ok(())
     }
@@ -4597,6 +4976,9 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
     fn unload(&mut self) {
         tracing::error!(requests = self.requests.len(), "unloading the model: a real memory shortage persists with nothing of ours pending");
         self.unloaded = true;
+        // Under an active memory shortage, never allocate host export buffers
+        // during teardown.
+        self.disk_shutdown_flushed = true;
         self.terminalize_all(
             RequestError::ModelUnloaded {
                 cause: ModelUnloadCause::MemoryPressure,
@@ -4608,7 +4990,20 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
     fn evict_owed_prefixes(&mut self) -> bool {
         let held = self.held_entries(None);
         let mut evicted = false;
-        while self.domain.prefix_owed() > 0 && self.prefix_cache.evict_one(&held) {
+        while self.domain.prefix_owed() > 0 {
+            let Some(removed) = self.prefix_cache.evict_one_returning(&held) else {
+                break;
+            };
+            let was_dirty = self.dirty_disk_entries.remove(&removed.id).is_some();
+            if was_dirty || removed.hits >= 2 {
+                if let Some(disk) = self.disk_prefix_cache.as_mut() {
+                    spill_one_to_disk(&self.domain, disk, removed);
+                } else {
+                    drop(removed);
+                }
+            } else {
+                drop(removed);
+            }
             self.domain.settle_state();
             evicted = true;
         }
@@ -5478,13 +5873,13 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 fixtures::loaded::chaining(tag, 2 * PROMPT as u64, 1);
             let vocabulary = definition.decoder.vocabulary as usize;
             let layout_fp = domain.state_layout_fingerprint();
-            let disk = DiskPrefixStore::open(DiskPrefixConfig {
-                root: cache_dir.clone(),
-                model_identity: model_id,
-                layout_fingerprint: layout_fp,
-                max_bytes: 64 << 20,
-                min_tokens: MIN_PREFIX_HIT,
-            })
+            let disk = DiskPrefixStore::open(DiskPrefixConfig::for_partition(
+                cache_dir.clone(),
+                model_id,
+                layout_fp,
+                64 << 20,
+                MIN_PREFIX_HIT,
+            ))
             .unwrap();
             let capacity = PrefixCacheCapacity {
                 max_entries: 4,
@@ -5603,13 +5998,13 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 fixtures::loaded::chaining(tag, 2 * PROMPT as u64, 1);
             let vocabulary = definition.decoder.vocabulary as usize;
             let layout_fp = domain.state_layout_fingerprint();
-            let disk = DiskPrefixStore::open(DiskPrefixConfig {
-                root: cache_dir.clone(),
-                model_identity: model_id,
-                layout_fingerprint: layout_fp,
-                max_bytes: 64 << 20,
-                min_tokens: MIN_PREFIX_HIT,
-            })
+            let disk = DiskPrefixStore::open(DiskPrefixConfig::for_partition(
+                cache_dir.clone(),
+                model_id,
+                layout_fp,
+                64 << 20,
+                MIN_PREFIX_HIT,
+            ))
             .unwrap();
             let capacity = PrefixCacheCapacity {
                 max_entries: 4,
@@ -5719,6 +6114,348 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         assert_eq!(tokens_alpha_warm, tokens_alpha_cold);
         assert_eq!(tokens_alpha_warm, tokens_beta_cold);
         assert_eq!(tokens_alpha_warm, tokens_none_cold);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    /// Lazy write-minimizing persistence:
+    /// 1. Completing an active request performs ZERO eager SSD writes (keeping
+    ///    it hot in RAM) and arms the idle debounce timer.
+    /// 2. Once the configured idle window elapses with no active work, `run()`
+    ///    flushes the coalesced checkpoint asynchronously to SSD.
+    /// 3. Evicting an unpersisted entry from a tight RAM prefix cache spills it
+    ///    lazily to SSD before dropping its device state, allowing a fresh
+    ///    `Owner` after restart to resume the evicted prompt bit-exact.
+    /// 4. Calling `skip_shutdown_disk_flush()` (used on OOM `MemoryPressure`
+    ///    unloads) suppresses the graceful shutdown flush on drop.
+    #[test]
+    fn lazy_flush_skips_eager_writes_and_persists_on_idle_eviction_and_shutdown() {
+        use crate::disk_prefix_cache::{DiskPrefixConfig, DiskPrefixStore};
+        use crate::prefix_cache::PrefixCacheCapacity;
+        use std::task::{Context, Poll, Waker};
+        const PROMPT: usize = MIN_PREFIX_HIT + 16;
+        let cache_dir = std::env::temp_dir().join(format!(
+            "magnitude-owner-lazy-disk-prefix-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let model_id = [0x99u8; 32];
+
+        let make_options = |vocabulary: usize| Options {
+            max_tokens: 4,
+            output_capacity: 8,
+            context_limit: 2 * PROMPT,
+            vocabulary,
+            stop_tokens: BTreeSet::new(),
+            suppressed_tokens: BTreeSet::new(),
+            sampling: Sampling::Greedy,
+            shaping: Shaping {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            seed: 0,
+            forced_quantum: 0,
+            method: MethodChoice::Plain,
+            end_of_generation: EndOfGeneration::Stop,
+            reasoning_budget: None,
+        };
+        let prompt_a: Vec<TokenId> = (0..PROMPT as u32).map(|t| TokenId(1 + t % 7)).collect();
+        let prompt_b: Vec<TokenId> = (0..PROMPT as u32).map(|t| TokenId(1 + (t + 3) % 7)).collect();
+        let retain = || PrefixRetention::Retain {
+            cache_points: Vec::new(),
+            user_branch: None,
+            partition: None,
+        };
+
+        // Part 1 & 2: Idle debounce flush (no eager write on completion, flushes after 30 s idle).
+        {
+            let (directory, definition, domain, bindings) =
+                fixtures::loaded::chaining("disk-lazy-idle", 2 * PROMPT as u64, 1);
+            let vocabulary = definition.decoder.vocabulary as usize;
+            let layout_fp = domain.state_layout_fingerprint();
+            let disk = DiskPrefixStore::open(
+                DiskPrefixConfig::for_partition(
+                    cache_dir.clone(),
+                    model_id,
+                    layout_fp,
+                    64 << 20,
+                    MIN_PREFIX_HIT,
+                )
+                .with_idle_flush_seconds(30),
+            )
+            .unwrap();
+            let mut owner = Some(
+                Owner::with_prefix_cache_capacity(
+                    domain,
+                    bindings,
+                    limits(),
+                    PrefixCacheCapacity {
+                        max_entries: 4,
+                        workload_state_bytes: u64::MAX,
+                    },
+                    Arc::new(NoWakes),
+                )
+                .unwrap()
+                .with_disk_prefix_cache(disk),
+            );
+            let gen = Generation::new(
+                prompt_a.clone(),
+                InputLayout::new(PROMPT, vec![]).unwrap(),
+                make_options(vocabulary),
+                None,
+            )
+            .unwrap();
+            let (_, mut receiver) = owner
+                .as_mut()
+                .unwrap()
+                .admit(gen, PreparedModelInput::continuation_only(), retain(), 8, 0)
+                .unwrap();
+            let mut now = 0u64;
+            'done: loop {
+                let (ran, _) = owner
+                    .take()
+                    .unwrap()
+                    .run(now)
+                    .unwrap_or_else(|e| panic!("owner stopped: {e}"));
+                owner = Some(ran);
+                now += 1_000_000;
+                loop {
+                    match receiver.poll_next(&mut Context::from_waker(Waker::noop())) {
+                        Poll::Ready(Some(Publication::Output(_))) => {}
+                        Poll::Ready(Some(Publication::Completed { .. })) => break 'done,
+                        Poll::Pending => break,
+                        other => panic!("unexpected publication: {other:?}"),
+                    }
+                }
+            }
+            // Immediately after request completion: ZERO eager SSD writes!
+            let o = owner.as_mut().unwrap();
+            o.service.disk_prefix_cache.as_mut().unwrap().flush_async();
+            assert_eq!(
+                o.service.disk_prefix_cache.as_ref().unwrap().len(),
+                0,
+                "active request completion must not eagerly write to SSD"
+            );
+            let wait = o
+                .idle_flush_after(now)
+                .expect("idle debounce timer must be armed for dirty RAM entries");
+            assert!(wait <= std::time::Duration::from_secs(30));
+
+            // Advance clock past the 30 s idle debounce window and drive once while idle.
+            let later = now + 31_000_000_000;
+            let (mut ran, _) = owner
+                .take()
+                .unwrap()
+                .run(later)
+                .unwrap_or_else(|e| panic!("owner stopped: {e}"));
+            ran.service.disk_prefix_cache.as_mut().unwrap().flush_async();
+            assert!(
+                ran.service.disk_prefix_cache.as_ref().unwrap().len() >= 1,
+                "idle debounce must persist coalesced entry once pipeline is idle"
+            );
+            assert!(
+                ran.idle_flush_after(later).is_none(),
+                "idle timer must clear after flush so worker sleeps at 0% CPU"
+            );
+            drop(ran);
+            let _ = std::fs::remove_dir_all(&directory);
+        }
+
+        // Part 3 & 4: RAM eviction spill + skip_shutdown_disk_flush (OOM unload).
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let tokens_a_cold: Vec<TokenId>;
+        {
+            let (directory, definition, domain, bindings) =
+                fixtures::loaded::chaining("disk-lazy-evict", 2 * PROMPT as u64, 1);
+            let vocabulary = definition.decoder.vocabulary as usize;
+            let layout_fp = domain.state_layout_fingerprint();
+            let disk = DiskPrefixStore::open(
+                DiskPrefixConfig::for_partition(
+                    cache_dir.clone(),
+                    model_id,
+                    layout_fp,
+                    64 << 20,
+                    MIN_PREFIX_HIT,
+                )
+                .with_idle_flush_seconds(300),
+            )
+            .unwrap();
+            // `max_entries: 2` fits Prompt A's PromptBoundary + Terminal cleanly in
+            // RAM, and forces Prompt A to be evicted from RAM as soon as Prompt B
+            // caches its own PromptBoundary + Terminal!
+            let mut owner = Some(
+                Owner::with_prefix_cache_capacity(
+                    domain,
+                    bindings,
+                    limits(),
+                    PrefixCacheCapacity {
+                        max_entries: 2,
+                        workload_state_bytes: u64::MAX,
+                    },
+                    Arc::new(NoWakes),
+                )
+                .unwrap()
+                .with_disk_prefix_cache(disk),
+            );
+            let mut now = 0u64;
+            let run_req = |owner: &mut Option<Owner<_>>, now: &mut u64, prompt: Vec<TokenId>| {
+                let gen = Generation::new(
+                    prompt,
+                    InputLayout::new(PROMPT, vec![]).unwrap(),
+                    make_options(vocabulary),
+                    None,
+                )
+                .unwrap();
+                let (_, mut receiver) = owner
+                    .as_mut()
+                    .unwrap()
+                    .admit(gen, PreparedModelInput::continuation_only(), retain(), 8, *now)
+                    .unwrap();
+                let mut emitted = Vec::new();
+                'done: loop {
+                    let (ran, _) = owner
+                        .take()
+                        .unwrap()
+                        .run(*now)
+                        .unwrap_or_else(|e| panic!("owner stopped: {e}"));
+                    *owner = Some(ran);
+                    *now += 1_000_000;
+                    loop {
+                        match receiver.poll_next(&mut Context::from_waker(Waker::noop())) {
+                            Poll::Ready(Some(Publication::Output(toks))) => {
+                                emitted.extend(toks.into_iter().map(|t| t.token));
+                            }
+                            Poll::Ready(Some(Publication::Completed { usage, .. })) => {
+                                break 'done (emitted, usage.cached_tokens);
+                            }
+                            Poll::Pending => break,
+                            other => panic!("unexpected publication: {other:?}"),
+                        }
+                    }
+                }
+            };
+            let (emitted_a, cached_a) = run_req(&mut owner, &mut now, prompt_a.clone());
+            assert_eq!(cached_a, 0);
+            tokens_a_cold = emitted_a;
+            // Before Prompt B runs, Prompt A fits in RAM (`max_entries == 1`) -> still 0 SSD writes.
+            owner
+                .as_mut()
+                .unwrap()
+                .service
+                .disk_prefix_cache
+                .as_mut()
+                .unwrap()
+                .flush_async();
+            assert_eq!(
+                owner.as_ref().unwrap().service.disk_prefix_cache.as_ref().unwrap().len(),
+                0
+            );
+
+            // Running Prompt B evicts Prompt A from RAM and spills Prompt A lazily to SSD!
+            let (_, cached_b) = run_req(&mut owner, &mut now, prompt_b.clone());
+            assert_eq!(cached_b, 0);
+            owner
+                .as_mut()
+                .unwrap()
+                .service
+                .disk_prefix_cache
+                .as_mut()
+                .unwrap()
+                .flush_async();
+            assert!(
+                owner.as_ref().unwrap().service.disk_prefix_cache.as_ref().unwrap().len() >= 1,
+                "RAM eviction must lazily spill evicted Prompt A to SSD before dropping state"
+            );
+
+            // Suppress shutdown flush (simulating OOM MemoryPressure unload): Prompt B
+            // (still hot in RAM, never evicted, idle window not elapsed) must NOT flush on drop!
+            owner.as_mut().unwrap().skip_shutdown_disk_flush();
+            drop(owner);
+            let _ = std::fs::remove_dir_all(&directory);
+        }
+
+        // Fresh Owner after restart: Prompt A (spilled on RAM eviction) hits bit-exact,
+        // while Prompt B (whose shutdown flush was suppressed) misses cleanly!
+        {
+            let (directory, definition, domain, bindings) =
+                fixtures::loaded::chaining("disk-lazy-reopen", 2 * PROMPT as u64, 1);
+            let vocabulary = definition.decoder.vocabulary as usize;
+            let layout_fp = domain.state_layout_fingerprint();
+            let disk = DiskPrefixStore::open(DiskPrefixConfig::for_partition(
+                cache_dir.clone(),
+                model_id,
+                layout_fp,
+                64 << 20,
+                MIN_PREFIX_HIT,
+            ))
+            .unwrap();
+            let mut owner = Some(
+                Owner::with_prefix_cache_capacity(
+                    domain,
+                    bindings,
+                    limits(),
+                    PrefixCacheCapacity {
+                        max_entries: 4,
+                        workload_state_bytes: u64::MAX,
+                    },
+                    Arc::new(NoWakes),
+                )
+                .unwrap()
+                .with_disk_prefix_cache(disk),
+            );
+            let mut now = 0u64;
+            let run_req = |owner: &mut Option<Owner<_>>, now: &mut u64, prompt: Vec<TokenId>| {
+                let gen = Generation::new(
+                    prompt,
+                    InputLayout::new(PROMPT, vec![]).unwrap(),
+                    make_options(vocabulary),
+                    None,
+                )
+                .unwrap();
+                let (_, mut receiver) = owner
+                    .as_mut()
+                    .unwrap()
+                    .admit(gen, PreparedModelInput::continuation_only(), retain(), 8, *now)
+                    .unwrap();
+                let mut emitted = Vec::new();
+                'done: loop {
+                    let (ran, _) = owner
+                        .take()
+                        .unwrap()
+                        .run(*now)
+                        .unwrap_or_else(|e| panic!("owner stopped: {e}"));
+                    *owner = Some(ran);
+                    *now += 1_000_000;
+                    loop {
+                        match receiver.poll_next(&mut Context::from_waker(Waker::noop())) {
+                            Poll::Ready(Some(Publication::Output(toks))) => {
+                                emitted.extend(toks.into_iter().map(|t| t.token));
+                            }
+                            Poll::Ready(Some(Publication::Completed { usage, .. })) => {
+                                break 'done (emitted, usage.cached_tokens);
+                            }
+                            Poll::Pending => break,
+                            other => panic!("unexpected publication: {other:?}"),
+                        }
+                    }
+                }
+            };
+            let (emitted_a_warm, cached_a_warm) = run_req(&mut owner, &mut now, prompt_a);
+            assert_eq!(
+                cached_a_warm,
+                PROMPT - 1,
+                "Prompt A spilled on RAM eviction must resume from SSD across restart"
+            );
+            assert_eq!(emitted_a_warm, tokens_a_cold);
+
+            let (_, cached_b_after_oom) = run_req(&mut owner, &mut now, prompt_b);
+            assert_eq!(
+                cached_b_after_oom, 0,
+                "Prompt B must not have been written when shutdown flush was suppressed"
+            );
+            drop(owner);
+            let _ = std::fs::remove_dir_all(&directory);
+        }
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }

@@ -55,6 +55,12 @@ pub trait Driven {
     /// where it did. Otherwise the owner runs again only at the next
     /// arrival.
     fn run(&mut self, now: u64) -> Result<Reread, Self::Stopped>;
+    /// Optional delay after which the worker should wake and call [`Self::run`]
+    /// even with no new arrivals (for example, to flush idle dirty SSD prefix
+    /// checkpoints after their debounce window).
+    fn idle_flush_after(&self, _now: u64) -> Option<Duration> {
+        None
+    }
 }
 
 /// What a run says of the owner's next reading of memory that no arrival
@@ -369,24 +375,48 @@ impl<C: Clone> Mailbox<C> {
     fn drain(&self) -> VecDeque<Item<C>> {
         std::mem::take(self.state.lock().unwrap().open_items_mut())
     }
-    fn wait_next(&self, rereading: &mut Rereading) -> VecDeque<Item<C>> {
+    fn wait_next(
+        &self,
+        rereading: &mut Rereading,
+        idle_flush_after: Option<Duration>,
+    ) -> VecDeque<Item<C>> {
+        let idle_due = idle_flush_after.and_then(|d| Instant::now().checked_add(d));
         let mut state = self.state.lock().unwrap();
         loop {
             let items = state.open_items_mut();
             if !items.is_empty() {
                 return std::mem::take(items);
             }
-            let Rereading::Scheduled { interval, due } = *rereading else {
-                state = self.changed.wait(state).unwrap();
-                continue;
-            };
-            match due.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) {
-                Some(left) => state = self.changed.wait_timeout(state, left).unwrap().0,
-                None => {
-                    // Fired once: the reading it brings sets the next.
-                    *rereading = Rereading::Fired { interval };
-                    return VecDeque::from([Item::Event(Event::Reread)]);
+            let now = Instant::now();
+            let reread_left = match *rereading {
+                Rereading::Scheduled { interval, due } => {
+                    match due.checked_duration_since(now).filter(|left| !left.is_zero()) {
+                        Some(left) => Some(left),
+                        None => {
+                            // Fired once: the reading it brings sets the next.
+                            *rereading = Rereading::Fired { interval };
+                            return VecDeque::from([Item::Event(Event::Reread)]);
+                        }
+                    }
                 }
+                Rereading::Settled | Rereading::Fired { .. } => None,
+            };
+            let idle_left = match idle_due {
+                Some(due) => match due.checked_duration_since(now).filter(|left| !left.is_zero()) {
+                    Some(left) => Some(left),
+                    // Idle debounce elapsed: wake the loop to call `owner.run(now)`
+                    // without scheduling an extraneous memory reread.
+                    None => return VecDeque::new(),
+                },
+                None => None,
+            };
+            let wait = match (reread_left, idle_left) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            match wait {
+                Some(left) => state = self.changed.wait_timeout(state, left).unwrap().0,
+                None => state = self.changed.wait(state).unwrap(),
             }
         }
     }
@@ -699,7 +729,8 @@ fn run<C: Clone>(owner: &mut dyn Driven<Stopped = C>, mailbox: &Mailbox<C>) -> C
             Ok(reread) => rereading = rereading.after(reread, Instant::now()),
             Err(cause) => return cause,
         }
-        items = mailbox.wait_next(&mut rereading);
+        let idle_wait = owner.idle_flush_after(now());
+        items = mailbox.wait_next(&mut rereading, idle_wait);
     }
 }
 

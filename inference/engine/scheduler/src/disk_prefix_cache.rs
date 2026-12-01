@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const FILE_MAGIC_V1: &[u8; 8] = b"MAGPCKC1";
 const FILE_MAGIC_V2: &[u8; 8] = b"MAGPCKC2";
@@ -48,24 +48,68 @@ const CHUNK_EXTENSION: &str = "magblk";
 /// continuations and parallel branches.
 const CHUNK_ROWS: usize = 512;
 
-/// Default minimum prompt/prefix length before persisting a checkpoint to SSD.
-/// Very short prompts (< 256 tokens) prefill in tens of milliseconds, whereas
-/// writing a recurrent-state snapshot can dump ~140 MiB to SSD per prompt.
-pub const DEFAULT_MIN_PERSIST_TOKENS: usize = 256;
+/// Default fallback minimum prompt/prefix length before persisting a
+/// checkpoint to SSD when measured prefill pricing is not yet available.
+pub const DEFAULT_MIN_PERSIST_TOKENS: usize = 2048;
+
+/// Default compute-cost admission gate: only persist prefixes whose modeled
+/// cold prefill time is at least 3.0 seconds.
+pub const DEFAULT_MIN_PREFILL_SECONDS: f64 = 3.0;
+
+/// Default minimum payoff ratio (`saved_prefill_seconds / write_gib`): prevents
+/// dumping a ~144 MiB recurrent bank for sub-second prefill savings.
+pub const DEFAULT_MIN_SECONDS_PER_GIB: f64 = 10.0;
 
 /// Default minimum new tokens on the same prefix lineage before writing another
-/// SSD checkpoint (prevents 300-500 MiB writes for +2/+5/+26 token deltas).
-pub const DEFAULT_MIN_DELTA_TOKENS: usize = 256;
+/// SSD checkpoint.
+pub const DEFAULT_MIN_DELTA_TOKENS: usize = 512;
 
-/// Default minimum new tokens on the same prefix lineage before persisting a
-/// mid-turn `CachePoint::PromptBoundary` checkpoint (cold prompts still save
-/// right after prefill; short warm turns skip redundant pre-decode dumps and
-/// persist once at `Terminal`).
-pub const DEFAULT_BOUNDARY_MIN_DELTA_TOKENS: usize = 1024;
+/// Default minimum new tokens on the same prefix lineage before persisting an
+/// intermediate `CachePoint::PromptBoundary` / branch checkpoint.
+pub const DEFAULT_BOUNDARY_MIN_DELTA_TOKENS: usize = 2048;
+
+/// Default global disk budget across all `(model, layout)` partitions under
+/// `prefix_checkpoints/`: 4 GiB. Easily raised via
+/// `MAGNITUDE_PREFIX_CACHE_MAX_MB` (e.g. `20480` or `51200` for 20-50 GiB).
+pub const DEFAULT_MAX_DISK_BYTES: u64 = 4u64 << 30;
+
+/// Default time-to-live for untouched checkpoints: 14 days.
+pub const DEFAULT_TTL_SECONDS: u64 = 14 * 86_400;
+
+/// Recency decay half-life used in value-aware eviction: 7 days, so daily
+/// (~24 h) nightly reuse retains ~90.6% of its full value score.
+const RECENCY_HALF_LIFE_SECONDS: f64 = 7.0 * 86_400.0;
+
+/// Default hard free-space reserve floor in bytes (5 GiB).
+pub const DEFAULT_FREE_SPACE_FLOOR_BYTES: u64 = 5u64 << 30;
+
+/// Default hard free-space reserve floor as a percentage of total volume size.
+pub const DEFAULT_FREE_SPACE_FLOOR_PERCENT: u8 = 5;
+
+/// Default session idle debounce window before flushing a coalesced dirty RAM
+/// prefix entry to SSD (seconds).
+pub const DEFAULT_IDLE_FLUSH_SECONDS: u64 = 30;
+
+/// Cooldown after an `ENOSPC` / storage-full error before attempting further
+/// background checkpoint writes.
+const ENOSPC_COOLDOWN: Duration = Duration::from_secs(300);
 
 /// Maximum queued background checkpoint write jobs before non-terminal saves
 /// back off rather than stalling the scheduler owner thread.
 const ASYNC_WRITE_QUEUE_CAP: usize = 2;
+
+#[cfg(target_os = "macos")]
+const MACOS_BACKUP_EXCLUDE_XATTR: &[u8] = b"com.apple.metadata:com_apple_backup_excludeItem\0";
+
+/// Standard binary plist encoding `"com.apple.backupd"` used by macOS
+/// `tmutil addexclusion` to keep disposable caches out of APFS local snapshots
+/// and Time Machine backups.
+#[cfg(target_os = "macos")]
+const MACOS_BACKUP_EXCLUDE_PLIST: [u8; 61] = [
+    98, 112, 108, 105, 115, 116, 48, 48, 95, 16, 17, 99, 111, 109, 46, 97, 112, 112, 108, 101, 46,
+    98, 97, 99, 107, 117, 112, 100, 8, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 28,
+];
 
 #[cfg(target_os = "macos")]
 fn disable_page_cache(file: &File) {
@@ -80,38 +124,241 @@ fn disable_page_cache(file: &File) {
 #[cfg(not(target_os = "macos"))]
 fn disable_page_cache(_file: &File) {}
 
-/// Default disk budget per `(model, state_layout)` partition: 4 GiB.
-pub const DEFAULT_MAX_DISK_BYTES: u64 = 4u64 << 30;
+#[cfg(target_os = "macos")]
+fn exclude_from_backups(path: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let rc = unsafe {
+        libc::setxattr(
+            c_path.as_ptr(),
+            MACOS_BACKUP_EXCLUDE_XATTR.as_ptr().cast(),
+            MACOS_BACKUP_EXCLUDE_PLIST.as_ptr().cast(),
+            MACOS_BACKUP_EXCLUDE_PLIST.len(),
+            0,
+            0,
+        )
+    };
+    if rc != 0 {
+        tracing::debug!(
+            path = %path.display(),
+            error = %io::Error::last_os_error(),
+            "could not mark persistent prefix cache directory excluded from macOS backups"
+        );
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn exclude_from_backups(_path: &Path) {}
+
+/// Query `(available_bytes, total_bytes)` for the filesystem hosting `path`.
+#[cfg(unix)]
+fn volume_space(path: &Path) -> Option<(u64, u64)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let unit = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    let avail = (stat.f_bavail as u64).saturating_mul(unit);
+    let total = (stat.f_blocks as u64).saturating_mul(unit);
+    Some((avail, total))
+}
+
+#[cfg(not(unix))]
+fn volume_space(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+fn is_storage_full_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::StorageFull {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(code) if code == libc::ENOSPC || code == libc::EDQUOT) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(112 | 39)) {
+        return true;
+    }
+    false
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Bump file modification time on cache hit so TTL and 7-day decay persist
+/// across process restarts without rewriting payload bytes.
+fn touch_mtime(path: &Path) {
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+fn env_truthy(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+type VolumeSpaceProbe = Arc<dyn Fn(&Path) -> Option<(u64, u64)> + Send + Sync>;
 
 /// Configuration for [`DiskPrefixStore`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DiskPrefixConfig {
-    /// Directory where this model/layout partition stores `.magckpt` files.
+    /// Global root shared across all `(model, layout)` partitions (e.g.
+    /// `<cache_root>/prefix_checkpoints`). Global disk cap, TTL, and
+    /// free-space reserve checks operate across every partition under this
+    /// directory.
+    pub base_dir: PathBuf,
+    /// Directory where this active `(model, layout)` partition stores its
+    /// `.magckpt` manifests and `chunks/` super-blocks.
     pub root: PathBuf,
     /// SHA-256 fingerprint identifying the exact model weights / package.
     pub model_identity: [u8; 32],
     /// SHA-256 fingerprint of the executor domain's target + head + boundary
     /// tensor layout (`ExecutorDomain::state_layout_fingerprint`).
     pub layout_fingerprint: [u8; 32],
-    /// Maximum total bytes kept on disk in `root`. `0` disables persistence.
+    /// Global maximum bytes kept across `base_dir` (all models combined). `0`
+    /// disables persistence.
     pub max_bytes: u64,
-    /// Minimum prompt/prefix position eligible for disk persistence.
+    /// Fallback minimum prompt/prefix position eligible for disk persistence
+    /// when modeled prefill pricing is not yet available.
     pub min_tokens: usize,
+    /// Compute-cost admission gate: minimum estimated cold prefill seconds
+    /// saved before persisting to SSD (`0.0` disables time gating).
+    pub min_prefill_seconds: f64,
+    /// Minimum payoff ratio (`saved_prefill_seconds / write_gib`) before
+    /// persisting to SSD (`0.0` disables ratio gating).
+    pub min_seconds_per_gib: f64,
+    /// Time-to-live in seconds for untouched checkpoints (`0` disables TTL).
+    pub ttl_seconds: u64,
+    /// Minimum free bytes that must remain on the volume after a write
+    /// (`0` disables the byte floor).
+    pub free_space_floor_bytes: u64,
+    /// Minimum percentage of total volume capacity that must remain free after
+    /// a write (`0` disables the percentage floor).
+    pub free_space_floor_percent: u8,
+    /// Session idle debounce window before flushing coalesced dirty RAM prefix
+    /// entries to SSD (`0` disables idle debounce flush).
+    pub idle_flush_seconds: u64,
 }
 
 impl DiskPrefixConfig {
+    /// Resolve the sibling `prefix_checkpoints` base directory for `cache_dir`
+    /// so `seismic_io::Store` sweeps inside `kernels/` never delete checkpoints.
+    pub fn resolve_base_dir(cache_dir: &Path) -> PathBuf {
+        if cache_dir.file_name().is_some_and(|name| name == "kernels") {
+            cache_dir
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(cache_dir)
+                .join("prefix_checkpoints")
+        } else {
+            cache_dir.join("prefix_checkpoints")
+        }
+    }
+
+    /// Construct a standalone partition configuration with compute/free-space
+    /// gates disabled by default (convenient for isolated tests or callers
+    /// that configure explicit gates via builder methods).
+    pub fn for_partition(
+        root: PathBuf,
+        model_identity: [u8; 32],
+        layout_fingerprint: [u8; 32],
+        max_bytes: u64,
+        min_tokens: usize,
+    ) -> Self {
+        Self {
+            base_dir: root.clone(),
+            root,
+            model_identity,
+            layout_fingerprint,
+            max_bytes,
+            min_tokens,
+            min_prefill_seconds: 0.0,
+            min_seconds_per_gib: 0.0,
+            ttl_seconds: DEFAULT_TTL_SECONDS,
+            free_space_floor_bytes: 0,
+            free_space_floor_percent: 0,
+            idle_flush_seconds: 0,
+        }
+    }
+
+    pub fn with_base_dir(mut self, base_dir: PathBuf) -> Self {
+        self.base_dir = base_dir;
+        self
+    }
+
+    pub fn with_compute_gate(
+        mut self,
+        min_prefill_seconds: f64,
+        min_seconds_per_gib: f64,
+    ) -> Self {
+        self.min_prefill_seconds = min_prefill_seconds.max(0.0);
+        self.min_seconds_per_gib = min_seconds_per_gib.max(0.0);
+        self
+    }
+
+    pub fn with_ttl_seconds(mut self, ttl_seconds: u64) -> Self {
+        self.ttl_seconds = ttl_seconds;
+        self
+    }
+
+    pub fn with_free_space_floor(mut self, floor_bytes: u64, floor_percent: u8) -> Self {
+        self.free_space_floor_bytes = floor_bytes;
+        self.free_space_floor_percent = floor_percent.min(95);
+        self
+    }
+
+    pub fn with_idle_flush_seconds(mut self, idle_flush_seconds: u64) -> Self {
+        self.idle_flush_seconds = idle_flush_seconds;
+        self
+    }
+
     /// Build a partition configuration rooted under `cache_dir/prefix_checkpoints`
-    /// (or `MAGNITUDE_PREFIX_CACHE_DIR` when set). Returns `None` when disabled
-    /// via `MAGNITUDE_PREFIX_CACHE_DISABLE=1` or `MAGNITUDE_PREFIX_CACHE_MAX_MB=0`.
+    /// (or `MAGNITUDE_PREFIX_CACHE_DIR` when set).
+    ///
+    /// **Opt-in by default**: returns `None` unless `MAGNITUDE_PREFIX_CACHE_ENABLE`
+    /// is explicitly set to a truthy value (`1`, `true`, `yes`, `on`), and
+    /// respects `MAGNITUDE_PREFIX_CACHE_DISABLE=1` and
+    /// `MAGNITUDE_PREFIX_CACHE_MAX_MB=0` as explicit kill-switches.
     pub fn from_cache_dir(
         cache_dir: &Path,
         model_identity: [u8; 32],
         layout_fingerprint: [u8; 32],
     ) -> Option<Self> {
-        if std::env::var("MAGNITUDE_PREFIX_CACHE_DISABLE")
-            .ok()
-            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+        if !env_truthy("MAGNITUDE_PREFIX_CACHE_ENABLE")
+            || env_truthy("MAGNITUDE_PREFIX_CACHE_DISABLE")
         {
+            return None;
+        }
+        Self::from_cache_dir_enabled(cache_dir, model_identity, layout_fingerprint)
+    }
+
+    /// Like [`Self::from_cache_dir`], assuming the caller has already opted in
+    /// (e.g. via an application setting or explicit enable flag).
+    pub fn from_cache_dir_enabled(
+        cache_dir: &Path,
+        model_identity: [u8; 32],
+        layout_fingerprint: [u8; 32],
+    ) -> Option<Self> {
+        if env_truthy("MAGNITUDE_PREFIX_CACHE_DISABLE") {
             return None;
         }
         let max_bytes = match std::env::var("MAGNITUDE_PREFIX_CACHE_MAX_MB") {
@@ -122,24 +369,9 @@ impl DiskPrefixConfig {
             },
             Err(_) => DEFAULT_MAX_DISK_BYTES,
         };
-        let base = match std::env::var_os("MAGNITUDE_PREFIX_CACHE_DIR") {
+        let base_dir = match std::env::var_os("MAGNITUDE_PREFIX_CACHE_DIR") {
             Some(override_dir) if !override_dir.is_empty() => PathBuf::from(override_dir),
-            _ => {
-                // `kernel_cache` (typically `<cache_root>/kernels`) is managed by
-                // `seismic_io::Store`, which sweeps foreign files inside it on
-                // open. Place checkpoints in a sibling `prefix_checkpoints`
-                // directory when rooted at a `kernels` directory so they are
-                // never evicted by kernel-cache sweeps.
-                if cache_dir.file_name().is_some_and(|name| name == "kernels") {
-                    cache_dir
-                        .parent()
-                        .filter(|parent| !parent.as_os_str().is_empty())
-                        .unwrap_or(cache_dir)
-                        .join("prefix_checkpoints")
-                } else {
-                    cache_dir.join("prefix_checkpoints")
-                }
-            }
+            _ => Self::resolve_base_dir(cache_dir),
         };
         let partition = format!(
             "{}-{}",
@@ -150,12 +382,35 @@ impl DiskPrefixConfig {
             .ok()
             .and_then(|raw| raw.trim().parse::<usize>().ok())
             .map_or(DEFAULT_MIN_PERSIST_TOKENS, |n| n.max(MIN_PREFIX_HIT));
+        let min_prefill_seconds = std::env::var("MAGNITUDE_PREFIX_CACHE_MIN_PREFILL_MS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .map_or(DEFAULT_MIN_PREFILL_SECONDS, |ms| ms as f64 / 1000.0);
+        let ttl_seconds = std::env::var("MAGNITUDE_PREFIX_CACHE_TTL_DAYS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .map_or(DEFAULT_TTL_SECONDS, |days| days.saturating_mul(86_400));
+        let free_space_floor_bytes = std::env::var("MAGNITUDE_PREFIX_CACHE_FREE_FLOOR_MB")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .map_or(DEFAULT_FREE_SPACE_FLOOR_BYTES, |mb| mb.saturating_mul(1 << 20));
+        let idle_flush_seconds = std::env::var("MAGNITUDE_PREFIX_CACHE_IDLE_SECS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_IDLE_FLUSH_SECONDS);
         Some(Self {
-            root: base.join(partition),
+            root: base_dir.join(partition),
+            base_dir,
             model_identity,
             layout_fingerprint,
             max_bytes,
             min_tokens,
+            min_prefill_seconds,
+            min_seconds_per_gib: DEFAULT_MIN_SECONDS_PER_GIB,
+            ttl_seconds,
+            free_space_floor_bytes,
+            free_space_floor_percent: DEFAULT_FREE_SPACE_FLOOR_PERCENT,
+            idle_flush_seconds,
         })
     }
 }
@@ -227,6 +482,9 @@ struct DiskEntryHeaderV2 {
     /// Full uncompressed payload size (inline manifest payload + all
     /// referenced content-addressed chunks), used for SSD reload cost pricing.
     logical_payload_bytes: u64,
+    /// Estimated cold prefill time saved by this checkpoint in milliseconds
+    /// (`0` when unpriced), persisted for value-aware eviction across restarts.
+    saved_prefill_ms: u64,
     /// Deduplicated list of content-addressed KV super-blocks referenced by
     /// this checkpoint, enabling header-only indexing and refcounted GC.
     chunks: Vec<ChunkMeta>,
@@ -246,6 +504,9 @@ struct DiskIndexEntry {
     key: PrefixKey,
     method: ExportedMethodCheckpoint,
     compatibility: CheckpointCompatibility,
+    saved_prefill_ms: u64,
+    hits: u64,
+    last_used_unix: u64,
     last_use: u64,
 }
 
@@ -255,12 +516,125 @@ impl DiskIndexEntry {
     }
 }
 
+/// Header-only index of a checkpoint belonging to another `(model, layout)`
+/// partition under the same global `base_dir`, so global disk caps, TTL, and
+/// low-space eviction work across all models.
+struct ForeignEntry {
+    path: PathBuf,
+    file_bytes: u64,
+    chunks: Vec<ChunkMeta>,
+    position: usize,
+    saved_prefill_ms: u64,
+    hits: u64,
+    last_used_unix: u64,
+}
+
 #[derive(Default)]
+struct ForeignPartition {
+    entries: Vec<ForeignEntry>,
+    chunks: HashMap<[u8; 32], (u64, usize)>,
+    total_bytes: u64,
+}
+
+impl ForeignPartition {
+    fn add_entry(&mut self, entry: ForeignEntry) {
+        self.total_bytes = self.total_bytes.saturating_add(entry.file_bytes);
+        for chunk in &entry.chunks {
+            match self.chunks.get_mut(&chunk.hash) {
+                Some((_, rc)) => *rc += 1,
+                None => {
+                    self.chunks.insert(chunk.hash, (chunk.byte_len, 1));
+                    self.total_bytes = self.total_bytes.saturating_add(chunk.byte_len);
+                }
+            }
+        }
+        self.entries.push(entry);
+    }
+
+    fn unique_bytes(&self, entry: &ForeignEntry) -> u64 {
+        let unique_chunks: u64 = entry
+            .chunks
+            .iter()
+            .filter(|c| self.chunks.get(&c.hash).is_some_and(|&(_, rc)| rc == 1))
+            .map(|c| c.byte_len)
+            .sum();
+        entry.file_bytes.saturating_add(unique_chunks)
+    }
+
+    fn remove_entry(&mut self, partition_dir: &Path, index: usize) -> u64 {
+        let victim = self.entries.remove(index);
+        let before = self.total_bytes;
+        self.total_bytes = self.total_bytes.saturating_sub(victim.file_bytes);
+        let _ = fs::remove_file(&victim.path);
+        let mut orphan = Vec::new();
+        for chunk in &victim.chunks {
+            let remove = match self.chunks.get_mut(&chunk.hash) {
+                Some((bytes, rc)) => {
+                    *rc = rc.saturating_sub(1);
+                    if *rc == 0 {
+                        let byte_len = *bytes;
+                        self.total_bytes = self.total_bytes.saturating_sub(byte_len);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            };
+            if remove {
+                self.chunks.remove(&chunk.hash);
+                orphan.push(chunk.hash);
+            }
+        }
+        unlink_chunks(partition_dir, &orphan);
+        if self.entries.is_empty() {
+            let _ = fs::remove_dir(partition_dir.join(CHUNK_DIR));
+            let _ = fs::remove_dir(partition_dir);
+        }
+        before.saturating_sub(self.total_bytes)
+    }
+}
+
+/// Value-per-unique-byte eviction score with 7-day recency half-life so
+/// high-value long prefixes reused on a daily (~24 h) cadence retain ~90.6%
+/// of their score and are not displaced by cheap one-off prompts.
+fn value_score(
+    position: usize,
+    saved_prefill_ms: u64,
+    hits: u64,
+    unique_bytes: u64,
+    last_used_unix: u64,
+    now_unix: u64,
+) -> f64 {
+    let age_secs = now_unix.saturating_sub(last_used_unix) as f64;
+    let decay = 0.5_f64.powf(age_secs / RECENCY_HALF_LIFE_SECONDS);
+    let saved_secs = if saved_prefill_ms > 0 {
+        saved_prefill_ms as f64 / 1000.0
+    } else {
+        (position as f64).max(1.0) * 0.001
+    };
+    let bytes = unique_bytes.max(1) as f64;
+    (saved_secs * (1.0 + hits as f64) * decay) / bytes
+}
+
+#[derive(Clone, Copy)]
+struct EvictionPolicy {
+    max_bytes: u64,
+    ttl_seconds: u64,
+    free_space_floor_bytes: u64,
+    free_space_floor_percent: u8,
+}
+
 struct DiskIndex {
     entries: Vec<DiskIndexEntry>,
-    /// Content-addressed chunk registry: `hash -> (byte_len, refcount)`.
-    /// `total_bytes` tracks `sum(entry.file_bytes) + sum(unique chunk bytes)`.
+    /// Content-addressed chunk registry for the active partition:
+    /// `hash -> (byte_len, refcount)`. `total_bytes` tracks
+    /// `sum(entry.file_bytes) + sum(unique chunk bytes)` for the active
+    /// partition.
     chunks: HashMap<[u8; 32], (u64, usize)>,
+    /// Other `(model, layout)` partitions under `base_dir` for global cap,
+    /// TTL, and low-disk-space enforcement.
+    foreign: HashMap<PathBuf, ForeignPartition>,
     /// Keys currently queued/writing on the background checkpoint thread, so
     /// rapid consecutive calls deduplicate and obey `min_delta_tokens` before
     /// the first write finishes renaming.
@@ -269,6 +643,11 @@ struct DiskIndex {
     clock: u64,
     next_id: u64,
     write_seq: u64,
+    /// Circuit-breaker set after `ENOSPC` / storage-full I/O errors.
+    write_paused_until: Option<Instant>,
+    /// Filesystem free-space probe (real `statvfs` in production, injectable
+    /// in tests).
+    volume_probe: VolumeSpaceProbe,
 }
 
 impl DiskIndex {
@@ -276,12 +655,35 @@ impl DiskIndex {
         Self {
             entries: Vec::new(),
             chunks: HashMap::new(),
+            foreign: HashMap::new(),
             in_flight: Vec::new(),
             total_bytes: 0,
             clock: 0,
             next_id: 1,
             write_seq: 0,
+            write_paused_until: None,
+            volume_probe: Arc::new(volume_space),
         }
+    }
+
+    fn is_write_paused(&self) -> bool {
+        self.write_paused_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn global_total_bytes(&self) -> u64 {
+        let foreign_bytes: u64 = self.foreign.values().map(|p| p.total_bytes).sum();
+        self.total_bytes.saturating_add(foreign_bytes)
+    }
+
+    fn active_unique_bytes(&self, entry: &DiskIndexEntry) -> u64 {
+        let unique_chunks: u64 = entry
+            .chunks
+            .iter()
+            .filter(|c| self.chunks.get(&c.hash).is_some_and(|&(_, rc)| rc == 1))
+            .map(|c| c.byte_len)
+            .sum();
+        entry.file_bytes.saturating_add(unique_chunks)
     }
 
     fn add_chunk_refs(&mut self, chunks: &[ChunkMeta]) {
@@ -337,6 +739,7 @@ impl DiskIndex {
         }) {
             self.clock = self.clock.saturating_add(1);
             existing.last_use = self.clock;
+            existing.last_used_unix = now_unix_secs();
             return true;
         }
         if self.in_flight.iter().any(|(_, k, compat)| {
@@ -366,7 +769,12 @@ impl DiskIndex {
         })
     }
 
-    fn record_written(&mut self, mut entry: DiskIndexEntry, root: &Path, max_bytes: u64) {
+    fn record_written(
+        &mut self,
+        mut entry: DiskIndexEntry,
+        root: &Path,
+        policy: EvictionPolicy,
+    ) {
         if let Some(prev_idx) = self.entries.iter().position(|e| e.path == entry.path) {
             let prev = self.entries.remove(prev_idx);
             self.total_bytes = self.total_bytes.saturating_sub(prev.file_bytes);
@@ -379,10 +787,13 @@ impl DiskIndex {
         entry.id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         entry.last_use = self.clock;
+        if entry.last_used_unix == 0 {
+            entry.last_used_unix = now_unix_secs();
+        }
         self.total_bytes = self.total_bytes.saturating_add(entry.file_bytes);
         self.add_chunk_refs(&entry.chunks);
         self.entries.push(entry);
-        self.enforce_budget(root, max_bytes);
+        self.enforce_budget(root, policy, now_unix_secs());
     }
 
     fn remove_by_id(&mut self, id: u64, root: &Path) -> Option<PathBuf> {
@@ -396,24 +807,241 @@ impl DiskIndex {
         Some(removed.path)
     }
 
-    fn enforce_budget(&mut self, root: &Path, max_bytes: u64) {
-        while self.total_bytes > max_bytes && !self.entries.is_empty() {
-            let Some((victim_idx, _)) = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, entry)| entry.last_use)
-            else {
-                break;
-            };
-            let victim = self.entries.remove(victim_idx);
-            self.total_bytes = self.total_bytes.saturating_sub(victim.file_bytes);
-            let _ = fs::remove_file(&victim.path);
-            let orphan = self.release_chunk_refs(&victim.chunks);
-            if self.in_flight.is_empty() {
-                unlink_chunks(root, &orphan);
+    fn evict_active_idx(&mut self, root: &Path, idx: usize) -> u64 {
+        let before = self.total_bytes;
+        let victim = self.entries.remove(idx);
+        self.total_bytes = self.total_bytes.saturating_sub(victim.file_bytes);
+        let _ = fs::remove_file(&victim.path);
+        let orphan = self.release_chunk_refs(&victim.chunks);
+        if self.in_flight.is_empty() {
+            unlink_chunks(root, &orphan);
+        }
+        before.saturating_sub(self.total_bytes)
+    }
+
+    /// Sweep entries across active and foreign partitions older than
+    /// `ttl_seconds`. Returns total bytes reclaimed.
+    fn sweep_expired(&mut self, root: &Path, ttl_seconds: u64, now_unix: u64) -> u64 {
+        if ttl_seconds == 0 {
+            return 0;
+        }
+        let mut reclaimed = 0u64;
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            if now_unix.saturating_sub(self.entries[idx].last_used_unix) > ttl_seconds {
+                reclaimed = reclaimed.saturating_add(self.evict_active_idx(root, idx));
+            } else {
+                idx += 1;
             }
         }
+        let foreign_dirs: Vec<PathBuf> = self.foreign.keys().cloned().collect();
+        for dir in foreign_dirs {
+            let empty = if let Some(part) = self.foreign.get_mut(&dir) {
+                let mut fidx = 0;
+                while fidx < part.entries.len() {
+                    if now_unix.saturating_sub(part.entries[fidx].last_used_unix) > ttl_seconds {
+                        reclaimed = reclaimed.saturating_add(part.remove_entry(&dir, fidx));
+                    } else {
+                        fidx += 1;
+                    }
+                }
+                part.entries.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                self.foreign.remove(&dir);
+            }
+        }
+        reclaimed
+    }
+
+    /// Pick one victim globally across active and foreign partitions:
+    /// 1. Superseded linear `Terminal` ancestor in the active partition,
+    /// 2. Otherwise the entry with the lowest [`value_score`] (tie-breaking on
+    ///    oldest `last_used_unix`, then oldest `last_use`).
+    fn evict_one_global(&mut self, root: &Path, now_unix: u64) -> Option<u64> {
+        // Priority 1: superseded linear `Terminal` ancestor in the active partition.
+        let mut superseded: Option<(usize, u64, u64)> = None;
+        for (i, entry) in self.entries.iter().enumerate() {
+            if entry.point != CachePoint::Terminal {
+                continue;
+            }
+            let pos = entry.position();
+            let has_deeper_terminal = self.entries.iter().enumerate().any(|(j, other)| {
+                i != j
+                    && other.point == CachePoint::Terminal
+                    && other.position() > pos
+                    && other.compatibility.subsumes(entry.compatibility)
+                    && entry.key.is_prefix_of(&other.key)
+            });
+            if has_deeper_terminal {
+                let key = (entry.last_used_unix, entry.last_use);
+                if superseded.is_none_or(|(_, u, c)| key < (u, c)) {
+                    superseded = Some((i, entry.last_used_unix, entry.last_use));
+                }
+            }
+        }
+        if let Some((idx, _, _)) = superseded {
+            return Some(self.evict_active_idx(root, idx));
+        }
+
+        // Priority 2: lowest value-per-unique-byte across active + foreign partitions.
+        enum Victim {
+            Active(usize),
+            Foreign(PathBuf, usize),
+        }
+        let mut best: Option<(f64, u64, u64, Victim)> = None;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let unique = self.active_unique_bytes(entry);
+            let score = value_score(
+                entry.position(),
+                entry.saved_prefill_ms,
+                entry.hits,
+                unique,
+                entry.last_used_unix,
+                now_unix,
+            );
+            let cand = (score, entry.last_used_unix, entry.last_use);
+            let is_worse = best.as_ref().is_none_or(|(bs, bu, bc, _)| {
+                cand.0
+                    .total_cmp(bs)
+                    .then(cand.1.cmp(bu))
+                    .then(cand.2.cmp(bc))
+                    .is_lt()
+            });
+            if is_worse {
+                best = Some((cand.0, cand.1, cand.2, Victim::Active(idx)));
+            }
+        }
+        for (dir, part) in &self.foreign {
+            for (idx, entry) in part.entries.iter().enumerate() {
+                let unique = part.unique_bytes(entry);
+                let score = value_score(
+                    entry.position,
+                    entry.saved_prefill_ms,
+                    entry.hits,
+                    unique,
+                    entry.last_used_unix,
+                    now_unix,
+                );
+                let cand = (score, entry.last_used_unix, 0u64);
+                let is_worse = best.as_ref().is_none_or(|(bs, bu, bc, _)| {
+                    cand.0
+                        .total_cmp(bs)
+                        .then(cand.1.cmp(bu))
+                        .then(cand.2.cmp(bc))
+                        .is_lt()
+                });
+                if is_worse {
+                    best = Some((cand.0, cand.1, cand.2, Victim::Foreign(dir.clone(), idx)));
+                }
+            }
+        }
+        match best {
+            Some((_, _, _, Victim::Active(idx))) => Some(self.evict_active_idx(root, idx)),
+            Some((_, _, _, Victim::Foreign(dir, idx))) => {
+                let reclaimed = if let Some(part) = self.foreign.get_mut(&dir) {
+                    let r = part.remove_entry(&dir, idx);
+                    if part.entries.is_empty() {
+                        self.foreign.remove(&dir);
+                    }
+                    r
+                } else {
+                    0
+                };
+                Some(reclaimed)
+            }
+            None => None,
+        }
+    }
+
+    fn enforce_budget(&mut self, root: &Path, policy: EvictionPolicy, now_unix: u64) {
+        let _ = self.sweep_expired(root, policy.ttl_seconds, now_unix);
+        while self.global_total_bytes() > policy.max_bytes {
+            if self.evict_one_global(root, now_unix).is_none() {
+                break;
+            }
+        }
+    }
+
+    /// Verify live volume free space remains above the configured reserve
+    /// floor after writing `needed_bytes`, proactively evicting lowest-value
+    /// entries globally if free space is tight. Returns `false` if free space
+    /// still cannot satisfy the reserve floor (caller must skip the write).
+    fn ensure_free_space(
+        &mut self,
+        base_dir: &Path,
+        root: &Path,
+        policy: EvictionPolicy,
+        needed_bytes: u64,
+        now_unix: u64,
+    ) -> bool {
+        if self.is_write_paused() {
+            return false;
+        }
+        if policy.free_space_floor_bytes == 0 && policy.free_space_floor_percent == 0 {
+            return true;
+        }
+        let Some((avail, total)) = (self.volume_probe)(base_dir) else {
+            return true;
+        };
+        let pct_floor = total
+            .saturating_mul(u64::from(policy.free_space_floor_percent))
+            / 100;
+        let reserve = policy.free_space_floor_bytes.max(pct_floor);
+        let required = reserve.saturating_add(needed_bytes);
+        if avail >= required {
+            return true;
+        }
+        // If the volume is already above its OS safety reserve, do not wipe
+        // healthy cached entries for a write that still wouldn't fit even if
+        // the entire cache were cleared.
+        if avail >= reserve && avail.saturating_add(self.global_total_bytes()) < required {
+            tracing::warn!(
+                avail_mib = format_args!("{:.1}", avail as f64 / (1024.0 * 1024.0)),
+                reserve_mib = format_args!("{:.1}", reserve as f64 / (1024.0 * 1024.0)),
+                needed_mib = format_args!("{:.1}", needed_bytes as f64 / (1024.0 * 1024.0)),
+                "skipping persistent prefix checkpoint write: would breach free-space reserve floor"
+            );
+            return false;
+        }
+        let shortfall = required.saturating_sub(avail);
+        let mut reclaimed = self.sweep_expired(root, policy.ttl_seconds, now_unix);
+        while reclaimed < shortfall {
+            let Some(freed) = self.evict_one_global(root, now_unix) else {
+                break;
+            };
+            reclaimed = reclaimed.saturating_add(freed);
+        }
+        let fits = avail.saturating_add(reclaimed) >= required;
+        if !fits {
+            tracing::warn!(
+                avail_mib = format_args!("{:.1}", avail as f64 / (1024.0 * 1024.0)),
+                reserve_mib = format_args!("{:.1}", reserve as f64 / (1024.0 * 1024.0)),
+                needed_mib = format_args!("{:.1}", needed_bytes as f64 / (1024.0 * 1024.0)),
+                reclaimed_mib = format_args!("{:.1}", reclaimed as f64 / (1024.0 * 1024.0)),
+                "skipping persistent prefix checkpoint write: volume free space below reserve floor"
+            );
+        }
+        fits
+    }
+
+    /// Trip the write circuit-breaker after an `ENOSPC` / storage-full I/O
+    /// error and trim half of the cached bytes to relieve pressure.
+    fn trip_enospc_breaker(&mut self, root: &Path, now_unix: u64) {
+        self.write_paused_until = Some(Instant::now() + ENOSPC_COOLDOWN);
+        let target = self.global_total_bytes() / 2;
+        while self.global_total_bytes() > target {
+            if self.evict_one_global(root, now_unix).is_none() {
+                break;
+            }
+        }
+        tracing::warn!(
+            cooldown_secs = ENOSPC_COOLDOWN.as_secs(),
+            remaining_mib = format_args!("{:.1}", self.global_total_bytes() as f64 / (1024.0 * 1024.0)),
+            "persistent prefix cache hit storage-full error; trimmed cache and paused writes"
+        );
     }
 }
 
@@ -430,6 +1058,7 @@ fn unlink_chunks(root: &Path, hashes: &[[u8; 32]]) {
 
 struct WriteJob {
     seq: u64,
+    base_dir: PathBuf,
     root: PathBuf,
     model_identity: [u8; 32],
     layout_fingerprint: [u8; 32],
@@ -438,7 +1067,9 @@ struct WriteJob {
     method: ExportedMethodCheckpoint,
     compatibility: CheckpointCompatibility,
     exported_state: ExportedResumeState,
-    max_bytes: u64,
+    saved_prefill_ms: u64,
+    hits: u64,
+    policy: EvictionPolicy,
     started: Instant,
 }
 
@@ -902,6 +1533,28 @@ fn read_v2_resume_state<R: Read>(
     })
 }
 
+enum WriteFailure {
+    StorageFull(String),
+    Other(String),
+}
+
+impl WriteFailure {
+    fn from_io(context: &str, err: io::Error) -> Self {
+        let msg = format!("{context}: {err}");
+        if is_storage_full_error(&err) {
+            Self::StorageFull(msg)
+        } else {
+            Self::Other(msg)
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::StorageFull(m) | Self::Other(m) => m,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_v2_checkpoint_file(
     root: &Path,
@@ -913,7 +1566,8 @@ fn write_v2_checkpoint_file(
     key: &PrefixKey,
     method: &ExportedMethodCheckpoint,
     exported_state: &ExportedResumeState,
-) -> Result<Option<ChunkWriteStats>, String> {
+    saved_prefill_ms: u64,
+) -> Result<Option<ChunkWriteStats>, WriteFailure> {
     let logical_payload_bytes = exported_state.payload_bytes();
     let mut unique_chunks = Vec::new();
     let mut seen_chunks = HashSet::new();
@@ -932,7 +1586,7 @@ fn write_v2_checkpoint_file(
         &mut reused_chunk_bytes,
         &mut chunk_counter,
     )
-    .map_err(|e| format!("persisting target KV chunks: {e}"))?;
+    .map_err(|e| WriteFailure::from_io("persisting target KV chunks", e))?;
     let head_split = match &exported_state.head {
         Some(head) => Some(
             split_and_persist_checkpoint(
@@ -946,7 +1600,7 @@ fn write_v2_checkpoint_file(
                 &mut reused_chunk_bytes,
                 &mut chunk_counter,
             )
-            .map_err(|e| format!("persisting head KV chunks: {e}"))?,
+            .map_err(|e| WriteFailure::from_io("persisting head KV chunks", e))?,
         ),
         None => None,
     };
@@ -958,9 +1612,11 @@ fn write_v2_checkpoint_file(
         key: key.clone(),
         method: method.clone(),
         logical_payload_bytes,
+        saved_prefill_ms,
         chunks: unique_chunks.clone(),
     };
-    let header_bytes = postcard::to_allocvec(&header).map_err(|e| format!("header encode: {e}"))?;
+    let header_bytes = postcard::to_allocvec(&header)
+        .map_err(|e| WriteFailure::Other(format!("header encode: {e}")))?;
     let header_len = header_bytes.len() as u64;
     if header_len > MAX_HEADER_BYTES {
         return Ok(None);
@@ -1010,7 +1666,7 @@ fn write_v2_checkpoint_file(
         file.flush()?;
         Ok((payload_len, payload_crc32))
     })()
-    .map_err(|e| format!("writing {}: {e}", tmp_path.display()))?;
+    .map_err(|e| WriteFailure::from_io(&format!("writing {}", tmp_path.display()), e))?;
 
     let manifest_bytes = PREAMBLE_BYTES + header_len + payload_len;
     Ok(Some(ChunkWriteStats {
@@ -1027,6 +1683,21 @@ fn write_v2_checkpoint_file(
 
 fn finish_write_job(job: WriteJob, index: &Mutex<DiskIndex>) {
     let position = job.key.position();
+    let needed_bytes = job.exported_state.payload_bytes().saturating_add(4096);
+    {
+        let mut guard = index.lock().expect("disk prefix index lock poisoned");
+        let ok = guard.ensure_free_space(
+            &job.base_dir,
+            &job.root,
+            job.policy,
+            needed_bytes,
+            now_unix_secs(),
+        );
+        if !ok {
+            guard.in_flight.retain(|(seq, _, _)| *seq != job.seq);
+            return;
+        }
+    }
     let stem_header = DiskEntryHeaderV1 {
         model_identity: job.model_identity,
         layout_fingerprint: job.layout_fingerprint,
@@ -1061,18 +1732,19 @@ fn finish_write_job(job: WriteJob, index: &Mutex<DiskIndex>) {
         &job.key,
         &job.method,
         &job.exported_state,
+        job.saved_prefill_ms,
     )
     .and_then(|opt| match opt {
         None => Ok(None),
         Some(stats) => {
             let entry_chunk_bytes: u64 = stats.unique_chunks.iter().map(|c| c.byte_len).sum();
-            if stats.manifest_bytes.saturating_add(entry_chunk_bytes) > job.max_bytes {
+            if stats.manifest_bytes.saturating_add(entry_chunk_bytes) > job.policy.max_bytes {
                 let _ = fs::remove_file(&tmp_path);
                 return Ok(None);
             }
             fs::rename(&tmp_path, &final_path).map_err(|error| {
                 let _ = fs::remove_file(&tmp_path);
-                format!("renaming to {}: {error}", final_path.display())
+                WriteFailure::from_io(&format!("renaming to {}", final_path.display()), error)
             })?;
             Ok(Some(stats))
         }
@@ -1086,6 +1758,7 @@ fn finish_write_job(job: WriteJob, index: &Mutex<DiskIndex>) {
                 (stats.manifest_bytes + stats.new_chunk_bytes_written) as f64 / (1024.0 * 1024.0);
             let reused_mib = stats.reused_chunk_bytes as f64 / (1024.0 * 1024.0);
             let total_chunks = stats.unique_chunks.len();
+            let now_unix = now_unix_secs();
             guard.record_written(
                 DiskIndexEntry {
                     id: 0,
@@ -1101,13 +1774,16 @@ fn finish_write_job(job: WriteJob, index: &Mutex<DiskIndex>) {
                     key: job.key,
                     method: job.method,
                     compatibility: job.compatibility,
+                    saved_prefill_ms: job.saved_prefill_ms,
+                    hits: job.hits,
+                    last_used_unix: now_unix,
                     last_use: 0,
                 },
                 &job.root,
-                job.max_bytes,
+                job.policy,
             );
             let entries = guard.entries.len();
-            let store_mib = guard.total_bytes as f64 / (1024.0 * 1024.0);
+            let store_mib = guard.global_total_bytes() as f64 / (1024.0 * 1024.0);
             drop(guard);
             let save_ms = job.started.elapsed().as_secs_f64() * 1000.0;
             tracing::info!(
@@ -1122,7 +1798,17 @@ fn finish_write_job(job: WriteJob, index: &Mutex<DiskIndex>) {
             );
         }
         Ok(None) => {}
-        Err(reason) => {
+        Err(WriteFailure::StorageFull(reason)) => {
+            let _ = fs::remove_file(&tmp_path);
+            guard.trip_enospc_breaker(&job.root, now_unix_secs());
+            drop(guard);
+            tracing::warn!(
+                position,
+                reason,
+                "persistent prefix checkpoint hit storage-full error"
+            );
+        }
+        Err(WriteFailure::Other(reason)) => {
             let _ = fs::remove_file(&tmp_path);
             drop(guard);
             tracing::warn!(
@@ -1145,14 +1831,23 @@ pub struct DiskPrefixStore {
 
 impl DiskPrefixStore {
     /// Open (or create) the partition directory and index all compatible
-    /// `.magckpt` headers found on disk.
+    /// `.magckpt` headers found on disk (plus header summaries of sibling
+    /// partitions under `config.base_dir` for global budget & TTL enforcement).
     pub fn open(config: DiskPrefixConfig) -> Result<Self, String> {
+        fs::create_dir_all(&config.base_dir).map_err(|error| {
+            format!(
+                "creating persistent prefix cache base directory {}: {error}",
+                config.base_dir.display()
+            )
+        })?;
         fs::create_dir_all(&config.root).map_err(|error| {
             format!(
                 "creating persistent prefix cache directory {}: {error}",
                 config.root.display()
             )
         })?;
+        exclude_from_backups(&config.base_dir);
+        exclude_from_backups(&config.root);
         let mut store = Self {
             config,
             min_delta_tokens: 0,
@@ -1162,17 +1857,35 @@ impl DiskPrefixStore {
         };
         store.scan_existing()?;
         let root = store.config.root.clone();
-        let max_bytes = store.config.max_bytes;
+        let policy = store.eviction_policy();
         store
             .index
             .lock()
             .expect("disk prefix index lock poisoned")
-            .enforce_budget(&root, max_bytes);
+            .enforce_budget(&root, policy, now_unix_secs());
         Ok(store)
     }
 
-    /// Enable the production Gandalf write-discipline defaults (overridable
-    /// via `MAGNITUDE_PREFIX_CACHE_MIN_DELTA` and
+    fn eviction_policy(&self) -> EvictionPolicy {
+        EvictionPolicy {
+            max_bytes: self.config.max_bytes,
+            ttl_seconds: self.config.ttl_seconds,
+            free_space_floor_bytes: self.config.free_space_floor_bytes,
+            free_space_floor_percent: self.config.free_space_floor_percent,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_volume_probe(self, probe: VolumeSpaceProbe) -> Self {
+        self.index
+            .lock()
+            .expect("disk prefix index lock poisoned")
+            .volume_probe = probe;
+        self
+    }
+
+    /// Enable the production write-discipline defaults (overridable via
+    /// `MAGNITUDE_PREFIX_CACHE_MIN_DELTA` and
     /// `MAGNITUDE_PREFIX_CACHE_BOUNDARY_DELTA`).
     pub fn with_env_write_policy(self) -> Self {
         let parse_env = |name: &str, default: usize| -> usize {
@@ -1217,6 +1930,58 @@ impl DiskPrefixStore {
         &self.config
     }
 
+    /// Configured session idle debounce window before flushing coalesced dirty
+    /// RAM prefix entries, or `None` when disabled.
+    pub fn idle_flush_duration(&self) -> Option<Duration> {
+        (self.config.idle_flush_seconds > 0)
+            .then(|| Duration::from_secs(self.config.idle_flush_seconds))
+    }
+
+    pub fn is_write_paused(&self) -> bool {
+        self.index
+            .lock()
+            .expect("disk prefix index lock poisoned")
+            .is_write_paused()
+    }
+
+    /// Compute-cost admission gate: returns `true` when persisting a prefix of
+    /// `position` tokens is worth the SSD write cost.
+    ///
+    /// When modeled cold prefill time (`estimated_prefill_secs`) is known and
+    /// `min_prefill_seconds > 0`, enforces both the absolute time floor and the
+    /// `saved_prefill_seconds / write_gib` payoff ratio. When pricing is not
+    /// yet available, falls back to `position >= config.min_tokens`.
+    pub fn admits_candidate(
+        &self,
+        position: usize,
+        estimated_prefill_secs: Option<f64>,
+        estimated_write_bytes: Option<u64>,
+    ) -> bool {
+        if self.config.max_bytes == 0 || position < MIN_PREFIX_HIT {
+            return false;
+        }
+        if self.is_write_paused() {
+            return false;
+        }
+        match estimated_prefill_secs {
+            Some(secs) if self.config.min_prefill_seconds > 0.0 => {
+                if !secs.is_finite() || secs < self.config.min_prefill_seconds {
+                    return false;
+                }
+                if self.config.min_seconds_per_gib > 0.0 {
+                    if let Some(bytes) = estimated_write_bytes.filter(|&b| b > 0) {
+                        let gib = bytes as f64 / (1u64 << 30) as f64;
+                        if secs / gib < self.config.min_seconds_per_gib {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            _ => position >= self.config.min_tokens,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.index
             .lock()
@@ -1229,6 +1994,7 @@ impl DiskPrefixStore {
         self.len() == 0
     }
 
+    /// Bytes stored on disk by the active `(model, layout)` partition.
     pub fn total_bytes(&self) -> u64 {
         self.index
             .lock()
@@ -1236,10 +2002,38 @@ impl DiskPrefixStore {
             .total_bytes
     }
 
+    /// Bytes stored on disk across ALL partitions under `config.base_dir`.
+    pub fn global_total_bytes(&self) -> u64 {
+        self.index
+            .lock()
+            .expect("disk prefix index lock poisoned")
+            .global_total_bytes()
+    }
+
     /// Block until all queued asynchronous writes finish (used by tests and
     /// clean teardown).
     pub fn flush_async(&mut self) {
         self.writer.take();
+    }
+
+    /// Remove every cached checkpoint and chunk across all partitions under
+    /// `config.base_dir`. Returns total bytes freed.
+    pub fn clear_all(&mut self) -> Result<u64, String> {
+        self.flush_async();
+        let mut index = self.index.lock().expect("disk prefix index lock poisoned");
+        let before = index.global_total_bytes();
+        while !index.entries.is_empty() {
+            index.evict_active_idx(&self.config.root, 0);
+        }
+        let foreign_dirs: Vec<PathBuf> = index.foreign.keys().cloned().collect();
+        for dir in foreign_dirs {
+            if let Some(mut part) = index.foreign.remove(&dir) {
+                while !part.entries.is_empty() {
+                    part.remove_entry(&dir, 0);
+                }
+            }
+        }
+        Ok(before.saturating_sub(index.global_total_bytes()))
     }
 
     fn scan_existing(&mut self) -> Result<(), String> {
@@ -1276,7 +2070,7 @@ impl DiskPrefixStore {
                 }
             }
         }
-        loaded.sort_by_key(|entry| entry.last_use);
+        loaded.sort_by_key(|entry| entry.last_used_unix);
         let mut index = self.index.lock().expect("disk prefix index lock poisoned");
         for mut entry in loaded {
             index.clock = index.clock.saturating_add(1);
@@ -1314,11 +2108,29 @@ impl DiskPrefixStore {
                 }
             }
         }
-        if !index.entries.is_empty() {
+        // Scan sibling `(model, layout)` partitions under `base_dir` for global
+        // disk budget, TTL, and low-space enforcement across all models.
+        if self.config.base_dir != self.config.root {
+            if let Ok(siblings) = fs::read_dir(&self.config.base_dir) {
+                for item in siblings {
+                    let Ok(entry) = item else { continue };
+                    let dir = entry.path();
+                    if dir == self.config.root || !dir.is_dir() {
+                        continue;
+                    }
+                    let part = scan_foreign_partition(&dir);
+                    if !part.entries.is_empty() {
+                        index.foreign.insert(dir, part);
+                    }
+                }
+            }
+        }
+        if !index.entries.is_empty() || !index.foreign.is_empty() {
             tracing::info!(
                 entries = index.entries.len(),
                 chunks = index.chunks.len(),
-                total_mib = format_args!("{:.1}", index.total_bytes as f64 / (1024.0 * 1024.0)),
+                foreign_partitions = index.foreign.len(),
+                total_mib = format_args!("{:.1}", index.global_total_bytes() as f64 / (1024.0 * 1024.0)),
                 scan_ms = format_args!("{:.2}", started.elapsed().as_secs_f64() * 1000.0),
                 root = %self.config.root.display(),
                 "indexed persistent SSD prefix checkpoints"
@@ -1367,50 +2179,60 @@ impl DiskPrefixStore {
         if crc32(&header_bytes) != header_crc32 {
             return Err("header CRC-32 mismatch".into());
         }
-        let (model_identity, layout_fingerprint, point, key, method, logical_payload_bytes, chunks) =
-            match version {
-                FormatVersion::V1 => {
-                    let h: DiskEntryHeaderV1 = postcard::from_bytes(&header_bytes)
-                        .map_err(|e| format!("header v1 decode: {e}"))?;
-                    (
-                        h.model_identity,
-                        h.layout_fingerprint,
-                        h.point,
-                        h.key,
-                        h.method,
-                        file_bytes,
-                        Vec::new(),
-                    )
-                }
-                FormatVersion::V2 => {
-                    let h: DiskEntryHeaderV2 = postcard::from_bytes(&header_bytes)
-                        .map_err(|e| format!("header v2 decode: {e}"))?;
-                    // Ensure all referenced content-addressed chunks are present on disk.
-                    for chunk in &h.chunks {
-                        let cpath = chunk_path(&self.config.root, &chunk.hash);
-                        let meta = fs::metadata(&cpath).map_err(|e| {
-                            format!("missing chunk {}: {e}", hex_prefix(&chunk.hash, 8))
-                        })?;
-                        if meta.len() != chunk.byte_len {
-                            return Err(format!(
-                                "chunk {} size {} differs from header {}",
-                                hex_prefix(&chunk.hash, 8),
-                                meta.len(),
-                                chunk.byte_len
-                            ));
-                        }
+        let (
+            model_identity,
+            layout_fingerprint,
+            point,
+            key,
+            method,
+            logical_payload_bytes,
+            saved_prefill_ms,
+            chunks,
+        ) = match version {
+            FormatVersion::V1 => {
+                let h: DiskEntryHeaderV1 = postcard::from_bytes(&header_bytes)
+                    .map_err(|e| format!("header v1 decode: {e}"))?;
+                (
+                    h.model_identity,
+                    h.layout_fingerprint,
+                    h.point,
+                    h.key,
+                    h.method,
+                    file_bytes,
+                    0,
+                    Vec::new(),
+                )
+            }
+            FormatVersion::V2 => {
+                let h: DiskEntryHeaderV2 = postcard::from_bytes(&header_bytes)
+                    .map_err(|e| format!("header v2 decode: {e}"))?;
+                // Ensure all referenced content-addressed chunks are present on disk.
+                for chunk in &h.chunks {
+                    let cpath = chunk_path(&self.config.root, &chunk.hash);
+                    let meta = fs::metadata(&cpath).map_err(|e| {
+                        format!("missing chunk {}: {e}", hex_prefix(&chunk.hash, 8))
+                    })?;
+                    if meta.len() != chunk.byte_len {
+                        return Err(format!(
+                            "chunk {} size {} differs from header {}",
+                            hex_prefix(&chunk.hash, 8),
+                            meta.len(),
+                            chunk.byte_len
+                        ));
                     }
-                    (
-                        h.model_identity,
-                        h.layout_fingerprint,
-                        h.point,
-                        h.key,
-                        h.method,
-                        h.logical_payload_bytes.max(file_bytes),
-                        h.chunks,
-                    )
                 }
-            };
+                (
+                    h.model_identity,
+                    h.layout_fingerprint,
+                    h.point,
+                    h.key,
+                    h.method,
+                    h.logical_payload_bytes.max(file_bytes),
+                    h.saved_prefill_ms,
+                    h.chunks,
+                )
+            }
+        };
         if model_identity != self.config.model_identity
             || layout_fingerprint != self.config.layout_fingerprint
         {
@@ -1440,6 +2262,9 @@ impl DiskPrefixStore {
             key,
             method,
             compatibility,
+            saved_prefill_ms,
+            hits: 0,
+            last_used_unix: mtime_secs,
             last_use: mtime_secs,
         }))
     }
@@ -1561,12 +2386,16 @@ impl DiskPrefixStore {
 
         match result {
             Ok(state) => {
+                touch_mtime(&path);
+                let now_unix = now_unix_secs();
                 {
                     let mut index = self.index.lock().expect("disk prefix index lock poisoned");
                     index.clock = index.clock.saturating_add(1);
                     let clock = index.clock;
                     if let Some(entry) = index.entries.iter_mut().find(|e| e.id == hit.id) {
                         entry.last_use = clock;
+                        entry.last_used_unix = now_unix;
+                        entry.hits = entry.hits.saturating_add(1);
                     }
                 }
                 let load_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1628,8 +2457,9 @@ impl DiskPrefixStore {
     }
 
     /// Persist `(key, point, state, method)` asynchronously on a single
-    /// background thread using `F_NOCACHE` (macOS) and lineage min-delta
-    /// gating so the scheduler owner thread never stalls on SSD writes.
+    /// background thread using `F_NOCACHE` (macOS), compute-cost admission,
+    /// free-space floor enforcement, and lineage min-delta gating so the
+    /// scheduler owner thread never stalls on SSD writes.
     pub fn save_async(
         &mut self,
         key: PrefixKey,
@@ -1637,8 +2467,23 @@ impl DiskPrefixStore {
         state: &ResumeState,
         method: &MethodCheckpoint,
     ) -> Result<bool, String> {
+        self.save_async_with_meta(key, point, state, method, None, 0)
+    }
+
+    /// Like [`Self::save_async`], carrying optional modeled cold prefill time
+    /// and observed RAM hits for compute-cost admission and value-aware
+    /// eviction.
+    pub fn save_async_with_meta(
+        &mut self,
+        key: PrefixKey,
+        point: CachePoint,
+        state: &ResumeState,
+        method: &MethodCheckpoint,
+        estimated_prefill_secs: Option<f64>,
+        hits: u64,
+    ) -> Result<bool, String> {
         let position = key.position();
-        if self.config.max_bytes == 0 || position < self.config.min_tokens {
+        if !self.admits_candidate(position, estimated_prefill_secs, None) {
             return Ok(false);
         }
         let compatibility = method.compatibility();
@@ -1653,10 +2498,24 @@ impl DiskPrefixStore {
         let Some(exported_state) = state.export_for_disk()? else {
             return Ok(false);
         };
+        let payload_bytes = exported_state.payload_bytes();
+        if !self.admits_candidate(position, estimated_prefill_secs, Some(payload_bytes)) {
+            return Ok(false);
+        }
         let exported_method = method.export_for_disk(state.boundary())?;
+        let policy = self.eviction_policy();
         let seq = {
             let mut index = self.index.lock().expect("disk prefix index lock poisoned");
             if index.covered_within_delta(&key, compatibility, min_delta) {
+                return Ok(false);
+            }
+            if !index.ensure_free_space(
+                &self.config.base_dir,
+                &self.config.root,
+                policy,
+                payload_bytes.saturating_add(4096),
+                now_unix_secs(),
+            ) {
                 return Ok(false);
             }
             index.write_seq = index.write_seq.saturating_add(1);
@@ -1664,8 +2523,12 @@ impl DiskPrefixStore {
             index.in_flight.push((seq, key.clone(), compatibility));
             seq
         };
+        let saved_prefill_ms = estimated_prefill_secs
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map_or(0, |s| (s * 1000.0).round() as u64);
         let job = WriteJob {
             seq,
+            base_dir: self.config.base_dir.clone(),
             root: self.config.root.clone(),
             model_identity: self.config.model_identity,
             layout_fingerprint: self.config.layout_fingerprint,
@@ -1674,7 +2537,9 @@ impl DiskPrefixStore {
             method: exported_method,
             compatibility,
             exported_state,
-            max_bytes: self.config.max_bytes,
+            saved_prefill_ms,
+            hits,
+            policy,
             started,
         };
         let tx = match self.ensure_writer() {
@@ -1732,7 +2597,7 @@ impl DiskPrefixStore {
         method: &MethodCheckpoint,
     ) -> Result<bool, String> {
         let position = key.position();
-        if self.config.max_bytes == 0 || position < self.config.min_tokens {
+        if !self.admits_candidate(position, None, None) {
             return Ok(false);
         }
         let compatibility = method.compatibility();
@@ -1760,18 +2625,47 @@ impl DiskPrefixStore {
         exported_method: ExportedMethodCheckpoint,
         started: Instant,
     ) -> Result<bool, String> {
+        self.save_exported_with_meta(key, point, exported_state, exported_method, None, 0, started)
+    }
+
+    /// Like [`Self::save_exported`], carrying optional modeled prefill cost
+    /// and hit count for compute-cost gating and value-aware eviction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_exported_with_meta(
+        &mut self,
+        key: PrefixKey,
+        point: CachePoint,
+        exported_state: &ExportedResumeState,
+        exported_method: ExportedMethodCheckpoint,
+        estimated_prefill_secs: Option<f64>,
+        hits: u64,
+        started: Instant,
+    ) -> Result<bool, String> {
         let position = key.position();
-        if self.config.max_bytes == 0 || position < self.config.min_tokens {
+        let payload_bytes = exported_state.payload_bytes();
+        if !self.admits_candidate(position, estimated_prefill_secs, Some(payload_bytes)) {
             return Ok(false);
         }
         let compatibility = exported_method_compatibility(&exported_method);
         let min_delta = self.required_delta(point);
-        {
+        let policy = self.eviction_policy();
+        let write_seq = {
             let mut index = self.index.lock().expect("disk prefix index lock poisoned");
             if index.covered_within_delta(&key, compatibility, min_delta) {
                 return Ok(false);
             }
-        }
+            if !index.ensure_free_space(
+                &self.config.base_dir,
+                &self.config.root,
+                policy,
+                payload_bytes.saturating_add(4096),
+                now_unix_secs(),
+            ) {
+                return Ok(false);
+            }
+            index.write_seq = index.write_seq.saturating_add(1);
+            index.write_seq
+        };
 
         let stem_header = DiskEntryHeaderV1 {
             model_identity: self.config.model_identity,
@@ -1788,18 +2682,16 @@ impl DiskPrefixStore {
             &stem_bytes,
         );
         let final_path = self.config.root.join(format!("{file_stem}.{FILE_EXTENSION}"));
-        let write_seq = {
-            let mut index = self.index.lock().expect("disk prefix index lock poisoned");
-            index.write_seq = index.write_seq.saturating_add(1);
-            index.write_seq
-        };
         let tmp_path = self.config.root.join(format!(
             "{file_stem}.tmp.{}.{}",
             std::process::id(),
             write_seq
         ));
+        let saved_prefill_ms = estimated_prefill_secs
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map_or(0, |s| (s * 1000.0).round() as u64);
 
-        let Some(stats) = write_v2_checkpoint_file(
+        let stats = match write_v2_checkpoint_file(
             &self.config.root,
             write_seq,
             &tmp_path,
@@ -1809,10 +2701,25 @@ impl DiskPrefixStore {
             &key,
             &exported_method,
             exported_state,
-        )?
-        else {
-            let _ = fs::remove_file(&tmp_path);
-            return Ok(false);
+            saved_prefill_ms,
+        ) {
+            Ok(Some(stats)) => stats,
+            Ok(None) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Ok(false);
+            }
+            Err(WriteFailure::StorageFull(msg)) => {
+                let _ = fs::remove_file(&tmp_path);
+                self.index
+                    .lock()
+                    .expect("disk prefix index lock poisoned")
+                    .trip_enospc_breaker(&self.config.root, now_unix_secs());
+                return Err(msg);
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err.into_message());
+            }
         };
         let entry_chunk_bytes: u64 = stats.unique_chunks.iter().map(|c| c.byte_len).sum();
         if stats.manifest_bytes.saturating_add(entry_chunk_bytes) > self.config.max_bytes {
@@ -1821,6 +2728,12 @@ impl DiskPrefixStore {
         }
         if let Err(error) = fs::rename(&tmp_path, &final_path) {
             let _ = fs::remove_file(&tmp_path);
+            if is_storage_full_error(&error) {
+                self.index
+                    .lock()
+                    .expect("disk prefix index lock poisoned")
+                    .trip_enospc_breaker(&self.config.root, now_unix_secs());
+            }
             return Err(format!("renaming to {}: {error}", final_path.display()));
         }
 
@@ -1828,6 +2741,7 @@ impl DiskPrefixStore {
             (stats.manifest_bytes + stats.new_chunk_bytes_written) as f64 / (1024.0 * 1024.0);
         let reused_mib = stats.reused_chunk_bytes as f64 / (1024.0 * 1024.0);
         let total_chunks = stats.unique_chunks.len();
+        let now_unix = now_unix_secs();
         let (entries, store_mib) = {
             let mut index = self.index.lock().expect("disk prefix index lock poisoned");
             index.record_written(
@@ -1845,12 +2759,18 @@ impl DiskPrefixStore {
                     key,
                     method: exported_method,
                     compatibility,
+                    saved_prefill_ms,
+                    hits,
+                    last_used_unix: now_unix,
                     last_use: 0,
                 },
                 &self.config.root,
-                self.config.max_bytes,
+                policy,
             );
-            (index.entries.len(), index.total_bytes as f64 / (1024.0 * 1024.0))
+            (
+                index.entries.len(),
+                index.global_total_bytes() as f64 / (1024.0 * 1024.0),
+            )
         };
 
         let save_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1897,6 +2817,93 @@ impl DiskPrefixStore {
                     target_pos.saturating_sub(entry.key.position()) as u64,
                 )
             })
+    }
+}
+
+/// Header-only scan of a sibling `(model, layout)` partition under `base_dir`
+/// so global budget, TTL, and low-disk-space eviction account for every cached
+/// model without reading payloads.
+fn scan_foreign_partition(dir: &Path) -> ForeignPartition {
+    let mut part = ForeignPartition::default();
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return part;
+    };
+    for item in read_dir {
+        let Ok(entry) = item else { continue };
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.contains(".tmp.") {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some(FILE_EXTENSION) {
+            continue;
+        }
+        if let Some(foreign) = read_foreign_header(&path) {
+            part.add_entry(foreign);
+        }
+    }
+    part
+}
+
+fn read_foreign_header(path: &Path) -> Option<ForeignEntry> {
+    let metadata = fs::metadata(path).ok()?;
+    let file_bytes = metadata.len();
+    if file_bytes < PREAMBLE_BYTES {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let mut preamble = [0u8; PREAMBLE_BYTES as usize];
+    file.read_exact(&mut preamble).ok()?;
+    let version = if &preamble[0..8] == FILE_MAGIC_V2 {
+        FormatVersion::V2
+    } else if &preamble[0..8] == FILE_MAGIC_V1 {
+        FormatVersion::V1
+    } else {
+        return None;
+    };
+    let header_len = u64::from_le_bytes(preamble[8..16].try_into().ok()?);
+    let header_crc32 = u32::from_le_bytes(preamble[24..28].try_into().ok()?);
+    if header_len > MAX_HEADER_BYTES {
+        return None;
+    }
+    let mut header_bytes = vec![0u8; usize::try_from(header_len).ok()?];
+    file.read_exact(&mut header_bytes).ok()?;
+    if crc32(&header_bytes) != header_crc32 {
+        return None;
+    }
+    let mtime_secs = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    match version {
+        FormatVersion::V1 => {
+            let h: DiskEntryHeaderV1 = postcard::from_bytes(&header_bytes).ok()?;
+            Some(ForeignEntry {
+                path: path.to_path_buf(),
+                file_bytes,
+                chunks: Vec::new(),
+                position: h.key.position(),
+                saved_prefill_ms: 0,
+                hits: 0,
+                last_used_unix: mtime_secs,
+            })
+        }
+        FormatVersion::V2 => {
+            let h: DiskEntryHeaderV2 = postcard::from_bytes(&header_bytes).ok()?;
+            Some(ForeignEntry {
+                path: path.to_path_buf(),
+                file_bytes,
+                chunks: h.chunks,
+                position: h.key.position(),
+                saved_prefill_ms: h.saved_prefill_ms,
+                hits: 0,
+                last_used_unix: mtime_secs,
+            })
+        }
     }
 }
 
@@ -2183,13 +3190,13 @@ mod tests {
         let root = temp_dir("roundtrip");
         let model_id = [0x11u8; 32];
         let layout_fp = [0x22u8; 32];
-        let cfg = DiskPrefixConfig {
-            root: root.clone(),
-            model_identity: model_id,
-            layout_fingerprint: layout_fp,
-            max_bytes: 64 << 20,
-            min_tokens: MIN_PREFIX_HIT,
-        };
+        let cfg = DiskPrefixConfig::for_partition(
+            root.clone(),
+            model_id,
+            layout_fp,
+            64 << 20,
+            MIN_PREFIX_HIT,
+        );
 
         let prompt: Vec<TokenId> = (0..128).map(|i| TokenId(i + 1)).collect();
         let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
@@ -2274,13 +3281,13 @@ mod tests {
     #[test]
     fn lru_eviction_respects_disk_budget() {
         let root = temp_dir("lru");
-        let cfg = DiskPrefixConfig {
-            root: root.clone(),
-            model_identity: [0xAA; 32],
-            layout_fingerprint: [0xBB; 32],
-            max_bytes: 12_000,
-            min_tokens: MIN_PREFIX_HIT,
-        };
+        let cfg = DiskPrefixConfig::for_partition(
+            root.clone(),
+            [0xAA; 32],
+            [0xBB; 32],
+            12_000,
+            MIN_PREFIX_HIT,
+        );
         let mut store = DiskPrefixStore::open(cfg).unwrap();
         for seed in 0..3u8 {
             let prompt: Vec<TokenId> = (0..65)
@@ -2309,19 +3316,36 @@ mod tests {
     fn from_cache_dir_places_checkpoints_beside_kernels_store() {
         let model = [0x11; 32];
         let layout = [0x22; 32];
-        let cfg_kernels = DiskPrefixConfig::from_cache_dir(
+        // Opt-in by default: `from_cache_dir` returns None unless
+        // `MAGNITUDE_PREFIX_CACHE_ENABLE` is explicitly truthy.
+        if !env_truthy("MAGNITUDE_PREFIX_CACHE_ENABLE") {
+            assert!(
+                DiskPrefixConfig::from_cache_dir(
+                    Path::new("/tmp/magnitude-cache/kernels"),
+                    model,
+                    layout,
+                )
+                .is_none(),
+                "persistent SSD prefix cache must be opt-in by default"
+            );
+        }
+        let cfg_kernels = DiskPrefixConfig::from_cache_dir_enabled(
             Path::new("/tmp/magnitude-cache/kernels"),
             model,
             layout,
         )
         .unwrap();
         assert_eq!(
-            cfg_kernels.root.parent().unwrap(),
+            cfg_kernels.base_dir,
             Path::new("/tmp/magnitude-cache/prefix_checkpoints"),
             "checkpoints must live beside `kernels/` so seismic_io::Store sweeps never delete them"
         );
+        assert_eq!(
+            cfg_kernels.root.parent().unwrap(),
+            Path::new("/tmp/magnitude-cache/prefix_checkpoints"),
+        );
 
-        let cfg_custom = DiskPrefixConfig::from_cache_dir(
+        let cfg_custom = DiskPrefixConfig::from_cache_dir_enabled(
             Path::new("/tmp/custom-root"),
             model,
             layout,
@@ -2338,13 +3362,13 @@ mod tests {
         let root = temp_dir("delta-policy");
         let model_id = [0x44u8; 32];
         let layout_fp = [0x55u8; 32];
-        let cfg = DiskPrefixConfig {
-            root: root.clone(),
-            model_identity: model_id,
-            layout_fingerprint: layout_fp,
-            max_bytes: 64 << 20,
-            min_tokens: MIN_PREFIX_HIT,
-        };
+        let cfg = DiskPrefixConfig::for_partition(
+            root.clone(),
+            model_id,
+            layout_fp,
+            64 << 20,
+            MIN_PREFIX_HIT,
+        );
         let mut store = DiskPrefixStore::open(cfg)
             .unwrap()
             .with_write_policy(64, 256);
@@ -2455,13 +3479,13 @@ mod tests {
         let root = temp_dir("v2-chunks");
         let model_id = [0x66u8; 32];
         let layout_fp = [0x77u8; 32];
-        let cfg = DiskPrefixConfig {
-            root: root.clone(),
-            model_identity: model_id,
-            layout_fingerprint: layout_fp,
-            max_bytes: 64 << 20,
-            min_tokens: MIN_PREFIX_HIT,
-        };
+        let cfg = DiskPrefixConfig::for_partition(
+            root.clone(),
+            model_id,
+            layout_fp,
+            64 << 20,
+            MIN_PREFIX_HIT,
+        );
 
         let tokens: Vec<TokenId> = (0..1700).map(|i| TokenId(i + 1)).collect();
         let layout = InputLayout::new(tokens.len(), Vec::new()).unwrap();
@@ -2538,13 +3562,19 @@ mod tests {
         let loaded2 = reopened.load(hit2).unwrap();
         assert_eq!(loaded2.state, s2, "Turn 2 reload must be bit-exact");
 
-        // Evict Turn 1 (LRU budget forcing 1 eviction): shared chunks MUST stay alive for Turn 2!
+        // Evict Turn 1 (budget forcing 1 eviction): shared chunks MUST stay alive for Turn 2!
         let budget_for_one = bytes_after_t2 - 1;
         {
             let mut idx = reopened.index.lock().unwrap();
-            idx.enforce_budget(&root, budget_for_one);
+            let policy = EvictionPolicy {
+                max_bytes: budget_for_one,
+                ttl_seconds: 0,
+                free_space_floor_bytes: 0,
+                free_space_floor_percent: 0,
+            };
+            idx.enforce_budget(&root, policy, now_unix_secs());
             assert_eq!(idx.entries.len(), 1);
-            assert_eq!(idx.entries[0].position(), 1600, "newer Turn 2 survives LRU eviction");
+            assert_eq!(idx.entries[0].position(), 1600, "newer Turn 2 survives eviction");
         }
         assert_eq!(chunk_count(), 3, "all 3 chunks still referenced by Turn 2");
         let hit2_after = reopened.find_deeper(path, 1601, 0).expect("Turn 2 still indexed");
@@ -2574,13 +3604,13 @@ mod tests {
         let root = temp_dir("v1-compat");
         let model_id = [0x88u8; 32];
         let layout_fp = [0x99u8; 32];
-        let cfg = DiskPrefixConfig {
-            root: root.clone(),
-            model_identity: model_id,
-            layout_fingerprint: layout_fp,
-            max_bytes: 64 << 20,
-            min_tokens: MIN_PREFIX_HIT,
-        };
+        let cfg = DiskPrefixConfig::for_partition(
+            root.clone(),
+            model_id,
+            layout_fp,
+            64 << 20,
+            MIN_PREFIX_HIT,
+        );
 
         let tokens: Vec<TokenId> = (0..128).map(|i| TokenId(i + 10)).collect();
         let layout = InputLayout::new(tokens.len(), Vec::new()).unwrap();
@@ -2623,28 +3653,29 @@ mod tests {
 
     #[test]
     fn has_exact_persisted_and_default_min_persist_tokens() {
-        // Default min_tokens from `from_cache_dir` (when env unset) skips tiny
-        // warmup prompts (< 256 tokens).
+        // Default min_tokens from `from_cache_dir_enabled` (when env unset)
+        // skips tiny prompts (< DEFAULT_MIN_PERSIST_TOKENS = 2048).
         if std::env::var_os("MAGNITUDE_PREFIX_CACHE_MIN_TOKENS").is_none() {
-            let cfg = DiskPrefixConfig::from_cache_dir(
+            let cfg = DiskPrefixConfig::from_cache_dir_enabled(
                 Path::new("/tmp/magnitude-default-min-tokens"),
                 [0x11; 32],
                 [0x22; 32],
             )
             .unwrap();
             assert_eq!(cfg.min_tokens, DEFAULT_MIN_PERSIST_TOKENS);
+            assert_eq!(DEFAULT_MIN_PERSIST_TOKENS, 2048);
         }
 
         let root = temp_dir("exact-persisted");
         let model_id = [0xAA; 32];
         let layout_fp = [0xBB; 32];
-        let cfg = DiskPrefixConfig {
-            root: root.clone(),
-            model_identity: model_id,
-            layout_fingerprint: layout_fp,
-            max_bytes: 64 << 20,
-            min_tokens: MIN_PREFIX_HIT,
-        };
+        let cfg = DiskPrefixConfig::for_partition(
+            root.clone(),
+            model_id,
+            layout_fp,
+            64 << 20,
+            MIN_PREFIX_HIT,
+        );
         let mut store = DiskPrefixStore::open(cfg).unwrap();
 
         let tokens: Vec<TokenId> = (0..512).map(|i| TokenId(i + 1)).collect();
@@ -2679,13 +3710,13 @@ mod tests {
         let root = temp_dir("partition-salt");
         let model_id = [0xC1u8; 32];
         let layout_fp = [0xD2u8; 32];
-        let cfg = DiskPrefixConfig {
-            root: root.clone(),
-            model_identity: model_id,
-            layout_fingerprint: layout_fp,
-            max_bytes: 64 << 20,
-            min_tokens: MIN_PREFIX_HIT,
-        };
+        let cfg = DiskPrefixConfig::for_partition(
+            root.clone(),
+            model_id,
+            layout_fp,
+            64 << 20,
+            MIN_PREFIX_HIT,
+        );
 
         // 600 tokens crosses CHUNK_ROWS (512) so V2 emits content-addressed chunks too.
         let tokens: Vec<TokenId> = (0..640).map(|i| TokenId(i + 1)).collect();
@@ -2766,5 +3797,531 @@ mod tests {
         assert!(reopened.persisted_coverage_for(&path_c.key(600)).is_none());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opt_in_disabled_by_default_and_high_caps_supported() {
+        let model = [0x12; 32];
+        let layout = [0x34; 32];
+        if !env_truthy("MAGNITUDE_PREFIX_CACHE_ENABLE") {
+            assert!(
+                DiskPrefixConfig::from_cache_dir(Path::new("/tmp/magnitude-optin"), model, layout)
+                    .is_none(),
+                "cache must remain disabled unless MAGNITUDE_PREFIX_CACHE_ENABLE is set"
+            );
+        }
+        if std::env::var_os("MAGNITUDE_PREFIX_CACHE_MAX_MB").is_none()
+            && std::env::var_os("MAGNITUDE_PREFIX_CACHE_MIN_TOKENS").is_none()
+            && std::env::var_os("MAGNITUDE_PREFIX_CACHE_MIN_PREFILL_MS").is_none()
+            && std::env::var_os("MAGNITUDE_PREFIX_CACHE_TTL_DAYS").is_none()
+            && std::env::var_os("MAGNITUDE_PREFIX_CACHE_FREE_FLOOR_MB").is_none()
+            && std::env::var_os("MAGNITUDE_PREFIX_CACHE_IDLE_SECS").is_none()
+        {
+            let cfg = DiskPrefixConfig::from_cache_dir_enabled(
+                Path::new("/tmp/magnitude-optin"),
+                model,
+                layout,
+            )
+            .unwrap();
+            assert_eq!(cfg.max_bytes, DEFAULT_MAX_DISK_BYTES);
+            assert_eq!(cfg.min_tokens, DEFAULT_MIN_PERSIST_TOKENS);
+            assert_eq!(cfg.min_prefill_seconds, DEFAULT_MIN_PREFILL_SECONDS);
+            assert_eq!(cfg.min_seconds_per_gib, DEFAULT_MIN_SECONDS_PER_GIB);
+            assert_eq!(cfg.ttl_seconds, DEFAULT_TTL_SECONDS);
+            assert_eq!(cfg.free_space_floor_bytes, DEFAULT_FREE_SPACE_FLOOR_BYTES);
+            assert_eq!(cfg.free_space_floor_percent, DEFAULT_FREE_SPACE_FLOOR_PERCENT);
+            assert_eq!(cfg.idle_flush_seconds, DEFAULT_IDLE_FLUSH_SECONDS);
+        }
+
+        // Large user-configured caps (e.g. 50 GiB for multi-workspace setups)
+        // must be accepted without any artificial upper ceiling.
+        let large_cap = 50u64 << 30;
+        let root = temp_dir("high-cap");
+        let cfg = DiskPrefixConfig::for_partition(root.clone(), model, layout, large_cap, 2048);
+        let store = DiskPrefixStore::open(cfg).unwrap();
+        assert_eq!(store.config().max_bytes, large_cap);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compute_cost_admission_gate_filters_cheap_and_low_payoff_writes() {
+        let root = temp_dir("compute-gate");
+        let model_id = [0x21u8; 32];
+        let layout_fp = [0x43u8; 32];
+        let cfg = DiskPrefixConfig::for_partition(
+            root.clone(),
+            model_id,
+            layout_fp,
+            64 << 20,
+            DEFAULT_MIN_PERSIST_TOKENS,
+        )
+        .with_compute_gate(DEFAULT_MIN_PREFILL_SECONDS, DEFAULT_MIN_SECONDS_PER_GIB);
+        let mut store = DiskPrefixStore::open(cfg).unwrap();
+
+        // Fast prefill (< 3.0 s) is rejected even above min_tokens.
+        assert!(!store.admits_candidate(2048, Some(1.2), Some(150 << 20)));
+        // Low payoff ratio (3.5 s / 0.5 GiB = 7.0 s/GiB < 10.0 s/GiB) is rejected.
+        assert!(!store.admits_candidate(4096, Some(3.5), Some(512 << 20)));
+        // Expensive prefill with strong payoff (20 s / ~0.15 GiB = 136 s/GiB) is admitted.
+        assert!(store.admits_candidate(1024, Some(20.0), Some(150 << 20)));
+        // When pricing is unavailable, falls back to min_tokens (2048).
+        assert!(!store.admits_candidate(1024, None, None));
+        assert!(store.admits_candidate(2048, None, None));
+
+        // End-to-end check on `save_exported_with_meta`: cheap prompt skipped,
+        // expensive prompt written.
+        let tokens: Vec<TokenId> = (0..128).map(|i| TokenId(i + 1)).collect();
+        let layout = InputLayout::new(tokens.len(), Vec::new()).unwrap();
+        let coords = PromptCoordinates::linear(tokens.len()).unwrap();
+        let path = PrefixPath::new(None, &tokens, &[], &layout, &coords, MethodChoice::Plain);
+        let state = sample_export(&tokens[..127], layout_fp, 0x77);
+        assert!(!store
+            .save_exported_with_meta(
+                path.key(127),
+                CachePoint::Terminal,
+                &state,
+                ExportedMethodCheckpoint::Plain,
+                Some(0.8),
+                0,
+                Instant::now(),
+            )
+            .unwrap());
+        assert_eq!(store.len(), 0);
+        assert!(store
+            .save_exported_with_meta(
+                path.key(127),
+                CachePoint::Terminal,
+                &state,
+                ExportedMethodCheckpoint::Plain,
+                Some(12.0),
+                0,
+                Instant::now(),
+            )
+            .unwrap());
+        assert_eq!(store.len(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn global_budget_and_value_aware_eviction_preserve_daily_high_value_anchors() {
+        let base = temp_dir("global-value");
+        let part_a = base.join("model-a");
+        let part_b = base.join("model-b");
+        let layout_fp = [0x55u8; 32];
+
+        // 1. Seed Model A with two independent anchors of equal byte size:
+        //    - Nightly high-value anchor (80 s saved prefill), backdated 24 hours;
+        //    - Cheap fresh entry (0.5 s saved prefill), written right now.
+        let cfg_a = DiskPrefixConfig::for_partition(
+            part_a.clone(),
+            [0xA1; 32],
+            layout_fp,
+            64 << 20,
+            MIN_PREFIX_HIT,
+        )
+        .with_base_dir(base.clone());
+        let mut store_a = DiskPrefixStore::open(cfg_a.clone()).unwrap();
+
+        let nightly_tokens: Vec<TokenId> = (0..128).map(|i| TokenId(10_000 + i)).collect();
+        let cheap_tokens: Vec<TokenId> = (0..128).map(|i| TokenId(20_000 + i)).collect();
+        let layout = InputLayout::new(128, Vec::new()).unwrap();
+        let coords = PromptCoordinates::linear(128).unwrap();
+        let nightly_path =
+            PrefixPath::new(None, &nightly_tokens, &[], &layout, &coords, MethodChoice::Plain);
+        let cheap_path =
+            PrefixPath::new(None, &cheap_tokens, &[], &layout, &coords, MethodChoice::Plain);
+        let nightly_state = sample_export(&nightly_tokens[..127], layout_fp, 0x11);
+        let cheap_state = sample_export(&cheap_tokens[..127], layout_fp, 0x22);
+
+        assert!(store_a
+            .save_exported_with_meta(
+                nightly_path.key(127),
+                CachePoint::PromptBoundary,
+                &nightly_state,
+                ExportedMethodCheckpoint::Plain,
+                Some(80.0),
+                0,
+                Instant::now(),
+            )
+            .unwrap());
+        let nightly_file = store_a.index.lock().unwrap().entries[0].path.clone();
+        let one_entry_bytes = store_a.total_bytes();
+        assert!(store_a
+            .save_exported_with_meta(
+                cheap_path.key(127),
+                CachePoint::PromptBoundary,
+                &cheap_state,
+                ExportedMethodCheckpoint::Plain,
+                Some(0.5),
+                0,
+                Instant::now(),
+            )
+            .unwrap());
+        assert_eq!(store_a.len(), 2);
+        drop(store_a);
+
+        // Backdate the nightly anchor by 24 hours: with a 7-day recency half-life,
+        // it retains ~90.6% of its 80 s value (~72.5 s) and must easily beat the
+        // brand-new 0.5 s entry.
+        let one_day_ago = SystemTime::now() - Duration::from_secs(86_400);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&nightly_file)
+            .unwrap()
+            .set_modified(one_day_ago)
+            .unwrap();
+
+        // 2. Open Model B under the same `base_dir` with a global budget that holds
+        //    only 2 entries total across both models (plus tiny headroom).
+        let global_cap = one_entry_bytes * 2 + 1024;
+        let cfg_b = DiskPrefixConfig::for_partition(
+            part_b.clone(),
+            [0xB2; 32],
+            layout_fp,
+            global_cap,
+            MIN_PREFIX_HIT,
+        )
+        .with_base_dir(base.clone());
+        let mut store_b = DiskPrefixStore::open(cfg_b).unwrap();
+        assert_eq!(store_b.len(), 0);
+        assert!(
+            store_b.global_total_bytes() >= one_entry_bytes * 2,
+            "Model B must account for sibling Model A bytes in global total"
+        );
+
+        // Save a linear Terminal chain in Model B (pos 96, then pos 127):
+        // - Adding pos 96 pushes global total over 2 entries -> evicts Model A's
+        //   cheap 0.5 s entry, while keeping Model A's 24h-old 80 s nightly anchor!
+        // - Adding pos 127 (deeper Terminal on same lineage) supersedes pos 96 ->
+        //   Priority 1 evicts superseded pos 96 first, still preserving Model A's
+        //   nightly anchor!
+        let b_tokens: Vec<TokenId> = (0..128).map(|i| TokenId(30_000 + i)).collect();
+        let b_path = PrefixPath::new(None, &b_tokens, &[], &layout, &coords, MethodChoice::Plain);
+        let b_state_96 = sample_export(&b_tokens[..96], layout_fp, 0x33);
+        let b_state_127 = sample_export(&b_tokens[..127], layout_fp, 0x44);
+
+        assert!(store_b
+            .save_exported_with_meta(
+                b_path.key(96),
+                CachePoint::Terminal,
+                &b_state_96,
+                ExportedMethodCheckpoint::Plain,
+                Some(30.0),
+                0,
+                Instant::now(),
+            )
+            .unwrap());
+        assert!(store_b.global_total_bytes() <= global_cap);
+
+        assert!(store_b
+            .save_exported_with_meta(
+                b_path.key(127),
+                CachePoint::Terminal,
+                &b_state_127,
+                ExportedMethodCheckpoint::Plain,
+                Some(40.0),
+                0,
+                Instant::now(),
+            )
+            .unwrap());
+        assert!(store_b.global_total_bytes() <= global_cap);
+        assert_eq!(
+            store_b.len(),
+            1,
+            "superseded linear Terminal ancestor (96) must be evicted before foreign nightly anchor"
+        );
+        assert_eq!(store_b.index.lock().unwrap().entries[0].position(), 127);
+        drop(store_b);
+
+        // 3. Reopen Model A: verify the 24h-old nightly anchor survived intact
+        //    while the cheap fresh entry was evicted!
+        let mut reopened_a = DiskPrefixStore::open(cfg_a).unwrap();
+        assert_eq!(reopened_a.len(), 1);
+        let hit = reopened_a
+            .find_deeper(nightly_path, 128, 0)
+            .expect("24-hour-old nightly high-value anchor must survive");
+        assert_eq!(reopened_a.load(hit).unwrap().state, nightly_state);
+        assert!(
+            reopened_a.find_deeper(cheap_path, 128, 0).is_none(),
+            "cheap entry must have been evicted first"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ttl_expiry_sweeps_old_active_and_foreign_entries_on_open() {
+        let base = temp_dir("ttl-sweep");
+        let part_a = base.join("model-a");
+        let part_b = base.join("model-b");
+        let layout_fp = [0x66u8; 32];
+
+        let tokens_a: Vec<TokenId> = (0..640).map(|i| TokenId(1000 + i)).collect();
+        let tokens_b_old: Vec<TokenId> = (0..640).map(|i| TokenId(2000 + i)).collect();
+        let tokens_b_fresh: Vec<TokenId> = (0..640).map(|i| TokenId(3000 + i)).collect();
+        let layout = InputLayout::new(640, Vec::new()).unwrap();
+        let coords = PromptCoordinates::linear(640).unwrap();
+        let path_a = PrefixPath::new(None, &tokens_a, &[], &layout, &coords, MethodChoice::Plain);
+        let path_b_old =
+            PrefixPath::new(None, &tokens_b_old, &[], &layout, &coords, MethodChoice::Plain);
+        let path_b_fresh =
+            PrefixPath::new(None, &tokens_b_fresh, &[], &layout, &coords, MethodChoice::Plain);
+
+        // Save 1 entry in Model A (600 tokens -> emits V2 chunk too) and backdate > 14 days.
+        let cfg_a = DiskPrefixConfig::for_partition(
+            part_a.clone(),
+            [0x1A; 32],
+            layout_fp,
+            64 << 20,
+            MIN_PREFIX_HIT,
+        )
+        .with_base_dir(base.clone())
+        .with_ttl_seconds(DEFAULT_TTL_SECONDS);
+        let mut store_a = DiskPrefixStore::open(cfg_a).unwrap();
+        let state_a = causal_kv_export(&tokens_a[..600], layout_fp, 0x0A);
+        assert!(store_a
+            .save_exported(
+                path_a.key(600),
+                CachePoint::Terminal,
+                &state_a,
+                ExportedMethodCheckpoint::Plain,
+                Instant::now(),
+            )
+            .unwrap());
+        let file_a = store_a.index.lock().unwrap().entries[0].path.clone();
+        drop(store_a);
+
+        // Save 2 entries in Model B (one old, one fresh).
+        let cfg_b = DiskPrefixConfig::for_partition(
+            part_b.clone(),
+            [0x2B; 32],
+            layout_fp,
+            64 << 20,
+            MIN_PREFIX_HIT,
+        )
+        .with_base_dir(base.clone())
+        .with_ttl_seconds(DEFAULT_TTL_SECONDS);
+        let mut store_b = DiskPrefixStore::open(cfg_b.clone()).unwrap();
+        let state_b_old = causal_kv_export(&tokens_b_old[..600], layout_fp, 0x0B);
+        let state_b_fresh = causal_kv_export(&tokens_b_fresh[..600], layout_fp, 0x0C);
+        assert!(store_b
+            .save_exported(
+                path_b_old.key(600),
+                CachePoint::Terminal,
+                &state_b_old,
+                ExportedMethodCheckpoint::Plain,
+                Instant::now(),
+            )
+            .unwrap());
+        let file_b_old = store_b.index.lock().unwrap().entries[0].path.clone();
+        assert!(store_b
+            .save_exported(
+                path_b_fresh.key(600),
+                CachePoint::Terminal,
+                &state_b_fresh,
+                ExportedMethodCheckpoint::Plain,
+                Instant::now(),
+            )
+            .unwrap());
+        drop(store_b);
+
+        // Backdate `file_a` (foreign) and `file_b_old` (active) by 15 days.
+        let expired = SystemTime::now() - Duration::from_secs(15 * 86_400);
+        for old_file in [&file_a, &file_b_old] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(old_file)
+                .unwrap()
+                .set_modified(expired)
+                .unwrap();
+        }
+
+        // Reopen Model B: TTL sweep must delete BOTH expired active and expired foreign
+        // entries (plus their orphan V2 chunks) while keeping the fresh entry intact.
+        let mut reopened_b = DiskPrefixStore::open(cfg_b).unwrap();
+        assert_eq!(reopened_b.len(), 1);
+        assert!(!file_b_old.exists(), "expired active entry must be deleted");
+        assert!(!file_a.exists(), "expired foreign entry must be deleted");
+        assert_eq!(
+            reopened_b.global_total_bytes(),
+            reopened_b.total_bytes(),
+            "expired foreign partition bytes must drop to zero"
+        );
+        let hit = reopened_b
+            .find_deeper(path_b_fresh, 640, 0)
+            .expect("fresh entry survives TTL sweep");
+        assert_eq!(reopened_b.load(hit).unwrap().state, state_b_fresh);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn low_free_space_floor_evicts_and_skips_writes_and_enospc_trips_breaker() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let root = temp_dir("free-floor");
+        let layout_fp = [0x91u8; 32];
+        let avail_bytes = Arc::new(AtomicU64::new(100u64 << 30));
+        let total_bytes = Arc::new(AtomicU64::new(500u64 << 30));
+        let probe: VolumeSpaceProbe = {
+            let a = Arc::clone(&avail_bytes);
+            let t = Arc::clone(&total_bytes);
+            Arc::new(move |_| Some((a.load(Ordering::Relaxed), t.load(Ordering::Relaxed))))
+        };
+
+        let cfg = DiskPrefixConfig::for_partition(
+            root.clone(),
+            [0x33; 32],
+            layout_fp,
+            64 << 20,
+            MIN_PREFIX_HIT,
+        )
+        .with_free_space_floor(5u64 << 30, 5);
+        let mut store = DiskPrefixStore::open(cfg).unwrap().with_volume_probe(probe);
+
+        let make_prompt = |seed: u32| {
+            let tokens: Vec<TokenId> = (0..128).map(|i| TokenId(seed * 1000 + i + 1)).collect();
+            let layout = InputLayout::new(tokens.len(), Vec::new()).unwrap();
+            let coords = PromptCoordinates::linear(tokens.len()).unwrap();
+            let key = PrefixPath::new(None, &tokens, &[], &layout, &coords, MethodChoice::Plain)
+                .key(127);
+            let state = sample_export(&tokens[..127], layout_fp, seed as u8);
+            (key, state)
+        };
+
+        // Plenty of free space (100 GiB / 500 GiB, reserve = max(5 GiB, 25 GiB) = 25 GiB): writes succeed.
+        let (k1, s1) = make_prompt(1);
+        let (k2, s2) = make_prompt(2);
+        assert!(store
+            .save_exported(k1, CachePoint::Terminal, &s1, ExportedMethodCheckpoint::Plain, Instant::now())
+            .unwrap());
+        assert!(store
+            .save_exported(k2, CachePoint::Terminal, &s2, ExportedMethodCheckpoint::Plain, Instant::now())
+            .unwrap());
+        assert_eq!(store.len(), 2);
+
+        // Case 1: Volume drops below OS reserve floor (4 GiB < 25 GiB) ->
+        // proactively evicts cache to give space back to OS AND skips the new write.
+        avail_bytes.store(4u64 << 30, Ordering::Relaxed);
+        let (k3, s3) = make_prompt(3);
+        assert!(
+            !store
+                .save_exported(k3.clone(), CachePoint::Terminal, &s3, ExportedMethodCheckpoint::Plain, Instant::now())
+                .unwrap(),
+            "write must be skipped when volume free space is below reserve floor"
+        );
+        assert_eq!(
+            store.len(),
+            0,
+            "existing entries must be evicted to relieve low-disk-space pressure"
+        );
+
+        // Case 2: Volume is healthy (above reserve) with 1 cached entry (~6 KiB),
+        // but remaining headroom above reserve is too small even if we cleared the
+        // entire cache -> skip the write WITHOUT wiping the healthy cached entry!
+        avail_bytes.store(100u64 << 30, Ordering::Relaxed);
+        assert!(store
+            .save_exported(k3, CachePoint::Terminal, &s3, ExportedMethodCheckpoint::Plain, Instant::now())
+            .unwrap());
+        assert_eq!(store.len(), 1);
+        let existing_bytes = store.global_total_bytes();
+        // Reserve = 5% of 500 GiB = 25 GiB. Set avail = 25 GiB (exactly at reserve),
+        // and write an entry larger than `existing_bytes` -> cannot fit even if wiped.
+        avail_bytes.store(25u64 << 30, Ordering::Relaxed);
+        let big_tokens: Vec<TokenId> = (0..512).map(|i| TokenId(90_000 + i)).collect();
+        let big_layout = InputLayout::new(big_tokens.len(), Vec::new()).unwrap();
+        let big_coords = PromptCoordinates::linear(big_tokens.len()).unwrap();
+        let big_key =
+            PrefixPath::new(None, &big_tokens, &[], &big_layout, &big_coords, MethodChoice::Plain)
+                .key(511);
+        let big_state = sample_export(&big_tokens[..511], layout_fp, 0x99);
+        assert!(big_state.payload_bytes() > existing_bytes);
+        assert!(!store
+            .save_exported(
+                big_key,
+                CachePoint::Terminal,
+                &big_state,
+                ExportedMethodCheckpoint::Plain,
+                Instant::now(),
+            )
+            .unwrap());
+        assert_eq!(
+            store.len(),
+            1,
+            "healthy cache must not be wiped for a write that still cannot fit above reserve"
+        );
+
+        // Case 3: ENOSPC circuit-breaker trims cache by half and pauses writes.
+        avail_bytes.store(100u64 << 30, Ordering::Relaxed);
+        let (k4, s4) = make_prompt(4);
+        assert!(store
+            .save_exported(k4, CachePoint::Terminal, &s4, ExportedMethodCheckpoint::Plain, Instant::now())
+            .unwrap());
+        assert_eq!(store.len(), 2);
+        let before_trim = store.global_total_bytes();
+        store
+            .index
+            .lock()
+            .unwrap()
+            .trip_enospc_breaker(&root, now_unix_secs());
+        assert!(store.is_write_paused());
+        assert!(store.global_total_bytes() <= before_trim / 2);
+        let (k5, s5) = make_prompt(5);
+        assert!(
+            !store
+                .save_exported(k5, CachePoint::Terminal, &s5, ExportedMethodCheckpoint::Plain, Instant::now())
+                .unwrap(),
+            "writes must be skipped while ENOSPC circuit-breaker cooldown is active"
+        );
+
+        // Case 4: `clear_all()` reclaims remaining bytes cleanly.
+        let freed = store.clear_all().unwrap();
+        assert!(freed > 0);
+        assert_eq!(store.global_total_bytes(), 0);
+        assert_eq!(store.len(), 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_backup_exclude_xattr_set_on_open() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let base = temp_dir("macos-xattr");
+        let root = base.join("part-1");
+        let cfg = DiskPrefixConfig::for_partition(
+            root.clone(),
+            [0x44; 32],
+            [0x55; 32],
+            64 << 20,
+            MIN_PREFIX_HIT,
+        )
+        .with_base_dir(base.clone());
+        let _store = DiskPrefixStore::open(cfg).unwrap();
+
+        for dir in [&base, &root] {
+            let c_path = CString::new(dir.as_os_str().as_bytes()).unwrap();
+            let mut buf = [0u8; 128];
+            let len = unsafe {
+                libc::getxattr(
+                    c_path.as_ptr(),
+                    MACOS_BACKUP_EXCLUDE_XATTR.as_ptr().cast(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(
+                len as usize,
+                MACOS_BACKUP_EXCLUDE_PLIST.len(),
+                "expected Time Machine exclusion plist on {}",
+                dir.display()
+            );
+            assert_eq!(&buf[..len as usize], MACOS_BACKUP_EXCLUDE_PLIST);
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
