@@ -400,6 +400,7 @@ fn load(
         let backend = built.domain.execution_backend();
         let service = resolved_service_limits(&manifest.service, &built.domain.execution_limits());
         let resources = ResourcePlanSummary::from_plan(&built.plan).map_err(internal)?;
+        let layout_fingerprint = built.domain.state_layout_fingerprint();
         let owner = Owner::with_resource_plan(
             built.domain,
             built.bindings,
@@ -408,6 +409,87 @@ fn load(
             Arc::new(wakes) as Arc<dyn Wakes>,
         )
         .map_err(internal)?;
+        // Derive a restart-stable content identity from the package's GGUF
+        // shards and tensor directory (`manifest.package.identity` is
+        // process-local, so hashing it would orphan SSD checkpoints across
+        // restarts).
+        let model_identity: [u8; 32] = {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(b"magnitude-stable-model-identity-v2");
+            let hash_component = |hasher: &mut Sha256,
+                                  label: &[u8],
+                                  comp: &magnitude_artifacts::ComponentManifest| {
+                hasher.update(label);
+                hasher.update((comp.files.len() as u64).to_le_bytes());
+                for file in &comp.files {
+                    let name = file
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy())
+                        .unwrap_or_else(|| file.path.to_string_lossy());
+                    hasher.update((name.len() as u64).to_le_bytes());
+                    hasher.update(name.as_bytes());
+                    hasher.update(file.size.to_le_bytes());
+                }
+                hasher.update((comp.tensors.len() as u64).to_le_bytes());
+                for tensor in &comp.tensors {
+                    hasher.update((tensor.name.len() as u64).to_le_bytes());
+                    hasher.update(tensor.name.as_bytes());
+                    hasher.update((tensor.shape.len() as u32).to_le_bytes());
+                    for &dim in &tensor.shape {
+                        hasher.update(dim.to_le_bytes());
+                    }
+                    let enc = format!("{:?}", tensor.encoding);
+                    hasher.update((enc.len() as u32).to_le_bytes());
+                    hasher.update(enc.as_bytes());
+                    hasher.update(tensor.offset.to_le_bytes());
+                    hasher.update(tensor.nbytes.to_le_bytes());
+                }
+            };
+            hash_component(&mut hasher, b"target", &manifest.package.target);
+            if let Some(draft) = manifest.package.draft.as_ref() {
+                hash_component(&mut hasher, b"draft", draft);
+            }
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&hasher.finalize());
+            id
+        };
+        let disk_cfg = manifest
+            .kernel_cache
+            .as_deref()
+            .and_then(|dir| {
+                magnitude_scheduler::disk_prefix_cache::DiskPrefixConfig::from_cache_dir(
+                    dir,
+                    model_identity,
+                    layout_fingerprint,
+                )
+            })
+            .or_else(|| {
+                std::env::var_os("MAGNITUDE_PREFIX_CACHE_DIR")
+                    .filter(|v| !v.is_empty())
+                    .and_then(|dir| {
+                        magnitude_scheduler::disk_prefix_cache::DiskPrefixConfig::from_cache_dir(
+                            std::path::Path::new(&dir),
+                            model_identity,
+                            layout_fingerprint,
+                        )
+                    })
+            });
+        let owner = if let Some(cfg) = disk_cfg {
+            match magnitude_scheduler::disk_prefix_cache::DiskPrefixStore::open(cfg) {
+                Ok(disk) => owner.with_disk_prefix_cache(disk.with_env_write_policy()),
+                Err(reason) => {
+                    tracing::warn!(
+                        reason,
+                        "could not open persistent prefix cache; continuing in memory only"
+                    );
+                    owner
+                }
+            }
+        } else {
+            owner
+        };
         let census = AllocationCensus { stores: owner.store_allocations(), serving: owner.serving_census().map_err(internal)? };
         let ready = ExecutionReady {
             model,

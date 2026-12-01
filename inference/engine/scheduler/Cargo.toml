@@ -9,9 +9,14 @@ magnitude-generation = { path = "../generation" }
 magnitude-family-contracts = { path = "../families/contracts" }
 magnitude-executor = { path = "../executor" }
 magnitude-state = { path = "../state" }
+postcard.workspace = true
 seismic-threads.workspace = true
 serde.workspace = true
+sha2.workspace = true
 tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 # The controlled execution domain (`fixtures`), for the owner's tests.

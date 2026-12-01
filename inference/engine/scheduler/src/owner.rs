@@ -7,6 +7,7 @@
 //! only on its own flight; a request that cannot proceed waits alone, in
 //! exactly one [`State`].
 use super::{
+    disk_prefix_cache::{DiskPrefixStore, LoadedDiskPrefix},
     domain::{
         DomainFlight, ExecutorDomain, FlightOutcomes, OperationGroup, ResumeState, finish, group,
         requirements, submit_group,
@@ -16,8 +17,8 @@ use super::{
         ServiceLimits,
     },
     prefix_cache::{
-        CachePoint, MIN_BRANCH_GAIN, MIN_PREFIX_HIT, PrefixCache, PrefixCacheCapacity, PrefixPath,
-        PrefixRetention,
+        CachePoint, MIN_BRANCH_GAIN, MIN_PREFIX_HIT, PrefixCache, PrefixCacheCapacity, PrefixHit,
+        PrefixPath, PrefixRetention,
     },
     protocol::{RequestSnapshot, RoomGrant, RoomRefusal, WorkerReply},
     publication::{
@@ -1357,6 +1358,7 @@ struct Service<F: ProgramFamily> {
     epoch: AvailabilityEpoch,
     now: u64,
     prefix_cache: PrefixCache<ResumeState>,
+    disk_prefix_cache: Option<DiskPrefixStore>,
     /// What the owner holds of memory between flights ([`between_flights`]).
     memory: BetweenFlights,
     /// The model unloaded for memory since the run last asked
@@ -1578,6 +1580,7 @@ impl<F: ProgramFamily> Owner<F> {
                 epoch: AvailabilityEpoch::default(),
                 now: 0,
                 prefix_cache: PrefixCache::new(capacity),
+                disk_prefix_cache: None,
                 memory: BetweenFlights::new(),
                 unloaded: false,
                 reread: Reread::Unread,
@@ -1602,6 +1605,13 @@ impl<F: ProgramFamily> Owner<F> {
             PrefixCacheCapacity::from_resource_plan(plan),
             wakes,
         )
+    }
+
+    /// Attach a persistent SSD prefix store so retained checkpoints survive
+    /// RAM eviction and process restarts.
+    pub fn with_disk_prefix_cache(mut self, store: DiskPrefixStore) -> Self {
+        self.service.disk_prefix_cache = Some(store);
+        self
     }
 
     /// Logical admission: record the request and hand the host its stream.
@@ -1956,14 +1966,22 @@ impl<F: ProgramFamily> Service<F> {
         cache_points: &[usize],
         members: Option<&mut BTreeMap<RequestId, Member>>,
     ) -> BranchPlan {
-        let resumed = self.prefix_cache.deepest(path, bound);
+        let disk_resumed = self
+            .disk_prefix_cache
+            .as_ref()
+            .map_or(0, |disk| disk.deepest(path, bound));
+        let resumed = self.prefix_cache.deepest(path, bound).max(disk_resumed);
         let mut branches = BTreeSet::new();
         for &point in cache_points {
             if !self.prefix_cache.holds(path, point) {
                 plan_declared(&mut branches, point, resumed, path.len());
             }
         }
-        let mut deepest = self.prefix_cache.shared_boundary(path);
+        let mut deepest = self.prefix_cache.shared_boundary(path).max(
+            self.disk_prefix_cache
+                .as_ref()
+                .map_or(0, |disk| disk.shared_boundary(path)),
+        );
         // The deepest shared prefix a live peer is still prefilling toward
         // and will cache at its branch point, with that peer's identity.
         let mut in_flight: Option<(RequestId, usize)> = None;
@@ -1997,8 +2015,13 @@ impl<F: ProgramFamily> Service<F> {
                 // pipeline may not be yet.
                 let computes = match outside {
                     Some(state) => computes_toward(state, stop, |peer| {
-                        self.prefix_cache
-                            .deepest(PrefixPath::of(peer), peer.resume_bound())
+                        let peer_path = PrefixPath::of(peer);
+                        let peer_bound = peer.resume_bound();
+                        let disk = self
+                            .disk_prefix_cache
+                            .as_ref()
+                            .map_or(0, |disk| disk.deepest(peer_path, peer_bound));
+                        self.prefix_cache.deepest(peer_path, peer_bound).max(disk)
                     }),
                     None => prefilling_toward(generation, stop),
                 };
@@ -3229,29 +3252,171 @@ impl<F: ProgramFamily> Service<F> {
         // the open changes no bindings: it waits for the chain's end, a
         // flight boundary.
         let prefix = record.prefix.is_some();
-        let open = |this: &mut Self, bindings: &mut StateBindings| {
+        let mut disk_loaded: Option<LoadedDiskPrefix> = None;
+        let mut disk_imported: Option<(ResumeState, MethodCheckpoint)> = None;
+        let mut disk_failed = false;
+        let mut relieved = {
+            let mut open = |this: &mut Self, bindings: &mut StateBindings| {
+                let Some(mut unchained) = this.domain.unchained(bindings) else {
+                    return Ok(Ok(None));
+                };
+                let path = PrefixPath::of(&generation);
+                let bound = generation.resume_bound();
+                let mut hit = match prefix {
+                    true => this
+                        .prefix_cache
+                        .lookup(path, bound)
+                        .map_err(invariant("prefix cache"))?,
+                    false => None,
+                };
+                if prefix && !disk_failed {
+                    let ram_pos = hit.map_or(0, PrefixHit::position);
+                    if disk_imported.is_none() && disk_loaded.is_none() {
+                        if let Some(disk) = this.disk_prefix_cache.as_mut() {
+                            if let Some(disk_hit) = disk.find_deeper(path, bound, ram_pos) {
+                                match disk.load(disk_hit) {
+                                    Ok(loaded) => disk_loaded = Some(loaded),
+                                    Err(reason) => {
+                                        tracing::warn!(
+                                            reason,
+                                            "persistent prefix cache load failed; falling back to prefill"
+                                        );
+                                        disk_failed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if disk_imported.is_none() {
+                        if let Some(loaded) = &disk_loaded {
+                            if loaded.position > ram_pos {
+                                match this.domain.import_resume_state(&mut unchained, &loaded.state) {
+                                    Ok(restored_state) => {
+                                        match MethodCheckpoint::import_from_disk(
+                                            loaded.method.clone(),
+                                            restored_state.boundary(),
+                                        ) {
+                                            Ok(restored_method) => {
+                                                // Keep the disk-restored state outside `prefix_cache`
+                                                // across `relieve()` retries: inserting it into
+                                                // `prefix_cache` before `open_state_at` succeeds
+                                                // causes an infinite livelock when `open_state_at`
+                                                // hits `DomainError::Capacity` and `evict_owed_prefixes`
+                                                // evicts the just-inserted SSD-backed entry only for
+                                                // the next retry to re-import it forever. Keeping it
+                                                // ephemeral also frees the host payload immediately
+                                                // and avoids holding a duplicate RAM copy once
+                                                // `open_state_at` forks it.
+                                                disk_imported = Some((restored_state, restored_method));
+                                                disk_loaded = None;
+                                            }
+                                            Err(reason) => {
+                                                tracing::warn!(
+                                                    reason,
+                                                    "persistent prefix method restore failed; falling back to prefill"
+                                                );
+                                                disk_loaded = None;
+                                                disk_failed = true;
+                                            }
+                                        }
+                                    }
+                                    Err(DomainError::Capacity(cap)) => {
+                                        return Ok(Err(DomainError::Capacity(cap)));
+                                    }
+                                    Err(reason) => {
+                                        tracing::warn!(
+                                            %reason,
+                                            "persistent prefix state import failed; falling back to prefill"
+                                        );
+                                        disk_loaded = None;
+                                        disk_failed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some((state, _)) = &disk_imported {
+                        if state.position() > ram_pos {
+                            hit = None;
+                        }
+                    }
+                }
+                let from = match (&disk_imported, hit) {
+                    (Some((state, _)), None) => Some((state, state.position())),
+                    (_, Some(hit)) => Some((
+                        this.prefix_cache
+                            .entry(hit)
+                            .map_err(invariant("prefix cache"))?
+                            .state(),
+                        hit.position(),
+                    )),
+                    (None, None) => None,
+                };
+                let opened = this.domain.open_state_at(unchained, id, from, rows);
+                let ephemeral_method = if opened.is_ok() && hit.is_none() {
+                    let imported = disk_imported.take();
+                    let result = imported
+                        .as_ref()
+                        .map(|(state, method)| (state.position(), method.clone()));
+                    drop(imported);
+                    this.domain.settle_state();
+                    result
+                } else {
+                    None
+                };
+                Ok(opened.map(|encodes| Some((hit, ephemeral_method, encodes))))
+            };
+            let first = open(self, bindings).map_err(fatal)?;
+            self.relieve(bindings, first, false, open).map_err(fatal)?
+        };
+        // If even after exhausting all reclaimable cache, holding both the
+        // imported disk checkpoint and the live sequence reservation did not
+        // fit, release the imported checkpoint and retry opening cleanly
+        // without disk resume rather than refusing the request.
+        if matches!(relieved.current, Err(DomainError::Capacity(_)))
+            && !relieved.pending
+            && (disk_imported.is_some() || disk_loaded.is_some())
+        {
+            tracing::warn!(
+                request = id.0,
+                "dropping persistent disk prefix checkpoint under memory pressure; falling back to fresh open"
+            );
+            drop(disk_imported.take());
+            drop(disk_loaded.take());
+            self.domain.settle_state();
+            let open_fresh = |this: &mut Self, bindings: &mut StateBindings| {
                 let Some(unchained) = this.domain.unchained(bindings) else {
                     return Ok(Ok(None));
                 };
+                let path = PrefixPath::of(&generation);
+                let bound = generation.resume_bound();
                 let hit = match prefix {
                     true => this
                         .prefix_cache
-                        .lookup(PrefixPath::of(&generation), generation.resume_bound())
+                        .lookup(path, bound)
                         .map_err(invariant("prefix cache"))?,
                     false => None,
                 };
                 let from = match hit {
                     Some(hit) => Some((
-                        this.prefix_cache.entry(hit).map_err(invariant("prefix cache"))?.state(),
+                        this.prefix_cache
+                            .entry(hit)
+                            .map_err(invariant("prefix cache"))?
+                            .state(),
                         hit.position(),
                     )),
                     None => None,
                 };
-                Ok(this.domain.open_state_at(unchained, id, from, rows).map(|encodes| Some((hit, encodes))))
+                let opened = this.domain.open_state_at(unchained, id, from, rows);
+                Ok(opened.map(|encodes| Some((hit, None, encodes))))
             };
-        let first = open(self, bindings).map_err(fatal)?;
-        let relieved = self.relieve(bindings, first, false, open).map_err(fatal)?;
-        let (hit, encodes) = match relieved.current {
+            let fallback = open_fresh(self, bindings).map_err(fatal)?;
+            relieved = self.relieve(bindings, fallback, false, open_fresh).map_err(fatal)?;
+        }
+        if disk_imported.take().is_some() {
+            self.domain.settle_state();
+        }
+        let (hit, ephemeral_method, encodes) = match relieved.current {
             Ok(Some(opened)) => opened,
             Ok(None) => return Ok(Residency::Waiting(generation, Wait { at: self.epoch, on: WaitsOn::Chain })),
             // New work waits for memory a change of ours will free.
@@ -3267,12 +3432,13 @@ impl<F: ProgramFamily> Service<F> {
                 return Ok(Residency::Failed(generation));
             }
         };
-        let resumed = match hit {
-            Some(hit) => self
+        let resumed = match (hit, ephemeral_method) {
+            (_, Some((pos, method))) => generation.resume_at(Some((pos, &method))),
+            (Some(hit), None) => self
                 .prefix_cache
                 .entry(hit)
                 .and_then(|cached| generation.resume_at(Some((hit.position(), cached.method())))),
-            None => generation.resume_at(None),
+            (None, None) => generation.resume_at(None),
         };
         if let Err(error) = resumed {
             return match self.domain.release_state(&[id]) {
@@ -4089,9 +4255,23 @@ impl<F: ProgramFamily> Service<F> {
         let method = generation
             .method_checkpoint()
             .map_err(invariant("prefix retention"))?;
+        let path = PrefixPath::of(generation);
+        let disk_key = self
+            .disk_prefix_cache
+            .is_some()
+            .then(|| path.key(position));
+        if let (Some(disk), Some(key)) = (self.disk_prefix_cache.as_mut(), disk_key) {
+            if let Err(reason) = disk.save_async(key, point, &state, &method) {
+                tracing::warn!(
+                    position,
+                    reason,
+                    "failed to persist prefix checkpoint to SSD"
+                );
+            }
+        }
         let outcome = self
             .prefix_cache
-            .retain(PrefixPath::of(generation), position, point, state, method)
+            .retain(path, position, point, state, method)
             .map_err(invariant("prefix retention"))?;
         if let Some(retained_id) = outcome.id() {
             if let Some(prefix) = self
@@ -5274,6 +5454,273 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         assert_eq!(cached, hit.position(), "the cached state holds exactly the prefix it is cached as");
         drop(owner);
         std::fs::remove_dir_all(&directory).expect("the fixture's directory is removed");
+    }
+
+    /// A prompt completed on one `Owner` persists its boundary and terminal
+    /// states to `DiskPrefixStore`; a brand-new `Owner` opened on the same
+    /// directory resumes from disk at `PROMPT - 1` and emits bit-identical
+    /// greedy tokens.
+    #[test]
+    fn persistent_disk_prefix_cache_resumes_across_owner_restarts_bit_exact() {
+        use crate::disk_prefix_cache::{DiskPrefixConfig, DiskPrefixStore};
+        use crate::prefix_cache::PrefixCacheCapacity;
+        use std::task::{Context, Poll, Waker};
+        const PROMPT: usize = MIN_PREFIX_HIT + 16;
+        let cache_dir = std::env::temp_dir().join(format!(
+            "magnitude-owner-disk-prefix-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let model_id = [0x77u8; 32];
+
+        let run_one = |tag: &str| -> (Vec<TokenId>, usize) {
+            let (directory, definition, domain, bindings) =
+                fixtures::loaded::chaining(tag, 2 * PROMPT as u64, 1);
+            let vocabulary = definition.decoder.vocabulary as usize;
+            let layout_fp = domain.state_layout_fingerprint();
+            let disk = DiskPrefixStore::open(DiskPrefixConfig {
+                root: cache_dir.clone(),
+                model_identity: model_id,
+                layout_fingerprint: layout_fp,
+                max_bytes: 64 << 20,
+                min_tokens: MIN_PREFIX_HIT,
+            })
+            .unwrap();
+            let capacity = PrefixCacheCapacity {
+                max_entries: 4,
+                workload_state_bytes: u64::MAX,
+            };
+            let mut owner = Some(
+                Owner::with_prefix_cache_capacity(
+                    domain,
+                    bindings,
+                    limits(),
+                    capacity,
+                    Arc::new(NoWakes),
+                )
+                .unwrap()
+                .with_disk_prefix_cache(disk),
+            );
+            let options = Options {
+                max_tokens: 4,
+                output_capacity: 8,
+                context_limit: 2 * PROMPT,
+                vocabulary,
+                stop_tokens: BTreeSet::new(),
+                suppressed_tokens: BTreeSet::new(),
+                sampling: Sampling::Greedy,
+                shaping: Shaping {
+                    temperature: 0.0,
+                    ..Default::default()
+                },
+                seed: 0,
+                forced_quantum: 0,
+                method: MethodChoice::Plain,
+                end_of_generation: EndOfGeneration::Stop,
+                reasoning_budget: None,
+            };
+            let tokens = (0..PROMPT as u32)
+                .map(|token| TokenId(1 + token % 7))
+                .collect::<Vec<_>>();
+            let gen =
+                Generation::new(tokens, InputLayout::new(PROMPT, vec![]).unwrap(), options, None)
+                    .unwrap();
+            let retain = PrefixRetention::Retain {
+                cache_points: Vec::new(),
+                user_branch: None,
+                partition: None,
+            };
+            let (_, mut receiver) = owner
+                .as_mut()
+                .unwrap()
+                .admit(gen, PreparedModelInput::continuation_only(), retain, 8, 0)
+                .unwrap();
+            let mut now = 0u64;
+            let mut emitted = Vec::new();
+            let cached = 'done: loop {
+                let (ran, _) = owner
+                    .take()
+                    .unwrap()
+                    .run(now)
+                    .unwrap_or_else(|e| panic!("owner stopped: {e}"));
+                owner = Some(ran);
+                now += 1_000_000;
+                loop {
+                    match receiver.poll_next(&mut Context::from_waker(Waker::noop())) {
+                        Poll::Ready(Some(Publication::Output(toks))) => {
+                            emitted.extend(toks.into_iter().map(|t| t.token));
+                        }
+                        Poll::Ready(Some(Publication::Completed { usage, .. })) => {
+                            break 'done usage.cached_tokens;
+                        }
+                        Poll::Pending => break,
+                        other => panic!("unexpected publication: {other:?}"),
+                    }
+                }
+            };
+            drop(owner);
+            let _ = std::fs::remove_dir_all(&directory);
+            (emitted, cached)
+        };
+
+        let (tokens_cold, cached_cold) = run_one("disk-prefix-cold");
+        assert_eq!(cached_cold, 0, "first owner starts cold");
+        assert_eq!(tokens_cold.len(), 4);
+
+        let (tokens_warm, cached_warm) = run_one("disk-prefix-warm");
+        assert_eq!(
+            cached_warm,
+            PROMPT - 1,
+            "second owner resumes at prompt boundary from SSD"
+        );
+        assert_eq!(
+            tokens_warm, tokens_cold,
+            "tokens after SSD restore must be bit-identical"
+        );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    /// `cache_salt` partition isolation persists across `Owner` restarts:
+    /// a checkpoint saved under `"salt-alpha"` resumes bit-exact for
+    /// `"salt-alpha"` after restart, while `"salt-beta"` and unpartitioned
+    /// (`None`) requests on the exact same prompt miss (`cached_tokens == 0`).
+    #[test]
+    fn persistent_disk_prefix_cache_isolates_cache_salt_across_restarts() {
+        use crate::disk_prefix_cache::{DiskPrefixConfig, DiskPrefixStore};
+        use crate::prefix_cache::PrefixCacheCapacity;
+        use std::task::{Context, Poll, Waker};
+        const PROMPT: usize = MIN_PREFIX_HIT + 16;
+        let cache_dir = std::env::temp_dir().join(format!(
+            "magnitude-owner-disk-prefix-salt-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let model_id = [0x88u8; 32];
+
+        let run_one = |tag: &str, salt: Option<&str>| -> (Vec<TokenId>, usize) {
+            let (directory, definition, domain, bindings) =
+                fixtures::loaded::chaining(tag, 2 * PROMPT as u64, 1);
+            let vocabulary = definition.decoder.vocabulary as usize;
+            let layout_fp = domain.state_layout_fingerprint();
+            let disk = DiskPrefixStore::open(DiskPrefixConfig {
+                root: cache_dir.clone(),
+                model_identity: model_id,
+                layout_fingerprint: layout_fp,
+                max_bytes: 64 << 20,
+                min_tokens: MIN_PREFIX_HIT,
+            })
+            .unwrap();
+            let capacity = PrefixCacheCapacity {
+                max_entries: 4,
+                workload_state_bytes: u64::MAX,
+            };
+            let mut owner = Some(
+                Owner::with_prefix_cache_capacity(
+                    domain,
+                    bindings,
+                    limits(),
+                    capacity,
+                    Arc::new(NoWakes),
+                )
+                .unwrap()
+                .with_disk_prefix_cache(disk),
+            );
+            let options = Options {
+                max_tokens: 4,
+                output_capacity: 8,
+                context_limit: 2 * PROMPT,
+                vocabulary,
+                stop_tokens: BTreeSet::new(),
+                suppressed_tokens: BTreeSet::new(),
+                sampling: Sampling::Greedy,
+                shaping: Shaping {
+                    temperature: 0.0,
+                    ..Default::default()
+                },
+                seed: 0,
+                forced_quantum: 0,
+                method: MethodChoice::Plain,
+                end_of_generation: EndOfGeneration::Stop,
+                reasoning_budget: None,
+            };
+            let tokens = (0..PROMPT as u32)
+                .map(|token| TokenId(1 + token % 7))
+                .collect::<Vec<_>>();
+            let gen =
+                Generation::new(tokens, InputLayout::new(PROMPT, vec![]).unwrap(), options, None)
+                    .unwrap();
+            let retain = PrefixRetention::Retain {
+                cache_points: Vec::new(),
+                user_branch: None,
+                partition: salt.map(str::to_owned),
+            };
+            let (_, mut receiver) = owner
+                .as_mut()
+                .unwrap()
+                .admit(gen, PreparedModelInput::continuation_only(), retain, 8, 0)
+                .unwrap();
+            let mut now = 0u64;
+            let mut emitted = Vec::new();
+            let cached = 'done: loop {
+                let (ran, _) = owner
+                    .take()
+                    .unwrap()
+                    .run(now)
+                    .unwrap_or_else(|e| panic!("owner stopped: {e}"));
+                owner = Some(ran);
+                now += 1_000_000;
+                loop {
+                    match receiver.poll_next(&mut Context::from_waker(Waker::noop())) {
+                        Poll::Ready(Some(Publication::Output(toks))) => {
+                            emitted.extend(toks.into_iter().map(|t| t.token));
+                        }
+                        Poll::Ready(Some(Publication::Completed { usage, .. })) => {
+                            break 'done usage.cached_tokens;
+                        }
+                        Poll::Pending => break,
+                        other => panic!("unexpected publication: {other:?}"),
+                    }
+                }
+            };
+            drop(owner);
+            let _ = std::fs::remove_dir_all(&directory);
+            (emitted, cached)
+        };
+
+        // 1. Cold run with salt-alpha seeds SSD cache under partition "salt-alpha".
+        let (tokens_alpha_cold, cached_alpha_cold) =
+            run_one("disk-salt-alpha-cold", Some("salt-alpha"));
+        assert_eq!(cached_alpha_cold, 0);
+
+        // 2. Restart with different salt ("salt-beta") -> MUST MISS!
+        let (tokens_beta_cold, cached_beta_cold) =
+            run_one("disk-salt-beta-cold", Some("salt-beta"));
+        assert_eq!(
+            cached_beta_cold, 0,
+            "different cache_salt must miss persisted checkpoint"
+        );
+
+        // 3. Restart with unpartitioned (None) -> MUST MISS!
+        let (tokens_none_cold, cached_none_cold) = run_one("disk-salt-none-cold", None);
+        assert_eq!(
+            cached_none_cold, 0,
+            "unpartitioned request must miss salted persisted checkpoints"
+        );
+
+        // 4. Restart with matching salt ("salt-alpha") -> MUST HIT bit-exact!
+        let (tokens_alpha_warm, cached_alpha_warm) =
+            run_one("disk-salt-alpha-warm", Some("salt-alpha"));
+        assert_eq!(
+            cached_alpha_warm,
+            PROMPT - 1,
+            "matching cache_salt must resume from SSD across restart"
+        );
+        assert_eq!(tokens_alpha_warm, tokens_alpha_cold);
+        assert_eq!(tokens_alpha_warm, tokens_beta_cold);
+        assert_eq!(tokens_alpha_warm, tokens_none_cold);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
     /// A request stopped short of the least prefix a lookup resumes from

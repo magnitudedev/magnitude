@@ -760,6 +760,44 @@ impl ResumeState {
         &self.target
     }
 
+    /// The sequence's independently owned boundary feature row, if any.
+    pub fn boundary(&self) -> Option<&FeatureRef> {
+        self.boundary.as_ref()
+    }
+
+    /// Export this resume state to a host-owned, slab-independent snapshot for
+    /// persistent storage.
+    ///
+    /// Returns `Ok(None)` when media conditioning spans straddle the
+    /// checkpoint boundary (multimodal spans are kept in memory only).
+    pub fn export_for_disk(&self) -> Result<Option<ExportedResumeState>, String> {
+        if !self.features.is_empty() {
+            return Ok(None);
+        }
+        let target = self.target.export().map_err(|error| error.to_string())?;
+        let head = self
+            .head
+            .as_ref()
+            .map(StateCheckpoint::export)
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let boundary = match &self.boundary {
+            Some(feature) => {
+                let rows = feature
+                    .read_rows_to_host(1)
+                    .map_err(|error| error.to_string())?;
+                Some(rows.bytes().to_vec())
+            }
+            None => None,
+        };
+        Ok(Some(ExportedResumeState {
+            target,
+            head,
+            boundary,
+            tokens: self.tokens.to_vec(),
+        }))
+    }
+
     /// Deepest row `<= bound` at which this state can be forked.
     /// Endpoint matches (`bound >= self.position()`) always succeed; interior
     /// forks (`bound < self.position()`) require a plain target-only state
@@ -775,6 +813,138 @@ impl ResumeState {
             return None;
         }
         self.target.can_fork_interior_at(bound).then_some(bound)
+    }
+}
+
+const RESUME_WIRE_MAGIC: &[u8; 8] = b"MAGRSUM1";
+
+/// Host-owned, slab-independent snapshot of a [`ResumeState`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportedResumeState {
+    pub target: magnitude_state::ExportedCheckpoint,
+    pub head: Option<magnitude_state::ExportedCheckpoint>,
+    pub boundary: Option<Vec<u8>>,
+    pub tokens: Vec<TokenId>,
+}
+
+impl ExportedResumeState {
+    /// Total raw tensor and boundary payload bytes carried by this snapshot.
+    pub fn payload_bytes(&self) -> u64 {
+        let target = self.target.payload_bytes();
+        let head = self.head.as_ref().map_or(0, |h| h.payload_bytes());
+        let boundary = self.boundary.as_ref().map_or(0, |b| b.len() as u64);
+        target.saturating_add(head).saturating_add(boundary)
+    }
+
+    /// Encode this snapshot to a compact binary stream.
+    pub fn write_to<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        writer.write_all(RESUME_WIRE_MAGIC)?;
+        self.target.write_to(writer)?;
+        match &self.head {
+            None => writer.write_all(&[0u8])?,
+            Some(head) => {
+                writer.write_all(&[1u8])?;
+                head.write_to(writer)?;
+            }
+        }
+        match &self.boundary {
+            None => writer.write_all(&[0u8])?,
+            Some(bytes) => {
+                writer.write_all(&[1u8])?;
+                writer.write_all(&(bytes.len() as u64).to_le_bytes())?;
+                writer.write_all(bytes)?;
+            }
+        }
+        writer.write_all(&(self.tokens.len() as u64).to_le_bytes())?;
+        for token in &self.tokens {
+            writer.write_all(&token.0.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Decode a snapshot previously written by [`Self::write_to`].
+    pub fn read_from<R: std::io::Read>(
+        reader: &mut R,
+        max_payload_bytes: u64,
+    ) -> std::io::Result<Self> {
+        let mut magic = [0u8; 8];
+        reader.read_exact(&mut magic)?;
+        if &magic != RESUME_WIRE_MAGIC {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid resume state snapshot magic",
+            ));
+        }
+        let target = magnitude_state::ExportedCheckpoint::read_from(reader, max_payload_bytes)?;
+        let mut remaining = max_payload_bytes.saturating_sub(target.payload_bytes());
+        let mut flag = [0u8; 1];
+        reader.read_exact(&mut flag)?;
+        let head = match flag[0] {
+            0 => None,
+            1 => {
+                let h = magnitude_state::ExportedCheckpoint::read_from(reader, remaining)?;
+                remaining = remaining.saturating_sub(h.payload_bytes());
+                Some(h)
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid head flag in resume state snapshot",
+                ));
+            }
+        };
+        reader.read_exact(&mut flag)?;
+        let boundary = match flag[0] {
+            0 => None,
+            1 => {
+                let mut len_buf = [0u8; 8];
+                reader.read_exact(&mut len_buf)?;
+                let len = u64::from_le_bytes(len_buf);
+                if len > remaining {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "boundary feature exceeds allowed byte limit",
+                    ));
+                }
+                let len = usize::try_from(len).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "boundary length overflow")
+                })?;
+                let mut bytes = vec![0u8; len];
+                reader.read_exact(&mut bytes)?;
+                Some(bytes)
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid boundary flag in resume state snapshot",
+                ));
+            }
+        };
+        let mut tok_len_buf = [0u8; 8];
+        reader.read_exact(&mut tok_len_buf)?;
+        let tok_len = usize::try_from(u64::from_le_bytes(tok_len_buf)).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "token length overflow")
+        })?;
+        if tok_len != target.position {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "resume state token count differs from target checkpoint position",
+            ));
+        }
+        let mut raw_tokens = vec![0u8; tok_len.checked_mul(4).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "token bytes overflow")
+        })?];
+        reader.read_exact(&mut raw_tokens)?;
+        let tokens = raw_tokens
+            .chunks_exact(4)
+            .map(|c| TokenId(u32::from_le_bytes(c.try_into().expect("four bytes"))))
+            .collect();
+        Ok(Self {
+            target,
+            head,
+            boundary,
+            tokens,
+        })
     }
 }
 

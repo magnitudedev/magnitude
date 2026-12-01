@@ -108,11 +108,30 @@ impl PrefixCacheCapacity {
     }
 }
 
+mod option_arc_str {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<Arc<str>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.as_deref().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Arc<str>>, D::Error> {
+        Ok(Option::<String>::deserialize(deserializer)?.map(Arc::<str>::from))
+    }
+}
+
 /// The exact numerical prefix identity of a retained state: its tokens,
 /// 3-axis rotary coordinates, and every positioned conditioning span before
 /// the entry's boundary, within the partition that retained it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrefixKey {
+    #[serde(with = "option_arc_str")]
     partition: Option<Arc<str>>,
     tokens: Vec<TokenId>,
     coordinates: Vec<[i32; 3]>,
@@ -124,8 +143,24 @@ impl PrefixKey {
         self.tokens.len()
     }
 
+    pub fn partition(&self) -> Option<&str> {
+        self.partition.as_deref()
+    }
+
+    pub fn tokens(&self) -> &[TokenId] {
+        &self.tokens
+    }
+
+    pub fn coordinates(&self) -> &[[i32; 3]] {
+        &self.coordinates
+    }
+
+    pub fn conditioning(&self) -> &[InputSpan] {
+        &self.conditioning
+    }
+
     /// Whether `self` is an exact numerical prefix of `longer`.
-    fn is_prefix_of(&self, longer: &Self) -> bool {
+    pub(crate) fn is_prefix_of(&self, longer: &Self) -> bool {
         #[cfg(test)]
         PREFIX_KEY_COMPARISONS.with(|c| c.set(c.get() + 1));
         let position = self.tokens.len();
@@ -217,8 +252,16 @@ impl<'a> PrefixPath<'a> {
             .take_while(move |span| span.start < position)
     }
 
+    pub fn method(&self) -> MethodChoice {
+        self.method
+    }
+
+    pub fn token_at(&self, index: usize) -> Option<TokenId> {
+        self.tokens().nth(index).copied()
+    }
+
     /// Snapshot the exact numerical prefix identity ending at `position`.
-    fn key(&self, position: usize) -> PrefixKey {
+    pub fn key(&self, position: usize) -> PrefixKey {
         PrefixKey {
             partition: self.partition.cloned(),
             tokens: self.tokens().take(position).copied().collect(),
@@ -316,7 +359,7 @@ impl<'a> PrefixPath<'a> {
 }
 
 /// Which caching point an entry was retained at (scheduler policy).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CachePoint {
     /// A planned branch point or declared cache point inside the prompt.
     Branch,
