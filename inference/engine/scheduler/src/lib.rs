@@ -4,6 +4,7 @@
 //! completion events. Model-family execution and protocol publication remain
 //! in composition crates above this boundary.
 
+pub mod disk_prefix_cache;
 pub mod domain;
 pub mod owner;
 pub mod policy;

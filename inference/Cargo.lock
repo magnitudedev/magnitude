@@ -2634,13 +2634,16 @@ dependencies = [
 name = "magnitude-scheduler"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "magnitude-executor",
  "magnitude-family-contracts",
  "magnitude-generation",
  "magnitude-state",
+ "postcard",
  "seismic-threads",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tracing",
 ]
 
@@ -2839,6 +2842,7 @@ dependencies = [
  "magnitude-family-contracts",
  "magnitude-kernels",
  "seismic",
+ "sha2 0.10.9",
  "tracing",
 ]
 

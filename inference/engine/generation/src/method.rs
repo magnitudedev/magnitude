@@ -130,6 +130,161 @@ impl MethodCheckpoint {
             Self::Mtp(checkpoint) | Self::DFlash(checkpoint) => checkpoint.retained_bytes(),
         }
     }
+
+    /// Export this method checkpoint to a serializable representation.
+    ///
+    /// When a drafter holds an `OpenFeature::Device` pointing to the
+    /// `ResumeState`'s `boundary` feature tensor, it is recorded symbolically
+    /// as [`ExportedOpenFeature::Boundary`] and rebound to the restored
+    /// boundary tensor on [`Self::import_from_disk`].
+    pub fn export_for_disk(
+        &self,
+        boundary: Option<&FeatureRef>,
+    ) -> Result<ExportedMethodCheckpoint, String> {
+        let export_draft = |draft: &DraftCheckpoint| -> Result<ExportedDraftCheckpoint, String> {
+            let tail = match &draft.tail {
+                DraftTail::Entered(token) => ExportedDraftTail::Entered(*token),
+                DraftTail::Trailing { pending, open } => {
+                    let pending = pending.as_ref().map(|rows| ExportedPendingRows {
+                        tokens: rows.tokens.clone(),
+                        rows: rows.features.rows(),
+                        bytes: rows.features.bytes().to_vec(),
+                    });
+                    let open = match open {
+                        None => None,
+                        Some(OpenFeature::Host(rows)) => Some(ExportedOpenFeature::Host {
+                            rows: rows.rows(),
+                            bytes: rows.bytes().to_vec(),
+                        }),
+                        Some(OpenFeature::Device(weak)) => {
+                            let feature = weak
+                                .upgrade()
+                                .ok_or("open boundary device feature is no longer resident")?;
+                            if boundary.is_some_and(|b| feature.same_allocation(b)) {
+                                Some(ExportedOpenFeature::Boundary)
+                            } else {
+                                let rows = feature
+                                    .read_rows_to_host(feature.rows())
+                                    .map_err(|error| error.to_string())?;
+                                Some(ExportedOpenFeature::Host {
+                                    rows: rows.rows(),
+                                    bytes: rows.bytes().to_vec(),
+                                })
+                            }
+                        }
+                    };
+                    ExportedDraftTail::Trailing { pending, open }
+                }
+            };
+            Ok(ExportedDraftCheckpoint {
+                position: draft.position,
+                tail,
+                skipped: draft.skipped,
+            })
+        };
+        match self {
+            Self::Plain => Ok(ExportedMethodCheckpoint::Plain),
+            Self::Mtp(draft) => Ok(ExportedMethodCheckpoint::Mtp(export_draft(draft)?)),
+            Self::DFlash(draft) => Ok(ExportedMethodCheckpoint::DFlash(export_draft(draft)?)),
+        }
+    }
+
+    /// Reconstruct a [`MethodCheckpoint`] from an [`ExportedMethodCheckpoint`],
+    /// rebinding any symbolic [`ExportedOpenFeature::Boundary`] to the newly
+    /// restored `ResumeState` boundary feature tensor.
+    pub fn import_from_disk(
+        exported: ExportedMethodCheckpoint,
+        boundary: Option<&FeatureRef>,
+    ) -> Result<Self, String> {
+        let import_draft = |draft: ExportedDraftCheckpoint| -> Result<DraftCheckpoint, String> {
+            let tail = match draft.tail {
+                ExportedDraftTail::Entered(token) => DraftTail::Entered(token),
+                ExportedDraftTail::Trailing { pending, open } => {
+                    let pending = match pending {
+                        None => None,
+                        Some(rows) => {
+                            let features = FeatureRows::new(rows.bytes.into(), rows.rows)
+                                .map_err(|error| error.to_string())?;
+                            if rows.tokens.len() != features.rows() {
+                                return Err("exported drafter pending tokens differ from feature rows".into());
+                            }
+                            Some(PendingRows {
+                                tokens: rows.tokens,
+                                features,
+                            })
+                        }
+                    };
+                    let open = match open {
+                        None => None,
+                        Some(ExportedOpenFeature::Boundary) => {
+                            let feat = boundary.ok_or(
+                                "exported method checkpoint references a boundary feature that is absent",
+                            )?;
+                            Some(OpenFeature::Device(feat.downgrade()))
+                        }
+                        Some(ExportedOpenFeature::Host { rows, bytes }) => {
+                            let features = FeatureRows::new(bytes.into(), rows)
+                                .map_err(|error| error.to_string())?;
+                            Some(OpenFeature::Host(features))
+                        }
+                    };
+                    DraftTail::Trailing { pending, open }
+                }
+            };
+            Ok(DraftCheckpoint {
+                position: draft.position,
+                tail,
+                skipped: draft.skipped,
+            })
+        };
+        match exported {
+            ExportedMethodCheckpoint::Plain => Ok(Self::Plain),
+            ExportedMethodCheckpoint::Mtp(draft) => Ok(Self::Mtp(import_draft(draft)?)),
+            ExportedMethodCheckpoint::DFlash(draft) => Ok(Self::DFlash(import_draft(draft)?)),
+        }
+    }
+}
+
+/// Serializable representation of [`OpenFeature`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ExportedOpenFeature {
+    Boundary,
+    Host { rows: usize, bytes: Vec<u8> },
+}
+
+/// Serializable representation of pending drafter `(token, feature)` pairs.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExportedPendingRows {
+    pub tokens: Vec<TokenId>,
+    pub rows: usize,
+    pub bytes: Vec<u8>,
+}
+
+/// Serializable representation of [`DraftTail`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ExportedDraftTail {
+    Trailing {
+        pending: Option<ExportedPendingRows>,
+        open: Option<ExportedOpenFeature>,
+    },
+    Entered(TokenId),
+}
+
+/// Serializable representation of [`DraftCheckpoint`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExportedDraftCheckpoint {
+    pub position: usize,
+    pub tail: ExportedDraftTail,
+    pub skipped: usize,
+}
+
+/// Serializable representation of [`MethodCheckpoint`] for persistent prefix
+/// storage.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ExportedMethodCheckpoint {
+    Plain,
+    Mtp(ExportedDraftCheckpoint),
+    DFlash(ExportedDraftCheckpoint),
 }
 
 /// A target-conditioned drafter's reconciled state at a numerical boundary:
@@ -516,5 +671,83 @@ mod tests {
             assert!(!checkpoint.accounts_for(73), "{checkpoint:?}: a row it has not seen");
         }
         assert!(MethodCheckpoint::Plain.accounts_for(5));
+    }
+
+    #[test]
+    fn method_checkpoint_disk_roundtrip_rebinds_boundary_and_preserves_tail() {
+        use super::{ExportedOpenFeature, OpenFeature, PendingRows};
+        use magnitude_executor::{FeatureRef, FeatureRows, ResourceDomainId, TokenId};
+
+        let domain = ResourceDomainId::new("test").unwrap();
+        let boundary_a = FeatureRef::logical(domain.clone(), 1, 4).unwrap();
+        let boundary_b = FeatureRef::logical(domain, 1, 4).unwrap();
+
+        // 1. Trailing with OpenFeature::Device pointing to boundary_a.
+        let mtp_boundary = MethodCheckpoint::Mtp(DraftCheckpoint {
+            position: 427,
+            tail: DraftTail::Trailing {
+                pending: None,
+                open: Some(OpenFeature::Device(boundary_a.downgrade())),
+            },
+            skipped: 0,
+        });
+        let exported = mtp_boundary.export_for_disk(Some(&boundary_a)).unwrap();
+        match &exported {
+            super::ExportedMethodCheckpoint::Mtp(d) => match &d.tail {
+                super::ExportedDraftTail::Trailing {
+                    open: Some(ExportedOpenFeature::Boundary),
+                    ..
+                } => {}
+                other => panic!("expected symbolic Boundary open feature, got {other:?}"),
+            },
+            other => panic!("expected Mtp export, got {other:?}"),
+        }
+        let restored = MethodCheckpoint::import_from_disk(exported, Some(&boundary_b)).unwrap();
+        match &restored {
+            MethodCheckpoint::Mtp(d) => match &d.tail {
+                DraftTail::Trailing {
+                    pending: None,
+                    open: Some(OpenFeature::Device(weak)),
+                } => {
+                    let upgraded = weak.upgrade().expect("rebound to boundary_b");
+                    assert!(upgraded.same_allocation(&boundary_b));
+                }
+                other => panic!("unexpected restored tail: {other:?}"),
+            },
+            other => panic!("unexpected restored checkpoint: {other:?}"),
+        }
+
+        // 2. Trailing with Host pending pairs + Host open feature.
+        let pending = PendingRows {
+            tokens: vec![TokenId(10), TokenId(20)],
+            features: FeatureRows::new(vec![1u8, 2, 3, 4, 5, 6, 7, 8].into(), 2).unwrap(),
+        };
+        let open = FeatureRows::new(vec![9u8, 10, 11, 12].into(), 1).unwrap();
+        let mtp_host = MethodCheckpoint::Mtp(DraftCheckpoint {
+            position: 100,
+            tail: DraftTail::Trailing {
+                pending: Some(pending),
+                open: Some(OpenFeature::Host(open)),
+            },
+            skipped: 1,
+        });
+        let exported_host = mtp_host.export_for_disk(None).unwrap();
+        let restored_host = MethodCheckpoint::import_from_disk(exported_host, None).unwrap();
+        assert_eq!(restored_host, mtp_host);
+
+        // 3. Entered token + Plain.
+        let entered = MethodCheckpoint::Mtp(DraftCheckpoint::entered_at(200, TokenId(99)));
+        assert_eq!(
+            MethodCheckpoint::import_from_disk(entered.export_for_disk(None).unwrap(), None).unwrap(),
+            entered
+        );
+        assert_eq!(
+            MethodCheckpoint::import_from_disk(
+                MethodCheckpoint::Plain.export_for_disk(None).unwrap(),
+                None
+            )
+            .unwrap(),
+            MethodCheckpoint::Plain
+        );
     }
 }

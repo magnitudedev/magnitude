@@ -36,8 +36,10 @@ pub use magnitude_executor::{
 };
 use magnitude_executor::{AheadVerdict, ChainEntry, Guess, GuessKind, PhysicalDecision, Rows, StreamedVerifyPrior, TwoRowDecode};
 pub use method::{
-    CheckpointCompatibility, DraftCheckpoint, FrontEntry, Method, MethodCheckpoint, MethodCheckpointError,
-    MethodChoice, MethodEffects, MethodRequirements, MethodState, Propose, Verification,
+    CheckpointCompatibility, DraftCheckpoint, ExportedDraftCheckpoint, ExportedDraftTail,
+    ExportedMethodCheckpoint, ExportedOpenFeature, ExportedPendingRows, FrontEntry, Method,
+    MethodCheckpoint, MethodCheckpointError, MethodChoice, MethodEffects, MethodRequirements,
+    MethodState, Propose, Verification,
 };
 pub use mtp::{drafted_chain, Mtp};
 pub use plain::Plain;

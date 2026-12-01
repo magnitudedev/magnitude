@@ -153,6 +153,40 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         })
     }
 
+    pub(super) fn allocate_boundary_with_bytes(&mut self, bytes: &[u8]) -> Result<FeatureRef, DomainError> {
+        let head = self.definition.head.as_ref();
+        let decoder = &self.definition.decoder;
+        let width = head.map_or(decoder.hidden, |head| head.conditioning_width(decoder));
+        let element = if head.is_some_and(|head| head.residual_conditioning()) {
+            seismic::Element::f32()
+        } else {
+            seismic::Element::dense(crate::planning::activation_dtype(decoder.activation_dtype))
+        };
+        let expected = self.head_conditioning_bytes();
+        if bytes.len() != expected {
+            return Err(DomainError::Input(format!(
+                "boundary feature has {} bytes, expected {expected}",
+                bytes.len()
+            )));
+        }
+        let claim_bytes = expected as u64;
+        let changes = self.resources.ledgers().changes().clone();
+        changes.change(|keeping| {
+            let mut held = self.claim_growth(
+                &keeping.claims(),
+                crate::memory::ledger::CommittedKind::Component,
+                crate::memory::ClaimDemand { device: claim_bytes, ..Default::default() },
+            )?;
+            let device = self.domain.device();
+            let tensor = held
+                .allocate(device, |charges| Tensor::from_host(charges, element, &[1, width], bytes))
+                .map_err(feature_allocation_error)?;
+            self.domain
+                .publish_features(tensor, held.into_claims())
+                .map_err(|error| DomainError::Input(error.to_string()))
+        })
+    }
+
     /// Whether no request is open: only then may the optional
     /// components, which its steps draft and encode with, be released.
     pub(super) fn optional_idle(&self) -> bool {

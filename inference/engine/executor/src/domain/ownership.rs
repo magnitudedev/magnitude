@@ -314,6 +314,109 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         })
     }
 
+    /// Structural SHA-256 fingerprint of this domain's target store, optional
+    /// drafter head store, and boundary feature layout. Used to validate
+    /// persistent disk checkpoints before restoring them.
+    pub fn state_layout_fingerprint(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"magnitude-domain-state-v1");
+        hasher.update(self.target_store.layout_fingerprint());
+        match &self.head_store {
+            Some(store) => {
+                hasher.update([1u8]);
+                hasher.update(store.layout_fingerprint());
+            }
+            None => hasher.update([0u8]),
+        }
+        hasher.update((self.head_conditioning_bytes() as u64).to_le_bytes());
+        hasher.update([u8::from(
+            self.definition
+                .head
+                .as_ref()
+                .is_some_and(|head| head.residual_conditioning()),
+        )]);
+        hasher.update(self.definition.decoder.hidden.to_le_bytes());
+        hasher.update(format!("{:?}", self.definition.decoder.activation_dtype).as_bytes());
+        hasher.finalize().into()
+    }
+
+    /// Materialize an [`ExportedResumeState`] into this domain's target and
+    /// optional head state stores (plus optional boundary feature tensor),
+    /// provisioning any needed slabs through the ledger first.
+    ///
+    /// Returns [`DomainError::Capacity`] when memory or bank slots are short so
+    /// the scheduler can relieve cache and retry.
+    pub fn import_resume_state(
+        &mut self,
+        unchained: &mut Unchained<'_>,
+        exported: &ExportedResumeState,
+    ) -> Result<ResumeState, DomainError> {
+        self.conclude_chain()?;
+        if exported.tokens.len() != exported.target.position {
+            return Err(DomainError::Input(format!(
+                "exported resume state has {} tokens for position {}",
+                exported.tokens.len(),
+                exported.target.position
+            )));
+        }
+        if exported.head.is_some() != self.head_store.is_some() {
+            return Err(DomainError::Input(
+                "exported resume state head presence differs from executor domain".into(),
+            ));
+        }
+        if let Some(boundary) = &exported.boundary {
+            let expected = self.head_conditioning_bytes();
+            if boundary.len() != expected {
+                return Err(DomainError::Input(format!(
+                    "exported boundary feature has {} bytes, expected {expected}",
+                    boundary.len()
+                )));
+            }
+        }
+        let (target_demands, target_banks) = self.target_store.import_demands(&exported.target)?;
+        let head_plan = match (&self.head_store, &exported.head) {
+            (Some(store), Some(head_exp)) => Some(store.import_demands(head_exp)?),
+            (None, None) => None,
+            _ => unreachable!("checked above"),
+        };
+        self.grant_state_growth(
+            unchained.bindings(),
+            false,
+            &target_demands,
+            &[],
+            target_banks,
+        )?;
+        if let Some((head_demands, head_banks)) = &head_plan {
+            self.grant_state_growth(
+                unchained.bindings(),
+                true,
+                head_demands,
+                &[],
+                *head_banks,
+            )?;
+        }
+        let target = self.target_store.import_checkpoint(&exported.target)?;
+        let head = match (&self.head_store, &exported.head) {
+            (Some(store), Some(head_exp)) => Some(store.import_checkpoint(head_exp)?),
+            (None, None) => None,
+            _ => unreachable!("checked above"),
+        };
+        let boundary = exported
+            .boundary
+            .as_deref()
+            .map(|bytes| self.allocate_boundary_with_bytes(bytes))
+            .transpose()?;
+        self.settle_state();
+        Ok(ResumeState {
+            target,
+            head,
+            features: BTreeMap::new(),
+            boundary,
+            tokens: exported.tokens.clone().into(),
+        })
+    }
+
     /// Drop a request's input and any numerical state. A resident request's
     /// state must not be in flight; a chain holder's chain concludes first
     /// ([`Self::conclude_chain`]), its queued chunks, which still read the

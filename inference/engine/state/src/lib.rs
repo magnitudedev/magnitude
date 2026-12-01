@@ -8,6 +8,9 @@ mod bank;
 mod codec;
 mod domain;
 mod layout;
+mod snapshot;
+
+pub use snapshot::{ExportedCheckpoint, ExportedHistoryDomain};
 
 pub use advance::{
     CodecConversionStep, OwnedAdvanceBindings, OwnedAdvanceResolution, OwnedChainAdvance,
