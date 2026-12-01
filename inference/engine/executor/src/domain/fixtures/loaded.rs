@@ -49,6 +49,41 @@ pub fn drafted(
     (directory, definition, domain, bindings)
 }
 
+/// [`drafted`] with lookahead and prompt chaining enabled at `context` rows
+/// and `chain_capacity`, so real primed prompt chains (including closing
+/// front head launches) execute end-to-end with an enabled head component.
+#[cfg(test)]
+pub(crate) fn drafted_chaining(
+    test: &str,
+    context: u64,
+    chain_capacity: usize,
+) -> (
+    std::path::PathBuf,
+    Rc<ModelDefinition>,
+    Box<ExecutorDomain>,
+    crate::StateBindings,
+) {
+    let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+    let mut mtp = crate::planning::fixtures::with_mtp_head(crate::planning::fixtures::fixture_definition());
+    mtp.decoder.context_limit = context;
+    let (directory, definition, package) =
+        fixture_with(test, mtp, crate::planning::fixtures::fixture_manifest);
+    let method = PlannedMethod::Mtp { greedy_proposals: 2, sampled_proposals: 2, widths: crate::DraftWidths::Adaptive };
+    let (domain, bindings, _, _) = load_read(&LoadRequest {
+        catalog: &catalog,
+        definition: &definition,
+        package: &package,
+        backend: seismic::BackendName::Cpu,
+        limits: limits(4, true, chain_capacity, 0),
+        banked: Banked::Resident,
+        method,
+        codec: KvCodec::Dense,
+        machine: Machine::Still,
+        pass: None,
+    });
+    (directory, definition, domain, bindings)
+}
+
 /// A plain load of the planning fixture's decoder at `context` rows on the
 /// CPU, its memory read as the fixture's alone (`Machine::Still`): what an
 /// owner's tests of a request writing toward a long context decode on. The

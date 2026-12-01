@@ -3445,3 +3445,429 @@ fn in_flight_read_memory_and_running_pressure_defer_backed_reclaimer_until_idle(
     press.release();
     reclaimer.piece.lock().unwrap().take();
 }
+
+/// Chained prompt chunks whose first chunk enters no drafter rows (`prime.tokens`
+/// empty, as in DFlash2 chunk 0) must still admit and reserve their deferred
+/// drafter state advances at queue admission (`build_chain`), pinning their
+/// slabs across reclaim/shrink before claim, and falling back to unpipelined
+/// execution when capacity fits `prime` but falls short of a closing chunk's
+/// `front` successor (`successor(1)`).
+#[test]
+fn chained_primed_chunks_admit_deferred_head_and_survive_reclaim() {
+    let primed_chunk = |request: RequestId, position: usize, prime_pos: usize, prime_tokens: Vec<TokenId>, boundary: bool, closing_chain: bool| {
+        Operation::Forward {
+            request,
+            kind: WorkKind::Prefill,
+            tokens: vec![TokenId(1)],
+            position,
+            conditioning: None,
+            demand: crate::batching::Demand::FEATURES,
+            select: Vec::new(),
+            committed: 1,
+            prime: Some(crate::operation::Priming {
+                position: prime_pos,
+                tokens: prime_tokens,
+                boundary,
+                draft_from: position,
+            }),
+            front: Vec::new(),
+            chain: closing_chain.then(|| crate::operation::ChainEntry { position }),
+        }
+    };
+
+    let make_drafted = || {
+        let definition = crate::planning::fixtures::with_mtp_head(tiny_definition());
+        let manifest = super::fixtures::tiny_manifest(&definition);
+        let method = crate::PlannedMethod::Mtp {
+            greedy_proposals: 1,
+            sampled_proposals: 1,
+            widths: crate::DraftWidths::Adaptive,
+        };
+        fixture_over(
+            definition,
+            manifest,
+            limits(2, 6, false),
+            method,
+            None,
+            false,
+            platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        )
+    };
+
+    let (mut domain, mut bindings) = make_drafted();
+    measure_load(&mut domain, &mut bindings);
+
+    // 1. Empty chunk-0 prime + chained chunks 1 & 2 + in-flight relief between
+    //    chunk 0 and chunk 1: previously panicked at `claim_queued` with
+    //    "0 bytes are available" because `head_store` slabs were backed but
+    //    never admitted or pinned at queue admission.
+    {
+        let request = RequestId(96);
+        open(&mut domain, &mut bindings, request);
+        let c0 = primed_chunk(request, 0, 0, Vec::new(), true, false);
+        let c1 = primed_chunk(request, 1, 0, vec![TokenId(1)], true, false);
+        let c2 = primed_chunk(request, 2, 1, vec![TokenId(2)], true, false);
+        domain.plan_successors(vec![c1.clone(), c2.clone()]);
+        let flight0 = submit_reserved_target(&mut domain, bindings, vec![c0]);
+        assert_eq!(domain.queue.len(), 2, "both primed chunks must queue with admitted DeferredHead");
+        let (pending0, returned) = finish_one(&mut domain, flight0);
+        bindings = returned;
+        domain.reconcile(pending0, PhysicalDecision::rows(1)).unwrap();
+
+        // Step-boundary memory relief between prediction and claim: pinned
+        // DeferredHead slabs must survive intact and remain claimable.
+        domain
+            .read_memory(false, &std::collections::BTreeSet::new(), crate::memory::ledger::ReliefBoundary::InFlight)
+            .unwrap();
+
+        for chunk in [c1, c2] {
+            let flight = submit_claimed(&mut domain, bindings, vec![chunk]);
+            let (pending, returned) = finish_one(&mut domain, flight);
+            bindings = returned;
+            domain.reconcile(pending, PhysicalDecision::rows(1)).unwrap();
+        }
+        assert_eq!(domain.chain_holder(), None);
+        let checkpoint = domain.resume_state(request).unwrap();
+        assert_eq!(checkpoint.target.position(), 3);
+        assert_eq!(checkpoint.head.as_ref().unwrap().position(), 2);
+        {
+            let mut unchained = domain.unchained(&mut bindings).unwrap();
+            domain.provision_open(&mut unchained).unwrap();
+        }
+        domain.close(request).unwrap();
+    }
+
+    // 2. Closing chunk whose `front` successor (`successor(1)`) requires a
+    //    2nd head graph workspace beyond the 1-place floor: `claim_slots`
+    //    must refuse BEFORE popping the flight or taking states, and the
+    //    subsequent unpipelined path matches an unchained run's state & ledger.
+    {
+        let run_case = |domain: &mut ExecutorDomain<TestFamily>,
+                        mut bindings: StateBindings,
+                        request: RequestId,
+                        queue_closing: bool|
+         -> (StateBindings, usize, usize, u64) {
+            open(domain, &mut bindings, request);
+            let c0 = primed_chunk(request, 0, 0, Vec::new(), true, false);
+            let c1_closing = primed_chunk(request, 1, 0, vec![TokenId(1)], true, true);
+            if queue_closing {
+                domain.plan_successors(vec![c1_closing.clone()]);
+            }
+            let flight0 = submit_reserved_target(domain, bindings, vec![c0]);
+            let (pending0, mut bindings) = finish_one(domain, flight0);
+            domain.reconcile(pending0, PhysicalDecision::rows(1)).unwrap();
+            domain
+                .read_memory(false, &std::collections::BTreeSet::new(), crate::memory::ledger::ReliefBoundary::InFlight)
+                .unwrap();
+            // `c1_closing` needs 2 head workspaces (priming + front), whereas
+            // the 1-place head graph has only 1, so `claim_slots` must refuse
+            // without panicking and leave the chain cleanly concludable.
+            assert!(
+                domain.claim_slots(std::slice::from_ref(&c1_closing)).is_none(),
+                "closing chunk requiring 2 head workspaces must not claim on a 1-slot head graph"
+            );
+            // Retry unpipelined: `provision` concludes the chain cleanly and
+            // grows state slabs (stopping only at `TestFamily`'s absent head
+            // weight loader), then target work finishes matching unchained.
+            let c1_retry = primed_chunk(request, 1, 0, vec![TokenId(1)], true, false);
+            match domain.provision(&mut bindings, std::slice::from_ref(&c1_retry), None) {
+                Ok(()) => {}
+                Err(DomainError::Input(detail)) if detail == "head component is disabled" => {}
+                Err(error) => panic!("provisioning fallback retry failed: {error}"),
+            }
+            assert!(domain.queue.is_empty() && domain.chain_holder().is_none());
+            let flight1 = submit_reserved_target(domain, bindings, vec![prefill(request, 1)]);
+            let (pending1, mut bindings) = finish_one(domain, flight1);
+            domain.reconcile(pending1, PhysicalDecision::rows(1)).unwrap();
+            let checkpoint = domain.resume_state(request).unwrap();
+            let (t_pos, h_pos, bytes) = (
+                checkpoint.target.position(),
+                checkpoint.head.as_ref().unwrap().position(),
+                domain.committed_state_bytes(),
+            );
+            {
+                let mut unchained = domain.unchained(&mut bindings).unwrap();
+                domain.provision_open(&mut unchained).unwrap();
+            }
+            domain.close(request).unwrap();
+            (bindings, t_pos, h_pos, bytes)
+        };
+        let (returned, t1, h1, b1) = run_case(&mut domain, bindings, RequestId(97), true);
+        let (_returned, t2, h2, b2) = run_case(&mut domain, returned, RequestId(98), false);
+        assert_eq!((t1, h1, b1), (t2, h2, b2), "chained fallback retry must match unchained state & ledger");
+    }
+
+    // 3. Enabled-head native fixture with actual state-page shortage
+    //    (`Error::Capacity` from `HistoryDomain::admission`) where a closing
+    //    chunk's `prime` fits the last row of the last free page while its
+    //    closing `front` successor (`entry.successor(1)`) hits `Error::Capacity`.
+    //    `build_chain` must shorten to the admitted prefix without aborting `c0`,
+    //    the admitted prefix executes, and after releasing competing rows,
+    //    submitting the very same closing primed operation matches an unchained
+    //    reference in target position, head position, and committed state ledger.
+    {
+        let (directory, _, mut domain, mut bindings) =
+            super::fixtures::loaded::drafted_chaining("deferred_head_capacity_shortage", 8, 6);
+        domain.bind_component(ReservationLane::Head).unwrap();
+        let real_chunk = |request: RequestId,
+                          position: usize,
+                          prime_pos: usize,
+                          prime_tokens: Vec<TokenId>,
+                          select_out: bool,
+                          closing_chain: bool| {
+            Operation::Forward {
+                request,
+                kind: WorkKind::Prefill,
+                tokens: if prime_tokens.is_empty() {
+                    vec![TokenId(1)]
+                } else {
+                    prime_tokens.clone()
+                },
+                position,
+                conditioning: None,
+                demand: if select_out && closing_chain {
+                    crate::batching::Demand::SELECT | crate::batching::Demand::DEVICE_FEATURES
+                } else if select_out {
+                    crate::batching::Demand::SELECT | crate::batching::Demand::FEATURES
+                } else {
+                    crate::batching::Demand::FEATURES
+                },
+                select: if select_out {
+                    vec![crate::SelectSpec {
+                        sampling: crate::Sampling::Greedy,
+                        seed: 1,
+                        position,
+                        domain: 0,
+                        mask: None,
+                        shaping: crate::Shaping::default(),
+                        history: None,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                committed: 1,
+                prime: Some(crate::operation::Priming {
+                    position: prime_pos,
+                    tokens: prime_tokens,
+                    boundary: true,
+                    draft_from: position,
+                }),
+                front: Vec::new(),
+                chain: closing_chain.then(|| crate::operation::ChainEntry { position }),
+            }
+        };
+
+        // Drain `head_store` to 0 free pages with competing requests, then release 1 page.
+        let mut competing_ids = Vec::new();
+        let mut competing_advances = Vec::new();
+        for idx in 0..64u64 {
+            let cid = RequestId(200 + idx);
+            open(&mut domain, &mut bindings, cid);
+            let adv = match domain.head_state(cid).unwrap().successor(1) {
+                Err(magnitude_state::Error::Unbacked) => {
+                    let demands = domain.head_state(cid).unwrap().demands(1);
+                    domain
+                        .grant_state_growth(&mut bindings, true, &demands, &[], 1)
+                        .unwrap();
+                    domain.head_state(cid).unwrap().successor(1)
+                }
+                other => other,
+            };
+            match adv {
+                Ok(advance) => {
+                    competing_ids.push(cid);
+                    competing_advances.push(advance);
+                }
+                Err(magnitude_state::Error::Capacity { .. }) => {
+                    domain.close(cid).unwrap();
+                    break;
+                }
+                Err(other) => panic!("unexpected head_store error while draining pages: {other}"),
+            }
+        }
+        assert!(
+            !competing_advances.is_empty(),
+            "expected competing requests to fill head_store to capacity"
+        );
+        competing_advances.pop();
+
+        let holder = RequestId(100);
+        open(&mut domain, &mut bindings, holder);
+        let mut page_rows = 1usize;
+        for k in 1..=6usize {
+            match domain.head_state(holder).unwrap().successor(k) {
+                Ok(_probe) => page_rows = k,
+                Err(magnitude_state::Error::Capacity { .. }) => break,
+                Err(other) => panic!("unexpected probe error: {other}"),
+            }
+        }
+        assert!(
+            (1..=6).contains(&page_rows),
+            "expected page_rows in 1..=6 for context_limit=8, got {page_rows}"
+        );
+        // `c0` has empty prime; `prefix` uses `page_rows - 1` rows in the last
+        // free page; `closing_with_front` takes the last row for `prime` (1 token)
+        // so its `front` (`entry.successor(1)`) crosses into an exhausted page and
+        // hits `Error::Capacity`.
+        let c0 = real_chunk(holder, 0, 0, Vec::new(), false, false);
+        let prefix: Vec<Operation> = (0..page_rows - 1)
+            .map(|i| real_chunk(holder, 1 + i, i, vec![TokenId(1 + i as u32)], false, false))
+            .collect();
+        let closing_with_front = real_chunk(
+            holder,
+            page_rows,
+            page_rows - 1,
+            vec![TokenId(100)],
+            true,
+            true,
+        );
+        domain.plan_successors(prefix.clone());
+        let ReservedResources::Target(reservation0) = domain
+            .reserve(&mut bindings, std::slice::from_ref(&c0))
+            .unwrap()
+            .into_resources()
+        else {
+            panic!("expected target reservation");
+        };
+        let mut planned = prefix.clone();
+        planned.push(closing_with_front);
+        domain.plan_successors(planned);
+        let flight0 = domain
+            .submit_target(bindings, std::slice::from_ref(&c0), reservation0)
+            .unwrap_or_else(|failure| panic!("c0 must not abort when closing front hits Error::Capacity: {}", failure.error()));
+        assert_eq!(
+            domain.queue.len(),
+            prefix.len(),
+            "Error::Capacity on closing front successor must shorten the chain to admitted prefix"
+        );
+        // Execute the admitted prefix `[c0, prefix...]`.
+        let (pending0, returned) = finish_one(&mut domain, flight0);
+        bindings = returned;
+        domain.reconcile(pending0, PhysicalDecision::rows(1)).unwrap();
+        for chunk in &prefix {
+            let reservation = domain.reserve(&mut bindings, std::slice::from_ref(chunk)).unwrap();
+            let ReservedResources::Target(claim @ TargetGraphReservation::Claim(_)) =
+                reservation.into_resources()
+            else {
+                panic!("admitted prefix chunk must claim queued step");
+            };
+            let flight = domain
+                .submit_target(bindings, std::slice::from_ref(chunk), claim)
+                .unwrap_or_else(|failure| panic!("prefix claim failed: {}", failure.error()));
+            let (pending, returned) = finish_one(&mut domain, flight);
+            bindings = returned;
+            domain.reconcile(pending, PhysicalDecision::rows(1)).unwrap();
+        }
+        assert_eq!(domain.chain_holder(), None);
+        assert_eq!(domain.target_state(holder).unwrap().position(), page_rows);
+        assert_eq!(domain.head_state(holder).unwrap().position(), page_rows - 1);
+
+        // Release competing rows and close competing requests, then submit the
+        // closing primed operation (`SELECT | FEATURES` + `prime: Some(...)`)
+        // end-to-end on the enabled-head native fixture.
+        drop(competing_advances);
+        for cid in competing_ids {
+            domain.close(cid).unwrap();
+        }
+        let closing_primed = real_chunk(
+            holder,
+            page_rows,
+            page_rows - 1,
+            vec![TokenId(100)],
+            true,
+            false,
+        );
+        let flight_close = submit_reserved_target(&mut domain, bindings, vec![closing_primed]);
+        let (pending_close, mut bindings) = finish_one(&mut domain, flight_close);
+        domain.reconcile(pending_close, PhysicalDecision::rows(1)).unwrap();
+        let chained_state = (
+            domain.target_state(holder).unwrap().position(),
+            domain.head_state(holder).unwrap().position(),
+            domain.committed_state_bytes(),
+        );
+        assert_eq!(chained_state.0, page_rows + 1);
+        assert_eq!(chained_state.1, page_rows);
+        {
+            let mut unchained = domain.unchained(&mut bindings).unwrap();
+            domain.provision_open(&mut unchained).unwrap();
+        }
+        domain.close(holder).unwrap();
+
+        // Unchained reference on the exact same `[c0, prefix..., closing_primed]` operations.
+        let reference = RequestId(101);
+        open(&mut domain, &mut bindings, reference);
+        let ref_c0 = real_chunk(reference, 0, 0, Vec::new(), false, false);
+        let ref_prefix: Vec<Operation> = (0..page_rows - 1)
+            .map(|i| real_chunk(reference, 1 + i, i, vec![TokenId(1 + i as u32)], false, false))
+            .collect();
+        let ref_closing = real_chunk(reference, page_rows, page_rows - 1, vec![TokenId(100)], true, false);
+        for op in std::iter::once(ref_c0)
+            .chain(ref_prefix)
+            .chain(std::iter::once(ref_closing))
+        {
+            let flight = submit_reserved_target(&mut domain, bindings, vec![op]);
+            let (pending, returned) = finish_one(&mut domain, flight);
+            bindings = returned;
+            domain.reconcile(pending, PhysicalDecision::rows(1)).unwrap();
+        }
+        let unchained_state = (
+            domain.target_state(reference).unwrap().position(),
+            domain.head_state(reference).unwrap().position(),
+            domain.committed_state_bytes(),
+        );
+        {
+            let mut unchained = domain.unchained(&mut bindings).unwrap();
+            domain.provision_open(&mut unchained).unwrap();
+        }
+        domain.close(reference).unwrap();
+
+        assert_eq!(
+            chained_state, unchained_state,
+            "shortened chain + identical closing primed retry must match unchained target, head, and state ledger"
+        );
+
+        // Re-plan the exact same `closing_chain = true` operation behind an
+        // eligible predecessor on the same domain now that competition is
+        // released: it must be admitted with its `front` (`deferred_head.front`)
+        // and claimable as a queued step.
+        let replanned = RequestId(102);
+        open(&mut domain, &mut bindings, replanned);
+        let rp_c0 = real_chunk(replanned, 0, 0, Vec::new(), false, false);
+        let rp_closing = real_chunk(replanned, 1, 0, vec![TokenId(100)], true, true);
+        domain.plan_successors(vec![rp_closing.clone()]);
+        let rp_flight0 = submit_reserved_target(&mut domain, bindings, vec![rp_c0]);
+        assert_eq!(
+            domain.queue.len(),
+            1,
+            "closing_chain=true operation must be admitted with its front once competition is released"
+        );
+        let (rp_pending0, returned) = finish_one(&mut domain, rp_flight0);
+        bindings = returned;
+        domain.reconcile(rp_pending0, PhysicalDecision::rows(1)).unwrap();
+        let reservation = domain.reserve(&mut bindings, std::slice::from_ref(&rp_closing)).unwrap();
+        assert!(
+            matches!(reservation.into_resources(), ReservedResources::Target(TargetGraphReservation::Claim(_))),
+            "replanned closing_chain=true chunk must claim queued step with its front"
+        );
+        // Conclude the chain and execute the closing chunk unchained on this
+        // non-fronting CPU fixture so state/ledger stay clean on close.
+        let rp_close_exec = real_chunk(replanned, 1, 0, vec![TokenId(100)], true, false);
+        domain.provision(&mut bindings, std::slice::from_ref(&rp_close_exec), None).unwrap();
+        let rp_flight1 = submit_reserved_target(&mut domain, bindings, vec![rp_close_exec]);
+        let (rp_pending1, returned) = finish_one(&mut domain, rp_flight1);
+        bindings = returned;
+        domain.reconcile(rp_pending1, PhysicalDecision::rows(1)).unwrap();
+        assert_eq!(domain.chain_holder(), None);
+        assert_eq!(domain.target_state(replanned).unwrap().position(), 2);
+        assert_eq!(domain.head_state(replanned).unwrap().position(), 1);
+        {
+            let mut unchained = domain.unchained(&mut bindings).unwrap();
+            domain.provision_open(&mut unchained).unwrap();
+        }
+        domain.close(replanned).unwrap();
+
+        drop(bindings);
+        drop(domain);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+}

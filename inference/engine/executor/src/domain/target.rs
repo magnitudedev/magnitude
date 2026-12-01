@@ -241,7 +241,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         };
         let rest = match self.behind(operations) {
             Behind::Chain { chunks } => {
-                self.build_chain(operations, &first, chunks)
+                self.build_chain(operations, &first, priming.as_ref().map(|p| &p.advance), chunks)
             }
             Behind::Nothing | Behind::Continuation { .. } | Behind::NextChunk { .. } => Ok((Vec::new(), Vec::new())),
         };

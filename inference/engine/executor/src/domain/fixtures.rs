@@ -1950,10 +1950,12 @@ impl ProgramFamily for TestFamily {
         _pressure: &dyn Fn(&dyn ElasticBank) -> Option<crate::domain::RunningPressure>,
     ) -> Result<Chain<Self::TargetSubmission>, crate::programs::ChainRefusal>
     {
-        // The fixture runs no kernels, so it plans no readout: a launch
-        // with rows demanding logits, features or a selection is refused
-        // here, before it runs, rather than finishing without them.
-        if chain.iter().any(|launch| !launch.batch().upload().out_rows.is_empty()) {
+        // The fixture runs no kernels, so it plans no readout for logits or
+        // selections; feature-only primed chunks with a boundary tensor return
+        // a standalone feature readout backed by that boundary tensor.
+        if chain.iter().any(|launch| {
+            !launch.batch().upload().out_rows.is_empty() && launch.boundary().is_none()
+        }) {
             let error = crate::SubmitError::Invariant(crate::InvariantError {
                 context: "controlled fixture",
                 detail: "the fixture plans no readout for a launch demanding outputs".into(),
@@ -1971,12 +1973,27 @@ impl ProgramFamily for TestFamily {
         let now = std::time::Instant::now();
         Ok(chain.map(|launch| {
             let (core, _) = launch.into_submission_parts();
+            let boundary = core.boundary().cloned();
+            let readout = (!core.batch().upload().out_rows.is_empty()).then(|| {
+                let tensor = boundary
+                    .as_ref()
+                    .and_then(|b| b.raw_tensor())
+                    .expect("feature-only controlled launch carries a boundary tensor");
+                crate::programs::TargetReadoutGraphResult {
+                    features: crate::resources::GraphOutputTensor::standalone(tensor),
+                    logits: None,
+                    selected: None,
+                    token_rows: None,
+                    window: 0,
+                    projected_output_rows: Vec::new(),
+                }
+            });
             self.submit(
                 core,
                 (),
                 crate::TargetOutput {
-                    boundary: None,
-                    readout: None,
+                    boundary,
+                    readout,
                     commits: crate::CommitSpan {
                         first: now,
                         last: now,
@@ -1995,9 +2012,21 @@ impl ProgramFamily for TestFamily {
     }
     fn submit_head(
         &mut self,
-        _: ValidatedHeadLaunch,
+        launch: ValidatedHeadLaunch,
     ) -> Result<Self::HeadSubmission, (crate::SubmitError, ValidatedHeadLaunch)> {
-        panic!("controlled fixture does not submit head work")
+        let (core, workspace, output) = launch.into_submission_parts();
+        let control = PendingControl::default();
+        control.resolve(Ok(()));
+        Ok(ControlledHeadSubmission::Work(PendingSubmission {
+            completion: PendingCompletion(control),
+            core,
+            workspace: (workspace, output),
+            output: crate::programs::HeadOutput {
+                selected: crate::programs::HeadSelected::Causal,
+                landed_reads: Vec::new(),
+                expert_steps: Vec::new(),
+            },
+        }))
     }
     fn submit_vision(
         &mut self,
