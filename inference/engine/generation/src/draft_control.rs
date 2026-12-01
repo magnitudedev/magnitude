@@ -31,7 +31,8 @@
 
 use crate::decode_pass_plan::{
     AcceptanceProfile, BatchPlanCandidate, ComputePricing, DecodePassPlan, DecodePassScorer,
-    FrontCreditModel, HorizonLimits, PassCostModel, PassId, RowMissPricing, seal_batch_plans,
+    FrontCreditModel, HorizonLimits, PassCostModel, PassId, PassShape, RowMissPricing,
+    TargetTimingKey, seal_batch_plans,
 };
 use magnitude_cost_model::LaunchPrices;
 use magnitude_executor::{draft_ladder, LaunchDuration, RequestId, StreamedVerifyPrior, TokenId};
@@ -57,17 +58,6 @@ const COST_SAMPLES: usize = 3;
 /// across engine lifetime; least-recently-measured buckets are evicted past
 /// this bound.
 const MAX_COST_BUCKETS: usize = 64;
-/// The rounds of a load after which a launch's durations are stale: a
-/// launch measured again after them is priced by its new durations alone,
-/// and a plain decode not taken for that long is taken again, so a price
-/// left by a busier or freer machine lasts no longer.
-const STALE_ROUNDS: u64 = 100;
-/// Minimum rounds before an older streamed verify width whose cost exceeds
-/// what a more recent, warmed-up narrower width predicts via
-/// `StreamedVerifyPrior` is re-probed (`COST_SAMPLES + 1 = 4`, so a cold-bank
-/// wider width re-probes immediately once a narrower width proves warm, then
-/// backs off exponentially `4 -> 8 -> 16 -> 32 -> 64 -> 100` if confirmed slow).
-const WARMUP_DRIFT_ROUNDS: u64 = 4;
 /// The share of decode time spent on looks: wider and plain, each scaled
 /// down where little can be gained.
 const LOOK_SHARE: f64 = 0.01;
@@ -106,15 +96,101 @@ enum Switch {
     Leave,
 }
 
+/// Online two-sided Page-Hinkley / Welford drift detector on launch durations.
+///
+/// Tracks the running mean and sample standard deviation of settled launch
+/// durations and flags a statistically significant regime shift:
+/// - Symmetric Huber-clamped Page-Hinkley (`z` clamped to `[-3.0, 3.0]`,
+///   0.5-sigma slack, threshold `4.0` — at least two consecutive shifted
+///   samples) so neither a single upward OS stall nor a single lucky low-miss
+///   MoE token wipes out the 3-sample median.
+/// - Immediate single-sample downward reset only on a genuine `>2.5x`
+///   cold-to-warm cliff (`value < prev_mean * 0.4 && z < -3.0`) or when a
+///   strictly narrower width already corroborated a warm-up re-probe
+///   (`corroborated_warmup && z < -3.0`).
+#[derive(Clone, Copy, Debug, Default)]
+struct DriftDetector {
+    count: u64,
+    mean: f64,
+    m2: f64,
+    ph_pos: f64,
+    ph_neg: f64,
+    last_drifted_down: bool,
+}
+
+impl DriftDetector {
+    fn reset_with(&mut self, value: f64, drifted_down: bool) {
+        self.count = 1;
+        self.mean = value;
+        self.m2 = 0.0;
+        self.ph_pos = 0.0;
+        self.ph_neg = 0.0;
+        self.last_drifted_down = drifted_down;
+    }
+
+    fn drifted_down(&self) -> bool {
+        self.last_drifted_down
+    }
+
+    /// Observe `value`; returns `true` if a statistically significant mean
+    /// shift occurred (in which case the caller should drop pre-drift samples).
+    /// When `corroborated_warmup` is `true` (a strictly narrower proven width
+    /// already showed the bank warmed and triggered this re-probe), a single
+    /// `z < -3.0` confirmation clears the stale cold samples immediately.
+    fn observe(&mut self, value: f64, corroborated_warmup: bool) -> bool {
+        if self.count == 0 {
+            self.reset_with(value, false);
+            return false;
+        }
+        let prev_mean = self.mean;
+        let std = if self.count >= 2 {
+            (self.m2 / (self.count - 1) as f64).sqrt()
+        } else {
+            0.0
+        };
+        // Scale-free noise floor (5% of running mean) when prior samples had
+        // zero variance (e.g. identical timings), preventing division by zero
+        // while still detecting genuine regime shifts (e.g. 500 ms -> 50 ms).
+        let sigma = std.max(prev_mean * 0.05).max(1e-9);
+        let diff = value - prev_mean;
+        let z = diff / sigma;
+        let z_clamped = z.clamp(-3.0, 3.0);
+        self.ph_pos = (self.ph_pos + z_clamped - 0.5).max(0.0);
+        self.ph_neg = (self.ph_neg - z_clamped - 0.5).max(0.0);
+        let cold_to_warm_cliff = value < prev_mean * 0.4 && z < -3.0;
+        let warmup_confirmed = corroborated_warmup && z < -3.0;
+        let drifted_down = (self.count >= COST_SAMPLES as u64 && self.ph_neg > 4.0)
+            || cold_to_warm_cliff
+            || warmup_confirmed;
+        let drifted_up = self.count >= COST_SAMPLES as u64 && self.ph_pos > 4.0;
+        if drifted_down || drifted_up {
+            self.reset_with(value, drifted_down);
+            return true;
+        }
+        self.count += 1;
+        let delta = value - self.mean;
+        self.mean += delta / self.count as f64;
+        let delta2 = value - self.mean;
+        self.m2 += delta * delta2;
+        false
+    }
+}
+
 /// A launch's latest durations, oldest first, stored inline (zero heap allocs).
 #[derive(Clone, Copy, Debug)]
 struct Durations {
     samples: [Measured; COST_SAMPLES],
     len: u8,
-    /// Consecutive stale re-probes that confirmed this width is still as slow
-    /// as its prior median; backs off the re-probe interval exponentially
-    /// (`WARMUP_DRIFT_ROUNDS << stale_probes`, capped at `STALE_ROUNDS`).
-    stale_probes: u8,
+    drift: DriftDetector,
+    /// Round when this bucket most recently reached `proven()` or experienced
+    /// a statistically significant drift. Used by `warmed_up` so a steady
+    /// narrower width does not repeatedly re-invalidate a wider width already
+    /// confirmed slow against it.
+    settled_round: u64,
+    /// Round of the reference `settled_round` against which this width was
+    /// last confirmed slow on re-probe, preventing redundant re-probes until a
+    /// newer reference shift occurs (replaces exponential `stale_probes`).
+    confirmed_against_round: u64,
 }
 
 impl Default for Durations {
@@ -122,7 +198,9 @@ impl Default for Durations {
         Self {
             samples: [Measured { round: 0, seconds: 0.0, covering: false }; COST_SAMPLES],
             len: 0,
-            stale_probes: 0,
+            drift: DriftDetector::default(),
+            settled_round: 0,
+            confirmed_against_round: 0,
         }
     }
 }
@@ -160,29 +238,30 @@ impl Durations {
         self.len = write as u8;
     }
 
-    fn reprobe_interval(&self) -> u64 {
-        (WARMUP_DRIFT_ROUNDS << self.stale_probes.min(5)).min(STALE_ROUNDS)
+    fn record(&mut self, round: u64, seconds: f64, covering: bool) {
+        self.record_inner(round, seconds, covering, false);
     }
 
-    fn record(&mut self, round: u64, seconds: f64, covering: bool) {
-        self.retain(|measured| round.saturating_sub(measured.round) < STALE_ROUNDS);
-        if self.len > 0 {
-            let age = round.saturating_sub(self.latest());
-            if age >= self.reprobe_interval() {
-                if seconds < self.cost() {
-                    // Warmup/speedup confirmed on re-probe: drop pre-warmup
-                    // samples so the new warm timing is not outvoted by stale
-                    // cold samples in the 3-sample median.
-                    self.len = 0;
-                    self.stale_probes = 0;
-                } else {
-                    // Re-probe confirmed this width is still slow: keep it
-                    // proven and back off the next re-probe exponentially.
-                    self.stale_probes = self.stale_probes.saturating_add(1);
-                }
-            } else if usize::from(self.len) == COST_SAMPLES {
-                self.stale_probes = 0;
-            }
+    fn record_inner(
+        &mut self,
+        round: u64,
+        seconds: f64,
+        covering: bool,
+        corroborated_warmup: bool,
+    ) {
+        let was_proven = self.proven();
+        let prev_cost = (self.len > 0).then(|| self.cost());
+        let drifted = self.drift.observe(seconds, corroborated_warmup);
+        if drifted {
+            // Statistical drift detected (e.g. cold -> warm transition or
+            // contention shift): drop pre-drift samples so the new regime
+            // takes effect immediately without waiting for fixed expiry.
+            self.len = 0;
+            self.confirmed_against_round = 0;
+            self.settled_round = round;
+        } else if self.len > 0 && seconds >= self.cost() {
+            // Confirmed as slow as prior median on this round.
+            self.confirmed_against_round = round;
         }
         let len = usize::from(self.len);
         if len == COST_SAMPLES {
@@ -191,6 +270,14 @@ impl Durations {
         } else {
             self.samples[len] = Measured { round, seconds, covering };
             self.len = (len + 1) as u8;
+        }
+        // Advance `settled_round` when this width first proves OR when its
+        // proven median strictly improves (smooth residency warm-up without a
+        // sudden >2.5x cliff), so wider cold widths re-probe as residency warms.
+        if (!was_proven && self.proven())
+            || (was_proven && prev_cost.is_some_and(|before| self.cost() < before))
+        {
+            self.settled_round = round;
         }
     }
 
@@ -213,6 +300,10 @@ impl Durations {
         for &(round, seconds) in durations {
             out.samples[usize::from(out.len)] = Measured { round, seconds, covering: false };
             out.len += 1;
+            out.drift.observe(seconds, false);
+        }
+        if out.proven() {
+            out.settled_round = out.latest();
         }
         out
     }
@@ -220,16 +311,23 @@ impl Durations {
     /// Drop the durations measured beside a cover read, which has ended.
     fn settle(&mut self) {
         self.retain(|measured| !measured.covering);
-        self.stale_probes = 0;
+        self.confirmed_against_round = 0;
+        self.settled_round = if self.proven() { self.latest() } else { 0 };
+        self.drift = DriftDetector::default();
+        for m in self.as_slice().to_vec() {
+            self.drift.observe(m.seconds, false);
+        }
     }
 
     fn measured(&self) -> bool {
         self.len > 0
     }
 
-    /// Whether the latest measurement is still within [`STALE_ROUNDS`] of `round`.
-    fn is_fresh(&self, round: u64) -> bool {
-        self.len > 0 && round.saturating_sub(self.latest()) < STALE_ROUNDS
+    /// Whether any settled measurement exists in the current physical regime
+    /// (regime transitions invalidate buckets structurally via `regime_epoch`,
+    /// and in-regime shifts are caught by [`DriftDetector`]).
+    fn is_fresh(&self, _round: u64) -> bool {
+        self.len > 0
     }
 
     /// Whether the cost rests on its full share of durations.
@@ -241,10 +339,16 @@ impl Durations {
         self.as_slice().last().map_or(0, |measured| measured.round)
     }
 
+    fn earliest(&self) -> u64 {
+        self.as_slice().first().map_or(0, |measured| measured.round)
+    }
+
     fn scale(&mut self, factor: f64) {
         for measured in &mut self.samples[..usize::from(self.len)] {
             measured.seconds *= factor;
         }
+        self.drift.mean *= factor;
+        self.drift.m2 *= factor * factor;
     }
 }
 
@@ -262,6 +366,8 @@ struct DepthMeans {
     usual: f64,
     spread: f64,
     blocks: u32,
+    /// Consecutive rounds since this depth was last scored.
+    unscored_rounds: u32,
 }
 
 impl DepthMeans {
@@ -271,12 +377,14 @@ impl DepthMeans {
         usual: 1.0,
         spread: 0.0,
         blocks: 0,
+        unscored_rounds: 0,
     };
 
     /// Both means are plain until the depth has had their share of blocks,
     /// so a load's first block replaces what it assumed.
     fn score(&mut self, right: bool) {
         self.blocks = self.blocks.saturating_add(1);
+        self.unscored_rounds = 0;
         let weight = |memory: f64| (1.0 / f64::from(self.blocks)).max(memory);
         let right = f64::from(u8::from(right));
         self.current += weight(MEMORY) * (right - self.current);
@@ -293,6 +401,7 @@ impl DepthMeans {
     /// expects the load's acceptance again once the stretch is that old,
     /// whether or not a look has come since.
     fn unscored(&mut self) {
+        self.unscored_rounds = self.unscored_rounds.saturating_add(1);
         self.current += USUAL * (self.usual - self.current);
     }
 
@@ -352,26 +461,59 @@ impl Calibration {
     }
 
     /// How many times as often as the depth's proposals one of `confidence`
-    /// is right. Each mean counts one proposal more at the mean around it
-    /// (an even chance for the depth's), so a bin that has seen nothing is
-    /// right as often as the depth's proposals are.
+    /// is right. Each bin counts one proposal more at the depth's mean (an
+    /// even chance for an empty depth), and a stack-allocated Pool-Adjacent-
+    /// Violators (`PAV`) isotonic pass enforces `a_0 <= a_1 <= ... <= a_{BINS-1}`
+    /// by construction so noisy low-confidence bins never outrank higher ones.
     fn lift(&self, confidence: f32) -> f64 {
         let (right, reached) = self.bins.iter().fold((0.0, 0.0), |(right, reached), bin| {
             (right + bin.0, reached + bin.1)
         });
         let depth = (right + 0.5) / (reached + 1.0);
-        let (right, reached) = self.bins[Self::bin(confidence)];
-        (right + depth) / (reached + 1.0) / depth
+        // Stack-allocated PAV over `BINS` smoothed bins: `(weighted_right, weight, end_bin)`.
+        let mut blocks = [(0.0f64, 0.0f64, 0usize); BINS];
+        let mut len = 0usize;
+        for (b, &(r, n)) in self.bins.iter().enumerate() {
+            let mut sum_r = r + depth;
+            let mut sum_w = n + 1.0;
+            while len > 0 && blocks[len - 1].0 * sum_w > sum_r * blocks[len - 1].1 {
+                len -= 1;
+                sum_r += blocks[len].0;
+                sum_w += blocks[len].1;
+            }
+            blocks[len] = (sum_r, sum_w, b);
+            len += 1;
+        }
+        let target = Self::bin(confidence);
+        for &(sum_r, sum_w, end_bin) in &blocks[..len] {
+            if target <= end_bin {
+                return (sum_r / sum_w) / depth;
+            }
+        }
+        1.0
     }
 }
+
+/// Typed physical regime identity for target decode/verify measurements.
+/// Kept strictly distinct from [`DraftRegimeId`] so a target bank resize can
+/// never accidentally conflate or invalidate resident-drafter measurements.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TargetRegimeId(pub Option<u64>);
+
+/// Typed physical regime identity for drafter launch measurements.
+/// `DraftRegimeId(None)` for resident drafters (surviving target bank resizes);
+/// `DraftRegimeId(Some(epoch))` only when the drafter itself is banked/streamed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DraftRegimeId(pub Option<u64>);
 
 /// Measured launch costs at one context class and sequence count.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LaunchCosts {
     /// By generated proposals.
     draft: BTreeMap<usize, Durations>,
-    /// By target rows.
-    verify: BTreeMap<usize, Durations>,
+    /// Target pass outcomes keyed by typed [`TargetTimingKey`] (keeping
+    /// `F == 0` and `F > 0` on the same padded width strictly isolated).
+    outcomes: BTreeMap<TargetTimingKey, Durations>,
     enter: Durations,
     leave: Durations,
 }
@@ -380,22 +522,106 @@ impl LaunchCosts {
     fn record(costs: &mut BTreeMap<usize, Durations>, round: u64, size: usize, seconds: f64, covering: bool) {
         costs.entry(size).or_default().record(round, seconds, covering);
     }
+
+    /// Pure (`F == 0`) target verify measurement for `rows` total rows, if any.
+    pub fn pure_verify_seconds(&self, rows: usize) -> Option<f64> {
+        self.outcomes
+            .get(&TargetTimingKey::pure(rows))
+            .filter(|d| d.measured())
+            .map(Durations::cost)
+    }
+
+    /// Measured target outcome for an exact [`TargetTimingKey`] (including
+    /// mixed `F > 0` passes isolated from `F == 0` on the same padded width).
+    pub fn outcome_seconds(&self, key: TargetTimingKey) -> Option<f64> {
+        self.outcomes
+            .get(&key)
+            .filter(|d| d.measured())
+            .map(Durations::cost)
+    }
 }
 
-/// Measured target launch costs at one `(regime_epoch, context_class, sequences)`:
-/// keyed to the target expert bank's physical `regime_epoch` so target durations
-/// measured under a prior tier/residency regime are inapplicable by construction.
+/// Measured target launch costs at one `(TargetRegimeId, context_class, sequences)`:
+/// keyed to the target expert bank's physical [`TargetRegimeId`] so target
+/// durations measured under a prior tier/residency regime are inapplicable by
+/// construction, and keyed per pass by [`TargetTimingKey`] so `F = 0` and
+/// `F > 0` passes on the same padded width never share timing buckets.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct TargetCosts {
-    /// By target rows.
-    verify: BTreeMap<usize, Durations>,
+    /// Target pass outcomes by typed [`TargetTimingKey`].
+    outcomes: BTreeMap<TargetTimingKey, Durations>,
     enter: Durations,
     leave: Durations,
 }
 
 impl TargetCosts {
+    fn pure_verify(&self, rows: usize) -> Option<&Durations> {
+        self.outcomes.get(&TargetTimingKey::pure(rows))
+    }
+
+    fn contains_pure(&self, rows: usize) -> bool {
+        self.outcomes.contains_key(&TargetTimingKey::pure(rows))
+    }
+
+    fn pure_verify_iter(&self) -> impl Iterator<Item = (usize, &Durations)> {
+        self.outcomes
+            .iter()
+            .filter(|(k, _)| k.is_pure())
+            .map(|(k, d)| (k.compulsory_rows, d))
+    }
+
+    fn has_any_pure(&self) -> bool {
+        self.outcomes.keys().any(TargetTimingKey::is_pure)
+    }
+
+    #[cfg(test)]
+    fn insert_pure(&mut self, rows: usize, durations: Durations) {
+        self.outcomes.insert(TargetTimingKey::pure(rows), durations);
+    }
+
+    /// Whether residency warmed up after `d` (at pure `rows`) was measured: a
+    /// strictly narrower proven pass (pure `F == 0` or mixed `F > 0`, using
+    /// total executed rows `compulsory_rows + front_rows`) measured strictly
+    /// more recently than `d` and newer than `d.confirmed_against_round`
+    /// implies a lower cost via `StreamedVerifyPrior`, without crossing
+    /// `vram_knee_rows`.
+    fn is_warmed_up(
+        &self,
+        prior: &StreamedVerifyPrior,
+        sequences: usize,
+        rows: usize,
+        d: &Durations,
+    ) -> bool {
+        let Some(prior_rows) = RoundCosts::prior_verify_seconds(prior, sequences, rows) else {
+            return false;
+        };
+        self.outcomes.iter().any(|(ref_key, ref_dur)| {
+            let ref_rows = ref_key.compulsory_rows + ref_key.front_rows;
+            // A below-knee width fitting in VRAM does not imply an above-knee
+            // width stopped thrashing.
+            let crosses_vram_knee =
+                prior.vram_knee_rows.is_some_and(|knee| ref_rows <= knee && rows > knee);
+            // A proven wider width is only invalidated when the narrower
+            // reference was measured strictly after `d` (or experienced
+            // downward drift / median improvement), not when both widths were
+            // measured concurrently.
+            let newer_regime = !d.proven()
+                || ref_dur.earliest() > d.latest()
+                || (ref_dur.settled_round > d.latest() && ref_dur.drift.drifted_down());
+            !crosses_vram_knee
+                && ref_rows < rows
+                && ref_dur.proven()
+                && newer_regime
+                && ref_dur.settled_round > d.latest()
+                && ref_dur.settled_round > d.confirmed_against_round
+                && RoundCosts::prior_verify_seconds(prior, sequences, ref_rows)
+                    .filter(|&p| p > 0.0)
+                    .is_some_and(|prior_ref| ref_dur.cost() * (prior_rows / prior_ref) < d.cost())
+        })
+    }
+
     fn settle(&mut self) {
-        self.verify.retain(|_, durations| {
+        self.outcomes.retain(|_, durations| {
             durations.settle();
             durations.measured()
         });
@@ -404,12 +630,22 @@ impl TargetCosts {
     }
 
     fn record_plain(&mut self, round: u64, seconds: f64, covering: bool) -> Option<f64> {
-        let before = self.verify.get(&1).map(Durations::cost);
-        LaunchCosts::record(&mut self.verify, round, 1, seconds, covering);
+        let plain_key = TargetTimingKey::pure(1);
+        let before = self
+            .outcomes
+            .get(&plain_key)
+            .filter(|d| d.proven())
+            .map(Durations::cost);
+        self.outcomes
+            .entry(plain_key)
+            .or_default()
+            .record(round, seconds, covering);
         let before = before.filter(|before| *before > 0.0)?;
-        let factor = self.verify[&1].cost() / before;
-        for (_, durations) in self.verify.iter_mut().filter(|(rows, _)| **rows != 1) {
-            durations.scale(factor);
+        let factor = self.outcomes[&plain_key].cost() / before;
+        for (key, durations) in self.outcomes.iter_mut() {
+            if *key != plain_key {
+                durations.scale(factor);
+            }
         }
         self.enter.scale(factor);
         self.leave.scale(factor);
@@ -431,11 +667,11 @@ impl TargetCosts {
     }
 
     fn is_empty(&self) -> bool {
-        self.verify.is_empty() && !self.enter.measured() && !self.leave.measured()
+        self.outcomes.is_empty() && !self.enter.measured() && !self.leave.measured()
     }
 
     fn latest(&self) -> u64 {
-        self.verify
+        self.outcomes
             .values()
             .chain([&self.enter, &self.leave])
             .map(Durations::latest)
@@ -444,11 +680,11 @@ impl TargetCosts {
     }
 }
 
-/// Evict the least-recently-updated `(regime_epoch, context_class, sequences)`
+/// Evict the least-recently-updated `(DraftRegimeId, context_class, sequences)`
 /// draft buckets whenever `costs` exceeds [`MAX_COST_BUCKETS`], never evicting `keep`.
 fn prune_draft_costs(
-    costs: &mut BTreeMap<(Option<u64>, usize, usize), BTreeMap<usize, Durations>>,
-    keep: (Option<u64>, usize, usize),
+    costs: &mut BTreeMap<(DraftRegimeId, usize, usize), BTreeMap<usize, Durations>>,
+    keep: (DraftRegimeId, usize, usize),
 ) {
     while costs.len() > MAX_COST_BUCKETS {
         let Some(victim) = costs
@@ -466,8 +702,8 @@ fn prune_draft_costs(
 /// Evict the least-recently-updated target buckets whenever `costs` exceeds
 /// [`MAX_COST_BUCKETS`], never evicting `keep`.
 fn prune_target_costs(
-    costs: &mut BTreeMap<(Option<u64>, usize, usize), TargetCosts>,
-    keep: (Option<u64>, usize, usize),
+    costs: &mut BTreeMap<(TargetRegimeId, usize, usize), TargetCosts>,
+    keep: (TargetRegimeId, usize, usize),
 ) {
     while costs.len() > MAX_COST_BUCKETS {
         let Some(victim) = costs
@@ -486,12 +722,12 @@ fn prune_target_costs(
 /// requests sharing a launch. Borrows `DraftLoadState`'s draft and target cost
 /// tables under the load's lock with zero cloning.
 struct RoundCosts<'a> {
-    draft_costs: &'a BTreeMap<(Option<u64>, usize, usize), BTreeMap<usize, Durations>>,
-    target_costs: &'a BTreeMap<(Option<u64>, usize, usize), TargetCosts>,
+    draft_costs: &'a BTreeMap<(DraftRegimeId, usize, usize), BTreeMap<usize, Durations>>,
+    target_costs: &'a BTreeMap<(TargetRegimeId, usize, usize), TargetCosts>,
     verify_prior: Option<&'a StreamedVerifyPrior>,
     launch_prices: Option<&'a LaunchPrices>,
-    draft_regime_epoch: Option<u64>,
-    target_regime_epoch: Option<u64>,
+    draft_regime_id: DraftRegimeId,
+    target_regime_id: TargetRegimeId,
     round: u64,
     context_class: usize,
     /// Requests sharing each launch.
@@ -503,8 +739,8 @@ struct RoundCosts<'a> {
 impl<'a> RoundCosts<'a> {
     #[allow(clippy::too_many_arguments)]
     fn from_parts(
-        draft_costs: &'a BTreeMap<(Option<u64>, usize, usize), BTreeMap<usize, Durations>>,
-        target_costs: &'a BTreeMap<(Option<u64>, usize, usize), TargetCosts>,
+        draft_costs: &'a BTreeMap<(DraftRegimeId, usize, usize), BTreeMap<usize, Durations>>,
+        target_costs: &'a BTreeMap<(TargetRegimeId, usize, usize), TargetCosts>,
         verify_prior: Option<&'a StreamedVerifyPrior>,
         launch_prices: Option<&'a LaunchPrices>,
         round: u64,
@@ -512,18 +748,20 @@ impl<'a> RoundCosts<'a> {
         sequences: usize,
         after_drafting: Option<bool>,
     ) -> Self {
-        let target_regime_epoch = verify_prior.map(|p| p.regime_epoch);
-        let draft_regime_epoch = launch_prices
-            .is_some_and(LaunchPrices::is_draft_banked)
-            .then_some(target_regime_epoch)
-            .flatten();
+        let target_regime_id = TargetRegimeId(verify_prior.map(|p| p.regime_epoch));
+        let draft_regime_id = DraftRegimeId(
+            launch_prices
+                .is_some_and(LaunchPrices::is_draft_banked)
+                .then_some(target_regime_id.0)
+                .flatten(),
+        );
         Self {
             draft_costs,
             target_costs,
             verify_prior,
             launch_prices,
-            draft_regime_epoch,
-            target_regime_epoch,
+            draft_regime_id,
+            target_regime_id,
             round,
             context_class,
             sequences,
@@ -552,18 +790,18 @@ impl<'a> RoundCosts<'a> {
 
     fn own_draft(&self) -> Option<&BTreeMap<usize, Durations>> {
         self.draft_costs
-            .get(&(self.draft_regime_epoch, self.context_class, self.sequences))
+            .get(&(self.draft_regime_id, self.context_class, self.sequences))
     }
 
     fn own_target(&self) -> Option<&TargetCosts> {
         self.target_costs
-            .get(&(self.target_regime_epoch, self.context_class, self.sequences))
+            .get(&(self.target_regime_id, self.context_class, self.sequences))
     }
 
     /// Draft measurements in the current regime at no longer a context and of
     /// no more requests.
     fn lesser_draft(&self) -> impl Iterator<Item = &BTreeMap<usize, Durations>> + '_ {
-        let (regime, context_class, sequences) = (self.draft_regime_epoch, self.context_class, self.sequences);
+        let (regime, context_class, sequences) = (self.draft_regime_id, self.context_class, self.sequences);
         self.draft_costs
             .range((regime, 0, 0)..=(regime, context_class, sequences))
             .filter(move |&(&(r, context, shared), _)| {
@@ -578,7 +816,7 @@ impl<'a> RoundCosts<'a> {
     /// Target measurements in the current regime at no longer a context and of
     /// no more requests.
     fn lesser_target(&self) -> impl Iterator<Item = &TargetCosts> + '_ {
-        let (regime, context_class, sequences) = (self.target_regime_epoch, self.context_class, self.sequences);
+        let (regime, context_class, sequences) = (self.target_regime_id, self.context_class, self.sequences);
         self.target_costs
             .range((regime, 0, 0)..=(regime, context_class, sequences))
             .filter(move |&(&(r, context, shared), _)| {
@@ -593,7 +831,7 @@ impl<'a> RoundCosts<'a> {
     /// Draft measurements in the current regime of as many requests at a
     /// shorter context, with how many times longer this context class is.
     fn shorter_draft(&self) -> impl Iterator<Item = (f64, &BTreeMap<usize, Durations>)> + '_ {
-        let (regime, context_class, sequences) = (self.draft_regime_epoch, self.context_class, self.sequences);
+        let (regime, context_class, sequences) = (self.draft_regime_id, self.context_class, self.sequences);
         self.draft_costs
             .range((regime, 0, 0)..(regime, context_class, 0))
             .filter(move |&(&(r, context, shared), _)| r == regime && context < context_class && shared == sequences)
@@ -603,7 +841,7 @@ impl<'a> RoundCosts<'a> {
     /// Target measurements in the current regime of as many requests at a
     /// shorter context, with how many times longer this context class is.
     fn shorter_target(&self) -> impl Iterator<Item = (f64, &TargetCosts)> + '_ {
-        let (regime, context_class, sequences) = (self.target_regime_epoch, self.context_class, self.sequences);
+        let (regime, context_class, sequences) = (self.target_regime_id, self.context_class, self.sequences);
         self.target_costs
             .range((regime, 0, 0)..(regime, context_class, 0))
             .filter(move |&(&(r, context, shared), _)| r == regime && context < context_class && shared == sequences)
@@ -630,22 +868,42 @@ impl<'a> RoundCosts<'a> {
     /// without re-probing a genuinely slow wide cliff when narrower widths
     /// already draft cleanly.
     fn unproven_superseded(&self, d: &Durations, scale: f64) -> bool {
-        if d.proven() || self.round.saturating_sub(d.latest()) < d.reprobe_interval() {
+        if d.proven() {
             return false;
         }
         let plain_rows = self.sequences.max(1);
         self.own_target().is_some_and(|own| {
-            own.verify.get(&plain_rows).is_some_and(|plain| {
-                plain.proven()
-                    && plain.is_fresh(self.round)
-                    && plain.latest() > d.latest()
-                    && d.cost() > plain.cost() * scale
-                    && own.verify.iter().all(|(&r, other)| {
+            own.pure_verify(plain_rows).is_some_and(|plain| {
+                let plain_earliest = plain.earliest();
+                // Structural cold-window M=1 lockout: every measured non-plain
+                // width is unproven and predates `plain`'s entire proven window
+                // by at least one `COST_SAMPLES` window (proving `plain` is
+                // actively locking out drafting rather than merely completing
+                // its initial `plain_unsettled` burst), with at least one
+                // unproven width showing super-linear cold inflation.
+                let min_gap = COST_SAMPLES as u64;
+                let unproven_m1_lockout = plain_earliest.saturating_sub(d.latest()) >= min_gap
+                    && own.pure_verify_iter().any(|(r, other)| {
+                        r > plain_rows
+                            && !other.proven()
+                            && other.cost() > plain.cost() * (r as f64 / plain_rows as f64)
+                    })
+                    && own.pure_verify_iter().all(|(r, other)| {
+                        r <= plain_rows
+                            || (!other.proven()
+                                && plain_earliest.saturating_sub(other.latest()) >= min_gap)
+                    });
+                let dead_zone_lockout = d.cost() > plain.cost() * scale
+                    && own.pure_verify_iter().all(|(r, other)| {
                         r <= plain_rows
                             || (!other.proven()
                                 && plain.latest() > other.latest()
                                 && other.cost() > plain.cost() * (r as f64 / plain_rows as f64))
-                    })
+                    });
+                plain.proven()
+                    && plain.is_fresh(self.round)
+                    && plain.latest() > d.latest()
+                    && (unproven_m1_lockout || dead_zone_lockout)
             })
         })
     }
@@ -664,7 +922,7 @@ impl<'a> RoundCosts<'a> {
 
     fn draft_seconds_from_table(&self, size: usize) -> f64 {
         let own = self.own_draft();
-        let banked_draft = self.draft_regime_epoch.is_some();
+        let banked_draft = self.is_streamed();
         let is_live = |generated: usize, d: &Durations| {
             (!banked_draft || d.is_fresh(self.round))
                 && !self.unproven_superseded(d, generated.max(1) as f64)
@@ -692,40 +950,83 @@ impl<'a> RoundCosts<'a> {
         larger.chain(shorter).fold(unproven, f64::min)
     }
 
+    /// Whether this load is a streamed/banked MoE load (either `verify_prior`
+    /// has populated or `launch_prices.is_banked()` is true).
+    fn is_streamed(&self) -> bool {
+        self.verify_prior.is_some()
+            || self.launch_prices.is_some_and(LaunchPrices::is_banked)
+    }
+
+    /// On banked/streamed MoE before `verify_prior` populates, an unproven
+    /// (`!d.proven()`) cold wider verify sample (`rows > plain_rows`) that
+    /// predates a strictly narrower proven width (`ref_rows < rows`) and
+    /// exceeds the sub-linear upper bound `ref_dur.cost() * (rows / ref_rows)`
+    /// is structurally stale and must be invalidated for re-probe.
+    fn unproven_superlinear_verify(&self, rows: usize, d: &Durations) -> bool {
+        if d.proven()
+            || self.verify_prior.is_some()
+            || !self.launch_prices.is_some_and(LaunchPrices::is_banked)
+        {
+            return false;
+        }
+        self.own_target().is_some_and(|own| {
+            own.outcomes.iter().any(|(ref_key, ref_dur)| {
+                let ref_rows = ref_key.compulsory_rows + ref_key.front_rows;
+                ref_rows < rows
+                    && ref_dur.proven()
+                    && ref_dur.settled_round > d.latest()
+                    && ref_dur.settled_round > d.confirmed_against_round
+                    && ref_dur.cost() * (rows as f64 / ref_rows.max(1) as f64) < d.cost()
+            })
+        })
+    }
+
+    fn at_least_live_pure(
+        costs: &TargetCosts,
+        size: usize,
+        mut is_live: impl FnMut(usize, &Durations) -> bool,
+    ) -> f64 {
+        costs
+            .pure_verify_iter()
+            .filter(|&(rows, durations)| rows <= size && is_live(rows, durations))
+            .map(|(_, durations)| durations.cost())
+            .fold(0.0, f64::max)
+    }
+
     fn verify_seconds_from_table(&self, size: usize) -> f64 {
-        let own = self.own_target().map(|t| &t.verify);
+        let own = self.own_target();
         let plain_rows = self.sequences.max(1);
         let is_non_plain = size > plain_rows;
-        let streamed = self.target_regime_epoch.is_some();
+        let streamed = self.is_streamed();
         let is_live = |rows: usize, durations: &Durations| {
             rows <= plain_rows
                 || ((!streamed || durations.is_fresh(self.round))
-                    && !self.unproven_superseded(durations, rows as f64 / plain_rows as f64))
+                    && !self.unproven_superseded(durations, rows as f64 / plain_rows as f64)
+                    && !self.unproven_superlinear_verify(rows, durations))
         };
         let unproven = match own
-            .and_then(|own| own.get(&size))
+            .and_then(|own| own.pure_verify(size))
             .filter(|d| (!is_non_plain || d.is_fresh(self.round)) && is_live(size, d))
         {
             Some(durations) if durations.proven() => return durations.cost(),
             Some(durations) => durations.cost(),
             None => own
                 .into_iter()
-                .map(|own| Self::at_least_live(own, size, is_live))
+                .map(|own| Self::at_least_live_pure(own, size, is_live))
                 .chain(
                     self.lesser_target()
-                        .map(|measured| Self::at_least_live(&measured.verify, size, is_live)),
+                        .map(|measured| Self::at_least_live_pure(measured, size, is_live)),
                 )
                 .fold(0.0, f64::max),
         };
         let larger = own
             .into_iter()
-            .flat_map(|own| own.range(size + 1..))
-            .filter(|(_, larger)| larger.proven() && larger.is_fresh(self.round))
+            .flat_map(|own| own.pure_verify_iter())
+            .filter(|&(rows, larger)| rows > size && larger.proven() && larger.is_fresh(self.round))
             .map(|(_, larger)| larger.cost());
         let shorter = self.shorter_target().filter_map(|(ratio, measured)| {
             measured
-                .verify
-                .get(&size)
+                .pure_verify(size)
                 .filter(|durations| durations.proven() && (size <= plain_rows || durations.is_fresh(self.round)))
                 .map(|durations| ratio * durations.cost())
         });
@@ -750,24 +1051,20 @@ impl<'a> RoundCosts<'a> {
                     .flatten()
             });
         let plain_rows = self.sequences.max(1);
-        let banked_draft = self.draft_regime_epoch.is_some();
+        let banked_draft = self.draft_regime_id.0.is_some();
         let has_live_draft = self.own_draft().is_some_and(|own| {
             own.get(&generated).is_some_and(|d| {
-                if (banked_draft && !d.is_fresh(self.round))
-                    || self.unproven_superseded(d, generated as f64)
-                {
+                let draft_fresh = d.is_fresh(self.round)
+                    && (!banked_draft || self.round.saturating_sub(d.latest()) < 100);
+                if !draft_fresh || self.unproven_superseded(d, generated as f64) {
                     return false;
                 }
-                // On a banked drafter, if cold-bank draft samples were proven before
-                // plain decode warmed up, expire them once `reprobe_interval()` elapses
-                // (with exponential backoff via `stale_probes` if confirmed slow) so
-                // cold DSpark rounds cannot lock out drafting until `STALE_ROUNDS`.
-                if banked_draft
-                    && d.proven()
-                    && self.round.saturating_sub(d.latest()) >= d.reprobe_interval()
-                {
+                // On a banked drafter, if cold-bank draft samples were recorded before
+                // plain decode warmed up, expire them once 4 rounds elapse so cold
+                // DSpark rounds cannot lock out drafting while the bank warms.
+                if banked_draft && self.round.saturating_sub(d.latest()) >= 4 {
                     let plain_warmed = self.own_target().is_some_and(|own_target| {
-                        own_target.verify.get(&plain_rows).is_some_and(|plain| {
+                        own_target.pure_verify(plain_rows).is_some_and(|plain| {
                             plain.proven() && plain.is_fresh(self.round) && plain.latest() > d.latest()
                         })
                     });
@@ -812,11 +1109,10 @@ impl<'a> RoundCosts<'a> {
         let rows = self.sequences.max(1);
         if let Some(prior) = self.verify_prior {
             if let Some(prior_rows) = Self::prior_verify_seconds(prior, self.sequences, rows) {
-                if let Some((&ref_rows, ref_dur)) = self.own_target().and_then(|own| {
-                    own.verify
-                        .iter()
+                if let Some((ref_rows, ref_dur)) = self.own_target().and_then(|own| {
+                    own.pure_verify_iter()
                         .filter(|(_, d)| d.proven() && d.is_fresh(self.round))
-                        .min_by_key(|(&r, _)| r.abs_diff(rows))
+                        .min_by_key(|&(r, _)| r.abs_diff(rows))
                 }) {
                     if let Some(prior_ref) =
                         Self::prior_verify_seconds(prior, self.sequences, ref_rows).filter(|&p| p > 0.0)
@@ -832,7 +1128,7 @@ impl<'a> RoundCosts<'a> {
                 }
             }
         }
-        if self.own_target().is_none_or(|own| own.verify.is_empty()) {
+        if self.own_target().is_none_or(|own| !own.has_any_pure()) {
             if let Some(prior) = self.launch_prices.filter(|p| !p.is_banked()).and_then(|prices| {
                 prices
                     .plain_seconds(rows as u32, self.context_class as u32)
@@ -856,42 +1152,24 @@ impl<'a> RoundCosts<'a> {
         let streamed = self.verify_prior.is_some();
         let plain_rows = self.sequences.max(1);
         let has_live = self.own_target().is_some_and(|own| {
-            own.verify.get(&rows).is_some_and(|d| {
+            own.pure_verify(rows).is_some_and(|d| {
                 let valid = (!streamed || d.proven())
                     && (!is_non_plain || d.is_fresh(self.round))
                     && (!is_non_plain
-                        || !self.unproven_superseded(d, rows as f64 / plain_rows as f64));
+                        || (!self.unproven_superseded(d, rows as f64 / plain_rows as f64)
+                            && !self.unproven_superlinear_verify(rows, d)));
                 if !valid {
                     return false;
                 }
                 // On streamed MoE, if residency warmed up after `d` was measured
-                // (a narrower width measured more recently implies a lower cost
-                // via `StreamedVerifyPrior` and `d` is at least `reprobe_interval()`
-                // rounds old), expire `d` for a re-probe instead of letting cold
-                // samples lock out wider widths for `STALE_ROUNDS`.
-                if streamed && is_non_plain && self.round.saturating_sub(d.latest()) >= d.reprobe_interval() {
+                // (a narrower width measured strictly more recently than `d`
+                // and newer than `d.confirmed_against_round` implies a lower
+                // cost via `StreamedVerifyPrior`), expire `d` structurally for
+                // a re-probe without waiting on any fixed round-count timer.
+                if streamed && is_non_plain {
                     if let Some(prior) = self.verify_prior {
-                        if let Some(prior_rows) = Self::prior_verify_seconds(prior, self.sequences, rows) {
-                            let warmed_up = own.verify.iter().any(|(&ref_rows, ref_dur)| {
-                                // A below-knee width fitting in VRAM does not
-                                // imply an above-knee width stopped thrashing.
-                                let crosses_vram_knee = prior
-                                    .vram_knee_rows
-                                    .is_some_and(|knee| ref_rows <= knee && rows > knee);
-                                !crosses_vram_knee
-                                    && ref_rows < rows
-                                    && ref_dur.proven()
-                                    && ref_dur.is_fresh(self.round)
-                                    && ref_dur.latest() > d.latest()
-                                    && Self::prior_verify_seconds(prior, self.sequences, ref_rows)
-                                        .filter(|&p| p > 0.0)
-                                        .is_some_and(|prior_ref| {
-                                            ref_dur.cost() * (prior_rows / prior_ref) < d.cost()
-                                        })
-                            });
-                            if warmed_up {
-                                return false;
-                            }
+                        if own.is_warmed_up(prior, self.sequences, rows, d) {
+                            return false;
                         }
                     }
                 }
@@ -906,11 +1184,10 @@ impl<'a> RoundCosts<'a> {
                     // ratio scaling (`measured(ref) * prior(rows) / prior(ref)`),
                     // preventing scale mismatches between live measured widths
                     // and unmeasured wider widths from locking out exploration.
-                    if let Some((&ref_rows, ref_dur)) = self.own_target().and_then(|own| {
-                        own.verify
-                            .iter()
-                            .filter(|&(&r, d)| r != rows && d.proven() && d.is_fresh(self.round))
-                            .min_by_key(|(&r, _)| r.abs_diff(rows))
+                    if let Some((ref_rows, ref_dur)) = self.own_target().and_then(|own| {
+                        own.pure_verify_iter()
+                            .filter(|&(r, d)| r != rows && d.proven() && d.is_fresh(self.round))
+                            .min_by_key(|&(r, _)| r.abs_diff(rows))
                     }) {
                         if let Some(prior_ref) =
                             Self::prior_verify_seconds(prior, self.sequences, ref_rows).filter(|&p| p > 0.0)
@@ -925,7 +1202,7 @@ impl<'a> RoundCosts<'a> {
                             if is_non_plain && ref_rows == self.sequences.max(1) {
                                 if let Some(live) = self
                                     .own_target()
-                                    .and_then(|own| own.verify.get(&rows))
+                                    .and_then(|own| own.pure_verify(rows))
                                     .filter(|d| d.measured() && d.is_fresh(self.round) && d.cost() < anchored)
                                 {
                                     return live.cost();
@@ -942,7 +1219,7 @@ impl<'a> RoundCosts<'a> {
             // MoE targets include streaming miss service that `.resident` omits, and
             // mixing a cold analytical prior for small `rows` against live measured
             // durations for large `rows` collapses draft width.
-            if self.own_target().is_none_or(|own| own.verify.is_empty()) {
+            if self.own_target().is_none_or(|own| !own.has_any_pure()) {
                 if let Some(prior) = self.launch_prices.filter(|p| !p.is_banked()).and_then(|prices| {
                     let seq = self.sequences.max(1) as u32;
                     let depth = self.context_class as u32;
@@ -964,7 +1241,7 @@ impl<'a> RoundCosts<'a> {
     /// measured at no longer a context (it enters pairs and restarts a
     /// pipeline, not attention).
     fn switch(&self, switch: Switch) -> Option<f64> {
-        let streamed = self.target_regime_epoch.is_some();
+        let streamed = self.is_streamed();
         if let Some(own) = self
             .own_target()
             .map(|own| own.switch(switch))
@@ -1022,9 +1299,9 @@ impl<'a> RoundCosts<'a> {
     ///
     /// When `self.verify_prior` is present (banked streamed MoE), builds from
     /// [`PassCostModel::from_streamed_prior`] anchored to live `self.verify(..)`
-    /// while keeping `compute` vs `io` separated so front rows (`F > 0`) pay
-    /// `ΔC + front_waste` and earn `front_credit` rather than full compulsory
-    /// I/O.
+    /// while keeping `compute` vs `io` separated so front rows (`F > 0`) earn
+    /// `front_credit` only when idle path slack (`compute > io`) hides their
+    /// physical transfer (`front_waste + front_credit`).
     fn pass_cost_model(&self, generated: usize, max_v: usize) -> PassCostModel {
         let switch = self
             .switching(generated > 0)
@@ -1096,7 +1373,7 @@ impl<'a> RoundCosts<'a> {
     /// current regime.
     fn steady(&self, generated: usize, rows: usize) -> Option<f64> {
         let drafted = generated == 0 || self.own_draft().is_some_and(|own| own.contains_key(&generated));
-        let verified = self.own_target().is_some_and(|own| own.verify.contains_key(&rows));
+        let verified = self.own_target().is_some_and(|own| own.contains_pure(rows));
         (drafted && verified).then(|| self.draft(generated) + self.verify(rows))
     }
 }
@@ -1200,29 +1477,25 @@ pub fn share_rows(outlooks: &[DraftOutlook], rows: usize) -> Option<Vec<usize>> 
 /// with no nested locks.
 #[derive(Clone, Debug)]
 struct DraftLoadState {
-    /// Drafter launch costs by `(draft_regime_epoch, context_class, sequences)`:
-    /// `draft_regime_epoch` is `None` for resident drafters (so target-bank
-    /// resizes never wipe valid resident drafter measurements) and `Some(epoch)`
+    /// Drafter launch costs by `(DraftRegimeId, context_class, sequences)`:
+    /// `DraftRegimeId(None)` for resident drafters (so target-bank resizes
+    /// never wipe valid resident drafter measurements) and `DraftRegimeId(Some(epoch))`
     /// only when the drafter itself is banked/streamed (`LaunchPrices::is_draft_banked`).
-    draft_costs: BTreeMap<(Option<u64>, usize, usize), BTreeMap<usize, Durations>>,
-    /// Target verify/switch costs by `(regime_epoch, context_class, sequences)`:
-    /// keyed to the target bank's physical `regime_epoch` so prior-regime
+    draft_costs: BTreeMap<(DraftRegimeId, usize, usize), BTreeMap<usize, Durations>>,
+    /// Target verify/switch costs by `(TargetRegimeId, context_class, sequences)`:
+    /// keyed to the target bank's physical [`TargetRegimeId`] so prior-regime
     /// measurements are inapplicable by construction.
-    target_costs: BTreeMap<(Option<u64>, usize, usize), TargetCosts>,
+    target_costs: BTreeMap<(TargetRegimeId, usize, usize), TargetCosts>,
     rounds: u64,
     depths: Vec<(DepthMeans, Calibration)>,
+    /// Online acceptance means by depth for zero-cost prompt-lookup (`PLD`)
+    /// suffix proposals, calibrated independently from neural draft depths.
+    pld_depths: Vec<DepthMeans>,
     /// The run of accepted rounds that earned its latest request a look.
     look_run: u32,
     look_seconds: f64,
     /// The decode time set aside for the next plain look.
     plain_seconds: f64,
-    /// Consecutive rounds where `fastest == 0` (`M = 1` plain decode) on a
-    /// streamed MoE load, used to schedule bounded neighboring-width trials
-    /// so stale cold samples or transfer-regime shifts cannot trap `M = 1`.
-    plain_streak: u64,
-    /// Exponential backoff counter (`4 -> 8 -> 16 -> 32 -> 64 -> 100` rounds)
-    /// when bounded neighboring-width trials confirm `M = 1` still wins.
-    plain_trial_backoff: u8,
     /// Whether `draft_costs` / `target_costs` hold a duration measured beside
     /// the expert bank's cover read ([`Self::settle`]).
     beside_cover: bool,
@@ -1242,11 +1515,10 @@ impl Default for DraftLoadState {
             target_costs: BTreeMap::new(),
             rounds: 0,
             depths: Vec::new(),
+            pld_depths: Vec::new(),
             look_run: 1,
             look_seconds: 0.0,
             plain_seconds: 0.0,
-            plain_streak: 0,
-            plain_trial_backoff: 0,
             beside_cover: false,
             verify_prior: None,
             launch_prices: None,
@@ -1273,8 +1545,8 @@ impl DraftLoadState {
         }
     }
 
-    fn regime_epoch(&self) -> Option<u64> {
-        self.verify_prior.as_ref().map(|p| p.regime_epoch)
+    fn target_regime_id(&self) -> TargetRegimeId {
+        TargetRegimeId(self.verify_prior.as_ref().map(|p| p.regime_epoch))
     }
 
     fn is_draft_banked(&self) -> bool {
@@ -1283,10 +1555,12 @@ impl DraftLoadState {
             .is_some_and(LaunchPrices::is_draft_banked)
     }
 
-    fn draft_regime_epoch(&self) -> Option<u64> {
-        self.is_draft_banked()
-            .then(|| self.regime_epoch())
-            .flatten()
+    fn draft_regime_id(&self) -> DraftRegimeId {
+        DraftRegimeId(
+            self.is_draft_banked()
+                .then(|| self.target_regime_id().0)
+                .flatten(),
+        )
     }
 }
 
@@ -1307,26 +1581,28 @@ impl DraftLoad {
     }
 
     /// Observe the streamed target verify prior for the current round.
-    /// Target verify/enter/leave durations are keyed directly by `regime_epoch`,
+    /// Target verify/enter/leave durations are keyed directly by [`TargetRegimeId`],
     /// so any target-bank regime change makes prior-regime target measurements
     /// inapplicable by construction and prunes them. Resident drafter
-    /// `draft_costs` are preserved across target-only bank resizes; `draft_costs`
-    /// are invalidated on `regime_epoch` transitions only when the drafter
-    /// itself is banked/streamed (`LaunchPrices::is_draft_banked`).
+    /// `draft_costs` (`DraftRegimeId(None)`) are preserved across target-only
+    /// bank resizes; `draft_costs` are invalidated on regime transitions only
+    /// when the drafter itself is banked/streamed (`LaunchPrices::is_draft_banked`).
     pub fn observe_streamed(&self, prior: Option<StreamedVerifyPrior>) {
         let mut state = self.lock();
-        let next_regime = prior.as_ref().map(|p| p.regime_epoch);
-        let next_draft_regime = state
-            .is_draft_banked()
-            .then_some(next_regime)
-            .flatten();
-        if state.regime_epoch() != next_regime {
-            state.target_costs.retain(|&(regime, ..), _| regime == next_regime);
+        let next_target_regime = TargetRegimeId(prior.as_ref().map(|p| p.regime_epoch));
+        let next_draft_regime = DraftRegimeId(
+            state
+                .is_draft_banked()
+                .then_some(next_target_regime.0)
+                .flatten(),
+        );
+        if state.target_regime_id() != next_target_regime {
+            state
+                .target_costs
+                .retain(|&(regime, ..), _| regime == next_target_regime);
             state.plain_seconds = 0.0;
-            state.plain_streak = 0;
-            state.plain_trial_backoff = 0;
         }
-        if state.draft_regime_epoch() != next_draft_regime {
+        if state.draft_regime_id() != next_draft_regime {
             state
                 .draft_costs
                 .retain(|&(regime, ..), _| regime == next_draft_regime);
@@ -1339,15 +1615,34 @@ impl DraftLoad {
     /// the cost model's prior rather than zero-cost `UNSCORED` probing.
     pub fn observe_launch_prices(&self, prices: Option<LaunchPrices>) {
         let mut state = self.lock();
-        let prev_draft_regime = state.draft_regime_epoch();
+        let prev_draft_regime = state.draft_regime_id();
         state.launch_prices = prices;
-        let next_draft_regime = state.draft_regime_epoch();
+        let next_draft_regime = state.draft_regime_id();
         if prev_draft_regime != next_draft_regime {
             state
                 .draft_costs
                 .retain(|&(regime, ..), _| regime == next_draft_regime);
         }
     }
+}
+
+/// Which proposal source produced a drafted block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ProposalSource {
+    #[default]
+    Neural,
+    Pld,
+}
+
+/// Decision returned by [`DraftController::generate_with_pld`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftDecision {
+    /// Run plain 1-row target decode (no proposals).
+    Plain,
+    /// Run the neural drafter for this many proposals.
+    Neural(usize),
+    /// Skip the neural drafter and verify zero-cost suffix-lookup proposals directly.
+    Pld { verified: usize, front: usize },
 }
 
 /// A drafted block being scored against the tokens committed after it.
@@ -1359,6 +1654,13 @@ struct Block {
     matched: usize,
     /// Drafted by a look taken on a run of accepted rounds.
     run_look: bool,
+    source: ProposalSource,
+    /// Optional zero-cost PLD leaf-graft appended after a `Neural` spine.
+    /// Scored into `pld_depths[0..graft.len()]` ONLY once every token of the
+    /// neural prefix `tokens` has matched, so a neural rejection never
+    /// falsely penalizes PLD acceptance and a graft rejection never pollutes
+    /// neural depths or confidence calibration.
+    graft: Vec<TokenId>,
 }
 
 /// One round's choice.
@@ -1484,13 +1786,13 @@ enum SwitchStage {
     Ready,
     /// Chosen by this round, which drafts nothing and whose queued decode
     /// publishes its feature: the next round prepares, as that decode.
-    QueuedBehind(RoundChoice),
+    QueuedBehind(RoundChoice, Option<usize>),
     /// This round is preparing to draft: its target step publishes its feature
     /// for the next round's draft.
-    Preparing(RoundChoice),
+    Preparing(RoundChoice, Option<usize>),
     /// The preparing round ended; the next round drafts this choice if anchored
     /// and within its limit.
-    Prepared(RoundChoice),
+    Prepared(RoundChoice, Option<usize>),
 }
 
 /// One request's draft width controller.
@@ -1498,8 +1800,13 @@ enum SwitchStage {
 pub struct DraftController {
     /// Candidate widths, increasing, without 0.
     ladder: Vec<usize>,
+    /// Extra verification widths for block-causal lookahead tails (e.g.
+    /// `5, 6, 7` inside `row_class = 8` for `5 -> 7` DSpark).
+    verify_extra: Vec<usize>,
     load: Arc<DraftLoad>,
     depths: Vec<DepthSlot>,
+    /// Online acceptance curve for zero-cost prompt-lookup (`PLD`) proposals.
+    pld_depths: Vec<DepthSlot>,
     blocks: Vec<Block>,
     /// Rounds in a row whose verified proposals were all accepted, and the
     /// run of them that earns a look. A look that finds its block right
@@ -1526,6 +1833,9 @@ pub struct DraftController {
     /// carrying real measured/prior costs and calibrated survival (including
     /// any `F > 0` foresight tail) to `Generation::next_round`.
     sealed_plan: Option<DecodePassPlan>,
+    /// Explicit verify width selected by `generate()` for an unsettled-wider
+    /// probe so `choose` and `seal` (`verify()`) agree by construction.
+    probe_verify: Option<usize>,
     switch: SwitchStage,
 }
 
@@ -1534,7 +1844,7 @@ impl DraftController {
     /// latest acceptance means. A load that has scored nothing takes every
     /// proposal as right.
     pub fn new(widest: usize, load: Arc<DraftLoad>) -> Self {
-        let (depths, look_run) = {
+        let (depths, pld_depths, look_run) = {
             let state = load.lock();
             let depths = if state.depths.len() == widest {
                 state
@@ -1549,12 +1859,27 @@ impl DraftController {
             } else {
                 vec![DepthSlot::UNSCORED; widest]
             };
-            (depths, state.look_run)
+            let pld_depths = if state.pld_depths.len() == widest {
+                state
+                    .pld_depths
+                    .iter()
+                    .map(|means| DepthSlot {
+                        means: means.clone(),
+                        calibration: Calibration::EMPTY,
+                        scored: false,
+                    })
+                    .collect()
+            } else {
+                vec![DepthSlot::UNSCORED; widest]
+            };
+            (depths, pld_depths, state.look_run)
         };
         Self {
             ladder: draft_ladder(widest),
+            verify_extra: Vec::new(),
             load,
             depths,
+            pld_depths,
             blocks: Vec::new(),
             accepted_run: 0,
             look_run,
@@ -1568,8 +1893,51 @@ impl DraftController {
             sequences: 1,
             choice: RoundChoice::default(),
             sealed_plan: None,
+            probe_verify: None,
             switch: SwitchStage::Ready,
         }
+    }
+
+    /// A controller for a block drafter whose native proposal count
+    /// (`native_proposals`) is extended with a block-causal lookahead tail up
+    /// to `widest` (e.g. `5 -> 7` inside `row_class = 8`). Preserves
+    /// `draft_ladder(native_proposals)` plus `native_proposals + 1 ..= widest`
+    /// in [`Self::verify_widths`] (`[0, 1, 3, 5, 6, 7]` for `5 -> 7`) so
+    /// `(K=5, F=1..2)` and `(K=6, F=1)` splits remain selectable.
+    pub fn with_lookahead_tail(native_proposals: usize, widest: usize, load: Arc<DraftLoad>) -> Self {
+        let mut controller = Self::new(widest, load);
+        let native = native_proposals.min(widest);
+        let mut extra = draft_ladder(native);
+        if native < widest {
+            extra.extend((native + 1)..=widest);
+        }
+        controller.verify_extra = extra;
+        controller
+    }
+
+    /// Widen the controller's zero-cost PLD acceptance curve (`pld_depths`) up
+    /// to `max_verify` proposals (e.g. `VERIFY_ROWS - 1 = 15`) so standalone
+    /// PLD and PLD leaf-grafting onto a narrower neural spine can verify past
+    /// the neural drafter's native width without widening neural draft passes.
+    pub fn with_verify_limit(mut self, max_verify: usize) -> Self {
+        let target_len = max_verify.max(self.depths.len());
+        if self.pld_depths.len() != target_len {
+            let state = self.load.lock();
+            self.pld_depths = if state.pld_depths.len() == target_len {
+                state
+                    .pld_depths
+                    .iter()
+                    .map(|means| DepthSlot {
+                        means: means.clone(),
+                        calibration: Calibration::EMPTY,
+                        scored: false,
+                    })
+                    .collect()
+            } else {
+                vec![DepthSlot::UNSCORED; target_len]
+            };
+        }
+        self
     }
 
     pub fn choice(&self) -> RoundChoice {
@@ -1585,13 +1953,13 @@ impl DraftController {
     /// Whether this round prepares to draft: its target step publishes its
     /// feature for the next round's draft (see [`Switch`]).
     pub fn preparing(&self) -> bool {
-        matches!(self.switch, SwitchStage::Preparing(_))
+        matches!(self.switch, SwitchStage::Preparing(..))
     }
 
     /// Whether the decode queued behind this round, which drafts nothing,
     /// publishes its feature: the next round prepares (see [`Switch`]).
     pub fn publishes_behind(&self) -> bool {
-        matches!(self.switch, SwitchStage::QueuedBehind(_))
+        matches!(self.switch, SwitchStage::QueuedBehind(..))
     }
 
     /// How often a block is expected to be right through each depth, from
@@ -1603,10 +1971,49 @@ impl DraftController {
     /// pessimistic offline prior.
     pub fn right(&self) -> Vec<f64> {
         let mut bound = 1.0f64;
+        let mut active: Option<(usize, f64, f64, f64)> = None;
         self.depths
             .iter()
-            .map(|slot| {
-                bound = bound.min(slot.means.estimate());
+            .enumerate()
+            .map(|(idx, slot)| {
+                let depth = idx + 1;
+                let mut est = slot.means.estimate();
+                if slot.means.blocks > 0 && slot.means.unscored_rounds == 0 {
+                    bound = bound.min(est);
+                    active = Some((depth, bound, slot.means.usual, slot.means.text()));
+                    return bound;
+                }
+                if slot.means.blocks > 0
+                    && (slot.means.unscored_rounds as usize) > COST_SAMPLES
+                {
+                    if let Some((active_depth, active_est, active_usual, active_text)) = active {
+                        let stale_weight =
+                            (1.0 - MEMORY).powi(slot.means.unscored_rounds.min(64) as i32);
+                        if est == 0.0 && (slot.means.blocks as usize) < COST_SAMPLES {
+                            // Unproven deeper depth frozen at absorbing zero (`est == 0.0`,
+                            // `< COST_SAMPLES` early observations, e.g. a single 0/1 miss at
+                            // depth 7 during warmup): decay stale zero toward the live
+                            // prefix's geometric survival continuation so an unproven early
+                            // miss cannot lock out wider drafts once the active prefix proves
+                            // high acceptance.
+                            let per_token =
+                                active_est.clamp(0.0, 1.0).powf(1.0 / active_depth as f64);
+                            let gap = depth.saturating_sub(active_depth) as i32;
+                            let implied = (active_est * per_token.powi(gap)).min(active_est);
+                            est = (1.0 - stale_weight) * implied;
+                        } else if active_usual > 0.0 && active_est > active_usual && active_text > 0.5 {
+                            // Observed positive tail or proven deeper depth: only lift on
+                            // a genuine upward regime shift of the active prefix, preserving
+                            // measured conditional failure (never overriding an observed
+                            // positive tail or well-observed failing tail with prefix
+                            // geometric survival).
+                            let shifted = (est * (active_est / active_usual)).min(active_est);
+                            let shift_weight = active_text * (1.0 - stale_weight);
+                            est = (1.0 - shift_weight) * est + shift_weight * shifted;
+                        }
+                    }
+                }
+                bound = bound.min(est);
                 bound
             })
             .collect()
@@ -1616,8 +2023,8 @@ impl DraftController {
     /// physical regime.
     pub fn measured(&self) -> LaunchCosts {
         let state = self.load.lock();
-        let draft_regime = state.draft_regime_epoch();
-        let target_regime = state.regime_epoch();
+        let draft_regime = state.draft_regime_id();
+        let target_regime = state.target_regime_id();
         let draft = state
             .draft_costs
             .get(&(draft_regime, self.context_class, self.sequences))
@@ -1630,7 +2037,7 @@ impl DraftController {
             .unwrap_or_default();
         LaunchCosts {
             draft,
-            verify: target.verify,
+            outcomes: target.outcomes,
             enter: target.enter,
             leave: target.leave,
         }
@@ -1670,15 +2077,25 @@ impl DraftController {
     }
 
     /// Candidate verification widths of at most `max_v`, plain decode (`0`)
-    /// first: every power-of-two target verify row class (`draft_ladder(max_v)`)
+    /// first: every power-of-two target verify row class (`draft_ladder(max_v)`),
     /// merged with the drafter's own ladder widths `<= max_v`, ascending and
-    /// deduplicated. A block drafter whose generation ladder is `{1, 5}` can
-    /// still verify at `3` (`rows = 4`) after drafting a 5-token block.
-    fn verify_widths(&self, max_v: usize) -> Vec<usize> {
-        let mut widths = Vec::with_capacity(1 + self.ladder.len() + 4);
+    /// deduplicated. On streamed MoE (`streamed == true`), also includes any
+    /// lookahead-tail intermediate widths (`self.verify_extra`, e.g. `5, 6, 7`
+    /// inside `row_class = 8`) because each extra row incurs distinct SSD misses
+    /// (unlike resident models where all rows in a power-of-two class share the
+    /// same GEMM cost).
+    fn verify_widths(&self, max_v: usize, streamed: bool) -> Vec<usize> {
+        let mut widths = Vec::with_capacity(1 + self.ladder.len() + self.verify_extra.len() + 4);
         widths.push(0);
         widths.extend(draft_ladder(max_v));
         widths.extend(self.ladder.iter().copied().filter(|&w| w <= max_v));
+        if streamed {
+            widths.extend(self.verify_extra.iter().copied().filter(|&w| w <= max_v));
+            let neural_max = self.depths.len();
+            if max_v > neural_max {
+                widths.extend((neural_max + 1)..=max_v);
+            }
+        }
         widths.sort_unstable();
         widths.dedup();
         widths
@@ -1704,11 +2121,10 @@ impl DraftController {
         if 1 + chosen_verify <= knee_rows {
             return None;
         }
-        let verify_widths = self.verify_widths(max_v);
+        let verify_widths = self.verify_widths(max_v, costs.is_streamed());
         let is_proven = |v: usize| {
             costs.own_target().is_some_and(|own| {
-                own.verify
-                    .get(&(self.sequences * (1 + v)))
+                own.pure_verify(self.sequences * (1 + v))
                     .is_some_and(|d| d.proven() && d.is_fresh(round))
             })
         };
@@ -1769,7 +2185,7 @@ impl DraftController {
             max_v,
             costs.draft(generated),
             1 + max_v,
-            self.verify_widths(max_v),
+            self.verify_widths(max_v, costs.is_streamed()),
             max_front,
             &acceptance,
             HorizonLimits::UNBOUNDED,
@@ -1779,6 +2195,20 @@ impl DraftController {
         (plan.verify, plan.pricing.rate_tps)
     }
 
+    /// Monotone cumulative survival curve for zero-cost prompt-lookup (`PLD`)
+    /// suffix proposals up to `len` tokens.
+    pub fn pld_right(&self, len: usize) -> Vec<f64> {
+        let mut bound = 1.0f64;
+        self.pld_depths
+            .iter()
+            .take(len)
+            .map(|slot| {
+                bound = bound.min(slot.means.estimate());
+                bound
+            })
+            .collect()
+    }
+
     /// The proposals this round generates, of at most `limit`, for a round
     /// anchored at target position `position`. A drafter without its
     /// anchor's feature (`anchored` false: the round before published none)
@@ -1786,28 +2216,47 @@ impl DraftController {
     /// behind it publishes its feature as the next round, which prepares,
     /// and the round after drafts the choice (see [`Switch`]).
     pub fn generate(&mut self, limit: usize, position: usize, anchored: bool) -> usize {
+        match self.generate_with_pld(limit, position, anchored, 0) {
+            DraftDecision::Plain => 0,
+            DraftDecision::Neural(generated) => generated,
+            DraftDecision::Pld { .. } => unreachable!("zero PLD match cannot select PLD"),
+        }
+    }
+
+    /// Choose between plain decode, neural drafting, and zero-cost prompt-lookup
+    /// (`PLD`, when `pld_match_len > 0`) under the exact same `E[tokens] / step_ms`
+    /// objective via [`DecodePassScorer`].
+    pub fn generate_with_pld(
+        &mut self,
+        limit: usize,
+        position: usize,
+        anchored: bool,
+        pld_match_len: usize,
+    ) -> DraftDecision {
         self.context_class = position.max(1).next_power_of_two();
         // Entries before a round chooses are no round's: the prompt's, or
         // pairs held past their bound by rounds that drafted nothing.
         self.timing.entered = EntryTiming::default();
+        self.probe_verify = None;
         match std::mem::replace(&mut self.switch, SwitchStage::Ready) {
             // The round after the choice prepares: it is the decode queued
             // publishing its feature, and drafts nothing.
-            SwitchStage::QueuedBehind(choice) if !anchored => {
-                self.switch = SwitchStage::Preparing(choice);
+            SwitchStage::QueuedBehind(choice, probe_verify) if !anchored => {
+                self.switch = SwitchStage::Preparing(choice, probe_verify);
                 self.choice = RoundChoice { generated: 0, verified: 0, look: choice.look };
                 self.timing.expected = ExpectedLaunch::Target;
-                return 0;
+                return DraftDecision::Plain;
             }
             // The round after the one that prepared drafts the choice, where
             // the request still has room for it.
-            SwitchStage::Preparing(choice) | SwitchStage::Prepared(choice)
+            SwitchStage::Preparing(choice, probe_verify) | SwitchStage::Prepared(choice, probe_verify)
                 if anchored && choice.generated <= limit =>
             {
                 self.chosen = Some(true);
                 self.choice = choice;
+                self.probe_verify = probe_verify;
                 self.timing.expected = ExpectedLaunch::Draft(choice.generated);
-                return choice.generated;
+                return DraftDecision::Neural(choice.generated);
             }
             _ => {}
         }
@@ -1836,20 +2285,71 @@ impl DraftController {
             }
         }
         let (fastest, verified, rate) = fastest;
+        // Compete zero-cost suffix-lookup (`PLD`, `draft_seconds = 0.0`) directly
+        // against the fastest neural option under the exact same `DecodePassScorer`
+        // objective whenever a suffix match is available.
+        let max_pld = pld_match_len.min(limit).min(self.pld_depths.len());
+        if max_pld > 0 {
+            let pld_right = self.pld_right(max_pld);
+            // PLD verifies `v >= 1` suffix proposals in a drafting round (so
+            // `pass_cost_model` uses `generated = max_pld > 0` — never a
+            // `Switch::Leave` — and excludes `v = 0`, which is plain decode
+            // already scored as `generated = 0` above).
+            let pass_costs = costs.pass_cost_model(max_pld, max_pld);
+            let acceptance = AcceptanceProfile::Cumulative(pld_right);
+            let pass_id = PassId {
+                request: RequestId(0),
+                generation: 0,
+                pass: state.rounds,
+            };
+            let max_front = if costs.verify_prior.is_some() { max_pld } else { 0 };
+            let pld_widths = self
+                .verify_widths(max_pld, costs.is_streamed())
+                .into_iter()
+                .filter(|&v| v > 0);
+            let pld_plan = DecodePassScorer::seal_unchained_plan_on_widths(
+                pass_id,
+                max_pld,
+                0.0,
+                1 + max_pld,
+                pld_widths,
+                max_front,
+                &acceptance,
+                HorizonLimits::UNBOUNDED,
+                &pass_costs,
+            )
+            .expect("1 + max_pld >= 1");
+            if pld_plan.verify > 0 && pld_plan.pricing.rate_tps > rate {
+                drop(load);
+                self.chosen = Some(true);
+                self.sealed_plan = Some(pld_plan);
+                self.choice = RoundChoice {
+                    generated: max_pld,
+                    verified: pld_plan.verify,
+                    look: false,
+                };
+                self.timing.drafter = DrafterTiming::None;
+                self.timing.expected = ExpectedLaunch::Target;
+                return DraftDecision::Pld {
+                    verified: pld_plan.verify,
+                    front: pld_plan.front,
+                };
+            }
+        }
         // The plain decode is the one launch no wider look takes, so while
         // it is measured here but its cost is unproven or stale it is taken
         // again in place of drafting: a duration another process held up,
         // or a machine since freed, would otherwise price it for good.
         let round = state.rounds;
-        let plain = costs.own_target().and_then(|own| own.verify.get(&costs.sequences));
-        // On streamed MoE (`verify_prior.is_some()`), `derived_plain_prior()`
-        // already prices `V(1)` in the current regime: do not hijack active
-        // drafting rounds into back-to-back M = 1 plain decode bursts.
+        let plain = costs.own_target().and_then(|own| own.pure_verify(costs.sequences));
+        // On streamed/banked MoE (`verify_prior.is_some()` or `launch_prices.is_banked()`),
+        // `derived_plain_prior()` already prices `V(1)` in the current regime: do not
+        // hijack active drafting rounds into back-to-back M = 1 plain decode bursts.
+        let streamed_target = costs.verify_prior.is_some()
+            || costs.launch_prices.is_some_and(LaunchPrices::is_banked);
         let plain_unsettled = fastest > 0
-            && costs.verify_prior.is_none()
-            && plain.is_some_and(|plain| {
-                !plain.proven() || round.saturating_sub(plain.latest()) >= STALE_ROUNDS
-            });
+            && !streamed_target
+            && plain.is_some_and(|plain| !plain.proven());
         // How much faster than the fastest pair a width could be at best:
         // its rate if every proposal it drafts were right, over the fastest
         // pair's, less one.
@@ -1875,6 +2375,39 @@ impl DraftController {
                 .find(|(width, ..)| *width == generated)
                 .map_or(0.0, |(_, gain, _)| *gain)
         };
+        // Dual of `plain_unsettled`: once plain `M = 1` is proven in the
+        // current regime, if `M = 1` wins (`fastest == 0`) and no *reachable*
+        // wider candidate (`0 < g <= limit`, `rows = sequences * (1 + g)`) has
+        // been proven in this regime, probe the best reachable wider width that
+        // beats `M = 1` under the physical monotonicity bound `V(k) >= V(1)`.
+        // Scoping proof to reachable `g <= limit` ensures an unreachable proven
+        // width (e.g. slow `pure(8)` when `limit == 1`) never suppresses
+        // probing an unproven reachable width (`pure(2)`), while proving one
+        // reachable width stops probing without sweeping every width on the
+        // ladder.
+        let plain_proven = plain.is_some_and(|p| p.proven() && p.is_fresh(round));
+        let has_proven_reachable_wider = self.widths(limit).filter(|&g| g > 0).any(|g| {
+            let probe_rows = costs.sequences.max(1) * (1 + g);
+            costs.own_target().is_some_and(|own| {
+                own.pure_verify(probe_rows)
+                    .is_some_and(|d| d.proven() && d.is_fresh(round))
+            })
+        });
+        let wider_unsettled = (fastest == 0 && plain_proven && !has_proven_reachable_wider)
+            .then(|| {
+                let plain_verify = costs.verify(costs.sequences.max(1));
+                self.widths(limit)
+                    .filter(|&g| g > 0)
+                    .filter_map(|g| {
+                        let expected = 1.0 + right[..g.min(right.len())].iter().sum::<f64>();
+                        let min_round = (costs.draft(g) + plain_verify).max(1e-9);
+                        let max_rate = expected / min_round;
+                        (max_rate > rate).then_some((g, max_rate))
+                    })
+                    .max_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
+                    .map(|(g, _)| g)
+            })
+            .flatten();
         // When the fastest verify width exceeds the per-layer VRAM working-set
         // knee (`vram_knee_rows`) and no non-plain verify width at or below
         // that knee has been freshly proven in this regime, probe the widest
@@ -1935,41 +2468,11 @@ impl DraftController {
                 let worth = |(_, gain, lost): &(usize, f64, f64)| gain / lost.max(1e-12);
                 worth(a).total_cmp(&worth(b)).then(a.0.cmp(&b.0))
             });
-        // On streamed MoE, when `fastest == 0` (`M = 1`), `accepted_run` is
-        // always 0 and `LOOK_SHARE = 0.01` can starve recovery for 100+ rounds
-        // after a cold burst or transfer-regime shift. Permit a bounded
-        // neighboring-width trial with exponential backoff (`4 -> 8 -> 16 ->
-        // 32 -> 64 -> 100` rounds) whenever drafting is legal at `limit`
-        // (including when stale/cold draft or verify costs temporarily leave
-        // `look == None`), while still letting `M = 1` win when genuinely faster.
-        let escape_width = look.map(|(g, _, _)| g).or_else(|| {
-            (fastest == 0 && kept == 0 && costs.draft_regime_epoch.is_some())
-                .then(|| self.widths(limit).filter(|&g| g > 0).min())
-                .flatten()
-        });
-        let plain_escape_trial = if fastest > 0 {
-            state.plain_streak = 0;
-            state.plain_trial_backoff = 0;
-            false
-        } else if costs.verify_prior.is_some() && escape_width.is_some() {
-            state.plain_streak = state.plain_streak.saturating_add(1);
-            let interval =
-                (WARMUP_DRIFT_ROUNDS << state.plain_trial_backoff.min(5)).min(STALE_ROUNDS);
-            if state.plain_streak >= interval {
-                state.plain_streak = 0;
-                state.plain_trial_backoff = state.plain_trial_backoff.saturating_add(1);
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
         let generated = match look {
             Some((generated, gain, lost)) => {
                 self.run_look = false;
                 state.look_seconds += LOOK_SHARE * gain.min(1.0) * costs.round(fastest, verified);
-                if state.look_seconds >= lost || plain_escape_trial {
+                if state.look_seconds >= lost {
                     state.look_seconds = 0.0;
                     generated
                 } else if self.accepted_run >= self.look_run {
@@ -1980,46 +2483,64 @@ impl DraftController {
                     kept
                 }
             }
-            // Nothing wider to look at this round (the fastest pair is the
-            // widest, the request's last tokens leave no room, or cold measured
-            // costs suppressed `gain`): still allow bounded streamed escape
-            // trials to re-measure the narrowest legal width.
             None => {
                 self.run_look = false;
-                if plain_escape_trial {
-                    state.look_seconds = 0.0;
-                    escape_width.unwrap_or(kept)
-                } else {
-                    kept
-                }
+                kept
             }
         };
-        // A plain decode not measured here costs at least what it measured
-        // at no longer a context and among no more requests, while the
-        // machine and the expert bank are as they were then: for as long as
-        // any price lasts. Past that nothing measured bounds it, and it could
-        // be faster than the fastest pair by any amount. It is then a look,
-        // as a wider width is: taken as often as the share of the decode time
-        // for what it could gain pays for what it loses (its round's time
-        // beyond what its token takes at the fastest pair's rate, with the
-        // whole of the switches it makes), on a round of the fastest pair,
-        // so that a width kept past it goes on measuring itself.
-        let plain_look = fastest > 0 && plain.is_none() && {
+        // A plain decode not currently measured (or whose last sample is older
+        // than the current drafting rounds) is periodically probed via the
+        // decode-time look share (`LOOK_SHARE`), so a cold plain price never
+        // locks drafting in forever while steady-state drafting spends at most
+        // `LOOK_SHARE` of decode time verifying plain decode.
+        let plain_look = fastest > 0
+            && (!streamed_target || (plain.is_none() && costs.derived_plain_prior().is_none()))
+            && {
+            let min_wider_verify = costs.own_target().and_then(|own| {
+                own.pure_verify_iter()
+                    .filter(|&(r, d)| r > costs.sequences && d.measured())
+                    .map(|(_, d)| d.cost())
+                    .reduce(f64::min)
+            });
+            // A smaller context's plain cost cannot validly lower-bound plain
+            // decode at this context if it exceeds an already-measured wider
+            // verify launch at this context (monotonicity: V(1) <= V(k > 1)).
             let measured_floor = costs
                 .lesser_target()
-                .flat_map(|measured| measured.verify.range(..=costs.sequences))
-                .filter(|(_, durations)| round.saturating_sub(durations.latest()) < STALE_ROUNDS)
+                .flat_map(|measured| {
+                    measured
+                        .pure_verify_iter()
+                        .filter(|&(r, _)| r <= costs.sequences)
+                })
                 .map(|(_, durations)| durations.cost())
+                .filter(|&cost| min_wider_verify.is_none_or(|wider| cost <= wider))
                 .reduce(f64::max);
             let floor = match (measured_floor, costs.derived_plain_prior()) {
                 (Some(m), Some(p)) => Some(m.max(p)),
                 (m, p) => m.or(p),
             };
-            let gain = floor.map_or(1.0, |floor| (1.0 / floor / rate - 1.0).min(1.0));
+            let (gain, budget_unit) = if plain.is_some() {
+                // Plain is already proven: budget `LOOK_SHARE` per committed
+                // token (`1 / rate`) rather than per multi-token drafting
+                // round, so wide drafting rounds do not over-probe plain
+                // decode while still periodically confirming its price.
+                (1.0, 1.0 / rate)
+            } else {
+                (
+                    floor.map_or(1.0, |floor| (1.0 / floor / rate - 1.0).min(1.0)),
+                    costs.round(fastest, verified),
+                )
+            };
             gain > 0.0 && {
-                state.plain_seconds += LOOK_SHARE * gain * costs.round(fastest, verified);
-                let lost = costs.round(0, 0) + costs.excursion(0) - 1.0 / rate;
-                let due = generated == kept && kept == fastest && state.plain_seconds >= lost;
+                state.plain_seconds += LOOK_SHARE * gain * budget_unit;
+                let plain_round = if plain.is_none() {
+                    let raw = costs.round(0, 0);
+                    min_wider_verify.map_or(raw, |wider| raw.min(wider))
+                } else {
+                    costs.round(0, 0)
+                };
+                let lost = plain_round + costs.excursion(0) - 1.0 / rate;
+                let due = generated == kept && kept == fastest && state.plain_seconds >= lost.max(0.0);
                 if due {
                     state.plain_seconds = 0.0;
                 }
@@ -2032,22 +2553,21 @@ impl DraftController {
         let generated = if measuring {
             0
         } else {
-            knee_probe.unwrap_or(generated)
+            knee_probe.or(wider_unsettled).unwrap_or(generated)
         };
         let debug_transition = if !measuring && self.chosen != Some(generated > 0) {
             Some((
                 costs.verify(costs.sequences.max(1)),
-                costs.draft(generated.max(escape_width.unwrap_or(0))),
+                costs.draft(generated),
                 costs.verify(costs.sequences.max(1) + verified),
-                costs.draft_regime_epoch.is_some(),
-                costs.target_regime_epoch,
+                costs.is_streamed(),
             ))
         } else {
             None
         };
         drop(load);
         if !measuring {
-            if let Some((plain_s, draft_s, verify_s, draft_banked, regime_epoch)) = debug_transition {
+            if let Some((plain_s, draft_s, verify_s, streamed)) = debug_transition {
                 tracing::debug!(
                     context_class = self.context_class,
                     position,
@@ -2060,24 +2580,25 @@ impl DraftController {
                     plain_s,
                     draft_s,
                     verify_s,
-                    plain_escape_trial,
-                    draft_banked,
-                    regime_epoch,
+                    streamed,
                     "draft controller toggled drafting"
                 );
             }
             self.chosen = Some(generated > 0);
         }
+        let probe_verify = (!measuring && knee_probe.is_none()).then_some(wider_unsettled).flatten();
         let choice = RoundChoice {
             generated,
             verified: 0,
-            look: knee_probe.is_some() || generated != kept,
+            look: knee_probe.is_some() || wider_unsettled.is_some() || generated != kept,
         };
         // Without its anchor's feature the round drafts nothing; the decode
         // queued behind it prepares, and the round after drafts this choice.
         let generated = if anchored { generated } else { 0 };
         if choice.generated > generated {
-            self.switch = SwitchStage::QueuedBehind(choice);
+            self.switch = SwitchStage::QueuedBehind(choice, probe_verify);
+        } else {
+            self.probe_verify = probe_verify;
         }
         self.choice = RoundChoice { generated, ..choice };
         self.timing.expected = if generated > 0 {
@@ -2085,13 +2606,50 @@ impl DraftController {
         } else {
             ExpectedLaunch::Target
         };
-        generated
+        if generated > 0 {
+            DraftDecision::Neural(generated)
+        } else {
+            DraftDecision::Plain
+        }
+    }
+
+    /// Record a zero-cost prompt-lookup (`PLD`) proposal block for online
+    /// acceptance calibration (isolated from neural `depths` and `calibration`).
+    pub fn drafted_pld(&mut self, block: &[TokenId]) {
+        if !block.is_empty() {
+            let capped = block.len().min(self.pld_depths.len());
+            self.blocks.push(Block {
+                tokens: block[..capped].to_vec(),
+                confidence: None,
+                matched: 0,
+                run_look: false,
+                source: ProposalSource::Pld,
+                graft: Vec::new(),
+            });
+        }
     }
 
     /// The block the drafter returned for a round that generated
     /// `generated`, with its confidence in each token when it gives one; a
     /// block cut short is wrong from where it ends.
     pub fn drafted(&mut self, generated: usize, block: &[TokenId], confidence: Option<&[f32]>) {
+        self.drafted_with_graft(generated, block, confidence, &[]);
+    }
+
+    /// Record a neural draft block (`block`) optionally extended by a zero-cost
+    /// `PLD` leaf-graft (`graft`) matched from the tail of `block`.
+    ///
+    /// Combined cumulative survival is exact by construction:
+    /// - Neural depths `1..=n`: `S_neural[0..n]` (confidence-calibrated).
+    /// - Grafted depths `n+1..=n+t`: `S_neural[n - 1] * S_pld[0..t]` (monotone
+    ///   non-increasing, zero extra draft cost, isolated online calibration).
+    pub fn drafted_with_graft(
+        &mut self,
+        generated: usize,
+        block: &[TokenId],
+        confidence: Option<&[f32]>,
+        graft: &[TokenId],
+    ) {
         assert!(
             confidence.is_none_or(|confidence| confidence.len() == block.len()),
             "a drafter's confidences are its block's"
@@ -2099,15 +2657,30 @@ impl DraftController {
         for depth in block.len() + 1..=generated {
             self.score(depth, false);
         }
+        let graft_len = if block.is_empty() {
+            0
+        } else {
+            graft.len().min(self.pld_depths.len())
+        };
+        let graft_slice = &graft[..graft_len];
         if !block.is_empty() {
             self.blocks.push(Block {
                 tokens: block.to_vec(),
                 confidence: confidence.map(<[f32]>::to_vec),
                 matched: 0,
                 run_look: self.run_look,
+                source: ProposalSource::Neural,
+                graft: graft_slice.to_vec(),
             });
         }
-        self.drafted = Some(self.survival(block.len(), confidence));
+        let mut right = self.survival(block.len(), confidence);
+        if !graft_slice.is_empty() {
+            if let Some(&tail_anchor) = right.last() {
+                let pld_surv = self.pld_right(graft_slice.len());
+                right.extend(pld_surv.into_iter().map(|s| tail_anchor * s));
+            }
+        }
+        self.drafted = Some(right);
     }
 
     /// How often a drafted block of `drafted` is expected to be right
@@ -2145,7 +2718,7 @@ impl DraftController {
         let plan = {
             let state = self.load.lock();
             let costs = self.costs(&state);
-            let max_v = limit.min(self.choice.generated).min(right.len());
+            let max_v = limit.min(right.len());
             let pass_costs = costs.pass_cost_model(self.choice.generated, max_v);
             let acceptance = AcceptanceProfile::Cumulative(right[..max_v].to_vec());
             let pass_id = PassId {
@@ -2161,16 +2734,40 @@ impl DraftController {
                 right.len(),
                 draft_seconds,
                 reserved,
-                self.verify_widths(max_v),
+                self.verify_widths(max_v, costs.is_streamed()),
                 max_front,
                 &acceptance,
                 HorizonLimits::UNBOUNDED,
                 &pass_costs,
             )
             .expect("reserved capacity >= 1");
-            if let Some(probe_v) =
-                self.knee_probe_verify(&costs, max_v, plan.verify, state.rounds)
-            {
+            let look_v = self.choice.generated.min(max_v);
+            let explicit_probe = self
+                .probe_verify
+                .take()
+                .map(|v| v.min(max_v))
+                .filter(|&v| v > 0);
+            let probe_v = explicit_probe
+                .or_else(|| self.knee_probe_verify(&costs, max_v, plan.verify, state.rounds))
+                .or_else(|| {
+                    // When `choose()` explicitly scheduled a wider `look` round
+                    // (`self.choice.look`) and the target verify width for
+                    // `look_v` is not yet freshly proven in the current regime,
+                    // verify `look_v` on that look round so live `verify(1 + look_v)`
+                    // is actually measured instead of being downgraded back to
+                    // `plan.verify` by a pessimistic prior forever.
+                    let probe_rows = self.sequences * (1 + look_v);
+                    let target_proven = costs.own_target().is_some_and(|own| {
+                        own.pure_verify(probe_rows)
+                            .is_some_and(|d| d.proven() && d.is_fresh(state.rounds))
+                    });
+                    (costs.verify_prior.is_some()
+                        && self.choice.look
+                        && plan.verify < look_v
+                        && !target_proven)
+                        .then_some(look_v)
+                });
+            if let Some(probe_v) = probe_v {
                 plan = DecodePassScorer::seal_unchained_plan_on_widths(
                     pass_id,
                     right.len(),
@@ -2193,18 +2790,25 @@ impl DraftController {
         verified
     }
 
-    fn score(&mut self, depth: usize, right: bool) {
-        let slot = &mut self.depths[depth - 1];
+    fn score_source(&mut self, source: ProposalSource, depth: usize, right: bool) {
+        let slot = match source {
+            ProposalSource::Neural => &mut self.depths[depth - 1],
+            ProposalSource::Pld => &mut self.pld_depths[depth - 1],
+        };
         slot.means.score(right);
         slot.scored = true;
+    }
+
+    fn score(&mut self, depth: usize, right: bool) {
+        self.score_source(ProposalSource::Neural, depth, right);
     }
 
     /// Score every open block against the tokens just committed, which end
     /// the round: a depth no block scored in it goes unscored for a round.
     pub fn committed(&mut self, tokens: &[TokenId]) {
         // The round ended: a round that does not choose prepares nothing.
-        if let SwitchStage::Preparing(choice) = self.switch {
-            self.switch = SwitchStage::Prepared(choice);
+        if let SwitchStage::Preparing(choice, probe_verify) = self.switch {
+            self.switch = SwitchStage::Prepared(choice, probe_verify);
         }
         // A round that verified proposals and committed them all extends
         // the run; any other ends it.
@@ -2216,27 +2820,49 @@ impl DraftController {
         let mut blocks = std::mem::take(&mut self.blocks);
         for token in tokens {
             blocks.retain_mut(|block| {
-                let right = block.tokens[block.matched] == *token;
-                if let Some(confidence) = &block.confidence {
-                    self.depths[block.matched]
-                        .calibration
-                        .score(confidence[block.matched], right);
-                }
-                if right {
-                    block.matched += 1;
-                    self.score(block.matched, true);
-                    if block.matched == block.tokens.len() && block.run_look {
-                        self.look_run = (self.look_run / 2).max(1);
+                let primary_len = block.tokens.len();
+                let total_len = primary_len + block.graft.len();
+                if block.matched < primary_len {
+                    let right = block.tokens[block.matched] == *token;
+                    if block.source == ProposalSource::Neural {
+                        if let Some(confidence) = &block.confidence {
+                            self.depths[block.matched]
+                                .calibration
+                                .score(confidence[block.matched], right);
+                        }
                     }
-                    block.matched < block.tokens.len()
+                    if right {
+                        block.matched += 1;
+                        self.score_source(block.source, block.matched, true);
+                        if block.matched == primary_len && block.run_look {
+                            self.look_run = (self.look_run / 2).max(1);
+                        }
+                        block.matched < total_len
+                    } else {
+                        for depth in block.matched + 1..=primary_len {
+                            self.score_source(block.source, depth, false);
+                        }
+                        if block.run_look {
+                            self.look_run = self.look_run.saturating_mul(2);
+                        }
+                        // Neural spine rejected before reaching any grafted PLD
+                        // tail: drop the graft unscored so neural misses never
+                        // falsely penalize `pld_depths`.
+                        false
+                    }
                 } else {
-                    for depth in block.matched + 1..=block.tokens.len() {
-                        self.score(depth, false);
+                    let graft_idx = block.matched - primary_len;
+                    let right = block.graft[graft_idx] == *token;
+                    if right {
+                        block.matched += 1;
+                        self.score_source(ProposalSource::Pld, graft_idx + 1, true);
+                        block.matched < total_len
+                    } else {
+                        for depth in graft_idx + 1..=block.graft.len() {
+                            self.score_source(ProposalSource::Pld, depth, false);
+                        }
+                        false
                     }
-                    if block.run_look {
-                        self.look_run = self.look_run.saturating_mul(2);
-                    }
-                    false
                 }
             });
         }
@@ -2246,11 +2872,21 @@ impl DraftController {
                 slot.means.unscored();
             }
         }
+        for slot in &mut self.pld_depths {
+            if !std::mem::take(&mut slot.scored) {
+                slot.means.unscored();
+            }
+        }
         let mut state = self.load.lock();
         state.depths = self
             .depths
             .iter()
             .map(|slot| (slot.means.clone(), slot.calibration.clone()))
+            .collect();
+        state.pld_depths = self
+            .pld_depths
+            .iter()
+            .map(|slot| slot.means.clone())
             .collect();
         state.look_run = self.look_run;
     }
@@ -2340,7 +2976,7 @@ impl DraftController {
                 return Some(0.0);
             }
             switch_cost.or_else(|| {
-                (paying == Switch::Leave && target.is_none_or(|t| !t.verify.contains_key(&size))).then_some(0.0)
+                (paying == Switch::Leave && target.is_none_or(|t| !t.contains_pure(size))).then_some(0.0)
             })
         };
         let took = self.timing.entered.take_with(seconds);
@@ -2348,8 +2984,8 @@ impl DraftController {
             load.rounds += 1;
         }
         let round = load.rounds;
-        let draft_key = (load.draft_regime_epoch(), self.context_class, self.sequences);
-        let target_key = (load.regime_epoch(), self.context_class, self.sequences);
+        let draft_key = (load.draft_regime_id(), self.context_class, self.sequences);
+        let target_key = (load.target_regime_id(), self.context_class, self.sequences);
         if launch == TimedLaunch::Draft {
             self.timing.drafter = match took {
                 Some(seconds) => DrafterTiming::Replayed(seconds),
@@ -2368,8 +3004,14 @@ impl DraftController {
         let Some(took) = took else {
             return;
         };
-        let streamed = load.verify_prior.is_some();
-        let target = load.target_costs.entry(target_key).or_default();
+        let load_state = &mut *load;
+        let verify_prior = load_state.verify_prior.as_ref();
+        let streamed = verify_prior.is_some()
+            || load_state
+                .launch_prices
+                .as_ref()
+                .is_some_and(LaunchPrices::is_banked);
+        let target = load_state.target_costs.entry(target_key).or_default();
         if let (Some(switch), Some(steady), Some(drafter_took)) =
             (switch, steady, drafter.seconds())
         {
@@ -2378,42 +3020,587 @@ impl DraftController {
                 .record(round, (took + drafter_took - steady).max(0.0), covering);
         }
         if self.preparing() {
-            prune_target_costs(&mut load.target_costs, target_key);
+            prune_target_costs(&mut load_state.target_costs, target_key);
             return;
         }
         let Some(paid) = paid(Switch::Leave, Some(target), size) else {
-            prune_target_costs(&mut load.target_costs, target_key);
+            prune_target_costs(&mut load_state.target_costs, target_key);
             return;
         };
         let seconds = (took - paid).max(0.0);
-        let scaled_factor = match (size, self.choice.generated) {
+        // Form the typed `TargetTimingKey` from the actual issued (possibly
+        // budget/stop-truncated) `PassShape` BEFORE recording so:
+        // 1. Truncated passes never record under their pre-truncation shape;
+        // 2. Mixed `F > 0` passes record in their own `(compulsory_rows,
+        //    front_rows, physical_padded_class)` bucket and NEVER contaminate
+        //    pure `F == 0` verify timings on the same padded width.
+        let timing_key = match self.sealed_plan {
+            Some(plan) if self.sequences == 1 => {
+                let issued_shape = plan
+                    .shape(
+                        self.choice.generated.max(plan.generated),
+                        plan.total_rows().next_power_of_two(),
+                    )
+                    .truncate_for_budget(size, |logical| logical.next_power_of_two());
+                issued_shape.target_timing_key()
+            }
+            _ => {
+                let padded = if size == 0 { 1 } else { size.next_power_of_two() };
+                let _ = PassShape::plain(padded);
+                TargetTimingKey::pure(size)
+            }
+        };
+        let scaled_factor = match (timing_key.compulsory_rows, timing_key.front_rows, self.choice.generated) {
             // On streamed MoE, plain decode latency varies 2-4x from token to
             // token with miss-count noise rather than GPU clock scaling: record
             // the plain duration directly without rescaling `verify(rows > 1)`
             // or `draft_costs` by `plain_new / plain_old`.
-            (1, 0) if streamed => {
-                LaunchCosts::record(&mut target.verify, round, 1, seconds, covering);
+            (1, 0, 0) if streamed => {
+                target
+                    .outcomes
+                    .entry(TargetTimingKey::pure(1))
+                    .or_default()
+                    .record(round, seconds, covering);
                 None
             }
-            (1, 0) => target.record_plain(round, seconds, covering),
+            (1, 0, 0) => target.record_plain(round, seconds, covering),
             // A drafting round that verified nothing decoded one row behind
             // its drafter's launch, not in a decode pipeline.
-            (1, _) => None,
-            (rows, _) => {
-                LaunchCosts::record(&mut target.verify, round, rows, seconds, covering);
+            (1, 0, _) => None,
+            // Pure verify pass (`F == 0`): record under `TargetTimingKey::pure(rows)`.
+            (rows, 0, _) => {
+                let corroborated_warmup = verify_prior.is_some_and(|prior| {
+                    target
+                        .pure_verify(rows)
+                        .is_some_and(|d| target.is_warmed_up(prior, self.sequences, rows, d))
+                });
+                target
+                    .outcomes
+                    .entry(timing_key)
+                    .or_default()
+                    .record_inner(round, seconds, covering, corroborated_warmup);
+                None
+            }
+            // Mixed pass (`F > 0`): record in its own typed `TargetTimingKey`
+            // bucket, strictly isolated from pure `F == 0` timings on the same
+            // padded width.
+            (_, _, _) => {
+                target
+                    .outcomes
+                    .entry(timing_key)
+                    .or_default()
+                    .record(round, seconds, covering);
                 None
             }
         };
         if let Some(factor) = scaled_factor {
-            if let Some(drafts) = load.draft_costs.get_mut(&draft_key) {
+            if let Some(drafts) = load_state.draft_costs.get_mut(&draft_key) {
                 for durations in drafts.values_mut() {
                     durations.scale(factor);
                 }
             }
         }
-        prune_target_costs(&mut load.target_costs, target_key);
+        prune_target_costs(&mut load_state.target_costs, target_key);
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod pld_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn dur(ms: u64) -> Option<LaunchDuration> {
+        Some(LaunchDuration {
+            duration: Duration::from_millis(ms),
+            covering: false,
+        })
+    }
+
+    #[test]
+    fn pld_wins_over_neural_when_zero_draft_cost_beats_neural_rate_and_falls_back_when_rejected() {
+        let load = Arc::new(DraftLoad::default());
+        {
+            let mut state = load.lock();
+            let draft_key = (DraftRegimeId(None), 64, 1);
+            let target_key = (TargetRegimeId(None), 64, 1);
+            let drafts = state.draft_costs.entry(draft_key).or_default();
+            drafts.insert(1, Durations::settled(&[(1, 0.010), (2, 0.010), (3, 0.010)]));
+            drafts.insert(3, Durations::settled(&[(1, 0.015), (2, 0.015), (3, 0.015)]));
+            drafts.insert(7, Durations::settled(&[(1, 0.020), (2, 0.020), (3, 0.020)]));
+            let target = state.target_costs.entry(target_key).or_default();
+            target.outcomes.insert(
+                TargetTimingKey::pure(1),
+                Durations::settled(&[(1, 0.080), (2, 0.080), (3, 0.080)]),
+            );
+            target.outcomes.insert(
+                TargetTimingKey::pure(2),
+                Durations::settled(&[(1, 0.085), (2, 0.085), (3, 0.085)]),
+            );
+            target.outcomes.insert(
+                TargetTimingKey::pure(4),
+                Durations::settled(&[(1, 0.090), (2, 0.090), (3, 0.090)]),
+            );
+            target.outcomes.insert(
+                TargetTimingKey::pure(8),
+                Durations::settled(&[(1, 0.100), (2, 0.100), (3, 0.100)]),
+            );
+            state.rounds = 3;
+        }
+        let mut ctrl = DraftController::new(7, load.clone());
+        // Seed neural acceptance ~0.8 across depths via 3 rounds.
+        for _ in 0..3 {
+            let g = ctrl.generate(7, 64, true);
+            assert_eq!(g, 7);
+            ctrl.timed(TimedLaunch::Draft, dur(20), 1, g);
+            let block: Vec<TokenId> = (1..=g as u32).map(TokenId).collect();
+            ctrl.drafted(g, &block, None);
+            let v = ctrl.verify(7);
+            ctrl.timed(TimedLaunch::Target, dur(100), 1, 1 + v);
+            // Commit 5 of 7 tokens right.
+            let mut committed: Vec<TokenId> = (1..=5).map(TokenId).collect();
+            committed.push(TokenId(999));
+            ctrl.committed(&committed);
+        }
+        let neural_right_before = ctrl.right();
+        // With a 7-token PLD match and unscored (optimistic) PLD curve + 0ms draft cost,
+        // PLD strictly beats neural rate and wins without running a neural draft launch.
+        let decision = ctrl.generate_with_pld(7, 64, true, 7);
+        assert!(
+            matches!(decision, DraftDecision::Pld { verified, .. } if verified > 0),
+            "expected PLD to win when suffix match beats neural rate, got {decision:?}"
+        );
+        // Simulate repeated PLD rejections: PLD acceptance drops below neural rate,
+        // and controller automatically falls back to neural drafting without polluting neural depths.
+        for _ in 0..8 {
+            let d = ctrl.generate_with_pld(7, 64, true, 7);
+            if let DraftDecision::Pld { verified, .. } = d {
+                let pld_block: Vec<TokenId> = (100..107).map(TokenId).collect();
+                ctrl.drafted_pld(&pld_block);
+                ctrl.timed(TimedLaunch::Target, dur(100), 1, 1 + verified);
+                ctrl.committed(&[TokenId(777)]); // 0 matches
+            } else {
+                break;
+            }
+        }
+        let fallback = ctrl.generate_with_pld(7, 64, true, 7);
+        assert!(
+            matches!(fallback, DraftDecision::Neural(_)),
+            "expected controller to fall back to neural after PLD rejections, got {fallback:?}"
+        );
+        // Neural depths were never polluted by PLD rejections (only mild unscored decay).
+        assert!(
+            ctrl.right()[0] >= neural_right_before[0] * 0.85,
+            "neural depths should remain isolated from PLD rejections: before={:?}, after={:?}",
+            neural_right_before,
+            ctrl.right()
+        );
+    }
+
+    #[test]
+    fn mixed_front_pass_invalidates_stale_cold_pure_verify() {
+        let mut target = TargetCosts::default();
+        // Single cold r00 pure verify(8) sample at 577ms.
+        let mut cold_v8 = Durations::default();
+        cold_v8.record(1, 0.5774, false);
+        target.outcomes.insert(TargetTimingKey::pure(8), cold_v8);
+        // Warm proven mixed pass (compulsory=4, front=1, total=5) at 210ms on rounds 8..10.
+        let warm_f1 = Durations::settled(&[(8, 0.210), (9, 0.210), (10, 0.210)]);
+        target.outcomes.insert(
+            TargetTimingKey {
+                compulsory_rows: 4,
+                front_rows: 1,
+                physical_padded_class: 8,
+            },
+            warm_f1,
+        );
+        let prior = StreamedVerifyPrior {
+            regime_epoch: 1,
+            verify_seconds: vec![0.100, 0.140, 0.175, 0.210, 0.245, 0.280, 0.315, 0.350],
+            ..Default::default()
+        };
+        assert!(
+            target.is_warmed_up(&prior, 1, 8, target.pure_verify(8).unwrap()),
+            "warm proven mixed F>0 pass must invalidate stale cold pure verify(8)"
+        );
+        // Recording a warm re-probe at 300ms with corroborated_warmup=true drops the
+        // single cold 577ms sample immediately even when count == 1 < COST_SAMPLES.
+        let d = target.outcomes.get_mut(&TargetTimingKey::pure(8)).unwrap();
+        d.record_inner(11, 0.300, false, true);
+        assert_eq!(d.len, 1);
+        assert!((d.cost() - 0.300).abs() < 1e-6);
+    }
+
+    #[test]
+    fn leaf_graft_extends_linear_verify_spine_at_zero_draft_cost_and_respects_max_width() {
+        let load = Arc::new(DraftLoad::default());
+        {
+            let mut state = load.lock();
+            let draft_key = (DraftRegimeId(None), 64, 1);
+            let target_key = (TargetRegimeId(None), 64, 1);
+            let drafts = state.draft_costs.entry(draft_key).or_default();
+            drafts.insert(1, Durations::settled(&[(1, 0.010), (2, 0.010), (3, 0.010)]));
+            drafts.insert(3, Durations::settled(&[(1, 0.015), (2, 0.015), (3, 0.015)]));
+            drafts.insert(7, Durations::settled(&[(1, 0.020), (2, 0.020), (3, 0.020)]));
+            let target = state.target_costs.entry(target_key).or_default();
+            target.outcomes.insert(
+                TargetTimingKey::pure(1),
+                Durations::settled(&[(1, 0.080), (2, 0.080), (3, 0.080)]),
+            );
+            target.outcomes.insert(
+                TargetTimingKey::pure(4),
+                Durations::settled(&[(1, 0.090), (2, 0.090), (3, 0.090)]),
+            );
+            target.outcomes.insert(
+                TargetTimingKey::pure(8),
+                Durations::settled(&[(1, 0.100), (2, 0.100), (3, 0.100)]),
+            );
+            target.outcomes.insert(
+                TargetTimingKey::pure(16),
+                Durations::settled(&[(1, 0.120), (2, 0.120), (3, 0.120)]),
+            );
+            state.rounds = 3;
+        }
+        let mut ctrl = DraftController::with_lookahead_tail(5, 7, load.clone()).with_verify_limit(15);
+
+        // 1. No-match round: neural G=7 without graft verifies at most 7.
+        let g = ctrl.generate(15, 64, true);
+        assert_eq!(g, 7, "neural generation must stay bounded by neural ladder (7)");
+        ctrl.timed(TimedLaunch::Draft, dur(20), 1, g);
+        let neural_block: Vec<TokenId> = (1..=7).map(TokenId).collect();
+        ctrl.drafted_with_graft(g, &neural_block, None, &[]);
+        let v_no_graft = ctrl.verify(15);
+        assert_eq!(v_no_graft, 7);
+        ctrl.timed(TimedLaunch::Target, dur(100), 1, 1 + v_no_graft);
+        let mut all_neural: Vec<TokenId> = (1..=7).map(TokenId).collect();
+        all_neural.push(TokenId(50));
+        ctrl.committed(&all_neural);
+
+        // 2. Grafted match round: 7 neural + 8 PLD graft = 15 linear verify tokens
+        //    at 0.00ms extra draft cost! Since V(16)=120ms vs V(8)=100ms,
+        //    16 / 140ms = 114 tok/s >> 8 / 120ms = 67 tok/s -> verifies all 15!
+        let g = ctrl.generate(15, 64, true);
+        assert_eq!(g, 7);
+        ctrl.timed(TimedLaunch::Draft, dur(20), 1, g);
+        let graft: Vec<TokenId> = (101..=108).map(TokenId).collect();
+        ctrl.drafted_with_graft(g, &neural_block, None, &graft);
+        let v_grafted = ctrl.verify(15);
+        assert_eq!(
+            v_grafted, 15,
+            "grafted spine should extend verify from 7 -> 15 at 0.00ms extra draft cost"
+        );
+        // `timed()` must record cleanly under pure(16) without panicking even though
+        // `choice.generated == 7 < plan.verify == 15`.
+        ctrl.timed(TimedLaunch::Target, dur(120), 1, 1 + v_grafted);
+        assert!(
+            ctrl.measured().pure_verify_seconds(16).is_some(),
+            "grafted verify(16) must record under TargetTimingKey::pure(16)"
+        );
+        // Commit all 15 tokens + bonus.
+        let mut committed = neural_block.clone();
+        committed.extend_from_slice(&graft);
+        committed.push(TokenId(999));
+        ctrl.committed(&committed);
+
+        // 3. Max-width cap: when `limit = 11`, verify is capped at 11.
+        let g = ctrl.generate(11, 64, true);
+        assert_eq!(g, 7);
+        ctrl.timed(TimedLaunch::Draft, dur(20), 1, g);
+        ctrl.drafted_with_graft(g, &neural_block, None, &graft);
+        let v_capped = ctrl.verify(11);
+        assert_eq!(v_capped, 11, "verify must respect caller limit cap");
+        ctrl.timed(TimedLaunch::Target, dur(120), 1, 1 + v_capped);
+        ctrl.committed(&committed[..12]);
+    }
+
+    #[test]
+    fn leaf_graft_isolates_neural_vs_pld_acceptance_on_partial_accepts() {
+        let load = Arc::new(DraftLoad::default());
+        {
+            let mut state = load.lock();
+            let draft_key = (DraftRegimeId(None), 64, 1);
+            let target_key = (TargetRegimeId(None), 64, 1);
+            let drafts = state.draft_costs.entry(draft_key).or_default();
+            drafts.insert(7, Durations::settled(&[(1, 0.020), (2, 0.020), (3, 0.020)]));
+            let target = state.target_costs.entry(target_key).or_default();
+            target.outcomes.insert(
+                TargetTimingKey::pure(1),
+                Durations::settled(&[(1, 0.080), (2, 0.080), (3, 0.080)]),
+            );
+            target.outcomes.insert(
+                TargetTimingKey::pure(8),
+                Durations::settled(&[(1, 0.100), (2, 0.100), (3, 0.100)]),
+            );
+            target.outcomes.insert(
+                TargetTimingKey::pure(16),
+                Durations::settled(&[(1, 0.110), (2, 0.110), (3, 0.110)]),
+            );
+            state.rounds = 3;
+        }
+        let mut ctrl = DraftController::new(7, load.clone()).with_verify_limit(15);
+        let neural: Vec<TokenId> = (1..=7).map(TokenId).collect();
+        let graft: Vec<TokenId> = (101..=105).map(TokenId).collect();
+
+        // Case A: Partial accept INSIDE neural spine (tokens 1, 2, 3 match; token 4 fails).
+        // PLD graft was never reached, so `pld_depths` must NOT be penalized!
+        let g = ctrl.generate(15, 64, true);
+        assert_eq!(g, 7);
+        ctrl.timed(TimedLaunch::Draft, dur(20), 1, g);
+        ctrl.drafted_with_graft(g, &neural, None, &graft);
+        let v = ctrl.verify(15);
+        ctrl.timed(TimedLaunch::Target, dur(110), 1, 1 + v);
+        ctrl.committed(&[TokenId(1), TokenId(2), TokenId(3), TokenId(999)]);
+        assert!(
+            ctrl.right()[3] < 0.5,
+            "neural depth 4 must record rejection: {:?}",
+            ctrl.right()
+        );
+        assert!(
+            (ctrl.pld_right(5)[0] - 1.0).abs() < 1e-9,
+            "unreached PLD graft must NOT be penalized when neural spine fails early: {:?}",
+            ctrl.pld_right(5)
+        );
+
+        // Case B: Full accept of neural spine + partial accept INSIDE grafted tail
+        // (graft[0], graft[1] match; graft[2] fails).
+        // Neural depths 1..=7 must all score true; PLD depths 1..=2 true, 3..=5 false!
+        let neural_before = ctrl.right();
+        let g = ctrl.generate(15, 64, true);
+        assert_eq!(g, 7);
+        ctrl.timed(TimedLaunch::Draft, dur(20), 1, g);
+        ctrl.drafted_with_graft(g, &neural, None, &graft);
+        let v = ctrl.verify(15);
+        ctrl.timed(TimedLaunch::Target, dur(110), 1, 1 + v);
+        let mut partial_graft = neural.clone();
+        partial_graft.extend_from_slice(&[TokenId(101), TokenId(102), TokenId(888)]);
+        ctrl.committed(&partial_graft);
+
+        let neural_after = ctrl.right();
+        assert!(
+            neural_after[6] > neural_before[6],
+            "neural depth 7 must improve when full neural spine matches despite graft rejection: before={:?}, after={:?}",
+            neural_before,
+            neural_after
+        );
+        let pld_after = ctrl.pld_right(5);
+        assert!(
+            (pld_after[0] - 1.0).abs() < 1e-9 && (pld_after[1] - 1.0).abs() < 1e-9,
+            "accepted graft depths 1..=2 must remain 1.0: {pld_after:?}"
+        );
+        assert!(
+            pld_after[2] < 0.5 && pld_after[4] < 0.5,
+            "rejected graft depths 3..=5 must drop: {pld_after:?}"
+        );
+    }
+
+    /// Reproduces the `84d40c blk-1` absorbing-state defect:
+    /// 1. Single cold unproven `r0` verify sample (`1.6778 s`, `len=1`) + `M=1`
+    ///    (`0.1545 s`) with no `knee_probe` must NOT lock `generated=0` forever;
+    ///    `wider_unsettled` probes `7`, verifies `7`, and recovers on warm `0.70 s`.
+    /// 2. Post-resize regime with proven `M=1` (`0.1545 s`), zero wider samples,
+    ///    and pessimistic uniform `StreamedVerifyPrior` (`prior(8)/prior(1) = 7.45`)
+    ///    must probe `7` immediately instead of starving `LOOK_SHARE` for >4000 rounds.
+    /// 3. Once a wider width is genuinely proven slow (`COST_SAMPLES = 3` samples at
+    ///    `2.0 s`), probing stops cleanly (`generated == 0`).
+    #[test]
+    fn unproven_cold_r0_and_post_resize_prior_do_not_lock_out_drafting() {
+        let tokens: Vec<TokenId> = (1..=7).map(TokenId).collect();
+
+        // Scenario 1: Single cold r0 verify(8) spike (1.18 s, len=1, below the
+        // 8x superlinear guard so it stays live) + proven M=1 (0.1545 s),
+        // no verify_prior / no knee_probe.
+        {
+            let load = Arc::new(DraftLoad::default());
+            {
+                let mut state = load.lock();
+                let draft_key = (DraftRegimeId(None), 4096, 1);
+                let target_key = (TargetRegimeId(None), 4096, 1);
+                state
+                    .draft_costs
+                    .entry(draft_key)
+                    .or_default()
+                    .insert(7, Durations::settled(&[(1, 0.014), (2, 0.014), (3, 0.014)]));
+                let target = state.target_costs.entry(target_key).or_default();
+                target
+                    .outcomes
+                    .insert(TargetTimingKey::pure(2), Durations::settled(&[(59, 0.350)]));
+                target
+                    .outcomes
+                    .insert(TargetTimingKey::pure(4), Durations::settled(&[(60, 0.650)]));
+                target
+                    .outcomes
+                    .insert(TargetTimingKey::pure(8), Durations::settled(&[(61, 1.180)]));
+                target.outcomes.insert(
+                    TargetTimingKey::pure(1),
+                    Durations::settled(&[(62, 0.1545), (63, 0.1545), (64, 0.1545)]),
+                );
+                state.rounds = 64;
+            }
+            let mut ctrl = DraftController::new(7, load.clone());
+            // Seed partial acceptance (5 accepted, 6th rejected -> expected ~6.0)
+            // so cold verify(8) = 1.18 s loses to M=1 (0.1545 s) under fastest,
+            // while g=7 maximizes optimistic rate under V(k) >= V(1).
+            ctrl.drafted(7, &tokens, None);
+            ctrl.committed(&[
+                TokenId(1),
+                TokenId(2),
+                TokenId(3),
+                TokenId(4),
+                TokenId(5),
+                TokenId(999),
+            ]);
+            let g = ctrl.generate(7, 3868, true);
+            assert_eq!(g, 7, "unproven cold r0 spike must NOT permanently lock out drafting");
+            assert!(ctrl.choice().look, "unsettled wider probe must set look=true");
+            ctrl.timed(TimedLaunch::Draft, dur(14), 1, g);
+            ctrl.drafted(g, &tokens[..g], None);
+            let v = ctrl.verify(7);
+            assert_eq!(v, 7, "verify() must agree with generate()'s selected probe width");
+            // Feed warm profitable verify(8) samples (0.50 s) until proven, then
+            // verify sustained profitable drafting with probing ended (`look == false`).
+            ctrl.timed(TimedLaunch::Target, dur(500), 1, 1 + v);
+            ctrl.committed(&[TokenId(1), TokenId(2), TokenId(3), TokenId(4), TokenId(5), TokenId(999)]);
+            for step in 0..4 {
+                let g_next = ctrl.generate(7, 3874 + step * 6, true);
+                assert_eq!(g_next, 7, "sustained profitable drafting must stay at g=7 (step {step})");
+                assert!(!ctrl.choice().look, "probing must end once warm drafting is profitable (step {step})");
+                ctrl.timed(TimedLaunch::Draft, dur(14), 1, g_next);
+                ctrl.drafted(g_next, &tokens, None);
+                let v_next = ctrl.verify(7);
+                assert_eq!(v_next, 7);
+                ctrl.timed(TimedLaunch::Target, dur(500), 1, 1 + v_next);
+                ctrl.committed(&[TokenId(1), TokenId(2), TokenId(3), TokenId(4), TokenId(5), TokenId(999)]);
+            }
+        }
+
+        // Scenario 2: Post-resize streamed regime with proven M=1 (0.1545 s), zero
+        // wider samples, and pessimistic uniform prior (prior(8)/prior(1) = 7.45).
+        {
+            let load = Arc::new(DraftLoad::default());
+            {
+                let mut state = load.lock();
+                state.verify_prior = Some(StreamedVerifyPrior {
+                    regime_epoch: 1,
+                    verify_seconds: vec![0.100, 0.195, 0.290, 0.385, 0.480, 0.570, 0.660, 0.745],
+                    ..Default::default()
+                });
+                let draft_key = (DraftRegimeId(None), 4096, 1);
+                let target_key = (TargetRegimeId(None), 4096, 1);
+                state
+                    .draft_costs
+                    .entry(draft_key)
+                    .or_default()
+                    .insert(7, Durations::settled(&[(1, 0.014), (2, 0.014), (3, 0.014)]));
+                state
+                    .target_costs
+                    .entry(target_key)
+                    .or_default()
+                    .outcomes
+                    .insert(
+                        TargetTimingKey::pure(1),
+                        Durations::settled(&[(62, 0.1545), (63, 0.1545), (64, 0.1545)]),
+                    );
+                state.rounds = 64;
+            }
+            let mut ctrl = DraftController::new(7, load.clone());
+            let g = ctrl.generate(7, 3868, true);
+            assert_eq!(g, 7, "unmeasured wider width must be probed instead of starved by pessimistic prior");
+            ctrl.timed(TimedLaunch::Draft, dur(14), 1, g);
+            ctrl.drafted(g, &tokens, None);
+            let v = ctrl.verify(7);
+            assert_eq!(v, 7);
+            ctrl.timed(TimedLaunch::Target, dur(700), 1, 1 + v);
+            ctrl.committed(&[TokenId(1), TokenId(2), TokenId(3), TokenId(4), TokenId(5), TokenId(999)]);
+            // Live 0.70 s < anchored 1.15 s -> RoundCosts::verify trusts live immediately!
+            let g_next = ctrl.generate(7, 3874, true);
+            assert_eq!(g_next, 7, "one fast live probe must exit M=1 immediately");
+        }
+
+        // Scenario 3: Mixed-evidence discriminator (`limit = 1` with fresh proven
+        // slow `pure(8)` from an earlier `limit = 7`, proven `plain`, and unproven
+        // pessimistic `pure(2)`): unreachable `pure(8)` must NOT suppress probing
+        // reachable width `1`.
+        {
+            let load = Arc::new(DraftLoad::default());
+            {
+                let mut state = load.lock();
+                let draft_key = (DraftRegimeId(None), 4096, 1);
+                let target_key = (TargetRegimeId(None), 4096, 1);
+                let drafts = state.draft_costs.entry(draft_key).or_default();
+                drafts.insert(1, Durations::settled(&[(1, 0.010), (2, 0.010), (3, 0.010)]));
+                let target = state.target_costs.entry(target_key).or_default();
+                target.outcomes.insert(
+                    TargetTimingKey::pure(1),
+                    Durations::settled(&[(1, 0.1545), (2, 0.1545), (3, 0.1545)]),
+                );
+                // Fresh proven slow `pure(8)` from earlier `limit = 7` (unreachable at `limit = 1`).
+                target.outcomes.insert(
+                    TargetTimingKey::pure(8),
+                    Durations::settled(&[(4, 2.000), (5, 2.000), (6, 2.000)]),
+                );
+                // Single unproven pessimistic `pure(2)` (len=1, loses to M=1).
+                target
+                    .outcomes
+                    .insert(TargetTimingKey::pure(2), Durations::settled(&[(6, 0.350)]));
+                state.rounds = 6;
+            }
+            let mut ctrl = DraftController::new(7, load.clone());
+            let g = ctrl.generate(1, 3868, true);
+            assert_eq!(g, 1, "unreachable proven-slow pure(8) must NOT suppress probing reachable width 1");
+            assert!(ctrl.choice().look);
+            ctrl.timed(TimedLaunch::Draft, dur(10), 1, g);
+            ctrl.drafted(g, &tokens[..1], None);
+            let v = ctrl.verify(1);
+            assert_eq!(v, 1, "verify() must honor explicit probe width 1");
+            // Warm pure(2) at 0.20 s -> 2.0 / 0.210 = 9.52 tok/s > 6.47 tok/s -> recovers width 1!
+            ctrl.timed(TimedLaunch::Target, dur(200), 1, 1 + v);
+            ctrl.committed(&[TokenId(1), TokenId(999)]);
+            let g_after = ctrl.generate(1, 3870, true);
+            assert_eq!(g_after, 1, "reachable width 1 must stay active after warm recovery");
+            assert!(!ctrl.choice().look);
+        }
+
+        // Scenario 3: Genuinely slow verify(8) (2.0 s for all COST_SAMPLES=3 samples)
+        // must cleanly stop probing once proven.
+        {
+            let load = Arc::new(DraftLoad::default());
+            {
+                let mut state = load.lock();
+                let draft_key = (DraftRegimeId(None), 4096, 1);
+                let target_key = (TargetRegimeId(None), 4096, 1);
+                state
+                    .draft_costs
+                    .entry(draft_key)
+                    .or_default()
+                    .insert(7, Durations::settled(&[(1, 0.014), (2, 0.014), (3, 0.014)]));
+                let target = state.target_costs.entry(target_key).or_default();
+                target.outcomes.insert(
+                    TargetTimingKey::pure(1),
+                    Durations::settled(&[(1, 0.1545), (2, 0.1545), (3, 0.1545)]),
+                );
+                target.outcomes.insert(
+                    TargetTimingKey::pure(2),
+                    Durations::settled(&[(4, 0.500), (5, 0.500), (6, 0.500)]),
+                );
+                target.outcomes.insert(
+                    TargetTimingKey::pure(4),
+                    Durations::settled(&[(4, 1.000), (5, 1.000), (6, 1.000)]),
+                );
+                target.outcomes.insert(
+                    TargetTimingKey::pure(8),
+                    Durations::settled(&[(4, 2.000), (5, 2.000), (6, 2.000)]),
+                );
+                state.rounds = 6;
+            }
+            let mut ctrl = DraftController::new(7, load.clone());
+            for step in 0..20 {
+                let g = ctrl.generate(7, 3868 + step, true);
+                assert_eq!(g, 0, "proven-slow wider widths must stay at M=1 cleanly (step {step})");
+                ctrl.timed(TimedLaunch::Target, dur(155), 1, 1);
+                ctrl.committed(&[TokenId(999)]);
+            }
+        }
+    }
+}

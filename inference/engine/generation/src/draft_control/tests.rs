@@ -5,7 +5,8 @@
 //! Launch costs are a table. The controller and each fixed width decode the
 //! same stream, so their total times compare directly.
 
-use super::{DraftController, DraftLoad, RoundChoice, RoundCosts, TimedLaunch};
+use super::{DraftController, DraftLoad, DraftRegimeId, RoundChoice, RoundCosts, TargetRegimeId, TimedLaunch};
+use crate::{PassShape, TargetTimingKey};
 use magnitude_executor::{LaunchDuration, StreamedVerifyPrior, TokenId};
 use std::{sync::Arc, time::Duration};
 
@@ -635,19 +636,17 @@ fn a_plain_decode_measured_cold_is_measured_again_once_drafting_runs_on_its_pric
     let load = Arc::new(DraftLoad::default());
     {
         let mut cold = TargetCosts::default();
-        cold.verify.insert(1, Durations::settled(&[(1, 0.090), (2, 0.095), (3, 0.092)]));
+        cold.insert_pure(1, Durations::settled(&[(1, 0.090), (2, 0.095), (3, 0.092)]));
         let mut state = load.lock();
         state
-            .target_costs
-            .insert((None, (CONTEXT / 2).next_power_of_two(), 1), cold);
+            .target_costs.insert((TargetRegimeId(None), (CONTEXT / 2).next_power_of_two(), 1), cold);
         state.rounds = 3;
     }
     let run = adaptive(&stream, FLASH, &load);
-    // The cold price lasts until its durations are `STALE_ROUNDS` old; the
-    // plain look then comes once the look share of the drafting rounds pays
-    // for what it loses at that price (12-25 ms against 1.1 ms a round), and
-    // the width drafting kept past it ends within a few rounds.
-    const SWITCHED: usize = super::STALE_ROUNDS as usize + 60;
+    // The cold price is re-probed once the look share of drafting rounds pays
+    // for a plain probe; Page-Hinkley drift detection immediately drops the
+    // cold samples and switches to plain decoding.
+    const SWITCHED: usize = 160;
     let after = &run.rounds[SWITCHED..];
     let plain_rounds = after.iter().filter(|(choice, _)| choice.generated == 0).count();
     assert!(
@@ -727,14 +726,12 @@ fn a_launch_not_measured_here_costs_no_more_than_a_larger_one_proven_here() {
         let mut state = load.lock();
         // A held-up first duration of width 3 at a short context.
         state
-            .draft_costs
-            .entry((None, 512, 1))
+            .draft_costs.entry((DraftRegimeId(None), 512, 1))
             .or_default()
             .insert(3, Durations::settled(&[(1, 0.0795)]));
         // Width 7 proven at the request's context.
         state
-            .draft_costs
-            .entry((None, 4096, 1))
+            .draft_costs.entry((DraftRegimeId(None), 4096, 1))
             .or_default()
             .insert(7, Durations::settled(&[(2, 0.0099), (3, 0.0099), (4, 0.0099)]));
     }
@@ -778,7 +775,7 @@ fn launches_measured_beside_a_cover_price_only_until_it_ends() {
     controller.timed(TimedLaunch::Target, covering(2_000), 1, verified + 1);
     let measured = controller.measured();
     assert!(
-        measured.draft.contains_key(&generated) && measured.verify.contains_key(&(verified + 1)),
+        measured.draft.contains_key(&generated) && measured.pure_verify_seconds(verified + 1).is_some(),
         "the cover's round prices while it reads"
     );
     // A plain decode with no cover read beside it: the cover ended.
@@ -786,8 +783,8 @@ fn launches_measured_beside_a_cover_price_only_until_it_ends() {
     controller.timed(TimedLaunch::Target, settled(Duration::from_millis(60)), 1, 1);
     let measured = controller.measured();
     assert!(!measured.draft.contains_key(&generated), "the drafter's launch is unmeasured again");
-    assert!(!measured.verify.contains_key(&(verified + 1)), "the verify is unmeasured again");
-    assert!(measured.verify.contains_key(&1), "the settled decode prices");
+    assert!(!measured.pure_verify_seconds(verified + 1).is_some(), "the verify is unmeasured again");
+    assert!(measured.pure_verify_seconds(1).is_some(), "the settled decode prices");
 }
 
 #[test]
@@ -1359,8 +1356,8 @@ fn a_switch_is_measured_apart_from_its_rounds_launches() {
     assert!(switches >= 4, "the run switches: {}", run.rounds());
     let state = load.lock();
     let ctx = (CONTEXT + 1).next_power_of_two();
-    let measured_target = &state.target_costs[&(None, ctx, 1)];
-    let measured_draft = &state.draft_costs[&(None, ctx, 1)];
+    let measured_target = &state.target_costs[&(TargetRegimeId(None), ctx, 1)];
+    let measured_draft = &state.draft_costs[&(DraftRegimeId(None), ctx, 1)];
     let ms = |durations: &super::Durations| durations.cost() * 1000.0;
     let enter = ms(&measured_target.enter);
     let catch_up = (V710_HEADS.catch_up)(64);
@@ -1369,7 +1366,7 @@ fn a_switch_is_measured_apart_from_its_rounds_launches() {
         "entering costs the discarded decode and the catch-up: {enter} ms"
     );
     assert!((ms(&measured_target.leave) - V710_HEADS.resume).abs() < 0.01);
-    assert!((ms(&measured_target.verify[&1]) - (V710_HEADS.costs.verify)(1)).abs() < 0.01);
+    assert!((ms(&measured_target.pure_verify(1).unwrap()) - (V710_HEADS.costs.verify)(1)).abs() < 0.01);
     // A catch-up's length varies with the pairs held, so a drafter launch
     // that pays for one is off by at most that variation. A launch first
     // measured in a switching round, before the switch had a price, keeps
@@ -1515,7 +1512,7 @@ fn a_fused_drafter_declining_decodes_at_the_plain_pace() {
     let load = Arc::new(DraftLoad::default());
     pipelined(&Stream::of(&[(150, HEADS_CODE), (150, DFLASH_PROSE), (150, HEADS_CODE)]), M4_DFLASH, HEADS, &load, Reported::Whole);
     let state = load.lock();
-    let enter = state.target_costs[&(None, (CONTEXT + 1).next_power_of_two(), 1)].enter.cost() * 1000.0;
+    let enter = state.target_costs[&(TargetRegimeId(None), (CONTEXT + 1).next_power_of_two(), 1)].enter.cost() * 1000.0;
     assert!((enter - 0.19).abs() < 0.01, "entering costs the taps alone: {enter} ms");
 }
 
@@ -1600,7 +1597,7 @@ fn draft_load_costs_stays_bounded_across_many_context_and_sequence_buckets() {
         super::MAX_COST_BUCKETS
     );
     // Most recently measured bucket is still retained.
-    assert!(load.lock().target_costs.contains_key(&(None, 1 << 9, 20)));
+    assert!(load.lock().target_costs.contains_key(&(TargetRegimeId(None), 1 << 9, 20)));
 }
 
 #[test]
@@ -1639,8 +1636,8 @@ fn streamed_verify_prior_avoids_blind_widest_first_probing_and_larger_clamp() {
     // against live durations (70ms).
     {
         let mut state = steep.lock();
-        let bucket = state.target_costs.entry((Some(1), ctx, 1)).or_default();
-        bucket.verify.insert(8, super::Durations::settled(&[(1, 0.070), (2, 0.070), (3, 0.070)]));
+        let bucket = state.target_costs.entry((TargetRegimeId(Some(1)), ctx, 1)).or_default();
+        bucket.insert_pure(8, super::Durations::settled(&[(1, 0.070), (2, 0.070), (3, 0.070)]));
         state.rounds = 3;
     }
     {
@@ -1691,28 +1688,27 @@ fn observe_streamed_invalidates_target_costs_on_regime_epoch_change_preserving_d
     {
         let mut state = load.lock();
         state
-            .draft_costs
-            .entry((None, ctx_a, 1))
+            .draft_costs.entry((DraftRegimeId(None), ctx_a, 1))
             .or_default()
             .insert(4, super::Durations::settled(&[(1, 0.240)]));
-        let a = state.target_costs.entry((Some(1), ctx_a, 1)).or_default();
-        a.verify.insert(2, super::Durations::settled(&[(1, 0.090)]));
+        let a = state.target_costs.entry((TargetRegimeId(Some(1)), ctx_a, 1)).or_default();
+        a.insert_pure(2, super::Durations::settled(&[(1, 0.090)]));
         a.enter = super::Durations::settled(&[(1, 0.002)]);
         a.leave = super::Durations::settled(&[(1, 0.003)]);
 
-        let b = state.target_costs.entry((Some(1), ctx_b, 1)).or_default();
-        b.verify.insert(1, super::Durations::settled(&[(1, 0.045)]));
+        let b = state.target_costs.entry((TargetRegimeId(Some(1)), ctx_b, 1)).or_default();
+        b.insert_pure(1, super::Durations::settled(&[(1, 0.045)]));
     }
 
     // Same regime leaves every measured duration untouched.
     load.observe_streamed(Some(prior_e1));
     {
         let state = load.lock();
-        assert!(state.target_costs[&(Some(1), ctx_a, 1)].verify.contains_key(&2));
-        assert!(state.draft_costs[&(None, ctx_a, 1)].contains_key(&4));
-        assert!(state.target_costs[&(Some(1), ctx_a, 1)].enter.measured());
-        assert!(state.target_costs[&(Some(1), ctx_a, 1)].leave.measured());
-        assert!(state.target_costs.contains_key(&(Some(1), ctx_b, 1)));
+        assert!(state.target_costs[&(TargetRegimeId(Some(1)), ctx_a, 1)].contains_pure(2));
+        assert!(state.draft_costs[&(DraftRegimeId(None), ctx_a, 1)].contains_key(&4));
+        assert!(state.target_costs[&(TargetRegimeId(Some(1)), ctx_a, 1)].enter.measured());
+        assert!(state.target_costs[&(TargetRegimeId(Some(1)), ctx_a, 1)].leave.measured());
+        assert!(state.target_costs.contains_key(&(TargetRegimeId(Some(1)), ctx_b, 1)));
     }
 
     // Target-only regime_epoch change invalidates prior-regime target_costs
@@ -1725,7 +1721,7 @@ fn observe_streamed_invalidates_target_costs_on_regime_epoch_change_preserving_d
     {
         let state = load.lock();
         assert!(
-            state.draft_costs[&(None, ctx_a, 1)].contains_key(&4),
+            state.draft_costs[&(DraftRegimeId(None), ctx_a, 1)].contains_key(&4),
             "resident drafter draft_costs must survive target-only regime_epoch change"
         );
         assert!(
@@ -1813,16 +1809,13 @@ fn observe_streamed_invalidates_target_costs_on_regime_epoch_change_preserving_d
     {
         let mut state = banked_load.lock();
         state
-            .draft_costs
-            .entry((Some(1), ctx_a, 1))
+            .draft_costs.entry((DraftRegimeId(Some(1)), ctx_a, 1))
             .or_default()
             .insert(4, super::Durations::settled(&[(1, 0.240)]));
         state
-            .target_costs
-            .entry((Some(1), ctx_a, 1))
+            .target_costs.entry((TargetRegimeId(Some(1)), ctx_a, 1))
             .or_default()
-            .verify
-            .insert(2, super::Durations::settled(&[(1, 0.090)]));
+            .insert_pure(2, super::Durations::settled(&[(1, 0.090)]));
     }
     banked_load.observe_streamed(Some(StreamedVerifyPrior {
         regime_epoch: 2,
@@ -2037,16 +2030,27 @@ fn cold_start_banked_moe_without_verify_prior_does_not_pit_draft_prior_against_z
 
     let load = Arc::new(DraftLoad::default());
     load.observe_launch_prices(Some(banked_prices));
-    {
+    let is_streamed = {
         let state = load.lock();
         let costs = RoundCosts::of(&state, 1024, 1, None);
+        assert!(
+            costs.is_streamed(),
+            "banked MoE without verify_prior must still be classified as streamed"
+        );
         assert_eq!(costs.verify(1), 0.0);
         assert_eq!(
             costs.draft(7),
             0.0,
             "banked MoE without verify_prior must not pit non-zero draft prior against 0.0 verify"
         );
-    }
+        costs.is_streamed()
+    };
+    let ctrl7 = DraftController::with_lookahead_tail(5, 7, Arc::clone(&load));
+    assert_eq!(
+        ctrl7.verify_widths(7, is_streamed),
+        vec![0, 1, 3, 5, 6, 7],
+        "banked UMA G=7 without verify_prior must retain intermediate widths [5, 6, 7]"
+    );
     let mut ctrl = DraftController::new(7, load.clone());
     assert!(
         ctrl.generate(7, 1024, true) > 0,
@@ -2085,16 +2089,13 @@ fn anchored_streamed_verify_prior_widens_when_measured_narrow_beats_cold_prior()
     {
         let mut state = load.lock();
         state
-            .draft_costs
-            .entry((None, ctx, 1))
+            .draft_costs.entry((DraftRegimeId(None), ctx, 1))
             .or_default()
             .insert(7, super::Durations::settled(&[(1, 0.014), (2, 0.014), (3, 0.014)]));
         state
-            .target_costs
-            .entry((Some(1), ctx, 1))
+            .target_costs.entry((TargetRegimeId(Some(1)), ctx, 1))
             .or_default()
-            .verify
-            .insert(4, super::Durations::settled(&[(1, 0.079), (2, 0.079), (3, 0.079)]));
+            .insert_pure(4, super::Durations::settled(&[(1, 0.079), (2, 0.079), (3, 0.079)]));
         state.rounds = 3;
     }
 
@@ -2126,15 +2127,13 @@ fn stale_slow_wide_verify_expires_on_read_past_stale_rounds() {
     let ctx = CONTEXT.max(1).next_power_of_two();
     {
         let mut state = load.lock();
-        let target = state.target_costs.entry((Some(1), ctx, 1)).or_default();
+        let target = state.target_costs.entry((TargetRegimeId(Some(1)), ctx, 1)).or_default();
         // Round 1: verify(8) hit a transient 500 ms stall.
         target
-            .verify
-            .insert(8, super::Durations::settled(&[(1, 0.500), (2, 0.500), (3, 0.500)]));
+            .insert_pure(8, super::Durations::settled(&[(1, 0.500), (2, 0.500), (3, 0.500)]));
         // Recent rounds: verify(4) runs at 50 ms.
         target
-            .verify
-            .insert(4, super::Durations::settled(&[(102, 0.050), (103, 0.050), (104, 0.050)]));
+            .insert_pure(4, super::Durations::settled(&[(102, 0.050), (103, 0.050), (104, 0.050)]));
         state.rounds = 104; // 104 - 3 = 101 >= STALE_ROUNDS (100)
     }
     let state = load.lock();
@@ -2213,16 +2212,14 @@ fn mid_request_small_elastic_bank_growth_keeps_k5_drafting_without_m1_probes() {
     let ctx = CONTEXT.max(1).next_power_of_two();
     {
         let mut state = load.lock();
-        let drafts = state.draft_costs.entry((None, ctx, 1)).or_default();
+        let drafts = state.draft_costs.entry((DraftRegimeId(None), ctx, 1)).or_default();
         drafts.insert(1, super::Durations::settled(&[(1, 0.012), (2, 0.012), (3, 0.012)]));
         drafts.insert(3, super::Durations::settled(&[(1, 0.016), (2, 0.016), (3, 0.016)]));
         drafts.insert(7, super::Durations::settled(&[(1, 0.020), (2, 0.020), (3, 0.020)]));
         state
-            .target_costs
-            .entry((Some(1), ctx, 1))
+            .target_costs.entry((TargetRegimeId(Some(1)), ctx, 1))
             .or_default()
-            .verify
-            .insert(8, super::Durations::settled(&[(1, 0.320), (2, 0.320), (3, 0.320)]));
+            .insert_pure(8, super::Durations::settled(&[(1, 0.320), (2, 0.320), (3, 0.320)]));
         state.rounds = 3;
     }
 
@@ -2369,19 +2366,16 @@ fn cold_wide_verify_expires_when_narrow_residency_warms_up() {
     {
         let mut state = load.lock();
         state
-            .draft_costs
-            .entry((None, ctx, 1))
+            .draft_costs.entry((DraftRegimeId(None), ctx, 1))
             .or_default()
             .insert(7, super::Durations::settled(&[(1, 0.015), (2, 0.015), (3, 0.015)]));
-        let target = state.target_costs.entry((Some(1), ctx, 1)).or_default();
+        let target = state.target_costs.entry((TargetRegimeId(Some(1)), ctx, 1)).or_default();
         // Cold Request 1 measured slow verify(8) = 400 ms at rounds 1..3.
         target
-            .verify
-            .insert(8, super::Durations::settled(&[(1, 0.400), (2, 0.400), (3, 0.400)]));
+            .insert_pure(8, super::Durations::settled(&[(1, 0.400), (2, 0.400), (3, 0.400)]));
         // Warm Request 2 measured fast verify(4) = 80 ms at rounds 20..22.
         target
-            .verify
-            .insert(4, super::Durations::settled(&[(20, 0.080), (21, 0.080), (22, 0.080)]));
+            .insert_pure(4, super::Durations::settled(&[(20, 0.080), (21, 0.080), (22, 0.080)]));
         state.rounds = 22;
     }
 
@@ -2413,16 +2407,14 @@ fn stale_warmup_verify_reprobes_without_magic_ratio_and_clears_cold_median() {
     let ctx = CONTEXT.max(1).next_power_of_two();
     {
         let mut state = load.lock();
-        let drafts = state.draft_costs.entry((None, ctx, 1)).or_default();
+        let drafts = state.draft_costs.entry((DraftRegimeId(None), ctx, 1)).or_default();
         drafts.insert(1, super::Durations::settled(&[(39, 0.004), (40, 0.004), (41, 0.004)]));
         drafts.insert(3, super::Durations::settled(&[(39, 0.010), (40, 0.010), (41, 0.010)]));
-        let target = state.target_costs.entry((Some(1), ctx, 1)).or_default();
+        let target = state.target_costs.entry((TargetRegimeId(Some(1)), ctx, 1)).or_default();
         target
-            .verify
-            .insert(4, super::Durations::settled(&[(39, 0.243), (40, 0.243), (41, 0.243)]));
+            .insert_pure(4, super::Durations::settled(&[(39, 0.243), (40, 0.243), (41, 0.243)]));
         target
-            .verify
-            .insert(2, super::Durations::settled(&[(55, 0.100), (56, 0.100), (57, 0.100)]));
+            .insert_pure(2, super::Durations::settled(&[(55, 0.100), (56, 0.100), (57, 0.100)]));
         state.rounds = 57;
     }
 
@@ -2441,7 +2433,7 @@ fn stale_warmup_verify_reprobes_without_magic_ratio_and_clears_cold_median() {
     }
     {
         let state = load.lock();
-        let v4 = &state.target_costs[&(Some(1), ctx, 1)].verify[&4];
+        let v4 = &state.target_costs[&(TargetRegimeId(Some(1)), ctx, 1)].pure_verify(4).unwrap();
         assert!(v4.proven(), "warm verify(4) must be proven after 3 warm samples");
         assert!(
             (v4.cost() - 0.1789).abs() < 1e-6,
@@ -2459,16 +2451,14 @@ fn stale_warmup_verify_reprobes_without_magic_ratio_and_clears_cold_median() {
     }));
     {
         let mut state = slow_load.lock();
-        let drafts = state.draft_costs.entry((None, ctx, 1)).or_default();
+        let drafts = state.draft_costs.entry((DraftRegimeId(None), ctx, 1)).or_default();
         drafts.insert(1, super::Durations::settled(&[(39, 0.004), (40, 0.004), (41, 0.004)]));
         drafts.insert(3, super::Durations::settled(&[(39, 0.010), (40, 0.010), (41, 0.010)]));
-        let target = state.target_costs.entry((Some(1), ctx, 1)).or_default();
+        let target = state.target_costs.entry((TargetRegimeId(Some(1)), ctx, 1)).or_default();
         target
-            .verify
-            .insert(4, super::Durations::settled(&[(39, 0.243), (40, 0.243), (41, 0.243)]));
+            .insert_pure(4, super::Durations::settled(&[(39, 0.243), (40, 0.243), (41, 0.243)]));
         target
-            .verify
-            .insert(2, super::Durations::settled(&[(55, 0.100), (56, 0.100), (57, 0.100)]));
+            .insert_pure(2, super::Durations::settled(&[(55, 0.100), (56, 0.100), (57, 0.100)]));
         state.rounds = 57;
     }
     let mut slow_ctrl = DraftController::new(3, slow_load.clone());
@@ -2482,10 +2472,13 @@ fn stale_warmup_verify_reprobes_without_magic_ratio_and_clears_cold_median() {
     slow_ctrl.committed(&[TokenId(1), TokenId(2), TokenId(3), TokenId(4)]);
     {
         let state = slow_load.lock();
-        let v4 = &state.target_costs[&(Some(1), ctx, 1)].verify[&4];
+        let v4 = &state.target_costs[&(TargetRegimeId(Some(1)), ctx, 1)].pure_verify(4).unwrap();
         assert!(v4.proven(), "confirmed-slow verify(4) must remain proven");
         assert!((v4.cost() - 0.243).abs() < 1e-6);
-        assert_eq!(v4.reprobe_interval(), super::WARMUP_DRIFT_ROUNDS * 2);
+        assert!(
+            v4.confirmed_against_round >= 57,
+            "confirmed-slow verify(4) must record confirmation round against verify(2) to avoid redundant re-probes"
+        );
     }
 }
 
@@ -2505,19 +2498,17 @@ fn cold_start_wide_verify_reprobes_rapidly_once_narrower_width_warms() {
     let ctx = CONTEXT.max(1).next_power_of_two();
     {
         let mut state = load.lock();
-        let drafts = state.draft_costs.entry((None, ctx, 1)).or_default();
+        let drafts = state.draft_costs.entry((DraftRegimeId(None), ctx, 1)).or_default();
         drafts.insert(1, super::Durations::settled(&[(1, 0.004), (2, 0.004), (3, 0.004)]));
         drafts.insert(3, super::Durations::settled(&[(1, 0.010), (2, 0.010), (3, 0.010)]));
         drafts.insert(5, super::Durations::settled(&[(1, 0.016), (2, 0.016), (3, 0.016)]));
-        let target = state.target_costs.entry((Some(1), ctx, 1)).or_default();
+        let target = state.target_costs.entry((TargetRegimeId(Some(1)), ctx, 1)).or_default();
         // Cold-bank verify(6) recorded on rounds 1..3.
         target
-            .verify
-            .insert(6, super::Durations::settled(&[(1, 0.729), (2, 0.729), (3, 0.729)]));
+            .insert_pure(6, super::Durations::settled(&[(1, 0.729), (2, 0.729), (3, 0.729)]));
         // Warm-bank verify(4) proven on rounds 4..6.
         target
-            .verify
-            .insert(4, super::Durations::settled(&[(4, 0.250), (5, 0.250), (6, 0.250)]));
+            .insert_pure(4, super::Durations::settled(&[(4, 0.250), (5, 0.250), (6, 0.250)]));
         state.rounds = 7;
     }
 
@@ -2532,7 +2523,7 @@ fn cold_start_wide_verify_reprobes_rapidly_once_narrower_width_warms() {
     ctrl.committed(&[TokenId(1), TokenId(2), TokenId(3), TokenId(4), TokenId(5), TokenId(6)]);
 
     let state = load.lock();
-    let v6 = &state.target_costs[&(Some(1), ctx, 1)].verify[&6];
+    let v6 = &state.target_costs[&(TargetRegimeId(Some(1)), ctx, 1)].pure_verify(6).unwrap();
     assert!(
         (v6.cost() - 0.330).abs() < 1e-6,
         "warm re-probe must clear cold 0.729 s samples immediately, got {:.4} s",
@@ -2597,8 +2588,33 @@ fn front_rows_cost_function_zero_in_gpu_bound_and_positive_in_high_acceptance_pa
         "GPU-bound regime (exposed stall < ΔC) must choose F* == 0"
     );
 
-    // 2. High-acceptance + path-bound (I/O >> C, saved stall > waste) -> F* > 0.
-    let path_bound = PassCostModel::from_streamed_prior(&StreamedVerifyPrior {
+    // 2. High-acceptance + slack-bearing exposed-stall UMA (`0 < I/O < C`,
+    //    saved stall > ΔC + waste) -> F* > 0.
+    let slack_exposed = PassCostModel::from_streamed_prior(&StreamedVerifyPrior {
+        regime_epoch: 1,
+        verify_seconds: vec![0.080, 0.083, 0.086, 0.089, 0.092, 0.095, 0.098],
+        compute_seconds: vec![0.080, 0.083, 0.086, 0.089, 0.092, 0.095, 0.098],
+        io_seconds: vec![0.020, 0.025, 0.030, 0.035, 0.040, 0.045, 0.050],
+        front_stall_saved_per_row: 0.020,
+        front_waste_per_row: vec![0.002; 6],
+        ..Default::default()
+    });
+    let f_high = score_f(&slack_exposed, &high_acc);
+    assert!(
+        f_high > 0,
+        "high-acceptance slack-bearing exposed-stall regime must choose F* > 0 (got {f_high})"
+    );
+
+    // 3. Low acceptance on the SAME prior -> waste dominates saved stall -> F* == 0.
+    let f_low = score_f(&slack_exposed, &low_acc);
+    assert_eq!(
+        f_low, 0,
+        "low-acceptance regime must drop back to F* == 0 (got {f_low})"
+    );
+
+    // 4. Saturated path (`I/O >> C`, e.g. M5/M4 Pro NVMe) -> conservation of
+    //    bytes forces F* == 0 even at high acceptance.
+    let saturated_path = PassCostModel::from_streamed_prior(&StreamedVerifyPrior {
         regime_epoch: 1,
         verify_seconds: vec![0.040, 0.050, 0.060, 0.070, 0.080, 0.090, 0.100],
         compute_seconds: vec![0.008, 0.009, 0.010, 0.011, 0.012, 0.013, 0.014],
@@ -2607,17 +2623,10 @@ fn front_rows_cost_function_zero_in_gpu_bound_and_positive_in_high_acceptance_pa
         front_waste_per_row: vec![0.004; 6],
         ..Default::default()
     });
-    let f_high = score_f(&path_bound, &high_acc);
-    assert!(
-        f_high > 0,
-        "high-acceptance path-bound regime must choose F* > 0 (got {f_high})"
-    );
-
-    // 3. Low acceptance on the SAME path-bound prior -> waste dominates saved stall -> F* == 0.
-    let f_low = score_f(&path_bound, &low_acc);
     assert_eq!(
-        f_low, 0,
-        "low-acceptance path-bound regime must drop back to F* == 0 (got {f_low})"
+        score_f(&saturated_path, &high_acc),
+        0,
+        "saturated-path regime (`I/O >> C`) must choose F* == 0 by conservation of bytes"
     );
 }
 
@@ -2681,11 +2690,11 @@ fn ds4_vram_thrashing_prefers_and_probes_rows4_over_thrashing_rows6() {
     let ctx = CONTEXT.max(1).next_power_of_two();
     {
         let mut state = load_a.lock();
-        let entry = state.target_costs.entry((Some(1), ctx, 1)).or_default();
+        let entry = state.target_costs.entry((TargetRegimeId(Some(1)), ctx, 1)).or_default();
         for r in 0..3 {
-            entry.verify.entry(6).or_default().record(r, 0.254, false);
+            entry.outcomes.entry(TargetTimingKey::pure(6)).or_default().record(r, 0.254, false);
         }
-        let draft = state.draft_costs.entry((None, ctx, 1)).or_default();
+        let draft = state.draft_costs.entry((DraftRegimeId(None), ctx, 1)).or_default();
         for r in 0..3 {
             draft.entry(5).or_default().record(r, 0.012, false);
             draft.entry(3).or_default().record(r, 0.008, false);
@@ -2717,11 +2726,11 @@ fn ds4_vram_thrashing_prefers_and_probes_rows4_over_thrashing_rows6() {
     let mut ctrl_b = DraftController::new(5, load_b.clone());
     {
         let mut state = load_b.lock();
-        let entry = state.target_costs.entry((Some(1), ctx, 1)).or_default();
+        let entry = state.target_costs.entry((TargetRegimeId(Some(1)), ctx, 1)).or_default();
         for r in 0..3 {
-            entry.verify.entry(6).or_default().record(r, 0.254, false);
+            entry.outcomes.entry(TargetTimingKey::pure(6)).or_default().record(r, 0.254, false);
         }
-        let draft = state.draft_costs.entry((None, ctx, 1)).or_default();
+        let draft = state.draft_costs.entry((DraftRegimeId(None), ctx, 1)).or_default();
         for r in 0..3 {
             draft.entry(5).or_default().record(r, 0.012, false);
             draft.entry(3).or_default().record(r, 0.008, false);
@@ -2745,11 +2754,9 @@ fn ds4_vram_thrashing_prefers_and_probes_rows4_over_thrashing_rows6() {
         // Simulate real DS4 measurement: rows=4 takes 157 ms (fits in VRAM).
         let mut state = load_b.lock();
         state
-            .target_costs
-            .entry((Some(1), ctx, 1))
+            .target_costs.entry((TargetRegimeId(Some(1)), ctx, 1))
             .or_default()
-            .verify
-            .entry(4)
+            .outcomes.entry(TargetTimingKey::pure(4))
             .or_default()
             .record(4 + sample, 0.157, false);
         state.rounds = 4 + sample;
@@ -2773,11 +2780,11 @@ fn ds4_vram_thrashing_prefers_and_probes_rows4_over_thrashing_rows6() {
     let mut ctrl_c = DraftController::new(15, load_c.clone());
     {
         let mut state = load_c.lock();
-        let entry = state.target_costs.entry((Some(1), ctx, 1)).or_default();
+        let entry = state.target_costs.entry((TargetRegimeId(Some(1)), ctx, 1)).or_default();
         for r in 0..3 {
-            entry.verify.entry(16).or_default().record(r, 0.045, false);
+            entry.outcomes.entry(TargetTimingKey::pure(16)).or_default().record(r, 0.045, false);
         }
-        let draft = state.draft_costs.entry((None, ctx, 1)).or_default();
+        let draft = state.draft_costs.entry((DraftRegimeId(None), ctx, 1)).or_default();
         for r in 0..3 {
             draft.entry(15).or_default().record(r, 0.006, false);
             draft.entry(7).or_default().record(r, 0.004, false);
@@ -2867,11 +2874,11 @@ fn dspark_block_drafter_probes_verified_rows4_below_two_step_vram_knee() {
     let ctx = CONTEXT.max(1).next_power_of_two();
     {
         let mut state = load.lock();
-        let entry = state.target_costs.entry((Some(1), ctx, 1)).or_default();
+        let entry = state.target_costs.entry((TargetRegimeId(Some(1)), ctx, 1)).or_default();
         for r in 0..3 {
-            entry.verify.entry(6).or_default().record(r, 0.2746, false);
+            entry.outcomes.entry(TargetTimingKey::pure(6)).or_default().record(r, 0.2746, false);
         }
-        let draft = state.draft_costs.entry((None, ctx, 1)).or_default();
+        let draft = state.draft_costs.entry((DraftRegimeId(None), ctx, 1)).or_default();
         for r in 0..3 {
             draft.entry(5).or_default().record(r, 0.012, false);
             draft.entry(1).or_default().record(r, 0.004, false);
@@ -2904,11 +2911,9 @@ fn dspark_block_drafter_probes_verified_rows4_below_two_step_vram_knee() {
         // Live 694668 measurement: rows=4 takes 143.6 ms (26.5 tok/s!).
         let mut state = load.lock();
         state
-            .target_costs
-            .entry((Some(1), ctx, 1))
+            .target_costs.entry((TargetRegimeId(Some(1)), ctx, 1))
             .or_default()
-            .verify
-            .entry(4)
+            .outcomes.entry(TargetTimingKey::pure(4))
             .or_default()
             .record(4 + sample, 0.1436, false);
         state.rounds = 4 + sample;
@@ -2987,15 +2992,15 @@ fn b97f26_inflated_p0_knee_below_4_still_probes_rows4_to_proven() {
     let ctx = CONTEXT.max(1).next_power_of_two();
     {
         let mut state = load.lock();
-        let entry = state.target_costs.entry((Some(1), ctx, 1)).or_default();
+        let entry = state.target_costs.entry((TargetRegimeId(Some(1)), ctx, 1)).or_default();
         // rows=6 (275 ms) and rows=2 (110 ms) are already proven; rows=4 is stuck at len=2!
         for r in 0..3 {
-            entry.verify.entry(6).or_default().record(r, 0.275, false);
-            entry.verify.entry(2).or_default().record(r, 0.110, false);
+            entry.outcomes.entry(TargetTimingKey::pure(6)).or_default().record(r, 0.275, false);
+            entry.outcomes.entry(TargetTimingKey::pure(2)).or_default().record(r, 0.110, false);
         }
-        entry.verify.entry(4).or_default().record(1, 0.1387, false);
-        entry.verify.entry(4).or_default().record(2, 0.1335, false);
-        let draft = state.draft_costs.entry((None, ctx, 1)).or_default();
+        entry.outcomes.entry(TargetTimingKey::pure(4)).or_default().record(1, 0.1387, false);
+        entry.outcomes.entry(TargetTimingKey::pure(4)).or_default().record(2, 0.1335, false);
+        let draft = state.draft_costs.entry((DraftRegimeId(None), ctx, 1)).or_default();
         for r in 0..3 {
             draft.entry(5).or_default().record(r, 0.012, false);
             draft.entry(1).or_default().record(r, 0.004, false);
@@ -3025,11 +3030,9 @@ fn b97f26_inflated_p0_knee_below_4_still_probes_rows4_to_proven() {
     {
         let mut state = load.lock();
         state
-            .target_costs
-            .entry((Some(1), ctx, 1))
+            .target_costs.entry((TargetRegimeId(Some(1)), ctx, 1))
             .or_default()
-            .verify
-            .entry(4)
+            .outcomes.entry(TargetTimingKey::pure(4))
             .or_default()
             .record(4, 0.136, false);
         state.rounds = 4;
@@ -3059,21 +3062,24 @@ fn separate_drafter_emits_front_rows_when_exposed_stall_pays_and_zero_otherwise(
     use crate::{DFlash, Method, RoundState};
     use magnitude_executor::{Demand, GuessKind, Outcome, RequestId, SelectSpec, Selected};
 
-    let path_bound_prior = StreamedVerifyPrior {
+    // Slack-bearing exposed-stall UMA prior (`0 < io < compute` for K <= 4,
+    // with a VRAM working-set cliff at K = 5): idle path slack `compute - io`
+    // hides front-row reads while eliminating next-round exposed stall.
+    let slack_exposed_prior = StreamedVerifyPrior {
         regime_epoch: 1,
-        verify_seconds: vec![0.040, 0.055, 0.070, 0.120, 0.170, 0.220],
-        compute_seconds: vec![0.008, 0.009, 0.010, 0.011, 0.012, 0.013],
-        io_seconds: vec![0.040, 0.055, 0.070, 0.120, 0.170, 0.220],
-        front_stall_saved_per_row: 0.030,
-        front_waste_per_row: vec![0.002; 5],
+        verify_seconds: vec![0.127, 0.133, 0.139, 0.145, 0.151, 0.220],
+        compute_seconds: vec![0.127, 0.133, 0.139, 0.145, 0.151, 0.157],
+        io_seconds: vec![0.037, 0.044, 0.051, 0.058, 0.065, 0.220],
+        front_stall_saved_per_row: 0.037,
+        front_waste_per_row: vec![0.003; 5],
         verify_host_overhead_seconds: 0.002,
         verify_host_overhead_per_step_seconds: 0.0,
         ..Default::default()
     };
 
-    // 1. Path-bound banked load where F >= 1 strictly beats F == 0.
+    // 1. Slack-bearing banked load where F >= 1 strictly beats F == 0.
     let load = Arc::new(DraftLoad::default());
-    load.observe_streamed(Some(path_bound_prior.clone()));
+    load.observe_streamed(Some(slack_exposed_prior.clone()));
     let mut ctrl = DraftController::new(5, load.clone());
     ctrl.ladder = vec![1, 5];
     let block5 = [TokenId(10), TokenId(11), TokenId(12), TokenId(13), TokenId(14)];
@@ -3102,7 +3108,7 @@ fn separate_drafter_emits_front_rows_when_exposed_stall_pays_and_zero_otherwise(
         }
     }
     let dflash = DFlash::new("dspark-test", 5).unwrap().adaptive();
-    dflash.observe_streamed_prior(Some(path_bound_prior));
+    dflash.observe_streamed_prior(Some(slack_exposed_prior));
     let mut state = dflash.create(None).unwrap();
     let feat = magnitude_executor::FeatureRef::logical(
         magnitude_executor::ResourceDomainId::new("dspark-test-feat").unwrap(),
@@ -3212,25 +3218,54 @@ fn separate_drafter_emits_front_rows_when_exposed_stall_pays_and_zero_otherwise(
         zero_plan.front, 0,
         "banked load where F does not pay must stay at F == 0: {zero_plan:?}"
     );
+
+    // 4. Saturated-path banked load (`io >> compute`, e.g. M5/M4 Pro NVMe) must
+    // stay at F == 0 by conservation of bytes even when `front_stall_saved_per_row`
+    // is large: useful front reads occupy the saturated drive during Round t and
+    // cancel `front_credit` identically, leaving only net waste.
+    let saturated_load = Arc::new(DraftLoad::default());
+    saturated_load.observe_streamed(Some(StreamedVerifyPrior {
+        regime_epoch: 1,
+        verify_seconds: vec![0.098, 0.140, 0.180, 0.220, 0.260, 0.300],
+        compute_seconds: vec![0.020, 0.022, 0.024, 0.026, 0.028, 0.030],
+        io_seconds: vec![0.098, 0.140, 0.180, 0.220, 0.260, 0.300],
+        front_stall_saved_per_row: 0.098,
+        front_waste_per_row: vec![0.010; 5],
+        verify_host_overhead_seconds: 0.002,
+        ..Default::default()
+    }));
+    let mut sat_ctrl = DraftController::new(5, saturated_load);
+    sat_ctrl.ladder = vec![1, 5];
+    let sg = sat_ctrl.generate(5, 64, true);
+    sat_ctrl.drafted(sg, &block5[..sg], None);
+    let _ = sat_ctrl.verify(5);
+    let sat_plan = sat_ctrl.sealed_plan().unwrap();
+    assert_eq!(
+        sat_plan.front, 0,
+        "saturated-path load (`io >> compute`) must seal F == 0 by conservation of bytes: {sat_plan:?}"
+    );
 }
 
 #[test]
 fn fronts_enabled_widest_5_evaluates_k4_f1_candidate() {
     let load = Arc::new(DraftLoad::default());
-    // Streamed verify prior where K=4 + F=1 saves substantial stall (~25 ms)
-    // with low waste (2 ms), beating both (K=5, F=0) and (K=3, F=2).
+    // Slack-bearing streamed verify prior (`0 < io < compute`, e.g. Sparky GB10)
+    // where K=4 + F=1 hides front I/O in idle path slack and saves substantial
+    // next-round stall (~37 ms) with low waste (2 ms), beating both (K=5, F=0)
+    // and (K=3, F=2).
     load.observe_streamed(Some(StreamedVerifyPrior {
         regime_epoch: 1,
-        verify_seconds: vec![0.040, 0.055, 0.070, 0.085, 0.100, 0.130],
-        compute_seconds: vec![0.008, 0.009, 0.010, 0.011, 0.012, 0.013],
-        io_seconds: vec![0.040, 0.055, 0.070, 0.085, 0.100, 0.130],
-        front_stall_saved_per_row: 0.025,
+        verify_seconds: vec![0.127, 0.133, 0.139, 0.145, 0.151, 0.220],
+        compute_seconds: vec![0.127, 0.133, 0.139, 0.145, 0.151, 0.157],
+        io_seconds: vec![0.037, 0.044, 0.051, 0.058, 0.065, 0.220],
+        front_stall_saved_per_row: 0.037,
         front_waste_per_row: vec![0.002; 5],
         ..Default::default()
     }));
     let mut ctrl = DraftController::new(5, load);
     ctrl.ladder = vec![1, 5];
-    assert_eq!(ctrl.verify_widths(5), vec![0, 1, 3, 5]);
+    assert_eq!(ctrl.verify_widths(5, false), vec![0, 1, 3, 5]);
+    assert_eq!(ctrl.verify_widths(5, true), vec![0, 1, 3, 5]);
 
     let block5 = [TokenId(1), TokenId(2), TokenId(3), TokenId(4), TokenId(5)];
     let g = ctrl.generate(5, 64, true);
@@ -3459,6 +3494,293 @@ fn sparky_185534_cold_single_sample_verify_escapes_m1_lockout() {
     );
 }
 
+#[test]
+fn page_hinkley_drift_detector_drops_cold_samples_immediately_on_regime_shift() {
+    let mut d = super::Durations::default();
+    // Establish a cold 90 ms baseline (3 samples).
+    d.record(1, 0.090, false);
+    d.record(2, 0.092, false);
+    d.record(3, 0.091, false);
+    assert!(d.proven());
+    assert!((d.cost() - 0.091).abs() < 1e-9);
+    // A genuine warm 15 ms sample triggers Page-Hinkley drift detection and
+    // immediately drops the stale 90 ms samples (no 100-round wait).
+    d.record(4, 0.015, false);
+    assert!(
+        (d.cost() - 0.015).abs() < 1e-9,
+        "expected immediate shift to 15 ms, got {}",
+        d.cost()
+    );
+    assert!(!d.proven(), "post-drift width re-proves cleanly from the new regime");
+}
+
+/// Regression for RTX 5090 `7caf09`: a single lucky low-miss MoE token
+/// (25-40% faster than the 3-sample baseline) must NOT trigger false downward
+/// drift or drop the proven 3-sample median; only a sustained shift (>= 2
+/// consecutive faster samples) or a >2.5x cold-to-warm cliff resets.
+#[test]
+fn single_lucky_low_miss_moe_token_does_not_trigger_false_downward_drift() {
+    let mut d = super::Durations::default();
+    d.record(1, 0.156, false);
+    d.record(2, 0.160, false);
+    d.record(3, 0.152, false);
+    assert!(d.proven());
+    assert!((d.cost() - 0.156).abs() < 1e-9);
+
+    // One lucky low-miss token (100 ms, 36% below 156 ms) must preserve the
+    // proven 3-sample median without resetting.
+    d.record(4, 0.100, false);
+    assert!(d.proven(), "single low-miss token must not drop proven 3-sample window");
+    assert!(
+        (d.cost() - 0.152).abs() < 1e-9,
+        "median must remain 152 ms after one lucky token, got {}",
+        d.cost()
+    );
+
+    // A second consecutive 100 ms sample confirms a sustained regime speedup
+    // and triggers Page-Hinkley downward drift.
+    d.record(5, 0.100, false);
+    assert!(
+        (d.cost() - 0.100).abs() < 1e-9,
+        "sustained 2-sample speedup must shift immediately to 100 ms, got {}",
+        d.cost()
+    );
+}
+
+/// Regression test for Sparky `799cfd` Block 0 lockout:
+/// When every measured non-plain width is unproven and strictly predates a
+/// fresh proven `plain` (`verify[1] = 50.2 ms` at r13..15 vs `verify[6] = 229.1 ms`
+/// at r1 and `draft[5] = [101.4, 43.9] ms` at r0..1) while another unproven
+/// width (`verify[2] = 147 ms`) shows super-linear cold inflation, the cold
+/// unproven samples are structurally superseded so `DraftController` re-probes
+/// warm `M = 6` instead of locking on `M = 1`.
+#[test]
+fn sparky_799cfd_b0_unproven_cold_entries_do_not_lock_out_drafting() {
+    use std::collections::BTreeMap;
+    let mut target_costs = BTreeMap::new();
+    let mut tc = super::TargetCosts::default();
+    tc.insert_pure(1, super::Durations::settled(&[(13, 0.0516), (14, 0.0502), (15, 0.0499)]));
+    tc.insert_pure(2, super::Durations::settled(&[(3, 0.1470)]));
+    tc.insert_pure(4, super::Durations::settled(&[(2, 0.2159)]));
+    tc.insert_pure(6, super::Durations::settled(&[(1, 0.2291)]));
+    target_costs.insert((TargetRegimeId(None), 4096, 1), tc);
+
+    let mut draft_costs = BTreeMap::new();
+    let mut dc = BTreeMap::new();
+    dc.insert(1, super::Durations::settled(&[(2, 0.0199), (3, 0.0184)]));
+    dc.insert(5, super::Durations::settled(&[(0, 0.1014), (1, 0.0439)]));
+    draft_costs.insert((DraftRegimeId(None), 4096, 1), dc);
+
+    let costs = super::RoundCosts::from_parts(&draft_costs, &target_costs, None, None, 15, 4096, 1, Some(false));
+    assert!(
+        (costs.verify(6) - 0.0502).abs() < 1e-9,
+        "unproven cold verify[6] must be superseded under warm plain (got {})",
+        costs.verify(6)
+    );
+    assert!(
+        costs.draft(5) < 1e-9,
+        "unproven cold draft[5] must be superseded under warm plain (got {})",
+        costs.draft(5)
+    );
+}
+
+#[test]
+fn verify_widths_retains_native_and_tail_widths_in_top_row_class() {
+    let ctrl7 = DraftController::with_lookahead_tail(5, 7, Arc::new(DraftLoad::default()));
+    assert_eq!(ctrl7.verify_widths(7, true), vec![0, 1, 3, 5, 6, 7]);
+    assert_eq!(ctrl7.verify_widths(7, false), vec![0, 1, 3, 7]);
+    let ctrl5 = DraftController::with_lookahead_tail(5, 5, Arc::new(DraftLoad::default()));
+    assert_eq!(ctrl5.verify_widths(5, true), vec![0, 1, 3, 5]);
+    let ctrl15 = DraftController::new(15, Arc::new(DraftLoad::default()));
+    assert_eq!(ctrl15.verify_widths(15, true), vec![0, 1, 3, 7, 15]);
+}
+
+/// Regression for Sparky `25bbb4` B1: when `choose()` triggers a `look` at
+/// `generated = 7` while `verify(8)` is still unproven (e.g. only 1 cold sample
+/// at round 1) and a pessimistic prior makes `v = 3` look faster, `verify()`
+/// must still verify `max_v = 7` on that look round so `verify(8)` actually
+/// collects live measurements instead of staying locked at `v = 3` forever.
+#[test]
+fn look_round_verifies_unproven_wider_width_instead_of_downgrading() {
+    let load = Arc::new(DraftLoad::default());
+    {
+        let mut state = load.lock();
+        state.rounds = 50;
+        let mut tc = super::TargetCosts::default();
+        tc.insert_pure(4, super::Durations::settled(&[(47, 0.088), (48, 0.089), (49, 0.088)]));
+        tc.insert_pure(8, super::Durations::settled(&[(1, 0.208)]));
+        state.target_costs.insert((TargetRegimeId(None), 4096, 1), tc);
+        let mut dc = std::collections::BTreeMap::new();
+        dc.insert(3, super::Durations::settled(&[(47, 0.010), (48, 0.010), (49, 0.010)]));
+        dc.insert(7, super::Durations::settled(&[(32, 0.012), (39, 0.012), (44, 0.012)]));
+        state.draft_costs.insert((DraftRegimeId(None), 4096, 1), dc);
+        // Pessimistic prior for M=8 relative to M=4 so scorer prefers v=3.
+        let mut prior = StreamedVerifyPrior::default();
+        prior.verify_seconds = vec![0.050, 0.065, 0.078, 0.090, 0.115, 0.140, 0.165, 0.190];
+        prior.compute_seconds = prior.verify_seconds.clone();
+        state.verify_prior = Some(prior);
+    }
+    let mut ctrl = DraftController::new(7, load);
+    ctrl.context_class = 4096;
+    ctrl.choice = super::RoundChoice { generated: 7, verified: 0, look: true };
+    ctrl.drafted = Some(vec![0.96, 0.90, 0.85, 0.50, 0.40, 0.40, 0.30]);
+    let verified = ctrl.verify(7);
+    assert_eq!(
+        verified, 7,
+        "look round with unproven verify(8) must verify max_v=7 to measure it"
+    );
+}
+
+/// Owner #3 acceptance test:
+/// 1. Mixed `F = 0` (`K=7, F=0, padded=8`) and `F > 0` (`K=5, F=2, padded=8`)
+///    passes on the SAME padded width (`8`) record into strictly isolated
+///    `TargetTimingKey` buckets — `F > 0` never contaminates pure `verify(8)`!
+/// 2. Budget/stop truncation shortens `PassShape` BEFORE forming the final
+///    `TargetTimingKey` (a planned `(K=5, F=2)` truncated to `4` logical rows
+///    records under `(compulsory=4, front=0, padded=4)` instead of `(6, 2, 8)`).
+/// 3. Separate `TargetRegimeId` vs `DraftRegimeId` ensures a minor target bank
+///    resize (`TargetRegimeId(Some(1)) -> TargetRegimeId(Some(2))`) invalidates
+///    old target timings while preserving resident-drafter `DraftRegimeId(None)`
+///    measurements.
+#[test]
+fn owner3_mixed_f0_and_f_gt_0_on_same_padded_width_and_truncation_isolate_timing_keys() {
+    use std::time::Duration;
+    let load = Arc::new(DraftLoad::default());
+    let mut prior1 = StreamedVerifyPrior::default();
+    prior1.regime_epoch = 1;
+    prior1.verify_seconds = vec![0.050, 0.065, 0.078, 0.090, 0.105, 0.115, 0.125, 0.135];
+    prior1.compute_seconds = prior1.verify_seconds.clone();
+    load.observe_streamed(Some(prior1));
+
+    let mut ctrl = DraftController::new(7, load.clone());
+    ctrl.context_class = 4096;
+
+    // Record a resident draft(7) sample (`DraftRegimeId(None)`).
+    ctrl.choice = RoundChoice { generated: 7, verified: 7, look: false };
+    ctrl.timing.expected = super::ExpectedLaunch::Draft(7);
+    ctrl.timed(
+        TimedLaunch::Draft,
+        Some(LaunchDuration::settled(Duration::from_millis(12))),
+        1,
+        7,
+    );
+
+    // 1. Pure verify pass (`K=7, F=0, padded=8`) at 130 ms.
+    let pure_plan = crate::DecodePassPlan {
+        pass_id: crate::PassId { request: magnitude_executor::RequestId(1), generation: 0, pass: 1 },
+        generated: 7,
+        verify: 7,
+        front: 0,
+        idle_front: 0,
+        reserved_capacity: 8,
+        pricing: crate::PassPricing {
+            draft_seconds: 0.012,
+            compute_seconds: 0.130,
+            compulsory_io_seconds: 0.0,
+            speculative_traffic_seconds: 0.0,
+            displacement_seconds: 0.0,
+            ddr_contention_seconds: 0.0,
+            host_overhead_seconds: 0.0,
+            front_credit_seconds: 0.0,
+            total_round_seconds: 0.142,
+            expected_tokens: 6.0,
+            rate_tps: 42.0,
+        },
+    };
+    ctrl.sealed_plan = Some(pure_plan);
+    ctrl.timing.expected = super::ExpectedLaunch::Target;
+    ctrl.timed(
+        TimedLaunch::Target,
+        Some(LaunchDuration::settled(Duration::from_millis(130))),
+        1,
+        8,
+    );
+
+    // 2. Mixed pass (`K=5, F=2, padded=8` — SAME padded class 8!) at 95 ms.
+    let mixed_plan = crate::DecodePassPlan {
+        verify: 5,
+        front: 2,
+        ..pure_plan
+    };
+    ctrl.sealed_plan = Some(mixed_plan);
+    ctrl.choice = RoundChoice { generated: 7, verified: 5, look: false };
+    ctrl.timing.expected = super::ExpectedLaunch::Target;
+    ctrl.timed(
+        TimedLaunch::Target,
+        Some(LaunchDuration::settled(Duration::from_millis(95))),
+        1,
+        8,
+    );
+
+    // 3. Budget-truncated pass: planned `(K=5, F=2, logical=8)`, actually
+    //    issued with `rows = 4` -> truncated to `(compulsory=4, front=0, padded=4)`
+    //    BEFORE forming the timing key!
+    ctrl.sealed_plan = Some(mixed_plan);
+    ctrl.timing.expected = super::ExpectedLaunch::Target;
+    ctrl.timed(
+        TimedLaunch::Target,
+        Some(LaunchDuration::settled(Duration::from_millis(82))),
+        1,
+        4,
+    );
+
+    let measured = ctrl.measured();
+    let pure8 = TargetTimingKey::pure(8);
+    let mixed8 = TargetTimingKey::new(6, 2, 8);
+    let trunc4 = TargetTimingKey::pure(4);
+    assert!(
+        (measured.outcome_seconds(pure8).unwrap() - 0.130).abs() < 1e-6,
+        "pure (K=7, F=0, padded=8) must stay 130ms, uncontaminated by mixed F=2"
+    );
+    assert!(
+        (measured.outcome_seconds(mixed8).unwrap() - 0.095).abs() < 1e-6,
+        "mixed (K=5, F=2, padded=8) must record in its own isolated TargetTimingKey bucket"
+    );
+    assert!(
+        (measured.outcome_seconds(trunc4).unwrap() - 0.082).abs() < 1e-6,
+        "truncated pass must record under its post-truncation pure(4) key"
+    );
+    assert_eq!(pure8.physical_padded_class, mixed8.physical_padded_class);
+    assert_ne!(pure8, mixed8);
+
+    // 4. Target bank resize (`TargetRegimeId(Some(1)) -> TargetRegimeId(Some(2))`)
+    //    invalidates old target timings while preserving resident-draft `DraftRegimeId(None)`.
+    let mut prior2 = StreamedVerifyPrior::default();
+    prior2.regime_epoch = 2;
+    prior2.verify_seconds = vec![0.050, 0.065, 0.078, 0.090, 0.105, 0.115, 0.125, 0.135];
+    prior2.compute_seconds = prior2.verify_seconds.clone();
+    load.observe_streamed(Some(prior2));
+
+    let after_resize = ctrl.measured();
+    assert!(after_resize.outcome_seconds(pure8).is_none());
+    assert!(after_resize.outcome_seconds(mixed8).is_none());
+    assert!(
+        after_resize.draft.contains_key(&7),
+        "resident draft_costs under DraftRegimeId(None) must survive target bank resize"
+    );
+}
+
+/// Reproduces `795c09` B0 on Sparky: a single cold first-launch `draft(7)`
+/// spike (`180 ms`) followed by a warm `42.8 ms` (`4.2x` faster) must trigger
+/// `cold_to_warm_cliff` immediately at `count == 1` and evict the `180 ms`
+/// outlier instead of averaging `(180 + 42.8)/2 = 111.4 ms` and permanently
+/// locking out drafting at `M = 1`.
+#[test]
+fn cold_first_draft_spike_evicted_immediately_on_warm_cliff() {
+    let mut d = super::Durations::default();
+    d.record(0, 0.180, false);
+    assert!((d.cost() - 0.180).abs() < 1e-6);
+    d.record(1, 0.0428, false);
+    assert_eq!(d.len, 1, "4.2x cold-to-warm cliff must evict the cold 180 ms first sample immediately");
+    assert!(
+        (d.cost() - 0.0428).abs() < 1e-6,
+        "cost after cold-to-warm cliff must be 42.8 ms, not the 111.4 ms mean: got {}",
+        d.cost()
+    );
+}
+
+
+
 /// Regression for `#321`: cold banked DSpark rounds (`draft_costs` proven slow
 /// at ~680-813 ms while plain `M = 1` settles warm at ~84 ms) previously left
 /// `look == None`, disabling `plain_escape_trial` while `draft_costs` never
@@ -3614,7 +3936,7 @@ fn cold_banked_draft_costs_do_not_permanently_lock_out_drafting() {
         state.rounds = 200;
         state
             .draft_costs
-            .entry((Some(2), 16384, 1))
+            .entry((super::DraftRegimeId(Some(2)), 16384, 1))
             .or_default()
             .insert(3, super::Durations::settled(&[(1, 0.800), (2, 0.750), (3, 0.700)]));
         let costs = RoundCosts::of(&state, 16384, 1, None);
@@ -3624,4 +3946,171 @@ fn cold_banked_draft_costs_do_not_permanently_lock_out_drafting() {
             costs.draft(3)
         );
     }
+}
+
+/// Reproduces the `c02ec0` block-0 `ver=3` lock on DGX Spark GB10:
+/// - Early rounds observe `generated=7` with 1-2 misses at depths 4..7 (leaving
+///   depth 7 at `0.00` — an absorbing zero under multiplicative scaling).
+/// - Subsequent steady-state rounds run `generated=3` with high acceptance
+///   (`~0.90, 0.80, 0.72`) so `active_usual` catches up to `active_est`.
+/// - `right()` must smoothly decay stale unscored depths 4..7 toward the live
+///   prefix's geometric survival continuation (`active_est * p^(d - active_depth)`)
+///   so depth 7 escapes `0.00` and wider widths re-open, while a low-acceptance
+///   prefix stays narrow.
+#[test]
+fn stale_unscored_deeper_depths_decay_toward_live_prefix_geometric_continuation() {
+    let run_round = |ctrl: &mut DraftController, width: usize, accepted: usize| {
+        let drafted: Vec<TokenId> = (1..=width).map(|i| TokenId(i as u32)).collect();
+        ctrl.drafted(width, &drafted, None);
+        ctrl.verify(width);
+        let mut committed = drafted[..accepted].to_vec();
+        committed.push(TokenId(999)); // bonus / mismatch token
+        ctrl.committed(&committed);
+    };
+
+    // Shared realistic load where wider drafts pay off when deeper acceptance
+    // is high, and lose when deeper depths fail (0% acceptance).
+    let seed_load = |load: &Arc<DraftLoad>| {
+        load.observe_streamed(Some(StreamedVerifyPrior {
+            regime_epoch: 1,
+            verify_seconds: vec![0.050, 0.055, 0.060, 0.065, 0.070, 0.075, 0.080, 0.085],
+            ..Default::default()
+        }));
+        let mut state = load.lock();
+        let draft_map = state.draft_costs.entry((DraftRegimeId(None), 1024, 1)).or_default();
+        for w in 1..=7 {
+            draft_map.insert(w, super::Durations::settled(&[(1, 0.005 * w as f64)]));
+        }
+        let target_map = state.target_costs.entry((TargetRegimeId(Some(1)), 1024, 1)).or_default();
+        for rows in 1..=8 {
+            target_map.insert_pure(rows, super::Durations::settled(&[(1, 0.050 + 0.005 * (rows - 1) as f64)]));
+        }
+    };
+    let make_load = || {
+        let load = Arc::new(DraftLoad::default());
+        seed_load(&load);
+        load
+    };
+
+    // History A (sparse failing tail: blocks = 2 < COST_SAMPLES):
+    // Two early g=7 rounds accept 3 and 0 -> depth 7 starts at 0.00.
+    // After 30 steady-state g=3 rounds accepting 3/3, stale unproven depths
+    // 4..7 recover toward geometric survival and the width chooser re-opens > 3.
+    let sparse_load = make_load();
+    let mut sparse = DraftController::new(7, Arc::clone(&sparse_load));
+    run_round(&mut sparse, 7, 3);
+    run_round(&mut sparse, 7, 0);
+    assert_eq!(sparse.right()[6], 0.0, "depth 7 starts at 0.0 after early misses");
+    for _ in 0..29 {
+        run_round(&mut sparse, 3, 3);
+    }
+    run_round(&mut sparse, 3, 2);
+    let r = sparse.right();
+    assert!(r[2] > 0.80, "active prefix depth 3 should be high, got {}", r[2]);
+    assert!(
+        r[6] > 0.50,
+        "sparse unproven depth 7 must recover toward live geometric continuation, got {r:?}"
+    );
+    assert!(r[3] >= r[4] && r[4] >= r[5] && r[5] >= r[6], "monotone survival curve: {r:?}");
+    let sparse_width = sparse.generate(7, 1024, true);
+    assert!(
+        sparse_width > 3 && !sparse.choice().look,
+        "steady-state width chooser must re-open wider drafts after sparse early tail miss (got gen={sparse_width}, look={})",
+        sparse.choice().look
+    );
+    // A fresh rejection at the re-opened wider depth spends the probe (`blocks`
+    // reaches `COST_SAMPLES` and `unscored_rounds` resets to 0), dropping depth
+    // 4..7 back to 0.0 and immediately stopping wider verification (and dropping
+    // generation back to <= 3 once the 1-round `kept` hysteresis expires).
+    run_round(&mut sparse, sparse_width, 3);
+    seed_load(&sparse_load); // preserve synthetic step costs (test round took ~1us wall time)
+    assert_eq!(
+        sparse.right()[6],
+        0.0,
+        "fresh rejection at re-opened wider depth must spend the probe"
+    );
+    let _ = sparse.generate(7, 1024, true);
+    assert!(
+        sparse.choice().verified <= 3 && !sparse.choice().look,
+        "fresh rejection must immediately stop wider verification (got choice={:?}, right={:?})",
+        sparse.choice(),
+        sparse.right()
+    );
+    let next_ver = sparse.choice().verified;
+    run_round(&mut sparse, next_ver, next_ver);
+    seed_load(&sparse_load);
+    let after_kept = sparse.generate(7, 1024, true);
+    assert!(
+        after_kept <= 3 && sparse.choice().verified <= 3 && !sparse.choice().look,
+        "steady-state generation and verification must stay <= 3 after probe rejection (got gen={after_kept}, choice={:?})",
+        sparse.choice()
+    );
+
+    // History C (observed positive sparse tail: `est > 0.0`, `blocks = 2 < COST_SAMPLES`):
+    // One accept + one reject at depth 6/7 leaves a positive measured estimate
+    // (~0.25..0.50). When the active prefix stays at steady state (no upward
+    // regime shift), the positive tail MUST NOT be inflated toward optimistic
+    // prefix geometric survival (preventing M5 Pro d6/d7 over-probing).
+    let mut pos_tail = DraftController::new(7, make_load());
+    run_round(&mut pos_tail, 7, 7);
+    run_round(&mut pos_tail, 7, 3);
+    let initial_d7 = pos_tail.right()[6];
+    assert!(
+        initial_d7 > 0.0 && initial_d7 < 0.6,
+        "positive sparse tail should start at measured positive estimate, got {initial_d7}"
+    );
+    for _ in 0..30 {
+        run_round(&mut pos_tail, 3, 3);
+    }
+    // Lower active prefix slightly so `active_est <= active_usual` (no upward shift).
+    run_round(&mut pos_tail, 3, 2);
+    let r_pos = pos_tail.right();
+    assert!(
+        r_pos[6] <= initial_d7 + 1e-9,
+        "observed positive sparse tail must NOT be inflated upward by geometric continuation: initial={initial_d7}, after={}",
+        r_pos[6]
+    );
+
+    // History B (well-observed failing tail: blocks = 100 >= COST_SAMPLES):
+    // 100 g=7 rounds accepting 3/7 prove depths 4..7 conditionally fail (0.00).
+    // Even after the exact same 30 width-3 prefix rounds as History A,
+    // well-observed depth 4 must NOT be lifted to prefix geometric survival and
+    // the steady-state width chooser must stay suppressed at <= 3 (unlike History A).
+    let mut proven = DraftController::new(7, make_load());
+    for _ in 0..100 {
+        run_round(&mut proven, 7, 3);
+    }
+    for _ in 0..29 {
+        run_round(&mut proven, 3, 3);
+    }
+    run_round(&mut proven, 3, 2);
+    let rp = proven.right();
+    assert!(rp[2] > 0.80, "active prefix depth 3 should be high, got {}", rp[2]);
+    assert!(
+        rp[3] < 0.01,
+        "well-observed 100-failure depth 4 must stay suppressed near 0, got {rp:?}"
+    );
+    let mut proven_width = proven.generate(7, 1024, true);
+    if proven.choice().look {
+        // Consume the single periodic look (`look_seconds >= lost`); the
+        // immediate next steady-state choice (`look == false`) must stay <= 3.
+        run_round(&mut proven, proven_width, 3);
+        proven_width = proven.generate(7, 1024, true);
+    }
+    assert!(
+        proven_width <= 3 && !proven.choice().look,
+        "steady-state width chooser must stay <= 3 when depth 4 is a well-observed 100-failure tail (got gen={proven_width}, look={})",
+        proven.choice().look
+    );
+
+    // Conversely, on a low-acceptance prefix (0/3 accepted for 30 rounds), stale
+    // deeper depths must NOT be inflated.
+    let mut low = DraftController::new(7, make_load());
+    run_round(&mut low, 7, 7);
+    for _ in 0..30 {
+        run_round(&mut low, 3, 0);
+    }
+    let rl = low.right();
+    assert!(rl[2] < 0.15, "low-acceptance prefix depth 3 should be low, got {}", rl[2]);
+    assert!(rl[6] < 0.05, "low-acceptance prefix must keep stale depth 7 near 0, got {rl:?}");
 }

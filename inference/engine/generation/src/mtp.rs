@@ -33,9 +33,10 @@
 
 use crate::{
     method::{DraftTail, OpenFeature, PendingRows},
-    DraftBudget, DraftCheckpoint, DraftController, DraftLoad, DraftOutlook, Method, MethodCheckpoint,
-    MethodCheckpointError, MethodChoice, MethodEffects, MethodRequirements, MethodState, Propose,
-    TimedLaunch, Verification,
+    suffix::SuffixTable,
+    DraftBudget, DraftCheckpoint, DraftController, DraftDecision, DraftLoad, DraftOutlook, Method,
+    MethodCheckpoint, MethodCheckpointError, MethodChoice, MethodEffects, MethodRequirements,
+    MethodState, Propose, TimedLaunch, Verification,
 };
 use crate::{front::FrontState, DraftHistory, DraftRoundState};
 use magnitude_executor::{
@@ -159,6 +160,7 @@ impl Method for Mtp {
         }
         Ok(Box::new(DrafterState::restore(
             self.drafter,
+            self.proposals,
             self.proposals,
             self.budget,
             self.adaptive.clone(),
@@ -665,6 +667,10 @@ enum RoundStage {
     /// Reconciled proposals awaiting verification and observation.
     Proposed {
         proposal: Vec<TokenId>,
+        /// Number of leading neural proposals in `proposal` (`0` for standalone
+        /// `PLD`; `< proposal.len()` when a zero-cost `PLD` leaf-graft was
+        /// appended onto the neural spine).
+        neural_len: usize,
         verified: Option<usize>,
     },
 }
@@ -695,15 +701,18 @@ impl RoundStage {
 pub(crate) struct DrafterState {
     drafter: Drafter,
     proposals: usize,
+    max_verify_proposals: usize,
     width: WidthPolicy,
     round: RoundStage,
     history: HistoryState,
+    suffix: SuffixTable,
 }
 
 impl DrafterState {
     pub(crate) fn restore(
         drafter: Drafter,
         proposals: usize,
+        max_verify_proposals: usize,
         budget: DraftBudget,
         adaptive: Option<Arc<DraftLoad>>,
         checkpoint: Option<&MethodCheckpoint>,
@@ -746,23 +755,36 @@ impl DrafterState {
                 skipped: checkpoint.skipped,
             },
         };
+        let max_verify_proposals = max_verify_proposals.max(proposals);
         let width = match adaptive {
-            Some(load) => WidthPolicy::Adaptive(DraftController::new(proposals, load)),
+            Some(load) => WidthPolicy::Adaptive(match drafter {
+                Drafter::DFlash if proposals >= 4 => {
+                    let top_class = (proposals + 1).next_power_of_two();
+                    let native = ((top_class / 2) + 1).min(proposals);
+                    DraftController::with_lookahead_tail(native, proposals, load)
+                        .with_verify_limit(max_verify_proposals)
+                }
+                _ => DraftController::new(proposals, load)
+                    .with_verify_limit(max_verify_proposals),
+            }),
             None => WidthPolicy::Fixed(budget),
         };
         Ok(Self {
             drafter,
             proposals,
+            max_verify_proposals,
             width,
             round: RoundStage::Idle,
             history,
+            suffix: SuffixTable::default(),
         })
     }
 
     /// Entry rows a drafting transaction admits per request: a
-    /// verification's accepted prefix and its anchor.
+    /// verification's accepted prefix (including any leaf-grafted tail) and
+    /// its anchor.
     fn entry_bound(&self) -> usize {
-        self.proposals + 1
+        self.max_verify_proposals + 1
     }
 
     fn round_state(&self) -> DraftRoundState {
@@ -865,6 +887,10 @@ impl MethodState for DrafterState {
         let is_idle = self.round.is_idle();
         let priming_pos = self.priming_position();
         let name = self.drafter.name();
+        self.suffix.push_tokens(tokens);
+        if let Some(next) = next {
+            self.suffix.push_token(next);
+        }
         let (keep, draft_from) = match &mut self.history {
             // Enter a committed target chunk into a head reading the target's
             // history: nothing enters it, the chunk moves its position, and the
@@ -1004,7 +1030,11 @@ impl MethodState for DrafterState {
     fn propose(&mut self, request: RequestId, selects: &[SelectSpec]) -> Propose {
         let entry_bound = self.entry_bound();
         let generated = match &mut self.round {
-            RoundStage::Proposed { proposal, verified } => {
+            RoundStage::Proposed {
+                proposal,
+                neural_len: _,
+                verified,
+            } => {
                 // The verified prefix is all a round may accept; trailing
                 // proposals beyond `count` run as front rows when the sealed
                 // `DecodePassPlan` picks `F > 0` on a fronting target graph.
@@ -1065,15 +1095,51 @@ impl MethodState for DrafterState {
                         tail: OwnHistoryTail::Empty | OwnHistoryTail::Unanchored(_),
                         ..
                     } => {
-                        if self.drafter.fuses_taps() {
-                            let position = self.history.target_position();
-                            if let WidthPolicy::Adaptive(control) = &mut self.width {
-                                let generated = control.generate(selects.len(), position, false);
-                                debug_assert_eq!(
-                                    generated, 0,
-                                    "unanchored controller cannot generate"
-                                );
-                                *stage = RoundStage::Declined;
+                        let position = self.history.target_position();
+                        let pld_match = self
+                            .suffix
+                            .lookup(selects.len())
+                            .map(|m| (m.tokens.to_vec(), m.source_start));
+                        if let WidthPolicy::Adaptive(control) = &mut self.width {
+                            if self.drafter.fuses_taps() || pld_match.is_some() {
+                                match control.generate_with_pld(
+                                    selects.len(),
+                                    position,
+                                    false,
+                                    pld_match.as_ref().map_or(0, |(t, _)| t.len()),
+                                ) {
+                                    DraftDecision::Pld { verified, front } => {
+                                        let (proposal, source_start) =
+                                            pld_match.expect("PLD decision requires suffix match");
+                                        let count = verified.min(proposal.len()).min(selects.len());
+                                        let front_count = front
+                                            .min(proposal.len().saturating_sub(count))
+                                            .min(selects.len().saturating_sub(count));
+                                        control.drafted_pld(&proposal);
+                                        self.round = RoundStage::Proposed {
+                                            proposal: proposal.clone(),
+                                            neural_len: 0,
+                                            verified: Some(count),
+                                        };
+                                        return Propose::Tokens {
+                                            acceptable: proposal[..count].to_vec(),
+                                            front: proposal[count..count + front_count]
+                                                .iter()
+                                                .copied()
+                                                .map(|token| Guess {
+                                                    token,
+                                                    kind: GuessKind::Chained,
+                                                })
+                                                .collect(),
+                                        };
+                                    }
+                                    DraftDecision::Plain => {
+                                        *stage = RoundStage::Declined;
+                                    }
+                                    DraftDecision::Neural(_) => {
+                                        unreachable!("unanchored controller cannot generate neural proposals");
+                                    }
+                                }
                             }
                         }
                         return Propose::empty();
@@ -1084,11 +1150,48 @@ impl MethodState for DrafterState {
                         ..
                     } => {
                         let position = self.history.target_position();
+                        let pld_match = self
+                            .suffix
+                            .lookup(selects.len())
+                            .map(|m| (m.tokens.to_vec(), m.source_start));
                         let generated = match &mut self.width {
-                            WidthPolicy::Adaptive(control) => {
-                                control.generate(selects.len(), position, true)
+                            WidthPolicy::Adaptive(control) => match control.generate_with_pld(
+                                selects.len(),
+                                position,
+                                true,
+                                pld_match.as_ref().map_or(0, |(t, _)| t.len()),
+                            ) {
+                                DraftDecision::Pld { verified, front } => {
+                                    let (proposal, source_start) =
+                                        pld_match.expect("PLD decision requires suffix match");
+                                    let count = verified.min(proposal.len()).min(selects.len());
+                                    let front_count = front
+                                        .min(proposal.len().saturating_sub(count))
+                                        .min(selects.len().saturating_sub(count));
+                                    control.drafted_pld(&proposal);
+                                    self.round = RoundStage::Proposed {
+                                        proposal: proposal.clone(),
+                                        neural_len: 0,
+                                        verified: Some(count),
+                                    };
+                                    return Propose::Tokens {
+                                        acceptable: proposal[..count].to_vec(),
+                                        front: proposal[count..count + front_count]
+                                            .iter()
+                                            .copied()
+                                            .map(|token| Guess {
+                                                token,
+                                                kind: GuessKind::Chained,
+                                            })
+                                            .collect(),
+                                    };
+                                }
+                                DraftDecision::Neural(g) => g,
+                                DraftDecision::Plain => 0,
+                            },
+                            WidthPolicy::Fixed(budget) => {
+                                budget.generated_within(selects.len().min(self.proposals))
                             }
-                            WidthPolicy::Fixed(budget) => budget.generated_within(selects.len()),
                         };
                         let Some(generated) =
                             NonZeroUsize::new(generated).filter(|g| g.get() <= selects.len())
@@ -1196,16 +1299,20 @@ impl MethodState for DrafterState {
             return Err(format!("{name} verification requires target features"));
         }
         self.round = RoundStage::Idle;
+        self.suffix.push_tokens(&verification.inputs[1..accepted]);
+        self.suffix.push_token(verification.next);
         if let WidthPolicy::Adaptive(control) = &mut self.width {
             let mut committed = verification.inputs[1..accepted].to_vec();
             committed.push(verification.next);
             control.committed(&committed);
             if std::env::var_os("MAGNITUDE_TRACE_DRAFT_WIDTH").is_some() {
                 let choice = control.choice();
+                let front = control.sealed_plan().map_or(0, |plan| plan.front);
                 eprintln!(
-                    "draft width request={request:?} generated={} verified={} look={} committed={} right={:.2?} measured={:.4?}",
+                    "draft width request={request:?} generated={} verified={} front={} look={} committed={} right={:.2?} measured={:.4?}",
                     choice.generated,
                     choice.verified,
+                    front,
                     choice.look,
                     committed.len(),
                     control.right(),
@@ -1401,15 +1508,39 @@ impl MethodState for DrafterState {
             ReconcileKind::Enter(None) => {}
             ReconcileKind::Draft => {
                 self.history.clear_pending();
+                let mut proposal = drafted.proposal;
+                let neural_len = proposal.len();
                 if let WidthPolicy::Adaptive(control) = &mut self.width {
-                    control.drafted(
-                        drafted.requested,
-                        &drafted.proposal,
-                        drafted.confidence.as_deref(),
-                    );
+                    let graft_cap = self.max_verify_proposals.saturating_sub(neural_len);
+                    let graft_match = if neural_len > 0
+                        && neural_len == drafted.requested
+                        && graft_cap > 0
+                    {
+                        self.suffix
+                            .lookup_after(&proposal, graft_cap)
+                            .map(|m| m.tokens.to_vec())
+                    } else {
+                        None
+                    };
+                    if let Some(graft) = graft_match {
+                        control.drafted_with_graft(
+                            drafted.requested,
+                            &proposal,
+                            drafted.confidence.as_deref(),
+                            &graft,
+                        );
+                        proposal.extend_from_slice(&graft);
+                    } else {
+                        control.drafted(
+                            drafted.requested,
+                            &proposal,
+                            drafted.confidence.as_deref(),
+                        );
+                    }
                 }
                 self.round = RoundStage::Proposed {
-                    proposal: drafted.proposal,
+                    proposal,
+                    neural_len,
                     verified: None,
                 };
             }
@@ -1511,6 +1642,7 @@ impl MethodState for DrafterState {
 
     fn evict(&mut self) {
         self.history.reset();
+        self.suffix.clear();
         self.round = RoundStage::Idle;
     }
 
