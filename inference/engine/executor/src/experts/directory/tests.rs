@@ -96,6 +96,7 @@ fn the_directory_names_map_words_at_the_plans_homes() {
         seismic::NativeAllocations::EXACT,
         Some(host),
         backend.fills_beside_compute(),
+        false,
         &definition,
     )
     .unwrap();

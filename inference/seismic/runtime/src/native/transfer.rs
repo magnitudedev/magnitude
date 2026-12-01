@@ -1648,17 +1648,9 @@ mod tests {
         let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
         let elems = 256 * 1024u64; // 1 MiB pinned H2D buffer
         let bytes = (elems * 4) as usize;
-        let host_backing = Arc::new(vec![0xA5u8; bytes]);
-        // SAFETY: `host_backing` stays alive and immutable inside `HostRegion`.
-        let region = unsafe {
-            crate::api::HostRegion::new(
-                std::ptr::NonNull::new(host_backing.as_ptr() as *mut u8).unwrap(),
-                host_backing.len(),
-                host_backing.clone(),
-            )
-        };
-        let mapped = crate::api::tensor::MappedRegionInner::new(&device, region).unwrap();
-        let host_src = Arc::new(mapped.tensor(i32s, &[elems], 0).unwrap());
+        // Allocate pinned host storage via `Contract::Shared` (works on Linux,
+        // Windows TCC, and Windows WDDM alike, unlike `MappedRegionInner::new`).
+        let host_src = Arc::new(TensorInner::shared(&charges, i32s, &[elems]).unwrap());
         let dev_dst_reactor = Arc::new(
             TensorInner::from_host(&charges, i32s, &[elems], &vec![0u8; bytes]).unwrap(),
         );

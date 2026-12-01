@@ -160,6 +160,8 @@ pub struct ExpertBankPlan {
     /// Whether the target device exposes a distinct side queue for async
     /// transfers / fill DMA beside compute ([`Self::substrate`]).
     has_side_queue: bool,
+    /// Whether the target device runs under Windows WDDM ([`Self::substrate`]).
+    wddm: bool,
     /// How its device makes native allocations ([`Self::substrate`]).
     allocations: seismic::NativeAllocations,
     /// Per-distinct-granule pool blocks for the bank's records pools (and a
@@ -638,12 +640,18 @@ impl ExpertBankPlan {
     }
 
     /// Whether a decode step runs the unified zero-switch 3-tier pipeline on
-    /// this bank (`experts::decode_dma_enabled`): only a tier-placed bank whose
-    /// load-time import is streamed (`!self.resident`), invariant across
-    /// post-upload slot growth (`with_load_slots`). Single owner shared by
-    /// graph sealing, tail-stage backing, `DecodeDmaState`, and `DecodeReactor`.
+    /// this bank (`experts::decode_dma_enabled`): only a non-WDDM tier-placed
+    /// bank whose load-time import is streamed (`!self.resident`), invariant
+    /// across post-upload slot growth (`with_load_slots`). Disabled on Windows
+    /// WDDM (`self.wddm`) because WDDM VidSch starves `copy_stream` behind a
+    /// `BatchMemOp(WAIT_VALUE_32)`-parked `compute_stream` CUDA graph. Single
+    /// owner shared by graph sealing, tail-stage backing, `DecodeDmaState`, and
+    /// `DecodeReactor`.
     pub fn decode_dma(&self, backend: seismic::BackendName) -> bool {
-        crate::experts::decode_dma_enabled(backend) && self.placer() == Placer::Tier && !self.resident
+        !self.wddm
+            && crate::experts::decode_dma_enabled(backend)
+            && self.placer() == Placer::Tier
+            && !self.resident
     }
 
     /// Whether this bank can ever hold every expert at its home record

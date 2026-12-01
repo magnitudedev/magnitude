@@ -22,6 +22,7 @@ pub(crate) fn cuda(host: HostTier) -> BankSubstrate {
         allocations: seismic::NativeAllocations::EXACT,
         host,
         has_side_queue: true,
+        wddm: false,
     }
 }
 
@@ -45,6 +46,7 @@ fn a_fixture_of_more_experts_admits_a_partial_bank() {
             allocations: seismic::NativeAllocations::EXACT,
             host,
             has_side_queue: backend.fills_beside_compute(),
+            wddm: false,
         };
         let floor = resident.bank_floor(&definition, 1, FlightDepth::PIPELINED, substrate).unwrap();
         let [floor, half, whole] = [floor, 64, 128].map(|slots| {
@@ -178,6 +180,7 @@ fn bank_of(groups: &[usize], slots: u64, experts: impl Fn(usize) -> u64, form: R
         structured,
         backend: seismic::BackendName::Cuda,
         has_side_queue: true,
+        wddm: false,
         allocations,
         blocks,
         slots,
@@ -1179,6 +1182,7 @@ fn banked_target_graphs_build_on_metal() {
         seismic::NativeAllocations::EXACT,
         Some(host),
         backend.fills_beside_compute(),
+        false,
         &definition,
     )
     .unwrap();
@@ -1238,6 +1242,7 @@ fn a_discrete_vulkan_conveyor_lies_in_its_host_tier() {
                 allocations: seismic::NativeAllocations::EXACT,
                 host,
                 has_side_queue: executor.has_side_queue(),
+                wddm: executor.is_wddm(),
             },
         )
         .unwrap();
@@ -1279,6 +1284,7 @@ fn vulkan_tier_copy_dma_requires_side_queue_and_tiered_host_and_keeps_decode_dma
                 allocations: seismic::NativeAllocations::EXACT,
                 host: HostTier::Linked,
                 has_side_queue: true,
+                wddm: false,
             },
         )
         .unwrap();
@@ -1293,6 +1299,7 @@ fn vulkan_tier_copy_dma_requires_side_queue_and_tiered_host_and_keeps_decode_dma
                 allocations: seismic::NativeAllocations::EXACT,
                 host: HostTier::Linked,
                 has_side_queue: false,
+                wddm: false,
             },
         )
         .unwrap();
@@ -1309,6 +1316,7 @@ fn vulkan_tier_copy_dma_requires_side_queue_and_tiered_host_and_keeps_decode_dma
                 allocations: seismic::NativeAllocations::EXACT,
                 host: HostTier::Unified(Parking::AtBoundaries),
                 has_side_queue: true,
+                wddm: false,
             },
         )
         .unwrap();
@@ -2701,6 +2709,7 @@ fn banked_separate_drafter_fronts_target_without_chaining() {
         allocations: seismic::NativeAllocations::EXACT,
         host: HostTier::Linked,
         has_side_queue: false,
+        wddm: false,
     };
 
     // 1. Banked plain (no drafter): neither fronts_target nor chains_front.
@@ -2929,6 +2938,7 @@ fn decode_dma_tracks_resident_flag_across_load_growth() {
         allocations: seismic::NativeAllocations::EXACT,
         host: HostTier::Linked,
         has_side_queue: true,
+        wddm: false,
     };
 
     // Whole resident bank (`with_whole_expert_bank`) sets `resident == true` and
@@ -2978,6 +2988,66 @@ fn decode_dma_tracks_resident_flag_across_load_growth() {
     }
 }
 
+/// On Windows WDDM (`wddm == true`), a non-resident `Placer::Tier` CUDA bank
+/// disables unified `decode_dma` (`BatchMemOp(WAIT_VALUE_32)` compute-stream
+/// park) while keeping prefill `tier_copy_dma()` enabled; Linux and Windows
+/// TCC (`wddm == false`) keep both enabled.
+#[test]
+fn wddm_disables_cuda_decode_dma_while_keeping_tier_copy_dma() {
+    use crate::planning::fixtures::{LIMITS, qwen4exp_fixture_definition_of, streamed_experts_manifest};
+
+    let definition = qwen4exp_fixture_definition_of(2, 32);
+    let manifest = streamed_experts_manifest(&definition);
+    let backend = seismic::BackendName::Cuda;
+    let resident = ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        crate::ComponentSelection { head: false, vision: false },
+        crate::resident_layout(crate::ExecutionPath::Native, backend),
+        crate::PlannedMethod::Plain,
+        LIMITS,
+    )
+    .unwrap();
+
+    let wddm_substrate = BankSubstrate {
+        backend,
+        allocations: seismic::NativeAllocations::EXACT,
+        host: HostTier::Linked,
+        has_side_queue: true,
+        wddm: true,
+    };
+    let wddm_load = resident
+        .clone()
+        .with_expert_bank_at_floor(&definition, wddm_substrate)
+        .unwrap();
+    let wddm_bank = wddm_load.expert_bank().unwrap();
+    assert_eq!(wddm_bank.placer(), Placer::Tier);
+    assert!(!wddm_bank.resident);
+    assert!(wddm_bank.substrate().wddm);
+    assert!(
+        !wddm_bank.decode_dma(backend),
+        "Windows WDDM must disable unified decode_dma on streamed CUDA banks"
+    );
+    assert!(
+        wddm_bank.tier_copy_dma(),
+        "Windows WDDM must keep prefill tier_copy_dma enabled"
+    );
+
+    let non_wddm_substrate = BankSubstrate { wddm: false, ..wddm_substrate };
+    let non_wddm_load = resident
+        .with_expert_bank_at_floor(&definition, non_wddm_substrate)
+        .unwrap();
+    let non_wddm_bank = non_wddm_load.expert_bank().unwrap();
+    assert_eq!(non_wddm_bank.placer(), Placer::Tier);
+    assert!(!non_wddm_bank.resident);
+    assert!(!non_wddm_bank.substrate().wddm);
+    assert!(
+        non_wddm_bank.decode_dma(backend),
+        "Linux and Windows TCC (wddm == false) must keep unified decode_dma enabled"
+    );
+    assert!(non_wddm_bank.tier_copy_dma());
+}
+
 /// Repricing a whole two-group mixed-quant bank from tied default residency
 /// (`max_slots == 128`) to untied measured costs (`max_slots == 256`) via
 /// `with_bank_residency` must keep `(slots, ceiling)` at `(256, 256)` (`whole()`)
@@ -3010,6 +3080,7 @@ fn with_bank_residency_untied_schedule_preserves_whole_and_rejects_partial() {
         allocations: seismic::NativeAllocations::EXACT,
         host: HostTier::Linked,
         has_side_queue: true,
+        wddm: false,
     };
 
     let tied_whole = base

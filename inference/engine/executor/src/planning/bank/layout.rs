@@ -382,6 +382,8 @@ pub struct BankSubstrate {
     /// Whether the opened/target device exposes a distinct side queue for
     /// async transfers / fill DMA beside compute (`Executor::has_side_queue`).
     pub(in crate::planning) has_side_queue: bool,
+    /// Whether the target device runs under Windows WDDM (`Executor::is_wddm`).
+    pub wddm: bool,
 }
 
 impl BankSubstrate {
@@ -395,6 +397,7 @@ impl BankSubstrate {
             allocations,
             host,
             has_side_queue: backend.fills_beside_compute(),
+            wddm: false,
         }
     }
 }

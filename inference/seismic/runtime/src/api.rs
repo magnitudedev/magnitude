@@ -810,6 +810,11 @@ pub mod device {
         pub fn fills_beside_compute(&self) -> bool {
             self.info.backend().fills_beside_compute() && self.has_side_queue()
         }
+        /// Whether this opened device runs under Windows WDDM
+        /// ([`seismic_topology::Executor::is_wddm`]).
+        pub fn is_wddm(&self) -> bool {
+            self.info.is_wddm()
+        }
         /// Live headroom for additional host-tier pool blocks on a discrete
         /// device's non-device-local (GTT) heap (Vulkan), keeping
         /// command-submission headroom free; `None` on backends without a
