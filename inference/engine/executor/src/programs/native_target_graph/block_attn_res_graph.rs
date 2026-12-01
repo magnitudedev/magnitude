@@ -133,6 +133,105 @@ impl Drop for ReservedUnifiedFlight {
     }
 }
 
+/// Admitted visible-span bound for `BlockAttnRes` control upload sizing,
+/// shared by certification (`certify.rs`), preparation (`prepared.rs`), and
+/// bound runtime scratch (`bound.rs`).
+pub(crate) fn bar_admitted_max_spans(state: &crate::StateResourcePlan) -> u64 {
+    (state.target_state().span_limit().next_power_of_two() as u64).max(1)
+}
+
+/// Exact control-tensor upload region bytes (`seismic::upload_region_bytes`)
+/// allocated by [`BarStepScratch::allocate`] for one decode step slot.
+pub(crate) fn bar_step_ctrl_upload_bytes(
+    m: u64,
+    slots: u64,
+    spans: u64,
+    max_history_reads: usize,
+) -> Result<u64, String> {
+    let coords_shape = [m, 4];
+    let fresh_shape = [m, 2];
+    let dest_shape = [m];
+    let conv_seg_shape = [slots + 1, 2];
+    let conv_slot_shape = [slots];
+    let vis_shape = [m, spans, 2];
+    let reads = max_history_reads.max(1);
+    let mut layouts: Vec<(Element, &[u64])> = Vec::with_capacity(6 + 3 * reads);
+    layouts.push((Element::i32(), &coords_shape));
+    layouts.push((Element::i32(), &conv_seg_shape));
+    layouts.push((Element::i32(), &conv_slot_shape));
+    layouts.push((Element::i32(), &conv_slot_shape));
+    layouts.push((Element::i32(), &conv_slot_shape));
+    layouts.push((Element::i32(), &conv_slot_shape));
+    for _ in 0..reads {
+        layouts.push((Element::i32(), &vis_shape));
+        layouts.push((Element::i32(), &fresh_shape));
+        layouts.push((Element::i32(), &dest_shape));
+    }
+    seismic::upload_region_bytes(&layouts).map_err(|e| e.to_string())
+}
+
+/// Individual device-memory allocations (bytes) required by `BoundBlockAttnRes`
+/// for its runtime scratch (`shared_slots` + 2-slot `decode_ring`), allocated
+/// from `BoundBlockAttnRes::charges` (`binding_constant_bytes`) alongside
+/// `prefill_bufs`.
+///
+/// Shares the exact per-tensor extents of [`BarStepBuffers::extents`] and
+/// [`bar_step_ctrl_upload_bytes`] (used by [`BarStepScratch::allocate`]).
+pub(crate) fn block_attn_res_runtime_scratch_allocations(
+    max_rows: u64,
+    hidden: u64,
+    max_sources: u64,
+    max_bank: u64,
+    max_spans: u64,
+    max_history_reads: usize,
+) -> Result<Vec<u64>, String> {
+    let mut allocs = Vec::new();
+    let row_f32 = max_rows
+        .checked_mul(hidden)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| "BlockAttnRes runtime scratch row bytes overflow".to_owned())?;
+    let shared_slots = 20u64
+        .checked_mul(row_f32)
+        .ok_or_else(|| "BlockAttnRes runtime scratch shared slots overflow".to_owned())?;
+    if shared_slots > 0 {
+        allocs.push(shared_slots);
+    }
+
+    // 2-slot `decode_ring` for `m <= VERIFY_ROWS`: each slot owns one
+    // `BarStepBuffers` (separate `sources_buf`, `cp_msgs_buf` up to 4
+    // queries/bank-layer, `prelude_partial`, `ffn_in_buf`, `ffn_out_buf`),
+    // its `NativeGraphFamilySlot` workspace, and its control upload region
+    // (`bar_step_ctrl_upload_bytes`) sized to the admitted `max_spans` bound.
+    let decode_m = max_rows.min(magnitude_kernels::constants::VERIFY_ROWS);
+    let decode_row_f32 = decode_m
+        .checked_mul(hidden)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| "BlockAttnRes decode scratch row bytes overflow".to_owned())?;
+    let decode_bank = max_bank
+        .checked_mul(4)
+        .ok_or_else(|| "BlockAttnRes decode cp queries overflow".to_owned())?;
+    let decode_buf_exts = BarStepBuffers::extents(max_sources, decode_bank, decode_m, hidden);
+    let decode_buf_allocs = super::extents_allocations(decode_buf_exts.iter())?;
+    let decode_workspace_per_slot = 20u64
+        .checked_mul(decode_row_f32)
+        .ok_or_else(|| "BlockAttnRes decode workspace bytes overflow".to_owned())?;
+    let decode_ctrl_per_slot = if decode_m > 0 {
+        bar_step_ctrl_upload_bytes(decode_m, decode_m, max_spans.max(1), max_history_reads)?
+    } else {
+        0
+    };
+    for _ in 0..2 {
+        allocs.extend_from_slice(&decode_buf_allocs);
+        if decode_workspace_per_slot > 0 {
+            allocs.push(decode_workspace_per_slot);
+        }
+        if decode_ctrl_per_slot > 0 {
+            allocs.push(decode_ctrl_per_slot);
+        }
+    }
+    Ok(allocs)
+}
+
 /// Device-memory envelope (bytes) required by `BoundBlockAttnRes` for its
 /// runtime scratch (`shared_slots` + 2-slot `decode_ring`), allocated from
 /// `BoundBlockAttnRes::charges` (`binding_constant_bytes`) alongside
@@ -142,37 +241,22 @@ pub(crate) fn block_attn_res_runtime_scratch_bytes(
     hidden: u64,
     max_sources: u64,
     max_bank: u64,
-) -> u64 {
-    let row_f32 = max_rows.saturating_mul(hidden).saturating_mul(4);
-    let shared_slots = 20u64.saturating_mul(row_f32);
-
-    // 2-slot `decode_ring` for `m <= VERIFY_ROWS`: each slot owns one
-    // `BarStepBuffers` (using `cp_msgs_buf` up to 4 queries/bank-layer instead
-    // of `bank_buf` when looped), its `NativeGraphFamilySlot` workspace, and
-    // fixed-address `i32` control buffers.
-    let decode_m = max_rows.min(magnitude_kernels::constants::VERIFY_ROWS);
-    let decode_row_f32 = decode_m.saturating_mul(hidden).saturating_mul(4);
-    let decode_cp_and_prelude = if max_bank > 0 {
-        max_bank.saturating_mul(4).saturating_add(1)
-    } else {
-        0
-    };
-    let decode_bufs_per_slot = max_sources
-        .saturating_add(decode_cp_and_prelude)
-        .saturating_add(2)
-        .saturating_mul(decode_row_f32);
-    let decode_workspace_per_slot = 20u64.saturating_mul(decode_row_f32);
-    let decode_ctrl_per_slot = decode_m
-        .saturating_mul(30)
-        .saturating_add(2)
-        .saturating_mul(4);
-    let decode_ring = 2u64.saturating_mul(
-        decode_bufs_per_slot
-            .saturating_add(decode_workspace_per_slot)
-            .saturating_add(decode_ctrl_per_slot),
-    );
-
-    shared_slots.saturating_add(decode_ring)
+    max_spans: u64,
+    max_history_reads: usize,
+) -> Result<u64, String> {
+    block_attn_res_runtime_scratch_allocations(
+        max_rows,
+        hidden,
+        max_sources,
+        max_bank,
+        max_spans,
+        max_history_reads,
+    )?
+    .into_iter()
+    .try_fold(0u64, |acc, bytes| {
+        acc.checked_add(bytes)
+            .ok_or_else(|| "BlockAttnRes runtime scratch bytes overflow".to_owned())
+    })
 }
 
 /// Unique `(SplitLayer, SplitForm)` pairs across banked routed blocks of `geometry`,
@@ -206,6 +290,44 @@ pub(crate) fn bar_split_shapes(
     split_shapes
 }
 
+/// Individual device buffer extents (bytes) for the 1-place floor streamed
+/// grouped-prefill buffers (each `Crossing` and `Merged` tensor per distinct
+/// `(SplitLayer, SplitForm)` at `max_rows`), pre-allocated in
+/// `BoundBlockAttnRes::bind` and committed in `CommittedKind::Arena`.
+pub(crate) fn bar_floor_split_allocations(
+    split_shapes: &HashMap<
+        crate::operators::routed::split::SplitLayer<u64>,
+        crate::operators::routed::split::SplitForm,
+    >,
+    max_rows: u64,
+) -> Result<Vec<u64>, String> {
+    if max_rows == 0 || split_shapes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows_dim = Dim::from(max_rows);
+    let mut allocs = Vec::new();
+    for (split_layer, split_form) in split_shapes {
+        let split_layer_dim = constant(split_layer.clone());
+        let crossing_ext = Crossing::at(split_form, &split_layer_dim, &rows_dim);
+        for (elem, dims) in crossing_ext.iter() {
+            let shape: Vec<u64> = dims.iter().map(Dim::fixed).collect();
+            let b = super::extents_bytes(std::iter::once(&(*elem, shape)))?;
+            if b > 0 {
+                allocs.push(b);
+            }
+        }
+        let merged_ext = Merged::at(split_form, &split_layer_dim, &rows_dim)?;
+        for (elem, dims) in [&merged_ext.experts, &merged_ext.inverse, &merged_ext.table] {
+            let shape: Vec<u64> = dims.iter().map(Dim::fixed).collect();
+            let b = super::extents_bytes(std::iter::once(&(*elem, shape)))?;
+            if b > 0 {
+                allocs.push(b);
+            }
+        }
+    }
+    Ok(allocs)
+}
+
 /// Exact device bytes for the 1-place floor streamed grouped-prefill buffers
 /// (one `Crossing` + one `Merged` per distinct `(SplitLayer, SplitForm)` at
 /// `max_rows`), pre-allocated in `BoundBlockAttnRes::bind` and committed in
@@ -217,31 +339,13 @@ pub(crate) fn bar_floor_split_bytes(
     >,
     max_rows: u64,
 ) -> Result<u64, String> {
-    if max_rows == 0 || split_shapes.is_empty() {
-        return Ok(0);
-    }
-    let rows_dim = Dim::from(max_rows);
-    let mut total = 0u64;
-    for (split_layer, split_form) in split_shapes {
-        let split_layer_dim = constant(split_layer.clone());
-        let crossing_ext = Crossing::at(split_form, &split_layer_dim, &rows_dim);
-        for (elem, dims) in crossing_ext.iter() {
-            let shape: Vec<u64> = dims.iter().map(Dim::fixed).collect();
-            let b = super::extents_bytes(std::iter::once(&(*elem, shape)))?;
-            total = total
+    bar_floor_split_allocations(split_shapes, max_rows)?
+        .into_iter()
+        .try_fold(0u64, |total, b| {
+            total
                 .checked_add(b)
-                .ok_or_else(|| "BlockAttnRes floor crossing bytes overflow".to_string())?;
-        }
-        let merged_ext = Merged::at(split_form, &split_layer_dim, &rows_dim)?;
-        for (elem, dims) in [&merged_ext.experts, &merged_ext.inverse, &merged_ext.table] {
-            let shape: Vec<u64> = dims.iter().map(Dim::fixed).collect();
-            let b = super::extents_bytes(std::iter::once(&(*elem, shape)))?;
-            total = total
-                .checked_add(b)
-                .ok_or_else(|| "BlockAttnRes floor merged bytes overflow".to_string())?;
-        }
-    }
-    Ok(total)
+                .ok_or_else(|| "BlockAttnRes floor split bytes overflow".to_string())
+        })
 }
 
 /// Shared `GroupRows` layout for `BlockAttnRes` (used by both certification and
@@ -905,27 +1009,7 @@ impl BarStepScratch {
         max_history_reads: usize,
     ) -> Result<Self, String> {
         let bufs = BarStepBuffers::allocate(charges, schedule, m, h)?;
-        let coords_shape = [m, 4];
-        let fresh_shape = [m, 2];
-        let dest_shape = [m];
-        let conv_seg_shape = [slots + 1, 2];
-        let conv_slot_shape = [slots];
-        let vis_shape = [m, spans, 2];
-        let reads = max_history_reads.max(1);
-        let mut layouts: Vec<(Element, &[u64])> = Vec::with_capacity(6 + 3 * reads);
-        layouts.push((Element::i32(), &coords_shape));
-        layouts.push((Element::i32(), &conv_seg_shape));
-        layouts.push((Element::i32(), &conv_slot_shape));
-        layouts.push((Element::i32(), &conv_slot_shape));
-        layouts.push((Element::i32(), &conv_slot_shape));
-        layouts.push((Element::i32(), &conv_slot_shape));
-        for _ in 0..reads {
-            layouts.push((Element::i32(), &vis_shape));
-            layouts.push((Element::i32(), &fresh_shape));
-            layouts.push((Element::i32(), &dest_shape));
-        }
-        let ctrl_upload_bytes =
-            seismic::upload_region_bytes(&layouts).map_err(|e| e.to_string())?;
+        let ctrl_upload_bytes = bar_step_ctrl_upload_bytes(m, slots, spans, max_history_reads)?;
         let slot = family
             .new_slot(charges, &[ctrl_upload_bytes])
             .map_err(|e| e.to_string())?;

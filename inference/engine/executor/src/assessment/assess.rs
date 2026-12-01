@@ -669,6 +669,11 @@ pub struct StructuralCharge {
     graph: AssessmentGraphResourceBounds,
     host_process: HostProcessBytes,
     device_process: DeviceProcessBytes,
+    /// Optional live [`crate::planning::MemoryBudget`] that priced
+    /// `device_process` (carried into [`Self::at_pass`] so pass transitions
+    /// recompute `device_process` with the exact same budget as
+    /// [`Self::of_for_budget`]).
+    budget: Option<crate::planning::MemoryBudget>,
     /// Context limit at which `prepared_state_bytes` was planned.
     prepared_context: u64,
     /// `(workload_state_bytes, startup_state_bytes)` at `prepared_context`.
@@ -1105,6 +1110,55 @@ impl StructuralCharge {
             .map_err(AssessmentError::Plan)
     }
 
+    /// Single-owner derivation of `(HostProcessBytes, DeviceProcessBytes)` from
+    /// a draft, its certified `graph` bounds, its weight/state commitment, and
+    /// its optional live `budget`. Shared by [`Self::with_graph`] and
+    /// [`Self::at_pass`] so pass transitions can never drift from
+    /// [`Self::of_for_budget`] when `graph.binding_constant_allocations` or
+    /// `graph` kernel sets vary with `pass`.
+    fn derive_process_bytes(
+        definition: &ModelDefinition,
+        draft: &ExecutionPlanDraft,
+        graph: &AssessmentGraphResourceBounds,
+        weight_demand: ClaimDemand,
+        startup_state_bytes: u64,
+        budget: Option<&crate::planning::MemoryBudget>,
+    ) -> Result<(HostProcessBytes, DeviceProcessBytes), AssessmentError> {
+        let backend = draft.device().backend();
+        let load = draft.load();
+        let host_process =
+            HostProcessBytes::from_graph_bounds(definition, draft.programs(), graph, backend)
+                .map_err(AssessmentError::Memory)?;
+        let binding_constant_logical = graph
+            .binding_constant_allocations
+            .iter()
+            .fold(0u64, |acc, &(_, bytes)| acc.saturating_add(bytes));
+        let device_spare_budget = budget
+            .copied()
+            .or_else(|| crate::planning::MemoryBudget::of_stable(draft.device()).ok())
+            .map(|budget| {
+                let committed = weight_demand
+                    .device
+                    .saturating_add(startup_state_bytes)
+                    .saturating_add(binding_constant_logical);
+                budget.device_spare_budget(committed)
+            });
+        let device_process = load
+            .device_allocations()
+            .and_then(|allocations| {
+                DeviceProcessBytes::derive(
+                    backend,
+                    host_process.kernels,
+                    allocations
+                        .into_iter()
+                        .chain(graph.binding_constant_allocations.iter().copied()),
+                    device_spare_budget,
+                )
+            })
+            .map_err(AssessmentError::Memory)?;
+        Ok((host_process, device_process))
+    }
+
     pub fn at_pass(&self, definition: &ModelDefinition, draft: &ExecutionPlanDraft) -> Result<Self, AssessmentError> {
         let _scope =
             crate::programs::graph::sizing::SizingScope::enter_with_device(draft.device().properties());
@@ -1122,10 +1176,19 @@ impl StructuralCharge {
                 self.target_cache.as_ref(),
             )
             .map_err(AssessmentError::Graph)?;
+        let (host_process, device_process) = Self::derive_process_bytes(
+            definition,
+            draft,
+            &graph,
+            self.prepared_weight_demand,
+            self.prepared_state_bytes.1,
+            self.budget.as_ref(),
+        )?;
         Ok(Self {
             graph,
-            host_process: self.host_process,
-            device_process: self.device_process,
+            host_process,
+            device_process,
+            budget: self.budget,
             prepared_context: self.prepared_context,
             prepared_state_bytes: self.prepared_state_bytes,
             state_sizer: std::sync::Arc::clone(&self.state_sizer),
@@ -1164,7 +1227,6 @@ impl StructuralCharge {
         let _scope =
             crate::programs::graph::sizing::SizingScope::enter_with_device(draft.device().properties());
         let policy = draft.policy();
-        let backend = draft.device().backend();
         let load = draft.load();
         if policy.selection().head != policy.method().drafts() {
             return Err(AssessmentError::Memory(
@@ -1185,9 +1247,6 @@ impl StructuralCharge {
         );
         let (graph, target_cache, more) = graph(&state).map_err(AssessmentError::Graph)?;
         let state_sizer = std::sync::Arc::new(StateSizer::from_state(state, draft.policy().method()));
-        let host_process =
-            HostProcessBytes::from_graph_bounds(definition, draft.programs(), &graph, backend)
-                .map_err(AssessmentError::Memory)?;
         let host_table_bytes = load.host_table_bytes().map_err(AssessmentError::Memory)?;
         let header = AssessmentHeaderBounds::derive(load).map_err(AssessmentError::Memory)?;
         let prepared_weight_demand = load
@@ -1196,21 +1255,14 @@ impl StructuralCharge {
                 ClaimDemand::checked_sum(demands).ok_or_else(|| "weight demand overflows".to_owned())
             })
             .map_err(AssessmentError::Memory)?;
-        let device_spare_budget = budget
-            .copied()
-            .or_else(|| crate::planning::MemoryBudget::of_stable(draft.device()).ok())
-            .map(|budget| {
-                let committed = prepared_weight_demand
-                    .device
-                    .saturating_add(prepared_state_bytes.1);
-                budget.device_spare_budget(committed)
-            });
-        let device_process = load
-            .device_allocations()
-            .and_then(|allocations| {
-                DeviceProcessBytes::derive(backend, host_process.kernels, allocations, device_spare_budget)
-            })
-            .map_err(AssessmentError::Memory)?;
+        let (host_process, device_process) = Self::derive_process_bytes(
+            definition,
+            draft,
+            &graph,
+            prepared_weight_demand,
+            prepared_state_bytes.1,
+            budget,
+        )?;
         let bank_slot_model = if build_fit_models && load.expert_bank().is_some() {
             Some(BankSlotModel::of(load).map_err(AssessmentError::Memory)?)
         } else {
@@ -1235,6 +1287,7 @@ impl StructuralCharge {
                 graph,
                 host_process,
                 device_process,
+                budget: budget.copied(),
                 prepared_context: definition.decoder.context_limit,
                 prepared_state_bytes,
                 state_sizer,
@@ -1311,6 +1364,11 @@ impl StructuralCharge {
             deferred_bank_bytes,
             self.graph.target.group_demand.most(),
         )
+        .map(|charge| {
+            charge.with_binding_constant_allocations(
+                self.graph.binding_constant_allocations.clone(),
+            )
+        })
         .map_err(AssessmentError::Memory)
     }
 

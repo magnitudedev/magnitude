@@ -2300,4 +2300,177 @@ mod sinkhorn_graph_tests {
         // Verify certified pinned/union graph budgets stay non-empty for graphed decode classes.
         assert!(certified.graphs.pinned.graphs > 0);
     }
+
+    #[test]
+    fn block_attn_res_certified_prepared_and_bound_scratch_share_admitted_span_limit() {
+        use crate::planning::fixtures::{
+            LIMITS, fixture_definition, streamed_experts_manifest,
+        };
+        use crate::programs::native_target_graph::block_attn_res_graph::{
+            BarSchedule, bar_admitted_max_spans, bar_step_ctrl_upload_bytes,
+            block_attn_res_runtime_scratch_bytes,
+        };
+        use magnitude_family_contracts::{
+            BlockAttentionInput, BlockAttentionNorm, BlockAttentionQueries, CrossPassInput,
+            ExitNorm, InputNorm, ResidualForm, RmsNorm, WeightDescriptor,
+        };
+
+        // Build a minimal `ResidualForm::BlockAttention` model with multi-span state.
+        let mut definition = fixture_definition();
+        definition.decoder.context_limit = 512;
+        let hidden = definition.decoder.hidden;
+        definition.decoder.residual = ResidualForm::BlockAttention {
+            block_size: 2,
+            normalize_values: true,
+            norm_epsilon: 1e-6,
+        };
+        definition.decoder.exit.norm = ExitNorm::BlockAttention {
+            query: WeightDescriptor {
+                name: "exit.bar_q".to_owned(),
+                shape: vec![hidden],
+                transforms: Vec::new(),
+            },
+            norm: RmsNorm {
+                weight: WeightDescriptor {
+                    name: "exit.bar_norm".to_owned(),
+                    shape: vec![hidden],
+                    transforms: Vec::new(),
+                },
+                epsilon: 1e-6,
+            },
+        };
+        for (b_idx, block) in definition.decoder.blocks.iter_mut().enumerate() {
+            for (s_idx, sub) in block.sublayers.iter_mut().enumerate() {
+                let norm = RmsNorm {
+                    weight: WeightDescriptor {
+                        name: format!("b{b_idx}.s{s_idx}.bar_norm"),
+                        shape: vec![hidden],
+                        transforms: Vec::new(),
+                    },
+                    epsilon: 1e-6,
+                };
+                let q = WeightDescriptor {
+                    name: format!("b{b_idx}.s{s_idx}.bar_q"),
+                    shape: vec![hidden],
+                    transforms: Vec::new(),
+                };
+                sub.input = InputNorm::BlockAttention(BlockAttentionInput {
+                    queries: BlockAttentionQueries::Single(q),
+                    cross_pass: CrossPassInput::None,
+                    norm: BlockAttentionNorm::Shared(norm),
+                });
+            }
+        }
+        let limits = LIMITS;
+        let manifest = streamed_experts_manifest(&definition);
+        let backend = BackendName::Cuda;
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            resident_layout(ExecutionPath::Native, backend),
+            PlannedMethod::Plain,
+            limits,
+        )
+        .unwrap();
+        let capacity = ResourceCapacity {
+            domain_bytes: 1 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        let state = ResourcePlanner::state_plan(
+            &definition,
+            &load,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits,
+            capacity,
+        )
+        .unwrap();
+        let max_spans = bar_admitted_max_spans(&state);
+        assert!(
+            max_spans > 1,
+            "fixture state must exercise multi-span BlockAttnRes control upload (got {max_spans})"
+        );
+
+        let plan = load.program_plan(&definition, KvCodec::Dense).unwrap();
+        let pass = crate::PassLaunches::FLOOR;
+        let certified = super::super::certify::checked_target_family(
+            backend,
+            &load,
+            &definition.decoder,
+            &state,
+            plan.target(),
+            limits,
+            pass,
+        )
+        .unwrap();
+
+        let bar_plan =
+            crate::operators::block_attn_res::BlockAttnResPlan::of(&definition.decoder).unwrap();
+        let schedule = BarSchedule::of(&definition.decoder, &bar_plan).unwrap();
+        let decode_m = (limits.max_launch_rows as u64).min(magnitude_kernels::constants::VERIFY_ROWS);
+        let ctrl_admitted = bar_step_ctrl_upload_bytes(
+            decode_m,
+            decode_m,
+            max_spans,
+            definition.decoder.blocks.len(),
+        )
+        .unwrap();
+        let ctrl_single = bar_step_ctrl_upload_bytes(
+            decode_m,
+            decode_m,
+            1,
+            definition.decoder.blocks.len(),
+        )
+        .unwrap();
+        assert!(ctrl_admitted > ctrl_single, "multi-span control upload must exceed spans=1");
+
+        // Certified BAR binding constants must include the admitted multi-span control region.
+        assert!(
+            certified.resources.binding_constant_allocations.contains(&ctrl_admitted),
+            "certified BlockAttnRes binding constants must include admitted multi-span control upload ({ctrl_admitted} B)"
+        );
+
+        // Prepared & bound paths read `max_segments = bar_admitted_max_spans(&state)`.
+        let prepared_and_bound_scratch = block_attn_res_runtime_scratch_bytes(
+            limits.max_launch_rows as u64,
+            hidden,
+            schedule.max_sources,
+            schedule.max_bank,
+            max_spans,
+            schedule.blocks.len(),
+        )
+        .unwrap();
+        let scratch_if_hardcoded_1 = block_attn_res_runtime_scratch_bytes(
+            limits.max_launch_rows as u64,
+            hidden,
+            schedule.max_sources,
+            schedule.max_bank,
+            1,
+            schedule.blocks.len(),
+        )
+        .unwrap();
+        assert!(
+            prepared_and_bound_scratch > scratch_if_hardcoded_1,
+            "admitted multi-span scratch ({prepared_and_bound_scratch}) must strictly exceed hardcoded spans=1 ({scratch_if_hardcoded_1})"
+        );
+
+        // Verify certified total equals prefill_bufs + prepared/bound runtime_scratch.
+        let prefill_exts = super::super::block_attn_res_graph::BarStepBuffers::extents(
+            schedule.max_sources,
+            schedule.max_bank,
+            limits.max_launch_rows as u64,
+            hidden,
+        );
+        let prefill_sum: u64 = super::super::extents_allocations(prefill_exts.iter())
+            .unwrap()
+            .into_iter()
+            .sum();
+        assert_eq!(
+            certified.resources.binding_constant_bytes,
+            prefill_sum + prepared_and_bound_scratch,
+            "certified, prepared, and bound BlockAttnRes scratch must price the exact same multi-span control region"
+        );
+    }
 }

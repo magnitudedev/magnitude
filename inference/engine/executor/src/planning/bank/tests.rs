@@ -54,6 +54,110 @@ fn a_fixture_of_more_experts_admits_a_partial_bank() {
     }
 }
 
+/// `bank_growth_device_claim_bytes` prices only the incremental growth owned by
+/// `bank_growth`:
+/// - Non-tiered floor-only (`defer_bank_floor = false`, `slots == floor`):
+///   `growth == 0` returns `Ok(0)` without underflowing on layout/table bytes
+///   already covered by `floor_demand`.
+/// - Non-tiered above-floor (`defer_bank_floor = false`, `slots > floor`):
+///   prices pooled slot growth + incremental slab-table deltas only.
+/// - Tiered (`defer_bank_floor = true`): prices pooled bank + full
+///   `unpooled_device_allocations` (layout, floor, shared stage, slab tables).
+#[test]
+fn bank_growth_device_claim_bytes_handles_non_tiered_floor_above_floor_and_tiered() {
+    use crate::planning::fixtures::{qwen4exp_fixture_definition_of, streamed_experts_manifest};
+    let definition = qwen4exp_fixture_definition_of(3, 128);
+    let manifest = streamed_experts_manifest(&definition);
+    let selection = crate::ComponentSelection { head: false, vision: false };
+    let backend = seismic::BackendName::Cuda;
+    let resident = crate::ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        selection,
+        crate::resident_layout(crate::ExecutionPath::Native, backend),
+        crate::PlannedMethod::Plain,
+        crate::planning::fixtures::LIMITS,
+    )
+    .unwrap();
+
+    // 1. Non-tiered streamed bank (`defer_bank_floor = false`): floor_demand includes bank floor.
+    let non_tiered_sub = cuda(HostTier::Unified(Parking::InKernels));
+    let floor_slots = resident
+        .bank_floor(&definition, 1, FlightDepth::PIPELINED, non_tiered_sub)
+        .unwrap();
+    let above_load = resident
+        .clone()
+        .with_expert_bank(&definition, 64, None, 1, FlightDepth::PIPELINED, non_tiered_sub)
+        .unwrap();
+    let floor_load = above_load.clone().with_load_slots(floor_slots, 0).unwrap();
+    let floor_demand = floor_load.target_weight_demand().unwrap();
+    let floor_bank = floor_load.expert_bank().unwrap();
+    assert!(
+        !floor_bank.unpooled_device_allocations().unwrap().is_empty(),
+        "fixture bank has non-empty unpooled device allocations"
+    );
+    // Floor-only (`slots == floor`): growth == 0 -> Ok(0), never underflows!
+    assert_eq!(
+        crate::planning::bank_growth_device_claim_bytes(
+            backend,
+            floor_bank,
+            floor_bank,
+            0,
+            false,
+            0,
+        )
+        .unwrap(),
+        0
+    );
+    // Above-floor (`slots > floor`): prices pooled growth + incremental slab-table deltas cleanly.
+    let above_growth = above_load
+        .target_weight_demand()
+        .unwrap()
+        .checked_minus(floor_demand)
+        .unwrap();
+    let above_priced = crate::planning::bank_growth_device_claim_bytes(
+        backend,
+        above_load.expert_bank().unwrap(),
+        floor_bank,
+        above_growth.device,
+        false,
+        above_growth.device,
+    )
+    .unwrap();
+    assert!(above_priced >= above_growth.device);
+
+    // 2. Tiered streamed bank (`defer_bank_floor = true`): floor_demand excludes bank.
+    let tiered_sub = cuda(HostTier::Linked);
+    let t_floor_slots = resident
+        .bank_floor(&definition, 1, FlightDepth::PIPELINED, tiered_sub)
+        .unwrap();
+    let t_floor_load = resident
+        .clone()
+        .with_expert_bank(&definition, t_floor_slots, None, 1, FlightDepth::PIPELINED, tiered_sub)
+        .unwrap();
+    let t_floor_demand = t_floor_load.target_weight_demand_without_bank().unwrap();
+    let t_growth = t_floor_load
+        .target_weight_demand()
+        .unwrap()
+        .checked_minus(t_floor_demand)
+        .unwrap();
+    let t_bank = t_floor_load.expert_bank().unwrap();
+    let t_priced = crate::planning::bank_growth_device_claim_bytes(
+        backend,
+        t_bank,
+        t_bank,
+        t_growth.device,
+        true,
+        t_growth.device,
+    )
+    .unwrap();
+    assert!(
+        t_priced >= t_growth.device,
+        "tiered bank_growth backing ({t_priced}) must cover logical bank growth ({})",
+        t_growth.device
+    );
+}
+
 /// A shrink crosses a charge's plateaus to the shallowest holding that
 /// releases what is owed, never past the floor, and none where the
 /// floor releases nothing.

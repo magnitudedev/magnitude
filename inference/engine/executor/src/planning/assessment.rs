@@ -254,6 +254,91 @@ impl DeviceProcessBytes {
     }
 }
 
+/// Exact device backing bytes a ledger owner making `allocations` requires
+/// under `backend`'s block allocator (`seismic::device_block_packing`), using
+/// the same `with_owner_claims` + `with_spare_budget` halving rule as runtime
+/// `charge_block_for` and [`DeviceProcessBytes::derive`].
+///
+/// `available_room` is the live device room *before* committing `allocations`
+/// (with any coexisting other claims already deducted); post-commit spare is
+/// derived once here as `available_room - sum(allocations)`.
+///
+/// Propagates arithmetic overflow as `Err(...)` (never silently returning an
+/// unroundable logical size).
+pub fn device_claim_bytes_for_allocations(
+    backend: BackendName,
+    allocations: impl IntoIterator<Item = u64>,
+    available_room: Option<u64>,
+) -> Result<u64, String> {
+    let allocs: Vec<u64> = allocations.into_iter().filter(|&b| b > 0).collect();
+    let mut logical = 0u64;
+    for &b in &allocs {
+        logical = logical
+            .checked_add(b)
+            .ok_or_else(|| "device claim logical bytes overflow".to_owned())?;
+    }
+    if logical == 0 {
+        return Ok(0);
+    }
+    let spare_budget = available_room.map(|room| room.saturating_sub(logical));
+    let stranded = replayed_stranded_bytes(
+        backend,
+        allocs.into_iter().map(|bytes| (0usize, bytes)),
+        spare_budget,
+    )?;
+    logical
+        .checked_add(stranded)
+        .ok_or_else(|| "device claim backing bytes overflow".to_owned())
+}
+
+/// Price the device claim for `claim_bank_growth`, distinguishing already
+/// physically-priced granule pool charges (`pooled_demand`) from incremental
+/// unpooled logical device allocations:
+/// - When `defer_bank_floor` is `true` (tiered), `floor_demand` excluded the
+///   bank, so `bank_growth` owns the full bank's `unpooled_device_allocations`.
+/// - When `defer_bank_floor` is `false` (non-tiered), `floor_demand` already
+///   claimed `floor_bank`'s layout, floor, shared stage, and floor-sized slab
+///   tables, so `bank_growth` owns only the incremental slab-table deltas
+///   above `floor_bank` (empty when `slots == floor`, yielding `Ok(0)`).
+pub fn bank_growth_device_claim_bytes(
+    backend: BackendName,
+    candidate_bank: &super::ExpertBankPlan,
+    floor_bank: &super::ExpertBankPlan,
+    growth_device_logical: u64,
+    defer_bank_floor: bool,
+    live_room: u64,
+) -> Result<u64, String> {
+    if growth_device_logical == 0 {
+        return Ok(0);
+    }
+    let unpooled_allocs: Vec<u64> = if defer_bank_floor {
+        candidate_bank.unpooled_device_allocations()?
+    } else {
+        let cand_tables = candidate_bank.slab_table_device_allocations()?;
+        let floor_tables = floor_bank.slab_table_device_allocations()?;
+        cand_tables
+            .into_iter()
+            .zip(floor_tables)
+            .filter_map(|(cand, floor)| cand.checked_sub(floor).filter(|&delta| delta > 0))
+            .collect()
+    };
+    let unpooled_logical = unpooled_allocs
+        .iter()
+        .try_fold(0u64, |acc, &bytes| acc.checked_add(bytes))
+        .ok_or_else(|| "bank unpooled device bytes overflow".to_owned())?;
+    let pooled_device = growth_device_logical
+        .checked_sub(unpooled_logical)
+        .ok_or_else(|| "bank growth device bytes underflow unpooled allocations".to_owned())?;
+    let unpooled_backing = device_claim_bytes_for_allocations(
+        backend,
+        unpooled_allocs,
+        Some(live_room.saturating_sub(pooled_device)),
+    )?;
+    pooled_device
+        .checked_add(unpooled_backing)
+        .ok_or_else(|| "bank growth backing bytes overflow".to_owned())
+}
+
 /// What `backend`'s blocks holding `(owner, bytes)` allocations, in order,
 /// placed by its own per-entry block rule with per-owner claim bounds and
 /// optional store `spare_budget`, leave stranded (`DeviceBlockPacking::stranded_bytes`):
@@ -638,6 +723,9 @@ pub struct AssessmentMemoryCharge {
     /// Device bytes of a streamed expert bank's slots above its floor, which
     /// never coexist with `target_upload_peak_bytes`.
     pub deferred_bank_bytes: u64,
+    /// Per-owner device binding-constant allocation extents `(owner, bytes)`
+    /// included in `bounds.device_process` alongside `ModelLoadPlan::device_allocations()`.
+    pub binding_constant_allocations: Vec<(usize, u64)>,
     /// The pass its certified family holds, within the arena's cap
     /// (`TargetGraphBounds::group_bytes`): the most places a prompt group's
     /// class claims as it opens (`ExecutorDomain::open_group`), part of no
@@ -773,6 +861,8 @@ pub struct TargetGraphBounds {
     pub sealed: crate::PlannedSealedGraphs,
     /// The constants and floor buffers its binding allocates.
     pub binding_constant_bytes: u64,
+    /// Individual device allocation extents summed by `binding_constant_bytes`.
+    pub binding_constant_allocations: Vec<u64>,
     /// Per-contract demand its own buffers and elastic prefill workspace arena
     /// of a prompt group hold beyond the floor's (`CheckedTargetFamily::group_demand`).
     pub group_demand: super::ByPass<ClaimDemand>,
@@ -790,6 +880,7 @@ impl TargetGraphBounds {
             charge: NativeGraphCharge::from_checked(family.resources.storage, family.upload_regions, slots, family.graphs)?,
             sealed: family.sealed,
             binding_constant_bytes: family.resources.binding_constant_bytes,
+            binding_constant_allocations: family.resources.binding_constant_allocations,
             group_demand: family.group_demand,
             census: family.census,
         })
@@ -805,6 +896,8 @@ pub struct VisionGraphBounds {
     pub charge: NativeGraphCharge,
     /// The constants its binding allocates.
     pub binding_constant_bytes: u64,
+    /// Individual device allocation extents summed by `binding_constant_bytes`.
+    pub binding_constant_allocations: Vec<u64>,
     /// Deduplicated kernels referenced by the vision family.
     pub(crate) kernels: std::collections::HashSet<seismic::KernelRequest>,
 }
@@ -835,6 +928,11 @@ pub struct AssessmentGraphResourceBounds {
     pub vision: Option<NativeGraphCharge>,
     pub state: NativeGraphCharge,
     pub binding_constant_bytes: u64,
+    /// Owner-tagged device allocation extents of all bound constant families
+    /// (`owner 3` = target, `owner 4` = drafter/head, `owner 5` = vision),
+    /// priced alongside `ModelLoadPlan::device_allocations()` (`owners 0..=2`)
+    /// through `DeviceProcessBytes::derive` at the same live spare budget.
+    pub binding_constant_allocations: Vec<(usize, u64)>,
     pub total_bytes: u64,
     /// What the startup activations' launches record
     /// (`NativeGraphCharge::launch`): the graphs a load keeps before any
@@ -1178,6 +1276,12 @@ impl AssessmentGraphResourceBounds {
             } else {
                 Self::state_bounds(load, state, limits, backend)?
             };
+        let other_allocs: Vec<(usize, u64)> = self
+            .binding_constant_allocations
+            .iter()
+            .copied()
+            .filter(|&(owner, _)| owner != 3)
+            .collect();
         let bounds = Self::compose(
             target,
             self.readout.clone(),
@@ -1185,6 +1289,7 @@ impl AssessmentGraphResourceBounds {
             self.vision.clone(),
             state_charge,
             others,
+            other_allocs,
             sealed_state_graphs,
             self.drafter_graph_host_bytes,
             self.readout_census.clone(),
@@ -1420,6 +1525,7 @@ impl AssessmentGraphResourceBounds {
                     Ok(Some(VisionGraphBounds {
                         charge: NativeGraphCharge::serial(vision_graph.storage, vision_graph.graphs, limits.startup_slots(load.chains_front()).vision)?,
                         binding_constant_bytes: vision_graph.binding_constant_bytes,
+                        binding_constant_allocations: vision_graph.binding_constant_allocations,
                         kernels,
                     }))
                 })
@@ -1550,6 +1656,7 @@ impl AssessmentGraphResourceBounds {
                     Ok(DrafterBounds {
                         head: Some(NativeGraphCharge::serial(head_graph.storage, head_graph.graphs, slots.head)?),
                         constant_bytes: head_graph.binding_constant_bytes,
+                        constant_allocations: head_graph.binding_constant_allocations,
                         host_bytes: head_graph.host_heap.bytes,
                         kernels,
                         census: (!census.widths.is_empty()).then_some(census),
@@ -1580,6 +1687,7 @@ impl AssessmentGraphResourceBounds {
                     Ok(DrafterBounds {
                         head: Some(NativeGraphCharge::serial(draft_graph.storage, draft_graph.graphs, slots.head)?),
                         constant_bytes: draft_graph.binding_constant_bytes,
+                        constant_allocations: draft_graph.binding_constant_allocations,
                         host_bytes: draft_graph.host_heap.bytes,
                         kernels,
                         census: (!census.widths.is_empty()).then_some(census),
@@ -1618,6 +1726,7 @@ impl AssessmentGraphResourceBounds {
                     Ok(DrafterBounds {
                         head: Some(NativeGraphCharge::serial(head_graph.storage, head_graph.graphs, slots.head)?),
                         constant_bytes: head_graph.binding_constant_bytes,
+                        constant_allocations: head_graph.binding_constant_allocations,
                         host_bytes: head_graph.host_heap.bytes,
                         kernels,
                         census: (!census.widths.is_empty()).then_some(census),
@@ -1691,17 +1800,20 @@ impl AssessmentGraphResourceBounds {
         let mut other_kernels = std::collections::HashSet::new();
         other_kernels.extend(readout_census.kernels.iter().cloned());
         other_kernels.extend(drafter.kernels);
-        let (vision, vision_constant_bytes) = match vision {
-            Some(VisionGraphBounds { charge, binding_constant_bytes, kernels }) => {
+        let (vision, vision_constant_bytes, vision_allocs) = match vision {
+            Some(VisionGraphBounds { charge, binding_constant_bytes, binding_constant_allocations, kernels }) => {
                 other_kernels.extend(kernels);
-                (Some(charge), binding_constant_bytes)
+                (Some(charge), binding_constant_bytes, binding_constant_allocations)
             }
-            None => (None, 0),
+            None => (None, 0, Vec::new()),
         };
         let others = drafter
             .constant_bytes
             .checked_add(vision_constant_bytes)
             .ok_or("checked graph constant charge overflow")?;
+        let mut other_allocs = Vec::with_capacity(drafter.constant_allocations.len() + vision_allocs.len());
+        other_allocs.extend(drafter.constant_allocations.into_iter().map(|bytes| (4usize, bytes)));
+        other_allocs.extend(vision_allocs.into_iter().map(|bytes| (5usize, bytes)));
         Self::compose(
             target,
             readout,
@@ -1709,6 +1821,7 @@ impl AssessmentGraphResourceBounds {
             vision,
             state_charge,
             others,
+            other_allocs,
             sealed_state_graphs,
             drafter.host_bytes,
             readout_census,
@@ -1730,6 +1843,7 @@ impl AssessmentGraphResourceBounds {
         vision: Option<NativeGraphCharge>,
         state: NativeGraphCharge,
         others: u64,
+        other_allocations: Vec<(usize, u64)>,
         sealed_state_graphs: seismic::HostHeap,
         drafter_graph_host_bytes: u64,
         readout_census: crate::programs::graph::sizing::ReadoutSizingCensus,
@@ -1742,6 +1856,10 @@ impl AssessmentGraphResourceBounds {
             .binding_constant_bytes
             .checked_add(others)
             .ok_or("checked graph constant charge overflow")?;
+        let mut binding_constant_allocations =
+            Vec::with_capacity(target.binding_constant_allocations.len() + other_allocations.len());
+        binding_constant_allocations.extend(target.binding_constant_allocations.iter().copied().map(|b| (3usize, b)));
+        binding_constant_allocations.extend(other_allocations);
         let charges = [
             Some(&target.charge),
             Some(&readout),
@@ -1763,6 +1881,7 @@ impl AssessmentGraphResourceBounds {
             vision,
             state,
             binding_constant_bytes,
+            binding_constant_allocations,
             total_bytes,
             recorded_graphs,
             sealed_state_graphs,
@@ -1780,6 +1899,7 @@ impl AssessmentGraphResourceBounds {
 struct DrafterBounds {
     head: Option<NativeGraphCharge>,
     constant_bytes: u64,
+    constant_allocations: Vec<u64>,
     host_bytes: u64,
     kernels: std::collections::HashSet<seismic::KernelRequest>,
     census: Option<crate::programs::graph::sizing::DraftFamilySizingCensus>,
@@ -2094,8 +2214,17 @@ impl AssessmentMemoryCharge {
             host_table_bytes,
             weight_demand,
             deferred_bank_bytes,
+            binding_constant_allocations: Vec::new(),
             held_pass,
         })
+    }
+
+    pub(crate) fn with_binding_constant_allocations(
+        mut self,
+        binding_constant_allocations: Vec<(usize, u64)>,
+    ) -> Self {
+        self.binding_constant_allocations = binding_constant_allocations;
+        self
     }
 
     /// The charge of `load`, a load that differs from this charge's only in
@@ -2115,13 +2244,22 @@ impl AssessmentMemoryCharge {
         let weight_demand = ClaimDemand::checked_sum(load.weight_demands()?).ok_or("weight demand overflows")?;
         let qualification_peak_bytes = AttestedPrograms::qualification_peak_bytes(load)?;
         let deferred = deferred_bank_bytes(load)?;
+        let binding_constant_logical = self
+            .binding_constant_allocations
+            .iter()
+            .fold(0u64, |acc, &(_, bytes)| acc.saturating_add(bytes));
         let committed = weight_demand
             .device
-            .saturating_add(self.startup_state_bytes);
+            .saturating_add(self.startup_state_bytes)
+            .saturating_add(binding_constant_logical);
+        let allocations = load
+            .device_allocations()?
+            .into_iter()
+            .chain(self.binding_constant_allocations.iter().copied());
         let device_process = DeviceProcessBytes::derive(
             backend,
             self.bounds.host_process.kernels,
-            load.device_allocations()?,
+            allocations,
             Some(budget.device_spare_budget(committed)),
         )?;
         Self::compose(
@@ -2138,6 +2276,7 @@ impl AssessmentMemoryCharge {
             deferred,
             self.held_pass,
         )
+        .map(|charge| charge.with_binding_constant_allocations(self.binding_constant_allocations))
     }
 
     /// The charge with `more` weight storage held beside its own: what
@@ -2163,6 +2302,7 @@ impl AssessmentMemoryCharge {
             self.deferred_bank_bytes,
             self.held_pass,
         )
+        .map(|charge| charge.with_binding_constant_allocations(self.binding_constant_allocations))
     }
 
 

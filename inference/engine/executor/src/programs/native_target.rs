@@ -1423,7 +1423,7 @@ impl NativeTargetProgram {
         self.graphs.constant_bytes()
     }
 
-    pub(crate) fn runtime_scratch_bytes(&self) -> u64 {
+    pub(crate) fn runtime_scratch_bytes(&self) -> Result<u64, String> {
         self.graphs.runtime_scratch_bytes()
     }
 

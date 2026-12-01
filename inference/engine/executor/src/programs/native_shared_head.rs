@@ -1161,6 +1161,14 @@ pub(crate) struct BoundSharedHeadGraphs {
 }
 
 impl PreparedSharedHeadGraphs {
+    pub fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
+        crate::programs::native_constants::distinct_storage_allocations(
+            self.classes
+                .values()
+                .flat_map(|graph| graph.constants.iter()),
+        )
+    }
+
     pub fn binding_constant_bytes(&self) -> Result<u64, String> {
         distinct_storage_bytes(
             self.classes

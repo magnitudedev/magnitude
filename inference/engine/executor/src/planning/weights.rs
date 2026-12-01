@@ -3438,6 +3438,11 @@ impl ModelLoadPlan {
             }
             Ok(())
         })?;
+        if let Some(bank) = &self.bank {
+            for bytes in bank.unpooled_device_allocations()? {
+                allocations.push((0, bytes));
+            }
+        }
         Ok(allocations)
     }
 

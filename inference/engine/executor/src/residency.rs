@@ -2371,6 +2371,15 @@ impl<T: Clone> ComponentLoader<T> {
 }
 
 impl ComponentLoader<crate::ResidentHead> {
+    pub fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
+        self.store
+            .borrow()
+            .programs
+            .drafter_graphs()
+            .ok_or("head graph family was not prepared")?
+            .binding_constant_allocations()
+    }
+
     pub fn binding_constant_bytes(&self) -> Result<u64, String> {
         self.store
             .borrow()
@@ -2399,6 +2408,15 @@ impl ComponentLoader<crate::ResidentHead> {
 }
 
 impl ComponentLoader<crate::ResidentVision> {
+    pub fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
+        self.store
+            .borrow()
+            .programs
+            .vision_graphs()
+            .ok_or("vision graph family was not prepared")?
+            .binding_constant_allocations()
+    }
+
     pub fn binding_constant_bytes(&self) -> Result<u64, String> {
         self.store
             .borrow()

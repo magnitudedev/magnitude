@@ -1817,6 +1817,7 @@ pub(crate) fn checked_draft_family_with_kernels(
             },
             graphs: seismic::LaunchGraphs::default(),
             binding_constant_bytes: 0,
+            binding_constant_allocations: Vec::new(),
             host_heap: seismic::HostHeap::default(),
         };
         return Ok((resources, std::collections::HashSet::new(), Default::default()));
@@ -4723,6 +4724,14 @@ pub(crate) struct BoundDraftGraphs {
 }
 
 impl PreparedDraftGraphs {
+    pub fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
+        crate::programs::native_constants::distinct_storage_allocations(
+            self.classes
+                .values()
+                .flat_map(|graph| graph.constants.iter()),
+        )
+    }
+
     pub fn binding_constant_bytes(&self) -> Result<u64, String> {
         distinct_storage_bytes(
             self.classes

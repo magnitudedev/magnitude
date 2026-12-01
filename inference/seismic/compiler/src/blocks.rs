@@ -245,7 +245,14 @@ impl Packing {
             return Ok(());
         }
         let own = takes_own_block(bytes, self.cap);
-        let needed = bytes.next_multiple_of(self.granularity);
+        let needed = bytes
+            .checked_next_multiple_of(self.granularity)
+            .ok_or_else(|| {
+                ExecutionError::AllocationFailed(format!(
+                    "block allocation of {bytes} bytes overflows granularity {}",
+                    self.granularity
+                ))
+            })?;
         let mut nominal = block_bytes(
             largest_shared_where(&self.blocks, |block| block.owner == owner),
             self.cap,

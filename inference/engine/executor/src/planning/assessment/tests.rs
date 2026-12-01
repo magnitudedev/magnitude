@@ -1858,6 +1858,7 @@ fn fixture_charge(allocation_bytes: u64, staging_bytes: u64) -> AssessmentMemory
         host_table_bytes: 0,
         weight_demand: ClaimDemand::default(),
         deferred_bank_bytes: 0,
+        binding_constant_allocations: Vec::new(),
         held_pass: crate::PassLaunches::FLOOR,
     }
 }
@@ -2514,6 +2515,214 @@ fn worker_device_bytes_price_the_context_and_kernels() {
     let vulkan = DeviceProcessBytes::derive(BackendName::Vulkan, 40, [], None).unwrap();
     assert!(vulkan.context > 0 && vulkan.programs > 0 && vulkan.slack > 0);
     assert!(DeviceProcessBytes::derive(BackendName::Vulkan, u64::MAX, [], None).is_err());
+}
+
+/// Regression test for tight-store CUDA block-allocator packing on binding
+/// constants (and RTX 3090 `e5472f` block-1):
+/// - Counterexample: four `1.5 MiB` allocations in one owner under `2 MiB` CUDA
+///   granules with `0.5 MiB` spare require `8 MiB` backing (`4 * 2 MiB`), NOT
+///   `round_up(6 MiB) = 6 MiB`.
+/// - Under roomy spare (`64 MiB`), the same four `1.5 MiB` allocations share a
+///   single block and require `6 MiB`.
+/// - Overflow propagates as `Err(...)` instead of returning an unroundable
+///   logical size.
+/// - Real `seismic_compiler::blocks::charge_block_for` admission under a tight
+///   `8 MiB` store bound succeeds for all four `1.5 MiB` allocations when
+///   reserved at `device_claim_bytes_for_allocations` (`8 MiB`), whereas a
+///   `6.5 MiB` store bound (`6 MiB` logical + `0.5 MiB` spare) refuses the 4th
+///   allocation!
+#[test]
+fn device_claim_bytes_for_allocations_prices_tight_store_backing_and_propagates_overflow() {
+    use super::device_claim_bytes_for_allocations;
+    use crate::memory::ledger::{CacheKind, CommittedKind, Ledgers, LoadShape, Reclaim};
+    use crate::memory::supply::Reading;
+    use seismic::memory::Wiring::Pageable;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let mib = 1u64 << 20;
+    let cuda_granule = 2 * mib;
+    let four_1p5 = [mib + mib / 2; 4]; // logical sum = 6 MiB
+
+    // Zero / empty stays 0 on every backend.
+    for backend in [BackendName::Cuda, BackendName::Vulkan, BackendName::Metal, BackendName::Cpu] {
+        assert_eq!(device_claim_bytes_for_allocations(backend, [], Some(6 * mib + mib / 2)).unwrap(), 0);
+        assert_eq!(device_claim_bytes_for_allocations(backend, [0, 0], Some(6 * mib + mib / 2)).unwrap(), 0);
+    }
+
+    // Tight-store counterexample with pre-claim `available_room = 6.5 MiB`:
+    // `device_claim_bytes_for_allocations` derives post-commit spare
+    // `6.5 MiB - 6 MiB = 0.5 MiB`, clamping each 1.5 MiB allocation to its
+    // own 2 MiB CUDA block -> 8 MiB backing (NOT 6 MiB)!
+    let tight_room = 6 * mib + mib / 2;
+    let tight_backing =
+        device_claim_bytes_for_allocations(BackendName::Cuda, four_1p5, Some(tight_room)).unwrap();
+    assert_eq!(
+        tight_backing,
+        8 * mib,
+        "4 x 1.5 MiB in 6.5 MiB available room (0.5 MiB post-commit spare) on CUDA 2 MiB granules must price 8 MiB backing, not 6 MiB"
+    );
+
+    // Roomy store (64 MiB available room -> 58 MiB post-commit spare): all 4 share one block -> 6 MiB backing.
+    let roomy_backing =
+        device_claim_bytes_for_allocations(BackendName::Cuda, four_1p5, Some(64 * mib)).unwrap();
+    assert_eq!(roomy_backing, 6 * mib);
+
+    // Unified (Metal/CPU) and byte-granular Vulkan add 0 B.
+    for backend in [BackendName::Metal, BackendName::Cpu, BackendName::Vulkan] {
+        assert_eq!(
+            device_claim_bytes_for_allocations(backend, four_1p5, Some(tight_room)).unwrap(),
+            6 * mib
+        );
+    }
+
+    // Overflow propagates cleanly (never silently returning an unroundable logical size).
+    assert!(
+        device_claim_bytes_for_allocations(BackendName::Cuda, [u64::MAX - 10], None).is_err(),
+        "unroundable u64::MAX - 10 must return Err on CUDA"
+    );
+    assert!(
+        device_claim_bytes_for_allocations(BackendName::Cuda, [u64::MAX - 10, 20], None).is_err(),
+        "logical sum overflow must return Err"
+    );
+
+    // Assessment `DeviceProcessBytes::derive` with binding-constant owner (owner 3)
+    // alongside weight owner (owner 0) prices the exact same tight-store backing.
+    let process = DeviceProcessBytes::derive(
+        BackendName::Cuda,
+        0,
+        [(0, 4 * mib), (3, mib + mib / 2), (3, mib + mib / 2), (3, mib + mib / 2), (3, mib + mib / 2)],
+        Some(mib / 2),
+    )
+    .unwrap();
+    assert_eq!(process.slack, 2 * mib, "assessment must include owner 3's 2 MiB tight-store slack");
+
+    // Production extent producer check (`block_attn_res_runtime_scratch_allocations` /
+    // `block_attn_res_runtime_scratch_bytes`):
+    // - Shares `BarStepBuffers::extents` and `bar_step_ctrl_upload_bytes` (used by
+    //   `BarStepScratch::allocate`) with admitted `max_spans`, including fragmented
+    //   `spans > 1` crossing an upload alignment boundary.
+    // - Propagates overflow cleanly as `Err` (never `Ok(0)` or `u64::MAX`).
+    let bar_allocs_1 = crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_allocations(
+        16, 4096, 8, 4, 1, 40,
+    )
+    .unwrap();
+    let bar_allocs_frag = crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_allocations(
+        16, 4096, 8, 4, 16, 40,
+    )
+    .unwrap();
+    let ctrl_1 = crate::programs::native_target_graph::block_attn_res_graph::bar_step_ctrl_upload_bytes(
+        16, 16, 1, 40,
+    )
+    .unwrap();
+    let ctrl_frag = crate::programs::native_target_graph::block_attn_res_graph::bar_step_ctrl_upload_bytes(
+        16, 16, 16, 40,
+    )
+    .unwrap();
+    assert!(
+        ctrl_frag > ctrl_1,
+        "fragmented spans=16 control upload ({ctrl_frag} B) must exceed spans=1 ({ctrl_1} B)"
+    );
+    assert!(
+        bar_allocs_frag.contains(&ctrl_frag),
+        "BlockAttnRes runtime scratch extents must include exact BarStepScratch::allocate control upload region ({ctrl_frag} B)"
+    );
+    assert!(bar_allocs_frag.len() > 2, "BlockAttnRes runtime scratch must emit individual buffer extents");
+    let bar_sum: u64 = bar_allocs_frag.iter().sum();
+    assert_eq!(
+        bar_sum,
+        crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_bytes(
+            16, 4096, 8, 4, 16, 40,
+        )
+        .unwrap()
+    );
+    assert!(
+        bar_sum > bar_allocs_1.iter().sum::<u64>(),
+        "fragmented spans=16 runtime scratch total must strictly exceed spans=1"
+    );
+    // Overflowing geometry through `block_attn_res_runtime_scratch_bytes` (the exact
+    // sum path `BoundTargetGraphs::constant_bytes` uses) must return `Err`, never `Ok(0)` or `u64::MAX`.
+    assert!(
+        crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_bytes(
+            u64::MAX / 4, 4096, 8, 4, 16, 40,
+        )
+        .is_err(),
+        "overflowing BlockAttnRes scratch geometry must propagate Err"
+    );
+    let bar_per_extent =
+        device_claim_bytes_for_allocations(BackendName::Cuda, bar_allocs_frag.iter().copied(), Some(bar_sum))
+            .unwrap();
+    let bar_single_sum =
+        device_claim_bytes_for_allocations(BackendName::Cuda, [bar_sum], Some(bar_sum)).unwrap();
+    assert!(
+        bar_per_extent >= bar_single_sum,
+        "per-extent tight-store backing ({bar_per_extent}) must cover individual block rounding (>= {bar_single_sum})"
+    );
+
+    // Real Ledger admission check:
+    // - In a 6.5 MiB store, pricing `four_1p5` at `available_room = 6.5 MiB`
+    //   yields `8 MiB`, which `Ledger::claim_at` REFUSES upfront (`Err(Short)`).
+    // - A naive 6 MiB claim in that 6.5 MiB store gets admitted, then REFUSES
+    //   on the 4th 2 MiB CUDA block.
+    // - An 8 MiB store sized to `tight_backing` ADMITS the claim and all 4 blocks.
+    let lag = seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO };
+    let run_four_blocks = |store_room: u64, claim_bytes: u64| -> Result<(), String> {
+        let scope = Ledgers::new();
+        let ledger = scope.ledger(
+            seismic::StoreIdentity::HostRam,
+            Arc::new(LoadShape { stores: Vec::new() }),
+        );
+        ledger.read(ledger.sampled(Instant::now()), Reading::device(store_room, store_room, lag));
+        let claim = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Arena, claim_bytes))
+            .map_err(|short| format!("{short:?}"))?;
+        let entry = claim.entry();
+        for _ in four_1p5 {
+            ledger
+                .change(|_| entry.take(&entry.change(), cuda_granule, Pageable))
+                .map_err(|refused| format!("{refused:?}"))?;
+        }
+        Ok(())
+    };
+    assert!(
+        run_four_blocks(tight_room, tight_backing).is_err(),
+        "6.5 MiB store must refuse upfront when 4 x 1.5 MiB constants are priced at 8 MiB"
+    );
+    assert!(
+        run_four_blocks(tight_room, 6 * mib).is_err(),
+        "naive 6 MiB claim in 6.5 MiB store must refuse the 4th 2 MiB CUDA block"
+    );
+    assert!(
+        run_four_blocks(tight_backing, tight_backing).is_ok(),
+        "8 MiB claim in 8 MiB store must admit all 4 x 2 MiB CUDA blocks"
+    );
+
+    // Component binding claims (`hold_bound_head`): when granule-priced at 2 MiB
+    // but only 1,355,554 B logical is taken from an existing shared block,
+    // `fit_allocated()` trims the claim so `into_cache` succeeds cleanly.
+    let scope = Ledgers::new();
+    let ledger = scope.ledger(
+        seismic::StoreIdentity::HostRam,
+        Arc::new(LoadShape { stores: Vec::new() }),
+    );
+    let head_claim_bytes =
+        device_claim_bytes_for_allocations(BackendName::Cuda, [1_355_554], Some(0)).unwrap();
+    assert_eq!(head_claim_bytes, cuda_granule);
+    ledger.read(
+        ledger.sampled(Instant::now()),
+        Reading::device(head_claim_bytes, head_claim_bytes, lag),
+    );
+    let mut head_claim = ledger
+        .change(|keeping| {
+            ledger.claim_at(&keeping.claims(), None, CommittedKind::Component, head_claim_bytes)
+        })
+        .expect("head binding claim fits");
+    let entry = head_claim.entry();
+    ledger
+        .change(|_| entry.take(&entry.change(), 1_355_554, Pageable))
+        .expect("logical head constants take fits");
+    head_claim.fit_allocated();
+    let _cached = head_claim.into_cache(CacheKind::Drafter, Reclaim::Deferred);
 }
 
 /// The worker's host bytes are counts the plan fixes times the costs

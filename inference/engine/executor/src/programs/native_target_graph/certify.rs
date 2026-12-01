@@ -156,6 +156,7 @@ fn checked_block_attn_res_family(
     backend: BackendName,
     load: &ModelLoadPlan,
     geometry: &Decoder,
+    state: &StateResourcePlan,
     plan: &TargetProgramPlan,
     limits: ResourceLimits,
     pass: PassLaunches,
@@ -173,23 +174,33 @@ fn checked_block_attn_res_family(
         hidden,
     );
     let split_shapes = super::block_attn_res_graph::bar_split_shapes(load, geometry);
-    let floor_split_bytes = super::block_attn_res_graph::bar_floor_split_bytes(
+    let floor_split_allocs = super::block_attn_res_graph::bar_floor_split_allocations(
         &split_shapes,
         max_rows,
     )
     .map_err(GraphError::from)?;
-    let binding_constant_bytes = super::extents_bytes(prefill_exts.iter())
-        .map_err(GraphError::from)?
-        .saturating_mul(pass.get() as u64)
-        .saturating_add(floor_split_bytes)
-        .saturating_add(
-            super::block_attn_res_graph::block_attn_res_runtime_scratch_bytes(
-                max_rows,
-                hidden,
-                bar.max_sources as u64,
-                bar.max_bank as u64,
-            ),
-        );
+    let mut binding_constant_allocations = Vec::new();
+    let prefill_allocs = super::extents_allocations(prefill_exts.iter()).map_err(GraphError::from)?;
+    for _ in 0..pass.get() {
+        binding_constant_allocations.extend_from_slice(&prefill_allocs);
+    }
+    binding_constant_allocations.extend(floor_split_allocs);
+    let max_spans = super::block_attn_res_graph::bar_admitted_max_spans(state);
+    binding_constant_allocations.extend(
+        super::block_attn_res_graph::block_attn_res_runtime_scratch_allocations(
+            max_rows,
+            hidden,
+            bar.max_sources as u64,
+            bar.max_bank as u64,
+            max_spans,
+            geometry.blocks.len(),
+        )
+        .map_err(GraphError::from)?,
+    );
+    let binding_constant_bytes = binding_constant_allocations
+        .iter()
+        .try_fold(0u64, |acc, &b| acc.checked_add(b))
+        .ok_or_else(|| GraphError::from("BlockAttnRes binding constant bytes overflow".to_owned()))?;
     // `BoundBlockAttnRes` allocates its step buffers, shared slot, and decode
     // ring directly from `BoundBlockAttnRes::charges` (`binding_constant_bytes`),
     // not from the shared target-graph workspace arena (`storage.workspace`).
@@ -204,6 +215,7 @@ fn checked_block_attn_res_family(
         storage,
         graphs: LaunchGraphs::default(),
         binding_constant_bytes,
+        binding_constant_allocations,
         host_heap: HostHeap::default(),
     };
     let group_rows = super::block_attn_res_graph::bar_group_rows(load, geometry, plan, max_rows);
@@ -404,6 +416,7 @@ pub(crate) fn checked_target_family_storage(
             backend,
             load,
             geometry,
+            state,
             plan,
             limits,
             PassLaunches::whole_chain(limits),
@@ -438,7 +451,7 @@ pub(crate) fn checked_target_family(
         geometry.residual,
         magnitude_family_contracts::ResidualForm::BlockAttention { .. }
     ) {
-        return checked_block_attn_res_family(backend, load, geometry, plan, limits, pass);
+        return checked_block_attn_res_family(backend, load, geometry, state, plan, limits, pass);
     }
     let outline = FamilyOutline::of(backend, load, geometry, state, plan, limits)?;
     let layouts = FamilyLayouts::<SizingOutline>::of_entries(backend, load, geometry, plan, &outline)?;
@@ -463,7 +476,7 @@ pub(crate) fn checked_target_and_undrafted(
         geometry.residual,
         magnitude_family_contracts::ResidualForm::BlockAttention { .. }
     ) {
-        let a = checked_block_attn_res_family(backend, load, geometry, plan, limits, pass)?;
+        let a = checked_block_attn_res_family(backend, load, geometry, state, plan, limits, pass)?;
         let b = a.clone_checked();
         return Ok([a, b]);
     }
@@ -508,6 +521,7 @@ impl CheckedTargetFamily {
             resources: CheckedGraphResources {
                 storage: self.resources.storage,
                 binding_constant_bytes: self.resources.binding_constant_bytes,
+                binding_constant_allocations: self.resources.binding_constant_allocations.clone(),
                 graphs: self.resources.graphs.clone(),
                 host_heap: self.resources.host_heap,
             },
@@ -545,7 +559,7 @@ impl CheckedTargetFamily {
             geometry.residual,
             magnitude_family_contracts::ResidualForm::BlockAttention { .. }
         ) {
-            return checked_block_attn_res_family(backend, load, geometry, plan, limits, pass);
+            return checked_block_attn_res_family(backend, load, geometry, state, plan, limits, pass);
         }
         let outline = FamilyOutline::of(backend, load, geometry, state, plan, limits)?;
         let mutex = cache
@@ -2096,7 +2110,12 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             outline.max_segments,
         )?;
         let floor = group_rows.floor_extents();
+        let floor_allocs = floor.allocations()?;
         let group = floor.bytes()?;
+        resources.binding_constant_allocations.extend(floor_allocs);
+        if notice > 0 {
+            resources.binding_constant_allocations.push(notice);
+        }
         resources.binding_constant_bytes = resources
             .binding_constant_bytes
             .checked_add(group)

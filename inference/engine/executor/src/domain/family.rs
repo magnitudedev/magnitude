@@ -529,8 +529,8 @@ pub trait ProgramFamily: 'static {
     /// Unallocated runtime-scratch reserve kept committed inside the target's
     /// `CommittedKind::Arena` claim after load (non-zero for `BlockAttnRes`
     /// lazy prefill/decode workspace slots).
-    fn target_runtime_scratch_bytes(&self) -> u64 {
-        0
+    fn target_runtime_scratch_bytes(&self) -> Result<u64, String> {
+        Ok(0)
     }
 
     fn optional_constant_bytes(&self) -> Result<u64, &'static str> {
@@ -917,7 +917,7 @@ impl ProgramFamily for NativeFamily {
         self.target.constant_bytes()
     }
 
-    fn target_runtime_scratch_bytes(&self) -> u64 {
+    fn target_runtime_scratch_bytes(&self) -> Result<u64, String> {
         self.target.runtime_scratch_bytes()
     }
 

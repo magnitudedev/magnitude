@@ -2893,12 +2893,25 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     if let Some(parked) = self.head_component.take_parked() {
                         let restore_began = std::time::Instant::now();
                         let bytes = parked.total_bytes();
-                        let constants = self
-                            .head_component
-                            .loader()
-                            .ok_or_else(|| DomainError::Input("head component is disabled".into()))?
-                            .binding_constant_bytes()
-                            .map_err(DomainError::Input)?;
+                        let available_room = Some(
+                            self.memory
+                                .borrow()
+                                .settled_read_after(self.resources.ledgers(), false)
+                                .room_after(self.resources.ledgers())
+                                .device
+                                .room()
+                                .saturating_sub(bytes),
+                        );
+                        let constants = crate::planning::device_claim_bytes_for_allocations(
+                            device.backend(),
+                            self.head_component
+                                .loader()
+                                .ok_or_else(|| DomainError::Input("head component is disabled".into()))?
+                                .binding_constant_allocations()
+                                .map_err(DomainError::Input)?,
+                            available_room,
+                        )
+                        .map_err(DomainError::Input)?;
                         let weights = match self.claim_growth(
                             claiming,
                             crate::memory::ledger::CommittedKind::Component,
@@ -2928,7 +2941,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                 crate::memory::ClaimDemand { device: constants, ..Default::default() },
                             )?;
                             binding.allocate(&device, |charges| self.family.bind_head(charges, resident, &self.definition))?;
-                            self.head_component.mark_bound(binding.into_claims());
+                            let mut binding_claims = binding.into_claims();
+                            binding_claims
+                                .iter_mut()
+                                .for_each(crate::memory::ledger::Claim::fit_allocated);
+                            self.head_component.mark_bound(binding_claims);
                             self.hold_bound_head(claiming)
                         })();
                         if bound.is_err() {
@@ -2946,7 +2963,21 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         .head_component
                         .loader()
                         .ok_or_else(|| DomainError::Input("head component is disabled".into()))?;
-                    let constants = loader.binding_constant_bytes().map_err(DomainError::Input)?;
+                    let available_room = Some(
+                        self.memory
+                            .borrow()
+                            .settled_read_after(self.resources.ledgers(), false)
+                            .room_after(self.resources.ledgers())
+                            .device
+                            .room()
+                            .saturating_sub(self.execution.resources().bytes().head_weights),
+                    );
+                    let constants = crate::planning::device_claim_bytes_for_allocations(
+                        device.backend(),
+                        loader.binding_constant_allocations().map_err(DomainError::Input)?,
+                        available_room,
+                    )
+                    .map_err(DomainError::Input)?;
                     let (resident, fresh) = self.import_component(
                         claiming,
                         loader,
@@ -2960,7 +2991,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             crate::memory::ClaimDemand { device: constants, ..Default::default() },
                         )?;
                         binding.allocate(&device, |charges| self.family.bind_head(charges, resident, &self.definition))?;
-                        self.head_component.mark_bound(binding.into_claims());
+                        let mut binding_claims = binding.into_claims();
+                        binding_claims
+                            .iter_mut()
+                            .for_each(crate::memory::ledger::Claim::fit_allocated);
+                        self.head_component.mark_bound(binding_claims);
                         self.hold_bound_head(claiming)
                     })();
                     if bound.is_err() && fresh {
@@ -2973,7 +3008,21 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         .vision_component
                         .loader()
                         .ok_or_else(|| DomainError::Input("vision component is disabled".into()))?;
-                    let constants = loader.binding_constant_bytes().map_err(DomainError::Input)?;
+                    let available_room = Some(
+                        self.memory
+                            .borrow()
+                            .settled_read_after(self.resources.ledgers(), false)
+                            .room_after(self.resources.ledgers())
+                            .device
+                            .room()
+                            .saturating_sub(self.execution.resources().bytes().vision_weights),
+                    );
+                    let constants = crate::planning::device_claim_bytes_for_allocations(
+                        device.backend(),
+                        loader.binding_constant_allocations().map_err(DomainError::Input)?,
+                        available_room,
+                    )
+                    .map_err(DomainError::Input)?;
                     let (resident, fresh) = self.import_component(
                         claiming,
                         loader,
@@ -2987,7 +3036,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             crate::memory::ClaimDemand { device: constants, ..Default::default() },
                         )?;
                         binding.allocate(&device, |charges| self.family.bind_vision(charges, resident, &self.definition))?;
-                        self.vision_component.mark_bound(binding.into_claims());
+                        let mut binding_claims = binding.into_claims();
+                        binding_claims
+                            .iter_mut()
+                            .for_each(crate::memory::ledger::Claim::fit_allocated);
+                        self.vision_component.mark_bound(binding_claims);
                         Ok(())
                     })();
                     if bound.is_err() && fresh {
@@ -3363,7 +3416,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // them) as their allocations charged them, with groups of one
         // place; a group's class beyond it is claimed as the group opens
         // (`Self::open_group`).
-        let arena = recorded.claim_arena(resources.ledgers().device(), family.target_runtime_scratch_bytes());
+        let runtime_scratch = family
+            .target_runtime_scratch_bytes()
+            .map_err(DomainError::Input)?;
+        let arena = recorded.claim_arena(resources.ledgers().device(), runtime_scratch);
         let id = resources.domain().clone();
         let domain = Box::new(Self {
             execution,

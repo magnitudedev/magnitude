@@ -1668,6 +1668,47 @@ impl ExpertBankPlan {
             .ok_or_else(|| "bank storage demand overflows".to_owned())
     }
 
+    /// Per-group device `SlabTensor` address table bytes
+    /// (`seismic::record_table_bytes(regions * slab_records(group))`).
+    pub fn slab_table_device_allocations(&self) -> Result<Vec<u64>, String> {
+        let mut tables = Vec::with_capacity(self.groups().len());
+        for group in 0..self.groups().len() {
+            let regions = self.regions(group).len() as u64;
+            let bank_entries = regions
+                .checked_mul(self.slab_records(group))
+                .ok_or_else(|| "bank slab table entries overflow".to_owned())?;
+            let bank_bytes = seismic::record_table_bytes(bank_entries)
+                .ok_or_else(|| "bank slab table bytes overflow".to_owned())?;
+            tables.push(bank_bytes);
+        }
+        Ok(tables)
+    }
+
+    /// Individual logical device allocations of the bank outside its already
+    /// physically-priced granule pools (`pooled_demand`): layout buffers,
+    /// floor placed allocations, optional shared tail decode-stage buffer,
+    /// and per-group `SlabTensor` device address tables.
+    pub fn unpooled_device_allocations(&self) -> Result<Vec<u64>, String> {
+        let (layout, floor) = (self.layout()?, self.placed_allocations(NonZeroU64::MIN)?);
+        let mut allocs = Vec::new();
+        for allocation in layout.iter().chain(&floor) {
+            let bytes = allocation.storage_demand(self.host())?.device;
+            if bytes > 0 {
+                allocs.push(bytes);
+            }
+        }
+        let shared_stage = self.shared_decode_stage_bytes()?;
+        if shared_stage > 0 {
+            allocs.push(shared_stage);
+        }
+        for bank_bytes in self.slab_table_device_allocations()? {
+            if bank_bytes > 0 {
+                allocs.push(bank_bytes);
+            }
+        }
+        Ok(allocs)
+    }
+
     /// The pools' granules of the records the bank commits at its load
     /// ([`Self::pooled_charges`]).
     fn pooled_demand(&self) -> Result<ClaimDemand, String> {

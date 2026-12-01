@@ -330,6 +330,10 @@ impl GroupExtents {
         extents_bytes(self.owned())
     }
 
+    fn allocations(&self) -> Result<Vec<u64>, String> {
+        extents_allocations(self.owned())
+    }
+
     /// Bytes of the group's host-visible shared buffers (`prompt_routes`,
     /// allocated via `Tensor::shared`, landing in `Contract::Shared`).
     fn shared_bytes(&self) -> Result<u64, String> {
@@ -517,9 +521,19 @@ impl SplitLayers {
     }
 }
 
-fn extents_bytes<'a>(extents: impl IntoIterator<Item = &'a Extents>) -> Result<u64, String> {
-    extents.into_iter().try_fold(0u64, |total, (element, extents)| {
+fn extents_allocations<'a>(extents: impl IntoIterator<Item = &'a Extents>) -> Result<Vec<u64>, String> {
+    let mut allocs = Vec::new();
+    for (element, extents) in extents {
         let bytes = element.canonical_byte_len(extents).map_err(|error| error.to_string())?;
+        if bytes > 0 {
+            allocs.push(bytes);
+        }
+    }
+    Ok(allocs)
+}
+
+fn extents_bytes<'a>(extents: impl IntoIterator<Item = &'a Extents>) -> Result<u64, String> {
+    extents_allocations(extents)?.into_iter().try_fold(0u64, |total, bytes| {
         total.checked_add(bytes).ok_or_else(|| "group buffer bytes overflow".to_owned())
     })
 }

@@ -838,14 +838,12 @@ fn reserve_drafter(
     manifest: &ExecutionManifest,
     head_enabled: bool,
     primes_drafter: bool,
+    planned_target_device_weights: u64,
 ) -> Result<Option<Held>, LoadError> {
     if !head_enabled {
         return Ok(None);
     }
-    let head_binding_constants = programs
-        .drafter_graphs()
-        .map_or(Ok(0), |graphs| graphs.binding_constant_bytes())
-        .map_err(internal)?;
+    let backend = startup.reader.device().backend();
     let boundary_bytes = if primes_drafter {
         let decoder = &manifest.definition.decoder;
         manifest.definition.head.as_ref().map_or(
@@ -855,6 +853,26 @@ fn reserve_drafter(
     } else {
         0
     };
+    let available_room = Some(
+        startup
+            .reading
+            .room_after(&startup.ledgers)
+            .device
+            .room()
+            .saturating_sub(planned_target_device_weights)
+            .saturating_sub(plan.bytes().head_weights)
+            .saturating_sub(boundary_bytes),
+    );
+    let head_allocs = programs
+        .drafter_graphs()
+        .map_or(Ok(Vec::new()), |graphs| graphs.binding_constant_allocations())
+        .map_err(internal)?;
+    let head_binding_constants = magnitude_executor::device_claim_bytes_for_allocations(
+        backend,
+        head_allocs,
+        available_room,
+    )
+    .map_err(internal)?;
     let drafter_device = plan
         .bytes()
         .head_weights
@@ -966,7 +984,11 @@ fn import_target(
     let target_graphs = programs
         .target_graphs()
         .ok_or_else(|| internal("qualified program set has no target graphs"))?;
-    let target_binding_constants = target_graphs.binding_constant_bytes().map_err(internal)?;
+    let planned_target_device_weights = execution_plan
+        .load()
+        .target_weight_demand()
+        .map_err(internal)?
+        .device;
     // A tiered bank prices and paces every promotion by the transfer queue's
     // line (`PointRequest::TierCopy`). Measure it before the post-sealing
     // reading and before `claim_target_import` fills VRAM with the expert
@@ -1030,6 +1052,19 @@ fn import_target(
             startup.ledgers.claim_request_slot_at(&keeping.claims(), &startup.reading, startup.reader.device(), demand)
         })
         .map_err(|short| refused("one request's opening", short))?;
+    let target_binding_constants = magnitude_executor::device_claim_bytes_for_allocations(
+        device.backend(),
+        target_graphs.binding_constant_allocations().map_err(internal)?,
+        Some(
+            startup
+                .reading
+                .room_after(&startup.ledgers)
+                .device
+                .room()
+                .saturating_sub(planned_target_device_weights),
+        ),
+    )
+    .map_err(internal)?;
     let constants_claim = startup.claim_as(
         "target binding constants",
         CommittedKind::Arena,
@@ -1050,7 +1085,15 @@ fn import_target(
     // constants, and priming boundary BEFORE target import claims weights.
     let target_upload = execution_plan.load().target_upload_demand().map_err(internal)?;
     let upload_window = startup.claim_as("target import", CommittedKind::Upload, target_upload)?;
-    let drafter_reserve = reserve_drafter(&mut startup, &plan, &programs, manifest, head_enabled, primes_drafter)?;
+    let drafter_reserve = reserve_drafter(
+        &mut startup,
+        &plan,
+        &programs,
+        manifest,
+        head_enabled,
+        primes_drafter,
+        planned_target_device_weights,
+    )?;
     // Reserve the startup recorded-graph memory (CUDA/Vulkan graph pools
     // instantiated during `ExecutorDomain::new` / warm-up) before sizing the
     // expert bank so bank growth never consumes VRAM needed for graph binding.
@@ -1150,7 +1193,7 @@ fn import_target(
             }
         }
         let (sized_plan, sized_planned, mut bank_growth) =
-            startup.claim_bank_growth(execution_plan, planned, floor_demand)?;
+            startup.claim_bank_growth(execution_plan, planned, floor_demand, defer_bank_floor)?;
         execution_plan = sized_plan;
         planned = sized_planned;
         residency
@@ -2478,21 +2521,44 @@ impl Startup {
         mut execution_plan: ExecutionPlan,
         mut planned: ExecutionPlanDraft,
         floor_demand: ClaimDemand,
+        defer_bank_floor: bool,
     ) -> Result<(ExecutionPlan, ExecutionPlanDraft, Held), LoadError> {
         const PURPOSE: &str = "target import";
         let try_admit = |this: &Self, load: &ModelLoadPlan| -> Result<Result<Imported, _>, LoadError> {
             let bank = load
                 .expert_bank()
                 .expect("invariant violated: claim_bank_growth requires an expert bank");
+            let floor_load = load
+                .clone()
+                .with_load_slots(bank.floor(), 0)
+                .map_err(|error| internal(error.to_string()))?;
+            let floor_bank = floor_load
+                .expert_bank()
+                .expect("invariant violated: floor_load has an expert bank");
+            let backend = this.reader.device().backend();
+            let live_room = this.reading.room_after(&this.ledgers).device.room();
             let delta = |slots: u64, host_slots: u64| -> Result<ClaimDemand, LoadError> {
-                let full = load
+                let candidate = load
                     .clone()
                     .with_load_slots(slots, host_slots)
-                    .map_err(|error| internal(error.to_string()))?
-                    .target_weight_demand()
-                    .map_err(internal)?;
-                full.checked_minus(floor_demand)
-                    .ok_or_else(|| internal("bank growth demand underflows floor demand"))
+                    .map_err(|error| internal(error.to_string()))?;
+                let full = candidate.target_weight_demand().map_err(internal)?;
+                let mut growth = full
+                    .checked_minus(floor_demand)
+                    .ok_or_else(|| internal("bank growth demand underflows floor demand"))?;
+                let candidate_bank = candidate
+                    .expert_bank()
+                    .expect("invariant violated: claim_bank_growth requires an expert bank");
+                growth.device = magnitude_executor::bank_growth_device_claim_bytes(
+                    backend,
+                    candidate_bank,
+                    floor_bank,
+                    growth.device,
+                    defer_bank_floor,
+                    live_room,
+                )
+                .map_err(internal)?;
+                Ok(growth)
             };
             let device = this.reader.device();
             let at_load = this.reading.room_after(&this.ledgers);

@@ -7386,4 +7386,76 @@ mod tests {
             "streamed bank must elide DraftOutput when displaced residency outweighs readout speedup"
         );
     }
+
+    /// `StructuralCharge::at_pass` must recompute `host_process` and
+    /// `device_process` (including `graph.binding_constant_allocations` and
+    /// `budget.device_spare_budget`) through the exact same single-owner
+    /// derivation as `StructuralCharge::of_for_budget` so `settle_bank_at`'s
+    /// `mandatory_bytes == priced` invariant holds across every pass rung
+    /// (including `BlockAttnRes` where per-place prefill buffers grow
+    /// `binding_constant_allocations` with `pass`).
+    #[test]
+    fn structural_charge_at_pass_matches_of_for_budget_across_passes() {
+        use crate::planning::fixtures::{LIMITS, RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition};
+
+        let (topology, _, device) = recorded(
+            seismic::fixtures::recorded::rtx3090(),
+            BackendName::Cuda,
+            64 << 30,
+            RTX3090_CUDA_GRAPHS,
+        );
+        let mut definition = routed_fixture_definition(RoutedShape {
+            layers: 8,
+            experts: 64,
+            selected: 4,
+            hidden: 2048,
+            intermediate: 1024,
+        });
+        definition.decoder.context_limit = 8192;
+        let manifest = gemma_moe_fixture_manifest(&definition);
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap();
+        let capacity = super::MemoryBudget::of_stable(draft.device()).unwrap().capacity();
+        let bound = HeldBound::of(None, capacity);
+        let BankCeiling { whole, ceiling, .. } = draft.bank_ceiling(&definition, bound, None).unwrap().unwrap();
+        let floor_slots = whole.bank().floor();
+        let mandatory_1 = whole.resized(floor_slots, ceiling, PassLaunches::FLOOR).unwrap();
+        let pass10 = PassLaunches::new(NonZeroUsize::new(10).unwrap());
+        let mandatory_10 = whole.resized(floor_slots, ceiling, pass10).unwrap();
+
+        // Test under a tight live budget so `device_spare_budget` is active and
+        // any stale `device_process` / `host_process` in `at_pass` diverges.
+        let floor_alloc = mandatory_1.allocation_bytes(&definition).unwrap();
+        let tight_budget = super::MemoryBudget::fixed(floor_alloc + (128 << 20), Some(32 << 30));
+        let structure_1 = crate::assessment::StructuralCharge::of_for_budget(&definition, &mandatory_1, &tight_budget).unwrap();
+        let via_at_pass = structure_1
+            .at_pass(&definition, &mandatory_10)
+            .unwrap()
+            .charge(&definition, &mandatory_10)
+            .unwrap();
+        let via_fresh = crate::assessment::StructuralCharge::of_for_budget(&definition, &mandatory_10, &tight_budget)
+            .unwrap()
+            .charge(&definition, &mandatory_10)
+            .unwrap();
+
+        assert_eq!(via_at_pass.bounds.host_process, via_fresh.bounds.host_process);
+        assert_eq!(via_at_pass.bounds.device_process, via_fresh.bounds.device_process);
+        assert_eq!(
+            via_at_pass.binding_constant_allocations,
+            via_fresh.binding_constant_allocations,
+        );
+        assert_eq!(
+            via_at_pass.store_demands(&topology, mandatory_10.device().executor()).unwrap(),
+            via_fresh.store_demands(&topology, mandatory_10.device().executor()).unwrap(),
+        );
+    }
 }

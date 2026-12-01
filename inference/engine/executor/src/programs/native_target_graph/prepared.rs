@@ -36,7 +36,7 @@ use crate::{
     },
     programs::{
         graph::tap::{TapEntry, TapPositions},
-        native_constants::{ConstantTensors, FamilyConstants, distinct_storage_bytes},
+        native_constants::{ConstantTensors, FamilyConstants},
     },
     stored_table::SelectionNotice,
 };
@@ -63,7 +63,7 @@ pub struct PreparedTargetGraphs {
     /// (`TargetFamilyCertificate::upload_regions`).
     upload_regions: Vec<u64>,
     /// The most history segments a launch has.
-    max_segments: u64,
+    pub(super) max_segments: u64,
     /// The state each block keeps, which decides the class a launch
     /// selects per block.
     pub(super) keeps: Vec<BlockKeeps>,
@@ -1184,38 +1184,11 @@ impl PreparedTargetGraphs {
     /// (`notice_bytes`). Split crossing and merged pass buffers live in
     /// elastic `GroupBuffers` (`group_bytes`) and are freed on transition to
     /// decode.
-    pub fn binding_constant_bytes(&self) -> Result<u64, String> {
-        let floor = self.group.floor_extents();
-        let (group, notice) = (floor.bytes()?, notice_bytes(self.notice_rows)?);
-        let bar_prefill_bytes = match &self.block_attn_res {
-            Some(bar) => {
-                let exts = super::block_attn_res_graph::BarStepBuffers::extents(
-                    bar.schedule.max_sources,
-                    bar.schedule.max_bank,
-                    self.passes.region,
-                    bar.hidden,
-                );
-                let prefill = super::extents_bytes(exts.iter())?
-                    .checked_mul(self.passes.launches as u64)
-                    .ok_or_else(|| "BlockAttnRes prefill buffers overflow".to_string())?;
-                let floor_split = super::block_attn_res_graph::bar_floor_split_bytes(
-                    &bar.split_shapes,
-                    self.passes.region,
-                )?;
-                let scratch = super::block_attn_res_graph::block_attn_res_runtime_scratch_bytes(
-                    self.passes.region,
-                    bar.hidden,
-                    bar.schedule.max_sources,
-                    bar.schedule.max_bank,
-                );
-                prefill
-                    .checked_add(floor_split)
-                    .and_then(|v| v.checked_add(scratch))
-                    .ok_or_else(|| "BlockAttnRes runtime scratch overflow".to_string())?
-            }
-            None => 0,
-        };
-        distinct_storage_bytes(
+    /// Individual device allocation extents that binding allocates: distinct
+    /// graph constants, the decode floor group's buffers (`GroupRows::floor_extents`),
+    /// the selection notice (`notice_bytes`), and any `BlockAttnRes` runtime buffers.
+    pub fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
+        let mut allocs = crate::programs::native_constants::distinct_storage_allocations(
             self.entries
                 .values()
                 .flat_map(|entry| entry.constants.iter())
@@ -1223,11 +1196,49 @@ impl PreparedTargetGraphs {
                     let runs = graphs.runs.iter().flat_map(|(_, graph)| graph.constants.iter());
                     runs.chain(graphs.passes.iter().flat_map(|(_, graph)| graph.constants.iter()))
                 })),
-        )?
-        .checked_add(group)
-        .and_then(|bytes| bytes.checked_add(notice))
-        .and_then(|bytes| bytes.checked_add(bar_prefill_bytes))
-        .ok_or_else(|| "target binding charge overflows".into())
+        )?;
+        let floor = self.group.floor_extents();
+        allocs.extend(floor.allocations()?);
+        let notice = notice_bytes(self.notice_rows)?;
+        if notice > 0 {
+            allocs.push(notice);
+        }
+        if let Some(bar) = &self.block_attn_res {
+            let exts = super::block_attn_res_graph::BarStepBuffers::extents(
+                bar.schedule.max_sources,
+                bar.schedule.max_bank,
+                self.passes.region,
+                bar.hidden,
+            );
+            let prefill_allocs = super::extents_allocations(exts.iter())?;
+            for _ in 0..self.passes.launches {
+                allocs.extend_from_slice(&prefill_allocs);
+            }
+            allocs.extend(super::block_attn_res_graph::bar_floor_split_allocations(
+                &bar.split_shapes,
+                self.passes.region,
+            )?);
+            allocs.extend(
+                super::block_attn_res_graph::block_attn_res_runtime_scratch_allocations(
+                    self.passes.region,
+                    bar.hidden,
+                    bar.schedule.max_sources,
+                    bar.schedule.max_bank,
+                    self.max_segments.max(1),
+                    bar.schedule.blocks.len(),
+                )?,
+            );
+        }
+        Ok(allocs)
+    }
+
+    pub fn binding_constant_bytes(&self) -> Result<u64, String> {
+        self.binding_constant_allocations()?
+            .into_iter()
+            .try_fold(0u64, |acc, bytes| {
+                acc.checked_add(bytes)
+                    .ok_or_else(|| "target binding charge overflows".into())
+            })
     }
 
     /// The buffers a prompt group of `places` places holds.
@@ -1438,12 +1449,13 @@ impl PreparedTargetGraphs {
                     padded: Vec::new(),
                     picked: Vec::new(),
                     units: Vec::new(),
+                    // Unused on BlockAttnRes (`region_bytes: 0`): `BarStepScratch` owns control uploads.
                     max_segments: 1,
                     region_bytes: 0,
                 },
                 windows: 0,
                 upload_regions,
-                max_segments: 1,
+                max_segments: super::block_attn_res_graph::bar_admitted_max_spans(state),
                 keeps: Vec::new(),
                 stage_axes: super::classes::StageAxes::new(Vec::new()),
                 untapped_rows: 0,
