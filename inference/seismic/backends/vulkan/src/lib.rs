@@ -181,6 +181,7 @@ mod tests {
             subgroup_uniform_control_flow: true,
             maximal_reconvergence: true,
             merge_maximal_reconvergence_returns: false,
+            inline_calls: false,
         };
         // Sealed as for a module that relies on its selections rejoining.
         let sealed = seal::seal(&compiled, declared, true, false).expect("seal");
@@ -275,6 +276,7 @@ mod tests {
             subgroup_uniform_control_flow: true,
             maximal_reconvergence: false,
             merge_maximal_reconvergence_returns: false,
+            inline_calls: false,
         };
         // Each invocation starts at its lane: they leave at different
         // iterations.

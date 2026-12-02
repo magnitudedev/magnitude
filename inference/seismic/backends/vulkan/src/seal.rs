@@ -63,6 +63,13 @@ pub struct Environment {
     /// elsewhere because `MergeReturn` regressed `attention_decode_k8v4` by
     /// +17.67% on NVIDIA Vulkan.
     pub merge_maximal_reconvergence_returns: bool,
+    /// Helper function calls are inlined into `main` in shipped SPIR-V
+    /// (`InlineExhaustive` + `EliminateDeadFunctions` + `DeadBranchElim` +
+    /// `AggressiveDCE`). Scoped to `vk::DriverId::MESA_RADV`, where Mesa
+    /// 23.x's `nir_inline_functions` / `nir_opt_copy_prop_vars` exhibits
+    /// exponential compile time and multi-gigabyte RAM blowup on deeply
+    /// nested SPIR-V call graphs.
+    pub inline_calls: bool,
 }
 
 const OP_EXTENSION: u32 = 10;
@@ -994,6 +1001,7 @@ mod tests {
         subgroup_uniform_control_flow: false,
         maximal_reconvergence: true,
         merge_maximal_reconvergence_returns: false,
+        inline_calls: false,
     };
 
     /// Whether `module` declares `MaximallyReconvergesKHR` on its entry

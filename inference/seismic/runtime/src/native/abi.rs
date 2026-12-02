@@ -2920,6 +2920,7 @@ void probe() {
                 subgroup_uniform_control_flow: true,
                 maximal_reconvergence: true,
                 merge_maximal_reconvergence_returns: false,
+                inline_calls: false,
             };
             let module = seismic_vulkan::formation::compile(&source, "probe", environment)
                 .unwrap_or_else(|error| panic!("{representation}: {error:?}"));
@@ -2975,6 +2976,7 @@ void probe() {{
                 subgroup_uniform_control_flow: true,
                 maximal_reconvergence: true,
                 merge_maximal_reconvergence_returns: false,
+                inline_calls: false,
             };
             seismic_vulkan::formation::compile(&source, "probe", environment).unwrap_or_else(
                 |error| {

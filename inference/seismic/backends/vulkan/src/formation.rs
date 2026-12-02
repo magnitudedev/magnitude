@@ -174,7 +174,10 @@ fn compiled(
     let reads_subgroups = !joins.is_empty() || uniformity::reads_subgroups(&sealed).map_err(malformed)?;
     let merges_returns =
         findings.relies_on_maximal_reconvergence && environment.merge_maximal_reconvergence_returns;
-    Ok((shipped(sealed, &joins, merges_returns)?, reads_subgroups))
+    Ok((
+        shipped(sealed, &joins, merges_returns, environment.inline_calls)?,
+        reads_subgroups,
+    ))
 }
 
 /// The launch `kernel` of `source` compiled to SPIR-V by glslang and
@@ -1123,6 +1126,7 @@ fn shipped(
     module: Vec<u32>,
     joins: &[uniformity::HardwareJoin],
     merges_returns: bool,
+    inline_calls: bool,
 ) -> Result<Vec<u32>, NativeCompilationError> {
     use spirv_tools::assembler::{Assembler, AssemblerOptions};
     const OP_FUNCTION_CALL: u32 = 57;
@@ -1212,12 +1216,34 @@ fn shipped(
         shipped[1..3].copy_from_slice(&module[1..3]);
         shipped
     };
-    if merges_returns {
+    if merges_returns && inline_calls {
         shipped = optimized(
             &shipped,
             &[
                 spirv_tools::opt::Passes::DeadBranchElim,
                 spirv_tools::opt::Passes::MergeReturn,
+                spirv_tools::opt::Passes::InlineExhaustive,
+                spirv_tools::opt::Passes::EliminateDeadFunctions,
+                spirv_tools::opt::Passes::DeadBranchElim,
+                spirv_tools::opt::Passes::AggressiveDCE,
+            ],
+        )?;
+    } else if merges_returns {
+        shipped = optimized(
+            &shipped,
+            &[
+                spirv_tools::opt::Passes::DeadBranchElim,
+                spirv_tools::opt::Passes::MergeReturn,
+            ],
+        )?;
+    } else if inline_calls {
+        shipped = optimized(
+            &shipped,
+            &[
+                spirv_tools::opt::Passes::InlineExhaustive,
+                spirv_tools::opt::Passes::EliminateDeadFunctions,
+                spirv_tools::opt::Passes::DeadBranchElim,
+                spirv_tools::opt::Passes::AggressiveDCE,
             ],
         )?;
     } else if !joins.is_empty() {
@@ -1582,6 +1608,7 @@ mod tests {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: false,
         merge_maximal_reconvergence_returns: false,
+        inline_calls: false,
     };
 
     /// `body` as the launch `probe` of a source with a u64 and a float
@@ -2183,6 +2210,38 @@ mod tests {
         assert_eq!(
             unmerged, sealed,
             "expected bit-for-bit identical SPIR-V when merge_maximal_reconvergence_returns is false"
+        );
+    }
+
+    /// Helper calls are inlined into `main` only when `inline_calls` is set
+    /// (`vk::DriverId::MESA_RADV`); when false, the shipped SPIR-V is
+    /// bit-for-bit identical to the sealed module.
+    #[test]
+    fn a_module_inlines_calls_when_inline_calls_is_enabled() {
+        const OP_FUNCTION_CALL: u32 = 57;
+        let calls = |module: &[u32]| {
+            seal::instructions(module)
+                .expect("valid module")
+                .into_iter()
+                .filter(|instruction| instruction.opcode == OP_FUNCTION_CALL)
+                .count()
+        };
+        let helper = "uint64_t helper(uint x) { return uint64_t(x) + 1ul; }";
+        let glsl = source(helper, "data.x[gl_WorkGroupID.x] = helper(gl_WorkGroupID.x);");
+        let inlined_env = seal::Environment {
+            inline_calls: true,
+            ..ENVIRONMENT
+        };
+        let inlined = compile(&glsl, "probe", inlined_env).expect("compiles");
+        assert_eq!(
+            calls(&inlined),
+            0,
+            "expected helper calls inlined when inline_calls is true"
+        );
+        let plain = compile(&glsl, "probe", ENVIRONMENT).expect("compiles");
+        assert!(
+            calls(&plain) > 0,
+            "expected helper calls preserved when inline_calls is false"
         );
     }
 }
