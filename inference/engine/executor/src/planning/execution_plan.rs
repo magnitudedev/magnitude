@@ -1546,6 +1546,175 @@ impl ExecutionPlanDraft {
     /// The plan, its certified family and its bound graphs all take the
     /// pass the plan holds (`ModelLoadPlan::pass`). Short at the smallest
     /// pass, the load is short.
+    /// Evaluate the `(direct_prefill_once, chunk_div, experts_shared)` ladder
+    /// for one `pass` width in [`Self::settle_bank`], keeping each function's
+    /// stack frame well under the workspace 64 KiB `large_stack_frames` limit.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn fit_bank_pass_candidates(
+        whole: &Self,
+        floor_slots: u64,
+        ceiling: u64,
+        pass: PassLaunches,
+        candidates: &[(bool, u64, bool)],
+        definition: &ModelDefinition,
+        structure: &crate::assessment::StructuralCharge,
+        floor_charge: &AssessmentMemoryCharge,
+        budget: &super::MemoryBudget,
+        graph_cost: seismic::GraphCost,
+        linked_host: bool,
+        fits_within: u64,
+        slot_margin: u64,
+    ) -> Result<Option<(bool, u64, bool, AssessmentMemoryCharge, u64, u64, bool, u64, u64, Option<u64>)>, PlanError> {
+        let mut fitted: Option<(bool, u64, bool, AssessmentMemoryCharge, u64, u64, bool, u64, u64, Option<u64>)> = None;
+        for &(direct, chunk_div, experts_shared) in candidates {
+            // Always retain `Store::Device` wherever it fits.
+            if experts_shared && fitted.as_ref().is_some_and(|f| !f.2) {
+                break;
+            }
+            let candidate = whole.resized_with(
+                floor_slots,
+                ceiling,
+                pass,
+                direct,
+                chunk_div,
+                experts_shared,
+                false,
+                definition,
+            )?;
+            let mirrors = seismic::mirrors_upload_to_device(
+                candidate.device.topology(),
+                candidate.device.executor(),
+            );
+            let (charge, idle_demand, idle_class, idle_host) = match pass == PassLaunches::FLOOR {
+                true => (floor_charge.clone(), crate::memory::ClaimDemand::default(), 0u64, 0u64),
+                false => {
+                    let pass_structure = structure.at_pass(definition, &candidate).map_err(charge_error)?;
+                    let charge = pass_structure.charge(definition, &candidate).map_err(charge_error)?;
+                    let demand = pass_structure
+                        .idle_class_demand(
+                            pass,
+                            candidate.policy().limits(),
+                            candidate.load(),
+                            mirrors,
+                            graph_cost,
+                        )
+                        .map_err(charge_error)?;
+                    let idle = pass_structure
+                        .idle_class_bytes(
+                            pass,
+                            candidate.policy().limits(),
+                            candidate.load(),
+                            graph_cost,
+                            candidate.device.topology(),
+                            candidate.device.executor(),
+                        )
+                        .map_err(charge_error)?;
+                    let host = demand.upload.saturating_add(demand.shared);
+                    (charge, demand, idle, host)
+                }
+            };
+            let demands = charge
+                .store_demands(candidate.device.topology(), candidate.device.executor())
+                .map_err(PlanError::ResourcePlanning)?;
+            let mandatory_bytes = demands.allocation_bytes();
+            if mandatory_bytes > fits_within {
+                continue;
+            }
+            let free = budget.room(&candidate, &charge)?;
+            let slack = charge
+                .bank_growth_slack(candidate.device.topology(), candidate.device.executor())
+                .map_err(PlanError::ResourcePlanning)?;
+            // Serving-phase room above the bank floor once transient startup
+            // upload slack is released (`serving_allocation + serving_room == fits_within`).
+            let serving_room = free.saturating_add(slack);
+            // On split discrete devices (`HostTier::Linked`), post-open
+            // driver/module overhead absorbs transient startup upload
+            // `slack`, so `free` matches actual runtime `dev_free` at
+            // `open_group`; on unified memory (`host == None`),
+            // `serving_room` applies.
+            let pass_room = if linked_host { free } else { serving_room };
+            // Prefill-phase hard safety invariant: opening a `pass`-place
+            // prompt group claims `idle_class` additional allocation-store
+            // bytes (and `idle_host` host upload/shared bytes on split devices)
+            // beyond the 1-place startup slots. On split discrete devices
+            // (`linked_host`), a whole (non-streamed) drafter can be parked
+            // in host RAM during single-stream target prefill, freeing its
+            // unique device weight bytes (`head_device`) while requiring
+            // `head_device` additional host RAM.
+            let head_parkable = linked_host
+                && candidate
+                    .load()
+                    .head()
+                    .is_some_and(|w| !w.is_empty() && w.iter().all(|p| p.streamed().is_none()));
+            let parkable_head_device = if head_parkable {
+                candidate
+                    .load()
+                    .weight_demands()
+                    .map_err(PlanError::ResourcePlanning)?[1]
+                    .device
+            } else {
+                0
+            };
+            let effective_pass_room = pass_room.saturating_add(parkable_head_device);
+            if idle_class > effective_pass_room {
+                continue;
+            }
+            let parks_drafter = idle_class > pass_room;
+            let park_host = if parks_drafter { parkable_head_device } else { 0 };
+            let total_idle_host = idle_host.saturating_add(park_host);
+            if linked_host
+                && total_idle_host > 0
+                && budget.host_left(&candidate, &charge, total_idle_host)? < 0
+            {
+                continue;
+            }
+            let idle_demands = crate::StoreDemands::from_claim_demand(
+                candidate.device.topology(),
+                candidate.device.executor(),
+                idle_demand,
+            )
+            .map_err(PlanError::ResourcePlanning)?;
+            let total_host = demands
+                .host_store_bytes()
+                .unwrap_or(0)
+                .checked_add(idle_demands.host_store_bytes().unwrap_or(0))
+                .and_then(|bytes| bytes.checked_add(park_host));
+            if pass > PassLaunches::FLOOR {
+                if let Some(host_budget) = budget.host {
+                    if total_host.is_none_or(|need| need > host_budget.available) {
+                        continue;
+                    }
+                }
+            }
+            tracing::info!(
+                pass = pass.get(),
+                direct,
+                chunk_div,
+                experts_shared,
+                idle_class,
+                idle_host,
+                pass_room,
+                effective_pass_room,
+                parks_drafter,
+                park_host,
+                serving_room,
+                mandatory_bytes,
+                fits_within,
+                "settle_bank pass candidate fitted"
+            );
+            fitted = Some((direct, chunk_div, experts_shared, charge, mandatory_bytes, serving_room, parks_drafter, park_host, idle_class, total_host));
+            // Keep stepping `chunk_div` while headroom above `idle_class` is
+            // tighter than one bank slot, while keeping `(false, 1, false)`
+            // on ample VRAM and never stepping into `experts_shared` once
+            // `Store::Device` already fits.
+            if !direct || effective_pass_room.saturating_sub(idle_class) >= slot_margin {
+                break;
+            }
+        }
+        Ok(fitted)
+    }
+
     fn settle_bank<C: HeldCharge, T, E: From<PlanError>>(
         bank_ceiling: &BankCeiling,
         definition: &ModelDefinition,
@@ -1637,152 +1806,21 @@ impl ExecutionPlanDraft {
                 &[(false, 1, false)]
             };
             let slot_margin = bank.slot_bytes().unwrap_or(0);
-            let mut fitted: Option<(bool, u64, bool, AssessmentMemoryCharge, u64, u64, bool, u64, u64, Option<u64>)> = None;
-            for &(direct, chunk_div, experts_shared) in candidates {
-                // Always retain `Store::Device` wherever it fits.
-                if experts_shared && fitted.as_ref().is_some_and(|f| !f.2) {
-                    break;
-                }
-                let candidate = whole.resized_with(
-                    points[0],
-                    *ceiling,
-                    pass,
-                    direct,
-                    chunk_div,
-                    experts_shared,
-                    false,
-                    definition,
-                )?;
-                let mirrors = seismic::mirrors_upload_to_device(
-                    candidate.device.topology(),
-                    candidate.device.executor(),
-                );
-                let (charge, idle_demand, idle_class, idle_host) = match pass == PassLaunches::FLOOR {
-                    true => (floor_charge.clone(), crate::memory::ClaimDemand::default(), 0u64, 0u64),
-                    false => {
-                        let pass_structure = structure.at_pass(definition, &candidate).map_err(charge_error)?;
-                        let charge = pass_structure.charge(definition, &candidate).map_err(charge_error)?;
-                        let demand = pass_structure
-                            .idle_class_demand(
-                                pass,
-                                candidate.policy().limits(),
-                                candidate.load(),
-                                mirrors,
-                                graph_cost,
-                            )
-                            .map_err(charge_error)?;
-                        let idle = pass_structure
-                            .idle_class_bytes(
-                                pass,
-                                candidate.policy().limits(),
-                                candidate.load(),
-                                graph_cost,
-                                candidate.device.topology(),
-                                candidate.device.executor(),
-                            )
-                            .map_err(charge_error)?;
-                        let host = demand.upload.saturating_add(demand.shared);
-                        (charge, demand, idle, host)
-                    }
-                };
-                let demands = charge
-                    .store_demands(candidate.device.topology(), candidate.device.executor())
-                    .map_err(PlanError::ResourcePlanning)?;
-                let mandatory_bytes = demands.allocation_bytes();
-                if mandatory_bytes > fits_within {
-                    continue;
-                }
-                let free = budget.room(&candidate, &charge)?;
-                let slack = charge
-                    .bank_growth_slack(candidate.device.topology(), candidate.device.executor())
-                    .map_err(PlanError::ResourcePlanning)?;
-                // Serving-phase room above the bank floor once transient startup
-                // upload slack is released (`serving_allocation + serving_room == fits_within`).
-                let serving_room = free.saturating_add(slack);
-                // On split discrete devices (`HostTier::Linked`), post-open
-                // driver/module overhead absorbs transient startup upload
-                // `slack`, so `free` matches actual runtime `dev_free` at
-                // `open_group`; on unified memory (`host == None`),
-                // `serving_room` applies.
-                let pass_room = if linked_host { free } else { serving_room };
-                // Prefill-phase hard safety invariant: opening a `pass`-place
-                // prompt group claims `idle_class` additional allocation-store
-                // bytes (and `idle_host` host upload/shared bytes on split devices)
-                // beyond the 1-place startup slots. On split discrete devices
-                // (`linked_host`), a whole (non-streamed) drafter can be parked
-                // in host RAM during single-stream target prefill, freeing its
-                // unique device weight bytes (`head_device`) while requiring
-                // `head_device` additional host RAM.
-                let head_parkable = linked_host
-                    && candidate
-                        .load()
-                        .head()
-                        .is_some_and(|w| !w.is_empty() && w.iter().all(|p| p.streamed().is_none()));
-                let parkable_head_device = if head_parkable {
-                    candidate
-                        .load()
-                        .weight_demands()
-                        .map_err(PlanError::ResourcePlanning)?[1]
-                        .device
-                } else {
-                    0
-                };
-                let effective_pass_room = pass_room.saturating_add(parkable_head_device);
-                if idle_class > effective_pass_room {
-                    continue;
-                }
-                let parks_drafter = idle_class > pass_room;
-                let park_host = if parks_drafter { parkable_head_device } else { 0 };
-                let total_idle_host = idle_host.saturating_add(park_host);
-                if linked_host
-                    && total_idle_host > 0
-                    && budget.host_left(&candidate, &charge, total_idle_host)? < 0
-                {
-                    continue;
-                }
-                let idle_demands = crate::StoreDemands::from_claim_demand(
-                    candidate.device.topology(),
-                    candidate.device.executor(),
-                    idle_demand,
-                )
-                .map_err(PlanError::ResourcePlanning)?;
-                let total_host = demands
-                    .host_store_bytes()
-                    .unwrap_or(0)
-                    .checked_add(idle_demands.host_store_bytes().unwrap_or(0))
-                    .and_then(|bytes| bytes.checked_add(park_host));
-                if pass > PassLaunches::FLOOR {
-                    if let Some(host_budget) = budget.host {
-                        if total_host.is_none_or(|need| need > host_budget.available) {
-                            continue;
-                        }
-                    }
-                }
-                tracing::info!(
-                    pass = pass.get(),
-                    direct,
-                    chunk_div,
-                    experts_shared,
-                    idle_class,
-                    idle_host,
-                    pass_room,
-                    effective_pass_room,
-                    parks_drafter,
-                    park_host,
-                    serving_room,
-                    mandatory_bytes,
-                    fits_within,
-                    "settle_bank pass candidate fitted"
-                );
-                fitted = Some((direct, chunk_div, experts_shared, charge, mandatory_bytes, serving_room, parks_drafter, park_host, idle_class, total_host));
-                // Keep stepping `chunk_div` while headroom above `idle_class` is
-                // tighter than one bank slot, while keeping `(false, 1, false)`
-                // on ample VRAM and never stepping into `experts_shared` once
-                // `Store::Device` already fits.
-                if !direct || effective_pass_room.saturating_sub(idle_class) >= slot_margin {
-                    break;
-                }
-            }
+            let fitted = Self::fit_bank_pass_candidates(
+                whole,
+                points[0],
+                *ceiling,
+                pass,
+                candidates,
+                definition,
+                &structure,
+                &floor_charge,
+                budget,
+                graph_cost,
+                linked_host,
+                fits_within,
+                slot_margin,
+            )?;
             let Some((direct, chunk_div, experts_shared, charge, mandatory_bytes, serving_room, parks_drafter, park_host, idle_class, total_host)) = fitted else {
                 // A larger pass leaves no more room.
                 break;
