@@ -40,6 +40,8 @@ struct slab_experts {
 };
 
 uint64_t slab_experts_matrix(slab_experts experts, slab_source source) {
+    if (slab_source_none(source))
+        return 0ul;
     return source.code >= 0 ? slab_region(experts.primary, uint64_t(source.code))
                             : slab_region(experts.secondary, uint64_t(-2 - source.code));
 }

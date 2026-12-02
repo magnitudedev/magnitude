@@ -32,30 +32,30 @@ void routed_gate_up_rows(const uint64_t choice, uint64_t rows, uint64_t outputs,
         + (m * SEISMIC_ROUTES_STRIDE_0 + k * SEISMIC_ROUTES_STRIDE_1) * 4ul));
     const slab_source source = routed_decode_source(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), ROUTED_GATE_UP_SOURCE_ROWS,
         SEISMIC_SOURCES_STRIDE_0, SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, m, k, int(expert));
-    const uint bytes = ELEMENT_BYTES(ROUTED_ACT);
-    const uint64_t own = rows == 0ul ? m * SEISMIC_NORMALIZED_STRIDE_0 * uint64_t(bytes) : 0ul;
-    const projection_prologue x = projection_operands(projection_plain(ROUTED_ACT,
-        SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED) + own, SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, hidden,
-        rows), ROUTED_OPERANDS);
+    if (!ROUTED_CHOICE_ACTIVE(uint(choice), source))
+        return;
     const uint64_t product = outputs == 0ul
         ? m * ROUTED_GATE_UP_PRODUCT_STRIDE_0 + k * ROUTED_GATE_UP_PRODUCT_STRIDE_1
         : 0ul;
-    const projection_weights gate = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_GATE),
-        SEISMIC_PTR(SEISMIC_BUFFER_TIER_GATE)), source, PACKETS_W0_STACKED_ROWS, hidden);
-    const projection_weights up = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP),
-        SEISMIC_PTR(SEISMIC_BUFFER_TIER_UP)), source, PACKETS_W1_STACKED_ROWS, hidden);
     const projection_epilogue out_ = projection_scaled(projection_gathered(projection_glu(ROUTED_ACT,
             out_offset(ROUTED_GATE_UP_PRODUCT, product), 0ul, ROUTED_GATE_UP_PRODUCT_STRIDE_2,
             int(SEISMIC_PARAM_ACTIVATION)), outputs),
         projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_GATE_SCALE), SEISMIC_DIM_GS, SEISMIC_GATE_SCALE_STRIDE_0, expert),
         projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0, expert));
-    if (!ROUTED_CHOICE_ACTIVE(uint(choice), source))
-        return;
     // A choice with no record reads none: every tile zeroes its rows.
     if (slab_source_none(source)) {
         routed_zero_features(out_, count, tile * rows_per_tile, rows_per_tile, uint(SEISMIC_DIM_F));
         return;
     }
+    const uint bytes = ELEMENT_BYTES(ROUTED_ACT);
+    const uint64_t own = rows == 0ul ? m * SEISMIC_NORMALIZED_STRIDE_0 * uint64_t(bytes) : 0ul;
+    const projection_prologue x = projection_operands(projection_plain(ROUTED_ACT,
+        SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED) + own, SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, hidden,
+        rows), ROUTED_OPERANDS);
+    const projection_weights gate = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_GATE),
+        SEISMIC_PTR(SEISMIC_BUFFER_TIER_GATE)), source, PACKETS_W0_STACKED_ROWS, hidden);
+    const projection_weights up = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP),
+        SEISMIC_PTR(SEISMIC_BUFFER_TIER_UP)), source, PACKETS_W1_STACKED_ROWS, hidden);
     projection_gemv(PACKETS_W0, PACKETS_W1, true, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES, maxm, false, false,
         PROJECTION_NORM_NONE, x, out_, gate, up, count, uint(SEISMIC_DIM_F), hidden, tile);
 }
@@ -70,13 +70,6 @@ void routed_gate_up_gathered_bounded(const uint maxm) {
     const uint tile = gl_WorkGroupID.x;
     const uint hidden = uint(SEISMIC_DIM_H);
     const uint64_t expert = uint64_t(entry.expert);
-    const projection_prologue x = projection_operands(projection_plain(ROUTED_ACT,
-        SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED), SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, hidden,
-        entry.rows), ROUTED_OPERANDS);
-    const projection_weights gate = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_GATE),
-        SEISMIC_PTR(SEISMIC_BUFFER_TIER_GATE)), entry.source, PACKETS_W0_STACKED_ROWS, hidden);
-    const projection_weights up = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP),
-        SEISMIC_PTR(SEISMIC_BUFFER_TIER_UP)), entry.source, PACKETS_W1_STACKED_ROWS, hidden);
     const projection_epilogue out_ = projection_scaled(projection_gathered(projection_glu(ROUTED_ACT,
             ROUTED_GATE_UP_PRODUCT, 0ul, ROUTED_GATE_UP_PRODUCT_STRIDE_2,
             int(SEISMIC_PARAM_ACTIVATION)), entry.outputs),
@@ -86,6 +79,13 @@ void routed_gate_up_gathered_bounded(const uint maxm) {
         routed_zero_features(out_, entry.count, tile * rows_per_tile, rows_per_tile, uint(SEISMIC_DIM_F));
         return;
     }
+    const projection_prologue x = projection_operands(projection_plain(ROUTED_ACT,
+        SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED), SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, hidden,
+        entry.rows), ROUTED_OPERANDS);
+    const projection_weights gate = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_GATE),
+        SEISMIC_PTR(SEISMIC_BUFFER_TIER_GATE)), entry.source, PACKETS_W0_STACKED_ROWS, hidden);
+    const projection_weights up = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP),
+        SEISMIC_PTR(SEISMIC_BUFFER_TIER_UP)), entry.source, PACKETS_W1_STACKED_ROWS, hidden);
     for (uint row_base = 0u; row_base < entry.count; row_base += maxm) {
         const uint slice_m = min(maxm, entry.count - row_base);
         projection_prologue slice_x = x;

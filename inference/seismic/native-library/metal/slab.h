@@ -69,6 +69,8 @@ struct Experts {
     device const ulong *primary;
     device const ulong *secondary;
     typename S::template pointer<const uchar> matrix(Source source) const {
+        if (source.none())
+            return nullptr;
         return source.code >= 0 ? region<const uchar, S>(primary, ulong(source.code))
                                 : region<const uchar, S>(secondary, ulong(-2 - source.code));
     }
