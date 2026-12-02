@@ -383,7 +383,7 @@ describe("ChatStore delete", () => {
     const kept = newSession()
     await withStore((store) => Effect.forEach([[gone, "gone-secret"], [kept, "kept"]] as const, ([id, text]) => create(store, id, text)))
     const reader = new Database(join(root, "chats.sqlite"))
-    const [blocked, retried] = await withStore((store) => Effect.gen(function* () {
+    const [blocked, retried, walSize] = await withStore((store) => Effect.gen(function* () {
       // The reader's snapshot holds the log's frames.
       reader.run("BEGIN")
       reader.query("SELECT COUNT(*) FROM events").get()
@@ -391,12 +391,13 @@ describe("ChatStore delete", () => {
       reader.run("COMMIT")
       reader.close()
       const retried = yield* Effect.either(store.delete(gone))
-      return [blocked, retried] as const
+      const wal = yield* Effect.promise(() => stat(join(root, "chats.sqlite-wal")))
+      return [blocked, retried, wal.size] as const
     }))
     expect(blocked).toBeInstanceOf(ChatStoreUnavailable)
     expect(blocked._tag === "ChatStoreUnavailable" && blocked.cause).toBeInstanceOf(SqliteCheckpointIncomplete)
     expect(retried).toEqual(Either.right(undefined))
-    expect((await stat(join(root, "chats.sqlite-wal"))).size).toBe(0)
+    expect(walSize).toBe(0)
     expect((await readFile(join(root, "chats.sqlite"))).includes("gone-secret")).toBe(false)
     expect(raw((db) => db.query("SELECT session_id FROM sessions").all())).toEqual([{ session_id: kept }])
   }, 15_000)

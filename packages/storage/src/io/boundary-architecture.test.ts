@@ -7,7 +7,6 @@ const repositoryRoot = resolve(import.meta.dirname, "../../../..");
 const boundaryFiles = [
   "packages/daemon-management/src/desktop-native/owned-service.ts",
   "packages/acn/src/server.ts",
-  "packages/acn/src/session-runtime-options.ts",
   "packages/storage/src/io/structured-file.ts",
   "packages/acn/src/server-settings.ts",
   "packages/acn/src/harness-connections.ts",
