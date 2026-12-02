@@ -2830,7 +2830,7 @@ fn shared_physical_stacks_allocate_p_stacks_and_share_homes_across_visits() {
 fn gemma4_26b_streamed_weight_placement_sums_to_its_stored_tensors() {
     use magnitude_family_contracts::ModelFamily;
     let identity = magnitude_artifacts::PackageIdentity { target: ArtifactIdentity([7; 32]), projector: None };
-    let target = magnitude_family_common::headers::target("gemma-4-26b-a4b-it-qat:gguf:q4");
+    let target = magnitude_family_common::headers::artifact("gemma-4-26b-a4b-it-qat-q4");
     let definition = magnitude_family_gemma4::Gemma4Family.inspect(&target, None, identity).unwrap();
     let manifest = magnitude_artifacts::PackageManifest {
         identity,

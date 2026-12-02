@@ -20,11 +20,11 @@ fn inspect(directory: &Directory) -> Result<ModelDefinition, Error> {
     inspect_components(directory, None, identity())
 }
 
-/// The QAT Q4 target: the catalog's, or E2B's pinned artifact, which the catalog does not list.
+/// The QAT Q4 target: the catalog's 12B, or a pinned artifact for the sizes the catalog does not list.
 fn qat(model: &str) -> Directory {
     match model {
-        "e2b" => artifact("gemma-4-e2b-it-qat-q4"),
-        _ => headers::target(&format!("gemma-4-{model}-it-qat:gguf:q4")),
+        "12b" => headers::target("gemma-4-12b-it-qat:gguf:q4"),
+        _ => artifact(&format!("gemma-4-{model}-it-qat-q4")),
     }
 }
 

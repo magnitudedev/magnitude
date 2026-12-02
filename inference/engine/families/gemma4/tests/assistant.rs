@@ -88,8 +88,8 @@ fn published(model: &str) -> &'static Published {
 
 fn target(model: &str) -> ModelDefinition {
     let directory = match model {
-        "e2b" => headers::artifact("gemma-4-e2b-it-qat-q4"),
-        _ => headers::target(&format!("gemma-4-{model}-it-qat:gguf:q4")),
+        "12b" => headers::target("gemma-4-12b-it-qat:gguf:q4"),
+        _ => headers::artifact(&format!("gemma-4-{model}-it-qat-q4")),
     };
     inspect_components(
         &directory,

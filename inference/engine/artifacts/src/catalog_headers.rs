@@ -159,6 +159,42 @@ pub fn artifacts() -> Vec<ArtifactHeader> {
             "mmproj-BF16.gguf",
         ),
         (
+            "gemma-4-e4b-it-qat-q4",
+            "unsloth/gemma-4-E4B-it-qat-GGUF",
+            "8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265",
+            "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf",
+        ),
+        (
+            "gemma-4-e4b-it-qat-mmproj",
+            "unsloth/gemma-4-E4B-it-qat-GGUF",
+            "8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265",
+            "mmproj-BF16.gguf",
+        ),
+        (
+            "gemma-4-26b-a4b-it-qat-q4",
+            "unsloth/gemma-4-26B-A4B-it-qat-GGUF",
+            "7b92b5b28818151e8669af2e45e88d6086f490dd",
+            "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+        ),
+        (
+            "gemma-4-26b-a4b-it-qat-mmproj",
+            "unsloth/gemma-4-26B-A4B-it-qat-GGUF",
+            "7b92b5b28818151e8669af2e45e88d6086f490dd",
+            "mmproj-BF16.gguf",
+        ),
+        (
+            "gemma-4-31b-it-qat-q4",
+            "unsloth/gemma-4-31B-it-qat-GGUF",
+            "43cc1aeb31adf47ec06a854507ce552cd9862e6f",
+            "gemma-4-31B-it-qat-UD-Q4_K_XL.gguf",
+        ),
+        (
+            "gemma-4-31b-it-qat-mmproj",
+            "unsloth/gemma-4-31B-it-qat-GGUF",
+            "43cc1aeb31adf47ec06a854507ce552cd9862e6f",
+            "mmproj-BF16.gguf",
+        ),
+        (
             "lfm2.5-2.6b-q4",
             "LiquidAI/LFM2.5-2.6B-GGUF",
             "b421ad1d549afeda6a0fb2ad3a697cb5a7879adc",
