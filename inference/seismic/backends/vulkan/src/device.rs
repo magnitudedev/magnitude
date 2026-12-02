@@ -787,7 +787,7 @@ pub(crate) struct Inner {
     /// the others recorded beside it (`DirectGraphBuilder`). The driver's
     /// memory, which `Memory`'s reconciliation charges, holds it.
     pub(crate) graphs: std::sync::atomic::AtomicU64,
-    /// The tables buffer (`seismic_lang::source::VULKAN_TABLES`) in the
+    /// The tables buffer (`seismic_native_library::VULKAN_TABLES`) in the
     /// device placement, every launch's second push constant: the logical
     /// device's own memory, like the device object and its pipelines, a
     /// block the driver's memory holds ([`Memory::driver_block`]), which
@@ -1062,7 +1062,7 @@ impl Device {
     /// which takes no staging.
     fn write_tables(&self) -> Result<(), ExecutionError> {
         let tables = &self.inner.tables;
-        let bytes = seismic_lang::source::VULKAN_TABLES;
+        let bytes = seismic_native_library::VULKAN_TABLES;
         if tables.mapped().is_some() {
             tables.write_mapped(0, bytes);
             return Ok(());
@@ -1900,7 +1900,7 @@ impl Inner {
             .map_err(|reason| OpenError::Creation(reason.into()))
             .and_then(|memory| {
                 let tables = memory
-                    .driver_block(&device, memory.device_kind(), seismic_lang::source::VULKAN_TABLES.len() as u64)
+                    .driver_block(&device, memory.device_kind(), seismic_native_library::VULKAN_TABLES.len() as u64)
                     .map_err(OpenError::of)?;
                 Ok((memory, tables))
             });

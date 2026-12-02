@@ -70,7 +70,7 @@ fn load(paths: Vec<PathBuf>, include_std: bool) -> Result<CheckedModule, String>
     } else {
         SourceSet::default()
     };
-    seismic_lang::source::load(&paths, prelude)
+    seismic_native_library::load(&paths, prelude)
         .map(|loaded| loaded.module)
         .map_err(|e| e.to_string())
 }

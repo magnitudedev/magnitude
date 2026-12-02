@@ -161,7 +161,16 @@ export const buildInference = ({
         Effect.mapError((cause) => new InferenceBuildFailed({ message: `unable to clean ${targetDirectory}: ${String(cause)}` })),
       )
     }
-    const useLinuxLld = release && host.id.startsWith("linux-") && (yield* hasExecutableOnPath("ld.lld").pipe(Effect.orElseSucceed(() => false)))
+    const isLinux = host.id.startsWith("linux-")
+    const useLinuxLld = release && isLinux && (yield* hasExecutableOnPath("ld.lld").pipe(Effect.orElseSucceed(() => false)))
+    const releaseRustflags: string[] = []
+    if (isLinux) {
+      // Drop DWARF sections from the final Linux ELF while keeping .symtab function names and .eh_frame unwinding.
+      releaseRustflags.push("-C", "strip=debuginfo")
+      if (useLinuxLld) {
+        releaseRustflags.push("-C", "link-arg=-fuse-ld=lld")
+      }
+    }
     const messages = yield* runCargoBuild([
       "build",
       ...(release ? ["--release", "--locked", "--target", host.rustTarget] : []),
@@ -176,8 +185,8 @@ export const buildInference = ({
         ...releaseBuildEnvironment(host),
         CARGO_TARGET_DIR: targetDirectory,
         // Override ambient configuration so it cannot raise the CPU baseline (no `target-cpu`).
-        // The server's build script owns the Linux `../runtime` rpath; on Linux we select lld when available.
-        CARGO_ENCODED_RUSTFLAGS: useLinuxLld ? "-C\x1flink-arg=-fuse-ld=lld" : "",
+        // The server's build script owns the Linux `../runtime` rpath; on Linux we strip DWARF and select lld when available.
+        CARGO_ENCODED_RUSTFLAGS: releaseRustflags.join("\x1f"),
       }
       : {}, diagnostics)
     const executables = cargoExecutables(messages, ICN_EXECUTABLE_NAME)

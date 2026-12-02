@@ -10,14 +10,14 @@
 //! files outside the source roots are rejected.
 //!
 //! `#include <seismic/<name>>` names a file of Seismic's native library for the
-//! asset's backend ([`NATIVE_LIBRARY`]): dense element types, packed weight
-//! decoders, weight slot bindings and slab address helpers, owned by Seismic
-//! because Seismic owns representation and storage binding semantics. Library
-//! files are embedded in this crate, inlined
-//! once like any include, and may include only other library files.
+//! asset's backend (`seismic_native_library::NATIVE_LIBRARY`): dense element
+//! types, packed weight decoders, weight slot bindings and slab address
+//! helpers, owned by Seismic because Seismic owns representation and storage
+//! binding semantics. Library files are supplied via [`NativeAssets::All`],
+//! inlined once like any include, and may include only other library files.
 use crate::checked::{
     CheckFailure, CheckedModule, NativeImplementation, SourceError, SourceFile, SourceSet,
-    check_source_with,
+    check_source_cpu_only, check_source_with,
 };
 use std::borrow::Cow;
 use crate::ids::EntryId;
@@ -29,104 +29,17 @@ use std::path::{Path, PathBuf};
 /// over definitions each backend's including files provide.
 const SHARED_EXTENSION: &str = "hpp";
 
-/// Seismic's native library: `(name, text)`, included as `<seismic/<name>>`. A
-/// name's extension selects its backend (`.h` Metal, `.cuh` CUDA, `.glsl`
-/// Vulkan).
-pub const NATIVE_LIBRARY: &[(&str, &str)] = &[
-    (
-        "element.h",
-        include_str!("../native-library/metal/element.h"),
-    ),
-    (
-        "coherent.h",
-        include_str!("../native-library/metal/coherent.h"),
-    ),
-    (
-        "packets.h",
-        include_str!("../native-library/metal/packets.h"),
-    ),
-    (
-        "gather.h",
-        include_str!("../native-library/metal/gather.h"),
-    ),
-    ("slab.h", include_str!("../native-library/metal/slab.h")),
-    ("forms.h", include_str!("../native-library/metal/forms.h")),
-    (
-        "activation.h",
-        include_str!("../native-library/metal/activation.h"),
-    ),
-    ("repack.h", include_str!("../native-library/metal/repack.h")),
-    ("producers.h", include_str!(concat!(env!("OUT_DIR"), "/producers.h"))),
-    ("tables.h", include_str!(concat!(env!("OUT_DIR"), "/tables.h"))),
-    (
-        "element.cuh",
-        include_str!("../native-library/cuda/element.cuh"),
-    ),
-    (
-        "packets.cuh",
-        include_str!("../native-library/cuda/packets.cuh"),
-    ),
-    ("slab.cuh", include_str!("../native-library/cuda/slab.cuh")),
-    (
-        "producers.cuh",
-        include_str!(concat!(env!("OUT_DIR"), "/producers.cuh")),
-    ),
-    (
-        "tables.cuh",
-        include_str!(concat!(env!("OUT_DIR"), "/tables.cuh")),
-    ),
-    (
-        "rows16.cuh",
-        include_str!("../native-library/cuda/rows16.cuh"),
-    ),
-    (
-        "gather.cuh",
-        include_str!("../native-library/cuda/gather.cuh"),
-    ),
-    (
-        "activation.cuh",
-        include_str!("../native-library/cuda/activation.cuh"),
-    ),
-    (
-        "repack.cuh",
-        include_str!("../native-library/cuda/repack.cuh"),
-    ),
-    (
-        "element.glsl",
-        include_str!("../native-library/vulkan/element.glsl"),
-    ),
-    (
-        "packets.glsl",
-        include_str!("../native-library/vulkan/packets.glsl"),
-    ),
-    (
-        "slab.glsl",
-        include_str!("../native-library/vulkan/slab.glsl"),
-    ),
-    (
-        "activation.glsl",
-        include_str!("../native-library/vulkan/activation.glsl"),
-    ),
-    (
-        "repack.glsl",
-        include_str!("../native-library/vulkan/repack.glsl"),
-    ),
-    (
-        "producers.glsl",
-        include_str!(concat!(env!("OUT_DIR"), "/producers.glsl")),
-    ),
-];
-
-/// The layout of the Vulkan tables buffer (`seismic_tables_t`), the
-/// bindings of its tables and each grid's and codebook's words: every Vulkan
-/// program's prefix holds it, after the push constant `seismic_tables` its
-/// arrays are read at.
-pub const VULKAN_TABLES_LAYOUT: &str = include_str!(concat!(env!("OUT_DIR"), "/tables.glsl"));
-
-/// The bytes of the Vulkan tables buffer, whose layout
-/// [`VULKAN_TABLES_LAYOUT`] declares: a Vulkan device holds them read-only
-/// at the push constant `seismic_tables`.
-pub const VULKAN_TABLES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tables.bin"));
+/// How source loading handles native implementation assets.
+#[derive(Clone, Copy, Debug)]
+pub enum NativeAssets<'a> {
+    /// Capture and expand every backend's native assets, resolving
+    /// `#include <seismic/…>` against the given embedded GPU native library
+    /// (`seismic_native_library::NATIVE_LIBRARY`).
+    All(&'a [(&'static str, &'static str)]),
+    /// Capture only CPU native assets; skip reading and expanding GPU shader
+    /// assets (for contract, CPU-only, and facade codegen).
+    CpuOnly,
+}
 
 #[derive(Debug)]
 pub enum LoadError {
@@ -293,7 +206,11 @@ pub fn collect(path: &Path, files: &mut Vec<PathBuf>) -> Result<(), LoadError> {
     Ok(())
 }
 
-pub fn load(paths: &[PathBuf], mut prelude: SourceSet) -> Result<Loaded, LoadError> {
+pub fn load(
+    paths: &[PathBuf],
+    mut prelude: SourceSet,
+    native_assets: NativeAssets<'_>,
+) -> Result<Loaded, LoadError> {
     if paths.is_empty() && prelude.files().is_empty() {
         return Err(LoadError::Invalid("no source paths provided".into()));
     }
@@ -330,7 +247,7 @@ pub fn load(paths: &[PathBuf], mut prelude: SourceSet) -> Result<Loaded, LoadErr
             text: std::fs::read_to_string(path)?,
         });
     }
-    let (module, assets) = check_with_assets(prelude, None, &roots)?;
+    let (module, assets) = check_with_assets(prelude, None, &roots, native_assets)?;
     Ok(Loaded {
         module,
         sources: files,
@@ -367,17 +284,28 @@ pub fn check_with_assets(
     sources: SourceSet,
     base: Option<&Path>,
     roots: &[PathBuf],
+    native_assets: NativeAssets<'_>,
 ) -> Result<(CheckedModule, Vec<CapturedAsset>), LoadError> {
     let mut captured = Vec::new();
-    let module = check_source_with(
-        sources,
-        &mut |_entry: &str, native: &NativeImplementation| -> Result<_, LoadError> {
-            let ReadAsset { source, files } = read_asset(native, base, roots)?;
-            captured.push(files);
-            Ok(Some(Cow::Owned(source)))
-        },
-    )
-    .map_err(|failure| match failure {
+    let result = match native_assets {
+        NativeAssets::All(library) => check_source_with(
+            sources,
+            &mut |_entry: &str, native: &NativeImplementation| -> Result<_, LoadError> {
+                let ReadAsset { source, files } = read_asset(native, base, roots, library)?;
+                captured.push(files);
+                Ok(Some(Cow::Owned(source)))
+            },
+        ),
+        NativeAssets::CpuOnly => check_source_cpu_only(
+            sources,
+            &mut |_entry: &str, native: &NativeImplementation| -> Result<_, LoadError> {
+                let ReadAsset { source, files } = read_asset(native, base, roots, &[])?;
+                captured.push(files);
+                Ok(Some(Cow::Owned(source)))
+            },
+        ),
+    };
+    let module = result.map_err(|failure| match failure {
         CheckFailure::Source(error) => LoadError::Source(error),
         CheckFailure::Read(error) => error,
     })?;
@@ -387,10 +315,19 @@ pub fn check_with_assets(
 /// `sources` checked with each native implementation's source read from
 /// `directory`, where the declarations' relative paths name them and their
 /// includes resolve: what a test of sources it holds in memory checks.
-pub fn check_beside(sources: SourceSet, directory: &Path) -> Result<CheckedModule, LoadError> {
+pub fn check_beside(
+    sources: SourceSet,
+    directory: &Path,
+    native_assets: NativeAssets<'_>,
+) -> Result<CheckedModule, LoadError> {
     let directory = directory.canonicalize()?;
-    check_with_assets(sources, Some(&directory), std::slice::from_ref(&directory))
-        .map(|(module, _)| module)
+    check_with_assets(
+        sources,
+        Some(&directory),
+        std::slice::from_ref(&directory),
+        native_assets,
+    )
+    .map(|(module, _)| module)
 }
 
 /// A native asset read from its file: its source with every include
@@ -406,6 +343,7 @@ fn read_asset(
     native: &NativeImplementation,
     base: Option<&Path>,
     roots: &[PathBuf],
+    native_library: &[(&'static str, &'static str)],
 ) -> Result<ReadAsset, LoadError> {
     let declaring = Path::new(&native.declared_in);
     let resolved_parent: PathBuf;
@@ -442,9 +380,9 @@ fn read_asset(
             includes: Vec::new(),
             library: Vec::new(),
         },
-        BackendName::Metal => expand_includes(&asset, "h", roots)?,
-        BackendName::Cuda => expand_includes(&asset, "cuh", roots)?,
-        BackendName::Vulkan => expand_includes(&asset, "glsl", roots)?,
+        BackendName::Metal => expand_includes(&asset, "h", roots, native_library)?,
+        BackendName::Cuda => expand_includes(&asset, "cuh", roots, native_library)?,
+        BackendName::Vulkan => expand_includes(&asset, "glsl", roots, native_library)?,
     };
     Ok(ReadAsset {
         source: expansion.source,
@@ -456,6 +394,23 @@ fn read_asset(
             library: expansion.library,
         },
     })
+}
+
+/// Expand every include of `asset` against `roots` and `native_library`,
+/// returning `(expanded_source, included_files, included_library_names)`.
+#[doc(hidden)]
+pub fn expand_includes_with_library(
+    asset: &NativeAssetFile,
+    extension: &'static str,
+    roots: &[PathBuf],
+    native_library: &[(&'static str, &'static str)],
+) -> Result<(String, Vec<NativeAssetFile>, Vec<&'static str>), LoadError> {
+    let Expanded {
+        source,
+        includes,
+        library,
+    } = expand_includes(asset, extension, roots, native_library)?;
+    Ok((source, includes, library))
 }
 
 /// An asset's source with every include inlined, and the files inlined.
@@ -475,6 +430,7 @@ fn expand_includes(
     asset: &NativeAssetFile,
     extension: &'static str,
     roots: &[PathBuf],
+    native_library: &[(&'static str, &'static str)],
 ) -> Result<Expanded, LoadError> {
     let directory = asset
         .path
@@ -490,6 +446,7 @@ fn expand_includes(
         asset_directory: directory,
         extension,
         roots,
+        native_library,
         includes: Vec::new(),
         library: Vec::new(),
     };
@@ -505,6 +462,7 @@ struct Expansion<'a> {
     asset_directory: &'a Path,
     extension: &'static str,
     roots: &'a [PathBuf],
+    native_library: &'a [(&'static str, &'static str)],
     includes: Vec<NativeAssetFile>,
     library: Vec<&'static str>,
 }
@@ -661,7 +619,8 @@ impl Expansion<'_> {
             if extension_of(name).as_deref() != Some(self.extension) {
                 return Err(NativeIncludeReason::Extension);
             }
-            return NATIVE_LIBRARY
+            return self
+                .native_library
                 .iter()
                 .find(|(library_name, _)| *library_name == name)
                 .map(|(library_name, text)| Include::Library(library_name, text))
@@ -727,7 +686,7 @@ mod tests {
         );
         let Expanded {
             source, includes, ..
-        } = expand_includes(&asset, "h", &[root.clone()]).unwrap();
+        } = expand_includes(&asset, "h", &[root.clone()], &[]).unwrap();
         assert_eq!(
             source,
             "#line 1 \"common/a.h\"\n#line 1 \"common/b.h\"\nB\n#line 2 \"common/a.h\"\nA\n#line 2 \"kernel.metal\"\n\nBODY\n"
@@ -747,7 +706,7 @@ mod tests {
         std::fs::write(root.join("shared/protocol.hpp"), "PROTOCOL\n").unwrap();
         let shared = asset(&root, "#include \"../shared/protocol.hpp\"\nBODY\n");
         for extension in ["h", "cuh", "glsl"] {
-            let Expanded { source, .. } = expand_includes(&shared, extension, &[root.clone()]).unwrap();
+            let Expanded { source, .. } = expand_includes(&shared, extension, &[root.clone()], &[]).unwrap();
             assert_eq!(
                 source,
                 "#line 1 \"../shared/protocol.hpp\"\nPROTOCOL\n#line 2 \"kernel.metal\"\nBODY\n",
@@ -756,7 +715,7 @@ mod tests {
         }
         // Seismic's library stays per backend.
         let library = asset(&root, "#include <seismic/element.hpp>\n");
-        match expand_includes(&library, "h", &[root.clone()]) {
+        match expand_includes(&library, "h", &[root.clone()], &[]) {
             Err(LoadError::NativeInclude(error)) => assert_eq!(error.reason, NativeIncludeReason::Extension),
             other => panic!("unexpected {other:?}"),
         }
@@ -776,7 +735,7 @@ mod tests {
         let asset = asset(&root, "#include \"attention/softmax.h\"\nBODY\n");
         let Expanded {
             source, includes, ..
-        } = expand_includes(&asset, "h", &[root.clone()]).unwrap();
+        } = expand_includes(&asset, "h", &[root.clone()], &[]).unwrap();
         assert_eq!(
             source,
             "#line 1 \"attention/softmax.h\"\n#line 1 \"common/element.h\"\nELEMENT\n#line 2 \"attention/softmax.h\"\nSOFTMAX\n#line 2 \"kernel.metal\"\nBODY\n"
@@ -804,7 +763,7 @@ mod tests {
         };
         let Expanded {
             source, includes, ..
-        } = expand_includes(&asset, "glsl", &[root.clone()]).unwrap();
+        } = expand_includes(&asset, "glsl", &[root.clone()], &[]).unwrap();
         assert_eq!(
             source,
             "#line 1 \"common/reduce.glsl\"\nfloat reduce_sum(float x) { return x; }\n#line 2 \"kernel.comp\"\nvoid kernel() {}\n"
@@ -814,7 +773,7 @@ mod tests {
             path: asset.path.clone(),
             text: "#include \"common/other.h\"\n".to_owned(),
         };
-        match expand_includes(&wrong, "glsl", &[root.clone()]) {
+        match expand_includes(&wrong, "glsl", &[root.clone()], &[]) {
             Err(LoadError::NativeInclude(error)) => {
                 assert_eq!(error.reason, NativeIncludeReason::Extension)
             }
@@ -828,61 +787,9 @@ mod tests {
         let root = fixture("admit");
         std::fs::write(root.join("metal/outside_common.h"), "X\n").unwrap();
         let asset = asset(&root, "  #  include \"outside_common.h\"\n");
-        let Expanded { source, .. } = expand_includes(&asset, "h", &[root.clone()]).unwrap();
+        let Expanded { source, .. } = expand_includes(&asset, "h", &[root.clone()], &[]).unwrap();
         assert!(source.starts_with("#line 1 \"outside_common.h\"\nX\n"));
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn inlines_seismic_library_files_once_without_filesystem_dependencies() {
-        let root = fixture("library");
-        std::fs::write(
-            root.join("metal/common/lib.h"),
-            "#include <seismic/element.h>\nLIB\n",
-        )
-        .unwrap();
-        // packets.h includes element.h, slab.h, producers.h and tables.h itself; each
-        // library file is inlined once.
-        let asset = asset(
-            &root,
-            "#include <seismic/packets.h>\n#include \"common/lib.h\"\n#include <seismic/element.h>\nBODY\n",
-        );
-        let Expanded {
-            source,
-            includes,
-            library,
-        } = expand_includes(&asset, "h", &[root.clone()]).unwrap();
-        assert_eq!(library, ["packets.h", "element.h", "slab.h", "producers.h", "tables.h"]);
-        assert_eq!(
-            includes.len(),
-            1,
-            "library files are not filesystem includes"
-        );
-        assert!(source.starts_with("#line 1 \"seismic/packets.h\"\n"));
-        assert!(source.contains("#line 1 \"seismic/element.h\"\n"));
-        assert!(
-            !source
-                .lines()
-                .any(|line| line.trim_start().starts_with("#include"))
-        );
-        assert_eq!(source.matches("struct Rows16 {").count(), 1);
-        assert_eq!(source.matches("#define ELEMENT_OF(prefix)").count(), 1);
-        assert!(source.ends_with("\nBODY\n"));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn every_library_file_expands_for_its_backend() {
-        for (name, _) in NATIVE_LIBRARY {
-            let extension = Path::new(name).extension().unwrap().to_str().unwrap();
-            let asset = NativeAssetFile {
-                path: std::env::temp_dir().join("kernel"),
-                text: format!("#include <seismic/{name}>\n"),
-            };
-            let Expanded { library, .. } = expand_includes(&asset, extension, &[])
-                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
-            assert_eq!(library.first(), Some(name), "{name}");
-        }
     }
 
     #[test]
@@ -943,7 +850,7 @@ mod tests {
         ));
         for (text, reason) in cases {
             let asset = asset(&root, &format!("// header\n{text}"));
-            match expand_includes(&asset, "h", &[root.clone()]) {
+            match expand_includes(&asset, "h", &[root.clone()], &[]) {
                 Err(LoadError::NativeInclude(error)) => {
                     assert_eq!(error.reason, reason, "{text}");
                     assert_eq!(error.line, 2);

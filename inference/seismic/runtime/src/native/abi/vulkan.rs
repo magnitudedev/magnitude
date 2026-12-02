@@ -136,7 +136,7 @@ const EXTENSIONS: [&str; 22] = [
 
 /// `#version`, the extensions, the device feature macros, the prelude, and
 /// the push constants (the argument block's address and the device's tables
-/// buffer's) with the tables buffer's layout (`seismic_lang::source::VULKAN_TABLES_LAYOUT`).
+/// buffer's) with the tables buffer's layout (`seismic_native_library::VULKAN_TABLES_LAYOUT`).
 pub(super) fn header(features: VulkanFeatures) -> String {
     let mut header = String::from("#version 460\n");
     let gated = [
@@ -175,7 +175,7 @@ pub(super) fn header(features: VulkanFeatures) -> String {
     header.push_str(
         "layout(push_constant, scalar) uniform seismic_push_t { uint64_t seismic_arguments; uint64_t seismic_tables; };\n",
     );
-    header.push_str(seismic_lang::source::VULKAN_TABLES_LAYOUT);
+    header.push_str(seismic_native_library::VULKAN_TABLES_LAYOUT);
     header
 }
 

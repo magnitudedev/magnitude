@@ -27,20 +27,11 @@
 //! under `SEISMIC_TABLES_READ_<TABLE>(ID)`, which the includer defines.
 
 use magnitude_ggml::tables::{CODEBOOKS, GRIDS, GridPoints};
+use seismic_lang::external_tables::RepackTable;
+use seismic_lang::native_name::native_macro;
+use seismic_lang::producer_decl;
+use seismic_lang::producers::{CUDA_DECL, METAL_DECL, VULKAN_DECL};
 use std::fmt::Write as _;
-
-#[path = "src/native_name.rs"]
-mod native_name;
-#[path = "src/producer_decl.rs"]
-mod producer_decl;
-use native_name::native_macro;
-
-// The registered lookup tables of conversion recipes, which the Vulkan
-// tables buffer also holds; the build reads only their values.
-#[allow(dead_code)]
-#[path = "src/external_tables.rs"]
-mod external_tables;
-use external_tables::RepackTable;
 
 /// A table space: its namespace and the accessor of a table's elements.
 #[derive(Clone, Copy)]
@@ -616,27 +607,21 @@ fn producers_glsl(decl: &producer_decl::Declaration) -> String {
 }
 
 fn main() {
-    // The tables come from the build dependency `magnitude_ggml`, whose
-    // changes Cargo tracks itself; the script reads no other file than the
-    // producer declarations.
+    // The tables and producer declarations come from the build dependencies
+    // `magnitude_ggml` and `seismic_lang`, whose changes Cargo tracks itself.
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=src/producer_decl.rs");
-    println!("cargo:rerun-if-changed=src/external_tables.rs");
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     vulkan(&out);
-    let declaration = |directory: &str| {
-        let path = format!("native-library/{directory}/producers.decl");
-        println!("cargo:rerun-if-changed={path}");
-        producer_decl::parse(&std::fs::read_to_string(&path).expect("producer declaration"))
-    };
-    let metal = declaration("metal");
+    let metal = producer_decl::parse(METAL_DECL);
+    let cuda = producer_decl::parse(CUDA_DECL);
+    let vulkan_decl = producer_decl::parse(VULKAN_DECL);
     for (backend, decl, file, device, constant) in [
         ("Metal", &metal, "producers.h", "", "constant constexpr"),
-        ("CUDA", &declaration("cuda"), "producers.cuh", "__host__ __device__ ", "constexpr"),
+        ("CUDA", &cuda, "producers.cuh", "__host__ __device__ ", "constexpr"),
     ] {
         std::fs::write(out.join(file), producers_header(backend, decl, device, constant)).expect("producers header");
     }
-    std::fs::write(out.join("producers.glsl"), producers_glsl(&declaration("vulkan"))).expect("producers header");
+    std::fs::write(out.join("producers.glsl"), producers_glsl(&vulkan_decl)).expect("producers header");
     // The zero Metal's lane producer enters a codebook's values at
     // (`codebooks::pairs`).
     let table_zero = metal

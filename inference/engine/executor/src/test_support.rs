@@ -83,7 +83,7 @@ pub(crate) fn check_kernels() -> seismic_lang::checked::CheckedModule {
         .get_or_init(|| {
             let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
             let kernels = std::path::Path::new(&manifest).join("../kernels/kernels");
-            seismic_lang::source::load(&[kernels], seismic_std::sources())
+            seismic_native_library::load(&[kernels], seismic_std::sources())
                 .expect("the kernel sources check")
                 .module
         })

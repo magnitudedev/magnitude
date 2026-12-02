@@ -2338,6 +2338,7 @@ dependencies = [
  "seismic",
  "seismic-io",
  "seismic-lang",
+ "seismic-native-library",
  "seismic-std",
  "seismic-threads",
  "serde",
@@ -2594,6 +2595,7 @@ dependencies = [
  "seismic-cpu",
  "seismic-lang",
  "seismic-native-cpu",
+ "seismic-native-library",
  "seismic-native-tests",
  "seismic-std",
 ]
@@ -2604,6 +2606,7 @@ version = "0.1.0"
 dependencies = [
  "seismic",
  "seismic-build",
+ "seismic-native-library",
 ]
 
 [[package]]
@@ -2612,14 +2615,15 @@ version = "0.1.0"
 dependencies = [
  "seismic",
  "seismic-build",
+ "seismic-native-library",
 ]
 
 [[package]]
 name = "magnitude-kernels-cpu"
 version = "0.1.0"
 dependencies = [
- "seismic",
  "seismic-build",
+ "seismic-native-cpu",
 ]
 
 [[package]]
@@ -2628,6 +2632,7 @@ version = "0.1.0"
 dependencies = [
  "seismic",
  "seismic-build",
+ "seismic-native-library",
 ]
 
 [[package]]
@@ -4230,6 +4235,7 @@ dependencies = [
  "seismic-measure",
  "seismic-memory",
  "seismic-native-cpu",
+ "seismic-native-library",
  "seismic-runtime",
  "seismic-std",
  "seismic-threads",
@@ -4254,6 +4260,7 @@ name = "seismic-cli"
 version = "0.1.0"
 dependencies = [
  "seismic-lang",
+ "seismic-native-library",
  "seismic-std",
  "seismic-threads",
 ]
@@ -4457,6 +4464,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "seismic-native-library"
+version = "0.1.0"
+dependencies = [
+ "magnitude-ggml",
+ "seismic-lang",
+]
+
+[[package]]
 name = "seismic-native-target"
 version = "0.1.0"
 dependencies = [
@@ -4475,6 +4490,7 @@ dependencies = [
  "seismic",
  "seismic-build",
  "seismic-lang",
+ "seismic-native-library",
 ]
 
 [[package]]
@@ -4505,6 +4521,7 @@ dependencies = [
  "seismic-memory",
  "seismic-metal",
  "seismic-native-cpu",
+ "seismic-native-library",
  "seismic-native-target",
  "seismic-std",
  "seismic-threads",
@@ -4555,6 +4572,7 @@ dependencies = [
  "seismic-compiler",
  "seismic-lang",
  "seismic-memory",
+ "seismic-native-library",
  "seismic-native-target",
  "seismic-topology",
  "spirv-tools",

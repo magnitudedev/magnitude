@@ -5,23 +5,50 @@ import * as Command from "@effect/platform/Command"
 import * as FileSystem from "@effect/platform/FileSystem"
 import { IcnInstallationDeclaration } from "@magnitudedev/icn-protocol"
 import { NodeArchiveExtractor } from "../packages/release/src/archive"
-import { currentHost } from "@magnitudedev/release/targets"
+import { currentHost, type HostId } from "@magnitudedev/release/targets"
+import { linuxPackageFormats } from "@magnitudedev/release/linux-package"
 import { sha256File } from "@magnitudedev/release/macos-app"
 import { validateDesktopDistribution } from "../packages/release/scripts/apple/desktop"
 import { validateLinuxDesktopInstaller } from "../packages/release/scripts/build/desktop-linux"
+import { verifyLinuxElfArchives } from "../packages/release/scripts/build/linux-elf"
 import {
   mkdtemp,
+  readdir,
   readFile,
   rm,
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import { releaseUrl, installArtifact, selectArtifact } from "@magnitudedev/release/acquisition"
-import { ReleaseManifestSchema, validateReleaseManifest } from "@magnitudedev/release/contracts"
+import { ReleaseManifestSchema, validateReleaseManifest, type ReleaseManifest } from "@magnitudedev/release/contracts"
 
 class CandidateAcceptanceFailed extends Schema.TaggedError<CandidateAcceptanceFailed>()("CandidateAcceptanceFailed", { message: Schema.String }) {}
 
-const candidate = resolve(process.argv[2] ?? "release-candidate")
+const parseAcceptanceArgs = (argv: readonly string[]): {
+  readonly candidate: string
+  readonly manifestOnly: boolean
+} => {
+  let manifestOnly = false
+  const positional: string[] = []
+  for (const arg of argv) {
+    if (arg === "--manifest-only") {
+      manifestOnly = true
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown acceptance flag: ${arg}`)
+    } else {
+      positional.push(arg)
+    }
+  }
+  if (positional.length > 1) {
+    throw new Error("usage: accept-release-candidate.ts [candidate-directory] [--manifest-only]")
+  }
+  return {
+    candidate: resolve(positional[0] ?? "release-candidate"),
+    manifestOnly,
+  }
+}
+
+const { candidate, manifestOnly } = parseAcceptanceArgs(process.argv.slice(2))
 // Script entry points use Promises; subprocess lifetime remains Effect-owned.
 const run = (
   command: readonly string[],
@@ -58,6 +85,80 @@ const run = (
 const manifest = await Effect.runPromise(Schema.decodeUnknown(Schema.parseJson(ReleaseManifestSchema))(
   await readFile(resolve(candidate, "magnitude-release.json"), "utf8"),
 ).pipe(Effect.flatMap(validateReleaseManifest)))
+
+const verifyCandidateArtifacts = (
+  candidateDirectory: string,
+  releaseManifest: ReleaseManifest,
+) => Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem
+  const expectedFiles = new Set([
+    "magnitude-release.json",
+    ...releaseManifest.artifacts.map((artifact) => artifact.filename),
+  ])
+  const actualFiles = new Set(yield* Effect.tryPromise({
+    try: () => readdir(candidateDirectory),
+    catch: (error) => new CandidateAcceptanceFailed({ message: `Unable to list candidate directory: ${String(error)}` }),
+  }))
+  if (actualFiles.size !== expectedFiles.size || [...actualFiles].some((name) => !expectedFiles.has(name))) {
+    return yield* new CandidateAcceptanceFailed({ message: "Candidate directory files do not match magnitude-release.json" })
+  }
+  yield* Effect.forEach(releaseManifest.artifacts, (artifact) => Effect.gen(function* () {
+    const filePath = resolve(candidateDirectory, artifact.filename)
+    const info = yield* fs.stat(filePath)
+    if (Number(info.size) !== artifact.bytes || (yield* sha256File(filePath)) !== artifact.sha256) {
+      return yield* new CandidateAcceptanceFailed({ message: `Candidate artifact ${artifact.id} differs from magnitude-release.json` })
+    }
+  }), { concurrency: "unbounded", discard: true })
+
+  const hosts = [...new Set(releaseManifest.artifacts.map((artifact) => Option.getOrThrow(artifact.host)))]
+  for (const host of hosts) {
+    yield* selectArtifact(releaseManifest, "icn-base", host)
+  }
+
+  if (process.platform === "linux") {
+    const linuxDesktopInstallers = releaseManifest.artifacts.flatMap((artifact) => {
+      if (artifact.kind !== "desktop") return []
+      const host = Option.getOrThrow(artifact.host)
+      if (host !== "linux-arm64-gnu" && host !== "linux-x64-gnu") return []
+      const arch: "arm64" | "x64" = host === "linux-arm64-gnu" ? "arm64" : "x64"
+      const format = linuxPackageFormats(arch).find((value) => artifact.id === `desktop-${host}-${value}`)
+      return format === undefined ? [] : [{ artifact, arch, format }]
+    })
+    yield* Effect.forEach(linuxDesktopInstallers, ({ artifact, arch, format }) =>
+      validateLinuxDesktopInstaller({
+        file: resolve(candidateDirectory, artifact.filename),
+        format,
+        arch,
+        version: releaseManifest.version,
+        revision: releaseManifest.acnRevision,
+      }), { concurrency: "unbounded", discard: true })
+
+    const byId = new Map(releaseManifest.artifacts.map((artifact) => [artifact.id, artifact]))
+    const linuxHosts = hosts.filter((host): host is Extract<HostId, "linux-arm64-gnu" | "linux-x64-gnu"> =>
+      host === "linux-arm64-gnu" || host === "linux-x64-gnu")
+    yield* Effect.forEach(linuxHosts, (host) => Effect.gen(function* () {
+      const archiveIds = [`cli-${host}`, `acn-${host}`, `icn-base-${host}`, `cli-only-${host}`]
+      const archivePaths: string[] = []
+      for (const id of archiveIds) {
+        const artifact = byId.get(id)
+        if (!artifact) {
+          return yield* new CandidateAcceptanceFailed({ message: `Candidate manifest is missing ${id}` })
+        }
+        archivePaths.push(resolve(candidateDirectory, artifact.filename))
+      }
+      yield* Effect.tryPromise({
+        try: () => verifyLinuxElfArchives(host, archivePaths),
+        catch: (error) => new CandidateAcceptanceFailed({ message: `Linux ELF verification failed for ${host}: ${String(error)}` }),
+      })
+    }), { concurrency: "unbounded", discard: true })
+  }
+}).pipe(Effect.provide(BunContext.layer))
+
+await Effect.runPromise(verifyCandidateArtifacts(candidate, manifest))
+if (manifestOnly) {
+  console.log("Release candidate manifest and artifact integrity verified (--manifest-only)")
+  process.exit(0)
+}
 
 const routes = new Map(
   [

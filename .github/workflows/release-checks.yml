@@ -75,6 +75,7 @@ jobs:
       - uses: ./.github/actions/build-cache
         with:
           scope: static
+          cache_size: "1G"
       - run: npm install --global "npm@${NPM_VERSION}"
       - run: bun install --frozen-lockfile
       - run: bun run icn:check-generated

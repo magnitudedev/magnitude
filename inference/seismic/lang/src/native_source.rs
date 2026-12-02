@@ -837,8 +837,12 @@ mod tests {
             )
         };
         let tiles = |backend: BackendName, file: &str| {
-            let module = crate::source::check_beside(sources(&declaration(backend.as_str(), file)), &directory)
-                .expect("the tile declaration checks");
+            let module = crate::source::check_beside(
+                sources(&declaration(backend.as_str(), file)),
+                &directory,
+                crate::source::NativeAssets::All(&[]),
+            )
+            .expect("the tile declaration checks");
             let mut tiles = Vec::new();
             module
                 .native_implementation(module.entries()[0].id, backend)
@@ -864,9 +868,13 @@ mod tests {
             "#define PROJECTION_GEMM_SPILLING_SUB_M (64)\n#define PROJECTION_GEMM_SPILLING_SUB_N 64\n",
         )
         .unwrap();
-        let error = crate::source::check_beside(sources(&declaration("vulkan", "template.comp")), &directory)
-            .unwrap_err()
-            .to_string();
+        let error = crate::source::check_beside(
+            sources(&declaration("vulkan", "template.comp")),
+            &directory,
+            crate::source::NativeAssets::All(&[]),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("must each be defined"), "{error}");
     }
 

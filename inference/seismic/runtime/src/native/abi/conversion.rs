@@ -132,7 +132,7 @@ impl Spelling {
 
     /// How conversion lookup table `table` is read: Vulkan reads entry
     /// `index`, the word of its value, from the device's tables buffer
-    /// (`seismic_lang::source::VULKAN_TABLES_LAYOUT`), where a constant array
+    /// (`seismic_native_library::VULKAN_TABLES_LAYOUT`), where a constant array
     /// would be copied into each invocation's own storage; CUDA and Metal
     /// declare a constant array of the table's `words`, named `name`.
     fn table(self, table: registry::RepackTable, index: &str, name: &str, words: &[u32]) -> TableRead {

@@ -357,6 +357,7 @@ fn main() {
     let kernels_dir = Path::new("../kernels/kernels");
     let artifacts = seismic_build::Build::new("kernels")
         .source(kernels_dir)
+        .native_library(seismic_native_library::NATIVE_LIBRARY)
         .mode(seismic_build::EmitMode::Bundle)
         .run()
         .unwrap_or_else(|error| {

@@ -2458,7 +2458,7 @@ fn portable_gated_sum(values: &[f32]) -> f32 {
     // Its native declarations' sources are read beside it.
     let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
     let fixtures = std::path::Path::new(&manifest).join("fixtures");
-    let module = seismic_lang::source::check_beside(
+    let module = seismic_native_library::check_beside(
         SourceSet::new(vec![SourceFile {
             path: "conditional.seismic".into(),
             text: include_str!("../fixtures/conditional.seismic").into(),
