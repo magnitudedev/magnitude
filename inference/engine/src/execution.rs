@@ -960,6 +960,57 @@ fn allocate_target_resources(
         .map_err(|error| internal(error.to_string()))
 }
 
+/// Post-import bank sizing, growth claim, and bank open when the target was
+/// imported without its bank (`floor_demand` present). Extracted out of
+/// [`import_target`] to keep both functions below the workspace 64 KiB
+/// `large_stack_frames` stack frame limit.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn open_target_bank_after_import(
+    startup: &mut Startup,
+    device: &seismic::Device,
+    package: &Arc<Package>,
+    residency: &mut ResidencyStore,
+    weights: &mut Held,
+    target: &mut ResidentTarget,
+    execution_plan: ExecutionPlan,
+    planned: ExecutionPlanDraft,
+    floor_demand: ClaimDemand,
+    defer_bank_floor: bool,
+    head_enabled: bool,
+) -> Result<(ExecutionPlan, ExecutionPlanDraft, Option<Held>), LoadError> {
+    // Refresh `startup.reading` once after `release_upload()` so both
+    // `head_upload_reserve` and `claim_bank_growth` observe live post-import
+    // device and host headroom. Reserve `head_upload_peak_bytes` (Phase B1b)
+    // on both device and host staging BEFORE sizing elastic bank / host-tier
+    // slots so neither tier can starve `domain.bind_head()`.
+    startup.reading = startup.reader.settled_read(&startup.ledgers);
+    let mut head_upload_reserve = None;
+    if head_enabled {
+        let head_peak = execution_plan.load().head_upload_peak_bytes();
+        if head_peak > 0 {
+            head_upload_reserve = Some(startup.claim_as(
+                "the drafter head upload",
+                CommittedKind::Upload,
+                ClaimDemand { device: head_peak, staged: head_peak, ..ClaimDemand::default() },
+            )?);
+        }
+    }
+    let (sized_plan, sized_planned, mut bank_growth) =
+        startup.claim_bank_growth(execution_plan, planned, floor_demand, defer_bank_floor)?;
+    residency
+        .prepare_target_bank(&startup.ledgers, sized_plan.clone(), &mut bank_growth, defer_bank_floor)
+        .map_err(|error| import_refused(&error, device, &startup.ledgers))?;
+    let bank_claim_for_open = if defer_bank_floor { &mut bank_growth } else { weights };
+    bank_claim_for_open.allocate(device, |charges| {
+        residency
+            .open_target_bank(charges, package, target)
+            .map_err(|error| import_refused(&error, device, &startup.ledgers))
+    })?;
+    startup.recorded.record(bank_growth);
+    Ok((sized_plan, sized_planned, head_upload_reserve))
+}
+
 /// target import claimed, then the target imported at what its claim admits.
 fn import_target(
     sealed: Box<SealedLoad>,
@@ -1176,36 +1227,22 @@ fn import_target(
     }
     let mut head_upload_reserve = None;
     if let Some(floor_demand) = floor_demand {
-        // Refresh `startup.reading` once after `release_upload()` so both
-        // `head_upload_reserve` and `claim_bank_growth` observe live post-import
-        // device and host headroom. Reserve `head_upload_peak_bytes` (Phase B1b)
-        // on both device and host staging BEFORE sizing elastic bank / host-tier
-        // slots so neither tier can starve `domain.bind_head()`.
-        startup.reading = startup.reader.settled_read(&startup.ledgers);
-        if head_enabled {
-            let head_peak = execution_plan.load().head_upload_peak_bytes();
-            if head_peak > 0 {
-                head_upload_reserve = Some(startup.claim_as(
-                    "the drafter head upload",
-                    CommittedKind::Upload,
-                    ClaimDemand { device: head_peak, staged: head_peak, ..ClaimDemand::default() },
-                )?);
-            }
-        }
-        let (sized_plan, sized_planned, mut bank_growth) =
-            startup.claim_bank_growth(execution_plan, planned, floor_demand, defer_bank_floor)?;
+        let (sized_plan, sized_planned, reserve) = open_target_bank_after_import(
+            &mut startup,
+            &device,
+            package,
+            &mut residency,
+            &mut weights,
+            &mut target,
+            execution_plan,
+            planned,
+            floor_demand,
+            defer_bank_floor,
+            head_enabled,
+        )?;
         execution_plan = sized_plan;
         planned = sized_planned;
-        residency
-            .prepare_target_bank(&startup.ledgers, execution_plan.clone(), &mut bank_growth, defer_bank_floor)
-            .map_err(|error| import_refused(&error, &device, &startup.ledgers))?;
-        let bank_claim_for_open = if defer_bank_floor { &mut bank_growth } else { &mut weights };
-        bank_claim_for_open.allocate(&device, |charges| {
-            residency
-                .open_target_bank(charges, package, &mut target)
-                .map_err(|error| import_refused(&error, &device, &startup.ledgers))
-        })?;
-        startup.recorded.record(bank_growth);
+        head_upload_reserve = reserve;
     }
     programs.release_target_imports(
         execution_plan.load(),
