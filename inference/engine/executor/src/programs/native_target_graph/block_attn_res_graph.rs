@@ -406,18 +406,20 @@ pub(crate) fn bar_group_elastic_bytes(
         .checked_mul((places - 1) as u64)
         .ok_or_else(|| "BlockAttnRes split bytes overflow".to_string())?;
     slot_bytes
-        .checked_mul(2)
+        .checked_mul((places - 1).max(2) as u64)
         .and_then(|v| v.checked_add(split_bytes))
         .and_then(|v| v.checked_add(576 << 20))
         .ok_or_else(|| "BlockAttnRes group bytes overflow".to_string())
 }
 
 /// Elastic `places - 1` streamed grouped-prefill `Crossing` + `Merged` buffers
+/// and extra `places - prefill_bufs.len()` `BarStepBuffers` at `prefill_rows`,
 /// allocated in `BoundBlockAttnRes::hold_group` against the `GroupClass`
 /// `Charges` and released in `BoundBlockAttnRes::take_group`.
 pub(super) struct BarGroupSplitBuffers {
     pub(super) grouped: HashMap<crate::operators::routed::split::SplitLayer<u64>, Vec<GroupedStepBuf>>,
     pub(super) merged: HashMap<crate::operators::routed::split::SplitLayer<u64>, Vec<GroupedMergedBuf>>,
+    pub(super) step_bufs: Vec<BarStepBuffers>,
 }
 
 /// Allocate `count` sets of `Crossing` + `Merged` buffers at `rows` for every
@@ -437,7 +439,11 @@ pub(super) fn allocate_bar_split_buffers(
     let mut grouped = HashMap::new();
     let mut merged = HashMap::new();
     if rows == 0 || count == 0 || split_shapes.is_empty() {
-        return Ok(BarGroupSplitBuffers { grouped, merged });
+        return Ok(BarGroupSplitBuffers {
+            grouped,
+            merged,
+            step_bufs: Vec::new(),
+        });
     }
     let rows_dim = Dim::from(rows);
     let table_vals: Vec<i32> = (0..=rows as i32).collect();
@@ -478,7 +484,11 @@ pub(super) fn allocate_bar_split_buffers(
         grouped.insert(split_layer.clone(), g_vec);
         merged.insert(split_layer.clone(), m_vec);
     }
-    Ok(BarGroupSplitBuffers { grouped, merged })
+    Ok(BarGroupSplitBuffers {
+        grouped,
+        merged,
+        step_bufs: Vec::new(),
+    })
 }
 
 /// Zero-allocation prefix view of a reserved `Crossing` buffer for `m <= prefill_rows`.
@@ -939,19 +949,19 @@ impl BarStepBuffers {
             .chain(self.prelude_partial.iter())
     }
 
-    pub(super) fn allocate(
+    pub(super) fn allocate_checked(
         charges: &Charges,
         schedule: &BarSchedule,
         m: u64,
         h: u64,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, crate::resources::AllocationError> {
         let batched_cp = use_batched_cp_msgs(schedule, m);
         let sources_buf = Tensor::zeros(charges, Element::f32(), &[schedule.max_sources, m, h])
-            .map_err(|e| e.to_string())?;
+            .map_err(crate::resources::AllocationError::Tensor)?;
         let bank_buf = if schedule.max_bank > 0 && !batched_cp {
             Some(
                 Tensor::zeros(charges, Element::f32(), &[schedule.max_bank, m, h])
-                    .map_err(|e| e.to_string())?,
+                    .map_err(crate::resources::AllocationError::Tensor)?,
             )
         } else {
             None
@@ -963,27 +973,116 @@ impl BarStepBuffers {
                     Element::f32(),
                     &[schedule.max_pass_cp_queries, m, h],
                 )
-                .map_err(|e| e.to_string())?,
+                .map_err(crate::resources::AllocationError::Tensor)?,
             )
         } else {
             None
         };
         let prelude_partial = if schedule.max_bank > 0 {
-            Some(Tensor::zeros(charges, Element::f32(), &[m, h]).map_err(|e| e.to_string())?)
+            Some(
+                Tensor::zeros(charges, Element::f32(), &[m, h])
+                    .map_err(crate::resources::AllocationError::Tensor)?,
+            )
         } else {
             None
         };
-        let ffn_in_buf =
-            Tensor::zeros(charges, Element::f32(), &[m, h]).map_err(|e| e.to_string())?;
-        let ffn_in_3d = ffn_in_buf.reshape(&[1, m, h]).map_err(|e| e.to_string())?;
-        let ffn_out_buf =
-            Tensor::zeros(charges, Element::f32(), &[m, h]).map_err(|e| e.to_string())?;
-        let host_guesses =
-            Tensor::shared(charges, Element::i32(), &[m, 2]).map_err(|e| e.to_string())?;
+        let ffn_in_buf = Tensor::zeros(charges, Element::f32(), &[m, h])
+            .map_err(crate::resources::AllocationError::Tensor)?;
+        let ffn_in_3d = ffn_in_buf
+            .reshape(&[1, m, h])
+            .map_err(crate::resources::AllocationError::Tensor)?;
+        let ffn_out_buf = Tensor::zeros(charges, Element::f32(), &[m, h])
+            .map_err(crate::resources::AllocationError::Tensor)?;
+        let host_guesses = Tensor::shared(charges, Element::i32(), &[m, 2])
+            .map_err(crate::resources::AllocationError::Tensor)?;
         Ok(Self {
             sources_buf,
             bank_buf,
             cp_msgs_buf,
+            prelude_partial,
+            ffn_in_buf,
+            ffn_in_3d,
+            ffn_out_buf,
+            host_guesses,
+        })
+    }
+
+    pub(super) fn allocate(
+        charges: &Charges,
+        schedule: &BarSchedule,
+        m: u64,
+        h: u64,
+    ) -> Result<Self, String> {
+        Self::allocate_checked(charges, schedule, m, h).map_err(|e| e.to_string())
+    }
+
+    /// Zero-allocation contiguous prefix view of a prefill `BarStepBuffers`
+    /// allocated at `prefill_rows >= m` (for any non-batched-cp row count `m`,
+    /// i.e. `!use_batched_cp_msgs(schedule, m)`).
+    ///
+    /// For 3D `[d0, prefill_rows, h]` buffers (`sources_buf`, `bank_buf`),
+    /// flattens to `[d0 * prefill_rows, h]`, slices the leading `d0 * m` rows
+    /// at offset 0, and reshapes back to contiguous `[d0, m, h]` without
+    /// allocating device memory.
+    pub(super) fn prefix_view(&self, schedule: &BarSchedule, m: u64) -> Result<Self, String> {
+        if use_batched_cp_msgs(schedule, m) {
+            return Err(format!(
+                "BarStepBuffers::prefix_view(m={m}) requires non-batched-cp layout"
+            ));
+        }
+        let slice_3d = |t: &Tensor, label: &str| -> Result<Tensor, String> {
+            let ext = t.extents();
+            let (d0, full_m, h) = (ext[0], ext[1], ext[2]);
+            if m > full_m {
+                return Err(format!(
+                    "bar {label} prefix_view(m={m}) exceeds reserved rows {full_m}"
+                ));
+            }
+            if m == full_m {
+                return Ok(t.clone());
+            }
+            t.reshape(&[d0 * full_m, h])
+                .map_err(|e| format!("bar {label} prefix reshape({d0}*{full_m}, {h}): {e}"))?
+                .slice_leading(0, d0 * m)
+                .map_err(|e| format!("bar {label} prefix slice(0..{d0}*{m}): {e}"))?
+                .reshape(&[d0, m, h])
+                .map_err(|e| format!("bar {label} prefix reshape({d0}, {m}, {h}): {e}"))
+        };
+        let slice_2d = |t: &Tensor, label: &str| -> Result<Tensor, String> {
+            let full_m = t.extents()[0];
+            if m > full_m {
+                return Err(format!(
+                    "bar {label} prefix_view(m={m}) exceeds reserved rows {full_m}"
+                ));
+            }
+            if m == full_m {
+                return Ok(t.clone());
+            }
+            t.slice_leading(0, m)
+                .map_err(|e| format!("bar {label} prefix slice(0..{m}): {e}"))
+        };
+        let sources_buf = slice_3d(&self.sources_buf, "sources_buf")?;
+        let bank_buf = self
+            .bank_buf
+            .as_ref()
+            .map(|t| slice_3d(t, "bank_buf"))
+            .transpose()?;
+        let prelude_partial = self
+            .prelude_partial
+            .as_ref()
+            .map(|t| slice_2d(t, "prelude_partial"))
+            .transpose()?;
+        let ffn_in_buf = slice_2d(&self.ffn_in_buf, "ffn_in_buf")?;
+        let h = ffn_in_buf.extents()[1];
+        let ffn_in_3d = ffn_in_buf
+            .reshape(&[1, m, h])
+            .map_err(|e| format!("bar ffn_in_3d prefix reshape(1, {m}, {h}): {e}"))?;
+        let ffn_out_buf = slice_2d(&self.ffn_out_buf, "ffn_out_buf")?;
+        let host_guesses = slice_2d(&self.host_guesses, "host_guesses")?;
+        Ok(Self {
+            sources_buf,
+            bank_buf,
+            cp_msgs_buf: None,
             prelude_partial,
             ffn_in_buf,
             ffn_in_3d,
@@ -4797,6 +4896,11 @@ struct PreparedChainStep {
     m: u64,
     family: Arc<BoundBarFamily>,
     bufs: Option<BarStepBuffers>,
+    /// True iff `bufs` was freshly allocated or popped from `family.prefill_bufs_pool`
+    /// and should be returned to `prefill_bufs_pool` on completion; false for
+    /// zero-allocation prefix views borrowed from `bound_bar.prefill_bufs` or
+    /// `BarGroupSplitBuffers::step_bufs`.
+    bufs_owned: bool,
     prefill_idx: Option<usize>,
     ring_idx: Option<usize>,
     coords_t: Tensor,
@@ -4809,26 +4913,12 @@ struct PreparedChainStep {
     history_read_for_layer: Vec<usize>,
 }
 
-/// Queue a chain of 1 or more `BlockAttnRes` steps onto `queue_compute` (the
-/// caller's `StepSubmitter`) in strict layer-by-layer wavefront order so
-/// multi-chunk streamed `ScratchGroup` prefills publish every step's `Front`
-/// request at layer `l` before any `Fill`/`Pass` at layer `l`, with ZERO host
-/// syncs across all layers!
-#[inline(never)]
-fn prepare_chain_step(
-    bound_bar: &BoundBlockAttnRes,
+/// Derive the `BarLayoutKey` for one step without allocating device memory.
+fn step_layout_key(
+    prepared: &PreparedBlockAttnRes,
     decoder: &Decoder,
     step: &BarChainStep<'_>,
-    s_idx: usize,
-    total_steps: usize,
-) -> Result<(PreparedChainStep, bool), String> {
-    let charges = &bound_bar.charges;
-    let prepared = &bound_bar.prepared;
-    let h = decoder.hidden;
-    let upload_i32 = |shape: &[u64], vals: &[i32]| -> Result<Tensor, String> {
-        let bytes = i32_le_bytes(vals);
-        Tensor::from_host(charges, Element::i32(), shape, &bytes).map_err(|e| e.to_string())
-    };
+) -> Result<BarLayoutKey, String> {
     let m = step.entry_hidden.extents()[0];
     let slots = step.conv_stop.len() as u64;
     if step.layers.len() != decoder.blocks.len() {
@@ -4849,15 +4939,109 @@ fn prepare_chain_step(
             (hist_rows, l.slab_rows, conv_banks, l.slab_banks)
         })
         .collect();
-    let key = BarLayoutKey {
+    Ok(BarLayoutKey {
         m,
         spans: step.spans,
         slots,
         has_taps: step.tap_buf.is_some() && !prepared.tap_points.is_empty(),
         tap_element: step.tap_buf.as_ref().map(|t| t.element()),
         layer_shapes,
+    })
+}
+
+/// Release cached prefill slots and scratch pools held by families whose
+/// `BarLayoutKey` is not in `active_keys` (e.g. previous chunk sizes or prior
+/// KV `hist_rows` layouts) BEFORE allocating new step buffers or prefill slots.
+fn evict_inactive_prefill_caches(
+    bound_bar: &BoundBlockAttnRes,
+    active_keys: &[BarLayoutKey],
+) {
+    if let Ok(families) = bound_bar.families.lock() {
+        for (key, slot) in families.iter() {
+            if active_keys.contains(key) {
+                continue;
+            }
+            let Some(other) = slot.ready() else {
+                continue;
+            };
+            if let Ok(mut g) = other.prefill_slot.lock() {
+                let _ = g.take();
+            }
+            if let Ok(mut g) = other.prefill_bufs_pool.lock() {
+                g.clear();
+            }
+            if let Ok(mut g) = other.prefill_grouped_pool.lock() {
+                g.clear();
+            }
+            if let Ok(mut g) = other.prefill_merged_pool.lock() {
+                g.clear();
+            };
+        }
+    }
+}
+
+/// Borrow a zero-allocation `BarStepBuffers` (or prefix view for `m <= prefill_rows`)
+/// for chain step `s_idx` from the floor `bound_bar.prefill_bufs` or elastic
+/// `GroupClass` `group_bufs`. Returns:
+/// - `Ok(Some((None, Some(s_idx))))` when `s_idx` hits `bound_bar.prefill_bufs`
+///   at exact `prefill_rows` (direct reference, zero view overhead);
+/// - `Ok(Some((Some(view), None)))` when borrowing a contiguous prefix view from
+///   floor or `group_bufs` (`bufs_owned = false`);
+/// - `Ok(None)` when `m > prefill_rows`, `use_batched_cp_msgs` applies, or
+///   `s_idx` exceeds both floor and held group buffers.
+pub(super) fn borrow_reserved_step_bufs(
+    bound_bar: &BoundBlockAttnRes,
+    group_bufs: Option<&[BarStepBuffers]>,
+    m: u64,
+    s_idx: usize,
+) -> Result<Option<(Option<BarStepBuffers>, Option<usize>)>, String> {
+    if m > bound_bar.prefill_rows || use_batched_cp_msgs(&bound_bar.prepared.schedule, m) {
+        return Ok(None);
+    }
+    let floor_len = bound_bar.prefill_bufs.len();
+    if s_idx < floor_len {
+        if m == bound_bar.prefill_rows {
+            return Ok(Some((None, Some(s_idx))));
+        }
+        return Ok(Some((
+            Some(bound_bar.prefill_bufs[s_idx].prefix_view(&bound_bar.prepared.schedule, m)?),
+            None,
+        )));
+    }
+    if let Some(base) = group_bufs.and_then(|g| g.get(s_idx - floor_len)) {
+        return Ok(Some((
+            Some(base.prefix_view(&bound_bar.prepared.schedule, m)?),
+            None,
+        )));
+    }
+    Ok(None)
+}
+
+/// Queue a chain of 1 or more `BlockAttnRes` steps onto `queue_compute` (the
+/// caller's `StepSubmitter`) in strict layer-by-layer wavefront order so
+/// multi-chunk streamed `ScratchGroup` prefills publish every step's `Front`
+/// request at layer `l` before any `Fill`/`Pass` at layer `l`, with ZERO host
+/// syncs across all layers!
+#[inline(never)]
+fn prepare_chain_step(
+    bound_bar: &BoundBlockAttnRes,
+    decoder: &Decoder,
+    step: &BarChainStep<'_>,
+    key: &BarLayoutKey,
+    group_bufs: Option<&[BarStepBuffers]>,
+    s_idx: usize,
+    total_steps: usize,
+) -> Result<(PreparedChainStep, bool), String> {
+    let charges = &bound_bar.charges;
+    let prepared = &bound_bar.prepared;
+    let h = decoder.hidden;
+    let upload_i32 = |shape: &[u64], vals: &[i32]| -> Result<Tensor, String> {
+        let bytes = i32_le_bytes(vals);
+        Tensor::from_host(charges, Element::i32(), shape, &bytes).map_err(|e| e.to_string())
     };
-    let (family, cold_prep) = get_or_build_family(bound_bar, decoder, &step.layers, &key)?;
+    let m = key.m;
+    let slots = key.slots;
+    let (family, cold_prep) = get_or_build_family(bound_bar, decoder, &step.layers, key)?;
     if step.history_read_for_layer.len() != decoder.blocks.len() {
         return Err("history_read_for_layer length disagrees with decoder blocks".into());
     }
@@ -4872,6 +5056,7 @@ fn prepare_chain_step(
 
     let (
         bufs,
+        bufs_owned,
         prefill_idx,
         ring_idx,
         coords_t,
@@ -4957,6 +5142,7 @@ fn prepare_chain_step(
         }
         (
             None,
+            false,
             None,
             Some(idx),
             coords_t,
@@ -4968,20 +5154,21 @@ fn prepare_chain_step(
             history_reads,
         )
     } else {
-        let (bufs, prefill_idx) = if m == bound_bar.prefill_rows && s_idx < bound_bar.prefill_bufs.len() {
-            (None, Some(s_idx))
-        } else {
-            let reused = family
-                .prefill_bufs_pool
-                .lock()
-                .expect("bar prefill_bufs_pool lock")
-                .pop();
-            let allocated = match reused {
-                Some(b) => b,
-                None => BarStepBuffers::allocate(charges, &prepared.schedule, m, h)?,
+        let (bufs, bufs_owned, prefill_idx) =
+            if let Some((borrowed, pidx)) = borrow_reserved_step_bufs(bound_bar, group_bufs, m, s_idx)? {
+                (borrowed, false, pidx)
+            } else {
+                let reused = family
+                    .prefill_bufs_pool
+                    .lock()
+                    .expect("bar prefill_bufs_pool lock")
+                    .pop();
+                let allocated = match reused {
+                    Some(b) => b,
+                    None => BarStepBuffers::allocate(charges, &prepared.schedule, m, h)?,
+                };
+                (Some(allocated), true, None)
             };
-            (Some(allocated), None)
-        };
         let coords_t = upload_i32(&[m, 4], step.coordinates)?;
         let conv_seg_t = upload_i32(&[slots + 1, 2], step.conv_segments)?;
         let conv_stop_t = upload_i32(&[slots], step.conv_stop)?;
@@ -4998,6 +5185,7 @@ fn prepare_chain_step(
         }
         (
             bufs,
+            bufs_owned,
             prefill_idx,
             None,
             coords_t,
@@ -5014,6 +5202,7 @@ fn prepare_chain_step(
             m,
             family,
             bufs,
+            bufs_owned,
             prefill_idx,
             ring_idx,
             coords_t,
@@ -5381,11 +5570,35 @@ pub(crate) fn queue_sealed_chain(
         Tensor::from_host(charges, Element::i32(), shape, &bytes).map_err(|e| e.to_string())
     };
 
+    // Snapshot elastic GroupClass buffers once for the whole chain (both
+    // `step_bufs` for `prepare_chain_step` and `Crossing`/`Merged` split
+    // buffers for routed blocks) and keep the Arc alive until completion.
+    let group_split = bound_bar
+        .prefill_group_split
+        .lock()
+        .expect("bar prefill_group_split lock")
+        .clone();
+    let group_bufs = group_split.as_deref().map(|g| g.step_bufs.as_slice());
+
+    // Derive layout keys up front (0 device allocations) and evict stale
+    // families' cached prefill slots and scratch pools BEFORE `prepare_chain_step`
+    // allocates anything for non-single-decode launches (so KV `hist_rows` or
+    // chunk-size transitions never double peak Arena footprint).
+    let step_keys: Vec<BarLayoutKey> = steps
+        .iter()
+        .map(|step| step_layout_key(prepared, decoder, step))
+        .collect::<Result<Vec<_>, _>>()?;
+    let single_decode = step_keys.len() == 1 && decodes(step_keys[0].m);
+    if !single_decode {
+        evict_inactive_prefill_caches(bound_bar, &step_keys);
+    }
+
     // Prepare families, scratch buffers, and once-per-step control uploads.
     let mut prepped: Vec<PreparedChainStep> = Vec::with_capacity(steps.len());
     let mut cold_prep = false;
-    for (s_idx, step) in steps.iter().enumerate() {
-        let (ps, step_cold) = prepare_chain_step(bound_bar, decoder, step, s_idx, steps.len())?;
+    for (s_idx, (step, key)) in steps.iter().zip(step_keys.iter()).enumerate() {
+        let (ps, step_cold) =
+            prepare_chain_step(bound_bar, decoder, step, key, group_bufs, s_idx, steps.len())?;
         cold_prep |= step_cold;
         prepped.push(ps);
     }
@@ -5417,10 +5630,6 @@ pub(crate) fn queue_sealed_chain(
     let mut shared_slots: HashMap<usize, (Arc<BoundBarFamily>, NativeGraphFamilySlot)> =
         HashMap::new();
     if ring_guard.is_none() {
-        let active_fids: Vec<usize> = prepped
-            .iter()
-            .map(|ps| Arc::as_ptr(&ps.family) as usize)
-            .collect();
         for ps in &prepped {
             let fid = Arc::as_ptr(&ps.family) as usize;
             if !shared_slots.contains_key(&fid) {
@@ -5432,38 +5641,11 @@ pub(crate) fn queue_sealed_chain(
                     .take();
                 let slot = match reused {
                     Some(s) => s,
-                    None => {
-                        // Release cached prefill slots and scratch pools held by
-                        // other chunk-size families so switching chunk sizes (e.g.
-                        // m=512 -> m=128) stays within the single-slot budget.
-                        if let Ok(families) = bound_bar.families.lock() {
-                            for slot in families.values() {
-                                let Some(other) = slot.ready() else {
-                                    continue;
-                                };
-                                let ofid = Arc::as_ptr(&other) as usize;
-                                if active_fids.contains(&ofid) {
-                                    continue;
-                                }
-                                if let Ok(mut g) = other.prefill_slot.lock() {
-                                    let _ = g.take();
-                                }
-                                if let Ok(mut g) = other.prefill_bufs_pool.lock() {
-                                    g.clear();
-                                }
-                                if let Ok(mut g) = other.prefill_grouped_pool.lock() {
-                                    g.clear();
-                                }
-                                if let Ok(mut g) = other.prefill_merged_pool.lock() {
-                                    g.clear();
-                                };
-                            }
-                        }
-                        ps.family
-                            .family
-                            .new_slot(charges, &[])
-                            .map_err(|e| format!("bar shared_slot(m={}): {e}", ps.m))?
-                    }
+                    None => ps
+                        .family
+                        .family
+                        .new_slot(charges, &[])
+                        .map_err(|e| format!("bar shared_slot(m={}): {e}", ps.m))?,
                 };
                 shared_slots.insert(fid, (ps.family.clone(), slot));
             }
@@ -5614,11 +5796,6 @@ pub(crate) fn queue_sealed_chain(
                         merged_pool: &ps.family.prefill_merged_pool,
                     })
                     .collect();
-                let group_split = bound_bar
-                    .prefill_group_split
-                    .lock()
-                    .expect("bar prefill_group_split lock")
-                    .clone();
                 if cached_grouped_bufs.as_ref().is_none_or(|(sl, _, _)| *sl != split_layer) {
                     if let Some((old_sl, old_vec, old_merged)) = cached_grouped_bufs.take() {
                         for (ps, (buf, owned)) in prepped.iter().zip(old_vec.into_iter()) {
@@ -6050,7 +6227,12 @@ pub(crate) fn queue_sealed_chain(
     }
     let returned_bufs: Vec<(Arc<BoundBarFamily>, BarStepBuffers)> = prepped
         .iter_mut()
-        .filter_map(|ps| ps.bufs.take().map(|b| (ps.family.clone(), b)))
+        .filter_map(|ps| {
+            ps.bufs_owned
+                .then(|| ps.bufs.take())
+                .flatten()
+                .map(|b| (ps.family.clone(), b))
+        })
         .collect();
     struct ReturnPrefillResources {
         slots: Vec<(Arc<BoundBarFamily>, NativeGraphFamilySlot)>,
@@ -6101,6 +6283,6 @@ pub(crate) fn queue_sealed_chain(
         merged: returned_merged_bufs,
     };
     let retained: Box<dyn std::any::Any + Send> =
-        Box::new((prepped, returned, retained_layer_bufs));
+        Box::new((prepped, returned, retained_layer_bufs, group_split));
     Ok((exit_hiddens, retained, cold_prep))
 }

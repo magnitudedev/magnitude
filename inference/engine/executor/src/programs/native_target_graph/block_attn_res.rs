@@ -2073,7 +2073,8 @@ impl BoundBlockAttnRes {
     }
 
     /// Hold the elastic `places - 1` streamed grouped-prefill `Crossing` +
-    /// `Merged` buffers at `prefill_rows`, charged to the prompt group's
+    /// `Merged` buffers and the extra `places - prefill_bufs.len()` prefill
+    /// `BarStepBuffers` at `prefill_rows`, charged to the prompt group's
     /// `GroupClass` `charges`. A failure leaves any previously held buffers
     /// untouched.
     pub(super) fn hold_group(
@@ -2081,18 +2082,41 @@ impl BoundBlockAttnRes {
         charges: &Charges,
         places: std::num::NonZeroUsize,
     ) -> Result<(), crate::resources::AllocationError> {
-        let next = if places.get() > 1
+        let extra_step_bufs = if self.prefill_rows > 0 {
+            places.get().saturating_sub(self.prefill_bufs.len())
+        } else {
+            0
+        };
+        let need_split = places.get() > 1
             && self.prefill_rows > 0
-            && !self.prepared.split_shapes.is_empty()
-        {
-            Some(Arc::new(
+            && !self.prepared.split_shapes.is_empty();
+        let next = if need_split || extra_step_bufs > 0 {
+            let mut group = if need_split {
                 super::block_attn_res_graph::allocate_bar_split_buffers(
                     charges,
                     &self.prepared.split_shapes,
                     self.prefill_rows,
                     places.get() - 1,
-                )?,
-            ))
+                )?
+            } else {
+                super::block_attn_res_graph::BarGroupSplitBuffers {
+                    grouped: HashMap::new(),
+                    merged: HashMap::new(),
+                    step_bufs: Vec::new(),
+                }
+            };
+            group.step_bufs.reserve(extra_step_bufs);
+            for _ in 0..extra_step_bufs {
+                group.step_bufs.push(
+                    super::block_attn_res_graph::BarStepBuffers::allocate_checked(
+                        charges,
+                        &self.prepared.schedule,
+                        self.prefill_rows,
+                        self.prepared.hidden,
+                    )?,
+                );
+            }
+            Some(Arc::new(group))
         } else {
             None
         };
@@ -4085,6 +4109,15 @@ mod tests {
         let bound_held_bytes = || -> u64 {
             bound_tallies.lock().unwrap().iter().map(|t| t.held()).sum()
         };
+        bound.prefill_bufs.push(
+            super::super::block_attn_res_graph::BarStepBuffers::allocate(
+                &bound.charges,
+                &bound.prepared.schedule,
+                max_rows,
+                bound.prepared.hidden,
+            )
+            .expect("allocate 1-place floor BarStepBuffers"),
+        );
         let floor_bufs = super::super::block_attn_res_graph::allocate_bar_split_buffers(
             &bound.charges,
             &split_shapes,
@@ -4137,6 +4170,11 @@ mod tests {
                 assert_eq!(held.grouped[sl].len(), 3);
                 assert_eq!(held.merged[sl].len(), 3);
             }
+            assert_eq!(
+                held.step_bufs.len(),
+                3,
+                "hold_group(4) with 1 floor prefill_bufs must pre-allocate 3 extra BarStepBuffers"
+            );
         }
 
         // Exercise a 4-place full-plus-short chain ([64, 64, 64, 17]) on the
@@ -4246,6 +4284,109 @@ mod tests {
                 let expected_vals: Vec<i32> = (0..=tail_m as i32).collect();
                 assert_eq!(table_vals, expected_vals);
             }
+
+            // Exercise zero-allocation BarStepBuffers borrowing + prefix_view
+            // across the same 4-place full-plus-short chain ([64, 64, 64, 17]):
+            // - step 0 (m=64) borrows floor prefill_bufs[0] directly
+            // - steps 1..3 (m=64) borrow GroupClass step_bufs[0..2]
+            // - step 3 (tail m=17) borrows a contiguous prefix_view of step_bufs[2]
+            //   with exact shapes and 0 new bytes on either charges!
+            let group_step_bufs = group_split.as_deref().map(|g| g.step_bufs.as_slice());
+            let (s0_buf, s0_idx) = super::super::block_attn_res_graph::borrow_reserved_step_bufs(
+                &bound,
+                group_step_bufs,
+                max_rows,
+                0,
+            )
+            .expect("borrow step 0")
+            .expect("step 0 hits floor prefill_bufs[0]");
+            assert!(s0_buf.is_none() && s0_idx == Some(0));
+
+            for s_idx in 1..=2 {
+                let (buf, pidx) = super::super::block_attn_res_graph::borrow_reserved_step_bufs(
+                    &bound,
+                    group_step_bufs,
+                    max_rows,
+                    s_idx,
+                )
+                .expect("borrow full group step")
+                .expect("full group step hits GroupClass step_bufs");
+                assert!(pidx.is_none());
+                let buf = buf.expect("group step returns cloned BarStepBuffers");
+                assert_eq!(
+                    buf.sources_buf.extents(),
+                    &[bound.prepared.schedule.max_sources, max_rows, bound.prepared.hidden]
+                );
+                assert_eq!(buf.ffn_in_buf.extents(), &[max_rows, bound.prepared.hidden]);
+                assert_eq!(buf.ffn_in_3d.extents(), &[1, max_rows, bound.prepared.hidden]);
+                assert_eq!(buf.ffn_out_buf.extents(), &[max_rows, bound.prepared.hidden]);
+                assert_eq!(buf.host_guesses.extents(), &[max_rows, 2]);
+            }
+
+            let (tail_buf, tail_pidx) =
+                super::super::block_attn_res_graph::borrow_reserved_step_bufs(
+                    &bound,
+                    group_step_bufs,
+                    tail_m,
+                    3,
+                )
+                .expect("borrow tail step 3")
+                .expect("tail step 3 hits GroupClass step_bufs[2] prefix_view");
+            assert!(tail_pidx.is_none());
+            let tail_buf = tail_buf.expect("tail step returns prefix_view");
+            assert_eq!(
+                tail_buf.sources_buf.extents(),
+                &[bound.prepared.schedule.max_sources, tail_m, bound.prepared.hidden]
+            );
+            if let Some(bank_buf) = &tail_buf.bank_buf {
+                assert_eq!(
+                    bank_buf.extents(),
+                    &[bound.prepared.schedule.max_bank, tail_m, bound.prepared.hidden]
+                );
+            }
+            if let Some(prelude) = &tail_buf.prelude_partial {
+                assert_eq!(prelude.extents(), &[tail_m, bound.prepared.hidden]);
+            }
+            assert!(tail_buf.cp_msgs_buf.is_none());
+            assert_eq!(tail_buf.ffn_in_buf.extents(), &[tail_m, bound.prepared.hidden]);
+            assert_eq!(tail_buf.ffn_in_3d.extents(), &[1, tail_m, bound.prepared.hidden]);
+            assert_eq!(tail_buf.ffn_out_buf.extents(), &[tail_m, bound.prepared.hidden]);
+            assert_eq!(tail_buf.host_guesses.extents(), &[tail_m, 2]);
+
+            // Floor tail (s_idx = 0, m = 17) also borrows prefix_view of floor prefill_bufs[0].
+            let (floor_tail, floor_tail_pidx) =
+                super::super::block_attn_res_graph::borrow_reserved_step_bufs(
+                    &bound,
+                    group_step_bufs,
+                    tail_m,
+                    0,
+                )
+                .expect("borrow floor tail")
+                .expect("floor tail borrows prefix_view of prefill_bufs[0]");
+            assert!(floor_tail_pidx.is_none());
+            let floor_tail = floor_tail.expect("floor tail prefix_view");
+            assert_eq!(
+                floor_tail.sources_buf.extents(),
+                &[bound.prepared.schedule.max_sources, tail_m, bound.prepared.hidden]
+            );
+            assert_eq!(floor_tail.ffn_in_buf.extents(), &[tail_m, bound.prepared.hidden]);
+
+            // Out-of-range m > prefill_rows returns None (and prefix_view rejects it).
+            assert!(
+                super::super::block_attn_res_graph::borrow_reserved_step_bufs(
+                    &bound,
+                    group_step_bufs,
+                    max_rows + 1,
+                    0,
+                )
+                .expect("borrow m > prefill_rows")
+                .is_none()
+            );
+            assert!(
+                bound.prefill_bufs[0]
+                    .prefix_view(&bound.prepared.schedule, max_rows + 1)
+                    .is_err()
+            );
         }
         assert_eq!(
             bound_held_bytes(),
