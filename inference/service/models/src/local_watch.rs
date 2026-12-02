@@ -212,13 +212,30 @@ fn affected(
         .collect()
 }
 
+/// Platform watcher backend.
+///
+/// On Windows, `notify 8.2`'s `ReadDirectoryChangesW` backend passes a stack
+/// temporary as `lpBytesReturned` for async calls and closes directory handles
+/// before draining pending APCs during teardown (`rewatch()`), which can cause
+/// stack corruption / access violations under concurrent startup activity.
+/// Model directories hold a small set of weight files and already debounce at
+/// `WATCH_DEBOUNCE` (1.5 s), so a safe pure-Rust `PollWatcher` on Windows
+/// eliminates the entire class of Win32 APC/handle-recycling hazards.
+#[cfg(windows)]
+type PlatformWatcher = notify::PollWatcher;
+#[cfg(not(windows))]
+type PlatformWatcher = notify::RecommendedWatcher;
+
+#[cfg(windows)]
+const WINDOWS_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
 /// A set of watches that calls `on_change` with the configured paths a burst of events concerned,
 /// once the burst has settled. Dropping it stops watching and reports a burst still settling.
 pub(crate) struct RootWatcher {
     targets: Vec<WatchTarget>,
     unwatched: BTreeSet<PathBuf>,
     watch_errors: BTreeMap<PathBuf, String>,
-    _watcher: notify::RecommendedWatcher,
+    _watcher: PlatformWatcher,
 }
 
 /// Whether a watch failure on `path` with `error` should emit a warning given the previous
@@ -248,15 +265,22 @@ impl RootWatcher {
             .iter()
             .map(|scope| scope.watch_path.clone())
             .collect::<Vec<_>>();
-        let mut watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if let Ok(event) = event {
-                    let affected = affected(&event, &scopes, CASE_INSENSITIVE_OS);
-                    if !affected.is_empty() {
-                        let _ = events.send(affected);
-                    }
+        let event_handler = move |event: notify::Result<notify::Event>| {
+            if let Ok(event) = event {
+                let affected = affected(&event, &scopes, CASE_INSENSITIVE_OS);
+                if !affected.is_empty() {
+                    let _ = events.send(affected);
                 }
-            })
+            }
+        };
+        #[cfg(windows)]
+        let watcher_result = notify::PollWatcher::new(
+            event_handler,
+            notify::Config::default().with_poll_interval(WINDOWS_POLL_INTERVAL),
+        );
+        #[cfg(not(windows))]
+        let watcher_result = notify::recommended_watcher(event_handler);
+        let mut watcher = watcher_result
             .inspect_err(|error| tracing::warn!(%error, "model location watcher could not start"))
             .ok()?;
         let mut unwatched = BTreeSet::new();

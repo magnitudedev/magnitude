@@ -13,6 +13,10 @@
 #include <optional>
 #include <algorithm>
 #include <unordered_set>
+#ifdef _MSC_VER
+#include <cstdint>
+#include <stdlib.h>
+#endif
 
 #define FILENAME "jinja-value"
 
@@ -566,6 +570,16 @@ const func_builtins & global_builtins() {
             char buf[100];
             std::tm utc_time{};
             if (!templates_utc_calendar(args.ctx.current_time, utc_time)) { throw raised_exception("Timestamp outside UTC calendar range"); }
+#ifdef _MSC_VER
+            // Prevent MSVC CRT from invoking `__fastfail` (0xC0000409) when a
+            // template uses a POSIX-only strftime specifier (e.g. `%-d`, `%s`).
+            struct msvc_invalid_param_guard {
+                _invalid_parameter_handler prev;
+                static void noop(const wchar_t *, const wchar_t *, const wchar_t *, unsigned int, uintptr_t) {}
+                msvc_invalid_param_guard() : prev(_set_thread_local_invalid_parameter_handler(noop)) {}
+                ~msvc_invalid_param_guard() { _set_thread_local_invalid_parameter_handler(prev); }
+            } invalid_param_guard;
+#endif
             if (std::strftime(buf, sizeof(buf), format.c_str(), &utc_time)) {
                 return mk_val<value_string>(std::string(buf));
             } else {
