@@ -367,7 +367,9 @@ const missingPartFields = (model: LocalModel): readonly (readonly [string, strin
     modelPartName(offer.part),
     `Not downloaded${partSize(offer)} - ${partCommand(model, offer)}`,
   ] as const),
-  ...Option.toArray(Option.map(drafterWithheldNote(model), (note) => ["Drafter", note] as const)),
+  ...(!(localModelIsInstalled(model) || Option.isSome(model.origin))
+    ? Option.toArray(Option.map(drafterWithheldNote(model), (note) => ["Drafter", note] as const))
+    : []),
 ]
 
 /** The list's footer line for each part a model lacks. */
@@ -387,8 +389,11 @@ const sourceDetail = (model: LocalModel): string => Option.match(model.origin, {
   },
 })
 
-const attachedDrafterLabel = (model: LocalModel): string => Option.isNone(model.drafter) && model.drafterChoice._tag === "Auto" && !model.drafterPending
-  ? Option.match(customModelDrafterOffer(model), { onNone: () => "None", onSome: ({ label }) => `None · ${label}` })
+const attachedDrafterLabel = (model: LocalModel): string => Option.isNone(model.drafter)
+  ? Option.getOrElse(drafterWithheldNote(model), () =>
+      model.drafterChoice._tag === "Auto" && !model.drafterPending
+        ? Option.match(customModelDrafterOffer(model), { onNone: () => "None", onSome: ({ label }) => `None · ${label}` })
+        : Option.getOrElse(drafterSummary(model), () => "None"))
   : Option.getOrElse(drafterSummary(model), () => "None")
 
 /** The drafter this model uses: none when turned off, the named one, or under auto the attached or preselected one. */

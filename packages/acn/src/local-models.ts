@@ -522,8 +522,9 @@ export const projectPresentLocalModel = (inputs: LocalModelInputs): Option.Optio
     },
     drafter,
     drafterPending: entry.source.drafterPending,
-    drafterWithheld: Option.getOrElse(entry.source.drafterWithheld, () => false)
-      || (visible?._tag === "Assessed" && visible.drafterWithheld),
+    drafterWithheld: Option.isNone(drafter)
+      && (Option.getOrElse(entry.source.drafterWithheld, () => false)
+        || (visible?._tag === "Assessed" && visible.drafterWithheld)),
     drafterChoice: inputs.drafterChoice,
     recommendedDrafter: Option.flatMap(entry.source.recommendedDrafter, (candidate) =>
       productDrafterCandidate(candidate, allExplore)),

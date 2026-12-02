@@ -750,12 +750,7 @@ impl ManagedModelCandidates {
                 DrafterCategory::NextToModel | DrafterCategory::CuratedDrafter
             ) && is_bound(&candidate.verdict)
                 && !candidate.automatic
-        }) && !all_candidates.iter().any(|candidate| {
-            matches!(
-                candidate.category,
-                DrafterCategory::NextToModel | DrafterCategory::CuratedDrafter
-            ) && candidate.automatic
-        });
+        }) && !all_candidates.iter().any(|candidate| candidate.automatic);
         let drafters = automatic(all_candidates.clone());
         let chosen = match self.chosen_drafter(model_id).await {
             Some(reference) => {

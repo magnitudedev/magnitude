@@ -528,6 +528,29 @@ describe("local models state", () => {
     ])
   })
 
+  it("clears drafterWithheld when an attached drafter (such as built-in MTP heads) is active", () => {
+    const modelId = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
+    const source = customSource(nativeCustomModel({
+      modelId,
+      drafter: {
+        reference: { _tag: "Embedded" },
+        method: { _tag: "Mtp" },
+        state: { _tag: "Ready" },
+        updateAvailable: false,
+      },
+      drafterWithheld: true,
+    }))
+    const projected = projectLocalModels({
+      source: sources([source]),
+      assessment: assessments([modelId], true),
+      runtime: [],
+      config: customModelsConfig(),
+      downloads: [],
+    }).models[0]
+    expect(Option.isSome(projected?.drafter ?? Option.none())).toBe(true)
+    expect(projected?.drafterWithheld).toBe(false)
+  })
+
   it("lists Explore models with their legacy aliases and moves hidden copies out of models", () => {
     const external = "hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
     const owned = "hf:unsloth/Qwen3.6-27B-GGUF/Qwen3.6-27B-UD-Q4_K_XL.gguf"

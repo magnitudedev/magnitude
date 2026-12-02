@@ -5407,6 +5407,49 @@ async fn explicit_hf_drafter_against_release_bundle_catalog_target_resolves() {
     );
 }
 
+/// When a catalog/curated DFlash drafter doesn't fit on this computer (`automatic == false`) but
+/// built-in MTP heads DO fit (`automatic == true`), `enrich_model` selects the built-in heads and
+/// must NOT report `drafter_withheld: true` (the model is drafting with MTP, not running plain).
+#[tokio::test(flavor = "multi_thread")]
+async fn built_in_heads_fitting_when_curated_drafter_does_not_clears_drafter_withheld() {
+    use super::Reach;
+    let requirements = Requirements::of(QWEN_FILE).await;
+    assert!(
+        requirements.heads < requirements.dflash,
+        "built-in MTP heads ({}) must require less memory than DFlash ({})",
+        requirements.heads,
+        requirements.dflash
+    );
+    let budget = (requirements.heads + requirements.dflash) / 2;
+    let fixture = fixture_from(
+        Vec::new(),
+        LocalModelsConfiguration::default(),
+        false,
+        BTreeMap::new(),
+        true,
+        requirements.with_budget(budget),
+    )
+    .await;
+    let enriched = fixture
+        .candidates
+        .enrich_model(&qwen_catalog_id(), Reach::Local)
+        .await
+        .expect("enrichment");
+    assert_eq!(
+        enriched
+            .drafters
+            .iter()
+            .map(|candidate| candidate.category)
+            .collect::<Vec<_>>(),
+        [DrafterCategory::BuiltIn],
+        "built-in MTP heads remain automatic when DFlash doesn't fit: {enriched:#?}"
+    );
+    assert!(
+        !enriched.drafter_withheld,
+        "drafter_withheld must be false when BuiltIn MTP heads are automatic: {enriched:#?}"
+    );
+}
+
 fn folder_root(path: &std::path::Path) -> magnitude_service_contracts::models::ModelRoot {
     magnitude_service_contracts::models::ModelRoot {
         kind: magnitude_service_contracts::models::ModelRootKind::Folder,

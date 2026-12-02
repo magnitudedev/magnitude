@@ -933,6 +933,42 @@ describe("models list and show", () => {
     expect(output).toContain("Files       On this computer, managed outside Magnitude")
   })
 
+  it("renders exactly one Drafter row on installed models when withheld or drafting with MTP", () => {
+    const withheld = renderModelDetail({
+      model: makeAddedModel({ drafter: Option.none(), drafterWithheld: true }),
+      models: [],
+      hardware: makeHardware(),
+      drafters: { _tag: "NotApplicable" },
+      hidden: false,
+    })
+    const withheldDrafterLines = withheld.split("\n").filter((line) => /^\s*Drafter\s/.test(line))
+    expect(withheldDrafterLines).toHaveLength(1)
+    expect(withheldDrafterLines[0]).toContain("Off - this model fits this computer only without it")
+
+    const withMtp = renderModelDetail({
+      model: makeAddedModel({
+        drafter: Option.some({
+          reference: { _tag: "Embedded" },
+          name: "MTP heads",
+          label: "Built into this model",
+          sizeBytes: 0,
+          verdict: { _tag: "Bound", method: { _tag: "Mtp" }, memoryBytes: 0 },
+          availability: { _tag: "Present" },
+          updateAvailable: false,
+        }),
+        drafterWithheld: true,
+      }),
+      models: [],
+      hardware: makeHardware(),
+      drafters: { _tag: "NotApplicable" },
+      hidden: false,
+    })
+    const mtpDrafterLines = withMtp.split("\n").filter((line) => /^\s*Drafter\s/.test(line))
+    expect(mtpDrafterLines).toHaveLength(1)
+    expect(mtpDrafterLines[0]).toContain("MTP heads")
+    expect(withMtp).not.toContain("Off - this model fits this computer only without it")
+  })
+
   it("marks an added model that can't run", () => {
     const unsupported = makeAddedModel({
       servingState: {

@@ -1343,12 +1343,12 @@ impl ModelContext<'_> {
             candidate_drafters.push(id);
         }
         let mut chosen_pending = false;
-        let drafter_withheld = choice == DrafterChoice::Auto && enriched.drafter_withheld;
+        let explore_withheld = choice == DrafterChoice::Auto && enriched.drafter_withheld;
         let (drafter, fetched_drafter) = match &choice {
             DrafterChoice::None => (None, None),
             DrafterChoice::Auto => match automatic.next() {
                 None => match explore_drafter {
-                    Some((reference, method)) if !drafter_withheld => {
+                    Some((reference, method)) if !explore_withheld => {
                         let resolved = resolve(reference, method);
                         let fetched = resolved.fetched();
                         (Some(resolved), fetched)
@@ -1382,6 +1382,7 @@ impl ModelContext<'_> {
                 (chosen, fetched)
             }
         };
+        let drafter_withheld = explore_withheld && drafter.is_none();
 
         let profile = explore_match
             .map(|definition| definition.configuration.profile.clone())
