@@ -884,6 +884,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         bindings: &mut StateBindings,
         wake: crate::CompletionWake,
     ) -> Result<StateShrink, DomainError> {
+        self.conclude_chain()?;
         let mut unchained = self.unchained(bindings).expect("invariant violated: a test shrinks the state beside a chain");
         let state = self.yield_state(&mut unchained)?;
         let slots = self.release_idle_graph_slots(wake);
@@ -905,10 +906,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// ([`Self::shrink_store`]), moving no row or bank, and return what
     /// they freed to the OS through each state pool, which empties its
     /// emptiest blocks where whole blocks fall short of it
-    /// (`seismic::Pool::return_freed`): the one copy. The queued steps are
-    /// orphaned first: their launch bindings pin slab placement.
+    /// (`seismic::Pool::return_freed`): the one copy. Any queued steps are
+    /// orphaned first so their launch bindings do not pin slab placement,
+    /// without closing an active prompt group's class into `IdleClass`
+    /// (which during `owner.provision() -> relieve()` would turn the current
+    /// group's own mandatory `GroupClass` into evictable `CacheKind::GraphSlots`
+    /// and livelock allocate -> close -> async-free -> retry).
     pub(super) fn yield_state(&mut self, unchained: &mut Unchained<'_>) -> Result<StateYield, DomainError> {
-        self.conclude_chain()?;
+        let experts = self.measures.as_ref().and_then(|measures| measures.experts.as_ref());
+        self.queue.conclude(&mut self.requests, experts, self.family.expert_bank())?;
         let bindings = unchained.bindings();
         let history_pool = self.target_store.pool().clone();
         let recurrent_pool = self.target_store.recurrent_pool().cloned();

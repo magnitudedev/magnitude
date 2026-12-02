@@ -932,6 +932,108 @@ fn release_yielded_does_not_return_pending_when_state_pool_owed_cannot_vacate() 
     );
 }
 
+/// Yielding `CacheKind::Spare` slabs during `owner.provision() -> relieve()`
+/// must NOT close an active prompt group's `group_class` into `idle_class`
+/// (`CacheKind::GraphSlots`). Otherwise `relieve()` mistakes the current
+/// group's own mandatory `GroupClass` for evictable cache, detaches it to the
+/// async release worker (`Yielded::Pending`), wakes the request on completion,
+/// re-allocates the same `GroupClass`, and livelocks forever.
+#[test]
+fn yield_state_preserves_open_group_class_during_relief() {
+    use crate::memory::ledger::{CacheKind, Frees, Relief};
+    let mut definition = super::fixtures::tiny_definition();
+    definition.decoder.context_limit = 2048;
+    let (mut domain, mut bindings) = super::fixtures::fixture_with_state_block_granules(
+        definition,
+        super::fixtures::limits(512, 3, false),
+        crate::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
+        16,
+    );
+    let (other, request) = (RequestId(810), RequestId(811));
+    open(&mut domain, &mut bindings, other);
+    for chunk in 0..4 {
+        let step = Operation::Forward {
+            request: other,
+            kind: WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 512],
+            position: chunk * 512,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            committed: 512,
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+        let flight = submit_reserved_target(&mut domain, bindings, vec![step]);
+        let (pending, next) = finish_one(&mut domain, flight);
+        bindings = next;
+        domain
+            .reconcile(pending, PhysicalDecision { accepted_rows: 512, ahead: crate::AheadVerdict::default() })
+            .unwrap();
+    }
+
+    // Open a second request occupying the same state block as `other` while
+    // `other` is still live, and open its prompt group class (`group_class = Some(...)`).
+    // Then close `other` so its slabs become `CacheKind::Spare` AFTER `open_group`
+    // (mirroring a prompt group holding an open `group_class` when relief runs).
+    domain.install_input(request, PreparedModelInput::continuation_only()).unwrap();
+    let unchained = domain.unchained(&mut bindings).expect("no chain is under way");
+    assert!(domain.open_state(unchained, request, None, 3).unwrap().is_empty());
+    let prefill = Operation::Forward {
+        request,
+        kind: WorkKind::Prefill,
+        tokens: vec![crate::TokenId(1); 512],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 512,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    let next_chunk = Operation::Forward {
+        request,
+        kind: WorkKind::Prefill,
+        tokens: vec![crate::TokenId(1); 512],
+        position: 512,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 512,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    domain.plan_successors(vec![next_chunk]);
+    domain.open_group(&mut bindings, &[prefill]).unwrap();
+    assert!(domain.group_class.is_some(), "open_group must hold active group_class");
+    domain.close(other).unwrap();
+
+    // Take CacheKind::Spare via ledger relief, then invoke `release_yielded`.
+    let ledger = domain.resources.ledgers().device().clone();
+    let spare = ledger.estimate().cache_of(CacheKind::Spare);
+    assert!(spare > 0, "closed request's slabs must register as CacheKind::Spare");
+    let plan = ledger
+        .plan_relief(spare, Relief::CacheOnly, Frees::RequestState)
+        .expect("spare cache covers relief plan");
+    let _owed = domain.execute_relief(plan);
+    assert!(domain.state_slabs.spare_owed() > 0);
+
+    let _ = domain
+        .release_yielded(&mut bindings, crate::CompletionWake::new(|| {}))
+        .unwrap();
+    assert!(
+        domain.group_class.is_some(),
+        "yield_state must preserve active group_class instead of closing it into IdleClass"
+    );
+    assert!(
+        domain.idle_class.held_places().is_none() && !domain.idle_class.taken(),
+        "active group_class must not leak into IdleClass as evictable GraphSlots cache"
+    );
+}
+
 /// Watching an async state-pool release keeps `releasing_slots()` true until
 /// `advance_state_pool_release()` consumes its completion (even when the pool
 /// transitions to idle right before `wake_on_release` runs).
