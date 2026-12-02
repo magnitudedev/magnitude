@@ -8,6 +8,7 @@
 
 use magnitude_family_contracts::ModelFamily;
 use magnitude_family_deepseek41::DeepSeek41Family;
+use magnitude_family_ergo::ErgoFamily;
 use magnitude_family_gemma4::Gemma4Family;
 use magnitude_family_glm5next::Glm5NextFamily;
 use magnitude_family_inkling2::Inkling2Family;
@@ -31,4 +32,5 @@ pub static FAMILIES: &[&dyn ModelFamily] = &[
     &DeepSeek41Family,
     &Glm5NextFamily,
     &Inkling2Family,
+    &ErgoFamily,
 ];

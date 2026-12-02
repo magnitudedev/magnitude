@@ -2403,6 +2403,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "magnitude-family-ergo"
+version = "0.1.0"
+dependencies = [
+ "magnitude-artifacts",
+ "magnitude-family-common",
+ "magnitude-family-contracts",
+]
+
+[[package]]
 name = "magnitude-family-gemma4"
 version = "0.1.0"
 dependencies = [
@@ -2503,6 +2512,7 @@ version = "0.1.0"
 dependencies = [
  "magnitude-family-contracts",
  "magnitude-family-deepseek41",
+ "magnitude-family-ergo",
  "magnitude-family-gemma4",
  "magnitude-family-glm5next",
  "magnitude-family-inkling2",
