@@ -364,6 +364,22 @@ pub fn check_source(sources: SourceSet) -> Result<CheckedModule, SourceError> {
 /// generated code is derived from the source read, and every declared
 /// parameter must be read by it or by the declaration. The only
 /// source-side constructor of a [`CheckedModule`].
+/// Like [`check_source_with`], but skips reading and source-deriving GPU
+/// native implementations (checking only `.seismic` declarations and CPU
+/// native assets). Used by `source::NativeAssets::CpuOnly`.
+pub(crate) fn check_source_cpu_only<E>(
+    sources: SourceSet,
+    read: &mut NativeReader<'_, E>,
+) -> Result<CheckedModule, CheckFailure<E>> {
+    let sources = sources
+        .canonicalized()
+        .map_err(|diagnostics| CheckFailure::Source(SourceError::new(diagnostics)))?;
+    let (module, assets) = internals::check_cpu_only(sources, read)?;
+    let mut checked = CheckedModule::decoded(module);
+    checked.assets = assets;
+    Ok(checked)
+}
+
 pub fn check_source_with<E>(
     sources: SourceSet,
     read: &mut NativeReader<'_, E>,
@@ -2507,6 +2523,10 @@ pub enum ElementQuery {
     /// ([`crate::registry::PackedRowLayout::row_bytes`]), 0 for other
     /// storage.
     RowBytes(crate::registry::RowPart, u64),
+    /// `dense_kind(W)`: a stable integer identifying `W`'s dense
+    /// [`crate::types::DType`] (`F16 = 1`, `BF16 = 2`, `F32 = 3`, `I32 = 4`,
+    /// `U32 = 5`, `Bool = 6`, `U64 = 7`), else 0 (packed or external).
+    DenseKind,
 }
 
 /// An axis as a bundle records it: by its ABI name.
@@ -2545,6 +2565,18 @@ impl ElementQuery {
                 registry::RepresentationKind::Dense(dtype) => u64::from(dtype.bytes()),
                 _ => 0,
             }),
+            Self::DenseKind => Some(match info.kind {
+                registry::RepresentationKind::Dense(dtype) => match dtype {
+                    crate::types::DType::F16 => 1,
+                    crate::types::DType::BF16 => 2,
+                    crate::types::DType::F32 => 3,
+                    crate::types::DType::I32 => 4,
+                    crate::types::DType::U32 => 5,
+                    crate::types::DType::Bool => 6,
+                    crate::types::DType::U64 => 7,
+                },
+                _ => 0,
+            }),
             Self::Axis(axis) => Some(crate::producers::Weight::of(info).map_or(0, |weight| {
                 u64::try_from(weight.value(axis).number()).expect("a decode axis is a natural number")
             })),
@@ -2563,6 +2595,7 @@ impl ElementQuery {
             Self::UnitColumns => format!("unit_columns({element})"),
             Self::Packed => format!("packed({element})"),
             Self::DenseBytes => format!("dense_bytes({element})"),
+            Self::DenseKind => format!("dense_kind({element})"),
             Self::Axis(axis) => format!("axis({element}, {})", axis.name()),
             Self::RowBytes(part, values) => format!("row_bytes({element}, {}, {values})", part.name()),
         }
@@ -4961,7 +4994,15 @@ pub(crate) mod internals {
         read: &mut super::NativeReader<'_, E>,
     ) -> Result<(Module, super::NativeSources), super::CheckFailure<E>> {
         let id = ModuleId::fresh();
-        crate::check::check_closed(sources, id, ProgramId::fresh(), read)
+        crate::check::check_closed(sources, id, ProgramId::fresh(), read, false)
+    }
+
+    pub(crate) fn check_cpu_only<E>(
+        sources: SourceSet,
+        read: &mut super::NativeReader<'_, E>,
+    ) -> Result<(Module, super::NativeSources), super::CheckFailure<E>> {
+        let id = ModuleId::fresh();
+        crate::check::check_closed(sources, id, ProgramId::fresh(), read, true)
     }
 
     impl Module {

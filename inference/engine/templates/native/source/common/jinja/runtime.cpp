@@ -340,9 +340,7 @@ static value try_filter_func(context & ctx, const std::string & name, value & in
     throw std::runtime_error("Unknown (built-in) filter '" + name + "' for type " + input->type());
 }
 
-value filter_expression::execute_impl(context & ctx) {
-    value input = operand ? operand->execute(ctx) : val;
-
+static value apply_filter_node(context & ctx, value input, const statement_ptr & filter) {
     JJ_DEBUG("Applying filter to %s", input->type().c_str());
 
     std::string filter_id;
@@ -388,19 +386,19 @@ value filter_expression::execute_impl(context & ctx) {
     return try_filter_func(ctx, filter_id, input)->invoke(args);
 }
 
+value filter_expression::execute_impl(context & ctx) {
+    value input = operand ? operand->execute(ctx) : val;
+    return apply_filter_node(ctx, std::move(input), filter);
+}
+
 value filter_statement::execute_impl(context & ctx) {
-    // eval body as string, then apply filter
+    // eval body as string, then apply filter without mutating the shared AST
     auto body_val = exec_statements(body, ctx);
     value_string parts = mk_val<value_string>();
     gather_string_parts_recursive(body_val, parts);
 
     JJ_DEBUG("FilterStatement: applying filter to body string of length %zu", parts->val_str.length());
-    filter_expression filter_expr(std::move(parts), std::move(filter));
-    value out = filter_expr.execute(ctx);
-
-    // this node can be reused later, make sure filter is preserved
-    this->filter = std::move(filter_expr.filter);
-    return out;
+    return apply_filter_node(ctx, std::move(parts), filter);
 }
 
 value test_expression::execute_impl(context & ctx) {

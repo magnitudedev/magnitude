@@ -17,7 +17,7 @@ runs:
         if [ "$RUNNER_ARCH" = "X64" ]; then
           for sources in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
             if [ -f "$sources" ]; then
-              sudo sed -i 's|http://archive.ubuntu.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' "$sources"
+              sudo sed -i -E 's|http://(azure\.)?archive\.ubuntu\.com/ubuntu|http://mirrors.edge.kernel.org/ubuntu|g' "$sources"
             fi
           done
         fi
@@ -28,7 +28,13 @@ runs:
         digest="$(sha256sum "$RUNNER_TEMP/build-tools-plan" | cut -d ' ' -f 1)"
         echo "key=apt-build-tools-v1-${ID}-${VERSION_ID}-${{ runner.arch }}-${digest}" >> "$GITHUB_OUTPUT"
         mkdir -p "$RUNNER_TEMP/apt-build-tools"
-    - uses: actions/cache@v4
+    - if: github.ref == 'refs/heads/main'
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/apt-build-tools/*.deb
+        key: ${{ steps.packages.outputs.key }}
+    - if: github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@v4
       with:
         path: ${{ runner.temp }}/apt-build-tools/*.deb
         key: ${{ steps.packages.outputs.key }}

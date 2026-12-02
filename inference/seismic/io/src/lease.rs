@@ -118,16 +118,37 @@ impl BufferLease {
         self.releaser.quarantined
     }
 
+    /// Whether this lease belongs to `pool` (by `Arc` identity).
+    #[inline]
+    pub fn belongs_to_pool(&self, pool: &Arc<dyn LeasePool>) -> bool {
+        self.releaser
+            .pool
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, pool))
+    }
+
     /// Permanently quarantine this lease: notifies the owning [`LeasePool`] and
     /// disarms normal `Drop` reclamation so the backing memory is NEVER returned
     /// to the allocator until explicit device teardown.
     pub fn quarantine(&mut self) {
+        if let Some((pool, slot, gen)) = self.mark_quarantined_deferred() {
+            pool.quarantine_slot(slot, gen);
+        }
+    }
+
+    /// Mark this lease quarantined without invoking [`LeasePool::quarantine_slot`]
+    /// synchronously, returning `(pool, slot, generation)` so callers holding a
+    /// reservation lock can deliver the callback strictly after releasing the lock.
+    pub(crate) fn mark_quarantined_deferred(&mut self) -> Option<(Arc<dyn LeasePool>, u32, u64)> {
         if !self.releaser.quarantined {
             self.releaser.quarantined = true;
-            if let Some(pool) = &self.releaser.pool {
-                pool.quarantine_slot(self.releaser.slot, self.generation);
-            }
+            return self
+                .releaser
+                .pool
+                .as_ref()
+                .map(|pool| (Arc::clone(pool), self.releaser.slot, self.generation));
         }
+        None
     }
 
     /// Explicitly release a previously quarantined lease during device teardown

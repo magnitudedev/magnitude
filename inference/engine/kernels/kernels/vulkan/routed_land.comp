@@ -29,12 +29,12 @@ void routed_land() {
     if (SEISMIC_DIM_V > 0)
         streaming_land(STREAMING_LAND_WINDOW, SEISMIC_PTR(SEISMIC_BUFFER_LANDING), SEISMIC_LANDING_STRIDE_0,
             STREAMING_AT(file, streaming_modulo(q, uint64_t(SEISMIC_DIM_FLIGHT)) * SEISMIC_FILE_STRIDE_0), SEISMIC_FILE_STRIDE_1, q,
-            SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_COUNTERS), uint(SEISMIC_DIM_L),
+            SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_COUNTERS), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_ENTRIES), uint(SEISMIC_DIM_L),
             gl_NumWorkGroups.x * gl_NumWorkGroups.y * gl_NumWorkGroups.z, 0u, tid);
     if (gl_WorkGroupID.x == 0u) {
         streaming_tier_wait(SEISMIC_PTR(SEISMIC_BUFFER_STEP), SEISMIC_STEP_STRIDE_0, file, SEISMIC_FILE_STRIDE_0,
             SEISMIC_FILE_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), SEISMIC_SOURCES_STRIDE_0,
-            SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, tid, gl_WorkGroupSize.x);
+            SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, 0u, tid, gl_WorkGroupSize.x);
         if (SEISMIC_DIM_SF > 0ul) {
             streaming_device_barrier();
             const uint choices = uint(SEISMIC_DIM_M) * uint(SEISMIC_DIM_K);

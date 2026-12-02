@@ -11,4 +11,5 @@ seismic = { path = "../../../api" }
 
 [build-dependencies]
 seismic-build = { path = "../../../build" }
+seismic-native-library = { path = "../../../native-library" }
 

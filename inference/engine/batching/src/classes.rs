@@ -14,6 +14,98 @@ pub const PREFILL_ROW_QUANTUM: usize = 64;
 /// classes step by powers of two (`2048`, `4096`).
 pub const PREFILL_QUANTUM_LIMIT: usize = 1024;
 
+/// Hardware- and budget-derived row class ladder parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowClassConfig {
+    pub max_rows: usize,
+    pub small_rows: usize,
+    pub prefill_quantum: usize,
+}
+
+impl RowClassConfig {
+    pub const DEFAULT: Self = Self {
+        max_rows: MAX_CLASS_ROWS,
+        small_rows: SMALL_CLASS_ROWS,
+        prefill_quantum: PREFILL_ROW_QUANTUM,
+    };
+
+    /// Derive row-class sizing from the device's roofline prefill knee
+    /// (`roofline_knee_rows`) and activation scratch budget
+    /// (`scratch_budget_bytes / bytes_per_row`).
+    pub fn from_hardware(
+        roofline_knee_rows: usize,
+        scratch_budget_bytes: u64,
+        bytes_per_row: u64,
+    ) -> Self {
+        let prefill_quantum = roofline_knee_rows.max(2).next_power_of_two();
+        let small_rows = (prefill_quantum / 2).max(1);
+        let budget_rows = if bytes_per_row > 0 {
+            (scratch_budget_bytes / bytes_per_row) as usize
+        } else {
+            prefill_quantum
+        };
+        let max_rows = ((budget_rows / prefill_quantum) * prefill_quantum).max(prefill_quantum);
+        Self {
+            max_rows,
+            small_rows,
+            prefill_quantum,
+        }
+    }
+}
+
+/// The row class covering `actual` rows under `cfg`.
+pub const fn row_class_with(actual: usize, cfg: RowClassConfig) -> Option<usize> {
+    if actual == 0 || actual > cfg.max_rows {
+        return None;
+    }
+    if actual <= cfg.small_rows {
+        return Some(actual.next_power_of_two());
+    }
+    Some(actual.div_ceil(cfg.prefill_quantum) * cfg.prefill_quantum)
+}
+
+/// Every row class up to `limit` under `cfg`, in ascending order.
+pub fn row_classes_with(limit: usize, cfg: RowClassConfig) -> Vec<usize> {
+    let Some(last) = row_class_with(limit, cfg) else {
+        return Vec::new();
+    };
+    let mut classes = Vec::new();
+    let mut rows = 1;
+    while rows <= last {
+        classes.push(rows);
+        rows = if rows < cfg.small_rows {
+            rows * 2
+        } else if rows == cfg.small_rows {
+            cfg.prefill_quantum
+        } else {
+            rows + cfg.prefill_quantum
+        };
+    }
+    classes
+}
+
+#[cfg(test)]
+mod m12_config_tests {
+    use super::*;
+
+    #[test]
+    fn row_class_config_derives_from_roofline_and_scratch_budget() {
+        // Knee = 64 rows, 128 MiB scratch @ 256 KiB/row -> 512 max rows.
+        let cfg = RowClassConfig::from_hardware(64, 128 << 20, 256 << 10);
+        assert_eq!(cfg.prefill_quantum, 64);
+        assert_eq!(cfg.small_rows, 32);
+        assert_eq!(cfg.max_rows, 512);
+        assert_eq!(row_class_with(65, cfg), Some(128));
+        assert_eq!(row_class_with(513, cfg), None);
+
+        // High-bandwidth GPU with 128-row roofline knee and 512 MiB scratch:
+        let wide = RowClassConfig::from_hardware(128, 512 << 20, 256 << 10);
+        assert_eq!(wide.prefill_quantum, 128);
+        assert_eq!(wide.small_rows, 64);
+        assert_eq!(wide.max_rows, 2048);
+    }
+}
+
 /// The power-of-two class covering `actual` (used for history segments and
 /// request slots): `None` for zero or overflow.
 pub const fn power_of_two_class(actual: usize) -> Option<usize> {

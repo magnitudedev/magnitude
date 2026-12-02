@@ -8,10 +8,19 @@ inputs:
     description: Source commit SHA for compiler cache keying (defaults to github.sha)
     required: false
     default: ""
+  save:
+    description: Save updated caches on main (non-main refs always restore only)
+    required: false
+    default: "true"
+  cache_size:
+    description: Maximum local sccache directory size
+    required: false
+    default: "1.5G"
 runs:
   using: composite
   steps:
-    - uses: actions/cache@v4
+    - if: inputs.save == 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache@v4
       with:
         path: |
           ~/.cargo/registry
@@ -20,7 +29,25 @@ runs:
         key: dependencies-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('inference/Cargo.lock', 'bun.lock') }}
         restore-keys: |
           dependencies-${{ runner.os }}-${{ runner.arch }}-
-    - uses: actions/cache@v4
+    - if: inputs.save != 'true' || github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          ~/.bun/install/cache
+        key: dependencies-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('inference/Cargo.lock', 'bun.lock') }}
+        restore-keys: |
+          dependencies-${{ runner.os }}-${{ runner.arch }}-
+    - if: inputs.save == 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/sccache
+        key: compiler-${{ runner.os }}-${{ runner.arch }}-${{ inputs.scope }}-${{ inputs.source_commit || github.sha }}
+        restore-keys: |
+          compiler-${{ runner.os }}-${{ runner.arch }}-${{ inputs.scope }}-
+    - if: inputs.save != 'true' || github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@v4
       with:
         path: ${{ runner.temp }}/sccache
         key: compiler-${{ runner.os }}-${{ runner.arch }}-${{ inputs.scope }}-${{ inputs.source_commit || github.sha }}
@@ -31,10 +58,12 @@ runs:
         version: v0.16.0
     - name: Enable compiler caching
       shell: bash
+      env:
+        SCCACHE_CACHE_SIZE: ${{ inputs.cache_size }}
       run: |
         echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
         echo "SCCACHE_DIR=${{ runner.temp }}/sccache" >> "$GITHUB_ENV"
-        echo "SCCACHE_CACHE_SIZE=3G" >> "$GITHUB_ENV"
+        echo "SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE}" >> "$GITHUB_ENV"
         echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
         echo "CMAKE_C_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"
         echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"

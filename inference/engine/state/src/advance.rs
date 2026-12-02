@@ -814,7 +814,61 @@ struct Predecessor<'a> {
     recurrent: &'a Rc<[Tensor]>,
 }
 
+impl SequenceState {
+    /// Tentative rows following this accepted state, every one of which
+    /// commits ([`OwnedSuccessorAdvance`]). Admits backed slabs for `count`
+    /// rows and reserves them until attached to this state or dropped.
+    pub fn successor(&self, count: usize) -> Result<OwnedSuccessorAdvance, Error> {
+        if self.snapshot.tape_rows() != 0 {
+            return Err(Error::from(
+                "a successor follows an accepted state without tape rows",
+            ));
+        }
+        let store = &self.snapshot.store;
+        let history = store.history_planes()?;
+        let recurrent = store.recurrent_arenas();
+        let predecessor = Predecessor::of_state(self, &history, &recurrent);
+        follow_one(predecessor, count, 0, None)
+    }
+}
+
 impl<'a> Predecessor<'a> {
+    /// The predecessor formed directly from an accepted [`SequenceState`]
+    /// (zero in-flight committed rows, no front rows).
+    fn of_state(
+        state: &'a SequenceState,
+        history: &'a [PlaneBuffer],
+        recurrent: &'a Rc<[Tensor]>,
+    ) -> Self {
+        let store = &state.snapshot.store;
+        let end = state.snapshot.position;
+        let floor = state.snapshot.history_start;
+        let domains = store
+            .domains
+            .iter()
+            .zip(&state.snapshot.domains)
+            .map(|(store_domain, domain)| {
+                let retained = store_domain.history_start(end, floor).max(domain.start);
+                let ranges = ranges_from(&domain.claims.ranges(), domain.start, retained);
+                DomainPredecessor {
+                    start: retained,
+                    ranges,
+                    front: Claims::new(&store_domain.arena, Vec::new()),
+                    live: domain.claims.id,
+                }
+            })
+            .collect();
+        Self {
+            store,
+            end,
+            bank: state.snapshot.bank_index(),
+            floor,
+            domains,
+            history,
+            recurrent,
+        }
+    }
+
     /// The predecessor an advance from `position` makes of its first
     /// `committed` rows, read from each domain's accepted `(start, ranges,
     /// claims, live)` above trim `floor` and publishing `bank`. Each

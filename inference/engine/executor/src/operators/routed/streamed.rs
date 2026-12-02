@@ -471,12 +471,52 @@ impl CheckedBankEntries {
 pub(crate) struct UnifiedDecodePorts {
     pub front_sources: NativePort,
     pub back_sources: NativePort,
+    pub file_sources: NativePort,
     pub ready_slot: NativePort,
     pub land_gate: NativeTimelinePort<seismic::timeline::Gate>,
+    /// Second-stage gate (`WAIT_VALUE_32`) for Phase-B NVMe misses when
+    /// `mask_hits_back` is true (`DecodeBack_Host` overlaps with Phase-B I/O).
+    pub file_gate: Option<NativeTimelinePort<seismic::timeline::Gate>>,
     pub completed_gen: Option<NativeTimelinePort<seismic::timeline::Reached>>,
     /// `true` when `DecodeHits` runs before `land_gate` and `back_sources`
     /// masks VRAM hits to `-1` (general routed with `can_split_hits()`).
     pub mask_hits_back: bool,
+}
+
+impl UnifiedDecodePorts {
+    /// Bind every port and timeline node of a unified 3-tier decode graph from
+    /// `flight`. Destructures `Self` exhaustively so adding a port or timeline
+    /// node cannot silently leave a caller (`native_target` or
+    /// `block_attn_res_graph`) unbound.
+    pub(crate) fn bind_flight(
+        &self,
+        charges: &seismic::Charges,
+        flight: &crate::experts::UnifiedDecodeFlight,
+        bindings: &mut seismic::NativeGraphBindings,
+    ) -> Result<(), seismic::WorkflowError> {
+        let Self {
+            front_sources,
+            back_sources,
+            file_sources,
+            ready_slot,
+            land_gate,
+            file_gate,
+            completed_gen,
+            mask_hits_back: _,
+        } = self;
+        bindings.set(charges, front_sources, &flight.front_sources)?;
+        bindings.set(charges, back_sources, &flight.back_sources)?;
+        bindings.set(charges, file_sources, &flight.file_sources)?;
+        bindings.set(charges, ready_slot, &flight.ready_slot)?;
+        bindings.set_timeline(*land_gate, &flight.land_gate, flight.gen)?;
+        if let Some(file_gate) = file_gate {
+            bindings.set_timeline(*file_gate, &flight.file_gate, flight.gen)?;
+        }
+        if let Some(completed_gen) = completed_gen {
+            bindings.set_timeline(*completed_gen, &flight.completed_gen, flight.gen)?;
+        }
+        Ok(())
+    }
 }
 
 /// A streamed layer's bank as its block's graph binds it: its entries, and
@@ -625,7 +665,7 @@ pub(crate) struct BankNumbers<D = Dim> {
     /// `routed_stage_host` writes `[stage_base .. records)` as disjoint slices
     /// so `DagOrder` forks them concurrently in the CUDA graph.
     pub stage_base: D,
-    /// Tail VRAM scratch slots (`plan.decode_stage_slots()` = `16` on discrete
+    /// Tail VRAM scratch slots (`plan.decode_stage_slots(group)` on discrete
     /// `Placer::Tier`, `0` otherwise), equal to `records - stage_base`.
     pub stage_slots: D,
     pub experts: D,
@@ -721,7 +761,7 @@ pub(crate) fn split<G: GraphDraft>(
     let numbers = BankNumbers {
         records: binding.records,
         stage_base: plan.records(layer.group),
-        stage_slots: plan.decode_stage_slots(),
+        stage_slots: plan.decode_stage_slots(layer.group),
         experts: binding.experts,
         layer_experts: layer.experts,
         selected: binding.selected,
@@ -870,20 +910,25 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
 
     /// Record the unified decode ports and top-level `WAIT_VALUE_32` gate node
     /// into the block graph's `UnifiedDecodePorts` slot.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_unified_decode(
         &mut self,
         front_sources: NativePort,
         back_sources: NativePort,
+        file_sources: NativePort,
         ready_slot: NativePort,
         land_gate: NativeTimelinePort<seismic::timeline::Gate>,
+        file_gate: Option<NativeTimelinePort<seismic::timeline::Gate>>,
         mask_hits_back: bool,
     ) {
         if let Some(slot) = &mut self.unified {
             **slot = Some(UnifiedDecodePorts {
                 front_sources,
                 back_sources,
+                file_sources,
                 ready_slot,
                 land_gate,
+                file_gate,
                 completed_gen: None,
                 mask_hits_back,
             });
@@ -893,8 +938,8 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
     /// Enqueue the unified 4-CTA x 256-thread `routed_stage_host` kernel that
     /// classifies `front_sources` into `VRAM_HIT` / `HOST_STAGE` / `HOST_WORK`,
     /// copies SM-staged host-tier experts into VRAM scratch `stage_base + s`,
-    /// populates `back_sources`, and either self-gates `land_gate` (when
-    /// `host_work == 0`, zero CPU wakeup) or publishes `ready_slot`.
+    /// populates `back_sources`, clears `file_sources`, and either self-gates
+    /// `land_gate` (+ `file_gate`) when `host_work == 0` or publishes `ready_slot`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn enqueue_stage_host(
         &mut self,
@@ -903,6 +948,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         rows: &Dim,
         front_sources: &WorkflowTensor,
         back_sources: &mut WorkflowTensor,
+        file_sources: &mut WorkflowTensor,
         ready_slot: &mut WorkflowTensor,
         records: RecordTensors<&mut NativePort>,
         constants: &mut Vec<GraphConstant>,
@@ -969,6 +1015,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
             routed_stage_host::WorkflowArgs {
                 front_sources: front_sources.into(),
                 back_sources: back_sources.into(),
+                file_sources: file_sources.into(),
                 policy: ports.policy.tensor().into(),
                 step: ports.step.tensor().into(),
                 land_grid: ports.land_grid.tensor().into(),
@@ -2314,5 +2361,79 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
                 None => None,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UnifiedDecodePorts;
+    use crate::experts::UnifiedDecodeFlight;
+    use seismic::{Charges, Element, Tensor, Timeline};
+
+    #[test]
+    fn unified_decode_ports_bind_flight_binds_every_port_and_timeline() {
+        let device = crate::test_support::open_backend(
+            &seismic::Devices::discover(&[]).unwrap(),
+            seismic::BackendName::Cpu,
+        )
+        .expect("cpu device");
+        let charges = Charges::tally(&device);
+        let copy = magnitude_kernels::feature_copy::native_entry_with(
+            magnitude_kernels::feature_copy::Elements { A: Element::f32() },
+        )
+        .prepare(&device, &seismic::NativeSpecialization::new())
+        .expect("prepare feature_copy");
+        let mut graph = device.native_graph();
+        let front_sources = graph.port(Element::f32(), &[1, 4]).unwrap();
+        let back_sources = graph.port(Element::f32(), &[1, 4]).unwrap();
+        let file_sources = graph.port(Element::f32(), &[1, 4]).unwrap();
+        let ready_slot = graph.port(Element::f32(), &[1, 4]).unwrap();
+        let mut dst = graph.port(Element::f32(), &[1, 4]).unwrap();
+        for src in [&front_sources, &back_sources, &file_sources, &ready_slot] {
+            graph
+                .enqueue(
+                    &copy,
+                    magnitude_kernels::feature_copy::WorkflowArgs {
+                        input: src.tensor().into(),
+                        out: dst.tensor_mut().into(),
+                    },
+                )
+                .unwrap();
+        }
+        let land_gate = graph.timeline(seismic::timeline::Wait);
+        let file_gate = graph.timeline(seismic::timeline::Wait);
+        let completed_gen = graph.timeline(seismic::timeline::Signal);
+        let ports = UnifiedDecodePorts {
+            front_sources,
+            back_sources,
+            file_sources,
+            ready_slot,
+            land_gate,
+            file_gate: Some(file_gate),
+            completed_gen: Some(completed_gen),
+            mask_hits_back: true,
+        };
+        let plan = graph.seal().unwrap();
+        let bound = plan.bind_static(&charges, &[]).unwrap();
+        let mut bindings = bound.bindings();
+        let dst_t = Tensor::zeros(&charges, Element::f32(), &[1, 4]).unwrap();
+        bindings.set(&charges, &dst, &dst_t).unwrap();
+        let flight = UnifiedDecodeFlight {
+            front_sources: Tensor::zeros(&charges, Element::f32(), &[1, 4]).unwrap(),
+            back_sources: Tensor::zeros(&charges, Element::f32(), &[1, 4]).unwrap(),
+            file_sources: Tensor::zeros(&charges, Element::f32(), &[1, 4]).unwrap(),
+            ready_slot: Tensor::zeros(&charges, Element::f32(), &[1, 4]).unwrap(),
+            land_gate: Timeline::new(&device).unwrap(),
+            file_gate: Timeline::new(&device).unwrap(),
+            completed_gen: Timeline::new(&device).unwrap(),
+            gen: 7,
+        };
+        ports.bind_flight(&charges, &flight, &mut bindings).unwrap();
+        let family = seismic::NativeGraphFamily::new(&[plan.clone()], 0).unwrap();
+        let mut slot = family.new_slot(&charges, &[]).unwrap();
+        let mut active = slot.activate(&plan).unwrap();
+        active
+            .attach(bindings, plan.new_outputs(&charges).unwrap())
+            .expect("every unified decode port and timeline must be bound");
     }
 }

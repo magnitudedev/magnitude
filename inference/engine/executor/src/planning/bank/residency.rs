@@ -26,13 +26,6 @@ use super::{BankGroup, BankLayer, Placer};
 use magnitude_cost_model::MissModel;
 use magnitude_family_contracts::WeightScope;
 
-/// Default relative miss cost per byte for draft vs target on discrete GPUs
-/// with an async DMA side queue when measured figures are not yet available:
-/// draft layers read over zero-copy SM link (~half the bandwidth of async DMA
-/// on PCIe; replaced by exact measured `link_s_per_byte` vs `dma_s_per_byte`
-/// once `PlanPrices` are available).
-const UNPRICED_DISCRETE_DRAFT_MISS_RATIO: f64 = 2.0;
-
 /// Precomputed 1D monotonic VRAM residency schedule across all bank groups.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResidencyOrder {
@@ -199,23 +192,64 @@ fn layer_workload(scope: WeightScope, decode_rows: u64, head_steps: u64) -> (f64
     }
 }
 
-/// Relative unpriced miss cost per byte per layer.
+/// Relative miss cost per byte for a discrete zero-copy draft layer vs target
+/// async DMA: measured `link_s_per_byte / dma_s_per_byte` when both probe
+/// rates are available, or neutral `1.0` when unmeasured.
+fn draft_miss_ratio(
+    placer: Placer,
+    tier_copy_dma: bool,
+    link_s_per_byte: Option<f64>,
+    dma_s_per_byte: Option<f64>,
+) -> f64 {
+    match (placer, tier_copy_dma, link_s_per_byte, dma_s_per_byte) {
+        (Placer::Tier, true, Some(link), Some(dma))
+            if link.is_finite() && dma.is_finite() && link > 0.0 && dma > 0.0 =>
+        {
+            link / dma
+        }
+        _ => 1.0,
+    }
+}
+
+/// Relative miss cost per byte per layer from measured device probe rates
+/// (`link_s_per_byte / dma_s_per_byte` for discrete zero-copy draft layers
+/// when both probe rates are available, or neutral `1.0` when unmeasured).
+pub(super) fn probe_miss_s_per_byte(
+    layers: &[BankLayer],
+    placer: Placer,
+    tier_copy_dma: bool,
+    link_s_per_byte: Option<f64>,
+    dma_s_per_byte: Option<f64>,
+) -> Vec<f64> {
+    let ratio = draft_miss_ratio(placer, tier_copy_dma, link_s_per_byte, dma_s_per_byte);
+    layers
+        .iter()
+        .map(|layer| if layer.is_draft() { ratio } else { 1.0 })
+        .collect()
+}
+
+/// Neutral unpriced miss cost per byte per layer (`1.0` until measured probe
+/// rates or `PlanPrices` are available — zero hardcoded hardware ratios).
 pub(super) fn default_miss_s_per_byte(
     layers: &[BankLayer],
     placer: Placer,
     tier_copy_dma: bool,
 ) -> Vec<f64> {
-    layers
-        .iter()
-        .map(|layer| match placer {
-            Placer::Bank => 1.0,
-            Placer::Tier => {
-                if tier_copy_dma && layer.is_draft() {
-                    UNPRICED_DISCRETE_DRAFT_MISS_RATIO
-                } else {
-                    1.0
-                }
-            }
-        })
-        .collect()
+    probe_miss_s_per_byte(layers, placer, tier_copy_dma, None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_miss_ratio_is_neutral_when_unmeasured_and_exact_when_probed() {
+        // Unmeasured discrete draft uses neutral 1.0 (not hardcoded 2.0).
+        assert_eq!(draft_miss_ratio(Placer::Tier, true, None, None), 1.0);
+        // Probed Gen5 (SM 49 GB/s, CE 53 GB/s -> ratio ~1.0816):
+        let gen5 = draft_miss_ratio(Placer::Tier, true, Some(1.0 / 49e9), Some(1.0 / 53e9));
+        assert!((gen5 - 53.0 / 49.0).abs() < 1e-12);
+        // Unified bank always uses 1.0.
+        assert_eq!(draft_miss_ratio(Placer::Bank, false, Some(1.0 / 49e9), Some(1.0 / 53e9)), 1.0);
+    }
 }

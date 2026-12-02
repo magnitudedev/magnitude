@@ -14,10 +14,12 @@ const _: () = assert!(
     "a verification's proposals (VERIFY_ROWS - 1) are at least one and fit u8"
 );
 
-/// The most tokens a round drafts with `draft`: its block's proposals, up to
-/// what one verification carries beside its anchor ([`MAX_DRAFT_PROPOSALS`]).
+/// The most tokens a round drafts with `draft`: its block's proposals
+/// (including any block-causal lookahead tail filling the target verify row
+/// class), up to what one verification carries beside its anchor
+/// ([`MAX_DRAFT_PROPOSALS`]).
 pub fn draft_proposals(draft: &magnitude_family_contracts::DraftDefinition) -> u8 {
-    draft.max_proposals().min(u64::from(MAX_DRAFT_PROPOSALS)) as u8
+    draft.extended_max_proposals().min(u64::from(MAX_DRAFT_PROPOSALS)) as u8
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +43,11 @@ pub enum DraftWidths {
     /// The adaptive controller runs a round at any width of the method's
     /// ladder up to its proposals (`draft_control`).
     Adaptive,
+    /// Adaptive drafting with a widened linear verify spine up to `max_verify`
+    /// proposals (e.g. `MAX_DRAFT_PROPOSALS = 15` for zero-cost PLD
+    /// leaf-grafting onto a narrower neural block drafter) without widening
+    /// neural draft passes.
+    AdaptiveWidened { max_verify: u8 },
     /// A fixed budget's generated width (none when 0) whenever the request
     /// can take it, and a narrower width of its ladder only in a request's
     /// last rounds.
@@ -72,6 +79,10 @@ impl PlannedMethod {
                 sampled_proposals,
                 ..
             } => usize::from(greedy_proposals.max(sampled_proposals)),
+            Self::DFlash {
+                proposals,
+                widths: DraftWidths::AdaptiveWidened { max_verify },
+            } => usize::from(proposals.max(max_verify)),
             Self::DFlash { proposals, .. } => usize::from(proposals),
         }
     }
@@ -91,8 +102,18 @@ impl PlannedMethod {
     /// (anchor + proposals) never exceeds `decode_rows` rows.
     pub(crate) fn capped_to_decode_rows(self, decode_rows: u64) -> Self {
         let max_proposals = decode_rows.saturating_sub(1).min(u64::from(u8::MAX)) as u8;
-        let cap_widths = |widths: DraftWidths| match widths {
+        let cap_widths = |widths: DraftWidths, capped_proposals: u8| match widths {
             DraftWidths::Adaptive => DraftWidths::Adaptive,
+            DraftWidths::AdaptiveWidened { max_verify } => {
+                let capped_verify = max_verify.min(max_proposals);
+                if capped_verify > capped_proposals {
+                    DraftWidths::AdaptiveWidened {
+                        max_verify: capped_verify,
+                    }
+                } else {
+                    DraftWidths::Adaptive
+                }
+            }
             DraftWidths::Fixed(w) => DraftWidths::Fixed(w.min(max_proposals)),
         };
         match self {
@@ -101,15 +122,22 @@ impl PlannedMethod {
                 greedy_proposals,
                 sampled_proposals,
                 widths,
-            } => Self::Mtp {
-                greedy_proposals: greedy_proposals.min(max_proposals),
-                sampled_proposals: sampled_proposals.min(max_proposals),
-                widths: cap_widths(widths),
-            },
-            Self::DFlash { proposals, widths } => Self::DFlash {
-                proposals: proposals.min(max_proposals),
-                widths: cap_widths(widths),
-            },
+            } => {
+                let greedy = greedy_proposals.min(max_proposals);
+                let sampled = sampled_proposals.min(max_proposals);
+                Self::Mtp {
+                    greedy_proposals: greedy,
+                    sampled_proposals: sampled,
+                    widths: cap_widths(widths, greedy.max(sampled)),
+                }
+            }
+            Self::DFlash { proposals, widths } => {
+                let capped = proposals.min(max_proposals);
+                Self::DFlash {
+                    proposals: capped,
+                    widths: cap_widths(widths, capped),
+                }
+            }
         }
     }
 
@@ -130,11 +158,11 @@ impl PlannedMethod {
             Self::Mtp {
                 greedy_proposals,
                 sampled_proposals,
-                widths: DraftWidths::Adaptive,
+                widths: DraftWidths::Adaptive | DraftWidths::AdaptiveWidened { .. },
             } => greedy_proposals.max(sampled_proposals),
             Self::DFlash {
                 proposals,
-                widths: DraftWidths::Adaptive,
+                widths: DraftWidths::Adaptive | DraftWidths::AdaptiveWidened { .. },
             } => proposals,
         }
     }
@@ -149,11 +177,11 @@ impl PlannedMethod {
         let widths = match self {
             Self::Plain => return Vec::new(),
             Self::Mtp {
-                widths: DraftWidths::Adaptive,
+                widths: DraftWidths::Adaptive | DraftWidths::AdaptiveWidened { .. },
                 ..
             }
             | Self::DFlash {
-                widths: DraftWidths::Adaptive,
+                widths: DraftWidths::Adaptive | DraftWidths::AdaptiveWidened { .. },
                 ..
             } => draft_ladder(usize::from(self.widest())),
             Self::Mtp {

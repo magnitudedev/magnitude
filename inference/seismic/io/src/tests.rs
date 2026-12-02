@@ -406,7 +406,7 @@ fn sink() -> NonNull<u8> {
 fn a_coalesced_pieces_parts_read_alone_over_their_own_blocks() {
     let range = |offset: u64, length: usize| Span { offset, length, sink: sink() };
     let ranges = [range(0, 90), range(ALIGNMENT + 100, 90)];
-    let pieces = pieces(&[(0, ranges[0]), (1, ranges[1])], 10_000_000, LEAST_READ);
+    let pieces = pieces(&[(0, ranges[0]), (1, ranges[1])], 10_000_000, LEAST_READ, LEAST_READ);
     assert_eq!(pieces.len(), 1, "near ranges share one piece");
     let alone = pieces[0]
         .parts_alone()
@@ -432,7 +432,7 @@ fn reads_coalesce_then_split_into_pieces() {
         range(2_000_000, 90),
         range(1_000_000, 3 * LEAST_READ as usize),
     ];
-    let pieces = pieces(&[0, 1, 3, 2].map(|index| (index, ranges[index])), 10_000_000, LEAST_READ);
+    let pieces = pieces(&[0, 1, 3, 2].map(|index| (index, ranges[index])), 10_000_000, LEAST_READ, LEAST_READ);
     let spans = pieces
         .iter()
         .map(|piece| (piece.start, piece.end))
@@ -468,7 +468,7 @@ fn reads_coalesce_then_split_into_pieces() {
 /// A link of its own, sharing nothing: due depth and knee `(due, knee)`,
 /// its pieces cut at `read`.
 fn volume(device: u64, (due, knee): (u64, u64), read: u64) -> VolumeReads {
-    VolumeReads { id: Volume(device), shape: Shape { due, knee, ahead_read: read, due_read: read, cores: 0. } }
+    VolumeReads { id: Volume(device), shape: Shape { due, stream_due: due, knee, ahead_read: read, due_read: read, cores: 0. } }
 }
 
 /// A queued request of its own, `pieces` pieces long, on a link of no
@@ -848,6 +848,7 @@ fn streamed_requests_use_bulk_stream_read_piece_size() {
     const MIB: u64 = 1024 * 1024;
     let decode_shape = Shape {
         due: 64 * MIB,
+        stream_due: 128 * MIB,
         knee: 16 * MIB,
         ahead_read: MIB,
         due_read: 256 * KIB,
@@ -866,8 +867,8 @@ fn streamed_requests_use_bulk_stream_read_piece_size() {
     // An 8 MiB contiguous transfer splits into 2 bulk pieces for Streamed vs
     // 32 fragmented pieces for Parked at 256 KiB due_read.
     let span = Span { offset: 0, length: (8 * MIB) as usize, sink: NonNull::dangling() };
-    let streamed_pieces = pieces(&[(0, span)], 8 * MIB, decode_shape.read(Standing::Streamed));
-    let parked_pieces = pieces(&[(0, span)], 8 * MIB, decode_shape.read(Standing::Parked));
+    let streamed_pieces = pieces(&[(0, span)], 8 * MIB, decode_shape.read(Standing::Streamed), decode_shape.coalesce_gap());
+    let parked_pieces = pieces(&[(0, span)], 8 * MIB, decode_shape.read(Standing::Parked), decode_shape.coalesce_gap());
     assert_eq!(streamed_pieces.len(), 2);
     assert_eq!(parked_pieces.len(), 32);
 }

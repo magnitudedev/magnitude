@@ -336,7 +336,7 @@ pub enum NativeTensorResultsCheck {
 /// The CPU native ABI that generated bindings wrap. Kernel authors use the
 /// generated `Context` of their entry instead.
 pub mod native_cpu {
-    pub use seismic_runtime::native::{
+    pub use seismic_native_cpu::abi::{
         CpuInvocation, CpuKernelFn, CpuLaunchVariants, CpuNativeKernels, CpuVariant,
     };
 }
@@ -417,7 +417,7 @@ pub fn device_block_packing(backend: BackendName) -> Option<DeviceBlockPacking> 
 }
 mod slab;
 pub use seismic_discovery::{
-    device_node, discover_processors, host_sample, pin, place_process,
+    device_node, discover_processors, host_sample, pin, place_process, reset_host_sample_history,
     volume_available, volume_identity, ColdPages, Core, Counted, DiscoveryError, FormFactor,
     HardwareIdentity, Harm, HostNode, HostSample, Inventory, Lag, MemoryNode, ObservationError,
     OwnReclaimed, PciLocation, PressureEvents, PressureLevel, PressureWaker, ProcessPlacement,
@@ -741,6 +741,11 @@ impl Device {
     /// shared by every place after.
     pub fn graph_replays(&self) -> GraphReplays {
         self.inner.graph_replays()
+    }
+    /// Cumulative host wall time (seconds) spent recording/instantiating
+    /// graphs on this device.
+    pub fn graph_record_seconds(&self) -> f64 {
+        self.inner.graph_record_seconds()
     }
     /// What the graphs the device keeps may be made of: what its graph
     /// families' and plans' live slots hold
@@ -1705,11 +1710,32 @@ impl Transfer {
         })
     }
 
+    /// A dedicated high-priority transfer queue on `device` (highest CUDA
+    /// stream priority on CUDA, independent queue on other backends).
+    pub fn new_high_priority(device: &Device) -> Result<Self, TransferError> {
+        seismic_runtime::native::transfer::TransferInner::new_high_priority(device.inner()).map(|inner| Self {
+            inner: Arc::new(inner),
+        })
+    }
+
     /// Raise `gate` to `value` once all previously queued copies on this
     /// transfer queue have landed (on CUDA via `cuStreamWriteValue32` directly
     /// on the copy stream with zero host wait on DMA).
     pub fn signal_gate(&self, gate: &Timeline<timeline::Gate>, value: u64) -> Result<(), TransferError> {
         self.inner.signal_gate(&gate.host, value)
+    }
+
+    /// [`Self::signal_gate`], also ordering the gate signal after every
+    /// cross-stream [`TransferSync`] fence in `wait_fences`.
+    pub fn signal_gate_after(
+        &self,
+        gate: &Timeline<timeline::Gate>,
+        value: u64,
+        wait_fences: &[&TransferSync],
+    ) -> Result<(), TransferError> {
+        let inner_fences: Vec<&seismic_runtime::native::transfer::TransferSync> =
+            wait_fences.iter().map(|f| &f.inner).collect();
+        self.inner.signal_gate_after(&gate.host, value, &inner_fences)
     }
 
     /// Queue `items` as one batch: the value it completes at. The caller
@@ -2045,6 +2071,14 @@ impl Tensor {
         .map(|inner| Tensor {
             inner: Arc::new(inner),
         })
+    }
+
+    /// Order this fresh tensor's allocation across native device queues by
+    /// the caller's explicit protocol (`Allocation::order_by_protocol`)
+    /// rather than automatic per-allocation cross-queue fences. Must be
+    /// called before any device or host access uses the allocation.
+    pub fn order_by_protocol(&self) {
+        self.inner.order_by_protocol();
     }
 
     /// A zero-filled tensor in upload storage (`Contract::Upload`): what
@@ -5392,6 +5426,35 @@ impl<E: Entry> NativeKernel<E> {
         let decoded =
             seismic_runtime::api::kernel::call_native_into(&self.inner, charges.inner(), encoded, encoded_outputs)?;
         Ok(E::decode(decoded))
+    }
+
+    /// Enqueue multiple zero-scratch, tensor-output invocations of this native
+    /// kernel onto `transfer`'s CUDA stream inside one signaled `DirectBatch`,
+    /// waiting on any pending slab-adoption copies (`AdoptFence`) for all
+    /// inputs and supplied outputs, ordering after `wait_fences`, validating
+    /// same-device ownership, fence-tracking every input and output allocation
+    /// on the transfer queue, preserving pre-issue vs possibly-issued
+    /// [`TransferError`] disposition, and returning `(value, TransferSync)`
+    /// for downstream consumers (or `None` when `items` is empty).
+    pub fn enqueue_many_into_transfer<'a>(
+        &self,
+        transfer: &Transfer,
+        wait_fences: &[&TransferSync],
+        items: impl IntoIterator<Item = (E::Args<'a>, E::OutputArgs<'a>)>,
+    ) -> Result<Option<(u64, TransferSync)>, TransferError> {
+        let encoded: Vec<_> = items
+            .into_iter()
+            .map(|(args, outputs)| (E::encode(args), E::encode_outputs(outputs)))
+            .collect();
+        let inner_fences: Vec<&seismic_runtime::native::transfer::TransferSync> =
+            wait_fences.iter().map(|fence| &fence.inner).collect();
+        let out = seismic_runtime::api::kernel::enqueue_native_many_into_transfer(
+            &self.inner,
+            &transfer.inner,
+            &inner_fences,
+            encoded,
+        )?;
+        Ok(out.map(|(value, inner)| (value, TransferSync { inner })))
     }
 }
 

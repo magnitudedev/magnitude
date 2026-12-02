@@ -82,6 +82,16 @@ struct AcquisitionWaiter<R> {
     reply: tokio::sync::oneshot::Sender<Result<ResidencyGrant<R>, InventoryError>>,
 }
 
+impl<R> AcquisitionWaiter<R> {
+    fn is_warm(&self) -> bool {
+        matches!(self.purpose, ResidencyAcquisition::Warm)
+    }
+
+    fn is_inference(&self) -> bool {
+        matches!(self.purpose, ResidencyAcquisition::Inference { .. })
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedResidencyTarget {
     pub model_id: ModelId,
@@ -150,6 +160,7 @@ struct LoadingResidency<R> {
     operation: tokio::task::JoinHandle<()>,
     gate: LoadGate,
     worker: Option<Arc<dyn ResidencyWorker>>,
+    warm: bool,
     waiters: Vec<AcquisitionWaiter<R>>,
 }
 
@@ -570,7 +581,10 @@ impl ModelOperationFailure {
 }
 
 fn stopped_instance_preparation_error(reason: &ModelReleaseReason) -> InventoryError {
-    if *reason == ModelReleaseReason::UserStop {
+    if matches!(
+        reason,
+        ModelReleaseReason::UserStop | ModelReleaseReason::Replacement
+    ) {
         return InventoryError::ModelOperation {
             code: "model_instance_stopped".to_owned(),
             message: "model instance was stopped".to_owned(),
@@ -775,9 +789,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         match command {
             ResidencyCommand::Acquire(waiter) => self.acquire(waiter),
             ResidencyCommand::AcquisitionCancelled => {
-                if let ResidencyState::Loading(loading) = &mut self.state {
-                    loading.waiters.retain(|waiter| !waiter.reply.is_closed());
-                }
+                self.reconcile_loading();
                 self.reconcile_waiters();
             }
             ResidencyCommand::Lease { instance_id, reply } => {
@@ -904,35 +916,102 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             let _ = waiter.reply.send(Err(Self::inventory_failure(failure)));
             return;
         }
+        let had_queue = !self.queue.is_empty();
+        self.supersede_queued_warm(&waiter.target);
         match &mut self.state {
             ResidencyState::Loading(loading)
                 if loading.instance.model_id == waiter.target.model_id
                     && loading.configuration_key == waiter.target.configuration_key =>
             {
-                Self::notify_progress(&waiter, &loading.instance.lifecycle, loading.details.as_ref());
+                loading.warm |= waiter.is_warm();
+                Self::notify_progress(
+                    &waiter,
+                    &loading.instance.lifecycle,
+                    loading.details.as_ref(),
+                );
                 loading.waiters.push(waiter);
             }
             ResidencyState::Ready(ready)
-                if self.queue.is_empty() && ready.instance.model_id == waiter.target.model_id
+                if self.queue.is_empty()
+                    && ready.instance.model_id == waiter.target.model_id
                     && ready.configuration_key == waiter.target.configuration_key =>
             {
                 self.grant_ready(waiter);
+                if had_queue {
+                    self.publish_current();
+                }
             }
             ResidencyState::Vacant => self.start_loading(waiter),
-            ResidencyState::Loading(_) | ResidencyState::Releasing(_) => {
-                self.enqueue(waiter);
+            ResidencyState::Loading(loading) => {
+                loading.waiters.retain(|candidate| !candidate.reply.is_closed());
+                let has_live_inference = loading
+                    .waiters
+                    .iter()
+                    .any(AcquisitionWaiter::is_inference);
+                let preempt = waiter.is_warm() || !has_live_inference;
+                self.enqueue_by_priority(waiter);
+                if preempt {
+                    self.cancel_loading(ModelReleaseReason::Replacement, Vec::new());
+                }
+            }
+            ResidencyState::Releasing(_) => {
+                self.enqueue_by_priority(waiter);
             }
             ResidencyState::Ready(_) => {
-                let first = self.queue.is_empty();
-                self.enqueue(waiter);
-                if first {
-                    self.reconcile_waiters();
-                    if !self.queue.is_empty() && matches!(self.state, ResidencyState::Ready(_)) {
-                        self.publish_current();
-                    }
+                self.enqueue_by_priority(waiter);
+                self.reconcile_waiters();
+                if !had_queue
+                    && !self.queue.is_empty()
+                    && matches!(self.state, ResidencyState::Ready(_))
+                {
+                    self.publish_current();
                 }
             }
         }
+    }
+
+    /// Re-evaluate an in-progress load after a waiter disconnects: cancel it immediately if a
+    /// queued replacement is waiting behind a load with no live inference callers, or if an
+    /// inference-only load has no remaining callers. Warm loads with no competing demand keep
+    /// going so a detached HTTP caller does not abort an explicit load.
+    fn reconcile_loading(&mut self) {
+        self.queue.retain(|waiter| !waiter.reply.is_closed());
+        let cancel_reason = match &mut self.state {
+            ResidencyState::Loading(loading) => {
+                loading.waiters.retain(|waiter| !waiter.reply.is_closed());
+                let has_live_inference = loading
+                    .waiters
+                    .iter()
+                    .any(AcquisitionWaiter::is_inference);
+                if !has_live_inference && !self.queue.is_empty() {
+                    Some(ModelReleaseReason::Replacement)
+                } else if loading.waiters.is_empty() && !loading.warm {
+                    Some(ModelReleaseReason::UserStop)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(reason) = cancel_reason {
+            self.cancel_loading(reason, Vec::new());
+        }
+    }
+
+    /// A newer acquisition supersedes queued warm loads for a different target so rapid switching
+    /// skips obsolete intermediate models rather than loading and immediately unloading them.
+    fn supersede_queued_warm(&mut self, incoming: &ResolvedResidencyTarget) {
+        let mut retained = std::collections::VecDeque::with_capacity(self.queue.len());
+        while let Some(waiter) = self.queue.pop_front() {
+            if waiter.is_warm() && waiter.target != *incoming {
+                let _ = waiter.reply.send(Err(stopped_instance_preparation_error(
+                    &ModelReleaseReason::Replacement,
+                )));
+            } else {
+                retained.push_back(waiter);
+            }
+        }
+        self.queue = retained;
     }
 
     /// A replacement waits on its caller's demand until the final lease returns.
@@ -963,7 +1042,9 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
     }
 
     /// Waiting for residency is a model wait, before the engine has a request to schedule.
-    fn enqueue(&mut self, waiter: AcquisitionWaiter<D::Resident>) {
+    /// Explicit warm loads take precedence over queued inference requests; concurrent inference
+    /// requests wait in FIFO order.
+    fn enqueue_by_priority(&mut self, waiter: AcquisitionWaiter<D::Resident>) {
         Self::notify_progress(
             &waiter,
             &ModelInstanceLifecycle::Loading {
@@ -973,7 +1054,11 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             },
             None,
         );
-        self.queue.push_back(waiter);
+        if waiter.is_warm() {
+            self.queue.push_front(waiter);
+        } else {
+            self.queue.push_back(waiter);
+        }
     }
 
     fn release_packages(
@@ -1031,6 +1116,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                 planned_allocation: None,
             },
         };
+        let warm = first.is_warm();
         Self::notify_progress(&first, &instance.lifecycle, None);
         self.state = ResidencyState::Loading(LoadingResidency {
             details: None,
@@ -1040,6 +1126,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             operation,
             gate,
             worker: None,
+            warm,
             waiters: vec![first],
         });
         self.publish_current();
@@ -1054,8 +1141,12 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         };
         let mut retained = std::collections::VecDeque::new();
         while let Some(waiter) = self.queue.pop_front() {
+            if waiter.reply.is_closed() {
+                continue;
+            }
             if waiter.target == target {
                 if let ResidencyState::Loading(loading) = &mut self.state {
+                    loading.warm |= waiter.is_warm();
                     Self::notify_progress(&waiter, &loading.instance.lifecycle, loading.details.as_ref());
                     loading.waiters.push(waiter);
                 }
@@ -1142,7 +1233,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
     ) {
         match &self.state {
             ResidencyState::Loading(loading) if loading.instance.id == instance_id => {
-                self.stop_loading(reply);
+                self.cancel_loading(ModelReleaseReason::UserStop, vec![reply]);
             }
             ResidencyState::Ready(ready) if ready.instance.id == instance_id => {
                 self.begin_ready_release(ModelReleaseReason::UserStop, vec![reply]);
@@ -1156,16 +1247,20 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         }
     }
 
-    fn stop_loading(&mut self, reply: tokio::sync::oneshot::Sender<Result<(), InventoryError>>) {
+    fn cancel_loading(
+        &mut self,
+        reason: ModelReleaseReason,
+        stop_replies: Vec<tokio::sync::oneshot::Sender<Result<(), InventoryError>>>,
+    ) {
         let ResidencyState::Loading(mut loading) =
             std::mem::replace(&mut self.state, ResidencyState::Vacant)
         else {
             unreachable!()
         };
         for waiter in loading.waiters.drain(..) {
-            let _ = waiter.reply.send(Err(stopped_instance_preparation_error(
-                &ModelReleaseReason::UserStop,
-            )));
+            let _ = waiter
+                .reply
+                .send(Err(stopped_instance_preparation_error(&reason)));
         }
         // The load's sequence is closed before its worker ends: it reacts to that end by starting
         // its next worker, which the closed sequence refuses. A worker it started before is
@@ -1190,7 +1285,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             id: loading.instance.id,
             model_id: loading.instance.model_id,
             lifecycle: ModelInstanceLifecycle::Stopping {
-                reason: ModelReleaseReason::UserStop,
+                reason,
                 allocation: ModelStoppingAllocation::Planned {
                     allocation: match loading.instance.lifecycle {
                         ModelInstanceLifecycle::Loading {
@@ -1203,13 +1298,13 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         };
         self.state = ResidencyState::Releasing(ReleasingResidency {
             instance: stopping,
-            reason: ModelReleaseReason::UserStop,
+            reason,
             terminal_failure: None,
             operation: ReleaseOperation::StoppingLoad {
                 operation: completion,
                 worker,
             },
-            stop_replies: vec![reply],
+            stop_replies,
         });
         self.publish_current();
     }
@@ -2416,7 +2511,10 @@ mod tests {
             let client = client.clone();
             tokio::spawn(async move {
                 client
-                    .acquire(test_target(model_id), ResidencyAcquisition::Warm)
+                    .acquire(
+                        test_target(model_id),
+                        ResidencyAcquisition::Inference { progress: None },
+                    )
                     .await
             })
         };
@@ -2990,18 +3088,417 @@ mod tests {
 
     #[test]
     fn explicit_stop_is_a_canonical_non_retryable_preparation_result() {
-        match stopped_instance_preparation_error(&ModelReleaseReason::UserStop) {
-            InventoryError::ModelOperation {
-                code,
-                message,
-                retryable,
-            } => {
-                assert_eq!(code, "model_instance_stopped");
-                assert_eq!(message, "model instance was stopped");
-                assert!(!retryable);
+        for reason in [ModelReleaseReason::UserStop, ModelReleaseReason::Replacement] {
+            match stopped_instance_preparation_error(&reason) {
+                InventoryError::ModelOperation {
+                    code,
+                    message,
+                    retryable,
+                } => {
+                    assert_eq!(code, "model_instance_stopped");
+                    assert_eq!(message, "model instance was stopped");
+                    assert!(!retryable);
+                }
+                error => panic!("unexpected stopped-instance result for {reason:?}: {error:?}"),
             }
-            error => panic!("unexpected stopped-instance result: {error:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn warm_load_preempts_in_progress_warm_load_immediately() {
+        let (client, mut loads, _, actor) = test_residency(false);
+        let first = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(test_target("model-a"), ResidencyAcquisition::Warm)
+                    .await
+            }
+        });
+        let (first_id, first_model) = loads.recv().await.expect("first load admitted");
+        assert_eq!(first_model, "model-a:gguf:test");
+
+        let second = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(test_target("model-b"), ResidencyAcquisition::Warm)
+                    .await
+            }
+        });
+        let (second_id, second_model) = loads.recv().await.expect("second load preempts first");
+        assert_eq!(second_model, "model-b:gguf:test");
+        assert_ne!(first_id, second_id);
+        assert_explicit_stop(first.await.expect("first task"));
+
+        let snapshot = client.snapshot().await.unwrap();
+        assert!(snapshot.instances.iter().any(|instance| {
+            instance.id == first_id
+                && matches!(
+                    instance.lifecycle,
+                    ModelInstanceLifecycle::Stopped {
+                        reason: ModelReleaseReason::Replacement
+                    }
+                )
+        }));
+        assert!(snapshot.instances.iter().any(|instance| {
+            instance.id == second_id
+                && matches!(instance.lifecycle, ModelInstanceLifecycle::Loading { .. })
+        }));
+
+        client.stop(second_id).await.expect("cleanup stop");
+        assert_explicit_stop(second.await.expect("second task"));
+        actor.abort();
+    }
+
+    #[tokio::test]
+    async fn warm_load_preempts_in_progress_inference_load_immediately() {
+        let (client, mut loads, _, actor) = test_residency(false);
+        let first = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(
+                        test_target("model-a"),
+                        ResidencyAcquisition::Inference { progress: None },
+                    )
+                    .await
+            }
+        });
+        let (first_id, _) = loads.recv().await.expect("first inference load admitted");
+
+        let second = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(test_target("model-b"), ResidencyAcquisition::Warm)
+                    .await
+            }
+        });
+        let (second_id, second_model) = loads.recv().await.expect("warm load preempts inference");
+        assert_eq!(second_model, "model-b:gguf:test");
+        assert_ne!(first_id, second_id);
+        assert_explicit_stop(first.await.expect("preempted inference gets stopped error"));
+
+        client.stop(second_id).await.expect("cleanup stop");
+        assert_explicit_stop(second.await.expect("second task"));
+        actor.abort();
+    }
+
+    #[tokio::test]
+    async fn inference_load_preempts_in_progress_warm_load_immediately() {
+        let (client, mut loads, _, actor) = test_residency(false);
+        let first = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(test_target("model-a"), ResidencyAcquisition::Warm)
+                    .await
+            }
+        });
+        let (first_id, _) = loads.recv().await.expect("warm load admitted");
+
+        let second = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(
+                        test_target("model-b"),
+                        ResidencyAcquisition::Inference { progress: None },
+                    )
+                    .await
+            }
+        });
+        let (second_id, second_model) = loads.recv().await.expect("inference preempts warm load");
+        assert_eq!(second_model, "model-b:gguf:test");
+        assert_ne!(first_id, second_id);
+        assert_explicit_stop(first.await.expect("warm load superseded"));
+
+        client.stop(second_id).await.expect("cleanup stop");
+        assert_explicit_stop(second.await.expect("second task"));
+        actor.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelled_inference_load_preempts_for_queued_inference_immediately() {
+        let (client, mut loads, _, actor) = test_residency(false);
+        let first = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(
+                        test_target("model-a"),
+                        ResidencyAcquisition::Inference { progress: None },
+                    )
+                    .await
+            }
+        });
+        let (first_id, _) = loads.recv().await.expect("first inference admitted");
+
+        let second = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(
+                        test_target("model-b"),
+                        ResidencyAcquisition::Inference { progress: None },
+                    )
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            loads.try_recv().is_err(),
+            "second inference queues politely behind active first inference"
+        );
+
+        first.abort();
+        let (second_id, second_model) = loads
+            .recv()
+            .await
+            .expect("cancelling first inference immediately advances to second");
+        assert_eq!(second_model, "model-b:gguf:test");
+        assert_ne!(first_id, second_id);
+
+        client.stop(second_id).await.expect("cleanup stop");
+        assert_explicit_stop(second.await.expect("second task"));
+        actor.abort();
+    }
+
+    #[tokio::test]
+    async fn orphaned_inference_load_cancels_only_when_its_last_waiter_cancels() {
+        let (client, mut loads, _, actor) = test_residency(false);
+        let first = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(
+                        test_target("model-a"),
+                        ResidencyAcquisition::Inference { progress: None },
+                    )
+                    .await
+            }
+        });
+        let (instance_id, _) = loads.recv().await.expect("first inference admitted");
+        let second = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(
+                        test_target("model-a"),
+                        ResidencyAcquisition::Inference { progress: None },
+                    )
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+
+        // Dropping one of two inference waiters keeps the shared load going.
+        first.abort();
+        tokio::task::yield_now().await;
+        let snapshot = client.snapshot().await.unwrap();
+        assert!(snapshot.instances.iter().any(|instance| {
+            instance.id == instance_id
+                && matches!(instance.lifecycle, ModelInstanceLifecycle::Loading { .. })
+        }));
+
+        // Dropping the last inference waiter cancels the orphaned load immediately.
+        second.abort();
+        let mut stopped = false;
+        for _ in 0..32 {
+            let snapshot = client.snapshot().await.unwrap();
+            if snapshot.instances.iter().any(|instance| {
+                instance.id == instance_id
+                    && matches!(
+                        instance.lifecycle,
+                        ModelInstanceLifecycle::Stopped {
+                            reason: ModelReleaseReason::UserStop
+                        }
+                    )
+            }) {
+                stopped = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(stopped, "orphaned inference load should cancel immediately");
+        actor.abort();
+    }
+
+    #[tokio::test]
+    async fn rapid_warm_switching_skips_obsolete_intermediate_models() {
+        let (client, inbox) = ResidencyClient::channel();
+        let (loads_tx, mut loads) = tokio::sync::mpsc::unbounded_channel();
+        let sequences = Arc::new(Mutex::new(Vec::new()));
+        let driver = TestResidencyDriver {
+            client: client.clone(),
+            next_instance_id: Arc::new(AtomicU64::new(1)),
+            loads: loads_tx,
+            auto_ready: false,
+            workers: Arc::default(),
+            idle_timeout: std::time::Duration::from_secs(600),
+            idles: Arc::default(),
+            sequences: Arc::clone(&sequences),
+            demand_ends: Arc::default(),
+        };
+        let actor = tokio::spawn(ModelResidency::new(driver).run(inbox));
+
+        let a = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(test_target("model-a"), ResidencyAcquisition::Warm)
+                    .await
+            }
+        });
+        let (a_id, _) = loads.recv().await.expect("model-a admitted");
+
+        // Keep model-a's load sequence alive briefly so model-a stays in StoppingLoad while
+        // model-b and model-c arrive back-to-back.
+        let held_sequence = sequences
+            .lock()
+            .unwrap()
+            .first()
+            .and_then(std::sync::Weak::upgrade)
+            .expect("model-a sequence is live");
+
+        let b = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(test_target("model-b"), ResidencyAcquisition::Warm)
+                    .await
+            }
+        });
+        // Wait until model-a transitions to Stopping (preempted by B) while still held by sequence.
+        let mut stopping = false;
+        for _ in 0..32 {
+            let snapshot = client.snapshot().await.unwrap();
+            if snapshot.instances.iter().any(|instance| {
+                instance.id == a_id
+                    && matches!(
+                        instance.lifecycle,
+                        ModelInstanceLifecycle::Stopping {
+                            reason: ModelReleaseReason::Replacement,
+                            ..
+                        }
+                    )
+            }) {
+                stopping = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(stopping, "model-a should be stopping for replacement");
+
+        // Model-c arrives before model-a finishes retiring: model-b is superseded immediately.
+        let c = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(test_target("model-c"), ResidencyAcquisition::Warm)
+                    .await
+            }
+        });
+        assert_explicit_stop(b.await.expect("model-b superseded while queued"));
+        assert!(loads.try_recv().is_err(), "model-b must never start loading");
+
+        // Release model-a's sequence: model-c starts directly.
+        drop(held_sequence);
+        let (c_id, c_model) = loads.recv().await.expect("model-c starts directly");
+        assert_eq!(c_model, "model-c:gguf:test");
+        assert_explicit_stop(a.await.expect("model-a task"));
+
+        client.stop(c_id).await.expect("cleanup stop");
+        assert_explicit_stop(c.await.expect("model-c task"));
+        actor.abort();
+    }
+
+    #[tokio::test]
+    async fn warm_load_for_draining_ready_model_cancels_queued_warm_replacement() {
+        let (client, mut loads, _, actor) = test_residency(true);
+        let lease = match client
+            .acquire(
+                test_target("model-a"),
+                ResidencyAcquisition::Inference { progress: None },
+            )
+            .await
+            .expect("model-a ready")
+        {
+            ResidencyGrant::Lease(lease) => lease,
+            ResidencyGrant::Ready(_) => panic!("expected lease"),
+        };
+        let (a_id, _) = loads.recv().await.unwrap();
+
+        let b = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(test_target("model-b"), ResidencyAcquisition::Warm)
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            client.snapshot().await.unwrap().instances[0].lifecycle,
+            ModelInstanceLifecycle::Stopping {
+                reason: ModelReleaseReason::Replacement,
+                ..
+            }
+        ));
+
+        // Switching back to model-a cancels queued model-b and restores Ready(model-a).
+        let mut invalidations = client.subscribe();
+        let granted = client
+            .acquire(test_target("model-a"), ResidencyAcquisition::Warm)
+            .await
+            .expect("re-acquiring draining resident succeeds immediately");
+        assert!(matches!(granted, ResidencyGrant::Ready(instance) if instance.id == a_id));
+        assert_explicit_stop(b.await.expect("queued model-b superseded"));
+        assert!(
+            invalidations.try_recv().is_ok(),
+            "restoring Ready from draining must publish an invalidation"
+        );
+        assert!(matches!(
+            client.snapshot().await.unwrap().instances[0].lifecycle,
+            ModelInstanceLifecycle::Ready { .. }
+        ));
+
+        drop(lease);
+        tokio::task::yield_now().await;
+        assert!(loads.try_recv().is_err(), "model-b must not start after lease drop");
+        client.stop(a_id).await.expect("cleanup stop");
+        actor.abort();
+    }
+
+    #[tokio::test]
+    async fn stop_escalates_preempted_load_and_unload_load_unload_cycles_cleanly() {
+        let (client, mut loads, _, actor) = test_residency(true);
+        // Repeated load -> unload -> load -> unload across models leaves clean residency.
+        for model in ["model-a", "model-b", "model-a"] {
+            let ResidencyGrant::Ready(instance) = client
+                .acquire(test_target(model), ResidencyAcquisition::Warm)
+                .await
+                .expect("warm load succeeds")
+            else {
+                panic!("expected ready instance");
+            };
+            let (loaded_id, loaded_model) = loads.recv().await.unwrap();
+            assert_eq!(loaded_id, instance.id);
+            assert_eq!(loaded_model, format!("{model}:gguf:test"));
+            client.stop(instance.id.clone()).await.expect("unload succeeds");
+            let snapshot = client.snapshot().await.unwrap();
+            assert!(snapshot.instances.iter().any(|entry| {
+                entry.id == instance.id
+                    && matches!(
+                        entry.lifecycle,
+                        ModelInstanceLifecycle::Stopped {
+                            reason: ModelReleaseReason::UserStop
+                        }
+                    )
+            }));
+        }
+        actor.abort();
     }
 
 }

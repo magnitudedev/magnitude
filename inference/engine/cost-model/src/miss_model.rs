@@ -44,6 +44,7 @@ pub const LOCALITY_EXPONENT: f64 = 1.0;
 pub struct MissModel {
     experts: f64,
     choices: f64,
+    alpha: f64,
     /// Per-expert single-row selection probability `p_j ∈ [0, 1]`, sorted
     /// hottest-first, summing to `choices`.
     probs: Vec<f64>,
@@ -95,8 +96,64 @@ impl MissModel {
         if let Some(last) = prefix.last_mut() {
             *last = choices as f64;
         }
-        Self { experts: experts as f64, choices: choices as f64, probs, prefix }
+        Self { experts: experts as f64, choices: choices as f64, alpha, probs, prefix }
     }
+
+    /// Locality exponent `α` used by this model (`0.0` = uniform, `1.0` = Zipf).
+    pub fn alpha(&self) -> f64 {
+        self.alpha
+    }
+
+    /// Unmeasured uncertainty band `(zipf_miss, uniform_miss)` at `share`,
+    /// bracketing canonical Zipf (`α = 1.0`) and adversarial uniform (`α = 0.0`)
+    /// until live routing measurements replace the prior.
+    pub fn uncertainty_band(experts: u64, choices: u64, share: f64) -> (f64, f64) {
+        let low = Self::with_locality(experts, choices, LOCALITY_EXPONENT).misses(share);
+        let high = Self::with_locality(experts, choices, 0.0).misses(share);
+        (low.min(high), low.max(high))
+    }
+
+    /// Fit the exact Zipf locality exponent `α ∈ [0.0, 4.0]` matching an
+    /// observed `(share, miss_rate)` measurement from live decode via bisection.
+    pub fn fit_locality(experts: u64, choices: u64, share: f64, observed_miss: f64) -> f64 {
+        let target = observed_miss.clamp(0.0, 1.0);
+        let mut lo = 0.0_f64;
+        let mut hi = 4.0_f64;
+        if Self::with_locality(experts, choices, lo).misses(share) <= target {
+            return lo;
+        }
+        if Self::with_locality(experts, choices, hi).misses(share) >= target {
+            return hi;
+        }
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            if Self::with_locality(experts, choices, mid).misses(share) > target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    }
+}
+
+#[cfg(test)]
+mod m9_locality_tests {
+    use super::*;
+
+    #[test]
+    fn miss_model_fits_measured_locality_and_bounds_uncertainty() {
+        let (low, high) = MissModel::uncertainty_band(128, 8, 0.25);
+        assert!(low < high && (high - 0.75).abs() < 1e-12);
+        // Round-trip fit for an observed α = 1.45 routing distribution:
+        let true_alpha = 1.45;
+        let obs = MissModel::with_locality(128, 8, true_alpha).misses(0.25);
+        let fitted = MissModel::fit_locality(128, 8, 0.25, obs);
+        assert!((fitted - true_alpha).abs() < 1e-4, "fitted={fitted}, true={true_alpha}");
+    }
+}
+
+impl MissModel {
 
     /// `m(s)`: the share of a single row's routed experts that a bank holding
     /// the hottest share `share` of the layer's experts lacks.

@@ -933,6 +933,10 @@ pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     /// preventing repeated failing allocation calls until memory is released or
     /// `free`/`budget` genuinely increases by at least one block unit.
     growth_refused: [Option<GrowthRefusal>; crate::planning::BankTier::COUNT],
+    /// Observed one-time wall-time pause (seconds) of the most recent bank
+    /// growth per tier, used to amortize partial-grow admission against the
+    /// ledger's `CacheKind::Bank` `Value::seconds_per_byte`.
+    last_grow_seconds: [f64; crate::planning::BankTier::COUNT],
     /// A cut of the expert bank begun beside a running chain, until the
     /// owner takes it ([`Self::take_running_release`]): the storage it
     /// resizes.
@@ -2033,6 +2037,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.execution.load().chains_front()
     }
 
+    /// Whether the settled plan expects to park the drafter's resident weights
+    /// in host RAM during single-stream target prefill so wide prompt groups
+    /// fit in device VRAM.
+    pub fn parks_drafter_for_prefill(&self) -> bool {
+        self.execution.load().parks_drafter_for_prefill()
+    }
+
     /// Whether the loaded target graph carries host-supplied front-row guesses
     /// (`routed_step`, `kept_guesses`), including banked separate drafters
     /// (DSpark / DFlash) as well as embedded fronting heads.
@@ -2823,6 +2834,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.bind_component(ReservationLane::Head)
     }
 
+    /// Take a settled post-startup reading (`after_idle = true`) so one-time
+    /// uncharged `open_target_bank` / driver / graph host RSS is absorbed into
+    /// `others` without poisoning `guarantee` (`read.rise`) before startup
+    /// component binding (`bind_head`).
+    pub fn settle_startup_memory(&self) {
+        self.memory.borrow().settled_read_after(self.resources.ledgers(), true);
+    }
+
     /// Take a settled post-startup `HostRam` reading (`after_idle = true`) and
     /// begin background backing of the linked host tier, clamped to live pinned
     /// host room.
@@ -2862,6 +2881,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if !needs_bind {
             return Ok(());
         }
+        // When restoring a host-parked drafter at the prefill→decode handoff,
+        // synchronously release `IdleClass` (and any still-open prompt group)
+        // BEFORE entering the restore change so physical VRAM never holds both
+        // `IdleClass` and `ResidentHead` simultaneously.
+        if lane == ReservationLane::Head && self.head_component.is_parked() {
+            if self.group_class.is_some() {
+                self.close_group()?;
+            }
+            self.release_idle_class_now()?;
+        }
         let changes = self.resources.ledgers().changes().clone();
         changes.change(|keeping| {
             let claiming = &keeping.claims();
@@ -2869,11 +2898,94 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             let device = self.domain.device().clone();
             match lane {
                 ReservationLane::Head if !self.family.head_is_bound() => {
+                    if let Some(parked) = self.head_component.take_parked() {
+                        let restore_began = std::time::Instant::now();
+                        let bytes = parked.total_bytes();
+                        let available_room = Some(
+                            self.memory
+                                .borrow()
+                                .settled_read_after(self.resources.ledgers(), false)
+                                .room_after(self.resources.ledgers())
+                                .device
+                                .room()
+                                .saturating_sub(bytes),
+                        );
+                        let constants = crate::planning::device_claim_bytes_for_allocations(
+                            device.backend(),
+                            self.head_component
+                                .loader()
+                                .ok_or_else(|| DomainError::Input("head component is disabled".into()))?
+                                .binding_constant_allocations()
+                                .map_err(DomainError::Input)?,
+                            available_room,
+                        )
+                        .map_err(DomainError::Input)?;
+                        let weights = match self.claim_growth(
+                            claiming,
+                            crate::memory::ledger::CommittedKind::Component,
+                            crate::memory::ClaimDemand { device: bytes, ..Default::default() },
+                        ) {
+                            Ok(weights) => weights,
+                            Err(error) => {
+                                self.head_component.put_parked(parked);
+                                return Err(error);
+                            }
+                        };
+                        let loader = self
+                            .head_component
+                            .loader()
+                            .expect("parked head component holds a loader");
+                        let resident = match loader.restore_from_parked(weights, parked) {
+                            Ok(resident) => resident,
+                            Err((error, parked)) => {
+                                self.head_component.put_parked(parked);
+                                return Err(self.import_error(&error));
+                            }
+                        };
+                        let bound = (|| -> Result<(), DomainError> {
+                            let mut binding = self.claim_growth(
+                                claiming,
+                                crate::memory::ledger::CommittedKind::Component,
+                                crate::memory::ClaimDemand { device: constants, ..Default::default() },
+                            )?;
+                            binding.allocate(&device, |charges| self.family.bind_head(charges, resident, &self.definition))?;
+                            let mut binding_claims = binding.into_claims();
+                            binding_claims
+                                .iter_mut()
+                                .for_each(crate::memory::ledger::Claim::fit_allocated);
+                            self.head_component.mark_bound(binding_claims);
+                            self.hold_bound_head(claiming)
+                        })();
+                        if bound.is_err() {
+                            self.head_component.unload();
+                        } else {
+                            tracing::info!(
+                                bytes,
+                                restore_ms = restore_began.elapsed().as_secs_f64() * 1000.0,
+                                "restored parked drafter head from host RAM"
+                            );
+                        }
+                        return bound;
+                    }
                     let loader = self
                         .head_component
                         .loader()
                         .ok_or_else(|| DomainError::Input("head component is disabled".into()))?;
-                    let constants = loader.binding_constant_bytes().map_err(DomainError::Input)?;
+                    let available_room = Some(
+                        self.memory
+                            .borrow()
+                            .settled_read_after(self.resources.ledgers(), false)
+                            .room_after(self.resources.ledgers())
+                            .device
+                            .room()
+                            .saturating_sub(self.execution.resources().bytes().head_weights),
+                    );
+                    let constants = crate::planning::device_claim_bytes_for_allocations(
+                        device.backend(),
+                        loader.binding_constant_allocations().map_err(DomainError::Input)?,
+                        available_room,
+                    )
+                    .map_err(DomainError::Input)?;
                     let (resident, fresh) = self.import_component(
                         claiming,
                         loader,
@@ -2887,7 +2999,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             crate::memory::ClaimDemand { device: constants, ..Default::default() },
                         )?;
                         binding.allocate(&device, |charges| self.family.bind_head(charges, resident, &self.definition))?;
-                        self.head_component.mark_bound(binding.into_claims());
+                        let mut binding_claims = binding.into_claims();
+                        binding_claims
+                            .iter_mut()
+                            .for_each(crate::memory::ledger::Claim::fit_allocated);
+                        self.head_component.mark_bound(binding_claims);
                         self.hold_bound_head(claiming)
                     })();
                     if bound.is_err() && fresh {
@@ -2900,7 +3016,21 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         .vision_component
                         .loader()
                         .ok_or_else(|| DomainError::Input("vision component is disabled".into()))?;
-                    let constants = loader.binding_constant_bytes().map_err(DomainError::Input)?;
+                    let available_room = Some(
+                        self.memory
+                            .borrow()
+                            .settled_read_after(self.resources.ledgers(), false)
+                            .room_after(self.resources.ledgers())
+                            .device
+                            .room()
+                            .saturating_sub(self.execution.resources().bytes().vision_weights),
+                    );
+                    let constants = crate::planning::device_claim_bytes_for_allocations(
+                        device.backend(),
+                        loader.binding_constant_allocations().map_err(DomainError::Input)?,
+                        available_room,
+                    )
+                    .map_err(DomainError::Input)?;
                     let (resident, fresh) = self.import_component(
                         claiming,
                         loader,
@@ -2914,7 +3044,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             crate::memory::ClaimDemand { device: constants, ..Default::default() },
                         )?;
                         binding.allocate(&device, |charges| self.family.bind_vision(charges, resident, &self.definition))?;
-                        self.vision_component.mark_bound(binding.into_claims());
+                        let mut binding_claims = binding.into_claims();
+                        binding_claims
+                            .iter_mut()
+                            .for_each(crate::memory::ledger::Claim::fit_allocated);
+                        self.vision_component.mark_bound(binding_claims);
                         Ok(())
                     })();
                     if bound.is_err() && fresh {
@@ -3290,7 +3424,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // them) as their allocations charged them, with groups of one
         // place; a group's class beyond it is claimed as the group opens
         // (`Self::open_group`).
-        let arena = recorded.claim_arena(resources.ledgers().device(), family.target_runtime_scratch_bytes());
+        let runtime_scratch = family
+            .target_runtime_scratch_bytes()
+            .map_err(DomainError::Input)?;
+        let arena = recorded.claim_arena(resources.ledgers().device(), runtime_scratch);
         let id = resources.domain().clone();
         let domain = Box::new(Self {
             execution,
@@ -3330,6 +3467,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             resize_held: ResizeHeld::default(),
             shrink_step: false,
             growth_refused: [None; crate::planning::BankTier::COUNT],
+            last_grow_seconds: [0.0; crate::planning::BankTier::COUNT],
             running_release: None,
             _owner: owner,
             teardown: Default::default(),

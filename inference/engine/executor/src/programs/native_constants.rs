@@ -843,21 +843,34 @@ impl GraphConstant {
 
 /// The binder uploads one tensor for each distinct constant value. Count the
 /// same unique set before binding so the capacity grant covers its allocation.
-pub(crate) fn distinct_storage_bytes<'a>(
+pub(crate) fn distinct_storage_allocations<'a>(
     constants: impl IntoIterator<Item = &'a GraphConstant>,
-) -> Result<u64, String> {
+) -> Result<Vec<u64>, String> {
     let mut unique = Vec::<&GraphConstant>::new();
-    let mut total = 0u64;
+    let mut allocations = Vec::new();
     for constant in constants {
         if unique.iter().any(|other| other.same_storage_as(constant)) {
             continue;
         }
-        total = total
-            .checked_add(constant.storage_bytes()?)
-            .ok_or("graph constant charge overflows")?;
+        let bytes = constant.storage_bytes()?;
+        if bytes > 0 {
+            allocations.push(bytes);
+        }
         unique.push(constant);
     }
-    Ok(total)
+    Ok(allocations)
+}
+
+pub(crate) fn distinct_storage_bytes<'a>(
+    constants: impl IntoIterator<Item = &'a GraphConstant>,
+) -> Result<u64, String> {
+    distinct_storage_allocations(constants)?
+        .into_iter()
+        .try_fold(0u64, |total, bytes| {
+            total
+                .checked_add(bytes)
+                .ok_or_else(|| "graph constant charge overflows".to_owned())
+        })
 }
 
 /// Metadata-only family holdings. Each graph contributes independently to
@@ -949,13 +962,22 @@ impl CheckedGraphFamilyResources {
     }
 
     pub(crate) fn finish(self) -> Result<CheckedGraphResources, String> {
+        let binding_constant_allocations = distinct_storage_allocations(self.constants.iter())?;
+        let binding_constant_bytes = binding_constant_allocations
+            .iter()
+            .try_fold(0u64, |total, &bytes| {
+                total
+                    .checked_add(bytes)
+                    .ok_or_else(|| "graph constant charge overflows".to_owned())
+            })?;
         Ok(CheckedGraphResources {
             host_heap: self
                 .plans
                 .plus(self.constant_heap()?)
                 .ok_or("checked graph host heap overflows")?,
             storage: self.storage.ok_or("checked graph family has no class")?,
-            binding_constant_bytes: distinct_storage_bytes(self.constants.iter())?,
+            binding_constant_bytes,
+            binding_constant_allocations,
             graphs: LaunchGraphs::of_serial(self.graphs).ok_or("checked graph family census overflows")?,
         })
     }
@@ -970,6 +992,9 @@ pub(crate) struct CheckedGraphResources {
     /// family's are within ([`CheckedGraphFamilyResources::include_graph`]).
     pub(crate) graphs: LaunchGraphs,
     pub(crate) binding_constant_bytes: u64,
+    /// Individual device allocation extents summed by `binding_constant_bytes`,
+    /// priced through `seismic::device_block_packing` at live store pressure.
+    pub(crate) binding_constant_allocations: Vec<u64>,
     pub(crate) host_heap: HostHeap,
 }
 

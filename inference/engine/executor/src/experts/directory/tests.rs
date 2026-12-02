@@ -256,6 +256,7 @@ fn lent_vram_promotion_retains_host_copy_so_prefill_lease_has_zero_writebacks_or
             terms: magnitude_cost_model::Terms { compute: 0., drive: 1., link: 0., cpu: 0., memory: 0. },
             drive: 1.,
             link: 0.,
+            demand_stall: 0.,
         }),
     );
     for expert in 0..4 {
@@ -1033,7 +1034,7 @@ fn a_grown_bank_beside_a_full_tier_leaves_the_rest_to_the_file() {
 #[test]
 fn a_write_back_pays_where_the_drive_binds() {
     let terms = |compute, drive, link| magnitude_cost_model::Terms { compute, drive, link, cpu: 0., memory: 0. };
-    let drive_binds = WriteBack { terms: terms(1., 4., 1.), drive: 1., link: 1. };
+    let drive_binds = WriteBack { terms: terms(1., 4., 1.), drive: 1., link: 1., demand_stall: 0. };
     assert!(drive_binds.pays(8., 4.), "two drive reads a step saved for a quarter of a copy");
     assert!(!drive_binds.pays(0., 4.), "an expert never used again saves nothing");
     let link_binds = WriteBack { terms: terms(1., 4., 4.), ..drive_binds };
@@ -1068,7 +1069,7 @@ fn written_back_victim(priced: bool) -> Directory {
     assert_eq!(directory.located(0, 1), Located::Lacked);
     (0..2).for_each(|layer| directory.price_copies(layer, Some(1.)));
     let terms = magnitude_cost_model::Terms { compute: 0., drive: 1., link: 0., cpu: 0., memory: 0. };
-    let price = priced.then_some(WriteBack { terms, drive: 1., link: 0. });
+    let price = priced.then_some(WriteBack { terms, drive: 1., link: 0., demand_stall: 0. });
     (0..2).for_each(|layer| directory.price_write_backs(layer, price));
     for step in 1..=163 {
         match step {
@@ -1776,33 +1777,33 @@ fn seed_skips_lent_and_stage_ring_and_keeps_seeded_from_at_lent() {
     steps.begin_through(10);
 
     // `seeded_from` MUST stay equal to `lent` (matching GPU `routed_seed_commit`).
-    // During decode (`!leasing`), `0..lent` are reclaimed for permanent decode residency.
+    // Under unified `BankPool`, zero static VRAM is carved out for staging:
+    // during decode (`!leasing`), all `total_records` are permanent residency.
     assert_eq!(directory.seeded_from(0), lent);
-    assert_eq!(directory.capacity(0), total_records - stage_slots);
+    assert_eq!(directory.capacity(0), total_records);
     assert_eq!(directory.stage_ring_half(0), stage_slots / 2);
 
     // Lease `0..lent` for prompt group starting at step 1, then seed 4 experts.
     let group = ScratchGroup::at(1, 1);
     assert!(directory.lease(0, group, false, None), "lent records 0..2 lease cleanly");
-    assert_eq!(directory.capacity(0), total_records - lent - stage_slots, "while leased, 0..lent leave decode capacity");
+    assert_eq!(directory.capacity(0), total_records - lent, "while leased, 0..lent leave decode capacity");
 
     let routed = [(0usize, 10u32, 1u64), (1, 10, 1), (2, 10, 1), (3, 10, 1)];
     let (seeds, evicted) = directory.seed(at(1, 0), group, 0, &routed, &[], |_| true);
-    assert_eq!(seeds.len(), 4, "all 4 permanent records 6..10 are seeded");
+    assert_eq!(seeds.len(), 4, "4 experts seeded into unified non-lent pool");
     assert!(evicted.is_empty());
     let mut indices: Vec<usize> = seeds.iter().map(|&(_, rec)| rec.index()).collect();
     indices.sort_unstable();
-    assert_eq!(indices, vec![6, 7, 8, 9], "seed must never touch 0..lent or staging ring 2..6");
+    assert_eq!(indices, vec![2, 3, 4, 5], "seed takes free non-lent slots starting at lent");
     for &idx in &indices {
-        assert!(!directory.is_stage_slot(0, idx));
         assert!(idx >= directory.seeded_from(0));
         // GPU `routed_seed_commit` offset relative to `ExpertBankPlan::seeded_from` (`lent`).
         assert_eq!(idx - directory.seeded_from(0), idx - lent);
     }
 
-    // Staging ring `2..6` remains completely untouched and ready for even/odd DMA staging.
-    assert_eq!(directory.free_stage_slot(0, 2), Some(2));
-    assert_eq!(directory.free_stage_slot(0, 3), Some(4));
+    // Remaining unified Free slots `6..10` are immediately claimable for dynamic DMA staging.
+    assert_eq!(directory.free_stage_slot(0, 2), Some(6));
+    assert_eq!(directory.free_stage_slot(0, 3), Some(6));
 }
 
 #[test]
@@ -1834,18 +1835,18 @@ fn claim_carryover_prices_eviction_on_full_two_tier_bank() {
     }
 
     // 1. Non-positive net_benefit is ALWAYS rejected (even if reserve slots exist).
-    assert!(matches!(directory.claim_carryover(0, 2, 1, Taking::Ahead, 0.0, true), Claim::Short));
-    assert!(matches!(directory.claim_carryover(0, 2, 1, Taking::Ahead, -0.25, true), Claim::Short));
+    assert!(matches!(directory.claim_carryover(0, 2, 1, Taking::Ahead, 0.0, 1.0, 0.0), Claim::Short));
+    assert!(matches!(directory.claim_carryover(0, 2, 1, Taking::Ahead, -0.25, 1.0, 0.0), Claim::Short));
 
-    // 2. On a full bank (`keep = 2`, zero free slots), `strict_rank = true`
-    // rejects tied candidates (`cand_uses == victim_uses`) to prevent tie-churn.
+    // 2. On a full bank (`keep = 2`, zero free slots), tied candidates
+    // (`cand_uses == victim_uses`) are rejected to prevent tie-churn.
     assert!(
-        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, 0.5, true), Claim::Short),
-        "strict_rank carryover must reject tied eviction on full 2-tier bank"
+        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, 0.5, 1.0, 0.0), Claim::Short),
+        "carryover must reject tied eviction on full 2-tier bank"
     );
 
     // 3. When a free slot is available (`keep = 1`), positive net_benefit admits without evicting.
-    let claim = directory.claim_carryover(0, 2, 1, Taking::Ahead, 0.5, true);
+    let claim = directory.claim_carryover(0, 2, 1, Taking::Ahead, 0.5, 1.0, 0.0);
     assert!(matches!(claim, Claim::Taken(_)), "profitable carryover must admit into free slot");
 }
 
@@ -1974,6 +1975,80 @@ fn promotions_and_stage_slots_skip_transport_pinned_slots() {
     assert!(transport.can_reuse_slot(pinned_perm));
 }
 
+#[test]
+fn drain_lent_staging_detaches_hint_owner_so_next_prefill_lease_never_deadlocks() {
+    use crate::experts::transport::{DestSlot, ExpertKey, ExpertTransport, SourceRef};
+
+    let transport = ExpertTransport::new_registry_only();
+    let experts = 8;
+    let map_words = 2;
+    let host = HostTier {
+        records: vec![experts as u32],
+        lent: vec![0],
+        reserve: 0,
+        placement: Placement::Tier {
+            bank_maps: vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))],
+            tier_maps: vec![LandingMap::Tier(cpu_words(&[experts as u64], -1))],
+            lent: (0, 2),
+            stage_slots: vec![2],
+        },
+    };
+    let mut directory = Directory::new(&[4], &[0], &[experts], host);
+    let Claim::Taken(grant) = directory.claim_landing(0, 3, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+        panic!("expected host slot for expert 3");
+    };
+    let host_rec = HostRecord(grant.record());
+    directory.landed(0, host_rec, 3, Some(1));
+    let held_rec = directory.hold_tier(0, 3).expect("hold tier record for staging DMA");
+    assert_eq!(held_rec, host_rec);
+    let lent_slot = DestSlot { group: 0, slot: 1 };
+
+    // Simulate Request 1 decode staging a speculative hint for future step 99
+    // into lent slot 1, a consumer joining while in-flight, and DMA landing
+    // before Request 1 stops (so step 99 never runs and `drain_staging_with`
+    // never drains slot 1).
+    let key = ExpertKey { group: 0, layer: 0, expert: 3 };
+    let source = SourceRef { tier_record: host_rec.0 as usize, generation: 1 };
+    let hint_id = transport.register_in_flight_hint(key, source, lent_slot, None);
+    directory.stage(0, 1, (0, 3), 99, host_rec, 7, 1);
+    let joined = transport
+        .join_by_key(key, source)
+        .expect("consumer joins in-flight hint transfer");
+    transport.complete_dma(hint_id);
+    let _ = directory.staged_landed(0, 1);
+
+    // Before detaching hint ownership, `ExpertTransport` reports slot 1 as
+    // Pinned (`hint_owner_active == true` and consumer active).
+    assert!(
+        !transport.can_reuse_slot(lent_slot),
+        "landed hint slot remains transport-pinned while hint_owner_active is true"
+    );
+
+    // While the consumer is still attached, `drain_lent_staging_with` must keep
+    // slot 1 pinned (even after detaching `hint_owner_active`) until the
+    // consumer releases.
+    assert!(
+        !directory.drain_lent_staging_with(|g, s| transport.try_release_hint_slot(DestSlot { group: g, slot: s })),
+        "consumer-pinned lent staging slot must not drain early"
+    );
+    joined.lease.release();
+
+    // Now the exact `Scratch::lease` sequence drains the lent staging slot,
+    // sees `can_reuse == true`, and completes the prompt scratch lease.
+    assert!(
+        directory.drain_lent_staging_with(|g, s| transport.try_release_hint_slot(DestSlot { group: g, slot: s })),
+        "unpinned landed lent staging slot must drain and detach hint owner"
+    );
+    let (group, records) = directory.bank_lent_range().expect("lent range");
+    let reusable: Vec<bool> = transport.with_slot_reuse(|can_reuse| {
+        (0..records).map(|slot| can_reuse(DestSlot { group, slot })).collect()
+    });
+    assert!(reusable[1], "slot 1 must be reusable after drain_lent_staging_with");
+    let scratch_group = ScratchGroup::at(100, 1);
+    directory.lease_bank_records(0, scratch_group, &reusable);
+    assert!(directory.leased(0), "prompt scratch lease must succeed without deadlocking");
+}
+
 /// During prefill on a non-covering 3-tier bank (`HostTier` < E), seeding an
 /// expert into a non-lent VRAM record immediately marks its host-tier copy
 /// `Kept::Banked` so subsequent `claim_conveyed` / `surrender_banked` reclaim
@@ -1994,6 +2069,7 @@ fn prefill_seed_marks_host_tier_banked_so_conveyed_reclaims_duplicates_for_disjo
             terms: magnitude_cost_model::Terms { compute: 0., drive: 4., link: 0., cpu: 0., memory: 0. },
             drive: 1.,
             link: 0.,
+            demand_stall: 0.,
         }),
     );
     // 1. Land experts 0..4 into HostTier during prefill.
@@ -2075,6 +2151,7 @@ fn replenish_demand_free_writes_back_victims_without_leaking_host_records() {
             terms: magnitude_cost_model::Terms { compute: 0., drive: 4., link: 0., cpu: 0., memory: 0. },
             drive: 1.,
             link: 0.,
+            demand_stall: 0.,
         }),
     );
     // Land experts 0, 1 into HostTier and promote both into VRAM.
@@ -2129,6 +2206,7 @@ fn claim_ahead_and_carryover_skip_non_lent_vram_experts_on_non_covering_tier() {
             terms: magnitude_cost_model::Terms { compute: 0., drive: 4., link: 0., cpu: 0., memory: 0. },
             drive: 1.,
             link: 0.,
+            demand_stall: 0.,
         }),
     );
     let rec = directory.land(0, 0, 0).unwrap();
@@ -2142,7 +2220,7 @@ fn claim_ahead_and_carryover_skip_non_lent_vram_experts_on_non_covering_tier() {
     assert!(directory.held(0, 0).is_some() && !directory.in_tier(0, 0));
 
     assert!(matches!(directory.claim_ahead(0, 0, 0, Taking::Ahead, 4, 1.0, 0.0), Claim::Short));
-    assert!(matches!(directory.claim_carryover(0, 0, 0, Taking::Ahead, 1.0, false), Claim::Short));
+    assert!(matches!(directory.claim_carryover(0, 0, 0, Taking::Ahead, 1.0, 1.0, 0.0), Claim::Short));
     // Cold expert 1 (not in VRAM) is still admitted normally.
     assert!(matches!(directory.claim_ahead(0, 1, 0, Taking::Ahead, 4, 1.0, 0.0), Claim::Taken(_)));
 }
@@ -2166,6 +2244,7 @@ fn host_has_free_slot_tracks_non_evicting_ready_headroom() {
             terms: magnitude_cost_model::Terms { compute: 0., drive: 4., link: 0., cpu: 0., memory: 0. },
             drive: 1.,
             link: 0.,
+            demand_stall: 0.,
         }),
     );
     assert!(directory.host_has_free_slot(0), "2 non-reserve slots are ready");
@@ -2336,42 +2415,33 @@ fn tiny_vram_borrows_stage_idle_without_promotion_and_returns_to_stage_idle() {
         tier_recs.push(grant.record());
     }
 
-    // Fill both permanent `Free` slots with demand landings (slots 2 and 3).
+    // Under unified `BankPool`, all 4 slots are unified `Free` slots (zero static
+    // `StageIdle` carving), so 3 consecutive demand landings all allocate cleanly
+    // and can zero-copy promote directly to `Record::Held`!
     let DemandSlotClaim::Allocated { slot: s0, .. } = directory.claim_demand_landing(0, tier_recs[0], false, |_| true) else {
         panic!("expected free slot 0");
     };
     let DemandSlotClaim::Allocated { slot: s1, .. } = directory.claim_demand_landing(0, tier_recs[1], false, |_| true) else {
         panic!("expected free slot 1");
     };
-    assert!(s0 >= 2 && s1 >= 2, "initial claims must come from Free permanent slots");
-    assert_eq!(directory.bank_free_count(0), 0);
-
-    // Next claim with `Free` empty borrows an unpinned `StageIdle` slot (0 or 1)
-    // instead of returning `Overflow`!
-    let DemandSlotClaim::Allocated { staged, slot: borrowed } =
+    let DemandSlotClaim::Allocated { staged, slot: s2 } =
         directory.claim_demand_landing(0, tier_recs[2], false, |_| true)
     else {
-        panic!("expected tiny-VRAM borrow from StageIdle instead of Overflow");
+        panic!("expected unified free slot 2 instead of Overflow");
     };
-    assert!(borrowed < 2, "borrowed slot {borrowed} must come from stage_rings 0..2");
+    assert_ne!(s0, s1);
+    assert_ne!(s1, s2);
+    assert_eq!(directory.bank_free_count(0), 1);
 
-    // Even if `Reuse` ranks the expert strongly, `finish_demand_landing` MUST
-    // NEVER promote a borrowed staging slot to `Record::Held`, and MUST return
-    // it to `Record::StageIdle` so `free_stage_slot` sees it again.
     let ranking = directory.ranking();
     Reuse::of(&ranking).read(
         &RoutedRead { sequence: 1, layer: 0, choices: 4, experts: vec![2] },
         None,
         Evidence::Decode,
     );
-    let promoted = directory.finish_demand_landing(0, borrowed, staged, at(1, 0), &steps, true);
-    assert!(!promoted, "borrowed StageIdle slot must NEVER be promoted to Record::Held");
-    assert_eq!(directory.held(0, 2), None, "expert 2 must not be held in permanent VRAM");
-    assert_eq!(
-        directory.free_stage_slot(0, borrowed as u64),
-        Some(borrowed),
-        "borrowed slot must be returned to Record::StageIdle"
-    );
+    let promoted = directory.finish_demand_landing(0, s2, staged, at(1, 0), &steps, true);
+    assert!(promoted, "unified TailStage slot must zero-copy promote to Record::Held");
+    assert_eq!(directory.held(0, 2), Some(s2));
 }
 
 /// Fix 1: When `WriteBack::pays()` is false (Link/HostMemory binds) on a
@@ -2393,6 +2463,7 @@ fn non_paying_write_back_keeps_banked_ram_copy_so_vram_eviction_flips_to_alone_a
         terms: magnitude_cost_model::Terms { compute: 0.050, drive: 0.025, link: 0.060, cpu: 0.010, memory: 0.060 },
         drive: 0.005,
         link: 0.002,
+        demand_stall: 0.0,
     };
     assert!(!link_bound.can_pay());
     assert!(!link_bound.pays(10.0, 1.0));
@@ -2477,6 +2548,7 @@ fn refill_short_bounds_by_file_only_lacked_experts_excluding_vram() {
             terms: magnitude_cost_model::Terms { compute: 0., drive: 4., link: 0., cpu: 0., memory: 0. },
             drive: 1.,
             link: 0.,
+            demand_stall: 0.,
         }),
     );
     // Promote experts 0, 1 into VRAM and surrender their HostTier copies so VRAM = {0, 1}.
@@ -2671,6 +2743,7 @@ fn deepseek_v41_rtx5090_8_group_all_five_invariants() {
         terms: Terms { compute: 0.050, drive: 0.025, link: 0.060, cpu: 0.010, memory: 0.060 },
         drive: 0.005,
         link: 0.002,
+        demand_stall: 0.0,
     };
     assert!(!link_bound.can_pay());
     for layer in 0..layer_groups.len() {
@@ -3293,7 +3366,7 @@ fn reclaim_served_demand_landings_never_drops_vram_only_victims_on_three_tier_ba
     // Price write-backs so `group_write_back_pays` holds, then surrender host
     // copies of promoted experts so they become `Located::Lacked` (VRAM-only).
     let terms = magnitude_cost_model::Terms { compute: 0.0, drive: 1.0, link: 0.0, cpu: 0.0, memory: 0.0 };
-    let price = Some(WriteBack { terms, drive: 1.0, link: 0.0 });
+    let price = Some(WriteBack { terms, drive: 1.0, link: 0.0, demand_stall: 0.0 });
     for layer in 0..layers {
         directory.price_write_backs(layer, price);
     }
@@ -3901,7 +3974,7 @@ fn claim_ahead_and_carryover_compare_footprint_normalized_units() {
     };
     directory2.landed(0, HostRecord(g3.record()), 0, Some(20));
     assert!(
-        matches!(directory2.claim_carryover(1, 6, 1, Taking::Ahead, 0.01, false), Claim::Short),
+        matches!(directory2.claim_carryover(1, 6, 1, Taking::Ahead, 0.01, 1.0, 0.0), Claim::Short),
         "cold 2 MB carryover with tiny net_benefit must not displace hot 1 MB resident"
     );
 }
@@ -3941,21 +4014,12 @@ fn claim_carryover_never_evicts_hotter_resident_for_colder_candidate() {
 
     // Cold candidate 2 has lower expected uses than hotter residents 0 & 1:
     // with `keep = 2` (matching the 2 reserve slots so zero free slots remain),
-    // strict_rank rejects it, and small net_benefit (0.15) that does not
-    // overcome the victim's expected-uses margin also rejects it.
+    // carryover must never evict a strictly hotter resident regardless of
+    // how large `net_benefit` is (no `!strict_rank` inflation).
     assert!(
-        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, 0.15, true), Claim::Short),
-        "strict_rank carryover must never evict a strictly hotter resident"
+        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, 0.15, 1.0, 0.0), Claim::Short),
+        "carryover must never evict a strictly hotter resident"
     );
-    assert!(
-        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, 0.15, false), Claim::Short),
-        "small net_benefit must not evict a much hotter resident"
-    );
-
-    // When `!strict_rank` (free drive slack hides the read) and the avoided
-    // exposed stall (`net_benefit`) exceeds the victim's turnover margin,
-    // `claim_carryover` admits on a full UMA bank (while `strict_rank = true`
-    // still rejects it to protect drive-bound hosts).
     let tier = directory.host_tier();
     let victim_uses = directory
         .reuse_now()
@@ -3963,17 +4027,40 @@ fn claim_carryover_never_evicts_hotter_resident_for_colder_candidate() {
         .uses();
     let stall_benefit = victim_uses + 0.5;
     assert!(
-        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, stall_benefit, true), Claim::Short),
-        "drive-bound strict_rank must still reject colder carryover"
+        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, stall_benefit, 1.0, 0.0), Claim::Short),
+        "large net_benefit must not inflate a colder speculative candidate past a hotter resident"
+    );
+
+    // Even when candidate 3 becomes slightly hotter than resident 0, charging
+    // expected replacement cost `path_cost = 1.0 - p_eff` must block marginal
+    // eviction while allowing it once candidate 3 clears `victim_uses + path_cost`.
+    for _ in 0..9 {
+        let s = steps.begin_group(1, None);
+        log(&directory, s, 0, &[3]);
+    }
+    assert!(directory.settle_changes());
+    let cand3_uses = directory
+        .reuse_now()
+        .expected(0, 3, tier, crate::experts::horizon::Reader::Move, None)
+        .uses();
+    let res0_uses = directory
+        .reuse_now()
+        .expected(0, 0, tier, crate::experts::horizon::Reader::Move, None)
+        .uses();
+    assert!(cand3_uses > res0_uses, "candidate 3 should be strictly hotter than resident 0");
+    let blocking_path_cost = (cand3_uses - res0_uses) + 0.05;
+    assert!(
+        matches!(directory.claim_carryover(0, 3, 2, Taking::Ahead, 0.5, 1.0, blocking_path_cost), Claim::Short),
+        "replacement path_cost must block marginal carryover eviction"
     );
     assert!(
-        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, stall_benefit, false), Claim::Taken(_)),
-        "non-drive-bound free-slack carryover must credit avoided exposed stall on full UMA bank"
+        matches!(directory.claim_carryover(0, 3, 2, Taking::Ahead, 0.5, 1.0, 0.0), Claim::Taken(_)),
+        "strictly hotter candidate clearing path_cost must be admitted"
     );
 }
 
 #[test]
-fn claim_ahead_stall_credit_admits_on_full_bank_while_preserving_token_protection() {
+fn claim_ahead_charges_replacement_path_cost_and_preserves_token_protection() {
     use crate::experts::host_records::{Claim, Taking};
     use crate::experts::horizon::{Advance, Reader, Tokens};
 
@@ -4009,21 +4096,172 @@ fn claim_ahead_stall_credit_admits_on_full_bank_while_preserving_token_protectio
     // Protect resident 0 as needed in the upcoming burst (`token_reads`, p = 0.90).
     directory.set_token_reads([((0, 0), next_step, 0.90)]);
 
-    let tier = directory.host_tier();
-    let victim_uses = directory.reuse_now().expected(0, 1, tier, Reader::Move, None).uses();
-    let cand_uses = directory.reuse_now().expected_with(0, 2, tier, next_step, 0.5).uses();
-    let credit = (victim_uses - cand_uses).max(0.0) + 0.25;
-
-    // With stall_credit = 0.0 (drive-bound), candidate 2 (p = 0.5) cannot beat
-    // warmer residents 0 (protected) or 1 (keep = 1 matches the 1 ready reserve).
+    // Low-probability speculative candidate 2 (p = 0.5, replacement path_cost = 0.5)
+    // must NOT evict warmer residents 0 or 1 on a full bank (`keep = 1`).
+    assert!(matches!(directory.claim_ahead(0, 2, 1, Taking::Ahead, next_step, 0.5, 0.5), Claim::Short));
     assert!(matches!(directory.claim_ahead(0, 2, 1, Taking::Ahead, next_step, 0.5, 0.0), Claim::Short));
 
-    // With stall_credit > 0.0 (free drive slack), candidate 2 is admitted and
-    // leaves token-protected resident 0 intact.
-    let Claim::Taken(_) = directory.claim_ahead(0, 2, 1, Taking::Ahead, next_step, 0.5, credit) else {
-        panic!("free-slack claim_ahead with stall_credit must admit on full bank");
+    // A high-probability candidate 3 (p = 0.95) that outranks resident 1 is blocked
+    // if `path_cost` exceeds its margin, and admitted once it clears `path_cost`,
+    // leaving token-protected resident 0 intact.
+    let tier = directory.host_tier();
+    let victim_uses = directory.reuse_now().expected(0, 1, tier, Reader::Move, None).uses();
+    let cand3_uses = directory.reuse_now().expected_with(0, 3, tier, next_step, 0.95).uses();
+    assert!(cand3_uses > victim_uses);
+    let blocking_cost = (cand3_uses - victim_uses) + 0.05;
+    assert!(
+        matches!(directory.claim_ahead(0, 3, 1, Taking::Ahead, next_step, 0.95, blocking_cost), Claim::Short),
+        "replacement path_cost must block marginal speculative eviction"
+    );
+    let Claim::Taken(_) = directory.claim_ahead(0, 3, 1, Taking::Ahead, next_step, 0.95, 0.0) else {
+        panic!("high-confidence candidate clearing path_cost must admit on full bank");
     };
     assert!(directory.in_tier(0, 0), "token_reads-protected resident 0 must remain resident");
+}
+
+/// Real `Directory` claim test proving nonnegative move cost prevents `A -> B -> A`
+/// thrashing under unchanged predictions for both `claim_carryover` and `claim_ahead`:
+/// - Equal-footprint, equal-rank absent `A` cannot displace resident `B` (even at
+///   zero or small nonnegative uncontended move cost `0.02`).
+/// - Strictly hotter absent `C` can displace `B` at nonnegative uncontended move
+///   cost `0.02`, and once `C` is resident, `B` cannot displace `C` back.
+#[test]
+fn equal_rank_candidates_cannot_form_eviction_cycle_in_claim_carryover_or_claim_ahead() {
+    use crate::experts::host_records::{Claim, Taking};
+    use crate::experts::horizon::{Advance, Tokens};
+
+    let experts = 8usize;
+    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let steps = std::sync::Arc::new(steps());
+    let host = HostTier {
+        records: vec![3],
+        lent: vec![0],
+        reserve: 1,
+        placement: Placement::Bank {
+            landing_maps: vec![LandingMap::Bank {
+                map: std::sync::Arc::new(StampedMap::new(cpu_words(&[experts as u64, map_words], 0))),
+                steps: std::sync::Arc::clone(&steps),
+            }],
+        },
+    };
+    let mut directory = Directory::new(&[0], &[0], &[experts], host);
+
+    // Residents B0 (expert 0) and B1 (expert 1) fill the 2 resident records,
+    // leaving exactly 1 ready reserve slot (`ready == reserve == keep == 1`),
+    // so every speculative claim (`keep = 1`) must beat the coldest resident.
+    for expert in 0..2 {
+        let Claim::Taken(grant) = directory.claim_landing(0, expert, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+            panic!("expert {expert} must claim initial slot");
+        };
+        directory.landed(0, HostRecord(grant.record()), expert, None);
+    }
+
+    // Give residents B0/B1 (0, 1) and absent A (expert 2) identical hit histories;
+    // give absent C (expert 3) strictly higher hit history (10 hits vs 2).
+    let s1 = steps.begin_group(1, None);
+    log(&directory, s1, 0, &[0, 1, 2, 3]);
+    let s2 = steps.begin_group(1, None);
+    log(&directory, s2, 0, &[0, 1, 2, 3]);
+    for _ in 0..8 {
+        let s = steps.begin_group(1, None);
+        log(&directory, s, 0, &[3]);
+    }
+    assert!(directory.settle_changes());
+    let next_step = s2 + 9;
+    directory.time().lock().register(next_step, Advance::Known(Tokens::new(1.0)));
+    directory.set_token_reads([
+        ((0, 0), next_step, 0.90),
+        ((0, 1), next_step, 0.90),
+        ((0, 2), next_step, 0.90),
+        ((0, 3), next_step, 0.90),
+    ]);
+
+    // Equal-rank A (expert 2) cannot displace resident B0/B1 in either
+    // `claim_carryover` or `claim_ahead` with nonnegative move cost (0.02 or 0.0).
+    assert!(
+        matches!(directory.claim_carryover(0, 2, 1, Taking::Ahead, 0.88, 1.0, 0.02), Claim::Short),
+        "equal-rank A must not displace B via claim_carryover (uncontended move cost 0.02)"
+    );
+    assert!(
+        matches!(directory.claim_carryover(0, 2, 1, Taking::Ahead, 0.88, 1.0, 0.0), Claim::Short),
+        "equal-rank A must not displace B via claim_carryover even at zero move cost"
+    );
+    assert!(
+        matches!(directory.claim_ahead(0, 2, 1, Taking::Ahead, next_step, 0.90, 0.02), Claim::Short),
+        "equal-rank A must not displace B via claim_ahead"
+    );
+
+    // Strictly hotter C (expert 3, 10 hits vs B0/B1's 2 hits) displaces one of
+    // B0/B1 at nonnegative move cost 0.02; refilling the reserve evicts the
+    // coldest resident (`displaced`).
+    directory.set_token_reads([]);
+    let Claim::Taken(c_grant) = directory.claim_carryover(0, 3, 1, Taking::Ahead, 0.88, 1.0, 0.02) else {
+        panic!("strictly hotter C must displace colder B at uncontended move cost 0.02");
+    };
+    directory.landed(0, HostRecord(c_grant.record()), 3, None);
+    let victims = directory.refill_victims(false);
+    directory.refill_with(victims, &crate::experts::watcher::Unbegun::lending_at(next_step), true);
+    assert!(directory.in_tier(0, 3));
+    let displaced = if !directory.in_tier(0, 0) { 0 } else { 1 };
+    assert!(!directory.in_tier(0, displaced), "refill must evict one of B0/B1 to restore reserve");
+
+    // Under unchanged symmetric predictions, displaced B cannot displace hotter
+    // C (or the remaining equal-rank B) back: strict Lyapunov ordering makes
+    // A -> B -> A impossible.
+    assert!(
+        matches!(directory.claim_carryover(0, displaced, 1, Taking::Ahead, 0.88, 1.0, 0.02), Claim::Short),
+        "displaced B must not displace hotter C back (no A->B->A cycle)"
+    );
+    directory.set_token_reads([((0, 0), next_step, 0.90), ((0, 1), next_step, 0.90), ((0, 3), next_step, 0.90)]);
+    assert!(
+        matches!(directory.claim_ahead(0, displaced, 1, Taking::Ahead, next_step, 0.90, 0.02), Claim::Short),
+        "displaced B must not displace hotter C back via claim_ahead with token_reads"
+    );
+
+    // Symmetric equal `Ahead` predictions with EMPTY `token_reads`:
+    // Once A (expert 1) displaces equal-history B (expert 0) on the strength of
+    // `(next_step, p=0.90)` and lands with `Some(next_step)`, B calling
+    // `claim_ahead` with the exact same `(next_step, p=0.90)` and empty
+    // `token_reads` MUST NOT displace A back (`A -> B -> A` cycle forbidden).
+    let steps2 = std::sync::Arc::new(self::steps());
+    let host2 = HostTier {
+        records: vec![2],
+        lent: vec![0],
+        reserve: 1,
+        placement: Placement::Bank {
+            landing_maps: vec![LandingMap::Bank {
+                map: std::sync::Arc::new(StampedMap::new(cpu_words(&[experts as u64, map_words], 0))),
+                steps: std::sync::Arc::clone(&steps2),
+            }],
+        },
+    };
+    let mut dir2 = Directory::new(&[0], &[0], &[experts], host2);
+    let Claim::Taken(b_grant) = dir2.claim_landing(0, 0, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+        panic!("expert 0 must claim initial slot");
+    };
+    dir2.landed(0, HostRecord(b_grant.record()), 0, None);
+    let g1 = steps2.begin_group(1, None);
+    log(&dir2, g1, 0, &[0, 1]);
+    let g2 = steps2.begin_group(1, None);
+    log(&dir2, g2, 0, &[2, 3]);
+    assert!(dir2.settle_changes());
+    let target_step = g2 + 1;
+    dir2.time().lock().register(target_step, Advance::Known(Tokens::new(1.0)));
+    // token_reads is intentionally EMPTY!
+    // Force forward displacement at GB10 zero uncontended move cost (`0.0`),
+    // land A with `Some(target_step)`, evict B on refill, and assert reverse
+    // displacement of A by B is refused even at `cost = 0.0`.
+    let Claim::Taken(a_grant) = dir2.claim_ahead(0, 1, 1, Taking::Ahead, target_step, 0.90, 0.0) else {
+        panic!("absent A with upcoming Ahead prediction must displace equal-history B at cost 0.0");
+    };
+    dir2.landed(0, HostRecord(a_grant.record()), 1, Some(target_step));
+    let victims = dir2.refill_victims(false);
+    dir2.refill_with(victims, &crate::experts::watcher::Unbegun::lending_at(target_step), true);
+    assert!(dir2.in_tier(0, 1) && !dir2.in_tier(0, 0));
+    assert!(
+        matches!(dir2.claim_ahead(0, 0, 1, Taking::Ahead, target_step, 0.90, 0.0), Claim::Short),
+        "with empty token_reads, displaced B must not displace newly-landed A back via claim_ahead at cost 0.0"
+    );
 }
 
 #[test]
@@ -4078,6 +4316,98 @@ fn token_reads_protect_high_confidence_predicted_residents_from_demand_eviction(
     );
 }
 
+#[test]
+fn observed_p_miss_rolls_on_group_turnover_window() {
+    use crate::experts::horizon::{Advance, Tier, Tokens};
+
+    let mut directory = Directory::new(&[2], &[0], &[16], HostTier::replay(vec![16]));
+    directory.configure_decode_budget(1, 4, 1);
+    assert_eq!(directory.observed_p_miss(0), None, "unobserved before first demand miss sample");
+
+    // Epoch 0: 100% misses (4 / 4).
+    directory.observe_demand_misses(0, 4, 1);
+    assert!((directory.observed_p_miss(0).unwrap() - 1.0).abs() < 1e-12);
+
+    // Advance one tier-0 turnover (2 moves) and observe 0% misses (0 / 4):
+    // window combines previous (4/4) + current (0/4) = 0.5.
+    {
+        let mut times = directory.time().lock();
+        times.register(1, Advance::Known(Tokens::new(1.0)));
+        times.moved(0, Tier::COMPUTE);
+        times.moved(0, Tier::COMPUTE);
+    }
+    directory.observe_demand_misses(0, 0, 1);
+    assert!((directory.observed_p_miss(0).unwrap() - 0.5).abs() < 1e-12);
+
+    // Advance a second tier-0 turnover and observe 0% misses: old 100%-miss
+    // epoch has rolled completely out of the window (no lingering EMA tail).
+    {
+        let mut times = directory.time().lock();
+        times.register(2, Advance::Known(Tokens::new(1.0)));
+        times.moved(0, Tier::COMPUTE);
+        times.moved(0, Tier::COMPUTE);
+    }
+    directory.observe_demand_misses(0, 0, 1);
+    assert_eq!(directory.observed_p_miss(0), Some(0.0));
+}
+
+#[test]
+fn token_reads_price_predicted_probability_continuously_against_victim_reuse() {
+    use crate::experts::horizon::{Advance, Tokens};
+    use crate::experts::host_records::{Claim, Demand, Located, Taking};
+
+    let experts = 8usize;
+    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let steps = std::sync::Arc::new(steps());
+    let host = HostTier {
+        records: vec![2],
+        lent: vec![0],
+        reserve: 0,
+        placement: Placement::Bank {
+            landing_maps: vec![LandingMap::Bank {
+                map: std::sync::Arc::new(StampedMap::new(cpu_words(&[experts as u64, map_words], 0))),
+                steps: std::sync::Arc::clone(&steps),
+            }],
+        },
+    };
+    let mut directory = Directory::new(&[0], &[0], &[experts], host);
+    for expert in 0..2 {
+        let Claim::Taken(grant) = directory.claim_landing(0, expert, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+            panic!("expected free slot for resident expert {expert}");
+        };
+        directory.landed(0, HostRecord(grant.record()), expert, Some(1));
+    }
+
+    // Expert 1 is hot (routed on 4 consecutive steps); expert 0 is cold (never routed).
+    let mut last_step = 0;
+    for _ in 0..4 {
+        let s = steps.begin_group(1, None);
+        directory.time().lock().register(s, Advance::Known(Tokens::new(1.0)));
+        log(&directory, s, 0, &[1]);
+        last_step = s;
+    }
+    assert!(directory.settle_changes());
+
+    // Give cold expert 0 a low-confidence `Source::Token` prediction (`p = 0.15`,
+    // below the old 0.70 cliff). Because protection is priced continuously via
+    // `Reuse::expected_with_override` rather than a binary shield, hot expert 1
+    // still outranks cold expert 0, so expert 0 is evicted instead of hot expert 1.
+    let next_step = last_step + 1;
+    directory.set_token_reads([((0, 0), next_step, 0.15)]);
+    directory.prepare_demand(0, 1, last_step);
+    let park = steps.park(at(last_step, 0), 1);
+    let claim = directory.claim_demand((0, 2), Demand::Lacked, &[], &park);
+    assert!(matches!(claim, Claim::Taken(_)));
+    assert!(
+        matches!(directory.located(0, 1), Located::Kept(_)),
+        "hot resident expert 1 must outrank a low-confidence p=0.15 token prediction"
+    );
+    assert!(
+        !matches!(directory.located(0, 0), Located::Kept(_)),
+        "cold expert 0 with low p=0.15 must be evicted ahead of hot expert 1"
+    );
+}
+
 /// On a disjoint 3-tier (`!tier_complete`) bank with `Host` 100% full (`0` ready
 /// slots) and `WriteBack::pays == true`, `finish_demand_landings_batch_with_reuse`
 /// swaps a hot `E_miss` (`DemandLanding -> Held`) with a cold VRAM-only victim
@@ -4114,6 +4444,7 @@ fn finish_demand_landings_batch_swaps_disjoint_vram_only_victim_into_vacated_hos
         terms: magnitude_cost_model::Terms { compute: 0.0, drive: 4.0, link: 0.0, cpu: 0.0, memory: 0.0 },
         drive: 1.0,
         link: 0.0,
+        demand_stall: 0.0,
     });
     for layer in 0..layers {
         directory.price_copies(layer, Some(0.0));
@@ -4254,6 +4585,7 @@ fn lent_slot_experts_marked_banked_during_decode_and_written_back_on_lease() {
             terms: magnitude_cost_model::Terms { compute: 0.0, drive: 4.0, link: 0.0, cpu: 0.0, memory: 0.0 },
             drive: 1.0,
             link: 0.0,
+            demand_stall: 0.0,
         }),
     );
 
@@ -4349,6 +4681,7 @@ fn swap_on_promote_respects_active_zero_copy_reader_and_prompt_lease_on_releasin
         terms: magnitude_cost_model::Terms { compute: 0.0, drive: 4.0, link: 0.0, cpu: 0.0, memory: 0.0 },
         drive: 1.0,
         link: 0.0,
+        demand_stall: 0.0,
     });
     for layer in 0..layers {
         directory.price_copies(layer, Some(0.0));
@@ -4519,4 +4852,195 @@ fn decode_transient_budget_drops_to_zero_when_group_fits_all_experts() {
     directory.observe_demand_misses(0, 4, 1);
     assert_eq!(directory.decode_budget(0).demand_floor, 0);
     assert_eq!(directory.reserved(0), 0);
+}
+
+#[test]
+fn landed_prompt_does_not_collapse_host_tier_turnover() {
+    let experts = 32usize;
+    let host_slots = 4u32;
+    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let bank_maps = vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))];
+    let tier_maps = vec![LandingMap::Tier(cpu_words(&[experts as u64], -1))];
+    let host = HostTier {
+        records: vec![host_slots],
+        lent: vec![0],
+        reserve: 1,
+        placement: Placement::Tier { bank_maps, tier_maps, lent: (0, 0), stage_slots: vec![0] },
+    };
+    let mut directory = Directory::new(&[2], &[0], &[experts], host);
+    let steps = steps();
+
+    // Simulate 16 prefill conveyor landings during 0 decode tokens (4x host capacity).
+    let prompt_step = steps.begin_group(1, None);
+    for expert in 0..16 {
+        let Claim::Taken(grant) = directory.claim_landing_unconditional(0, expert, Taking::Out) else {
+            panic!("ready slot expected for prefill expert {expert}");
+        };
+        directory.landed_prompt(0, HostRecord(grant.record()), expert, Some(prompt_step));
+        let victims = directory.refill_victims_cached(false);
+        steps.unbegun(|at| {
+            directory.refill_with(victims, at, true);
+        });
+    }
+    steps.end_played(prompt_step);
+
+    // Begin decode step 1: Tier::HOST turnover must NOT have absorbed the 16 zero-token
+    // prefill moves (so `tau_1 = records * 1 / (0 + 1) = 4.0`, not `4 / 17 = 0.235`).
+    let decode_step = steps.begin_group(1, None);
+    directory.time().lock().register(decode_step, crate::experts::horizon::Advance::Known(crate::experts::horizon::Tokens::ONE));
+    let horizon = directory
+        .time()
+        .lock()
+        .horizon(0, crate::experts::horizon::Tier::HOST, crate::experts::horizon::Reader::Move)
+        .expect("horizon exists after first decode step");
+    let crate::experts::horizon::Horizon::Tokens(tau) = horizon else {
+        panic!("expected finite Move horizon");
+    };
+    assert!(
+        (tau.get() - f64::from(host_slots)).abs() < 1e-6,
+        "prefill landings must not pollute Host turnover: expected tau={host_slots}, got {}",
+        tau.get()
+    );
+}
+
+#[test]
+fn prompt_routing_counts_rank_host_tier_victims_by_frequency() {
+    let experts = 16usize;
+    let host_slots = 4u32;
+    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let bank_maps = vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))];
+    let tier_maps = vec![LandingMap::Tier(cpu_words(&[experts as u64], -1))];
+    let host = HostTier {
+        records: vec![host_slots],
+        lent: vec![0],
+        reserve: 1,
+        placement: Placement::Tier { bank_maps, tier_maps, lent: (0, 0), stage_slots: vec![0] },
+    };
+    let mut directory = Directory::new(&[2], &[0], &[experts], host);
+    let steps = steps();
+    let prompt_step = steps.begin_group(1, None);
+
+    // Route expert 0 heavily (count=200), expert 1 medium (count=50), expert 2 cold (count=1),
+    // and expert 3 medium (count=80). Notice expert 0 has the LOWEST index (would be evicted
+    // first under flat `p = 1.0` tie-breaking!).
+    directory.read_pending_count(0, 0, prompt_step, 200);
+    directory.read_pending_count(0, 1, prompt_step, 50);
+    directory.read_pending_count(0, 2, prompt_step, 1);
+    directory.read_pending_count(0, 3, prompt_step, 80);
+
+    for expert in 0..4 {
+        let Claim::Taken(grant) = directory.claim_landing_unconditional(0, expert, Taking::Out) else {
+            panic!("ready slot expected for expert {expert}");
+        };
+        directory.landed_prompt(0, HostRecord(grant.record()), expert, Some(prompt_step));
+    }
+    // `host_slots = 4, reserve = 1` -> `refill_victims_cached` must pick the coldest expert (2, count=1),
+    // NEVER hot expert 0 (count=200).
+    let victims = directory.refill_victims_cached(false);
+    assert_eq!(victims[0].len(), 1);
+    assert_eq!(victims[0][0].1, (0, 2), "must evict cold count=1 expert 2, not hot count=200 expert 0");
+}
+
+#[test]
+fn claim_landing_unconditional_does_not_poison_refill_cache() {
+    let experts = 16usize;
+    let host_slots = 4u32;
+    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let bank_maps = vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))];
+    let tier_maps = vec![LandingMap::Tier(cpu_words(&[experts as u64], -1))];
+    let host = HostTier {
+        records: vec![host_slots],
+        lent: vec![0],
+        reserve: 1,
+        placement: Placement::Tier { bank_maps, tier_maps, lent: (0, 0), stage_slots: vec![0] },
+    };
+    let mut directory = Directory::new(&[2], &[0], &[experts], host);
+    let steps = steps();
+    // Warm experts 0 and 1 heavily in decode history; leave expert 3 cold.
+    let mut last_step = 0;
+    for _ in 0..10 {
+        let s = steps.begin_group(1, None);
+        log(&directory, s, 0, &[0, 1]);
+        steps.end_played(s);
+        last_step = s;
+    }
+    for expert in 0..3 {
+        let Claim::Taken(grant) = directory.claim_landing_unconditional(0, expert, Taking::Out) else {
+            panic!("ready slot expected");
+        };
+        directory.landed(0, HostRecord(grant.record()), expert, Some(last_step));
+    }
+    // Unconditional claim into the last ready slot must NOT poison `refill_cache` with
+    // lexicographic `(layer, expert)` order: `refill_victims_cached` must evict cold
+    // unlogged expert 3, never hot expert 0!
+    let Claim::Taken(grant3) = directory.claim_landing_unconditional(0, 3, Taking::Out) else {
+        panic!("ready slot expected for expert 3");
+    };
+    directory.landed_prompt(0, HostRecord(grant3.record()), 3, None);
+    let victims = directory.refill_victims_cached(false);
+    assert_eq!(victims[0].len(), 1);
+    assert_eq!(victims[0][0].1, (0, 3), "must evict cold unlogged expert 3, never hot expert 0");
+}
+
+#[test]
+fn write_back_pays_when_exposed_drive_stall_exceeds_link_overflow() {
+    let terms = |compute, drive, link| magnitude_cost_model::Terms { compute, drive, link, cpu: 0., memory: 0. };
+    // Discrete GPU where pipelined `drive` (35 ms) < `compute` (63 ms), PCIe `link` (43 ms) < `compute`,
+    // and exposed synchronous NVMe misses park decode (`demand_stall = 2.2 ms`).
+    let exposed_park = WriteBack {
+        terms: terms(0.063, 0.035, 0.043),
+        drive: 0.0014,
+        link: 0.00018,
+        demand_stall: 0.0022,
+    };
+    assert!(exposed_park.can_pay(), "exposed drive stall with link headroom must enable D2H write-back");
+    assert!(exposed_park.pays(1.0, 20.0), "0.18 ms D2H copy hidden in link slack pays against 2.2 ms exposed NVMe miss");
+    assert!(!exposed_park.pays(0.0, 20.0), "zero expected reuse never pays");
+
+    // Even when PCIe H2D link binds (`terms.link >= compute`), full-duplex D2H
+    // (`LINK_D2H`) still pays whenever expected saved exposed NVMe stall
+    // (`uses * demand_stall`) exceeds D2H transfer time (`link`).
+    let link_bound = WriteBack { terms: terms(0.050, 0.025, 0.060), ..exposed_park };
+    assert!(link_bound.can_pay(), "full-duplex D2H write-back must stay active while exposed NVMe stalls persist");
+    assert!(link_bound.pays(1.0, 20.0), "2.2 ms exposed NVMe stall saved exceeds 0.18 ms full-duplex D2H copy");
+    assert!(!link_bound.pays(0.05, 20.0), "0.11 ms expected stall saved does not pay for 0.18 ms D2H copy");
+}
+
+#[test]
+fn transient_prefill_landing_does_not_evict_hot_host_residents_and_recycles_on_unhold() {
+    // 1 group, 1 layer, 8 experts: 2 VRAM slots, 4 Host slots (reserve = 1).
+    let mut directory = Directory::new(&[2], &[0], &[8], HostTier::replay(vec![4]).reserving(1));
+    // Land 3 hot resident experts (0, 1, 2) into HostTier; 1 slot remains Ready (reserve = 1).
+    for expert in 0..3 {
+        let Claim::Taken(grant) = directory.claim_landing_unconditional(0, expert, Taking::Out) else {
+            panic!("expected Taken for resident expert {expert}");
+        };
+        grant.map();
+        directory.landed_prompt(0, HostRecord(grant.record()), expert, Some(1));
+    }
+    assert!(!directory.refill_short(), "1 Ready slot satisfies reserve=1");
+
+    // Claim a transient prefill slot for rejected cold expert 7:
+    let Claim::Taken(grant) = directory.claim_landing_transient(0, 7, Taking::Out) else {
+        panic!("expected Taken for transient cold expert 7");
+    };
+    let rec = HostRecord(grant.record());
+    grant.map();
+    directory.landed_prompt(0, rec, 7, Some(1));
+    // Transient slot is counted in `reserved()`, so `refill_short()` MUST stay false
+    // (evicting ZERO hot resident experts 0..3!).
+    assert!(!directory.refill_short(), "transient prefill slot must not trigger refill eviction of hot residents");
+
+    // PrefillFill holds the transient record, copies it, then unholds:
+    let held = directory.hold_tier_or_revive(0, 7).expect("transient expert readable for PrefillFill");
+    assert_eq!(held, rec);
+    assert!(!directory.refill_short(), "held transient prefill slot must still not trigger refill eviction");
+    directory.unhold_tier(0, rec);
+
+    // Immediately recycled to Host::Ready: expert 7 is Lacked, hot residents 0..3 untouched!
+    assert_eq!(directory.located(0, 7), Located::Lacked, "transient expert must recycle to Ready on unhold");
+    for expert in 0..3 {
+        assert!(directory.in_tier(0, expert), "hot resident expert {expert} must remain in HostTier");
+    }
+    assert!(!directory.refill_short(), "recycled Ready slot keeps reserve satisfied");
 }

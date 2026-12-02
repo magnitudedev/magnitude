@@ -1199,6 +1199,7 @@ mod tests {
             ("GS", 0),
             ("US", 0),
             ("LB", 0),
+            ("CD", 1),
             ("SN", 1),
             ("IN", 0),
         ];
@@ -1324,6 +1325,7 @@ mod tests {
             ("F", FEATURES),
             ("T", TILE_ROWS),
             ("US", 0),
+            ("CD", 1),
         ];
         let resident = GeneralRoutedKernels {
             select: prepare(&device, routed_select::native_entry_with(routed_select::Elements { NW: bf16, RNW: bf16, RW: bf16, A: bf16 }), &statics),

@@ -24,4 +24,6 @@ STREAMING_FN void streaming_step_words(STREAMING_DEVICE_WORDS step, u64 step0, S
         streaming_device_load(STREAMING_AT(sequence, SEISMIC_CONST_STEP_HIGH * sequence0)));
     streaming_device_store(STREAMING_AT(step, SEISMIC_CONST_STEP_FRONT * step0), front);
     streaming_device_store(STREAMING_AT(step, SEISMIC_CONST_STEP_GUESSES * step0), int(kinds));
+    streaming_device_store(STREAMING_AT(step, SEISMIC_CONST_STEP_ROWS * step0),
+        streaming_device_load(STREAMING_AT(sequence, SEISMIC_CONST_STEP_ROWS * sequence0)));
 }

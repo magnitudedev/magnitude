@@ -1,7 +1,7 @@
 // Shared CUDA helpers for `message_gate_mix` and `message_gate_mix_norm`:
 //   - Stable F32 tanh gate blending `(1 - tanh(f)) * dest + tanh(g) * msg`
 //   - Same-type 16-bit Tensor-Core `m16n8k16` MMA traits (`Bf16` and `F16`)
-//   - Conflict-free XOR-swizzled K=64 shared staging for `[rows, 64]` tiles
+//   - Conflict-free XOR-swizzled K=64 `cp.async` staging and `ldmatrix` readers
 #pragma once
 #include <seismic/element.cuh>
 
@@ -51,11 +51,12 @@ __device__ __forceinline__ u32 swizzle_k64(u32 r, u32 k) {
     return (r << 6) | (((c8 ^ (r & 7u)) << 3) | (k & 7u));
 }
 
-// Cooperatively load `[rows, 64]` 16-bit elements of type `Elem` starting at
-// `(row_base, col_off, k0)` into `dst_sh`, zero-padding rows `>= max_row` or
-// columns `>= K`. Requires 256 threads and 16-byte row alignment.
+// Cooperatively issue `cp.async.16` copies for `[rows, 64]` 16-bit elements of
+// type `Elem` starting at `(row_base, col_off, k0)` into `dst_sh`, zero-filling
+// rows `>= max_row` or columns `>= K`. Requires `(K & 7u) == 0u`,
+// `(src_stride0 & 7u) == 0u`, `(col_off & 7u) == 0u`, and 16-byte alignment of `src_bytes`.
 template <class Elem>
-__device__ __forceinline__ void load_swizzled_k64(
+__device__ __forceinline__ void cp_async_swizzled_k64(
     u16 *dst_sh,
     const u8 *src_bytes,
     u64 row_base,
@@ -73,49 +74,30 @@ __device__ __forceinline__ void load_swizzled_k64(
             const u32 c8 = idx & 7u;
             const u64 row = row_base + static_cast<u64>(r);
             const u64 k = k0 + static_cast<u64>(c8 << 3);
-            uint4 v = make_uint4(0u, 0u, 0u, 0u);
-            if (row < max_row && k < K) {
-                const u16 *ptr = src + row * src_stride0 + col_off + k;
-                if (k + 8u <= K) {
-                    v = *reinterpret_cast<const uint4 *>(ptr);
-                } else {
-                    u16 tail[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-                    for (u64 i = 0u; k + i < K; ++i)
-                        tail[i] = ptr[i];
-                    v = *reinterpret_cast<const uint4 *>(tail);
-                }
-            }
-            *reinterpret_cast<uint4 *>(dst_sh + swizzle_k64(r, c8 << 3)) = v;
+            const bool valid = (row < max_row) && (k < K);
+            const u16 *gptr = valid ? (src + row * src_stride0 + col_off + k) : src;
+            u16 *sptr = dst_sh + swizzle_k64(r, c8 << 3);
+            seismic_cp_async_16_zfill(sptr, gptr, valid ? 16u : 0u);
         }
     }
 }
 
-// Read one 16x16 `m16n8k16` A-fragment pair `(a[0..3])` from `a_sh` at `row_off`, `k_off`.
-// When `SINGLE_HALF == true`, only rows `0..7` are read (`a[1] = a[3] = 0`).
-template <bool SINGLE_HALF = false>
-__device__ __forceinline__ void read_a_frag_k16(
-    const u16 *a_sh, u32 row_off, u32 k_off, u32 g, u32 t, u32 (&a)[4]) {
-    const u32 *a_u32 = reinterpret_cast<const u32 *>(a_sh);
-    const u32 k_lo = k_off + (t << 1);
-    const u32 k_hi = k_lo + 8u;
-    a[0] = a_u32[swizzle_k64(row_off + g, k_lo) >> 1];
-    a[2] = a_u32[swizzle_k64(row_off + g, k_hi) >> 1];
-    if constexpr (SINGLE_HALF) {
-        a[1] = 0u;
-        a[3] = 0u;
-    } else {
-        a[1] = a_u32[swizzle_k64(row_off + g + 8u, k_lo) >> 1];
-        a[3] = a_u32[swizzle_k64(row_off + g + 8u, k_hi) >> 1];
-    }
+// Load one `16x16` `m16n8k16` A-fragment (`a[0..3]`) from `a_sh` via `ldmatrix.x4`.
+__device__ __forceinline__ void ldmatrix_a_k16(
+    const u16 *a_sh, u32 row_off, u32 k_off, u32 lane, u32 (&a)[4]) {
+    const u32 r = row_off + (lane & 15u);
+    const u32 k = k_off + ((lane >> 4) << 3);
+    seismic_ldmatrix_x4(a, a_sh + swizzle_k64(r, k));
 }
 
-// Read one 16x8 `m16n8k16` B-fragment `(b[0..1])` from `w_sh` at weight row `w_row_off + g`, `k_off`.
-__device__ __forceinline__ void read_b_frag_k16(
-    const u16 *w_sh, u32 w_row_off, u32 k_off, u32 g, u32 t, u32 (&b)[2]) {
-    const u32 *w_u32 = reinterpret_cast<const u32 *>(w_sh);
-    const u32 k_lo = k_off + (t << 1);
-    b[0] = w_u32[swizzle_k64(w_row_off + g, k_lo) >> 1];
-    b[1] = w_u32[swizzle_k64(w_row_off + g, k_lo + 8u) >> 1];
+// Load a paired `16x8` `m16n8k16` B-fragment for both `wg_sh` (`b4[0..1]`) and
+// `wf_sh` (`b4[2..3]`) at weight row `w_row_off` and `k_off` in one `ldmatrix.x4`.
+__device__ __forceinline__ void ldmatrix_b_pair_k16(
+    const u16 *wg_sh, const u16 *wf_sh, u32 w_row_off, u32 k_off, u32 lane, u32 (&b4)[4]) {
+    const u16 *src = ((lane & 16u) == 0u) ? wg_sh : wf_sh;
+    const u32 r = w_row_off + (lane & 7u);
+    const u32 k = k_off + (lane & 8u);
+    seismic_ldmatrix_x4(b4, src + swizzle_k64(r, k));
 }
 
 } // namespace message_gate

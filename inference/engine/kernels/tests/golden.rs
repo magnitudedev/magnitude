@@ -2937,7 +2937,7 @@ fn golden() {
             .collect::<Vec<_>>(),
         None => vec![kernels],
     };
-    let checked = seismic_lang::source::load(&sources, seismic_std::sources())
+    let checked = seismic_native_library::load(&sources, seismic_std::sources())
         .unwrap()
         .module;
     let module = Module::load(&sources, true).unwrap();

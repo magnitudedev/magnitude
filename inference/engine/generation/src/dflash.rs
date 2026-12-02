@@ -20,8 +20,10 @@ use std::sync::Arc;
 pub struct DFlash {
     identity: String,
     proposals: usize,
+    max_verify_proposals: usize,
     budget: DraftBudget,
     adaptive: Option<Arc<DraftLoad>>,
+    defer_prefill_priming: Option<usize>,
 }
 
 impl DFlash {
@@ -33,12 +35,34 @@ impl DFlash {
         Ok(Self {
             identity: format!("dflash:{artifact}:{proposals}"),
             proposals,
+            max_verify_proposals: proposals,
             budget: DraftBudget {
                 generated: proposals,
                 verified: proposals,
             },
             adaptive: None,
+            defer_prefill_priming: None,
         })
+    }
+    /// Defer prompt-chunk drafter priming until target prefill completes,
+    /// accumulating host feature rows across chunks and flushing in batches of
+    /// at most `max_entry_rows` so the drafter can stay parked in host RAM
+    /// during wide single-stream target prefill.
+    pub fn with_deferred_prefill_priming(mut self, max_entry_rows: usize) -> Self {
+        self.defer_prefill_priming = Some(max_entry_rows.max(1));
+        self
+    }
+    /// Allow linear verification passes to carry up to `max_verify` proposals
+    /// (e.g. `VERIFY_ROWS - 1 = 15` for zero-cost PLD leaf-grafting onto a
+    /// narrower neural draft spine) without widening neural draft passes.
+    pub fn with_max_verify_proposals(mut self, max_verify: usize) -> Result<Self, String> {
+        if max_verify < self.proposals || max_verify > u8::MAX as usize {
+            return Err(
+                "DFlash max_verify_proposals must be at least proposals and fit u8".into(),
+            );
+        }
+        self.max_verify_proposals = max_verify;
+        Ok(self)
     }
     /// Choose each round's generated and verified widths from what the
     /// load's rounds measure, up to the proposal width.
@@ -82,6 +106,13 @@ impl Method for DFlash {
     fn proposals(&self) -> usize {
         self.proposals
     }
+    fn max_verify_proposals(&self) -> usize {
+        if self.adaptive.is_some() {
+            self.max_verify_proposals
+        } else {
+            self.proposals
+        }
+    }
     fn create(
         &self,
         checkpoint: Option<&MethodCheckpoint>,
@@ -89,8 +120,10 @@ impl Method for DFlash {
         Ok(Box::new(DrafterState::restore(
             Drafter::DFlash,
             self.proposals,
+            self.max_verify_proposals(),
             self.budget,
             self.adaptive.clone(),
+            self.defer_prefill_priming,
             checkpoint,
         )?))
     }

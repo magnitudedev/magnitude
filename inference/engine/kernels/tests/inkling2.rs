@@ -12,9 +12,10 @@ mod declared;
 mod versions_common;
 
 use magnitude_kernels::{
-    attention_decode, attention_rel_bias, block_attn_res_mix, causal_short_conv, dense_expand,
-    head_l2_clip, inkling_head_prep, message_gate_mix, message_gate_mix_norm, project_rows,
-    project_segments, rms_concat, rnn_markov_gate, situ_limit_word, vision_norm,
+    attention_decode, attention_rel_bias, block_attn_res_mix, block_attn_res_mix_norm,
+    causal_short_conv, dense_expand, head_l2_clip, inkling_head_prep, message_gate_mix,
+    message_gate_mix_norm, project_rows, project_segments, rms_concat, rms_concat_project,
+    rnn_markov_gate, situ_limit_word, vision_norm,
 };
 use seismic::{BackendName, Charges, Device, Element, NativeSpecialization, Tensor};
 use versions_common::{slab_arenas, Arena};
@@ -67,6 +68,35 @@ fn assert_close(label: &str, actual: &[f32], expected: &[f32], atol: f32, rtol: 
             "{label}[{i}]: actual={a}, expected={e}, diff={diff}, bound={bound}"
         );
     }
+}
+
+fn call_checking_cuda_shared_bytes(
+    device: &Device,
+    label: &str,
+    expected_shared_bytes: u64,
+    f: impl FnOnce() -> Tensor,
+) -> Tensor {
+    let trace = (device.backend() == BackendName::Cuda)
+        .then(|| device.trace_submissions(seismic::TraceDetail::Launches).unwrap());
+    let out = f();
+    if let Some(trace) = trace {
+        let subs = trace.collect().unwrap();
+        let mut checked = 0usize;
+        for sub in &subs {
+            for l in &sub.launches {
+                if let Some(geom) = &l.geometry {
+                    checked += 1;
+                    assert_eq!(
+                        geom.shared_bytes, expected_shared_bytes,
+                        "{label}: expected CUDA shared_bytes={expected_shared_bytes}, got {}",
+                        geom.shared_bytes
+                    );
+                }
+            }
+        }
+        assert!(checked > 0, "{label}: expected at least one CUDA launch with geometry");
+    }
+    out
 }
 
 #[test]
@@ -282,8 +312,19 @@ fn message_controller_ops_parity() {
             .value;
         assert_close("message_gate_mix", &read_f32(&mix_out), &exp_mix, 1e-5, 1e-5);
 
-        // Fused K=64 `gain`/`forget` path in BF16 (MMA fast path on CUDA + general fallback).
-        for &(fm, fh, fk) in &[(40usize, 2304usize, 64usize), (9usize, 130usize, 16usize)] {
+        // Fused K=64/128 `gain`/`forget` path in BF16 (MMA fast path on CUDA + general fallback),
+        // covering M=1, M=15/16/17/63/65 tile boundaries, and partial H tiles.
+        for &(fm, fh, fk) in &[
+            (1usize, 130usize, 64usize),
+            (15, 193, 64),
+            (16, 130, 128),
+            (17, 259, 128),
+            (17, 130, 24),
+            (40, 2304, 64),
+            (63, 256, 128),
+            (65, 256, 64),
+            (9, 130, 16),
+        ] {
             let f_dest = pattern(fm * fh, 51, 2.0);
             let f_msg = pattern(fm * fh, 53, 2.0);
             let f_low = pattern(fm * fk, 59, 0.5);
@@ -316,25 +357,127 @@ fn message_controller_ops_parity() {
             let f_msg_t = f32_tensor(&device, &[fm as u64, fh as u64], &f_msg);
             let empty_g = Tensor::from_host(&charges, Element::f32(), &[fm as u64, 0], &[]).unwrap();
             let empty_f = Tensor::from_host(&charges, Element::f32(), &[fm as u64, 0], &[]).unwrap();
-            let out_fused = mix_fused_bf16
-                .call(&charges, message_gate_mix::Args {
-                    dest: &f_dest_t,
-                    msg: &f_msg_t,
-                    gain: &empty_g,
-                    forget: &empty_f,
-                    low: &f_low_t,
-                    w_gain: &f_wg_t,
-                    w_forget: &f_wf_t,
-                })
-                .unwrap()
-                .value;
+            let expected_shared = if fk % 16 == 0 { 49152 } else { 0 };
+            let label = format!("message_gate_mix_fused({:?}, M={fm}, H={fh}, K={fk})", device.backend());
+            let out_fused = call_checking_cuda_shared_bytes(&device, &label, expected_shared, || {
+                mix_fused_bf16
+                    .call(&charges, message_gate_mix::Args {
+                        dest: &f_dest_t,
+                        msg: &f_msg_t,
+                        gain: &empty_g,
+                        forget: &empty_f,
+                        low: &f_low_t,
+                        w_gain: &f_wg_t,
+                        w_forget: &f_wf_t,
+                    })
+                    .unwrap()
+                    .value
+            });
             assert_close(
-                &format!("message_gate_mix_fused({:?}, M={fm}, H={fh}, K={fk})", device.backend()),
+                &label,
                 &read_f32(&out_fused),
                 &exp_fused,
                 2e-2,
                 2e-2,
             );
+        }
+
+        // Static non-MMA F32 fused path (`A = F32, W = F32`): must reserve 0 B SMEM on CUDA.
+        {
+            let (fm, fh, fk) = (17usize, 130usize, 64usize);
+            let f_dest = pattern(fm * fh, 61, 2.0);
+            let f_msg = pattern(fm * fh, 67, 2.0);
+            let f_low = pattern(fm * fk, 71, 0.5);
+            let f_wg = pattern(fh * fk, 73, 0.25);
+            let f_wf = pattern(fh * fk, 79, 0.25);
+            let mut exp_f32 = vec![0.0f32; fm * fh];
+            for row in 0..fm {
+                for i in 0..fh {
+                    let mut gv = 0.0f64;
+                    let mut fv = 0.0f64;
+                    for k in 0..fk {
+                        let lv = f64::from(f_low[row * fk + k]);
+                        gv += lv * f64::from(f_wg[i * fk + k]);
+                        fv += lv * f64::from(f_wf[i * fk + k]);
+                    }
+                    exp_f32[row * fh + i] = ((1.0 - fv.tanh()) * f64::from(f_dest[row * fh + i])
+                        + gv.tanh() * f64::from(f_msg[row * fh + i])) as f32;
+                }
+            }
+            let f_dest_t = f32_tensor(&device, &[fm as u64, fh as u64], &f_dest);
+            let f_msg_t = f32_tensor(&device, &[fm as u64, fh as u64], &f_msg);
+            let f_low_t = f32_tensor(&device, &[fm as u64, fk as u64], &f_low);
+            let f_wg_t = f32_tensor(&device, &[fh as u64, fk as u64], &f_wg);
+            let f_wf_t = f32_tensor(&device, &[fh as u64, fk as u64], &f_wf);
+            let empty_g = Tensor::from_host(&charges, Element::f32(), &[fm as u64, 0], &[]).unwrap();
+            let empty_f = Tensor::from_host(&charges, Element::f32(), &[fm as u64, 0], &[]).unwrap();
+            let label = format!("message_gate_mix_fused_f32({:?}, M={fm}, H={fh}, K={fk})", device.backend());
+            let out_f32 = call_checking_cuda_shared_bytes(&device, &label, 0, || {
+                mix_k
+                    .call(&charges, message_gate_mix::Args {
+                        dest: &f_dest_t,
+                        msg: &f_msg_t,
+                        gain: &empty_g,
+                        forget: &empty_f,
+                        low: &f_low_t,
+                        w_gain: &f_wg_t,
+                        w_forget: &f_wf_t,
+                    })
+                    .unwrap()
+                    .value
+            });
+            assert_close(&label, &read_f32(&out_f32), &exp_f32, 1e-4, 1e-4);
+        }
+
+        // Wide-K / wide-stride (> 65536) CUDA fused MMA parity check.
+        if device.backend() == BackendName::Cuda {
+            let (wm, wh, wk) = (65usize, 64usize, 65552usize);
+            let w_dest = pattern(wm * wh, 103, 2.0);
+            let w_msg = pattern(wm * wh, 107, 2.0);
+            let w_low = pattern(wm * wk, 109, 0.05);
+            let w_wg = pattern(wh * wk, 113, 0.05);
+            let w_wf = pattern(wh * wk, 127, 0.05);
+            let w_low_t = bf16_tensor(&device, &[wm as u64, wk as u64], &w_low);
+            let w_wg_t = bf16_tensor(&device, &[wh as u64, wk as u64], &w_wg);
+            let w_wf_t = bf16_tensor(&device, &[wh as u64, wk as u64], &w_wf);
+            assert!(w_low_t.strides()[0] > 65536 && w_wg_t.strides()[0] > 65536);
+            let w_low_q = read_bf16(&w_low_t);
+            let w_wg_q = read_bf16(&w_wg_t);
+            let w_wf_q = read_bf16(&w_wf_t);
+            let mut exp_wide = vec![0.0f32; wm * wh];
+            for row in 0..wm {
+                for i in 0..wh {
+                    let mut gv = 0.0f64;
+                    let mut fv = 0.0f64;
+                    for ki in 0..wk {
+                        let lv = f64::from(w_low_q[row * wk + ki]);
+                        gv += lv * f64::from(w_wg_q[i * wk + ki]);
+                        fv += lv * f64::from(w_wf_q[i * wk + ki]);
+                    }
+                    exp_wide[row * wh + i] = ((1.0 - fv.tanh()) * f64::from(w_dest[row * wh + i])
+                        + gv.tanh() * f64::from(w_msg[row * wh + i])) as f32;
+                }
+            }
+            let w_dest_t = f32_tensor(&device, &[wm as u64, wh as u64], &w_dest);
+            let w_msg_t = f32_tensor(&device, &[wm as u64, wh as u64], &w_msg);
+            let empty_g = Tensor::from_host(&charges, Element::f32(), &[wm as u64, 0], &[]).unwrap();
+            let empty_f = Tensor::from_host(&charges, Element::f32(), &[wm as u64, 0], &[]).unwrap();
+            let label = format!("message_gate_mix_fused_wide_k(M={wm}, H={wh}, K={wk})");
+            let out_wide = call_checking_cuda_shared_bytes(&device, &label, 49152, || {
+                mix_fused_bf16
+                    .call(&charges, message_gate_mix::Args {
+                        dest: &w_dest_t,
+                        msg: &w_msg_t,
+                        gain: &empty_g,
+                        forget: &empty_f,
+                        low: &w_low_t,
+                        w_gain: &w_wg_t,
+                        w_forget: &w_wf_t,
+                    })
+                    .unwrap()
+                    .value
+            });
+            assert_close(&label, &read_f32(&out_wide), &exp_wide, 1e-1, 2e-2);
         }
 
         // Mixed-range witness: BF16 activation 65536.0 * F16 weight 2^-16 = 1.0
@@ -368,24 +511,91 @@ fn message_controller_ops_parity() {
                 .zip(m_msg.iter())
                 .map(|(&d, &m)| ((1.0 - tf) * f64::from(d) + tg * f64::from(m)) as f32)
                 .collect();
-            let out_mixed = mix_fused_mixed
-                .call(&charges, message_gate_mix::Args {
-                    dest: &m_dest_t,
-                    msg: &m_msg_t,
-                    gain: &empty_g,
-                    forget: &empty_f,
-                    low: &m_low_t,
-                    w_gain: &m_wg_t,
-                    w_forget: &m_wf_t,
-                })
-                .unwrap()
-                .value;
+            let label = format!("message_gate_mix_mixed_range({:?})", device.backend());
+            let out_mixed = call_checking_cuda_shared_bytes(&device, &label, 0, || {
+                mix_fused_mixed
+                    .call(&charges, message_gate_mix::Args {
+                        dest: &m_dest_t,
+                        msg: &m_msg_t,
+                        gain: &empty_g,
+                        forget: &empty_f,
+                        low: &m_low_t,
+                        w_gain: &m_wg_t,
+                        w_forget: &m_wf_t,
+                    })
+                    .unwrap()
+                    .value
+            });
             assert_close(
-                &format!("message_gate_mix_mixed_range({:?})", device.backend()),
+                &label,
                 &read_f32(&out_mixed),
                 &exp_mixed,
                 1e-5,
                 1e-5,
+            );
+        }
+
+        // Same-type F16 fused MMA path (`A = F16, W = F16`) at ragged M=17, H=130, K=128.
+        {
+            let mix_fused_f16 = declared::prepared(
+                &device,
+                &message_gate_mix::native_entry_with(message_gate_mix::Elements {
+                    A: Element::f16(),
+                    W: Element::f16(),
+                }),
+                &NativeSpecialization::new(),
+            )
+            .unwrap();
+            let (fm, fh, fk) = (17usize, 130usize, 128usize);
+            let f_dest = pattern(fm * fh, 79, 2.0);
+            let f_msg = pattern(fm * fh, 83, 2.0);
+            let f_low = pattern(fm * fk, 89, 0.5);
+            let f_wg = pattern(fh * fk, 97, 0.25);
+            let f_wf = pattern(fh * fk, 101, 0.25);
+            let f_low_t = f16_tensor(&device, &[fm as u64, fk as u64], &f_low);
+            let f_wg_t = f16_tensor(&device, &[fh as u64, fk as u64], &f_wg);
+            let f_wf_t = f16_tensor(&device, &[fh as u64, fk as u64], &f_wf);
+            let f_low_q = read_f16(&f_low_t);
+            let f_wg_q = read_f16(&f_wg_t);
+            let f_wf_q = read_f16(&f_wf_t);
+            let mut exp_f16 = vec![0.0f32; fm * fh];
+            for row in 0..fm {
+                for i in 0..fh {
+                    let mut gv = 0.0f64;
+                    let mut fv = 0.0f64;
+                    for k in 0..fk {
+                        let lv = f64::from(f_low_q[row * fk + k]);
+                        gv += lv * f64::from(f_wg_q[i * fk + k]);
+                        fv += lv * f64::from(f_wf_q[i * fk + k]);
+                    }
+                    let tf = fv.tanh();
+                    let tg = gv.tanh();
+                    exp_f16[row * fh + i] =
+                        ((1.0 - tf) * f64::from(f_dest[row * fh + i]) + tg * f64::from(f_msg[row * fh + i])) as f32;
+                }
+            }
+            let f_dest_t = f32_tensor(&device, &[fm as u64, fh as u64], &f_dest);
+            let f_msg_t = f32_tensor(&device, &[fm as u64, fh as u64], &f_msg);
+            let empty_g = Tensor::from_host(&charges, Element::f32(), &[fm as u64, 0], &[]).unwrap();
+            let empty_f = Tensor::from_host(&charges, Element::f32(), &[fm as u64, 0], &[]).unwrap();
+            let out_f16 = mix_fused_f16
+                .call(&charges, message_gate_mix::Args {
+                    dest: &f_dest_t,
+                    msg: &f_msg_t,
+                    gain: &empty_g,
+                    forget: &empty_f,
+                    low: &f_low_t,
+                    w_gain: &f_wg_t,
+                    w_forget: &f_wf_t,
+                })
+                .unwrap()
+                .value;
+            assert_close(
+                &format!("message_gate_mix_fused_f16({:?}, M={fm}, H={fh}, K={fk})", device.backend()),
+                &read_f32(&out_f16),
+                &exp_f16,
+                1e-2,
+                1e-2,
             );
         }
     }
@@ -669,6 +879,136 @@ fn causal_short_conv_fused_residual_parity() {
 }
 
 #[test]
+fn causal_short_conv_offset_bf16_and_interior_gap_parity() {
+    for device in devices() {
+        let charges = Charges::tally(&device);
+        let kernel = declared::prepared(
+            &device,
+            &causal_short_conv::native_entry_with(causal_short_conv::Elements {
+                A: Element::bf16(),
+                Y: Element::bf16(),
+            }),
+            &NativeSpecialization::new(),
+        )
+        .unwrap();
+
+        let (m, ch, banks, t, slab_banks) = (14usize, 13usize, 6usize, 2usize, 2u64);
+        let segments = vec![2i32, 6, 8, 11, 11, 11];
+        let stop = vec![4i32, 3];
+        let previous_bank = vec![1i32, 2];
+        let previous_tape = vec![0i32, 0];
+        let following_bank = vec![3i32, 4];
+
+        for &(c, accumulate) in &[(4usize, 0i32), (4usize, 1i32), (3usize, 0i32), (3usize, 1i32)] {
+            let win_rows = c - 1 + t;
+            let input: Vec<f32> = pattern(m * ch, 83, 1.5).into_iter().map(bf16_round).collect();
+            let conv = pattern(ch * c, 89, 0.5);
+            let dyn_taps = Vec::<f32>::new();
+            let mut window = vec![0.0f32; banks * win_rows * ch];
+            let hist1 = pattern((c - 1) * ch, 97, 1.0);
+            let hist2 = pattern((c - 1) * ch, 101, 1.0);
+            window[win_rows * ch..win_rows * ch + (c - 1) * ch].copy_from_slice(&hist1);
+            window[2 * win_rows * ch..2 * win_rows * ch + (c - 1) * ch].copy_from_slice(&hist2);
+
+            let out_init: Vec<f32> = pattern((m + 1) * ch, 107, 1.25).into_iter().map(bf16_round).collect();
+            let mut expected = out_init[ch..].to_vec();
+            for row in 0..m {
+                let slot = if (2..6).contains(&row) {
+                    Some((0usize, 2usize, 1usize))
+                } else if (8..11).contains(&row) {
+                    Some((1usize, 8usize, 2usize))
+                } else {
+                    None
+                };
+                for channel in 0..ch {
+                    if let Some((_s, lo, src_bank)) = slot {
+                        let local = row - lo;
+                        let mut sum = 0.0f32;
+                        for tap in 0..c {
+                            let val = if local + tap < c - 1 {
+                                window[src_bank * win_rows * ch + (local + tap) * ch + channel]
+                            } else {
+                                input[(lo + local + tap - (c - 1)) * ch + channel]
+                            };
+                            sum = conv[channel * c + tap].mul_add(val, sum);
+                        }
+                        let y = (input[row * ch + channel] + sum) * 0.5;
+                        expected[row * ch + channel] = if accumulate != 0 {
+                            bf16_round(y + out_init[(row + 1) * ch + channel])
+                        } else {
+                            bf16_round(y)
+                        };
+                    } else if accumulate == 0 {
+                        expected[row * ch + channel] = 0.0;
+                    }
+                }
+            }
+
+            let in_t = bf16_tensor(&device, &[m as u64, ch as u64], &input);
+            let conv_t = f32_tensor(&device, &[ch as u64, c as u64], &conv);
+            let dyn_t = f32_tensor(&device, &[m as u64, 0, c as u64], &dyn_taps);
+            let seg_t = i32_tensor(&device, &[3, 2], &segments);
+            let stop_t = i32_tensor(&device, &[2], &stop);
+            let pb_t = i32_tensor(&device, &[2], &previous_bank);
+            let pt_t = i32_tensor(&device, &[2], &previous_tape);
+            let fb_t = i32_tensor(&device, &[2], &following_bank);
+            let (_slabs, mut arenas) = slab_arenas(
+                &device,
+                banks,
+                slab_banks,
+                &[Arena {
+                    element: Element::f32(),
+                    bank_shape: vec![win_rows as u64, ch as u64],
+                    values: &window,
+                }],
+                false,
+            );
+            let mut win_slab = arenas.remove(0);
+            // Offset BF16 output view by 1 row of odd CH=13 (26 bytes = 2 mod 4).
+            let out_backing = bf16_tensor(&device, &[(m + 1) as u64, ch as u64], &out_init);
+            let mut out = out_backing.slice_leading(1, (m + 1) as u64).unwrap();
+
+            kernel
+                .call(
+                    &charges,
+                    causal_short_conv::Args {
+                        input: &in_t,
+                        convolution: &conv_t,
+                        dynamic_taps: &dyn_t,
+                        segments: &seg_t,
+                        stop: &stop_t,
+                        previous_bank: &pb_t,
+                        previous_tape: &pt_t,
+                        following_bank: &fb_t,
+                        window: &mut win_slab,
+                        output: &mut out,
+                        residual_scale: 0.5f32,
+                        slab_banks: slab_banks as u32,
+                        accumulate,
+                    },
+                )
+                .unwrap();
+
+            let got_backing = read_bf16(&out_backing);
+            assert_close(
+                &format!("causal_short_conv_offset_bf16_sentinel({:?}, C={c}, acc={accumulate})", device.backend()),
+                &got_backing[..ch],
+                &out_init[..ch],
+                0.0,
+                0.0,
+            );
+            assert_close(
+                &format!("causal_short_conv_offset_bf16_gap({:?}, C={c}, acc={accumulate})", device.backend()),
+                &got_backing[ch..],
+                &expected,
+                2e-2,
+                2e-2,
+            );
+        }
+    }
+}
+
+#[test]
 fn head_l2_clip_and_tau_parity() {
     for device in devices() {
         let charges = Charges::tally(&device);
@@ -883,6 +1223,11 @@ fn attention_rel_bias_and_dynamic_sink_parity() {
             let mut hk_slab = arenas.remove(0);
             let mut hv_slab = arenas.remove(0);
 
+            let trace = if m > 16 && device.backend() == BackendName::Cuda {
+                Some(device.trace_submissions(seismic::TraceDetail::Launches).unwrap())
+            } else {
+                None
+            };
             let out = kernel
                 .call(&charges, attention_rel_bias::Args {
                     query: &q_t,
@@ -904,6 +1249,23 @@ fn attention_rel_bias_and_dynamic_sink_parity() {
                 })
                 .unwrap()
                 .value;
+            if let Some(trace) = trace {
+                let subs = trace.collect().unwrap();
+                let mut checked = 0usize;
+                for sub in &subs {
+                    for l in &sub.launches {
+                        if let Some(geom) = &l.geometry {
+                            checked += 1;
+                            assert_eq!(
+                                geom.shared_bytes, 0,
+                                "CUDA F32 attention_rel_bias prefill should reserve 0 B shared_bytes, got {}",
+                                geom.shared_bytes
+                            );
+                        }
+                    }
+                }
+                assert!(checked > 0, "expected at least one CUDA attention_rel_bias prefill launch with geometry");
+            }
 
             assert_close(
                 &format!("attention_rel_bias({:?}, M={m}, SK={sk}, U={u})", device.backend()),
@@ -1201,6 +1563,15 @@ fn read_bf16(tensor: &Tensor) -> Vec<f32> {
         .unwrap()
         .chunks_exact(2)
         .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
+        .collect()
+}
+
+fn read_f16(tensor: &Tensor) -> Vec<f32> {
+    tensor
+        .read_to_host()
+        .unwrap()
+        .chunks_exact(2)
+        .map(|b| seismic_lang::registry::f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
         .collect()
 }
 
@@ -2529,15 +2900,31 @@ fn message_gate_mix_norm_parity() {
         }
 
         // K-fused low-rank controller (`K > 0`) parity across `Q=1` (separate w_gain/w_forget),
-        // `Q=3` (interleaved w_gain with WF=0), and Inkling 2 shape (`H = 2304, K = 64, M = 19`).
-        for &(q_dim, qd, m, ng, h, k) in &[
-            (1usize, 1usize, 11usize, 1usize, 2304usize, 64usize),
-            (3, 1, 19, 1, 2304, 64),
-            (3, 3, 17, 3, 2304, 64),
-            (3, 3, 9, 1, 130, 16),
+        // `Q=2/3` (interleaved w_gain with WF=0), M=1/15/16/17 tile boundaries, K=128,
+        // partial H tiles (130, 193, 259), and Inkling 2 shape (`H = 2304, K = 64/128`).
+        for &(q_dim, qd, m, ng, h, k, tail_spike) in &[
+            (1usize, 1usize, 1usize, 1usize, 130usize, 64usize, false),
+            (1, 1, 15, 1, 193, 128, false),
+            (1, 1, 16, 1, 130, 64, false),
+            (1, 1, 17, 1, 259, 128, false),
+            (1, 1, 17, 1, 130, 24, false),
+            (1, 1, 17, 1, 2624, 64, false),
+            (1, 1, 11, 1, 2304, 64, false),
+            (2, 1, 17, 1, 2304, 128, false),
+            (3, 1, 19, 1, 2304, 64, false),
+            (3, 3, 17, 3, 2304, 64, false),
+            (3, 3, 9, 1, 130, 16, false),
+            // Tail-tile RMS witness: large value ONLY in the last partial H tile on rows 7, 15, 16.
+            (2, 2, 17, 1, 130, 64, true),
+            (2, 2, 17, 1, 193, 128, true),
         ] {
-            let dest = pattern(qd * m * h, 301, 1.5);
-            let msg = pattern(q_dim * m * h, 307, 1.2);
+            let mut dest = pattern(qd * m * h, 301, if tail_spike { 0.1 } else { 1.5 });
+            let msg = pattern(q_dim * m * h, 307, if tail_spike { 0.1 } else { 1.2 });
+            if tail_spike {
+                dest[7 * h + (h - 1)] = 200.0;
+                dest[15 * h + (h - 2)] = 250.0;
+                dest[(m + 16) * h + (h - 1)] = 300.0;
+            }
             let low = pattern(m * q_dim * k, 311, 0.4);
             let norm = pattern(ng * h, 317, 1.3);
 
@@ -2599,25 +2986,29 @@ fn message_gate_mix_norm_parity() {
             let empty_g = Tensor::from_host(&charges, Element::f32(), &[m as u64, 0], &[]).unwrap();
             let empty_f = Tensor::from_host(&charges, Element::f32(), &[m as u64, 0], &[]).unwrap();
             let norm_t = f32_tensor(&device, &[ng as u64, h as u64], &norm);
-            let out_fused = k_norm_f32_bf16
-                .call(&charges, message_gate_mix_norm::Args {
-                    dest: &dest_t,
-                    msg: &msg_t,
-                    gain: &empty_g,
-                    forget: &empty_f,
-                    low: &low_t,
-                    w_gain: &w_gain_t,
-                    w_forget: &w_forget_t,
-                    norm: &norm_t,
-                    epsilon: eps,
-                })
-                .unwrap()
-                .value;
+            let expected_shared = if k % 16 == 0 && h <= 2560 { 95232 } else { 256 };
+            let label = format!(
+                "message_gate_mix_norm_fused({:?}, Q={q_dim}, QD={qd}, M={m}, NG={ng}, H={h}, K={k})",
+                device.backend()
+            );
+            let out_fused = call_checking_cuda_shared_bytes(&device, &label, expected_shared, || {
+                k_norm_f32_bf16
+                    .call(&charges, message_gate_mix_norm::Args {
+                        dest: &dest_t,
+                        msg: &msg_t,
+                        gain: &empty_g,
+                        forget: &empty_f,
+                        low: &low_t,
+                        w_gain: &w_gain_t,
+                        w_forget: &w_forget_t,
+                        norm: &norm_t,
+                        epsilon: eps,
+                    })
+                    .unwrap()
+                    .value
+            });
             assert_close(
-                &format!(
-                    "message_gate_mix_norm_fused({:?}, Q={q_dim}, QD={qd}, M={m}, NG={ng}, H={h}, K={k})",
-                    device.backend()
-                ),
+                &label,
                 &read_bf16(&out_fused),
                 &exp_f32,
                 2e-2,
@@ -2669,7 +3060,87 @@ fn message_gate_mix_norm_parity() {
             let wg_t = f16_tensor(&device, &[mh as u64, mk as u64], &wg);
             let wf_t = f16_tensor(&device, &[mh as u64, mk as u64], &wf);
             let norm_t = bf16_tensor(&device, &[1, mh as u64], &norm);
-            let out_mixed = k_norm_mixed
+            let label = format!("message_gate_mix_norm_mixed_range({:?})", device.backend());
+            let out_mixed = call_checking_cuda_shared_bytes(&device, &label, 256, || {
+                k_norm_mixed
+                    .call(&charges, message_gate_mix_norm::Args {
+                        dest: &dest_t,
+                        msg: &msg_t,
+                        gain: &empty_g,
+                        forget: &empty_f,
+                        low: &low_t,
+                        w_gain: &wg_t,
+                        w_forget: &wf_t,
+                        norm: &norm_t,
+                        epsilon: eps,
+                    })
+                    .unwrap()
+                    .value
+            });
+            assert_close(
+                &label,
+                &read_bf16(&out_mixed),
+                &exp_mixed,
+                2e-2,
+                2e-2,
+            );
+        }
+
+        // Same-type F16 fused MMA path (`NW = F16, A = F16, W = F16`) at M=17, H=130, K=128.
+        {
+            let k_norm_f16 = declared::prepared(
+                &device,
+                &message_gate_mix_norm::native_entry_with(message_gate_mix_norm::Elements {
+                    NW: Element::f16(),
+                    A: Element::f16(),
+                    W: Element::f16(),
+                }),
+                &NativeSpecialization::new(),
+            )
+            .unwrap();
+            let (mm, mh, mk) = (17usize, 130usize, 128usize);
+            let dest = pattern(mm * mh, 431, 1.5);
+            let msg = pattern(mm * mh, 433, 1.2);
+            let low = pattern(mm * mk, 439, 0.4);
+            let wg = pattern(mh * mk, 443, 0.2);
+            let wf = pattern(mh * mk, 449, 0.2);
+            let norm = pattern(mh, 457, 1.3);
+            let low_t = f16_tensor(&device, &[mm as u64, mk as u64], &low);
+            let wg_t = f16_tensor(&device, &[mh as u64, mk as u64], &wg);
+            let wf_t = f16_tensor(&device, &[mh as u64, mk as u64], &wf);
+            let norm_t = f16_tensor(&device, &[1, mh as u64], &norm);
+            let low_q = read_f16(&low_t);
+            let wg_q = read_f16(&wg_t);
+            let wf_q = read_f16(&wf_t);
+            let norm_q = read_f16(&norm_t);
+            let mut exp_f16 = vec![0.0f32; mm * mh];
+            for r in 0..mm {
+                let mut y = vec![0.0f32; mh];
+                let mut sq = 0.0f32;
+                for i in 0..mh {
+                    let mut gv = 0.0f32;
+                    let mut fv = 0.0f32;
+                    for ki in 0..mk {
+                        let lv = low_q[r * mk + ki];
+                        gv = lv.mul_add(wg_q[i * mk + ki], gv);
+                        fv = lv.mul_add(wf_q[i * mk + ki], fv);
+                    }
+                    let tf = 2.0 / (1.0 + (-2.0 * fv).exp()) - 1.0;
+                    let tg = 2.0 / (1.0 + (-2.0 * gv).exp()) - 1.0;
+                    let v = (1.0 - tf) * dest[r * mh + i] + tg * msg[r * mh + i];
+                    y[i] = v;
+                    sq = v.mul_add(v, sq);
+                }
+                let inv = (sq / (mh as f32) + eps).sqrt().recip();
+                for i in 0..mh {
+                    exp_f16[r * mh + i] = (y[i] * inv) * norm_q[i];
+                }
+            }
+            let dest_t = f32_tensor(&device, &[1, mm as u64, mh as u64], &dest);
+            let msg_t = f32_tensor(&device, &[1, mm as u64, mh as u64], &msg);
+            let empty_g = Tensor::from_host(&charges, Element::f32(), &[mm as u64, 0], &[]).unwrap();
+            let empty_f = Tensor::from_host(&charges, Element::f32(), &[mm as u64, 0], &[]).unwrap();
+            let out_f16 = k_norm_f16
                 .call(&charges, message_gate_mix_norm::Args {
                     dest: &dest_t,
                     msg: &msg_t,
@@ -2684,12 +3155,165 @@ fn message_gate_mix_norm_parity() {
                 .unwrap()
                 .value;
             assert_close(
-                &format!("message_gate_mix_norm_mixed_range({:?})", device.backend()),
-                &read_bf16(&out_mixed),
-                &exp_mixed,
+                &format!("message_gate_mix_norm_fused_f16({:?}, M={mm}, H={mh}, K={mk})", device.backend()),
+                &read_f16(&out_f16),
+                &exp_f16,
                 2e-2,
                 2e-2,
             );
+        }
+
+        // Static non-MMA F32 fused path (`NW = F32, A = F32, W = F32`): must reserve 256 B SMEM on CUDA.
+        {
+            let (mm, mh, mk) = (17usize, 130usize, 64usize);
+            let dest = pattern(mm * mh, 461, 1.5);
+            let msg = pattern(mm * mh, 463, 1.2);
+            let low = pattern(mm * mk, 467, 0.4);
+            let wg = pattern(mh * mk, 479, 0.2);
+            let wf = pattern(mh * mk, 487, 0.2);
+            let norm = pattern(mh, 491, 1.3);
+            let mut exp_f32 = vec![0.0f32; mm * mh];
+            for r in 0..mm {
+                let mut y = vec![0.0f32; mh];
+                let mut sq = 0.0f32;
+                for i in 0..mh {
+                    let mut gv = 0.0f32;
+                    let mut fv = 0.0f32;
+                    for ki in 0..mk {
+                        let lv = low[r * mk + ki];
+                        gv = lv.mul_add(wg[i * mk + ki], gv);
+                        fv = lv.mul_add(wf[i * mk + ki], fv);
+                    }
+                    let tf = 2.0 / (1.0 + (-2.0 * fv).exp()) - 1.0;
+                    let tg = 2.0 / (1.0 + (-2.0 * gv).exp()) - 1.0;
+                    let v = (1.0 - tf) * dest[r * mh + i] + tg * msg[r * mh + i];
+                    y[i] = v;
+                    sq = v.mul_add(v, sq);
+                }
+                let inv = (sq / (mh as f32) + eps).sqrt().recip();
+                for i in 0..mh {
+                    exp_f32[r * mh + i] = (y[i] * inv) * norm[i];
+                }
+            }
+            let dest_t = f32_tensor(&device, &[1, mm as u64, mh as u64], &dest);
+            let msg_t = f32_tensor(&device, &[1, mm as u64, mh as u64], &msg);
+            let empty_g = Tensor::from_host(&charges, Element::f32(), &[mm as u64, 0], &[]).unwrap();
+            let empty_f = Tensor::from_host(&charges, Element::f32(), &[mm as u64, 0], &[]).unwrap();
+            let low_t = f32_tensor(&device, &[mm as u64, mk as u64], &low);
+            let wg_t = f32_tensor(&device, &[mh as u64, mk as u64], &wg);
+            let wf_t = f32_tensor(&device, &[mh as u64, mk as u64], &wf);
+            let norm_t = f32_tensor(&device, &[1, mh as u64], &norm);
+            let label = format!("message_gate_mix_norm_fused_f32({:?}, M={mm}, H={mh}, K={mk})", device.backend());
+            let out_f32 = call_checking_cuda_shared_bytes(&device, &label, 256, || {
+                k_f32
+                    .call(&charges, message_gate_mix_norm::Args {
+                        dest: &dest_t,
+                        msg: &msg_t,
+                        gain: &empty_g,
+                        forget: &empty_f,
+                        low: &low_t,
+                        w_gain: &wg_t,
+                        w_forget: &wf_t,
+                        norm: &norm_t,
+                        epsilon: eps,
+                    })
+                    .unwrap()
+                    .value
+            });
+            assert_close(&label, &read_f32(&out_f32), &exp_f32, 1e-4, 1e-4);
+        }
+
+        // Wide-stride (`> 65536`) CUDA MMA parity & launch-SMEM verification:
+        // 1. `Q=1025, M=17, H=64, K=64` forces `low.stride0 = 65600 > 65536`.
+        // 2. `Q=1, M=17, H=64, K=65552` forces `K, low.stride0, wg_s0, wf_s0 > 65536`.
+        if device.backend() == BackendName::Cuda {
+            for &(q_dim, m, h, k, low_scale) in &[
+                (1025usize, 17usize, 64usize, 64usize, 0.4f32),
+                (1, 17, 64, 65552, 0.05),
+            ] {
+                let dest = pattern(m * h, 499, 1.5);
+                let msg = pattern(q_dim * m * h, 503, 1.2);
+                let low = pattern(m * q_dim * k, 509, low_scale);
+                let norm = pattern(h, 521, 1.3);
+                let low_t = bf16_tensor(&device, &[m as u64, (q_dim * k) as u64], &low);
+                assert!(low_t.strides()[0] > 65536, "expected low.stride0 > 65536, got {:?}", low_t.strides());
+                let low_q = read_bf16(&low_t);
+                let (w_gain_t, w_forget_t, wg_q, wf_q) = if q_dim == 1 {
+                    let wg = pattern(h * k, 523, 0.05);
+                    let wf = pattern(h * k, 541, 0.05);
+                    let wg_t = bf16_tensor(&device, &[h as u64, k as u64], &wg);
+                    let wf_t = bf16_tensor(&device, &[h as u64, k as u64], &wf);
+                    let wg_q = read_bf16(&wg_t);
+                    let wf_q = read_bf16(&wf_t);
+                    (wg_t, wf_t, wg_q, wf_q)
+                } else {
+                    let w_gf = pattern(q_dim * 2 * h * k, 523, 0.2);
+                    let w_gf_t = bf16_tensor(&device, &[(q_dim * 2 * h) as u64, k as u64], &w_gf);
+                    let wf_empty = Tensor::from_host(&charges, Element::bf16(), &[0, k as u64], &[]).unwrap();
+                    let w_gf_q = read_bf16(&w_gf_t);
+                    (w_gf_t, wf_empty, w_gf_q, Vec::new())
+                };
+                let mut exp_wide = vec![0.0f32; q_dim * m * h];
+                for q in 0..q_dim {
+                    for row in 0..m {
+                        let dm = row * h;
+                        let qm = (q * m + row) * h;
+                        let l_off = row * q_dim * k + q * k;
+                        let mut y = vec![0.0f32; h];
+                        let mut sq = 0.0f32;
+                        for i in 0..h {
+                            let mut gv = 0.0f32;
+                            let mut fv = 0.0f32;
+                            for ki in 0..k {
+                                let lv = low_q[l_off + ki];
+                                if q_dim == 1 {
+                                    gv = lv.mul_add(wg_q[i * k + ki], gv);
+                                    fv = lv.mul_add(wf_q[i * k + ki], fv);
+                                } else {
+                                    let w_off = q * 2 * h * k;
+                                    gv = lv.mul_add(wg_q[w_off + i * k + ki], gv);
+                                    fv = lv.mul_add(wg_q[w_off + (h + i) * k + ki], fv);
+                                }
+                            }
+                            let tf = 2.0 / (1.0 + (-2.0 * fv).exp()) - 1.0;
+                            let tg = 2.0 / (1.0 + (-2.0 * gv).exp()) - 1.0;
+                            let v = (1.0 - tf) * dest[dm + i] + tg * msg[qm + i];
+                            y[i] = v;
+                            sq = v.mul_add(v, sq);
+                        }
+                        let inv = (sq / (h as f32) + eps).sqrt().recip();
+                        for i in 0..h {
+                            exp_wide[qm + i] = (y[i] * inv) * norm[i];
+                        }
+                    }
+                }
+                let dest_t = f32_tensor(&device, &[1, m as u64, h as u64], &dest);
+                let msg_t = f32_tensor(&device, &[q_dim as u64, m as u64, h as u64], &msg);
+                let empty_g = Tensor::from_host(&charges, Element::f32(), &[m as u64, 0], &[]).unwrap();
+                let empty_f = Tensor::from_host(&charges, Element::f32(), &[m as u64, 0], &[]).unwrap();
+                let norm_t = f32_tensor(&device, &[1, h as u64], &norm);
+                let label = format!(
+                    "message_gate_mix_norm_wide(Q={q_dim}, M={m}, H={h}, K={k}, low_s0={})",
+                    low_t.strides()[0]
+                );
+                let out_wide = call_checking_cuda_shared_bytes(&device, &label, 95232, || {
+                    k_norm_f32_bf16
+                        .call(&charges, message_gate_mix_norm::Args {
+                            dest: &dest_t,
+                            msg: &msg_t,
+                            gain: &empty_g,
+                            forget: &empty_f,
+                            low: &low_t,
+                            w_gain: &w_gain_t,
+                            w_forget: &w_forget_t,
+                            norm: &norm_t,
+                            epsilon: eps,
+                        })
+                        .unwrap()
+                        .value
+                });
+                assert_close(&label, &read_bf16(&out_wide), &exp_wide, 2e-2, 2e-2);
+            }
         }
     }
 }
@@ -3845,6 +4469,666 @@ fn cuda_operand1_f16_acc_mma_parity() {
                 let r_bf16 = if err_pow == 0.0 { 0.0 } else { (err_pow / step_pow.max(f64::MIN_POSITIVE)).sqrt() };
                 eprintln!("cuda_op1_f16acc seg_qkv.s{s}: worst_abs={worst_abs:.6}, r_bf16={r_bf16:.4}");
                 assert!(r_bf16 <= 8.0, "seg_qkv.s{s}: r_bf16={r_bf16:.4} > 8.0");
+            }
+        }
+
+        // 3. Multi-kblock cancellation witness (SPLIT=1, STAGE_DENSE, OPERAND=1):
+        // With BF16 A=16 and W=+16 for cols [0..512) and -16 for cols [512..1024),
+        // each 64-product k-block accumulates +-16384 (exact in FP16) before widening
+        // to FP32, so the full dot product cancels exactly to 0.0 instead of
+        // overflowing FP16 (65504) across multiple k-blocks.
+        {
+            let (m, k, n) = (256usize, 1024u64, 256u64);
+            let entry = project_rows::native_entry_with(project_rows::Elements {
+                A: Element::bf16(),
+                W: Element::bf16(),
+                Y: Element::bf16(),
+            });
+            let imp = entry.offered(&device).unwrap().expect("cuda project_rows");
+            let base_statics = NativeSpecialization::new()
+                .with_static("G", 1)
+                .with_static("K", k)
+                .with_static("N", n)
+                .with_static("WS", 0);
+            let ref_spec = imp
+                .default_specialization(&base_statics)
+                .unwrap()
+                .with_param("OPERAND", 0)
+                .with_param("SPLIT", 1);
+            let cand_spec = imp
+                .default_specialization(&base_statics)
+                .unwrap()
+                .with_param("OPERAND", 1)
+                .with_param("SPLIT", 1);
+            let k_ref = entry.prepare(&device, &ref_spec).unwrap();
+            let k_cand = entry.prepare(&device, &cand_spec).unwrap();
+
+            let src_vals = vec![16.0f32; m * k as usize];
+            let mut w_vals = vec![0.0f32; (n * k) as usize];
+            for row in 0..n as usize {
+                let row_off = row * k as usize;
+                for col in 0..512 {
+                    w_vals[row_off + col] = 16.0;
+                }
+                for col in 512..1024 {
+                    w_vals[row_off + col] = -16.0;
+                }
+            }
+            let src_t = bf16_tensor(&device, &[m as u64, k], &src_vals);
+            let w_t = bf16_tensor(&device, &[n, k], &w_vals);
+            let ref_vals = read_bf16_or_f32(
+                &k_ref
+                    .call(&charges, project_rows::Args {
+                        source: &src_t,
+                        weight: &w_t,
+                        weight_scale: &empty_f32,
+                        weight_bound: &empty_f32,
+                    })
+                    .unwrap()
+                    .value,
+            );
+            let cand_vals = read_bf16_or_f32(
+                &k_cand
+                    .call(&charges, project_rows::Args {
+                        source: &src_t,
+                        weight: &w_t,
+                        weight_scale: &empty_f32,
+                        weight_bound: &empty_f32,
+                    })
+                    .unwrap()
+                    .value,
+            );
+            for (i, (&c, &r)) in cand_vals.iter().zip(ref_vals.iter()).enumerate() {
+                assert!(r == 0.0 && c == 0.0, "cancellation_witness idx={i} c={c} r={r}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "timing at shape"]
+fn cuda_message_gate_bench() {
+    use seismic::measure::{Pending, Work};
+    for device in devices() {
+        if device.backend() != BackendName::Cuda {
+            continue;
+        }
+        let charges = Charges::tally(&device);
+        let print_stats = |label: &str, programs: &[Option<seismic::LaunchProgram>]| {
+            for (idx, prog) in programs.iter().enumerate() {
+                if let Some(p) = prog {
+                    let stat = |name: &str| {
+                        p.statistics
+                            .iter()
+                            .find(|s| s.name == name)
+                            .and_then(|s| match s.value {
+                                seismic::StatisticValue::Uint(v) => Some(v),
+                                _ => None,
+                            })
+                            .unwrap_or(0)
+                    };
+                    eprintln!(
+                        "  {label} launch[{idx}]: threads={:?} regs={} local_bytes={}",
+                        p.threads,
+                        stat("registers"),
+                        stat("local bytes")
+                    );
+                }
+            }
+        };
+
+        let norm_entry = message_gate_mix_norm::native_entry_with(message_gate_mix_norm::Elements {
+            NW: Element::bf16(),
+            A: Element::bf16(),
+            W: Element::bf16(),
+        });
+        let norm_k = declared::prepared(&device, &norm_entry, &NativeSpecialization::new()).unwrap();
+        print_stats("message_gate_mix_norm", &norm_k.launch_programs());
+
+        let mix_entry = message_gate_mix::native_entry_with(message_gate_mix::Elements {
+            A: Element::bf16(),
+            W: Element::bf16(),
+        });
+        let mix_k = declared::prepared(&device, &mix_entry, &NativeSpecialization::new()).unwrap();
+        print_stats("message_gate_mix", &mix_k.launch_programs());
+
+        let eps = 1e-6f32;
+        for &(q_dim, qd, m, ng, h, k) in &[
+            (1usize, 1usize, 3821usize, 1usize, 2304usize, 64usize),
+            (1, 1, 3821, 1, 2304, 128),
+            (2, 1, 3821, 1, 2304, 64),
+            (3, 1, 3821, 1, 2304, 64),
+            (1, 1, 1, 1, 2304, 0),
+            (1, 1, 1, 1, 2304, 64),
+        ] {
+            let dest_t = f32_tensor(&device, &[qd as u64, m as u64, h as u64], &pattern(qd * m * h, 11, 1.5));
+            let msg_t = f32_tensor(&device, &[q_dim as u64, m as u64, h as u64], &pattern(q_dim * m * h, 13, 1.2));
+            let norm_t = bf16_tensor(&device, &[ng as u64, h as u64], &pattern(ng * h, 17, 1.3));
+            let gain_t;
+            let forget_t;
+            let low_t;
+            let wg_t;
+            let wf_t;
+            if k == 0 {
+                gain_t = f32_tensor(&device, &[m as u64, h as u64], &pattern(m * h, 19, 1.0));
+                forget_t = f32_tensor(&device, &[m as u64, h as u64], &pattern(m * h, 23, 1.0));
+                low_t = Tensor::from_host(&charges, Element::bf16(), &[m as u64, 0], &[]).unwrap();
+                wg_t = Tensor::from_host(&charges, Element::bf16(), &[0, 0], &[]).unwrap();
+                wf_t = Tensor::from_host(&charges, Element::bf16(), &[0, 0], &[]).unwrap();
+            } else {
+                gain_t = Tensor::from_host(&charges, Element::f32(), &[m as u64, 0], &[]).unwrap();
+                forget_t = Tensor::from_host(&charges, Element::f32(), &[m as u64, 0], &[]).unwrap();
+                low_t = bf16_tensor(&device, &[m as u64, (q_dim * k) as u64], &pattern(m * q_dim * k, 19, 0.4));
+                if q_dim == 1 {
+                    wg_t = bf16_tensor(&device, &[h as u64, k as u64], &pattern(h * k, 23, 0.2));
+                    wf_t = bf16_tensor(&device, &[h as u64, k as u64], &pattern(h * k, 29, 0.2));
+                } else {
+                    wg_t = bf16_tensor(&device, &[(q_dim * 2 * h) as u64, k as u64], &pattern(q_dim * 2 * h * k, 23, 0.2));
+                    wf_t = Tensor::from_host(&charges, Element::bf16(), &[0, k as u64], &[]).unwrap();
+                }
+            }
+            let point = norm_k
+                .point(&charges, vec![message_gate_mix_norm::Args {
+                    dest: &dest_t,
+                    msg: &msg_t,
+                    gain: &gain_t,
+                    forget: &forget_t,
+                    low: &low_t,
+                    w_gain: &wg_t,
+                    w_forget: &wf_t,
+                    norm: &norm_t,
+                    epsilon: eps,
+                }])
+                .unwrap();
+            let calls = if m > 100 { 20usize } else { 200usize };
+            point.submit(calls).unwrap().wait().unwrap();
+            let mut seconds = (0..15)
+                .map(|_| point.submit(calls).unwrap().seconds().unwrap() / calls as f64)
+                .collect::<Vec<_>>();
+            seconds.sort_by(f64::total_cmp);
+            eprintln!(
+                "message_gate_mix_norm(Q={q_dim}, QD={qd}, M={m}, H={h}, K={k}): median {:.1} us (least {:.1} us)",
+                1e6 * seconds[7],
+                1e6 * seconds[0],
+            );
+        }
+
+        for &(m, h, k) in &[
+            (3821usize, 2304usize, 64usize),
+            (3821, 2304, 128),
+            (1, 2304, 0),
+            (1, 2304, 64),
+        ] {
+            let dest_t = f32_tensor(&device, &[m as u64, h as u64], &pattern(m * h, 31, 1.5));
+            let msg_t = f32_tensor(&device, &[m as u64, h as u64], &pattern(m * h, 37, 1.2));
+            let gain_t;
+            let forget_t;
+            let low_t;
+            let wg_t;
+            let wf_t;
+            if k == 0 {
+                gain_t = f32_tensor(&device, &[m as u64, h as u64], &pattern(m * h, 41, 1.0));
+                forget_t = f32_tensor(&device, &[m as u64, h as u64], &pattern(m * h, 43, 1.0));
+                low_t = Tensor::from_host(&charges, Element::bf16(), &[m as u64, 0], &[]).unwrap();
+                wg_t = Tensor::from_host(&charges, Element::bf16(), &[0, 0], &[]).unwrap();
+                wf_t = Tensor::from_host(&charges, Element::bf16(), &[0, 0], &[]).unwrap();
+            } else {
+                gain_t = Tensor::from_host(&charges, Element::f32(), &[m as u64, 0], &[]).unwrap();
+                forget_t = Tensor::from_host(&charges, Element::f32(), &[m as u64, 0], &[]).unwrap();
+                low_t = bf16_tensor(&device, &[m as u64, k as u64], &pattern(m * k, 41, 0.4));
+                wg_t = bf16_tensor(&device, &[h as u64, k as u64], &pattern(h * k, 43, 0.2));
+                wf_t = bf16_tensor(&device, &[h as u64, k as u64], &pattern(h * k, 47, 0.2));
+            }
+            let point = mix_k
+                .point(&charges, vec![message_gate_mix::Args {
+                    dest: &dest_t,
+                    msg: &msg_t,
+                    gain: &gain_t,
+                    forget: &forget_t,
+                    low: &low_t,
+                    w_gain: &wg_t,
+                    w_forget: &wf_t,
+                }])
+                .unwrap();
+            let calls = if m > 100 { 20usize } else { 200usize };
+            point.submit(calls).unwrap().wait().unwrap();
+            let mut seconds = (0..15)
+                .map(|_| point.submit(calls).unwrap().seconds().unwrap() / calls as f64)
+                .collect::<Vec<_>>();
+            seconds.sort_by(f64::total_cmp);
+            eprintln!(
+                "message_gate_mix(M={m}, H={h}, K={k}): median {:.1} us (least {:.1} us)",
+                1e6 * seconds[7],
+                1e6 * seconds[0],
+            );
+        }
+    }
+}
+
+#[test]
+fn rms_concat_project_parity() {
+    let to_bf16 = |v: f32| -> u16 {
+        let bits = v.to_bits();
+        let lsb = (bits >> 16) & 1;
+        ((bits.wrapping_add(0x7fff + lsb)) >> 16) as u16
+    };
+    let from_bf16 = |b: u16| -> f32 { f32::from_bits((b as u32) << 16) };
+    let bf16_tensor = |device: &Device, shape: &[u64], values: &[f32]| -> Tensor {
+        let charges = Charges::tally(device);
+        let bytes: Vec<u8> = values.iter().flat_map(|&v| to_bf16(v).to_le_bytes()).collect();
+        Tensor::from_host(&charges, Element::bf16(), shape, &bytes).unwrap()
+    };
+    let read_bf16 = |tensor: &Tensor| -> Vec<f32> {
+        tensor
+            .read_to_host()
+            .unwrap()
+            .chunks_exact(2)
+            .map(|b| from_bf16(u16::from_le_bytes([b[0], b[1]])))
+            .collect()
+    };
+
+    let eps = 1e-6f32;
+    for device in devices() {
+        let charges = Charges::tally(&device);
+        let k = declared::prepared(
+            &device,
+            &rms_concat_project::native_entry_with(rms_concat_project::Elements {
+                A: Element::bf16(),
+                W: Element::bf16(),
+            }),
+            &NativeSpecialization::new(),
+        )
+        .unwrap();
+        for &(qa, q, m, h, r) in &[(1usize, 1, 37, 256, 64), (1, 3, 37, 256, 64), (3, 3, 21, 128, 64)] {
+            let a_vals = pattern(qa * m * h, 101 + (q as u32), 1.5);
+            let b_vals = pattern(q * m * h, 203 + (qa as u32), 1.5);
+            let w_vals = pattern(q * r * 2 * h, 307 + (h as u32), 0.2);
+
+            let mut expected = vec![0.0f32; m * q * r];
+            for qi in 0..q {
+                let qai = if qa == 1 { 0 } else { qi };
+                for row in 0..m {
+                    let a_off = (qai * m + row) * h;
+                    let b_off = (qi * m + row) * h;
+                    let sq_a: f32 = a_vals[a_off..a_off + h].iter().map(|v| v * v).sum();
+                    let sq_b: f32 = b_vals[b_off..b_off + h].iter().map(|v| v * v).sum();
+                    let inv_a = 1.0f32 / (sq_a / h as f32 + eps).sqrt();
+                    let inv_b = 1.0f32 / (sq_b / h as f32 + eps).sqrt();
+                    for ri in 0..r {
+                        let w_off = (qi * r + ri) * 2 * h;
+                        let mut acc = 0.0f32;
+                        for hi in 0..h {
+                            let na = from_bf16(to_bf16(a_vals[a_off + hi] * inv_a));
+                            let nb = from_bf16(to_bf16(b_vals[b_off + hi] * inv_b));
+                            let wa = from_bf16(to_bf16(w_vals[w_off + hi]));
+                            let wb = from_bf16(to_bf16(w_vals[w_off + h + hi]));
+                            acc += na * wa + nb * wb;
+                        }
+                        expected[row * q * r + qi * r + ri] = from_bf16(to_bf16(acc));
+                    }
+                }
+            }
+
+            let a_t = f32_tensor(&device, &[qa as u64, m as u64, h as u64], &a_vals);
+            let b_t = f32_tensor(&device, &[q as u64, m as u64, h as u64], &b_vals);
+            let w_t = bf16_tensor(&device, &[q as u64, r as u64, (2 * h) as u64], &w_vals);
+            let out_t = k
+                .call(&charges, rms_concat_project::Args { a: &a_t, b: &b_t, weight: &w_t, epsilon: eps })
+                .unwrap()
+                .value;
+            assert_close(
+                &format!("rms_concat_project({:?}, QA={qa}, Q={q}, M={m}, H={h}, R={r})", device.backend()),
+                &read_bf16(&out_t),
+                &expected,
+                5e-2,
+                2e-2,
+            );
+        }
+
+        // Edge case (a): large-magnitude overflow guard (`a ~ 1e17, b = 0, W_a ~ 1e22`).
+        // Unnormalized `a @ W_a^T` would overflow F32 (`1e39 -> +inf`), whereas
+        // normalizing before BF16 quantization produces finite exact output.
+        {
+            let (qa, q, m, h, r) = (1usize, 1usize, 4usize, 64usize, 64usize);
+            let a_vals = vec![1.0e17f32; qa * m * h];
+            let b_vals = vec![0.0f32; q * m * h];
+            let mut w_vals = vec![0.0f32; q * r * 2 * h];
+            for ri in 0..r {
+                w_vals[ri * 2 * h] = 1.0e22f32;
+            }
+            let a_t = f32_tensor(&device, &[qa as u64, m as u64, h as u64], &a_vals);
+            let b_t = f32_tensor(&device, &[q as u64, m as u64, h as u64], &b_vals);
+            let w_t = bf16_tensor(&device, &[q as u64, r as u64, (2 * h) as u64], &w_vals);
+            let out_t = k
+                .call(&charges, rms_concat_project::Args { a: &a_t, b: &b_t, weight: &w_t, epsilon: eps })
+                .unwrap()
+                .value;
+            let got = read_bf16(&out_t);
+            let exp_val = from_bf16(to_bf16(1.0e22f32));
+            for (idx, &v) in got.iter().enumerate() {
+                assert!(v.is_finite(), "overflow case produced non-finite value at {idx}: {v}");
+                assert!(
+                    (v - exp_val).abs() <= exp_val.abs() * 2e-2,
+                    "overflow case mismatch at {idx}: got={v}, expected={exp_val}"
+                );
+            }
+        }
+
+        // Edge case (b): ordinary-magnitude post-normalization BF16 cancellation
+        // (`a = [1.0, 1.004, 0.8 x 62], b = 0, W_a = [1.0, -1.0, 0 x 62], H = 64, eps = 1e-5`).
+        {
+            let (qa, q, m, h, r) = (1usize, 1usize, 2usize, 64usize, 64usize);
+            let mut a_vals = vec![0.8f32; qa * m * h];
+            for row in 0..m {
+                a_vals[row * h] = 1.0f32;
+                a_vals[row * h + 1] = 1.004f32;
+            }
+            let b_vals = vec![0.0f32; q * m * h];
+            let mut w_vals = vec![0.0f32; q * r * 2 * h];
+            for ri in 0..r {
+                w_vals[ri * 2 * h] = 1.0f32;
+                w_vals[ri * 2 * h + 1] = -1.0f32;
+            }
+            let a_t = f32_tensor(&device, &[qa as u64, m as u64, h as u64], &a_vals);
+            let b_t = f32_tensor(&device, &[q as u64, m as u64, h as u64], &b_vals);
+            let w_t = bf16_tensor(&device, &[q as u64, r as u64, (2 * h) as u64], &w_vals);
+            let out_t = k
+                .call(&charges, rms_concat_project::Args { a: &a_t, b: &b_t, weight: &w_t, epsilon: 1e-5f32 })
+                .unwrap()
+                .value;
+            let got = read_bf16(&out_t);
+            let sq_a: f32 = a_vals[..h].iter().map(|v| v * v).sum();
+            let inv_a = 1.0f32 / (sq_a / h as f32 + 1e-5f32).sqrt();
+            let na0 = from_bf16(to_bf16(1.0f32 * inv_a));
+            let na1 = from_bf16(to_bf16(1.004f32 * inv_a));
+            let exp_val = from_bf16(to_bf16(na0 - na1));
+            for (idx, &v) in got.iter().enumerate() {
+                assert!(
+                    (v - exp_val).abs() <= 1e-6,
+                    "cancellation case mismatch on {:?} at {idx}: got={v}, expected={exp_val} (na0={na0}, na1={na1})",
+                    device.backend()
+                );
+            }
+        }
+
+        // Edge case (c): alternating A/B cancellation at large weight magnitude
+        // (`H = 64`, all-one `a` and `b`, `eps = 1e-5`, `W_a = +BF16(1e38)`,
+        // `W_b = -BF16(1e38)` -> semantic output `0.0`). Running all 64 A
+        // products before any B product overflows F32 (`64 * 1e38 > 3.4e38`),
+        // whereas interleaving A/B pairs cancels within every MMA tile.
+        {
+            let (qa, q, m, h, r) = (1usize, 1usize, 2usize, 64usize, 64usize);
+            let a_vals = vec![1.0f32; qa * m * h];
+            let b_vals = vec![1.0f32; q * m * h];
+            let mut w_vals = vec![0.0f32; q * r * 2 * h];
+            let w_pos = from_bf16(to_bf16(1.0e38f32));
+            let w_neg = -w_pos;
+            for ri in 0..r {
+                for hi in 0..h {
+                    w_vals[ri * 2 * h + hi] = w_pos;
+                    w_vals[ri * 2 * h + h + hi] = w_neg;
+                }
+            }
+            let a_t = f32_tensor(&device, &[qa as u64, m as u64, h as u64], &a_vals);
+            let b_t = f32_tensor(&device, &[q as u64, m as u64, h as u64], &b_vals);
+            let w_t = bf16_tensor(&device, &[q as u64, r as u64, (2 * h) as u64], &w_vals);
+            let out_t = k
+                .call(&charges, rms_concat_project::Args { a: &a_t, b: &b_t, weight: &w_t, epsilon: 1e-5f32 })
+                .unwrap()
+                .value;
+            let got = read_bf16(&out_t);
+            for (idx, &v) in got.iter().enumerate() {
+                assert!(
+                    v == 0.0,
+                    "alternating A/B 1e38 cancellation mismatch on {:?} at {idx}: got={v}, expected=0.0",
+                    device.backend()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn block_attn_res_mix_multi_query_and_norm_parity() {
+    for device in devices() {
+        let charges = Charges::tally(&device);
+        let mix_k = declared::prepared(
+            &device,
+            &block_attn_res_mix::native_entry(),
+            &NativeSpecialization::new(),
+        )
+        .unwrap();
+        let mix_norm_k = declared::prepared(
+            &device,
+            &block_attn_res_mix_norm::native_entry_with(block_attn_res_mix_norm::Elements {
+                NW: Element::f32(),
+                A: Element::bf16(),
+            }),
+            &NativeSpecialization::new(),
+        )
+        .unwrap();
+
+        // 1. Multi-query single-CTA SMEM-cached `block_attn_res_mix` (Q = 16 > 4).
+        {
+            let (s, m, h, q) = (8usize, 4usize, 256usize, 16usize);
+            let eps = 1e-6f32;
+            let scale = 1.0f32;
+            let sources = pattern(s * m * h, 101, 1.3);
+            let queries = pattern(q * h, 103, 0.9);
+            let mut expected = vec![0.0f32; q * m * h];
+            for qi in 0..q {
+                for row in 0..m {
+                    let mut inv = vec![0.0f64; s];
+                    let mut logits = vec![0.0f64; s];
+                    let mut max_l = f64::NEG_INFINITY;
+                    for si in 0..s {
+                        let mut sq = 0.0f64;
+                        let mut dot = 0.0f64;
+                        for hi in 0..h {
+                            let v = f64::from(sources[(si * m + row) * h + hi]);
+                            let qv = f64::from(queries[qi * h + hi]);
+                            sq += v * v;
+                            dot += qv * v;
+                        }
+                        inv[si] = 1.0 / (sq / h as f64 + f64::from(eps)).sqrt();
+                        logits[si] = dot * inv[si] * f64::from(scale);
+                        max_l = max_l.max(logits[si]);
+                    }
+                    let mut total = 0.0f64;
+                    let mut w = vec![0.0f64; s];
+                    for si in 0..s {
+                        w[si] = (logits[si] - max_l).exp();
+                        total += w[si];
+                    }
+                    for hi in 0..h {
+                        let mut acc = 0.0f64;
+                        for si in 0..s {
+                            acc += (w[si] / total) * f64::from(sources[(si * m + row) * h + hi]);
+                        }
+                        expected[(qi * m + row) * h + hi] = acc as f32;
+                    }
+                }
+            }
+            let src_t = f32_tensor(&device, &[s as u64, m as u64, h as u64], &sources);
+            let q_t = f32_tensor(&device, &[q as u64, h as u64], &queries);
+            let out_t = mix_k
+                .call(
+                    &charges,
+                    block_attn_res_mix::Args {
+                        sources: &src_t,
+                        queries: &q_t,
+                        epsilon: eps,
+                        scale,
+                        normalize_values: 0,
+                    },
+                )
+                .unwrap()
+                .value;
+            let got = read_f32(&out_t);
+            assert_close(
+                &format!("block_attn_res_mix_q16({:?})", device.backend()),
+                &got,
+                &expected,
+                1e-4,
+                1e-4,
+            );
+        }
+
+        let mix_norm_bf16_bf16 = declared::prepared(
+            &device,
+            &block_attn_res_mix_norm::native_entry_with(block_attn_res_mix_norm::Elements {
+                NW: Element::bf16(),
+                A: Element::bf16(),
+            }),
+            &NativeSpecialization::new(),
+        )
+        .unwrap();
+        let mix_norm_f32_f16 = declared::prepared(
+            &device,
+            &block_attn_res_mix_norm::native_entry_with(block_attn_res_mix_norm::Elements {
+                NW: Element::f32(),
+                A: Element::f16(),
+            }),
+            &NativeSpecialization::new(),
+        )
+        .unwrap();
+
+        // 2. Fused `block_attn_res_mix_norm`: fast aligned shapes (H=256, H=2304),
+        // non-fast unaligned shape (H=65), and multiple (NW, A) element pairs.
+        for &(s, m, h, q, ng, norm_v) in &[
+            (6usize, 4usize, 256usize, 1usize, 1usize, 0i32),
+            (8, 4, 256, 3, 1, 0),
+            (10, 4, 256, 3, 3, 1),
+            (10, 3, 2304, 3, 3, 0),
+            (6, 3, 65, 1, 1, 0),
+            (8, 3, 65, 3, 3, 1),
+        ] {
+            let mix_eps = 1e-6f32;
+            let norm_eps = 1e-5f32;
+            let scale = 0.5f32;
+            let sources = pattern(s * m * h, 107 + q as u32, 1.4);
+            let queries = pattern(q * h, 109 + ng as u32, 0.8);
+            let norm = pattern(ng * h, 113 + s as u32, 1.2);
+
+            let mut expected = vec![0.0f32; q * m * h];
+            for qi in 0..q {
+                let nr = if ng == 1 { 0 } else { qi };
+                for row in 0..m {
+                    let mut inv = vec![0.0f64; s];
+                    let mut logits = vec![0.0f64; s];
+                    let mut max_l = f64::NEG_INFINITY;
+                    for si in 0..s {
+                        let mut sq = 0.0f64;
+                        let mut dot = 0.0f64;
+                        for hi in 0..h {
+                            let v = f64::from(sources[(si * m + row) * h + hi]);
+                            let qv = f64::from(queries[qi * h + hi]);
+                            sq += v * v;
+                            dot += qv * v;
+                        }
+                        inv[si] = 1.0 / (sq / h as f64 + f64::from(mix_eps)).sqrt();
+                        logits[si] = dot * inv[si] * f64::from(scale);
+                        max_l = max_l.max(logits[si]);
+                    }
+                    let mut total = 0.0f64;
+                    let mut w = vec![0.0f64; s];
+                    for si in 0..s {
+                        w[si] = (logits[si] - max_l).exp();
+                        total += w[si];
+                    }
+                    let mut mixed = vec![0.0f64; h];
+                    let mut sq_out = 0.0f64;
+                    for hi in 0..h {
+                        let mut acc = 0.0f64;
+                        for si in 0..s {
+                            let c = if norm_v != 0 { (w[si] / total) * inv[si] } else { w[si] / total };
+                            acc += c * f64::from(sources[(si * m + row) * h + hi]);
+                        }
+                        mixed[hi] = acc;
+                        sq_out += acc * acc;
+                    }
+                    let inv_out = 1.0 / (sq_out / h as f64 + f64::from(norm_eps)).sqrt();
+                    for hi in 0..h {
+                        let val = (mixed[hi] * inv_out) * f64::from(norm[nr * h + hi]);
+                        expected[(qi * m + row) * h + hi] = val as f32;
+                    }
+                }
+            }
+
+            let src_t = f32_tensor(&device, &[s as u64, m as u64, h as u64], &sources);
+            let q_t = f32_tensor(&device, &[q as u64, h as u64], &queries);
+            let n_t = f32_tensor(&device, &[ng as u64, h as u64], &norm);
+            let out_t = mix_norm_k
+                .call(
+                    &charges,
+                    block_attn_res_mix_norm::Args {
+                        sources: &src_t,
+                        queries: &q_t,
+                        norm: &n_t,
+                        mix_epsilon: mix_eps,
+                        scale,
+                        normalize_values: norm_v,
+                        norm_epsilon: norm_eps,
+                    },
+                )
+                .unwrap()
+                .value;
+            let got = read_bf16(&out_t);
+            assert_close(
+                &format!("block_attn_res_mix_norm_f32_bf16({:?}, H={h}, Q={q}, NG={ng}, nv={norm_v})", device.backend()),
+                &got,
+                &expected,
+                2e-2,
+                2e-2,
+            );
+
+            if h == 65 && q == 3 {
+                let n_bf16 = bf16_tensor(&device, &[ng as u64, h as u64], &norm);
+                let out_bb = mix_norm_bf16_bf16
+                    .call(
+                        &charges,
+                        block_attn_res_mix_norm::Args {
+                            sources: &src_t,
+                            queries: &q_t,
+                            norm: &n_bf16,
+                            mix_epsilon: mix_eps,
+                            scale,
+                            normalize_values: norm_v,
+                            norm_epsilon: norm_eps,
+                        },
+                    )
+                    .unwrap()
+                    .value;
+                assert_close(
+                    &format!("block_attn_res_mix_norm_bf16_bf16({:?}, H={h}, Q={q})", device.backend()),
+                    &read_bf16(&out_bb),
+                    &expected,
+                    3e-2,
+                    3e-2,
+                );
+
+                let out_f16 = mix_norm_f32_f16
+                    .call(
+                        &charges,
+                        block_attn_res_mix_norm::Args {
+                            sources: &src_t,
+                            queries: &q_t,
+                            norm: &n_t,
+                            mix_epsilon: mix_eps,
+                            scale,
+                            normalize_values: norm_v,
+                            norm_epsilon: norm_eps,
+                        },
+                    )
+                    .unwrap()
+                    .value;
+                assert_close(
+                    &format!("block_attn_res_mix_norm_f32_f16({:?}, H={h}, Q={q})", device.backend()),
+                    &read_f16(&out_f16),
+                    &expected,
+                    2e-2,
+                    2e-2,
+                );
             }
         }
     }

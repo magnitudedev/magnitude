@@ -552,3 +552,32 @@ fn preserve_policy_covers_all_template_toggle_names_and_thinking_transitions() {
     assert!(render(&drop_tmpl, two_turns.clone(), json!({})).contains("<think>R1</think>"));
     assert!(!render(&drop_tmpl, two_turns, json!({"drop_thinking": true})).contains("<think>R1</think>"));
 }
+
+#[test]
+fn concurrent_filter_statement_and_utf8_case_filters_are_thread_safe() {
+    use std::sync::{Arc, Barrier};
+
+    let source = "{% for m in messages %}{% filter upper %}{{ m.role }}{% endfilter %}: {% filter trim %}{{ m.content }}{% endfilter %}\n{% endfor %}";
+    let template = Arc::new(Template::new(source, &Default::default()).unwrap());
+    let threads = 8;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let template = Arc::clone(&template);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..64 {
+                let req = Request::new(
+                    vec![json!({"role": "user", "content": "  héllo 世界  "})],
+                    0,
+                );
+                let prompt = template.prepare(&req).unwrap().description().prompt.clone();
+                assert_eq!(prompt, "USER: héllo 世界");
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("concurrent filter_statement thread panicked");
+    }
+}

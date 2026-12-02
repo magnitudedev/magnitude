@@ -14,15 +14,15 @@
 //!   priority inheritance, and [`IntermediateSlotReserve`] deadlock prevention.
 
 use crate::fabric::{
-    BusCoupling, BusDirection, CoupledSetId, CoupledSetSpec, DeviceId, DomainId, Fabric,
-    FabricSpec, LinkCurve, LinkId, LinkKind, LinkSpec, NumaNodeId, RepresentationId,
-    RootComplexId, SharedBusId, SharedBusSpec, SocId, VolumeId,
+    validate_bus_spec, validate_curve, BusCoupling, BusDirection, CoupledSetId, CoupledSetSpec,
+    DeviceId, DomainId, Fabric, FabricError, FabricSpec, LinkCurve, LinkId, LinkKind, LinkSpec,
+    NumaNodeId, RepresentationId, RootComplexId, SharedBusId, SharedBusSpec, SocId, VolumeId,
 };
 use crate::fence::{TimelineObserver, TimelinePoint};
 use crate::lease::BufferLease;
 use crate::metrics::{
-    BusLedger, BusMetrics, BusReservation, FabricMetricsStore, FenceBusReservation,
-    FenceReservationId, LinkLedger, LinkMetrics, TransferQuote,
+    ActiveDemandPhase, BusLedger, BusMetrics, BusReservation, FabricMetricsStore,
+    FenceBusReservation, FenceReservationId, LinkHeadroom, LinkLedger, LinkMetrics, TransferQuote,
 };
 use crate::schedule::{BatchCompatibility, ContentKey, PlacementRequirement, PriorityClass, ScheduleKey};
 use std::collections::{HashMap, VecDeque};
@@ -564,11 +564,20 @@ struct PhysicalOpRecord {
 struct LinkState {
     id: LinkId,
     fabric_idx: usize,
+    /// Live calibrated link curve (initialized from [`Fabric`], updated via
+    /// [`IoPlane::update_link_curve`] once hardware probes complete).
+    curve: LinkCurve,
     ready: IndexedMinHeap,
     ledger: LinkLedger,
     last_integral_at: Instant,
     /// Minimum speculative quantum (seconds) used in `tau_hol = max(2λ, min_quantum_s)`.
     min_quantum_s: f64,
+    /// Active demand-claim critical sections on this link (replaces
+    /// `ExpertTransport::reactor_parked`).
+    demand_claims: u32,
+    /// Active phase-specific demand wait on this link (e.g. `LINK_STORAGE_NVME`
+    /// during Phase-B `pread` wait, never holding `LINK_COPY_H2D` idle).
+    demand_phase: Option<ActiveDemandPhase>,
 }
 
 impl LinkState {
@@ -581,6 +590,9 @@ impl LinkState {
 struct BusState {
     id: SharedBusId,
     fabric_idx: usize,
+    /// Live calibrated shared bus specification (initialized from [`Fabric`],
+    /// updated via [`IoPlane::update_bus_spec`] once hardware probes complete).
+    spec: SharedBusSpec,
     ledger: BusLedger,
 }
 
@@ -605,8 +617,8 @@ struct CoupledSetState {
     join_index: HashMap<ContentKey, usize>,
     /// Active `Submitting` / `Issued` batches.
     batches: HashMap<BatchId, BatchRecord>,
-    /// Quarantined leases retained permanently until `teardown_quarantined()`.
-    quarantined_leases: Vec<BufferLease>,
+    /// Quarantined leases retained until explicit owner-scoped or full teardown.
+    quarantined_leases: Vec<(OwnerTag, BufferLease)>,
     /// Active GPU-fence-bound non-IO bus reservations.
     fence_reservations: VecDeque<FenceBusReservation>,
     /// Arena slots of currently `Submitting | Issued` speculative ops, so
@@ -666,6 +678,42 @@ impl Drop for BlockingClearedHookGuard {
     }
 }
 
+/// RAII guard for an active demand-claim critical section on one [`LinkId`],
+/// owned by the link's `CoupledSet` (replaces `ExpertTransport::reactor_parked`).
+#[must_use]
+pub struct DemandClaimGuard {
+    set: Option<Arc<CoupledSetController>>,
+    link: LinkId,
+}
+
+impl Drop for DemandClaimGuard {
+    fn drop(&mut self) {
+        if let Some(set) = self.set.take() {
+            set.exit_demand_claim(self.link);
+        }
+    }
+}
+
+/// RAII guard for an active phase-specific demand wait on one [`LinkId`]
+/// (e.g. `LINK_STORAGE_NVME` during Phase-B `pread` wait), optionally
+/// suspending a successive phase link's demand claim so `pread` never holds
+/// PCIe idle. Restores both atomically on drop with zero callbacks under lock.
+#[must_use]
+pub struct DemandPhaseGuard {
+    set: Option<Arc<CoupledSetController>>,
+    link: LinkId,
+    prev_phase: Option<ActiveDemandPhase>,
+    paused_claim: Option<LinkId>,
+}
+
+impl Drop for DemandPhaseGuard {
+    fn drop(&mut self) {
+        if let Some(set) = self.set.take() {
+            set.exit_demand_phase(self.link, self.prev_phase, self.paused_claim);
+        }
+    }
+}
+
 pub(crate) struct CoupledSetController {
     #[allow(dead_code)]
     id: CoupledSetId,
@@ -676,6 +724,7 @@ pub(crate) struct CoupledSetController {
     next_batch_id: Arc<AtomicU64>,
     next_res_id: Arc<AtomicU64>,
     state: Mutex<CoupledSetState>,
+    active_fence_reservations: std::sync::atomic::AtomicUsize,
     next_hook_id: AtomicU64,
     blocking_cleared_hooks: Mutex<Vec<(u64, LinkId, BlockingClearedHook)>>,
 }
@@ -696,26 +745,37 @@ impl CoupledSetController {
         let mut link_map = HashMap::with_capacity(spec.links.len());
         for &link_id in &spec.links {
             let fabric_idx = fabric.link_index(link_id).expect("valid link in coupled set");
+            let curve = fabric.links()[fabric_idx].curve;
             let local_idx = links.len();
             link_map.insert(link_id, local_idx);
+            let min_quantum_s = if curve.latency_s.is_finite() && curve.latency_s > 0.0 {
+                curve.latency_s
+            } else {
+                1e-6
+            };
             links.push(LinkState {
                 id: link_id,
                 fabric_idx,
+                curve,
                 ready: IndexedMinHeap::default(),
                 ledger: LinkLedger::default(),
                 last_integral_at: now,
-                min_quantum_s: 100e-6, // 100 µs default floor quantum
+                min_quantum_s,
+                demand_claims: 0,
+                demand_phase: None,
             });
         }
         let mut buses = Vec::with_capacity(spec.buses.len());
         let mut bus_map = HashMap::with_capacity(spec.buses.len());
         for &bus_id in &spec.buses {
             let fabric_idx = fabric.bus_index(bus_id).expect("valid bus in coupled set");
+            let bus_spec = fabric.buses()[fabric_idx];
             let local_idx = buses.len();
             bus_map.insert(bus_id, local_idx);
             buses.push(BusState {
                 id: bus_id,
                 fabric_idx,
+                spec: bus_spec,
                 ledger: BusLedger::default(),
             });
         }
@@ -758,6 +818,7 @@ impl CoupledSetController {
                 fence_reservations: VecDeque::new(),
                 in_flight_speculative: Vec::new(),
             }),
+            active_fence_reservations: std::sync::atomic::AtomicUsize::new(0),
             next_hook_id: AtomicU64::new(1),
             blocking_cleared_hooks: Mutex::new(Vec::new()),
         })
@@ -1179,16 +1240,41 @@ impl CoupledSetController {
         }
     }
 
-    /// Reclaim any GPU-fence-bound bus reservations whose `TimelinePoint` has been reached.
-    fn reclaim_reached_fence_reservations(&self, state: &mut CoupledSetState) {
+    /// Poll and reclaim any GPU-fence-bound bus reservations whose
+    /// `TimelinePoint` has been reached, invoking every observer callback
+    /// strictly OUTSIDE `self.state`'s lock so synchronous callbacks can never
+    /// run under reservation locks.
+    fn poll_and_reclaim_fence_reservations(&self) {
+        if self.active_fence_reservations.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let snapshot: Vec<(FenceReservationId, Arc<dyn TimelineObserver>, TimelinePoint)> = {
+            let state = self.state.lock().expect("coupled set state");
+            if state.fence_reservations.is_empty() {
+                return;
+            }
+            state
+                .fence_reservations
+                .iter()
+                .map(|r| (r.id, Arc::clone(&r.observer), r.point))
+                .collect()
+        };
+        let reached_ids: Vec<FenceReservationId> = snapshot
+            .into_iter()
+            .filter_map(|(id, observer, point)| {
+                observer.is_reached(point).unwrap_or(true).then_some(id)
+            })
+            .collect();
+        if reached_ids.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().expect("coupled set state");
         let mut idx = 0;
+        let mut removed = 0usize;
         while idx < state.fence_reservations.len() {
-            let reached = state.fence_reservations[idx]
-                .observer
-                .is_reached(state.fence_reservations[idx].point)
-                .unwrap_or(true);
-            if reached {
+            if reached_ids.contains(&state.fence_reservations[idx].id) {
                 let res = state.fence_reservations.swap_remove_back(idx).expect("valid index");
+                removed += 1;
                 if let Some(&bus_local_idx) = state.bus_map.get(&res.bus) {
                     let bus = &mut state.buses[bus_local_idx];
                     bus.ledger.reserved_bps = (bus.ledger.reserved_bps - res.rate_bps).max(0.0);
@@ -1198,6 +1284,10 @@ impl CoupledSetController {
             } else {
                 idx += 1;
             }
+        }
+        if removed > 0 {
+            self.active_fence_reservations
+                .fetch_sub(removed, Ordering::Release);
         }
     }
 
@@ -1223,16 +1313,18 @@ impl CoupledSetController {
         total
     }
 
-    /// Whether two distinct links (`link_spec`, `other_spec`) share a
+    /// Whether two distinct links (`link_state`, `other_state`) share a
     /// `SharedBusId` that is actually saturated / binding (combined demand +
     /// non-IO `reserved_bps` >= bus `peak_bps`, excluding opposite full-duplex
     /// PCIe directions that do not contend).
     fn shares_saturated_bus(
         &self,
         state: &CoupledSetState,
-        link_spec: &LinkSpec,
-        other_spec: &LinkSpec,
+        link_state: &LinkState,
+        other_state: &LinkState,
     ) -> bool {
+        let link_spec = &self.fabric.links()[link_state.fabric_idx];
+        let other_spec = &self.fabric.links()[other_state.fabric_idx];
         for c1 in &link_spec.couplings {
             for c2 in &other_spec.couplings {
                 if c1.bus != c2.bus {
@@ -1249,11 +1341,10 @@ impl CoupledSetController {
                 }
                 if let Some(&bus_local_idx) = state.bus_map.get(&c1.bus) {
                     let bus_state = &state.buses[bus_local_idx];
-                    let bus_spec = &self.fabric.buses()[bus_state.fabric_idx];
                     let combined_demand = bus_state.ledger.reserved_bps
-                        + link_spec.curve.peak_bps * (c1.weight as f64)
-                        + other_spec.curve.peak_bps * (c2.weight as f64);
-                    if combined_demand >= bus_spec.peak_bps {
+                        + link_state.curve.peak_bps * (c1.weight as f64)
+                        + other_state.curve.peak_bps * (c2.weight as f64);
+                    if combined_demand >= bus_state.spec.peak_bps {
                         return true;
                     }
                 }
@@ -1265,30 +1356,41 @@ impl CoupledSetController {
     /// Check whether a `Blocking` op is queued on this link or on another link
     /// in this `CoupledSet` sharing a **saturated** `SharedBus` with `link_local_idx`.
     fn coupled_blocking_waiting(&self, state: &CoupledSetState, link_local_idx: usize) -> bool {
-        let link_spec = &self.fabric.links()[state.links[link_local_idx].fabric_idx];
+        let link_state = &state.links[link_local_idx];
         for other in &state.links {
             if other.ledger.queued_ops_by_class[PriorityClass::Blocking.index()] == 0 {
                 continue;
             }
-            if other.id == link_spec.id {
+            if other.id == link_state.id {
                 return true;
             }
-            let other_spec = &self.fabric.links()[other.fabric_idx];
-            if self.shares_saturated_bus(state, link_spec, other_spec) {
+            if self.shares_saturated_bus(state, link_state, other) {
                 return true;
             }
         }
         false
     }
 
+    /// Remaining bandwidth on `bus_spec` beyond `reserved_bps`, floored by the
+    /// bus's own measured relative uncertainty (`uncertainty_rel`) so a bus
+    /// never collapses to zero effective rate under measurement noise.
+    fn bus_remaining_bps(bus_spec: &SharedBusSpec, reserved_bps: f64) -> f64 {
+        let floor_frac = if bus_spec.uncertainty_rel.is_finite() && bus_spec.uncertainty_rel > 0.0 {
+            bus_spec.uncertainty_rel.clamp(1e-4, 0.5)
+        } else {
+            1e-4
+        };
+        (bus_spec.peak_bps - reserved_bps).max(bus_spec.peak_bps * floor_frac)
+    }
+
     fn effective_bps_for_link(&self, state: &CoupledSetState, link_local_idx: usize) -> f64 {
-        let link_spec = &self.fabric.links()[state.links[link_local_idx].fabric_idx];
-        let mut cap = link_spec.curve.peak_bps;
+        let link_state = &state.links[link_local_idx];
+        let link_spec = &self.fabric.links()[link_state.fabric_idx];
+        let mut cap = link_state.curve.peak_bps;
         for coupling in &link_spec.couplings {
             if let Some(&bus_local_idx) = state.bus_map.get(&coupling.bus) {
-                let bus_spec = &self.fabric.buses()[state.buses[bus_local_idx].fabric_idx];
-                let rem = (bus_spec.peak_bps - state.buses[bus_local_idx].ledger.reserved_bps)
-                    .max(bus_spec.peak_bps * 0.05);
+                let bus_state = &state.buses[bus_local_idx];
+                let rem = Self::bus_remaining_bps(&bus_state.spec, bus_state.ledger.reserved_bps);
                 cap = cap.min(rem / (coupling.weight as f64));
             }
         }
@@ -1306,9 +1408,11 @@ impl CoupledSetController {
         now: Instant,
     ) -> bool {
         let link_state = &state.links[link_local_idx];
-        let curve = &self.fabric.links()[link_state.fabric_idx].curve;
+        let curve = &link_state.curve;
         let in_flight_ops = link_state.ledger.total_in_flight_ops();
-        if in_flight_ops >= curve.max_in_flight_ops {
+        let streaming_forward_progress = class == PriorityClass::Streaming
+            && link_state.ledger.in_flight_ops_by_class[PriorityClass::Streaming.index()] == 0;
+        if in_flight_ops >= curve.max_in_flight_ops && !streaming_forward_progress {
             return false;
         }
         let in_flight_bytes = link_state.ledger.total_in_flight_bytes();
@@ -1332,9 +1436,13 @@ impl CoupledSetController {
             }
             true
         } else {
-            // Blocking / Streaming: admit up to `due_depth_bytes` (or always if idle).
+            // Blocking / Streaming: admit up to `due_depth_bytes` (or always if
+            // idle, or when Streaming exercises its guaranteed forward-progress
+            // reclamation credit so demand never starves writeback).
             let due_in_flight = link_state.ledger.due_in_flight_bytes();
-            due_in_flight == 0 || due_in_flight.saturating_add(op_bytes) <= curve.due_depth_bytes
+            streaming_forward_progress
+                || due_in_flight == 0
+                || due_in_flight.saturating_add(op_bytes) <= curve.due_depth_bytes
         }
     }
 
@@ -1355,8 +1463,8 @@ impl CoupledSetController {
         max_batch_service_time_s: f64,
         now: Instant,
     ) -> Option<ClaimedBatch> {
+        self.poll_and_reclaim_fence_reservations();
         let mut state = self.state.lock().expect("coupled set state");
-        self.reclaim_reached_fence_reservations(&mut state);
 
         let link_local_idx = *state.link_map.get(&link)?;
         let (head_key, head_slot) = match owner_filter {
@@ -1390,7 +1498,7 @@ impl CoupledSetController {
 
         let b_eff = self.effective_bps_for_link(&state, link_local_idx);
         let link_fabric_idx = state.links[link_local_idx].fabric_idx;
-        let max_ops = self.fabric.links()[link_fabric_idx].curve.max_in_flight_ops;
+        let max_ops = state.links[link_local_idx].curve.max_in_flight_ops;
 
         let mut claimed_slots: Vec<usize> = Vec::new();
         let mut batch_bytes = 0u64;
@@ -1528,8 +1636,8 @@ impl CoupledSetController {
         direct: bool,
         now: Instant,
     ) -> Option<(TransferHandle, BatchId)> {
+        self.poll_and_reclaim_fence_reservations();
         let mut state = self.state.lock().expect("coupled set state");
-        self.reclaim_reached_fence_reservations(&mut state);
 
         let link_local_idx = *state.link_map.get(&link)?;
         let link_fabric_idx = state.links[link_local_idx].fabric_idx;
@@ -1776,16 +1884,15 @@ impl CoupledSetController {
         let Some(&link_local_idx) = state.link_map.get(&link) else {
             return false;
         };
-        let link_spec = &self.fabric.links()[state.links[link_local_idx].fabric_idx];
+        let link_state = &state.links[link_local_idx];
         for other in &state.links {
-            if other.id == link_spec.id {
+            if other.id == link_state.id {
                 continue;
             }
             if other.ledger.queued_ops_by_class[PriorityClass::Blocking.index()] == 0 {
                 continue;
             }
-            let other_spec = &self.fabric.links()[other.fabric_idx];
-            if self.shares_saturated_bus(&state, link_spec, other_spec) {
+            if self.shares_saturated_bus(&state, link_state, other) {
                 return true;
             }
         }
@@ -1951,6 +2058,7 @@ impl CoupledSetController {
     /// permanently until [`CoupledSetController::teardown_quarantined`].
     fn quarantine_batch(&self, batch_id: BatchId, reason: String, now: Instant) {
         let mut notify = Vec::new();
+        let mut quarantine_callbacks = Vec::new();
         {
             let mut state = self.state.lock().expect("coupled set state");
             let batch = state
@@ -1970,12 +2078,13 @@ impl CoupledSetController {
             let mut total_bytes = 0u64;
             for op_slot in batch.op_slots {
                 state.untrack_in_flight_speculative(op_slot);
-                let (ck, class, bytes, src_lease, dst_lease, sub_slots, no_subs) = {
+                let (op_owner, ck, class, bytes, src_lease, dst_lease, sub_slots, no_subs) = {
                     let op = state.ops[op_slot].as_mut().expect("batch op exists");
                     op.state = OpState::Quarantined;
                     let src = op.src_lease.take();
                     let dst = op.dst_lease.take();
                     (
+                        op.owner,
                         op.content_key,
                         op.admitted_class,
                         op.bytes,
@@ -1993,12 +2102,16 @@ impl CoupledSetController {
                     }
                 }
                 if let Some(mut src) = src_lease {
-                    src.quarantine();
-                    state.quarantined_leases.push(src);
+                    if let Some(cb) = src.mark_quarantined_deferred() {
+                        quarantine_callbacks.push(cb);
+                    }
+                    state.quarantined_leases.push((op_owner, src));
                 }
                 if let Some(mut dst) = dst_lease {
-                    dst.quarantine();
-                    state.quarantined_leases.push(dst);
+                    if let Some(cb) = dst.mark_quarantined_deferred() {
+                        quarantine_callbacks.push(cb);
+                    }
+                    state.quarantined_leases.push((op_owner, dst));
                 }
                 for sub_slot in sub_slots {
                     if let Some(sub) = state.subs[sub_slot].as_ref() {
@@ -2024,6 +2137,9 @@ impl CoupledSetController {
             self.publish_link_metrics(&state.links[link_local_idx], &state.buses);
         }
 
+        for (pool, slot, gen) in quarantine_callbacks {
+            pool.quarantine_slot(slot, gen);
+        }
         let outcome = TransferOutcome::Quarantined(reason);
         for comp in notify {
             comp.set(outcome.clone());
@@ -2115,17 +2231,218 @@ impl CoupledSetController {
         drop(dropped_leases);
     }
 
-    /// Release all quarantined leases on explicit device teardown.
+    /// Release all quarantined leases on explicit full-plane teardown.
+    /// Per-owner or per-device teardown MUST use
+    /// [`Self::teardown_quarantined_for_pool`] or
+    /// [`Self::teardown_quarantined_for_domain`] so unrelated owners'
+    /// quarantined backing remains pinned.
     fn teardown_quarantined(&self) -> usize {
         let leases = {
             let mut state = self.state.lock().expect("coupled set state");
             std::mem::take(&mut state.quarantined_leases)
         };
         let count = leases.len();
-        for lease in leases {
+        for (_, lease) in leases {
             lease.release_on_teardown();
         }
         count
+    }
+
+    /// Release ONLY quarantined leases owned by `pool` (`Arc::ptr_eq`), leaving
+    /// all other owners' quarantined leases pinned.
+    fn teardown_quarantined_for_pool(&self, pool: &Arc<dyn crate::lease::LeasePool>) -> usize {
+        let released = {
+            let mut state = self.state.lock().expect("coupled set state");
+            let mut keep = Vec::with_capacity(state.quarantined_leases.len());
+            let mut take = Vec::new();
+            for (tag, lease) in state.quarantined_leases.drain(..) {
+                if lease.belongs_to_pool(pool) {
+                    take.push(lease);
+                } else {
+                    keep.push((tag, lease));
+                }
+            }
+            state.quarantined_leases = keep;
+            take
+        };
+        let count = released.len();
+        for lease in released {
+            lease.release_on_teardown();
+        }
+        count
+    }
+
+    /// Release ONLY quarantined leases in `domain`, leaving quarantined leases
+    /// in other devices/domains pinned.
+    fn teardown_quarantined_for_domain(&self, domain: DomainId) -> usize {
+        let released = {
+            let mut state = self.state.lock().expect("coupled set state");
+            let mut keep = Vec::with_capacity(state.quarantined_leases.len());
+            let mut take = Vec::new();
+            for (tag, lease) in state.quarantined_leases.drain(..) {
+                if lease.domain == domain {
+                    take.push(lease);
+                } else {
+                    keep.push((tag, lease));
+                }
+            }
+            state.quarantined_leases = keep;
+            take
+        };
+        let count = released.len();
+        for lease in released {
+            lease.release_on_teardown();
+        }
+        count
+    }
+
+    /// Release quarantined leases belonging strictly to `owner` on owner-scoped
+    /// teardown without disturbing other active owners.
+    fn teardown_quarantined_for_owner(&self, owner: OwnerTag) -> usize {
+        let released: Vec<BufferLease> = {
+            let mut state = self.state.lock().expect("coupled set state");
+            let mut kept = Vec::with_capacity(state.quarantined_leases.len());
+            let mut mine = Vec::new();
+            for (tag, lease) in state.quarantined_leases.drain(..) {
+                if tag == owner {
+                    mine.push(lease);
+                } else {
+                    kept.push((tag, lease));
+                }
+            }
+            state.quarantined_leases = kept;
+            mine
+        };
+        let count = released.len();
+        for lease in released {
+            lease.release_on_teardown();
+        }
+        count
+    }
+
+    fn link_headroom(&self, link: LinkId) -> Option<LinkHeadroom> {
+        self.poll_and_reclaim_fence_reservations();
+        let state = self.state.lock().expect("coupled set state");
+        let link_local_idx = *state.link_map.get(&link)?;
+        let effective_bps = self.effective_bps_for_link(&state, link_local_idx);
+        let coupled_blocking_waiting = self.coupled_blocking_waiting(&state, link_local_idx);
+        let link_state = &state.links[link_local_idx];
+        let in_flight_ops = link_state.ledger.total_in_flight_ops();
+        let available_ops = link_state.curve.max_in_flight_ops.saturating_sub(in_flight_ops);
+        let blocking_idx = PriorityClass::Blocking.index();
+        let streaming_idx = PriorityClass::Streaming.index();
+        let demand_ops = link_state.ledger.in_flight_ops_by_class[blocking_idx]
+            .saturating_add(link_state.ledger.queued_ops_by_class[blocking_idx]);
+        let demand_bytes = link_state.ledger.in_flight_bytes_by_class[blocking_idx]
+            .saturating_add(link_state.ledger.queued_bytes_by_class[blocking_idx]);
+        let available_bytes = link_state
+            .curve
+            .knee_bytes
+            .saturating_sub(link_state.ledger.total_in_flight_bytes());
+        let forward_progress_credit = link_state.ledger.in_flight_ops_by_class[streaming_idx] == 0;
+        Some(LinkHeadroom {
+            link,
+            available_ops,
+            in_flight_ops,
+            demand_ops,
+            available_bytes,
+            demand_bytes,
+            effective_bps,
+            coupled_blocking_waiting,
+            forward_progress_credit,
+        })
+    }
+
+    fn active_demand_phase(&self, link: LinkId) -> Option<ActiveDemandPhase> {
+        let state = self.state.lock().expect("coupled set state");
+        let link_local_idx = *state.link_map.get(&link)?;
+        state.links[link_local_idx].demand_phase
+    }
+
+    fn has_demand_claim(&self, link: LinkId) -> bool {
+        let state = self.state.lock().expect("coupled set state");
+        state
+            .link_map
+            .get(&link)
+            .is_some_and(|&idx| state.links[idx].demand_claims > 0)
+    }
+
+    fn enter_demand_claim(self: &Arc<Self>, link: LinkId) -> DemandClaimGuard {
+        let mut state = self.state.lock().expect("coupled set state");
+        let active = if let Some(&idx) = state.link_map.get(&link) {
+            state.links[idx].demand_claims = state.links[idx].demand_claims.saturating_add(1);
+            true
+        } else {
+            false
+        };
+        DemandClaimGuard {
+            set: active.then(|| Arc::clone(self)),
+            link,
+        }
+    }
+
+    fn exit_demand_claim(&self, link: LinkId) {
+        let mut state = self.state.lock().expect("coupled set state");
+        if let Some(&idx) = state.link_map.get(&link) {
+            state.links[idx].demand_claims = state.links[idx].demand_claims.saturating_sub(1);
+        }
+    }
+
+    fn enter_demand_phase(
+        self: &Arc<Self>,
+        link: LinkId,
+        step: u64,
+        layer: usize,
+        pending_bytes: u64,
+        pause_claim_link: Option<LinkId>,
+    ) -> DemandPhaseGuard {
+        let mut state = self.state.lock().expect("coupled set state");
+        let mut prev_phase = None;
+        let mut active = false;
+        if let Some(&idx) = state.link_map.get(&link) {
+            let b_eff = self.effective_bps_for_link(&state, idx).max(1.0);
+            let estimated_wait_s = pending_bytes as f64 / b_eff;
+            prev_phase = state.links[idx].demand_phase.replace(ActiveDemandPhase {
+                link,
+                step,
+                layer,
+                pending_bytes,
+                estimated_wait_s,
+            });
+            active = true;
+        }
+        let paused_claim = pause_claim_link.and_then(|claim_link| {
+            let &idx = state.link_map.get(&claim_link)?;
+            if state.links[idx].demand_claims > 0 {
+                state.links[idx].demand_claims -= 1;
+                Some(claim_link)
+            } else {
+                None
+            }
+        });
+        DemandPhaseGuard {
+            set: (active || paused_claim.is_some()).then(|| Arc::clone(self)),
+            link,
+            prev_phase,
+            paused_claim,
+        }
+    }
+
+    fn exit_demand_phase(
+        &self,
+        link: LinkId,
+        prev_phase: Option<ActiveDemandPhase>,
+        paused_claim: Option<LinkId>,
+    ) {
+        let mut state = self.state.lock().expect("coupled set state");
+        if let Some(&idx) = state.link_map.get(&link) {
+            state.links[idx].demand_phase = prev_phase;
+        }
+        if let Some(claim_link) = paused_claim {
+            if let Some(&idx) = state.link_map.get(&claim_link) {
+                state.links[idx].demand_claims = state.links[idx].demand_claims.saturating_add(1);
+            }
+        }
     }
 
     fn quarantined_lease_count(&self) -> usize {
@@ -2185,17 +2502,18 @@ impl CoupledSetController {
         self.publish_bus_metrics(bus_state);
 
         state.fence_reservations.push_back(FenceBusReservation {
+            id,
             bus,
             rate_bps,
             point,
             observer,
         });
+        self.active_fence_reservations.fetch_add(1, Ordering::Release);
         id
     }
 
     fn poll_fence_reservations(&self) {
-        let mut state = self.state.lock().expect("coupled set state");
-        self.reclaim_reached_fence_reservations(&mut state);
+        self.poll_and_reclaim_fence_reservations();
     }
 
     fn link_ledger(&self, link: LinkId) -> Option<LinkLedger> {
@@ -2234,14 +2552,80 @@ impl CoupledSetController {
         }
     }
 
+    fn update_link_curve(&self, link: LinkId, curve: LinkCurve) -> Result<(), FabricError> {
+        validate_curve(link, &curve)?;
+        let mut state = self.state.lock().expect("coupled set state");
+        let Some(&link_local_idx) = state.link_map.get(&link) else {
+            return Err(FabricError::InvalidLinkCurve {
+                link,
+                reason: "unknown link",
+            });
+        };
+        let fabric_idx = state.links[link_local_idx].fabric_idx;
+        state.links[link_local_idx].curve = curve;
+        state.links[link_local_idx].min_quantum_s =
+            if curve.latency_s.is_finite() && curve.latency_s > 0.0 {
+                curve.latency_s
+            } else {
+                1e-6
+            };
+        self.metrics.publish_link_curve(fabric_idx, &curve);
+        self.publish_link_metrics(&state.links[link_local_idx], &state.buses);
+        Ok(())
+    }
+
+    fn update_bus_spec(
+        &self,
+        bus: SharedBusId,
+        peak_bps: f64,
+        uncertainty_rel: f64,
+    ) -> Result<(), FabricError> {
+        validate_bus_spec(bus, peak_bps, uncertainty_rel)?;
+        let mut state = self.state.lock().expect("coupled set state");
+        let Some(&bus_local_idx) = state.bus_map.get(&bus) else {
+            return Err(FabricError::InvalidBusSpec {
+                bus,
+                reason: "unknown bus",
+            });
+        };
+        let fabric_idx = state.buses[bus_local_idx].fabric_idx;
+        let updated = SharedBusSpec {
+            id: bus,
+            peak_bps,
+            uncertainty_rel,
+        };
+        state.buses[bus_local_idx].spec = updated;
+        self.metrics.publish_bus_spec(fabric_idx, &updated);
+        self.publish_bus_metrics(&state.buses[bus_local_idx]);
+        // Re-publish effective_bps for every link in this coupled set whose
+        // couplings include `bus`.
+        for link_state in &state.links {
+            let link_spec = &self.fabric.links()[link_state.fabric_idx];
+            if link_spec.couplings.iter().any(|c| c.bus == bus) {
+                self.publish_link_metrics(link_state, &state.buses);
+            }
+        }
+        Ok(())
+    }
+
+    fn link_curve(&self, link: LinkId) -> Option<LinkCurve> {
+        let state = self.state.lock().expect("coupled set state");
+        let &idx = state.link_map.get(&link)?;
+        Some(state.links[idx].curve)
+    }
+
+    fn bus_spec(&self, bus: SharedBusId) -> Option<SharedBusSpec> {
+        let state = self.state.lock().expect("coupled set state");
+        let &idx = state.bus_map.get(&bus)?;
+        Some(state.buses[idx].spec)
+    }
+
     fn publish_link_metrics(&self, link_state: &LinkState, buses: &[BusState]) {
         let link_spec = &self.fabric.links()[link_state.fabric_idx];
-        let mut eff_bps = link_spec.curve.peak_bps;
+        let mut eff_bps = link_state.curve.peak_bps;
         for coupling in &link_spec.couplings {
             if let Some(bus_state) = buses.iter().find(|b| b.id == coupling.bus) {
-                let bus_spec = &self.fabric.buses()[bus_state.fabric_idx];
-                let rem = (bus_spec.peak_bps - bus_state.ledger.reserved_bps)
-                    .max(bus_spec.peak_bps * 0.05);
+                let rem = Self::bus_remaining_bps(&bus_state.spec, bus_state.ledger.reserved_bps);
                 eff_bps = eff_bps.min(rem / (coupling.weight as f64));
             }
         }
@@ -2258,8 +2642,7 @@ impl CoupledSetController {
     }
 
     fn publish_bus_metrics(&self, bus_state: &BusState) {
-        let bus_spec = &self.fabric.buses()[bus_state.fabric_idx];
-        let util = (bus_state.ledger.reserved_bps / bus_spec.peak_bps).clamp(0.0, 2.0);
+        let util = (bus_state.ledger.reserved_bps / bus_state.spec.peak_bps).clamp(0.0, 2.0);
         self.metrics.publish_bus(
             bus_state.fabric_idx,
             BusMetrics {
@@ -2284,10 +2667,25 @@ pub struct IoPlane {
 }
 
 impl IoPlane {
-    /// Build the default unified [`Fabric`] coupling `CopyEngineH2D`,
+    /// Derive relative measurement uncertainty directly from a probe's
+    /// observed `spread / rate` (bounded to `[0.0, 1.0]`).
+    pub fn uncertainty_from_spread(spread_bps: f64, rate_bps: f64) -> f64 {
+        if spread_bps.is_finite() && rate_bps.is_finite() && rate_bps > 0.0 && spread_bps >= 0.0 {
+            (spread_bps / rate_bps).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Build the uncalibrated bootstrap [`Fabric`] coupling `CopyEngineH2D`,
     /// `CopyEngineD2H`, and `NvmeDirect` (`LINK_STORAGE_NVME`) onto shared
     /// `BUS_HOST_DDR` + `BUS_PCIE_ROOT` (one `CoupledSet`), plus
     /// `BUS_UNIFIED_FABRIC`.
+    ///
+    /// Used for isolated unit tests and as the pre-probe bootstrap of
+    /// [`global_plane`]; production startup overwrites these curves and bus
+    /// rates via [`Self::update_link_curve`] and [`Self::update_bus_spec`] as
+    /// soon as hardware probes complete.
     pub fn default_fabric() -> Fabric {
         let copy_curve = LinkCurve {
             latency_s: 5.1e-6,
@@ -2430,6 +2828,51 @@ impl IoPlane {
 
     pub fn fabric(&self) -> &Fabric {
         &self.fabric
+    }
+
+    /// Update `link`'s live calibrated [`LinkCurve`] from measured hardware
+    /// probes, atomically refreshing admission bounds (`knee_bytes`,
+    /// `due_depth_bytes`, `max_in_flight_ops`, `tau_hol_s`) and lock-free
+    /// [`Self::quote`] / [`Self::link_metrics`] snapshots.
+    pub fn update_link_curve(&self, link: LinkId, curve: LinkCurve) -> Result<(), FabricError> {
+        let Some(set_id) = self.fabric.coupled_set_of_link(link) else {
+            return Err(FabricError::InvalidLinkCurve {
+                link,
+                reason: "unknown link",
+            });
+        };
+        self.sets[set_id.0 as usize].update_link_curve(link, curve)
+    }
+
+    /// Update `bus`'s live calibrated peak bandwidth and uncertainty from
+    /// measured hardware probes, atomically refreshing bus saturation checks,
+    /// `effective_bps` for all coupled links, and lock-free [`Self::quote`] /
+    /// [`Self::bus_metrics`] snapshots.
+    pub fn update_bus_spec(
+        &self,
+        bus: SharedBusId,
+        peak_bps: f64,
+        uncertainty_rel: f64,
+    ) -> Result<(), FabricError> {
+        let Some(set_id) = self.fabric.coupled_set_of_bus(bus) else {
+            return Err(FabricError::InvalidBusSpec {
+                bus,
+                reason: "unknown bus",
+            });
+        };
+        self.sets[set_id.0 as usize].update_bus_spec(bus, peak_bps, uncertainty_rel)
+    }
+
+    /// Read `link`'s current live calibrated [`LinkCurve`].
+    pub fn link_curve(&self, link: LinkId) -> Option<LinkCurve> {
+        let set_id = self.fabric.coupled_set_of_link(link)?;
+        self.sets[set_id.0 as usize].link_curve(link)
+    }
+
+    /// Read `bus`'s current live calibrated [`SharedBusSpec`].
+    pub fn bus_spec(&self, bus: SharedBusId) -> Option<SharedBusSpec> {
+        let set_id = self.fabric.coupled_set_of_bus(bus)?;
+        self.sets[set_id.0 as usize].bus_spec(bus)
     }
 
     /// Lock-free seqlock quote (~15 ns) for `bytes` on `link`.
@@ -2718,9 +3161,97 @@ impl IoPlane {
         }
     }
 
-    /// Release all quarantined backing leases across all coupled sets on device teardown.
+    /// Release all quarantined backing leases across all coupled sets on
+    /// full-plane teardown. For per-owner or per-device teardown, use
+    /// [`Self::teardown_quarantined_for_pool`] or
+    /// [`Self::teardown_quarantined_for_domain`].
     pub fn teardown_quarantined(&self) -> usize {
         self.sets.iter().map(|s| s.teardown_quarantined()).sum()
+    }
+
+    /// Release ONLY quarantined backing leases owned by `pool`, leaving all
+    /// unrelated owners' quarantined leases pinned.
+    pub fn teardown_quarantined_for_pool(&self, pool: &Arc<dyn crate::lease::LeasePool>) -> usize {
+        self.sets
+            .iter()
+            .map(|s| s.teardown_quarantined_for_pool(pool))
+            .sum()
+    }
+
+    /// Release ONLY quarantined backing leases in `domain`, leaving all
+    /// unrelated devices/domains' quarantined leases pinned.
+    pub fn teardown_quarantined_for_domain(&self, domain: DomainId) -> usize {
+        self.sets
+            .iter()
+            .map(|s| s.teardown_quarantined_for_domain(domain))
+            .sum()
+    }
+
+    /// Release quarantined backing leases belonging strictly to `owner` across
+    /// all coupled sets without disturbing other active owners.
+    pub fn teardown_quarantined_for_owner(&self, owner: OwnerTag) -> usize {
+        self.sets
+            .iter()
+            .map(|s| s.teardown_quarantined_for_owner(owner))
+            .sum()
+    }
+
+    /// Atomic, unit-hygienic headroom snapshot for `link` under its `CoupledSet`
+    /// admission lock (commands, bytes, B/s, coupled blocking, forward-progress credit).
+    pub fn link_headroom(&self, link: LinkId) -> Option<LinkHeadroom> {
+        let set_id = self.fabric.coupled_set_of_link(link)?;
+        self.sets[set_id.0 as usize].link_headroom(link)
+    }
+
+    /// Active phase-specific demand wait on `link` (e.g. `LINK_STORAGE_NVME`
+    /// during Phase-B `pread` wait), read atomically under its `CoupledSet` lock.
+    pub fn active_demand_phase(&self, link: LinkId) -> Option<ActiveDemandPhase> {
+        let set_id = self.fabric.coupled_set_of_link(link)?;
+        self.sets[set_id.0 as usize].active_demand_phase(link)
+    }
+
+    /// Whether `link` currently has an active demand-claim critical section.
+    pub fn has_demand_claim(&self, link: LinkId) -> bool {
+        let Some(set_id) = self.fabric.coupled_set_of_link(link) else {
+            return false;
+        };
+        self.sets[set_id.0 as usize].has_demand_claim(link)
+    }
+
+    /// Enter a scoped RAII demand-claim critical section on `link`.
+    pub fn enter_demand_claim(&self, link: LinkId) -> DemandClaimGuard {
+        let Some(set_id) = self.fabric.coupled_set_of_link(link) else {
+            return DemandClaimGuard { set: None, link };
+        };
+        self.sets[set_id.0 as usize].enter_demand_claim(link)
+    }
+
+    /// Enter a scoped RAII phase-specific demand wait on `link` (e.g.
+    /// `LINK_STORAGE_NVME`), optionally suspending `pause_claim_link`'s active
+    /// demand claim (e.g. `LINK_COPY_H2D`) while sleeping on `link`.
+    pub fn enter_demand_phase(
+        &self,
+        link: LinkId,
+        step: u64,
+        layer: usize,
+        pending_bytes: u64,
+        pause_claim_link: Option<LinkId>,
+    ) -> DemandPhaseGuard {
+        let Some(set_id) = self.fabric.coupled_set_of_link(link) else {
+            return DemandPhaseGuard {
+                set: None,
+                link,
+                prev_phase: None,
+                paused_claim: None,
+            };
+        };
+        self.sets[set_id.0 as usize].enter_demand_phase(
+            link,
+            step,
+            layer,
+            pending_bytes,
+            pause_claim_link,
+        )
     }
 
     pub fn quarantined_lease_count(&self) -> usize {
@@ -2821,5 +3352,448 @@ mod work_bound_tests {
         // unrelated ops sit in the arena.
         assert_eq!(measure(0), 1);
         assert_eq!(measure(256), 1);
+    }
+
+    #[test]
+    fn calibration_updates_effective_bps_quotes_and_can_admit_bounds() {
+        let plane = IoPlane::new_default();
+        let now = Instant::now();
+
+        // Initially reflects uncalibrated bootstrap defaults (25 GB/s H2D, 60 GB/s DDR).
+        let before_q = plane.quote(LINK_COPY_H2D, 8 * 1024 * 1024).unwrap();
+        assert!((before_q.effective_bps - 25e9).abs() < 1e3);
+
+        // Calibrate to RTX 5090 PCIe Gen5 + DDR5 measured hardware rates.
+        plane
+            .update_bus_spec(BUS_HOST_DDR, 120e9, 0.03)
+            .expect("update DDR5 bus");
+        plane
+            .update_bus_spec(BUS_PCIE_ROOT, 53e9, 0.03)
+            .expect("update PCIe Gen5 bus");
+        let gen5_curve = LinkCurve {
+            latency_s: 25.0e-6,
+            peak_bps: 53e9,
+            knee_bytes: 2 * 1024 * 1024, // 2 MiB tight knee to test can_admit
+            due_depth_bytes: 64 * 1024 * 1024,
+            max_in_flight_ops: 2, // tight op cap to test can_admit
+            alignment_bytes: 256,
+            uncertainty_rel: 0.03,
+        };
+        plane
+            .update_link_curve(LINK_COPY_H2D, gen5_curve)
+            .expect("update H2D curve");
+
+        // Lock-free quote & link_metrics immediately reflect 53 GB/s and 25 µs latency.
+        let after_q = plane.quote(LINK_COPY_H2D, 8 * 1024 * 1024).unwrap();
+        assert!(
+            (after_q.effective_bps - 53e9).abs() < 1e3,
+            "expected calibrated 53 GB/s, got {}",
+            after_q.effective_bps
+        );
+        assert!((after_q.latency_s - 25.0e-6).abs() < 1e-12);
+        assert!(
+            (plane.link_metrics(LINK_COPY_H2D).unwrap().effective_bps - 53e9).abs() < 1e3
+        );
+
+        // CoupledSetController::effective_bps_for_link and can_admit reflect the
+        // calibrated knee_bytes (2 MiB) and max_in_flight_ops (2).
+        let set_id = plane.fabric.coupled_set_of_link(LINK_COPY_H2D).expect("set");
+        let set = &plane.sets[set_id.0 as usize];
+        let _h1 = submit_speculative(&plane, 1, 1024 * 1024);
+        let b1 = plane
+            .claim_next_batch_at(LINK_COPY_H2D, 1024 * 1024, 1.0, now)
+            .expect("claim 1 MiB speculative op");
+        {
+            let state = set.state.lock().expect("state");
+            let local_idx = state.link_map[&LINK_COPY_H2D];
+            let eff = set.effective_bps_for_link(&state, local_idx);
+            assert!((eff - 53e9).abs() < 1e3, "effective_bps_for_link={eff}");
+            // 1 MiB in flight + 1 MiB fits the 2 MiB knee (and tau_hol = 100 µs >= 38 µs).
+            assert!(set.can_admit(&state, local_idx, PriorityClass::Prefetch, 1024 * 1024, now));
+            // 1 MiB in flight + 2 MiB exceeds the calibrated 2 MiB knee.
+            assert!(!set.can_admit(&state, local_idx, PriorityClass::Prefetch, 2 * 1024 * 1024, now));
+        }
+
+        // Claim a second 1 MiB op -> hits calibrated max_in_flight_ops = 2.
+        let _h2 = submit_speculative(&plane, 2, 1024 * 1024);
+        let b2 = plane
+            .claim_next_batch_at(LINK_COPY_H2D, 1024 * 1024, 1.0, now)
+            .expect("claim 2nd 1 MiB speculative op");
+        {
+            let state = set.state.lock().expect("state");
+            let local_idx = state.link_map[&LINK_COPY_H2D];
+            // Even a Blocking op is blocked once in_flight_ops == max_in_flight_ops (2).
+            assert!(!set.can_admit(&state, local_idx, PriorityClass::Blocking, 4096, now));
+        }
+        plane.confirm_issued(b1.batch_id, None);
+        plane.retire_issued(b1.batch_id);
+        plane.confirm_issued(b2.batch_id, None);
+        plane.retire_issued(b2.batch_id);
+
+        // Lowering BUS_HOST_DDR below H2D + NVMe (53 + 6 = 59 GB/s) caps effective_bps.
+        plane
+            .update_bus_spec(BUS_HOST_DDR, 40e9, 0.05)
+            .expect("update DDR cap");
+        let capped_q = plane.quote(LINK_COPY_H2D, 8 * 1024 * 1024).unwrap();
+        assert!(
+            (capped_q.effective_bps - 40e9).abs() < 1e3,
+            "expected DDR-capped 40 GB/s, got {}",
+            capped_q.effective_bps
+        );
+
+        // Invalid curves and bus specs are rejected by construction.
+        assert!(plane.update_bus_spec(BUS_HOST_DDR, 0.0, 0.05).is_err());
+        assert!(plane.update_bus_spec(BUS_HOST_DDR, f64::NAN, 0.05).is_err());
+        let mut bad_curve = gen5_curve;
+        bad_curve.max_in_flight_ops = 0;
+        assert!(plane.update_link_curve(LINK_COPY_H2D, bad_curve).is_err());
+    }
+
+    #[test]
+    fn link_quantum_and_uncertainty_derive_from_curve_and_probe() {
+        assert!((IoPlane::uncertainty_from_spread(1.5e9, 50.0e9) - 0.03).abs() < 1e-12);
+        assert_eq!(IoPlane::uncertainty_from_spread(0.0, 0.0), 0.0);
+        let bus = SharedBusSpec {
+            id: BUS_PCIE_ROOT,
+            peak_bps: 32.0e9,
+            uncertainty_rel: 0.02,
+        };
+        let rem = CoupledSetController::bus_remaining_bps(&bus, 32.0e9);
+        assert!((rem - 32.0e9 * 0.02).abs() < 1e-6);
+    }
+
+    #[test]
+    fn quarantine_teardown_is_owner_scoped_and_callbacks_run_outside_reservation_lock() {
+        use crate::fabric::ProducerId;
+        use crate::fence::{FenceCapability, FenceError, TimelineObserver, TimelinePoint};
+        use crate::lease::LeasePool;
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+
+        struct ReentrantPool {
+            plane: Arc<IoPlane>,
+            quarantined: AtomicU32,
+            released: AtomicU32,
+        }
+        impl LeasePool for ReentrantPool {
+            fn release_slot(&self, _slot: u32, _generation: u64) {
+                // Re-entering `plane` here proves no reservation lock is held.
+                let _ = self.plane.quarantined_lease_count();
+                self.released.fetch_add(1, AtomicOrdering::AcqRel);
+            }
+            fn quarantine_slot(&self, _slot: u32, _generation: u64) {
+                // Re-entering `plane` here would deadlock if `quarantine_batch`
+                // invoked `quarantine_slot` while holding `CoupledSetState`.
+                let _ = self.plane.quarantined_lease_count();
+                self.quarantined.fetch_add(1, AtomicOrdering::AcqRel);
+            }
+        }
+
+        struct ReentrantObserver {
+            plane: Arc<IoPlane>,
+            bus: SharedBusId,
+            calls: AtomicU32,
+        }
+        impl TimelineObserver for ReentrantObserver {
+            fn is_reached(&self, _point: TimelinePoint) -> Result<bool, FenceError> {
+                // Re-entering `plane.bus_ledger` would deadlock if `is_reached`
+                // were called while holding `CoupledSetState`.
+                let _ = self.plane.bus_ledger(self.bus);
+                self.calls.fetch_add(1, AtomicOrdering::AcqRel);
+                Ok(true)
+            }
+
+            fn wait(&self, point: TimelinePoint, _timeout: Duration) -> Result<bool, FenceError> {
+                self.is_reached(point)
+            }
+        }
+
+        let plane = IoPlane::new_default();
+        let pool_a = Arc::new(ReentrantPool {
+            plane: Arc::clone(&plane),
+            quarantined: AtomicU32::new(0),
+            released: AtomicU32::new(0),
+        });
+        let pool_b = Arc::new(ReentrantPool {
+            plane: Arc::clone(&plane),
+            quarantined: AtomicU32::new(0),
+            released: AtomicU32::new(0),
+        });
+        let pool_a_dyn: Arc<dyn LeasePool> = pool_a.clone();
+        let pool_b_dyn: Arc<dyn LeasePool> = pool_b.clone();
+
+        let submit_and_quarantine = |seq: u64, link: LinkId, domain: DomainId, pool: Arc<dyn LeasePool>| {
+            let lease = BufferLease::from_pool(
+                domain,
+                std::ptr::NonNull::dangling(),
+                0,
+                0,
+                4096,
+                1,
+                seq as u32,
+                seq,
+                pool,
+            );
+            let _handle = plane
+                .submit(TransferRequest {
+                    link,
+                    key: ScheduleKey::prefetch(GlobalUrgency(seq), 0, 0, 0.5, seq),
+                    bytes: 4096,
+                    content_key: None,
+                    placement: PlacementRequirement::FixedDestination,
+                    compatibility: BatchCompatibility::Isolated,
+                    direct: true,
+                    src_lease: None,
+                    dst_lease: lease,
+                })
+                .expect("submit");
+            let batch = plane
+                .claim_next_batch(link, 1024 * 1024, 1.0)
+                .expect("claim");
+            plane.quarantine_batch(batch.batch_id, "test fault");
+        };
+
+        let dom_a = DomainId::DeviceVram(DeviceId(0));
+        let dom_b = DomainId::HostRam(crate::fabric::NumaNodeId(0));
+        submit_and_quarantine(1, LINK_COPY_H2D, dom_a, Arc::clone(&pool_a_dyn));
+        submit_and_quarantine(2, LINK_STORAGE_NVME, dom_b, Arc::clone(&pool_b_dyn));
+
+        assert_eq!(pool_a.quarantined.load(AtomicOrdering::Acquire), 1);
+        assert_eq!(pool_b.quarantined.load(AtomicOrdering::Acquire), 1);
+        assert_eq!(plane.quarantined_lease_count(), 2);
+
+        // Pool-scoped teardown must release ONLY pool_a's lease.
+        assert_eq!(plane.teardown_quarantined_for_pool(&pool_a_dyn), 1);
+        assert_eq!(pool_a.released.load(AtomicOrdering::Acquire), 1);
+        assert_eq!(pool_b.released.load(AtomicOrdering::Acquire), 0);
+        assert_eq!(plane.quarantined_lease_count(), 1);
+
+        // Domain-scoped teardown on dom_b releases pool_b's lease cleanly.
+        assert_eq!(plane.teardown_quarantined_for_domain(dom_b), 1);
+        assert_eq!(pool_b.released.load(AtomicOrdering::Acquire), 1);
+        assert_eq!(plane.quarantined_lease_count(), 0);
+
+        // Fence reservation observer callback must also run strictly outside `CoupledSetState`.
+        let bus = plane.fabric.buses()[0].id;
+        let obs = Arc::new(ReentrantObserver {
+            plane: Arc::clone(&plane),
+            bus,
+            calls: AtomicU32::new(0),
+        });
+        let _res = plane.reserve_bus_until_fence(
+            bus,
+            1e9,
+            TimelinePoint::new(DeviceId(0), ProducerId(1), 1, FenceCapability::HostOnly),
+            obs.clone(),
+        );
+        plane.poll_fence_reservations();
+        assert_eq!(obs.calls.load(AtomicOrdering::Acquire), 1);
+        assert_eq!(plane.bus_ledger(bus).unwrap().active_reservations, 0);
+    }
+
+    #[test]
+    fn link_headroom_keeps_qd_bytes_and_bps_distinct() {
+        let plane = IoPlane::new_default();
+        let initial = plane.link_headroom(LINK_COPY_H2D).expect("headroom");
+        assert_eq!(initial.in_flight_ops, 0);
+        assert!(initial.available_ops > 0);
+        assert!(initial.available_bytes > 0);
+        assert_eq!(initial.demand_ops, 0);
+        assert_eq!(initial.demand_bytes, 0);
+        assert!(initial.effective_bps > 0.0);
+        assert!(initial.forward_progress_credit);
+        assert!(!initial.coupled_blocking_waiting);
+
+        let _h = submit_speculative(&plane, 1, 2 * 1024 * 1024);
+        let batch = plane
+            .claim_next_batch(LINK_COPY_H2D, 4 * 1024 * 1024, 1.0)
+            .expect("claim speculative");
+        let busy = plane.link_headroom(LINK_COPY_H2D).expect("busy headroom");
+        assert_eq!(busy.in_flight_ops, 1);
+        assert_eq!(busy.available_ops, initial.available_ops - 1);
+        assert_eq!(
+            busy.available_bytes,
+            initial.available_bytes.saturating_sub(2 * 1024 * 1024)
+        );
+        plane.confirm_issued(batch.batch_id, None);
+        plane.retire_issued(batch.batch_id);
+        let after = plane.link_headroom(LINK_COPY_H2D).expect("after headroom");
+        assert_eq!(after.in_flight_ops, 0);
+        assert_eq!(after.available_ops, initial.available_ops);
+        assert_eq!(after.available_bytes, initial.available_bytes);
+    }
+
+    #[test]
+    fn demand_claim_and_phase_handoff_suspends_h2d_during_nvme_without_underflow() {
+        let plane = IoPlane::new_default();
+        assert!(!plane.has_demand_claim(LINK_COPY_H2D));
+        assert_eq!(plane.active_demand_phase(LINK_STORAGE_NVME), None);
+
+        {
+            let _claim = plane.enter_demand_claim(LINK_COPY_H2D);
+            assert!(plane.has_demand_claim(LINK_COPY_H2D));
+            {
+                let _phase = plane.enter_demand_phase(
+                    LINK_STORAGE_NVME,
+                    42,
+                    7,
+                    16 * 1024 * 1024,
+                    Some(LINK_COPY_H2D),
+                );
+                assert!(!plane.has_demand_claim(LINK_COPY_H2D));
+                let active = plane
+                    .active_demand_phase(LINK_STORAGE_NVME)
+                    .expect("active NVMe demand phase");
+                assert_eq!(active.step, 42);
+                assert_eq!(active.layer, 7);
+                assert_eq!(active.pending_bytes, 16 * 1024 * 1024);
+                assert!(active.estimated_wait_s > 0.0);
+            }
+            assert!(plane.has_demand_claim(LINK_COPY_H2D));
+            assert_eq!(plane.active_demand_phase(LINK_STORAGE_NVME), None);
+        }
+        assert!(!plane.has_demand_claim(LINK_COPY_H2D));
+
+        // Without an outer claim, suspending `LINK_COPY_H2D` must not underflow.
+        {
+            let _phase = plane.enter_demand_phase(
+                LINK_STORAGE_NVME,
+                43,
+                8,
+                8 * 1024 * 1024,
+                Some(LINK_COPY_H2D),
+            );
+            assert!(!plane.has_demand_claim(LINK_COPY_H2D));
+            assert!(plane.active_demand_phase(LINK_STORAGE_NVME).is_some());
+        }
+        assert!(!plane.has_demand_claim(LINK_COPY_H2D));
+        assert_eq!(plane.active_demand_phase(LINK_STORAGE_NVME), None);
+    }
+
+    #[test]
+    fn streaming_forward_progress_credit_survives_blocking_saturation() {
+        let plane = IoPlane::new_default();
+        let now = Instant::now();
+        let tight = LinkCurve {
+            latency_s: 10e-6,
+            peak_bps: 25e9,
+            knee_bytes: 4 * 1024 * 1024,
+            due_depth_bytes: 8 * 1024 * 1024,
+            max_in_flight_ops: 1,
+            alignment_bytes: 256,
+            uncertainty_rel: 0.05,
+        };
+        plane.update_link_curve(LINK_COPY_H2D, tight).expect("tight curve");
+
+        // Saturate `max_in_flight_ops = 1` with a Blocking op.
+        let (_bh, b_batch) = plane
+            .claim_direct_blocking(LINK_COPY_H2D, 8 * 1024 * 1024, true)
+            .expect("claim blocking");
+        let set_id = plane.fabric.coupled_set_of_link(LINK_COPY_H2D).expect("set");
+        let set = &plane.sets[set_id.0 as usize];
+        {
+            let state = set.state.lock().expect("state");
+            let local_idx = state.link_map[&LINK_COPY_H2D];
+            // Second Blocking op is blocked, but Streaming still gets its 1 forward-progress credit.
+            assert!(!set.can_admit(&state, local_idx, PriorityClass::Blocking, 4096, now));
+            assert!(set.can_admit(&state, local_idx, PriorityClass::Streaming, 4096, now));
+        }
+
+        // Submit and claim a Streaming (writeback/reclamation) op while Blocking saturates the link.
+        let streaming_lease = BufferLease::unmanaged(
+            DomainId::DeviceVram(DeviceId(0)),
+            std::ptr::NonNull::dangling(),
+            0,
+            0,
+            4096,
+            1,
+            0,
+        );
+        let _sh = plane
+            .submit(TransferRequest {
+                link: LINK_COPY_H2D,
+                key: ScheduleKey::streaming(GlobalUrgency(1), 0, 0, 1),
+                bytes: 4096,
+                content_key: None,
+                placement: PlacementRequirement::FixedDestination,
+                compatibility: BatchCompatibility::Isolated,
+                direct: true,
+                src_lease: None,
+                dst_lease: streaming_lease,
+            })
+            .expect("submit streaming");
+        let s_batch = plane
+            .claim_next_batch_at(LINK_COPY_H2D, 1024 * 1024, 1.0, now)
+            .expect("Streaming must claim forward-progress credit even under Blocking saturation");
+        assert!(!plane.link_headroom(LINK_COPY_H2D).unwrap().forward_progress_credit);
+
+        plane.confirm_issued(s_batch.batch_id, None);
+        plane.retire_issued(s_batch.batch_id);
+        plane.confirm_issued(b_batch, None);
+        plane.retire_issued(b_batch);
+        assert!(plane.link_headroom(LINK_COPY_H2D).unwrap().forward_progress_credit);
+    }
+
+    #[test]
+    fn teardown_quarantined_for_owner_scopes_release_strictly_to_owner() {
+        let plane = IoPlane::new_default();
+        let owner_a = OwnerTag(101);
+        let owner_b = OwnerTag(202);
+        let submit_for = |owner: OwnerTag, seq: u64| {
+            let lease = BufferLease::unmanaged(
+                DomainId::DeviceVram(DeviceId(0)),
+                std::ptr::NonNull::dangling(),
+                0,
+                seq,
+                4096,
+                1,
+                0,
+            );
+            plane
+                .submit_owned(
+                    TransferRequest {
+                        link: LINK_COPY_H2D,
+                        key: ScheduleKey::prefetch(GlobalUrgency(seq), 0, 0, 0.5, seq),
+                        bytes: 4096,
+                        content_key: None,
+                        placement: PlacementRequirement::FixedDestination,
+                        compatibility: BatchCompatibility::Isolated,
+                        direct: true,
+                        src_lease: None,
+                        dst_lease: lease,
+                    },
+                    owner,
+                )
+                .expect("submit_owned")
+        };
+
+        let _ha = submit_for(owner_a, 1);
+        let ba = plane
+            .claim_next_batch_for_owner(LINK_COPY_H2D, owner_a, 1024 * 1024, 1.0)
+            .expect("claim A");
+        let _hb = submit_for(owner_b, 2);
+        let bb = plane
+            .claim_next_batch_for_owner(LINK_COPY_H2D, owner_b, 1024 * 1024, 1.0)
+            .expect("claim B");
+
+        plane.quarantine_batch(ba.batch_id, "owner_a failure");
+        plane.quarantine_batch(bb.batch_id, "owner_b failure");
+        assert_eq!(plane.quarantined_lease_count(), 2);
+
+        // Releasing owner_a leaves owner_b's quarantined lease intact.
+        assert_eq!(plane.teardown_quarantined_for_owner(owner_a), 1);
+        assert_eq!(plane.quarantined_lease_count(), 1);
+        assert_eq!(plane.teardown_quarantined_for_owner(owner_a), 0);
+        assert_eq!(plane.teardown_quarantined_for_owner(owner_b), 1);
+        assert_eq!(plane.quarantined_lease_count(), 0);
+    }
+
+    #[test]
+    fn fabric_horizon_combines_windows_and_consumes_cleanly() {
+        let mut h = crate::metrics::FabricHorizon::new(0.5e-3, 15.0e-3, 1.5e-3);
+        assert!((h.remaining() - 14.0e-3).abs() < 1e-12);
+        h.consume(4.0e-3);
+        assert!((h.remaining() - 10.0e-3).abs() < 1e-12);
+        h.consume(20.0e-3);
+        assert_eq!(h.remaining(), 0.0);
     }
 }

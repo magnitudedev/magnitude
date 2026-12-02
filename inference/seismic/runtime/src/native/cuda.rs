@@ -53,7 +53,7 @@
 //! word (`cuStreamWaitValue32`) or writes a signal's
 //! (`cuStreamWriteValue32`).
 
-use super::graph_replays::{ReplayUpdate, Replays, Shaped};
+use super::graph_replays::{ReplayUpdate, Replays, Shaped, TakenGraphs, WeakDep};
 use super::timeline::{TimelineAction, TimelineKind, TimelineNode, TimelineOperation};
 use super::{graph_segments, DispatchList, EncodeFailure, Encoding, NativeRoute, ReplayKeys};
 use crate::api::CallError;
@@ -315,7 +315,10 @@ struct Segment<'l> {
 
 enum SegmentWork<'l> {
     Empty,
-    Direct(Range<usize>),
+    Direct {
+        calls: Range<usize>,
+        host_gated: bool,
+    },
     Graphed(GraphedSegment<'l>),
 }
 
@@ -349,12 +352,17 @@ fn issue(
             // call in their place; the stream waits on or writes the words
             // of the boundaries between graphs.
             let keys = ReplayKeys { runs, encoded: None };
-            let segments = plan_segments(device, replays, budget, list, &keys, &encoded, retained)?;
+            let (segments, _taken_guard) = plan_segments(device, replays, budget, list, &keys, &encoded, retained)?;
             for _ in 0..repetitions {
                 for segment in &segments {
                     match &segment.work {
                         SegmentWork::Empty => {}
-                        SegmentWork::Direct(calls) => launch_direct_segment(batch, list, calls.clone(), &encoded)?,
+                        SegmentWork::Direct { calls, host_gated } => {
+                            if *host_gated {
+                                batch.mark_host_gated();
+                            }
+                            launch_direct_segment(batch, list, calls.clone(), &encoded)?
+                        }
                         SegmentWork::Graphed(graph) => replay_segment(batch, device, replays, list, &keys, &encoded, graph)?,
                     }
                     stamps(batch, list.stamps(segment.boundary))?;
@@ -379,21 +387,25 @@ fn issue(
 /// Classify each segment of a sealed-plan submission once, record any missing
 /// layout graphs, and bind every graphed segment to its resolved graph
 /// identity.
-fn plan_segments<'l>(
+fn plan_segments<'l, 'r>(
     device: &seismic_cuda::Device,
-    replays: &CudaReplays,
+    replays: &'r CudaReplays,
     budget: GraphCensus,
     list: &'l impl DispatchList,
     keys: &ReplayKeys<'_>,
     encoded: &[Vec<bool>],
     retained: &Arc<dyn Any + Send + Sync>,
-) -> Result<Vec<Segment<'l>>, CallError> {
+) -> Result<(Vec<Segment<'l>>, TakenGraphs<'r, DirectGraph>), CallError> {
     enum Pending<'l> {
         Empty,
-        Direct(Range<usize>),
+        Direct {
+            calls: Range<usize>,
+            host_gated: bool,
+        },
         Graphed {
             calls: Range<usize>,
             words: Vec<(&'l HostWord, u32)>,
+            host_gated: bool,
         },
     }
 
@@ -409,14 +421,21 @@ fn plan_segments<'l>(
                 !keys.run(&calls).holds_timelines,
                 "a direct (launched) run must not hold timelines inside an unsplit segment"
             );
-            Pending::Direct(calls)
+            let host_gated = keys
+                .run(&calls)
+                .held_timelines(&calls)
+                .any(|(_, node)| matches!(node, TimelineNode::Wait | TimelineNode::Park));
+            Pending::Direct { calls, host_gated }
         } else {
             let run = keys.run(&calls);
             assert_eq!(calls, run.calls, "a graphed run is one graph");
             let words = held_operations(list, keys, &calls);
+            let host_gated = run
+                .held_timelines(&calls)
+                .any(|(_, node)| matches!(node, TimelineNode::Wait | TimelineNode::Park));
             shaped_graphs.push(shaped(list, keys, &calls, encoded, &words));
             graphed_layouts.push(&run.graph);
-            Pending::Graphed { calls, words }
+            Pending::Graphed { calls, words, host_gated }
         };
         pending.push((work, boundary));
     }
@@ -424,9 +443,16 @@ fn plan_segments<'l>(
     // this submission) records it once queued work has drained; when all
     // existing graphs of a layout are merely in flight on the GPU, fall back
     // to direct stream-ordered launch without calling `device.drain()`.
-    let taken = replays.record_or_direct(
+    let graph_cost = graphed_layouts
+        .first()
+        .map_or(seismic_compiler::graph_cost::GraphCost::None, |layout| {
+            super::graph::layout_graph_cost_and_census(layout).0
+        });
+    let (taken, guard) = replays.record_or_direct(
         &shaped_graphs,
         budget,
+        graph_cost,
+        |index| super::graph::layout_graph_cost_and_census(graphed_layouts[index]).1,
         retained,
         || device.drain().map_err(CallError::Execution),
         |index| {
@@ -441,14 +467,14 @@ fn plan_segments<'l>(
         .map(|(work, boundary)| {
             let work = match work {
                 Pending::Empty => SegmentWork::Empty,
-                Pending::Direct(calls) => SegmentWork::Direct(calls),
-                Pending::Graphed { calls, words } => {
+                Pending::Direct { calls, host_gated } => SegmentWork::Direct { calls, host_gated },
+                Pending::Graphed { calls, words, host_gated } => {
                     let (shaped, identity) = resolved
                         .next()
                         .expect("one resolved entry per graphed segment");
                     match identity {
                         Some(identity) => SegmentWork::Graphed(GraphedSegment { calls, words, shaped, identity }),
-                        None => SegmentWork::Direct(calls),
+                        None => SegmentWork::Direct { calls, host_gated },
                     }
                 }
             };
@@ -456,7 +482,7 @@ fn plan_segments<'l>(
         })
         .collect();
     debug_assert!(resolved.next().is_none());
-    Ok(segments)
+    Ok((segments, guard))
 }
 
 /// Replay one graphed segment on `batch`'s stream, rebinding its launches
@@ -513,7 +539,7 @@ fn bind_launches(
                     .cast_const();
                 let dst_device = typed_buffer::<Cuda, Executor>(device_alloc).pointer();
                 graph
-                    .bind_upload(dst_device, src_host, bytes)
+                    .bind_upload(device_alloc.identity(), dst_device, host.identity(), src_host, bytes)
                     .map_err(CallError::Execution)?;
             }
             None => graph.disable_upload().map_err(CallError::Execution)?,
@@ -603,6 +629,36 @@ fn launch_direct_segment(
     launch(batch, list, start..calls.end, encoded)
 }
 
+/// Launch the calls `calls` of `list` directly on a caller-owned CUDA
+/// [`seismic_cuda::transfer::TransferQueue`]'s stream in FIFO order behind
+/// `wait_events` and prior copies, recording a completion [`seismic_cuda::Event`]
+/// when `record_event` is true.
+pub(super) fn launch_on_transfer(
+    queue: &seismic_cuda::transfer::TransferQueue,
+    value: u32,
+    wait_events: &[&seismic_cuda::Event],
+    record_event: bool,
+    list: &impl DispatchList,
+) -> Result<Option<Arc<seismic_cuda::PooledEvent>>, seismic_cuda::transfer::CopyError> {
+    let encoded: Vec<Vec<bool>> = (0..list.count())
+        .map(|index| {
+            let mut buffers = Vec::new();
+            let dispatch = list.dispatch(index, &mut buffers);
+            (0..dispatch.launches.len())
+                .map(|ordinal| list.encodes(index, ordinal))
+                .collect()
+        })
+        .collect();
+    queue
+        .with_direct_batch_signaled(value, wait_events, record_event, |batch| {
+            launch(batch, list, 0..list.count(), &encoded).map_err(|err| match err {
+                CallError::Execution(e) => e,
+                other => ExecutionError::SubmissionFailed(other.to_string()),
+            })
+        })
+        .map(|((), event)| event)
+}
+
 /// Launch the calls `calls` of `list` on `batch`'s stream one by one, each
 /// launch where `encoded`, emitting any run's leading host-to-device upload
 /// mirror copy before its first call.
@@ -639,33 +695,59 @@ fn launch(batch: &mut DirectBatch, list: &impl DispatchList, calls: Range<usize>
 /// layout, its place in the run and the launches the layout's graph holds
 /// of each call (`LayoutForms`), with `launch_bound` holding every launch
 /// parameter a replay sets (the run's plan, its launches' functions, geometry
-/// and words; the launches it encodes; the buffers' addresses; the stamps its
-/// marks record) and `word_bound` holding two words per timeline-word node
-/// (`words`, [`held_operations`]).
+/// and words; the launches it encodes; each buffer's `(identity, offset,
+/// extent, address)` and scalar-slot identity; the upload mirror's identities,
+/// addresses, and bytes; the stamps' monotonic identities), `word_bound`
+/// holding `(identity, address, value)` per timeline-word node, and `deps`
+/// holding deduplicated non-owning weak dependencies for every referenced
+/// resource.
 fn shaped(list: &impl DispatchList, keys: &ReplayKeys<'_>, calls: &Range<usize>, encoded: &[Vec<bool>], words: &[(&HostWord, u32)]) -> Shaped {
     let mut launch_bound = vec![keys.plan(calls)];
+    let mut deps: Vec<WeakDep> = Vec::new();
+    let mut seen_deps: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut push_dep = |dep: WeakDep| {
+        let addr = dep.as_ptr() as *const () as usize;
+        if seen_deps.insert(addr) {
+            deps.push(dep);
+        }
+    };
     if keys.run(calls).mirrors_upload && !calls.is_empty() {
-        let (src_host, dst_device, bytes) = match list.upload_mirror(calls.start) {
-            Some((host, device_alloc, bytes)) => (
-                host.storage()
-                    .host_address()
-                    .expect("upload mirror source is pinned host memory")
-                    .as_ptr() as usize as u64,
-                typed_buffer::<Cuda, Executor>(device_alloc).pointer(),
-                bytes,
-            ),
-            None => (0, 0, 0),
+        let (host_id, src_host, dev_id, dst_device, bytes) = match list.upload_mirror(calls.start) {
+            Some((host, device_alloc, bytes)) => {
+                push_dep(host.weak());
+                push_dep(device_alloc.weak());
+                (
+                    host.identity(),
+                    host.storage()
+                        .host_address()
+                        .expect("upload mirror source is pinned host memory")
+                        .as_ptr() as usize as u64,
+                    device_alloc.identity(),
+                    typed_buffer::<Cuda, Executor>(device_alloc).pointer(),
+                    bytes,
+                )
+            }
+            None => (0, 0, 0, 0, 0),
         };
-        launch_bound.extend([src_host, dst_device, bytes]);
+        launch_bound.extend([host_id, src_host, dev_id, dst_device, bytes]);
     }
     launch_bound.extend(super::encoded_words(encoded, calls.clone()));
-    launch_bound.extend(addresses(list, calls.clone()));
-    launch_bound.push(keys.stamps(list, calls).first().map_or(0, |stamp| cuda_stamps(stamp).identity()));
+    extend_buffer_bindings(list, calls.clone(), &mut launch_bound, &mut push_dep);
+    let stamps = keys.stamps(list, calls);
+    launch_bound.push(stamps.first().map_or(0, |stamp| cuda_stamps(stamp).identity()));
+    for stamp in &stamps {
+        push_dep(Arc::downgrade(&stamp.stamps) as WeakDep);
+    }
+    for boundary in held_boundaries(keys, calls) {
+        for operation in list.timelines(boundary) {
+            push_dep(Arc::downgrade(&operation.timeline) as WeakDep);
+        }
+    }
     let word_bound = words
         .iter()
-        .flat_map(|&(word, value)| [word.device_address(), u64::from(value)])
+        .flat_map(|&(word, value)| [word.identity(), word.device_address(), u64::from(value)])
         .collect();
-    keys.shaped(calls, keys.form(calls).iter().copied(), launch_bound, word_bound)
+    keys.shaped(calls, keys.form(calls).iter().copied(), launch_bound, word_bound, deps)
 }
 
 /// Whether a call's word of a layout's graph (`LayoutForms`) holds launch
@@ -727,8 +809,11 @@ fn record<L: DispatchList>(
                 TimelineNode::Park => {
                     // A parking kernel spins on a host word; isolate it in the
                     // DAG (`alone = true`) so it never shares the GPU with
-                    // concurrent kernels.
+                    // concurrent kernels, and mark the graph host-gated so
+                    // `DirectBatch::replay` guards WDDM/driver memory ops and
+                    // flushes immediately.
                     parked_call = true;
+                    builder.mark_host_gated();
                 }
                 TimelineNode::Publish => {}
             }
@@ -983,15 +1068,48 @@ pub(super) fn launch_structure(geometry: &[Option<super::LaunchGeometry>], into:
     );
 }
 
-/// Every buffer address `calls` of `list` bind, in dispatch order: with the
-/// sealed plans, they fix every launch argument of their graph.
-fn addresses(list: &impl DispatchList, calls: Range<usize>) -> Vec<u64> {
+/// Every buffer `(allocation_identity, suballoc_lease_identity, offset,
+/// view_bytes, address)` and scalar-result slot `calls` of `list` bind, in
+/// dispatch order, plus their weak dependencies (including `SlabHold` leases
+/// for pooled views inside shared `PoolBlock` allocations).
+fn extend_buffer_bindings(
+    list: &impl DispatchList,
+    calls: Range<usize>,
+    into: &mut Vec<u64>,
+    mut push_dep: impl FnMut(WeakDep),
+) {
     let mut buffers: Vec<(&Allocation, u64)> = Vec::new();
+    let mut views: Vec<(u64, Option<(u64, WeakDep)>)> = Vec::new();
     for index in calls {
-        list.dispatch(index, &mut buffers);
+        buffers.clear();
+        views.clear();
+        let dispatch = list.dispatch(index, &mut buffers);
+        list.buffer_views(index, &mut views);
+        for (i, &(allocation, offset)) in buffers.iter().enumerate() {
+            push_dep(allocation.weak());
+            let (view_bytes, suballoc_id) = match views.get(i) {
+                Some((bytes, Some((lease_id, dep)))) => {
+                    push_dep(dep.clone());
+                    (*bytes, *lease_id)
+                }
+                Some((bytes, None)) => (*bytes, 0),
+                None => (allocation.bytes(), 0),
+            };
+            into.extend([
+                allocation.identity(),
+                suballoc_id,
+                offset,
+                view_bytes,
+                typed_buffer::<Cuda, Executor>(allocation).pointer() + offset,
+            ]);
+        }
+        if let Some(slots) = dispatch.kernel.scalar_slots() {
+            push_dep(slots.weak());
+            into.extend([
+                slots.identity(),
+                slots.bytes(),
+                typed_buffer::<Cuda, Executor>(slots).pointer(),
+            ]);
+        }
     }
-    buffers
-        .iter()
-        .map(|(allocation, offset)| typed_buffer::<Cuda, Executor>(allocation).pointer() + offset)
-        .collect()
 }

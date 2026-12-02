@@ -694,13 +694,6 @@ impl ExpertLines {
         if t_joint_ns >= t_dma_ns {
             return None;
         }
-        // Narrow spare-headroom guard against load-time uncontended DMA: if the
-        // marginal shared-bus cost `t_spare` exceeds the serial sum
-        // `t_dma + cpu.one + handshake`, overlapping on HostRam never pays.
-        let t_spare_ns = (t_joint_ns * t_dma_ns) / (t_dma_ns - t_joint_ns);
-        if t_spare_ns > t_dma_ns + cpu.expert.one.get() + cpu.handshake.get() {
-            return None;
-        }
         let t_dma_eff_ns = match self.gpu.contended_link {
             Some(contended) => (contended.get() - self.gpu.resident.weights.get()).max(t_dma_ns),
             None => t_dma_ns,
@@ -708,6 +701,10 @@ impl ExpertLines {
         if t_joint_ns >= t_dma_eff_ns {
             return None;
         }
+        // Residual HostRam bandwidth left for the CPU beside DMA (`1/t_joint - 1/t_dma_eff`):
+        // pricing `t_cpu_bus_ns` into `effective_one` keeps CPU eligibility and
+        // `serve_decode` burst makespan strictly monotone in `cpu.one`,
+        // `handshake`, `t_dma`, and `t_joint` with zero heuristic thresholds.
         let t_cpu_bus_ns = (t_joint_ns * t_dma_eff_ns) / (t_dma_eff_ns - t_joint_ns);
         let effective_one_ns = cpu.expert.one.get().max(t_cpu_bus_ns);
         // Exact aggregate-throughput gate when contended DMA is measured:
@@ -1385,16 +1382,14 @@ mod tests {
         assert!(!pol.contains_key(&layout.cpu));
 
         // Conservative analytical fallback (unprobed `joint_memory: None`, `B_joint = B_mem = 47.8 GB/s`):
-        // spare headroom is only `4.2 GB/s` (`t_spare ≈ 714 µs > t_cpu` and `> t_dma`), so CPU-site
-        // is suppressed (`None`) and all decode misses go to Link without slowing DMA on 2-ch DDR5.
+        // spare headroom is only `4.2 GB/s` (`t_spare ≈ 714 µs`), so pricing `t_spare`
+        // directly into `effective_one` keeps all 8 decode misses on Link (`C = 0`).
         let analytical = topology_lines(43.6, Some(47.8), None, 75_000);
-        assert_eq!(analytical.effective_cpu(), None);
+        let eff = analytical.effective_cpu().expect("positive spare headroom prices t_spare");
+        assert!(eff.expert.one.get() > 700_000., "expected ~714 us residual bus cost, got {}", eff.expert.one.get());
         let served = analytical.serve(Pass::Decode, &hits(2.), &misses(8, 1.));
         assert_eq!(served.at(Site::Cpu), 0, "{served:?}");
         assert_eq!(served.at(Site::Link), 8, "{served:?}");
-        let pol = words(&analytical);
-        assert_eq!(pol[&layout.priced], 0);
-        assert!(!pol.contains_key(&layout.cpu));
     }
 
     /// 2. Gen4 + 2-ch DDR5 (`B_link = 20 GB/s`, `B_mem = 47.8 GB/s`,
@@ -1467,11 +1462,18 @@ mod tests {
     ///    On Gen4 3090 (`B_dma = 19.31 GB/s`, `B_joint = 36.90 GB/s`), CPU-site stays enabled.
     #[test]
     fn effective_cpu_compares_against_pure_dma_excluding_resident_compute() {
-        // 54d009 Gen5 2-ch DDR5: even at B_joint = B_mem = 47.83 GB/s > B_dma = 43.57 GB/s,
-        // B_spare = 4.26 GB/s (t_spare = 1,814 µs > t_cpu = 180 µs and > t_dma = 184 µs),
-        // so CPU-site must be suppressed (`None`, 0 CPU-site experts even at 20 misses/layer)!
+        // 54d009 Gen5 2-ch DDR5: at B_joint = B_mem = 47.83 GB/s > B_dma = 43.57 GB/s,
+        // B_spare = 4.26 GB/s (`t_spare ≈ 704 µs`), so pricing `t_spare` into
+        // `effective_one` keeps all 8 decode misses on Link (`C = 0`).
         let gen5_54d009 = topology_lines(43.57, Some(47.83), Some(47.83), 180_000);
-        assert_eq!(gen5_54d009.effective_cpu(), None);
+        assert!(gen5_54d009.effective_cpu().unwrap().expert.one.get() > 700_000.);
+        assert_eq!(gen5_54d009.serve(Pass::Decode, &hits(2.), &misses(8, 1.)).at(Site::Cpu), 0);
+
+        // Even with a much slower CPU (`cpu.one = 2,000 µs` on Ryzen 9800X3D IQ2_XXS),
+        // `effective_one` stays `>= 2,000 µs` and keeps multi-miss bursts on Link (`C = 0`).
+        let gen5_slow_cpu = topology_lines(49.06, Some(54.0), Some(52.0), 2_000_000);
+        assert!(gen5_slow_cpu.effective_cpu().unwrap().expert.one.get() >= 2_000_000.);
+        assert_eq!(gen5_slow_cpu.serve(Pass::Decode, &hits(2.), &misses(20, 1.)).at(Site::Cpu), 0);
 
         let gen5 = topology_lines(43.57, Some(47.8), Some(43.0), 75_000);
         assert_eq!(gen5.effective_cpu(), None);
@@ -1524,23 +1526,26 @@ mod tests {
         assert_eq!(after_twice.expert.one, before.expert.one, "repeated passed() must preserve load-time baseline_dma");
 
         // Narrow-headroom DDR4 host (`t_joint / t_dma = 44 / 50 = 0.88`):
-        // suppressed at load time, and must stay suppressed even when `passed()`
-        // inflates `gpu.link.weights` from 55 µs to 115 µs (which would otherwise
-        // make `t_joint / t_dma_inflated = 44 / 110 = 0.40` and flip CPU-site on).
+        // residual bus time `t_spare = (44*50)/(50-44) = 366_667 ns` stays pinned
+        // to load-time `baseline_dma` even when `passed()` inflates `gpu.link.weights`
+        // from 55 µs to 115 µs (which would otherwise shrink `t_spare` to 73.3 µs).
         let ddr4 = make_host(50_000, 44_000, 40_000);
         let ddr4_cpu = ddr4.host.cpu.unwrap();
-        assert_eq!(ddr4.effective_cpu_for(ddr4_cpu), None, "0.88 ratio must suppress CPU-site at load time");
+        let ddr4_before = ddr4.effective_cpu_for(ddr4_cpu).expect("positive spare headroom prices t_spare");
+        assert_eq!(ddr4_before.expert.one, ns(366_667));
         let ddr4_passed = ddr4.passed(Some([10e-6, 5e-6, 115e-6, 50e-6]));
+        let ddr4_after = ddr4_passed.effective_cpu_for(ddr4_cpu).expect("still priced at load-time t_spare");
         assert_eq!(
-            ddr4_passed.effective_cpu_for(ddr4_cpu),
-            None,
-            "passed() inflating gpu.link.weights must never flip a suppressed CPU site to enabled"
+            ddr4_after.expert.one,
+            ddr4_before.expert.one,
+            "passed() inflating gpu.link.weights must never shrink t_spare"
         );
     }
 
-    /// 8. A DDR4 host with `t_joint / t_dma = 0.88` (`<20%` spare headroom)
-    ///    suppresses `Site::Cpu`, while a high-headroom host (`t_joint / t_dma = 0.50`)
-    ///    keeps `Site::Cpu` enabled with stable load-time `t_spare`.
+    /// 8. Narrow spare headroom (`t_joint / t_dma = 0.88`) prices `t_spare`
+    ///    into `effective_one` so narrow bursts stay GPU-only, zero spare
+    ///    bandwidth (`t_joint == t_dma`) suppresses `Site::Cpu`, and high
+    ///    headroom (`t_joint / t_dma = 0.50`) splits multi-miss bursts.
     #[test]
     fn ddr4_narrow_headroom_suppresses_cpu_site_while_high_headroom_keeps_it_enabled() {
         let ns = |v: u32| Nanoseconds::try_from(v).unwrap();
@@ -1565,19 +1570,20 @@ mod tests {
             },
         };
 
-        // DDR4 host: `t_joint / t_dma = 44 / 50 = 0.88` -> suppressed (`None`).
+        // DDR4 host: `t_joint / t_dma = 44 / 50 = 0.88` -> `t_spare = 366_667 ns`,
+        // so narrow bursts (N <= 6) stay strictly GPU-only (`366.7 + 4 > 6 * 55`).
         let ddr4 = make(50_000, 44_000);
-        assert_eq!(ddr4.effective_cpu(), None);
-        let served = ddr4.serve(Pass::Decode, &hits(2.), &misses(8, 1.));
+        assert_eq!(ddr4.effective_cpu().unwrap().expert.one, ns(366_667));
+        let served = ddr4.serve(Pass::Decode, &hits(2.), &misses(6, 1.));
         assert_eq!(served.at(Site::Cpu), 0, "{served:?}");
-        assert_eq!(served.at(Site::Link), 8, "{served:?}");
-        let pol: std::collections::BTreeMap<_, _> =
-            ExpertLines::policy(&layout, SiteLines::Measured(ddr4.host.cpu.as_ref().unwrap()), Some(&ddr4)).into_iter().collect();
-        assert_eq!(pol[&layout.priced], 0);
+        assert_eq!(served.at(Site::Link), 6, "{served:?}");
 
         // Exact zero-spare-bandwidth boundary (`t_joint == t_dma`) -> suppressed (`None`).
         let boundary = make(50_000, 50_000);
         assert_eq!(boundary.effective_cpu(), None);
+        let pol: std::collections::BTreeMap<_, _> =
+            ExpertLines::policy(&layout, SiteLines::Measured(boundary.host.cpu.as_ref().unwrap()), Some(&boundary)).into_iter().collect();
+        assert_eq!(pol[&layout.priced], 0);
 
         // High-headroom host: `t_joint / t_dma = 50 / 100 = 0.50` -> enabled with `t_spare = 100 µs`.
         let high = make(100_000, 50_000);
@@ -1746,5 +1752,151 @@ mod tests {
         assert_eq!(narrow.effective_cpu(), None);
         assert_eq!(narrow.serve(Pass::Decode, &hits(2.), &misses(1, 1.)).at(Site::Cpu), 0);
         assert_eq!(narrow.serve(Pass::Decode, &hits(2.), &misses(2, 1.)).at(Site::Cpu), 0);
+    }
+
+    /// 13. Dual-channel DDR4 Gen4 host (`B_dma = 19.9 GB/s`, `B_dma_cont = 14 GB/s`,
+    ///     `B_joint = 26 GB/s`, `B_dma < B_joint < 1.5 * B_dma`): when `contended_link`
+    ///     is measured, exact aggregate-throughput conservation keeps CPU-site enabled
+    ///     so small bursts stay GPU-only (`C = 0`) while wide verify bursts (`N = 20`)
+    ///     split across `DMA || CPU` with strictly shorter makespan.
+    #[test]
+    fn ddr4_dual_channel_contended_link_admits_cpu_for_wide_verify_burst() {
+        let ns = |v: u32| Nanoseconds::try_from(v).unwrap();
+        const RECORD: f64 = 10_356_000.0;
+        let t_dma = (RECORD / 19.9e9 * 1e9).round() as u32;
+        let t_dma_cont = (RECORD / 14.0e9 * 1e9).round() as u32;
+        let t_joint = (RECORD / 26.0e9 * 1e9).round() as u32;
+        let resident = 12_000u32;
+        let lines = ExpertLines {
+            host: HostLines {
+                cpu: Some(CpuLines {
+                    expert: RowLine { one: ns(450_000), row: RowCost::Measured(ns(5_000)) },
+                    handshake: ns(10_000),
+                }),
+                memory: Some(ns((RECORD / 32.0e9 * 1e9).round() as u32)),
+                joint_memory: Some(ns(t_joint)),
+                landing: None,
+                record_bytes: RECORD as u64,
+            },
+            gpu: GpuLines {
+                link: PassLine { weights: ns(t_dma + resident), row: ns(200) },
+                resident: PassLine { weights: ns(resident), row: ns(200) },
+                moves: Moves::NONE,
+                baseline_dma: Some(ns(t_dma)),
+                contended_link: Some(ns(t_dma_cont + resident)),
+            },
+        };
+        assert!(lines.effective_cpu().is_some(), "aggregate B_joint=26 > B_dma=19.9 must keep CPU enabled");
+        let single = lines.serve(Pass::Decode, &[], &misses(1, 1.));
+        assert_eq!(single.at(Site::Cpu), 0, "single miss N=1 stays GPU-only: {single:?}");
+        let wide = lines.serve(Pass::Decode, &[], &misses(20, 1.));
+        assert!(wide.at(Site::Cpu) > 0, "wide verify burst N=20 must split DMA||CPU: {wide:?}");
+        let gpu_only_s = 20.0 * f64::from(t_dma + resident) * 1e-9;
+        assert!(wide.end_seconds < gpu_only_s, "split makespan {} must beat GPU-only {gpu_only_s}", wide.end_seconds);
+
+        // Handshake monotonicity & small/large burst behavior on identical lines:
+        // 1. With `t_dma = 100 us`, `t_joint = 83.333 us` (`t_spare = 500 us`),
+        //    raising `handshake` from 0 to 110 us must NEVER turn a veto into
+        //    eligibility or introduce/widen a CPU split for the same burst, both
+        //    with and without measured `contended_link`.
+        let make_at = |handshake_ns: u32, contended_link: Option<Nanoseconds>| ExpertLines {
+            host: HostLines {
+                cpu: Some(CpuLines {
+                    expert: RowLine { one: ns(200_000), row: RowCost::Measured(ns(2_000)) },
+                    handshake: ns(handshake_ns),
+                }),
+                memory: Some(ns(83_333)),
+                joint_memory: Some(ns(83_333)),
+                landing: None,
+                record_bytes: RECORD as u64,
+            },
+            gpu: GpuLines {
+                link: PassLine { weights: ns(110_000), row: ns(200) },
+                resident: PassLine { weights: ns(10_000), row: ns(200) },
+                moves: Moves::NONE,
+                baseline_dma: Some(ns(100_000)),
+                contended_link,
+            },
+        };
+        // Unmeasured contended_link: `t_spare ≈ 500 us` is priced into `effective_one`;
+        // raising `handshake` from 0 to 110 us never loosens eligibility or widens CPU split.
+        let unmeasured_0 = make_at(0, None);
+        let unmeasured_110 = make_at(110_000, None);
+        let spare_0 = unmeasured_0.effective_cpu().unwrap().expert.one;
+        assert_eq!(spare_0, unmeasured_110.effective_cpu().unwrap().expert.one);
+        assert!((spare_0.get() - 500_000.).abs() < 20., "expected ~500 us, got {}", spare_0.get());
+        assert!(
+            unmeasured_110.serve(Pass::Decode, &[], &misses(8, 1.)).at(Site::Cpu)
+                <= unmeasured_0.serve(Pass::Decode, &[], &misses(8, 1.)).at(Site::Cpu)
+        );
+
+        // CPU-latency monotonicity (no `contended_link`, `t_dma = 100 us`,
+        // `t_joint = 60 us`, `handshake = 0` -> `t_spare = 150 us`):
+        // a slower CPU (`cpu.one = 60 us` or `200 us` vs `40 us`) must NEVER
+        // enable or widen a CPU split on a multi-miss burst.
+        let make_cpu = |cpu_one_ns: u32| ExpertLines {
+            host: HostLines {
+                cpu: Some(CpuLines {
+                    expert: RowLine { one: ns(cpu_one_ns), row: RowCost::Measured(ns(1_000)) },
+                    handshake: ns(0),
+                }),
+                memory: Some(ns(60_000)),
+                joint_memory: Some(ns(60_000)),
+                landing: None,
+                record_bytes: RECORD as u64,
+            },
+            gpu: GpuLines {
+                link: PassLine { weights: ns(110_000), row: ns(200) },
+                resident: PassLine { weights: ns(10_000), row: ns(200) },
+                moves: Moves::NONE,
+                baseline_dma: Some(ns(100_000)),
+                contended_link: None,
+            },
+        };
+        let cpu_40 = make_cpu(40_000);
+        let cpu_60 = make_cpu(60_000);
+        let cpu_200 = make_cpu(200_000);
+        assert_eq!(cpu_40.effective_cpu().unwrap().expert.one, ns(150_000));
+        assert_eq!(cpu_60.effective_cpu().unwrap().expert.one, ns(150_000));
+        assert_eq!(cpu_200.effective_cpu().unwrap().expert.one, ns(200_000));
+        let burst_40 = cpu_40.serve(Pass::Decode, &[], &misses(8, 1.));
+        let burst_60 = cpu_60.serve(Pass::Decode, &[], &misses(8, 1.));
+        let burst_200 = cpu_200.serve(Pass::Decode, &[], &misses(8, 1.));
+        assert_eq!(burst_40.at(Site::Cpu), burst_60.at(Site::Cpu), "40 us vs 60 us below 150 us bus floor must match");
+        assert!(burst_40.at(Site::Cpu) > 0, "8-miss burst at 150 us effective CPU vs 110 us link should split");
+        assert!(
+            burst_200.at(Site::Cpu) <= burst_60.at(Site::Cpu),
+            "slower CPU (200 us > 60 us) must never widen CPU split: {} > {}",
+            burst_200.at(Site::Cpu),
+            burst_60.at(Site::Cpu),
+        );
+
+        // Measured contended_link where aggregate throughput strictly beats
+        // uncontended GPU-only (1/130 + 1/250 > 1/110):
+        // - Small burst (N=1) stays GPU-only even at handshake=0.
+        // - Large burst (N=20) splits DMA||CPU at handshake=0.
+        // - Increasing handshake monotonically reduces/preserves CPU assignment
+        //   for every burst width and never introduces a split where none existed.
+        let low_hs = make_at(0, Some(ns(130_000)));
+        let mid_hs = make_at(110_000, Some(ns(130_000)));
+        let high_hs = make_at(2_000_000, Some(ns(130_000)));
+        assert_eq!(low_hs.serve(Pass::Decode, &[], &misses(1, 1.)).at(Site::Cpu), 0);
+        assert_eq!(mid_hs.serve(Pass::Decode, &[], &misses(1, 1.)).at(Site::Cpu), 0);
+        assert_eq!(high_hs.serve(Pass::Decode, &[], &misses(1, 1.)).at(Site::Cpu), 0);
+        let wide_low = low_hs.serve(Pass::Decode, &[], &misses(20, 1.));
+        let wide_mid = mid_hs.serve(Pass::Decode, &[], &misses(20, 1.));
+        let wide_high = high_hs.serve(Pass::Decode, &[], &misses(20, 1.));
+        assert!(wide_low.at(Site::Cpu) > 0, "profitable wide burst at handshake=0 must split: {wide_low:?}");
+        assert!(
+            wide_mid.at(Site::Cpu) <= wide_low.at(Site::Cpu),
+            "raising handshake 0 -> 110 us must not widen CPU split: {} > {}",
+            wide_mid.at(Site::Cpu),
+            wide_low.at(Site::Cpu),
+        );
+        assert_eq!(
+            wide_high.at(Site::Cpu),
+            0,
+            "prohibitive handshake must eliminate CPU split on identical bandwidth lines"
+        );
     }
 }

@@ -252,6 +252,54 @@ impl BankPart {
     }
 }
 
+/// Validated concurrent-DMA compute stall share (`1 - alone / beside` in
+/// `[0.0, 1.0)`). Finite, non-negative, and strictly `< 1.0` by construction so
+/// `Eq` is sound and `1.0 / (1.0 - s)` can never divide by zero or produce `NaN`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StallShare(f64);
+
+impl Eq for StallShare {}
+
+impl StallShare {
+    /// Validate a measured `stall_share` (`1 - alone / beside`): returns `None`
+    /// for non-finite values or total stall (`>= 1.0`), normalizing `<= 0.0`
+    /// measurement noise to `0.0`.
+    pub fn new(share: f64) -> Option<Self> {
+        if !share.is_finite() || share >= 1.0 {
+            return None;
+        }
+        Some(Self(if share <= 0.0 { 0.0 } else { share }))
+    }
+
+    /// Validated stall share in `[0.0, 1.0)`.
+    pub fn get(self) -> f64 {
+        self.0
+    }
+
+    /// Measured CE contention multiplier `1 + host_share * (s / (1 - s))`
+    /// (from `beside / alone = 1 / (1 - s)`).
+    pub fn contention_factor(self, host_share: f64) -> f64 {
+        1.0 + host_share.clamp(0.0, 1.0) * (self.0 / (1.0 - self.0))
+    }
+}
+
+/// Measured link & device rates governing single-authority admission and batch
+/// sizing of `BankLayout::vram_stage` (`ExpertBankPlan::vram_stage_half_bytes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefillStageRates {
+    /// Measured CE DMA H2D line (`TierCopyCosts::transfer`: latency + s/B).
+    pub h2d: magnitude_cost_model::ReadLine,
+    /// Measured bulk host-mapped SM-pull rate (`routed_copy` `whole_seconds`
+    /// over `TIER_COPY_PROBE`: s/B).
+    pub sm_pull: magnitude_cost_model::ReadLine,
+    /// Measured VRAM-local HBM streaming rate (`1 / line_stream_bps`: s/B),
+    /// charging the extra VRAM raw stage write + read.
+    pub vram: magnitude_cost_model::ReadLine,
+    /// Measured concurrent-DMA compute stall share (`TierCopyCosts::stall_share`,
+    /// `1 - alone / beside` in `[0, 1)`), or `None` when unmeasured.
+    pub stall_share: Option<StallShare>,
+}
+
 /// One allocation of a bank (`ExpertBankPlan::layout`): how it is held, and
 /// so what it is charged.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -507,6 +555,12 @@ pub struct BankLayout<T> {
     /// One unified byte-typed staging buffer per routed tensor (`RecordForm`),
     /// shared across every quant/shape staging pool of that tensor kind.
     pub staging: RecordTensors<T>,
+    /// Optional dedicated `DeviceOnly` raw staging buffers per routed tensor
+    /// (`CONVERTER_SLOTS = 2` byte-disjoint `[stage_records, ...]` halves) for
+    /// discrete CUDA CE DMA H2D -> VRAM-local `routed_round`, sized to the
+    /// smallest batch reaching the measured H2D link plateau within at most
+    /// one settled expert slot's VRAM budget.
+    pub vram_stage: Option<RecordTensors<T>>,
     /// Each group's host tier record tensors, where the bank has a tier
     /// (`ExpertBankPlan::host`).
     pub host: Option<Vec<RecordTensors<T>>>,
@@ -668,6 +722,7 @@ impl<T> BankLayout<T> {
             groups,
             layers,
             staging,
+            vram_stage,
             host,
             lent,
         } = self;
@@ -702,6 +757,7 @@ impl<T> BankLayout<T> {
             owned.extend(windows.iter().map(|w| ("layer: window table", w)));
         }
         owned.extend(staging.iter().map(|(_, pool)| ("staging", pool)));
+        owned.extend(vram_stage.iter().flat_map(|stage| stage.iter().map(|(_, pool)| ("vram stage", pool))));
         owned.extend(host.iter().flatten().flat_map(|tier| tier.iter().map(|(_, records)| ("host tier", records))));
         owned.extend(lent.iter().flat_map(|lent| lent.iter().map(|(_, records)| ("lent records", records))));
         owned
@@ -757,6 +813,10 @@ impl<T> BankLayout<T> {
             });
         }
         let staging = each(&self.staging, &mut make)?;
+        let vram_stage = match &self.vram_stage {
+            Some(stage) => Some(each(stage, &mut make)?),
+            None => None,
+        };
         let host = match &self.host {
             Some(tiers) => Some(tiers.iter().map(|tier| each(tier, &mut make)).collect::<Result<Vec<_>, E>>()?),
             None => None,
@@ -767,11 +827,16 @@ impl<T> BankLayout<T> {
             groups,
             layers,
             staging,
+            vram_stage,
             host,
             lent,
         })
     }
 }
+
+/// Double-buffered slot count for the discrete prefill VRAM raw-staging buffer
+/// (`BankLayout::vram_stage`) and `CudaPrefillConverter`.
+pub const PREFILL_STAGE_SLOTS: u64 = 2;
 
 impl ExpertBankPlan {
     /// The element and extents of `part` of streamed layer `layer` (an
@@ -990,6 +1055,7 @@ impl ExpertBankPlan {
             window: (0..self.windows()).map(|_| device(0, BankPart::Window)).collect::<Result<Vec<_>, String>>()?,
         };
         let staging = self.unified_staging_allocations(self.paths)?;
+        let vram_stage = self.vram_stage_allocations()?;
         let host = self.tiered().then(|| {
             self.groups()
                 .iter()
@@ -1018,10 +1084,193 @@ impl ExpertBankPlan {
             groups,
             layers,
             staging,
+            vram_stage,
             host,
             lent,
         })
     }
+
+    /// Derive `(stage_records, per_carrier_half_bytes)` for the fixed-lifetime
+    /// double-buffered (`CONVERTER_SLOTS = 2`) discrete CUDA CE DMA H2D VRAM
+    /// raw stage, or `None` (zero staging charge, SM-pull fallback) when:
+    /// - disabled (non-CUDA, unified memory, whole-resident, or tight-VRAM
+    ///   `slots < 32`),
+    /// - measured link/device rates (`self.prefill_stage`) are missing,
+    /// - even `k = 1` exceeds one settled expert slot (`slot_bytes()`), or
+    /// - `H2D_service (with HostTier CE contention) + VRAM_local_convert` does
+    ///   not materially beat measured host-mapped `SM_pull_service`.
+    pub fn vram_stage_half_bytes(&self) -> Result<Option<(u64, RecordTensors<u64>)>, String> {
+        if !self.tier_copy_dma()
+            || !self.backend.supports_async_tier_dma()
+            || self.whole()
+            || self.slots < 32
+        {
+            return Ok(None);
+        }
+        let Some(rates) = self.prefill_stage else {
+            return Ok(None);
+        };
+        let round_records = self.round_records();
+        if round_records == 0 {
+            return Ok(None);
+        }
+        let (staging_pools, _) = self.staging_pools();
+        let form = self.form();
+        let mut typical_expert_bytes = 0u64;
+        let mut max_expert_bytes = 0u64;
+        let carrier_stats = form.each(|kind| {
+            let mut min_rb = u64::MAX;
+            let mut max_rb = 0u64;
+            let mut max_align = 4096u64;
+            for pool in staging_pools.iter().filter(|p| form.carrier(p.kind) == kind) {
+                let rb = pool.record_bytes()?;
+                let (_, align) = seismic::Tensor::canonical_layout(
+                    pool.source,
+                    &[1, pool.matrix[0], pool.matrix[1]],
+                )
+                .map_err(|error| format!("vram stage layout: {error}"))?;
+                min_rb = min_rb.min(rb);
+                max_rb = max_rb.max(rb);
+                max_align = max_align.max(align.max(1));
+            }
+            if min_rb == u64::MAX {
+                min_rb = 0;
+            }
+            typical_expert_bytes = typical_expert_bytes
+                .checked_add(min_rb)
+                .ok_or("vram stage typical expert bytes overflow")?;
+            max_expert_bytes = max_expert_bytes
+                .checked_add(max_rb)
+                .ok_or("vram stage max expert bytes overflow")?;
+            Ok::<_, String>((max_rb, max_align))
+        })?;
+        if typical_expert_bytes == 0 || max_expert_bytes == 0 {
+            return Ok(None);
+        }
+        // Budget cap: largest `k` in `1..=round_records` whose exact aligned
+        // double-buffered charge `2 * sum(align_up(k * max_rb, max_align))`
+        // fits within one settled expert slot (`slot_bytes()`), preserving
+        // decode VRAM residency by construction.
+        let slot_budget = self.slot_bytes()?;
+        let carriers: Vec<(u64, u64)> = carrier_stats.iter().map(|(_, &pair)| pair).collect();
+        let Some(budget_records) = largest_aligned_stage_records(round_records, slot_budget, &carriers) else {
+            return Ok(None);
+        };
+        // Link plateau floor: smallest `k` in `1..=round_records` reaching
+        // >= 95% of the measured CE DMA H2D asymptotic bandwidth (`1 / spb`)
+        // for `typical_expert_bytes`.
+        let h2d_spb = rates.h2d.seconds_per_byte();
+        let sm_spb = rates.sm_pull.seconds_per_byte();
+        let vram_spb = rates.vram.seconds_per_byte();
+        if !h2d_spb.is_finite()
+            || h2d_spb <= 0.0
+            || !sm_spb.is_finite()
+            || sm_spb <= 0.0
+            || !vram_spb.is_finite()
+            || vram_spb <= 0.0
+        {
+            return Ok(None);
+        }
+        let plateau_records = (1..=round_records)
+            .find(|&k| {
+                let bytes = k.saturating_mul(typical_expert_bytes);
+                let total = rates.h2d.seconds(bytes);
+                let transfer = rates.h2d.transfer_seconds(bytes as f64);
+                total > 0.0 && transfer >= 0.95 * total
+            })
+            .unwrap_or(round_records);
+        let stage_records = plateau_records.min(budget_records).clamp(1, round_records);
+        // Single-authority cost-model admission gate: enable CE DMA H2D staging
+        // ONLY when `H2D_service (charging queued HostTier H2D contention on the
+        // copy engine) + VRAM_local_convert (raw write + read)` materially beats
+        // measured host-mapped `SM_pull_service`. Overlapping or marginal
+        // estimates cleanly select SM-pull with 0 B VRAM charge.
+        let batch_bytes = stage_records.saturating_mul(typical_expert_bytes);
+        let host_share = (self.host_slots as f64 / self.widest().get().max(1) as f64).clamp(0.0, 1.0);
+        if !prefill_stage_beats_sm_pull(rates, batch_bytes, host_share) {
+            return Ok(None);
+        }
+        let halves = carrier_stats.try_map(|_, (max_rb, max_align)| {
+            let half = stage_records
+                .checked_mul(max_rb)
+                .ok_or("vram stage half bytes overflow")?
+                .next_multiple_of(max_align);
+            Ok::<_, String>(half)
+        })?;
+        Ok(Some((stage_records, halves)))
+    }
+
+    fn vram_stage_allocations(&self) -> Result<Option<RecordTensors<BankAllocation>>, String> {
+        let Some((_, halves)) = self.vram_stage_half_bytes()? else {
+            return Ok(None);
+        };
+        let allocs = halves.try_map(|_, half| {
+            let total = PREFILL_STAGE_SLOTS
+                .checked_mul(half)
+                .ok_or("vram stage total bytes overflow")?;
+            Ok::<_, String>(BankAllocation::Device {
+                element: Element::i32(),
+                extents: vec![total.div_ceil(4).max(1)],
+            })
+        })?;
+        Ok(Some(allocs))
+    }
+}
+
+/// Whether CE DMA H2D staging beats host-mapped SM-pull during prefill.
+///
+/// On discrete GPUs, CE DMA H2D runs asynchronously on the hardware Copy Engine
+/// while SMs execute prefill compute (`routed_experts`, `attention_prefill`),
+/// whereas SM-pull consumes SM cycles directly (`sm_pull_service`). CE staging
+/// therefore wins whenever BOTH:
+/// 1. VRAM-local conversion consumes strictly less SM time than SM-pull
+///    (`vram_service < sm_pull_service`, freeing `sm_saved = sm_pull - vram`
+///    on the SMs — naturally false on UMA where `vram ~= sm_pull`), AND
+/// 2. Any extra time on the contended Copy Engine (`(ce_service - sm_pull).max(0)`)
+///    is strictly less than the SM time freed (`ce_service < sm_pull + sm_saved`).
+pub(super) fn prefill_stage_beats_sm_pull(
+    rates: PrefillStageRates,
+    batch_bytes: u64,
+    host_share: f64,
+) -> bool {
+    let ce_contention = rates
+        .stall_share
+        .map_or(1.0, |s| s.contention_factor(host_share));
+    let ce_service = rates.h2d.seconds(batch_bytes) * ce_contention;
+    let vram_service = 2.0 * rates.vram.transfer_seconds(batch_bytes as f64);
+    let sm_pull_service = rates.sm_pull.seconds(batch_bytes);
+    ce_service.is_finite()
+        && vram_service.is_finite()
+        && sm_pull_service.is_finite()
+        && ce_service > 0.0
+        && vram_service > 0.0
+        && sm_pull_service > 0.0
+        && vram_service < sm_pull_service
+        && ce_service < sm_pull_service + (sm_pull_service - vram_service)
+}
+
+/// Largest `k` in `1..=round_records` whose exact aligned double-buffered
+/// (`2` halves) charge `2 * sum(align_up(k * max_rb, max_align))` fits within
+/// `slot_budget`.
+pub(super) fn largest_aligned_stage_records(
+    round_records: u64,
+    slot_budget: u64,
+    carriers: &[(u64, u64)],
+) -> Option<u64> {
+    let aligned_total = |k: u64| -> Option<u64> {
+        let mut sum = 0u64;
+        for &(max_rb, max_align) in carriers {
+            let half = k.checked_mul(max_rb)?.checked_next_multiple_of(max_align)?;
+            sum = sum.checked_add(PREFILL_STAGE_SLOTS.checked_mul(half)?)?;
+        }
+        Some(sum)
+    };
+    (1..=round_records)
+        .rev()
+        .find(|&k| aligned_total(k).is_some_and(|bytes| bytes <= slot_budget))
+}
+
+impl ExpertBankPlan {
 
     /// The words from one instance of placed part `part` of `layer`
     /// (`BankPart::placed`, each a run of i32 words) to the next: its

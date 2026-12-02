@@ -2,7 +2,7 @@
 //! [`FabricMetrics`] for ~15 ns [`IoPlane::quote`] reads, and [`BusReservation`]
 //! for both host-scoped and GPU-fence-bound non-IO bus load.
 
-use crate::fabric::{Fabric, LinkId, SharedBusId};
+use crate::fabric::{Fabric, LinkCurve, LinkId, SharedBusId, SharedBusSpec};
 use crate::fence::{TimelineObserver, TimelinePoint};
 use crate::schedule::PriorityClass;
 use std::sync::atomic::{fence, AtomicU64, Ordering};
@@ -120,6 +120,94 @@ pub struct BusLedger {
     pub active_reservations: u32,
 }
 
+/// Atomic, unit-hygienic headroom snapshot for one [`LinkId`] read under its
+/// `CoupledSet` admission lock. Keeps commands (QD), inventory (bytes), and
+/// service rate (B/s) strictly distinct.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinkHeadroom {
+    pub link: LinkId,
+    /// Remaining queue-depth commands (`max_in_flight_ops - in_flight_ops`).
+    pub available_ops: u32,
+    /// Total active commands currently in flight on `link`.
+    pub in_flight_ops: u32,
+    /// Active + queued `Blocking` demand commands on `link`.
+    pub demand_ops: u32,
+    /// Remaining byte inventory below `knee_bytes` (`knee_bytes - in_flight_bytes`).
+    pub available_bytes: u64,
+    /// Active + queued `Blocking` demand bytes on `link`.
+    pub demand_bytes: u64,
+    /// Live contention-adjusted effective service rate (`B/s`).
+    pub effective_bps: f64,
+    /// Whether a `Blocking` op is waiting on `link` or a saturated coupled bus.
+    pub coupled_blocking_waiting: bool,
+    /// Whether `PriorityClass::Streaming` (writeback/reclamation) currently
+    /// holds its guaranteed forward-progress credit (`in_flight[Streaming] == 0`).
+    pub forward_progress_credit: bool,
+}
+
+/// Live phase-specific demand wait published on one [`LinkId`] (e.g.
+/// `LINK_STORAGE_NVME` during Phase-B `pread` wait) without holding any
+/// successive phase link (e.g. `LINK_COPY_H2D`) idle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveDemandPhase {
+    pub link: LinkId,
+    pub step: u64,
+    pub layer: usize,
+    pub pending_bytes: u64,
+    pub estimated_wait_s: f64,
+}
+
+/// Unified idle-time horizon (in seconds) for speculative admission on any
+/// fabric link (`LINK_STORAGE_NVME` or `LINK_COPY_H2D`), replacing separate
+/// `DriveIdleBudget` and `LinkIdleBudget` authorities.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FabricHorizon {
+    remaining_s: f64,
+}
+
+impl FabricHorizon {
+    /// Construct a horizon from `(idle_window_s + draft_window_s - queued_s).max(0.0)`.
+    ///
+    /// # Panics
+    /// Where any input is non-finite or negative.
+    pub fn new(idle_window_s: f64, draft_window_s: f64, queued_s: f64) -> Self {
+        assert!(
+            idle_window_s.is_finite() && idle_window_s >= 0.0,
+            "idle_window_s must be finite and non-negative, got {idle_window_s}"
+        );
+        assert!(
+            draft_window_s.is_finite() && draft_window_s >= 0.0,
+            "draft_window_s must be finite and non-negative, got {draft_window_s}"
+        );
+        assert!(
+            queued_s.is_finite() && queued_s >= 0.0,
+            "queued_s must be finite and non-negative, got {queued_s}"
+        );
+        Self {
+            remaining_s: (idle_window_s + draft_window_s - queued_s).max(0.0),
+        }
+    }
+
+    /// Remaining idle seconds available on this link over the current horizon.
+    #[inline]
+    pub fn remaining(&self) -> f64 {
+        self.remaining_s
+    }
+
+    /// Debit `transfer_seconds` after admitting a speculative op.
+    ///
+    /// # Panics
+    /// Where `transfer_seconds` is non-finite or negative.
+    #[inline]
+    pub fn consume(&mut self, transfer_seconds: f64) {
+        assert!(
+            transfer_seconds.is_finite() && transfer_seconds >= 0.0,
+            "transfer_seconds must be finite and non-negative, got {transfer_seconds}"
+        );
+        self.remaining_s = (self.remaining_s - transfer_seconds).max(0.0);
+    }
+}
+
 /// Lock-free snapshot of one Link's live contention metrics.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LinkMetrics {
@@ -212,12 +300,17 @@ impl SeqlockSlot3 {
     }
 }
 
-/// Lock-free seqlock store for live [`LinkMetrics`] and [`BusMetrics`] across
-/// the entire [`Fabric`]. Each `CoupledSet` updates only its own disjoint link
-/// and bus slots (zero cross-set contention).
+/// Lock-free seqlock store for live [`LinkMetrics`], [`BusMetrics`], and
+/// calibrated [`LinkCurve`] / [`SharedBusSpec`] parameters across the entire
+/// [`Fabric`]. Each `CoupledSet` updates only its own disjoint link and bus
+/// slots (zero cross-set contention).
 pub struct FabricMetricsStore {
     links: Box<[SeqlockSlot3]>,
     buses: Box<[SeqlockSlot3]>,
+    /// `(peak_bps, latency_s, uncertainty_rel)` per link for lock-free `quote()`.
+    link_curves: Box<[SeqlockSlot3]>,
+    /// `(peak_bps, uncertainty_rel, 0)` per bus for lock-free `quote()`.
+    bus_specs: Box<[SeqlockSlot3]>,
 }
 
 impl FabricMetricsStore {
@@ -234,7 +327,60 @@ impl FabricMetricsStore {
             .map(|_| SeqlockSlot3::new(0.0f64.to_bits(), 0.0f64.to_bits(), 0))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        Self { links, buses }
+        let link_curves = fabric
+            .links()
+            .iter()
+            .map(|l| {
+                SeqlockSlot3::new(
+                    l.curve.peak_bps.to_bits(),
+                    l.curve.latency_s.to_bits(),
+                    l.curve.uncertainty_rel.to_bits(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let bus_specs = fabric
+            .buses()
+            .iter()
+            .map(|b| SeqlockSlot3::new(b.peak_bps.to_bits(), b.uncertainty_rel.to_bits(), 0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            links,
+            buses,
+            link_curves,
+            bus_specs,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn publish_link_curve(&self, link_idx: usize, curve: &LinkCurve) {
+        self.link_curves[link_idx].write(
+            curve.peak_bps.to_bits(),
+            curve.latency_s.to_bits(),
+            curve.uncertainty_rel.to_bits(),
+        );
+    }
+
+    #[inline]
+    pub(crate) fn publish_bus_spec(&self, bus_idx: usize, spec: &SharedBusSpec) {
+        self.bus_specs[bus_idx].write(
+            spec.peak_bps.to_bits(),
+            spec.uncertainty_rel.to_bits(),
+            0,
+        );
+    }
+
+    #[inline]
+    fn read_link_curve(&self, link_idx: usize) -> (f64, f64, f64) {
+        let (w0, w1, w2) = self.link_curves[link_idx].read();
+        (f64::from_bits(w0), f64::from_bits(w1), f64::from_bits(w2))
+    }
+
+    #[inline]
+    fn read_bus_spec(&self, bus_idx: usize) -> (f64, f64) {
+        let (w0, w1, _) = self.bus_specs[bus_idx].read();
+        (f64::from_bits(w0), f64::from_bits(w1))
     }
 
     #[inline]
@@ -278,40 +424,41 @@ impl FabricMetricsStore {
     }
 
     /// Lock-free transfer quote for `bytes` on `link`, incorporating live
-    /// coupled `SharedBus` utilization and non-IO reservations.
+    /// calibrated curves, coupled `SharedBus` utilization, and non-IO reservations.
     pub fn quote(&self, fabric: &Fabric, link: LinkId, bytes: u64) -> Option<TransferQuote> {
         let link_idx = fabric.link_index(link)?;
         let spec = &fabric.links()[link_idx];
+        let (curve_peak_bps, curve_latency_s, curve_uncertainty_rel) = self.read_link_curve(link_idx);
         let link_m = self.read_link(link_idx);
 
         let mut max_bus_util = 0.0f64;
         let mut bus_avail_bps = f64::INFINITY;
-        let mut uncertainty_sq = spec.curve.uncertainty_rel * spec.curve.uncertainty_rel;
+        let mut uncertainty_sq = curve_uncertainty_rel * curve_uncertainty_rel;
 
         for coupling in &spec.couplings {
             if let Some(bus_idx) = fabric.bus_index(coupling.bus) {
-                let bus_spec = &fabric.buses()[bus_idx];
+                let (bus_peak_bps, bus_uncertainty_rel) = self.read_bus_spec(bus_idx);
                 let bus_m = self.read_bus(bus_idx);
                 max_bus_util = max_bus_util.max(bus_m.utilization);
-                let remaining = (bus_spec.peak_bps - bus_m.reserved_bps).max(bus_spec.peak_bps * 0.05);
+                let remaining = (bus_peak_bps - bus_m.reserved_bps).max(bus_peak_bps * 0.05);
                 let per_weight = remaining / (coupling.weight as f64);
                 bus_avail_bps = bus_avail_bps.min(per_weight);
-                uncertainty_sq += bus_spec.uncertainty_rel * bus_spec.uncertainty_rel;
+                uncertainty_sq += bus_uncertainty_rel * bus_uncertainty_rel;
             }
         }
 
         let effective_bps = link_m
             .effective_bps
-            .min(spec.curve.peak_bps)
+            .min(curve_peak_bps)
             .min(bus_avail_bps)
             .max(1.0);
-        let estimated_s = spec.curve.latency_s + (bytes as f64) / effective_bps;
+        let estimated_s = curve_latency_s + (bytes as f64) / effective_bps;
 
         Some(TransferQuote {
             link,
             bytes,
             estimated_s,
-            latency_s: spec.curve.latency_s,
+            latency_s: curve_latency_s,
             effective_bps,
             bus_utilization: max_bus_util,
             uncertainty_rel: uncertainty_sq.sqrt(),
@@ -363,6 +510,7 @@ pub struct FenceReservationId(pub u64);
 
 /// Internal record of a fence-bound non-IO bus reservation.
 pub(crate) struct FenceBusReservation {
+    pub(crate) id: FenceReservationId,
     pub(crate) bus: SharedBusId,
     pub(crate) rate_bps: f64,
     pub(crate) point: TimelinePoint,

@@ -593,6 +593,10 @@ impl ValidatedTargetLaunch {
     /// launch's output returns to its pool now: every reader of it was
     /// queued by this submission, and the device runs the next launch that
     /// takes it after this one.
+    pub fn boundary(&self) -> Option<&FeatureRef> {
+        self.core.boundary()
+    }
+
     pub(crate) fn into_submission_parts(self) -> (TargetLaunchCore, TargetLaunchWorkspace) {
         (
             self.core,

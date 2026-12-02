@@ -1297,3 +1297,74 @@ fn native_per_layer_gate_matches_host_reference() {
         }
     }
 }
+
+/// Grouped dense `project_rows` (`G > 1`) with `N < 128` at `M > 64`:
+/// `STAGE_DENSE` cooperatively stages 128 weight rows per CTA, so each group's
+/// weight view must bound its row count to `N` (not `G * N`), preventing
+/// out-of-bounds global reads past the end of `weight` on the last group.
+#[test]
+fn native_project_rows_grouped_dense_narrow_n_parity() {
+    for device in devices() {
+        let charges = seismic::Charges::tally(&device);
+        for &(g, k, n, m) in &[(3usize, 4608usize, 64usize, 256usize), (3, 256, 48, 130)] {
+            let entry = project_rows::native_entry_with(project_rows::Elements {
+                A: seismic::Element::bf16(),
+                W: seismic::Element::bf16(),
+                Y: seismic::Element::bf16(),
+            });
+            let Some(offered) = entry.offered(&device).unwrap() else {
+                continue;
+            };
+            let statics = seismic::NativeSpecialization::new()
+                .with_static("G", g as u64)
+                .with_static("K", k as u64)
+                .with_static("N", n as u64)
+                .with_static("WS", 0);
+            let spec = offered.default_specialization(&statics).unwrap();
+            let kernel = entry
+                .prepare(&device, &spec)
+                .unwrap_or_else(|e| panic!("prepare G={g} K={k} N={n}: {e}"));
+            let src_vals = pattern(m * g * k, 31, 0.25);
+            let w_vals = pattern(g * n * k, 47, 0.25);
+            let src = tensor(&device, DType::BF16, &[m, g * k], &src_vals);
+            let w = tensor(&device, DType::BF16, &[g * n, k], &w_vals);
+            let ws = tensor(&device, DType::F32, &[0], &[]);
+            let out = kernel
+                .call(
+                    &charges,
+                    project_rows::Args {
+                        source: &src,
+                        weight: &w,
+                        weight_scale: &ws,
+                        weight_bound: &ws,
+                    },
+                )
+                .unwrap_or_else(|e| panic!("call G={g} K={k} N={n} M={m}: {e}"))
+                .value;
+            let actual = read(&out, DType::BF16);
+            let src_q = read(&src, DType::BF16);
+            let w_q = read(&w, DType::BF16);
+            let mut max_err = 0.0f32;
+            for row in 0..m {
+                for grp in 0..g {
+                    let s_off = row * (g * k) + grp * k;
+                    for col in 0..n {
+                        let w_off = (grp * n + col) * k;
+                        let mut acc = 0.0f32;
+                        for kk in 0..k {
+                            acc += src_q[s_off + kk] * w_q[w_off + kk];
+                        }
+                        let got = actual[row * (g * n) + grp * n + col];
+                        max_err = max_err.max((got - acc).abs());
+                    }
+                }
+            }
+            let tol = (k as f32).sqrt() * 0.02;
+            assert!(
+                max_err <= tol,
+                "{:?} G={g} K={k} N={n} M={m}: max_err={max_err} > tol={tol}",
+                device.backend()
+            );
+        }
+    }
+}

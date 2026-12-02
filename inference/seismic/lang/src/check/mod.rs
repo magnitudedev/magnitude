@@ -961,6 +961,7 @@ pub(crate) fn check_closed<E>(
     module_id: ModuleId,
     program: ProgramId,
     read: &mut crate::checked::NativeReader<'_, E>,
+    skip_gpu_sources: bool,
 ) -> Result<
     (crate::checked::internals::Module, crate::checked::NativeSources),
     crate::checked::CheckFailure<E>,
@@ -1191,6 +1192,10 @@ pub(crate) fn check_closed<E>(
                 &sources.files()[*file].path,
             ) {
                 Ok(mut implementation) => {
+                    if skip_gpu_sources && backend != crate::registry::BackendName::Cpu {
+                        native_implementations.push(implementation);
+                        continue;
+                    }
                     let source = read(&entry.name, &implementation).map_err(CheckFailure::Read)?;
                     if let (Some(kind), Some(text), crate::registry::BackendName::Cuda) =
                         (native.projected_rows, source.as_deref(), backend)
@@ -2789,6 +2794,18 @@ fn native_read(
             callee,
             bindings,
             args,
+        } if matches!(&callee.kind, ExprKind::Name(name) if name.name == "dense_kind") => {
+            match (bindings.is_empty(), args.as_slice()) {
+                (true, [arg]) => {
+                    Ok(N::Element(reads.parameter("dense_kind", arg)?, ElementQuery::DenseKind))
+                }
+                _ => Err("`dense_kind` takes one element parameter".to_owned()),
+            }
+        }
+        ExprKind::Call {
+            callee,
+            bindings,
+            args,
         } if matches!(&callee.kind, ExprKind::Name(name) if name.name == "unit_columns") => {
             match (bindings.is_empty(), args.as_slice()) {
                 (true, [arg]) => {
@@ -2894,7 +2911,7 @@ fn native_read(
             }
         }
         ExprKind::Call { .. } => Err(
-            "native expressions call only `ceil_div`, `min`, `max`, `operands`, `form`, `axis`, `row_bytes`, `packed`, `dense_bytes` and `unit_columns`"
+            "native expressions call only `ceil_div`, `min`, `max`, `operands`, `form`, `axis`, `row_bytes`, `packed`, `dense_bytes`, `dense_kind` and `unit_columns`"
                 .to_owned(),
         ),
         _ => Err("unsupported native expression".to_owned()),

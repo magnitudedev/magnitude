@@ -235,6 +235,20 @@ impl SlabTensor {
         self.store.add_slabs_from(start_slot, count, fill)
     }
 
+    /// Back `count` slots starting at `start_slot` by aliasing contiguous slices
+    /// of `backing` (stride `slot_stride_bytes >= slab_bytes`) outside the pool's
+    /// granule tracker, for flight-serialized scratch shared across groups.
+    pub fn alias_buffer_from(
+        &self,
+        start_slot: usize,
+        count: usize,
+        backing: &Tensor,
+        slot_stride_bytes: u64,
+    ) -> Result<Vec<usize>, TensorError> {
+        self.store
+            .alias_buffer_from(start_slot, count, backing.inner(), slot_stride_bytes)
+    }
+
     /// Count of device-ordered table repoints (`moves::submit`) submitted for
     /// this store so far.
     pub fn device_repoints(&self) -> u64 {

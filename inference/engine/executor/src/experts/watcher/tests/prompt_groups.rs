@@ -1,6 +1,39 @@
 use super::*;
 use crate::assessment::Notice;
 
+/// A looped model with 24 physical stacks and 48 logical visit layers (e.g.
+/// Inkling-2-Mini Varloop) indexes `Directory` by physical `core.stack(layer)`
+/// on logical layers `>= 24` instead of panicking on `records.held(24, e)`.
+#[test]
+fn looped_24_physical_48_logical_scratch_uses_physical_stack() {
+    let harness = lending_windowed_passes_with_stacks(
+        "varloop-24x48",
+        EXPERTS,
+        48,
+        48,
+        24,
+        STAGING,
+        Conveying::of(EXPERTS as u64),
+        TIER,
+        Placer::Tier,
+        true,
+        0,
+        false,
+        EXPERTS,
+        PLACES as usize,
+    );
+    // Seed expert 2 on physical stack 0 (shared by logical layers 0 and 24).
+    harness.seeded(0, &[2]);
+    let step = harness.prompt_step();
+    // Logical layer 24 maps to physical stack 0: expert 2 is held, 0/1/4 are cold.
+    let listed_24 = harness.scratch(&step, 24, &[0, 1, 2, 4]);
+    assert_eq!(harness.from_conveyor(&listed_24.concat()), [0, 1, 4]);
+    // Logical layer 47 maps to physical stack 23: all 4 experts are cold.
+    let listed_47 = harness.scratch(&step, 47, &[0, 1, 2, 4]);
+    assert_eq!(harness.from_conveyor(&listed_47.concat()), [0, 1, 2, 4]);
+    step.complete().unwrap();
+}
+
 /// A scratch request lists none of the bank's hits, which its back reads in
 /// place, and converts the rest a round at a time from the conveyor records
 /// they were read into; every unused round's list is empty for the step.
@@ -884,7 +917,9 @@ fn conveys_the_next_layer_ahead(harness: &Harness) {
     for expert in cold {
         harness.conveying(expert as i32);
     }
-    assert_eq!(harness.from_conveyor(&harness.rounds(&steps[0], 0).concat()), cold.map(|expert| expert as i32));
+    let mut converted: Vec<i32> = harness.rounds(&steps[0], 0).concat().into_iter().map(|(_, expert)| expert).collect();
+    converted.sort_unstable();
+    assert_eq!(converted, cold.map(|expert| expert as i32));
     // Step 0's front at layer 1, taken while layer 0 is served: its cold
     // experts arrive in conveyor records the layer's leave free, before
     // step 1's round at layer 0.
@@ -1708,6 +1743,7 @@ fn async_dma_scratch_ring_deepseek_stress() {
                 .map(|pool| LentPool { record: RECORD, offset: 0, conveyor: pool.bytes() })
                 .collect(),
             scratch: Vec::new(),
+            seeded_from: None,
         },
         pools: conveyor_pools,
     };
@@ -1826,6 +1862,7 @@ fn async_dma_scratch_ring_deepseek_stress() {
             spans: false,
             line: None,
             transport: transport.clone(),
+            prefill_converter: None,
             trip: Box::new(move |report: String| {
                 *tripped_cb.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
             }),
@@ -2088,6 +2125,7 @@ fn async_dma_delayed_layer_reader_preserves_window_table_and_held_bank_payload_a
                 .map(|pool| LentPool { record: RECORD, offset: 0, conveyor: pool.bytes() })
                 .collect(),
             scratch: Vec::new(),
+            seeded_from: None,
         },
         pools: conveyor_pools,
     };
@@ -2207,6 +2245,7 @@ fn async_dma_delayed_layer_reader_preserves_window_table_and_held_bank_payload_a
             spans: false,
             line: None,
             transport: transport.clone(),
+            prefill_converter: None,
             trip: Box::new(move |report: String| {
                 *tripped_cb.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
             }),
@@ -2248,7 +2287,7 @@ fn async_dma_delayed_layer_reader_preserves_window_table_and_held_bank_payload_a
         watcher.shared().events().notify();
 
         for e in 0..EXP {
-            flags[0].store(e, if e == 2 { 1 } else { 0 });
+            flags[0].store(e, 0);
         }
         scratch_tables[1].request(seq1, constants::SCRATCH_ASK);
         watcher.shared().events().notify();
@@ -2278,7 +2317,7 @@ fn async_dma_delayed_layer_reader_preserves_window_table_and_held_bank_payload_a
     }
 
     // Snapshot the permanent bank payloads after Request 1 (the bank is now
-    // populated with Request 1's seeded experts).
+    // populated with Layer 0's seeded experts 0 and 1).
     let bank_snapshot: Vec<Vec<u8>> = bank_backing
         .iter()
         .map(|backing| {
@@ -2293,9 +2332,9 @@ fn async_dma_delayed_layer_reader_preserves_window_table_and_held_bank_payload_a
         let group2 = begin(watcher.shared(), &[StepRoute::Grouped], true).unwrap();
         let seq2 = group2[0].sequence();
 
-        // Layer 0 routes cold experts 3, 4 (2 ScratchRing slots).
+        // Layer 0 routes held hits (0, 1) plus cold experts (3, 4) (2 ScratchRing slots).
         for e in 0..EXP {
-            flags[0].store(e, if e == 3 || e == 4 { 1 } else { 0 });
+            flags[0].store(e, if e == 0 || e == 1 || e == 3 || e == 4 { 1 } else { 0 });
         }
         scratch_tables[0].request(seq2, constants::SCRATCH_ASK);
         watcher.shared().events().notify();
@@ -2345,11 +2384,14 @@ fn async_dma_delayed_layer_reader_preserves_window_table_and_held_bank_payload_a
             }
         }
 
-        // 3. Permanent bank slots (Request 1's Held records) MUST be 100% intact!
+        // 3. Layer 0's permanent Held bank slot (slot 0, populated in Request 1
+        // and pinned as a hit by Layer 0 in Request 2) MUST be 100% intact
+        // (Layer 1 may seed only into free/same-layer slots, never overwrite
+        // Layer 0's Held slot).
         for (kind, (backing, expected)) in bank_backing.iter().zip(&bank_snapshot).enumerate() {
-            let mut got = vec![0u8; (BANK_RECS * RECORD) as usize];
+            let mut got = vec![0u8; RECORD as usize];
             unsafe { backing.read_shared(0, &mut got).unwrap() };
-            assert_eq!(got, *expected, "Full-bank Held slot payload tensor {kind} overwritten by async seed!");
+            assert_eq!(got, expected[..RECORD as usize], "Layer 0 Held bank slot 0 tensor {kind} overwritten by async seed!");
         }
 
         // 4. Now retire Layer 0's GPU reader -> deferred WindowTable[0] reset runs cleanly!
@@ -2394,5 +2436,375 @@ fn async_dma_delayed_layer_reader_preserves_window_table_and_held_bank_payload_a
     let report = tripped.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     if let Some(report) = report {
         panic!("watchdog tripped during Design B delayed reader test:\n{report}");
+    }
+}
+
+/// Forced-wrap stress test for GPU-side prefill conversion (`PrefillConverter`
+/// on `tier_copy_dma`):
+/// - `cold = 6 > conveyor_records = 2` (3x forced conveyor wrap, `max_batch = 2`),
+/// - verifies zero CPU `HostCompute` repacking (`gpu_converted == 6`),
+/// - verifies bit-exact `ScratchRing` payloads and async `LINK_D2H` `HostTier`
+///   warming so Request 2 hits `HostTier` without re-converting,
+/// - verifies clean cancel/restart with zero watchdog trips or stale callbacks.
+#[test]
+fn gpu_prefill_convert_forced_wrap_d2h_warming_and_cancel_restart() {
+    use crate::experts::gpu_convert::{GpuConvertBatch, GpuConvertCompletion, PrefillConverter};
+    use crate::experts::transport::{PassKey, PassReaderEvent, ReaderId};
+    use crate::experts::watcher::residency;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct MockCompletion(Arc<AtomicBool>);
+    impl GpuConvertCompletion for MockCompletion {
+        fn poll_submitted(&self) -> Result<Option<Option<seismic::TransferSync>>, String> {
+            Ok(Some(None))
+        }
+        fn is_complete(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+        fn wait(self: Box<Self>) -> Result<(), String> {
+            assert!(self.0.load(Ordering::Acquire), "mock completion waited before done");
+            Ok(())
+        }
+    }
+
+    struct MockConverter {
+        conveyor: Tensor,
+        conveyor_records: u64,
+        scratch: Vec<Tensor>,
+        max_batch: usize,
+        converted: Arc<AtomicUsize>,
+    }
+
+    impl PrefillConverter for MockConverter {
+        fn max_batch(&self, _layer: usize) -> usize {
+            self.max_batch
+        }
+
+        fn try_submit(
+            &self,
+            batch: &GpuConvertBatch,
+        ) -> Result<Option<Box<dyn GpuConvertCompletion>>, String> {
+            for &(from, to) in &batch.pairs {
+                for kind in 0..3u64 {
+                    let mut bytes = vec![0u8; RECORD as usize];
+                    let src_at = kind * self.conveyor_records * RECORD + u64::from(from) * RECORD;
+                    let dst_at = to as u64 * RECORD;
+                    // SAFETY: raw conveyor record `from` stays pinned until
+                    // `MockCompletion` completes, and `to` is an owned
+                    // `ScratchRing` slot for this generation.
+                    unsafe {
+                        self.conveyor.read_shared(src_at, &mut bytes).unwrap();
+                        self.scratch[kind as usize].write_shared(dst_at, &bytes).unwrap();
+                    }
+                }
+            }
+            self.converted.fetch_add(batch.pairs.len(), Ordering::Relaxed);
+            Ok(Some(Box::new(MockCompletion(Arc::new(AtomicBool::new(true))))))
+        }
+    }
+
+    const EXP: usize = 6;
+    const CONV_RECS: u64 = 2; // 6 cold > 2 conveyor records -> 3x forced wrap!
+    const STAGING: u32 = 2;
+    const BANK_RECS: u64 = 2;
+    const HOST_RECS: u32 = 8;
+
+    let device = cpu();
+    let charges = seismic::Charges::tally(&device);
+    let words = |count: u64, initial| cpu_words(&device, count, initial);
+    let file = std::env::temp_dir().join(format!("expert-watcher-gpu-prefill-wrap-{}", std::process::id()));
+    let file_bytes = (0..3usize)
+        .flat_map(|kind| (0..EXP).flat_map(move |e| [(40 * kind + e + 1) as u8; RECORD as usize]))
+        .collect::<Vec<_>>();
+    std::fs::write(&file, file_bytes).unwrap();
+
+    let region_words = RegionWords {
+        flight: crate::FlightDepth::PIPELINED.steps(1),
+        choices: 2,
+        rounds: 1,
+        sites: crate::FlightDepth::PIPELINED.steps(1),
+    };
+    let steps = Arc::new(Steps::new(crate::FlightDepth::PIPELINED, 1, crate::experts::exchange::Pulse::driven()));
+    let transport = crate::experts::transport::ExpertTransport::new_registry_only();
+    let copies = crate::experts::copies::Copies::with_transport(
+        seismic::Transfer::new(&device).unwrap(),
+        steps.events().clone(),
+        transport.clone(),
+    );
+    let lent = CONV_RECS as usize;
+    let tier_total = HOST_RECS + lent as u32;
+    let shared_rows = |n: u64| Tensor::shared(&charges, Element::i32(), &[n, RECORD / 4]).unwrap();
+    let host_tier_backing: Vec<Tensor> = (0..3).map(|_| shared_rows(u64::from(tier_total))).collect();
+    let bank_backing: Vec<Tensor> = (0..3).map(|_| shared_rows(BANK_RECS)).collect();
+    let scratch_backing: Vec<Tensor> = (0..3).map(|_| shared_rows(EXP as u64)).collect();
+    let staging = Tensor::shared(&charges, Element::i32(), &[u64::from(STAGING) * 3 * (RECORD / 4)]).unwrap();
+    let conveyor_tensor = Tensor::shared(&charges, Element::i32(), &[CONV_RECS * 3 * (RECORD / 4)]).unwrap();
+    let view = |tensor: &Tensor, kind: u64, records: u64| {
+        let region = tensor.region(Element::i32(), &[records, RECORD / 4], kind * records * RECORD).unwrap();
+        Records::rows(&region, RECORD, records).unwrap()
+    };
+    let pools: Vec<Pool> = (0..3).map(|k| Pool { staging: view(&staging, k, u64::from(STAGING)) }).collect();
+    let conveyors: Vec<Records> = (0..3).map(|k| view(&conveyor_tensor, k, CONV_RECS)).collect();
+    let carrier = Carrier {
+        records: CONV_RECS as usize,
+        slots: 0,
+        lending: Lending {
+            group: 0,
+            pools: conveyors.iter().map(|p| LentPool { record: RECORD, offset: 0, conveyor: p.bytes() }).collect(),
+            scratch: Vec::new(),
+            seeded_from: None,
+        },
+        pools: conveyors,
+    };
+    let tier_tensors: Vec<TierTensor> = host_tier_backing
+        .iter()
+        .map(|t| TierTensor::new(Records::rows(t, RECORD, u64::from(tier_total)).unwrap(), Element::i32(), Element::i32(), [1, RECORD / 4], RECORD).unwrap())
+        .collect();
+    let bank_views: Vec<Records> = bank_backing
+        .iter()
+        .map(|t| Records::rows(t, RECORD, BANK_RECS).unwrap())
+        .collect();
+    let stored_tensor = |kind: usize| StoredTensor {
+        parts: vec![StoredPart { file: 0, base: kind as u64 * EXP as u64 * RECORD, pitch: RECORD, bytes: RECORD }],
+        pool: kind,
+    };
+    let map = StampedMap::new(words(EXP as u64 * constants::MAP_WORDS, 0));
+    let tier_map = words(EXP as u64, -1);
+    let scratch_table = ExchangeTable::new(Words::aligned_cpu_tensor(&device, region_words.scratch().words()), region_words.scratch(), steps.pulse()).unwrap();
+    let file_table = ExchangeTable::new(Words::aligned_cpu_tensor(&device, region_words.file().words()), region_words.file(), steps.pulse()).unwrap();
+    let window_table = words(EXP as u64, -2);
+    let flag_words = words(EXP as u64, 0);
+    let layer = Layer {
+        group: 0,
+        stack: 0,
+        next_visit: None,
+        draft: false,
+        experts: EXP,
+        layer_window: EXP,
+        map: map.view().clone(),
+        file: file_table,
+        scratch: scratch_table.clone(),
+        routing: words(region_words.flight * region_words.routing_words(), 0),
+        keys: words(region_words.flight * constants::VERIFY_ROWS * EXP as u64, 0),
+        policy: words(constants::POLICY_WORDS, 0),
+        front: words(region_words.ring_words(), 0),
+        site: None,
+        stored: (0..3).map(stored_tensor).collect(),
+        slots: None,
+        scratch_tensors: Some(scratch_backing.clone()),
+        scratch_form: vec![0; 3],
+        landing: None,
+        rounds: vec![LandingList::new(
+            words(constants::LANDING_ENTRY(CONV_RECS), 0),
+            ListBounds { from: CONV_RECS, to: EXP as u64, lent: 0 },
+        )],
+        lists: ListRecords { bank: BANK_RECS, tier: u64::from(tier_total) },
+        tiered: words(constants::LIST_ENTRY(EXP as u64), 0),
+        seeds: words(constants::LIST_ENTRY(EXP as u64), 0),
+        windows: vec![window_table.clone()],
+    };
+    let converted = Arc::new(AtomicUsize::new(0));
+    let converter = Arc::new(MockConverter {
+        conveyor: conveyor_tensor,
+        conveyor_records: CONV_RECS,
+        scratch: scratch_backing.clone(),
+        max_batch: CONV_RECS as usize,
+        converted: converted.clone(),
+    });
+    let tripped = Arc::new(Mutex::new(None::<String>));
+    let tripped_cb = tripped.clone();
+    let watcher = Watcher::start_with_bounds(
+        WatcherParts {
+            layers: vec![layer],
+            footprints: Vec::new(),
+            group_reads: vec![PlacedLayerWords { group_reads: words(crate::FlightDepth::PIPELINED.steps(1) * EXP as u64, 0), stride: EXP }],
+            groups: vec![Group {
+                commits: words(BANK_RECS, 0),
+                tier: Some(tier_tensors),
+                bank: bank_views,
+                records: BANK_RECS as usize,
+            }],
+            load: LoadWords { flags: vec![flag_words.clone()] },
+            pools,
+            extents: Extents {
+                widest: EXP,
+                windows: 1,
+                window_rounds: 1,
+                pass_launches: 1,
+                round_records: CONV_RECS as usize,
+                words: region_words,
+                selected: 2,
+                decode_rows: 1,
+                demand: region_words.choices as usize,
+                placer: Placer::Tier,
+                tier_copy_dma: true,
+                recording: false,
+            },
+            slots: Arc::new(std::sync::atomic::AtomicU64::new(BANK_RECS)),
+            target_vram_slots: None,
+            host_slots: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            whole: false,
+            staging: STAGING,
+            host: crate::experts::directory::HostTier {
+                records: vec![tier_total],
+                lent: vec![lent as u32],
+                reserve: STAGING as usize,
+                placement: crate::experts::directory::Placement::Tier {
+                    bank_maps: vec![map],
+                    tier_maps: vec![LandingMap::Tier(tier_map)],
+                    lent: (0, 0),
+                    stage_slots: vec![0],
+                },
+            },
+            carrier,
+            source: ExpertSource::open(std::slice::from_ref(&file), &seismic_io::Urgent { parts: vec![RECORD], records: 1 }).unwrap(),
+            compute: crate::experts::HostCompute::start(Vec::new(), &crate::experts::ComputeThreads::unplaced(vec![vec![0, 1]])).unwrap(),
+            copier: Some(super::Copier { copies: copies.clone() }),
+            steps: steps.clone(),
+            spans: false,
+            line: None,
+            transport: transport.clone(),
+            prefill_converter: Some(converter),
+            trip: Box::new(move |report: String| {
+                *tripped_cb.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+            }),
+        },
+        Box::new(|| crate::experts::exchange::Bounds {
+            lane: crate::experts::exchange::Bound {
+                limit: Duration::from_secs(3),
+                derivation: "gpu prefill forced-wrap test".into(),
+            },
+            volumes: crate::watched::VolumeBound(None),
+        }),
+    )
+    .unwrap();
+
+    // Request 1: 6 cold experts > 2 conveyor records -> 3x forced wrap via GPU converter!
+    {
+        let group1 = begin(watcher.shared(), &[StepRoute::Grouped], true).unwrap();
+        let seq1 = group1[0].sequence();
+        for e in 0..EXP {
+            flag_words.store(e, 1);
+        }
+        scratch_table.request(seq1, constants::SCRATCH_ASK);
+        watcher.shared().events().notify();
+        let ready = transport.take_prefill_sync(0, seq1, 0).unwrap();
+        assert_eq!(converted.load(Ordering::Relaxed), EXP, "all 6 cold experts must convert on GPU");
+        for e in 0..EXP {
+            let slot = window_table.load(e);
+            assert!(slot >= 0, "expert {e} mapped to ScratchRing slot");
+            for kind in 0..3usize {
+                let mut got = vec![0u8; RECORD as usize];
+                unsafe { scratch_backing[kind].read_shared(slot as u64 * RECORD, &mut got).unwrap() };
+                assert_eq!(got, vec![(40 * kind + e + 1) as u8; RECORD as usize], "expert {e} tensor {kind} payload mismatch");
+            }
+        }
+        let key = PassKey { generation: ready.generation, group: seq1, layer: 0, set_start: 0, window: 0 };
+        {
+            let mut state = residency::lock(&watcher.state);
+            let crate::experts::watcher::residency::Residency { scratch, core, .. } = &mut *state;
+            scratch.release_passes(
+                &[
+                    PassReaderEvent::Registered { key, reader: ReaderId(1) },
+                    PassReaderEvent::Closed { key },
+                    PassReaderEvent::Retired { key, reader: ReaderId(1) },
+                ],
+                core,
+            );
+        }
+        watcher.shared().events().notify();
+        for step in group1 {
+            step.complete().unwrap();
+        }
+        eventually("request 1 retire + d2h warming", || {
+            let state = residency::lock(&watcher.state);
+            state.scratch.conveyor.serving.is_none() && copies.idle()
+        });
+    }
+
+    // Request 2: experts warmed in HostTier via async D2H should NOT all re-convert on GPU!
+    let before_req2 = converted.load(Ordering::Relaxed);
+    {
+        let group2 = begin(watcher.shared(), &[StepRoute::Grouped], true).unwrap();
+        let seq2 = group2[0].sequence();
+        for e in 0..EXP {
+            flag_words.store(e, 1);
+        }
+        scratch_table.request(seq2, constants::SCRATCH_ASK);
+        watcher.shared().events().notify();
+        let ready = transport.take_prefill_sync(0, seq2, 0).unwrap();
+        let after_req2 = converted.load(Ordering::Relaxed);
+        assert!(after_req2 - before_req2 < EXP, "D2H warming must serve cached HostTier experts via DMA without re-converting all {EXP} on GPU (converted {})", after_req2 - before_req2);
+        let key = PassKey { generation: ready.generation, group: seq2, layer: 0, set_start: 0, window: 0 };
+        {
+            let mut state = residency::lock(&watcher.state);
+            let crate::experts::watcher::residency::Residency { scratch, core, .. } = &mut *state;
+            scratch.release_passes(
+                &[
+                    PassReaderEvent::Registered { key, reader: ReaderId(2) },
+                    PassReaderEvent::Closed { key },
+                    PassReaderEvent::Retired { key, reader: ReaderId(2) },
+                ],
+                core,
+            );
+        }
+        watcher.shared().events().notify();
+        for step in group2 {
+            step.complete().unwrap();
+        }
+        eventually("request 2 retire", || {
+            let state = residency::lock(&watcher.state);
+            state.scratch.conveyor.serving.is_none()
+        });
+    }
+
+    // Request 3: Cancel/refuse before GPU pass submission, then verify Request 4 succeeds cleanly.
+    {
+        let group3 = begin(watcher.shared(), &[StepRoute::Grouped], true).unwrap();
+        for step in group3 {
+            let _ = step.refuse();
+        }
+        eventually("cancelled request 3 retire", || {
+            let state = residency::lock(&watcher.state);
+            state.scratch.conveyor.serving.is_none()
+        });
+    }
+    {
+        let group4 = begin(watcher.shared(), &[StepRoute::Grouped], true).unwrap();
+        let seq4 = group4[0].sequence();
+        for e in 0..EXP {
+            flag_words.store(e, if e < 3 { 1 } else { 0 });
+        }
+        scratch_table.request(seq4, constants::SCRATCH_ASK);
+        watcher.shared().events().notify();
+        let ready = transport.take_prefill_sync(0, seq4, 0).unwrap();
+        let key = PassKey { generation: ready.generation, group: seq4, layer: 0, set_start: 0, window: 0 };
+        {
+            let mut state = residency::lock(&watcher.state);
+            let crate::experts::watcher::residency::Residency { scratch, core, .. } = &mut *state;
+            scratch.release_passes(
+                &[
+                    PassReaderEvent::Registered { key, reader: ReaderId(4) },
+                    PassReaderEvent::Closed { key },
+                    PassReaderEvent::Retired { key, reader: ReaderId(4) },
+                ],
+                core,
+            );
+        }
+        watcher.shared().events().notify();
+        for step in group4 {
+            step.complete().unwrap();
+        }
+        eventually("request 4 retire after cancel", || {
+            let state = residency::lock(&watcher.state);
+            state.scratch.conveyor.serving.is_none()
+        });
+    }
+
+    drop(watcher);
+    let _ = std::fs::remove_file(&file);
+    let report = tripped.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(report) = report {
+        panic!("watchdog tripped during GPU prefill forced-wrap test:\n{report}");
     }
 }

@@ -240,6 +240,19 @@ impl RoutingRecord {
         Self { choices, guesses: Some(guesses as u32) }
     }
 
+    /// Non-panicking variant of [`Self::read`] for opportunistic live-route
+    /// inspection during inter-layer prefetch, returning `None` if the layer
+    /// has not yet published `copied.sequence`'s routing record.
+    pub(super) fn try_read(copied: CopiedRecord, shape: RegionWords) -> Option<Self> {
+        let CopiedRecord { sequence, written, count, guesses, mut choices } = copied;
+        if written != low_word(sequence) {
+            return None;
+        }
+        let count = usize::try_from(count).ok().filter(|&c| c as u64 <= shape.choices)?;
+        choices.truncate(count);
+        Some(Self { choices, guesses: Some(guesses as u32) })
+    }
+
     /// A whole layer's: its route writes none, so it holds no choice.
     pub(super) fn unwritten() -> Self {
         Self { choices: Vec::new(), guesses: None }

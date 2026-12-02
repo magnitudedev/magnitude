@@ -325,7 +325,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // which a group of its holder's that is not its queued chunk
         // (lowered at other rows than the chain planned) runs.
         self.conclude_chain()?;
-        self.open_group(operations)?;
+        self.open_group(bindings, operations)?;
         for operation in operations {
             if let Operation::Forward { request, .. } | Operation::Head { request, .. } = operation
             {
@@ -1018,7 +1018,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// close waiting for a gap, serves the group as it stands. Nothing is claimed
     /// while the measurement job's claim stands, nor while a step of the
     /// bank runs (it takes a group's places only between flights).
-    pub(super) fn open_group(&mut self, operations: &[Operation]) -> Result<(), DomainError> {
+    pub(super) fn open_group(&mut self, bindings: &mut StateBindings, operations: &[Operation]) -> Result<(), DomainError> {
         // A class whose close waited for a gap between flights serves this
         // group as it stands.
         if self.group_class.is_some() {
@@ -1028,8 +1028,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             .chain_capacity()
             .get()
             .min(self.execution.load().pass(self.execution.policy().limits()).get());
-        let chunks = match (operations, self.behind_within(operations, capacity)) {
-            ([_], super::queue::Behind::Chain { chunks }) => chunks.len() + 1,
+        let needs_prefill_arena = operations.iter().any(|op| {
+            matches!(op, Operation::Forward { .. })
+                && u64::try_from(op.row_count()).unwrap_or(u64::MAX)
+                    > magnitude_kernels::constants::VERIFY_ROWS
+        }) && self.family.group_demand(1).map_or(false, |d| d.device > 0);
+        let (chunks, min_places) = match (operations, self.behind_within(operations, capacity)) {
+            ([_], super::queue::Behind::Chain { chunks }) => (chunks.len() + 1, if needs_prefill_arena { 1 } else { 2 }),
+            _ if needs_prefill_arena => (1, 1),
             _ => return Ok(()),
         };
         if self.measurement_claim.is_some() {
@@ -1038,6 +1044,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(quiet) = self.quiet() else {
             return Ok(());
         };
+        // If this group cannot reuse `IdleClass` in place and finished requests
+        // left idle `CacheKind::Spare` slabs allocated in the state pool(s),
+        // return those empty slabs to the OS before `claim_group_class` runs
+        // `admit_units`; otherwise `estimate.allocatable()` excludes those
+        // physically-held spare blocks and can needlessly step `places` down.
+        if self.idle_class.held_places().is_none_or(|held| held.get() < chunks)
+            && self.resources.ledgers().device().estimate().cache_of(crate::memory::ledger::CacheKind::Spare) > 0
+        {
+            if let Some(mut unchained) = self.unchained(bindings) {
+                let _ = self.yield_state(&mut unchained)?;
+            }
+        }
         // A closed group's idle slots, which this group's class takes up
         // again, are kept in the change's keep phase, their allocation kept
         // (`IdleClass::reclaim`): the class's claims then hold only what it
@@ -1049,9 +1067,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let changes = self.resources.ledgers().changes().clone();
         changes.change(|keeping| {
             let Some((idle_places, idle)) = self.idle_class.reclaim(&keeping) else {
+                if min_places == 1 {
+                    let need = self.family.group_demand(1).map_or(0, |d| d.device);
+                    return Err(DomainError::Capacity(CapacityError::new(
+                        ResourceKind::DeviceMemory,
+                        need,
+                        0,
+                    )));
+                }
                 return Ok(());
             };
-            let opened = self.claim_group_class(&keeping.claims(), chunks, idle_places, quiet);
+            let allow_park_drafter = self.can_park_drafter_for_prefill(operations);
+            let opened = self.claim_group_class(&keeping.claims(), chunks, min_places, idle_places, quiet, allow_park_drafter);
             match &mut self.group_class {
                 Some(class) => class.idle.extend(idle),
                 None => self.idle_class.idle(idle_places, idle),
@@ -1060,129 +1087,252 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         })
     }
 
+    /// Whether the drafter head can safely be parked in host RAM to free device
+    /// VRAM for wide single-stream target prefill: requires the settled plan to
+    /// authorize parking (`parks_drafter_for_prefill`), exclusive single-request
+    /// occupancy, an imported `Bound`/`Idle` drafter, a separate host store
+    /// (discrete GPU), and no operation in `operations` that runs on the head.
+    fn can_park_drafter_for_prefill(&self, operations: &[Operation]) -> bool {
+        if !self.parks_drafter_for_prefill()
+            || !self.head_component.is_bound_or_idle()
+            || self.requests.len() > 1
+        {
+            return false;
+        }
+        let ledgers = self.resources.ledgers();
+        if ledgers.host().store() == ledgers.device().store() {
+            return false;
+        }
+        !operations.iter().any(|op| match op {
+            Operation::Head { .. } => true,
+            Operation::Forward { prime: Some(prime), .. } if !prime.tokens.is_empty() => true,
+            Operation::Forward { chain: Some(_), .. } => true,
+            _ => false,
+        })
+    }
+
+    /// Park the drafter head's own `ResidentTable::Whole` weights into host RAM
+    /// under a `CommittedKind::Component` host claim, unbinding its device
+    /// replays and freeing its device VRAM atomically. Returns `Ok(true)` if
+    /// device VRAM was freed, `Ok(false)` if host RAM could not admit the park
+    /// or the drafter was not parkable.
+    fn park_drafter_for_prefill(
+        &mut self,
+        claiming: &crate::memory::ledger::Claiming,
+    ) -> Result<bool, DomainError> {
+        let own_bytes = self.head_component.own_bytes()?;
+        let Some(unit) = std::num::NonZeroU64::new(own_bytes) else {
+            return Ok(false);
+        };
+        let (host_claim, units) = self.resources.ledgers().host().claim_units(
+            claiming,
+            crate::memory::ledger::CommittedKind::Component,
+            unit,
+            1,
+        );
+        if units != 1 {
+            return Ok(false);
+        }
+        let began = std::time::Instant::now();
+        self.family.unbind_optional(super::OptionalComponent::Drafter);
+        match self.head_component.park_to_host(Some(host_claim)) {
+            Ok(Some(bytes)) => {
+                tracing::info!(
+                    bytes,
+                    park_ms = began.elapsed().as_secs_f64() * 1000.0,
+                    "parked drafter head to host RAM for target prefill"
+                );
+                Ok(true)
+            }
+            Ok(None) => {
+                self.head_component.clear_binding();
+                Ok(false)
+            }
+            Err(error) => {
+                self.head_component.clear_binding();
+                Err(self.import_error(&error))
+            }
+        }
+    }
+
     /// The class of `chunks` places or fewer, the most whose claims yield
     /// at once ([`Self::open_group`]): reuses any warm `idle_places` class
     /// already held in `IdleClass` without re-allocating, claims incremental
-    /// growth on the device's and host RAM's ledgers apart, and on a physical
-    /// device capacity refusal synchronously reclaims backed bank cache and
-    /// retries before stepping down `places`.
+    /// growth on the device's and host RAM's ledgers apart, parks an idle/unused
+    /// drafter to host RAM on discrete GPUs when wide single-stream prefill
+    /// needs the VRAM, and on a physical device capacity refusal synchronously
+    /// reclaims backed bank cache and retries before stepping down `places`.
     fn claim_group_class(
         &mut self,
         claiming: &crate::memory::ledger::Claiming,
         chunks: usize,
+        min_places: usize,
         idle_places: Option<std::num::NonZeroUsize>,
         quiet: super::Quiet,
+        allow_park_drafter: bool,
     ) -> Result<(), DomainError> {
         let device = self.domain.device().clone();
         let limits = self.execution.policy().limits();
         let fronts = self.execution.load().chains_front();
         let mut reclaimed_on_capacity = false;
+        let mut parked_drafter = false;
         let mut places = chunks;
-        while places >= 2 {
-            let grown = std::num::NonZeroUsize::new(places).expect("a class of two places or more");
-            // Reuse the warm class already allocated in `IdleClass` with zero
-            // allocations and zero frees when its held buffers and graph pools
-            // already cover `places`.
-            if let Some(held_places) = idle_places.filter(|held| held.get() >= places) {
-                if self.resources.rehold_class(limits.class_slots(places, fronts)) {
-                    self.served.prompt_groups += 1;
-                    self.group_class = Some(GroupClass {
-                        places: grown,
-                        buffer_places: held_places,
-                        claims: Vec::new(),
-                        idle: Vec::new(),
-                    });
-                    return Ok(());
+        let mut last_refused_bytes: u64 = 0;
+        let mut partial_idle: Vec<crate::memory::ledger::Claim> = Vec::new();
+        let outcome = 'try_places: {
+            while places >= min_places {
+                let grown = std::num::NonZeroUsize::new(places).expect("a class of one place or more");
+                // Reuse the warm class already allocated in `IdleClass` with zero
+                // allocations and zero frees when its held buffers and graph pools
+                // already cover `places`.
+                if let Some(held_places) = idle_places.filter(|held| held.get() >= places) {
+                    if self.resources.rehold_class(limits.class_slots(places, fronts)) {
+                        self.served.prompt_groups += 1;
+                        self.group_class = Some(GroupClass {
+                            places: grown,
+                            buffer_places: held_places,
+                            claims: Vec::new(),
+                            idle: std::mem::take(&mut partial_idle),
+                            record_seconds_at_open: self.domain.device().graph_record_seconds(),
+                        });
+                        break 'try_places Ok(());
+                    }
                 }
-            }
-            let demand = class_demand(&self.execution, &mut self.resources, &self.family, &device, places)?;
-            let ledgers = self.resources.ledgers();
-            // Each store's part of the class, as its allocations lie: a
-            // discrete GPU's slots hold their upload regions in host RAM.
-            // Short-circuit so a device refusal never reclaims host cache.
-            let (on_device, on_host) = ledgers.placed(&device, demand);
-            let mut yielded = true;
-            let mut claims = Vec::with_capacity(2);
-            for (ledger, bytes) in [(ledgers.device(), on_device), (ledgers.host(), on_host)] {
-                let Some(unit) = std::num::NonZeroU64::new(bytes) else {
-                    continue;
+                let demand = match class_demand(&self.execution, &mut self.resources, &self.family, &device, places) {
+                    Ok(demand) => demand,
+                    Err(error) => break 'try_places Err(error),
                 };
-                let (claim, units) = ledger.claim_units(claiming, crate::memory::ledger::CommittedKind::GroupClass, unit, 1);
-                claims.push(claim);
-                if units != 1 {
-                    yielded = false;
-                    break;
+                let ledgers = self.resources.ledgers();
+                // Each store's part of the class, as its allocations lie: a
+                // discrete GPU's slots hold their upload regions in host RAM.
+                // Short-circuit so a device refusal never reclaims host cache.
+                let (on_device, on_host) = ledgers.placed(&device, demand);
+                let mut yielded = true;
+                let mut device_refused = false;
+                let mut claims = Vec::with_capacity(2);
+                for (index, (ledger, bytes)) in [(ledgers.device(), on_device), (ledgers.host(), on_host)].into_iter().enumerate() {
+                    let Some(unit) = std::num::NonZeroU64::new(bytes) else {
+                        continue;
+                    };
+                    let (claim, units) = ledger.claim_units(claiming, crate::memory::ledger::CommittedKind::GroupClass, unit, 1);
+                    claims.push(claim);
+                    if units != 1 {
+                        yielded = false;
+                        device_refused = index == 0;
+                        break;
+                    }
                 }
-            }
-            if !yielded {
-                places -= 1;
-                continue;
-            }
-            // The class's allocations and their record are one change: the
-            // pools' slots and the group's buffers are made, each charged to
-            // the claim of its store.
-            let alloc_started = std::time::Instant::now();
-            let mut class = ledgers.holding(crate::memory::ledger::CommittedKind::GroupClass, claims);
-            let held = class.allocate(&device, |charges| {
-                self.resources
-                    .grow_class(charges, limits.class_slots(places, fronts))
-                    .and_then(|slots| self.family.hold_group(charges, grown, quiet).map(|()| slots))
-                    .map(|slots| self.resources.hold_class(slots))
-            });
-            match held {
-                Ok(()) => {
-                    self.idle_class.record_rebuild(alloc_started.elapsed().as_secs_f64(), idle_places.is_some());
-                    self.served.prompt_groups += 1;
-                    // Claimed at the class's priced demand: each claim now
-                    // holds what its allocations charged, so its graphs'
-                    // price, which CUDA charges to the device's own entry,
-                    // is not held twice, and the class turns cache whole
-                    // as it closes.
-                    let mut claims = class.into_claims();
-                    claims.iter_mut().for_each(crate::memory::ledger::Claim::fit_allocated);
-                    self.group_class = Some(GroupClass {
-                        places: grown,
-                        buffer_places: grown,
-                        claims,
-                        idle: Vec::new(),
-                    });
-                    return Ok(());
+                if !yielded {
+                    drop(claims);
+                    if device_refused && allow_park_drafter && !parked_drafter {
+                        parked_drafter = true;
+                        match self.park_drafter_for_prefill(claiming) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(error) => break 'try_places Err(error),
+                        }
+                    }
+                    let ledgers = self.resources.ledgers();
+                    let dev_est = ledgers.device().estimate();
+                    let host_est = ledgers.host().estimate();
+                    tracing::warn!(
+                        places,
+                        on_device,
+                        on_host,
+                        dev_free = dev_est.free(),
+                        dev_bank_cache = dev_est.cache_of(crate::memory::ledger::CacheKind::Bank),
+                        dev_spare_cache = dev_est.cache_of(crate::memory::ledger::CacheKind::Spare),
+                        dev_graph_cache = dev_est.cache_of(crate::memory::ledger::CacheKind::GraphSlots),
+                        dev_allocated = dev_est.allocated(),
+                        dev_budget = dev_est.budget(),
+                        host_free = host_est.free(),
+                        host_bank_cache = host_est.cache_of(crate::memory::ledger::CacheKind::Bank),
+                        "claim_group_class ledger admission refused"
+                    );
+                    last_refused_bytes = on_device;
+                    places -= 1;
+                    continue;
                 }
-                Err(
-                    crate::resources::AllocationError::Tensor(error)
-                    | crate::resources::AllocationError::Workflow(seismic::WorkflowError::TensorView(error)),
-                ) => match growth_failure(error, on_device, "a prompt group's class") {
-                    // The device refused the bytes: fit any partially allocated
-                    // claims and idle them as `CacheKind::GraphSlots`, then
-                    // synchronously reclaim backed bank cache once and retry
-                    // `places` before stepping down to `places - 1`.
-                    DomainError::Capacity(_) => {
+                // The class's allocations and their record are one change: the
+                // pools' slots and the group's buffers are made, each charged to
+                // the claim of its store.
+                let alloc_started = std::time::Instant::now();
+                let mut class = ledgers.holding(crate::memory::ledger::CommittedKind::GroupClass, claims);
+                let held = class.allocate(&device, |charges| {
+                    self.resources
+                        .grow_class(charges, limits.class_slots(places, fronts))
+                        .and_then(|slots| self.family.hold_group(charges, grown, quiet).map(|()| slots))
+                        .map(|slots| self.resources.hold_class(slots))
+                });
+                match held {
+                    Ok(()) => {
+                        self.idle_class.record_rebuild(alloc_started.elapsed().as_secs_f64(), idle_places.is_some());
+                        self.served.prompt_groups += 1;
+                        // Claimed at the class's priced demand: each claim now
+                        // holds what its allocations charged, so its graphs'
+                        // price, which CUDA charges to the device's own entry,
+                        // is not held twice, and the class turns cache whole
+                        // as it closes.
                         let mut claims = class.into_claims();
                         claims.iter_mut().for_each(crate::memory::ledger::Claim::fit_allocated);
-                        let allocated: Vec<_> = claims.into_iter().filter(|claim| claim.bytes() > 0).collect();
-                        if !allocated.is_empty() {
-                            self.idle_class.idle(None, allocated);
-                        }
-                        if !reclaimed_on_capacity && on_device > 0 {
-                            reclaimed_on_capacity = true;
-                            if self
-                                .resources
-                                .ledgers()
-                                .device()
-                                .reclaim_backed(on_device, crate::memory::ledger::ReliefBoundary::Idle)
-                                > 0
-                            {
-                                continue;
-                            }
-                        }
-                        places -= 1;
+                        self.group_class = Some(GroupClass {
+                            places: grown,
+                            buffer_places: grown,
+                            claims,
+                            idle: std::mem::take(&mut partial_idle),
+                            record_seconds_at_open: self.domain.device().graph_record_seconds(),
+                        });
+                        break 'try_places Ok(());
                     }
-                    error => return Err(error),
-                },
-                Err(error) => return Err(DomainError::invariant(error.to_string())),
+                    Err(
+                        crate::resources::AllocationError::Tensor(error)
+                        | crate::resources::AllocationError::Workflow(seismic::WorkflowError::TensorView(error)),
+                    ) => match growth_failure(error, on_device, "a prompt group's class") {
+                        // The device refused the bytes: keep any partially
+                        // allocated claims committed in `partial_idle` until
+                        // this open finishes (so a retry or smaller `places`
+                        // attaches them to `GroupClass.idle` instead of
+                        // stranding `CacheKind::GraphSlots` while a group is
+                        // active), synchronously reclaim backed bank cache
+                        // once, and retry `places` before stepping down.
+                        DomainError::Capacity(_) => {
+                            let mut claims = class.into_claims();
+                            claims.iter_mut().for_each(crate::memory::ledger::Claim::fit_allocated);
+                            partial_idle.extend(claims.into_iter().filter(|claim| claim.bytes() > 0));
+                            if !reclaimed_on_capacity && on_device > 0 {
+                                reclaimed_on_capacity = true;
+                                if self
+                                    .resources
+                                    .ledgers()
+                                    .device()
+                                    .reclaim_backed(on_device, crate::memory::ledger::ReliefBoundary::Idle)
+                                    > 0
+                                {
+                                    continue;
+                                }
+                            }
+                            last_refused_bytes = on_device;
+                            places -= 1;
+                        }
+                        error => break 'try_places Err(error),
+                    },
+                    Err(error) => break 'try_places Err(DomainError::invariant(error.to_string())),
+                }
             }
+            if min_places == 1 {
+                Err(DomainError::Capacity(CapacityError::new(
+                    ResourceKind::DeviceMemory,
+                    last_refused_bytes,
+                    0,
+                )))
+            } else {
+                Ok(())
+            }
+        };
+        if !partial_idle.is_empty() {
+            self.idle_class.idle(None, partial_idle);
         }
-        Ok(())
+        outcome
     }
 
     /// Close the group whose class is held, once no chain of it is under
@@ -1200,18 +1350,22 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // The held class, its claims with it, is the one record that a
         // group holds more than one place: the pools hold its places from
         // its open to its close alone.
-        let (GroupClass { buffer_places, claims, idle, .. }, _quiet) = match (self.group_class.take(), self.quiet()) {
+        let (GroupClass { buffer_places, claims, idle, record_seconds_at_open, .. }, _quiet) = match (self.group_class.take(), self.quiet()) {
             (Some(class), Some(quiet)) => (class, quiet),
             (class, _) => {
                 self.group_class = class;
                 return Ok(());
             }
         };
+        let graph_record_s = (self.domain.device().graph_record_seconds() - record_seconds_at_open).max(0.0);
         let changes = self.resources.ledgers().changes().clone();
         changes.change(|_| {
             self.resources.release_class();
             self.idle_class.idle(Some(buffer_places), claims);
             self.idle_class.idle(None, idle);
+            if graph_record_s > 0.0 {
+                self.idle_class.record_rebuild(graph_record_s, true);
+            }
             self.value_idle_class();
             Ok::<(), DomainError>(())
         })
@@ -1417,13 +1571,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if self.resources.releasing_slots() {
             return SlotRelease::Running;
         }
-        if self.idle_class.held_places().is_some() {
+        let retired = if self.idle_class.held_places().is_some() {
             if let Some(quiet) = self.quiet() {
                 let changes = self.resources.ledgers().changes().clone();
-                let _ = changes.change(|_| self.family.release_group(quiet));
+                changes.change(|_| self.family.release_group(quiet)).ok().flatten()
+            } else {
+                None
             }
-        }
-        match self.resources.release_idle_slots(self.idle_class.release(), wake) {
+        } else {
+            None
+        };
+        match self.resources.release_idle_slots(self.idle_class.release(), retired, wake) {
             true => SlotRelease::Began,
             false => SlotRelease::None,
         }
@@ -1619,6 +1777,10 @@ pub(super) struct GroupClass {
     /// The idle slots of a closed group the class took up again, committed
     /// in place.
     pub(super) idle: Vec<crate::memory::ledger::Claim>,
+    /// Device cumulative graph recording time (seconds) when this group class
+    /// opened, so `close_group` folds lazy CUDA graph instantiation cost into
+    /// `IdleClass::rebuild_seconds`.
+    pub(super) record_seconds_at_open: f64,
 }
 
 impl<F: ProgramFamily> ExecutorDomain<F> {

@@ -1,7 +1,7 @@
 # Writing Vulkan kernels
 
 This applies to the Vulkan assets in `kernels/vulkan/`, the Vulkan native library
-(`inference/seismic/lang/native-library/vulkan/`) and the prelude they share
+(`inference/seismic/native-library/vulkan/`) and the prelude they share
 (`inference/seismic/runtime/src/native/vulkan_prelude.glsl`).
 
 Vulkan promises nothing about whether a valid shader compiles, how long the compile takes, how much

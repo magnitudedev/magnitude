@@ -110,6 +110,11 @@ impl Prior {
         })
     }
 
+    /// Expected decode steps per prompt in this workload prior.
+    pub fn decode_steps(&self) -> u64 {
+        self.decode_steps
+    }
+
     /// The prior's rates, its decode steps `step_seconds` each and its
     /// prefill's launches priced on the resident step `resident(rows,
     /// depth)`.
@@ -147,7 +152,12 @@ impl PassLayers {
                     assert_eq!(known.experts, experts, "invariant violated: layers of {kind:?} have other experts");
                     known.layers += 1;
                 }
-                None => kinds.push(Self { kind, experts, selected, layers: 1 }),
+                None => kinds.push(Self {
+                    kind,
+                    experts,
+                    selected,
+                    layers: 1,
+                }),
             }
         }
         kinds
@@ -204,7 +214,13 @@ pub(crate) fn routed_prompt_seconds(
                 let union = expert_union(kind.experts, kind.selected, rows);
                 let experts = union / windows;
                 let choices = (rows * kind.selected) as f64 / windows;
-                kind.layers as f64 * windows * passes.kind_seconds(kind.kind, experts, routed_padded_choices(experts, choices))
+                kind.layers as f64
+                    * windows
+                    * passes.kind_seconds(
+                        kind.kind,
+                        experts,
+                        routed_padded_choices(experts, choices),
+                    )
             })
             .sum::<f64>()
             + reads(rows)

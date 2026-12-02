@@ -835,10 +835,115 @@ impl Imports {
         self.0.borrow_mut().retain(|_, imported| imported.importer != importer);
     }
 
+    /// Snapshot all `ResidentTable::Whole` weights owned by `importer` into
+    /// host byte buffers without mutating the cache. Returns `Ok(None)` if any
+    /// weight owned by `importer` is streamed/stored (not parkable) or if
+    /// `importer` owns no weights.
+    fn snapshot_whole_to_host(
+        &self,
+        importer: Importer,
+    ) -> Result<Option<(Vec<(ResidencyKey, ParkedWeight)>, u64)>, crate::ResidencyError> {
+        let map = self.0.borrow();
+        let mut weights = Vec::new();
+        let mut total_bytes: u64 = 0;
+        for (key, imported) in map.iter() {
+            if imported.importer != importer {
+                continue;
+            }
+            if !matches!(imported.weight.table, ResidentTable::Whole) {
+                return Ok(None);
+            }
+            let tensor = ParkedTensor::from_device(&imported.weight.tensor)?;
+            let scale = imported
+                .weight
+                .scale
+                .as_ref()
+                .map(ParkedTensor::from_device)
+                .transpose()?;
+            let bound = imported
+                .weight
+                .bound
+                .as_ref()
+                .map(ParkedTensor::from_device)
+                .transpose()?;
+            let bytes = imported.weight.storage_bytes_staging(imported.stagings);
+            total_bytes = total_bytes
+                .checked_add(bytes)
+                .ok_or_else(|| crate::ResidencyError::Invalid("parked component byte count overflows".into()))?;
+            weights.push((
+                key.clone(),
+                ParkedWeight {
+                    descriptor: imported.weight.descriptor.clone(),
+                    tensor,
+                    scale,
+                    bound,
+                },
+            ));
+        }
+        if weights.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((weights, total_bytes)))
+    }
+
     fn len(&self) -> usize {
         self.0.borrow().len()
     }
 
+}
+
+/// One device tensor snapshotted to host RAM for reversible component parking.
+pub(crate) struct ParkedTensor {
+    element: Element,
+    extents: Vec<u64>,
+    bytes: Vec<u8>,
+}
+
+impl ParkedTensor {
+    fn from_device(tensor: &Tensor) -> Result<Self, crate::ResidencyError> {
+        let bytes = tensor.read_to_host().map_err(|error| {
+            crate::ResidencyError::Import(WeightImportError::Device(format!(
+                "park component D2H read failed: {error}"
+            )))
+        })?;
+        Ok(Self {
+            element: tensor.element(),
+            extents: tensor.extents().to_vec(),
+            bytes,
+        })
+    }
+
+    fn restore_to_device(&self, charges: &seismic::Charges) -> Result<Tensor, crate::ResidencyError> {
+        Tensor::from_host(charges, self.element, &self.extents, &self.bytes).map_err(|error| {
+            crate::ResidencyError::Import(WeightImportError::allocating(
+                seismic::Contract::DeviceOnly,
+                &error,
+            ))
+        })
+    }
+}
+
+/// One `ResidentTable::Whole` weight snapshotted to host RAM.
+pub(crate) struct ParkedWeight {
+    descriptor: WeightDescriptor,
+    tensor: ParkedTensor,
+    scale: Option<ParkedTensor>,
+    bound: Option<ParkedTensor>,
+}
+
+/// A component's own `ResidentTable::Whole` weights parked in host RAM so
+/// device VRAM can be temporarily reclaimed (e.g. for wide target prefill)
+/// and restored via direct H2D without disk I/O or CPU repack.
+pub(crate) struct ParkedComponent {
+    weights: Vec<(ResidencyKey, ParkedWeight)>,
+    total_bytes: u64,
+    _host_claim: Option<crate::memory::ledger::Claim>,
+}
+
+impl ParkedComponent {
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
 }
 
 /// Sole cache and importer for one planned device. Resident components are
@@ -894,6 +999,22 @@ impl ResidencyStore {
         let backing = ledgers.host_backing(weights, execution.load()).map_err(invalid)?;
         ledgers.split_records(weights, execution.load()).map_err(invalid)?;
         Self::make(device, programs, execution, domain, ledgers.changes().clone(), backing, pools)
+    }
+
+    /// Construct a target residency store for the two-phase streamed-bank
+    /// import (`load_target_without_bank` -> `release_upload` ->
+    /// `prepare_target_bank` -> `open_target_bank`): `weights` holds only
+    /// non-banked target weights beside the transient upload window, so bank
+    /// record and host-tier splits happen later on the bank's own `Held` claim.
+    pub fn for_target_without_bank(
+        device: Rc<Device>,
+        programs: Rc<crate::native::AttestedPrograms>,
+        execution: ExecutionPlan,
+        domain: ResourceDomainId,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+        pools: crate::experts::LoadPools,
+    ) -> Result<Self, WeightImportError> {
+        Self::make(device, programs, execution, domain, ledgers.changes().clone(), None, pools)
     }
 
     /// Charge temporary import workspaces to `upload` while importing weights.
@@ -1245,11 +1366,16 @@ impl ResidencyStore {
         };
         // The bank allocates its plan's layout, which the plan charges.
         let sites = self.programs.expert_bank_sites(plan).map_err(invalid)?;
+        let rounds = if plan.tier_copy_dma() && charges.device().backend() == seismic::BackendName::Cuda && !plan.whole() {
+            Some(self.programs.expert_bank_rounds(plan).map_err(invalid)?)
+        } else {
+            None
+        };
         // Each streamed layer's bank lines, which the bank completes with its
         // CPU pool's and landings' (`ExpertBank::lines`); the load's pricing
         // adds what the measurement job stored (`assessment::host_lines`).
         let lines = crate::assessment::BankLines::of_bank(plan).map_err(|error| invalid(error.to_string()))?;
-        let bank = crate::experts::ExpertBank::open(charges, plan, artifact, draft, &sites, lines, &self.cpu_site, self.pools.clone(), (self.changes.clone(), self.host_backing.take()))?;
+        let bank = crate::experts::ExpertBank::open(charges, plan, artifact, draft, &sites, rounds.as_deref(), lines, &self.cpu_site, self.pools.clone(), (self.changes.clone(), self.host_backing.take()))?;
         // Each stack through the entry a resident load imports it with, from
         // a read around the file cache: no expert byte stays in it. For an
         // elastic bank that grew whole after `release_upload()` (`!plan.resident`),
@@ -1850,22 +1976,45 @@ impl ResidencyStore {
     /// Open the target's streamed expert bank after `release_upload()` has
     /// freed `upload_window` and `bank_growth` has claimed slots past floor,
     /// attaching it to `target`.
+    /// Split the streamed expert bank's pooled record and host-tier backing
+    /// claims out of `bank_claim` (claimed after `release_upload()`) and
+    /// install the sized `execution` plan before `open_target_bank`.
+    /// When `floor_deferred` is `true` (`Placer::Tier`), `bank_claim` holds
+    /// the entire bank; when `false` (`Placer::Bank`), `weights` already holds
+    /// the floor records and `bank_claim` holds only growth above floor.
+    pub fn prepare_target_bank(
+        &mut self,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+        execution: ExecutionPlan,
+        bank_claim: &mut crate::memory::ledger::Held,
+        floor_deferred: bool,
+    ) -> Result<(), crate::ResidencyError> {
+        // Elastic host-tier slots are claimed and opened by
+        // `ServedBank::begin_host_backing()` AFTER `bind_head()` releases
+        // `head_upload_peak_bytes`, so `prepare_target_bank` holds no unbacked
+        // host-tier backing claim.
+        self.host_backing = None;
+        if floor_deferred {
+            ledgers
+                .split_records(bank_claim, execution.load())
+                .map_err(crate::ResidencyError::Invalid)?;
+        } else {
+            ledgers
+                .split_bank_growth_records(bank_claim, execution.load())
+                .map_err(crate::ResidencyError::Invalid)?;
+        }
+        self.execution = execution;
+        Ok(())
+    }
+
+    /// Open the streamed expert bank into `target.bank`, charging any
+    /// non-pooled bank allocations against `charges` (from `bank_claim`).
     pub fn open_target_bank(
         &mut self,
         charges: &seismic::Charges,
-        ledgers: &crate::memory::ledger::DeviceLedgers,
-        execution: ExecutionPlan,
-        bank_growth: &mut crate::memory::ledger::Held,
         package: &magnitude_artifacts::Package,
         target: &mut crate::ResidentTarget,
     ) -> Result<(), crate::ResidencyError> {
-        self.host_backing = ledgers
-            .host_backing(bank_growth, execution.load())
-            .map_err(crate::ResidencyError::Invalid)?;
-        ledgers
-            .split_bank_growth_records(bank_growth, execution.load())
-            .map_err(crate::ResidencyError::Invalid)?;
-        self.execution = execution;
         target.bank = self
             .open_expert_bank(charges, package.target(), package.draft())
             .map_err(crate::ResidencyError::from)?;
@@ -2037,6 +2186,98 @@ impl<T: Clone> ComponentLoader<T> {
         });
     }
 
+    /// Snapshot the component's own `ResidentTable::Whole` weights into host
+    /// RAM and release their device allocations and device claims atomically.
+    /// Returns `Ok(None)` if the component is not imported or contains
+    /// non-parkable (streamed/stored) weights.
+    pub(crate) fn park_to_host(
+        &self,
+        host_claim: Option<crate::memory::ledger::Claim>,
+    ) -> Result<Option<ParkedComponent>, crate::ResidencyError> {
+        if !self.imported() {
+            return Ok(None);
+        }
+        let Some((weights, total_bytes)) = ({
+            let store = self.store.borrow();
+            store.resident.snapshot_whole_to_host(store.importer)?
+        }) else {
+            return Ok(None);
+        };
+        *self.cached.borrow_mut() = None;
+        let store = self.store.borrow();
+        store.changes.clone().change(|_| {
+            store.resident.release(store.importer);
+            self.claims.borrow_mut().clear();
+        });
+        Ok(Some(ParkedComponent {
+            weights,
+            total_bytes,
+            _host_claim: host_claim,
+        }))
+    }
+
+    /// Restore a previously parked component directly from host RAM via H2D
+    /// into `held` device claims, repopulating the residency cache so `load`
+    /// hits 100% cache with zero disk reads or CPU repacking. On error, any
+    /// partially uploaded tensors are released so no device bytes leak.
+    pub(crate) fn restore_from_parked(
+        &self,
+        mut held: crate::memory::ledger::Held,
+        parked: ParkedComponent,
+    ) -> Result<T, (Rc<crate::ResidencyError>, ParkedComponent)> {
+        assert!(
+            !self.imported(),
+            "invariant violated: restoring a parked component that is already imported"
+        );
+        let device = self.store.borrow().device().clone();
+        let importer = self.store.borrow().importer;
+        let restored = held.allocate(&device, |charges| {
+            for (key, pw) in &parked.weights {
+                let tensor = pw.tensor.restore_to_device(charges).map_err(Rc::new)?;
+                let scale = pw
+                    .scale
+                    .as_ref()
+                    .map(|s| s.restore_to_device(charges))
+                    .transpose()
+                    .map_err(Rc::new)?;
+                let bound = pw
+                    .bound
+                    .as_ref()
+                    .map(|b| b.restore_to_device(charges))
+                    .transpose()
+                    .map_err(Rc::new)?;
+                let weight = ResidentWeight {
+                    descriptor: pw.descriptor.clone(),
+                    tensor,
+                    scale,
+                    bound,
+                    table: ResidentTable::whole(),
+                };
+                self.store.borrow().resident.insert(key.clone(), weight, importer);
+            }
+            self.load(charges)
+        });
+        match restored {
+            Ok(component) => {
+                let mut claims = held.into_claims();
+                claims
+                    .iter_mut()
+                    .for_each(crate::memory::ledger::Claim::fit_allocated);
+                *self.claims.borrow_mut() = claims;
+                drop(parked);
+                Ok(component)
+            }
+            Err(error) => {
+                *self.cached.borrow_mut() = None;
+                let store = self.store.borrow();
+                store.changes.clone().change(|_| {
+                    store.resident.release(importer);
+                });
+                Err((error, parked))
+            }
+        }
+    }
+
     fn new(
         mut store: ResidencyStore,
         definition: Rc<magnitude_family_contracts::ModelDefinition>,
@@ -2132,6 +2373,15 @@ impl<T: Clone> ComponentLoader<T> {
 }
 
 impl ComponentLoader<crate::ResidentHead> {
+    pub fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
+        self.store
+            .borrow()
+            .programs
+            .drafter_graphs()
+            .ok_or("head graph family was not prepared")?
+            .binding_constant_allocations()
+    }
+
     pub fn binding_constant_bytes(&self) -> Result<u64, String> {
         self.store
             .borrow()
@@ -2160,6 +2410,15 @@ impl ComponentLoader<crate::ResidentHead> {
 }
 
 impl ComponentLoader<crate::ResidentVision> {
+    pub fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
+        self.store
+            .borrow()
+            .programs
+            .vision_graphs()
+            .ok_or("vision graph family was not prepared")?
+            .binding_constant_allocations()
+    }
+
     pub fn binding_constant_bytes(&self) -> Result<u64, String> {
         self.store
             .borrow()

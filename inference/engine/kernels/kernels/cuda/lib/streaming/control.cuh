@@ -121,6 +121,12 @@ __device__ __forceinline__ int streaming_atomic_max(int *word, int value) {
     return atomicMax(word, value);
 }
 
+__device__ __forceinline__ void streaming_spin_pause() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    __nanosleep(500u);
+#endif
+}
+
 __device__ __forceinline__ int streaming_atomic_exchange(int *word, int value) {
     return atomicExch(word, value);
 }

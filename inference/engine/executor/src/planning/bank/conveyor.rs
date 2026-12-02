@@ -94,10 +94,15 @@ pub struct ScratchLayout {
 }
 
 /// Who lends the scratch, its lent records (on the one store the
-/// conveyor's too), and where each form's view lies.
+/// conveyor's too), the first record index a prompt group's seeds may address
+/// (`seeded_from <= lender.records`: equal to `base_lent = scratch + base_conveyor`
+/// on widened unified-memory conveyors so the bulk extension `[base_lent, wide_lent)`
+/// lives in the seed-addressable `Records` backing without duplicating memory),
+/// and where each form's view lies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScratchPlan {
     pub lender: Lender,
+    pub seeded_from: u64,
     pub layout: ScratchLayout,
 }
 
@@ -350,9 +355,109 @@ impl ExpertBankPlan {
         &self.structured.layers
     }
 
-    /// [`BankStructure::conveyor_records`].
+    /// The conveyor's active record count (`V` of `routed_round`): starts at
+    /// the demand-only baseline [`BankStructure::conveyor_records`] and may be
+    /// widened post-settlement on unified memory strictly within the lender
+    /// group's spare resident envelope ([`Self::with_capacity_neutral_uma_conveyor`]).
     pub fn conveyor_records(&self) -> u64 {
-        self.structure().conveyor_records()
+        self.structured.lending.conveyor.conveyor.records
+    }
+
+    /// Rebuild this bank's lending layout with `records` conveyor records
+    /// (`base_conveyor <= records <= window_slots`), keeping all other bank
+    /// structure, slots, and paths unchanged.
+    pub(crate) fn with_conveyor_records(&self, records: u64) -> Result<Self, String> {
+        let structure = self.structure();
+        let base = structure.conveyor_records();
+        if records < base || records > structure.window_slots {
+            return Err(format!(
+                "conveyor records {records} must lie in {base}..={}",
+                structure.window_slots
+            ));
+        }
+        let lending = structure.lending_with_conveyor(records)?;
+        let mut next = self.clone();
+        next.structured.lending = lending;
+        Ok(next)
+    }
+
+    /// Non-circular, capacity-neutral UMA conveyor loan: given a bank whose
+    /// `slots` and `paths` have already been settled on the demand-only
+    /// baseline (`2 * round_records`), widen the conveyor strictly within the
+    /// lender group's already-committed spare resident envelope so that:
+    /// - Every group's `records_at(group, self.slots)` is identical.
+    /// - `needed_slots() <= self.slots` (floor never rises past settled slots).
+    /// - Total charged bank record bytes (`resident_charge(slots) + lent * granule`)
+    ///   never exceed the baseline's.
+    ///
+    /// On discrete hosts (`HostTier::Linked`) or when no spare lender records
+    /// exist, returns `self.clone()` unchanged (clean no-slack fallback).
+    pub fn with_capacity_neutral_uma_conveyor(&self) -> Self {
+        if !matches!(self.host(), HostTier::Unified(_)) {
+            return self.clone();
+        }
+        let base = self.conveyor_records();
+        let max_records = self.window_slots();
+        if base >= max_records {
+            return self.clone();
+        }
+        let slots = self.slots;
+        let lender = self.lender_group();
+        let committed_lender = self.records_at(lender, slots);
+        // Protect the lender group's full decode working-set & seed-destination
+        // entitlement (`decode_records(lender) = request_records(lender) + group_tier_reserve`)
+        // above `lent` (`Directory::seeded_from(lender) == lent`), so widening
+        // the UMA conveyor never starves `pe128` prompt-end seeding of lender-group
+        // layers at decode token 1.
+        let max_lent = committed_lender.saturating_sub(self.decode_records(lender));
+        // Never widen the UMA conveyor beyond the expected cold-expert count
+        // per layer (`E - V`), so high-residency UMA hosts (e.g. V=300/384)
+        // never over-lease lender bank records and evict hot decode residents.
+        let lender_layers = self.groups()[lender].layers.len() as u64;
+        let resident_per_layer = committed_lender
+            .saturating_sub(self.group_tier_reserve())
+            / lender_layers.max(1);
+        let cold_cap = self.widest().get().saturating_sub(resident_per_layer);
+        let max_records = max_records.min(cold_cap).max(base);
+        if base >= max_records {
+            return self.clone();
+        }
+        let total_charge = |plan: &Self| -> Option<u64> {
+            let pooled = plan.resident_charge(slots).ok()?;
+            let lent_bytes = plan.lent(lender).checked_mul(plan.group_granule(lender))?;
+            pooled.checked_add(lent_bytes)
+        };
+        let Some(base_charge) = total_charge(self) else {
+            return self.clone();
+        };
+        let base_committed: Vec<u64> = (0..self.groups().len())
+            .map(|g| self.records_at(g, slots))
+            .collect();
+        let admits = |cand: &Self| -> bool {
+            if cand.scratch().lender.records > max_lent || cand.needed_slots() > slots {
+                return false;
+            }
+            if !(0..self.groups().len()).all(|g| cand.records_at(g, slots) == base_committed[g]) {
+                return false;
+            }
+            total_charge(cand).is_some_and(|charge| charge <= base_charge)
+        };
+        let mut lo = base;
+        let mut hi = max_records;
+        let mut best: Option<Self> = None;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            match self.with_conveyor_records(mid) {
+                Ok(cand) if admits(&cand) => {
+                    lo = mid;
+                    best = Some(cand);
+                }
+                _ => {
+                    hi = mid - 1;
+                }
+            }
+        }
+        best.unwrap_or_else(|| self.clone())
     }
 
     /// Where the conveyor lies (`ConveyorPlan`): read for a prompt group's
@@ -386,14 +491,17 @@ impl ExpertBankPlan {
     }
 
     /// The first record of group `group` a prompt group's seeds take, and
-    /// so the first its seed copy and commit bind: the scratch (past the
-    /// conveyor on the one store) lies in the lender's bottom lent records
-    /// ([`Self::scratch`]), which the group holds claimed while it seeds, so
-    /// the lender's seeds lie past them and its seed copy writes a view of
-    /// its records disjoint from the scratch it reads; every other group's
-    /// from its first.
+    /// so the first its seed copy and commit bind: the scratch (and baseline
+    /// conveyor on the one store) lies in `[0, seeded_from)`, which the group
+    /// holds claimed while it seeds, so the lender's seeds lie past them and
+    /// its seed copy writes a view of its records disjoint from the scratch it
+    /// reads; any bulk-prefill conveyor extension `[seeded_from, lent)` lives
+    /// in the same seed-addressable `Records` backing and is released before
+    /// seeding; every other group's from its first.
     pub fn seeded_from(&self, group: usize) -> u64 {
-        Some(self.scratch().lender).filter(|lender| lender.group == group).map_or(0, |lender| lender.records)
+        Some(self.scratch())
+            .filter(|scratch| scratch.lender.group == group)
+            .map_or(0, |scratch| scratch.seeded_from)
     }
 
     /// Each layer's scratch form of each routed tensor
@@ -435,31 +543,76 @@ impl BankStructure<'_> {
             .expect("a bank holds a group")
     }
 
-    /// Records of each stored form's conveyor (`V` of `routed_round`,
-    /// [`ExpertBankPlan::conveyor`]): two rounds' records, all that is
-    /// converted or landing at once, bounded by `window_slots`, uniformly
-    /// across both unified memory and discrete hosts (so a round's reads land
-    /// while the device converts the round before and a record frees once its
-    /// round is past, without stealing hundreds of cached experts from the
-    /// host tier).
+    /// Demand-only baseline records of each stored form's conveyor (`V` of
+    /// `routed_round`, [`ExpertBankPlan::conveyor`]): two rounds' records,
+    /// bounded by `window_slots`, uniformly across unified memory and discrete
+    /// hosts during settlement. Unified-memory banks may widen post-settlement
+    /// strictly inside their spare lender envelope via
+    /// [`ExpertBankPlan::with_capacity_neutral_uma_conveyor`].
     pub(super) fn conveyor_records(self) -> u64 {
         (2 * self.round_records()).min(self.window_slots)
     }
 
-    /// The bank's lending ([`Lending`]), or why its conveyor or its scratch
-    /// has no layout.
+    /// The bank's lending ([`Lending`]) at the demand-only baseline conveyor
+    /// depth, or why its conveyor or its scratch has no layout.
     pub(super) fn lending(self) -> Result<Lending, String> {
-        let conveyor = self.conveyor_alone()?;
-        let scratch = self.scratch(&conveyor)?;
-        let carrier = match self.host {
-            HostTier::Unified(_) => ConveyorCarrier::Bank(scratch.lender),
-            HostTier::Linked => {
-                let group = self.lender_group();
-                let records = lent_records(self.groups[group].record, &conveyor.bytes)?;
-                ConveyorCarrier::HostTier(Lender { group, records })
+        self.lending_with_conveyor(self.conveyor_records())
+    }
+
+    /// The bank's lending ([`Lending`]) with `records` conveyor records.
+    ///
+    /// On unified memory (`HostTier::Unified`), `scratch` sits at offset 0 and
+    /// `conveyor` follows `scratch`, so:
+    /// - `[0, scratch_lent)`: scratch (always lent during a prompt group),
+    /// - `[scratch_lent, base_lent)`: baseline conveyor (`0..base_conveyor`,
+    ///   always lent during a prompt group),
+    /// - `[base_lent, wide_lent)`: bulk-prefill conveyor extension
+    ///   (`base_conveyor..records`), physically backed once in `Records` and
+    ///   released to `Directory::seed` before `sequence == last` seeding.
+    pub(super) fn lending_with_conveyor(self, records: u64) -> Result<Lending, String> {
+        let group = self.lender_group();
+        let pools = self.staging_pools().0;
+        let scratch_layout = self.scratch_layout()?;
+        match self.host {
+            HostTier::Unified(_) => {
+                let conveyor = self.conveyor_layout_from(&pools, records, &scratch_layout.bytes)?;
+                let wide_records = lent_records(self.groups[group].record, &conveyor.bytes)?;
+                let base_conveyor = self.conveyor_records().min(records);
+                let base_layout = self.conveyor_layout_from(&pools, base_conveyor, &scratch_layout.bytes)?;
+                let base_lent = lent_records(self.groups[group].record, &base_layout.bytes)?;
+                let lender = Lender { group, records: wide_records };
+                let scratch = ScratchPlan {
+                    lender,
+                    seeded_from: base_lent,
+                    layout: scratch_layout,
+                };
+                Ok(Lending {
+                    conveyor: ConveyorPlan {
+                        carrier: ConveyorCarrier::Bank(lender),
+                        conveyor,
+                    },
+                    scratch,
+                })
             }
-        };
-        Ok(Lending { conveyor: ConveyorPlan { carrier, conveyor }, scratch })
+            HostTier::Linked => {
+                let zero = self.form().each(|_| Ok::<_, String>(0))?;
+                let conveyor = self.conveyor_layout_from(&pools, records, &zero)?;
+                let scratch_records = lent_records(self.groups[group].record, &scratch_layout.bytes)?;
+                let scratch = ScratchPlan {
+                    lender: Lender { group, records: scratch_records },
+                    seeded_from: scratch_records,
+                    layout: scratch_layout,
+                };
+                let host_records = lent_records(self.groups[group].record, &conveyor.bytes)?;
+                Ok(Lending {
+                    conveyor: ConveyorPlan {
+                        carrier: ConveyorCarrier::HostTier(Lender { group, records: host_records }),
+                        conveyor,
+                    },
+                    scratch,
+                })
+            }
+        }
     }
 
     /// The conveyor's layout in the lender's lent records of the store the
@@ -468,37 +621,24 @@ impl BankStructure<'_> {
         self.conveyor_layout(&self.staging_pools().0, self.conveyor_records())
     }
 
-    /// Where the scratch lies (`ScratchPlan`) beside the conveyor laid out
-    /// as `conveyor`: one widest layer of every
-    /// routed tensor's every resident form, which a prompt group's rounds
-    /// convert each layer's cold experts into (slot `e` holding expert `e`)
-    /// and its pass reads them from, each layer through the view of its own
-    /// form: one scratch for every group, whatever its record form. It lies
-    /// in the bottom records of the lender, in the bank's lent records the
-    /// pass reads (device memory): on the one store past the conveyor there,
-    /// beside a host tier from the first; every form of a tensor from the
-    /// same byte, as a group converts one layer at a time. A prompt group
-    /// holds them for its life and returns them empty, so it evicts no other
-    /// layer's expert. Or why a form has no layout.
-    fn scratch(self, conveyor: &ConveyorLayout) -> Result<ScratchPlan, String> {
-        let group = self.lender_group();
+    /// Where the scratch lies (`ScratchLayout`) from byte offset 0 of the
+    /// lender's lent bank records: one widest layer of every routed tensor's
+    /// every resident form, which a prompt group's rounds convert each layer's
+    /// cold experts into (slot `e` holding expert `e`) and its pass reads them
+    /// from, each layer through the view of its own form.
+    fn scratch_layout(self) -> Result<ScratchLayout, String> {
         let (forms, experts) = self.scratch_forms();
-        let start = match self.host {
-            HostTier::Unified(_) => conveyor.bytes,
-            HostTier::Linked => self.form().each(|_| Ok::<_, String>(0))?,
-        };
         let mut offsets = vec![0u64; forms.len()];
         // A prompt group converts one layer at a time, so every form of a
         // tensor shares the same bytes: each view lies from the tensor's
         // start, and the region reaches the farthest.
         let bytes = self.form().each(|kind| {
-            let from = *start.get(kind).expect("each tensor of the form");
-            let mut bytes = from;
+            let mut bytes = 0u64;
             for (index, form) in forms.iter().enumerate().filter(|(_, form)| form.kind == kind) {
                 let rows = experts[index];
                 let (_, alignment) = seismic::Tensor::canonical_layout(form.resident, &[rows, form.matrix[0], form.matrix[1]])
                     .map_err(|error| format!("{} scratch: {error}", form.resident.name()))?;
-                let offset = from.next_multiple_of(alignment.max(1));
+                let offset = 0u64.next_multiple_of(alignment.max(1));
                 offsets[index] = offset;
                 let end = record_bytes(form.resident, form.matrix)?
                     .checked_mul(rows)
@@ -508,8 +648,7 @@ impl BankStructure<'_> {
             }
             Ok::<_, String>(bytes)
         })?;
-        let records = lent_records(self.groups[group].record, &bytes)?;
-        Ok(ScratchPlan { lender: Lender { group, records }, layout: ScratchLayout { experts, offsets, bytes } })
+        Ok(ScratchLayout { experts, offsets, bytes })
     }
 
     /// The scratch's forms ([`ScratchForm`]), each with the most experts of
@@ -525,22 +664,33 @@ impl BankStructure<'_> {
         (forms, experts)
     }
 
-    /// Where each staging pool's conveyor of `records` records lies in the
-    /// lender's lent records of its tensor's carrier (`RecordForm::carrier`),
-    /// and the bytes the conveyors each carrier holds reach: all pools carried
-    /// by the same tensor share one region from offset 0 (aligned for each
-    /// pool), reaching the largest pool's `records` records, mirroring
-    /// [`Self::scratch`].
+    /// Where each staging pool's conveyor of `records` records lies from byte
+    /// offset 0 of its tensor's carrier (`RecordForm::carrier`).
     pub(super) fn conveyor_layout(self, pools: &[StagingPool], records: u64) -> Result<ConveyorLayout, String> {
+        let zero = self.form().each(|_| Ok::<_, String>(0))?;
+        self.conveyor_layout_from(pools, records, &zero)
+    }
+
+    /// Where each staging pool's conveyor of `records` records lies starting
+    /// at `start` bytes into the lender's lent records of its tensor's carrier
+    /// (`RecordForm::carrier`), all pools carried by the same tensor sharing
+    /// one aligned region.
+    fn conveyor_layout_from(
+        self,
+        pools: &[StagingPool],
+        records: u64,
+        start: &RecordTensors<u64>,
+    ) -> Result<ConveyorLayout, String> {
         let mut offsets = vec![0u64; pools.len()];
         let form = self.form();
         let bytes = form.each(|kind| {
-            let mut bytes = 0u64;
+            let from = *start.get(kind).expect("each tensor of the form");
+            let mut bytes = from;
             for (index, pool) in pools.iter().enumerate().filter(|(_, pool)| form.carrier(pool.kind) == kind) {
                 let (_, alignment) =
                     seismic::Tensor::canonical_layout(pool.source, &[records, pool.matrix[0], pool.matrix[1]])
                         .map_err(|error| format!("{} conveyor: {error}", pool.source.name()))?;
-                let offset = 0u64.next_multiple_of(alignment.max(1));
+                let offset = from.next_multiple_of(alignment.max(1));
                 offsets[index] = offset;
                 let end = pool
                     .record_bytes()?

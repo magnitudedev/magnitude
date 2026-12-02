@@ -487,12 +487,14 @@ fn fragmented_multiblock_reclaim_vacates_one_block_without_collateral_wipeout() 
     changes.change(|_| drop((claim, bank_records, stores)));
 }
 
-/// Tail decode-stage scratch slots (`Stores::claim_tail_stage`) are backed at
-/// `stage_base .. stage_base + 4`, charged to the pool/load ledger in
-/// `charged_per_pool()`, excluded from directory-usable `present()`, and never
-/// collide with subsequent `claim_to()` growth.
+/// Shared global tail decode-stage scratch (`Stores::alias_tail_stage`) maps
+/// multiple groups' `[stage_base .. stage_base + stage_slots)` ranges onto ONE
+/// shared backing tensor outside the pool's granule tracker: zero pool blocks
+/// are charged for tail scratch, `present()` excludes tail slots, subsequent
+/// `claim_to()` growth never collides with `stage_base`, and writes to group 0's
+/// tail slot are visible through group 1's aliased tail slot.
 #[test]
-fn stores_claim_tail_stage_charges_ledger_and_excludes_present() {
+fn stores_alias_tail_stage_shares_one_backing_and_excludes_present() {
     let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
     let stage_base = 16u64;
     let stage_slots = 4u64;
@@ -511,27 +513,37 @@ fn stores_claim_tail_stage_charges_ledger_and_excludes_present() {
     let entries = ledger.pool_block(crate::memory::ledger::PoolClass::Records, std::num::NonZeroU64::new(block_bytes).unwrap());
     let charges = seismic::Charges::tally(&device);
     let pool = seismic::Pool::open(&entries.charges(&device, seismic::Contract::Shared), seismic::Contract::Shared, granule, block_bytes).unwrap();
-    let store = seismic::SlabTensor::in_pool(&charges, &pool, 1, total_slots, &regions).unwrap();
-    let stores = Arc::new(Stores::new(vec![(pool.clone(), block)], vec![0], vec![(store, 0, vec![64])]));
+    let store0 = seismic::SlabTensor::in_pool(&charges, &pool, 1, total_slots, &regions).unwrap();
+    let store1 = seismic::SlabTensor::in_pool(&charges, &pool, 1, total_slots, &regions).unwrap();
+    let stores = Arc::new(Stores::new(
+        vec![(pool.clone(), block)],
+        vec![0, 0],
+        vec![(store0, 0, vec![64]), (store1, 0, vec![64])],
+    ));
     let claim = ledger
-        .change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, total_slots * granule))
-        .expect("20 slabs fit");
+        .change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, 2 * stage_base * granule))
+        .expect("32 slabs fit");
+    // SAFETY: test immediately initializes or inspects aliased tail slots.
+    let backing = unsafe { seismic::Tensor::uninitialized(&charges, seismic::Element::u32(), &[(stage_slots * granule) / 4]) }.unwrap();
 
     changes.change(|_| {
         let initial = stores.claim_to(0, 8).unwrap();
         assert_eq!(initial, (0..8).collect::<Vec<_>>());
-        let tail = stores.claim_tail_stage(0, stage_base, stage_slots).unwrap();
-        assert_eq!(tail, (16..20).collect::<Vec<_>>());
+        let tail0 = stores.alias_tail_stage(0, stage_base, stage_slots, &backing, granule).unwrap();
+        let tail1 = stores.alias_tail_stage(1, stage_base, stage_slots, &backing, granule).unwrap();
+        assert_eq!(tail0, (16..20).collect::<Vec<_>>());
+        assert_eq!(tail1, (16..20).collect::<Vec<_>>());
     });
-    assert_eq!(stores.present(0), 8, "present() must exclude tail decode stage scratch");
-    assert_eq!(stores.charged(), 3 * block_bytes, "charged() must include 8 + 4 = 12 slabs (3 blocks)");
+    assert_eq!(stores.present(0), 8, "present() must exclude aliased tail decode stage scratch");
+    assert_eq!(stores.present(1), 0, "present() must exclude aliased tail decode stage scratch");
+    assert_eq!(stores.charged(), 2 * block_bytes, "aliased tail slots must consume zero pool blocks (only 8 slabs = 2 blocks)");
 
     changes.change(|_| {
         let growth = stores.claim_to(0, 12).unwrap();
         assert_eq!(growth, (8..12).collect::<Vec<_>>(), "claim_to must claim below stage_base");
     });
     assert_eq!(stores.present(0), 12);
-    assert_eq!(stores.charged(), 4 * block_bytes, "12 + 4 = 16 slabs (4 blocks)");
+    assert_eq!(stores.charged(), 3 * block_bytes, "12 slabs = 3 blocks, zero pool charge for aliased tail slots");
 
-    changes.change(|_| drop((claim, stores)));
+    changes.change(|_| drop((claim, stores, backing)));
 }

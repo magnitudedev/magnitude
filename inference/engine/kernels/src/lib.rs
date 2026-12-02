@@ -49,13 +49,22 @@ pub fn land_groups(staged: bool) -> i32 {
 }
 
 /// A decode step's words (`routed_step`'s `step` and `sequence`): the u64
-/// `sequence` as its pair (STEP_LOW, STEP_HIGH), and the rows of the step
-/// that are front rows as STEP_FRONT's bits (bit r: row r).
+/// `sequence` as its pair (STEP_LOW, STEP_HIGH), the rows of the step
+/// that are front rows as STEP_FRONT's bits (bit r: row r), and STEP_ROWS = 0
+/// (all class rows active).
 pub fn step_words(sequence: u64, front: u32) -> [i32; constants::STEP_WORDS as usize] {
+    step_words_for(sequence, front, 0)
+}
+
+/// A step's words (`routed_step`'s `step` and `sequence`) with an explicit
+/// active-row count `active_rows` (STEP_ROWS: `1..=M` active rows, or `0` for
+/// all `M` class rows active).
+pub fn step_words_for(sequence: u64, front: u32, active_rows: u32) -> [i32; constants::STEP_WORDS as usize] {
     let mut words = [0; constants::STEP_WORDS as usize];
     words[constants::STEP_LOW as usize] = sequence as u32 as i32;
     words[constants::STEP_HIGH as usize] = (sequence >> 32) as u32 as i32;
     words[constants::STEP_FRONT as usize] = front as i32;
+    words[constants::STEP_ROWS as usize] = active_rows as i32;
     words
 }
 

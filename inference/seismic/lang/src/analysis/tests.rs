@@ -27,7 +27,9 @@ pub(crate) fn kernels() -> &'static CheckedModule {
             manifest.join("../../seismic-std/lib"),
             manifest.join("../../engine/kernels/kernels"),
         ];
-        crate::source::load(&roots, SourceSet::default()).unwrap().module
+        crate::source::load(&roots, SourceSet::default(), crate::source::NativeAssets::CpuOnly)
+            .unwrap()
+            .module
     })
 }
 

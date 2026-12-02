@@ -250,18 +250,7 @@ impl Fabric {
     pub fn build(spec: FabricSpec) -> Result<Self, FabricError> {
         let mut bus_index = HashMap::with_capacity(spec.buses.len());
         for (idx, bus) in spec.buses.iter().enumerate() {
-            if !bus.peak_bps.is_finite() || bus.peak_bps <= 0.0 {
-                return Err(FabricError::InvalidBusSpec {
-                    bus: bus.id,
-                    reason: "peak_bps must be finite and > 0",
-                });
-            }
-            if !bus.uncertainty_rel.is_finite() || bus.uncertainty_rel < 0.0 {
-                return Err(FabricError::InvalidBusSpec {
-                    bus: bus.id,
-                    reason: "uncertainty_rel must be finite and >= 0",
-                });
-            }
+            validate_bus_spec(bus.id, bus.peak_bps, bus.uncertainty_rel)?;
             if bus_index.insert(bus.id, idx).is_some() {
                 return Err(FabricError::DuplicateBus(bus.id));
             }
@@ -575,7 +564,27 @@ impl Fabric {
     }
 }
 
-fn validate_curve(link: LinkId, curve: &LinkCurve) -> Result<(), FabricError> {
+pub(crate) fn validate_bus_spec(
+    bus: SharedBusId,
+    peak_bps: f64,
+    uncertainty_rel: f64,
+) -> Result<(), FabricError> {
+    if !peak_bps.is_finite() || peak_bps <= 0.0 {
+        return Err(FabricError::InvalidBusSpec {
+            bus,
+            reason: "peak_bps must be finite and > 0",
+        });
+    }
+    if !uncertainty_rel.is_finite() || uncertainty_rel < 0.0 {
+        return Err(FabricError::InvalidBusSpec {
+            bus,
+            reason: "uncertainty_rel must be finite and >= 0",
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_curve(link: LinkId, curve: &LinkCurve) -> Result<(), FabricError> {
     if !curve.latency_s.is_finite() || curve.latency_s < 0.0 {
         return Err(FabricError::InvalidLinkCurve {
             link,

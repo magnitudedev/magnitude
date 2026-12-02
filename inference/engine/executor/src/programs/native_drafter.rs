@@ -28,6 +28,14 @@ impl PreparedDrafterGraphs {
         }
     }
 
+    pub fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
+        match self {
+            Self::Head(graphs) => graphs.binding_constant_allocations(),
+            Self::SharedHead(graphs) => graphs.binding_constant_allocations(),
+            Self::Draft(graphs) => graphs.binding_constant_allocations(),
+        }
+    }
+
     pub fn binding_constant_bytes(&self) -> Result<u64, String> {
         match self {
             Self::Head(graphs) => graphs.binding_constant_bytes(),

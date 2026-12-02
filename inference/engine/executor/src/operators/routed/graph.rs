@@ -31,9 +31,9 @@ use crate::programs::native_target_graph::{
 use crate::{GeneralRoutedBinding, GeneralRoutedShape, ModelLoadPlan};
 use magnitude_family_contracts::{WeightKind, WeightRole, WeightScope};
 use magnitude_kernels::{
-    dense_expand, dense_output, dense_up, project_rows, routed_down, routed_down_project, routed_down_sited, routed_experts,
-    routed_experts_up, routed_gate_up, routed_group, routed_scatter, routed_select,
-    routed_select_streamed, routed_up,
+    dense_expand, dense_output, dense_up, project_rows, routed_down, routed_down_project,
+    routed_down_sited, routed_experts, routed_experts_up, routed_gate_up, routed_group,
+    routed_scatter, routed_select, routed_select_streamed, routed_up,
 };
 use seismic::{Dim, Element, NativeGraph, NativePort, WorkflowTensor};
 
@@ -43,12 +43,13 @@ use seismic::{Dim, Element, NativeGraph, NativePort, WorkflowTensor};
 pub(crate) struct GeneralRoutedTopology<R = Argument<f64>> {
     pub form: GeneralRoutedForm<R>,
     pub bank: BankForm,
+    pub chunk_div: u64,
 }
 
 impl<R> Numbers<R> for GeneralRoutedTopology<R> {
     type Of<E> = GeneralRoutedTopology<E>;
     fn map<E>(self, f: &mut impl FnMut(R) -> E) -> GeneralRoutedTopology<E> {
-        GeneralRoutedTopology { form: self.form.map(f), bank: self.bank }
+        GeneralRoutedTopology { form: self.form.map(f), bank: self.bank, chunk_div: self.chunk_div }
     }
 }
 
@@ -77,7 +78,10 @@ pub(crate) fn split<G: GraphDraft>(
 ) -> Result<(GeneralRoutedTopology<f64>, GeneralRoutedLayer<u64>), GraphError> {
     let (form, numbers) = shape.split();
     let (bank, bank_numbers) = super::streamed::split(load, scope, bank)?;
-    Ok((GeneralRoutedTopology { form, bank }, GeneralRoutedLayer { shape: numbers, bank: bank_numbers }))
+    Ok((
+        GeneralRoutedTopology { form, bank, chunk_div: load.pass_chunk_div() },
+        GeneralRoutedLayer { shape: numbers, bank: bank_numbers },
+    ))
 }
 
 /// The experts' expansion entries, each by row range.
@@ -746,9 +750,11 @@ fn expand<'a, G: GraphDraft + 'a>(
     grouped: Grouped<'_, RecordTensors<WorkflowTensor>>,
     form: &GeneralRoutedForm,
     shape: &GeneralRoutedNumbers,
+    chunk_div: u64,
 ) -> Result<WorkflowTensor, GraphError> {
     let Grouped { rows, blocks, first, rows_read, input, order, block_experts, used, reads } = grouped;
     let [mapped, step_words] = reads.map_dimensions();
+    let chunk_div = chunk_div.max(1);
     let dimensions = [
         ("M", rows.clone()),
         ("H", shape.expert_hidden.clone()),
@@ -756,6 +762,7 @@ fn expand<'a, G: GraphDraft + 'a>(
         ("F", shape.intermediate.clone()),
         ("B", blocks.clone()),
         ("T", Dim::from(TILE_ROWS)),
+        ("CD", Dim::from(chunk_div)),
         mapped,
         step_words,
         ("R", reads.count.clone()),
@@ -797,6 +804,7 @@ fn expand<'a, G: GraphDraft + 'a>(
                         gate_scale: (&gate_scale.tensor).into(),
                         up_scale: (&stacks.up_scale.tensor).into(),
                         glu_limit: glu_limit.port().into(),
+                        chunk_div: (&crate::operators::chunk_div(first, chunk_div)).into(),
                     },
                 )?
                 .value
@@ -821,6 +829,7 @@ fn expand<'a, G: GraphDraft + 'a>(
                         records_down: (&records.down).into(),
                         up_scale: (&stacks.up_scale.tensor).into(),
                         activation,
+                        chunk_div: (&crate::operators::chunk_div(first, chunk_div)).into(),
                     },
                 )?
                 .value
@@ -951,6 +960,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
     ];
     let mut front_sources = graph.port(Element::i32(), &source_dims)?;
     let mut back_sources = graph.port(Element::i32(), &source_dims)?;
+    let mut file_sources = graph.port(Element::i32(), &source_dims)?;
     let mut ready_slot = graph.port(
         Element::i32(),
         &[Dim::from(magnitude_kernels::constants::READY_RING_WORDS)],
@@ -995,6 +1005,9 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
     let back_view = back_sources
         .tensor()
         .slice_leading(0, magnitude_kernels::constants::SOURCE_ROWS);
+    let file_view = file_sources
+        .tensor()
+        .slice_leading(0, magnitude_kernels::constants::SOURCE_ROWS);
     // Publish CPU-sited choices before `routed_stage_host` wakes `DecodeReactor`.
     layer.site_request(
         graph,
@@ -1007,6 +1020,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
     )?;
     let front_reads = layer.reads_for_sources(graph, &ports, front_view, constants)?;
     let back_reads = layer.reads_for_sources(graph, &ports, back_view, constants)?;
+    let file_reads = layer.reads_for_sources(graph, &ports, file_view, constants)?;
     let base = SumBase::of(
         graph,
         shared,
@@ -1029,6 +1043,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
         rows,
         front_sources.tensor(),
         back_sources.tensor_mut(),
+        file_sources.tensor_mut(),
         ready_slot.tensor_mut(),
         RecordTensors {
             gate: stacks.gate.as_mut().map(|(g, _)| g),
@@ -1133,11 +1148,13 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                 published: published.tensor_mut().into(),
             },
         )?;
-        // Top-level BatchMemOp(WAIT_VALUE_32: land_gate >= g_L).
+        // Stage 1 gate: opens immediately after Phase A (HostTier) CE DMA,
+        // BEFORE Phase B NVMe reads complete so `DecodeBack_Host` overlaps
+        // 100% with Phase B NVMe + PCIe H2D.
         let land_gate = graph.timeline(seismic::timeline::Wait);
-        layer.record_unified_decode(front_sources, back_sources, ready_slot, land_gate, true);
-        // DecodeBack: misses only (`late == 3`, `mode == 2`, early-return when `-1`).
-        let miss_product = layer.gate_up_part_mode(
+        // DecodeBack_Host: Phase A HostTier misses only (`late == 3`, `mode == 2`,
+        // early-return on `-1` for Hits & Phase B choices).
+        let host_miss_product = layer.gate_up_part_mode(
             graph,
             routed_gate_up::WorkflowArgs {
                 normalized: (&input).into(),
@@ -1163,11 +1180,62 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
             project_entry,
             &down_dimensions,
             routed_down_project::WorkflowArgs {
-                product: (&miss_product).into(),
+                product: (&host_miss_product).into(),
                 routes: routes.tensor().into(),
                 sources: (&back_reads.sources).into(),
                 expert_down: stacks.down.tensor().into(),
                 tier_down: (&back_reads.tier.down).into(),
+                routing: routing.tensor().into(),
+                step: ports.step.tensor().into(),
+                mode: 2.into(),
+                published: published.tensor_mut().into(),
+            },
+        )?;
+        // Stage 2 gate: opens after Phase B (NVMe) CE DMA completes.
+        let file_gate = graph.timeline(seismic::timeline::Wait);
+        layer.record_unified_decode(
+            front_sources,
+            back_sources,
+            file_sources,
+            ready_slot,
+            land_gate,
+            Some(file_gate),
+            true,
+        );
+        // DecodeBack_File: Phase B NVMe misses only (`late == 3`, `mode == 2`,
+        // early-return in <3 us when `!file_pending` and all entries are `-1`).
+        let file_tier_gate = file_reads.tier.gate.as_ref().ok_or("a gated layer's reads lack its gate")?;
+        let file_miss_product = layer.gate_up_part_mode(
+            graph,
+            routed_gate_up::WorkflowArgs {
+                normalized: (&input).into(),
+                routes: routes.tensor().into(),
+                sources: (&file_reads.sources).into(),
+                expert_gate: expert_gate.tensor().into(),
+                expert_up: stacks.up.tensor().into(),
+                tier_gate: file_tier_gate.into(),
+                tier_up: (&file_reads.tier.up).into(),
+                activation,
+                gate_scale: (&gate_scale.tensor).into(),
+                up_scale: (&stacks.up_scale.tensor).into(),
+                glu_limit: glu_limit.port().into(),
+            },
+            &gate_up_dims,
+            rows,
+            ports.step.tensor(),
+            routing.tensor(),
+            3,
+            None,
+        )?;
+        graph.enqueue(
+            project_entry,
+            &down_dimensions,
+            routed_down_project::WorkflowArgs {
+                product: (&file_miss_product).into(),
+                routes: routes.tensor().into(),
+                sources: (&file_reads.sources).into(),
+                expert_down: stacks.down.tensor().into(),
+                tier_down: (&file_reads.tier.down).into(),
                 routing: routing.tensor().into(),
                 step: ports.step.tensor().into(),
                 mode: 2.into(),
@@ -1201,7 +1269,15 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
     // Non-split-hits general routed (e.g. up-only or unsited): wait for `land_gate`,
     // then run expansion + combine over unmasked `back_sources`.
     let land_gate = graph.timeline(seismic::timeline::Wait);
-    layer.record_unified_decode(front_sources, back_sources, ready_slot, land_gate, false);
+    layer.record_unified_decode(
+        front_sources,
+        back_sources,
+        file_sources,
+        ready_slot,
+        land_gate,
+        None,
+        false,
+    );
     let product = match (experts, stacks.gate.as_ref()) {
         (ExpertEntries::Gated { decode, .. }, Some((expert_gate, gate_scale))) => {
             let glu_limit = crate::operators::GluLimitBinding::new(routes.tensor(), form.experts_expansion.limit);
@@ -1468,8 +1544,8 @@ pub(crate) fn general_routed<'a, G: GraphDraft + 'a>(
         (Some(Split::Combine(back, blocks)), _) if !decode => {
             let residual = residual.ok_or("a routed Combine reads no residual")?;
             let output = combine(
-                graph, shared, scatter, latent_up, planned, scope, weights, constants, residual, sum, &back.pass(blocks),
-                back.crossing.weights.tensor(), rows, form, shape, epsilon, None,
+                graph, shared, scatter, latent_up, planned, scope, weights, constants, residual, sum,
+                &back.pass(blocks), back.crossing.weights.tensor(), rows, form, shape, epsilon, None,
             )?;
             return Ok((output, None));
         }
@@ -1511,7 +1587,7 @@ pub(crate) fn general_routed<'a, G: GraphDraft + 'a>(
             rows,
             [&shape.experts, &shape.selected],
             constants,
-            |graph, grouped| expand(graph, experts, &stacks, grouped, form, shape),
+            |graph, grouped| expand(graph, experts, &stacks, grouped, form, shape, topology.chunk_div),
         )?;
         let output = combine(
             graph,
@@ -1900,7 +1976,7 @@ pub(crate) fn general_pass<'a, G: GraphDraft + 'a>(
         rows,
         [&shape.experts, &shape.selected],
         constants,
-        |graph, grouped| expand(graph, entries.experts, &stacks, grouped, form, shape),
+        |graph, grouped| expand(graph, entries.experts, &stacks, grouped, form, shape, topology.chunk_div),
     )
 }
 

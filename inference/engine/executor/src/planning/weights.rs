@@ -2088,6 +2088,11 @@ pub struct ModelLoadPlan {
     /// Target-prefill graph submission policy bound once from device capability
     /// (`ExecutionPlanDraft::prepare`).
     pub(super) prefill_submission: crate::programs::graph::PrefillSubmission,
+    /// Whether the settled prompt-group pass width requires parking the
+    /// drafter's resident weights in host RAM during single-stream target
+    /// prefill (discrete GPU where `idle_class > pass_room` and host RAM
+    /// holds the parked copy).
+    pub(super) parks_drafter_for_prefill: bool,
     /// O(1) role lookup over `target`, `head`, and `vision` in `weights()`
     /// order; rebuilt whenever those vectors change shape or roles.
     role_index: FxHashMap<WeightRole, WeightSlot>,
@@ -2121,6 +2126,7 @@ impl ModelLoadPlan {
             decode_rows: magnitude_kernels::constants::VERIFY_ROWS,
             head_steps: 1,
             prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
+            parks_drafter_for_prefill: false,
             role_index: FxHashMap::default(),
             bank_table_index: FxHashMap::default(),
         };
@@ -2199,6 +2205,24 @@ impl ModelLoadPlan {
     /// whole.
     pub fn pass(&self, limits: super::ResourceLimits) -> crate::PassLaunches {
         self.bank.as_ref().map_or(crate::PassLaunches::whole_chain(limits), |bank| bank.pass)
+    }
+
+    /// Whether prefill-only `Stage::Once(_)` graphs submit directly without
+    /// recording per-slot device graph executables (`ExpertBankPlan::direct_prefill_once`).
+    pub fn direct_prefill_once(&self) -> bool {
+        self.bank.as_ref().is_some_and(|bank| bank.direct_prefill_once)
+    }
+
+    /// Chunk divisor (`1`, `2`, or `4`) for CUDA `routed_experts` /
+    /// `routed_experts_up` intermediate scratch (`ExpertBankPlan::pass_chunk_div`).
+    pub fn pass_chunk_div(&self) -> u64 {
+        self.bank.as_ref().map_or(1, |bank| bank.pass_chunk_div.max(1))
+    }
+
+    /// Whether `merged.experts` is placed in host-mapped shared memory
+    /// (`ExpertBankPlan::pass_experts_shared`).
+    pub fn pass_experts_shared(&self) -> bool {
+        self.bank.as_ref().is_some_and(|bank| bank.pass_experts_shared)
     }
 
     /// Every weight byte the load holds, wherever it lies (what a weight
@@ -2363,6 +2387,35 @@ impl ModelLoadPlan {
                 .ok_or("target import demand underflows host absent granule")?;
         }
         Ok(ClaimDemand { host: weights.host.checked_add(self.host_tier_bytes()?).ok_or("target import demand overflows")?, ..weights })
+    }
+
+    /// The non-banked target weights imported by `load_target_without_bank`
+    /// while the transient `upload_window` is held: excludes the expert bank's
+    /// `storage_demand()` (minus absent granules) and `host_tier_bytes()`, both
+    /// of which are claimed and allocated only after `release_upload()` in
+    /// `claim_bank_growth` / `open_target_bank`.
+    pub fn target_weight_demand_without_bank(&self) -> Result<ClaimDemand, String> {
+        let full = self.target_weight_demand()?;
+        let Some(bank) = &self.bank else {
+            return Ok(full);
+        };
+        let bank_demand = bank.storage_demand()?;
+        let absent = bank.absent_demand();
+        let bank_net = ClaimDemand {
+            device: bank_demand
+                .device
+                .checked_sub(absent.device)
+                .ok_or("bank demand underflows absent device granule")?,
+            host: bank_demand
+                .host
+                .checked_sub(absent.host)
+                .ok_or("bank demand underflows absent host granule")?,
+            ..bank_demand
+        };
+        let host_tier = ClaimDemand { host: self.host_tier_bytes()?, ..ClaimDemand::default() };
+        full.checked_minus(bank_net)
+            .and_then(|demand| demand.checked_minus(host_tier))
+            .ok_or_else(|| "target non-bank weight demand underflows".to_owned())
     }
 
     /// The target import's uploads: device storage staged through host
@@ -2640,6 +2693,7 @@ impl ModelLoadPlan {
             decode_rows: magnitude_kernels::constants::VERIFY_ROWS,
             head_steps: 1,
             prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
+            parks_drafter_for_prefill: false,
             role_index: fx_map(),
             bank_table_index: fx_map(),
         };
@@ -3110,6 +3164,7 @@ impl ModelLoadPlan {
             decode_rows: magnitude_kernels::constants::VERIFY_ROWS,
             head_steps: method.head_steps(),
             prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
+            parks_drafter_for_prefill: false,
             role_index,
             bank_table_index: fx_map(),
         };
@@ -3145,6 +3200,49 @@ impl ModelLoadPlan {
         self.prefill_submission
     }
 
+    pub fn parks_drafter_for_prefill(&self) -> bool {
+        self.parks_drafter_for_prefill
+    }
+
+    /// Additional device staging bytes held by streamed tables when a prompt
+    /// group opens at `places` beyond the 1-place floor, matching runtime
+    /// `ProgramFamily::group_demand` (`DeviceTable::staging_bytes`). Excludes
+    /// tables owned by the expert bank (whose stagings are accounted in
+    /// `ExpertBankPlan::placed_demand`) and deduplicates tied weights.
+    pub fn streamed_table_staging_delta(&self, places: usize) -> Result<u64, String> {
+        if places <= 1 {
+            return Ok(0);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut total = 0u64;
+        for weight in self
+            .target
+            .iter()
+            .chain(self.head.iter().flat_map(|head| head.weights.iter()))
+        {
+            if weight.streamed().is_none() {
+                continue;
+            }
+            if self
+                .bank
+                .as_ref()
+                .is_some_and(|bank| bank.tables.iter().any(|table| table.has_role(weight.role)))
+            {
+                continue;
+            }
+            if !seen.insert((&weight.component.identity, &weight.descriptor.name)) {
+                continue;
+            }
+            let grown = weight
+                .staging_bytes(places)?
+                .saturating_sub(weight.staging_bytes(1)?);
+            total = total
+                .checked_add(grown)
+                .ok_or_else(|| "a group's streamed table stagings overflow".to_owned())?;
+        }
+        Ok(total)
+    }
+
     /// Bind the target-prefill submission policy once from the target device's
     /// capabilities ([`ExecutionPlanDraft::prepare`]).
     pub fn with_prefill_submission(
@@ -3155,14 +3253,77 @@ impl ModelLoadPlan {
         self
     }
 
+    /// Whether this load carries an optional narrow `DraftOutput` coarse-shortlist
+    /// projection in its drafter head weights.
+    pub fn has_draft_shortlist(&self) -> bool {
+        self.head
+            .as_ref()
+            .is_some_and(|head| head.weights.iter().any(|w| w.role.kind == WeightKind::DraftOutput))
+    }
+
+    /// Storage bytes of any optional `DraftOutput` coarse-shortlist weight (`0` if absent).
+    pub fn draft_shortlist_bytes(&self) -> Result<u64, String> {
+        let Some(head) = &self.head else {
+            return Ok(0);
+        };
+        let mut total = 0u64;
+        for w in &head.weights {
+            if w.role.kind == WeightKind::DraftOutput {
+                total = total
+                    .checked_add(self.weight_storage_bytes(w)?)
+                    .ok_or_else(|| "draft shortlist byte count overflows".to_owned())?;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Storage bytes of the target's `Output` projection (`0` if absent).
+    pub fn target_output_bytes(&self) -> Result<u64, String> {
+        let role = WeightRole {
+            scope: WeightScope::Target,
+            kind: WeightKind::Output,
+        };
+        match self.target_weight(role) {
+            Some(weight) => self.weight_storage_bytes(weight),
+            None => Ok(0),
+        }
+    }
+
+    /// Drop any optional `DraftOutput` coarse-shortlist weight so the drafter
+    /// falls back to the target's `Output` projection when the streamed expert
+    /// bank residency it displaces outweighs its readout speedup.
+    pub fn without_draft_shortlist(mut self) -> Self {
+        if let Some(head) = &mut self.head {
+            let before = head.weights.len();
+            head.weights.retain(|w| w.role.kind != WeightKind::DraftOutput);
+            if head.weights.len() != before {
+                self.rebuild_role_index();
+            }
+        }
+        self
+    }
+
     /// Resolve how target-prefill launches of `rows` rows submit under `limits`
-    /// using this load's single stored [`PrefillSubmission`] decision.
+    /// using this load's single stored [`PrefillSubmission`] decision, folded
+    /// with `direct_prefill_once` so `block.rs`, `certify.rs`, and `prepared.rs`
+    /// share one authority for `Stage::Run` submission mode.
     pub fn target_prefill_submission(
         &self,
         rows: u64,
         limits: crate::ResourceLimits,
     ) -> crate::programs::graph::SubmissionMode {
+        if self.direct_prefill_once() && rows > magnitude_kernels::constants::VERIFY_ROWS {
+            return crate::programs::graph::SubmissionMode::Direct;
+        }
         self.prefill_submission.mode_for_target_prefill(rows, limits)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_direct_prefill_once(mut self, direct: bool) -> Self {
+        if let Some(bank) = &mut self.bank {
+            bank.direct_prefill_once = direct;
+        }
+        self
     }
 
     /// Every byte `weight`, one of this load's, holds: its allocations
@@ -3260,22 +3421,28 @@ impl ModelLoadPlan {
     }
 
     /// Every device allocation of the load's weights
-    /// ([`Self::weight_device_allocations`]) in the order the load imports
-    /// them, each storage once: what a replay of the device's block
+    /// ([`Self::weight_device_allocations`]) tagged with its owning component
+    /// index (`0` target, `1` head, `2` vision) in the order the load imports
+    /// them, each storage once: what a replay of the device's per-entry block
     /// allocator places.
-    pub fn device_allocations(&self) -> Result<Vec<u64>, String> {
+    pub fn device_allocations(&self) -> Result<Vec<(usize, u64)>, String> {
         let capacity = self.target.len()
             + self.head().map_or(0, <[WeightPlan]>::len)
             + self.vision.as_ref().map_or(0, Vec::len);
         let mut allocations = Vec::with_capacity(capacity * 2);
-        visit_weight_storages(self, |_, weight| {
+        visit_weight_storages(self, |owner, weight| {
             for bytes in self.weight_device_allocation_sizes(weight)? {
                 if bytes > 0 {
-                    allocations.push(bytes);
+                    allocations.push((owner, bytes));
                 }
             }
             Ok(())
         })?;
+        if let Some(bank) = &self.bank {
+            for bytes in bank.unpooled_device_allocations()? {
+                allocations.push((0, bytes));
+            }
+        }
         Ok(allocations)
     }
 
@@ -4475,13 +4642,14 @@ pub(super) fn resident_dtype(role: WeightRole, activation: DType) -> DType {
     operators::resident_dtype(role.kind, activation)
 }
 
-/// Requantize oversized routed expert tensors in a draft head or separate
-/// drafter (`ExpertGate`, `ExpertUp`, `ExpertDown` stored wider than
-/// `gguf_q4_0`, such as `q8_0` or `f16`/`bf16`) to `gguf_q4_0` on import.
-/// Because draft tokens are strictly verified proposals (`precision.md` §3),
-/// narrowing draft routed layers to 4-bit per-32 symmetric quantization
-/// preserves acceptance parity while reclaiming DRAM for the target expert
-/// bank and accelerating draft passes.
+/// Requantize oversized draft tensors in a draft head or separate drafter
+/// (`ExpertGate`, `ExpertUp`, `ExpertDown`, and DSpark `MarkovProjection`
+/// stored wider than `gguf_q4_0`, such as `q8_0` or `f16`/`bf16`) to
+/// `gguf_q4_0` on import. Because draft tokens are strictly verified proposals
+/// (`precision.md` §3), narrowing draft routed layers and the Markov logit
+/// projection to 4-bit per-32 symmetric quantization preserves acceptance
+/// parity while reclaiming DRAM for the target expert bank and cutting
+/// per-step draft bandwidth by up to 3.55x.
 fn narrow_head_routed_experts(
     plans: &mut [WeightPlan],
     form: ResidentForm,
@@ -4492,11 +4660,14 @@ fn narrow_head_routed_experts(
         return Ok(());
     };
     for weight in plans.iter_mut() {
-        let is_routed = matches!(
+        let eligible = matches!(
             weight.role.kind,
-            WeightKind::ExpertGate | WeightKind::ExpertUp | WeightKind::ExpertDown
+            WeightKind::ExpertGate
+                | WeightKind::ExpertUp
+                | WeightKind::ExpertDown
+                | WeightKind::MarkovProjection
         );
-        if !is_routed
+        if !eligible
             || !weight.descriptor.transforms.is_empty()
             || weight.scale.is_some()
             || weight.upload != weight.source
@@ -6676,10 +6847,14 @@ mod draft_path_floor_tests {
                 bound: packing_bound(resident, &shape),
                 holding: Holding::Whole,
             };
+            let bf16 = Element::bf16();
+            let bf16_res =
+                resident_storage(bf16, ScaledActivations::Rounded, DType::BF16, layout).unwrap();
             let mut plans = vec![
                 make_plan(WeightKind::ExpertGate, q8, q8_res),
                 make_plan(WeightKind::ExpertUp, q4, q4_res),
                 make_plan(WeightKind::ExpertDown, q8, q8_res),
+                make_plan(WeightKind::MarkovProjection, bf16, bf16_res),
             ];
             narrow_head_routed_experts(&mut plans, form, layout).unwrap();
             assert!(plans[0].descriptor.is_draft_q4_0());
@@ -6690,6 +6865,9 @@ mod draft_path_floor_tests {
             assert!(plans[2].descriptor.is_draft_q4_0());
             assert_eq!(plans[2].upload, q4);
             assert_eq!(plans[2].resident, q4_res);
+            assert!(plans[3].descriptor.is_draft_q4_0());
+            assert_eq!(plans[3].upload, q4);
+            assert_eq!(plans[3].resident, q4_res);
         }
     }
 
@@ -6862,6 +7040,78 @@ mod draft_path_floor_tests {
                 "DraftOutput repack slot must be retained for eviction/reimport on {layout:?}"
             );
         }
+    }
+
+    #[test]
+    fn streamed_table_staging_delta_matches_weight_staging_bytes_and_deduplicates_tied_tables() {
+        let flights = TableFlights {
+            flights: super::super::FlightDepth::SERIAL,
+            lanes: 2,
+            fronts: false,
+        };
+        let make_streamed = |name: &str, role: WeightRole| WeightPlan {
+            component: ArtifactComponent {
+                kind: ArtifactComponentKind::Target,
+                identity: ArtifactIdentity([0; 32]),
+            },
+            role,
+            descriptor: WeightDescriptor::stored(name, [65536, 2048]),
+            shape: vec![4096, 2048],
+            source: Element::f16(),
+            upload: Element::f16(),
+            resident: Element::f16(),
+            source_bytes: 65536 * 2048 * 2,
+            resident_bytes: 4096 * 2048 * 2,
+            scale: None,
+            bound: 0,
+            holding: Holding::Streamed(StreamedRows {
+                table_rows: 65536,
+                staging_rows: 512,
+                landing_rows: 16,
+                directory: DirectoryForm::Dense,
+                fill: TableFill::Imported(flights),
+            }),
+        };
+        let table = make_streamed(
+            "engram.weight",
+            WeightRole {
+                scope: WeightScope::Target,
+                kind: WeightKind::Embedding,
+            },
+        );
+        let tied = make_streamed(
+            "engram.weight",
+            WeightRole {
+                scope: WeightScope::Target,
+                kind: WeightKind::Output,
+            },
+        );
+        let expected_delta = table.staging_bytes(8).unwrap() - table.staging_bytes(1).unwrap();
+        assert!(expected_delta > 0, "streamed table must grow staging bytes with places");
+        let load = ModelLoadPlan {
+            target: vec![table, tied],
+            head: None,
+            vision: None,
+            host_tables: Vec::new(),
+            readout_candidates: Vec::new(),
+            readout_choices: Vec::new(),
+            unplaced_output: Vec::new(),
+            bank: None,
+            record_ports: None,
+            recorded_routes: false,
+            decode_rows: magnitude_kernels::constants::VERIFY_ROWS,
+            head_steps: 1,
+            prefill_submission: crate::programs::graph::PrefillSubmission::Graphed,
+            parks_drafter_for_prefill: false,
+            role_index: FxHashMap::default(),
+            bank_table_index: FxHashMap::default(),
+        };
+        assert_eq!(load.streamed_table_staging_delta(1).unwrap(), 0);
+        assert_eq!(
+            load.streamed_table_staging_delta(8).unwrap(),
+            expected_delta,
+            "tied streamed tables must be counted once and match WeightPlan::staging_bytes delta"
+        );
     }
 }
 

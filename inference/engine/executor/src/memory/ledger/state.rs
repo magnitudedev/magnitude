@@ -107,6 +107,14 @@ pub(super) struct State {
     /// Reclamation strategy for every cache and pool entry, keyed by `EntryId`,
     /// set at entry creation and removed on [`Self::release`].
     pub(super) reclaim: HashMap<EntryId, super::admission::Reclaim>,
+    /// Marginal value per byte of growing `CacheKind::Bank` into the bytes
+    /// actually freed by evicting `CacheKind::GraphSlots`, priced at
+    /// `free_room -> free_room + graph_slots_bytes`.
+    pub(super) bank_marginal_graph_slots: Option<Value>,
+    /// Marginal value per byte of growing `CacheKind::Bank` into the bytes
+    /// actually freed by evicting `CacheKind::Prefix`, priced at
+    /// `free_room -> free_room + prefix_bytes`.
+    pub(super) bank_marginal_prefix: Option<Value>,
 }
 
 /// The store's latest folded reading and the per-reading state that only
@@ -411,6 +419,17 @@ impl State {
         self.taken -= bytes.min(self.taken);
     }
 
+    /// Highest live per-byte [`Value`] across held `CacheKind::Bank` entries
+    /// (seconds saved per byte held), or [`Value::NONE`] when unvalued.
+    pub(super) fn bank_value(&self) -> Value {
+        self.held
+            .values()
+            .filter(|entry| entry.bytes > 0 && entry.holding == Holding::Cache(CacheKind::Bank))
+            .map(|entry| entry.value)
+            .max()
+            .unwrap_or(Value::NONE)
+    }
+
     /// Whether idle `CacheKind::GraphSlots` should yield to `CacheKind::Bank`
     /// growth: true when the bank's value per byte meets or exceeds idle graph
     /// slots' rebuild value per byte (or when graph slots are unvalued).
@@ -445,6 +464,15 @@ impl State {
                 _ => {}
             }
         }
+        // Prefer the victim-specific marginal value of the bank's growth into
+        // `other`'s actual releasable bytes over the average value of its
+        // already-held hot slots.
+        let marginal = match other {
+            CacheKind::GraphSlots => self.bank_marginal_graph_slots,
+            CacheKind::Prefix => self.bank_marginal_prefix,
+            _ => None,
+        };
+        let bank = marginal.or(bank);
         match (bank, target) {
             (Some(bank), Some(target)) => target <= bank,
             (None, Some(target)) => target == Value::NONE,

@@ -187,7 +187,7 @@ fn native_resolve_hpp_matches_contended_dma_physics() {
     let ones = f32_tensor(&[h], &vec![1.0f32; h as usize]);
     let bias = zeros(f32, &[e]);
     let expert_scale = zeros(f32, &[0]);
-    let step = i32_tensor(&[constants::STEP_WORDS], &[1, 0, 0, 0]);
+    let step = i32_tensor(&[constants::STEP_WORDS], &magnitude_kernels::step_words(1, 0));
 
     let run_with_policy = |pol: &[i32]| -> (Vec<i32>, Vec<i32>) {
         let mut routes = zeros(seismic::Element::i32(), &[1, k]);

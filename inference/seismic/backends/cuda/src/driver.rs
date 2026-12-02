@@ -251,6 +251,10 @@ driver! {
     occupancy_max_active_blocks: unsafe extern "system" fn(*mut c_int, Handle, c_int, usize) -> ResultCode => "cuOccupancyMaxActiveBlocksPerMultiprocessor",
     error_string: unsafe extern "system" fn(ResultCode, *mut *const c_char) -> ResultCode => "cuGetErrorString";
     optional {
+        // Driver API 5.5+: stream priority range and prioritized stream creation
+        // (used to isolate high-priority decode demand H2D from background copies).
+        ctx_get_stream_priority_range: unsafe extern "system" fn(*mut c_int, *mut c_int) -> ResultCode => "cuCtxGetStreamPriorityRange",
+        stream_create_with_priority: unsafe extern "system" fn(*mut Handle, c_uint, c_int) -> ResultCode => "cuStreamCreateWithPriority",
         // Driver API 11.7+: a graph node of stream memory operations on a
         // 32-bit word (a host gate's wait, a device signal to the host), and
         // its word and value set on an executable graph.
@@ -423,6 +427,12 @@ pub(crate) struct ContextInner {
     /// default stream it would also wait for every later queued launch of
     /// the blocking execution streams (a pipelined next step).
     transfer: Handle,
+    /// Pre-allocated `CU_EVENT_BLOCKING_SYNC` events reused by
+    /// [`Context::synchronize`] and [`transfer_and_sync`] so uploads, downloads,
+    /// and stream waits never call `cuEventCreate` or `cuEventDestroy_v2`
+    /// while a host-gated compute flight is active (avoiding driver context
+    /// lock deadlocks on Windows WDDM).
+    blocking_events: std::sync::Mutex<Vec<Handle>>,
     /// Where the device's memory is the host's, what the driver holds for
     /// the process outside its resident set: each allocation below adds
     /// itself as it is made and takes itself off as it is freed (device
@@ -493,6 +503,7 @@ impl Context {
             raw,
             ordinal,
             transfer: std::ptr::null_mut(),
+            blocking_events: std::sync::Mutex::new(Vec::new()),
             driver_memory: OnceLock::new(),
             own_entry: OnceLock::new(),
             stack: stack_growth(ordinal),
@@ -506,10 +517,52 @@ impl Context {
             let _current = context.enter()?;
             let mut stream = std::ptr::null_mut();
             unsafe { context.driver.check((context.driver.stream_create)(&mut stream, CU_STREAM_NON_BLOCKING), "transfer stream creation")? };
+            // Pre-warm blocking sync events while the context is idle so
+            // runtime uploads/downloads/waits never call `cuEventCreate` or
+            // `cuEventDestroy_v2` during host-gated flights.
+            let mut events = Vec::with_capacity(2);
+            for _ in 0..2 {
+                let mut event = std::ptr::null_mut();
+                if unsafe { (context.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC) } == 0 && !event.is_null() {
+                    events.push(event);
+                }
+            }
+            *context
+                .blocking_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = events;
             stream
         };
         context.raise_stack(RESERVED_STACK_BYTES)?;
         Ok(Arc::new(context))
+    }
+
+    /// Borrow a pooled `CU_EVENT_BLOCKING_SYNC` handle for this context,
+    /// creating one only on pool miss. Caller must have already entered this
+    /// context and must return the handle via [`Self::release_blocking_event`].
+    fn acquire_blocking_event(&self, what: &'static str) -> Result<Handle, DriverError> {
+        if let Some(event) = self
+            .blocking_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+        {
+            return Ok(event);
+        }
+        let mut event = std::ptr::null_mut();
+        unsafe { self.driver.check((self.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC), what)? };
+        Ok(event)
+    }
+
+    /// Return a `CU_EVENT_BLOCKING_SYNC` handle to this context's pool so it
+    /// is never destroyed via `cuEventDestroy_v2` during active flights.
+    fn release_blocking_event(&self, event: Handle) {
+        if !event.is_null() {
+            self.blocking_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(event);
+        }
     }
 
     /// Wait for every command queued on `stream` to complete, the thread
@@ -517,13 +570,12 @@ impl Context {
     /// them. This is the one way the host waits for a stream.
     pub(crate) fn synchronize(&self, stream: Handle, what: &'static str) -> Result<(), DriverError> {
         let _current = self.enter()?;
-        let mut event = std::ptr::null_mut();
-        unsafe { self.driver.check((self.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC), what)? };
+        let event = self.acquire_blocking_event(what)?;
         let waited = self
             .driver
             .check(unsafe { self.enqueue().event_record(event, stream) }, what)
             .and_then(|()| self.driver.check(unsafe { (self.driver.event_synchronize)(event) }, what));
-        unsafe { (self.driver.event_destroy)(event) };
+        self.release_blocking_event(event);
         waited
     }
 
@@ -751,7 +803,7 @@ impl Context {
     /// (`stack_growth`), and this context charges it to its device store's
     /// own entry and, where the device's memory is the host's, to the driver
     /// memory.
-    pub(crate) fn reserve_function_stack(&self, function: Handle) -> Result<(), DriverError> {
+    pub(crate) fn reserve_function_stack(&self, name: &str, function: Handle) -> Result<(), DriverError> {
         let mut local = 0;
         {
             let _current = self.enter()?;
@@ -776,6 +828,15 @@ impl Context {
                 stack.1.push(Charge::took(change, entry, taken, Wiring::Pageable));
             }
         }
+        if local > 1024 || taken > 0 {
+            tracing::info!(
+                kernel = name,
+                local_bytes = local,
+                taken_bytes = taken,
+                stack_limit = self.stack_limit.load(std::sync::atomic::Ordering::Acquire),
+                "CUDA kernel local stack reservation"
+            );
+        }
         Ok(())
     }
 
@@ -798,6 +859,13 @@ impl Context {
         let next = Charge::took(change, entry, peak_bytes, Wiring::Pageable);
         drop(guard.1.replace(next));
         self.driver_allocated(delta);
+        if delta >= (32 << 20) {
+            tracing::info!(
+                delta_bytes = delta,
+                peak_bytes,
+                "CUDA context graph pool charge grew"
+            );
+        }
     }
 
     pub fn ordinal(&self) -> c_int {
@@ -846,7 +914,13 @@ impl DropInChange for ContextInner {
     /// The context's release, which returns the stack and retained graph pool
     /// memory it holds, runs before the fields' charges drop inside one change.
     fn before_drop(&mut self) {
-        if !self.transfer.is_null() {
+        let blocking_events = std::mem::take(
+            &mut *self
+                .blocking_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if !self.transfer.is_null() || !blocking_events.is_empty() {
             let mut previous = std::ptr::null_mut();
             let entered = unsafe {
                 self.driver
@@ -861,8 +935,17 @@ impl DropInChange for ContextInner {
                     })
             };
             if let Ok(_current) = entered {
-                unsafe {
-                    (self.driver.stream_destroy)(self.transfer);
+                for event in blocking_events {
+                    if !event.is_null() {
+                        unsafe {
+                            (self.driver.event_destroy)(event);
+                        }
+                    }
+                }
+                if !self.transfer.is_null() {
+                    unsafe {
+                        (self.driver.stream_destroy)(self.transfer);
+                    }
                 }
             }
         }
@@ -899,10 +982,12 @@ const CU_LIMIT_STACK_SIZE: c_int = 0;
 const LOCAL_SIZE_BYTES: c_int = 3;
 
 /// The per-thread stack every context of the process reserves when it is
-/// retained, before anything measures the device: the usable capacity then
-/// already excludes it, and the engine's kernels, whose frames reach 1,528
-/// bytes on Ada and Ampere, never grow it.
-pub(crate) const RESERVED_STACK_BYTES: usize = 2048;
+/// retained, before anything measures the device: matches CUDA's default
+/// 1024-byte stack limit (all tuned DS4/Qwen kernels stay well under 1024 B,
+/// e.g. `<= 96 B` on SM120/SM86), avoiding ~340 MiB of unnecessary pre-reserved
+/// stack on 170-SM GPUs while [`Context::reserve_function_stack`] still raises
+/// the limit dynamically for any kernel whose `LOCAL_SIZE_BYTES` exceeds it.
+pub(crate) const RESERVED_STACK_BYTES: usize = 1024;
 
 /// Device memory the process's stack reservation took beyond
 /// `RESERVED_STACK_BYTES`, per device ordinal: the driver keeps it for the
@@ -969,6 +1054,38 @@ impl Stream {
             context.driver.check(
                 (context.driver.stream_create)(&mut raw, CU_STREAM_NON_BLOCKING),
                 "stream creation",
+            )?;
+        }
+        Ok(Arc::new(Self {
+            raw,
+            context: context.clone(),
+        }))
+    }
+
+    /// Create a non-blocking CUDA stream at the device's highest priority
+    /// (`greatestPriority` from `cuCtxGetStreamPriorityRange`), falling back to
+    /// [`Self::new`] if the driver does not expose stream priorities.
+    pub fn new_high_priority(context: &Arc<Context>) -> Result<Arc<Self>, DriverError> {
+        let (Some(get_range), Some(create_prio)) = (
+            context.driver.ctx_get_stream_priority_range,
+            context.driver.stream_create_with_priority,
+        ) else {
+            return Self::new(context);
+        };
+        let _current = context.enter()?;
+        let mut least: c_int = 0;
+        let mut greatest: c_int = 0;
+        unsafe {
+            context.driver.check(
+                get_range(&mut least, &mut greatest),
+                "stream priority range query",
+            )?;
+        }
+        let mut raw = std::ptr::null_mut();
+        unsafe {
+            context.driver.check(
+                create_prio(&mut raw, CU_STREAM_NON_BLOCKING, greatest),
+                "high-priority stream creation",
             )?;
         }
         Ok(Arc::new(Self {
@@ -1735,13 +1852,7 @@ fn transfer_and_sync(
     let _current = context.enter()?;
     let driver = &context.driver;
     run_transfer_and_sync(
-        || {
-            let mut event = std::ptr::null_mut();
-            unsafe {
-                driver.check((driver.event_create)(&mut event, EVENT_BLOCKING_SYNC), sync_operation)?;
-            }
-            Ok(event)
-        },
+        || context.acquire_blocking_event(sync_operation),
         || driver.check(enqueue(), operation),
         |&event| {
             driver.check(
@@ -1753,9 +1864,7 @@ fn transfer_and_sync(
         || unsafe {
             (driver.stream_synchronize)(context.transfer);
         },
-        |event| unsafe {
-            (driver.event_destroy)(event);
-        },
+        |event| context.release_blocking_event(event),
     )
 }
 
@@ -2891,9 +3000,9 @@ pub(crate) fn load_module(
             .map(|(entry, change)| Charge::took(change, entry, taken, Wiring::Pageable)),
     }));
     drop(change);
-    for &function in &functions {
+    for (&name, &function) in entries.iter().zip(&functions) {
         context
-            .reserve_function_stack(function)
+            .reserve_function_stack(name, function)
             .map_err(JitError::Driver)?;
     }
     Ok((module, functions))

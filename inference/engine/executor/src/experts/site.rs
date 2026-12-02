@@ -2207,6 +2207,9 @@ fn wait_site_ready(
     timeout: std::time::Duration,
     context: impl FnOnce() -> String,
 ) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    const SPIN_BEFORE_YIELD: u32 = 0;
+    #[cfg(not(target_os = "macos"))]
     const SPIN_BEFORE_YIELD: u32 = 1024;
     let began = std::time::Instant::now();
     let mut spins: u32 = 0;
@@ -2224,12 +2227,21 @@ fn wait_site_ready(
         if began.elapsed() >= timeout {
             return Err(format!("{} timed out after {:?}", context(), timeout));
         }
-        if spins < SPIN_BEFORE_YIELD {
-            spins += 1;
-            std::hint::spin_loop();
-        } else {
-            spins = 0;
-            std::thread::yield_now();
+        #[cfg(target_os = "macos")]
+        {
+            let _ = &mut spins;
+            let _ = SPIN_BEFORE_YIELD;
+            std::thread::sleep(std::time::Duration::from_micros(20));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if spins < SPIN_BEFORE_YIELD {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                spins = 0;
+                std::thread::yield_now();
+            }
         }
     }
 }

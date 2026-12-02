@@ -2,7 +2,7 @@ use super::{
     GroupExtents, GroupRows,
     block::{BlockCarries, BlockGraphInputs, BlockGraphs, PreparedTargetBlockGraph, SealedBlockGraph, certify_carry},
     bound::{
-        BlockBindings, BoundPerLayerEntry, BoundTargetGraphs, GroupBuffers, PassBuffers, TokenRows,
+        BlockBindings, BoundPerLayerEntry, BoundTargetGraphs, GroupBuffers, TokenRows,
         bind_block_graphs, zeros,
     },
     certify::{TargetFamilyCertificate, certify_target_family},
@@ -36,7 +36,7 @@ use crate::{
     },
     programs::{
         graph::tap::{TapEntry, TapPositions},
-        native_constants::{ConstantTensors, FamilyConstants, distinct_storage_bytes},
+        native_constants::{ConstantTensors, FamilyConstants},
     },
     stored_table::SelectionNotice,
 };
@@ -63,7 +63,7 @@ pub struct PreparedTargetGraphs {
     /// (`TargetFamilyCertificate::upload_regions`).
     upload_regions: Vec<u64>,
     /// The most history segments a launch has.
-    max_segments: u64,
+    pub(super) max_segments: u64,
     /// The state each block keeps, which decides the class a launch
     /// selects per block.
     pub(super) keeps: Vec<BlockKeeps>,
@@ -77,6 +77,18 @@ pub struct PreparedTargetGraphs {
     /// takes its scoring class.
     selections: Vec<Option<crate::SelectionBinding>>,
     family: NativeGraphFamily,
+    /// Startup decode-only floor workspace bytes: the max workspace across
+    /// entries, per-layer entries, untapped runs, and decode block runs
+    /// (`rows <= VERIFY_ROWS`). All prefill graphs (`rows > VERIFY_ROWS`,
+    /// `Fill`, and `Pass`) exceeding this share one elastic `NativeGraphArena`
+    /// held by `BoundTargetGraphs::prefill_arena` during prompt groups.
+    floor_workspace_bytes: u64,
+    /// Largest 1-place prefill block workspace (`rows > VERIFY_ROWS`,
+    /// `OnceStage::Fill`, or 1-place `OnceStage::Pass`).
+    prefill_floor_workspace_bytes: u64,
+    /// Multi-launch `OnceStage::Pass` workspace bytes (`pass_rows > passes.region`),
+    /// keyed by `pass_rows`.
+    pass_workspaces: BTreeMap<u64, u64>,
     max_output_bytes: u64,
     /// Per block, the tap indices its graph writes.
     taps: Vec<BlockTaps>,
@@ -86,13 +98,16 @@ pub struct PreparedTargetGraphs {
     pooled: Vec<Option<PooledSource>>,
     /// The first block of the stateless tail (`stateless_tail`).
     stateless_tail: usize,
+    /// Per-block trailing-token causal receptive field for the trailing run of
+    /// finite-sliding-window / shared-history blocks (`windowed_tail`).
+    windowed_tail: Vec<Option<usize>>,
     /// The per-layer entry graph per row class, of a per-layer entry.
     pub(super) per_layer_entries: BTreeMap<u64, PreparedPerLayerEntryGraph>,
     /// The rows of each copy of the selection notice a load with stored
     /// tables binds (`notice_rows`).
     notice_rows: Option<u64>,
     /// What its prompt groups' buffers span (`GroupRows`).
-    group: GroupRows,
+    pub(super) group: GroupRows,
     windows: u64,
     /// How each block is served, which decides its stages, with its routed
     /// layer's values (`block_served`), whose crossing and merged positions
@@ -536,6 +551,140 @@ pub(super) fn trailing_run(blocks: usize, stateless: impl Fn(usize) -> bool) -> 
         .take_while(|&index| stateless(index))
         .last()
         .unwrap_or(blocks)
+}
+
+/// Finite sliding-window bound required by an attached head/drafter (e.g.
+/// `Some(128)` for DeepSeek-V4.1 DSpark): `Some(max_rows)` when every history
+/// domain of `head_state()` is a finite `HistoryDomainKind::Window`,
+/// `Some(1)` when there is no head history, or `None` when any head layer
+/// attends unbounded full/block history (`HistoryDomainKind::Token | Block`).
+fn head_tap_window(state: &StateResourcePlan) -> Option<usize> {
+    let Some(head) = state.head_state() else {
+        return Some(1);
+    };
+    let mut max_window: Option<usize> = None;
+    for domain in &head.domains {
+        match domain.kind {
+            magnitude_state::HistoryDomainKind::Window { rows } => {
+                max_window = Some(max_window.map_or(rows, |cur| cur.max(rows)));
+            }
+            magnitude_state::HistoryDomainKind::Shared { .. } => {}
+            magnitude_state::HistoryDomainKind::Token
+            | magnitude_state::HistoryDomainKind::Block { .. } => return None,
+        }
+    }
+    Some(max_window.unwrap_or(1))
+}
+
+/// Classification of one block for [`windowed_tail_of`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TailBlockKind {
+    /// Block owns unbounded state (full KV, pooled KV, indexer keys, or bank).
+    Stateful,
+    /// Block reads another layer's history and writes no own KV window.
+    Shared,
+    /// Block's only persistent state is its own causal sliding window of `W` rows.
+    Window(usize),
+}
+
+/// Pure recurrence for [`windowed_tail`]: walks backwards from `blocks - 1`,
+/// accumulating the exact trailing-token causal receptive field `R(b)` for
+/// each block in the trailing finite-window/shared run.
+pub(super) fn windowed_tail_of(
+    blocks: usize,
+    kind: impl Fn(usize) -> TailBlockKind,
+    taps: &[BlockTaps],
+    tap_window: Option<usize>,
+) -> Vec<Option<usize>> {
+    let mut fields = vec![None; blocks];
+    let mut need: usize = 1;
+    for index in (0..blocks).rev() {
+        let block_kind = kind(index);
+        if block_kind == TailBlockKind::Stateful {
+            break;
+        }
+        let has_tap = taps[index] != BlockTaps::default();
+        if has_tap && tap_window.is_none() {
+            break;
+        }
+        if let Some(w) = tap_window {
+            if taps[index].output.is_some() || taps[index].middle.is_some() {
+                need = need.max(w);
+            }
+        }
+        let shift = match block_kind {
+            TailBlockKind::Shared => 0,
+            TailBlockKind::Window(rows) if rows >= 1 => rows - 1,
+            TailBlockKind::Window(_) | TailBlockKind::Stateful => break,
+        };
+        let Some(next_need) = need.checked_add(shift) else {
+            break;
+        };
+        need = next_need;
+        if let Some(w) = tap_window {
+            if taps[index].entry.is_some() {
+                need = need.max(w);
+            }
+        }
+        fields[index] = Some(need);
+    }
+    fields
+}
+
+/// Per-block trailing-token causal receptive field `R(b)` for the longest
+/// trailing run of blocks whose only persistent state is a finite sliding
+/// window (`HistoryDomainKind::Window { rows: W }`) or shared history, with
+/// no recurrent bank, no owned pooled source rows (`LayerRef::Pooled`), and
+/// no owned indexer keys (`LayerRef::IndexKeys`).
+///
+/// On DeepSeek-V4.1 (`40` blocks, last `Full` KV producer at block `20`,
+/// `W = 128` for `21..40`), this derives `R(21) = 1 + 19 * 127 = 2,414` and
+/// `R(39) = 128` directly from the model definition with zero hardcoded constants.
+pub(super) fn windowed_tail(
+    state: &StateResourcePlan,
+    keeps: &[BlockKeeps],
+    taps: &[BlockTaps],
+) -> Vec<Option<usize>> {
+    let target = state.target_state();
+    let tap_window = head_tap_window(state);
+    windowed_tail_of(
+        keeps.len(),
+        |index| {
+            let block = index as u32;
+            let layer = LayerRef::Target(block);
+            if keeps[index] != BlockKeeps::History {
+                return TailBlockKind::Stateful;
+            }
+            let owns_compressed = target.domains.iter().any(|store| {
+                store.components.iter().any(|component| {
+                    matches!(
+                        component.layer,
+                        LayerRef::Pooled { block: owner, .. }
+                            | LayerRef::IndexKeys { block: owner, .. }
+                            if owner == block
+                    )
+                })
+            });
+            if owns_compressed {
+                return TailBlockKind::Stateful;
+            }
+            let Some(history) = target.layer_history(layer) else {
+                return TailBlockKind::Stateful;
+            };
+            if history.component.layer != layer {
+                TailBlockKind::Shared
+            } else {
+                match history.store.kind {
+                    magnitude_state::HistoryDomainKind::Window { rows } if rows >= 1 => {
+                        TailBlockKind::Window(rows)
+                    }
+                    _ => TailBlockKind::Stateful,
+                }
+            }
+        },
+        taps,
+        tap_window,
+    )
 }
 
 /// The draft input row width (`taps · hidden`) when a separate draft taps
@@ -1030,41 +1179,16 @@ pub(super) fn block_graph_shapes(
 }
 
 impl PreparedTargetGraphs {
-    /// Bytes binding allocates: the distinct graph constants, the floor
-    /// group's buffers and the pass's (`GroupExtents`), and the selection
-    /// notice (`notice_bytes`).
-    pub fn binding_constant_bytes(&self) -> Result<u64, String> {
-        let floor = self.group_extents(1);
-        let (group, pass, notice) = (floor.bytes()?, floor.pass_bytes()?, notice_bytes(self.notice_rows)?);
-        let bar_prefill_bytes = match &self.block_attn_res {
-            Some(bar) => {
-                let exts = super::block_attn_res_graph::BarStepBuffers::extents(
-                    bar.schedule.max_sources,
-                    bar.schedule.max_bank,
-                    self.passes.region,
-                    bar.hidden,
-                );
-                let prefill = super::extents_bytes(exts.iter())?
-                    .checked_mul(self.passes.launches as u64)
-                    .ok_or_else(|| "BlockAttnRes prefill buffers overflow".to_string())?;
-                let floor_split = super::block_attn_res_graph::bar_floor_split_bytes(
-                    &bar.split_shapes,
-                    self.passes.region,
-                )?;
-                let scratch = super::block_attn_res_graph::block_attn_res_runtime_scratch_bytes(
-                    self.passes.region,
-                    bar.hidden,
-                    bar.schedule.max_sources,
-                    bar.schedule.max_bank,
-                );
-                prefill
-                    .checked_add(floor_split)
-                    .and_then(|v| v.checked_add(scratch))
-                    .ok_or_else(|| "BlockAttnRes runtime scratch overflow".to_string())?
-            }
-            None => 0,
-        };
-        distinct_storage_bytes(
+    /// Bytes binding allocates: the distinct graph constants, the decode floor
+    /// group's buffers (`GroupRows::floor_extents`), and the selection notice
+    /// (`notice_bytes`). Split crossing and merged pass buffers live in
+    /// elastic `GroupBuffers` (`group_bytes`) and are freed on transition to
+    /// decode.
+    /// Individual device allocation extents that binding allocates: distinct
+    /// graph constants, the decode floor group's buffers (`GroupRows::floor_extents`),
+    /// the selection notice (`notice_bytes`), and any `BlockAttnRes` runtime buffers.
+    pub fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
+        let mut allocs = crate::programs::native_constants::distinct_storage_allocations(
             self.entries
                 .values()
                 .flat_map(|entry| entry.constants.iter())
@@ -1072,12 +1196,49 @@ impl PreparedTargetGraphs {
                     let runs = graphs.runs.iter().flat_map(|(_, graph)| graph.constants.iter());
                     runs.chain(graphs.passes.iter().flat_map(|(_, graph)| graph.constants.iter()))
                 })),
-        )?
-        .checked_add(group)
-        .and_then(|bytes| bytes.checked_add(pass))
-        .and_then(|bytes| bytes.checked_add(notice))
-        .and_then(|bytes| bytes.checked_add(bar_prefill_bytes))
-        .ok_or_else(|| "target binding charge overflows".into())
+        )?;
+        let floor = self.group.floor_extents();
+        allocs.extend(floor.allocations()?);
+        let notice = notice_bytes(self.notice_rows)?;
+        if notice > 0 {
+            allocs.push(notice);
+        }
+        if let Some(bar) = &self.block_attn_res {
+            let exts = super::block_attn_res_graph::BarStepBuffers::extents(
+                bar.schedule.max_sources,
+                bar.schedule.max_bank,
+                self.passes.region,
+                bar.hidden,
+            );
+            let prefill_allocs = super::extents_allocations(exts.iter())?;
+            for _ in 0..self.passes.launches {
+                allocs.extend_from_slice(&prefill_allocs);
+            }
+            allocs.extend(super::block_attn_res_graph::bar_floor_split_allocations(
+                &bar.split_shapes,
+                self.passes.region,
+            )?);
+            allocs.extend(
+                super::block_attn_res_graph::block_attn_res_runtime_scratch_allocations(
+                    self.passes.region,
+                    bar.hidden,
+                    bar.schedule.max_sources,
+                    bar.schedule.max_bank,
+                    self.max_segments.max(1),
+                    bar.schedule.blocks.len(),
+                )?,
+            );
+        }
+        Ok(allocs)
+    }
+
+    pub fn binding_constant_bytes(&self) -> Result<u64, String> {
+        self.binding_constant_allocations()?
+            .into_iter()
+            .try_fold(0u64, |acc, bytes| {
+                acc.checked_add(bytes)
+                    .ok_or_else(|| "target binding charge overflows".into())
+            })
     }
 
     /// The buffers a prompt group of `places` places holds.
@@ -1085,60 +1246,45 @@ impl PreparedTargetGraphs {
         self.group.extents(&self.served, places)
     }
 
-    /// The bytes a prompt group of `places` places' own buffers hold beside
-    /// the floor's (`GroupRows::group_bytes`).
-    pub(crate) fn group_bytes(&self, places: usize) -> Result<u64, String> {
-        let base = self.group.group_bytes(&self.served, places)?;
-        if places <= 1 {
-            return Ok(base);
-        }
+    /// Unified elastic prefill workspace arena bytes required for a prompt
+    /// group of `places` places beyond the decode-only startup floor workspace,
+    /// or `0` when every prefill graph up to `places` fits in the floor arena.
+    pub(super) fn prefill_arena_bytes(&self, places: usize) -> u64 {
+        super::certify::prefill_arena_bytes(
+            self.floor_workspace_bytes,
+            self.prefill_floor_workspace_bytes,
+            self.passes,
+            &self.pass_workspaces,
+            places,
+        )
+    }
+
+    /// Per-contract demand a prompt group of `places` places' own buffers,
+    /// unified elastic prefill workspace arena, and BlockAttnRes group scratch
+    /// hold beside the floor's (`GroupRows::group_demand`).
+    pub(crate) fn group_demand(&self, places: usize) -> Result<crate::memory::ClaimDemand, String> {
+        let buffers = self.group.group_demand(&self.served, places)?;
         let bar_group_bytes = match &self.block_attn_res {
-            Some(bar) => {
-                let exts = super::block_attn_res_graph::BarStepBuffers::extents(
-                    bar.schedule.max_sources,
-                    bar.schedule.max_bank,
-                    self.passes.region,
-                    bar.hidden,
-                );
-                let slot_bytes = super::extents_bytes(exts.iter())?;
-                let mut split_bytes = 0u64;
-                if self.passes.region > 0 {
-                    use crate::operators::routed::split::Crossing;
-                    let rows_dim = seismic::Dim::from(self.passes.region);
-                    let extra_places = (places - 1) as u64;
-                    for (split_layer, split_form) in &bar.split_shapes {
-                        let split_layer_dim = crate::programs::graph::facts::constant(split_layer.clone());
-                        let crossing_ext = Crossing::at(split_form, &split_layer_dim, &rows_dim);
-                        let mut one_crossing = 0u64;
-                        for (elem, dims) in crossing_ext.iter() {
-                            let shape: Vec<u64> = dims.iter().map(seismic::Dim::fixed).collect();
-                            let b = super::extents_bytes(std::iter::once(&(*elem, shape)))?;
-                            one_crossing = one_crossing
-                                .checked_add(b)
-                                .ok_or_else(|| "BlockAttnRes crossing bytes overflow".to_string())?;
-                        }
-                        let extra_crossings = one_crossing
-                            .checked_mul(extra_places)
-                            .ok_or_else(|| "BlockAttnRes crossing bytes overflow".to_string())?;
-                        split_bytes = split_bytes
-                            .checked_add(extra_crossings)
-                            .ok_or_else(|| "BlockAttnRes split bytes overflow".to_string())?;
-                    }
-                }
-                // Reserve 2 step-equivalents for lazy `BoundBarFamily` prefill
-                // + tail workspace slots, plus exact crossing/merged buffers
-                // and CUDA allocator slab + fused-weight headroom so admission
-                // reclaims enough 64 MiB slabs on tight-VRAM GPUs (e.g. 12 GB).
-                slot_bytes
-                    .checked_mul(2)
-                    .and_then(|v| v.checked_add(split_bytes))
-                    .and_then(|v| v.checked_add(576 << 20))
-                    .ok_or_else(|| "BlockAttnRes group bytes overflow".to_string())?
-            }
+            Some(bar) => super::block_attn_res_graph::bar_group_elastic_bytes(
+                bar.schedule.max_sources,
+                bar.schedule.max_bank,
+                self.passes.region,
+                bar.hidden,
+                &bar.split_shapes,
+                places,
+            )?,
             None => 0,
         };
-        base.checked_add(bar_group_bytes)
-            .ok_or_else(|| "BlockAttnRes group bytes overflow".into())
+        let extra_device = self
+            .prefill_arena_bytes(places)
+            .checked_add(bar_group_bytes)
+            .ok_or_else(|| "BlockAttnRes group bytes overflow".to_string())?;
+        buffers
+            .checked_plus(crate::memory::ClaimDemand {
+                device: extra_device,
+                ..Default::default()
+            })
+            .ok_or_else(|| "group bytes overflow".to_owned())
     }
 
     /// `notice`: the selection notice of a load that has one; `landing`: the
@@ -1211,23 +1357,8 @@ impl PreparedTargetGraphs {
                 tap_points,
             )?;
             let max_rows = limits.max_launch_rows as u64;
-            let tap_count = plan.taps().map_or(0, |t| t.points.len() as u64);
-            let taps_spec = (tap_count > 0).then(|| {
-                (
-                    Element::dense(crate::planning::activation_dtype(geometry.activation_dtype)),
-                    [max_rows, tap_count * geometry.hidden],
-                )
-            });
-            let group = GroupRows {
-                taps: taps_spec,
-                per_layer: None,
-                tokens: None,
-                guesses: load.fronts_target().then_some([max_rows, 2]),
-                operand_carry: None,
-                picked: super::PickedBuffers::default(),
-                max_segments: 0,
-                region_rows: max_rows,
-            };
+            let group =
+                super::block_attn_res_graph::bar_group_rows(load, geometry, plan, max_rows);
             let served = (0..geometry.blocks.len())
                 .map(|index| BlockServed {
                     form: super::classes::ServedForm {
@@ -1309,6 +1440,7 @@ impl PreparedTargetGraphs {
                     upload_regions.push(stage_upload);
                 }
             }
+            let floor_workspace_bytes = family.workspace_bytes();
             return Ok(Self {
                 entries,
                 blocks_by_class: Vec::new(),
@@ -1317,21 +1449,26 @@ impl PreparedTargetGraphs {
                     padded: Vec::new(),
                     picked: Vec::new(),
                     units: Vec::new(),
+                    // Unused on BlockAttnRes (`region_bytes: 0`): `BarStepScratch` owns control uploads.
                     max_segments: 1,
                     region_bytes: 0,
                 },
                 windows: 0,
                 upload_regions,
-                max_segments: 1,
+                max_segments: super::block_attn_res_graph::bar_admitted_max_spans(state),
                 keeps: Vec::new(),
                 stage_axes: super::classes::StageAxes::new(Vec::new()),
                 untapped_rows: 0,
                 selections: vec![None; geometry.blocks.len()],
                 family,
+                floor_workspace_bytes,
+                prefill_floor_workspace_bytes: 0,
+                pass_workspaces: BTreeMap::new(),
                 max_output_bytes,
                 taps: vec![BlockTaps::default(); geometry.blocks.len()],
                 pooled: vec![None; geometry.blocks.len()],
                 stateless_tail: geometry.blocks.len(),
+                windowed_tail: vec![None; geometry.blocks.len()],
                 per_layer_entries: BTreeMap::new(),
                 notice_rows: notice_rows(load, max_rows),
                 group,
@@ -1790,7 +1927,65 @@ impl PreparedTargetGraphs {
             sealed.within(&bound),
             "invariant violated: the target family's sealed graphs, {sealed:?}, exceed what the planner charged, {bound:?}"
         );
-        crate::programs::graph::assert_storage_eq("target", &family, certificate.resources.storage);
+        let mut floor_workspace_bytes = entries
+            .values()
+            .map(|entry| entry.plan.workspace_bytes())
+            .chain(per_layer_entries.values().map(|entry| entry.plan.workspace_bytes()))
+            .max()
+            .unwrap_or(0);
+        let mut prefill_floor_workspace_bytes: u64 = 0;
+        let mut pass_workspaces: BTreeMap<u64, u64> = BTreeMap::new();
+        for graphs in &blocks_by_class {
+            for &((class, stage), ref block) in &graphs.runs {
+                let ws = block.plan.workspace_bytes();
+                let is_prefill = !crate::programs::graph::RowForm::of(class.0).is_decode()
+                    || matches!(stage, Stage::Once(_));
+                if is_prefill {
+                    prefill_floor_workspace_bytes = prefill_floor_workspace_bytes.max(ws);
+                } else {
+                    floor_workspace_bytes = floor_workspace_bytes.max(ws);
+                }
+            }
+            for &((class, _), ref block) in &graphs.untapped {
+                let ws = block.plan.workspace_bytes();
+                if !crate::programs::graph::RowForm::of(class.0).is_decode() {
+                    prefill_floor_workspace_bytes = prefill_floor_workspace_bytes.max(ws);
+                } else {
+                    floor_workspace_bytes = floor_workspace_bytes.max(ws);
+                }
+            }
+            for &(pass_rows, ref block) in &graphs.passes {
+                let ws = block.plan.workspace_bytes();
+                if pass_rows > passes.region {
+                    pass_workspaces
+                        .entry(pass_rows)
+                        .and_modify(|cur| *cur = (*cur).max(ws))
+                        .or_insert(ws);
+                } else {
+                    prefill_floor_workspace_bytes = prefill_floor_workspace_bytes.max(ws);
+                }
+            }
+        }
+        assert_eq!(
+            floor_workspace_bytes,
+            certificate.resources.storage.workspace,
+            "invariant violated: target family decode floor workspace bytes differ from certified storage",
+        );
+        assert_eq!(
+            prefill_floor_workspace_bytes,
+            certificate.prefill_floor_workspace,
+            "invariant violated: target family 1-place prefill workspace bytes differ from certified prefill floor",
+        );
+        assert_eq!(
+            pass_workspaces,
+            certificate.pass_workspaces,
+            "invariant violated: target family pass workspace bytes differ from certified pass workspaces",
+        );
+        assert_eq!(
+            family.sync_bytes(),
+            certificate.resources.storage.sync,
+            "invariant violated: target family sync bytes differ from certified storage",
+        );
         assert_eq!(
             family.output_bytes(),
             certificate.resources.storage.output,
@@ -1829,10 +2024,14 @@ impl PreparedTargetGraphs {
             untapped_rows: outline.untapped_rows,
             selections: plan.blocks().iter().copied().map(slot_selection).collect(),
             family,
+            floor_workspace_bytes,
+            prefill_floor_workspace_bytes,
+            pass_workspaces,
             max_output_bytes,
             taps: outline.tapped,
             pooled: pooled_sources(geometry)?,
             stateless_tail,
+            windowed_tail: outline.windowed_tail,
             per_layer_entries,
             notice_rows: notice_rows(load, largest_rows),
             group: certificate_group,
@@ -1916,6 +2115,11 @@ impl PreparedTargetGraphs {
         self.stateless_tail
     }
 
+    /// Per-block trailing-token causal receptive field (`windowed_tail`).
+    pub(crate) fn windowed_tail(&self) -> &[Option<usize>] {
+        &self.windowed_tail
+    }
+
     /// How many class graphs sealing formed and how long it took.
     pub fn seal_report(&self) -> SealReport {
         self.seal
@@ -1934,7 +2138,7 @@ impl PreparedTargetGraphs {
     }
 
     pub fn workspace_bytes(&self) -> u64 {
-        self.family.workspace_bytes()
+        self.floor_workspace_bytes
     }
 
     pub fn output_bytes(&self) -> u64 {
@@ -2039,7 +2243,7 @@ impl PreparedTargetGraphs {
                 .notice_rows
                 .map(|rows| SelectionNotice::new(charges, rows))
                 .transpose()?;
-            let floor = Rc::new(
+            let floor = Arc::new(
                 GroupBuffers::new(self, charges, 1, None).map_err(|e| e.to_string())?,
             );
             return Ok(BoundTargetGraphs {
@@ -2048,9 +2252,10 @@ impl PreparedTargetGraphs {
                 bound: Vec::new(),
                 constants: constants.into_tensors(),
                 per_layer: None,
-                pass: None,
+                split_layers: None,
                 floor,
                 held: RefCell::new(None),
+                prefill_arena: RefCell::new(None),
                 embedding,
                 stored: BTreeMap::new(),
                 notice,
@@ -2128,26 +2333,11 @@ impl PreparedTargetGraphs {
                 untapped: bind_block_graphs(&graphs.untapped, index, resident, charges, &mut constants, binding_key)?,
             });
         }
-        // The pass's merged experts and row table, which every group's passes
-        // write and its backs read; the row table holds every first row and
-        // row count, entry `i` holding `i`.
-        let pass = match super::SplitLayers::of(&self.served) {
-            None => None,
-            Some(layers) => {
-                let split = layers.at_rows(self.region_start(1));
-                let (element, extents) = &split.merged.table;
-                let counts = (0..i32::try_from(extents[0]).map_err(|_| "a pass's rows exceed i32")?)
-                    .flat_map(i32::to_le_bytes)
-                    .collect::<Vec<_>>();
-                Some(PassBuffers {
-                    experts: zeros(charges, &split.merged.experts).map_err(|error| error.to_string())?,
-                    table: seismic::Tensor::from_host(charges, *element, extents, &counts)
-                        .map_err(|error| format!("merged row table allocation failed: {error}"))?,
-                    layers,
-                })
-            }
-        };
-        let floor = Rc::new(GroupBuffers::new(self, charges, 1, pass.as_ref()).map_err(|error| error.to_string())?);
+        // Split-layer metadata for elastic `GroupBuffers` allocation in
+        // `BoundTargetGraphs::hold_group`. The decode floor (`floor`) holds
+        // zero split crossing or merged pass buffers.
+        let split_layers = super::SplitLayers::of(&self.served);
+        let floor = Arc::new(GroupBuffers::new(self, charges, 1, None).map_err(|error| error.to_string())?);
         let per_layer = match (&resident.per_layer, self.group.per_layer) {
             (None, None) => None,
             (Some(weights), Some(extents)) => Some(BoundPerLayerEntry {
@@ -2206,9 +2396,10 @@ impl PreparedTargetGraphs {
             bound,
             constants: constants.into_tensors(),
             per_layer,
-            pass,
+            split_layers,
             floor,
             held: RefCell::new(None),
+            prefill_arena: RefCell::new(None),
             embedding,
             stored,
             notice,
@@ -2293,5 +2484,71 @@ mod state_shape_tests {
         assert_ne!(base, different_page_rows);
         assert_ne!(base, different_span_limit);
         assert_ne!(base, different_codec);
+    }
+}
+
+#[cfg(test)]
+impl PreparedTargetGraphs {
+    /// Minimal `PreparedTargetGraphs` wrapping a `PreparedBlockAttnRes` so
+    /// tests can exercise the real `PreparedTargetGraphs::group_demand(places)`
+    /// against `certify::checked_target_family`.
+    pub(super) fn for_bar_group_demand_test(
+        device: &Device,
+        load: &ModelLoadPlan,
+        geometry: &Decoder,
+        plan: &TargetProgramPlan,
+        max_rows: u64,
+        pass: crate::planning::PassLaunches,
+        prepared_bar: Arc<super::block_attn_res::PreparedBlockAttnRes>,
+    ) -> Result<Self, String> {
+        let family = prepared_bar.minimal_family(device, geometry.hidden, &BTreeMap::new())?;
+        let group = super::block_attn_res_graph::bar_group_rows(load, geometry, plan, max_rows);
+        Ok(Self {
+            entries: BTreeMap::new(),
+            blocks_by_class: Vec::new(),
+            listings: Vec::new(),
+            controls: LaunchControlLayout {
+                padded: Vec::new(),
+                picked: Vec::new(),
+                units: Vec::new(),
+                max_segments: 1,
+                region_bytes: 0,
+            },
+            windows: 0,
+            upload_regions: vec![1],
+            max_segments: 1,
+            keeps: Vec::new(),
+            stage_axes: super::classes::StageAxes::new(Vec::new()),
+            untapped_rows: 0,
+            selections: vec![None; geometry.blocks.len()],
+            family,
+            floor_workspace_bytes: 0,
+            prefill_floor_workspace_bytes: 0,
+            pass_workspaces: BTreeMap::new(),
+            max_output_bytes: max_rows * geometry.hidden * 4,
+            taps: vec![BlockTaps::default(); geometry.blocks.len()],
+            pooled: vec![None; geometry.blocks.len()],
+            stateless_tail: geometry.blocks.len(),
+            windowed_tail: vec![None; geometry.blocks.len()],
+            per_layer_entries: BTreeMap::new(),
+            notice_rows: None,
+            group,
+            served: Vec::new(),
+            passes: Passes {
+                region: max_rows,
+                launches: pass.get(),
+            },
+            seal: SealReport {
+                classes: 0,
+                sealed_graphs: 0,
+                seconds: 0.0,
+                planned: PlannedSealedGraphs::default(),
+                heap: HostHeap::default(),
+                storage: HostHeap::default(),
+                owned: HostHeap::default(),
+                constants: HostHeap::default(),
+            },
+            block_attn_res: Some(prepared_bar),
+        })
     }
 }

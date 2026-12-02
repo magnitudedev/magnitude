@@ -53,6 +53,7 @@ native routed_scratch_request for cuda from "cuda/routed_scratch_request.cu":
 native routed_round for cuda from "cuda/routed_round.cu":
     records (conveyor_gate, conveyor_up, conveyor_down, gate, up, down)
     scratch counters bytes (4 * (LAND_ITEMS + L)) sync
+    scratch entries bytes (4 * 5 * L)
     launch routed_round:
         threadgroups (LAND_GROUPS, 1, 1)
         grid (grid)
@@ -82,6 +83,7 @@ native routed_land for cuda from "cuda/routed_land.cu":
     static (K)
     records (staging_gate, staging_up, staging_down, gate, up, down)
     scratch counters bytes (4 * (LAND_ITEMS + L)) sync
+    scratch entries bytes (4 * 5 * L)
     launch routed_land:
         threadgroups (LAND_THREADGROUPS(min(V, 1)), 1, 1)
         grid (grid)
@@ -158,10 +160,13 @@ native routed_output_streamed for cuda from "cuda/routed_output_streamed.cu":
     scratch arrivals bytes (M * ceil_div(H, 16) * 4) sync
 
 # CUDA: unified device-classified 3-tier staging + on-device self-gate.
-# Locked hardware-verified launch geometry: 4 CTAs x 256 threads (uint4 __ldcs, UNROLL=4).
+# CTA count derived from `device.units` (~5% of SMs, clamped to [1, 8]:
+# 2 CTAs on 28-SM RTX 3060, 4 CTAs on 82-SM RTX 3090, 6 CTAs on 128-132 SM
+# RTX 4090/H100, 8 CTAs on 170-SM RTX 5090/B200) so concurrent `DecodeHits`
+# keeps >93% of SMs while staging saturates PCIe.
 native routed_stage_host for cuda from "cuda/routed_stage_host.cu":
     static (K)
     records (tier_gate, tier_up, tier_down, expert_gate, expert_up, expert_down)
     launch routed_stage_host:
-        threadgroups (4, 1, 1)
+        threadgroups (min(8, max(1, ceil_div(device.units, 24))), 1, 1)
         threads_per_threadgroup (256, 1, 1)

@@ -141,6 +141,8 @@ pub fn streamed_figures() -> super::StreamedFigures {
         convert: 1.0 / 100e9,
         transfer: None,
         routed_zerocopy: None,
+        sm_pull_bulk: None,
+        transfer_stall_share: None,
     }
 }
 

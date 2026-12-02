@@ -39,6 +39,12 @@ impl HeldRecord {
         self.0.base
     }
 
+    /// Clone the underlying pinned host-shared [`Tensor`] backing this record
+    /// so a GPU transfer queue can DMA raw stored bytes directly from it.
+    pub fn tensor(&self) -> Tensor {
+        self.0.tensor.clone()
+    }
+
     /// `bytes` starting at byte `offset` of this record, to read (used when
     /// `AlignedRange` landed the payload at a non-zero `lead` byte offset).
     ///
@@ -248,6 +254,10 @@ pub(super) struct Read {
 }
 
 impl Read {
+    pub(super) fn tensor(&self) -> usize {
+        self.tensor
+    }
+
     /// A read of `bytes` at `offset` of file `file` into record `record` of
     /// `into` from `within` bytes into it, which holds them: a record of
     /// `into` and no more than its bytes, as the watcher's geometry
@@ -590,6 +600,12 @@ impl ExpertSource {
     /// full rate (`Reader::knee`): below them the link lacks work.
     pub fn knee(&self) -> u64 {
         self.files.iter().map(Reader::knee).max().expect("a model has a file")
+    }
+
+    /// The bulk-prefill (`Standing::Streamed`) in-flight byte depth of its
+    /// widest volume (`Reader::stream_due`).
+    pub fn stream_due(&self) -> u64 {
+        self.files.iter().map(Reader::stream_due).max().expect("a model has a file")
     }
 
     /// Build a `Range` for `read`, delegating to `seismic_io::Reader::aligned_into`

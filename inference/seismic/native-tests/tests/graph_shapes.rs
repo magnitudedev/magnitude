@@ -385,6 +385,162 @@ fn a_layouts_classes_making_different_launches_replay_one_graph() {
     }
 }
 
+/// A single `NativeGraphFamily` holding both a direct (`seal_launched`) and a
+/// graphed (`seal`) plan of the exact same layout: a `direct -> graphed ->
+/// direct` chain in one sequence, repeated after slot reuse with distinct
+/// payloads and bindings, produces exact results with zero stale bindings,
+/// zero recorded exec/pin cost for the direct runs, and a family census equal
+/// to the actual recorded work.
+#[test]
+fn mixed_same_layout_direct_graphed_direct_chain_reuses_cleanly() {
+    let (m, n) = (4u64, 8u64);
+    for device in seismic_native_tests::every_device() {
+        let charges = seismic::Charges::tally(&device);
+        let backend = device.backend();
+        let layout = NativeGraphMetadata::certify_group([0u8].into_iter().map(|_| {
+            let mut draft = device.native_graph_metadata();
+            let input = draft.port(Element::f32(), &[m, n]).unwrap();
+            let landing = draft.port(Element::f32(), &[m, n]).unwrap();
+            let scaled = draft
+                .enqueue::<scale_rows::Entry>(
+                    &[],
+                    &[("M", m), ("N", n)],
+                    scale_rows::WorkflowArgs {
+                        x: input.tensor().into(),
+                        factor: seismic::Argument::from(2.0),
+                    },
+                )
+                .unwrap()
+                .value;
+            draft.store(&scaled, &landing).unwrap();
+            draft
+        }))
+        .unwrap();
+        let kernel =
+            scale_rows::native_for_device(&device, &NativeSpecialization::new().with_param("ROWS", 1)).unwrap();
+
+        let make_plan = |factor: f32, launched: bool| {
+            let mut graph = device.native_graph_with_layout(&layout);
+            let input = graph.port(Element::f32(), &[m, n]).unwrap();
+            let landing = graph.port(Element::f32(), &[m, n]).unwrap();
+            let scaled = graph
+                .enqueue(
+                    &kernel,
+                    scale_rows::WorkflowArgs {
+                        x: input.tensor().into(),
+                        factor: seismic::Argument::from(factor),
+                    },
+                )
+                .unwrap()
+                .value;
+            graph.store(&scaled, &landing).unwrap();
+            let plan = if launched {
+                graph.seal_launched().unwrap()
+            } else {
+                graph.seal().unwrap()
+            };
+            (plan, input, landing)
+        };
+
+        let (direct_plan, direct_in, direct_out) = make_plan(2.0, true);
+        let (graphed_plan, graphed_in, graphed_out) = make_plan(3.0, false);
+
+        let family = NativeGraphFamily::with_launches(
+            &[direct_plan.clone(), graphed_plan.clone()],
+            &[
+                vec![graphed_plan.clone()],
+                vec![direct_plan.clone(), graphed_plan.clone(), direct_plan.clone()],
+            ],
+            1,
+            &[vec![(direct_plan.clone(), 2), (graphed_plan.clone(), 1)]],
+        )
+        .unwrap();
+
+        if backend == BackendName::Cuda {
+            let census = family.census();
+            assert_eq!(census.layouts, 1, "{backend:?}: only the graphed layout counts");
+            assert_eq!(census.launches[0].graphs, 1, "{backend:?}: decode launch has 1 graphed run");
+            assert_eq!(
+                census.launches[1].graphs, 1,
+                "{backend:?}: direct -> graphed -> direct launch charges only the 1 graphed run"
+            );
+            assert_eq!(family.graphs().pinned.graphs, 1, "{backend:?}: only the graphed run pins an exec");
+            assert_eq!(family.graphs().held(1).unwrap().graphs, 1, "{backend:?}: direct runs add zero exec cost");
+        }
+
+        let mut slot_a = family.new_slot(&charges, &[family.upload_bytes()]).unwrap();
+        let mut slot_b = family.new_slot(&charges, &[family.upload_bytes()]).unwrap();
+        let mut slot_c = family.new_slot(&charges, &[family.upload_bytes()]).unwrap();
+        let mut out_a = Some(family.new_output_slot(&charges).unwrap());
+        let mut out_b = Some(family.new_output_slot(&charges).unwrap());
+        let mut out_c = Some(family.new_output_slot(&charges).unwrap());
+        family.cap_decode_flights(1).unwrap();
+
+        let before = device.graph_replays();
+        family.record_decode().unwrap();
+        let after_decode = device.graph_replays().since(before);
+
+        let served_before = device.graph_replays();
+        for round in 0..3u64 {
+            let values = (0..m * n)
+                .map(|i| ((round + 1) * 100 + i) as f32)
+                .collect::<Vec<_>>();
+            let src = Tensor::from_host(&charges, Element::f32(), &[m, n], &f32_bytes(&values)).unwrap();
+            let mid1 = Tensor::zeros(&charges, Element::f32(), &[m, n]).unwrap();
+            let mid2 = Tensor::zeros(&charges, Element::f32(), &[m, n]).unwrap();
+            let dst = Tensor::zeros(&charges, Element::f32(), &[m, n]).unwrap();
+
+            let mut b1 = direct_plan.bindings();
+            b1.set(&charges, &direct_in, &src).unwrap();
+            b1.set(&charges, &direct_out, &mid1).unwrap();
+
+            let mut b2 = graphed_plan.bindings();
+            b2.set(&charges, &graphed_in, &mid1).unwrap();
+            b2.set(&charges, &graphed_out, &mid2).unwrap();
+
+            let mut b3 = direct_plan.bindings();
+            b3.set(&charges, &direct_in, &mid2).unwrap();
+            b3.set(&charges, &direct_out, &dst).unwrap();
+
+            let mut sequence = device.native_sequence(seismic::NativeQueue::Compute);
+            let oa = slot_a
+                .activate(&direct_plan)
+                .unwrap()
+                .attach(b1, out_a.take().unwrap().activate(&direct_plan).unwrap())
+                .unwrap()
+                .queue(&mut sequence)
+                .unwrap();
+            let ob = slot_b
+                .activate(&graphed_plan)
+                .unwrap()
+                .attach(b2, out_b.take().unwrap().activate(&graphed_plan).unwrap())
+                .unwrap()
+                .queue(&mut sequence)
+                .unwrap();
+            let oc = slot_c
+                .activate(&direct_plan)
+                .unwrap()
+                .attach(b3, out_c.take().unwrap().activate(&direct_plan).unwrap())
+                .unwrap()
+                .queue(&mut sequence)
+                .unwrap();
+            sequence.submit().unwrap().wait().unwrap();
+
+            out_a = Some(oa.recycle().unwrap());
+            out_b = Some(ob.recycle().unwrap());
+            out_c = Some(oc.recycle().unwrap());
+
+            let expected = values.iter().map(|v| 12.0 * v).collect::<Vec<_>>();
+            assert_eq!(read_f32(&dst), expected, "{backend:?}: round {round} direct -> graphed -> direct");
+        }
+        let served = device.graph_replays().since(served_before);
+        if backend == BackendName::Cuda {
+            assert_eq!(after_decode.recorded, 1, "{backend:?}: record_decode recorded exactly the 1 graphed layout");
+            assert_eq!(served.recorded, 0, "{backend:?}: direct runs recorded 0 graphs during replay");
+        }
+    }
+}
+
 /// What a device states its recorded graphs hold
 /// (`seismic::Device::graph_cost`), printed for the recorded machines'
 /// fixtures: pooled driver memory on CUDA, command memory and argument

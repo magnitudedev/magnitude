@@ -40,7 +40,7 @@
 //! on its gates'. The calls between boundaries are recorded and divided as
 //! a submission of their own.
 
-use super::graph_replays::{Replays, Shaped};
+use super::graph_replays::{Replays, Shaped, WeakDep};
 use super::hazard::{self, LevelLaunch, PlacementScratch};
 use super::timeline::{TimelineAction, TimelineKind, TimelineOperation, VulkanTimeline};
 use super::{graph_segments, DispatchList, EncodeFailure, Encoding, NativeRoute, ReplayKeys};
@@ -57,15 +57,116 @@ use seismic_vulkan::direct::{
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-/// Measured device time a queue submission of sealed runs is formed within:
-/// far below any driver watchdog, so a launch whose time grows between
-/// measurements (attention over a lengthening history) stays clear of it.
-const SUBMISSION_SECONDS: f64 = 0.1;
-/// A recorded division is kept while each of its parts is estimated within
-/// this; past it the submission is divided again.
-const DIVISION_LIMIT_SECONDS: f64 = 0.4;
+/// Queue-submission slicing budget derived from the OS/driver GPU watchdog
+/// timeout (`None` when the host/driver has no watchdog, e.g. headless compute
+/// GPUs with `amdgpu.lockup_timeout=0`, so whole graphs submit without
+/// artificial slicing).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WatchdogBudget {
+    /// Target device time per queue submission (`None` = unbounded).
+    pub(crate) submission_seconds: Option<f64>,
+    /// Upper bound before a recorded division is re-divided (`None` = unbounded).
+    pub(crate) division_limit_seconds: Option<f64>,
+}
+
+impl WatchdogBudget {
+    /// Headless / watchdog-disabled budget: never splits measured launches
+    /// artificially and never re-divides recorded graphs on time alone.
+    pub(crate) const fn unbounded() -> Self {
+        Self {
+            submission_seconds: None,
+            division_limit_seconds: None,
+        }
+    }
+
+    /// Derive submission target (`timeout / 20`, 5% safety margin) and
+    /// re-division limit (`timeout / 5`, 20% safety margin) from a finite
+    /// OS/driver watchdog timeout in seconds (e.g. 2.0 s WDDM TDR -> 0.1 s / 0.4 s;
+    /// 10.0 s Linux amdgpu -> 0.5 s / 2.0 s). Returns [`Self::unbounded`] when
+    /// `timeout_s <= 0.0` or non-finite.
+    pub(crate) fn from_watchdog_seconds(timeout_s: f64) -> Self {
+        if !timeout_s.is_finite() || timeout_s <= 0.0 {
+            return Self::unbounded();
+        }
+        Self {
+            submission_seconds: Some(timeout_s / 20.0),
+            division_limit_seconds: Some(timeout_s / 5.0),
+        }
+    }
+
+    /// Process-wide detected OS/driver watchdog budget (queried once).
+    pub(crate) fn current() -> Self {
+        static BUDGET: OnceLock<WatchdogBudget> = OnceLock::new();
+        *BUDGET.get_or_init(Self::detect)
+    }
+
+    fn detect() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            // Check Linux amdgpu kernel module watchdog (`lockup_timeout`, ms;
+            // 0 = disabled/unbounded, comma-separated per ring).
+            if let Ok(raw) = std::fs::read_to_string("/sys/module/amdgpu/parameters/lockup_timeout") {
+                return match parse_amdgpu_lockup_timeout(&raw) {
+                    Some(timeout_s) => Self::from_watchdog_seconds(timeout_s),
+                    None => Self::unbounded(),
+                };
+            }
+            // Check if any DRM connector is actively connected to a display.
+            // Headless Linux compute nodes without a display watchdog need no
+            // artificial submission slicing.
+            if !linux_has_connected_drm_display() {
+                return Self::unbounded();
+            }
+            // Conservative 2.0 s fallback when a display-attached DRM driver
+            // does not expose a sysfs lockup timeout.
+            Self::from_watchdog_seconds(2.0)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // Windows WDDM TDR default is 2.0 s unless overridden in registry.
+            Self::from_watchdog_seconds(2.0)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            Self::from_watchdog_seconds(2.0)
+        }
+    }
+}
+
+/// Parse Linux `/sys/module/amdgpu/parameters/lockup_timeout` (milliseconds,
+/// optionally comma-separated across `non-compute,gfx,compute,sdma` rings).
+/// Returns the minimum positive timeout in seconds, or `None` if all entries
+/// are `0` (watchdog disabled).
+fn parse_amdgpu_lockup_timeout(raw: &str) -> Option<f64> {
+    let mut min_ms: Option<u64> = None;
+    for part in raw.trim().split(',') {
+        let Ok(ms) = part.trim().parse::<u64>() else {
+            continue;
+        };
+        if ms > 0 {
+            min_ms = Some(min_ms.map_or(ms, |cur| cur.min(ms)));
+        }
+    }
+    min_ms.map(|ms| ms as f64 / 1000.0)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_has_connected_drm_display() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let status = entry.path().join("status");
+        if let Ok(text) = std::fs::read_to_string(status) {
+            if text.trim() == "connected" {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// A device's recorded graphs of sealed-plan submissions, and the measured
 /// device time of each launch kind they run.
@@ -81,6 +182,11 @@ impl VulkanReplays {
     /// division formed again (`Divided::refresh`) among the recordings.
     pub(crate) fn counts(&self) -> super::graph_replays::GraphReplays {
         self.graphs.counts()
+    }
+
+    /// Cumulative host wall time (seconds) spent recording/instantiating graphs.
+    pub(crate) fn record_seconds(&self) -> f64 {
+        self.graphs.record_seconds()
     }
 
     /// Release graphs beyond `budget` (`Replays::fit_to`).
@@ -144,6 +250,10 @@ struct Divided {
     /// (`Replays::replay`): its argument blocks are rewritten before its
     /// first part runs, unless it is recorded again.
     stale: bool,
+    /// Non-owning weak dependencies of every indirect-dispatch grid allocation
+    /// whose raw `vk::Buffer` handle is baked into `graph`'s secondary command
+    /// buffers. If any retires, `refresh` discards `graph` and re-records.
+    indirect_deps: Vec<WeakDep>,
 }
 
 /// A range of a division's launches and its distinct launch kinds with how
@@ -291,25 +401,30 @@ pub(super) fn encode(
     };
     let segments = graph_segments(list, Some(&runs));
     let keys = ReplayKeys { runs, encoded: Some(&encoded) };
-    let (graphed, shaped): (Vec<Range<usize>>, Vec<Shaped>) = {
+    let (graphed, shaped, indirect_deps): (Vec<Range<usize>>, Vec<Shaped>, Vec<Vec<WeakDep>>) = {
         let mut scratch = replays
             .placement
             .lock()
             .expect("vulkan placement scratch is never poisoned");
-        segments
-            .iter()
-            .filter(|(calls, _)| !calls.is_empty())
-            .map(|(calls, _)| {
-                let (bound, grids) = bindings(list, calls.clone(), &encoded);
-                let placement = hazard::relative_placement_with(&mut scratch, list, calls.clone());
-                (calls.clone(), keys.shaped(calls, grids.into_iter().chain(placement), bound, Vec::new()))
-            })
-            .unzip()
+        let mut graphed = Vec::new();
+        let mut shaped = Vec::new();
+        let mut indirect_deps = Vec::new();
+        for (calls, _) in &segments {
+            if calls.is_empty() {
+                continue;
+            }
+            let (bound, grids, deps, ind_deps) = bindings(list, calls.clone(), &encoded);
+            let placement = hazard::relative_placement_with(&mut scratch, list, calls.clone());
+            graphed.push(calls.clone());
+            shaped.push(keys.shaped(calls, grids.into_iter().chain(placement), bound, Vec::new(), deps));
+            indirect_deps.push(ind_deps);
+        }
+        (graphed, shaped, indirect_deps)
     };
     // Recording a division takes nothing a park's answer needs (a Vulkan
     // park is a submission boundary, and recording command buffers holds
     // no device-wide lock), so it waits for nothing.
-    let taken = replays.graphs.record(&shaped, budget, retained, || Ok(()), |index| {
+    let (taken, _taken_guard) = replays.graphs.record(&shaped, budget, retained, || Ok(()), |index| {
         let marks_in: Vec<usize> = keys.marks(&graphed[index]).collect();
         let (schedule, marks) = hazard::schedule_calls(list, graphed[index].clone(), &encoded, &marks_in);
         let mut launches = Vec::with_capacity(schedule.len());
@@ -327,16 +442,17 @@ pub(super) fn encode(
             graph: None,
             measured: false,
             stale: false,
+            indirect_deps: indirect_deps[index].clone(),
         })
     })
     .map_err(EncodeFailure::uncommitted)?;
     let mut queued = Queued::new(device, &replays.costs, observed, device_waits);
     let issued = (|| {
         for _ in 0..repetitions {
-            let mut graphs = graphed.iter().zip(&shaped).zip(&taken);
+            let mut graphs = graphed.iter().zip(&shaped).zip(&indirect_deps).zip(&taken);
             for (calls, boundary) in &segments {
                 if !calls.is_empty() {
-                    let ((calls, shaped), &identity) = graphs.next().expect("a graph per segment of calls");
+                    let (((calls, shaped), ind_deps), &identity) = graphs.next().expect("a graph per segment of calls");
                     replays.graphs.replay(
                         shaped,
                         identity,
@@ -345,7 +461,7 @@ pub(super) fn encode(
                             Ok(())
                         },
                         |divided| {
-                            if divided.refresh(device, list, calls.start, &replays.costs)? {
+                            if divided.refresh(device, list, calls.start, &replays.costs, ind_deps)? {
                                 replays.graphs.count_recorded(&shaped.key);
                             }
                             // The launches' argument blocks as this run
@@ -408,20 +524,31 @@ impl Divided {
         list: &impl DispatchList,
         calls_start: usize,
         costs: &LaunchCosts<LaunchKind>,
+        indirect_deps: &[WeakDep],
     ) -> Result<bool, CallError> {
+        let indirect_retired = self.indirect_deps.iter().any(|dep| dep.strong_count() == 0);
+        if indirect_retired {
+            // An indirect-dispatch grid buffer baked as a raw `vk::Buffer`
+            // into the secondary command buffers has been freed; discard the
+            // recorded graph so it is re-recorded with the live `vk::Buffer`.
+            self.graph = None;
+        }
+        let budget = WatchdogBudget::current();
         let current = self.measured
             && self.graph.is_some()
             && self.parts.iter().all(|part| {
-                costs
-                    .estimate(&part.kinds)
-                    .is_some_and(|seconds| seconds <= DIVISION_LIMIT_SECONDS)
+                costs.estimate(&part.kinds).is_some_and(|seconds| {
+                    budget
+                        .division_limit_seconds
+                        .is_none_or(|limit| seconds <= limit)
+                })
             });
         if current {
             return Ok(false);
         }
         let estimates = costs.estimates(&self.launches);
         let measured = estimates.iter().all(Option::is_some);
-        let mut ranges = divide(&estimates, &self.split_before, SUBMISSION_SECONDS);
+        let mut ranges = divide(&estimates, &self.split_before, budget.submission_seconds);
         if ranges.is_empty() {
             // No launch does device work: one empty part keeps the
             // submission's ordering and completion.
@@ -453,8 +580,10 @@ impl Divided {
             builder.segment().map_err(CallError::Execution)?;
         }
         let graph = builder.instantiate().map_err(CallError::Execution)?;
-        // Recorded from this replay's launches: it binds their storage.
+        // Recorded from this replay's launches: it binds their storage and live
+        // indirect-grid `vk::Buffer` handles.
         self.stale = false;
+        self.indirect_deps = indirect_deps.to_vec();
         self.parts = ranges
             .into_iter()
             .zip(located)
@@ -513,7 +642,7 @@ fn counted<K: Copy + Eq>(launches: &[K]) -> Vec<(K, u32)> {
 /// with `split_before` starting a fresh range, and the rest grouped while
 /// their estimated time stays within `seconds` (a launch estimated beyond it
 /// alone).
-fn divide(estimates: &[Option<f64>], split_before: &[bool], seconds: f64) -> Vec<Range<usize>> {
+fn divide(estimates: &[Option<f64>], split_before: &[bool], seconds: Option<f64>) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut start = 0;
     let mut sum = 0.0;
@@ -529,7 +658,8 @@ fn divide(estimates: &[Option<f64>], split_before: &[bool], seconds: f64) -> Vec
                 sum = 0.0;
             }
             Some(estimate) => {
-                if start < index && (split || sum + estimate > seconds) {
+                let exceeds = seconds.is_some_and(|limit| sum + estimate > limit);
+                if start < index && (split || exceeds) {
                     ranges.push(start..index);
                     start = index;
                     sum = 0.0;
@@ -587,12 +717,19 @@ impl<K: Copy + Eq + Hash> LaunchCosts<K> {
     /// timestamps and a query reset, about 5 µs on an RTX 3090) per
     /// [`SUBMISSION_SECONDS`] of device work.
     fn measures(&self, estimate: Option<f64>) -> bool {
+        self.measures_within(estimate, WatchdogBudget::current().submission_seconds)
+    }
+
+    fn measures_within(&self, estimate: Option<f64>, limit: Option<f64>) -> bool {
         let Some(estimate) = estimate else {
             return true;
         };
+        let Some(limit) = limit else {
+            return false;
+        };
         let mut unmeasured = self.unmeasured.lock().expect("launch cost lock is never poisoned");
         *unmeasured += estimate;
-        if *unmeasured >= SUBMISSION_SECONDS {
+        if *unmeasured >= limit {
             *unmeasured = 0.0;
             return true;
         }
@@ -656,8 +793,15 @@ fn sum<K: Eq + Hash>(seconds: &HashMap<K, f64>, kinds: &[(K, u32)]) -> Option<f6
     })
 }
 
+fn fits_submission_within(queued: Option<f64>, estimate: Option<f64>, limit: Option<f64>) -> bool {
+    match (queued, estimate) {
+        (Some(queued), Some(estimate)) => limit.is_none_or(|limit| queued + estimate <= limit),
+        _ => false,
+    }
+}
+
 fn fits_submission(queued: Option<f64>, estimate: Option<f64>) -> bool {
-    matches!((queued, estimate), (Some(queued), Some(estimate)) if queued + estimate <= SUBMISSION_SECONDS)
+    fits_submission_within(queued, estimate, WatchdogBudget::current().submission_seconds)
 }
 
 /// Parts queued into batches: consecutive parts share a queue submission
@@ -1403,7 +1547,7 @@ impl VulkanSubmission {
             VulkanSubmissionKind::Fill { queue, value, .. } => Some((
                 queue.semaphore(),
                 *value,
-                Some(Arc::clone(queue) as Arc<dyn std::any::Any + Send + Sync>),
+                Some(queue.semaphore_owner() as Arc<dyn std::any::Any + Send + Sync>),
             )),
         }
     }
@@ -1689,29 +1833,96 @@ fn each_launch(
     Ok(())
 }
 
-/// Every buffer address `calls` of `list` bind, in dispatch order, which
-/// with the sealed plans fix every argument block of their graph; and where
-/// the indirect grid of every launch they encode that reads one lies, in
-/// launch order: an indirect dispatch names its grid's buffer in the
-/// graph's commands, so that is part of the graph's shape.
-fn bindings(list: &impl DispatchList, calls: Range<usize>, encoded: &[Vec<bool>]) -> (Vec<u64>, Vec<u64>) {
+/// Every buffer `(identity, offset, extent, address)` `calls` of `list` bind,
+/// in dispatch order, which with the sealed plans fix every argument block of
+/// their graph; every indirect grid `(identity, offset, extent, address)` in
+/// launch order (an indirect dispatch bakes its grid's `vk::Buffer` into the
+/// secondary command buffers, so that is part of the graph's shape); plus
+/// deduplicated non-owning weak dependencies for all bound allocations and for
+/// indirect-grid allocations specifically.
+fn bindings(
+    list: &impl DispatchList,
+    calls: Range<usize>,
+    encoded: &[Vec<bool>],
+) -> (Vec<u64>, Vec<u64>, Vec<WeakDep>, Vec<WeakDep>) {
     let mut bound = Vec::new();
     let mut grids = Vec::new();
+    let mut deps = Vec::new();
+    let mut seen_deps = std::collections::HashSet::new();
+    let mut indirect_deps = Vec::new();
+    let mut seen_indirect = std::collections::HashSet::new();
     let mut buffers: Vec<(&Allocation, u64)> = Vec::new();
+    let mut views: Vec<(u64, Option<(u64, WeakDep)>)> = Vec::new();
     for index in calls {
         buffers.clear();
+        views.clear();
         let dispatch = list.dispatch(index, &mut buffers);
-        let address = |(allocation, offset): &(&Allocation, u64)| vulkan_buffer(allocation).address() + offset;
-        bound.extend(buffers.iter().map(address));
+        list.buffer_views(index, &mut views);
+        for (i, &(allocation, offset)) in buffers.iter().enumerate() {
+            let dep: WeakDep = allocation.weak();
+            if seen_deps.insert(dep.as_ptr() as *const () as usize) {
+                deps.push(dep);
+            }
+            let (view_bytes, suballoc_id) = match views.get(i) {
+                Some((bytes, Some((lease_id, sub_dep)))) => {
+                    if seen_deps.insert(sub_dep.as_ptr() as *const () as usize) {
+                        deps.push(sub_dep.clone());
+                    }
+                    (*bytes, *lease_id)
+                }
+                Some((bytes, None)) => (*bytes, 0),
+                None => (allocation.bytes(), 0),
+            };
+            bound.extend([
+                allocation.identity(),
+                suballoc_id,
+                offset,
+                view_bytes,
+                vulkan_buffer(allocation).address() + offset,
+            ]);
+        }
+        if let Some(slots) = dispatch.kernel.scalar_slots() {
+            let dep: WeakDep = slots.weak();
+            if seen_deps.insert(dep.as_ptr() as *const () as usize) {
+                deps.push(dep);
+            }
+            bound.extend([
+                slots.identity(),
+                slots.bytes(),
+                vulkan_buffer(slots).address(),
+            ]);
+        }
         for ordinal in dispatch.kernel.implementation.dispatch_order(dispatch.rounds) {
             if let Some(grid) =
                 encoded_launch(dispatch.launches[ordinal], encoded, index, ordinal).and_then(|launch| launch.grid)
             {
-                grids.push(address(&buffers[dispatch.kernel.argument(grid)]));
+                let arg = dispatch.kernel.argument(grid);
+                let (allocation, offset) = buffers[arg];
+                let dep: WeakDep = allocation.weak();
+                if seen_indirect.insert(dep.as_ptr() as *const () as usize) {
+                    indirect_deps.push(dep);
+                }
+                let (view_bytes, suballoc_id) = match views.get(arg) {
+                    Some((bytes, Some((lease_id, sub_dep)))) => {
+                        if seen_indirect.insert(sub_dep.as_ptr() as *const () as usize) {
+                            indirect_deps.push(sub_dep.clone());
+                        }
+                        (*bytes, *lease_id)
+                    }
+                    Some((bytes, None)) => (*bytes, 0),
+                    None => (allocation.bytes(), 0),
+                };
+                grids.extend([
+                    allocation.identity(),
+                    suballoc_id,
+                    offset,
+                    view_bytes,
+                    vulkan_buffer(allocation).address() + offset,
+                ]);
             }
         }
     }
-    (bound, grids)
+    (bound, grids, deps, indirect_deps)
 }
 
 #[cfg(test)]
@@ -1756,31 +1967,32 @@ mod tests {
     fn a_batch_is_measured_once_a_submissions_worth_of_work_went_unmeasured() {
         let costs = LaunchCosts::<u32>::default();
         assert!(costs.measures(None), "unmeasured kinds are measured");
-        assert!(!costs.measures(Some(0.04)));
+        assert!(!costs.measures_within(Some(0.04), Some(0.1)));
         costs.accrue(0.04);
-        assert!(costs.measures(Some(0.03)), "0.11 s went unmeasured");
-        assert!(!costs.measures(Some(0.05)), "the count starts again");
+        assert!(costs.measures_within(Some(0.03), Some(0.1)), "0.11 s went unmeasured");
+        assert!(!costs.measures_within(Some(0.05), Some(0.1)), "the count starts again");
+        assert!(!costs.measures_within(Some(5.0), None), "unbounded headless budget does not force re-measurement");
     }
 
     #[test]
     fn unmeasured_launches_are_divided_alone() {
-        assert_eq!(divide(&[None, None, None], &[], 0.1), vec![0..1, 1..2, 2..3]);
+        assert_eq!(divide(&[None, None, None], &[], Some(0.1)), vec![0..1, 1..2, 2..3]);
         assert_eq!(
-            divide(&[Some(0.01), None, Some(0.01), Some(0.01)], &[], 0.1),
+            divide(&[Some(0.01), None, Some(0.01), Some(0.01)], &[], Some(0.1)),
             vec![0..1, 1..2, 2..4]
         );
     }
 
     #[test]
     fn measured_launches_are_grouped_within_the_budget() {
-        assert_eq!(divide(&[Some(0.001); 50], &[], 0.1), vec![0..50]);
+        assert_eq!(divide(&[Some(0.001); 50], &[], Some(0.1)), vec![0..50]);
         assert_eq!(
-            divide(&[Some(0.04), Some(0.04), Some(0.04), Some(0.04)], &[], 0.1),
+            divide(&[Some(0.04), Some(0.04), Some(0.04), Some(0.04)], &[], Some(0.1)),
             vec![0..2, 2..4]
         );
         // A launch beyond the budget stands alone.
         assert_eq!(
-            divide(&[Some(0.01), Some(0.5), Some(0.01)], &[], 0.1),
+            divide(&[Some(0.01), Some(0.5), Some(0.01)], &[], Some(0.1)),
             vec![0..1, 1..2, 2..3]
         );
         // A repeat-round boundary starts a fresh submission even when estimates are tiny.
@@ -1788,11 +2000,41 @@ mod tests {
             divide(
                 &[Some(0.001), Some(0.001), Some(0.001), Some(0.001), Some(0.001)],
                 &[false, true, false, true, false],
-                0.1,
+                Some(0.1),
             ),
             vec![0..1, 1..3, 3..5]
         );
-        assert!(divide(&[], &[], 0.1).is_empty());
+        assert!(divide(&[], &[], Some(0.1)).is_empty());
+        // Unbounded headless compute budget never splits measured launches unless split_before is set.
+        assert_eq!(
+            divide(&[Some(0.5), Some(0.5), Some(0.5)], &[], None),
+            vec![0..3]
+        );
+        assert_eq!(
+            divide(&[Some(0.5), Some(0.5), Some(0.5)], &[false, true, false], None),
+            vec![0..1, 1..3]
+        );
+    }
+
+    #[test]
+    fn watchdog_budget_scales_with_driver_timeout_and_supports_headless_unbounded() {
+        let tdr = WatchdogBudget::from_watchdog_seconds(2.0);
+        assert_eq!(tdr.submission_seconds, Some(0.1));
+        assert_eq!(tdr.division_limit_seconds, Some(0.4));
+
+        let amdgpu = WatchdogBudget::from_watchdog_seconds(10.0);
+        assert_eq!(amdgpu.submission_seconds, Some(0.5));
+        assert_eq!(amdgpu.division_limit_seconds, Some(2.0));
+
+        let unbounded = WatchdogBudget::unbounded();
+        assert_eq!(unbounded.submission_seconds, None);
+        assert_eq!(unbounded.division_limit_seconds, None);
+        assert_eq!(WatchdogBudget::from_watchdog_seconds(0.0), unbounded);
+
+        assert_eq!(parse_amdgpu_lockup_timeout("10000\n"), Some(10.0));
+        assert_eq!(parse_amdgpu_lockup_timeout("0\n"), None);
+        assert_eq!(parse_amdgpu_lockup_timeout("10000,10000,10000,5000"), Some(5.0));
+        assert_eq!(parse_amdgpu_lockup_timeout("0,0,0,0"), None);
     }
 
     #[test]
@@ -1824,13 +2066,16 @@ mod tests {
     fn fits_submission_splits_unmeasured_and_over_budget_launches() {
         let costs = LaunchCosts::<u32>::default();
         assert_eq!(costs.estimate_one(1), None);
-        assert!(!fits_submission(Some(0.01), None));
-        assert!(!fits_submission(None, Some(0.01)));
-        assert!(!fits_submission(None, None));
+        assert!(!fits_submission_within(Some(0.01), None, Some(0.1)));
+        assert!(!fits_submission_within(None, Some(0.01), Some(0.1)));
+        assert!(!fits_submission_within(None, None, Some(0.1)));
         costs.observe(&[(1, 1)], 0.04);
         assert_eq!(costs.estimate_one(1), Some(0.04));
-        assert!(fits_submission(Some(0.04), costs.estimate_one(1)));
-        assert!(!fits_submission(Some(0.08), costs.estimate_one(1)));
+        assert!(fits_submission_within(Some(0.04), costs.estimate_one(1), Some(0.1)));
+        assert!(!fits_submission_within(Some(0.08), costs.estimate_one(1), Some(0.1)));
+        // Unbounded headless budget admits any two measured launches together.
+        assert!(fits_submission_within(Some(5.0), costs.estimate_one(1), None));
+        assert!(!fits_submission_within(Some(5.0), None, None));
     }
 
     #[test]

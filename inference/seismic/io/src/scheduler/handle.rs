@@ -222,6 +222,15 @@ impl RequestState {
         }
     }
 
+    /// `absorbed` queued pieces were coalesced into the piece now being taken,
+    /// so the request has `absorbed` fewer independent completions to wait for.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn absorb_pieces(&self, absorbed: usize) {
+        let mut progress = self.progress.lock().expect("request progress");
+        assert!(progress.left > absorbed, "absorbing {absorbed} pieces leaves none remaining (left={})", progress.left);
+        progress.left -= absorbed;
+    }
+
     /// `count` of the request's pieces ended, failing `failed`, or by a
     /// panic; the request ends with its last piece, so no destination is
     /// written once it has.

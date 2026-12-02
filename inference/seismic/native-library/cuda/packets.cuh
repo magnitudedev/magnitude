@@ -1106,9 +1106,12 @@ template <u32 ID> struct Table {
     typedef typename CodebookOf<ID>::type B;
     template <int BITS> static constexpr bool READS = BITS == 4;
     __device__ static __forceinline__ float value(u32 code) { return (float)(int)(signed char)B::values(code); }
+    template <class O> __device__ static __forceinline__ void decode_word(u32 word, u32 (&a)[4]) {
+        B::template decode<O>(word, a);
+    }
     template <class O, class P, class Src = GlobalPoints>
     __device__ static __forceinline__ void decode(const typename P::Raw &raw, int step, u32 (&a)[4]) {
-        B::template decode<O>(P::nibbles(raw, step), a);
+        decode_word<O>(P::nibbles(raw, step), a);
     }
     template <class P> __device__ static __forceinline__ S8Pair s8(const typename P::Raw &raw, int step) {
         return B::s8(P::nibbles(raw, step));
@@ -1291,10 +1294,10 @@ template <class S, int GROUP_, bool BIAS_, int STORAGE, int CODE_EXPONENT> struc
     // (`OpBF16` / `OpF16`) in registers without F32 `COEF_AREA` staging.
     static constexpr bool DIRECT_OPERAND_SCALE =
         Same<S, UE4M3Scale>::value && GROUP_ == 16 && !BIAS_ && CODE_EXPONENT == -1;
-    template <class O>
+    template <class O, int SHIFT = 0>
     __device__ static __forceinline__ u32 staged_scale_pair(const u32 *words, u64 kblock, int half) {
         static_assert(DIRECT_OPERAND_SCALE, "direct operand scale requires UE4M3 group-16 scales");
-        return UE4M3Scale::template decode_pair<O, CODE_EXPONENT>(words[kblock % KBLOCKS] >> (16 * half));
+        return UE4M3Scale::template decode_pair<O, CODE_EXPONENT + SHIFT>(words[kblock % KBLOCKS] >> (16 * half));
     }
     // The group (of a row's, or of a superblock's from its k-block q) of
     // group `group` of k-block `kblock`.
@@ -1795,9 +1798,9 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
     static constexpr bool NVFP4_OPERANDS = (OPERAND_RECIPE_ == 1 || OPERAND_RECIPE_ == 2);
     static constexpr bool MXFP8_OPERANDS = (OPERAND_RECIPE_ == 3);
     static constexpr bool DIRECT_OPERAND_SCALE = !SCALED && P::BITS == 4 && DirectOperandScaleOf<K>::value;
-    template <class O>
+    template <class O, int SHIFT = 0>
     __device__ static __forceinline__ u32 staged_scale_pair(const u32 *words, u64 kblock, int half) {
-        return K::template staged_scale_pair<O>(words, kblock, half);
+        return K::template staged_scale_pair<O, SHIFT>(words, kblock, half);
     }
     typedef typename P::Raw Raw;
     typedef typename P::Super Super;
@@ -1912,22 +1915,24 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
     __device__ __forceinline__ const u8 *chunk_source(u64 tile, u64 kblock, u32 chunk) const {
         return P::chunk_source(*this, tile, kblock, chunk);
     }
+    __device__ static __forceinline__ u32 fp4_step_word(const u8 *staged, u32 lane, int step) {
+        const u32 g = lane / 4, t = lane % 4;
+        const u32 half = (u32)(step / 2), sub = (u32)(step % 2);
+        const u32 lo_g = staged[(4 * g + 2 * sub + 0) * 16 + (2 * half + 0) * 4 + t];
+        const u32 lo_g8 = staged[(4 * g + 2 * sub + 0) * 16 + (2 * half + 1) * 4 + t];
+        const u32 hi_g = staged[(4 * g + 2 * sub + 1) * 16 + (2 * half + 0) * 4 + t];
+        const u32 hi_g8 = staged[(4 * g + 2 * sub + 1) * 16 + (2 * half + 1) * 4 + t];
+        return (lo_g & 0xFu) | ((lo_g8 & 0xFu) << 4) | ((hi_g & 0xFu) << 8) | ((hi_g8 & 0xFu) << 12) |
+               ((lo_g >> 4) << 16) | ((lo_g8 >> 4) << 20) | ((hi_g >> 4) << 24) | ((hi_g8 >> 4) << 28);
+    }
     __device__ __forceinline__ Raw from_shared(const u8 *staged, u32 lane) const {
         if constexpr (NVFP4_OPERANDS) {
             // Non-SM120 W4A16 prefill fallback: unpack native m16n8k64 SMEM
             // chunks into m16n8k16 A-fragment slot order.
-            const u32 g = lane / 4, t = lane % 4;
             u32 words[4];
 #pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                const u32 half = (u32)(s / 2), sub = (u32)(s % 2);
-                const u32 lo_g = staged[(4 * g + 2 * sub + 0) * 16 + (2 * half + 0) * 4 + t];
-                const u32 lo_g8 = staged[(4 * g + 2 * sub + 0) * 16 + (2 * half + 1) * 4 + t];
-                const u32 hi_g = staged[(4 * g + 2 * sub + 1) * 16 + (2 * half + 0) * 4 + t];
-                const u32 hi_g8 = staged[(4 * g + 2 * sub + 1) * 16 + (2 * half + 1) * 4 + t];
-                words[s] = (lo_g & 0xFu) | ((lo_g8 & 0xFu) << 4) | ((hi_g & 0xFu) << 8) | ((hi_g8 & 0xFu) << 12) |
-                           ((lo_g >> 4) << 16) | ((lo_g8 >> 4) << 20) | ((hi_g >> 4) << 24) | ((hi_g8 >> 4) << 28);
-            }
+            for (int s = 0; s < 4; ++s)
+                words[s] = fp4_step_word(staged, lane, s);
             Raw raw;
             raw.low = make_uint4(words[0], words[1], words[2], words[3]);
             raw.high = 0;
@@ -1935,6 +1940,16 @@ struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>
         } else {
             return P::from_shared(staged, lane);
         }
+    }
+    __device__ static __forceinline__ uint2 fp4_half_words(const u8 *staged, u32 lane, int half) {
+        static_assert(NVFP4_OPERANDS && P::BITS == 4 && P::CHUNK_BYTES == 16,
+                      "FP4 half words read native m16n8k64 SMEM chunks");
+        return make_uint2(fp4_step_word(staged, lane, 2 * half), fp4_step_word(staged, lane, 2 * half + 1));
+    }
+    template <class O>
+    __device__ static __forceinline__ void decode_fp4_word(u32 word, u32 (&a)[4]) {
+        static_assert(NVFP4_OPERANDS && P::BITS == 4, "FP4 word decode is for NVFP4 weights");
+        C::template decode_word<O>(word, a);
     }
     // Decode one 16-col step (`half` in 0..1, `local` in 0..1) of a native
     // m16n8k64 NVFP4 lane chunk for m16n8k16 GEMV: pairs nibbles (i, i+4)
@@ -3482,6 +3497,7 @@ __device__ __forceinline__ void Records<G, K>::operands_half(const Table &table,
 // memory rather than staging them (`DENSE`); 16-bit dense weights (BF16/F16)
 // also admit the INT8 GEMM via on-the-fly per-32 symmetric s8 quantization.
 template <class E> struct Dense {
+    using Elem = E;
     const u8 *base;
     u64 stride;
     u64 rows;

@@ -152,7 +152,7 @@ describe("Response failure text", () => {
     ["worker_unresponsive", "The model’s engine stopped responding. Try again, or choose another model."],
     ["model_load_failed", "The model couldn’t be loaded. Try again, or choose another model."],
     ["model_not_ready", "The model isn’t ready yet. Wait for it to finish loading, then try again."],
-    ["insufficient_memory", "There wasn’t enough free memory for this model. Close other apps or stop another model, then try again."],
+    ["insufficient_memory", "There wasn’t enough free memory for this model. Quit apps you aren’t using, or choose a smaller model."],
     ["context_exceeds_memory", "This chat needs more memory than this computer can give the model. Start a new chat, or choose a smaller model."],
     ["context_length_exceeded", "This chat is longer than the context this computer serves this model at. Start a new chat to continue."],
     ["device_lost", "The device running the model stopped working. Try again; if it keeps happening, restart Magnitude."],

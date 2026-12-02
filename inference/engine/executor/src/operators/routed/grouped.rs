@@ -140,7 +140,7 @@ pub(super) fn pass<'a, G: GraphDraft + 'a, S: Clone, W: crate::programs::native_
         ),
         None => (Sources { stacks, map: None }, None),
     };
-    let PassPorts { crossing, experts: into, inverse, rows: read, first } = ports;
+    let PassPorts { crossing, experts: into, inverse, rows: read, first, .. } = ports;
     let pass = grouped(
         graph,
         group,

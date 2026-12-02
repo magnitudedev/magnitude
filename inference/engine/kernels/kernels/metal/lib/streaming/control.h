@@ -128,6 +128,8 @@ inline int streaming_atomic_exchange(device atomic_int *word, int value) {
     return atomic_exchange_explicit(word, value, memory_order_relaxed);
 }
 
+inline void streaming_spin_pause() {}
+
 // The threadgroup's barrier over its threadgroup memory, and over its device
 // memory too.
 inline void streaming_barrier() {

@@ -9,6 +9,7 @@ seismic.workspace = true
 
 [build-dependencies]
 seismic-build.workspace = true
+seismic-native-library.workspace = true
 
 [lints]
 workspace = true

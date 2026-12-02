@@ -128,6 +128,8 @@ void streaming_system_fence() {
     memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
 }
 
+void streaming_spin_pause() {}
+
 void streaming_barrier() {
     memoryBarrierShared();
     barrier();

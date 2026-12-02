@@ -69,9 +69,13 @@ fn chunk(position: usize) -> crate::Operation {
 /// A group opening with `planned` chunks planned behind its first: the
 /// places its class holds, and the class's committed claims on the
 /// device's ledger.
-fn opened<F: crate::domain::ProgramFamily>(domain: &mut crate::domain::ExecutorDomain<F>, planned: usize) -> (usize, Vec<u64>) {
+fn opened<F: crate::domain::ProgramFamily>(
+    domain: &mut crate::domain::ExecutorDomain<F>,
+    bindings: &mut crate::StateBindings,
+    planned: usize,
+) -> (usize, Vec<u64>) {
     domain.plan_successors((1..=planned).map(chunk).collect());
-    domain.open_group(&[chunk(0)]).unwrap();
+    domain.open_group(bindings, &[chunk(0)]).unwrap();
     (domain.group_places().get(), committed_of(domain, crate::memory::ledger::CommittedKind::GroupClass))
 }
 
@@ -87,10 +91,10 @@ use crate::memory::ledger::{CacheKind, Holding};
 #[test]
 fn a_group_claims_its_places_as_it_opens_and_frees_them_as_it_closes() {
     for backend in bank_backends() {
-        let (mut domain, _bindings) = banked_chain(backend, 4, 3);
+        let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
         let mut high_water_idle = 0u64;
         for (planned, places) in [(0, 1), (1, 2), (2, 3), (5, 3)] {
-            let (held, claims) = opened(&mut domain, planned);
+            let (held, claims) = opened(&mut domain, &mut bindings, planned);
             assert_eq!(held, places, "{backend:?}: {planned} chunks behind the first");
             assert_eq!(!claims.is_empty(), places > 1, "{backend:?}: {planned} chunks behind: {claims:?}");
             assert!(claims.iter().all(|bytes| *bytes > 0), "{backend:?}: {claims:?}");
@@ -108,7 +112,7 @@ fn a_group_claims_its_places_as_it_opens_and_frees_them_as_it_closes() {
         // Reopening with <= held places reuses the warm class with zero new
         // device allocations (no alloc/free thrash across prefill/decode turns).
         let allocated_before = domain.resources.ledgers().device().estimate().allocated();
-        let (held, _) = opened(&mut domain, 2);
+        let (held, _) = opened(&mut domain, &mut bindings, 2);
         assert_eq!(held, 3, "{backend:?}: warm class reused at full width");
         assert_eq!(
             domain.resources.ledgers().device().estimate().allocated(),
@@ -140,7 +144,7 @@ fn idle_slots_a_claim_takes_are_released_with_what_yielded() {
     use crate::memory::ledger::{Frees, Relief, ReliefBoundary};
     for backend in bank_backends() {
         let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
-        let (places, _) = opened(&mut domain, 2);
+        let (places, _) = opened(&mut domain, &mut bindings, 2);
         assert_eq!(places, 3, "{backend:?}");
         domain.close_group().unwrap();
         assert!(idle_cache(&domain) > 0, "{backend:?}: the closed class idles as cache");
@@ -176,7 +180,7 @@ fn a_taken_idle_cache_with_no_slot_left_goes_in_a_change() {
     use crate::memory::ledger::{Frees, Relief, ReliefBoundary};
     for backend in bank_backends() {
         let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
-        let (places, _) = opened(&mut domain, 2);
+        let (places, _) = opened(&mut domain, &mut bindings, 2);
         assert_eq!(places, 3, "{backend:?}");
         domain.close_group().unwrap();
         let ledger = domain.resources.ledgers().device().clone();
@@ -185,7 +189,7 @@ fn a_taken_idle_cache_with_no_slot_left_goes_in_a_change() {
         ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::Idle));
         assert!(domain.idle_class.taken(), "{backend:?}: the relief took the idle slots' cache");
         // The slots are released apart from their cache, which stays taken.
-        assert!(domain.resources.release_idle_slots(Vec::new(), crate::CompletionWake::new(|| {})), "{backend:?}");
+        assert!(domain.resources.release_idle_slots(Vec::new(), None, crate::CompletionWake::new(|| {})), "{backend:?}");
         while domain.advance_slot_release().is_none() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -218,7 +222,7 @@ fn a_group_opening_during_a_slot_release_claims_its_whole_class() {
     };
     for backend in bank_backends() {
         let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
-        let (places, first) = opened(&mut domain, 2);
+        let (places, first) = opened(&mut domain, &mut bindings, 2);
         assert_eq!(places, 3, "{backend:?}");
         domain.close_group().unwrap();
         let idle = idle_cache(&domain);
@@ -233,7 +237,7 @@ fn a_group_opening_during_a_slot_release_claims_its_whole_class() {
             "{backend:?}"
         );
         assert_eq!(graph_slots(&domain), idle, "{backend:?}: the taken slots stay allocated while they release");
-        let (places, claims) = opened(&mut domain, 2);
+        let (places, claims) = opened(&mut domain, &mut bindings, 2);
         assert_eq!(places, 3, "{backend:?}");
         assert_eq!(claims, first, "{backend:?}: the class claims every slot it grows again");
         while domain.advance_slot_release().is_none() {
@@ -255,8 +259,8 @@ fn a_group_opening_during_a_slot_release_claims_its_whole_class() {
 fn a_class_opening_short_of_room_never_takes_its_own_idle_slots() {
     use crate::memory::ledger::PoolClass;
     for backend in bank_backends() {
-        let (mut domain, _bindings) = banked_chain(backend, 4, 3);
-        let (places, _) = opened(&mut domain, 1);
+        let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
+        let (places, _) = opened(&mut domain, &mut bindings, 1);
         assert_eq!(places, 2, "{backend:?}");
         domain.close_group().unwrap();
         let idle = idle_cache(&domain);
@@ -286,7 +290,7 @@ fn a_class_opening_short_of_room_never_takes_its_own_idle_slots() {
         let spare = ledger.estimate().cache_of(CacheKind::Spare);
         let (granules, _) = ledger.change(|keeping| ledger.claim_units(&keeping.claims(), crate::memory::ledger::CommittedKind::Scratch, std::num::NonZeroU64::MIN, spare));
         assert_eq!(idle_cache(&domain), idle, "{backend:?}: the room and spare granules alone were taken");
-        let (places, claims) = opened(&mut domain, 2);
+        let (places, claims) = opened(&mut domain, &mut bindings, 2);
         assert!(!domain.idle_class.taken(), "{backend:?}: the class's claim took none of its own slots");
         match places {
             1 => assert_eq!(idle_cache(&domain), idle, "{backend:?}: unopened, the slots idle whole"),
@@ -302,11 +306,11 @@ fn a_class_opening_short_of_room_never_takes_its_own_idle_slots() {
 fn a_group_opens_with_one_place_where_nothing_yields() {
     use crate::memory::ledger::CommittedKind;
     for backend in bank_backends() {
-        let (mut domain, _bindings) = banked_chain(backend, 4, 3);
+        let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
         let ledger = domain.resources.ledgers().device().clone();
         // Another holding takes every byte that yields at once.
         let (_all, _) = ledger.change(|keeping| ledger.claim_units(&keeping.claims(), CommittedKind::Scratch, std::num::NonZeroU64::new(1).unwrap(), u64::MAX));
-        let (held, claims) = opened(&mut domain, 2);
+        let (held, claims) = opened(&mut domain, &mut bindings, 2);
         assert_eq!(held, 1, "{backend:?}: no room, one place");
         assert!(claims.is_empty(), "{backend:?}: {claims:?}");
     }
@@ -619,7 +623,7 @@ fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots()
     use crate::memory::ledger::{CacheKind, CommittedKind, PoolClass};
 
     for backend in bank_backends() {
-        let (mut domain, _bindings) = banked_chain(backend, 4, 3);
+        let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
         let ledger = domain.resources.ledgers().device().clone();
         let device = domain.domain.device().clone();
         let demand = super::class_demand(&domain.execution, &mut domain.resources, &domain.family, &device, 3).unwrap();
@@ -630,8 +634,9 @@ fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots()
         let bank_cache_before = ledger.estimate().cache_of(CacheKind::Bank);
         assert!(slots_before > 1 && bank_cache_before > 0, "{backend:?}: bank starts above floor");
 
-        // Pin all free room so `open_group` MUST synchronously reclaim from the
-        // elastic bank's `CacheKind::Bank` slabs to preserve `places == 3`.
+        // Pin all free room and spare granules (which yield before the bank) so
+        // `open_group` MUST synchronously reclaim from the elastic bank's
+        // `CacheKind::Bank` slabs to preserve `places == 3`.
         let free_now = ledger.estimate().free();
         let _pin = if free_now > 0 {
             Some(
@@ -642,13 +647,21 @@ fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots()
         } else {
             None
         };
+        let spare = ledger.estimate().cache_of(CacheKind::Spare);
+        let _spare_pin = if spare > 0 {
+            Some(ledger.change(|keeping| {
+                ledger.claim_units(&keeping.claims(), CommittedKind::Scratch, std::num::NonZeroU64::MIN, spare)
+            }))
+        } else {
+            None
+        };
         assert!(
             ledger.estimate().free() < on_device,
             "{backend:?}: free room ({}) must be below class_demand ({on_device})",
-            ledger.estimate().free()
+            ledger.estimate().free(),
         );
 
-        let (places, claims) = opened(&mut domain, 2);
+        let (places, claims) = opened(&mut domain, &mut bindings, 2);
         assert_eq!(places, 3, "{backend:?}: open_group reclaimed elastic bank slots instead of collapsing to 1");
         assert!(!claims.is_empty(), "{backend:?}");
         let slots_after = domain.family.expert_bank().expect("banked fixture").slots();
@@ -670,6 +683,6 @@ fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots()
         );
         assert_eq!(idle_cache(&domain), warm_idle, "{backend:?}: warm GraphSlots remain intact");
 
-        drop(_pin);
+        drop((_spare_pin, _pin));
     }
 }

@@ -7,20 +7,33 @@ use crate::memory::supply::{Ceiling, HostGrant, Observed, Reading};
 
 use super::changes::Sampled;
 use super::state::{FoldedReading, State};
-use super::vocabulary::CacheKind;
+use super::vocabulary::{CacheKind, Value};
 
-/// Sustained calm window (`rise == 0`, zero active shrink) during which
-/// `peak_rise` and `peak_wired_rise` hold flat so recurring OS UMA pulses
-/// (every ~1-5 s) never trigger shrink/regrow oscillation.
-const PEAK_HOLD: Duration = Duration::from_secs(10);
+/// Derive `(peak_hold, peak_half_life)` directly from the store's measured
+/// competing-process pulse interval (`others_interval`) and OS counter lag
+/// (`lag`): holds flat across 2 full pulse intervals so recurring OS UMA
+/// pulses never oscillate, then decays smoothly with a 3× hold half-life.
+fn peak_decay_window(others_interval: Option<Duration>, lag: seismic::Lag) -> (Duration, Duration) {
+    let base = others_interval
+        .unwrap_or_else(|| lag.release.max(lag.growth))
+        .max(Duration::from_secs(1));
+    let hold = base.saturating_mul(2);
+    let half_life = hold.saturating_mul(3);
+    (hold, half_life)
+}
 
-/// Exponential half-life applied to `peak_rise` / `peak_wired_rise` once
-/// sustained calm exceeds [`PEAK_HOLD`], so a one-time transient spike decays
-/// smoothly instead of permanently pinning memory.
-const PEAK_HALF_LIFE: Duration = Duration::from_secs(30);
+#[cfg(test)]
+mod m5_estimate_derivation_tests {
+    use super::*;
 
-/// Sub-page floor below which a decayed peak envelope snaps to zero.
-const PEAK_DECAY_FLOOR: u64 = 4096;
+    #[test]
+    fn peak_decay_window_derives_from_others_interval() {
+        let lag = seismic::Lag { release: Duration::from_secs(1), growth: Duration::from_secs(1) };
+        let (hold, half_life) = peak_decay_window(Some(Duration::from_secs(4)), lag);
+        assert_eq!(hold, Duration::from_secs(8));
+        assert_eq!(half_life, Duration::from_secs(24));
+    }
+}
 
 /// Update a time-decayed high-water pulse envelope (`peak_rise` or
 /// `peak_wired_rise`):
@@ -30,8 +43,19 @@ const PEAK_DECAY_FLOOR: u64 = 4096;
 /// - While actively shrinking (`active_shrink`), holds the envelope and
 ///   refreshes the calm timer so a shrink never decays the pulse it answers.
 /// - Over sustained calm readings (`current == 0`, `!active_shrink`), holds
-///   flat for [`PEAK_HOLD`] and then decays smoothly with [`PEAK_HALF_LIFE`].
-fn update_peak(prev: Option<(u64, Instant, Instant)>, current: u64, now: Instant, settled: bool, active_shrink: bool) -> (u64, Instant) {
+///   flat for `peak_hold` and then decays smoothly with `peak_half_life` down
+///   to `decay_floor` (one hardware page / sub-granule floor).
+#[allow(clippy::too_many_arguments)]
+fn update_peak(
+    prev: Option<(u64, Instant, Instant)>,
+    current: u64,
+    now: Instant,
+    settled: bool,
+    active_shrink: bool,
+    peak_hold: Duration,
+    peak_half_life: Duration,
+    decay_floor: u64,
+) -> (u64, Instant) {
     let Some((prev_peak, prev_peak_at, prev_at)) = prev.filter(|_| !settled) else {
         return (current, now);
     };
@@ -45,17 +69,17 @@ fn update_peak(prev: Option<(u64, Instant, Instant)>, current: u64, now: Instant
         return (0, now);
     }
     let calm = now.saturating_duration_since(prev_peak_at);
-    if calm <= PEAK_HOLD {
+    if calm <= peak_hold {
         return (prev_peak, prev_peak_at);
     }
-    let hold_end = prev_peak_at + PEAK_HOLD;
+    let hold_end = prev_peak_at + peak_hold;
     let dt = now.saturating_duration_since(prev_at.max(hold_end));
-    if dt.is_zero() {
+    if dt.is_zero() || peak_half_life.is_zero() {
         return (prev_peak, prev_peak_at);
     }
-    let factor = 0.5_f64.powf(dt.as_secs_f64() / PEAK_HALF_LIFE.as_secs_f64());
+    let factor = 0.5_f64.powf(dt.as_secs_f64() / peak_half_life.as_secs_f64());
     let decayed = (prev_peak as f64 * factor).floor() as u64;
-    let next = if decayed < PEAK_DECAY_FLOOR { 0 } else { decayed };
+    let next = if decayed < decay_floor { 0 } else { decayed };
     (next, prev_peak_at)
 }
 
@@ -139,6 +163,8 @@ pub(super) struct Read {
     /// Whether the reading shows every change of the process's: others'
     /// rise is judged only between two such readings.
     shown: bool,
+    /// OS memory pressure level at the reading, if reported.
+    pressure: Option<seismic::PressureLevel>,
     /// The boundary B the reading left standing (`memory::supply`).
     cap: Option<u64>,
     /// Growth is admissible at the reading: the store reads no paging
@@ -175,6 +201,8 @@ pub struct Estimate {
     /// the bank's slots grow into, each pool holding its own class
     /// (`PoolClass`).
     bank_spare: u64,
+    /// Highest live per-byte [`Value`] of held `CacheKind::Bank` entries.
+    bank_value: Value,
     /// Whether `CacheKind::GraphSlots` yields to `CacheKind::Bank` growth
     /// under the ledger's per-byte value comparison (`Value`).
     graph_slots_yield_to_bank: bool,
@@ -452,6 +480,24 @@ impl Estimate {
             (Some(_), Some(grant)) => self
                 .pinned_supply_budget()
                 .min(grant.saturating_sub(self.read.unit)),
+            // Unwired unified GPU host stores (e.g. Linux UMA `cuMemAlloc`
+            // with `cache_reserve` = `/proc/zoneinfo` compaction floor):
+            // high-order GPU/DMA allocations cannot safely consume swap-backed
+            // `cold_reclaimable` without triggering multi-second synchronous
+            // `compact_zone` + direct reclaim stalls. Bound elastic bank
+            // budget by `immediate_supply` (`free_beyond_target + clean_cache`)
+            // minus `cache_reserve` and one `unit` cushion so the next slot
+            // claim never straddles the compaction watermark.
+            (None, Some(_)) if self.read.cache_reserve > 0 => {
+                let budget = self.budget().saturating_sub(self.read.cache_reserve);
+                let immediate_budget = u64::try_from(
+                    (i128::from(self.read.in_use()) + i128::from(self.read.immediate_supply)).max(0),
+                )
+                .expect("a store's bytes fit u64")
+                .saturating_sub(self.read.cache_reserve)
+                .saturating_sub(self.read.unit);
+                budget.min(immediate_budget)
+            }
             _ => self.budget().saturating_sub(self.read.cache_reserve),
         }
     }
@@ -459,15 +505,32 @@ impl Estimate {
     /// Room available to elastic bank growth under `rise` (host supply pulse)
     /// and `wired_rise` (wired ceiling pulse).
     fn room_for_growth(&self, rise: u64, wired_rise: u64) -> u64 {
+        let graph_slots = if self.graph_slots_yield_to_bank {
+            self.cache_of(CacheKind::GraphSlots)
+        } else {
+            0
+        };
+        let prefix = if self.prefix_yields_to_bank {
+            self.cache_of(CacheKind::Prefix)
+        } else {
+            0
+        };
+        self.room_for_growth_with(rise, wired_rise, graph_slots.saturating_add(prefix))
+    }
+
+    /// Single-owner growth-room calculation under `rise`, `wired_rise`, and
+    /// `reclaimed_cache` bytes of non-bank cache treated as available to bank
+    /// growth.
+    fn room_for_growth_with(&self, rise: u64, wired_rise: u64, reclaimed_cache: u64) -> u64 {
         match (self.read.ceiling, self.read.grant) {
             (Some(_), Some(grant)) => {
                 let supply_budget = self.pinned_supply_budget().saturating_sub(rise);
                 let wired_budget = grant
                     .saturating_sub(self.read.unit)
                     .saturating_sub(wired_rise);
-                self.room_in(supply_budget.min(wired_budget), 0)
+                self.room_in_with(supply_budget.min(wired_budget), 0, reclaimed_cache)
             }
-            _ => self.room_in(self.bank_budget(), rise),
+            _ => self.room_in_with(self.bank_budget(), rise, reclaimed_cache),
         }
     }
 
@@ -563,6 +626,174 @@ impl Estimate {
         }
     }
 
+    /// Whether this store is an unwired unified GPU host store (e.g. Linux
+    /// CUDA/Vulkan UMA with `HostGrant::Limit` / `HostGrant::Budget` and a
+    /// non-zero `/proc/zoneinfo` compaction `cache_reserve`, as distinct from
+    /// discrete VRAM or wired Apple Metal `recommendedMaxWorkingSetSize`).
+    pub fn is_unwired_unified_host(&self) -> bool {
+        self.read.ceiling.is_none() && self.read.grant.is_some() && self.read.cache_reserve > 0
+    }
+
+    /// Single-owner unwired-UMA HostRam-ledger admission calculation for
+    /// optional bank growth across load import (`unwired_uma_import_room`),
+    /// runtime derivation (`unwired_uma_grow_room`), and per-OS-block growth
+    /// guards (`live_uma_bank_headroom`):
+    /// - vetoes optional growth under `PressureLevel::Critical`;
+    /// - prices incremental backing directly against `immediate_supply`
+    ///   (`free_beyond_target + clean_cache`), never consuming swap-backed
+    ///   `cold_reclaimable`, never adding uncharged `rest_bytes` as bank room,
+    ///   and never double-subtracting `rest_bytes` already reflected in
+    ///   `immediate_supply`;
+    /// - reserves `cache_reserve`, one `unit` cushion, `rise` (`guarantee` /
+    ///   `peak_guarantee`), competing unbacked ledger commitments
+    ///   (`(held_now - allocated) - self_reserved_unbacked`, where
+    ///   `self_reserved_unbacked` credits only the still-unbacked portion of
+    ///   THIS growth already claimed on the ledger before backing), unallocated
+    ///   `planned_prefill_reserve` (crediting `GraphSlots` only when retained
+    ///   and excluded from bank room, i.e. `!graph_slots_yield_to_bank()`), and
+    ///   any unclaimed `remaining_non_bank_load`;
+    /// - bounds by any standing `grant` and pressure `cap`.
+    fn unwired_uma_incremental_headroom(
+        &self,
+        immediate_supply: i64,
+        pressure: Option<seismic::PressureLevel>,
+        rise: u64,
+        planned_prefill_reserve: u64,
+        remaining_non_bank_load: u64,
+        self_reserved_unbacked: u64,
+    ) -> u64 {
+        if pressure == Some(seismic::PressureLevel::Critical) {
+            return 0;
+        }
+        let competing_unbacked = self
+            .held_now()
+            .saturating_sub(self.allocated)
+            .saturating_sub(self_reserved_unbacked);
+        let unallocated_prefill = if self.graph_slots_yield_to_bank() {
+            planned_prefill_reserve
+        } else {
+            planned_prefill_reserve.saturating_sub(self.cache_of(CacheKind::GraphSlots))
+        };
+        let demand = competing_unbacked
+            .saturating_add(unallocated_prefill)
+            .saturating_add(remaining_non_bank_load);
+        let reserve = i128::from(self.read.cache_reserve)
+            .saturating_add(i128::from(self.read.unit))
+            .saturating_add(i128::from(rise))
+            .saturating_add(i128::from(demand));
+        let mut live = u64::try_from((i128::from(immediate_supply) - reserve).max(0))
+            .expect("a store's bytes fit u64");
+        let used_and_demand = self
+            .allocated
+            .saturating_add(self.read.credited)
+            .saturating_add(demand);
+        if let Some(grant) = self.read.grant {
+            let grant_room = grant
+                .saturating_sub(self.read.cache_reserve)
+                .saturating_sub(self.read.unit)
+                .saturating_sub(used_and_demand);
+            live = live.min(grant_room);
+        }
+        if let Some(cap) = self.read.cap {
+            let cap_room = cap.saturating_sub(used_and_demand);
+            live = live.min(cap_room);
+        }
+        live
+    }
+
+    /// Total non-displacing settlement room on an unwired unified host store
+    /// (`planning::Budget::live_ledger`): reclaimable caches (`self.cache()`,
+    /// which already includes `PoolClass::Records` spare blocks via
+    /// `State::count(Holding::Pool(_))`) plus
+    /// [`Self::unwired_uma_incremental_headroom`] (the planner prices non-bank
+    /// load and `prefill_idle_class_bytes` out of this room itself). Does not
+    /// apply the optional-growth `PressureLevel::Critical` veto so transient
+    /// PSI ticks during startup cannot zero out mandatory load settlement while
+    /// `immediate_supply` is abundant.
+    pub fn unwired_uma_settlement_room(&self) -> u64 {
+        self.cache()
+            .saturating_add(self.unwired_uma_incremental_headroom(
+                self.read.immediate_supply,
+                None,
+                self.guarantee(),
+                0,
+                0,
+                0,
+            ))
+    }
+
+    /// Total elastic bank room (current bank holdings plus admissible
+    /// incremental growth) at load import on an unwired unified host store.
+    pub fn unwired_uma_import_room(
+        &self,
+        planned_prefill_reserve: u64,
+        remaining_non_bank_load: u64,
+    ) -> u64 {
+        let bank = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
+        bank.saturating_add(self.unwired_uma_incremental_headroom(
+            self.read.immediate_supply,
+            self.read.pressure,
+            self.guarantee(),
+            planned_prefill_reserve,
+            remaining_non_bank_load,
+            0,
+        ))
+    }
+
+    /// Total elastic bank growth room (current bank holdings plus admissible
+    /// incremental growth, gated by `grows`) for `derived::derive` on an
+    /// unwired unified host store.
+    pub fn unwired_uma_grow_room(
+        &self,
+        planned_prefill_reserve: u64,
+        remaining_non_bank_load: u64,
+    ) -> u64 {
+        let bank = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
+        let room = bank.saturating_add(self.unwired_uma_incremental_headroom(
+            self.read.immediate_supply,
+            self.read.pressure,
+            self.peak_guarantee(),
+            planned_prefill_reserve,
+            remaining_non_bank_load,
+            0,
+        ));
+        self.gate_growth(room)
+    }
+
+    /// Live incremental headroom for `BankTier::Bank` growth on an unwired
+    /// unified GPU host store (`Self::is_unwired_unified_host`), evaluated
+    /// against a fresh `sample` taken before each OS block on the resize
+    /// thread. `self_reserved_unbacked` is the still-unbacked portion of THIS
+    /// growth already claimed on the ledger before backing began, credited so
+    /// the growth does not double-count itself while still deducting all
+    /// competing unrelated unbacked commitments. Delegates to the single-owner
+    /// [`Self::unwired_uma_incremental_headroom`].
+    pub fn live_uma_bank_headroom(
+        &self,
+        sample: &seismic::HostSample,
+        planned_prefill_reserve: u64,
+        remaining_non_bank_load: u64,
+        self_reserved_unbacked: u64,
+    ) -> u64 {
+        if !self.read.grows {
+            return 0;
+        }
+        self.unwired_uma_incremental_headroom(
+            Reading::host(sample).immediate_supply(),
+            sample.pressure,
+            self.guarantee(),
+            planned_prefill_reserve,
+            remaining_non_bank_load,
+            self_reserved_unbacked,
+        )
+    }
+
+    /// Highest live per-byte [`Value`] of held `CacheKind::Bank` entries
+    /// (seconds saved per byte held), or [`Value::NONE`] when unvalued.
+    pub fn bank_value(&self) -> Value {
+        self.bank_value
+    }
+
     /// Whether `CacheKind::GraphSlots` yields to `CacheKind::Bank` growth
     /// under the ledger's per-byte value comparison (`Value`).
     pub fn graph_slots_yield_to_bank(&self) -> bool {
@@ -586,14 +817,95 @@ impl Estimate {
         } else {
             0
         };
+        self.room_in_with(budget, reserve, graph_slots.saturating_add(prefix))
+    }
+
+    fn room_in_with(&self, budget: u64, reserve: u64, reclaimed_cache: u64) -> u64 {
         let bank = self.cache_of(CacheKind::Bank)
             + self.cache_of(CacheKind::Table)
-            + graph_slots
-            + prefix
-            + self.bank_spare;
-        let beside = self.committed.saturating_add(self.cache - bank).saturating_add(self.shed);
+            + self.bank_spare
+            + reclaimed_cache;
+        let beside = self.committed.saturating_add(self.cache.saturating_sub(bank)).saturating_add(self.shed);
         let room = budget.saturating_sub(beside.saturating_add(reserve));
         self.read.cap.map_or(room, |cap| room.min(cap.saturating_sub(beside)))
+    }
+
+    /// Additional admissible bytes available to elastic bank growth above
+    /// current bank/table/bank-spare holdings if `reclaimed_cache` bytes of
+    /// non-bank cache (`GraphSlots` or `Prefix`) were evicted.
+    ///
+    /// On unwired unified host stores (`Self::is_unwired_unified_host`),
+    /// delegates directly to the single-owner [`Self::unwired_uma_grow_room`]
+    /// on the counterfactual store state (with `reclaimed_cache` released,
+    /// `Critical` pressure veto, competing unbacked commitments, and retained
+    /// `GraphSlots` credited against `prefill_reserve` unless evicted). On
+    /// discrete and wired stores, reuses [`Self::room_for_growth_with`] gated
+    /// by `read.grows`.
+    pub fn bank_growth_room(&self, reclaimed_cache: u64, evicts_graph_slots: bool, prefill_reserve: u64) -> u64 {
+        let held = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
+        let total = if self.is_unwired_unified_host() {
+            let mut counterfactual = self.clone();
+            let clamped = reclaimed_cache.min(counterfactual.cache.saturating_sub(held));
+            let physical = clamped.min(counterfactual.allocated);
+            counterfactual.cache = counterfactual.cache.saturating_sub(clamped);
+            counterfactual.allocated = counterfactual.allocated.saturating_sub(physical);
+            counterfactual.read.immediate_supply = counterfactual
+                .read
+                .immediate_supply
+                .saturating_add(i64::try_from(physical).unwrap_or(i64::MAX));
+            counterfactual.graph_slots_yield_to_bank = false;
+            if evicts_graph_slots {
+                let gs = counterfactual.cache_of[CacheKind::GraphSlots.index()];
+                counterfactual.cache_of[CacheKind::GraphSlots.index()] = gs.saturating_sub(clamped);
+            }
+            counterfactual.unwired_uma_grow_room(prefill_reserve, 0)
+        } else {
+            if !self.read.grows {
+                return 0;
+            }
+            let rise = self.read.rise.max(self.read.peak_rise);
+            let wired_rise = self.read.wired_rise.max(self.read.peak_wired_rise);
+            self.room_for_growth_with(rise, wired_rise, reclaimed_cache)
+        };
+        total.saturating_sub(held)
+    }
+
+    /// Least physical release (whole multiples of `release_unit`, capped at
+    /// `victim_bytes`) of non-`GraphSlots` cache (`Prefix`) whose admissible
+    /// bank growth room reaches `needed_growth`, or `None` when even releasing
+    /// all `victim_bytes` cannot fund `needed_growth`.
+    ///
+    /// Binary-searches `1..=max_units` against [`Self::bank_growth_room`]
+    /// (monotone non-decreasing in `reclaimed_cache`) so any deficit below the
+    /// store's reserve (where `bank_growth_room(0, ..) == 0`) is charged into
+    /// the surrendered bytes rather than lost to zero-clamping.
+    pub fn min_prefix_release(
+        &self,
+        needed_growth: u64,
+        victim_bytes: u64,
+        release_unit: u64,
+        prefill_reserve: u64,
+    ) -> Option<u64> {
+        if needed_growth == 0 || victim_bytes == 0 {
+            return None;
+        }
+        if self.bank_growth_room(victim_bytes, false, prefill_reserve) < needed_growth {
+            return None;
+        }
+        let unit = release_unit.max(1).min(victim_bytes);
+        let max_units = victim_bytes.div_ceil(unit);
+        let release_for = |units: u64| units.saturating_mul(unit).min(victim_bytes);
+        let mut lo = 1u64;
+        let mut hi = max_units;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.bank_growth_room(release_for(mid), false, prefill_reserve) >= needed_growth {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        Some(release_for(lo))
     }
 
     pub fn target(&self) -> u64 {
@@ -633,6 +945,7 @@ impl State {
             shed: self.releasing - self.taken,
             cache_of: self.cache_of,
             bank_spare: self.spare_of(super::vocabulary::PoolClass::Records),
+            bank_value: self.bank_value(),
             graph_slots_yield_to_bank: self.graph_slots_yield_to_bank(),
             prefix_yields_to_bank: self.prefix_yields_to_bank(),
             pending: self.journal.pending(),
@@ -846,10 +1159,21 @@ impl State {
                     }
                 };
                 wired_rise = rise;
-                let reserve = ceiling.execution_reserve();
+                let live_driver_delta = left
+                    .map(|l| ceiling.limit.saturating_sub(l).saturating_sub(visible_allocated))
+                    .unwrap_or(0);
+                let reserve = ceiling.execution_reserve().max(live_driver_delta);
                 let wired_grant = ceiling.limit.saturating_sub(others_wired).saturating_sub(reserve);
                 let grant = match left {
-                    Some(left) => wired_grant.min(visible_allocated.saturating_add(left).min(ceiling.limit).saturating_sub(reserve)),
+                    Some(left) => {
+                        let extra_reserve = reserve.saturating_sub(live_driver_delta);
+                        wired_grant.min(
+                            visible_allocated
+                                .saturating_add(left)
+                                .min(ceiling.limit)
+                                .saturating_sub(extra_reserve),
+                        )
+                    }
                     None => wired_grant,
                 };
                 Some(grant)
@@ -870,12 +1194,17 @@ impl State {
         let (cap, grows) = (self.boundary.cap(), !paged || self.boundary.admits_growth());
         let active_shrink = self.releasing > 0;
         let now = at.at();
+        let (peak_hold, peak_half_life) = peak_decay_window(self.others_interval, lag);
+        let decay_floor = reading.paging().map_or(4096, |p| p.page_bytes.max(1));
         let (peak_rise, peak_rise_at) = update_peak(
             prev_read.map(|before| (before.peak_rise, before.peak_rise_at, before.at.at())),
             rise,
             now,
             settled,
             active_shrink,
+            peak_hold,
+            peak_half_life,
+            decay_floor,
         );
         let (peak_wired_rise, peak_wired_rise_at) = update_peak(
             prev_read.map(|before| (before.peak_wired_rise, before.peak_wired_rise_at, before.at.at())),
@@ -883,6 +1212,9 @@ impl State {
             now,
             settled,
             active_shrink,
+            peak_hold,
+            peak_half_life,
+            decay_floor,
         );
         let read = Read {
             at,
@@ -909,6 +1241,7 @@ impl State {
             unwired,
             lag,
             shown,
+            pressure: reading.paging().and_then(|p| p.pressure),
             cap,
             grows,
         };

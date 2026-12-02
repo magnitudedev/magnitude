@@ -1817,6 +1817,7 @@ pub(crate) fn checked_draft_family_with_kernels(
             },
             graphs: seismic::LaunchGraphs::default(),
             binding_constant_bytes: 0,
+            binding_constant_allocations: Vec::new(),
             host_heap: seismic::HostHeap::default(),
         };
         return Ok((resources, std::collections::HashSet::new(), Default::default()));
@@ -4723,6 +4724,14 @@ pub(crate) struct BoundDraftGraphs {
 }
 
 impl PreparedDraftGraphs {
+    pub fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
+        crate::programs::native_constants::distinct_storage_allocations(
+            self.classes
+                .values()
+                .flat_map(|graph| graph.constants.iter()),
+        )
+    }
+
     pub fn binding_constant_bytes(&self) -> Result<u64, String> {
         distinct_storage_bytes(
             self.classes
@@ -4998,6 +5007,7 @@ impl PassControls {
         segments: usize,
         block: Option<BlockAttention>,
         window: Option<u64>,
+        native_block_size: Option<usize>,
     ) -> Result<Self, SubmitError> {
         let actual = pass.actual_rows;
         if actual > rows {
@@ -5035,7 +5045,20 @@ impl PassControls {
             }
             let span = match block {
                 Some(BlockAttention::Causal) => history.fresh[row],
-                Some(BlockAttention::Bidirectional) => pass.segments[pass.row_slots[row] as usize],
+                Some(BlockAttention::Bidirectional) => {
+                    let [seg_start, seg_end] = pass.segments[pass.row_slots[row] as usize];
+                    // Block-causal lookahead tail isolation: rows inside the
+                    // native trained block `[0 .. native_block_size)` attend
+                    // only within the native block so their outputs remain
+                    // bit-for-bit identical; tail rows past `native_block_size`
+                    // attend across the entire extended block.
+                    match native_block_size {
+                        Some(native) if (row as i32 - seg_start) < native as i32 => {
+                            [seg_start, seg_end.min(seg_start + native as i32)]
+                        }
+                        _ => [seg_start, seg_end],
+                    }
+                }
                 None => [0, 0],
             };
             draft_fresh_span(span, row, window)
@@ -5266,7 +5289,7 @@ impl NativeDraftProgram {
         }
         for (ports, &domain) in graph.injection.iter().zip(&layer_domains) {
             let Some(ports) = ports else { continue };
-            let controls = PassControls::new(&entry, domain, entry_rows, 1, None, None)?;
+            let controls = PassControls::new(&entry, domain, entry_rows, 1, None, None, None)?;
             write_controls(&mut active, &ports.controls, &controls)?;
         }
         if let (Some(ports), Some(block)) = (&graph.block, &block) {
@@ -5292,6 +5315,7 @@ impl NativeDraftProgram {
                     &i32_bytes(rows.iter().flat_map(|row| [*row, 0])),
                 )
                 .map_err(device)?;
+            let native_block_size = usize::try_from(draft.block_size).ok();
             for (index, ((layer, &domain), &attention)) in ports
                 .layers
                 .iter()
@@ -5306,6 +5330,7 @@ impl NativeDraftProgram {
                     segments,
                     Some(attention),
                     self.windows[index],
+                    native_block_size,
                 )?;
                 write_controls(&mut active, &layer.controls, &controls)?;
             }
@@ -5432,7 +5457,7 @@ impl NativeDraftProgram {
             let (((), step), _) = steps.split_first();
             let bind_result: Result<(), SubmitError> = (|| {
                 if let Some(inputs) = &graph.step_inputs {
-                    let bytes: Vec<u8> = magnitude_kernels::step_words(step.sequence(), 0)
+                    let bytes: Vec<u8> = magnitude_kernels::step_words_for(step.sequence(), 0, entry.actual_rows as u32)
                         .iter()
                         .flat_map(|word| word.to_le_bytes())
                         .collect();

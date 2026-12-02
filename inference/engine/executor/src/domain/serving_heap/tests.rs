@@ -413,7 +413,6 @@ fn whole_bank_and_zero_miss_loads_price_verify_passes_and_transition_cleanly() {
     high_accept.depth = 1;
     high_accept.verifying = true;
     high_accept.verify_terms[1] = Some(compute(0.034));
-    high_accept.verify_samples[1] = crate::experts::MIN_VERIFY_SAMPLES;
     high_accept.accepts = [Some(0.9); crate::experts::DEPTHS - 1];
     let whole_verifying = pricing(high_accept.clone(), true, 4, Some(0.005));
     let built = whole_verifying.built(&requests, &requests).unwrap();
@@ -519,6 +518,7 @@ fn sub_noise_experts_grow_does_not_starve_host_grow() {
         tier: BankTier::Bank,
         at: 100,
         owed: 0,
+        prefill_reserve: 0,
         shape: BankShape::new(block_bytes, 8, 512, 512),
         charge: Box::new(move |slots| slots * slot_bytes),
     };
@@ -527,6 +527,7 @@ fn sub_noise_experts_grow_does_not_starve_host_grow() {
         tier: BankTier::Host,
         at: 146,
         owed: 0,
+        prefill_reserve: 0,
         shape: BankShape::new(block_bytes, 0, 512, 512),
         charge: Box::new(move |slots| slots * slot_bytes),
     };
@@ -536,17 +537,50 @@ fn sub_noise_experts_grow_does_not_starve_host_grow() {
         BankTier::Bank => &device,
         BankTier::Host => &host,
     };
+    let no_pause = [0.0; BankTier::COUNT];
 
-    // Sanity check: Experts alone is filtered out by min_partial.
-    assert_eq!(super::select_bank_move(&[(&experts, 101)], ledger_of, &[None; BankTier::COUNT]), None);
-    // With Host eligible to grow, Host is selected instead of returning None.
+    // Before a resize pause is observed, any >= 1-block growth is admitted
+    // (no arbitrary 256 MiB / sat_charge/64 suppression).
     assert_eq!(
-        super::select_bank_move(&[(&experts, 101), (&host_target, 512)], ledger_of, &[None; BankTier::COUNT]),
+        super::select_bank_move(&[(&experts, 101)], ledger_of, &[None; BankTier::COUNT], &no_pause),
+        Some((BankHolding::Experts, BankMove::Grow { to: 101 })),
+    );
+
+    // Value the bank at 0.001 s per MiB (16 MiB gained = 0.016 s saved).
+    let bank_cache = device
+        .cache(
+            crate::memory::ledger::CacheKind::Bank,
+            100 * slot_bytes,
+            crate::memory::ledger::Reclaim::Unbacked,
+        )
+        .expect("bank fits");
+    bank_cache.value(crate::memory::ledger::Value::per_byte(
+        100.0 * 0.016,
+        std::num::NonZeroU64::new(100 * slot_bytes).unwrap(),
+    ));
+    // With a 0.05 s resize pause (> 0.016 s saved), 1-slot Experts grow is
+    // suppressed and Host is selected instead of returning None.
+    let mut high_pause = [0.0; BankTier::COUNT];
+    high_pause[BankTier::Bank.index()] = 0.05;
+    assert_eq!(
+        super::select_bank_move(&[(&experts, 101)], ledger_of, &[None; BankTier::COUNT], &high_pause),
+        None,
+    );
+    assert_eq!(
+        super::select_bank_move(&[(&experts, 101), (&host_target, 512)], ledger_of, &[None; BankTier::COUNT], &high_pause),
         Some((BankHolding::Host, BankMove::Grow { to: 512 })),
+    );
+    // With a 0.005 s resize pause (< 0.016 s saved), even a 1-slot partial grow
+    // is admitted because its ledger-valued savings exceed the pause cost.
+    let mut low_pause = [0.0; BankTier::COUNT];
+    low_pause[BankTier::Bank.index()] = 0.005;
+    assert_eq!(
+        super::select_bank_move(&[(&experts, 101)], ledger_of, &[None; BankTier::COUNT], &low_pause),
+        Some((BankHolding::Experts, BankMove::Grow { to: 101 })),
     );
     // Shrink on a later holding still beats an eligible grow on an earlier holding.
     assert_eq!(
-        super::select_bank_move(&[(&experts, 512), (&host_target, 100)], ledger_of, &[None; BankTier::COUNT]),
+        super::select_bank_move(&[(&experts, 512), (&host_target, 100)], ledger_of, &[None; BankTier::COUNT], &no_pause),
         Some((BankHolding::Host, BankMove::Shrink { to: 100 })),
     );
 }
@@ -593,6 +627,7 @@ fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_oth
         tier: BankTier::Bank,
         at: 57,
         owed: 0,
+        prefill_reserve: 0,
         shape: BankShape::new(block_bytes, 8, 512, 512),
         charge: Box::new(move |slots| slots * slot_bytes),
     };
@@ -601,19 +636,21 @@ fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_oth
         tier: BankTier::Host,
         at: 98,
         owed: 0,
+        prefill_reserve: 0,
         shape: BankShape::new(block_bytes, 0, 512, 512),
         charge: Box::new(move |slots| slots * slot_bytes),
     };
 
+    let no_pause = [0.0; BankTier::COUNT];
     // Unchanged store: Experts growth is latched (no retry spam).
-    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused), None);
+    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause), None);
     // Sub-unit jitter (< block_bytes) still stays latched.
     let t2 = t1 + Duration::from_millis(50);
     device.read(device.sampled(t2), Reading::device(TOTAL, TOTAL - OTHERS - block_bytes + (block_bytes - 1), NO_LAG));
-    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused), None);
+    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause), None);
     // Host on BankTier::Host is NOT starved while BankTier::Bank is latched.
     assert_eq!(
-        super::select_bank_move(&[(&experts, 512), (&host_target, 512)], ledger_of, &refused),
+        super::select_bank_move(&[(&experts, 512), (&host_target, 512)], ledger_of, &refused, &no_pause),
         Some((BankHolding::Host, BankMove::Grow { to: 512 })),
     );
 
@@ -621,20 +658,20 @@ fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_oth
     let t3 = t2 + Duration::from_millis(50);
     device.read(device.sampled(t3), Reading::device(TOTAL, TOTAL - OTHERS, NO_LAG));
     assert_eq!(
-        super::select_bank_move(&[(&experts, 512)], ledger_of, &refused),
+        super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause),
         Some((BankHolding::Experts, BankMove::Grow { to: 512 })),
     );
 
     // Reset reading back to refusal baseline, then release >= block_bytes of own allocation.
     let t4 = t3 + Duration::from_millis(50);
     device.read(device.sampled(t4), Reading::device(TOTAL, TOTAL - OTHERS - block_bytes, NO_LAG));
-    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused), None);
+    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause), None);
     device.change(|_| {
         held.entry().freed(&held.entry().change(), block_bytes, seismic::memory::Wiring::Pageable);
         drop(held);
     });
     assert_eq!(
-        super::select_bank_move(&[(&experts, 512)], ledger_of, &refused),
+        super::select_bank_move(&[(&experts, 512)], ledger_of, &refused, &no_pause),
         Some((BankHolding::Experts, BankMove::Grow { to: 512 })),
     );
 }
@@ -743,13 +780,11 @@ fn two_row_pricing_scales_verify_overhead_with_depth_instead_of_collapsing_to_fr
     let compute = |seconds: f64| Terms { compute: seconds, drive: 0., link: 0., cpu: 0., memory: 0. };
     let mut terms = [None; crate::experts::DEPTHS];
     let mut verify_terms = [None; crate::experts::DEPTHS];
-    let mut verify_samples = [0; crate::experts::DEPTHS];
     for k in 0..crate::experts::DEPTHS {
         let secs = 0.060 + 0.005 * k as f64;
         terms[k] = Some(compute(secs));
         if k > 0 {
             verify_terms[k] = Some(compute(secs));
-            verify_samples[k] = crate::experts::MIN_VERIFY_SAMPLES;
         }
     }
     let accepts_vals = [0.85, 0.80, 0.75, 0.70, 0.65, 0.50, 0.40, 0.30, 0.20, 0.10, 0.05, 0.05, 0.05, 0.05, 0.05];
@@ -763,7 +798,7 @@ fn two_row_pricing_scales_verify_overhead_with_depth_instead_of_collapsing_to_fr
         verifying: true,
         terms,
         verify_terms,
-        verify_samples,
+        verify_samples: [crate::experts::MIN_VERIFY_SAMPLES; crate::experts::DEPTHS],
         plain_streak: 0,
         plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
         verify_streak: 0,
@@ -864,15 +899,12 @@ fn freshly_retained_zero_hit_prefix_is_valued_ahead_of_lower_value_bank_slot() {
     }
 }
 
-/// A single cold `200 ms` `Verify(1)` sample must NOT permanently lock
-/// `TwoRowPricing` into `BuiltForm::Plain`: until `MIN_VERIFY_SAMPLES` (`2`)
-/// verify passes are recorded, `build_resident(true)` extrapolates from the
-/// plain prior (`terms[0]`). And even when `>= 2` slow verify samples do push
-/// `Regime::pass()` to `Form::Front(0)`, `PLAIN_REPROBE_INTERVAL` consecutive
-/// plain passes trigger a `Verify(1)` re-probe so a transient spike can never
-/// permanently disable speculative drafting.
+/// When measured verify compute pushes `Regime::pass()` to `Form::Front(0)`,
+/// `TwoRowPricing::built` chooses `BuiltForm::Plain` while `!reprobe_due` and
+/// re-probes `Verify(1)` once `Passes`'s exponential-backoff schedule sets
+/// `reprobe_due = true`.
 #[test]
-fn single_cold_verify_sample_does_not_lock_out_drafting_and_plain_streak_reprobes() {
+fn slow_verify_falls_back_to_plain_and_reprobes_when_due() {
     use crate::RequestId;
     use magnitude_cost_model::{Form, Terms};
     let requests = [RequestId(1)];
@@ -883,11 +915,11 @@ fn single_cold_verify_sample_does_not_lock_out_drafting_and_plain_streak_reprobe
     let mut verify_terms = [None; crate::experts::DEPTHS];
     verify_terms[1] = Some(compute(0.200));
     let mut verify_samples = [0; crate::experts::DEPTHS];
-    verify_samples[1] = 1;
+    verify_samples[1] = crate::experts::MIN_VERIFY_SAMPLES;
     let mut measured = crate::experts::Measured {
         layers: 48,
-        depth: 1,
-        verifying: true,
+        depth: 0,
+        verifying: false,
         terms,
         verify_terms,
         verify_samples,
@@ -916,31 +948,8 @@ fn single_cold_verify_sample_does_not_lock_out_drafting_and_plain_streak_reprobe
         overhead: None,
     };
 
-    // 1. Single cold 200 ms Verify(1) sample (`verify_samples[1] == 1`) is
-    //    ignored in favor of the LaunchPrices-scaled `terms[0]` prior -> Verify.
-    let single_cold = make_pricing(measured.clone());
-    let front = single_cold.regime(1, 1).unwrap().unwrap();
-    assert!(
-        matches!(front.pass, Form::Verify(d) if d >= 1),
-        "single cold 200 ms Verify(1) must not lock out drafting: {:?}",
-        front.pass
-    );
-    assert!(
-        matches!(
-            single_cold.built(&requests, &requests).unwrap(),
-            crate::FrontPass::Built { form: crate::BuiltForm::Verify, ref depths }
-                if depths.get(&RequestId(1)).copied().unwrap_or(0) >= 1
-        ),
-        "built pass must continue verifying after single cold sample"
-    );
-
-    // 2. Two slow 200 ms Verify(1) samples (`verify_samples[1] == 2`) are
-    //    proven -> regime chooses Plain (`Form::Front(0)`) while `plain_streak`
-    //    is below `PLAIN_REPROBE_INTERVAL`.
-    measured.verify_samples[1] = crate::experts::MIN_VERIFY_SAMPLES;
-    measured.depth = 0;
-    measured.verifying = false;
-    measured.plain_streak = crate::experts::PLAIN_REPROBE_INTERVAL - 1;
+    // 1. Proven slow 200 ms Verify(1) -> regime chooses Plain (`Form::Front(0)`)
+    //    while `plain_streak < plain_reprobe_interval`.
     let locked = make_pricing(measured.clone());
     assert_eq!(locked.regime(1, 1).unwrap().unwrap().pass, Form::Front(0));
     assert_eq!(
@@ -948,7 +957,7 @@ fn single_cold_verify_sample_does_not_lock_out_drafting_and_plain_streak_reprobe
         crate::FrontPass::Built { form: crate::BuiltForm::Plain, depths: std::collections::BTreeMap::new() }
     );
 
-    // 3. After `PLAIN_REPROBE_INTERVAL` consecutive plain passes, `built()`
+    // 2. Once `plain_streak` reaches `plain_reprobe_interval`, `built()`
     //    re-probes `Verify(1)` so a transient spike cannot permanently lock out
     //    drafting.
     measured.plain_streak = crate::experts::PLAIN_REPROBE_INTERVAL;
@@ -1147,5 +1156,328 @@ fn verify_streak_reprobes_plain_and_plain_reprobe_obeys_backed_off_interval() {
     assert!(
         before.breaks_plain_continuation(1).unwrap(),
         "verify-preferring regime must break pipelined plain continuation"
+    );
+}
+
+/// Owner #3 acceptance test: `Shadows` depth is observational coverage, NEVER
+/// launch feasibility. When `rows = CHAINED_ROWS (16)` is feasible while
+/// `Shadows` only observed `decode_rows = 8` (or `4`), `TwoRowPricing::regime()`
+/// must return `Ok(Some(FrontRegime))` covering all 16 feasible depths, report
+/// exact `observational_coverage_depths`, and supply explicit unmeasured priors
+/// (`Needed::Shadow(last_observed)`, `wasted = None`, `stall = None`) for legal
+/// widths beyond learned shadow depth instead of suppressing the regime.
+#[test]
+fn owner3_legal_width_beyond_learned_shadow_depth_receives_explicit_prior_never_none() {
+    use magnitude_cost_model::{Needed, PathTerm, Terms, Waste};
+    let prices = crate::domain::fixtures::load_costs(None).prices;
+    for observed_depth in [8usize, 4usize] {
+        let mut terms = [None; crate::experts::DEPTHS];
+        terms[0] = Some(Terms { compute: 0.045, drive: 0.015, link: 0., cpu: 0., memory: 0. });
+        let mut needed = [[None; crate::experts::DEPTHS]; 2];
+        for d in 0..observed_depth {
+            needed[0][d] = Some(Needed::Executed(10.0 - 0.5 * d as f64));
+            needed[1][d] = Some(Needed::Shadow(10.0 - 0.25 * d as f64));
+        }
+        let drive = PathTerm {
+            seconds: 0.0018,
+            wasted: Waste {
+                front: vec![Some(0.001); crate::experts::DEPTHS],
+                verify: vec![Some(0.001); crate::experts::DEPTHS],
+            },
+        };
+        let measured = crate::experts::Measured {
+            layers: 40,
+            depth: 0,
+            verifying: false,
+            terms,
+            verify_terms: [None; crate::experts::DEPTHS],
+            verify_samples: [0; crate::experts::DEPTHS],
+            plain_streak: 0,
+            plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
+            verify_streak: 0,
+            verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
+            verify_reprobe_active: false,
+            paths: Some(vec![drive]),
+            stall: Some(0.0018),
+            front_stall: [None; crate::experts::DEPTHS - 1],
+            verify_stall: [None; crate::experts::DEPTHS - 1],
+            needed,
+            stand: Some(0.85),
+            accepts: [Some(0.85); crate::experts::DEPTHS - 1],
+            fresh: [Some(4.0); crate::experts::DEPTHS - 1],
+            held: None,
+        };
+        let pricing = super::TwoRowPricing {
+            measured: Some(measured),
+            prices: prices.clone(),
+            depth: 1,
+            rows: crate::CHAINED_ROWS,
+            verifies: 15,
+            whole: false,
+            overhead: None,
+        };
+        let front_regime = pricing
+            .regime(1, 1)
+            .unwrap()
+            .expect("regime must never suppress legal widths beyond learned shadow depth");
+        assert_eq!(front_regime.observational_coverage_depths, observed_depth);
+        assert_eq!(front_regime.regime.resident.len(), crate::CHAINED_ROWS);
+        assert_eq!(front_regime.regime.needed.front.len(), crate::CHAINED_ROWS);
+        assert_eq!(front_regime.regime.needed.verify.len(), crate::CHAINED_ROWS);
+        assert_eq!(front_regime.regime.paths[0].wasted.front.len(), crate::CHAINED_ROWS);
+        assert_eq!(front_regime.regime.paths[0].wasted.verify.len(), crate::CHAINED_ROWS);
+        // Depths beyond observed shadow coverage receive explicit unmeasured
+        // `Needed::Shadow(last_observed)` and `wasted = None`.
+        let last_front_misses = 10.0 - 0.5 * (observed_depth - 1) as f64;
+        for d in observed_depth..crate::CHAINED_ROWS {
+            assert_eq!(front_regime.regime.needed.front[d], Needed::Shadow(last_front_misses));
+            assert_eq!(front_regime.regime.paths[0].wasted.front[d], None);
+            assert_eq!(front_regime.regime.paths[0].wasted.verify[d], None);
+        }
+        // Legal widths beyond learned shadow depth remain priceable.
+        let prior = front_regime.regime.verify_prior(15);
+        assert_eq!(prior.len(), 16);
+        assert!(prior.iter().all(|&s| s.is_finite() && s > 0.0));
+    }
+}
+
+/// Immediately after a prompt group closes (`prompt_groups == 1`, `decode_steps == 0`),
+/// `value_cache()` must value `CacheKind::Bank` over the workload prior's expected
+/// decode steps per prompt rather than `0`, so warm `CacheKind::GraphSlots`
+/// (`IdleClass`) with non-trivial CUDA rebuild cost yields to decode bank regrowth
+/// instead of stranding prefill compute buffers for the entire decode.
+#[test]
+fn idle_graph_slots_yield_to_bank_at_decode_start_after_prompt_group() {
+    use crate::domain::fixtures::{misses_at, price_growth};
+    use crate::memory::ledger::{CacheKind, CommittedKind};
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked(backend, 4, 4);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+
+        // Price the bank's decode savings, leaving `served.decode_steps == 0`.
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+        assert_eq!(domain.served.decode_steps, 0, "{backend:?}: before decode starts");
+
+        // Simulate a prompt group closing into `IdleClass` (`CacheKind::GraphSlots`)
+        // with a positive rebuild cost (`1 ms` for `64 MiB` = `~16 ms/GB`):
+        // before this fix (`decode_steps == 0` -> `Bank` valued at `Value::NONE`),
+        // ANY positive `IdleClass` rebuild cost permanently blocked `graph_slots_yield_to_bank`.
+        let idle_bytes = 64 * (1 << 20);
+        let claim = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, idle_bytes))
+            .expect("claim idle graph slots");
+        ledger
+            .change(|_| claim.entry().take(&claim.entry().change(), idle_bytes, seismic::memory::Wiring::Pageable))
+            .expect("allocate idle graph slots");
+        ledger.change(|_| domain.idle_class.idle(None, [claim]));
+        domain.idle_class.record_rebuild(0.001, false);
+        domain.served.prompt_groups = 1;
+
+        domain.value_cache(None).unwrap();
+        let entries = ledger.entries();
+        let bank_vals: Vec<_> = entries
+            .iter()
+            .filter(|e| matches!(e.holding, crate::memory::ledger::Holding::Cache(CacheKind::Bank)))
+            .map(|e| (e.bytes, e.value))
+            .collect();
+        let gs_vals: Vec<_> = entries
+            .iter()
+            .filter(|e| matches!(e.holding, crate::memory::ledger::Holding::Cache(CacheKind::GraphSlots)))
+            .map(|e| (e.bytes, e.value))
+            .collect();
+        assert!(
+            ledger.estimate().graph_slots_yield_to_bank(),
+            "{backend:?}: idle GraphSlots must yield to Bank at decode start (bank={bank_vals:?}, gs={gs_vals:?}, prior_steps={:?})",
+            domain.prior().map(|p| p.decode_steps())
+        );
+        let released = domain.idle_class.release();
+        for cached in &released {
+            let bytes = cached.bytes();
+            ledger.change(|_| cached.entry().freed(&cached.entry().change(), bytes, seismic::memory::Wiring::Pageable));
+        }
+        drop(released);
+    }
+}
+
+/// Device-tier `Experts` growth must defer while an async `IdleClass`
+/// `release_idle_slots` worker is still running, even when current `est.free()`
+/// already covers a partial growth step — preventing `bank.grow` from racing
+/// retiring prompt-group buffers and fragmenting growth into a smaller step.
+#[test]
+fn device_bank_growth_defers_while_async_slot_release_is_in_flight() {
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked(backend, 4, 2);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let started = domain.resources.release_idle_slots(
+            Vec::new(),
+            Some(Box::new(move || {
+                let _ = gate_rx.recv();
+            })),
+            crate::CompletionWake::new(move || {
+                let _ = done_tx.send(());
+            }),
+        );
+        assert!(started, "{backend:?}: retired closure starts async release worker");
+        assert!(domain.resources.releasing_slots(), "{backend:?}");
+
+        // Even with ample free room for growth (`2 -> 4`), device-tier bank growth
+        // defers while the async slot/buffer release is in flight.
+        let step = domain
+            .follow_cache_targets(
+                &mut bindings,
+                crate::CompletionWake::new(|| {}),
+                crate::CompletionWake::new(|| {}),
+            )
+            .unwrap();
+        assert_eq!(step, Followed::Grew(BankStep::Deferred), "{backend:?}");
+
+        // Once the release worker finishes and is consumed, bank growth proceeds.
+        let _ = gate_tx.send(());
+        done_rx.recv_timeout(Duration::from_secs(5)).expect("release worker finishes");
+        assert!(domain.advance_slot_release().is_some(), "{backend:?}");
+        assert!(!domain.resources.releasing_slots(), "{backend:?}");
+
+        let step = domain
+            .follow_cache_targets(
+                &mut bindings,
+                crate::CompletionWake::new(|| {}),
+                crate::CompletionWake::new(|| {}),
+            )
+            .unwrap();
+        assert!(
+            matches!(step, Followed::Grew(BankStep::Begun(_))),
+            "{backend:?}: bank growth begins once async slot release completes, got {step:?}"
+        );
+    }
+}
+
+/// WholeForm::Bank + MTP width selection with high acceptance (~95%):
+/// 1. With clean unobserved `fresh = [None; ...]` (no corrupt `0.0` prefix from
+///    empty whole-bank route reads), `TwoRowPricing::regime()` extrapolates
+///    unmeasured deeper verify depths smoothly and expands `K` past `2..3`
+///    whenever wider `K` lowers `ms/tok` over `K=0` and `K=2..3`.
+/// 2. Under `whole -> partial` (when streaming miss cost returns) or when
+///    per-depth survival drops, the exact same `TwoRowPricing` narrows `K`.
+#[test]
+fn whole_bank_mtp_expands_without_empty_fresh_cliff_and_narrows_on_partial_or_drop() {
+    use magnitude_cost_model::{Form, Needed, PathTerm, Terms, VerifyOverhead, Waste};
+    let prices = crate::domain::fixtures::load_costs(None).prices;
+    let compute = |seconds| Terms { compute: seconds, drive: 0., link: 0., cpu: 0., memory: 0. };
+
+    // Measured compute through k=3 (modeled on sparky/M4 Pro Qwen3.8 Q2):
+    // k=0: 31.6 ms, k=1: 38.3 ms, k=2: 50.3 ms, k=3: 50.5 ms;
+    // overhead: 5.2 ms fixed + 3.0 ms/step; ~95% conditional acceptance on 1..=3.
+    let mut terms = [None; crate::experts::DEPTHS];
+    terms[0] = Some(compute(0.0316));
+    let mut verify_terms = [None; crate::experts::DEPTHS];
+    verify_terms[1] = Some(compute(0.0383));
+    verify_terms[2] = Some(compute(0.0503));
+    verify_terms[3] = Some(compute(0.0505));
+    let mut verify_samples = [0u64; crate::experts::DEPTHS];
+    verify_samples[1] = 4;
+    verify_samples[2] = 4;
+    verify_samples[3] = 20;
+    let mut accepts = [None; crate::experts::DEPTHS - 1];
+    accepts[0] = Some(0.98);
+    accepts[1] = Some(0.98);
+    accepts[2] = Some(0.95);
+
+    let base_measured = crate::experts::Measured {
+        layers: 48,
+        depth: 3,
+        verifying: true,
+        terms,
+        verify_terms,
+        verify_samples,
+        plain_streak: 0,
+        plain_reprobe_interval: crate::experts::PLAIN_REPROBE_INTERVAL,
+        verify_streak: 0,
+        verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
+        verify_reprobe_active: false,
+        paths: None,
+        stall: None,
+        front_stall: [None; crate::experts::DEPTHS - 1],
+        verify_stall: [None; crate::experts::DEPTHS - 1],
+        needed: [[None; crate::experts::DEPTHS]; 2],
+        stand: None,
+        accepts,
+        fresh: [None; crate::experts::DEPTHS - 1],
+        held: None,
+    };
+
+    let make_pricing = |measured: crate::experts::Measured, whole: bool| super::TwoRowPricing {
+        measured: Some(measured),
+        prices: prices.clone(),
+        depth: 4096,
+        rows: crate::CHAINED_ROWS,
+        verifies: 15,
+        whole,
+        overhead: Some(VerifyOverhead { fixed: 0.0052, per_step: 0.0030 }),
+    };
+
+    // 1. Clean unobserved `fresh = [None; ...]`: smooth scaling, expands past k=3!
+    let clean = make_pricing(base_measured.clone(), true)
+        .regime(1, 1)
+        .unwrap()
+        .expect("clean whole-bank regime");
+    let Form::Verify(clean_k) = clean.pass else {
+        panic!("expected Verify on high-acceptance whole bank, got {:?}", clean.pass);
+    };
+    assert!(
+        clean_k >= 5,
+        "clean whole-bank MTP with 95% acceptance must expand past k=3, got k={clean_k} (vtime 1..=7: {:?})",
+        (1..=7).map(|k| clean.regime.verify_time(k)).collect::<Vec<_>>()
+    );
+    assert!(
+        clean.regime.verify_time(clean_k) < clean.regime.verify_time(3)
+            && clean.regime.verify_time(clean_k) < clean.regime.time(0),
+        "chosen wider k={clean_k} must strictly beat both k=3 and plain k=0 in ms/tok"
+    );
+
+    // 2. Acceptance drop at depth 3 (e.g. hard passage -> 5% at depth 3):
+    //    same scorer immediately narrows K back down.
+    let mut dropped = base_measured.clone();
+    dropped.accepts[2] = Some(0.05);
+    let dropped_regime = make_pricing(dropped, true).regime(1, 1).unwrap().unwrap();
+    let Form::Verify(dropped_k) = dropped_regime.pass else {
+        panic!("expected Verify on partial acceptance drop, got {:?}", dropped_regime.pass);
+    };
+    assert!(
+        dropped_k <= 2,
+        "acceptance drop at depth 3 must narrow K to <=2, got k={dropped_k}"
+    );
+
+    // 3. `whole -> partial` transition (streaming miss cost returns):
+    //    heavy drive miss cost per additional verify row narrows K relative to whole bank.
+    let mut partial = base_measured;
+    let mut needed = [[None; crate::experts::DEPTHS]; 2];
+    for d in 0..crate::experts::DEPTHS {
+        needed[0][d] = Some(Needed::Executed(40.0));
+        needed[1][d] = Some(Needed::Shadow(40.0));
+    }
+    partial.needed = needed;
+    partial.paths = Some(vec![PathTerm {
+        seconds: 0.0025, // 100 ms/tok drive-bound
+        wasted: Waste {
+            front: vec![Some(0.0); crate::experts::DEPTHS],
+            verify: vec![Some(0.0); crate::experts::DEPTHS],
+        },
+    }]);
+    partial.stall = Some(0.0025);
+    let partial_regime = make_pricing(partial, false).regime(1, 1).unwrap().unwrap();
+    assert!(
+        partial_regime.pass.depth() < clean_k,
+        "whole -> partial with heavy miss cost must narrow depth below whole-bank k={clean_k}, got {:?}",
+        partial_regime.pass
     );
 }

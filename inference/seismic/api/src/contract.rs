@@ -397,6 +397,13 @@ pub mod rt {
     }
 
     #[inline]
+    pub fn query_dense_kind(element: Element) -> u64 {
+        seismic_lang::checked::ElementQuery::DenseKind
+            .of(element.id())
+            .expect("dense_kind query always has a value")
+    }
+
+    #[inline]
     pub fn query_axis(name: &'static str, element: Element) -> u64 {
         let axis = seismic_lang::producers::Axis::named(name)
             .expect("checked entry names a valid decode axis");

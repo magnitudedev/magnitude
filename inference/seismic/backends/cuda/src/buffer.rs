@@ -6,10 +6,18 @@
 use crate::blocks::{DeviceBlock, Range};
 use crate::driver::{DriverError, HostMapped, HostNodeBlock, ManagedBlock};
 use crate::registered::RegisteredBlock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn fresh_buffer_id() -> u64 {
+    NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone)]
 pub struct Buffer {
+    id: u64,
     memory: Arc<Memory>,
 }
 
@@ -33,22 +41,27 @@ enum Memory {
 
 impl Buffer {
     pub(crate) fn device(range: Range) -> Self {
-        Self { memory: Arc::new(Memory::Device(range)) }
+        Self { id: fresh_buffer_id(), memory: Arc::new(Memory::Device(range)) }
     }
     pub(crate) fn mapped(mapped: HostMapped) -> Self {
-        Self { memory: Arc::new(Memory::Mapped(mapped)) }
+        Self { id: fresh_buffer_id(), memory: Arc::new(Memory::Mapped(mapped)) }
     }
     pub(crate) fn block(block: DeviceBlock) -> Self {
-        Self { memory: Arc::new(Memory::Block(block)) }
+        Self { id: fresh_buffer_id(), memory: Arc::new(Memory::Block(block)) }
     }
     pub(crate) fn managed(block: ManagedBlock) -> Self {
-        Self { memory: Arc::new(Memory::Managed(block)) }
+        Self { id: fresh_buffer_id(), memory: Arc::new(Memory::Managed(block)) }
     }
     pub(crate) fn host_node(block: HostNodeBlock) -> Self {
-        Self { memory: Arc::new(Memory::HostNode(block)) }
+        Self { id: fresh_buffer_id(), memory: Arc::new(Memory::HostNode(block)) }
     }
     pub(crate) fn registered(block: RegisteredBlock) -> Self {
-        Self { memory: Arc::new(Memory::Registered(block)) }
+        Self { id: fresh_buffer_id(), memory: Arc::new(Memory::Registered(block)) }
+    }
+    /// Monotonic identity unique to this physical buffer allocation (never
+    /// reused even if the driver/allocator recycles the same device address).
+    pub fn identity(&self) -> u64 {
+        self.id
     }
     pub fn len(&self) -> u64 {
         match &*self.memory {

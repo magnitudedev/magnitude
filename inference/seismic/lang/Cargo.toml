@@ -15,9 +15,6 @@ seismic-threads.workspace = true
 serde.workspace = true
 sha2 = "=0.11.0"
 
-[build-dependencies]
-magnitude-ggml.workspace = true
-
 [features]
 # Deterministic source bytes (`registry::pseudo_random_bytes`), for other
 # crates' tests.

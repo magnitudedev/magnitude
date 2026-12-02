@@ -68,6 +68,7 @@ seismic = { workspace = true, features = ["fixtures"] }
 # The kernels' reference bodies, which the cost function's host test runs
 # (`assessment::cost`).
 seismic-lang.workspace = true
+seismic-native-library.workspace = true
 seismic-std.workspace = true
 
 [build-dependencies]

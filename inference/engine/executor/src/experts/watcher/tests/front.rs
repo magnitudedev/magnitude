@@ -361,3 +361,70 @@ fn mixed_verify_and_front_step_withholds_f_only_rows_from_demand() {
     harness.route_at(&step, 1, &[]);
     step.complete().unwrap();
 }
+
+/// Real `Prefetch::derive()` regression test for compute-bound idle-NVMe hosts:
+/// With an UNTRAINED predictor (cold-start `p = 1.0` prior, `Class::Expected`),
+/// when an unbegun retained read `A` already consumes the remaining compute
+/// window (`t_read = 2.0 ms > 1.8 ms` remaining window), `derive()` must retain
+/// `A` and refuse to issue a second `Class::Expected` read `B` (no `B` ticket
+/// in `inbound`), while genuine due/demand reads still proceed normally.
+#[test]
+fn derive_retains_unbegun_read_and_refuses_second_speculative_issue_when_window_exhausted() {
+    use magnitude_cost_model::{PathAdmission, ReadLine, Terms};
+
+    let _alone = alone();
+    let harness = layered("derive-window-exhaustion", EXPERTS, 12, 2, 4 + 4);
+    harness.demand_step(4);
+    harness.staging_free();
+    harness.tier_ready();
+
+    // Compute-bound GB10-like regime (`!drive_binds() && !drive_exceeds_compute()`):
+    // 2 layers with `compute = 3.6 ms` -> 1 remaining layer gives `1.8 ms` window.
+    // `line` has `2.0 ms` floor per read so a single retained unbegun read `A`
+    // (`2.0 ms`) already exhausts the `1.8 ms` remaining window.
+    let line = ReadLine::new(2.0e-3, 1.0 / 4.9e9).expect("valid drive line");
+    let admission = PathAdmission::drive(
+        Terms { compute: 3.6e-3, drive: 0.5e-3, link: 0.0, cpu: 0.0, memory: 0.0 },
+        Some(line),
+        Some(0.5e-3),
+        None,
+    );
+    harness.watcher.shared.telemetry.set_test_admission(Some(admission));
+
+    // Hold reads unbegun on the drive queue so `A` stays unbegun while `B` is offered.
+    // Predictor is intentionally UNTRAINED (cold-start `p = 1.0` `Class::Expected`).
+    let ahead = Ahead::queue("derive-window-exhaustion-ahead");
+    let step = harness.two_row_step();
+    harness.front_at(&step, 0, &[5]);
+    eventually("retained read A was never queued", || {
+        residency::lock(&harness.watcher.state).prefetch.has_inbound((0, 5))
+    });
+
+    // Offer both retained `A` (expert 5) and absent `B` (expert 6) at layer 0
+    // on the same step, then run `derive()` directly while `A` is unbegun and
+    // already exhausts the 1.8 ms remaining compute window.
+    harness.front_at(&step, 0, &[5, 6]);
+    let (has_a, has_b) = {
+        let mut guard = residency::lock(&harness.watcher.state);
+        let state = &mut *guard;
+        let _ = state.prefetch.derive_for_test(&mut state.core, &mut state.ledger, &harness.watcher.shared, None);
+        (state.prefetch.has_inbound((0, 5)), state.prefetch.has_inbound((0, 6)))
+    };
+
+    assert!(has_a, "retained unbegun read A must remain in inbound");
+    assert!(
+        !has_b,
+        "derive() must not issue Class::Expected read B (even with untrained p=1.0 prior) when retained unbegun A exhausts the 1.8 ms window"
+    );
+
+    // Genuine due/demand read for expert 6 still proceeds normally once the
+    // drive queue is released.
+    ahead.finish();
+    harness.request_at(&step, 0, &[6]);
+    harness.route_at(&step, 1, &[]);
+    step.complete().unwrap();
+    assert!(
+        harness.in_tier(0, 6).is_some(),
+        "genuine due/demand read for expert 6 must still proceed and land"
+    );
+}

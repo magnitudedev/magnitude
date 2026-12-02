@@ -1287,7 +1287,7 @@ pub use lanes::{prefetch, F8};
 /// 256-bit vectors (`vectors`).
 #[cfg(target_arch = "x86_64")]
 mod lanes {
-    use seismic::cpu::Dense;
+    use super::Dense;
     use std::arch::x86_64::*;
 
     /// Asks for the cache line holding `at` ahead of its use; never faults.
@@ -1383,7 +1383,7 @@ mod lanes {
 /// Eight F32 lanes in two NEON registers, lanes 0..4 and 4..8.
 #[cfg(target_arch = "aarch64")]
 mod lanes {
-    use seismic::cpu::Dense;
+    use super::Dense;
     use std::arch::aarch64::*;
 
     /// Asks for the cache line holding `at` ahead of its use; never faults.

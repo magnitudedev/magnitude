@@ -3551,9 +3551,11 @@ impl<'a> Preparation<'a> {
             scopes: scopes.clone(),
             experts: up_experts,
         };
+        let chunk_div = self.tuning.model().load.pass_chunk_div();
         let tiles = || RoutedExpertTilesTuning {
             binding,
             scopes: scopes.clone(),
+            chunk_div,
         };
         let experts = if shape.experts_expansion.gated {
             let resident_gate_up = RoutedGateUpTuning(decode());
@@ -4150,6 +4152,7 @@ impl<'a> Preparation<'a> {
                 activation: b.activation,
                 shape,
                 scopes: scopes.clone(),
+                chunk_div: self.tuning.model().load.pass_chunk_div(),
             },
         )?;
         let combine = self.served_projection(

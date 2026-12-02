@@ -211,13 +211,19 @@ impl Requests {
                         }
                         None => self.pass(&mut service, &mut held, posted, &mut scratch_arrived, released_passes),
                     };
-                if self.shared.life.ended().is_none() && self.shared.parks.settled() {
+                if self.shared.life.ended().is_none()
+                    && self.shared.parks.settled()
+                    && !seismic_io::global_plane().has_demand_claim(crate::experts::copies::LINK_H2D)
+                    && !residency.has_waiters()
+                {
                     // Yield `Residency` to any waiting `DecodeReactor` before
                     // running ring/prefetch/promotion maintenance, re-acquiring
                     // as a foreground holder so `Residency::keep` can never
                     // starve `expert-requests`.
                     held = held.yield_to_waiters(&residency);
-                    if self.shared.life.ended().is_none() {
+                    if self.shared.life.ended().is_none()
+                        && !seismic_io::global_plane().has_demand_claim(crate::experts::copies::LINK_H2D)
+                    {
                         progressed |= held.rings(&self.shared, service.look.served(), progressed, self.copier.as_ref());
                     }
                 }
