@@ -24,6 +24,7 @@ const SOURCES: &[&str] = &[
     "native/source/common/json.cpp",
     "native/source/common/parsers/cohere2moe.cpp",
     "native/source/common/parsers/deepseek.cpp",
+    "native/source/common/parsers/ergo.cpp",
     "native/source/common/parsers/functionary-v3-2.cpp",
     "native/source/common/parsers/gemma4.cpp",
     "native/source/common/parsers/gigachat-v3.cpp",

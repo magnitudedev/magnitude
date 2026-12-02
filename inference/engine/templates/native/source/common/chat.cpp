@@ -970,6 +970,7 @@ enum class specialized_handler {
     gpt_oss,
     muse_glimmer,
     inkling2,
+    ergo,
     functionary_v3_2,
     kimi_k2,
     kimi_k3,
@@ -1007,6 +1008,16 @@ static specialized_handler match_specialized_handler(const std::string & src) {
         src.find("<|content_invoke_tool_json|>") != std::string::npos &&
         src.find("<|end_message|>") != std::string::npos) {
         return specialized_handler::inkling2;
+    }
+
+    // Amazon Ergo format using <ctrl0>..<ctrl4> and <ctrl100> delimiters.
+    if (src.find("<ctrl0>") != std::string::npos &&
+        src.find("<ctrl1>") != std::string::npos &&
+        src.find("<ctrl2>") != std::string::npos &&
+        src.find("<ctrl3>") != std::string::npos &&
+        src.find("<ctrl4>") != std::string::npos &&
+        src.find("<ctrl100>") != std::string::npos) {
+        return specialized_handler::ergo;
     }
 
     // Functionary v3.2 - uses recipient-based format with >>>recipient\n{content}
@@ -1107,6 +1118,7 @@ static std::vector<std::string> specialized_handler_context_variables(specialize
         case specialized_handler::inkling2:
             return { "enable_thinking", "reasoning_effort" };
         case specialized_handler::deepseek_v3_2:
+        case specialized_handler::ergo:
         case specialized_handler::minimax_m3:
         case specialized_handler::qwen3_coder:
         case specialized_handler::none:
@@ -1144,6 +1156,9 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
         case specialized_handler::inkling2:
             LOG_DBG("Using specialized template: Inkling 2\n");
             return common_chat_params_init_inkling2(tmpl, params);
+        case specialized_handler::ergo:
+            LOG_DBG("Using specialized template: Ergo\n");
+            return common_chat_params_init_ergo(tmpl, params);
         case specialized_handler::functionary_v3_2:
             LOG_DBG("Using specialized template: Functionary v3.2\n");
             return common_chat_params_init_functionary_v3_2(tmpl, params);

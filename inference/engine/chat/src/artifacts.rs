@@ -215,6 +215,16 @@ impl Profile {
                 ignore_merges: false,
                 sequence_start: SequenceStart::Always,
             },
+            // Ergo SentencePiece-style BPE: spaces become U+2581, byte fallback,
+            // merges run over the whole normalized text, and BOS follows
+            // tokenizer.ggml.add_bos_token (false by default).
+            ("ergo", None) => Self {
+                normalization: Normalization::Metaspace,
+                splits: &[],
+                encoding: PieceEncoding::MetaspaceByteFallback,
+                ignore_merges: false,
+                sequence_start: SequenceStart::Declared { default: false },
+            },
             _ => {
                 return Err(UnsupportedReason::Tokenizer {
                     model: model.into(),
@@ -689,5 +699,44 @@ mod normalization_tests {
         };
         let bundle = gguf_templates(&templates, &tokenizer).unwrap();
         assert_eq!(bundle.special_token("sep_token"), Some("<sep>"));
+    }
+
+    #[test]
+    fn ergo_profile_uses_metaspace_byte_fallback_and_declared_bos_default_false() {
+        let text = |value: &str| GgufValue::Scalar(Scalar::String(value.into()));
+        let strings = |values: &[&str]| {
+            GgufValue::Array(Array::from(values.iter().copied().collect::<Strings>()))
+        };
+        let mut tokens: Vec<String> = vec![
+            "<pad>".into(),
+            "<eos>".into(),
+            "<bos>".into(),
+            "<ctrl100>".into(),
+            "\u{2581}hello".into(),
+        ];
+        let mut types: Vec<u64> = vec![3, 3, 3, 3, 1];
+        for byte in 0u8..=255 {
+            tokens.push(format!("<0x{byte:02X}>"));
+            types.push(6);
+        }
+        let token_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        let payload = TokenizerPayload {
+            metadata: vec![
+                Metadata { name: "tokenizer.ggml.model".into(), value: text("ergo") },
+                Metadata { name: "tokenizer.ggml.tokens".into(), value: strings(&token_refs) },
+                Metadata { name: "tokenizer.ggml.token_type".into(), value: GgufValue::Array(Array::from(types)) },
+                Metadata { name: "tokenizer.ggml.merges".into(), value: strings(&[]) },
+                Metadata { name: "tokenizer.ggml.bos_token_id".into(), value: GgufValue::Scalar(Scalar::Unsigned(2)) },
+                Metadata { name: "tokenizer.ggml.eos_token_id".into(), value: GgufValue::Scalar(Scalar::Unsigned(3)) },
+            ],
+        };
+        let config = gguf_byte_bpe(&payload, "ergo-test".into()).unwrap();
+        assert_eq!(config.normalization, Normalization::Metaspace);
+        assert_eq!(config.encoding, PieceEncoding::MetaspaceByteFallback);
+        assert!(config.splits.is_empty());
+        assert!(!config.ignore_merges);
+        assert_eq!(config.implicit_bos, None);
+        assert!(config.stop_tokens.contains(&TokenId(1))); // <eos>
+        assert!(config.stop_tokens.contains(&TokenId(3))); // <ctrl100>
     }
 }

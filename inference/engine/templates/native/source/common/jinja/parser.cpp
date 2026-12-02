@@ -502,11 +502,16 @@ private:
         statements args;
         while (!is(token::close_paren)) {
             statement_ptr arg;
-            // unpacking: *expr
+            // unpacking: **expr (kwargs) or *expr (positional)
             if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
                 size_t start_pos = current;
                 ++current; // consume *
-                arg = mk_stmt<spread_expression>(start_pos, parse_expression());
+                bool is_kwargs = false;
+                if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
+                    ++current; // consume second *
+                    is_kwargs = true;
+                }
+                arg = mk_stmt<spread_expression>(start_pos, parse_expression(), is_kwargs);
             } else {
                 arg = parse_expression();
                 if (is(token::equals)) {

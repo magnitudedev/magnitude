@@ -7,6 +7,7 @@ use magnitude_templates::{
 };
 use serde_json::{json, Value};
 
+const ERGO: &str = include_str!("assets/Ergo.jinja");
 const GEMMA4: &str = include_str!("assets/gemma-4-12B-it.jinja");
 const INKLING2: &str = include_str!("assets/Inkling-2-Mini.jinja");
 const LFM25: &str = include_str!("assets/LFM2.5-2.6B.jinja");
@@ -97,6 +98,15 @@ struct Family {
 
 fn families() -> Vec<Family> {
     vec![
+        Family {
+            name: "ergo",
+            source: ERGO,
+            special: special("<bos>", "<ctrl100>"),
+            enable_thinking: true,
+            generation_prompt: "\nAssistant<ctrl0><ctrl1>",
+            output: "The user wants weather.<ctrl2><ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\",\"note\":\"first line\\nsecond <line> & more\"}}<ctrl4><ctrl100>",
+            reasoning: "The user wants weather.",
+        },
         Family {
             name: "gemma4",
             source: GEMMA4,
@@ -804,4 +814,151 @@ fn inkling2_supports_reasoning_tools_disabled_thinking_and_media_markers() {
         .description()
         .prompt
         .contains("<|message_tool|>get_weather<|content_text|>20C sunny<|end_message|>"));
+}
+
+#[test]
+fn ergo_template_rendering_and_parsing() {
+    let template = Template::new(ERGO, &special("<bos>", "<ctrl100>")).unwrap();
+
+    // 1. Default system prompt, user turn, and thinking generation prompt.
+    let chat_req = Request::new(
+        vec![json!({"role":"user","content":"What is 2+2?"})],
+        946684800,
+    );
+    let chat_prepared = template.prepare(&chat_req).unwrap();
+    let chat_desc = chat_prepared.description();
+    assert!(chat_desc
+        .prompt
+        .starts_with("System<ctrl0>You are Ergo, a model built by Amazon."));
+    assert!(chat_desc
+        .prompt
+        .ends_with("<ctrl100>\nUser<ctrl0>What is 2+2?<ctrl100>\nAssistant<ctrl0><ctrl1>"));
+    assert_eq!(chat_desc.generation_prefix, "\nAssistant<ctrl0><ctrl1>");
+    assert!(chat_desc.supports_thinking);
+    assert_eq!(chat_desc.thinking_start, "<ctrl1>");
+    assert_eq!(chat_desc.thinking_ends, vec!["<ctrl2>"]);
+    assert!(chat_desc.additional_stops.contains(&"<ctrl100>".to_string()));
+    assert!(chat_desc.additional_stops.contains(&"<eos>".to_string()));
+
+    // Full + byte-at-a-time streaming parse of reasoning + content + <ctrl100>.
+    assert_eq!(
+        parse(&chat_prepared, "2+2 is 4.<ctrl2>The answer is 4.<ctrl100>").unwrap(),
+        Transcript {
+            reasoning: "2+2 is 4.".into(),
+            content: "The answer is 4.".into(),
+            ..Default::default()
+        }
+    );
+
+    // Unclosed reasoning (truncated before <ctrl2>).
+    assert_eq!(
+        parse(&chat_prepared, "Still thinking about 2+2").unwrap(),
+        Transcript {
+            reasoning: "Still thinking about 2+2".into(),
+            ..Default::default()
+        }
+    );
+
+    // 2. Disabled thinking: generation prompt ends with <ctrl1><ctrl2>, no reasoning emitted.
+    let mut disabled_req = Request::new(
+        vec![json!({"role":"user","content":"Say hi"})],
+        946684800,
+    );
+    disabled_req
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let disabled_prepared = template.prepare(&disabled_req).unwrap();
+    assert_eq!(
+        disabled_prepared.description().generation_prefix,
+        "\nAssistant<ctrl0><ctrl1><ctrl2>"
+    );
+    assert!(disabled_prepared
+        .description()
+        .prompt
+        .ends_with("\nAssistant<ctrl0><ctrl1><ctrl2>"));
+    assert_eq!(
+        parse(&disabled_prepared, "Hi there!<ctrl100>").unwrap(),
+        Transcript {
+            content: "Hi there!".into(),
+            ..Default::default()
+        }
+    );
+
+    // 3. Tools + reasoning + content + multiple parallel tool calls (streaming byte-at-a-time).
+    let mut tools_req = request(true);
+    tools_req.tools.push(json!({"type":"function","function":{
+        "name":"get_time","description":"Get current time",
+        "parameters":{"type":"object","properties":{"tz":{"type":"string"}},"required":["tz"]}
+    }}));
+    let tools_prepared = template.prepare(&tools_req).unwrap();
+    assert!(tools_prepared
+        .description()
+        .prompt
+        .contains("The tool definition is:\n\n```json\n"));
+    let multi_output = concat!(
+        "Need weather and time.<ctrl2>",
+        "Checking both now.",
+        "<ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\",\"note\":\"warm\"}}<ctrl4>",
+        "<ctrl3>{\"name\":\"get_time\",\"arguments\":{\"tz\":\"Europe/Paris\"}}<ctrl4>",
+        "<ctrl100>"
+    );
+    let parsed_multi = parse(&tools_prepared, multi_output).unwrap();
+    assert_eq!(parsed_multi.reasoning, "Need weather and time.");
+    assert_eq!(parsed_multi.content, "Checking both now.");
+    assert_eq!(parsed_multi.calls.len(), 2);
+    assert_eq!(parsed_multi.calls[0].0, "get_weather");
+    assert_eq!(
+        serde_json::from_str::<Value>(&parsed_multi.calls[0].1).unwrap(),
+        json!({"city": "Paris", "note": "warm"})
+    );
+    assert_eq!(parsed_multi.calls[1].0, "get_time");
+    assert_eq!(
+        serde_json::from_str::<Value>(&parsed_multi.calls[1].1).unwrap(),
+        json!({"tz": "Europe/Paris"})
+    );
+
+    // 4. Disabled thinking with tools.
+    let mut tools_no_think = request(false);
+    tools_no_think
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let tools_no_think_prepared = template.prepare(&tools_no_think).unwrap();
+    let parsed_no_think = parse(
+        &tools_no_think_prepared,
+        "<ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Lyon\",\"note\":\"ok\"}}<ctrl4><ctrl100>",
+    )
+    .unwrap();
+    assert_eq!(parsed_no_think.reasoning, "");
+    assert_eq!(parsed_no_think.content, "");
+    assert_eq!(parsed_no_think.calls.len(), 1);
+    assert_eq!(parsed_no_think.calls[0].0, "get_weather");
+    assert_eq!(
+        serde_json::from_str::<Value>(&parsed_no_think.calls[0].1).unwrap(),
+        json!({"city": "Lyon", "note": "ok"})
+    );
+
+    // 5. Multi-turn with custom system prompt, assistant tool call, and CodeExecutor tool result.
+    let mut history_req = request(true);
+    history_req.messages = vec![
+        json!({"role":"system","content":"Be concise."}),
+        json!({"role":"user","content":"Weather in Paris?"}),
+        json!({
+            "role":"assistant",
+            "reasoning_content":"I should call get_weather.",
+            "content":"",
+            "tool_calls":[{
+                "id":"call_1",
+                "type":"function",
+                "function":{"name":"get_weather","arguments":"{\"city\":\"Paris\",\"note\":\"ok\"}"}
+            }]
+        }),
+        json!({"role":"tool","tool_call_id":"call_1","content":"20C sunny"}),
+    ];
+    let history_prepared = template.prepare(&history_req).unwrap();
+    let prompt = &history_prepared.description().prompt;
+    assert!(prompt.starts_with("System<ctrl0>Be concise.\nThe tool definition is:"));
+    assert!(prompt.contains(
+        "\nAssistant<ctrl0><ctrl1>I should call get_weather.<ctrl2><ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\",\"note\":\"ok\"}}<ctrl4><ctrl100>"
+    ));
+    assert!(prompt.contains("\nCodeExecutor<ctrl0>20C sunny<ctrl100>\nAssistant<ctrl0><ctrl1>"));
 }

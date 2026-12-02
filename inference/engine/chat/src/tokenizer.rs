@@ -291,9 +291,11 @@ impl ByteBpeTokenizer {
             let mut expected_ids = Vec::new();
             for (i, (piece, kind)) in config.pieces.iter().zip(&config.kinds).enumerate() {
                 if *kind == PieceKind::UserDefined || (recognize && *kind == PieceKind::Control) {
+                    let normalized = *kind == PieceKind::UserDefined
+                        && config.encoding == PieceEncoding::MetaspaceByteFallback;
                     added_tokens.push(
                         AddedToken::from(piece.clone(), *kind == PieceKind::Control)
-                            .normalized(false),
+                            .normalized(normalized),
                     );
                     expected_ids.push((piece.as_str(), i as u32));
                 }
@@ -402,13 +404,14 @@ impl BpeConfig {
                             .ok_or("normal BPE piece is outside the byte alphabet")
                     })
                     .collect(),
-                (PieceKind::Normal, PieceEncoding::MetaspaceByteFallback) => {
+                (PieceKind::Normal | PieceKind::UserDefined, PieceEncoding::MetaspaceByteFallback) => {
                     Ok(piece.replace('\u{2581}', " ").into_bytes())
                 }
                 (PieceKind::Byte, PieceEncoding::MetaspaceByteFallback) => fallback_byte(piece)
                     .map(|byte| vec![byte])
                     .ok_or("byte-fallback piece is not <0xXX>"),
-                (PieceKind::Control | PieceKind::UserDefined | PieceKind::Unused, _) => {
+                (PieceKind::Control | PieceKind::Unused, _)
+                | (PieceKind::UserDefined, PieceEncoding::ByteLevel) => {
                     Ok(piece.as_bytes().to_vec())
                 }
                 (PieceKind::Byte, PieceEncoding::ByteLevel) => {

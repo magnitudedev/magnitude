@@ -8,6 +8,7 @@
 use magnitude_templates::{Event, PreparedRequest, Request, SpecialTokens, Template, TerminalCause};
 use serde_json::{json, Value};
 
+const ERGO: &str = include_str!("assets/Ergo.jinja");
 const QWEN3: &str = include_str!("assets/Qwen-Qwen3-0.6B.jinja");
 const QWEN35: &str = include_str!("assets/Qwen3.5-4B.jinja");
 const QWEN36: &str = include_str!("assets/Qwen3.6-35B-A3B.jinja");
@@ -179,6 +180,44 @@ fn check(cases: Vec<Case>) {
             );
         }
     }
+}
+
+/// Amazon Ergo: reasoning ends at `<ctrl2>`, content ends at `<ctrl3>`,
+/// `<ctrl100>`, or `<eos>`, and tool calls are `<ctrl3>JSON<ctrl4>`. Text
+/// spelling resembling `<ctrl...>` tokens is read once and never retracted.
+#[test]
+fn ergo_format_reads_resembling_markers_once() {
+    check(vec![
+        Case {
+            source: ERGO,
+            special: ("<bos>", "<ctrl100>"),
+            turn: Turn::Chat,
+            output: "Markers like <ctrl20> and <ctrl5> are not <ctrl2 closing.<ctrl2>Answer mentions <ctrl10>, <ctrl30>, and <eos_> safely.<ctrl100>".into(),
+            expected: transcript(
+                "Markers like <ctrl20> and <ctrl5> are not <ctrl2 closing.",
+                "Answer mentions <ctrl10>, <ctrl30>, and <eos_> safely.",
+                vec![],
+            ),
+        },
+        Case {
+            source: ERGO,
+            special: ("<bos>", "<ctrl100>"),
+            turn: Turn::Tools,
+            output: "Check <ctrl20> then call.<ctrl2>Using <ctrl30> note.<ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\",\"note\":\"a <ctrl40> b\"}}<ctrl4><ctrl100>".into(),
+            expected: transcript(
+                "Check <ctrl20> then call.",
+                "Using <ctrl30> note.",
+                vec![("get_weather", json!({"city": "Paris", "note": "a <ctrl40> b"}))],
+            ),
+        },
+        Case {
+            source: ERGO,
+            special: ("<bos>", "<ctrl100>"),
+            turn: Turn::AfterCall,
+            output: "Got Sunny.<ctrl2>It is sunny in Paris.<ctrl100>".into(),
+            expected: transcript("Got Sunny.", "It is sunny in Paris.", vec![]),
+        },
+    ]);
 }
 
 /// Kimi K2 reasoning ends at `</think>` or at a call opener, which then opens
