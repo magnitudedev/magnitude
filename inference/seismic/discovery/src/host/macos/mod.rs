@@ -324,5 +324,5 @@ mod topology;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use memory::sample;
+pub(crate) use memory::{reset_sample_history, sample};
 pub(crate) use topology::{device_node, firmware, pin, place_process, processors};

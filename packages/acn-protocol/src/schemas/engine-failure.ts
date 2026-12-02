@@ -7,8 +7,8 @@
 const sentences: ReadonlyMap<string, string> = new Map(Object.entries({
   context_length_exceeded: "This chat is longer than the context this computer serves this model at. Start a new chat to continue.",
   context_exceeds_memory: "This chat needs more memory than this computer can give the model. Start a new chat, or choose a smaller model.",
-  insufficient_memory: "There wasn’t enough free memory for this model. Close other apps or stop another model, then try again.",
-  memory_shortage: "There wasn’t enough free memory for this model. Close other apps or stop another model, then try again.",
+  insufficient_memory: "There wasn’t enough free memory for this model. Quit apps you aren’t using, or choose a smaller model.",
+  memory_shortage: "There wasn’t enough free memory for this model. Quit apps you aren’t using, or choose a smaller model.",
   memory_observation_unavailable: "Magnitude couldn’t check this computer’s free memory. Try again.",
   model_does_not_fit: "This model doesn’t fit on this computer. Choose a smaller model.",
   model_unloaded: "The model was unloaded before it finished. Try again.",

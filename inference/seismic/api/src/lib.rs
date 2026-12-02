@@ -417,7 +417,7 @@ pub fn device_block_packing(backend: BackendName) -> Option<DeviceBlockPacking> 
 }
 mod slab;
 pub use seismic_discovery::{
-    device_node, discover_processors, host_sample, pin, place_process,
+    device_node, discover_processors, host_sample, pin, place_process, reset_host_sample_history,
     volume_available, volume_identity, ColdPages, Core, Counted, DiscoveryError, FormFactor,
     HardwareIdentity, Harm, HostNode, HostSample, Inventory, Lag, MemoryNode, ObservationError,
     OwnReclaimed, PciLocation, PressureEvents, PressureLevel, PressureWaker, ProcessPlacement,

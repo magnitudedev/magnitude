@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 
 const GB: u64 = 1 << 30;
 
+/// Serializes tests that exercise the process-global `SERVED` snapshot history.
+static SAMPLE_HISTORY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A Mac as a test states it: the sysctls it reports, every other name
 /// unreported. Its Mach counts are zero: a sample reads them of the
 /// running OS alone.
@@ -282,6 +285,10 @@ fn the_file_floor_is_what_the_os_keeps_as_it_compresses() {
 /// even though non-executable file cache is 100% reclaimable).
 #[test]
 fn live_external_does_not_hide_clean_cache_behind_xpmapped_min() {
+    let _guard = SAMPLE_HISTORY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_sample_history();
     let mac = Mac::new().counts(&[
         ("vm.page_free_count", 13_832),
         ("vm.vm_page_free_target", 4_000),
@@ -290,6 +297,86 @@ fn live_external_does_not_hide_clean_cache_behind_xpmapped_min() {
     ]);
     let s = sample(&mac);
     assert_eq!(s.supply.clean_cache, 640_679 * (16 << 10));
+}
+
+#[test]
+fn reset_sample_history_clears_latched_file_floor() {
+    struct SequenceMac {
+        base: Mac,
+        vm: std::sync::Mutex<libc::vm_statistics64>,
+    }
+    impl Sys for SequenceMac {
+        fn sysctl(&self, name: &str) -> Option<Vec<u8>> {
+            self.base.sysctl(name)
+        }
+        fn vm_statistics(&self) -> libc::vm_statistics64 {
+            *self
+                .vm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+        fn task_vm(&self) -> TaskVm {
+            self.base.task_vm()
+        }
+        fn page(&self) -> u64 {
+            self.base.page()
+        }
+        fn parallelism(&self) -> NonZeroUsize {
+            self.base.parallelism()
+        }
+        fn hardware_profiler_json(&self) -> Option<Vec<u8>> {
+            self.base.hardware_profiler_json()
+        }
+        fn iogpu_in_use_memory(&self) -> Option<u64> {
+            self.base.iogpu_in_use_memory()
+        }
+    }
+
+    let _guard = SAMPLE_HISTORY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_sample_history();
+    let page = 16u64 << 10;
+    let base = Mac::new().counts(&[
+        ("vm.page_free_count", 100_000),
+        ("vm.vm_page_free_target", 4_000),
+        ("vm.page_pageable_external_count", 120_000),
+        ("kern.memorystatus_vm_pressure_level", 2),
+    ]);
+    let rest = libc::vm_statistics64 {
+        compressions: 10,
+        free_count: 100_000,
+        external_page_count: 120_000,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let pressed = libc::vm_statistics64 {
+        compressions: 30_000,
+        free_count: 4_500,
+        external_page_count: 95_000,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let mac = SequenceMac {
+        base,
+        vm: std::sync::Mutex::new(rest),
+    };
+    let _ = sample(&mac);
+    *mac.vm.lock().unwrap() = pressed;
+    let latched = sample(&mac);
+    assert_eq!(
+        latched.supply.clean_cache,
+        (120_000 - 95_000) * page,
+        "Warn compression latches file_floor and suppresses clean_cache"
+    );
+
+    // Clearing host sample history drops the latched floor so the next sample starts fresh.
+    reset_sample_history();
+    let fresh = sample(&mac);
+    assert_eq!(
+        fresh.supply.clean_cache,
+        120_000 * page,
+        "reset_sample_history clears latched file_floor for the next load preview"
+    );
+    reset_sample_history();
 }
 
 /// `iogpu.wired_limit_mb` of zero is the OS's default, which the ledger

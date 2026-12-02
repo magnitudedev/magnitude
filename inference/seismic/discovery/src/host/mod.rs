@@ -116,6 +116,12 @@ pub fn host_sample() -> HostSample {
     sample(&LiveSys)
 }
 
+/// Clear any process-local sample history (such as macOS's latched file-cache floor)
+/// so the next [`host_sample`] starts fresh, matching a newly spawned worker process.
+pub fn reset_host_sample_history() {
+    platform::reset_sample_history();
+}
+
 /// Host RAM at one instant from `sys` ([`host_sample`]).
 pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     platform::sample(sys)
