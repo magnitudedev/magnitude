@@ -330,6 +330,41 @@ fn an_open_unloads_a_component_an_earlier_claim_took() {
     let _ = std::fs::remove_dir_all(directory);
 }
 
+/// Opening a text-only request (no images) must leave an idle vision encoder
+/// as warm evictable `CacheKind::Vision` so relief can unload it under VRAM
+/// pressure while the text-only request is resident.
+#[test]
+fn text_only_open_leaves_vision_idle_and_evictable_under_pressure() {
+    use crate::memory::ledger::{CacheKind, Frees, Relief};
+    let (directory, mut domain, mut bindings, ledger) =
+        holding_an_idle_drafter("text-only-vision-evictable", false);
+    let vision_weights = ledger
+        .cached_with(CacheKind::Vision, 8192, crate::memory::ledger::Reclaim::Deferred)
+        .expect("vision cache fits");
+    // Open a text-only request (`images.is_empty()`): `vision_idle()` remains true
+    // even while the text-only request is resident, whereas `optional_idle()` is false.
+    assert!(domain.open_served(&mut bindings, crate::RequestId(2), None).unwrap().is_empty());
+    assert!(!domain.optional_idle(), "resident request makes optional_idle() false");
+    assert!(domain.vision_idle(), "text-only resident request keeps vision_idle() true");
+    assert_eq!(
+        ledger.estimate().cache_of(CacheKind::Vision),
+        8192,
+        "text-only open leaves CacheKind::Vision evictable instead of pinning it"
+    );
+    let plan = ledger
+        .plan_relief(8192, Relief::CacheOnly, Frees::Room)
+        .expect("CacheKind::Vision is evictable while a text-only request is resident");
+    assert_eq!(
+        ledger
+            .change(|keeping| ledger.execute(&keeping.claims(), plan, crate::memory::ledger::ReliefBoundary::Idle))
+            .yielded,
+        8192
+    );
+    drop(vision_weights);
+    drop(domain);
+    let _ = std::fs::remove_dir_all(directory);
+}
+
 /// A pass the host builds runs up to the regime's depth: no request
 /// fronts before a pass is timed, whether the bank is partial or whole.
 #[test]

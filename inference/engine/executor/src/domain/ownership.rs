@@ -97,11 +97,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             "invariant violated: request {} resumes at row {resumes}, past the {rows} rows it opens with",
             request.0
         );
+        let needs_vision = !entry.images.is_empty();
         let reserved = crate::memory::ledger::RequestRows::of(&self.execution).opening(rows);
         let changes = self.resources.ledgers().changes().clone();
         let mut reservation = changes
             .change(|keeping| {
-                self.keep_components(&keeping);
+                self.keep_components(&keeping, needs_vision);
                 match self.resources.ledgers().device().reserve(&keeping.claims(), &self.request_slot, request, reserved) {
                     Ok(reservation) => Ok(reservation),
                     Err(short) => {

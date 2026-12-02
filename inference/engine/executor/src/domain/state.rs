@@ -153,10 +153,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         })
     }
 
-    /// Whether no request is open: only then may the optional
-    /// components, which its steps draft and encode with, be released.
+    /// Whether no request is open: only then may the drafter head component,
+    /// which open requests' steps draft with, be released.
     pub(super) fn optional_idle(&self) -> bool {
         self.requests.is_empty()
+    }
+
+    /// Whether no open request carries images: vision weights are only needed
+    /// to encode image inputs, so text-only requests leave an imported vision
+    /// encoder idle as evictable `CacheKind::Vision` instead of pinning it in
+    /// VRAM while long-context text prefills or drafter imports need the room.
+    pub(super) fn vision_idle(&self) -> bool {
+        self.requests.values().all(|entry| entry.images.is_empty())
     }
 
     /// Value each resident request's reservation by what its replay costs

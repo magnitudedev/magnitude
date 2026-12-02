@@ -1112,30 +1112,36 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.change_state(|_, _| ());
     }
 
-    /// Where no request is resident, hold the bound optional components as
-    /// cache ([`CacheKind::Drafter`], [`CacheKind::Vision`]): their
-    /// weights' and binding's claims turned in place, so the ledger may
-    /// take them, worth least first, until a request opens again
-    /// ([`Self::activate_components`]).
+    /// Hold bound optional components as cache when unused: the drafter head
+    /// ([`CacheKind::Drafter`]) where no request is open, and the vision
+    /// encoder ([`CacheKind::Vision`]) where no open request carries images.
+    /// Their weights' and binding's claims turn in place so the ledger may
+    /// take them, worth least first, until a request that needs them opens
+    /// again ([`Self::activate_components`]).
     pub(super) fn idle_optional(&mut self) {
-        if !self.optional_idle() {
-            return;
+        if self.optional_idle() {
+            self.head_component.idle(CacheKind::Drafter);
         }
-        self.head_component.idle(CacheKind::Drafter);
-        self.vision_component.idle(CacheKind::Vision);
+        if self.vision_idle() {
+            self.vision_component.idle(CacheKind::Vision);
+        }
     }
 
     /// As a request opens, in its change's keep phase, before its
-    /// reservation claims: the idle optional components committed again in
+    /// reservation claims: keep the idle drafter head (and, when
+    /// `keep_vision` is true, the idle vision encoder) committed again in
     /// place ([`Keeping::keep`]), each whole where an earlier claim took
     /// none of it; one it took any of is unloaded whole, and its next use
-    /// loads it again.
-    pub(super) fn keep_components(&mut self, keeping: &Keeping) {
+    /// loads it again. Text-only requests (`keep_vision == false`) leave an
+    /// idle vision encoder as warm evictable `CacheKind::Vision`.
+    pub(super) fn keep_components(&mut self, keeping: &Keeping, keep_vision: bool) {
         if let Some(taken) = self.head_component.keep(keeping) {
             self.unload_component(OptionalComponent::Drafter, taken);
         }
-        if let Some(taken) = self.vision_component.keep(keeping) {
-            self.unload_component(OptionalComponent::Vision, taken);
+        if keep_vision {
+            if let Some(taken) = self.vision_component.keep(keeping) {
+                self.unload_component(OptionalComponent::Vision, taken);
+            }
         }
     }
 
