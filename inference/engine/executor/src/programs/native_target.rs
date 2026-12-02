@@ -106,31 +106,59 @@ fn wait_all(completions: Vec<NativeGraphCompletion>) -> Result<(), SubmitError> 
     })
 }
 
-/// Doubling submission-chunk schedule (`4, 8, 16, …` runs per queue
-/// submission): the single owner used both by [`StepSubmitter`] at execution
-/// time and by [`crate::ExecutionPlan::command_buffer_capacity`] when sizing
-/// the command queue at load time. Starting at `4` keeps `Entry` (which ends
-/// on an `MTLSharedEvent` on Metal) and the leading blocks (`Block 0..`) in
-/// the same `DirectBatch`, eliminating the `Entry`-only micro-submission cut
+/// Doubling submission-chunk schedule (`4, 8, 16, 32, 32, …` runs per queue
+/// submission, capped at [`Self::MAX_LIMIT`]): the single owner used both by
+/// [`StepSubmitter`] at execution time and by
+/// [`crate::ExecutionPlan::command_buffer_capacity`] when sizing the command
+/// queue at load time. Starting at `4` keeps `Entry` (which ends on an
+/// `MTLSharedEvent` on Metal) and the leading blocks (`Block 0..`) in the same
+/// `DirectBatch`, eliminating the `Entry`-only micro-submission cut
 /// (`Sub 1 -> Sub 2`) that triggers intermittent +260–330 ms Metal queue
 /// stalls on macOS / Apple Silicon while preserving fast first-chunk launch.
+/// Capping decode at `32` leaves decode steps (4 + 8 + 16 + 32 = 60 runs)
+/// unchanged while bounding very deep models. Prefill runs process up to 512
+/// rows per dispatch (orders of magnitude heavier per run than decode), so
+/// prefill caps at `4` runs per submission to keep every single queue
+/// submission well below OS/driver/hypervisor GPU hang watchdogs (Windows WDDM
+/// 2s TDR, Linux `amdgpu` / SR-IOV `lockup_timeout`, macOS Metal watchdog)
+/// with negligible (< 0.1%) submission boundary overhead.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SubmissionChunks {
     limit: usize,
+    max_limit: usize,
 }
 
 impl SubmissionChunks {
+    /// Maximum runs batched into a single decode queue submission.
+    const DECODE_MAX_LIMIT: usize = 32;
+    /// Maximum runs batched into a single prefill queue submission.
+    const PREFILL_MAX_LIMIT: usize = 4;
+
     pub(crate) const fn new() -> Self {
-        Self { limit: 4 }
+        Self {
+            limit: 4,
+            max_limit: Self::DECODE_MAX_LIMIT,
+        }
     }
 
-    /// Chunk limit after a synchronous mid-step GPU drain (`wait_completion`):
+    pub(crate) const fn prefill() -> Self {
+        Self {
+            limit: 4,
+            max_limit: Self::PREFILL_MAX_LIMIT,
+        }
+    }
+
+    /// Reset chunk limit after a synchronous mid-step GPU drain
+    /// (`wait_completion`), preserving this schedule's `max_limit`:
     /// `2` coalesces `DecodeBack(L) + DecodeFront(L+1)` on consecutive split
     /// layers into one submission while immediately flushing `DecodeBack(L) +
     /// Whole(L+1)` so a drained GPU never sits idle while 8–32 gated `Whole`
     /// layers are bound on the host.
-    pub(crate) const fn after_drain() -> Self {
-        Self { limit: 2 }
+    pub(crate) const fn after_drain(self) -> Self {
+        Self {
+            limit: 2,
+            max_limit: self.max_limit,
+        }
     }
 
     const fn limit(self) -> usize {
@@ -138,12 +166,12 @@ impl SubmissionChunks {
     }
 
     fn advance(&mut self) {
-        self.limit = self.limit.saturating_mul(2);
+        self.limit = self.limit.saturating_mul(2).min(self.max_limit);
     }
 
-    /// Number of queue submissions required for `runs` queued runs.
-    pub(crate) fn count(mut runs: usize) -> usize {
-        let mut schedule = Self::new();
+    /// Number of queue submissions required for `runs` queued runs under
+    /// `schedule`.
+    fn count_with(mut schedule: Self, mut runs: usize) -> usize {
         let mut chunks = 0;
         while runs > 0 {
             chunks += 1;
@@ -151,6 +179,16 @@ impl SubmissionChunks {
             schedule.advance();
         }
         chunks
+    }
+
+    /// Number of queue submissions required for `runs` decode runs.
+    pub(crate) fn count(runs: usize) -> usize {
+        Self::count_with(Self::new(), runs)
+    }
+
+    /// Number of queue submissions required for `runs` prefill runs.
+    pub(crate) fn count_prefill(runs: usize) -> usize {
+        Self::count_with(Self::prefill(), runs)
     }
 }
 
@@ -325,13 +363,17 @@ impl StoredRead {
 }
 
 impl<'p> StepSubmitter<'p> {
-    fn new(device: &Device, release: Option<RunningRelease<'p>>) -> Self {
+    fn new(device: &Device, release: Option<RunningRelease<'p>>, prefill: bool) -> Self {
         Self {
             device: device.clone(),
             release,
             sequence: device.native_sequence(NativeQueue::Compute),
             queued: 0,
-            schedule: SubmissionChunks::new(),
+            schedule: if prefill {
+                SubmissionChunks::prefill()
+            } else {
+                SubmissionChunks::new()
+            },
             completions: Vec::new(),
             wait_failed: false,
             decode_reactor_banks: Vec::new(),
@@ -751,7 +793,7 @@ impl<'p> StepSubmitter<'p> {
                 return Err(device(err));
             }
             self.last_wait = Some(started.elapsed());
-            self.schedule = SubmissionChunks::after_drain();
+            self.schedule = self.schedule.after_drain();
         }
         Ok(())
     }
@@ -2148,8 +2190,11 @@ impl NativeTargetProgram {
             }
             _ => None,
         };
+        let prefill = steps.iter().any(|(launch, _)| {
+            !crate::operators::routed::fused_graph::decodes(launch.batch().upload().class.rows() as u64)
+        });
         let (submitter, queued) = steps.scoped(
-            StepSubmitter::new(&self.device, release),
+            StepSubmitter::new(&self.device, release, prefill),
             |steps, submitter| self.queue_runs(steps, spare, &sets, serving.as_ref(), submitter),
         );
         // Each outcome is taken in a frame of its own, beside the queuing's.

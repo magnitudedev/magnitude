@@ -2550,7 +2550,7 @@ fn command_buffer_capacity(
     let decode_in_flight = decode_step_cbs.saturating_mul(groups);
 
     let chain_runs = places.saturating_mul(runs_per_step);
-    let chain_chunks = SubmissionChunks::count(chain_runs);
+    let chain_chunks = SubmissionChunks::count_prefill(chain_runs);
     let streamed_chain_cuts = bank.map_or(0, |bank| {
         let layers = bank.layers().len();
         let windows = usize::try_from(bank.windows()).unwrap_or(usize::MAX);
@@ -5423,6 +5423,15 @@ mod tests {
         assert_eq!(SubmissionChunks::count(28), 3);
         assert_eq!(SubmissionChunks::count(29), 4);
         assert_eq!(SubmissionChunks::count(50), 4);
+        assert_eq!(SubmissionChunks::count(60), 4);
+        assert_eq!(SubmissionChunks::count(61), 5);
+        assert_eq!(SubmissionChunks::count(92), 5);
+        assert_eq!(SubmissionChunks::count(93), 6);
+        assert_eq!(SubmissionChunks::count_prefill(0), 0);
+        assert_eq!(SubmissionChunks::count_prefill(4), 1);
+        assert_eq!(SubmissionChunks::count_prefill(5), 2);
+        assert_eq!(SubmissionChunks::count_prefill(8), 2);
+        assert_eq!(SubmissionChunks::count_prefill(9), 3);
 
         let (_, _, device) = recorded(seismic::fixtures::recorded::m4_pro(), BackendName::Metal, 0, seismic::GraphCost::None);
         let budget = super::MemoryBudget::of_selected_stable(&device).unwrap();
