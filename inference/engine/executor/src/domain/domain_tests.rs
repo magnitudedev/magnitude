@@ -1034,6 +1034,76 @@ fn yield_state_preserves_open_group_class_during_relief() {
     );
 }
 
+/// Importing an unbound optional component (`Head` / `Vision`) must release
+/// any warm `IdleClass` (or open `group_class`) before entering the import
+/// change so transient `head_upload_peak_bytes` / `vision_upload_peak_bytes`
+/// never stacks on top of `GraphSlots` VRAM, and `provision()` must bind
+/// required optional components BEFORE `open_group()` opens `group_class`.
+#[test]
+fn provision_binds_unbound_head_before_opening_group_class() {
+    let (_directory, _, mut domain, mut bindings) =
+        super::fixtures::loaded::drafted_chaining("provision_binds_head_before_group", 8, 6);
+    assert!(!domain.family.head_is_bound(), "head starts lazily unbound");
+
+    let request = RequestId(812);
+    open(&mut domain, &mut bindings, request);
+    let make_chunk = |position: usize, prime: Option<Priming>| Operation::Forward {
+        request,
+        kind: WorkKind::Prefill,
+        tokens: vec![TokenId(1)],
+        position,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 1,
+        prime,
+        front: Vec::new(),
+        chain: None,
+    };
+
+    // Seed a warm `IdleClass` from an earlier unprimed prompt group.
+    let unprimed_0 = make_chunk(0, None);
+    let unprimed_1 = make_chunk(1, None);
+    domain.plan_successors(vec![unprimed_1]);
+    domain.open_group(&mut bindings, &[unprimed_0]).unwrap();
+    assert!(domain.group_class.is_some());
+    domain.close_group().unwrap();
+    assert!(domain.idle_class.held_places().is_some(), "closed group populates IdleClass");
+
+    // Calling `bind_component(Head)` directly on an unbound head releases
+    // `IdleClass` before entering the import change.
+    domain.bind_component(ReservationLane::Head).unwrap();
+    assert!(domain.family.head_is_bound(), "head is bound after bind_component");
+    assert!(
+        domain.idle_class.held_places().is_none(),
+        "bind_component must synchronously release IdleClass before importing"
+    );
+
+    // Unload the head again and verify `provision()` on a primed prompt group
+    // binds the head BEFORE opening `group_class`, leaving BOTH bound and open.
+    domain.unbind(super::OptionalComponent::Drafter);
+    domain.head_component.unload();
+    assert!(!domain.family.head_is_bound());
+
+    let primed_0 = make_chunk(
+        0,
+        Some(Priming {
+            tokens: vec![TokenId(1)],
+            position: 0,
+            boundary: false,
+            draft_from: 0,
+        }),
+    );
+    let primed_1 = make_chunk(1, None);
+    domain.plan_successors(vec![primed_1]);
+    domain.provision(&mut bindings, &[primed_0], None).unwrap();
+    assert!(domain.family.head_is_bound(), "provision binds required head");
+    assert!(
+        domain.group_class.is_some(),
+        "open_group runs after bind_component so group_class stays open"
+    );
+}
+
 /// Watching an async state-pool release keeps `releasing_slots()` true until
 /// `advance_state_pool_release()` consumes its completion (even when the pool
 /// transitions to idle right before `wake_on_release` runs).

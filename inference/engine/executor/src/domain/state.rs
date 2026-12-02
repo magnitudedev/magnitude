@@ -325,6 +325,25 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // which a group of its holder's that is not its queued chunk
         // (lowered at other rows than the chain planned) runs.
         self.conclude_chain()?;
+        // Bind any optional component (drafter head or vision projector) that
+        // this group needs BEFORE opening `group_class` or growing state, so
+        // transient component import staging (`head_upload_peak_bytes` /
+        // `vision_upload_peak_bytes`) never stacks on top of an active
+        // prompt-group prefill arena (`group_class`), and a parked drafter
+        // restore releases `IdleClass` before `open_group` opens the new class.
+        let Some(lane) = operations.first().map(ReservationLane::of) else {
+            return Ok(());
+        };
+        self.bind_component(lane)?;
+        // A primed chunk's drafter entry and a chained forward's front head launch both run on the head.
+        if operations.iter().any(|operation| {
+            matches!(
+                operation,
+                Operation::Forward { prime: Some(prime), .. } if !prime.tokens.is_empty()
+            ) || matches!(operation, Operation::Forward { chain: Some(_), .. })
+        }) {
+            self.bind_component(ReservationLane::Head)?;
+        }
         self.open_group(bindings, operations)?;
         for operation in operations {
             if let Operation::Forward { request, .. } | Operation::Head { request, .. } = operation
@@ -455,19 +474,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         if head_banks != 0 && self.head_store.is_some() {
             self.grant_state_growth(bindings, true, &head, &head_queued, head_banks)?;
-        }
-        let Some(lane) = operations.first().map(ReservationLane::of) else {
-            return Ok(());
-        };
-        self.bind_component(lane)?;
-        // A primed chunk's drafter entry and a chained forward's front head launch both run on the head.
-        if operations.iter().any(|operation| {
-            matches!(
-                operation,
-                Operation::Forward { prime: Some(prime), .. } if !prime.tokens.is_empty()
-            ) || matches!(operation, Operation::Forward { chain: Some(_), .. })
-        }) {
-            self.bind_component(ReservationLane::Head)?;
         }
         let bounded = operations.iter().any(|operation| matches!(operation, Operation::Forward { prime: Some(Priming { boundary: true, .. }), .. }));
         match (bounded, self.boundary.is_some()) {

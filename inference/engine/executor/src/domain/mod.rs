@@ -2881,16 +2881,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if !needs_bind {
             return Ok(());
         }
-        // When restoring a host-parked drafter at the prefill→decode handoff,
+        // When importing or restoring an optional component (`Head` or `Vision`),
         // synchronously release `IdleClass` (and any still-open prompt group)
-        // BEFORE entering the restore change so physical VRAM never holds both
-        // `IdleClass` and `ResidentHead` simultaneously.
-        if lane == ReservationLane::Head && self.head_component.is_parked() {
-            if self.group_class.is_some() {
-                self.close_group()?;
-            }
-            self.release_idle_class_now()?;
+        // BEFORE entering the change so physical VRAM never simultaneously holds
+        // `IdleClass` alongside transient component import staging
+        // (`head_upload_peak_bytes` / `vision_upload_peak_bytes`) or a restored
+        // `ResidentHead`.
+        if self.group_class.is_some() {
+            self.close_group()?;
         }
+        self.release_idle_class_now()?;
         let changes = self.resources.ledgers().changes().clone();
         changes.change(|keeping| {
             let claiming = &keeping.claims();
