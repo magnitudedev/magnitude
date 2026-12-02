@@ -1905,7 +1905,7 @@ impl ExpertBankPlan {
     }
 
     /// Group `group`'s least records ([`Self::least_records`]) with `reserve`
-    /// tier-reserve records instead of `self.tier_reserve()`.
+    /// per-group tier-reserve records instead of `self.group_tier_reserve()`.
     fn least_records_with_reserve(&self, group: usize, reserve: u64) -> u64 {
         let decode = match self.placer() {
             Placer::Tier => 0,
@@ -1948,7 +1948,7 @@ impl ExpertBankPlan {
 
     /// The least `slots` ([`Self::floor`]) at `paths`.
     pub fn floor_with_paths(&self, paths: BankPaths) -> u64 {
-        let reserve = paths.records().reserve;
+        let reserve = Self::group_tier_reserve_for(paths.records().reserve, self.groups().len());
         let least = |slots: u64| {
             (0..self.groups().len())
                 .all(|group| self.records_at_with_paths(group, slots, paths) == self.least_records_with_reserve(group, reserve))

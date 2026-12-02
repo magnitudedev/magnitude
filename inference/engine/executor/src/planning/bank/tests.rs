@@ -3546,3 +3546,83 @@ fn bank_streamed_layers_tags_draft_layers_for_speculative_partition() {
     assert!(!target_layers.whole(&target_held));
     assert!(!draft_layers.whole(&draft_held));
 }
+
+/// On a multi-group unified (`Placer::Bank`) expert bank with `paths.records().reserve > 1`,
+/// `ExpertBankPlan::floor_with_paths` must divide the global reserve by `groups.len()`
+/// via `group_tier_reserve_for` (matching `records_at_with_paths` and `floor()`), so
+/// binary search finds the true positive floor rather than `0` and materializing the
+/// bank at `floor_with_paths(paths)` succeeds.
+#[test]
+fn floor_with_paths_uses_per_group_tier_reserve_on_multi_group_unified_bank() {
+    use crate::planning::fixtures::{LIMITS, RoutedShape, mixed_quant_moe_fixture_manifest, routed_fixture_definition};
+
+    let definition = routed_fixture_definition(RoutedShape {
+        layers: 2,
+        experts: 128,
+        selected: 4,
+        hidden: 512,
+        intermediate: 512,
+    });
+    let manifest = mixed_quant_moe_fixture_manifest(&definition);
+    let backend = seismic::BackendName::Metal;
+    let base = ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        crate::ComponentSelection { head: false, vision: false },
+        crate::resident_layout(crate::ExecutionPath::Native, backend),
+        crate::PlannedMethod::Plain,
+        LIMITS,
+    )
+    .unwrap();
+    let substrate = BankSubstrate {
+        backend,
+        allocations: seismic::NativeAllocations::EXACT,
+        host: HostTier::Unified(Parking::InKernels),
+        has_side_queue: false,
+        wddm: false,
+    };
+    let load = base
+        .with_whole_expert_bank(&definition, None, 1, FlightDepth::PIPELINED, substrate)
+        .unwrap();
+    let bank_plan = load.expert_bank().unwrap();
+    assert_eq!(bank_plan.placer(), Placer::Bank);
+    assert!(bank_plan.groups().len() > 1, "expected multi-group bank");
+
+    for reserve in [16u64, 17] {
+        let paths = BankPaths::Priced {
+            line: LINE,
+            records: magnitude_cost_model::PathRecords { ahead: 16, reserve },
+        };
+        let floor = bank_plan.floor_with_paths(paths);
+        let priced_load = load.clone().with_bank_paths(paths).unwrap();
+        let (priced_floor, priced_ceiling) = {
+            let priced_bank = priced_load.expert_bank().unwrap();
+            (priced_bank.floor(), priced_bank.ceiling)
+        };
+        assert!(floor > 0, "reserve={reserve}: floor_with_paths must be > 0");
+        assert_eq!(
+            floor,
+            priced_floor,
+            "reserve={reserve}: floor_with_paths must match materialized bank.floor()",
+        );
+        let at_floor = priced_load
+            .with_bank_slots(floor, priced_ceiling)
+            .expect("materializing bank at floor_with_paths(paths) must succeed");
+        assert_eq!(at_floor.expert_bank().unwrap().slots, floor);
+    }
+
+    // Also cover a 3-group unified bank directly.
+    let three_group = beside(bank(&[3, 2, 1], 64), HostTier::Unified(Parking::InKernels));
+    assert_eq!(three_group.placer(), Placer::Bank);
+    assert_eq!(three_group.groups().len(), 3);
+    for reserve in [16u64, 23] {
+        let paths = BankPaths::Priced {
+            line: LINE,
+            records: magnitude_cost_model::PathRecords { ahead: 8, reserve },
+        };
+        let floor = three_group.floor_with_paths(paths);
+        let materialized = ExpertBankPlan { paths, ..three_group.clone() };
+        assert!(floor > 0, "3-group reserve={reserve}: floor_with_paths must be > 0");
+        assert_eq!(floor, materialized.floor(), "3-group reserve={reserve}");
+    }
+}
