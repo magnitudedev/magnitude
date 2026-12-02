@@ -122,12 +122,19 @@
 
 // Zeros into `out_`'s rows row_start .. row_start + row_count and columns
 // column_start .. column_start + column_count, within its rows x columns.
+// Steered by a workgroup-uniform `base` so segmented entries (e.g.
+// `attention_project_gemv*`) whose post-merge path invokes subgroup shuffles
+// never see a lane-varying loop before `OpGroupNonUniformShuffleXor`.
 void projection_zero_tile(projection_epilogue out_, uint rows, uint columns, uint row_start, uint row_count,
     uint column_start, uint column_count) {
-    for (uint item = gl_LocalInvocationIndex; item < row_count * column_count; item += gl_WorkGroupSize.x) {
-        const uint row = row_start + item / column_count;
-        const uint column = column_start + item % column_count;
-        if (row < rows && column < columns)
-            projection_put(out_, row, column, 0.0);
+    const uint total = row_count * column_count;
+    for (uint base = 0u; base < total; base += gl_WorkGroupSize.x) {
+        const uint item = base + gl_LocalInvocationIndex;
+        if (item < total) {
+            const uint row = row_start + item / column_count;
+            const uint column = column_start + item % column_count;
+            if (row < rows && column < columns)
+                projection_put(out_, row, column, 0.0);
+        }
     }
 }
