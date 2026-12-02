@@ -36,6 +36,7 @@ pub mod expert_lines;
 pub mod launch;
 pub mod lines;
 mod miss_model;
+pub mod placement;
 pub mod regime;
 pub mod speculative;
 pub mod step;
@@ -53,16 +54,23 @@ pub use expert_lines::{
 pub use launch::{FrontRoutes, LaunchPrices, TargetCensus};
 pub use lines::{FileLine, ReadLine, RecordLine};
 pub use miss_model::MissModel;
+pub use placement::{
+    break_even, solve_placement, AttentionPlacement, BreakEvenAnalysis, DeviceCapability, DeviceFfnResidency, FfnPlacement, IndexRange,
+    RateSource,
+    LinkCurve, LinkRegime, ModelGeometry, MoeGeometry, PlacementError, PlacementInput, PlacementPlan, RowClassDispatch, SpareVramEntry, SpareVramKind,
+    SpareVramOrder, SublayerPlacement, VocabPlacement, WorkloadPrior, DISPATCH_ROW_CLASSES, LINK_REGIME_CROSSOVER_BYTES, VOCAB_BITMASK_ALIGN,
+};
 pub use regime::{
     pipeline_front_stall_saved, Bytes, BytesPerSecond, Form, Needed, NeededByForm, PathAdmission,
     PathQueueSnapshot, PathTerm, ReadAdmission, Regime, Seconds, SecondsPerByte, VerifyOverhead,
     VerifyRoutes, VramWorkingSet, Waste,
 };
 pub use speculative::{
-    expected_tokens, prior_expected_tokens, sigma_prior, DraftCensus, DraftMethod, DraftWidthCensus, SpeculativePrice, SpeculativeRate,
+    expected_tokens, prior_expected_tokens, sigma_prior, DraftCensus, DraftMethod, DraftWidthCensus, DrafterPlacement, SpeculativePrice,
+    SpeculativeRate,
 };
 pub use step::{LayerLoad, LayerRun, Lead, ReadAhead, StepInputs, StepTime};
-pub use terms::{ContentionDomain, PathKind, ResourceTerms, Terms};
+pub use terms::{ContentionDomain, InterconnectKind, MeshContentionDomain, MeshTerms, PathKind, ResourceTerms, Terms};
 pub use streamed::{step_inputs, DecodePrice, FormSeconds, HeldSlots, LayerReads, LiveDecode, StreamedLayer, StreamedLayers, StreamedPartition, StreamedStep};
 pub use wall_model::{CeLatency, DECODE_STAGE_SLOTS_MAX, TierServicePrices, WallModel, decode_stage_slots_for};
 

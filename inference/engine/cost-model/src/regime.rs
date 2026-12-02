@@ -444,6 +444,7 @@ impl Regime {
     ///   applies [`pipeline_front_stall_saved`] from `U(0) * plain_per_miss`
     ///   and `C_step * min(1, plain_per_miss / t_read)`, weighted by
     ///   `(routes.fresh[m] / routes.fresh[0]).clamp(0.0, 1.0)`.
+    ///
     /// Maximum single-step overlap window (in seconds) that one front row can
     /// read in parallel with resident compute on the binding path without
     /// extending the current pass's critical path: shared by both
@@ -1634,13 +1635,13 @@ mod tests {
         let prior = reg.verify_prior(7);
         assert_eq!(prior.len(), 8);
         assert!((prior[0] - reg.time(0)).abs() < 1e-15);
-        for k in 1..=7 {
-            assert!((prior[k] - reg.verify_pass_time(k)).abs() < 1e-15);
+        for (k, &prior_k) in prior.iter().enumerate().skip(1) {
+            assert!((prior_k - reg.verify_pass_time(k)).abs() < 1e-15);
         }
         // Compute-bound regime: verify_pass_time(k) == resident[k].
         let compute = verifying(regime(|_| 1.3, Some(0.8), vec![path(1e-3, |_| Some(0.))]), Some(0.8), Some(5e-3));
-        for k in 1..=7 {
-            assert!((compute.verify_pass_time(k) - CODE[k]).abs() < 1e-12);
+        for (k, &code_k) in CODE.iter().enumerate().skip(1) {
+            assert!((compute.verify_pass_time(k) - code_k).abs() < 1e-12);
         }
     }
 
@@ -2171,9 +2172,9 @@ mod tests {
 
         // Depth-scaled overhead (`2 ms + k * 15 ms`, identical 227 ms at k = 15) selects Verify(2..=5).
         let scaled = base(VerifyOverhead { fixed: 0.002, per_step: 0.015 });
-        for k in 1..=15 {
+        for (k, &res_k) in resident.iter().enumerate().skip(1) {
             let emitted = scaled.verify_emitted(k);
-            let expected = (resident[k] + 0.002 + k as f64 * 0.015) / emitted;
+            let expected = (res_k + 0.002 + k as f64 * 0.015) / emitted;
             assert!(
                 (scaled.verify_time(k) - expected).abs() < 1e-12,
                 "k={k}: verify_time {} != expected {expected}",
