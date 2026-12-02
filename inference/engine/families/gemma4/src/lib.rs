@@ -544,6 +544,9 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
             .slice_rows(experts.intermediate, experts.intermediate)
             .map_err(|error| Error::invalid(error.to_string()))?,
     };
+    // Bind architectural `.scale` tensors before their `.weight` counterparts
+    // so `Tensors::companion_scale` treats them as model parameters rather than
+    // quantization companion scales.
     let router_input = b.bind_transformed(
         &format!("{p}ffn_gate_inp.scale"),
         &[hidden],
@@ -551,6 +554,7 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
             factor: 1.0 / (hidden as f64).sqrt(),
         }],
     )?;
+    let expert_scale = b.bind(&format!("{p}ffn_down_exps.scale"), &[experts.count])?;
     Ok(Operator::RoutedFfn(Box::new(RoutedFfn {
         experts: experts.count,
         selected: experts.selected,
@@ -571,7 +575,7 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
             &format!("{p}ffn_down_exps.weight"),
             &[experts.count, hidden, experts.intermediate],
         )?,
-        expert_scale: Some(b.bind(&format!("{p}ffn_down_exps.scale"), &[experts.count])?),
+        expert_scale: Some(expert_scale),
         latent: None,
         shared: None,
     })))

@@ -22,6 +22,10 @@ pub struct Tensors<'a> {
     directory: &'a Directory,
     by_name: HashMap<&'a str, &'a TensorDescriptor>,
     bound: HashSet<&'a str>,
+    /// Companion scale tensors claimed implicitly by `companion_scale` / `scale_grid`.
+    /// Prevents a family from silently double-binding an architectural `.scale` tensor
+    /// after its `.weight` counterpart already consumed it as a quantization scale.
+    companion_bound: HashSet<&'a str>,
     recipes: OperandRecipes,
     applied_recipes: HashSet<&'a str>,
 }
@@ -41,6 +45,7 @@ impl<'a> Tensors<'a> {
             directory,
             by_name,
             bound: HashSet::with_capacity(directory.tensors.len()),
+            companion_bound: HashSet::new(),
             recipes,
             applied_recipes: HashSet::new(),
         })
@@ -165,6 +170,11 @@ impl<'a> Tensors<'a> {
         transforms: Vec<ImportTransform>,
     ) -> Result<WeightDescriptor, HeaderError> {
         let tensor = self.stored(name)?;
+        assert!(
+            !self.companion_bound.contains(tensor.name.as_str()),
+            "tensor {:?} was already bound as a companion quantization scale; bind architectural `.scale` tensors before their `.weight`",
+            tensor.name
+        );
         if tensor.shape != stored {
             return Err(HeaderError::WeightShape {
                 name: name.to_owned(),
@@ -303,7 +313,13 @@ impl<'a> Tensors<'a> {
             let scale = self.lookup(&grid).ok_or(HeaderError::MissingWeight(grid))?;
             return self.scale_grid(stored, scale, declared).map(Some);
         }
-        let Some(scale) = self.lookup(&name) else {
+        // A `<stem>.scale` already bound explicitly by the family is an
+        // architectural parameter (such as Gemma 4's `ffn_gate_inp.scale` and
+        // `ffn_down_exps.scale`), never a quantization companion scale.
+        let Some(scale) = self
+            .lookup(&name)
+            .filter(|scale| !self.bound.contains(scale.name.as_str()))
+        else {
             if let Some(recipe) = declared {
                 return Err(HeaderError::OperandRecipe {
                     tensor: weight.to_owned(),
@@ -354,6 +370,7 @@ impl<'a> Tensors<'a> {
                 });
             }
             self.bound.insert(companion.name.as_str());
+            self.companion_bound.insert(companion.name.as_str());
         }
         if declared.is_some() {
             self.applied_recipes.insert(stored.name.as_str());
@@ -414,6 +431,7 @@ impl<'a> Tensors<'a> {
             }
         };
         self.bound.insert(scale.name.as_str());
+        self.companion_bound.insert(scale.name.as_str());
         if declared.is_some() {
             self.applied_recipes.insert(weight.name.as_str());
         }
@@ -1037,5 +1055,41 @@ mod tests {
                 "expected OperandRecipe error for companion tensor {companion_name}"
             );
         }
+    }
+
+    #[test]
+    fn architectural_scale_bound_before_weight_is_not_claimed_as_companion_scale() {
+        let dir = stored(vec![
+            ("blk.0.ffn_gate_inp.weight", vec![128, 64], Encoding::F32),
+            ("blk.0.ffn_gate_inp.scale", vec![64], Encoding::F32),
+            ("blk.0.ffn_down_exps.weight", vec![128, 64, 32], Encoding::Q4K),
+            ("blk.0.ffn_down_exps.scale", vec![128], Encoding::F32),
+        ]);
+        let mut tensors = Tensors::new(&Metadata::new(&dir, "arch")).unwrap();
+        let router_scale = tensors.bind("blk.0.ffn_gate_inp.scale", &[64]).unwrap();
+        let router_weight = tensors.bind("blk.0.ffn_gate_inp.weight", &[128, 64]).unwrap();
+        let expert_scale = tensors.bind("blk.0.ffn_down_exps.scale", &[128]).unwrap();
+        let expert_down = tensors
+            .bind("blk.0.ffn_down_exps.weight", &[128, 64, 32])
+            .unwrap();
+        assert!(router_scale.transforms.is_empty());
+        assert!(router_weight.transforms.is_empty());
+        assert!(expert_scale.transforms.is_empty());
+        assert!(expert_down.transforms.is_empty());
+        tensors.finish().unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "already bound as a companion quantization scale")]
+    fn binding_scale_after_weight_already_claimed_it_as_companion_panics() {
+        let dir = stored(vec![
+            ("blk.0.ffn_down_exps.weight", vec![128, 64, 32], Encoding::Q4K),
+            ("blk.0.ffn_down_exps.scale", vec![128], Encoding::F32),
+        ]);
+        let mut tensors = Tensors::new(&Metadata::new(&dir, "arch")).unwrap();
+        let _ = tensors
+            .bind("blk.0.ffn_down_exps.weight", &[128, 64, 32])
+            .unwrap();
+        let _ = tensors.bind("blk.0.ffn_down_exps.scale", &[128]);
     }
 }
