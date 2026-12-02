@@ -5,7 +5,7 @@ use seismic_lang::checked::{
     CheckedModule, CmpOp, ElementQuery, ElementSummary, NativeCondition, NativeNatExpr,
     NativeSpecialization, ParameterSummaryKind, SourceSet,
 };
-use seismic_lang::device::VULKAN_FLOOR_SHARED_BYTES;
+use seismic_lang::device::{BackendFloor, VULKAN_FLOOR_SHARED_BYTES};
 use seismic_lang::entry::ElementBindings;
 use seismic_lang::forms::Form;
 use seismic_lang::native_name::native_macro;
@@ -170,14 +170,16 @@ fn vulkan_tables_are_held_where_every_device_holds_them() {
         let native = module
             .native_implementation(entry.id, BackendName::Vulkan)
             .expect("a Vulkan native");
-        let bound = native.at_elements(&bindings).expect("the weights form");
+        let bound = native
+            .at_device(&BackendFloor(BackendName::Vulkan))
+            .at_elements(&bindings)
+            .expect("the weights form");
         let specialization = statics.iter().fold(
             NativeSpecialization::new(),
             |spec, (name, value)| spec.with_static(*name, *value),
         );
         let configuration = bound
-            .default_specialization_without_device(&specialization)
-            .expect("the declaration's defaults read no device")
+            .default_specialization(&specialization)
             .expect("the statics are admissible");
         let mut regions = Vec::new();
         for rows in [1u64, 512] {
