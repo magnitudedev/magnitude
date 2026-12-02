@@ -3,13 +3,11 @@ use std::path::{Path, PathBuf};
 
 use futures_util::future::BoxFuture;
 use magnitude_service_contracts::models::{
-    CatalogPackageAffiliation, CatalogPackageRole, InstalledCatalogAttribution,
     InstalledModelPackage, InstalledModelPackages, InstalledModelPackagesResponse,
     ModelBundleInput, ModelFailure, ModelFile, ModelFileId, ModelFileRelationship, ModelFileRole,
     ModelId, ModelPackage, ModelPackageId, ModelPackageInstallationOrigin, ModelPackageOperand,
-    ModelPackageProperties, ModelPackageSource, PackageValidation,
-    ResolvedServableModelBundle, ServableModelBundle,
-    ServingProfile,
+    ModelPackageProperties, ModelPackageSource, PackageValidation, ResolvedServableModelBundle,
+    ServableModelBundle, ServingProfile,
 };
 use magnitude_service_contracts::{
     ComponentRelationship, ComponentRole, ContentIdentity, ExternalOrigin, HubCacheOwner,
@@ -22,9 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::cache::{CachedModelAssessment, ModelIndexKind};
 use crate::inventory::{
     InstalledPackageRecord, InstalledPackageSnapshot, ManagedModelStore, UnreadableDirectory,
-    catalog_packages,
-    catalog_projector_package, catalog_store_packages,
-    catalog_target, origin_precedence,
+    catalog_projector_package, catalog_target, origin_precedence,
 };
 
 /// Resolved boxed ([`ManagedModelStore::resolve_package_operand`]): a package
@@ -757,188 +753,8 @@ pub(crate) fn exact_target_weights(target: &ModelPackage, package: &ModelPackage
 }
 
 impl ManagedModelStore {
-    fn installed_catalog_attribution(
-        &self,
-        model: &InventoryModel,
-        package: &ModelPackage,
-        hidden: bool,
-    ) -> InstalledCatalogAttribution {
-        let attributed = |model: &magnitude_service_contracts::models::RecommendableModel| {
-            InstalledCatalogAttribution::Attributed {
-                model_id: model.model_id.clone(),
-                variant_id: model.variant_id.clone(),
-            }
-        };
-        let failure = |code: &str, message: String| InstalledCatalogAttribution::Failed {
-            failure: ModelFailure {
-                code: code.to_owned(),
-                message,
-                retryable: false,
-            },
-        };
-        // A catalog model's dependency (its drafter or projector) is never a catalog target,
-        // whatever its intrinsic identity: a drafter carries its target's name and quantization.
-        if hidden
-            || self
-                .catalog_affiliations
-                .read()
-                .is_ok_and(|affiliations| affiliations.is_dependency(&package.id))
-        {
-            return InstalledCatalogAttribution::NotCatalogTarget;
-        }
-        let exact = self
-            .config
-            .catalog_models
-            .iter()
-            .filter(|catalog_model| catalog_target(catalog_model).id == package.id)
-            .collect::<Vec<_>>();
-        if exact.len() == 1 {
-            self.remember_catalog_package(exact[0], package, CatalogPackageRole::Target);
-            return attributed(exact[0]);
-        }
-        if exact.len() > 1 {
-            return failure(
-                "catalog_target_package_ambiguous",
-                format!(
-                    "package {} is the current target of multiple catalog variants",
-                    package.id.0
-                ),
-            );
-        }
-        // A version the user added from a catalog model's repository that isn't that model's exact
-        // target is a custom model, whatever its intrinsic identity: it is never an upgrade of the
-        // catalog model, and an affiliation an earlier attribution recorded for it is forgotten.
-        if self.declared_added_package(package) {
-            self.forget_catalog_package(package);
-            return InstalledCatalogAttribution::NotCatalogTarget;
-        }
-
-        let affiliated_keys = self
-            .catalog_affiliations
-            .read()
-            .ok()
-            .map(|affiliations| {
-                affiliations
-                    .entries()
-                    .filter(|affiliation| {
-                        affiliation.role == CatalogPackageRole::Target
-                            && affiliation.package_id == package.id
-                    })
-                    .map(|affiliation| {
-                        (affiliation.model_id.clone(), affiliation.variant_id.clone())
-                    })
-                    .collect::<BTreeSet<_>>()
-            })
-            .unwrap_or_default();
-        let affiliated = self
-            .config
-            .catalog_models
-            .iter()
-            .filter(|catalog_model| {
-                affiliated_keys.contains(&(
-                    catalog_model.model_id.clone(),
-                    catalog_model.variant_id.clone(),
-                ))
-            })
-            .collect::<Vec<_>>();
-        if affiliated.len() == 1 {
-            return attributed(affiliated[0]);
-        }
-        if affiliated.len() > 1 {
-            return failure(
-                "catalog_package_affiliation_ambiguous",
-                format!(
-                    "package {} is affiliated with multiple catalog variants",
-                    package.id.0
-                ),
-            );
-        }
-
-        // Exact current target weights without the catalog target's projector (such as a found
-        // copy or a managed snapshot's weights-only discovery group) belong to that catalog model
-        // without recording a superseded-revision affiliation.
-        let exact_weights = self
-            .config
-            .catalog_models
-            .iter()
-            .filter(|catalog_model| exact_target_weights(catalog_target(catalog_model), package))
-            .collect::<Vec<_>>();
-        match exact_weights.as_slice() {
-            [catalog_model] => return attributed(catalog_model),
-            [_, ..] => {
-                return failure(
-                    "catalog_target_package_ambiguous",
-                    format!(
-                        "package {} holds the target weights of multiple catalog variants",
-                        package.id.0
-                    ),
-                );
-            }
-            [] => {}
-        }
-
-        // Intrinsic upgrade attribution is reserved for Magnitude-managed
-        // installations. External material is a catalog target only when its
-        // weights are exactly a current target's.
-        if !matches!(model.location, ModelLocation::MagnitudeCache { .. }) {
-            return InstalledCatalogAttribution::NotCatalogTarget;
-        }
-
-        let retired_catalog_target = !affiliated_keys.is_empty();
-        let retired_or_failure = |code: &str, message: String| {
-            if retired_catalog_target {
-                InstalledCatalogAttribution::NotCatalogTarget
-            } else {
-                failure(code, message)
-            }
-        };
-
-        let ModelPackageSource::HuggingFace { .. } = &package.source else {
-            return retired_or_failure(
-                "catalog_target_source_missing",
-                "managed catalog model has no Hugging Face target repository".to_owned(),
-            );
-        };
-        let Some(identity) = IntrinsicIdentity::of(&package.properties) else {
-            return retired_or_failure(
-                "catalog_target_identity_missing",
-                "managed catalog model has no intrinsic GGUF identity".to_owned(),
-            );
-        };
-        let intrinsic = self
-            .config
-            .catalog_models
-            .iter()
-            .filter(|catalog_model| {
-                IntrinsicIdentity::of(&catalog_target(catalog_model).properties) == Some(identity)
-            })
-            .collect::<Vec<_>>();
-        if intrinsic.len() == 1 {
-            self.remember_catalog_package(intrinsic[0], package, CatalogPackageRole::Target);
-            return attributed(intrinsic[0]);
-        }
-        if intrinsic.len() > 1 {
-            failure(
-                "catalog_intrinsic_identity_ambiguous",
-                format!(
-                    "intrinsic GGUF identity {identity} identifies multiple catalog variants"
-                ),
-            )
-        } else {
-            retired_or_failure(
-                "catalog_target_unrecognized",
-                format!(
-                    "intrinsic GGUF identity {identity} is not in the catalog"
-                ),
-            )
-        }
-    }
-
     /// Whether a copy outside Magnitude's store is a found model the configuration hides: by the
-    /// ID it has as a found model, or by the catalog model whose exact target it is. Such a copy is
-    /// never a catalog model's: it is not attributed to one and no catalog model counts it as
-    /// installed, even when it is exactly a catalog package; it stays in inventory as a hidden
-    /// found model.
+    /// ID it has as a found model, or by the Explore model whose exact target it is.
     pub(crate) fn hidden_occurrence(&self, record: &InstalledPackageRecord) -> bool {
         if record.installed.origin == ModelPackageInstallationOrigin::Magnitude {
             return false;
@@ -953,159 +769,10 @@ impl ManagedModelStore {
             || self.config.catalog_models.iter().any(|model| {
                 let target = catalog_target(model);
                 (target.id == package.id || exact_target_weights(target, package))
-                    && (configuration
+                    && configuration
                         .hidden
-                        .contains(&crate::catalog_models::catalog_id(model))
-                        || configuration
-                            .hidden
-                            .contains(&crate::catalog_models::legacy_catalog_id(model)))
+                        .contains(&crate::catalog::explore_model_id(model))
             })
-    }
-
-    /// Whether an added custom model names exactly this package: its repository, pinned commit
-    /// and target files.
-    fn declared_added_package(&self, package: &ModelPackage) -> bool {
-        let ModelPackageSource::HuggingFace {
-            repository,
-            revision,
-        } = &package.source
-        else {
-            return false;
-        };
-        let weights = package
-            .files
-            .iter()
-            .filter(|file| file.role == ModelFileRole::Weights)
-            .map(|file| file.path.to_string_lossy().replace('\\', "/"))
-            .collect::<BTreeSet<_>>();
-        self.local_models.read().is_ok_and(|configuration| {
-            configuration.added.iter().any(|added| {
-                added.repository.as_str().eq_ignore_ascii_case(repository)
-                    && added.revision == *revision
-                    && crate::candidate_files::split_set(added.path.as_str())
-                        .iter()
-                        .all(|path| weights.contains(path))
-            })
-        })
-    }
-
-    fn forget_catalog_package(&self, package: &ModelPackage) {
-        let changed = {
-            let Ok(mut affiliations) = self.catalog_affiliations.write() else {
-                tracing::warn!("catalog affiliation lock poisoned while forgetting a package");
-                return;
-            };
-            affiliations.forget_package(&package.id)
-        };
-        if changed {
-            self.persist_catalog_affiliations();
-        }
-    }
-
-    fn forget_uninstalled_catalog_packages(&self, package_ids: &[ModelPackageId]) {
-        let Ok(remaining) = self.installed_packages.read().map(|installed| {
-            installed
-                .records
-                .values()
-                .map(|record| record.installed.package.id.clone())
-                .collect::<BTreeSet<_>>()
-        }) else {
-            return;
-        };
-        let changed = {
-            let Ok(mut affiliations) = self.catalog_affiliations.write() else {
-                tracing::warn!(
-                    "catalog affiliation lock poisoned while forgetting removed packages"
-                );
-                return;
-            };
-            package_ids
-                .iter()
-                .filter(|package_id| !remaining.contains(*package_id))
-                .fold(false, |changed, package_id| {
-                    affiliations.forget_package(package_id) || changed
-                })
-        };
-        if changed {
-            self.persist_catalog_affiliations();
-        }
-    }
-
-    /// Persist what this process changed of the catalog affiliations, and nothing when it changed
-    /// nothing; a failure keeps the change for the next persist, at the latest the next inventory
-    /// reconciliation's.
-    ///
-    /// Runs the cross-process lock and durable write outside `self.catalog_affiliations` so
-    /// readers never block on disk I/O, serialized across threads by
-    /// `self.catalog_affiliations_persist`.
-    fn persist_catalog_affiliations(&self) {
-        let Ok(_persist_guard) = self.catalog_affiliations_persist.lock() else {
-            tracing::warn!("catalog affiliation persist lock poisoned");
-            return;
-        };
-        let pending = {
-            let Ok(mut affiliations) = self.catalog_affiliations.write() else {
-                tracing::warn!("catalog affiliation lock poisoned while taking pending changes");
-                return;
-            };
-            affiliations.take_pending()
-        };
-        let Some(pending) = pending else {
-            return;
-        };
-        match pending.persist(&self.config.root) {
-            Ok(entries) => {
-                let Ok(mut affiliations) = self.catalog_affiliations.write() else {
-                    tracing::warn!(
-                        "catalog affiliation lock poisoned while applying persisted entries"
-                    );
-                    return;
-                };
-                affiliations.apply_persisted(entries);
-            }
-            Err(error) => {
-                if let Ok(mut affiliations) = self.catalog_affiliations.write() {
-                    affiliations.restore_pending(pending);
-                } else {
-                    tracing::warn!(
-                        "catalog affiliation lock poisoned while restoring pending changes"
-                    );
-                }
-                tracing::warn!(
-                    %error,
-                    "failed to persist catalog package affiliations; retrying on the next inventory reconciliation"
-                );
-            }
-        }
-    }
-
-    fn remember_catalog_package(
-        &self,
-        catalog_model: &magnitude_service_contracts::models::RecommendableModel,
-        package: &ModelPackage,
-        role: CatalogPackageRole,
-    ) {
-        let ModelPackageSource::HuggingFace { repository, .. } = &package.source else {
-            return;
-        };
-        let changed = {
-            let Ok(mut affiliations) = self.catalog_affiliations.write() else {
-                tracing::warn!(
-                    "catalog affiliation lock poisoned while recording installed package"
-                );
-                return;
-            };
-            affiliations.add(CatalogPackageAffiliation {
-                model_id: catalog_model.model_id.clone(),
-                variant_id: catalog_model.variant_id.clone(),
-                package_id: package.id.clone(),
-                repository: repository.clone(),
-                role,
-            })
-        };
-        if changed {
-            self.persist_catalog_affiliations();
-        }
     }
 
     pub(crate) fn inspect_package_from_resolved(
@@ -1121,8 +788,8 @@ impl ManagedModelStore {
         )
     }
 
-    /// The Hub SHA-256 of a file found at the same repository, commit and path as a catalog file,
-    /// with that file's size and header digest.
+    /// The Hub SHA-256 of a file found at the same repository, commit and path as a curated
+    /// Explore file, with that file's size and header digest.
     fn catalog_file_sha256(
         &self,
         source: &ModelPackageSource,
@@ -1139,8 +806,21 @@ impl ManagedModelStore {
         self.config
             .catalog_models
             .iter()
-            .flat_map(catalog_packages)
-            .filter(|(package, _)| {
+            .flat_map(|model| {
+                let target = catalog_target(model);
+                let draft = match &model.configuration.bundle {
+                    ServableModelBundle::SpeculativeDecoding {
+                        draft_source:
+                            magnitude_service_contracts::models::SpeculativeDraftSource::Separate {
+                                draft,
+                            },
+                        ..
+                    } => Some(draft),
+                    _ => None,
+                };
+                std::iter::once(target).chain(draft)
+            })
+            .filter(|package| {
                 matches!(
                     &package.source,
                     ModelPackageSource::HuggingFace {
@@ -1150,7 +830,7 @@ impl ManagedModelStore {
                         && catalog_revision == revision
                 )
             })
-            .flat_map(|(package, _)| &package.files)
+            .flat_map(|package| &package.files)
             .find(|file| {
                 file.path == component.path
                     && file.size_bytes == component.size_bytes
@@ -1195,7 +875,6 @@ impl ManagedModelStore {
         models: &BTreeMap<magnitude_service_contracts::InventoryEntryId, InventoryModel>,
         unreadable_directories: BTreeSet<UnreadableDirectory>,
     ) -> Result<InstalledPackageSnapshot, InventoryError> {
-        self.retry_catalog_affiliation_persistence();
         let mut records = BTreeMap::new();
         for model in models.values() {
             if !matches!(
@@ -1215,38 +894,22 @@ impl ManagedModelStore {
                 validation,
                 primary,
             } = self.inspect_package_from_resolved(&resolved)?;
-            let mut record = InstalledPackageRecord {
+            let record = InstalledPackageRecord {
                 installed: InstalledModelPackage {
                     path: installed_path(model, &resolved),
                     origin: installation_origin(&model.location),
                     validation,
-                    catalog_attribution: InstalledCatalogAttribution::NotCatalogTarget,
                     package,
                 },
                 model: model.clone(),
                 primary,
             };
-            let hidden = self.hidden_occurrence(&record);
-            let package = &record.installed.package;
-            for catalog_model in &self.config.catalog_models {
-                for (catalog_package, role) in catalog_store_packages(catalog_model) {
-                    if !hidden && catalog_package.id == package.id {
-                        self.remember_catalog_package(catalog_model, package, role);
-                    }
-                }
-            }
-            record.installed.catalog_attribution =
-                self.installed_catalog_attribution(model, package, hidden);
             records.insert(model.id.clone(), record);
         }
         Ok(InstalledPackageSnapshot {
             records,
             unreadable_directories,
         })
-    }
-
-    fn retry_catalog_affiliation_persistence(&self) {
-        self.persist_catalog_affiliations();
     }
 
     #[must_use]
@@ -1654,7 +1317,6 @@ impl ManagedModelStore {
             .inspect_err(|error| {
                 tracing::warn!(?package_ids, %error, "installed model package removal failed");
             })?;
-        self.forget_uninstalled_catalog_packages(package_ids);
         tracing::info!(?package_ids, freed_bytes, "removed installed model packages");
         Ok(freed_bytes)
     }

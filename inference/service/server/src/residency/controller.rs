@@ -29,13 +29,12 @@ use magnitude_engine::worker::{
 };
 use magnitude_engine::worker::protocol::{LoadProgress, MemoryObservation, RoomAnswer};
 use magnitude_service_contracts::models::{
-    CatalogModelOptimizer, CatalogOptimizationProgress, CatalogPackageRemover, LoadedPackages,
-    InstalledModelPackages as _, MemoryShortage, ModelAssessment, ModelAssessmentDomainSnapshot,
-    CatalogModelSelection, ModelAssessmentEntryState, ModelAssessmentSubject, ModelAssessments,
-    ModelAssessmentsSnapshot, ModelId, ModelInstance,
-    ModelInstanceId,
+    InstalledModelPackages as _, LoadedPackages, MemoryShortage, ModelAssessment,
+    ModelAssessmentDomainSnapshot, ModelAssessmentEntryState, ModelAssessmentSubject,
+    ModelAssessments, ModelAssessmentsSnapshot, ModelId, ModelInstance, ModelInstanceId,
     ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan,
-    ModelLoadStage, ModelPackageId, ModelServingConfiguration, ServingProfile,
+    ModelLoadStage, ModelOptimizationProgress, ModelOptimizer, ModelPackageId,
+    ModelServingConfiguration, PackageRemover, ServingProfile,
 };
 use magnitude_service_contracts::{HardwareDeviceId, InventoryError};
 use magnitude_service_models::{
@@ -326,10 +325,10 @@ impl ModelInstances {
     }
 
     fn target(&self, model_id: &str) -> Result<ResolvedResidencyTarget, InventoryError> {
-        let model_id = model_id
-            .parse::<ModelId>()
-            .map_err(|error| InventoryError::InvalidId(error.to_string()))?;
-        let model_id = self.environment.model_variants.canonical_model_id(model_id)?;
+        let model_id = self
+            .environment
+            .model_variants
+            .resolve_model_id(model_id)?;
         let configuration = self.environment.model_variants.serving_configuration(&model_id)?;
         Ok(residency_target(model_id, configuration))
     }
@@ -377,11 +376,11 @@ impl magnitude_service_api::ModelInstanceController for ModelInstances {
     }
 }
 
-impl CatalogModelOptimizer for ModelInstances {
-    fn optimize_catalog_model(
+impl ModelOptimizer for ModelInstances {
+    fn optimize_model(
         &self,
         model_id: ModelId,
-        progress: Box<dyn Fn(CatalogOptimizationProgress) + Send + Sync>,
+        progress: Box<dyn Fn(ModelOptimizationProgress) + Send + Sync>,
     ) -> BoxFuture<'static, ()> {
         let environment = Arc::clone(&self.environment);
         let preparations = self.preparations.clone();
@@ -391,8 +390,8 @@ impl CatalogModelOptimizer for ModelInstances {
     }
 }
 
-impl CatalogPackageRemover for ModelInstances {
-    fn remove_catalog_packages(
+impl PackageRemover for ModelInstances {
+    fn remove_packages(
         &self,
         package_ids: Vec<ModelPackageId>,
         loaded: LoadedPackages,
@@ -444,25 +443,13 @@ fn served_profile(
     model_id: &ModelId,
     profile: &ServingProfile,
 ) -> ServedProfile {
-    let entries = [&snapshot.catalog, &snapshot.custom]
-        .into_iter()
-        .flat_map(|domain| match domain {
-            ModelAssessmentDomainSnapshot::Available { entries, .. } => entries.as_slice(),
-            ModelAssessmentDomainSnapshot::Pending { .. } => &[],
-        })
-        .filter(|entry| entry.subject.model_id() == model_id)
-        // A catalog model is served as its effective selection; its desired one may be another
-        // bundle at the same profile.
-        .filter(|entry| {
-            !matches!(
-                entry.subject,
-                ModelAssessmentSubject::Catalog {
-                    selection: CatalogModelSelection::Desired,
-                    ..
-                }
-            )
-        })
-        .collect::<Vec<_>>();
+    let entries = match &snapshot.models {
+        ModelAssessmentDomainSnapshot::Available { entries, .. } => entries.as_slice(),
+        ModelAssessmentDomainSnapshot::Pending { .. } => &[],
+    }
+    .iter()
+    .filter(|entry| entry.subject.model_id() == model_id)
+    .collect::<Vec<_>>();
     let assessed = entries
         .iter()
         .filter_map(|entry| match &entry.state {
@@ -1308,7 +1295,7 @@ impl From<ModelOperationFailure> for InventoryError {
 mod tests {
     use super::*;
 
-    const MODEL: &str = "qwen3.5-4b:gguf:q4";
+    const MODEL: &str = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf";
 
     #[derive(Clone)]
     enum TestRecords {
@@ -1630,15 +1617,14 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "revision": 1,
             "environmentId": "environment",
-            "catalog": {
+            "models": {
                 "_tag": "Available",
                 "sourceRevision": 1,
                 "entries": [{
-                    "subject": { "_tag": "Catalog", "modelId": model, "selection": "Effective" },
+                    "subject": { "modelId": model },
                     "state": state,
                 }],
             },
-            "custom": { "_tag": "Pending", "sourceRevision": 0 },
             "measurement": { "_tag": "Unmeasured" },
         }))
         .expect("assessment snapshot")
@@ -1706,28 +1692,6 @@ mod tests {
     }
 
     #[test]
-    fn a_catalog_load_serves_its_effective_selection() {
-        let mut snapshot = snapshot(MODEL, fits(262_144, 131_072));
-        let ModelAssessmentDomainSnapshot::Available { entries, .. } = &mut snapshot.catalog else {
-            unreachable!()
-        };
-        let mut desired = entries[0].clone();
-        desired.subject = ModelAssessmentSubject::Catalog {
-            model_id: model_id(MODEL),
-            selection: CatalogModelSelection::Desired,
-        };
-        if let ModelAssessmentEntryState::Assessed { profiles, .. } = &mut desired.state {
-            profiles[0] = serde_json::from_value(fits(262_144, 32_768)).unwrap();
-        }
-        entries.insert(0, desired);
-        let ServedProfile::Served(served) = served_profile(&snapshot, &model_id(MODEL), &CEILING)
-        else {
-            panic!("expected the served profile");
-        };
-        assert_eq!(served.context_length, 131_072);
-    }
-
-    #[test]
     fn a_load_waits_for_its_assessment() {
         let pending = |snapshot: &ModelAssessmentsSnapshot| {
             matches!(
@@ -1736,7 +1700,7 @@ mod tests {
             )
         };
         assert!(pending(&snapshot_in(MODEL, serde_json::json!({ "_tag": "Assessing" }))));
-        assert!(pending(&snapshot("other:gguf:q4", does_not_fit(262_144, 1))));
+        assert!(pending(&snapshot("hf:test/other/other-q4.gguf", does_not_fit(262_144, 1))));
         // A verdict for another profile only, with no assessment to come, leaves nothing to wait
         // for; nor does a failed one.
         assert!(matches!(

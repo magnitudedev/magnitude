@@ -23,8 +23,8 @@ describe("model presentation", () => {
 
   it("names a recommended model's quant in full, and any other model's by its variant label", () => {
     const presentation = { displayName: "LFM3 1.7B", variantLabel: ModelVariantLabelSchema.make("Q4 QAT") }
-    expect(formatLocalModelDisplayName({ _tag: "Catalog", presentation, catalogData: { quant: { name: "QAD-Q4_0" } } } as unknown as LocalModel)).toBe("LFM3 1.7B (QAD-Q4_0)")
-    expect(formatLocalModelDisplayName({ _tag: "Custom", presentation } as unknown as LocalModel)).toBe("LFM3 1.7B (Q4 QAT)")
+    expect(formatLocalModelDisplayName({ presentation, explore: Option.some({ quant: { name: "QAD-Q4_0" } }) } as unknown as LocalModel)).toBe("LFM3 1.7B (QAD-Q4_0)")
+    expect(formatLocalModelDisplayName({ presentation, explore: Option.none() } as unknown as LocalModel)).toBe("LFM3 1.7B (Q4 QAT)")
   })
 
   it("formats speculative methods consistently", () => {

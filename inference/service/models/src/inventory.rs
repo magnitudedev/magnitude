@@ -8,10 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures_util::future::BoxFuture;
 use hf_hub::HFClient;
 use magnitude_service_contracts::models::{
-    CatalogPackageRole, FoundSource, InstalledCatalogAttribution,
-    InstalledModelPackage, InstalledModelPackagesResponse, PackageValidation, LocalModelsConfiguration, ModelFileRelationship, ModelFileRole,
-    ModelPackage, ModelPackageId, ModelPackageInstallationOrigin, ModelPackageSource, ModelRoot,
-    ModelRootKind, RecommendableModel, ServableModelBundle, SpeculativeDraftSource,
+    FoundSource, InstalledModelPackage, InstalledModelPackagesResponse, LocalModelsConfiguration,
+    ModelFileRelationship, ModelFileRole, ModelPackage, ModelPackageId,
+    ModelPackageInstallationOrigin, ModelPackageSource, ModelRoot, ModelRootKind,
+    PackageValidation, ServableModelBundle,
 };
 use magnitude_service_contracts::{
     ComponentRelationship, ComponentRole, ContentIdentity, HubCacheOwner, Integrity,
@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cache::{ModelCache, ModelIndexKind};
 use crate::candidate_files::RecognizedArchitectures;
-use crate::catalog_affiliations::CatalogAffiliations;
+use crate::catalog::RecommendableModel;
 use crate::download::blob_key;
 use crate::gguf;
 use crate::hugging_face::HubCredential;
@@ -263,6 +263,7 @@ pub struct InventoryConfig {
     pub max_concurrent_downloads: usize,
     pub catalog_models: Vec<RecommendableModel>,
     pub catalog_header_digests: BTreeMap<String, String>,
+    pub header_seed: Option<Arc<dyn crate::HeaderSeed>>,
     pub hub_endpoint: Option<String>,
     pub architectures: RecognizedArchitectures,
     pub header_cache_capacity: u64,
@@ -278,28 +279,10 @@ pub(crate) fn catalog_target(model: &RecommendableModel) -> &ModelPackage {
     }
 }
 
-pub(crate) fn catalog_packages(
-    model: &RecommendableModel,
-) -> impl Iterator<Item = (&ModelPackage, CatalogPackageRole)> {
-    let target = std::iter::once((catalog_target(model), CatalogPackageRole::Target));
-    let dependency = match &model.configuration.bundle {
-        ServableModelBundle::SpeculativeDecoding {
-            draft_source: SpeculativeDraftSource::Separate { draft },
-            ..
-        } => Some((draft, CatalogPackageRole::Dependency)),
-        ServableModelBundle::Standalone { .. }
-        | ServableModelBundle::SpeculativeDecoding {
-            draft_source: SpeculativeDraftSource::Embedded,
-            ..
-        } => None,
-    };
-    target.chain(dependency)
-}
-
-/// A catalog target's projector as a package of its own: what Magnitude stores when the target's
+/// A model target's projector as a package of its own: what Magnitude stores when the target's
 /// weights are found in another app's location, so those weights are never copied. Its one file
 /// is the target's projector file, so the target composed of the found weights and this package
-/// is exactly the catalog's target package.
+/// is exactly the target package.
 pub(crate) fn catalog_projector_package(target: &ModelPackage) -> Option<ModelPackage> {
     let projector = target
         .files
@@ -313,19 +296,6 @@ pub(crate) fn catalog_projector_package(target: &ModelPackage) -> Option<ModelPa
         relationships: Vec::new(),
         properties: target.properties.clone(),
     })
-}
-
-/// Every package Magnitude's store may hold for a catalog model: its bundle's packages and its
-/// target's projector package.
-pub(crate) fn catalog_store_packages(
-    model: &RecommendableModel,
-) -> impl Iterator<Item = (ModelPackage, CatalogPackageRole)> + '_ {
-    catalog_packages(model)
-        .map(|(package, role)| (package.clone(), role))
-        .chain(
-            catalog_projector_package(catalog_target(model))
-                .map(|package| (package, CatalogPackageRole::Dependency)),
-        )
 }
 
 /// The file a store package is known by: its first weights file, or the projector of a projector
@@ -399,6 +369,7 @@ impl InventoryConfig {
             max_concurrent_downloads: 2,
             catalog_models: Vec::new(),
             catalog_header_digests: BTreeMap::new(),
+            header_seed: None,
             architectures: RecognizedArchitectures::default(),
             hub_endpoint: None,
             header_cache_capacity: crate::header_cache::HEADER_CAPACITY_BYTES,
@@ -439,8 +410,9 @@ pub struct ManagedModelStore {
     pub(crate) installed_packages: Arc<RwLock<InstalledPackageSnapshot>>,
     pub(crate) model_assessments:
         Arc<RwLock<BTreeMap<String, crate::cache::CachedModelAssessment>>>,
-    pub(crate) catalog_affiliations: Arc<RwLock<CatalogAffiliations>>,
-    pub(crate) catalog_affiliations_persist: Arc<std::sync::Mutex<()>>,
+    /// Legacy `<base>:<variant>` aliases read once at startup from any pre-upgrade
+    /// `catalog-affiliations.json` for retired models. Never written.
+    pub(crate) legacy_package_aliases: Arc<BTreeMap<ModelPackageId, Vec<String>>>,
     cache_evidence: Arc<RwLock<BTreeMap<InventoryEntryId, CacheEvidence>>>,
     ensure_gate: Arc<tokio::sync::Mutex<()>>,
     ensure_generation: Arc<AtomicU64>,
@@ -512,8 +484,7 @@ impl Clone for ManagedModelStore {
             root_scans: Arc::clone(&self.root_scans),
             installed_packages: Arc::clone(&self.installed_packages),
             model_assessments: Arc::clone(&self.model_assessments),
-            catalog_affiliations: Arc::clone(&self.catalog_affiliations),
-            catalog_affiliations_persist: Arc::clone(&self.catalog_affiliations_persist),
+            legacy_package_aliases: Arc::clone(&self.legacy_package_aliases),
             cache_evidence: Arc::clone(&self.cache_evidence),
             ensure_gate: Arc::clone(&self.ensure_gate),
             ensure_generation: Arc::clone(&self.ensure_generation),
@@ -630,10 +601,6 @@ impl ManagedModelStore {
                         package: target.clone(),
                         origin: weights.installed.origin,
                         validation,
-                        catalog_attribution: InstalledCatalogAttribution::Attributed {
-                            model_id: model.model_id.clone(),
-                            variant_id: model.variant_id.clone(),
-                        },
                     },
                     weights.clone(),
                     stored.clone(),
@@ -711,9 +678,13 @@ impl ManagedModelStore {
         Box::pin(async move {
             config.prepare_roots().await?;
             let client = hub_client(&config, None)?;
-            let cache = ModelCache::with_header_capacity(&config.cache_root, config.header_cache_capacity)
-                .map_err(io_error)?;
-            let catalog_affiliations = CatalogAffiliations::load(&config.root);
+            let cache = ModelCache::with_header_capacity_and_seed(
+                &config.cache_root,
+                config.header_cache_capacity,
+                config.header_seed.clone(),
+            )
+            .map_err(io_error)?;
+            let legacy_package_aliases = crate::catalog::load_legacy_package_aliases(&config.root);
             let local_models = Arc::new(RwLock::new(config.local_models.clone()));
             let manager = Self {
                 volume: Arc::new(crate::download::VolumeWrites::new(download_space)),
@@ -729,8 +700,7 @@ impl ManagedModelStore {
                 root_scans: Arc::default(),
                 installed_packages: Arc::new(RwLock::new(InstalledPackageSnapshot::default())),
                 model_assessments: Arc::new(RwLock::new(BTreeMap::new())),
-                catalog_affiliations: Arc::new(RwLock::new(catalog_affiliations)),
-                catalog_affiliations_persist: Arc::default(),
+                legacy_package_aliases: Arc::new(legacy_package_aliases),
                 cache_evidence: Arc::new(RwLock::new(BTreeMap::new())),
                 ensure_gate: Arc::new(tokio::sync::Mutex::new(())),
                 ensure_generation: Arc::new(AtomicU64::new(0)),
@@ -1732,8 +1702,22 @@ fn scan_managed(
             for package in config
                 .catalog_models
                 .iter()
-                .flat_map(catalog_store_packages)
-                .map(|(package, _)| package)
+                .flat_map(|model| {
+                    let target = catalog_target(model);
+                    let draft = match &model.configuration.bundle {
+                        ServableModelBundle::SpeculativeDecoding {
+                            draft_source:
+                                magnitude_service_contracts::models::SpeculativeDraftSource::Separate {
+                                    draft,
+                                },
+                            ..
+                        } => Some(draft.clone()),
+                        _ => None,
+                    };
+                    std::iter::once(target.clone())
+                        .chain(draft)
+                        .chain(catalog_projector_package(target))
+                })
             {
                 let ModelPackageSource::HuggingFace {
                     repository: package_repository,
@@ -3147,11 +3131,14 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    use crate::{
+        CatalogBaseId, CatalogQuant, CatalogVariantId, RecommendableModel,
+        RecommendableModelCatalog,
+    };
     use magnitude_service_contracts::models::{
-        CatalogBaseId, CatalogVariantId, InstalledCatalogAttribution, InstalledModelPackages,
-        ModelFile, ModelFileId, ModelFileRole, ModelPackageInstallationOrigin,
-        ModelPackageProperties, ModelReleaseDate, ModelServingConfiguration,
-        PackageValidation, RecommendableModel, ServableModelBundle, ServingProfile,
+        InstalledModelPackages, ModelFile, ModelFileId, ModelFileRole,
+        ModelPackageInstallationOrigin, ModelPackageProperties, ModelReleaseDate,
+        ModelServingConfiguration, PackageValidation, ServableModelBundle, ServingProfile,
     };
 
     fn catalog_model(package: ModelPackage) -> RecommendableModel {
@@ -3178,7 +3165,7 @@ mod tests {
                 country: "CN".to_owned(),
             },
             intelligence: 0,
-            quant: magnitude_service_contracts::models::CatalogQuant {
+            quant: CatalogQuant {
                 repository: "publisher/model-GGUF".to_owned(),
                 name: "Q4_K_M".to_owned(),
             },
@@ -3867,13 +3854,10 @@ mod tests {
             installed.packages[0].origin,
             ModelPackageInstallationOrigin::HuggingFaceCache
         );
-        assert!(matches!(
-            installed.packages[0].catalog_attribution,
-            InstalledCatalogAttribution::Attributed { .. }
-        ));
+        assert_eq!(installed.packages[0].package.id, package.id);
         drop(manager);
 
-        let mut future_package = package;
+        let mut future_package = package.clone();
         future_package.id = ModelPackageId("future-package".to_owned());
         let mut updated = InventoryConfig::with_roots(store, cache).unwrap();
         updated.add_hugging_face_caches([hf_cache]);
@@ -3881,10 +3865,7 @@ mod tests {
         let manager = ManagedModelStore::open_unbounded(updated).await.unwrap();
         manager.ensure_installed_model_inventory().await.unwrap();
         let installed = manager.list_installed().await.unwrap();
-        assert!(matches!(
-            installed.packages[0].catalog_attribution,
-            InstalledCatalogAttribution::Attributed { .. }
-        ));
+        assert_eq!(installed.packages[0].package.id, package.id);
     }
 
     /// The catalog's exact target found in a Hugging Face cache, the same repository, commit and
@@ -3925,32 +3906,11 @@ mod tests {
                 weights_file_id: weights.id.clone(),
             },
         ];
-        let attribution =
-            |target: ModelPackage, hidden: Vec<magnitude_service_contracts::models::ModelId>| {
-                let (store, cache, hf_cache) = (store.clone(), cache.clone(), hf_cache.clone());
-                // Boxed: the test awaits it again and again, each await a copy.
-                Box::pin(async move {
-                    let mut configured = InventoryConfig::with_roots(store, cache).unwrap();
-                    configured.add_hugging_face_caches([hf_cache]);
-                    configured.local_models.hidden = hidden;
-                    configured.catalog_models = vec![catalog_model(target)];
-                    let manager = ManagedModelStore::open_unbounded(configured).await.unwrap();
-                    manager.ensure_installed_model_inventory().await.unwrap();
-                    manager.list_installed().await.unwrap().packages[0]
-                        .catalog_attribution
-                        .clone()
-                })
-            };
-
-        assert!(matches!(
-            attribution(target.clone(), Vec::new()).await,
-            InstalledCatalogAttribution::Attributed { .. }
-        ));
         let found_id = crate::package_service::copy_model_id(&found, None).unwrap();
         assert_eq!(found_id.to_string(), "hf:test/model/model.gguf");
 
-        // Requests and references made before the upgrade, naming the found model's `hf:` ID, are
-        // the catalog model's.
+        // An external HF copy matching an Explore model is unified under the canonical `hf:` ID,
+        // and the legacy `<base>:<variant>` ID resolves to that canonical ID.
         let mut configured = InventoryConfig::with_roots(store.clone(), cache.clone()).unwrap();
         configured.add_hugging_face_caches([hf_cache.clone()]);
         let definition = catalog_model(target.clone());
@@ -3959,33 +3919,34 @@ mod tests {
         manager.ensure_installed_model_inventory().await.unwrap();
         let resolver = crate::model_domains::ModelDomainResolver::new(
             manager,
-            magnitude_service_contracts::models::RecommendableModelCatalog {
+            RecommendableModelCatalog {
                 models: vec![definition.clone()],
                 diagnostics: Vec::new(),
             },
         );
-        let legacy_catalog_id = magnitude_service_contracts::models::ModelId::catalog(
-            &definition.model_id,
-            &definition.variant_id,
-        );
-        let canonical_catalog_id = crate::catalog_models::catalog_id(&definition);
+        let legacy_catalog_id = crate::catalog::legacy_catalog_id_str(&definition);
+        let canonical_catalog_id = crate::catalog::explore_model_id(&definition);
         assert_eq!(canonical_catalog_id, found_id);
         assert_eq!(
-            resolver.canonical_model_id(found_id.clone()).unwrap(),
+            resolver.resolve_model_id(found_id.as_str()).unwrap(),
             canonical_catalog_id
         );
         assert_eq!(
-            resolver.canonical_model_id(legacy_catalog_id.clone()).unwrap(),
+            resolver.resolve_model_id(&legacy_catalog_id).unwrap(),
             canonical_catalog_id
         );
         assert_eq!(
-            resolver.catalog_snapshot().unwrap().models[0].aliases,
-            vec![legacy_catalog_id.clone()]
+            resolver.explore_snapshot().unwrap().legacy_aliases.get(&legacy_catalog_id),
+            Some(&canonical_catalog_id)
         );
+        let locals = resolver.local_models_snapshot().unwrap();
+        assert_eq!(locals.models.len(), 1);
+        assert_eq!(locals.models[0].model_id, found_id);
+        assert_eq!(locals.models[0].legacy_aliases, vec![legacy_catalog_id.clone()]);
         drop(resolver);
 
-        // Hidden, the copy is a hidden found model, served under its own ID, and the catalog still
-        // lists the alias so the catalog ID can unhide it.
+        // Hidden, the copy stays hidden under its canonical ID, and the legacy alias still
+        // resolves to it so unhiding by legacy ID works.
         let mut hidden = InventoryConfig::with_roots(store.clone(), cache.clone()).unwrap();
         hidden.add_hugging_face_caches([hf_cache.clone()]);
         hidden.local_models.hidden = vec![found_id.clone()];
@@ -3994,34 +3955,24 @@ mod tests {
         manager.ensure_installed_model_inventory().await.unwrap();
         let resolver = crate::model_domains::ModelDomainResolver::new(
             manager,
-            magnitude_service_contracts::models::RecommendableModelCatalog {
+            RecommendableModelCatalog {
                 models: vec![definition.clone()],
                 diagnostics: Vec::new(),
             },
         );
         assert_eq!(
-            resolver.canonical_model_id(found_id.clone()).unwrap(),
+            resolver.resolve_model_id(found_id.as_str()).unwrap(),
             found_id
         );
         assert_eq!(
-            resolver.catalog_snapshot().unwrap().models[0].aliases,
-            vec![legacy_catalog_id.clone()]
+            resolver.resolve_model_id(&legacy_catalog_id).unwrap(),
+            found_id
         );
+        let locals = resolver.local_models_snapshot().unwrap();
+        assert!(locals.models.is_empty());
+        assert_eq!(locals.hidden.len(), 1);
+        assert_eq!(locals.hidden[0].model_id, found_id);
         drop(resolver);
-        assert_eq!(
-            attribution(target.clone(), vec![found_id]).await,
-            InstalledCatalogAttribution::NotCatalogTarget,
-            "a hidden found copy of the catalog target stays a hidden found model"
-        );
-        let mut other_commit = target;
-        other_commit.source = ModelPackageSource::HuggingFace {
-            repository: "test/model".to_owned(),
-            revision: "f".repeat(40),
-        };
-        assert_eq!(
-            attribution(other_commit, Vec::new()).await,
-            InstalledCatalogAttribution::NotCatalogTarget
-        );
     }
 
     /// `huggingface_hub` without symlink support (Windows without Developer Mode, or
@@ -4094,19 +4045,12 @@ mod tests {
         assert_eq!(packages.len(), 1);
         assert_eq!(packages[0].package.files[0].sha256, sha256);
         assert_eq!(packages[0].package.id, target.id);
-        assert!(matches!(
-            packages[0].catalog_attribution,
-            InstalledCatalogAttribution::Attributed { .. }
-        ));
 
         // A copy whose header differs from the catalog file's is not that file.
         let packages = installed(BTreeMap::from([(sha256.clone(), "0".repeat(64))])).await;
         assert_eq!(packages.len(), 1);
         assert_ne!(packages[0].package.files[0].sha256, sha256);
-        assert_eq!(
-            packages[0].catalog_attribution,
-            InstalledCatalogAttribution::NotCatalogTarget
-        );
+        assert_ne!(packages[0].package.id, target.id);
     }
 
     #[tokio::test]
@@ -4565,7 +4509,7 @@ mod tests {
     #[tokio::test]
     async fn external_hf_subdir_shards_pair_with_single_root_projector_for_custom_and_catalog_models() {
         use crate::test_gguf::{Meta, gguf_bytes};
-        use magnitude_service_contracts::models::{CatalogComponent, CatalogModelState};
+        use magnitude_service_contracts::models::LocalModelState;
 
         let temporary = tempfile::tempdir().unwrap();
         let hf_cache = temporary.path().join("hf");
@@ -4649,25 +4593,22 @@ mod tests {
         assert_eq!(packages[0].package.id, target.id);
         let resolver = crate::model_domains::ModelDomainResolver::new(
             manager,
-            magnitude_service_contracts::models::RecommendableModelCatalog {
+            RecommendableModelCatalog {
                 models: vec![definition],
                 diagnostics: Vec::new(),
             },
         );
-        let snapshot = resolver.catalog_snapshot().unwrap();
-        match &snapshot.models[0].local_state {
-            CatalogModelState::Installed {
-                missing_components, ..
-            } => {
-                assert!(
-                    !missing_components
-                        .iter()
-                        .any(|missing| missing.component == CatalogComponent::Projector),
-                    "external sharded VLM with root mmproj must not report missing projector: {missing_components:?}"
-                );
-            }
-            other => panic!("expected Installed state, got {other:?}"),
-        }
+        let snapshot = resolver.local_models_snapshot().unwrap();
+        assert_eq!(snapshot.models.len(), 1);
+        assert!(matches!(snapshot.models[0].state, LocalModelState::Ready { .. }));
+        assert!(
+            snapshot.models[0]
+                .projector
+                .as_ref()
+                .is_some_and(|file| file.path.ends_with(projector_path)),
+            "external sharded VLM with root mmproj must pair its projector: {:?}",
+            snapshot.models[0].projector
+        );
     }
 
     #[cfg(unix)]
@@ -4675,8 +4616,7 @@ mod tests {
     async fn external_hf_subdir_shards_pair_with_declared_catalog_projector_among_multiple_root_projectors_case_insensitively() {
         use crate::test_gguf::{Meta, gguf_bytes};
         use magnitude_service_contracts::models::{
-            AddedModel, CatalogComponent, CatalogModelState, HuggingFaceArtifactSelector,
-            HuggingFaceRepositoryId,
+            AddedModel, HuggingFaceArtifactSelector, HuggingFaceRepositoryId, LocalModelState,
         };
 
         let temporary = tempfile::tempdir().unwrap();
@@ -4749,25 +4689,22 @@ mod tests {
         assert_eq!(packages[0].package.id, target.id);
         let resolver = crate::model_domains::ModelDomainResolver::new(
             manager,
-            magnitude_service_contracts::models::RecommendableModelCatalog {
+            RecommendableModelCatalog {
                 models: vec![definition],
                 diagnostics: Vec::new(),
             },
         );
-        let snapshot = resolver.catalog_snapshot().unwrap();
-        match &snapshot.models[0].local_state {
-            CatalogModelState::Installed {
-                missing_components, ..
-            } => {
-                assert!(
-                    !missing_components
-                        .iter()
-                        .any(|missing| missing.component == CatalogComponent::Projector),
-                    "declared catalog projector must pair across multiple root projectors: {missing_components:?}"
-                );
-            }
-            other => panic!("expected Installed state, got {other:?}"),
-        }
+        let snapshot = resolver.local_models_snapshot().unwrap();
+        assert_eq!(snapshot.models.len(), 1);
+        assert!(matches!(snapshot.models[0].state, LocalModelState::Ready { .. }));
+        assert!(
+            snapshot.models[0]
+                .projector
+                .as_ref()
+                .is_some_and(|file| file.path.ends_with(bf16_path)),
+            "declared catalog projector must pair across multiple root projectors: {:?}",
+            snapshot.models[0].projector
+        );
 
         // 2. AddedModel declaration also matches repository case-insensitively and disambiguates.
         let mut added_config = InventoryConfig::with_roots(

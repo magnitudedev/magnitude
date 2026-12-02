@@ -14,7 +14,7 @@ import {
   makeProjectStorage,
   type CustomModelsConfig,
 } from "@magnitudedev/storage"
-import { CustomFormModelIdSchema } from "@magnitudedev/acn-protocol"
+import { ModelIdSchema } from "@magnitudedev/acn-protocol"
 import {
   configuredDrafterChoice,
   CustomModels,
@@ -81,9 +81,9 @@ describe("local-models configuration snapshot", () => {
 
   it("finds a model's choices under its ID with any local: label, and stores automatic by leaving it out", () => {
     const config = sampleConfig()
-    const relabeled = CustomFormModelIdSchema.make("local:my-finetune-v2-q4_k_m:9f2c1a7b3e04")
+    const relabeled = ModelIdSchema.make("local:my-finetune-v2-q4_k_m:9f2c1a7b3e04")
     expect(configuredDrafterChoice(config, relabeled)).toEqual({ _tag: "None" })
-    expect(configuredDrafterChoice(config, CustomFormModelIdSchema.make("hf:owner/unknown/model.gguf"))).toEqual({ _tag: "Auto" })
+    expect(configuredDrafterChoice(config, ModelIdSchema.make("hf:owner/unknown/model.gguf"))).toEqual({ _tag: "Auto" })
     const automatic = withDrafterChoice(config, relabeled, { _tag: "Auto" })
     expect(Object.keys(automatic.drafters)).not.toContain(local)
     expect(withLocationEnabled(config, "Ollama", true).locations).toEqual({})
@@ -96,10 +96,10 @@ describe("local-models configuration snapshot", () => {
       drafters: { "local:old-label:9f2c1a7b3e04": "none" },
     })
     const renamed = withCanonicalReferences(config, (modelId) =>
-      modelId.endsWith(":9f2c1a7b3e04") ? CustomFormModelIdSchema.make(local) : modelId)
+      Option.some(modelId.endsWith(":9f2c1a7b3e04") ? ModelIdSchema.make(local) : ModelIdSchema.make(modelId)))
     expect(renamed.hidden).toEqual([local, "hf:owner/found/model.gguf"])
     expect(Object.keys(renamed.drafters)).toEqual([local])
-    expect(isHidden(renamed, CustomFormModelIdSchema.make("local:any-label:9f2c1a7b3e04"))).toBe(true)
+    expect(isHidden(renamed, ModelIdSchema.make("local:any-label:9f2c1a7b3e04"))).toBe(true)
   })
 
   it("sends hidden models to ICN, which lists them apart without assessing them", () => {

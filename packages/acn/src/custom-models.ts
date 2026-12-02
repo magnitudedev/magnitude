@@ -11,12 +11,11 @@ import {
   SubscriptionRef,
 } from "effect"
 import {
-  CustomFormModelIdSchema,
   LocalModelMutationFailed,
+  ModelIdSchema,
   parseModelId,
   sameModelId,
   type AutomaticModelLocationKind,
-  type CustomFormModelId,
   type DrafterChoice,
   type HuggingFaceFormModelId,
   type DrafterReference,
@@ -38,7 +37,7 @@ import { nativeDrafterReference } from "./drafter-references"
 import type { ResolvedAutomaticLocation } from "./icn/discovery-roots"
 
 /**
- * Every user choice about custom models, persisted under `models` in config.json. `modify` is a
+ * Every user choice about local models, persisted under `models` in config.json. `modify` is a
  * serialized read-modify-write: `f` sees the latest saved choices and returns its result with the next ones.
  */
 export interface CustomModelsApi {
@@ -68,7 +67,7 @@ export const CustomModelsLive: Layer.Layer<
   const fs = yield* FileSystem.FileSystem
   const initial = yield* storage.config.load().pipe(
     Effect.map((config) => fromConfig(config.models)),
-    Effect.catchAll((error) => Effect.logWarning("Unable to load custom model choices").pipe(
+    Effect.catchAll((error) => Effect.logWarning("Unable to load local model choices").pipe(
       Effect.annotateLogs({ error: String(error).slice(0, 1_000) }),
       Effect.as(EMPTY_CUSTOM_MODELS_CONFIG),
     )),
@@ -91,7 +90,7 @@ export const CustomModelsLive: Layer.Layer<
   )
   yield* writes.withPermits(1)(observe).pipe(
     Effect.repeat(Schedule.spaced(Duration.seconds(1))),
-    Effect.catchAllCause((cause) => Effect.logError("Custom model configuration observer stopped").pipe(
+    Effect.catchAllCause((cause) => Effect.logError("Local model configuration observer stopped").pipe(
       Effect.annotateLogs({ cause: String(cause).slice(0, 1_000) }),
     )),
     Effect.forkScoped,
@@ -147,12 +146,13 @@ export const addedModel = (
 export const configuredDrafter = (config: CustomModelsConfig, modelId: ModelId): Option.Option<DrafterSetting> =>
   Option.fromNullable(Object.entries(config.drafters).find(([id]) => sameModelId(id, modelId))?.[1])
 
-/** The reference a drafter setting names; `"none"` names none. */
+/** The reference a drafter setting names; `"none"` or an unmigrated legacy alias names none. */
 export const drafterSettingReference = (setting: DrafterSetting): Option.Option<DrafterReference> => {
   switch (setting._tag) {
-    case "None": return Option.none()
+    case "None":
+    case "LegacyAlias":
+      return Option.none()
     case "BuiltIn": return Option.some({ _tag: "Embedded" })
-    case "Catalog": return Option.some({ _tag: "Catalog", modelId: setting.modelId })
     case "HuggingFace": return Option.some({
       _tag: "HuggingFace",
       repository: setting.repository,
@@ -169,7 +169,6 @@ export const drafterSetting = (reference: Option.Option<DrafterReference>): Draf
   onSome: (value): DrafterSetting => {
     switch (value._tag) {
       case "Embedded": return { _tag: "BuiltIn" }
-      case "Catalog": return { _tag: "Catalog", modelId: value.modelId }
       case "HuggingFace": return {
         _tag: "HuggingFace",
         repository: value.repository,
@@ -181,22 +180,24 @@ export const drafterSetting = (reference: Option.Option<DrafterReference>): Draf
   },
 })
 
-/** A model's drafter choice as clients see it: automatic when config.json names none. */
+/** A model's drafter choice as clients see it: automatic when config.json names none (or an unresolved legacy alias). */
 export const configuredDrafterChoice = (config: CustomModelsConfig, modelId: ModelId): DrafterChoice => Option.match(
   configuredDrafter(config, modelId),
   {
     onNone: (): DrafterChoice => ({ _tag: "Auto" }),
-    onSome: (setting): DrafterChoice => Option.match(drafterSettingReference(setting), {
-      onNone: (): DrafterChoice => ({ _tag: "None" }),
-      onSome: (reference): DrafterChoice => ({ _tag: "Reference", reference }),
-    }),
+    onSome: (setting): DrafterChoice => setting._tag === "LegacyAlias"
+      ? { _tag: "Auto" }
+      : Option.match(drafterSettingReference(setting), {
+          onNone: (): DrafterChoice => ({ _tag: "None" }),
+          onSome: (reference): DrafterChoice => ({ _tag: "Reference", reference }),
+        }),
   },
 )
 
 /** Stores a model's drafter choice; automatic is stored by leaving it out. */
 export const withDrafterChoice = (
   config: CustomModelsConfig,
-  modelId: CustomFormModelId,
+  modelId: ModelId,
   choice: DrafterChoice,
 ): CustomModelsConfig => {
   const drafters = Object.fromEntries(Object.entries(config.drafters).filter(([id]) => !sameModelId(id, modelId)))
@@ -214,34 +215,38 @@ export const isHidden = (config: CustomModelsConfig, modelId: ModelId): boolean 
   config.hidden.some((hidden) => sameModelId(hidden, modelId))
 
 /**
- * Stored IDs renamed to the ones they now name (`canonical`: a model's canonical ID for one of its aliases, or a
- * listed model's own for an older `local:` label of it): `hidden` entries, `drafters` keys, and `Catalog` drafter
- * references. A drafter choice for a model that is currently a recommended model goes: a recommended model always
- * serves with its curated drafter.
+ * One-time boundary migration of stored references in `config.json`:
+ * - Legacy `<base>:<variant>` IDs in `hidden` and `drafters` keys become canonical `hf:`/`local:` IDs.
+ * - Legacy `DrafterSetting::LegacyAlias` entries become direct `HuggingFace` drafter references via
+ *   `canonicalDrafter` (populated from `ExploreResponse.legacyDrafterAliases`).
+ * - Drafter choices on recommended models are preserved (every model can customize its drafter).
  */
 export const withCanonicalReferences = (
   config: CustomModelsConfig,
-  canonical: (modelId: ModelId) => ModelId,
-  isCatalog: (modelId: ModelId) => boolean = () => false,
+  canonical: (modelId: string) => Option.Option<ModelId>,
+  canonicalDrafter: (alias: string) => Option.Option<DrafterReference> = () => Option.none(),
 ): CustomModelsConfig => {
-  const hidden = [...new Set(config.hidden.map(canonical))]
+  const hidden = [...new Set(config.hidden.flatMap((id) => Option.toArray(canonical(id))))]
   const drafters = Object.entries(config.drafters).flatMap(([id, setting]) => {
     if (setting === undefined) return []
-    const renamed = canonical(id as ModelId)
-    if (isCatalog(renamed)) return []
-    const customId = Schema.decodeUnknownOption(CustomFormModelIdSchema)(renamed)
-    if (Option.isNone(customId)) return []
-    const canonicalSetting: DrafterSetting = setting._tag === "Catalog"
-      ? { _tag: "Catalog", modelId: canonical(setting.modelId) }
-      : setting
-    return [[customId.value, canonicalSetting] as const]
+    const renamed = canonical(id)
+    if (Option.isNone(renamed)) return []
+    if (setting._tag === "LegacyAlias") {
+      const migrated = canonicalDrafter(setting.alias)
+      return Option.isSome(migrated)
+        ? [[renamed.value, drafterSetting(Option.some(migrated.value))] as const]
+        : []
+    }
+    return [[renamed.value, setting] as const]
   })
   return { ...config, hidden, drafters: Object.fromEntries(drafters) }
 }
 
+const isCanonicalModelId = Schema.is(ModelIdSchema)
+
 /**
- * The whole snapshot ICN receives, converted from config.json's choices. ICN lists hidden models apart and never
- * assesses them; a hidden catalog model is hidden by its external copies.
+ * The whole snapshot ICN receives, converted from config.json's choices. Unmigrated legacy entries
+ * are filtered out here until startup migration rewrites `config.json` to canonical IDs.
  */
 export const localModelsConfiguration = (
   config: CustomModelsConfig,
@@ -256,7 +261,8 @@ export const localModelsConfiguration = (
     ...config.paths.map((path): Native.ModelRoot => ({ kind: "Folder", path, enabled: true })),
   ],
   added: Object.entries(config.added).flatMap(([modelId, added]): readonly Native.AddedModel[] => {
-    const identity = parseModelId(modelId as ModelId)
+    if (!isCanonicalModelId(modelId)) return []
+    const identity = parseModelId(modelId)
     return identity._tag === "HuggingFace" && added !== undefined ? [{
       repository: identity.repositoryId,
       path: identity.artifactSelector,
@@ -264,13 +270,15 @@ export const localModelsConfiguration = (
       projector: added.projector,
     }] : []
   }),
-  hidden: [...config.hidden],
-  drafters: Object.entries(config.drafters).flatMap(([modelId, setting]): readonly Native.DrafterAttachment[] =>
-    setting === undefined ? [] : [{
+  hidden: config.hidden.filter(isCanonicalModelId),
+  drafters: Object.entries(config.drafters).flatMap(([modelId, setting]): readonly Native.DrafterAttachment[] => {
+    if (setting === undefined || setting._tag === "LegacyAlias" || !isCanonicalModelId(modelId)) return []
+    return [{
       modelId,
       drafter: Option.match(drafterSettingReference(setting), {
         onNone: (): Native.DrafterChoice => ({ _tag: "None" }),
         onSome: (reference): Native.DrafterChoice => ({ _tag: "Reference", reference: nativeDrafterReference(reference) }),
       }),
-    }]),
+    }]
+  }),
 })

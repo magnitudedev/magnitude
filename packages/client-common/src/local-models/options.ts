@@ -53,7 +53,7 @@ export const localModelOptions = (
   }))
   const representedModelIds = new Set(installed.map(({ model }) => model.modelId))
   const downloadable = models.models.flatMap((model): readonly LocalModelOption[] => {
-    if (model._tag !== "Catalog"
+    if (Option.isNone(model.explore)
       || representedModelIds.has(model.modelId)
       || model.servingState._tag !== "Assessed"
       || model.servingState.assessment._tag !== "Fits") return []

@@ -12,7 +12,7 @@ const resolve = (connect: Effect.Effect<CliModelsClient, unknown>, modelId = ali
 
 const serving = (aliases: readonly string[]) => Effect.succeed({ models: {
   getCatalog: () => Effect.succeed(catalogState([makeInstalledCatalogModel({
-    catalogData: { ...makeInstalledCatalogModel().catalogData, aliases: aliases as never },
+    legacyAliases: aliases,
   })])),
 } } as unknown as CliModelsClient)
 

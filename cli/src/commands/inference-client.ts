@@ -1,7 +1,7 @@
-import type { CountryCode, LocalModel, MagnitudeClient, ModelCatalogState, ModelId } from "@magnitudedev/sdk"
+import { findLocalModelById, type CountryCode, type LocalModel, type MagnitudeClient, type ModelCatalogState, type ModelId } from "@magnitudedev/sdk"
 import { Context, Effect, Option, type Scope } from "effect"
 import { existingAcnConnection } from "../server/acn-connection"
-import { ModelCommandError } from "./model-references"
+import { ModelCommandError, parseModelIdReference, type ModelIdReference } from "./model-references"
 
 export type CliModelsClient = Pick<MagnitudeClient, "models" | "huggingFace">
 
@@ -35,5 +35,33 @@ export const addressableModels = (catalog: ModelCatalogState): readonly LocalMod
 export const knowsModel = (client: CliModelsClient, modelId: ModelId) => Effect.flatMap(readCatalog(client), (catalog) =>
   catalog._tag === "Initializing"
     ? Effect.fail(new ModelCommandError({ message: "Local models are initializing. Try again shortly." }))
-    : Effect.succeed(addressableModels(catalog).some((model) => model.modelId === modelId)
+    : Effect.succeed(Option.isSome(findLocalModelById(addressableModels(catalog), modelId))
       || catalog.unsupportedLocalModels.some((model) => Option.contains(model.modelId, modelId))))
+
+const resolveModelIdReference = (client: CliModelsClient, ref: ModelIdReference): Effect.Effect<ModelId, unknown> => {
+  if (ref._tag === "Canonical") return Effect.succeed(ref.modelId)
+  return readCatalog(client).pipe(Effect.flatMap((catalog) => {
+    if (catalog._tag === "Initializing") {
+      return Effect.fail(new ModelCommandError({ message: "Local models are initializing. Try again shortly." }))
+    }
+    const match = findLocalModelById(addressableModels(catalog), ref.alias)
+    return Option.match(match, {
+      onNone: () => Effect.fail(new ModelCommandError({ message: `Unknown model: ${ref.alias}` })),
+      onSome: (model) => Effect.succeed(model.modelId),
+    })
+  }))
+}
+
+/** Resolves a canonical model ID or legacy `<base>:<variant>` alias against the catalog. */
+export const resolveModelId = (client: CliModelsClient, input: string): Effect.Effect<ModelId, unknown> =>
+  parseModelIdReference(input.trim()).pipe(Effect.flatMap((ref) => resolveModelIdReference(client, ref)))
+
+/** Validates the model ID syntax before connecting to the service, then resolves legacy aliases if needed. */
+export const withResolvedModelId = <A>(
+  input: string,
+  use: (client: CliModelsClient, modelId: ModelId) => Effect.Effect<A, unknown>,
+) => parseModelIdReference(input.trim()).pipe(
+  Effect.flatMap((ref) => withClient((client) =>
+    resolveModelIdReference(client, ref).pipe(Effect.flatMap((modelId) => use(client, modelId))),
+  )),
+)

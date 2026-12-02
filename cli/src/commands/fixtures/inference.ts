@@ -1,14 +1,14 @@
 import { Option } from "effect"
 import {
   AssessmentEnvironmentIdSchema,
-  CatalogBaseIdSchema,
   CountryCodeSchema,
-  CustomFormModelIdSchema,
+  ExploreGroupIdSchema,
   HuggingFaceFormModelIdSchema,
   HuggingFaceRepositoryIdSchema,
   HuggingFaceArtifactSelectorSchema,
   HttpsUrlSchema,
   LabIdSchema,
+  LocalFormModelIdSchema,
   LocalInferenceAcceleratorIdSchema,
   LocalInferenceDeviceIdSchema,
   LocalInferenceMemoryDomainIdSchema,
@@ -17,13 +17,12 @@ import {
   QuantNameSchema,
   type CandidateInspection,
   type CandidateVersion,
-  type CustomLocalModel,
   type DrafterCandidate,
+  type HuggingFaceFormModelId,
   type HuggingFaceRepositoryCheck,
   type HuggingFaceSearchResponse,
   localModelIntelligence,
   localModelPerformanceContexts,
-  type CatalogLocalModel,
   type LocalInferenceHardware,
   type LocalModel,
   type LocalModelAcquisitionState,
@@ -44,11 +43,19 @@ const TEST_MEMORY_DOMAIN_ID = LocalInferenceMemoryDomainIdSchema.make("memory")
 const ENVIRONMENT_ID = AssessmentEnvironmentIdSchema.make("environment_test")
 export const TEST_REPOSITORY = HuggingFaceRepositoryIdSchema.make("HauhauCS/Qwen-Test-Uncensored-GGUF")
 export const TEST_COMMIT = "4f1c2e9d0b7a6c5e4f3a2b1c0d9e8f7a6b5c4d3e"
-export const FOUND_MODEL_ID = CustomFormModelIdSchema.make("hf:bartowski/Qwen-Test-GGUF/Qwen-Test-Q4_K_M.gguf")
-export const ADDED_MODEL_ID = CustomFormModelIdSchema.make(`hf:${TEST_REPOSITORY}/Qwen-Test-Q4_K_P.gguf`)
+export const FOUND_MODEL_ID = HuggingFaceFormModelIdSchema.make("hf:bartowski/Qwen-Test-GGUF/Qwen-Test-Q4_K_M.gguf")
+export const ADDED_MODEL_ID = HuggingFaceFormModelIdSchema.make(`hf:${TEST_REPOSITORY}/Qwen-Test-Q4_K_P.gguf`)
 /** A model found in a folder the user added, which has no Hugging Face identity. */
-export const FOLDER_MODEL_ID = CustomFormModelIdSchema.make("local:qwen-test-q4_k_m:aaaaaaaaaaaa")
+export const FOLDER_MODEL_ID = LocalFormModelIdSchema.make("local:qwen-test-q4_k_m:aaaaaaaaaaaa")
 export const CATALOG_DRAFTER_ID = TEST_CATALOG_MODEL_ID
+const CATALOG_DRAFTER_REPOSITORY = HuggingFaceRepositoryIdSchema.make("magnitudedev/Qwen3.5-9B-DFlash-GGUF")
+const CATALOG_DRAFTER_PATH = HuggingFaceArtifactSelectorSchema.make("Qwen3.5-9B-DFlash.gguf")
+export const CATALOG_DRAFTER_REFERENCE = {
+  _tag: "HuggingFace" as const,
+  repository: CATALOG_DRAFTER_REPOSITORY,
+  commit: TEST_COMMIT,
+  path: CATALOG_DRAFTER_PATH,
+}
 
 export const makeHardware = (
   overrides: Partial<LocalInferenceHardware> = {},
@@ -147,37 +154,53 @@ const catalogPresentation = {
   displayName: "Qwen Test",
   variantLabel: ModelVariantLabelSchema.make("Q4"),
   description: "Test model",
+  sourceLabel: Option.none(),
+  variantOf: Option.none(),
+  developer: Option.none(),
   license: Option.some("Apache-2.0"),
   sourceUrls: [HttpsUrlSchema.make("https://huggingface.co/test/model")],
 }
 
 const makeCatalogOnlyModel = (
-  overrides: Partial<CatalogLocalModel> = {},
+  overrides: Partial<LocalModel> = {},
   modelId = TEST_CATALOG_MODEL_ID,
-): CatalogLocalModel => ({
-  _tag: "Catalog",
+): LocalModel => ({
   modelId,
+  legacyAliases: [],
+  origin: Option.none(),
   presentation: catalogPresentation,
   storageBytes: metadata.storageBytes,
-  catalogData: {
-    baseId: CatalogBaseIdSchema.make("qwen-test"),
+  explore: Option.some({
+    groupId: ExploreGroupIdSchema.make("qwen-test"),
+    description: "Test model",
     releaseDate: "2026-01-01" as ModelReleaseDate,
     parameterization: { architecture: "dense", totalParameters: 8_000_000_000 },
     developer: { lab: LabIdSchema.make("alibaba"), name: "Alibaba", country: CountryCodeSchema.make("CN") },
     intelligence: 75,
-    quant: { repository: HuggingFaceRepositoryIdSchema.make("unsloth/Qwen3.5-9B-MTP-GGUF"), name: QuantNameSchema.make("UD-Q4_K_XL") },
+    quant: {
+      repository: HuggingFaceRepositoryIdSchema.make("unsloth/Qwen3.5-9B-MTP-GGUF"),
+      revision: "main",
+      path: HuggingFaceArtifactSelectorSchema.make("Qwen-Test-UD-Q4_K_XL.gguf"),
+      name: QuantNameSchema.make("UD-Q4_K_XL"),
+      downloadBytes: metadata.storageBytes,
+    },
+    projector: Option.none(),
     drafter: Option.some({
       method: { _tag: "DFlash" },
-      repository: HuggingFaceRepositoryIdSchema.make("magnitudedev/Qwen3.5-9B-DFlash-GGUF"),
+      repository: CATALOG_DRAFTER_REPOSITORY,
+      commit: TEST_COMMIT,
+      path: CATALOG_DRAFTER_PATH,
       sizeBytes: 1_000_000_000,
     }),
     quantizationAware: false,
-    aliases: [],
-  },
-  acquisitionState: { _tag: "NotInstalled" },
-  missingComponents: [],
-  storedComponents: [],
+  }),
+  drafter: Option.none(),
+  drafterPending: false,
   drafterWithheld: false,
+  drafterChoice: { _tag: "Auto" },
+  recommendedDrafter: Option.none(),
+  missingProjectorBytes: Option.none(),
+  acquisitionState: { _tag: "NotInstalled" },
   servingState: {
     _tag: "Assessed",
     metadata,
@@ -188,7 +211,7 @@ const makeCatalogOnlyModel = (
   ...overrides,
 })
 
-export const makeCatalogModel = (overrides: Partial<CatalogLocalModel> = {}): CatalogLocalModel =>
+export const makeCatalogModel = (overrides: Partial<LocalModel> = {}): LocalModel =>
   makeCatalogOnlyModel(overrides)
 
 const installation = (primaryPath: string, ownership: "Magnitude" | "External" = "Magnitude") => ({
@@ -199,8 +222,13 @@ const installation = (primaryPath: string, ownership: "Magnitude" | "External" =
 })
 
 export const makeInstalledCatalogModel = (
-  overrides: Partial<CatalogLocalModel> = {},
-): CatalogLocalModel => makeCatalogOnlyModel({
+  overrides: Partial<LocalModel> = {},
+): LocalModel => makeCatalogOnlyModel({
+  origin: Option.some({
+    _tag: "Added",
+    repository: HuggingFaceRepositoryIdSchema.make("unsloth/Qwen3.5-9B-MTP-GGUF"),
+    commit: "main",
+  }),
   acquisitionState: {
     _tag: "Installed",
     installation: installation("/models/catalog-model.gguf"),
@@ -211,12 +239,12 @@ export const makeInstalledCatalogModel = (
 
 export const makeAcquiringModel = (
   acquisitionState: LocalModelAcquisitionState,
-  overrides: Partial<CatalogLocalModel> = {},
-): CatalogLocalModel => makeCatalogOnlyModel({ acquisitionState, ...overrides })
+  overrides: Partial<LocalModel> = {},
+): LocalModel => makeCatalogOnlyModel({ acquisitionState, ...overrides })
 
 export const makeDrafterCandidate = (overrides: Partial<DrafterCandidate> = {}): DrafterCandidate => ({
-  category: "CatalogDrafter",
-  reference: { _tag: "Catalog", modelId: CATALOG_DRAFTER_ID },
+  category: "CuratedDrafter",
+  reference: CATALOG_DRAFTER_REFERENCE,
   name: "Magnitude DFlash for Qwen Test",
   label: "Trained for Qwen Test",
   sizeBytes: 900_000_000,
@@ -224,7 +252,7 @@ export const makeDrafterCandidate = (overrides: Partial<DrafterCandidate> = {}):
   verdict: { _tag: "Bound", method: { _tag: "DFlash" }, memoryBytes: GIB },
   onThisComputer: false,
   method: Option.some({ _tag: "DFlash" }),
-  automatic: (overrides.category ?? "CatalogDrafter") !== "Other" && (overrides.verdict?._tag ?? "Bound") === "Bound",
+  automatic: (overrides.category ?? "CuratedDrafter") !== "Other" && (overrides.verdict?._tag ?? "Bound") === "Bound",
   ...overrides,
 })
 
@@ -264,14 +292,15 @@ export const makeDrafterCandidates = (): readonly DrafterCandidate[] => [
 const customPresentation = (sourceLabel: string) => ({
   displayName: "Qwen Test Uncensored",
   variantLabel: ModelVariantLabelSchema.make("Q4_K_M"),
-  sourceLabel,
+  description: "",
+  sourceLabel: Option.some(sourceLabel),
   variantOf: Option.some(TEST_CATALOG_MODEL_ID),
   developer: Option.none(),
   license: Option.some("apache-2.0"),
   sourceUrls: [],
 })
 
-const customServing = (assessment: LocalModelAssessment = fitsAssessment()): CustomLocalModel["servingState"] => ({
+const customServing = (assessment: LocalModelAssessment = fitsAssessment()): LocalModel["servingState"] => ({
   _tag: "Assessed",
   metadata,
   capabilities,
@@ -279,16 +308,18 @@ const customServing = (assessment: LocalModelAssessment = fitsAssessment()): Cus
   assessment,
 })
 
-export const makeFoundModel = (overrides: Partial<CustomLocalModel> = {}): CustomLocalModel => ({
-  _tag: "Custom",
+export const makeFoundModel = (overrides: Partial<LocalModel> = {}): LocalModel => ({
   modelId: FOUND_MODEL_ID,
-  aliases: [],
-  origin: { _tag: "Found", source: { _tag: "HuggingFaceCache" } },
+  legacyAliases: [],
+  origin: Option.some({ _tag: "Found", source: { _tag: "HuggingFaceCache" } }),
+  explore: Option.none(),
   presentation: customPresentation("Hugging Face cache"),
   drafter: Option.none(),
   drafterPending: false,
+  drafterWithheld: false,
   drafterChoice: { _tag: "Auto" },
   recommendedDrafter: Option.some(makeDrafterCandidate()),
+  missingProjectorBytes: Option.none(),
   acquisitionState: {
     _tag: "External",
     installation: installation("/cache/Qwen-Test-Q4_K_M.gguf", "External"),
@@ -299,12 +330,12 @@ export const makeFoundModel = (overrides: Partial<CustomLocalModel> = {}): Custo
   ...overrides,
 })
 
-export const makeAddedModel = (overrides: Partial<CustomLocalModel> = {}): CustomLocalModel => makeFoundModel({
+export const makeAddedModel = (overrides: Partial<LocalModel> = {}): LocalModel => makeFoundModel({
   modelId: ADDED_MODEL_ID,
-  origin: { _tag: "Added", repository: TEST_REPOSITORY, commit: TEST_COMMIT },
+  origin: Option.some({ _tag: "Added", repository: TEST_REPOSITORY, commit: TEST_COMMIT }),
   presentation: { ...customPresentation("Hugging Face"), variantLabel: ModelVariantLabelSchema.make("Q4_K_P") },
   drafter: Option.some({
-    reference: { _tag: "Catalog", modelId: CATALOG_DRAFTER_ID },
+    reference: CATALOG_DRAFTER_REFERENCE,
     name: "Magnitude DFlash for Qwen Test",
     label: "Trained for Qwen Test",
     sizeBytes: 900_000_000,
@@ -321,9 +352,9 @@ export const makeAddedModel = (overrides: Partial<CustomLocalModel> = {}): Custo
   ...overrides,
 })
 
-export const makeFolderModel = (overrides: Partial<CustomLocalModel> = {}): CustomLocalModel => makeFoundModel({
+export const makeFolderModel = (overrides: Partial<LocalModel> = {}): LocalModel => makeFoundModel({
   modelId: FOLDER_MODEL_ID,
-  origin: { _tag: "Found", source: { _tag: "Folder", path: "/Users/test/models" } },
+  origin: Option.some({ _tag: "Found", source: { _tag: "Folder", path: "/Users/test/models" } }),
   presentation: { ...customPresentation("models"), variantOf: Option.none() },
   recommendedDrafter: Option.none(),
   acquisitionState: {
@@ -456,13 +487,12 @@ const version = (
   overrides: Partial<CandidateVersion> = {},
 ): CandidateVersion => ({
   label,
-  modelId: CustomFormModelIdSchema.make(`hf:${TEST_REPOSITORY}/Qwen-Test-${label}.gguf`),
+  modelId: HuggingFaceFormModelIdSchema.make(`hf:${TEST_REPOSITORY}/Qwen-Test-${label}.gguf`),
   files: [`Qwen-Test-${label}.gguf`],
   sizeBytes: Math.round(sizeGb * GB),
   downloadBytes: Math.round(sizeGb * GB),
   assessment: Option.some(assessment),
   recommended: false,
-  catalogModel: Option.none(),
   onThisComputer: Option.none(),
   drafter: Option.none(),
   ...overrides,
@@ -499,17 +529,21 @@ export const makeLocations = (): readonly ModelLocation[] => [
   { kind: "Folder", paths: [{ path: "/Volumes/External/models", state: "Found" }], enabled: true, automatic: false, state: "Found" },
 ]
 
-/** A catalog model recommended at its own quant, the only rung of its ladder, reaching the target speed. */
-export const recommendedModel = (model: CatalogLocalModel): RecommendedCatalogModel => ({
-  recommendation: {
-    base: model.catalogData.baseId,
-    name: model.presentation.displayName,
-    developer: model.catalogData.developer,
-    intelligence: localModelIntelligence(model),
-    chosen: Option.some(model.modelId),
-    rungs: [model.modelId],
-    meetsTarget: true,
-  },
-  chosen: model,
-  rungs: [model],
-})
+/** An Explore model recommended at its own quant, the only rung of its ladder, reaching the target speed. */
+export const recommendedModel = (model: LocalModel): RecommendedCatalogModel => {
+  const explore = Option.getOrThrow(model.explore)
+  const modelId = model.modelId as HuggingFaceFormModelId
+  return {
+    recommendation: {
+      base: explore.groupId,
+      name: model.presentation.displayName,
+      developer: explore.developer,
+      intelligence: localModelIntelligence(model),
+      chosen: Option.some(modelId),
+      rungs: [modelId],
+      meetsTarget: true,
+    },
+    chosen: model,
+    rungs: [model],
+  }
+}

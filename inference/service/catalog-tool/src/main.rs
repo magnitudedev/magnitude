@@ -78,7 +78,7 @@ enum Command {
     Acquire {
         /// Catalog model ID, `<model id>:<variant id>` (for example `qwen3.5-4b:gguf:q4`).
         #[arg(long)]
-        model: ModelId,
+        model: String,
         #[command(flatten)]
         store: StoreArgs,
     },
@@ -458,7 +458,7 @@ async fn headers(output: PathBuf, store: &StoreArgs) -> anyhow::Result<PathBuf> 
     Ok(exported)
 }
 
-async fn acquire(model: ModelId, store: &StoreArgs) -> anyhow::Result<()> {
+async fn acquire(model: String, store: &StoreArgs) -> anyhow::Result<()> {
     let models = store.open().await?;
     let resolved = ResolvingRecommendableCatalog::new(Arc::clone(&models))
         .resolve_catalog_model(&model)
@@ -505,7 +505,7 @@ fn report_download(event: &ModelDownloadEvent, last_report: &Mutex<Option<Instan
 }
 
 /// The evaluation contract's catalog-acquisition object.
-fn acquisition_json(model: &ModelId, acquired: &AcquiredCatalogModel) -> Value {
+fn acquisition_json(model: &str, acquired: &AcquiredCatalogModel) -> Value {
     let file = |file: &AcquiredFile| json!({ "path": file.path, "sha256": file.sha256 });
     let target_files: Vec<&Path> = if acquired.target_files.is_empty() {
         vec![acquired.target.path.as_path()]
@@ -517,7 +517,7 @@ fn acquisition_json(model: &ModelId, acquired: &AcquiredCatalogModel) -> Value {
             .collect()
     };
     json!({
-        "model": model.as_str(),
+        "model": model,
         "target": acquired.target.path,
         "target_files": target_files,
         "target_sha256": acquired.target.sha256,
@@ -713,7 +713,7 @@ mod tests {
 
     #[test]
     fn acquisition_json_matches_the_contract() {
-        let model: ModelId = "qwen3.5-4b:gguf:q4".parse().unwrap();
+        let model = "qwen3.5-4b:gguf:q4";
         let acquired = AcquiredCatalogModel {
             target: file("/store/target.gguf", "aa"),
             target_files: vec![file("/store/target.gguf", "aa")],
@@ -724,7 +724,7 @@ mod tests {
             projector: Some(file("/store/mmproj.gguf", "cc")),
         };
         assert_eq!(
-            acquisition_json(&model, &acquired),
+            acquisition_json(model, &acquired),
             json!({
                 "model": "qwen3.5-4b:gguf:q4",
                 "target": "/store/target.gguf",
@@ -738,7 +738,7 @@ mod tests {
 
     #[test]
     fn acquisition_json_preserves_all_sharded_and_engram_target_files() {
-        let model: ModelId = "deepseek-v4.1-flash:gguf:iq2-xxs".parse().unwrap();
+        let model = "deepseek-v4.1-flash:gguf:iq2-xxs";
         let shard1 = file("/store/DeepSeek-V4.1-Flash-00001-of-00006.gguf", "aa");
         let shard2 = file("/store/DeepSeek-V4.1-Flash-00002-of-00006.gguf", "bb");
         let engram = file("/store/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf", "cc");
@@ -748,7 +748,7 @@ mod tests {
             drafter: None,
             projector: None,
         };
-        let value = acquisition_json(&model, &acquired);
+        let value = acquisition_json(model, &acquired);
         assert_eq!(value["target"], "/store/DeepSeek-V4.1-Flash-00001-of-00006.gguf");
         assert_eq!(
             value["target_files"],
@@ -762,22 +762,22 @@ mod tests {
 
     #[test]
     fn absent_drafter_and_projector_are_null() {
-        let model: ModelId = "bonsai-8b-q1:gguf:q1".parse().unwrap();
+        let model = "bonsai-8b-q1:gguf:q1";
         let acquired = AcquiredCatalogModel {
             target: file("/store/target.gguf", "aa"),
             target_files: vec![file("/store/target.gguf", "aa")],
             drafter: None,
             projector: None,
         };
-        let value = acquisition_json(&model, &acquired);
+        let value = acquisition_json(model, &acquired);
         assert_eq!(value["drafter"], Value::Null);
         assert_eq!(value["projector"], Value::Null);
     }
 
     #[test]
-    fn model_argument_rejects_a_malformed_id() {
-        assert!(Cli::try_parse_from(["catalog", "acquire", "--model", "qwen3.5-4b", "--model-store", "/m"]).is_err());
+    fn model_argument_accepts_legacy_and_hf_ids() {
         assert!(Cli::try_parse_from(["catalog", "acquire", "--model", "qwen3.5-4b:gguf:q4", "--model-store", "/m"]).is_ok());
+        assert!(Cli::try_parse_from(["catalog", "acquire", "--model", "hf:unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf", "--model-store", "/m"]).is_ok());
     }
 
     /// A local source needs no model store; a remote one requires it.

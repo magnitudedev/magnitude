@@ -1,14 +1,20 @@
 import { Option } from "effect"
 import {
-  AssessmentEnvironmentIdSchema, CatalogBaseIdSchema, CustomFormModelIdSchema, HuggingFaceArtifactSelectorSchema,
+  AssessmentEnvironmentIdSchema, ExploreGroupIdSchema, HuggingFaceArtifactSelectorSchema, LocalFormModelIdSchema,
   CountryCodeSchema, HuggingFaceFormModelIdSchema, HuggingFaceRepositoryIdSchema, LabIdSchema, ModelAssessmentIdSchema, ModelReleaseDateSchema, ModelVariantLabelSchema, QuantNameSchema,
-  type CatalogLocalModel, type CandidateInspection, type CandidateVersion, type CustomLocalModel, type CustomModelOrigin,
+  type CandidateInspection, type CandidateVersion, type LocalModel, type LocalModelOrigin,
   type AttachedDrafter, type AttachedDrafterAvailability, type DrafterCandidate, type LocalModelAssessment, type UnsupportedLocalModel, type UnsupportedReason,
 } from "@magnitudedev/sdk"
 
 const GB = 1_000_000_000
 export const catalogId = HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf")
 export const repository = HuggingFaceRepositoryIdSchema.make("HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive")
+const drafterReference = {
+  _tag: "HuggingFace" as const,
+  repository: HuggingFaceRepositoryIdSchema.make("magnitudedev/Qwen3.6-35B-A3B-DFlash-GGUF"),
+  commit: "4f1c2e9abcdef",
+  path: HuggingFaceArtifactSelectorSchema.make("Qwen3.6-35B-A3B-DFlash.gguf"),
+}
 const environmentId = AssessmentEnvironmentIdSchema.make("environment")
 const assessmentId = ModelAssessmentIdSchema.make("assessment")
 
@@ -35,22 +41,43 @@ export const unreadable: LocalModelAssessment = {
   _tag: "Unsupported", environmentId, profile: Option.none(), reasons: [{ _tag: "Unreadable" }], detail: "file is shorter than its header declares",
 }
 
-export const catalogModel = (): CatalogLocalModel => ({
-  _tag: "Catalog",
+export const catalogModel = (): LocalModel => ({
   modelId: catalogId,
+  legacyAliases: [],
+  origin: Option.some({ _tag: "Added", repository: HuggingFaceRepositoryIdSchema.make("unsloth/Qwen3.6-35B-A3B-MTP-GGUF"), commit: "main" }),
   storageBytes: 24 * GB,
-  presentation: { displayName: "Qwen3.6 35B-A3B", variantLabel: ModelVariantLabelSchema.make("Q4"), description: "", license: Option.some("apache-2.0"), sourceUrls: [] },
-  catalogData: { baseId: CatalogBaseIdSchema.make("qwen3.6-35b-a3b"), releaseDate: ModelReleaseDateSchema.make("2026-01-01"), parameterization: { architecture: "dense", totalParameters: 1 }, intelligence: 1, developer: { lab: LabIdSchema.make("alibaba"), name: "Alibaba", country: CountryCodeSchema.make("CN") }, quant: { repository: HuggingFaceRepositoryIdSchema.make("unsloth/Qwen3.6-35B-A3B-MTP-GGUF"), name: QuantNameSchema.make("UD-Q4_K_XL") }, drafter: Option.none(), quantizationAware: false, aliases: [] },
+  presentation: { displayName: "Qwen3.6 35B-A3B", variantLabel: ModelVariantLabelSchema.make("Q4"), description: "", sourceLabel: Option.none(), variantOf: Option.none(), developer: Option.none(), license: Option.some("apache-2.0"), sourceUrls: [] },
+  explore: Option.some({
+    groupId: ExploreGroupIdSchema.make("qwen3.6-35b-a3b"),
+    description: "",
+    releaseDate: ModelReleaseDateSchema.make("2026-01-01"),
+    parameterization: { architecture: "dense", totalParameters: 1 },
+    intelligence: 1,
+    developer: { lab: LabIdSchema.make("alibaba"), name: "Alibaba", country: CountryCodeSchema.make("CN") },
+    quant: {
+      repository: HuggingFaceRepositoryIdSchema.make("unsloth/Qwen3.6-35B-A3B-MTP-GGUF"),
+      revision: "main",
+      path: HuggingFaceArtifactSelectorSchema.make("Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"),
+      name: QuantNameSchema.make("UD-Q4_K_XL"),
+      downloadBytes: 24 * GB,
+    },
+    projector: Option.none(),
+    drafter: Option.none(),
+    quantizationAware: false,
+  }),
+  drafter: Option.none(),
+  drafterPending: false,
+  drafterWithheld: false,
+  drafterChoice: { _tag: "Auto" },
+  recommendedDrafter: Option.none(),
+  missingProjectorBytes: Option.none(),
   acquisitionState: { _tag: "Installed", installation: { _tag: "Resolved", installedBytes: 24 * GB, primaryPath: "/models/qwen.gguf", ownership: "Magnitude" }, residencyState: { _tag: "Unloaded" } },
   servingState: { _tag: "Assessed", capabilities, speculativeMethod: Option.none(), metadata, assessment: fits },
-  missingComponents: [],
-  storedComponents: [],
-  drafterWithheld: false,
 })
 
 export const drafterCandidate = (overrides: Partial<DrafterCandidate> = {}): DrafterCandidate => ({
-  category: "CatalogDrafter",
-  reference: { _tag: "Catalog", modelId: catalogId },
+  category: "CuratedDrafter",
+  reference: drafterReference,
   name: "Magnitude DFlash for Qwen3.6 35B-A3B",
   label: "Trained for Qwen3.6 35B-A3B",
   sizeBytes: 0.9 * GB,
@@ -58,12 +85,12 @@ export const drafterCandidate = (overrides: Partial<DrafterCandidate> = {}): Dra
   verdict: { _tag: "Bound", method: { _tag: "DFlash" }, memoryBytes: GB },
   onThisComputer: false,
   method: Option.some({ _tag: "DFlash" }),
-  automatic: (overrides.category ?? "CatalogDrafter") !== "Other" && (overrides.verdict?._tag ?? "Bound") === "Bound",
+  automatic: (overrides.category ?? "CuratedDrafter") !== "Other" && (overrides.verdict?._tag ?? "Bound") === "Bound",
   ...overrides,
 })
 
 export const attachedDrafter = (availability: AttachedDrafterAvailability = { _tag: "Present" }, overrides: Partial<AttachedDrafter> = {}): AttachedDrafter => ({
-  reference: { _tag: "Catalog", modelId: catalogId },
+  reference: drafterReference,
   name: "Magnitude DFlash for Qwen3.6 35B-A3B",
   label: "Trained for Qwen3.6 35B-A3B",
   sizeBytes: 0.9 * GB,
@@ -73,19 +100,22 @@ export const attachedDrafter = (availability: AttachedDrafterAvailability = { _t
   ...overrides,
 })
 
-const sourceLabel = (origin: CustomModelOrigin) => origin._tag === "Added" ? "Hugging Face" : origin.source._tag === "Ollama" ? "Ollama" : origin.source._tag === "LmStudio" ? "LM Studio" : origin.source._tag === "Folder" ? "models" : "Hugging Face cache"
+const sourceLabel = (origin: LocalModelOrigin) => origin._tag === "Added" ? "Hugging Face" : origin.source._tag === "Ollama" ? "Ollama" : origin.source._tag === "LmStudio" ? "LM Studio" : origin.source._tag === "Folder" ? "models" : "Hugging Face cache"
 
-export const customModel = (origin: CustomModelOrigin, overrides: Partial<CustomLocalModel> = {}): CustomLocalModel => ({
-  _tag: "Custom",
-  modelId: CustomFormModelIdSchema.make(origin._tag === "Added" || origin._tag === "Found" && origin.source._tag === "HuggingFaceCache"
-    ? `hf:${repository}/Qwen-Q4_K_P.gguf` : "local:qwen3.6-35b-a3b-uncensored-q4_k_p:aaaaaaaaaaaa"),
-  aliases: [],
-  origin,
-  presentation: { displayName: "Qwen3.6 35B A3B Uncensored", variantLabel: ModelVariantLabelSchema.make("Q4_K_P"), sourceLabel: sourceLabel(origin), variantOf: Option.some(catalogId), developer: Option.none(), license: Option.none(), sourceUrls: [] },
+export const customModel = (origin: LocalModelOrigin, overrides: Partial<LocalModel> = {}): LocalModel => ({
+  modelId: origin._tag === "Added" || origin._tag === "Found" && origin.source._tag === "HuggingFaceCache"
+    ? HuggingFaceFormModelIdSchema.make(`hf:${repository}/Qwen-Q4_K_P.gguf`)
+    : LocalFormModelIdSchema.make("local:qwen3.6-35b-a3b-uncensored-q4_k_p:aaaaaaaaaaaa"),
+  legacyAliases: [],
+  origin: Option.some(origin),
+  explore: Option.none(),
+  presentation: { displayName: "Qwen3.6 35B A3B Uncensored", variantLabel: ModelVariantLabelSchema.make("Q4_K_P"), description: "", sourceLabel: Option.some(sourceLabel(origin)), variantOf: Option.some(catalogId), developer: Option.none(), license: Option.none(), sourceUrls: [] },
   drafter: Option.none(),
   drafterPending: false,
+  drafterWithheld: false,
   drafterChoice: { _tag: "Auto" },
   recommendedDrafter: Option.none(),
+  missingProjectorBytes: Option.none(),
   acquisitionState: origin._tag === "Added"
     ? { _tag: "Installed", installation: { _tag: "Resolved", installedBytes: 23 * GB, primaryPath: "/models/qwen.gguf", ownership: "Magnitude" }, residencyState: { _tag: "Unloaded" } }
     : { _tag: "External", installation: { _tag: "Resolved", installedBytes: 23 * GB, primaryPath: "/Users/me/.ollama/models/blobs/sha256-1", ownership: "External" }, residencyState: { _tag: "Unloaded" } },
@@ -94,20 +124,19 @@ export const customModel = (origin: CustomModelOrigin, overrides: Partial<Custom
   ...overrides,
 })
 
-export const added: CustomModelOrigin = { _tag: "Added", repository, commit: "4f1c2e9abcdef" }
+export const added: LocalModelOrigin = { _tag: "Added", repository, commit: "4f1c2e9abcdef" }
 /** A model found in a folder the user added to Magnitude. */
-export const inFolder: CustomModelOrigin = { _tag: "Found", source: { _tag: "Folder", path: "/Users/me/models" } }
-export const foundIn = (source: Extract<CustomModelOrigin, { _tag: "Found" }>["source"]): CustomModelOrigin => ({ _tag: "Found", source })
+export const inFolder: LocalModelOrigin = { _tag: "Found", source: { _tag: "Folder", path: "/Users/me/models" } }
+export const foundIn = (source: Extract<LocalModelOrigin, { _tag: "Found" }>["source"]): LocalModelOrigin => ({ _tag: "Found", source })
 
 export const version = (label: string, overrides: Partial<CandidateVersion> = {}): CandidateVersion => ({
   label,
-  modelId: CustomFormModelIdSchema.make(`hf:${repository}/${label}.gguf`),
+  modelId: HuggingFaceFormModelIdSchema.make(`hf:${repository}/${label}.gguf`),
   files: [`${label}.gguf`],
   sizeBytes: 23.4 * GB,
   downloadBytes: overrides.sizeBytes ?? 23.4 * GB,
   assessment: Option.some(fits),
   recommended: false,
-  catalogModel: Option.none(),
   onThisComputer: Option.none(),
   drafter: Option.none(),
   ...overrides,
@@ -130,7 +159,7 @@ export const inspection = (overrides: Partial<CandidateInspection> = {}): Candid
   ...overrides,
 })
 
-export const unsupportedLocal = (displayName: string, origin: CustomModelOrigin, reason: UnsupportedReason): UnsupportedLocalModel => ({
+export const unsupportedLocal = (displayName: string, origin: LocalModelOrigin, reason: UnsupportedReason): UnsupportedLocalModel => ({
   modelId: Option.none(), displayName, origin, path: `/models/${displayName}.gguf`, reasons: [reason], detail: "engine detail",
 })
 

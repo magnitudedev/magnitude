@@ -1,5 +1,5 @@
 import { Option } from "effect"
-import { localModelResidency, type CustomLocalModel, type DrafterTarget, type LocalModel, type LocalModelAssessment, type LocalModelDeveloper, type LocalModelFamily, type ModelResidency, type ModelTransferProgress, type RecommendedModel, type SpeculativeMethod, type UnsupportedLocalModel } from "@magnitudedev/sdk"
+import { localModelResidency, type DrafterTarget, type LocalModel, type LocalModelAssessment, type LocalModelDeveloper, type LocalModelFamily, type ModelResidency, type ModelTransferProgress, type RecommendedModel, type SpeculativeMethod, type UnsupportedLocalModel } from "@magnitudedev/sdk"
 import { describeModelLoadFailure, fitPlacementPhrase, modelDownloadFailureMessage, modelFailureLabel, formatStorageSize, ladderBitWidths, localModelQuantName, localModelSizeBytes, quantBitWidth, unsupportedReasonMessages, type LocalModelCommandStatus, type ServingMemory } from "@magnitudedev/client-common"
 import { labForDeveloper } from "../model-logo"
 import { modelCommandNotice } from "../model-error"
@@ -14,16 +14,14 @@ export const methodName: Record<SpeculativeMethod["_tag"], string> = { Mtp: "MTP
 const foundSourceName = { HuggingFaceCache: "HF cache", LmStudio: "LM Studio", LlamaCpp: "llama.cpp", Ollama: "Ollama", Folder: "Folder" } as const
 
 const developerOf = (model: LocalModel): Option.Option<LocalModelDeveloper> =>
-  model._tag === "Catalog" ? Option.some(model.catalogData.developer) : model.presentation.developer
+  Option.match(model.explore, { onSome: explore => Option.some(explore.developer), onNone: () => model.presentation.developer })
 
-/** The Hugging Face repository a model comes from: an `hf:owner/repo/…` id, an added repository, or a catalog source URL. */
+/** The Hugging Face repository a model comes from: its Explore quant, added origin, or `hf:owner/repo/…` id. */
 const repositoryOf = (model: LocalModel): string | null => {
-  if (model._tag === "Custom") {
-    if (model.origin._tag === "Added") return model.origin.repository
-    const [form, owner, repo] = model.modelId.split(/[:/]/)
-    return form === "hf" && owner && repo ? `${owner}/${repo}` : null
-  }
-  return model.catalogData.quant.repository
+  if (Option.isSome(model.explore)) return model.explore.value.quant.repository
+  if (Option.isSome(model.origin) && model.origin.value._tag === "Added") return model.origin.value.repository
+  const [form, owner, repo] = model.modelId.split(/[:/]/)
+  return form === "hf" && owner && repo ? `${owner}/${repo}` : null
 }
 
 const quantNameOf = localModelQuantName
@@ -126,14 +124,15 @@ const locationOf = (model: LocalModel): string | null => {
 }
 
 const drafterOf = (model: LocalModel): OwnedModel["drafter"] => {
-  if (model._tag === "Custom") {
-    const attached = Option.getOrNull(model.drafter)
-    if (attached) return { method: attached.verdict._tag === "Bound" ? methodName[attached.verdict.method._tag] : attached.label, sizeBytes: attached.sizeBytes, attached: true }
-    const recommended = Option.getOrNull(model.recommendedDrafter)
-    return recommended ? { method: Option.match(recommended.method, { onNone: () => recommended.label, onSome: method => methodName[method._tag] }), sizeBytes: recommended.sizeBytes, attached: false } : null
-  }
-  if (model.drafterWithheld) return null
-  return Option.match(model.catalogData.drafter, { onNone: () => null, onSome: drafter => ({ method: methodName[drafter.method._tag], sizeBytes: drafter.sizeBytes, attached: true }) })
+  const attached = Option.getOrNull(model.drafter)
+  if (attached) return { method: attached.verdict._tag === "Bound" ? methodName[attached.verdict.method._tag] : attached.label, sizeBytes: attached.sizeBytes, attached: true }
+  const recommended = Option.getOrNull(model.recommendedDrafter)
+  if (recommended) return { method: Option.match(recommended.method, { onNone: () => recommended.label, onSome: method => methodName[method._tag] }), sizeBytes: recommended.sizeBytes, attached: false }
+  if (model.drafterChoice._tag === "None" || model.drafterWithheld) return null
+  return Option.match(Option.flatMap(model.explore, explore => explore.drafter), {
+    onNone: () => null,
+    onSome: drafter => ({ method: methodName[drafter.method._tag], sizeBytes: drafter.sizeBytes, attached: true }),
+  })
 }
 
 const isActiveResidency = (residency: ModelResidency | undefined) =>
@@ -185,9 +184,9 @@ export const ownedModel = (
     quant,
     contextLimit: assessment?._tag === "Fits" ? assessment.profile.contextLength : null,
     location: locationOf(model),
-    found: model._tag === "Custom" && model.origin._tag === "Found",
+    found: Option.exists(model.origin, origin => origin._tag === "Found"),
     drafter: drafterOf(model),
-    drafterChoosable: model._tag === "Custom",
+    drafterChoosable: true,
     searchText: `${model.presentation.displayName} ${quant.repository ?? ""} ${quant.name}`,
     unsupported: unsupportedOf(assessment),
     assessmentFailure: model.servingState._tag === "Failed" ? (model.servingState.failure.message || "Couldn’t check how this model runs") : null,
@@ -197,16 +196,17 @@ export const ownedModel = (
 }
 
 /** A model found in another app's folder, as onboarding lists it. */
-export const discoveredModel = (model: CustomLocalModel): DiscoveredModel | null => {
-  if (model.origin._tag !== "Found") return null
-  const developer = Option.getOrNull(model.presentation.developer)
+export const discoveredModel = (model: LocalModel): DiscoveredModel | null => {
+  const origin = Option.getOrUndefined(model.origin)
+  if (origin?._tag !== "Found") return null
+  const developer = Option.getOrNull(developerOf(model))
   return {
     key: model.modelId,
     name: model.presentation.displayName,
     lab: developer ? labForDeveloper(developer.lab) : undefined,
     bits: Option.getOrElse(quantBitWidth(model.presentation.variantLabel), () => 0),
-    source: model.origin.source._tag === "Folder" ? directoryOf(model.origin.source.path).split(/[\\/]/).pop() ?? "Folder" : foundSourceName[model.origin.source._tag],
-    fromHuggingFaceCache: model.origin.source._tag === "HuggingFaceCache",
+    source: origin.source._tag === "Folder" ? directoryOf(origin.source.path).split(/[\\/]/).pop() ?? "Folder" : foundSourceName[origin.source._tag],
+    fromHuggingFaceCache: origin.source._tag === "HuggingFaceCache",
     warning: model.modelId.startsWith("local:")
       ? Option.isSome(model.presentation.variantOf) ? "Source unknown: Magnitude knows which model this is but not which Hugging Face repo it came from." : "Unknown model: Magnitude can’t tell which model this file is."
       : null,
@@ -235,8 +235,8 @@ const missingDiskBytes = (model: LocalModel, freeDiskBytes: number | null): numb
 export const offeredFromRecommendation = (recommendation: RecommendedModel, models: ReadonlyMap<string, LocalModel>, memory: ServingMemory, freeDiskBytes: number | null = null): OfferedModel | null => {
   const rungs = recommendation.rungs.flatMap(id => { const model = models.get(id); return model ? [model] : [] })
   const first = rungs[0]
-  if (!first || first._tag !== "Catalog") return null
-  const drafter = Option.getOrNull(first.catalogData.drafter)
+  if (!first || Option.isNone(first.explore)) return null
+  const drafter = Option.getOrNull(first.explore.value.drafter)
   const assessment = rungs.map(assessmentOf).find(entry => entry?._tag === "Fits")
   return {
     key: recommendation.base,
@@ -247,7 +247,7 @@ export const offeredFromRecommendation = (recommendation: RecommendedModel, mode
     fineTuneOf: null,
     drafter: drafter ? { method: methodName[drafter.method._tag], sizeBytes: drafter.sizeBytes } : null,
     contextLimit: assessment?._tag === "Fits" ? assessment.profile.contextLength : null,
-    quants: ladderOf(rungs.map(model => ({ ...quantOf(model, memory), drafterBytes: model._tag === "Catalog" && !model.drafterWithheld ? drafter?.sizeBytes ?? 0 : 0, drafterWithheld: model._tag === "Catalog" && model.drafterWithheld, missingDiskBytes: missingDiskBytes(model, freeDiskBytes) }))),
+    quants: ladderOf(rungs.map(model => ({ ...quantOf(model, memory), drafterBytes: Option.isSome(model.explore) && !model.drafterWithheld ? drafter?.sizeBytes ?? 0 : 0, drafterWithheld: model.drafterWithheld, missingDiskBytes: missingDiskBytes(model, freeDiskBytes) }))),
     recommended: Option.getOrNull(recommendation.chosen),
     checking: false,
   }

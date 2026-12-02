@@ -11,13 +11,12 @@ use magnitude_artifacts::catalog_headers::{
 };
 use magnitude_service_contracts::ComponentRole;
 use magnitude_service_contracts::models::{
-    CatalogBaseId, CatalogDiagnostic, CatalogQuant, CatalogVariantId, LabId,
-    ModelDeveloper, ModelFailure, ModelFamily, ModelFamilyStatus, ModelFileRole, ModelId,
-    ModelPackage, ModelPackageSource, ModelParameterization,
-    ModelReleaseDate, ModelServingConfiguration, PackageValidation, ParsedModelId,
-    RecommendableModel, RecommendableModelCatalog, RecommendableModelCatalogProvider,
-    ResolvedServableModelBundle, ServableModelBundle, ServingProfile, SpeculativeDraftSource,
-    SpeculativeMethod,
+    DrafterReference, ExploreDrafter, ExploreModel, ExploreProjector, ExploreQuant,
+    ExploreResponse, HuggingFaceArtifactSelector, HuggingFaceRepositoryId, LabId, ModelDeveloper,
+    ModelFailure, ModelFamily, ModelFamilyStatus, ModelFileRole, ModelId, ModelMetadata,
+    ModelPackage, ModelPackageId, ModelPackageSource, ModelParameterization, ModelReleaseDate,
+    ModelServingConfiguration, PackageValidation, ReadyModel, ResolvedServableModelBundle,
+    ServableModelBundle, ServingProfile, SpeculativeDraftSource, SpeculativeMethod,
 };
 use magnitude_service_contracts::{
     ContentId, HuggingFaceRepositoryFile, HuggingFaceRepositoryRequest,
@@ -36,6 +35,366 @@ use crate::package_service::{
 use crate::preview::PreparedPreview;
 use crate::weight_lineage::WeightSample;
 use crate::refresh_hugging_face_repository;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CatalogBaseId(String);
+
+impl CatalogBaseId {
+    pub fn new(value: impl Into<String>) -> Result<Self, String> {
+        let value = value.into();
+        validate_catalog_component(&value, "catalog base")?;
+        if matches!(value.as_str(), "hf" | "local") || value.contains(':') || value.contains('/') {
+            return Err(
+                "catalog base must be one identity component other than hf or local".to_owned(),
+            );
+        }
+        Ok(Self(value))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for CatalogBaseId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CatalogVariantId(String);
+
+impl CatalogVariantId {
+    pub fn new(value: impl Into<String>) -> Result<Self, String> {
+        let value = value.into();
+        let mut components = value.split(':');
+        let format = components.next().unwrap_or_default();
+        let quality = components.next().unwrap_or_default();
+        if components.next().is_some() {
+            return Err("catalog variant must have format and quality components".to_owned());
+        }
+        validate_catalog_component(format, "catalog variant format")?;
+        validate_catalog_component(quality, "catalog variant quality")?;
+        if format.contains('/') || quality.contains('/') {
+            return Err("catalog variant components must not contain slashes".to_owned());
+        }
+        Ok(Self(value))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for CatalogVariantId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+fn validate_catalog_component(value: &str, label: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if matches!(value, "." | "..") {
+        return Err(format!("{label} must not be a traversal component"));
+    }
+    if value.contains('\\') {
+        return Err(format!("{label} must not contain a backslash"));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(format!("{label} must not contain control characters"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CatalogQuant {
+    pub repository: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecommendableModel {
+    pub model_id: CatalogBaseId,
+    pub variant_id: CatalogVariantId,
+    pub configuration: ModelServingConfiguration,
+    pub display_name: String,
+    pub variant_label: String,
+    pub description: String,
+    pub release_date: ModelReleaseDate,
+    pub license: String,
+    pub parameterization: ModelParameterization,
+    pub developer: ModelDeveloper,
+    pub intelligence: u32,
+    pub quant: CatalogQuant,
+    pub quantization_aware: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CatalogDiagnostic {
+    pub model_id: CatalogBaseId,
+    pub variant_id: CatalogVariantId,
+    pub failure: ModelFailure,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecommendableModelCatalog {
+    pub models: Vec<RecommendableModel>,
+    pub diagnostics: Vec<CatalogDiagnostic>,
+}
+
+/// Canonical Hugging Face model identity (`hf:<owner>/<repo>/<first-shard>`) for a curated
+/// Explore model definition.
+#[must_use]
+pub fn explore_model_id(definition: &RecommendableModel) -> ModelId {
+    let target = match &definition.configuration.bundle {
+        ServableModelBundle::Standalone { package }
+        | ServableModelBundle::SpeculativeDecoding { target: package, .. } => package,
+    };
+    let ModelPackageSource::HuggingFace { repository, .. } = &target.source else {
+        panic!("explore model definition must have a Hugging Face target source");
+    };
+    let primary = target
+        .primary_weights()
+        .expect("explore model target must have primary weights");
+    let repository_id =
+        HuggingFaceRepositoryId::new(repository.clone()).expect("valid explore repository");
+    let selector = HuggingFaceArtifactSelector::new(primary.path.to_string_lossy().into_owned())
+        .expect("valid explore primary weights selector");
+    ModelId::hugging_face(&repository_id, &selector)
+}
+
+/// Historical `<base>:<variant>` alias string for a curated Explore model definition.
+#[must_use]
+pub(crate) fn legacy_catalog_id_str(definition: &RecommendableModel) -> String {
+    format!("{}:{}", definition.model_id, definition.variant_id)
+}
+
+pub(crate) fn drafter_reference_for_package(
+    draft: &ModelPackage,
+) -> Option<DrafterReference> {
+    let ModelPackageSource::HuggingFace {
+        repository,
+        revision,
+    } = &draft.source
+    else {
+        return None;
+    };
+    let primary = draft.primary_weights()?;
+    let repo_id = HuggingFaceRepositoryId::new(repository.clone()).ok()?;
+    Some(DrafterReference::HuggingFace {
+        repository: repo_id,
+        commit: revision.clone(),
+        path: primary.path.to_string_lossy().into_owned(),
+    })
+}
+
+/// Builds the read-only `ExploreResponse` from a loaded `RecommendableModelCatalog` and any
+/// extra retired legacy aliases (for example read once at startup from a pre-upgrade
+/// `catalog-affiliations.json`).
+#[must_use]
+pub(crate) fn build_explore_response(
+    catalog: &RecommendableModelCatalog,
+    extra_legacy_aliases: &BTreeMap<String, ModelId>,
+) -> ExploreResponse {
+    let mut legacy_aliases = extra_legacy_aliases.clone();
+    let mut legacy_drafter_aliases = BTreeMap::new();
+    let models = catalog
+        .models
+        .iter()
+        .map(|definition| {
+            let id = explore_model_id(definition);
+            let legacy = legacy_catalog_id_str(definition);
+            legacy_aliases.insert(legacy.clone(), id.clone());
+
+            let (target, drafter, speculative_method) = match &definition.configuration.bundle {
+                ServableModelBundle::Standalone { package } => (package, None, None),
+                ServableModelBundle::SpeculativeDecoding {
+                    target,
+                    draft_source,
+                    method,
+                } => {
+                    let explore_drafter = match draft_source {
+                        SpeculativeDraftSource::Embedded => None,
+                        SpeculativeDraftSource::Separate { draft } => {
+                            let ModelPackageSource::HuggingFace {
+                                repository,
+                                revision,
+                            } = &draft.source
+                            else {
+                                panic!("explore drafter must have a Hugging Face source");
+                            };
+                            let primary = draft
+                                .primary_weights()
+                                .expect("explore drafter must have primary weights");
+                            let repo_id = HuggingFaceRepositoryId::new(repository.clone())
+                                .expect("valid drafter repository");
+                            let reference = DrafterReference::HuggingFace {
+                                repository: repo_id.clone(),
+                                commit: revision.clone(),
+                                path: primary.path.to_string_lossy().into_owned(),
+                            };
+                            legacy_drafter_aliases.insert(legacy.clone(), reference.clone());
+                            legacy_drafter_aliases.insert(id.as_str().to_owned(), reference.clone());
+                            let size_bytes = draft.files.iter().map(|f| f.size_bytes).sum();
+                            Some(ExploreDrafter {
+                                method: method.clone(),
+                                reference,
+                                repository: repo_id,
+                                size_bytes,
+                            })
+                        }
+                    };
+                    (target, explore_drafter, Some(method.clone()))
+                }
+            };
+
+            let ModelPackageSource::HuggingFace {
+                repository,
+                revision,
+            } = &target.source
+            else {
+                panic!("explore target must have a Hugging Face source");
+            };
+            let primary = target
+                .primary_weights()
+                .expect("explore target must have primary weights");
+            let projector = target
+                .files
+                .iter()
+                .find(|f| f.role == ModelFileRole::Projector)
+                .map(|f| ExploreProjector {
+                    path: f.path.to_string_lossy().into_owned(),
+                    size_bytes: f.size_bytes,
+                });
+            let download_bytes: u64 = target.files.iter().map(|f| f.size_bytes).sum();
+            let storage_bytes = download_bytes
+                + drafter.as_ref().map_or(0, |d| d.size_bytes);
+            let source_urls = {
+                let mut urls = BTreeSet::new();
+                urls.insert(format!("https://huggingface.co/{repository}"));
+                if let Some(d) = &drafter {
+                    urls.insert(format!("https://huggingface.co/{}", d.repository.as_str()));
+                }
+                urls.into_iter().collect()
+            };
+
+            ExploreModel {
+                id,
+                group_id: definition.model_id.as_str().to_owned(),
+                display_name: definition.display_name.clone(),
+                variant_label: definition.variant_label.clone(),
+                description: definition.description.clone(),
+                release_date: definition.release_date.clone(),
+                license: definition.license.clone(),
+                source_urls,
+                parameterization: definition.parameterization.clone(),
+                developer: definition.developer.clone(),
+                intelligence: definition.intelligence,
+                quant: ExploreQuant {
+                    repository: HuggingFaceRepositoryId::new(repository.clone())
+                        .expect("valid explore repository"),
+                    path: HuggingFaceArtifactSelector::new(
+                        primary.path.to_string_lossy().into_owned(),
+                    )
+                    .expect("valid explore path"),
+                    revision: revision.clone(),
+                    name: definition.quant.name.clone(),
+                    projector,
+                    download_bytes,
+                },
+                quantization_aware: definition.quantization_aware,
+                desired: ReadyModel {
+                    metadata: ModelMetadata {
+                        format: target.properties.format.clone(),
+                        architecture: target.properties.architecture.clone(),
+                        quantization: target.properties.quantization.clone(),
+                        quantization_name: target.properties.quantization_name.clone(),
+                        storage_bytes,
+                        maximum_context_length: target.properties.maximum_context_length,
+                    },
+                    profile: definition.configuration.profile.clone(),
+                    speculative_method,
+                },
+                drafter,
+                legacy_aliases: vec![legacy],
+            }
+        })
+        .collect();
+
+    ExploreResponse {
+        models,
+        families: model_families().to_vec(),
+        legacy_aliases,
+        legacy_drafter_aliases,
+    }
+}
+
+/// One-time read-only reader for pre-upgrade `catalog-affiliations.json` files.
+/// Returns `ModelPackageId -> Vec<legacy "<base>:<variant>">` purely for legacy alias migration
+/// of retired models installed before catalog removal. Never writes the file.
+pub(crate) fn load_legacy_package_aliases(root: &Path) -> BTreeMap<ModelPackageId, Vec<String>> {
+    const LEGACY_AFFILIATIONS_FILE: &str = "catalog-affiliations.json";
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
+    let bytes = match crate::store_fs::model_store(root).and_then(|store| {
+        store
+            .read(Path::new(LEGACY_AFFILIATIONS_FILE), MAX_BYTES)
+            .map_err(|error| InventoryError::Io(error.to_string()))
+    }) {
+        Ok(Some(bytes)) => bytes,
+        _ => return BTreeMap::new(),
+    };
+    let Ok(serde_json::Value::Object(doc)) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    else {
+        return BTreeMap::new();
+    };
+    let Some(serde_json::Value::Array(entries)) = doc.get("affiliations") else {
+        return BTreeMap::new();
+    };
+    let mut deps = BTreeSet::new();
+    let mut targets = Vec::new();
+    for entry in entries {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let Some(pkg) = obj.get("packageId").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(role) = obj.get("role").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if role == "Dependency" {
+            deps.insert(pkg.to_owned());
+        } else if role == "Target"
+            && let (Some(base), Some(variant)) = (
+                obj.get("modelId").and_then(|v| v.as_str()),
+                obj.get("variantId").and_then(|v| v.as_str()),
+            )
+            && CatalogBaseId::new(base).is_ok()
+            && CatalogVariantId::new(variant).is_ok()
+        {
+            targets.push((ModelPackageId(pkg.to_owned()), format!("{base}:{variant}")));
+        }
+    }
+    let mut out: BTreeMap<ModelPackageId, BTreeSet<String>> = BTreeMap::new();
+    for (pkg, legacy_id) in targets {
+        if !deps.contains(&pkg.0) {
+            out.entry(pkg).or_default().insert(legacy_id);
+        }
+    }
+    out.into_iter()
+        .map(|(pkg, aliases)| (pkg, aliases.into_iter().collect()))
+        .collect()
+}
 
 #[path = "../../../catalog/planner_bundle.rs"]
 mod planner_bundle;
@@ -128,12 +487,6 @@ impl CatalogSource {
             self.labs
                 .iter()
                 .map(|lab| (lab.developer(), lab.hugging_face_organizations.clone())),
-            self.models
-                .iter()
-                .filter_map(|model| {
-                    Some((CatalogBaseId::new(model.id.clone()).ok()?, LabId(model.lab.clone())))
-                })
-                .collect(),
             self.models
                 .iter()
                 .flat_map(|model| {
@@ -487,6 +840,48 @@ pub struct ReleaseCatalog {
     catalog: RecommendableModelCatalog,
     planner_inputs: Arc<BTreeMap<ServableModelBundleKey, ReleasePlannerInput>>,
     planner_bundle: Arc<PlannerBundle<'static>>,
+    /// `(repo_lower, commit, normalized_path)` -> header sha256 digest.
+    file_headers: Arc<BTreeMap<(String, String, String), String>>,
+    /// full-file Hub sha256 -> header sha256 digest.
+    content_headers: Arc<BTreeMap<String, String>>,
+}
+
+impl std::fmt::Debug for ReleaseCatalog {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReleaseCatalog")
+            .field("models", &self.catalog.models.len())
+            .field("file_headers", &self.file_headers.len())
+            .finish()
+    }
+}
+
+fn normalized_seed_path(path: &str) -> String {
+    path.trim_start_matches("./").replace('\\', "/")
+}
+
+impl crate::HeaderSeed for ReleaseCatalog {
+    fn read_header(&self, digest: &str) -> Option<Vec<u8>> {
+        self.planner_bundle.input(digest).ok()
+    }
+
+    fn contains_header(&self, digest: &str) -> bool {
+        self.planner_bundle.input_len(digest).is_some()
+    }
+
+    fn lookup_file(&self, repository: &str, commit: &str, path: &str) -> Option<String> {
+        self.file_headers
+            .get(&(
+                repository.to_ascii_lowercase(),
+                commit.to_owned(),
+                normalized_seed_path(path),
+            ))
+            .cloned()
+    }
+
+    fn lookup_content(&self, sha256: &str) -> Option<String> {
+        self.content_headers.get(sha256).cloned()
+    }
 }
 
 fn catalog_source() -> Result<CatalogSource, InventoryError> {
@@ -949,11 +1344,46 @@ pub fn load_release_catalog(planner_bundle_path: &Path) -> Result<ReleaseCatalog
             weight_samples.insert(bundle_key.clone(), sample);
         }
     }
+    let mut file_headers = BTreeMap::new();
+    let mut content_headers = BTreeMap::new();
+    for input in manifest.planner_inputs.values() {
+        for package in input.packages() {
+            let repo_commit = match &package.package.source {
+                ModelPackageSource::HuggingFace {
+                    repository,
+                    revision,
+                } => Some((repository.to_ascii_lowercase(), revision.clone())),
+                ModelPackageSource::Local { .. } => None,
+            };
+            for component in &package.components {
+                if let Some((repo, commit)) = &repo_commit {
+                    file_headers.insert(
+                        (
+                            repo.clone(),
+                            commit.clone(),
+                            normalized_seed_path(&component.component.path.to_string_lossy()),
+                        ),
+                        component.header_digest.clone(),
+                    );
+                }
+                if let Some(file) = package
+                    .package
+                    .files
+                    .iter()
+                    .find(|file| file.path == component.component.path)
+                {
+                    content_headers.insert(file.sha256.clone(), component.header_digest.clone());
+                }
+            }
+        }
+    }
     Ok(ReleaseCatalog {
         catalog,
         planner_inputs: Arc::new(manifest.planner_inputs),
         planner_bundle: Arc::new(planner_bundle),
         weight_samples: Arc::new(weight_samples),
+        file_headers: Arc::new(file_headers),
+        content_headers: Arc::new(content_headers),
     })
 }
 
@@ -1203,7 +1633,7 @@ impl ReleaseCatalog {
         let mut components = Vec::new();
         let mut written = BTreeSet::new();
         for input in self.planner_inputs.values() {
-            let model = ModelId::catalog(&input.model_id, &input.variant_id);
+            let model = format!("{}:{}", input.model_id, input.variant_id);
             let target = (
                 HeaderRole::Target,
                 &input.target,
@@ -1527,6 +1957,8 @@ impl ReleaseCatalog {
             planner_inputs: Arc::new(BTreeMap::new()),
             planner_bundle: Arc::new(PlannerBundle::parse(bytes).map_err(InventoryError::Integrity)?),
             weight_samples: Arc::new(BTreeMap::new()),
+            file_headers: Arc::new(BTreeMap::new()),
+            content_headers: Arc::new(BTreeMap::new()),
         })
     }
 
@@ -2061,8 +2493,8 @@ fn catalog_from_planner_inputs(
     }
     let mut seen_ids = BTreeSet::new();
     for model in &models {
-        let id = crate::catalog_models::catalog_id(model);
-        if !matches!(id.parsed(), ParsedModelId::HuggingFace { .. }) {
+        let id = explore_model_id(model);
+        if !matches!(id.parsed(), magnitude_service_contracts::models::ParsedModelId::HuggingFace { .. }) {
             return Err(InventoryError::Integrity(format!(
                 "recommended model {}:{} does not have a canonical Hugging Face model ID",
                 model.model_id.as_str(),
@@ -2395,17 +2827,13 @@ struct LockedCatalogVariant {
 fn locked_catalog_variant(
     source: &CatalogSource,
     lock: &ModelCatalogLock,
-    id: &ModelId,
+    id: &str,
 ) -> Result<LockedCatalogVariant, InventoryError> {
-    let ParsedModelId::Catalog {
-        base_id,
-        variant_id,
-    } = id.parsed()
-    else {
-        return Err(InventoryError::InvalidRequest(format!(
-            "{id} is not a catalog model ID"
-        )));
-    };
+    let mut components = id.splitn(2, ':');
+    let base_id = CatalogBaseId::new(components.next().unwrap_or_default())
+        .map_err(|_| InventoryError::InvalidRequest(format!("{id} is not a catalog model ID")))?;
+    let variant_id = CatalogVariantId::new(components.next().unwrap_or_default())
+        .map_err(|_| InventoryError::InvalidRequest(format!("{id} is not a catalog model ID")))?;
     let declaration = source
         .models
         .iter()
@@ -2442,7 +2870,7 @@ impl ResolvingRecommendableCatalog {
     /// the target package (with its projector), and the separately packaged draft if declared.
     pub async fn resolve_catalog_model(
         &self,
-        id: &ModelId,
+        id: &str,
     ) -> Result<RecommendableModel, InventoryError> {
         let source = catalog_source()?;
         let lock = model_catalog_lock()?;
@@ -2638,12 +3066,6 @@ impl ResolvingRecommendableCatalog {
     }
 }
 
-impl RecommendableModelCatalogProvider for ResolvingRecommendableCatalog {
-    fn catalog(&self) -> BoxFuture<'_, Result<RecommendableModelCatalog, InventoryError>> {
-        Box::pin(async move { Ok(self.resolve_release_catalog(|_, _, _| {}).await?.catalog) })
-    }
-}
-
 pub struct ReleaseRecommendableCatalog {
     catalog: RecommendableModelCatalog,
 }
@@ -2653,11 +3075,10 @@ impl ReleaseRecommendableCatalog {
     pub fn new(catalog: RecommendableModelCatalog) -> Self {
         Self { catalog }
     }
-}
 
-impl RecommendableModelCatalogProvider for ReleaseRecommendableCatalog {
-    fn catalog(&self) -> BoxFuture<'_, Result<RecommendableModelCatalog, InventoryError>> {
-        Box::pin(async { Ok(self.catalog.clone()) })
+    #[must_use]
+    pub fn catalog(&self) -> &RecommendableModelCatalog {
+        &self.catalog
     }
 }
 
@@ -3004,7 +3425,7 @@ mod tests {
     fn select(id: &str) -> Result<LockedCatalogVariant, InventoryError> {
         let source = catalog_source().expect("catalog source should be valid");
         let lock = model_catalog_lock().expect("catalog lock should be valid");
-        locked_catalog_variant(&source, &lock, &id.parse().expect("valid model ID"))
+        locked_catalog_variant(&source, &lock, id)
     }
 
     #[test]

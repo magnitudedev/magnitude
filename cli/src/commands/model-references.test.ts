@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest"
 import { drafterReferenceMatches } from "./hugging-face-runtime"
 import {
   absolutePath,
-  decodeCustomModelId,
+  decodeModelId,
   drafterReferenceArgument,
   huggingFaceFileOfModelId,
   isLocalPathReference,
@@ -15,8 +15,9 @@ import {
 const pullReference = (input: string) => Effect.runSync(Effect.either(parsePullReference(input)))
 
 describe("model references", () => {
-  it("parses catalog IDs and Hugging Face repositories for pull", () => {
-    expect(pullReference("qwen-test:gguf:q4")).toEqual(Either.right({ _tag: "Catalog", modelId: "qwen-test:gguf:q4" }))
+  it("parses canonical IDs, legacy aliases, and Hugging Face repositories for pull", () => {
+    expect(pullReference("qwen-test:gguf:q4")).toEqual(Either.right({ _tag: "Legacy", alias: "qwen-test:gguf:q4" }))
+    expect(pullReference("hf:owner/repo/model.gguf")).toEqual(Either.right({ _tag: "Model", modelId: "hf:owner/repo/model.gguf" }))
     expect(pullReference("HauhauCS/Qwen-GGUF:Q4_K_P")).toEqual(Either.right({
       _tag: "HuggingFace",
       reference: { repository: "HauhauCS/Qwen-GGUF", revision: Option.none(), version: Option.some("Q4_K_P"), file: Option.none() },
@@ -92,7 +93,7 @@ describe("model references", () => {
     expect(parse("AUTO")).toEqual({ _tag: "Auto" })
     expect(parse("none")).toEqual({ _tag: "None" })
     expect(parse("built-in")).toEqual({ _tag: "Reference", reference: { _tag: "Embedded" } })
-    expect(parse("qwen-test:gguf:q4")).toEqual({ _tag: "Reference", reference: { _tag: "Catalog", modelId: "qwen-test:gguf:q4" } })
+    expect(parse("qwen-test:gguf:q4")).toEqual({ _tag: "Lookup", reference: "qwen-test:gguf:q4" })
     expect(parse("z-lab/Qwen-DFlash")).toEqual({ _tag: "Lookup", reference: "z-lab/Qwen-DFlash" })
     expect(parse("drafters/mtp.gguf")).toEqual({ _tag: "Lookup", reference: "/work/drafters/mtp.gguf" })
     expect(parse("owner/Model-GGUF/MTP/mtp.gguf")).toEqual({ _tag: "Lookup", reference: "owner/Model-GGUF/MTP/mtp.gguf" })
@@ -107,13 +108,13 @@ describe("model references", () => {
     expect(drafterReferenceArgument({ _tag: "Local", path: "/d.gguf" })).toBe("/d.gguf")
   })
 
-  it("refuses catalog IDs where only custom models apply", () => {
-    const result = Effect.runSync(Effect.either(decodeCustomModelId("qwen-test:gguf:q4", (id) => `no ${id}`)))
-    expect(result).toMatchObject(Either.left({ message: "no qwen-test:gguf:q4" }))
+  it("decodes canonical model IDs and rejects legacy or malformed IDs", () => {
+    const result = Effect.runSync(Effect.either(decodeModelId("qwen-test:gguf:q4")))
+    expect(result).toMatchObject(Either.left({ message: "Invalid model ID: qwen-test:gguf:q4" }))
     const local = "local:my-finetune-q4_k_m:eeeeeeeeeeee"
-    expect(Effect.runSync(Effect.either(decodeCustomModelId(local, () => "")))).toEqual(Either.right(local))
+    expect(Effect.runSync(Effect.either(decodeModelId(local)))).toEqual(Either.right(local))
     // The pre-release form, a whole digest with no label, is no longer a model ID.
-    expect(Effect.runSync(Effect.either(decodeCustomModelId(`local:${"e".repeat(64)}`, () => ""))))
+    expect(Effect.runSync(Effect.either(decodeModelId(`local:${"e".repeat(64)}`))))
       .toMatchObject(Either.left({ message: `Invalid model ID: local:${"e".repeat(64)}` }))
   })
 })

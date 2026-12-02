@@ -18,8 +18,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use magnitude_service_contracts::models::{
-    ModelFileRole, ModelId, ModelPackage, ModelPackageSource, RecommendableModel,
-    RecommendableModelCatalog, ServableModelBundle,
+    ModelFileRole, ModelId, ModelPackage, ModelPackageSource, ServableModelBundle,
 };
 use magnitude_service_contracts::{
     HuggingFaceBaseRelation, HuggingFaceModelBase, HuggingFaceRepositoryRequest, InventoryError,
@@ -27,6 +26,7 @@ use magnitude_service_contracts::{
 use serde::Deserialize;
 
 use crate::cache::ModelIndexKind;
+use crate::catalog::{RecommendableModel, RecommendableModelCatalog, explore_model_id};
 use crate::inventory::ManagedModelStore;
 
 const LINEAGE_TTL: Duration = Duration::from_secs(60 * 60);
@@ -156,16 +156,13 @@ impl CatalogLineage {
             .map(catalog_match)
     }
 
-    /// The catalog variant `model_id` names (by its canonical `hf:` ID or legacy `<base>:<variant>` ID).
+    /// The curated Explore variant `model_id` names.
     #[must_use]
     pub fn variant(&self, model_id: &ModelId) -> Option<CatalogLineageMatch> {
         self.catalog
             .models
             .iter()
-            .find(|model| {
-                crate::catalog_models::catalog_id(model) == *model_id
-                    || crate::catalog_models::legacy_catalog_id(model) == *model_id
-            })
+            .find(|model| explore_model_id(model) == *model_id)
             .map(catalog_match)
     }
 
@@ -349,7 +346,7 @@ fn upstream(first_hop: Vec<String>, second_hop: Vec<Vec<String>>) -> BTreeSet<St
 
 fn catalog_match(model: &RecommendableModel) -> CatalogLineageMatch {
     CatalogLineageMatch {
-        model_id: crate::catalog_models::catalog_id(model),
+        model_id: explore_model_id(model),
         model: model.clone(),
     }
 }

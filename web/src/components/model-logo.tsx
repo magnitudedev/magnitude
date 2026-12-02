@@ -48,32 +48,37 @@ export const labForName = (name: string): ModelLab | undefined => {
   return modelLabs.find(lab => lab.prefixes.some(prefix => lower.includes(prefix)))
 }
 
-/** A catalog model's lab from its ID; a custom model's from the catalog model it varies, else its name. */
+/** A recommended model's lab from its Explore metadata; another model's from its variant family, else its name. */
 export const modelLab = (model: LocalModel): ModelLab | undefined =>
-  model._tag === "Catalog"
-    ? labForCatalogId(model.modelId)
-    : Option.match(model.presentation.variantOf, {
+  Option.match(model.explore, {
+    onSome: explore => labForDeveloper(explore.developer.lab) ?? labForCatalogId(explore.groupId),
+    onNone: () => Option.match(model.presentation.variantOf, {
       onNone: () => labForName(model.presentation.displayName),
-      onSome: labForCatalogId,
-    })
+      onSome: id => labForCatalogId(id) ?? labForName(model.presentation.displayName),
+    }),
+  })
 
 /** Custom artwork follows its variant family only when the displayed name still names that family. */
 export const variantLab = (variantOf: Option.Option<string>, name: string): ModelLab | undefined =>
   Option.getOrUndefined(Option.flatMap(variantOf, id => Option.filter(
-    Option.fromNullable(labForCatalogId(id)),
+    Option.fromNullable(labForCatalogId(id) ?? labForName(id)),
     lab => lab.prefixes.some(prefix => new RegExp(`(^|[^\\p{L}\\p{N}])${prefix}(?!\\p{L})`, "iu").test(name)),
   )))
 
 /** Artwork is separate from the family classification used by filters and compatibility labels. */
 export const modelLogoLab = (model: LocalModel): ModelLab | undefined =>
-  model._tag === "Catalog" ? modelLab(model) : variantLab(model.presentation.variantOf, model.presentation.displayName)
+  Option.isSome(model.explore) ? modelLab(model) : variantLab(model.presentation.variantOf, model.presentation.displayName)
 
 const modelInitialName = (model: LocalModel): string =>
-  model._tag === "Custom"
-    ? model.origin._tag === "Added"
-      ? model.origin.repository.split("/")[0]!
-      : /^hf:([^/]+)\//.exec(model.modelId)?.[1] ?? model.presentation.displayName
-    : model.presentation.displayName
+  Option.match(model.explore, {
+    onSome: () => model.presentation.displayName,
+    onNone: () => Option.match(model.origin, {
+      onSome: origin => origin._tag === "Added"
+        ? origin.repository.split("/")[0]!
+        : /^hf:([^/]+)\//.exec(model.modelId)?.[1] ?? model.presentation.displayName,
+      onNone: () => /^hf:([^/]+)\//.exec(model.modelId)?.[1] ?? model.presentation.displayName,
+    }),
+  })
 
 export function LabLogo({ lab, className = "size-10" }: { readonly lab: ModelLab; readonly className?: string }) {
   return <img src={lab.src} alt={`${lab.name} logo`} className={`shrink-0 object-contain ${className} ${lab.theme}`} />

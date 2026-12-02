@@ -3,9 +3,9 @@ import {
   deriveHardwareRoles,
   formatQuantLabel,
   quantBitWidth,
-  catalogComponentName,
   catalogVariantOfName,
   formatStorageSize,
+  modelPartName,
   modelVersionNotRunnableMessage,
   noRunnableVersionReason,
   GATED_SEARCH_RESULT_LABEL,
@@ -19,11 +19,10 @@ import {
   QUICK_SEARCH_CHECKS,
 } from "@magnitudedev/client-common"
 import {
-  CatalogComponentSchema,
-  CustomFormModelIdSchema,
   DrafterCandidateSchema,
   HuggingFaceFormModelIdSchema,
   HuggingFaceRepositoryIdSchema,
+  LocalModelPartSchema,
   LocalModelSyncOutcomeSchema,
   ModelIdSchema,
   Models,
@@ -31,7 +30,6 @@ import {
   ModelVersionNotRunnable,
   type CandidateInspection,
   type CandidateVersion,
-  type CatalogComponent,
   type DrafterCandidate,
   type DrafterChoice,
   type DrafterTarget,
@@ -39,6 +37,7 @@ import {
   type HuggingFaceRecommendedVersion,
   type HuggingFaceSearchResult,
   type LocalModel,
+  type LocalModelPart,
   type LocalModelSyncOutcome,
   type ModelId,
   type UnsupportedReason,
@@ -46,7 +45,7 @@ import {
 } from "@magnitudedev/sdk"
 import { Effect, Option, Schema, Stream } from "effect"
 import { renderDrafterChoices } from "./drafter-output"
-import { catalogProducts, knowsModel, readCatalog, readHardware, withClient, type CliModelsClient } from "./inference-client"
+import { catalogProducts, knowsModel, readCatalog, readHardware, resolveModelId, withClient, type CliModelsClient } from "./inference-client"
 import { CandidateInspectionJsonSchema, HuggingFaceSearchResponseJsonSchema } from "./json-schemas"
 import {
   absolutePath,
@@ -314,10 +313,7 @@ const inspectedRepository = (inspection: CandidateInspection): string =>
   inspection.source._tag === "HuggingFace" ? inspection.source.repository : inspection.displayName
 
 const acquireLine = (inspection: CandidateInspection, version: CandidateVersion): string =>
-  Option.match(version.catalogModel, {
-    onNone: () => `Download: ${acquireCommand(inspectedRepository(inspection), version)}`,
-    onSome: (catalogModel) => `This is the recommended model ${catalogModel}, which comes with its drafter. Download: magnitude models pull ${catalogModel}`,
-  })
+  `Download: ${acquireCommand(inspectedRepository(inspection), version)}`
 
 /** Why the version a reference named doesn't run here: its own verdict, never a statement about the whole repository. */
 const selectedVersionVerdict = (inspection: CandidateInspection, version: CandidateVersion): string =>
@@ -497,8 +493,6 @@ export const drafterReferenceMatches = (input: string, reference: DrafterCandida
     }
     case "Local":
       return absolutePath(typed) === reference.path
-    case "Catalog":
-      return typed === reference.modelId
     case "Embedded":
       return false
   }
@@ -539,17 +533,13 @@ export const resolveDrafterChoice = (
 const AddedModelSchema = Models.addHuggingFaceModel.successSchema
 
 export const PullResultSchema = Schema.Union(
-  Schema.TaggedStruct("Catalog", {
+  Schema.TaggedStruct("Model", {
     modelId: ModelIdSchema,
     outcome: LocalModelSyncOutcomeSchema,
   }),
-  Schema.TaggedStruct("Custom", {
-    modelId: CustomFormModelIdSchema,
-    outcome: LocalModelSyncOutcomeSchema,
-  }),
-  Schema.TaggedStruct("Component", {
+  Schema.TaggedStruct("Part", {
     modelId: ModelIdSchema,
-    component: CatalogComponentSchema,
+    part: LocalModelPartSchema,
     started: Schema.Boolean,
   }),
   Schema.TaggedStruct("HuggingFace", {
@@ -570,14 +560,11 @@ const syncStarted = (modelId: string, outcome: Exclude<LocalModelSyncOutcome, "A
 }
 
 export const renderPull = (result: PullResult): string => {
-  if (result._tag === "Catalog") return result.outcome === "AlreadyCurrent"
+  if (result._tag === "Model") return result.outcome === "AlreadyCurrent"
     ? `${result.modelId} is already installed and up to date.\n`
     : syncStarted(result.modelId, result.outcome)
-  if (result._tag === "Custom") return result.outcome === "AlreadyCurrent"
-    ? `${result.modelId} is up to date.\n`
-    : syncStarted(result.modelId, result.outcome)
-  if (result._tag === "Component") {
-    const name = catalogComponentName(result.component).toLowerCase()
+  if (result._tag === "Part") {
+    const name = modelPartName(result.part).toLowerCase()
     return result.started
       ? `Downloading only the ${name} for ${result.modelId}.\nCheck progress: magnitude models show ${result.modelId}\n`
       : `${result.modelId} already has its ${name}. Nothing to download.\n`
@@ -585,17 +572,6 @@ export const renderPull = (result: PullResult): string => {
   const { added } = result
   const name = `${result.repository}:${added.version}`
   const choice = result.versionRequested ? "" : " (the recommended version)"
-  if (added._tag === "Catalog") return ensureTrailingNewline(added.outcome === "Started"
-    ? [
-        `${name}${choice} is the recommended model ${added.modelId}, so Magnitude installs that model with its drafter.`,
-        `Model ID: ${added.modelId}`,
-        `Check progress: magnitude models show ${added.modelId}`,
-      ].join("\n")
-    : [
-        `${name}${choice} is the recommended model ${added.modelId}, which is already on this computer. Nothing to download.`,
-        `Model ID: ${added.modelId}`,
-        `Load it: magnitude models load ${added.modelId}`,
-      ].join("\n"))
   const drafter = `Drafter: ${Option.match(added.drafter, { onNone: () => "none", onSome: ({ name }) => name })}`
   const progress = `Check progress: magnitude models show ${added.modelId}`
   if (added.outcome === "Started") return ensureTrailingNewline([
@@ -670,12 +646,14 @@ export const pull = (
   force = false,
 ): Effect.Effect<PullResult, unknown> => {
   switch (reference._tag) {
-    case "Catalog": return client.models.syncLocalModel({ modelId: reference.modelId }).pipe(
-      Effect.map(({ outcome }) => ({ _tag: "Catalog" as const, modelId: reference.modelId, outcome })))
-    case "Custom": {
+    case "Legacy":
+      return resolveModelId(client, reference.alias).pipe(
+        Effect.flatMap((modelId) => pull(client, input, { _tag: "Model", modelId }, drafter, force)),
+      )
+    case "Model": {
       const { modelId } = reference
       return Effect.gen(function* () {
-        // A Hugging Face model's ID names its file, so one not on this computer is added from that file.
+        // A Hugging Face model's ID names its file, so one not known locally or in Explore is added from that file.
         const hubFile = huggingFaceFileOfModelId(modelId)
         if (Option.isSome(hubFile) && !(yield* knowsModel(client, modelId))) {
           const [owner, repository, ...path] = hubFile.value.split("/")
@@ -685,15 +663,15 @@ export const pull = (
           })
         }
         const { outcome } = yield* client.models.syncLocalModel({ modelId })
-        return { _tag: "Custom" as const, modelId, outcome }
+        return { _tag: "Model" as const, modelId, outcome }
       })
     }
     case "HuggingFace": return addHuggingFaceModel(client, input, reference.reference, drafter, force)
   }
 }
 
-/** `--only projector|drafter`: the one catalog component to download. */
-export const parseCatalogComponent = (value: string): Effect.Effect<CatalogComponent, ModelCommandError> => {
+/** `--only projector|drafter`: the one part to download. */
+export const parseModelPart = (value: string): Effect.Effect<LocalModelPart, ModelCommandError> => {
   switch (value.trim().toLowerCase()) {
     case "projector": return Effect.succeed("Projector")
     case "drafter": return Effect.succeed("Drafter")
@@ -701,13 +679,13 @@ export const parseCatalogComponent = (value: string): Effect.Effect<CatalogCompo
   }
 }
 
-/** Downloads only one component a recommended model lacks, such as the projector its found target came without. */
-export const pullComponent = (
+/** Downloads only one part a model lacks, such as the projector its found target came without. */
+export const pullPart = (
   client: CliModelsClient,
   modelId: ModelId,
-  component: CatalogComponent,
-): Effect.Effect<PullResult, unknown> => client.models.downloadCatalogComponent({ modelId, component }).pipe(
-  Effect.map(({ started }) => ({ _tag: "Component" as const, modelId, component, started })))
+  part: LocalModelPart,
+): Effect.Effect<PullResult, unknown> => client.models.downloadModelPart({ modelId, part }).pipe(
+  Effect.map(({ started }) => ({ _tag: "Part" as const, modelId, part, started })))
 
 export const pullModel = (
   modelInput: string,
@@ -716,20 +694,18 @@ export const pullModel = (
   effect: Effect.gen(function* () {
     const reference = yield* parsePullReference(modelInput.trim())
     if (options.only !== undefined) {
-      const component = yield* parseCatalogComponent(options.only)
-      if ((reference._tag !== "Catalog" && reference._tag !== "Custom") || options.drafter !== undefined || options.force === true) {
-        return yield* new ModelCommandError({ message: "--only applies only to a recommended model, without --drafter or --force." })
+      const part = yield* parseModelPart(options.only)
+      if ((reference._tag !== "Model" && reference._tag !== "Legacy") || options.drafter !== undefined || options.force === true) {
+        return yield* new ModelCommandError({ message: "--only applies only to a model ID, without --drafter or --force." })
       }
-      return yield* withClient((client) => pullComponent(client, reference.modelId, component))
+      return yield* withClient((client) => resolveModelId(client, modelInput).pipe(
+        Effect.flatMap((modelId) => pullPart(client, modelId, part)),
+      ))
     }
-    if (reference._tag === "Catalog" && options.drafter !== undefined) {
+    if ((reference._tag === "Model" || reference._tag === "Legacy") && options.drafter !== undefined) {
+      const id = reference._tag === "Model" ? reference.modelId : reference.alias
       return yield* new ModelCommandError({
-        message: "Recommended models come with their drafter; --drafter applies only to other models from Hugging Face.",
-      })
-    }
-    if (reference._tag === "Custom" && options.drafter !== undefined) {
-      return yield* new ModelCommandError({
-        message: `Change this model's drafter with: magnitude models drafter ${reference.modelId} <auto | none | drafter>`,
+        message: `Change this model's drafter with: magnitude models drafter ${id} <auto | none | drafter>`,
       })
     }
     const drafter = yield* parseDrafterArgument(options.drafter ?? "auto")

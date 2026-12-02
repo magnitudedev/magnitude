@@ -25,18 +25,15 @@ use magnitude_service_contracts::bootstrap_protocol::{
 };
 use magnitude_service_contracts::models::{
     CandidateInspection, CandidateInspectionEvent, CandidateInspectionProgress,
-    CandidateInspectionProgressSink, CandidateInspectionRequest, CatalogComponent,
-    CatalogInstallationAdmission, CatalogInstallationOperation, CatalogInstallationOperationId,
-    CatalogInstallationRemoval, CatalogInstallations, CatalogInstallationsResponse, CatalogModel,
-    CatalogModelState, CatalogModels, CatalogModelsResponse, CustomModel, CustomModelOrigin,
-    CustomModelState, DrafterCandidatesRequest, DrafterCandidatesResponse, DrafterPruning,
-    EffectiveModel, FoundSource, LocalModelRemoval, LocalModels, LocalModelsConfiguration,
-    LocalModelsResponse, ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntryState,
-    ModelAssessmentSubject, ModelAssessments, ModelAssessmentsSnapshot, ModelCandidate,
-    ModelCandidates, ModelCapabilities, ModelDownload, ModelDownloadId, ModelDownloads,
-    ModelDownloadsResponse, ModelId, ModelInstance, ModelInstanceId, ModelInstancesInvalidation,
-    ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan, ParsedModelId,
-    StartModelDownloadRequest, StartModelDownloadResponse,
+    CandidateInspectionProgressSink, CandidateInspectionRequest, DrafterCandidatesRequest,
+    DrafterCandidatesResponse, DrafterPruning, ExploreCatalog, ExploreResponse, FoundSource,
+    LocalModel, LocalModelOrigin, LocalModelRemoval, LocalModelState, LocalModels,
+    LocalModelsConfiguration, LocalModelsResponse, ModelAssessment, ModelAssessmentDomainSnapshot,
+    ModelAssessmentEntryState, ModelAssessmentSubject, ModelAssessments, ModelAssessmentsSnapshot,
+    ModelCandidate, ModelCandidates, ModelCapabilities, ModelDownload, ModelDownloadId,
+    ModelDownloads, ModelDownloadsResponse, ModelId, ModelInstance, ModelInstanceId,
+    ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan,
+    ParsedModelId, StartModelDownloadRequest, StartModelDownloadResponse,
 };
 use magnitude_service_contracts::{
     ExecutionBackend, HardwareProvider, HardwareSnapshot, HuggingFaceCredential,
@@ -84,9 +81,8 @@ static NEXT_HTTP_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct AppState {
-    catalog_models: Option<Arc<dyn CatalogModels>>,
+    explore: Option<Arc<dyn ExploreCatalog>>,
     local_models: Option<Arc<dyn LocalModels>>,
-    catalog_installations: Option<Arc<dyn CatalogInstallations>>,
     model_assessments: Option<Arc<dyn ModelAssessments>>,
     model_downloads: Option<Arc<dyn ModelDownloads>>,
     model_candidates: Option<Arc<dyn ModelCandidates>>,
@@ -151,10 +147,8 @@ pub struct EnsureModelInstanceRequest {
 #[serde(rename_all = "kebab-case")]
 pub enum InferenceResourceTopic {
     Hardware,
-    Catalog,
     LocalModels,
     ModelAssessments,
-    CatalogInstallations,
     Downloads,
     Instances,
 }
@@ -163,10 +157,8 @@ impl InferenceResourceTopic {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Hardware => "hardware",
-            Self::Catalog => "catalog",
             Self::LocalModels => "local-models",
             Self::ModelAssessments => "model-assessments",
-            Self::CatalogInstallations => "catalog-installations",
             Self::Downloads => "downloads",
             Self::Instances => "instances",
         }
@@ -175,10 +167,8 @@ impl InferenceResourceTopic {
     fn parse(value: &str) -> Option<Self> {
         match value {
             "hardware" => Some(Self::Hardware),
-            "catalog" => Some(Self::Catalog),
             "local-models" => Some(Self::LocalModels),
             "model-assessments" => Some(Self::ModelAssessments),
-            "catalog-installations" => Some(Self::CatalogInstallations),
             "downloads" => Some(Self::Downloads),
             "instances" => Some(Self::Instances),
             _ => None,
@@ -218,9 +208,8 @@ impl AppState {
     /// Management state with no domain configured; the `with_*` builders configure each.
     pub fn new() -> Self {
         Self {
-            catalog_models: None,
+            explore: None,
             local_models: None,
-            catalog_installations: None,
             model_assessments: None,
             model_downloads: None,
             model_candidates: None,
@@ -236,13 +225,11 @@ impl AppState {
 
     pub fn with_model_domains(
         mut self,
-        catalog_models: Arc<dyn CatalogModels>,
+        explore: Arc<dyn ExploreCatalog>,
         local_models: Arc<dyn LocalModels>,
-        catalog_installations: Arc<dyn CatalogInstallations>,
     ) -> Self {
-        self.catalog_models = Some(catalog_models);
+        self.explore = Some(explore);
         self.local_models = Some(local_models);
-        self.catalog_installations = Some(catalog_installations);
         self
     }
 
@@ -305,33 +292,7 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
             "/api/v1/model-store",
             get(get_model_store).put(set_model_store),
         )
-        .route("/api/v1/catalog/models", get(catalog_models))
-        .route("/api/v1/catalog/models/{model_id}", get(catalog_model))
-        .route(
-            "/api/v1/catalog/models/{model_id}/install",
-            post(install_catalog_model),
-        )
-        .route(
-            "/api/v1/catalog/models/{model_id}/components/{component}/install",
-            post(install_catalog_component),
-        )
-        .route(
-            "/api/v1/catalog/models/{model_id}/installation",
-            axum::routing::delete(remove_catalog_model_installation),
-        )
-        .route("/api/v1/catalog/installations", get(catalog_installations))
-        .route(
-            "/api/v1/catalog/installations/{operation_id}",
-            get(catalog_installation),
-        )
-        .route(
-            "/api/v1/catalog/installations/{operation_id}/cancel",
-            post(cancel_catalog_installation),
-        )
-        .route(
-            "/api/v1/catalog/installations/{operation_id}/acknowledge-failure",
-            post(acknowledge_catalog_installation_failure),
-        )
+        .route("/api/v1/explore", get(get_explore))
         .route(
             "/api/v1/local-models/configuration",
             get(local_models_configuration).put(configure_local_models),
@@ -838,14 +799,6 @@ async fn watch_inference_events(
         .model_controller
         .as_ref()
         .ok_or_else(|| ApiError::server("model control is not configured"))?;
-    let installations = state
-        .catalog_installations
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog installations are not configured"))?;
-    let catalog = state
-        .catalog_models
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog models are not configured"))?;
     let local = state
         .local_models
         .as_ref()
@@ -871,19 +824,6 @@ async fn watch_inference_events(
                 }),
             )
         });
-    let installation_events =
-        futures_util::StreamExt::map(installations.watch_catalog_installations(), |event| {
-            InferenceResourceInvalidation {
-                topic: InferenceResourceTopic::CatalogInstallations,
-                revision: event.revision,
-            }
-        });
-    let catalog_events = futures_util::StreamExt::map(catalog.watch_catalog(), |event| {
-        InferenceResourceInvalidation {
-            topic: InferenceResourceTopic::Catalog,
-            revision: event.revision,
-        }
-    });
     let local_events =
         futures_util::StreamExt::map(local.watch_local(), |event| InferenceResourceInvalidation {
             topic: InferenceResourceTopic::LocalModels,
@@ -900,14 +840,8 @@ async fn watch_inference_events(
             revision: event.revision,
         });
     let events = futures_util::stream::select(
-        futures_util::stream::select(
-            futures_util::stream::select(instance_events, installation_events),
-            catalog_events,
-        ),
-        futures_util::stream::select(
-            futures_util::stream::select(local_events, download_events),
-            assessment_events,
-        ),
+        futures_util::stream::select(instance_events, local_events),
+        futures_util::stream::select(download_events, assessment_events),
     );
     let events = futures_util::StreamExt::filter(events, move |event| {
         std::future::ready(
@@ -1097,201 +1031,18 @@ async fn configure_hugging_face_credential(
         .map_err(ApiError::from_inventory)
 }
 
-#[utoipa::path(get, path = "/api/v1/catalog/models", operation_id = "listCatalogModels", tag = "catalog",
+#[utoipa::path(get, path = "/api/v1/explore", operation_id = "getExplore", tag = "explore",
     responses(
-        (status = 200, description = "Catalog declarations and current managed local state", body = CatalogModelsResponse),
-        (status = 500, description = "Catalog state unavailable", body = ErrorResponse)
+        (status = 200, description = "Read-only Explore overlay: curated models, families, and legacy alias maps", body = ExploreResponse),
+        (status = 500, description = "Explore feed unavailable", body = ErrorResponse)
     )
 )]
-async fn catalog_models(
-    State(state): State<AppState>,
-) -> Result<Json<CatalogModelsResponse>, ApiError> {
+async fn get_explore(State(state): State<AppState>) -> Result<Json<ExploreResponse>, ApiError> {
     state
-        .catalog_models
+        .explore
         .as_ref()
-        .ok_or_else(|| ApiError::server("catalog models are not configured"))?
-        .list_catalog()
-        .await
-        .map(Json)
-        .map_err(ApiError::from_inventory)
-}
-
-#[utoipa::path(get, path = "/api/v1/catalog/models/{model_id}", operation_id = "getCatalogModel", tag = "catalog",
-    params(("model_id" = String, Path, description = "Canonical catalog model ID")),
-    responses(
-        (status = 200, description = "Exact catalog model", body = CatalogModel),
-        (status = 404, description = "Catalog model not found", body = ErrorResponse),
-        (status = 500, description = "Catalog state unavailable", body = ErrorResponse)
-    )
-)]
-async fn catalog_model(
-    State(state): State<AppState>,
-    Path(model_id): Path<String>,
-) -> Result<Json<CatalogModel>, ApiError> {
-    let parsed_id = model_id
-        .parse::<ModelId>()
-        .map_err(|error| ApiError::invalid(error.to_string()))?;
-    state
-        .catalog_models
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog models are not configured"))?
-        .list_catalog()
-        .await
-        .map_err(ApiError::from_inventory)?
-        .models
-        .into_iter()
-        .find(|model| model.id == parsed_id)
-        .map(Json)
-        .ok_or_else(|| ApiError::from_inventory(InventoryError::NotFound(model_id)))
-}
-
-#[utoipa::path(post, path = "/api/v1/catalog/models/{model_id}/install", operation_id = "installCatalogModel", tag = "catalog",
-    params(("model_id" = String, Path, description = "Canonical catalog model ID")),
-    responses(
-        (status = 200, description = "Catalog installation admission", body = CatalogInstallationAdmission),
-        (status = 404, description = "Catalog model not found", body = ErrorResponse),
-        (status = 409, description = "Installation cannot be admitted", body = ErrorResponse),
-        (status = 500, description = "Installation failed", body = ErrorResponse)
-    )
-)]
-async fn install_catalog_model(
-    State(state): State<AppState>,
-    Path(model_id): Path<String>,
-) -> Result<Json<CatalogInstallationAdmission>, ApiError> {
-    let parsed_id = model_id
-        .parse::<ModelId>()
-        .map_err(|error| ApiError::invalid(error.to_string()))?;
-    state
-        .catalog_models
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog models are not configured"))?
-        .install_catalog_model(&parsed_id)
-        .await
-        .map(Json)
-        .map_err(ApiError::from_inventory)
-}
-
-#[utoipa::path(post, path = "/api/v1/catalog/models/{model_id}/components/{component}/install", operation_id = "installCatalogComponent", tag = "catalog",
-    params(
-        ("model_id" = String, Path, description = "Canonical model ID"),
-        ("component" = CatalogComponent, Path, description = "The one component to fetch")
-    ),
-    responses(
-        (status = 200, description = "Catalog installation admission", body = CatalogInstallationAdmission),
-        (status = 404, description = "Catalog model not found", body = ErrorResponse),
-        (status = 409, description = "Installation cannot be admitted", body = ErrorResponse),
-        (status = 500, description = "Installation failed", body = ErrorResponse)
-    )
-)]
-async fn install_catalog_component(
-    State(state): State<AppState>,
-    Path((model_id, component)): Path<(String, CatalogComponent)>,
-) -> Result<Json<CatalogInstallationAdmission>, ApiError> {
-    let parsed_id = model_id
-        .parse::<ModelId>()
-        .map_err(|error| ApiError::invalid(error.to_string()))?;
-    state
-        .catalog_models
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog models are not configured"))?
-        .install_catalog_component(&parsed_id, component)
-        .await
-        .map(Json)
-        .map_err(ApiError::from_inventory)
-}
-
-#[utoipa::path(delete, path = "/api/v1/catalog/models/{model_id}/installation", operation_id = "removeCatalogModelInstallation", tag = "catalog",
-    params(("model_id" = String, Path, description = "Canonical model ID")),
-    responses(
-        (status = 200, description = "Managed catalog installation removal result", body = CatalogInstallationRemoval),
-        (status = 404, description = "Catalog model not found", body = ErrorResponse),
-        (status = 409, description = "Model is live", body = ErrorResponse),
-        (status = 500, description = "Removal failed", body = ErrorResponse)
-    )
-)]
-async fn remove_catalog_model_installation(
-    State(state): State<AppState>,
-    Path(model_id): Path<String>,
-) -> Result<Json<CatalogInstallationRemoval>, ApiError> {
-    let parsed_id = model_id
-        .parse::<ModelId>()
-        .map_err(|error| ApiError::invalid(error.to_string()))?;
-    state
-        .catalog_models
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog models are not configured"))?
-        .remove_catalog_model_installation(&parsed_id)
-        .await
-        .map(Json)
-        .map_err(ApiError::from_inventory)
-}
-
-#[utoipa::path(get, path = "/api/v1/catalog/installations", operation_id = "listCatalogInstallations", tag = "catalog",
-    responses((status = 200, description = "Managed catalog installation occurrences", body = CatalogInstallationsResponse))
-)]
-async fn catalog_installations(
-    State(state): State<AppState>,
-) -> Result<Json<CatalogInstallationsResponse>, ApiError> {
-    state
-        .catalog_installations
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog installations are not configured"))?
-        .list_catalog_installations()
-        .await
-        .map(Json)
-        .map_err(ApiError::from_inventory)
-}
-
-#[utoipa::path(get, path = "/api/v1/catalog/installations/{operation_id}", operation_id = "getCatalogInstallation", tag = "catalog",
-    params(("operation_id" = String, Path)), responses((status = 200, body = CatalogInstallationOperation), (status = 404, body = ErrorResponse))
-)]
-async fn catalog_installation(
-    State(state): State<AppState>,
-    Path(operation_id): Path<String>,
-) -> Result<Json<CatalogInstallationOperation>, ApiError> {
-    state
-        .catalog_installations
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog installations are not configured"))?
-        .list_catalog_installations()
-        .await
-        .map_err(ApiError::from_inventory)?
-        .operations
-        .into_iter()
-        .find(|operation| operation.operation_id.0 == operation_id)
-        .map(Json)
-        .ok_or_else(|| ApiError::from_inventory(InventoryError::NotFound(operation_id)))
-}
-
-#[utoipa::path(post, path = "/api/v1/catalog/installations/{operation_id}/cancel", operation_id = "cancelCatalogInstallation", tag = "catalog",
-    params(("operation_id" = String, Path)), responses((status = 200, body = CatalogInstallationOperation), (status = 404, body = ErrorResponse))
-)]
-async fn cancel_catalog_installation(
-    State(state): State<AppState>,
-    Path(operation_id): Path<String>,
-) -> Result<Json<CatalogInstallationOperation>, ApiError> {
-    state
-        .catalog_installations
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog installations are not configured"))?
-        .cancel_catalog_installation(&CatalogInstallationOperationId(operation_id))
-        .await
-        .map(Json)
-        .map_err(ApiError::from_inventory)
-}
-
-#[utoipa::path(post, path = "/api/v1/catalog/installations/{operation_id}/acknowledge-failure", operation_id = "acknowledgeCatalogInstallationFailure", tag = "catalog",
-    params(("operation_id" = String, Path)), responses((status = 200, body = CatalogInstallationOperation), (status = 404, body = ErrorResponse))
-)]
-async fn acknowledge_catalog_installation_failure(
-    State(state): State<AppState>,
-    Path(operation_id): Path<String>,
-) -> Result<Json<CatalogInstallationOperation>, ApiError> {
-    state
-        .catalog_installations
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog installations are not configured"))?
-        .acknowledge_catalog_installation_failure(&CatalogInstallationOperationId(operation_id))
+        .ok_or_else(|| ApiError::server("explore catalog is not configured"))?
+        .explore()
         .await
         .map(Json)
         .map_err(ApiError::from_inventory)
@@ -1733,13 +1484,17 @@ async fn model_assessments(
 async fn standard_models(
     State(state): State<AppState>,
 ) -> Result<Json<OpenAiModelsResponse>, ApiError> {
-    let catalog = state
-        .catalog_models
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog models are not configured"))?
-        .list_catalog()
-        .await
-        .map_err(ApiError::from_inventory)?;
+    let explore_by_id = match &state.explore {
+        Some(explore) => explore
+            .explore()
+            .await
+            .map_err(ApiError::from_inventory)?
+            .models
+            .into_iter()
+            .map(|model| (model.id.clone(), model))
+            .collect::<BTreeMap<_, _>>(),
+        None => BTreeMap::new(),
+    };
     let local = local_models_domain(&state)?
         .list_local()
         .await
@@ -1752,68 +1507,59 @@ async fn standard_models(
         .await
         .map_err(ApiError::from_inventory)?;
     let offered = offered_models(&assessment_snapshot);
-    let catalog_models = catalog.models.into_iter().filter_map(|model| {
-        let CatalogModelState::Installed { effective, .. } = model.local_state else {
-            return None;
-        };
-        let EffectiveModel::Ready { .. } = effective else {
-            return None;
-        };
-        let offered = offered.get(&ModelAssessmentSubject::Catalog {
-            model_id: model.id.clone(),
-            selection: magnitude_service_contracts::models::CatalogModelSelection::Effective,
-        })?;
-        let name = format!("{} ({})", model.display_name, model.variant_label);
-        let id = model.id.to_string();
-        open_ai_model(
-            id,
-            "magnitude",
-            name,
-            model.description,
-            offered.served.context_length,
-            offered.capabilities.clone(),
-        )
-    });
-    let custom_models = local.models.into_iter().filter_map(|model| {
-        let CustomModelState::Ready { .. } = &model.state else {
-            return None;
-        };
-        let offered = offered.get(&ModelAssessmentSubject::Custom {
-            model_id: model.model_id.clone(),
-        })?;
-        let (owned_by, description) = custom_model_source(&model);
-        open_ai_model(
-            model.model_id.to_string(),
-            owned_by,
-            model.display_name,
-            description,
-            offered.served.context_length,
-            offered.capabilities.clone(),
-        )
-    });
-    let data = catalog_models.chain(custom_models).collect();
+    let data = local
+        .models
+        .into_iter()
+        .filter_map(|model| {
+            let LocalModelState::Ready { .. } = &model.state else {
+                return None;
+            };
+            let offered = offered.get(&ModelAssessmentSubject {
+                model_id: model.model_id.clone(),
+            })?;
+            let (owned_by, name, description) = match explore_by_id.get(&model.model_id) {
+                Some(explore) => (
+                    "magnitude",
+                    format!("{} ({})", explore.display_name, explore.variant_label),
+                    explore.description.clone(),
+                ),
+                None => {
+                    let (owned_by, description) = local_model_source(&model);
+                    (owned_by, model.display_name, description)
+                }
+            };
+            open_ai_model(
+                model.model_id.to_string(),
+                owned_by,
+                name,
+                description,
+                offered.served.context_length,
+                offered.capabilities.clone(),
+            )
+        })
+        .collect();
     Ok(Json(OpenAiModelsResponse {
         object: "list",
         data,
     }))
 }
 
-/// The `owned_by` label and description of a custom model, which name where its files came from.
-fn custom_model_source(model: &CustomModel) -> (&'static str, String) {
+/// The `owned_by` label and description of a local model, which name where its files came from.
+fn local_model_source(model: &LocalModel) -> (&'static str, String) {
     let repository = match model.model_id.parsed() {
         ParsedModelId::HuggingFace { repository_id, .. } => Some(repository_id),
-        ParsedModelId::Catalog { .. } | ParsedModelId::Local { .. } => None,
+        ParsedModelId::Local { .. } => None,
     };
     let from = |label: &str| match &repository {
         Some(repository) => format!("{label} ({repository})", repository = repository.as_str()),
         None => label.to_owned(),
     };
     match &model.origin {
-        CustomModelOrigin::Added { repository, .. } => (
+        LocalModelOrigin::Added { repository, .. } => (
             "huggingface",
             format!("Added from Hugging Face ({})", repository.as_str()),
         ),
-        CustomModelOrigin::Found { source } => match source {
+        LocalModelOrigin::Found { source } => match source {
             FoundSource::HuggingFaceCache => {
                 ("huggingface-cache", from("Found in the Hugging Face cache"))
             }
@@ -1834,13 +1580,12 @@ struct OfferedModel {
 /// Every offered model: one whose assessment is `Fits`. A model that does not fit or that the
 /// engine cannot run is never offered for inference.
 fn offered_models(snapshot: &ModelAssessmentsSnapshot) -> BTreeMap<ModelAssessmentSubject, OfferedModel> {
-    [&snapshot.catalog, &snapshot.custom]
-        .into_iter()
-        .filter_map(|domain| match domain {
-            ModelAssessmentDomainSnapshot::Available { entries, .. } => Some(entries),
-            ModelAssessmentDomainSnapshot::Pending { .. } => None,
-        })
-        .flatten()
+    let entries = match &snapshot.models {
+        ModelAssessmentDomainSnapshot::Available { entries, .. } => entries.as_slice(),
+        ModelAssessmentDomainSnapshot::Pending { .. } => &[],
+    };
+    entries
+        .iter()
         .filter_map(|entry| match &entry.state {
             ModelAssessmentEntryState::Assessed {
                 capabilities,
@@ -1856,9 +1601,7 @@ fn offered_models(snapshot: &ModelAssessmentsSnapshot) -> BTreeMap<ModelAssessme
                 )),
                 _ => None,
             },
-            ModelAssessmentEntryState::Assessed { .. }
-            | ModelAssessmentEntryState::Assessing
-            | ModelAssessmentEntryState::Dropped => None,
+            ModelAssessmentEntryState::Assessing | ModelAssessmentEntryState::Dropped => None,
         })
         .collect()
 }
@@ -1944,15 +1687,7 @@ mod document {
             hardware,
             get_model_store,
             set_model_store,
-            catalog_models,
-            catalog_model,
-            install_catalog_model,
-            install_catalog_component,
-            remove_catalog_model_installation,
-            catalog_installations,
-            catalog_installation,
-            cancel_catalog_installation,
-            acknowledge_catalog_installation_failure,
+            get_explore,
             local_models_configuration,
             configure_local_models,
             local_models,
@@ -1989,7 +1724,7 @@ mod document {
         components(schemas(
             HealthResponse,
             HardwareSnapshot,
-            CatalogModelsResponse,
+            ExploreResponse,
             LocalModelsConfiguration,
             LocalModelsResponse,
             LocalModelRemoval,
@@ -2005,10 +1740,6 @@ mod document {
             StartModelDownloadResponse,
             ModelDownload,
             ModelAssessmentsSnapshot,
-            CatalogInstallationsResponse,
-            CatalogInstallationAdmission,
-            CatalogInstallationRemoval,
-            CatalogComponent,
             EnsureModelInstanceRequest,
             OpenAiModel,
             OpenAiModelArchitecture,
@@ -2554,7 +2285,11 @@ mod tests {
             Box::pin(async move {
                 Ok(HuggingFaceRepositoryCheck::Model {
                     architecture: request.architecture,
-                    variant_of: Some("qwen3.6-35b-a3b:gguf:q4".parse().unwrap()),
+                    variant_of: Some(
+                        "hf:unsloth/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
+                            .parse()
+                            .unwrap(),
+                    ),
                     developer: None,
                     base: None,
                     unsupported: Vec::new(),
@@ -2706,7 +2441,10 @@ mod tests {
             serde_json::from_slice(&check.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert_eq!(check_body["_tag"], "Model");
-        assert_eq!(check_body["variantOf"], "qwen3.6-35b-a3b:gguf:q4");
+        assert_eq!(
+            check_body["variantOf"],
+            "hf:unsloth/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
+        );
         assert_eq!(check_body["unsupported"], json!([]));
         assert!(check_body.get("recommended").is_none());
 
@@ -2817,7 +2555,7 @@ mod tests {
                     revision: 0,
                     instances: vec![ModelInstance {
                         id: ModelInstanceId("test-instance".to_owned()),
-                        model_id: "test-model:gguf:f16".parse().unwrap(),
+                        model_id: "hf:test/model/model-f16.gguf".parse().unwrap(),
                         lifecycle: ModelInstanceLifecycle::Ready {
                             allocation: ModelInstanceAllocation {
                                 context_window_tokens: 1,
@@ -2875,8 +2613,7 @@ mod tests {
             environment_id: magnitude_service_contracts::models::AssessmentEnvironmentId(
                 "environment".to_owned(),
             ),
-            catalog: ModelAssessmentDomainSnapshot::Pending { source_revision: 0 },
-            custom: ModelAssessmentDomainSnapshot::Pending { source_revision: 0 },
+            models: ModelAssessmentDomainSnapshot::Pending { source_revision: 0 },
             measurement: magnitude_service_contracts::models::MeasurementState::Measuring {
                 progress: None,
             },
@@ -2896,7 +2633,7 @@ mod tests {
                 .unwrap();
         assert_eq!(body["revision"], 7);
         assert_eq!(body["environmentId"], "environment");
-        assert_eq!(body["catalog"]["_tag"], "Pending");
+        assert_eq!(body["models"]["_tag"], "Pending");
         assert_eq!(body["measurement"]["_tag"], "Measuring");
     }
 
@@ -3068,11 +2805,11 @@ mod tests {
     }
 
     use magnitude_service_contracts::models::{
-        CandidateFile, CandidateSource, CatalogInstallationAdmission, CatalogInstallationRemoval,
-        CustomModelCatalogAttribution, CustomModelFile, DrafterCandidate, DrafterCategory,
-        DrafterLineage, DrafterReference, DrafterVerdict, KnownUnsupportedReason,
-        ModelDomainInvalidation, ModelDownloadState, ModelDownloadsInvalidation, ModelMetadata,
-        ModelPackage, ModelPackageId, ModelPackageProperties, ModelPackageSource, ReadyModel,
+        CandidateFile, CandidateSource, DrafterCandidate, DrafterCategory, DrafterLineage,
+        DrafterReference, DrafterVerdict, ExploreCatalog, ExploreResponse,
+        KnownUnsupportedReason, LocalModel, LocalModelFile, LocalModelOrigin, LocalModelState,
+        ModelDomainInvalidation, ModelDownloadState, ModelDownloadsInvalidation, ModelMetadata, ModelPackage,
+        ModelPackageId, ModelPackageProperties, ModelPackageSource, ReadyModel,
         ResolvedModelInstallation, ServableModelBundle, ServingProfile, SpeculativeMethod,
         UnsupportedLocalModel, UnsupportedReason,
     };
@@ -3081,15 +2818,19 @@ mod tests {
         "local:model-q4_k_m:abababababab".parse().unwrap()
     }
 
-    fn custom_model(model_id: ModelId, origin: CustomModelOrigin) -> CustomModel {
-        CustomModel {
+    fn custom_model(model_id: ModelId, origin: LocalModelOrigin) -> LocalModel {
+        LocalModel {
             model_id,
             origin,
             display_name: "Fine Tune".to_owned(),
             variant_label: Some("Q4_K_M".to_owned()),
-            variant_of: Some("qwen3.6-35b-a3b:gguf:q4".parse().unwrap()),
+            variant_of: Some(
+                "hf:unsloth/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
+                    .parse()
+                    .unwrap(),
+            ),
             developer: None,
-            files: vec![CustomModelFile {
+            files: vec![LocalModelFile {
                 path: "/models/fine-tune.gguf".into(),
                 size_bytes: 100,
             }],
@@ -3097,14 +2838,15 @@ mod tests {
             projector: None,
             drafter: None,
             drafter_pending: false,
+            drafter_withheld: false,
             recommended_drafter: None,
             license: None,
             profile: ServingProfile {
                 context_length: 8192,
             },
             update_commit: None,
-            aliases: Vec::new(),
-            state: CustomModelState::Ready {
+            legacy_aliases: Vec::new(),
+            state: LocalModelState::Ready {
                 installation: ResolvedModelInstallation::Resolved {
                     installed_bytes: 100,
                     primary_path: "/models/fine-tune.gguf".into(),
@@ -3125,7 +2867,6 @@ mod tests {
                     },
                     speculative_method: None,
                 },
-                catalog_attribution: CustomModelCatalogAttribution::NotInCatalog,
             },
         }
     }
@@ -3147,14 +2888,14 @@ mod tests {
                 reconciliation_complete: true,
                 models: vec![custom_model(
                     local_model_id(),
-                    CustomModelOrigin::Found {
+                    LocalModelOrigin::Found {
                         source: FoundSource::Ollama,
                     },
                 )],
                 hidden: Vec::new(),
                 unsupported: vec![UnsupportedLocalModel {
                     display_name: "DeepSeek V4 Flash".to_owned(),
-                    origin: CustomModelOrigin::Found {
+                    origin: LocalModelOrigin::Found {
                         source: FoundSource::LmStudio,
                     },
                     path: "/lmstudio/deepseek.gguf".into(),
@@ -3320,7 +3061,6 @@ mod tests {
                         download_bytes: 100,
                         assessment: Some(fits_assessment()),
                         recommended: true,
-                        catalog_model: None,
                         on_this_computer: None,
                         drafter: None,
                     }],
@@ -3337,9 +3077,14 @@ mod tests {
             Box::pin(async {
                 Ok(DrafterCandidatesResponse {
                     candidates: vec![DrafterCandidate {
-                        category: DrafterCategory::CatalogDrafter,
-                        reference: DrafterReference::Catalog {
-                            model_id: "qwen3.6-35b-a3b:gguf:q4".parse().unwrap(),
+                        category: DrafterCategory::CuratedDrafter,
+                        reference: DrafterReference::HuggingFace {
+                            repository: magnitude_service_contracts::models::HuggingFaceRepositoryId::new(
+                                "magnitudedev/Qwen3.6-35B-A3B-DFlash-GGUF",
+                            )
+                            .unwrap(),
+                            commit: "a".repeat(40),
+                            path: "Qwen3.6-35B-A3B-DFlash-Q8_0.gguf".to_owned(),
                         },
                         name: "Magnitude DFlash for Qwen3.6 35B-A3B".to_owned(),
                         label: "Trained for Qwen3.6 35B-A3B".to_owned(),
@@ -3475,89 +3220,23 @@ mod tests {
         }
     }
 
-    struct EmptyCatalog;
+    struct EmptyExplore;
 
-    impl CatalogModels for EmptyCatalog {
-        fn list_catalog(&self) -> BoxFuture<'_, Result<CatalogModelsResponse, InventoryError>> {
+    impl ExploreCatalog for EmptyExplore {
+        fn explore(&self) -> BoxFuture<'_, Result<ExploreResponse, InventoryError>> {
             Box::pin(async {
-                Ok(CatalogModelsResponse {
-                    revision: 0,
-                    reconciliation_complete: true,
+                Ok(ExploreResponse {
                     models: Vec::new(),
                     families: Vec::new(),
+                    legacy_aliases: std::collections::BTreeMap::new(),
+                    legacy_drafter_aliases: std::collections::BTreeMap::new(),
                 })
             })
-        }
-
-        fn install_catalog_model(
-            &self,
-            model_id: &ModelId,
-        ) -> BoxFuture<'_, Result<CatalogInstallationAdmission, InventoryError>> {
-            let model_id = model_id.to_string();
-            Box::pin(async move { Err(InventoryError::NotFound(model_id)) })
-        }
-
-        fn install_catalog_component(
-            &self,
-            model_id: &ModelId,
-            _component: CatalogComponent,
-        ) -> BoxFuture<'_, Result<CatalogInstallationAdmission, InventoryError>> {
-            let model_id = model_id.to_string();
-            Box::pin(async move { Err(InventoryError::NotFound(model_id)) })
-        }
-
-        fn remove_catalog_model_installation(
-            &self,
-            model_id: &ModelId,
-        ) -> BoxFuture<'_, Result<CatalogInstallationRemoval, InventoryError>> {
-            let model_id = model_id.to_string();
-            Box::pin(async move { Err(InventoryError::NotFound(model_id)) })
-        }
-
-        fn watch_catalog(&self) -> BoxStream<'static, ModelDomainInvalidation> {
-            Box::pin(futures_util::stream::empty())
-        }
-    }
-
-    struct NoInstallations;
-
-    impl CatalogInstallations for NoInstallations {
-        fn watch_catalog_installations(
-            &self,
-        ) -> BoxStream<'static, magnitude_service_contracts::models::CatalogInstallationsInvalidation>
-        {
-            Box::pin(futures_util::stream::empty())
-        }
-
-        fn list_catalog_installations(
-            &self,
-        ) -> BoxFuture<'_, Result<CatalogInstallationsResponse, InventoryError>> {
-            Box::pin(async {
-                Ok(CatalogInstallationsResponse {
-                    operations: Vec::new(),
-                })
-            })
-        }
-
-        fn cancel_catalog_installation(
-            &self,
-            id: &CatalogInstallationOperationId,
-        ) -> BoxFuture<'_, Result<CatalogInstallationOperation, InventoryError>> {
-            let id = id.0.clone();
-            Box::pin(async move { Err(InventoryError::NotFound(id)) })
-        }
-
-        fn acknowledge_catalog_installation_failure(
-            &self,
-            id: &CatalogInstallationOperationId,
-        ) -> BoxFuture<'_, Result<CatalogInstallationOperation, InventoryError>> {
-            let id = id.0.clone();
-            Box::pin(async move { Err(InventoryError::NotFound(id)) })
         }
     }
 
     fn local_models_state(local: Arc<StubLocalModels>) -> AppState {
-        AppState::new().with_model_domains(Arc::new(EmptyCatalog), local, Arc::new(NoInstallations))
+        AppState::new().with_model_domains(Arc::new(EmptyExplore), local)
     }
 
     async fn send(app: Router, request: Request<Body>) -> (StatusCode, Value) {
@@ -3830,7 +3509,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["candidates"][0]["category"], "CatalogDrafter");
+        assert_eq!(body["candidates"][0]["category"], "CuratedDrafter");
         assert_eq!(body["candidates"][0]["lineage"], "Lineage");
         assert_eq!(body["candidates"][0]["onThisComputer"], false);
 
@@ -3980,40 +3659,35 @@ mod tests {
                 },
                 template_fingerprint: "template".to_owned(),
                 fingerprint: None,
+                drafter_withheld: false,
                 profiles: vec![assessment],
             },
         }
     }
 
     fn assessments_snapshot(
-        catalog: Vec<magnitude_service_contracts::models::ModelAssessmentEntry>,
-        custom: Vec<magnitude_service_contracts::models::ModelAssessmentEntry>,
+        models: Vec<magnitude_service_contracts::models::ModelAssessmentEntry>,
     ) -> ModelAssessmentsSnapshot {
         ModelAssessmentsSnapshot {
             revision: 1,
             environment_id: magnitude_service_contracts::models::AssessmentEnvironmentId(
                 "environment".to_owned(),
             ),
-            catalog: ModelAssessmentDomainSnapshot::Available {
-                source_revision: 3,
-                entries: catalog,
-            },
-            custom: ModelAssessmentDomainSnapshot::Available {
+            models: ModelAssessmentDomainSnapshot::Available {
                 source_revision: 4,
-                entries: custom,
+                entries: models,
             },
             measurement: magnitude_service_contracts::models::MeasurementState::Measured,
         }
     }
 
     async fn standard_models_with_custom_assessment(assessment: ModelAssessment) -> Value {
-        let custom = ModelAssessmentSubject::Custom {
+        let subject = ModelAssessmentSubject {
             model_id: local_model_id(),
         };
-        let assessments = Arc::new(StubModelAssessments(assessments_snapshot(
-            Vec::new(),
-            vec![assessed_entry(custom, assessment)],
-        )));
+        let assessments = Arc::new(StubModelAssessments(assessments_snapshot(vec![
+            assessed_entry(subject, assessment),
+        ])));
         let state = local_models_state(StubLocalModels::new()).with_model_assessments(assessments);
         let (status, body) = send(
             test_app(state),
@@ -4074,7 +3748,7 @@ mod tests {
     #[tokio::test]
     async fn standard_models_omit_a_reasoning_model_without_a_default_effort() {
         let mut entry = assessed_entry(
-            ModelAssessmentSubject::Custom {
+            ModelAssessmentSubject {
                 model_id: local_model_id(),
             },
             fits_assessment(),
@@ -4087,10 +3761,7 @@ mod tests {
             efforts: vec!["none".to_owned(), "high".to_owned()],
             default_effort: None,
         };
-        let assessments = Arc::new(StubModelAssessments(assessments_snapshot(
-            Vec::new(),
-            vec![entry],
-        )));
+        let assessments = Arc::new(StubModelAssessments(assessments_snapshot(vec![entry])));
         let state = local_models_state(StubLocalModels::new()).with_model_assessments(assessments);
         let (status, body) = send(
             test_app(state),
@@ -4111,36 +3782,34 @@ mod tests {
 
     #[test]
     fn only_fitting_models_are_offered() {
-        let catalog_fits = ModelAssessmentSubject::Catalog {
-            model_id: "qwen3.6-35b-a3b:gguf:q4".parse().unwrap(),
-            selection: magnitude_service_contracts::models::CatalogModelSelection::Effective,
+        let explore_fits = ModelAssessmentSubject {
+            model_id: "hf:unsloth/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
+                .parse()
+                .unwrap(),
         };
-        let catalog_too_large = ModelAssessmentSubject::Catalog {
-            model_id: "qwen3.6-27b:gguf:q4".parse().unwrap(),
-            selection: magnitude_service_contracts::models::CatalogModelSelection::Effective,
+        let explore_too_large = ModelAssessmentSubject {
+            model_id: "hf:unsloth/Qwen3.6-27B-GGUF/Qwen3.6-27B-UD-Q4_K_XL.gguf"
+                .parse()
+                .unwrap(),
         };
-        let custom_fits = ModelAssessmentSubject::Custom {
+        let custom_fits = ModelAssessmentSubject {
             model_id: "hf:owner/repo/fits.gguf".parse().unwrap(),
         };
-        let custom_unsupported = ModelAssessmentSubject::Custom {
+        let custom_unsupported = ModelAssessmentSubject {
             model_id: "hf:owner/repo/unsupported.gguf".parse().unwrap(),
         };
-        let snapshot = assessments_snapshot(
-            vec![
-                assessed_entry(catalog_fits.clone(), fits_assessment()),
-                assessed_entry(catalog_too_large, does_not_fit_assessment()),
-            ],
-            vec![
-                assessed_entry(custom_fits.clone(), fits_assessment()),
-                assessed_entry(custom_unsupported, unsupported_assessment()),
-            ],
-        );
+        let snapshot = assessments_snapshot(vec![
+            assessed_entry(explore_fits.clone(), fits_assessment()),
+            assessed_entry(explore_too_large, does_not_fit_assessment()),
+            assessed_entry(custom_fits.clone(), fits_assessment()),
+            assessed_entry(custom_unsupported, unsupported_assessment()),
+        ]);
         assert_eq!(
             offered_models(&snapshot)
                 .into_keys()
                 .collect::<Vec<_>>(),
             {
-                let mut expected = vec![catalog_fits, custom_fits];
+                let mut expected = vec![explore_fits, custom_fits];
                 expected.sort();
                 expected
             }
@@ -4157,7 +3826,7 @@ mod tests {
             (
                 custom_model(
                     hf_id.clone(),
-                    CustomModelOrigin::Added {
+                    LocalModelOrigin::Added {
                         repository,
                         commit: "c".repeat(40),
                     },
@@ -4167,7 +3836,7 @@ mod tests {
             (
                 custom_model(
                     hf_id.clone(),
-                    CustomModelOrigin::Found {
+                    LocalModelOrigin::Found {
                         source: FoundSource::HuggingFaceCache,
                     },
                 ),
@@ -4179,7 +3848,7 @@ mod tests {
             (
                 custom_model(
                     hf_id,
-                    CustomModelOrigin::Found {
+                    LocalModelOrigin::Found {
                         source: FoundSource::LmStudio,
                     },
                 ),
@@ -4188,7 +3857,7 @@ mod tests {
             (
                 custom_model(
                     local_model_id(),
-                    CustomModelOrigin::Found {
+                    LocalModelOrigin::Found {
                         source: FoundSource::Folder {
                             path: "/models".into(),
                         },
@@ -4199,7 +3868,7 @@ mod tests {
         ];
         for (model, (owned_by, description)) in cases {
             assert_eq!(
-                custom_model_source(&model),
+                local_model_source(&model),
                 (owned_by, description.to_owned())
             );
         }
@@ -4254,7 +3923,7 @@ mod tests {
             "DrafterVerdict",
             "ProjectorVerdict",
             "ModelFingerprint",
-            "CustomModel",
+            "LocalModel",
             "LocalModelsConfiguration",
             "HuggingFaceCredential",
             "HuggingFaceAccess",

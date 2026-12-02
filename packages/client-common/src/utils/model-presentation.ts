@@ -1,9 +1,9 @@
 import { Option } from "effect"
 import {
-  customModelSourceLabel,
   formatModelDisplayName,
   installedAcquisition,
   localModelServingState,
+  localModelSourceLabel,
   parseModelId,
   type HuggingFaceFormModelId,
   type LocalInferenceBackend,
@@ -27,21 +27,23 @@ export const formatLocalInferenceBackend = (backend: LocalInferenceBackend): str
 }
 
 /**
- * A model's quant by its full name, the same wherever it is named: a recommended model's quant as published
- * ("UD-Q4_K_XL", "QAD-Q4_0"), any other model's variant label. A recommended model's variant label is a shorthand
- * ("Q4", "Q4 QAT") that several quants share.
+ * A model's quant by its full name, the same wherever it is named: an Explore model's quant as published
+ * ("UD-Q4_K_XL", "QAD-Q4_0"), or any other model's variant label.
  */
 export const localModelQuantName = (model: LocalModel): string =>
-  model._tag === "Catalog" ? model.catalogData.quant.name : model.presentation.variantLabel
+  Option.match(model.explore, {
+    onSome: (explore) => explore.quant.name,
+    onNone: () => model.presentation.variantLabel,
+  })
 
 export const formatLocalModelDisplayName = (model: LocalModel): string => formatModelDisplayName(
   model.presentation.displayName,
   Option.some(ModelVariantLabelSchema.make(localModelQuantName(model))),
 )
 
-/** Whether a model's weights were trained at the precision they ship in; only the catalog knows this. */
+/** Whether a model's weights were trained at the precision they ship in. */
 export const localModelQuantizationAware = (model: LocalModel): boolean =>
-  model._tag === "Catalog" && model.catalogData.quantizationAware
+  Option.exists(model.explore, (explore) => explore.quantizationAware)
 
 /** The explanation behind a quantization-aware model's info icon. */
 export const quantizationAwareTooltip =
@@ -56,14 +58,17 @@ export const localModelSpeculativeMethodLabel = (model: LocalModel): Option.Opti
       ? Option.map(serving.speculativeMethod, formatSpeculativeMethod)
       : Option.none())
 
-/** The tag showing where a model's files came from: a custom model's source, or "Magnitude" for a catalog model Magnitude downloaded. */
+/** The tag showing where a model's files came from. */
 export const localModelSourceTag = (model: LocalModel): Option.Option<string> =>
-  model._tag === "Custom"
-    ? Option.some(model.presentation.sourceLabel)
-    : installedAcquisition(model.acquisitionState)?.installation.ownership === "Magnitude" ? Option.some("Magnitude") : Option.none()
+  Option.orElse(
+    model.presentation.sourceLabel,
+    () => installedAcquisition(model.acquisitionState)?.installation.ownership === "Magnitude"
+      ? Option.some("Magnitude")
+      : Option.none(),
+  )
 
 export const unsupportedLocalModelSourceTag = (model: UnsupportedLocalModel): string =>
-  customModelSourceLabel(model.origin)
+  localModelSourceLabel(model.origin)
 
 /** The recommended model's name for "Variant of <model>", matched by model ID, alias, or repository. */
 export const catalogVariantOfName = (
@@ -71,18 +76,18 @@ export const catalogVariantOfName = (
   variantOf: Option.Option<HuggingFaceFormModelId>,
 ): Option.Option<string> => Option.flatMap(variantOf, (modelId) => {
   const exact = models.find((model) =>
-    model._tag === "Catalog" && (model.modelId === modelId || model.catalogData.aliases.includes(modelId)))
+    Option.isSome(model.explore) && (model.modelId === modelId || model.legacyAliases.includes(modelId)))
   if (exact !== undefined) return Option.some(exact.presentation.displayName)
   const parsed = parseModelId(modelId)
   if (parsed._tag !== "HuggingFace") return Option.none()
   const repo = parsed.repositoryId.toLowerCase()
   return Option.fromNullable(models.find((model) =>
-    model._tag === "Catalog" && model.catalogData.quant.repository.toLowerCase() === repo)?.presentation.displayName)
+    Option.exists(model.explore, (explore) => explore.quant.repository.toLowerCase() === repo))?.presentation.displayName)
 })
 
 const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1_000
 
-/** How long ago a catalog model was released, in whole local calendar days ("93 days ago"). */
+/** How long ago a model was released, in whole local calendar days ("93 days ago"). */
 export const formatModelReleaseAge = (releaseDate: ModelReleaseDate, now = new Date()): string => {
   const [year, month, day] = releaseDate.split("-").map(Number) as [number, number, number]
   const elapsed = Math.max(0, Math.round((Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) - Date.UTC(year, month - 1, day)) / MILLISECONDS_PER_DAY))

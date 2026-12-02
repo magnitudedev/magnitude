@@ -23,7 +23,7 @@ import {
   comparisonTokensPerSecond,
   findLocalModelById,
   installedAcquisition,
-  type CatalogLocalModel,
+  localModelIsRecommended,
   type LocalModel,
   type LocalModelAssessment,
   type LocalModelFitsAssessment,
@@ -60,7 +60,7 @@ export const findModel = <M extends LocalModel>(
     : Effect.succeed(model)
 }
 
-export const isCatalogModel = (model: LocalModel): model is CatalogLocalModel => model._tag === "Catalog"
+export const isRecommendedModel = (model: LocalModel): boolean => localModelIsRecommended(model)
 
 export const residencyState = (model: LocalModel) => Option.getOrUndefined(localModelResidency(model))
 
@@ -158,16 +158,16 @@ export const residencyFailureReason = (model: LocalModel): Option.Option<string>
 export const percent = (completed: number, total: number): string =>
   `${total === 0 ? 0 : Math.round((completed / total) * 100)}%`
 
-/** The Hugging Face repository a model's files come from: a catalog quant's, an added model's, or a found model's `hf:` ID. */
+/** The Hugging Face repository a model's files come from: its Explore quant, added origin, or `hf:` ID. */
 export const modelRepository = (model: LocalModel): Option.Option<string> => {
-  if (model._tag === "Catalog") return Option.some(model.catalogData.quant.repository)
-  if (model.origin._tag === "Added") return Option.some(model.origin.repository)
+  if (Option.isSome(model.explore)) return Option.some(model.explore.value.quant.repository)
+  if (Option.isSome(model.origin) && model.origin.value._tag === "Added") return Option.some(model.origin.value.repository)
   const [form, owner, repo] = model.modelId.split(/[:/]/)
   return form === "hf" && owner !== undefined && repo !== undefined ? Option.some(`${owner}/${repo}`) : Option.none()
 }
 
 const quantName = (model: LocalModel): string =>
-  model._tag === "Catalog" ? model.catalogData.quant.name : model.presentation.variantLabel
+  Option.isSome(model.explore) ? model.explore.value.quant.name : model.presentation.variantLabel
 
 /** A model's quant: "4-bit unsloth UD-Q4_K_XL", with the bit width a ladder gave it when there is one. */
 export const modelQuant = (model: LocalModel, bits?: Option.Option<number>): string =>
@@ -175,17 +175,17 @@ export const modelQuant = (model: LocalModel, bits?: Option.Option<number>): str
 
 /** Where a model's files are: Magnitude's own downloads, or the other app or folder Magnitude found them in. */
 export const modelSource = (model: LocalModel): string => {
-  if (model._tag === "Catalog") {
-    return installedAcquisition(model.acquisitionState)?.installation.ownership === "External" ? "Another app" : "Magnitude"
+  if (Option.isSome(model.origin)) {
+    if (model.origin.value._tag === "Added") return "Magnitude"
+    switch (model.origin.value.source._tag) {
+      case "HuggingFaceCache": return "HF cache"
+      case "LmStudio": return "LM Studio"
+      case "LlamaCpp": return "llama.cpp"
+      case "Ollama": return "Ollama"
+      case "Folder": return "folder"
+    }
   }
-  if (model.origin._tag === "Added") return "Magnitude"
-  switch (model.origin.source._tag) {
-    case "HuggingFaceCache": return "HF cache"
-    case "LmStudio": return "LM Studio"
-    case "LlamaCpp": return "llama.cpp"
-    case "Ollama": return "Ollama"
-    case "Folder": return "folder"
-  }
+  return installedAcquisition(model.acquisitionState)?.installation.ownership === "External" ? "Another app" : "Magnitude"
 }
 
 /** A model's assessment on this computer, once it is assessed. */

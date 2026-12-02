@@ -109,9 +109,9 @@ describe("chat model defaults", () => {
     const canonicalRetired = "hf:unsloth/Qwen3.5-9B-GGUF/Qwen3.5-9B-UD-Q4_K_XL.gguf"
     const canonicalKept = "hf:LiquidAI/LFM3-1.7B-GGUF/LFM3-1.7B-Q8_0.gguf"
     const models = [
-      { _tag: "Catalog", modelId: canonicalCurrent, catalogData: { aliases: ["qwen3.5-4b:gguf:q4"] } },
-      { _tag: "Catalog", modelId: canonicalKept, catalogData: { aliases: ["lfm3-1.7b:gguf:q8"] } },
-      { _tag: "Custom", modelId: canonicalRetired, aliases: ["qwen3.5-9b:gguf:q4"] },
+      { modelId: canonicalCurrent, legacyAliases: ["qwen3.5-4b:gguf:q4"] },
+      { modelId: canonicalKept, legacyAliases: ["lfm3-1.7b:gguf:q8"] },
+      { modelId: canonicalRetired, legacyAliases: ["qwen3.5-9b:gguf:q4"] },
     ] as never
     const result = canonicalizeModelDefaults({
       "qwen3.5-4b:gguf:q4": { reasoningEffort: "none" },
@@ -138,8 +138,8 @@ describe("chat model defaults", () => {
     }))
     const localState = {
       models: [
-        { _tag: "Catalog", modelId: canonicalCurrent, catalogData: { aliases: ["qwen3.5-4b:gguf:q4"] } },
-        { _tag: "Custom", modelId: canonicalRetired, aliases: ["qwen3.5-9b:gguf:q4"] },
+        { modelId: canonicalCurrent, legacyAliases: ["qwen3.5-4b:gguf:q4"] },
+        { modelId: canonicalRetired, legacyAliases: ["qwen3.5-9b:gguf:q4"] },
       ],
     }
     const localLayer = Layer.succeed(LocalModels, {

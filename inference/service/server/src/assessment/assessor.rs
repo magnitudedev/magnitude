@@ -216,12 +216,20 @@ impl ModelAssessor {
         })
     }
 
-    /// Whether `subject`'s configuration still waits on its catalog drafter's fit.
-    pub fn awaits_catalog_drafter_fit(
+    /// Whether `subject`'s configuration still waits on its Explore drafter's fit.
+    pub fn awaits_explore_drafter_fit(
         &self,
         subject: &magnitude_service_contracts::models::ModelAssessmentSubject,
     ) -> bool {
-        self.model_domains.awaits_catalog_drafter_fit(subject)
+        self.model_domains.awaits_explore_drafter_fit(subject)
+    }
+
+    /// Whether `model_id` is currently withheld from using its recommended drafter.
+    pub fn model_drafter_withheld(
+        &self,
+        model_id: &magnitude_service_contracts::models::ModelId,
+    ) -> bool {
+        self.model_domains.model_drafter_withheld(model_id)
     }
 
     pub fn configuration_for(

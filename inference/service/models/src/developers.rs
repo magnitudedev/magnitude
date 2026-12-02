@@ -6,12 +6,11 @@
 use std::collections::BTreeMap;
 
 use magnitude_service_contracts::models::{
-    CatalogBaseId, LabId, ModelDeveloper, ModelId, ParsedModelId,
+    LabId, ModelDeveloper, ModelId, ParsedModelId,
 };
 
 pub struct ModelDevelopers {
     labs: Vec<Lab>,
-    catalog_models: BTreeMap<CatalogBaseId, LabId>,
     catalog_repositories: BTreeMap<String, LabId>,
 }
 
@@ -20,7 +19,7 @@ struct Lab {
     organizations: Vec<String>,
 }
 
-/// What a model that is not a catalog model shows of its origin. `base_repositories` are the
+/// What a model shows of its origin. `base_repositories` are the
 /// `owner/repository` names its GGUF declares as base models.
 #[derive(Clone, Copy, Default)]
 pub struct DeveloperEvidence<'a> {
@@ -30,12 +29,10 @@ pub struct DeveloperEvidence<'a> {
 }
 
 impl ModelDevelopers {
-    /// `labs` pairs each developer with its Hugging Face organizations; `catalog_models` names each
-    /// catalog model's lab, and `catalog_repositories` maps each catalog target repository
-    /// (lowercased) to its lab, which `labs` holds.
+    /// `labs` pairs each developer with its Hugging Face organizations; `catalog_repositories` maps
+    /// each curated target repository (lowercased) to its lab, which `labs` holds.
     pub(crate) fn new(
         labs: impl IntoIterator<Item = (ModelDeveloper, Vec<String>)>,
-        catalog_models: BTreeMap<CatalogBaseId, LabId>,
         catalog_repositories: BTreeMap<String, LabId>,
     ) -> Self {
         Self {
@@ -49,7 +46,6 @@ impl ModelDevelopers {
                         .collect(),
                 })
                 .collect(),
-            catalog_models,
             catalog_repositories,
         }
     }
@@ -59,12 +55,6 @@ impl ModelDevelopers {
             .iter()
             .find(|candidate| candidate.developer.lab == *lab)
             .map(|lab| lab.developer.clone())
-    }
-
-    #[must_use]
-    pub fn catalog_model(&self, model_id: &CatalogBaseId) -> Option<ModelDeveloper> {
-        let lab = self.catalog_models.get(model_id)?;
-        self.lab_developer(lab)
     }
 
     #[must_use]
@@ -79,7 +69,6 @@ impl ModelDevelopers {
                     .find_map(|repository| self.repository(repository))
             })
             .or_else(|| match evidence.variant_of?.parsed() {
-                ParsedModelId::Catalog { base_id, .. } => self.catalog_model(&base_id),
                 ParsedModelId::HuggingFace { repository_id, .. } => self
                     .catalog_repositories
                     .get(&repository_id.as_str().to_lowercase())
@@ -111,19 +100,6 @@ mod tests {
     }
 
     #[test]
-    fn every_catalog_model_has_its_lab() {
-        let qwen = CatalogBaseId::new("qwen3.5-4b").unwrap();
-        assert_eq!(
-            developers().catalog_model(&qwen),
-            Some(ModelDeveloper {
-                lab: LabId("alibaba".to_owned()),
-                name: "Alibaba".to_owned(),
-                country: "CN".to_owned(),
-            })
-        );
-    }
-
-    #[test]
     fn a_repository_organization_decides_first_ignoring_case() {
         let gemma = "hf:unsloth/gemma-4-12B-it-qat-GGUF/gemma-4-12b-it-qat-UD-Q4_K_XL.gguf"
             .parse::<ModelId>()
@@ -140,11 +116,10 @@ mod tests {
     }
 
     #[test]
-    fn a_quant_uploader_falls_back_to_its_base_model_then_its_catalog_shape() {
+    fn a_quant_uploader_falls_back_to_its_base_model_then_its_explore_shape() {
         let gemma = "hf:unsloth/gemma-4-12B-it-qat-GGUF/gemma-4-12b-it-qat-UD-Q4_K_XL.gguf"
             .parse::<ModelId>()
             .unwrap();
-        let legacy_gemma = "gemma-4-12b-it-qat:gguf:q4".parse::<ModelId>().unwrap();
         let bases = ["someone/merge".to_owned(), "nvidia/nemotron-3.5".to_owned()];
         assert_eq!(
             lab(developers().resolve(DeveloperEvidence {
@@ -159,14 +134,6 @@ mod tests {
                 repository: Some("unsloth/gemma-GGUF"),
                 base_repositories: &[],
                 variant_of: Some(&gemma),
-            })),
-            Some("google".to_owned())
-        );
-        assert_eq!(
-            lab(developers().resolve(DeveloperEvidence {
-                repository: Some("unsloth/gemma-GGUF"),
-                base_repositories: &[],
-                variant_of: Some(&legacy_gemma),
             })),
             Some("google".to_owned())
         );

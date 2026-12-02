@@ -1,10 +1,10 @@
 import { Option, Schema } from "effect"
 import { describe, expect, it } from "vitest"
 import {
-  CatalogFormModelIdSchema,
   DrafterReferenceSchema,
+  HuggingFaceFormModelIdSchema,
 } from "@magnitudedev/acn-protocol"
-import type { CatalogModelSource } from "./local-model-sources"
+import type { ExploreModelSource } from "./local-model-sources"
 import {
   drafterReferenceKey,
   drafterReferenceNaming,
@@ -44,14 +44,28 @@ describe("drafter identity", () => {
 })
 
 describe("drafter naming", () => {
-  const catalogId = CatalogFormModelIdSchema.make("qwen3.6-35b-a3b:gguf:q4")
-  const catalog = [{
-    id: catalogId,
-    source: { displayName: "Qwen3.5 4B", desired: { speculativeMethod: Option.some({ _tag: "DFlash" }) } },
-  }] as unknown as readonly CatalogModelSource[]
+  const exploreId = HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf")
+  const curatedReference = Schema.decodeUnknownSync(DrafterReferenceSchema)({
+    _tag: "HuggingFace",
+    repository: "magnitudedev/Qwen3.5-4B-DFlash-GGUF",
+    commit: "dflash1",
+    path: "Qwen3.5-4B-DFlash.gguf",
+  })
+  const explore = [{
+    id: exploreId,
+    source: {
+      displayName: "Qwen3.5 4B",
+      drafter: Option.some({
+        method: { _tag: "DFlash" },
+        reference: curatedReference,
+        repository: "magnitudedev/Qwen3.5-4B-DFlash-GGUF",
+        sizeBytes: 1,
+      }),
+    },
+  }] as unknown as readonly ExploreModelSource[]
 
-  it("names a catalog drafter from the catalog, as ICN does, before ICN describes it", () => {
-    expect(drafterReferenceNaming({ _tag: "Catalog", modelId: catalogId }, catalog, Option.some({ _tag: "DFlash" }))).toEqual({
+  it("names a curated drafter from Explore, as ICN does, before ICN describes it", () => {
+    expect(drafterReferenceNaming(curatedReference, explore, Option.some({ _tag: "DFlash" }))).toEqual({
       name: "Magnitude DFlash for Qwen3.5 4B",
       label: "Trained for Qwen3.5 4B",
     })
@@ -69,10 +83,10 @@ describe("drafter naming", () => {
     })
   })
 
-  it("gives a catalog candidate the catalog name whatever ICN called it", () => {
+  it("gives a curated drafter candidate the curated Explore name whatever ICN called it", () => {
     const product = productDrafterCandidate({
-      category: "CatalogDrafter",
-      reference: { _tag: "Catalog", modelId: catalogId },
+      category: "CuratedDrafter",
+      reference: curatedReference,
       name: "Something else",
       label: "Something",
       lineage: "Lineage",
@@ -81,7 +95,7 @@ describe("drafter naming", () => {
       onThisComputer: false,
       sizeBytes: 1,
       verdict: { _tag: "Bound", method: { _tag: "DFlash" }, memoryBytes: 1 },
-    } as never, catalog)
+    } as never, explore)
     expect(Option.map(product, ({ name, label }) => ({ name, label }))).toEqual(Option.some({
       name: "Magnitude DFlash for Qwen3.5 4B",
       label: "Trained for Qwen3.5 4B",

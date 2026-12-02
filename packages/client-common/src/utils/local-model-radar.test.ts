@@ -1,13 +1,13 @@
 import { Option } from "effect"
 import { describe, expect, it } from "vitest"
-import { ModelVariantLabelSchema, type CustomLocalModel, type SpeculativeMethod } from "@magnitudedev/sdk"
+import { ModelVariantLabelSchema, type LocalModel, type SpeculativeMethod } from "@magnitudedev/sdk"
 import { makeFoundModel, makeSetupModel, streamedFitResidency } from "../application/fixtures/model"
 import { localModelRadarAxes, localModelSpeedTooltip, normalizeLocalModelRadarSpeed } from "./local-model-radar"
 
 const axis = (model: Parameters<typeof localModelRadarAxes>[0], label: string) =>
   Option.getOrThrow(localModelRadarAxes(model)).find((candidate) => candidate.label === label)!
 
-const withQuantization = (quantization: string, quantizationName: string, variantLabel = quantizationName): CustomLocalModel => {
+const withQuantization = (quantization: string, quantizationName: string, variantLabel = quantizationName): LocalModel => {
   const model = makeFoundModel()
   if (model.servingState._tag !== "Assessed") throw new Error("fixture is assessed")
   return makeFoundModel({
@@ -16,7 +16,7 @@ const withQuantization = (quantization: string, quantizationName: string, varian
   })
 }
 
-const speculating = (speculativeMethod: Option.Option<SpeculativeMethod>): CustomLocalModel => {
+const speculating = (speculativeMethod: Option.Option<SpeculativeMethod>): LocalModel => {
   const model = makeFoundModel()
   if (model.servingState._tag !== "Assessed") throw new Error("fixture is assessed")
   return makeFoundModel({ servingState: { ...model.servingState, speculativeMethod } })

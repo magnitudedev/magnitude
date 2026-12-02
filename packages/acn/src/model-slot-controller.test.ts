@@ -25,14 +25,15 @@ describe("model slot reconciliation", () => {
         measurement: { _tag: "Measured" },
       },
       models: [{
-        _tag: "Custom",
         modelId: "hf:owner/repository/model.gguf",
-        aliases: [],
-        origin: { _tag: "Found", source: { _tag: "HuggingFaceCache" } },
+        legacyAliases: [],
+        origin: Option.some({ _tag: "Found", source: { _tag: "HuggingFaceCache" } }),
+        explore: Option.none(),
         presentation: {
           displayName: "model",
           variantLabel: "GGUF",
-          sourceLabel: "Hugging Face cache",
+          description: "",
+          sourceLabel: Option.some("Hugging Face cache"),
           variantOf: Option.none(),
           developer: Option.none(),
           license: Option.none(),
@@ -40,8 +41,10 @@ describe("model slot reconciliation", () => {
         },
         drafter: Option.none(),
         drafterPending: false,
+        drafterWithheld: false,
         drafterChoice: { _tag: "Auto" },
         recommendedDrafter: Option.none(),
+        missingProjectorBytes: Option.none(),
         acquisitionState: {
           _tag: "Unavailable",
           installation: {
@@ -58,7 +61,7 @@ describe("model slot reconciliation", () => {
         },
         servingState: {
           _tag: "Failed",
-          profile: { contextLength: 4096 },
+          profile: Option.some({ contextLength: 4096 }),
           failure: { code: "invalid_gguf", message: "The selected artifact is invalid", retryable: false },
         },
         storageBytes: 1,
@@ -164,7 +167,7 @@ describe("model slot reconciliation", () => {
         assessment: { complete: true, settledModels: 1, totalModels: 1 },
         measurement: { _tag: "Measured" },
       },
-      models: [{ _tag: "Catalog", modelId: catalogId, catalogData: { aliases: [alias] } }],
+      models: [{ modelId: catalogId, legacyAliases: [alias] }],
       unsupported: [],
       hidden: [],
     } as never
@@ -235,9 +238,9 @@ describe("model slot reconciliation", () => {
         measurement: { _tag: "Measured" },
       },
       models: [
-        { _tag: "Catalog", modelId: canonicalCurrent, catalogData: { aliases: [legacyCurrent] } },
-        { _tag: "Catalog", modelId: canonicalRecentOnly, catalogData: { aliases: [legacyRecentOnly] } },
-        { _tag: "Custom", modelId: canonicalRetired, aliases: [legacyRetired] },
+        { modelId: canonicalCurrent, legacyAliases: [legacyCurrent] },
+        { modelId: canonicalRecentOnly, legacyAliases: [legacyRecentOnly] },
+        { modelId: canonicalRetired, legacyAliases: [legacyRetired] },
       ],
       unsupported: [],
       hidden: [],

@@ -166,14 +166,15 @@ describe("the user's models", () => {
   it("shows Not supported with the engine reason instead of Doesn’t fit for unsupported downloaded models", () => {
     const assessed = baseModel.servingState._tag === "Assessed" ? baseModel.servingState : (() => { throw new Error("expected assessed") })()
     const unsupported: LocalModel = {
-      _tag: "Custom",
       modelId: "hf:magnitudedev/d1-2B-GGUF/d1-2B-Q4_K_M.gguf" as never,
-      aliases: [],
-      origin: { _tag: "Added", repository: "magnitudedev/d1-2B-GGUF" as never, commit: "1a75d474b9b3b91f150e391a42ef96cf134401e9" },
+      legacyAliases: [],
+      origin: Option.some({ _tag: "Added", repository: "magnitudedev/d1-2B-GGUF" as never, commit: "1a75d474b9b3b91f150e391a42ef96cf134401e9" }),
+      explore: Option.none(),
       presentation: {
         displayName: "d1 2B",
         variantLabel: "Q4_K_M" as never,
-        sourceLabel: "Added",
+        description: "",
+        sourceLabel: Option.some("Added"),
         variantOf: Option.none(),
         developer: Option.none(),
         license: Option.none(),
@@ -181,8 +182,10 @@ describe("the user's models", () => {
       },
       drafter: Option.none(),
       drafterPending: false,
+      drafterWithheld: false,
       drafterChoice: { _tag: "Auto" },
       recommendedDrafter: Option.none(),
+      missingProjectorBytes: Option.none(),
       acquisitionState: baseModel.acquisitionState as never,
       servingState: {
         ...assessed,
@@ -216,14 +219,15 @@ describe("the user's models", () => {
   it("shows Not supported before Files unavailable when an unsupported model is also Unavailable", () => {
     const assessed = baseModel.servingState._tag === "Assessed" ? baseModel.servingState : (() => { throw new Error("expected assessed") })()
     const unsupportedUnavailable: LocalModel = {
-      _tag: "Custom",
       modelId: "hf:org/repo/model.gguf" as never,
-      aliases: [],
-      origin: { _tag: "Added", repository: "org/repo" as never, commit: "1a75d474b9b3b91f150e391a42ef96cf134401e9" },
+      legacyAliases: [],
+      origin: Option.some({ _tag: "Added", repository: "org/repo" as never, commit: "1a75d474b9b3b91f150e391a42ef96cf134401e9" }),
+      explore: Option.none(),
       presentation: {
         displayName: "Unsupported Model",
         variantLabel: "unknown-variant" as never,
-        sourceLabel: "Added",
+        description: "",
+        sourceLabel: Option.some("Added"),
         variantOf: Option.none(),
         developer: Option.none(),
         license: Option.none(),
@@ -231,8 +235,10 @@ describe("the user's models", () => {
       },
       drafter: Option.none(),
       drafterPending: false,
+      drafterWithheld: false,
       drafterChoice: { _tag: "Auto" },
       recommendedDrafter: Option.none(),
+      missingProjectorBytes: Option.none(),
       acquisitionState: {
         _tag: "Unavailable",
         failure: { _tag: "MissingFiles", message: "GGUF missing" },

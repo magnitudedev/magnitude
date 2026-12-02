@@ -7,7 +7,7 @@ import {
   type LocalModel,
   type LocalModelFamily,
 } from "@magnitudedev/acn-protocol"
-import type { CatalogModelSource } from "./local-model-sources"
+import type { ExploreModelSource } from "./local-model-sources"
 import { projectRecommendations, recommendationViews, sameRecommendationViews } from "./recommendations"
 
 const GB = 1_000_000_000
@@ -61,16 +61,19 @@ const rung = (fixture: RungFixture): FixtureModel => {
   }
   const baseId = fixture.id.split(":")[0]!
   const model = {
-    _tag: "Catalog",
     modelId: hf(fixture.id),
+    legacyAliases: [],
+    origin: Option.none(),
     storageBytes: fixture.storageBytes,
-    presentation: { displayName: baseId, variantLabel: "Q4", description: "", license: Option.none(), sourceUrls: [] },
-    catalogData: {
-      baseId,
+    presentation: { displayName: baseId, variantLabel: "Q4", description: "", sourceLabel: Option.none(), variantOf: Option.none(), developer: Option.none(), license: Option.none(), sourceUrls: [] },
+    explore: Option.some({
+      groupId: baseId,
       developer: { lab: "lab", name: "Lab", country: fixture.country ?? "US" },
       intelligence: fixture.intelligence ?? 50,
-      drafter: Option.some({ method: { _tag: "Mtp" }, repository: "publisher/drafter", sizeBytes: 1 * GB }),
-    },
+      quant: { ...quant, revision: "rev", path: "model.gguf", downloadBytes: fixture.storageBytes },
+      projector: Option.none(),
+      drafter: Option.some({ method: { _tag: "Mtp" }, repository: "publisher/drafter", commit: "rev", path: "drafter.gguf", sizeBytes: 1 * GB }),
+    }),
     acquisitionState: fixture.installed ? { _tag: "Installed" } : { _tag: "NotInstalled" },
     drafterWithheld: false,
     servingState: fixture.assessing
@@ -103,8 +106,8 @@ const rung = (fixture: RungFixture): FixtureModel => {
   return { model, quant }
 }
 
-const source = (id: string, architecture: string, quant: { readonly name: string; readonly repository: string }): CatalogModelSource =>
-  ({ id, source: { desired: { metadata: { architecture } }, quant } }) as unknown as CatalogModelSource
+const source = (id: string, architecture: string, quant: { readonly name: string; readonly repository: string }): ExploreModelSource =>
+  ({ id, source: { desired: { metadata: { architecture } }, quant } }) as unknown as ExploreModelSource
 
 const families: readonly LocalModelFamily[] = [
   { name: "Qwen", developer: { lab: "alibaba", name: "Alibaba", country: "CN" }, architectures: ["qwen35"], status: "Supported" },
@@ -117,7 +120,7 @@ const hardware = (freeBytes?: number): LocalInferenceHardware =>
 const project = (entries: readonly FixtureModel[], options: { freeBytes?: number; country?: string } = {}) => {
   const recommendations = projectRecommendations({
     models: entries.map(({ model }) => model),
-    catalog: entries.map(({ model, quant }) => source(model.modelId, model._tag === "Catalog" && model.catalogData.baseId.startsWith("deepseek") ? "deepseek41" : "qwen35", quant)),
+    explore: entries.map(({ model, quant }) => source(model.modelId, Option.exists(model.explore, (e) => e.groupId.startsWith("deepseek")) ? "deepseek41" : "qwen35", quant)),
     families,
     hardware: hardware(options.freeBytes),
     developerCountry: Option.map(Option.fromNullable(options.country), CountryCodeSchema.make),
@@ -311,7 +314,7 @@ describe("republishing recommendations", () => {
   ]
   const views = (freeBytes: number) => recommendationViews({
     models: ladder.map(({ model }) => model),
-    catalog: ladder.map(({ model, quant }) => source(model.modelId, "qwen35", quant)),
+    explore: ladder.map(({ model, quant }) => source(model.modelId, "qwen35", quant)),
     families,
     hardware: hardware(freeBytes),
   })

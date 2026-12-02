@@ -3052,9 +3052,9 @@ mod tests {
     #[tokio::test]
     async fn a_drafter_for_an_installed_target_fetches_only_the_drafter_and_cancels() {
         use crate::download_service::ManagedModelDownloads;
-        use crate::requested_downloads::{RequestedDownload, RequestedPart};
+        use crate::requested_downloads::RequestedDownload;
         use magnitude_service_contracts::models::{
-            ModelDownloadState, ModelDownloads, ModelId, ServableModelBundle,
+            LocalModelPart, ModelDownloadState, ModelDownloads, ModelId, ServableModelBundle,
             SpeculativeDraftSource, SpeculativeMethod,
         };
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -3132,7 +3132,7 @@ mod tests {
                 model.clone(),
                 RequestedDownload {
                     model: model.clone(),
-                    part: Some(RequestedPart::Drafter),
+                    part: Some(LocalModelPart::Drafter),
                 },
             )
             .await

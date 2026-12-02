@@ -89,9 +89,9 @@ const SyncLocalModel = mutation(
   }
 );
 
-const DownloadCatalogComponent = mutation(
-  Rpcs.downloadCatalogComponent,
-  (client) => client.models.downloadCatalogComponent,
+const DownloadModelPart = mutation(
+  Rpcs.downloadModelPart,
+  (client) => client.models.downloadModelPart,
   {
     scope: ({ modelId }) => Mutation.MutationScope(`local-model:${modelId}`),
     synchronize: () => synchronizeCatalog,
@@ -284,7 +284,7 @@ export const Models = Group.make({
   ClearSlot,
   SetFavorite,
   SyncLocalModel,
-  DownloadCatalogComponent,
+  DownloadModelPart,
   CancelLocalModelSync,
   AcknowledgeLocalModelSyncFailure,
   RemoveLocalModel,

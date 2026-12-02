@@ -155,8 +155,8 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
       SyncLocalModel: ({ modelId }) =>
         observeRpcDefects("SyncLocalModel", modelCommands.sync(modelId)),
 
-      DownloadCatalogComponent: ({ modelId, component }) =>
-        observeRpcDefects("DownloadCatalogComponent", modelCommands.downloadCatalogComponent(modelId, component)),
+      DownloadModelPart: ({ modelId, part }) =>
+        observeRpcDefects("DownloadModelPart", modelCommands.downloadPart(modelId, part)),
 
       CancelLocalModelSync: ({ modelId }) =>
         observeRpcDefects("CancelLocalModelSync", modelCommands.cancelSync(modelId)),

@@ -1,28 +1,28 @@
 import { Effect, Schema, SubscriptionRef } from "effect"
 import {
-  CustomModel,
+  LocalModel as NativeLocalModel,
   ModelDownload,
   type ModelDownloadEncoded,
 } from "@magnitudedev/icn-protocol/schemas"
 import {
-  CustomFormModelIdSchema,
   DrafterReferenceSchema,
   HuggingFaceFormModelIdSchema,
-  type CustomFormModelId,
+  ModelIdSchema,
   type HuggingFaceFormModelId,
+  type ModelId,
 } from "@magnitudedev/acn-protocol"
 import { CustomModelsConfigSchema, type CustomModelsConfig } from "@magnitudedev/storage"
-import type { CustomModelSource } from "./local-model-sources"
+import type { LocalModelSource } from "./local-model-sources"
 import type { CustomModelsApi } from "./custom-models"
 
-/** A Hugging Face model ID, which is both a custom model's ID and the key config.json stores an added model under. */
-const huggingFaceId = (id: string) =>
-  CustomFormModelIdSchema.make(HuggingFaceFormModelIdSchema.make(id)) as CustomFormModelId & HuggingFaceFormModelId
+/** A Hugging Face model ID, which is both a model's ID and the key config.json stores an added model under. */
+const huggingFaceId = (id: string): HuggingFaceFormModelId =>
+  HuggingFaceFormModelIdSchema.make(id)
 
 export const addedId = huggingFaceId("hf:owner/model-GGUF/model-Q4_K_M.gguf")
 export const foundId = huggingFaceId("hf:other/found-GGUF/found-Q8_0.gguf")
 /** A model found in a folder, which has no Hugging Face identity. */
-export const localId = CustomFormModelIdSchema.make("local:folder-model-q4_k_m:0123456789ab")
+export const localId: ModelId = ModelIdSchema.make("local:folder-model-q4_k_m:0123456789ab")
 
 export const readyModel = {
   metadata: {
@@ -35,8 +35,8 @@ export const readyModel = {
   profile: { contextLength: 32_768 },
 }
 
-export const nativeCustomModel = (overrides: Readonly<Record<string, unknown>> = {}): CustomModel =>
-  Schema.decodeUnknownSync(CustomModel)({
+export const nativeCustomModel = (overrides: Readonly<Record<string, unknown>> = {}): NativeLocalModel =>
+  Schema.decodeUnknownSync(NativeLocalModel)({
     modelId: foundId,
     displayName: "Found model",
     // A Hugging Face cache records each file's Hub origin, so a model found there has a Hugging Face ID.
@@ -47,16 +47,15 @@ export const nativeCustomModel = (overrides: Readonly<Record<string, unknown>> =
     profile: { contextLength: 32_768 },
     state: {
       _tag: "Ready",
-      catalogAttribution: { _tag: "NotInCatalog" },
       installation: { _tag: "Resolved", installedBytes: 1_000, ownership: "External", primaryPath: "/models/found-Q8_0.gguf" },
       model: readyModel,
     },
     ...overrides,
   })
 
-export const customSource = (model: CustomModel): CustomModelSource => {
+export const customSource = (model: NativeLocalModel): LocalModelSource => {
   const { modelId, ...source } = model
-  return { id: Schema.decodeUnknownSync(CustomFormModelIdSchema)(modelId), source }
+  return { id: Schema.decodeUnknownSync(ModelIdSchema)(modelId), source }
 }
 
 const drafterFiles = { repository: "magnitudedev/model-DFlash-GGUF", commit: "d1", path: "dflash.gguf" } as const

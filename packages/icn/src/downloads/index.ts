@@ -2,7 +2,7 @@ import { Context, Duration, Effect, Layer, Option } from "effect"
 import { dataEquivalence } from "@magnitudedev/utils/data-equivalence"
 import {
   ModelDownloadsResponse,
-  type CustomModelPart,
+  type LocalModelPart,
   type ModelDownload,
   type ModelId,
   type ModelPackage,
@@ -28,7 +28,7 @@ export type DownloadAcknowledgeError = Effect.Effect.Error<
 export interface IcnDownloadsService extends IcnObservedState<typeof ModelDownloadsResponse.Type, DownloadsReadError> {
   readonly start: (
     modelId: ModelId,
-    part: Option.Option<CustomModelPart>,
+    part: Option.Option<LocalModelPart>,
   ) => Effect.Effect<Option.Option<ModelDownload>, DownloadStartError>
   readonly cancel: (downloadId: string) => Effect.Effect<ModelDownload, DownloadCancelError>
   readonly acknowledgeFailure: (downloadId: string) => Effect.Effect<ModelDownload, DownloadAcknowledgeError>

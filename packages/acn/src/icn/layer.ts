@@ -20,8 +20,7 @@ import {
   IcnLifecycleConfig,
   IcnProcess,
   IcnModelAssessments,
-  makeIcnCatalog,
-  makeIcnCatalogInstallations,
+  makeIcnExplore,
   makeIcnLocalModels,
   makeIcnDownloads,
   IcnCandidatesLive,
@@ -322,14 +321,13 @@ export const makeAcnIcn = (dataDir: string = defaultDataDir()) => {
   );
   const withEvents = Layer.provideMerge(makeIcnEvents(), withHubCredential);
   const withHardware = Layer.provideMerge(makeIcnHardware(), withEvents);
-  const withCatalog = Layer.provideMerge(makeIcnCatalog(), withHardware);
-  const withLocalModels = Layer.provideMerge(makeIcnLocalModels(), withCatalog);
+  const withExplore = Layer.provideMerge(makeIcnExplore(), withHardware);
+  const withLocalModels = Layer.provideMerge(makeIcnLocalModels(), withExplore);
   const withDownloads = Layer.provideMerge(makeIcnDownloads(), withLocalModels);
   const withModels = Layer.provideMerge(IcnCandidatesLive, withDownloads);
   const withAssessments = Layer.provideMerge(makeIcnModelAssessments(), withModels);
   const withDiagnostics = globalThis.process.env.MAGNITUDE_ACCEPTANCE_ASSESSMENT_DIAGNOSTICS
     ? Layer.provideMerge(acceptanceAssessmentDiagnostics, withAssessments)
     : withAssessments;
-  const withInstallations = Layer.provideMerge(makeIcnCatalogInstallations(), withDiagnostics);
-  return Layer.provideMerge(IcnInstancesLive, withInstallations);
+  return Layer.provideMerge(IcnInstancesLive, withDiagnostics);
 };

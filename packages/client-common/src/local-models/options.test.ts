@@ -1,21 +1,21 @@
 import { Option } from "effect"
 import { describe, expect, it } from "vitest"
-import { CustomFormModelIdSchema, HuggingFaceFormModelIdSchema, HuggingFaceRepositoryIdSchema } from "@magnitudedev/sdk"
+import { HuggingFaceFormModelIdSchema, HuggingFaceRepositoryIdSchema, LocalFormModelIdSchema } from "@magnitudedev/sdk"
 import type { LocalInferenceHardware } from "@magnitudedev/sdk"
 import { localModelConnectionOptions, targetPhysicalMemoryBytes } from "./options"
 import { makeFoundModel, makeSetupModel } from "../application/fixtures/model"
 
 describe("connection model choices", () => {
-  it("includes all five available catalog, Hugging Face and found models", () => {
+  it("includes all five available Explore, Hugging Face and found models", () => {
     const catalog = ["Gemma", "Liquid", "MiniCPM"].map(name => ({
       ...makeSetupModel(true),
       modelId: HuggingFaceFormModelIdSchema.make(`hf:owner/${name.toLowerCase()}/${name.toLowerCase()}-q4.gguf`),
       presentation: { ...makeSetupModel(true).presentation, displayName: name },
     }))
-    const found = makeFoundModel({ modelId: CustomFormModelIdSchema.make("local:community-q4:abcdef123456") })
+    const found = makeFoundModel({ modelId: LocalFormModelIdSchema.make("local:community-q4:abcdef123456") })
     const added = makeFoundModel({
-      modelId: CustomFormModelIdSchema.make("hf:owner/finetune/model.gguf"),
-      origin: { _tag: "Added", repository: HuggingFaceRepositoryIdSchema.make("owner/finetune"), commit: "pinned" },
+      modelId: HuggingFaceFormModelIdSchema.make("hf:owner/finetune/model.gguf"),
+      origin: Option.some({ _tag: "Added", repository: HuggingFaceRepositoryIdSchema.make("owner/finetune"), commit: "pinned" }),
       acquisitionState: makeSetupModel(true).acquisitionState,
       presentation: { ...found.presentation, displayName: "Added finetune" },
     })

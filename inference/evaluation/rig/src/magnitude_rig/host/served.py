@@ -165,19 +165,42 @@ class Service:
             raise Failed(f"{method} {path}: {error.code} {error.read()[:600]!r}") from None
 
     def model(self, wanted: str) -> str:
-        """`wanted` installed through the catalog, as the app installs it: what the host holds
-        of it is found, and what it lacks fetched."""
-        path = f"/api/v1/catalog/models/{wanted}"
+        """`wanted` installed through the unified local-models + explore pipeline: what the host
+        holds of it is found, and what it lacks fetched."""
+        explore = self.call("GET", "/api/v1/explore")
+        canonical = explore.get("legacyAliases", {}).get(wanted, wanted)
+        explore_model = next((m for m in explore.get("models", []) if m["id"] == canonical), None)
         end = time.monotonic() + LOAD_SECONDS
         installing = False
-        while '"_tag": "Installed"' not in (state := json.dumps(self.call("GET", path))):
+        while True:
+            local = self.call("GET", "/api/v1/local-models")
+            found = next((m for m in local.get("models", []) if m["modelId"] == canonical), None)
+            if found and found.get("state", {}).get("_tag") == "Ready":
+                return canonical
             if not installing:
-                self.call("POST", f"{path}/install")
+                if explore_model is not None:
+                    quant = explore_model["quant"]
+                    cfg = self.call("GET", "/api/v1/local-models/configuration")
+                    added = cfg.get("added", [])
+                    if not any(
+                        a["repository"] == quant["repository"] and a["path"] == quant["path"]
+                        for a in added
+                    ):
+                        entry = {
+                            "repository": quant["repository"],
+                            "path": quant["path"],
+                            "revision": quant["revision"],
+                        }
+                        if quant.get("projector"):
+                            entry["projector"] = quant["projector"]["path"]
+                        added.append(entry)
+                        cfg["added"] = added
+                        self.call("PUT", "/api/v1/local-models/configuration", cfg)
+                self.call("POST", "/api/v1/downloads", {"modelId": canonical})
                 installing = True
             if time.monotonic() > end:
-                raise Failed(f"{wanted} never installed: {state[:400]}")
+                raise Failed(f"{wanted} ({canonical}) never installed: {json.dumps(found)[:400]}")
             time.sleep(1)
-        return wanted
 
     def load(self, model: str) -> dict:
         return self.call("POST", "/api/v1/instances", {"modelId": model}, LOAD_SECONDS)

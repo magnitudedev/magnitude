@@ -43,10 +43,9 @@ const providerAvailability = (
     return { _tag: "Disabled", reason: "unsupported_model" }
   }
   if (Option.isSome(localModelProviderModelId(model))) return { _tag: "Available" }
-  return model._tag === "Catalog"
-    && (model.acquisitionState._tag === "NotInstalled"
-      || model.acquisitionState._tag === "Installing"
-      || model.acquisitionState._tag === "InstallFailed")
+  return model.acquisitionState._tag === "NotInstalled"
+    || model.acquisitionState._tag === "Installing"
+    || model.acquisitionState._tag === "InstallFailed"
     ? { _tag: "Disabled", reason: "installation_unavailable" }
     : { _tag: "Disabled", reason: "provider_unavailable" }
 }

@@ -1,6 +1,7 @@
-import { Cause, Context, Effect, Layer, Option, Ref, Stream } from "effect"
+import { Cause, Context, Effect, Layer, Option, Ref, Schema, Stream } from "effect"
 import {
   LocalModelMutationFailed,
+  ModelIdSchema,
   Models,
   sameModelId,
   type ModelId,
@@ -31,7 +32,7 @@ export const disappearedCustomModels = (
   next: CustomModelsConfig,
 ): readonly ModelId[] => {
   const forgotten = (Object.keys(previous.added) as ModelId[]).filter((modelId) => !(modelId in next.added))
-  const hidden = next.hidden.filter((modelId) => !isHidden(previous, modelId))
+  const hidden = next.hidden.filter((modelId): modelId is ModelId => Schema.is(ModelIdSchema)(modelId) && !isHidden(previous, modelId))
   return [...new Set([...forgotten, ...hidden])]
 }
 

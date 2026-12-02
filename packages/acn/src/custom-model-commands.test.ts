@@ -22,23 +22,23 @@ import {
   type ModelDownloadEncoded,
 } from "@magnitudedev/icn-protocol/schemas"
 import {
-  CatalogFormModelIdSchema,
-  CustomFormModelIdSchema,
   DrafterReferenceSchema,
   HuggingFaceFormModelIdSchema,
   HuggingFaceRepositoryIdSchema,
+  type DrafterReference,
   type HuggingFaceRepositoryId,
   LocalModelMutationFailed,
+  ModelIdSchema,
   type LocalModelsState,
+  type ModelId,
 } from "@magnitudedev/acn-protocol"
 import { CustomModelCommands, CustomModelCommandsLive } from "./custom-model-commands"
-import { CatalogModelSync } from "./catalog-model-sync"
 import { CustomModelReconciler } from "./custom-model-reconciler"
 import { CustomModels, configuredDrafterChoice, localModelsConfiguration } from "./custom-models"
 import { HuggingFaceAccount } from "./hugging-face-account"
-import { LocalModelSources, type CatalogModelSource } from "./local-model-sources"
-import { LocalModels, catalogAcquisition, customModel } from "./local-models"
-import { customModelDownloads, type RelatedDownload } from "./custom-model-downloads"
+import { LocalModelSources, type ExploreModelSource } from "./local-model-sources"
+import { LocalModels, projectPresentLocalModel } from "./local-models"
+import { modelDownloadsFor, type RelatedDownload } from "./custom-model-downloads"
 import { makeModelLocations } from "./model-locations"
 import {
   addedId,
@@ -62,7 +62,7 @@ const repository = HuggingFaceRepositoryIdSchema.make("owner/model-GGUF")
 const bound = { _tag: "Bound", method: { _tag: "DFlash" }, memoryBytes: 900 }
 
 const nativeCandidate = (overrides: Record<string, unknown> = {}) => Schema.decodeUnknownSync(NativeDrafterCandidate)({
-  category: "CatalogDrafter",
+  category: "CuratedDrafter",
   reference: drafterReference,
   name: "Magnitude DFlash for Model",
   label: "Magnitude DFlash",
@@ -71,12 +71,12 @@ const nativeCandidate = (overrides: Record<string, unknown> = {}) => Schema.deco
   onThisComputer: false,
   sizeBytes: 900,
   verdict: bound,
-  automatic: (overrides.category ?? "CatalogDrafter") !== "Other"
+  automatic: (overrides.category ?? "CuratedDrafter") !== "Other"
     && ((overrides.verdict as { _tag?: string } | undefined)?._tag ?? "Bound") === "Bound",
   ...overrides,
 })
 
-const inspection = (onThisComputer?: string, catalogModel?: string) => Schema.decodeUnknownSync(CandidateInspection)({
+const inspection = (onThisComputer?: string) => Schema.decodeUnknownSync(CandidateInspection)({
   source: { _tag: "HuggingFace", repository: "owner/model-GGUF", commit: "c0ffee" },
   displayName: "",
   versions: [
@@ -87,7 +87,6 @@ const inspection = (onThisComputer?: string, catalogModel?: string) => Schema.de
       sizeBytes: 100,
       downloadBytes: 100,
       recommended: true,
-      ...(catalogModel === undefined ? {} : { catalogModel }),
       ...(onThisComputer === undefined ? {} : { onThisComputer }),
     },
     {
@@ -124,10 +123,11 @@ const listed = (candidates: readonly NativeDrafterCandidate[], entered?: NativeD
 /** A download ICN was asked to start: the model, and which part of it (`none` for the model itself). */
 interface StartedDownload {
   readonly modelId: string
-  readonly part: Option.Option<"Drafter" | "Update">
+  readonly part: Option.Option<"Projector" | "Drafter" | "Update">
 }
 
 const startedTarget = (modelId: string): StartedDownload => ({ modelId, part: Option.none() })
+const startedProjector = (modelId: string): StartedDownload => ({ modelId, part: Option.some("Projector") })
 const startedDrafter = (modelId: string): StartedDownload => ({ modelId, part: Option.some("Drafter") })
 const startedUpdate = (modelId: string): StartedDownload => ({ modelId, part: Option.some("Update") })
 
@@ -137,7 +137,6 @@ interface Recorded {
   readonly acknowledged: string[]
   readonly removedFiles: string[]
   readonly drafterRequests: unknown[]
-  readonly catalogSyncs: string[]
   pushes: number
   prunes: number
 }
@@ -161,9 +160,10 @@ const harness = (options: {
   readonly draftersFor?: (request: { readonly other: Option.Option<string> }) => Effect.Effect<DrafterList, unknown>
   readonly downloads?: readonly ModelDownload[]
   readonly customModels?: ReturnType<typeof nativeCustomModel>[]
-  readonly catalog?: readonly CatalogModelSource[]
-  readonly catalogRows?: readonly LocalModelsState["models"][number][]
-  readonly catalogInstalled?: readonly string[]
+  readonly explore?: readonly ExploreModelSource[]
+  readonly exploreRows?: readonly LocalModelsState["models"][number][]
+  readonly legacyAliases?: ReadonlyMap<string, ModelId>
+  readonly legacyDrafterAliases?: ReadonlyMap<string, DrafterReference>
   readonly signedIn?: boolean
   readonly startDownload?: (started: StartedDownload) => Option.Option<ModelDownload>
   readonly pushFailure?: LocalModelMutationFailed
@@ -175,7 +175,7 @@ const harness = (options: {
   readonly removeFilesFailure?: unknown
 } = {}) => {
   const recorded: Recorded = {
-    started: [], cancelled: [], acknowledged: [], removedFiles: [], drafterRequests: [], catalogSyncs: [], pushes: 0, prunes: 0,
+    started: [], cancelled: [], acknowledged: [], removedFiles: [], drafterRequests: [], pushes: 0, prunes: 0,
   }
   const downloadList = Effect.runSync(SubscriptionRef.make<readonly ModelDownload[]>(options.downloads ?? []))
   const sourceModels = (options.customModels ?? [nativeCustomModel()]).map(customSource)
@@ -258,13 +258,13 @@ const harness = (options: {
   const layer = Effect.gen(function* () {
     const config = options.config ?? customModelsConfig()
     const custom = yield* makeTestCustomModels(config)
-    const rows = sourceModels.flatMap((entry) => Option.toArray(customModel({
-      entry, assessment: undefined, instances: [], related: [], catalog: options.catalog ?? [],
+    const rows = sourceModels.flatMap((entry) => Option.toArray(projectPresentLocalModel({
+      entry, explore: Option.none(), allExplore: options.explore ?? [], assessment: undefined, instances: [], related: [],
       drafterChoice: configuredDrafterChoice(config, entry.id),
     })))
     const localState: LocalModelsState = {
       preparation: { discovery: { complete: true, modelsFound: rows.length }, assessment: { complete: true, settledModels: 0, totalModels: 0 }, measurement: { _tag: "Measured" } },
-      models: [...(options.catalogRows ?? []), ...(options.listedModels ?? rows)],
+      models: [...(options.exploreRows ?? []), ...(options.listedModels ?? rows)],
       unsupported: [],
       hidden: [],
     }
@@ -298,7 +298,17 @@ const harness = (options: {
         }),
       } as never),
       Layer.succeed(LocalModelSources, {
-        state: Effect.succeed({ customModels: sourceModels, hiddenModels: [], catalogModels: options.catalog ?? [] }),
+        state: Effect.succeed({
+          localModelsRevision: 1,
+          reconciliationComplete: true,
+          localModels: sourceModels,
+          hiddenModels: [],
+          exploreModels: options.explore ?? [],
+          families: [],
+          legacyAliases: options.legacyAliases ?? new Map(),
+          legacyDrafterAliases: options.legacyDrafterAliases ?? new Map(),
+          unsupported: [],
+        }),
       } as never),
       Layer.succeed(LocalModels, {
         state: Effect.succeed(localState),
@@ -309,15 +319,6 @@ const harness = (options: {
         push: Effect.sync(() => { recorded.pushes += 1 }).pipe(
           Effect.zipRight(options.pushFailure === undefined ? Effect.void : Effect.fail(options.pushFailure)),
         ),
-      }),
-      Layer.succeed(CatalogModelSync, {
-        installed: (modelId) => Effect.succeed((options.catalogInstalled ?? []).includes(modelId)),
-        listed: () => Effect.succeed(true),
-        sync: (modelId) => Effect.sync(() => {
-          recorded.catalogSyncs.push(modelId)
-          return { outcome: "Installing" as const }
-        }),
-        downloadComponent: () => Effect.succeed({ started: false }),
       }),
       Layer.succeed(HuggingFaceAccount, {
         account: Effect.succeed(options.signedIn
@@ -624,7 +625,7 @@ describe("a drafter entered by hand", () => {
     })
     const result = await run((commands) => commands.listDrafterCandidates({ _tag: "Model", modelId: foundId }, Option.none()).pipe(Effect.map(({ candidates }) => candidates)))
     expect(result.map(({ category, reference }) => [category, reference])).toEqual([
-      ["CatalogDrafter", drafterReference],
+      ["CuratedDrafter", drafterReference],
       ["Other", hand],
     ])
     expect(result[1]?.verdict).toEqual(handBound)
@@ -641,46 +642,46 @@ describe("a drafter entered by hand", () => {
       draftersFor: ({ other }) => Option.isSome(other) ? Effect.fail({ _tag: "NotFound", message: "gone" }) : Effect.succeed(listed([nativeCandidate()])),
     })
     const result = await failing.run((commands) => commands.listDrafterCandidates({ _tag: "Model", modelId: foundId }, Option.none()).pipe(Effect.map(({ candidates }) => candidates)))
-    expect(result.map(({ category }) => category)).toEqual(["CatalogDrafter"])
+    expect(result.map(({ category }) => category)).toEqual(["CuratedDrafter"])
   })
 })
 
 describe("a drafter entered by hand that is a listed candidate's file", () => {
-  const catalogFile = Schema.decodeUnknownSync(DrafterReferenceSchema)({
+  const curatedFile = Schema.decodeUnknownSync(DrafterReferenceSchema)({
     _tag: "HuggingFace", repository: "magnitudedev/Model-DFlash-GGUF", commit: "d1", path: "Model-DFlash-Q8_0.gguf",
   })
-  const catalog = nativeCandidate({ onThisComputer: true })
-  const resolvesToCatalog = ({ other }: { readonly other: Option.Option<string> }) =>
-    Effect.succeed(Option.isSome(other) ? listed([catalog], catalog) : listed([catalog]))
+  const curated = nativeCandidate({ onThisComputer: true })
+  const resolvesToCurated = ({ other }: { readonly other: Option.Option<string> }) =>
+    Effect.succeed(Option.isSome(other) ? listed([curated], curated) : listed([curated]))
 
-  it("adds no Other row when the pinned file resolves to the listed catalog drafter", async () => {
+  it("adds no Other row when the pinned file resolves to the listed curated drafter", async () => {
     const { run } = harness({
       config: customModelsConfig({ drafters: { [foundId]: "hf:magnitudedev/Model-DFlash-GGUF/Model-DFlash-Q8_0.gguf@d1" } }),
-      draftersFor: resolvesToCatalog,
+      draftersFor: resolvesToCurated,
     })
     const result = await run((commands) => commands.listDrafterCandidates({ _tag: "Model", modelId: foundId }, Option.none()).pipe(Effect.map(({ candidates }) => candidates)))
-    expect(result.map(({ category, reference }) => [category, reference])).toEqual([["CatalogDrafter", drafterReference]])
+    expect(result.map(({ category, reference }) => [category, reference])).toEqual([["CuratedDrafter", drafterReference]])
   })
 
-  it("attaches the listed catalog drafter when its file is chosen by its Hugging Face path", async () => {
+  it("attaches the listed curated drafter when its file is chosen by its Hugging Face path", async () => {
     const recommendedDrafter = {
-      category: "CatalogDrafter", reference: drafterReference, name: "Magnitude DFlash for Model", label: "Magnitude DFlash",
+      category: "CuratedDrafter", reference: drafterReference, name: "Magnitude DFlash for Model", label: "Magnitude DFlash",
       lineage: "Lineage", method: { _tag: "DFlash" }, onThisComputer: true, sizeBytes: 900, verdict: bound, automatic: true,
     }
     const recommended = harness({
       config: customModelsConfig({ drafters: {} }),
       customModels: [nativeCustomModel({ recommendedDrafter })],
-      draftersFor: resolvesToCatalog,
+      draftersFor: resolvesToCurated,
     })
-    const chosen = await recommended.run((commands, models) => commands.setModelDrafter(foundId, { _tag: "Reference", reference: catalogFile }).pipe(
+    const chosen = await recommended.run((commands, models) => commands.setModelDrafter(foundId, { _tag: "Reference", reference: curatedFile }).pipe(
       Effect.zipWith(models.get, (result, config) => ({ result, saved: config.drafters[foundId] })),
     ))
     expect(Option.map(chosen.result.drafter, ({ reference }) => reference)).toEqual(Option.some(drafterReference))
     // Automatic choice is stored by leaving the model out.
     expect(chosen.saved).toBeUndefined()
 
-    const notRecommended = harness({ config: customModelsConfig({ drafters: {} }), draftersFor: resolvesToCatalog })
-    const saved = await notRecommended.run((commands, models) => commands.setModelDrafter(foundId, { _tag: "Reference", reference: catalogFile }).pipe(
+    const notRecommended = harness({ config: customModelsConfig({ drafters: {} }), draftersFor: resolvesToCurated })
+    const saved = await notRecommended.run((commands, models) => commands.setModelDrafter(foundId, { _tag: "Reference", reference: curatedFile }).pipe(
       Effect.zipRight(models.get),
     ))
     expect(saved.drafters[foundId]).toEqual({
@@ -718,18 +719,16 @@ describe("adding models", () => {
     expect(config.added[addedId]).toEqual({ revision: "c0ffee", projector: Option.some("mmproj-F16.gguf") })
   })
 
-  it("adds a version of a catalog model's repository that isn't its exact target as a custom model whose catalog drafter is Auto", async () => {
-    const catalogDrafter = { _tag: "Catalog", modelId: CatalogFormModelIdSchema.make("qwen3.5-4b:gguf:q4") } as const
-    const { run, recorded } = harness({ config: notYetAdded(), drafters: [nativeCandidate({ reference: catalogDrafter, lineage: "Exact" })] })
+  it("adds a version whose curated drafter is Auto without pinning it in config", async () => {
+    const { run, recorded } = harness({ config: notYetAdded(), drafters: [nativeCandidate({ reference: drafterReference, lineage: "Exact" })] })
     const result = await run((commands, models) => Effect.gen(function* () {
       const added = yield* commands.addHuggingFaceModel({ repository, revision: Option.none(), version: Option.some("Q4_K_M"), drafter: { _tag: "Auto" }, force: false })
       return { added, config: yield* models.get }
     }))
-    expect(result.added).toMatchObject({ _tag: "Custom", modelId: addedId, outcome: "Started" })
-    expect(result.added._tag === "Custom" && Option.map(result.added.drafter, ({ reference }) => reference)).toEqual(Option.some(catalogDrafter))
+    expect(result.added).toMatchObject({ modelId: addedId, outcome: "Started" })
+    expect(Option.map(result.added.drafter, ({ reference }) => reference)).toEqual(Option.some(drafterReference))
     expect(result.config.added[addedId]?.revision).toBe("c0ffee")
     expect(result.config.drafters[addedId]).toBeUndefined()
-    expect(recorded.catalogSyncs).toEqual([])
     expect(recorded.started).toEqual([startedTarget(addedId)])
   })
 
@@ -744,52 +743,14 @@ describe("adding models", () => {
     expect(config.drafters[addedId]).toEqual({ _tag: "Local", path: "/drafters/dspark.gguf" })
   })
 
-  it("installs the catalog model a version exactly is instead of declaring a Hugging Face model", async () => {
-    const catalogModel = "hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
-    const { run, recorded } = harness({ inspect: inspection(undefined, catalogModel) })
-    const result = await run((commands, models) => Effect.gen(function* () {
-      const before = yield* models.get
-      const added = yield* commands.addHuggingFaceModel({ repository, revision: Option.none(), version: Option.none(), drafter: { _tag: "Auto" }, force: false })
-      return { added, before, config: yield* models.get }
-    }))
-    expect(result.added).toEqual({ _tag: "Catalog", modelId: catalogModel, version: "Q4_K_M", outcome: "Started" })
-    expect(recorded.catalogSyncs).toEqual([catalogModel])
-    expect(result.config).toEqual(result.before)
-    expect(recorded.started).toEqual([])
-  })
-
-  it("reports an installed catalog model as already on this computer and installs nothing", async () => {
-    const catalogModel = "hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
-    const { run, recorded } = harness({ inspect: inspection(catalogModel, catalogModel), catalogInstalled: [catalogModel] })
-    const added = await run((commands) => commands.addHuggingFaceModel({
-      repository, revision: Option.none(), version: Option.some("Q4_K_M"), drafter: { _tag: "Auto" }, force: false,
-    }))
-    expect(added).toEqual({ _tag: "Catalog", modelId: catalogModel, version: "Q4_K_M", outcome: "AlreadyOnThisComputer" })
-    expect(recorded.catalogSyncs).toEqual([])
-    expect(recorded.started).toEqual([])
-  })
-
-  it("refuses a drafter choice for a catalog model, which keeps its own", async () => {
-    const catalogModel = "hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
-    const { run, recorded } = harness({ inspect: inspection(undefined, catalogModel) })
-    const result = await run((commands) => commands.addHuggingFaceModel({
-      repository, revision: Option.none(), version: Option.none(), drafter: { _tag: "None" }, force: false,
-    }).pipe(Effect.either))
-    expect(result._tag === "Left" && result.left).toMatchObject({
-      _tag: "InvalidModelReference",
-      message: `owner/model-GGUF is the recommended model ${catalogModel}, which comes with its drafter.`,
-    })
-    expect(recorded.catalogSyncs).toEqual([])
-  })
-
   it("asks only for the model when the chosen drafter is already on this computer, leaving its files to the inference service", async () => {
     const { run, recorded } = harness({ config: notYetAdded(), drafters: [nativeCandidate({ onThisComputer: true })] })
     const result = await run((commands, models) => Effect.gen(function* () {
       const added = yield* commands.addHuggingFaceModel({ repository, revision: Option.none(), version: Option.none(), drafter: { _tag: "Auto" }, force: false })
       return { added, config: yield* models.get }
     }))
-    expect(result.added._tag === "Custom" && result.added.drafter.pipe(Option.map(({ onThisComputer }) => onThisComputer))).toEqual(Option.some(true))
-    expect(result.added._tag === "Custom" && result.added.drafterDownloadStarted).toBe(false)
+    expect(result.added.drafter.pipe(Option.map(({ onThisComputer }) => onThisComputer))).toEqual(Option.some(true))
+    expect(result.added.drafterDownloadStarted).toBe(false)
     expect(result.config.drafters[addedId]).toBeUndefined()
     expect(recorded.started).toEqual([startedTarget(addedId)])
   })
@@ -877,37 +838,113 @@ describe("adding models", () => {
 
 })
 
-describe("hiding a model that isn't on this computer", () => {
-  it("fails for an unknown custom or catalog ID and changes nothing", async () => {
-    const { run } = harness({ config: customModelsConfig({ added: {} }) })
-    const unknownCustom = CustomFormModelIdSchema.make("local:unknown-model-q4_k_m:cccccccccccc")
-    const unknownCatalog = CatalogFormModelIdSchema.make("no-such-model:gguf:q4")
+describe("syncing Explore models and downloading parts", () => {
+  const exploreId = HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf")
+  const exploreEntry = {
+    id: exploreId,
+    source: {
+      quant: {
+        repository: "unsloth/Qwen3.6-35B-A3B-MTP-GGUF",
+        revision: "exp-rev",
+        path: "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
+        name: "UD-Q4_K_XL",
+        downloadBytes: 1_000,
+        projector: Option.some({ path: "mmproj.gguf", sizeBytes: 100 }),
+      },
+    },
+  } as unknown as ExploreModelSource
+
+  it("installs an uninstalled Explore model by adding it to config and starting a download", async () => {
+    const { run, recorded } = harness({
+      config: customModelsConfig({ added: {} }),
+      explore: [exploreEntry],
+      exploreRows: [{
+        modelId: exploreId,
+        legacyAliases: [],
+        origin: Option.none(),
+        presentation: { variantLabel: "Q4" },
+        drafter: Option.none(),
+        acquisitionState: { _tag: "NotInstalled" },
+        servingState: { _tag: "Assessed", assessment: { _tag: "Fits" } },
+      } as unknown as LocalModelsState["models"][number]],
+      startDownload: () => Option.some(targetDownload("dl", { _tag: "Pending", completedBytes: 0, totalBytes: 1_000 })),
+    })
     const result = await run((commands, models) => Effect.gen(function* () {
-      const custom = yield* commands.hide(unknownCustom).pipe(Effect.flip)
-      const catalog = yield* commands.hide(unknownCatalog).pipe(Effect.flip)
-      return { custom, catalog, hidden: (yield* models.get).hidden }
+      const synced = yield* commands.sync(exploreId)
+      return { synced, config: yield* models.get }
     }))
-    expect(result.custom).toMatchObject({ code: "custom_model_not_found", message: `${unknownCustom} is not a model on this computer.` })
-    expect(result.catalog).toMatchObject({ code: "custom_model_not_found", message: `${unknownCatalog} is not a model on this computer.` })
+    expect(result.synced).toEqual({ outcome: "Installing" })
+    expect(result.config.added[exploreId]).toEqual({ revision: "exp-rev", projector: Option.some("mmproj.gguf") })
+    expect(recorded.started).toEqual([startedTarget(exploreId)])
+  })
+
+  it("refuses to sync an uninstalled Explore model that does not fit", async () => {
+    const { run, recorded } = harness({
+      config: customModelsConfig({ added: {} }),
+      explore: [exploreEntry],
+      exploreRows: [{
+        modelId: exploreId,
+        legacyAliases: [],
+        origin: Option.none(),
+        presentation: { variantLabel: "Q4" },
+        drafter: Option.none(),
+        acquisitionState: { _tag: "NotInstalled" },
+        servingState: { _tag: "Assessed", assessment: { _tag: "DoesNotFit", deficitBytes: 5_600_000_000 } },
+      } as unknown as LocalModelsState["models"][number]],
+    })
+    const refused = await run((commands) => commands.sync(exploreId).pipe(Effect.flip))
+    expect(refused).toMatchObject({
+      _tag: "ModelVersionNotRunnable",
+      reference: exploreId,
+      version: "Q4",
+      verdict: { _tag: "DoesNotFit", deficitBytes: 5_600_000_000 },
+    })
+    expect(recorded.started).toEqual([])
+  })
+
+  it("downloads a named part (Projector) via downloadPart", async () => {
+    const started = harness({
+      startDownload: () => Option.some(targetDownload("proj", { _tag: "Pending", completedBytes: 0, totalBytes: 100 })),
+    })
+    expect(await started.run((commands) => commands.downloadPart(exploreId, "Projector"))).toEqual({ started: true })
+    expect(started.recorded.started).toEqual([startedProjector(exploreId)])
+
+    const current = harness()
+    expect(await current.run((commands) => commands.downloadPart(exploreId, "Projector"))).toEqual({ started: false })
+  })
+})
+
+describe("hiding a model that isn't on this computer", () => {
+  it("fails for an unknown ID and changes nothing", async () => {
+    const { run } = harness({ config: customModelsConfig({ added: {} }) })
+    const unknownLocal = ModelIdSchema.make("local:unknown-model-q4_k_m:cccccccccccc")
+    const unknownHf = ModelIdSchema.make("hf:owner/no-such-model/model-Q4_K_M.gguf")
+    const result = await run((commands, models) => Effect.gen(function* () {
+      const local = yield* commands.hide(unknownLocal).pipe(Effect.flip)
+      const hf = yield* commands.hide(unknownHf).pipe(Effect.flip)
+      return { local, hf, hidden: (yield* models.get).hidden }
+    }))
+    expect(result.local).toMatchObject({ code: "model_not_found", message: `${unknownLocal} is not a model on this computer.` })
+    expect(result.hf).toMatchObject({ code: "model_not_found", message: `${unknownHf} is not a model on this computer.` })
     expect(result.hidden).toEqual([])
   })
 
-  it("hides a catalog model named by its alias by its catalog ID", async () => {
+  it("hides an Explore model named by its legacy alias under its canonical ID", async () => {
     const external = HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf")
-    const alias = CatalogFormModelIdSchema.make("qwen3.6-35b-a3b:gguf:q4")
+    const alias = "qwen3.6-35b-a3b:gguf:q4"
     const { run } = harness({
-      catalogRows: [{
-        _tag: "Catalog",
+      exploreRows: [{
         modelId: external,
+        legacyAliases: [alias],
+        origin: Option.some({ _tag: "Found", source: { _tag: "HuggingFaceCache" } }),
         acquisitionState: {
-          _tag: "Installed",
+          _tag: "External",
           installation: { _tag: "Resolved", installedBytes: 1, primaryPath: "/nonexistent-home/m.gguf", ownership: "External" },
           residencyState: { _tag: "Unloaded" },
         },
       } as unknown as LocalModelsState["models"][number]],
-      catalog: [{ id: external, source: { aliases: Option.some([alias]) } }] as unknown as readonly CatalogModelSource[],
     })
-    const hidden = await run((commands, models) => commands.hide(alias).pipe(Effect.zipRight(models.get), Effect.map(({ hidden }) => hidden)))
+    const hidden = await run((commands, models) => commands.hide(alias as ModelId).pipe(Effect.zipRight(models.get), Effect.map(({ hidden }) => hidden)))
     expect(hidden).toEqual([external])
   })
 })
@@ -1002,7 +1039,7 @@ describe("drafter changes", () => {
   it("keeps Auto, and picking the recommended drafter, saved as Auto; another drafter is pinned without its method", async () => {
     const other = { _tag: "Local", path: "/drafters/dspark.gguf" } as const
     const recommendedDrafter = {
-      category: "CatalogDrafter", reference: drafterReference, name: "Magnitude DFlash for Model", label: "Magnitude DFlash",
+      category: "CuratedDrafter", reference: drafterReference, name: "Magnitude DFlash for Model", label: "Magnitude DFlash",
       lineage: "Lineage", method: { _tag: "DFlash" }, onThisComputer: true, sizeBytes: 900, verdict: bound, automatic: true,
     }
     const { run } = harness({
@@ -1031,31 +1068,38 @@ describe("drafter changes", () => {
 
   it("refuses a model that is not on this computer", async () => {
     const { run } = harness()
-    const result = await run((commands) => commands.setModelDrafter(CustomFormModelIdSchema.make("hf:a/b/c.gguf"), { _tag: "None" }).pipe(Effect.either))
+    const result = await run((commands) => commands.setModelDrafter(ModelIdSchema.make("hf:a/b/c.gguf"), { _tag: "None" }).pipe(Effect.either))
     expect(result._tag === "Left" && result.left._tag).toBe("LocalModelMutationFailed")
   })
 
-  it("refuses recommended models by canonical hf ID or legacy alias with catalog_model_drafter_fixed", async () => {
+  it("allows changing the drafter on recommended Explore models by canonical ID or legacy alias", async () => {
     const recommended = HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf")
-    const legacy = CatalogFormModelIdSchema.make("qwen3.6-35b-a3b:gguf:q4")
+    const legacy = "qwen3.6-35b-a3b:gguf:q4"
     const { run } = harness({
-      catalog: [{ id: recommended, source: { aliases: Option.some([legacy]) } }] as unknown as readonly CatalogModelSource[],
+      exploreRows: [{
+        modelId: recommended,
+        legacyAliases: [legacy],
+        recommendedDrafter: Option.none(),
+      } as unknown as LocalModelsState["models"][number]],
     })
-    const results = await run((commands) => Effect.all([
-      commands.setModelDrafter(recommended, { _tag: "None" }).pipe(Effect.flip),
-      commands.setModelDrafter(legacy, { _tag: "None" }).pipe(Effect.flip),
-    ]))
-    expect(results[0]).toMatchObject({ _tag: "LocalModelMutationFailed", code: "catalog_model_drafter_fixed" })
-    expect(results[1]).toMatchObject({ _tag: "LocalModelMutationFailed", code: "catalog_model_drafter_fixed" })
+    const drafters = await run((commands, models) => Effect.gen(function* () {
+      yield* commands.setModelDrafter(recommended, { _tag: "None" })
+      const afterCanonical = (yield* models.get).drafters[recommended]
+      yield* commands.setModelDrafter(legacy as ModelId, { _tag: "Auto" })
+      const afterAlias = (yield* models.get).drafters[recommended]
+      return { afterCanonical, afterAlias }
+    }))
+    expect(drafters.afterCanonical).toEqual({ _tag: "None" })
+    expect(drafters.afterAlias).toBeUndefined()
   })
 
-  it("resolves a retired catalog model's legacy alias when changing its drafter", async () => {
-    const retiredLegacy = CatalogFormModelIdSchema.make("qwen3.5-9b:gguf:q4")
+  it("resolves a retired model's legacy alias when changing its drafter", async () => {
+    const retiredLegacy = "qwen3.5-9b:gguf:q4"
     const { run } = harness({
-      customModels: [nativeCustomModel({ modelId: addedId, aliases: [retiredLegacy] })],
+      customModels: [nativeCustomModel({ modelId: addedId, legacyAliases: [retiredLegacy] })],
     })
     const drafters = await run((commands, models) =>
-      commands.setModelDrafter(retiredLegacy, { _tag: "None" }).pipe(
+      commands.setModelDrafter(retiredLegacy as ModelId, { _tag: "None" }).pipe(
         Effect.zipRight(models.get),
         Effect.map(({ drafters }) => drafters),
       ))
@@ -1112,7 +1156,6 @@ describe("removal by origin", () => {
         files: [{ path: "/store/model-Q4_K_M.gguf", sizeBytes: 1_000 }],
         state: {
           _tag: "Ready",
-          catalogAttribution: { _tag: "NotInCatalog" },
           installation: { _tag: "Resolved", installedBytes: 1_000, ownership: "Mixed", primaryPath: "/store/model-Q4_K_M.gguf" },
           model: readyModel,
         },
@@ -1125,8 +1168,8 @@ describe("removal by origin", () => {
     expect(config.hidden).toEqual([])
   })
 
-  it("removes files and refuses hide for a retired catalog model surfaced with Added origin outside config.added", async () => {
-    const retiredId = CustomFormModelIdSchema.make("hf:openbmb/MiniCPM5-1B-GGUF/MiniCPM5-1B-Q4_K_M.gguf")
+  it("removes files and refuses hide for a retired model surfaced with Added origin outside config.added", async () => {
+    const retiredId = ModelIdSchema.make("hf:openbmb/MiniCPM5-1B-GGUF/MiniCPM5-1B-Q4_K_M.gguf")
     const { run, recorded } = harness({
       config: customModelsConfig({ added: {} }),
       customModels: [nativeCustomModel({
@@ -1135,7 +1178,6 @@ describe("removal by origin", () => {
         files: [{ path: "/store/MiniCPM5-1B-Q4_K_M.gguf", sizeBytes: 688_065_920 }],
         state: {
           _tag: "Ready",
-          catalogAttribution: { _tag: "NotInCatalog" },
           installation: { _tag: "Resolved", installedBytes: 688_065_920, ownership: "Magnitude", primaryPath: "/store/MiniCPM5-1B-Q4_K_M.gguf" },
           model: readyModel,
         },
@@ -1190,7 +1232,7 @@ describe("removal by origin", () => {
   })
 
   it("matches a local model hidden under an older label by its hash, for hide and unhide", async () => {
-    const olderLabel = CustomFormModelIdSchema.make("local:old-name-q4_k_m:0123456789ab")
+    const olderLabel = ModelIdSchema.make("local:old-name-q4_k_m:0123456789ab")
     const { run } = harness({
       config: customModelsConfig({ hidden: [olderLabel] }),
       customModels: [nativeCustomModel({ modelId: localId, origin: { _tag: "Found", source: { _tag: "Folder", path: "/models" } } })],
@@ -1201,13 +1243,13 @@ describe("removal by origin", () => {
       yield* commands.unhide(localId)
       return { hidden, afterUnhide: (yield* models.get).hidden }
     }))
-    expect(result.hidden).toEqual([olderLabel])
+    expect(result.hidden).toEqual([localId])
     expect(result.afterUnhide).toEqual([])
   })
 })
 
 describe("stored IDs following the models they name", () => {
-  const olderLabel = CustomFormModelIdSchema.make("local:old-name-q4_k_m:0123456789ab")
+  const olderLabel = ModelIdSchema.make("local:old-name-q4_k_m:0123456789ab")
   const folderModel = () => nativeCustomModel({ modelId: localId, origin: { _tag: "Found", source: { _tag: "Folder", path: "/models" } } })
   const renamedTo = (models: Effect.Effect.Success<typeof CustomModels>, done: (config: CustomModelsConfig) => boolean) => Effect.gen(function* () {
     for (let attempt = 0; attempt < 200; attempt += 1) {
@@ -1232,27 +1274,32 @@ describe("stored IDs following the models they name", () => {
     })
   })
 
-  it("renames a catalog model's alias in hidden to its catalog ID, and drops a drafter choice for it", async () => {
+  it("migrates legacy model and drafter aliases to canonical IDs and direct HF references while preserving drafter choices", async () => {
     const external = HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf")
-    const alias = CustomFormModelIdSchema.make("local:qwen3.6-35b-a3b-q4_k_m:abcdefabcdef")
+    const alias = "qwen3.6-35b-a3b:gguf:q4"
     const { run } = harness({
-      config: customModelsConfig({ hidden: [alias], drafters: { [alias]: "none" } }),
-      catalogRows: [{
-        _tag: "Catalog", modelId: external, catalogData: { aliases: [alias] }, acquisitionState: { _tag: "NotInstalled" },
+      config: customModelsConfig({ hidden: [alias], drafters: { [alias]: "none", [foundId]: alias } }),
+      exploreRows: [{
+        modelId: external, legacyAliases: [alias], acquisitionState: { _tag: "NotInstalled" },
       } as unknown as LocalModelsState["models"][number]],
+      legacyAliases: new Map([[alias, external]]),
+      legacyDrafterAliases: new Map([[alias, drafterReference]]),
       localModelsChange: true,
     })
     const config = await run((_, models) => renamedTo(models, (current) => current.hidden.includes(external)))
     expect(config.hidden).toEqual([external])
-    expect(config.drafters).toEqual({})
+    expect(config.drafters).toEqual({
+      [external]: { _tag: "None" },
+      [foundId]: { _tag: "HuggingFace", repository: "magnitudedev/model-DFlash-GGUF", path: "dflash.gguf", revision: "d1" },
+    })
   })
 
-  it("renames a legacy catalog ID in hidden to its canonical hf catalog ID via catalog sources", async () => {
+  it("renames a legacy ID in hidden to its canonical hf ID via legacyAliases", async () => {
     const canonical = HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf")
-    const legacy = CatalogFormModelIdSchema.make("qwen3.5-4b:gguf:q4")
+    const legacy = "qwen3.5-4b:gguf:q4"
     const { run } = harness({
       config: customModelsConfig({ hidden: [legacy] }),
-      catalog: [{ id: canonical, source: { aliases: Option.some([legacy]) } }] as unknown as readonly CatalogModelSource[],
+      legacyAliases: new Map([[legacy, canonical]]),
       localModelsChange: true,
     })
     const config = await run((_, models) => renamedTo(models, (current) => current.hidden.includes(canonical)))
@@ -1260,7 +1307,7 @@ describe("stored IDs following the models they name", () => {
   })
 
   it("keeps IDs that name no listed model as they are", async () => {
-    const unlisted = CustomFormModelIdSchema.make("local:gone-q8_0:ffffffffffff")
+    const unlisted = ModelIdSchema.make("local:gone-q8_0:ffffffffffff")
     const { run } = harness({
       config: customModelsConfig({ hidden: [unlisted], drafters: { [unlisted]: "none" } }),
       customModels: [folderModel()],
@@ -1363,33 +1410,33 @@ describe("drafter and download recovery", () => {
 })
 
 describe("drafter updates", () => {
-  const catalogDrafter = { _tag: "Catalog", modelId: "qwen3.6-35b-a3b:gguf:q4" } as const
-  const catalog = (updateState: string) => [{
-    id: "qwen3.6-35b-a3b:gguf:q4",
+  const curatedDrafter = drafterReference
+  const explore = [{
+    id: HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"),
     source: {
       displayName: "Qwen3.6 35B-A3B",
-      desired: { speculativeMethod: Option.some({ _tag: "DFlash" }) },
-      localState: { _tag: "Installed", updateState: { _tag: updateState } },
+      drafter: Option.some({
+        method: { _tag: "DFlash" },
+        reference: curatedDrafter,
+        repository: "magnitudedev/model-DFlash-GGUF",
+        sizeBytes: 900,
+      }),
     },
-  }] as unknown as readonly CatalogModelSource[]
+  }] as unknown as readonly ExploreModelSource[]
 
-  it("updates a catalog drafter with a newer revision, and is current otherwise", async () => {
+  it("updates a curated drafter with a newer revision, and is current otherwise", async () => {
     const withDrafter = (updateAvailable: boolean) =>
-      [nativeCustomModel({ drafter: { method: { _tag: "DFlash" }, reference: catalogDrafter, state: { _tag: "Ready" }, updateAvailable } })]
-    // ICN reports the update on the drafter itself, whether or not its catalog model is installed.
+      [nativeCustomModel({ drafter: { method: { _tag: "DFlash" }, reference: curatedDrafter, state: { _tag: "Ready" }, updateAvailable } })]
     const updating = harness({
       customModels: withDrafter(true),
-      catalog: catalog("NotInstalled"),
+      explore,
       startDownload: () => Option.some(drafterDownload("drafter", { _tag: "Pending", completedBytes: 0, totalBytes: 9 })),
     })
     expect((await updating.run((commands) => commands.sync(foundId))).outcome).toBe("Updating")
     expect(updating.recorded.started).toEqual([startedDrafter(foundId)])
-    const current = harness({ customModels: withDrafter(false), catalog: catalog("Current") })
+    const current = harness({ customModels: withDrafter(false), explore })
     expect((await current.run((commands) => commands.sync(foundId))).outcome).toBe("AlreadyCurrent")
     expect(current.recorded.started).toEqual([])
-    // Its catalog model's update is of other parts; the current drafter is already here.
-    const catalogOnly = harness({ customModels: withDrafter(false), catalog: catalog("Available") })
-    expect((await catalogOnly.run((commands) => commands.sync(foundId))).outcome).toBe("AlreadyCurrent")
   })
 })
 
@@ -1404,7 +1451,6 @@ describe("added model updates", () => {
     drafter: { method: { _tag: "Mtp" }, reference: sameRepositoryDrafter, state: { _tag: "Ready" }, updateAvailable: false },
     state: {
       _tag: "Ready",
-      catalogAttribution: { _tag: "NotInCatalog" },
       installation: { _tag: "Resolved", installedBytes: 1_000, ownership: "Magnitude", primaryPath: "/store/model-Q4_K_M.gguf" },
       model: readyModel,
     },
@@ -1457,14 +1503,14 @@ describe("added model updates", () => {
   const sameRepositoryAt = (revision: string) => ({ _tag: "HuggingFace", repository: "owner/model-GGUF", path: "mtp.gguf", revision })
 
   it("shows Update for an added model whose repository has a newer target, and Updating while it downloads", () => {
-    const row = (model: ReturnType<typeof nativeCustomModel>, related: readonly RelatedDownload[] = []) => Option.getOrThrow(customModel({
-      entry: customSource(model), assessment: undefined, instances: [], related, catalog: [],
+    const row = (model: ReturnType<typeof nativeCustomModel>, related: readonly RelatedDownload[] = []) => Option.getOrThrow(projectPresentLocalModel({
+      entry: customSource(model), explore: Option.none(), allExplore: [], assessment: undefined, instances: [], related,
       drafterChoice: { _tag: "Auto" },
     }))
     expect(row(addedReady(newer)).acquisitionState._tag).toBe("UpdateAvailable")
     expect(row(addedReady()).acquisitionState._tag).toBe("Installed")
     // The download of the newer commit counts as the target's, so the model reads as updating, still installed.
-    const related = customModelDownloads(addedId, config(), [running])
+    const related = modelDownloadsFor(addedId, [running])
     expect(related.map(({ kind }) => kind)).toEqual(["Target"])
     expect(row(addedReady(newer), related).acquisitionState).toMatchObject({
       _tag: "Updating",
@@ -1548,13 +1594,16 @@ describe("added model updates", () => {
   })
 })
 
-describe("catalog models found elsewhere", () => {
-  const catalogRow = (modelId: string, ownership: string, primaryPath: string) => ({
-    _tag: "Catalog",
+describe("Explore models found elsewhere", () => {
+  const exploreRow = (modelId: string, origin: "Found" | "Added", primaryPath: string, legacyAliases: readonly string[] = []) => ({
     modelId,
+    legacyAliases,
+    origin: Option.some(origin === "Found"
+      ? { _tag: "Found", source: { _tag: "HuggingFaceCache" } }
+      : { _tag: "Added", repository: "unsloth/Qwen3.6-27B-GGUF", commit: "rev1" }),
     acquisitionState: {
-      _tag: "Installed",
-      installation: { _tag: "Resolved", installedBytes: 1, primaryPath, ownership },
+      _tag: origin === "Found" ? "External" : "Installed",
+      installation: { _tag: "Resolved", installedBytes: 1, primaryPath, ownership: origin === "Found" ? "External" : "Magnitude" },
       residencyState: { _tag: "Unloaded" },
     },
   }) as unknown as LocalModelsState["models"][number]
@@ -1562,80 +1611,34 @@ describe("catalog models found elsewhere", () => {
   const owned = HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen3.6-27B-GGUF/Qwen3.6-27B-UD-Q4_K_XL.gguf")
   const cachePath = "/nonexistent-home/.cache/huggingface/hub/models--o--r/snapshots/c/m.gguf"
 
-  it("hides a catalog model whose files are only in an external location by its catalog ID, and refuses one Magnitude owns", async () => {
-    const alias = CustomFormModelIdSchema.make("hf:unsloth/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-Q4_K_M.gguf")
+  it("hides an Explore model found externally by its canonical ID, refuses one Magnitude owns, and unhides by alias", async () => {
+    const alias = "qwen3.6-35b-a3b:gguf:q4"
     const { run } = harness({
-      catalogRows: [catalogRow(external, "External", cachePath), catalogRow(owned, "Magnitude", "/store/m.gguf")],
-      catalog: [{ id: external, source: { aliases: Option.some([alias]) } }] as unknown as readonly CatalogModelSource[],
+      exploreRows: [
+        exploreRow(external, "Found", cachePath, [alias]),
+        exploreRow(owned, "Added", "/store/m.gguf"),
+      ],
     })
     const result = await run((commands, models) => Effect.gen(function* () {
-      const files = yield* commands.externalCatalogFiles(external)
       yield* commands.hide(external)
       const refused = yield* commands.hide(owned).pipe(Effect.flip)
       const hidden = (yield* models.get).hidden
       yield* commands.unhide(external)
       const afterUnhide = (yield* models.get).hidden
       yield* commands.hide(external)
-      yield* commands.unhide(alias)
-      return { files, refused, hidden, afterUnhide, afterAliasUnhide: (yield* models.get).hidden }
+      yield* commands.unhide(alias as ModelId)
+      return { refused, hidden, afterUnhide, afterAliasUnhide: (yield* models.get).hidden }
     }))
-    expect(result.files).toEqual(Option.some({ path: cachePath, location: Option.some("HuggingFaceCache") }))
     expect(result.hidden).toEqual([external])
     expect(result.afterAliasUnhide).toEqual([])
-    expect(result.refused.message).toBe(`${owned} is a recommended model. Remove it with \`magnitude models rm ${owned}\` instead.`)
+    expect(result.refused).toMatchObject({ code: "managed_model_not_hideable" })
     expect(result.afterUnhide).toEqual([])
   })
 
-  it("hides a found catalog copy that serves with the catalog drafter from Magnitude's store, and Remove points to Hide", async () => {
-    // ICN's catalog state for weights found only in a Hugging Face cache, beside the catalog drafter Magnitude
-    // downloaded: ownership follows the weights, so the projected row is External.
-    const native = {
-      localState: {
-        _tag: "Installed",
-        effective: { _tag: "Ready", model: readyModel },
-        installation: { _tag: "Resolved", installedBytes: 2, primaryPath: cachePath, ownership: "External" },
-        updateState: { _tag: "Current" },
-        missingComponents: [{ component: "Projector", downloadBytes: 1 }],
-      },
-      desired: { metadata: { storageBytes: 2 } },
-    } as unknown as Parameters<typeof catalogAcquisition>[0]
-    const row = {
-      _tag: "Catalog",
-      modelId: external,
-      acquisitionState: catalogAcquisition(native, undefined, { _tag: "Unloaded" }),
-    } as unknown as LocalModelsState["models"][number]
-    const alias = CustomFormModelIdSchema.make("hf:unsloth/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-Q4_K_M.gguf")
-    const { run } = harness({
-      catalogRows: [row],
-      catalog: [{ id: external, source: { aliases: Option.some([alias]) } }] as unknown as readonly CatalogModelSource[],
-    })
-    const result = await run((commands, models) => Effect.gen(function* () {
-      const files = yield* commands.externalCatalogFiles(external)
-      yield* commands.hide(external)
-      return { files, hidden: (yield* models.get).hidden }
-    }))
-    expect(result.hidden).toEqual([external])
-    expect(Option.isSome(result.files)).toBe(true)
-  })
-
-  it("unhides a catalog model named by an alias, removing its catalog ID and every alias by identity", async () => {
-    const alias = CustomFormModelIdSchema.make("local:qwen3.6-35b-a3b-q4_k_m:abcdefabcdef")
-    const olderLabel = CustomFormModelIdSchema.make("local:qwen3.6-old-q4_k_m:abcdefabcdef")
-    const { run } = harness({
-      config: customModelsConfig({ hidden: [external, olderLabel, foundId] }),
-      catalogRows: [{ _tag: "Catalog", modelId: external, acquisitionState: { _tag: "NotInstalled" } } as unknown as LocalModelsState["models"][number]],
-      catalog: [{ id: external, source: { aliases: Option.some([alias]) } }] as unknown as readonly CatalogModelSource[],
-    })
-    const hidden = await run((commands, models) => commands.unhide(alias).pipe(Effect.zipRight(models.get), Effect.map(({ hidden }) => hidden)))
-    expect(hidden).toEqual([foundId])
-  })
-
-  it("hides an already hidden catalog model again without change, and unhides it by its catalog ID", async () => {
-    const alias = CustomFormModelIdSchema.make("hf:unsloth/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-Q4_K_M.gguf")
+  it("hides an already hidden found Explore model again without change, and unhides it", async () => {
     const { run } = harness({
       config: customModelsConfig({ hidden: [external] }),
-      catalogRows: [{ _tag: "Catalog", modelId: external, acquisitionState: { _tag: "NotInstalled" } } as unknown as LocalModelsState["models"][number]],
-      catalog: [{ id: external, source: { aliases: Option.some([alias]) } }] as unknown as readonly CatalogModelSource[],
+      exploreRows: [exploreRow(external, "Found", cachePath)],
     })
     const result = await run((commands, models) => Effect.gen(function* () {
       yield* commands.hide(external)
@@ -1645,13 +1648,6 @@ describe("catalog models found elsewhere", () => {
     }))
     expect(result.hidden).toEqual([external])
     expect(result.afterUnhide).toEqual([])
-  })
-
-  it("attributes files in any of a location's directories to that location", async () => {
-    const systemOllama = "/var/lib/ollama/blobs/sha256-0000"
-    const { run } = harness({ catalogRows: [catalogRow(external, "External", systemOllama)] })
-    const files = await run((commands) => commands.externalCatalogFiles(external))
-    expect(files).toEqual(Option.some({ path: systemOllama, location: Option.some("Ollama") }))
   })
 })
 

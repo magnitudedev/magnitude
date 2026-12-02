@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { Option } from "effect"
 import { Result, useAtomSet } from "@effect-atom/atom-react"
-import type { CustomLocalModel, HuggingFaceFormModelId } from "@magnitudedev/sdk"
+import type { HuggingFaceFormModelId } from "@magnitudedev/sdk"
 import { deriveHardwareRoles, formatStorageSize, useLocalInferenceHardware, useLocalModelMutations, useLocalModels } from "@magnitudedev/client-common"
 import { useSession } from "../../session"
 import { useServiceObservation } from "../../service-view"
@@ -23,7 +23,7 @@ export function OnboardingScreen() {
   const memory = Result.isSuccess(hardware) ? deriveHardwareRoles(hardware.value).servingMemory : "Device"
   const recommendations = useRecommendations(usOnly, memory)
   const local = Result.isSuccess(models) ? models.value : null
-  const found = (local?.models ?? []).filter((model): model is CustomLocalModel => model._tag === "Custom" && model.origin._tag === "Found")
+  const found = (local?.models ?? []).filter((model) => Option.exists(model.origin, origin => origin._tag === "Found"))
   const owned = new Set((local?.models ?? []).filter(onThisComputer).map(model => String(model.modelId)))
   const offered = recommendedForYourMachine(recommendations.offered, owned)
   const observation = useServiceObservation()

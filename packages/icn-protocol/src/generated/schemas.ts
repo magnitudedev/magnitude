@@ -308,10 +308,6 @@ export const CandidateVersion = S.Struct({
     S.suspend((): S.Schema<ModelAssessment, ModelAssessmentEncoded> => ModelAssessment),
     { exact: true, as: "Option" },
   ),
-  catalogModel: S.optionalWith(
-    S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
-    { exact: true, as: "Option" },
-  ),
   downloadBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
   drafter: S.optionalWith(
     S.suspend((): S.Schema<DrafterCandidate, DrafterCandidateEncoded> => DrafterCandidate),
@@ -340,264 +336,6 @@ export const CandidateVersionProgress = S.Struct({
 })
 export type CandidateVersionProgress = S.Schema.Type<typeof CandidateVersionProgress>
 export type CandidateVersionProgressEncoded = S.Schema.Encoded<typeof CandidateVersionProgress>
-
-export const CatalogBaseId = S.String
-export type CatalogBaseId = S.Schema.Type<typeof CatalogBaseId>
-export type CatalogBaseIdEncoded = S.Schema.Encoded<typeof CatalogBaseId>
-
-export const CatalogComponent = S.Union(S.Literal("Projector"), S.Literal("Drafter"))
-export type CatalogComponent = S.Schema.Type<typeof CatalogComponent>
-export type CatalogComponentEncoded = S.Schema.Encoded<typeof CatalogComponent>
-
-export const CatalogDrafter = S.Struct({
-  method: S.suspend((): S.Schema<SpeculativeMethod, SpeculativeMethodEncoded> => SpeculativeMethod),
-  repository: S.String,
-  sizeBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
-})
-export type CatalogDrafter = S.Schema.Type<typeof CatalogDrafter>
-export type CatalogDrafterEncoded = S.Schema.Encoded<typeof CatalogDrafter>
-
-export const CatalogInstallationAdmission = S.Union(
-  S.extend(S.TaggedStruct("Current", {}), S.Record({ key: S.String, value: JsonValue })),
-  S.extend(
-    S.TaggedStruct("Admitted", {
-      operationId: S.suspend(
-        (): S.Schema<CatalogInstallationOperationId, CatalogInstallationOperationIdEncoded> =>
-          CatalogInstallationOperationId,
-      ),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-)
-export type CatalogInstallationAdmission = S.Schema.Type<typeof CatalogInstallationAdmission>
-export type CatalogInstallationAdmissionEncoded = S.Schema.Encoded<typeof CatalogInstallationAdmission>
-
-export const CatalogInstallationOperation = S.Struct({
-  modelId: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
-  operationId: S.suspend(
-    (): S.Schema<CatalogInstallationOperationId, CatalogInstallationOperationIdEncoded> =>
-      CatalogInstallationOperationId,
-  ),
-  state: S.suspend(
-    (): S.Schema<CatalogInstallationOperationState, CatalogInstallationOperationStateEncoded> =>
-      CatalogInstallationOperationState,
-  ),
-})
-export type CatalogInstallationOperation = S.Schema.Type<typeof CatalogInstallationOperation>
-export type CatalogInstallationOperationEncoded = S.Schema.Encoded<typeof CatalogInstallationOperation>
-
-export const CatalogInstallationOperationId = S.String
-export type CatalogInstallationOperationId = S.Schema.Type<typeof CatalogInstallationOperationId>
-export type CatalogInstallationOperationIdEncoded = S.Schema.Encoded<typeof CatalogInstallationOperationId>
-
-export const CatalogInstallationOperationState = S.Union(
-  S.extend(
-    S.TaggedStruct("Pending", {
-      progress: S.suspend(
-        (): S.Schema<CatalogInstallationProgress, CatalogInstallationProgressEncoded> => CatalogInstallationProgress,
-      ),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-  S.extend(
-    S.TaggedStruct("Running", {
-      progress: S.suspend(
-        (): S.Schema<CatalogInstallationProgress, CatalogInstallationProgressEncoded> => CatalogInstallationProgress,
-      ),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-  S.extend(
-    S.TaggedStruct("Optimizing", {
-      progress: S.suspend(
-        (): S.Schema<CatalogOptimizationProgress, CatalogOptimizationProgressEncoded> => CatalogOptimizationProgress,
-      ),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-  S.extend(S.TaggedStruct("Completed", {}), S.Record({ key: S.String, value: JsonValue })),
-  S.extend(
-    S.TaggedStruct("Failed", {
-      acknowledged: S.Boolean,
-      failure: S.suspend((): S.Schema<DownloadFailure, DownloadFailureEncoded> => DownloadFailure),
-      progress: S.suspend(
-        (): S.Schema<CatalogInstallationProgress, CatalogInstallationProgressEncoded> => CatalogInstallationProgress,
-      ),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-  S.extend(
-    S.TaggedStruct("Cancelled", {
-      progress: S.suspend(
-        (): S.Schema<CatalogInstallationProgress, CatalogInstallationProgressEncoded> => CatalogInstallationProgress,
-      ),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-)
-export type CatalogInstallationOperationState = S.Schema.Type<typeof CatalogInstallationOperationState>
-export type CatalogInstallationOperationStateEncoded = S.Schema.Encoded<typeof CatalogInstallationOperationState>
-
-export const CatalogInstallationProgress = S.Struct({
-  bytesPerSecond: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
-  completedBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
-  stage: S.suspend((): S.Schema<DownloadStage, DownloadStageEncoded> => DownloadStage),
-  totalBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
-})
-export type CatalogInstallationProgress = S.Schema.Type<typeof CatalogInstallationProgress>
-export type CatalogInstallationProgressEncoded = S.Schema.Encoded<typeof CatalogInstallationProgress>
-
-export const CatalogInstallationRemoval = S.Union(
-  S.extend(
-    S.TaggedStruct("Removed", {
-      keptComponents: S.Array(S.suspend((): S.Schema<CatalogComponent, CatalogComponentEncoded> => CatalogComponent)),
-      reclaimedBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-  S.extend(
-    S.TaggedStruct("Retained", {
-      reason: S.suspend(
-        (): S.Schema<CatalogInstallationRetentionReason, CatalogInstallationRetentionReasonEncoded> =>
-          CatalogInstallationRetentionReason,
-      ),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-)
-export type CatalogInstallationRemoval = S.Schema.Type<typeof CatalogInstallationRemoval>
-export type CatalogInstallationRemovalEncoded = S.Schema.Encoded<typeof CatalogInstallationRemoval>
-
-export const CatalogInstallationRetentionReason = S.Union(S.Literal("SharedMaterial"), S.Literal("ExternalOwnership"))
-export type CatalogInstallationRetentionReason = S.Schema.Type<typeof CatalogInstallationRetentionReason>
-export type CatalogInstallationRetentionReasonEncoded = S.Schema.Encoded<typeof CatalogInstallationRetentionReason>
-
-export const CatalogInstallationsResponse = S.extend(
-  S.Struct({
-    operations: S.Array(
-      S.suspend(
-        (): S.Schema<CatalogInstallationOperation, CatalogInstallationOperationEncoded> => CatalogInstallationOperation,
-      ),
-    ),
-  }),
-  S.Record({ key: S.String, value: JsonValue }),
-)
-export type CatalogInstallationsResponse = S.Schema.Type<typeof CatalogInstallationsResponse>
-export type CatalogInstallationsResponseEncoded = S.Schema.Encoded<typeof CatalogInstallationsResponse>
-
-export const CatalogMissingComponent = S.Struct({
-  component: S.suspend((): S.Schema<CatalogComponent, CatalogComponentEncoded> => CatalogComponent),
-  downloadBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
-})
-export type CatalogMissingComponent = S.Schema.Type<typeof CatalogMissingComponent>
-export type CatalogMissingComponentEncoded = S.Schema.Encoded<typeof CatalogMissingComponent>
-
-export const CatalogModel = S.Struct({
-  aliases: S.optionalWith(S.Array(S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId)), {
-    exact: true,
-    as: "Option",
-  }),
-  baseId: S.suspend((): S.Schema<CatalogBaseId, CatalogBaseIdEncoded> => CatalogBaseId),
-  description: S.String,
-  desired: S.suspend((): S.Schema<ReadyModel, ReadyModelEncoded> => ReadyModel),
-  developer: S.suspend((): S.Schema<ModelDeveloper, ModelDeveloperEncoded> => ModelDeveloper),
-  displayName: S.String,
-  drafter: S.optionalWith(
-    S.suspend((): S.Schema<CatalogDrafter, CatalogDrafterEncoded> => CatalogDrafter),
-    { exact: true, as: "Option" },
-  ),
-  drafterWithheld: S.Boolean,
-  id: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
-  intelligence: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
-  license: S.String,
-  localState: S.suspend((): S.Schema<CatalogModelState, CatalogModelStateEncoded> => CatalogModelState),
-  parameterization: S.suspend(
-    (): S.Schema<ModelParameterization, ModelParameterizationEncoded> => ModelParameterization,
-  ),
-  quant: S.suspend((): S.Schema<CatalogQuant, CatalogQuantEncoded> => CatalogQuant),
-  quantizationAware: S.Boolean,
-  releaseDate: S.suspend((): S.Schema<ModelReleaseDate, ModelReleaseDateEncoded> => ModelReleaseDate),
-  sourceUrls: S.Array(S.String),
-  variantLabel: S.String,
-})
-export type CatalogModel = S.Schema.Type<typeof CatalogModel>
-export type CatalogModelEncoded = S.Schema.Encoded<typeof CatalogModel>
-
-export const CatalogModelSelection = S.Union(S.Literal("Desired"), S.Literal("Effective"))
-export type CatalogModelSelection = S.Schema.Type<typeof CatalogModelSelection>
-export type CatalogModelSelectionEncoded = S.Schema.Encoded<typeof CatalogModelSelection>
-
-export const CatalogModelsResponse = S.Struct({
-  families: S.Array(S.suspend((): S.Schema<ModelFamily, ModelFamilyEncoded> => ModelFamily)),
-  models: S.Array(S.suspend((): S.Schema<CatalogModel, CatalogModelEncoded> => CatalogModel)),
-  reconciliationComplete: S.Boolean,
-  revision: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
-})
-export type CatalogModelsResponse = S.Schema.Type<typeof CatalogModelsResponse>
-export type CatalogModelsResponseEncoded = S.Schema.Encoded<typeof CatalogModelsResponse>
-
-export const CatalogModelState = S.Union(
-  S.extend(S.TaggedStruct("NotInstalled", {}), S.Record({ key: S.String, value: JsonValue })),
-  S.extend(
-    S.TaggedStruct("Installed", {
-      effective: S.suspend((): S.Schema<EffectiveModel, EffectiveModelEncoded> => EffectiveModel),
-      installation: S.suspend((): S.Schema<ModelInstallation, ModelInstallationEncoded> => ModelInstallation),
-      missingComponents: S.Array(
-        S.suspend((): S.Schema<CatalogMissingComponent, CatalogMissingComponentEncoded> => CatalogMissingComponent),
-      ),
-      storedComponents: S.Array(S.suspend((): S.Schema<CatalogComponent, CatalogComponentEncoded> => CatalogComponent)),
-      updateState: S.suspend((): S.Schema<CatalogModelUpdate, CatalogModelUpdateEncoded> => CatalogModelUpdate),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-)
-export type CatalogModelState = S.Schema.Type<typeof CatalogModelState>
-export type CatalogModelStateEncoded = S.Schema.Encoded<typeof CatalogModelState>
-
-export const CatalogModelUpdate = S.Union(
-  S.extend(S.TaggedStruct("Current", {}), S.Record({ key: S.String, value: JsonValue })),
-  S.extend(
-    S.TaggedStruct("Available", {
-      parts: S.Array(S.suspend((): S.Schema<CatalogUpdatePart, CatalogUpdatePartEncoded> => CatalogUpdatePart)),
-      requiredDownloadBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-)
-export type CatalogModelUpdate = S.Schema.Type<typeof CatalogModelUpdate>
-export type CatalogModelUpdateEncoded = S.Schema.Encoded<typeof CatalogModelUpdate>
-
-export const CatalogOptimizationProgress = S.Struct({
-  completed: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
-  device: S.optionalWith(
-    S.suspend((): S.Schema<ModelLoadDevice, ModelLoadDeviceEncoded> => ModelLoadDevice),
-    { exact: true, as: "Option" },
-  ),
-  stage: S.suspend((): S.Schema<CatalogOptimizationStage, CatalogOptimizationStageEncoded> => CatalogOptimizationStage),
-  total: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
-})
-export type CatalogOptimizationProgress = S.Schema.Type<typeof CatalogOptimizationProgress>
-export type CatalogOptimizationProgressEncoded = S.Schema.Encoded<typeof CatalogOptimizationProgress>
-
-export const CatalogOptimizationStage = S.Union(
-  S.Literal("waiting"),
-  S.Literal("preparing"),
-  S.Literal("compiling"),
-  S.Literal("tuning"),
-)
-export type CatalogOptimizationStage = S.Schema.Type<typeof CatalogOptimizationStage>
-export type CatalogOptimizationStageEncoded = S.Schema.Encoded<typeof CatalogOptimizationStage>
-
-export const CatalogQuant = S.Struct({
-  name: S.String,
-  repository: S.String,
-})
-export type CatalogQuant = S.Schema.Type<typeof CatalogQuant>
-export type CatalogQuantEncoded = S.Schema.Encoded<typeof CatalogQuant>
-
-export const CatalogUpdatePart = S.Union(S.Literal("Model"), S.Literal("Projector"), S.Literal("Drafter"))
-export type CatalogUpdatePart = S.Schema.Type<typeof CatalogUpdatePart>
-export type CatalogUpdatePartEncoded = S.Schema.Encoded<typeof CatalogUpdatePart>
 
 export const ChatCompletionChoice = S.Struct({
   finish_reason: S.String,
@@ -1056,117 +794,6 @@ export const CountTokensResponse = S.extend(
 export type CountTokensResponse = S.Schema.Type<typeof CountTokensResponse>
 export type CountTokensResponseEncoded = S.Schema.Encoded<typeof CountTokensResponse>
 
-export const CustomModel = S.Struct({
-  aliases: S.optionalWith(S.Array(S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId)), {
-    exact: true,
-    as: "Option",
-  }),
-  developer: S.optionalWith(
-    S.suspend((): S.Schema<ModelDeveloper, ModelDeveloperEncoded> => ModelDeveloper),
-    { exact: true, as: "Option" },
-  ),
-  displayName: S.String,
-  drafter: S.optionalWith(
-    S.suspend((): S.Schema<AttachedDrafter, AttachedDrafterEncoded> => AttachedDrafter),
-    { exact: true, as: "Option" },
-  ),
-  drafterPending: S.Boolean,
-  files: S.Array(S.suspend((): S.Schema<CustomModelFile, CustomModelFileEncoded> => CustomModelFile)),
-  license: S.optionalWith(S.String, { exact: true, as: "Option" }),
-  modelId: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
-  origin: S.suspend((): S.Schema<CustomModelOrigin, CustomModelOriginEncoded> => CustomModelOrigin),
-  profile: S.suspend((): S.Schema<ServingProfile, ServingProfileEncoded> => ServingProfile),
-  projector: S.optionalWith(
-    S.suspend((): S.Schema<CustomModelFile, CustomModelFileEncoded> => CustomModelFile),
-    { exact: true, as: "Option" },
-  ),
-  recommendedDrafter: S.optionalWith(
-    S.suspend((): S.Schema<DrafterCandidate, DrafterCandidateEncoded> => DrafterCandidate),
-    { exact: true, as: "Option" },
-  ),
-  sizeBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
-  state: S.suspend((): S.Schema<CustomModelState, CustomModelStateEncoded> => CustomModelState),
-  updateCommit: S.optionalWith(S.String, { exact: true, as: "Option" }),
-  variantLabel: S.optionalWith(S.String, { exact: true, as: "Option" }),
-  variantOf: S.optionalWith(
-    S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
-    { exact: true, as: "Option" },
-  ),
-})
-export type CustomModel = S.Schema.Type<typeof CustomModel>
-export type CustomModelEncoded = S.Schema.Encoded<typeof CustomModel>
-
-export const CustomModelCatalogAttribution = S.Union(
-  S.extend(S.TaggedStruct("NotInCatalog", {}), S.Record({ key: S.String, value: JsonValue })),
-  S.extend(
-    S.TaggedStruct("Failed", {
-      failure: S.suspend((): S.Schema<ModelFailure, ModelFailureEncoded> => ModelFailure),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-)
-export type CustomModelCatalogAttribution = S.Schema.Type<typeof CustomModelCatalogAttribution>
-export type CustomModelCatalogAttributionEncoded = S.Schema.Encoded<typeof CustomModelCatalogAttribution>
-
-export const CustomModelFile = S.Struct({
-  path: S.String,
-  sizeBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
-})
-export type CustomModelFile = S.Schema.Type<typeof CustomModelFile>
-export type CustomModelFileEncoded = S.Schema.Encoded<typeof CustomModelFile>
-
-export const CustomModelOrigin = S.Union(
-  S.extend(
-    S.TaggedStruct("Added", {
-      commit: S.String,
-      repository: S.suspend(
-        (): S.Schema<HuggingFaceRepositoryId, HuggingFaceRepositoryIdEncoded> => HuggingFaceRepositoryId,
-      ),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-  S.extend(
-    S.TaggedStruct("Found", {
-      source: S.suspend((): S.Schema<FoundSource, FoundSourceEncoded> => FoundSource),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-)
-export type CustomModelOrigin = S.Schema.Type<typeof CustomModelOrigin>
-export type CustomModelOriginEncoded = S.Schema.Encoded<typeof CustomModelOrigin>
-
-export const CustomModelPart = S.Union(S.Literal("Drafter"), S.Literal("Update"))
-export type CustomModelPart = S.Schema.Type<typeof CustomModelPart>
-export type CustomModelPartEncoded = S.Schema.Encoded<typeof CustomModelPart>
-
-export const CustomModelState = S.Union(
-  S.extend(S.TaggedStruct("NotInstalled", {}), S.Record({ key: S.String, value: JsonValue })),
-  S.extend(
-    S.TaggedStruct("Ready", {
-      catalogAttribution: S.suspend(
-        (): S.Schema<CustomModelCatalogAttribution, CustomModelCatalogAttributionEncoded> =>
-          CustomModelCatalogAttribution,
-      ),
-      installation: S.suspend(
-        (): S.Schema<ResolvedModelInstallation, ResolvedModelInstallationEncoded> => ResolvedModelInstallation,
-      ),
-      model: S.suspend((): S.Schema<ReadyModel, ReadyModelEncoded> => ReadyModel),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-  S.extend(
-    S.TaggedStruct("Unavailable", {
-      failure: S.suspend((): S.Schema<ModelFailure, ModelFailureEncoded> => ModelFailure),
-      installation: S.suspend(
-        (): S.Schema<ResolvedModelInstallation, ResolvedModelInstallationEncoded> => ResolvedModelInstallation,
-      ),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-)
-export type CustomModelState = S.Schema.Type<typeof CustomModelState>
-export type CustomModelStateEncoded = S.Schema.Encoded<typeof CustomModelState>
-
 export const DefaultGenerationSettings = S.Struct({
   n_ctx: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
 })
@@ -1269,7 +896,7 @@ export type DrafterCandidatesResponseEncoded = S.Schema.Encoded<typeof DrafterCa
 
 export const DrafterCategory = S.Union(
   S.Literal("NextToModel"),
-  S.Literal("CatalogDrafter"),
+  S.Literal("CuratedDrafter"),
   S.Literal("BuiltIn"),
   S.Literal("Other"),
 )
@@ -1306,12 +933,6 @@ export type DrafterPruning = S.Schema.Type<typeof DrafterPruning>
 export type DrafterPruningEncoded = S.Schema.Encoded<typeof DrafterPruning>
 
 export const DrafterReference = S.Union(
-  S.extend(
-    S.TaggedStruct("Catalog", {
-      modelId: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
   S.extend(S.TaggedStruct("Embedded", {}), S.Record({ key: S.String, value: JsonValue })),
   S.extend(
     S.TaggedStruct("HuggingFace", {
@@ -1353,23 +974,6 @@ export const DrafterVerdict = S.Union(
 export type DrafterVerdict = S.Schema.Type<typeof DrafterVerdict>
 export type DrafterVerdictEncoded = S.Schema.Encoded<typeof DrafterVerdict>
 
-export const EffectiveModel = S.Union(
-  S.extend(
-    S.TaggedStruct("Ready", {
-      model: S.suspend((): S.Schema<ReadyModel, ReadyModelEncoded> => ReadyModel),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-  S.extend(
-    S.TaggedStruct("Unavailable", {
-      failure: S.suspend((): S.Schema<ModelFailure, ModelFailureEncoded> => ModelFailure),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-)
-export type EffectiveModel = S.Schema.Type<typeof EffectiveModel>
-export type EffectiveModelEncoded = S.Schema.Encoded<typeof EffectiveModel>
-
 export const EnsureModelInstanceRequest = S.Struct({
   modelId: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
 })
@@ -1406,6 +1010,92 @@ export type ErrorResponseEncoded = S.Schema.Encoded<typeof ErrorResponse>
 export const ExecutionBackend = S.Union(S.Literal("cpu"), S.Literal("metal"), S.Literal("cuda"), S.Literal("vulkan"))
 export type ExecutionBackend = S.Schema.Type<typeof ExecutionBackend>
 export type ExecutionBackendEncoded = S.Schema.Encoded<typeof ExecutionBackend>
+
+export const ExploreDrafter = S.Struct({
+  method: S.suspend((): S.Schema<SpeculativeMethod, SpeculativeMethodEncoded> => SpeculativeMethod),
+  reference: S.suspend((): S.Schema<DrafterReference, DrafterReferenceEncoded> => DrafterReference),
+  repository: S.suspend(
+    (): S.Schema<HuggingFaceRepositoryId, HuggingFaceRepositoryIdEncoded> => HuggingFaceRepositoryId,
+  ),
+  sizeBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+})
+export type ExploreDrafter = S.Schema.Type<typeof ExploreDrafter>
+export type ExploreDrafterEncoded = S.Schema.Encoded<typeof ExploreDrafter>
+
+export const ExploreModel = S.Struct({
+  description: S.String,
+  desired: S.suspend((): S.Schema<ReadyModel, ReadyModelEncoded> => ReadyModel),
+  developer: S.suspend((): S.Schema<ModelDeveloper, ModelDeveloperEncoded> => ModelDeveloper),
+  displayName: S.String,
+  drafter: S.optionalWith(
+    S.suspend((): S.Schema<ExploreDrafter, ExploreDrafterEncoded> => ExploreDrafter),
+    { exact: true, as: "Option" },
+  ),
+  groupId: S.String,
+  id: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
+  intelligence: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+  legacyAliases: S.optionalWith(S.Array(S.String), { exact: true, as: "Option" }),
+  license: S.String,
+  parameterization: S.suspend(
+    (): S.Schema<ModelParameterization, ModelParameterizationEncoded> => ModelParameterization,
+  ),
+  quant: S.suspend((): S.Schema<ExploreQuant, ExploreQuantEncoded> => ExploreQuant),
+  quantizationAware: S.Boolean,
+  releaseDate: S.suspend((): S.Schema<ModelReleaseDate, ModelReleaseDateEncoded> => ModelReleaseDate),
+  sourceUrls: S.Array(S.String),
+  variantLabel: S.String,
+})
+export type ExploreModel = S.Schema.Type<typeof ExploreModel>
+export type ExploreModelEncoded = S.Schema.Encoded<typeof ExploreModel>
+
+export const ExploreProjector = S.Struct({
+  path: S.String,
+  sizeBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+})
+export type ExploreProjector = S.Schema.Type<typeof ExploreProjector>
+export type ExploreProjectorEncoded = S.Schema.Encoded<typeof ExploreProjector>
+
+export const ExploreQuant = S.Struct({
+  downloadBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+  name: S.String,
+  path: S.suspend(
+    (): S.Schema<HuggingFaceArtifactSelector, HuggingFaceArtifactSelectorEncoded> => HuggingFaceArtifactSelector,
+  ),
+  projector: S.optionalWith(
+    S.suspend((): S.Schema<ExploreProjector, ExploreProjectorEncoded> => ExploreProjector),
+    { exact: true, as: "Option" },
+  ),
+  repository: S.suspend(
+    (): S.Schema<HuggingFaceRepositoryId, HuggingFaceRepositoryIdEncoded> => HuggingFaceRepositoryId,
+  ),
+  revision: S.String,
+})
+export type ExploreQuant = S.Schema.Type<typeof ExploreQuant>
+export type ExploreQuantEncoded = S.Schema.Encoded<typeof ExploreQuant>
+
+export const ExploreResponse = S.Struct({
+  families: S.Array(S.suspend((): S.Schema<ModelFamily, ModelFamilyEncoded> => ModelFamily)),
+  legacyAliases: S.optionalWith(
+    S.extend(
+      S.Struct({}),
+      S.Record({ key: S.String, value: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId) }),
+    ),
+    { exact: true, as: "Option" },
+  ),
+  legacyDrafterAliases: S.optionalWith(
+    S.extend(
+      S.Struct({}),
+      S.Record({
+        key: S.String,
+        value: S.suspend((): S.Schema<DrafterReference, DrafterReferenceEncoded> => DrafterReference),
+      }),
+    ),
+    { exact: true, as: "Option" },
+  ),
+  models: S.Array(S.suspend((): S.Schema<ExploreModel, ExploreModelEncoded> => ExploreModel)),
+})
+export type ExploreResponse = S.Schema.Type<typeof ExploreResponse>
+export type ExploreResponseEncoded = S.Schema.Encoded<typeof ExploreResponse>
 
 export const FoundSource = S.Union(
   S.extend(S.TaggedStruct("HuggingFaceCache", {}), S.Record({ key: S.String, value: JsonValue })),
@@ -2035,10 +1725,8 @@ export type InferenceResourceInvalidationEncoded = S.Schema.Encoded<typeof Infer
 
 export const InferenceResourceTopic = S.Union(
   S.Literal("hardware"),
-  S.Literal("catalog"),
   S.Literal("local-models"),
   S.Literal("model-assessments"),
-  S.Literal("catalog-installations"),
   S.Literal("downloads"),
   S.Literal("instances"),
 )
@@ -2162,6 +1850,75 @@ export const LabId = S.String
 export type LabId = S.Schema.Type<typeof LabId>
 export type LabIdEncoded = S.Schema.Encoded<typeof LabId>
 
+export const LocalModel = S.Struct({
+  developer: S.optionalWith(
+    S.suspend((): S.Schema<ModelDeveloper, ModelDeveloperEncoded> => ModelDeveloper),
+    { exact: true, as: "Option" },
+  ),
+  displayName: S.String,
+  drafter: S.optionalWith(
+    S.suspend((): S.Schema<AttachedDrafter, AttachedDrafterEncoded> => AttachedDrafter),
+    { exact: true, as: "Option" },
+  ),
+  drafterPending: S.Boolean,
+  drafterWithheld: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
+  files: S.Array(S.suspend((): S.Schema<LocalModelFile, LocalModelFileEncoded> => LocalModelFile)),
+  legacyAliases: S.optionalWith(S.Array(S.String), { exact: true, as: "Option" }),
+  license: S.optionalWith(S.String, { exact: true, as: "Option" }),
+  modelId: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
+  origin: S.suspend((): S.Schema<LocalModelOrigin, LocalModelOriginEncoded> => LocalModelOrigin),
+  profile: S.suspend((): S.Schema<ServingProfile, ServingProfileEncoded> => ServingProfile),
+  projector: S.optionalWith(
+    S.suspend((): S.Schema<LocalModelFile, LocalModelFileEncoded> => LocalModelFile),
+    { exact: true, as: "Option" },
+  ),
+  recommendedDrafter: S.optionalWith(
+    S.suspend((): S.Schema<DrafterCandidate, DrafterCandidateEncoded> => DrafterCandidate),
+    { exact: true, as: "Option" },
+  ),
+  sizeBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+  state: S.suspend((): S.Schema<LocalModelState, LocalModelStateEncoded> => LocalModelState),
+  updateCommit: S.optionalWith(S.String, { exact: true, as: "Option" }),
+  variantLabel: S.optionalWith(S.String, { exact: true, as: "Option" }),
+  variantOf: S.optionalWith(
+    S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
+    { exact: true, as: "Option" },
+  ),
+})
+export type LocalModel = S.Schema.Type<typeof LocalModel>
+export type LocalModelEncoded = S.Schema.Encoded<typeof LocalModel>
+
+export const LocalModelFile = S.Struct({
+  path: S.String,
+  sizeBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+})
+export type LocalModelFile = S.Schema.Type<typeof LocalModelFile>
+export type LocalModelFileEncoded = S.Schema.Encoded<typeof LocalModelFile>
+
+export const LocalModelOrigin = S.Union(
+  S.extend(
+    S.TaggedStruct("Added", {
+      commit: S.String,
+      repository: S.suspend(
+        (): S.Schema<HuggingFaceRepositoryId, HuggingFaceRepositoryIdEncoded> => HuggingFaceRepositoryId,
+      ),
+    }),
+    S.Record({ key: S.String, value: JsonValue }),
+  ),
+  S.extend(
+    S.TaggedStruct("Found", {
+      source: S.suspend((): S.Schema<FoundSource, FoundSourceEncoded> => FoundSource),
+    }),
+    S.Record({ key: S.String, value: JsonValue }),
+  ),
+)
+export type LocalModelOrigin = S.Schema.Type<typeof LocalModelOrigin>
+export type LocalModelOriginEncoded = S.Schema.Encoded<typeof LocalModelOrigin>
+
+export const LocalModelPart = S.Union(S.Literal("Projector"), S.Literal("Drafter"), S.Literal("Update"))
+export type LocalModelPart = S.Schema.Type<typeof LocalModelPart>
+export type LocalModelPartEncoded = S.Schema.Encoded<typeof LocalModelPart>
+
 export const LocalModelRemoval = S.Struct({
   freedBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
   modelId: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
@@ -2180,8 +1937,8 @@ export type LocalModelsConfiguration = S.Schema.Type<typeof LocalModelsConfigura
 export type LocalModelsConfigurationEncoded = S.Schema.Encoded<typeof LocalModelsConfiguration>
 
 export const LocalModelsResponse = S.Struct({
-  hidden: S.Array(S.suspend((): S.Schema<CustomModel, CustomModelEncoded> => CustomModel)),
-  models: S.Array(S.suspend((): S.Schema<CustomModel, CustomModelEncoded> => CustomModel)),
+  hidden: S.Array(S.suspend((): S.Schema<LocalModel, LocalModelEncoded> => LocalModel)),
+  models: S.Array(S.suspend((): S.Schema<LocalModel, LocalModelEncoded> => LocalModel)),
   reconciliationComplete: S.Boolean,
   revision: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
   unsupported: S.Array(
@@ -2190,6 +1947,30 @@ export const LocalModelsResponse = S.Struct({
 })
 export type LocalModelsResponse = S.Schema.Type<typeof LocalModelsResponse>
 export type LocalModelsResponseEncoded = S.Schema.Encoded<typeof LocalModelsResponse>
+
+export const LocalModelState = S.Union(
+  S.extend(S.TaggedStruct("NotInstalled", {}), S.Record({ key: S.String, value: JsonValue })),
+  S.extend(
+    S.TaggedStruct("Ready", {
+      installation: S.suspend(
+        (): S.Schema<ResolvedModelInstallation, ResolvedModelInstallationEncoded> => ResolvedModelInstallation,
+      ),
+      model: S.suspend((): S.Schema<ReadyModel, ReadyModelEncoded> => ReadyModel),
+    }),
+    S.Record({ key: S.String, value: JsonValue }),
+  ),
+  S.extend(
+    S.TaggedStruct("Unavailable", {
+      failure: S.suspend((): S.Schema<ModelFailure, ModelFailureEncoded> => ModelFailure),
+      installation: S.suspend(
+        (): S.Schema<ResolvedModelInstallation, ResolvedModelInstallationEncoded> => ResolvedModelInstallation,
+      ),
+    }),
+    S.Record({ key: S.String, value: JsonValue }),
+  ),
+)
+export type LocalModelState = S.Schema.Type<typeof LocalModelState>
+export type LocalModelStateEncoded = S.Schema.Encoded<typeof LocalModelState>
 
 export const MeasurementPhase = S.Union(
   S.Literal("Baseline"),
@@ -2414,6 +2195,7 @@ export const ModelAssessmentEntryState = S.Union(
   S.extend(
     S.TaggedStruct("Assessed", {
       capabilities: S.suspend((): S.Schema<ModelCapabilities, ModelCapabilitiesEncoded> => ModelCapabilities),
+      drafterWithheld: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
       fingerprint: S.optionalWith(
         S.suspend((): S.Schema<ModelFingerprint, ModelFingerprintEncoded> => ModelFingerprint),
         { exact: true, as: "Option" },
@@ -2433,36 +2215,21 @@ export type ModelAssessmentId = S.Schema.Type<typeof ModelAssessmentId>
 export type ModelAssessmentIdEncoded = S.Schema.Encoded<typeof ModelAssessmentId>
 
 export const ModelAssessmentsSnapshot = S.Struct({
-  catalog: S.suspend(
-    (): S.Schema<ModelAssessmentDomainSnapshot, ModelAssessmentDomainSnapshotEncoded> => ModelAssessmentDomainSnapshot,
-  ),
-  custom: S.suspend(
-    (): S.Schema<ModelAssessmentDomainSnapshot, ModelAssessmentDomainSnapshotEncoded> => ModelAssessmentDomainSnapshot,
-  ),
   environmentId: S.suspend(
     (): S.Schema<AssessmentEnvironmentId, AssessmentEnvironmentIdEncoded> => AssessmentEnvironmentId,
   ),
   measurement: S.suspend((): S.Schema<MeasurementState, MeasurementStateEncoded> => MeasurementState),
+  models: S.suspend(
+    (): S.Schema<ModelAssessmentDomainSnapshot, ModelAssessmentDomainSnapshotEncoded> => ModelAssessmentDomainSnapshot,
+  ),
   revision: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
 })
 export type ModelAssessmentsSnapshot = S.Schema.Type<typeof ModelAssessmentsSnapshot>
 export type ModelAssessmentsSnapshotEncoded = S.Schema.Encoded<typeof ModelAssessmentsSnapshot>
 
-export const ModelAssessmentSubject = S.Union(
-  S.extend(
-    S.TaggedStruct("Catalog", {
-      modelId: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
-      selection: S.suspend((): S.Schema<CatalogModelSelection, CatalogModelSelectionEncoded> => CatalogModelSelection),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-  S.extend(
-    S.TaggedStruct("Custom", {
-      modelId: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-)
+export const ModelAssessmentSubject = S.Struct({
+  modelId: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
+})
 export type ModelAssessmentSubject = S.Schema.Type<typeof ModelAssessmentSubject>
 export type ModelAssessmentSubjectEncoded = S.Schema.Encoded<typeof ModelAssessmentSubject>
 
@@ -2539,6 +2306,14 @@ export const ModelDownloadState = S.Union(
       completedBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
       stage: S.suspend((): S.Schema<DownloadStage, DownloadStageEncoded> => DownloadStage),
       totalBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+    }),
+    S.Record({ key: S.String, value: JsonValue }),
+  ),
+  S.extend(
+    S.TaggedStruct("Optimizing", {
+      progress: S.suspend(
+        (): S.Schema<ModelOptimizationProgress, ModelOptimizationProgressEncoded> => ModelOptimizationProgress,
+      ),
     }),
     S.Record({ key: S.String, value: JsonValue }),
   ),
@@ -2664,30 +2439,6 @@ export type ModelFingerprintEncoded = S.Schema.Encoded<typeof ModelFingerprint>
 export const ModelId = S.String
 export type ModelId = S.Schema.Type<typeof ModelId>
 export type ModelIdEncoded = S.Schema.Encoded<typeof ModelId>
-
-export const ModelInstallation = S.Union(
-  S.extend(
-    S.TaggedStruct("Resolved", {
-      installedBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
-      ownership: S.suspend(
-        (): S.Schema<ModelInstallationOwnership, ModelInstallationOwnershipEncoded> => ModelInstallationOwnership,
-      ),
-      primaryPath: S.String,
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-  S.extend(
-    S.TaggedStruct("Unresolved", {
-      installedBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
-      ownership: S.suspend(
-        (): S.Schema<ModelInstallationOwnership, ModelInstallationOwnershipEncoded> => ModelInstallationOwnership,
-      ),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-)
-export type ModelInstallation = S.Schema.Type<typeof ModelInstallation>
-export type ModelInstallationEncoded = S.Schema.Encoded<typeof ModelInstallation>
 
 export const ModelInstallationOwnership = S.Union(S.Literal("Magnitude"), S.Literal("External"), S.Literal("Mixed"))
 export type ModelInstallationOwnership = S.Schema.Type<typeof ModelInstallationOwnership>
@@ -2885,6 +2636,27 @@ export const ModelMetadata = S.Struct({
 })
 export type ModelMetadata = S.Schema.Type<typeof ModelMetadata>
 export type ModelMetadataEncoded = S.Schema.Encoded<typeof ModelMetadata>
+
+export const ModelOptimizationProgress = S.Struct({
+  completed: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+  device: S.optionalWith(
+    S.suspend((): S.Schema<ModelLoadDevice, ModelLoadDeviceEncoded> => ModelLoadDevice),
+    { exact: true, as: "Option" },
+  ),
+  stage: S.suspend((): S.Schema<ModelOptimizationStage, ModelOptimizationStageEncoded> => ModelOptimizationStage),
+  total: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+})
+export type ModelOptimizationProgress = S.Schema.Type<typeof ModelOptimizationProgress>
+export type ModelOptimizationProgressEncoded = S.Schema.Encoded<typeof ModelOptimizationProgress>
+
+export const ModelOptimizationStage = S.Union(
+  S.Literal("waiting"),
+  S.Literal("preparing"),
+  S.Literal("compiling"),
+  S.Literal("tuning"),
+)
+export type ModelOptimizationStage = S.Schema.Type<typeof ModelOptimizationStage>
+export type ModelOptimizationStageEncoded = S.Schema.Encoded<typeof ModelOptimizationStage>
 
 export const ModelPackage = S.Struct({
   files: S.Array(S.suspend((): S.Schema<ModelFile, ModelFileEncoded> => ModelFile)),
@@ -3872,7 +3644,7 @@ export type SpeculativeMethodEncoded = S.Schema.Encoded<typeof SpeculativeMethod
 export const StartModelDownloadRequest = S.Struct({
   modelId: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
   part: S.optionalWith(
-    S.suspend((): S.Schema<CustomModelPart, CustomModelPartEncoded> => CustomModelPart),
+    S.suspend((): S.Schema<LocalModelPart, LocalModelPartEncoded> => LocalModelPart),
     { exact: true, as: "Option" },
   ),
 })
@@ -4101,7 +3873,7 @@ export type UnrecognizedUnsupportedReasonEncoded = S.Schema.Encoded<typeof Unrec
 export const UnsupportedLocalModel = S.Struct({
   detail: S.String,
   displayName: S.String,
-  origin: S.suspend((): S.Schema<CustomModelOrigin, CustomModelOriginEncoded> => CustomModelOrigin),
+  origin: S.suspend((): S.Schema<LocalModelOrigin, LocalModelOriginEncoded> => LocalModelOrigin),
   path: S.String,
   reasons: S.Array(S.suspend((): S.Schema<UnsupportedReason, UnsupportedReasonEncoded> => UnsupportedReason)),
 })

@@ -9,7 +9,7 @@ import {
   type ApplicationSession,
 } from "@magnitudedev/client-common"
 import { makeSetupModel, providerModelId } from "@magnitudedev/client-common/fixtures/model"
-import { CatalogFormModelIdSchema, ChatAssistantMessage, InferenceModelsResponseSchema, SessionId, type ChatUpdate, type LocalModelsState } from "@magnitudedev/sdk"
+import { ChatAssistantMessage, InferenceModelsResponseSchema, SessionId, type ChatUpdate, type LocalModelsState } from "@magnitudedev/sdk"
 import { SessionProvider } from "../session"
 import type { ServiceObservation } from "../service-view"
 import { ChatPage } from "./chat"
@@ -173,11 +173,11 @@ describe("ChatPage startup loading state", () => {
   })
 
   it("resolves a legacy catalog alias stored in an older chat transcript to the canonical served hf model", () => {
-    const legacyAlias = CatalogFormModelIdSchema.make("setup-model:gguf:q4")
+    const legacyAlias = "setup-model:gguf:q4"
     const base = makeSetupModel(true)
     const aliasedLocal: LocalModelsState = {
       ...localState(true),
-      models: [{ ...base, catalogData: { ...base.catalogData, aliases: [legacyAlias] } }],
+      models: [{ ...base, legacyAliases: [legacyAlias] }],
     }
     const servedHf = { ...inferenceModel, id: providerModelId, name: "Setup Model" } as unknown as typeof inferenceModel
     const assistant = Schema.decodeUnknownSync(ChatAssistantMessage)({

@@ -4,10 +4,10 @@ import { localModelIsOwnedByMagnitude, localModelServingProfile } from "./local-
 import { LocalModelSchema, type LocalModel } from "./model-state"
 
 const addedModel = (servingState: unknown) => Schema.decodeUnknownSync(LocalModelSchema)({
-  _tag: "Custom",
   modelId: "hf:owner/repository/model.gguf",
   origin: { _tag: "Added", repository: "owner/repository", commit: "a".repeat(40) },
   drafterPending: false,
+  drafterWithheld: false,
   drafterChoice: { _tag: "Auto" },
   presentation: { displayName: "Model", variantLabel: "Q4_K_M", sourceLabel: "Hugging Face", sourceUrls: [] },
   acquisitionState: {
@@ -31,8 +31,7 @@ describe("localModelServingProfile", () => {
 
 describe("localModelIsOwnedByMagnitude", () => {
   const withInstallation = (tag: "Installed" | "External", ownership: "Magnitude" | "External" | "Mixed"): LocalModel => ({
-    _tag: "Catalog",
-    modelId: "lfm3-1.7b:gguf:q8",
+    modelId: "hf:owner/lfm3-1.7b-GGUF/lfm3-1.7b-Q8_0.gguf",
     acquisitionState: {
       _tag: tag,
       installation: { _tag: "Resolved", installedBytes: 1, primaryPath: "/m.gguf", ownership },

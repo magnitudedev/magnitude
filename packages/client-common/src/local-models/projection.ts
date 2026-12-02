@@ -1,7 +1,7 @@
 /** Local-model projections are part of the contract; re-exported for client consumers. */
 export {
   canonicalLocalModelId,
-  customModelSourceLabel,
+  localModelSourceLabel,
   findLocalModelById,
   installedLocalModels,
   localModelCapabilities,

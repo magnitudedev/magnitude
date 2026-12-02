@@ -1,8 +1,7 @@
 import { Cause, Context, Duration, Effect, Layer } from "effect"
 import { dataEquivalence } from "@magnitudedev/utils/data-equivalence"
 import {
-  CatalogInstallationsResponse,
-  CatalogModelsResponse,
+  ExploreResponse,
   LocalModelsResponse,
   ModelAssessmentsSnapshot,
   type DrafterPruning,
@@ -13,21 +12,22 @@ import { IcnClient, type IcnClientService } from "../client.js"
 import { makeIcnObservedState, type IcnObservedState } from "../observed-state.js"
 import { IcnEvents, refreshOnIcnEvents } from "../events/index.js"
 
-type CatalogReadError = Effect.Effect.Error<ReturnType<IcnClientService["catalog"]["listCatalogModels"]>>
+type ExploreReadError = Effect.Effect.Error<ReturnType<IcnClientService["explore"]["getExplore"]>>
 type LocalModelsReadError = Effect.Effect.Error<ReturnType<IcnClientService["localModels"]["listLocalModels"]>>
 type LocalModelsRefreshError = Effect.Effect.Error<ReturnType<IcnClientService["localModels"]["refreshLocalModels"]>>
 export type LocalModelFilesRemovalError = Effect.Effect.Error<ReturnType<IcnClientService["localModels"]["removeLocalModelFiles"]>>
 export type LocalModelsConfigureError = Effect.Effect.Error<ReturnType<IcnClientService["localModels"]["configureLocalModels"]>>
 export type DrafterPruningError = Effect.Effect.Error<ReturnType<IcnClientService["localModels"]["pruneLocalDrafters"]>>
-type CatalogInstallationsReadError = Effect.Effect.Error<ReturnType<IcnClientService["catalog"]["listCatalogInstallations"]>>
 type AssessmentsReadError = Effect.Effect.Error<ReturnType<IcnClientService["models"]["getModelAssessments"]>>
 
-export interface IcnCatalogService
-  extends IcnObservedState<typeof CatalogModelsResponse.Type, CatalogReadError> {}
-export class IcnCatalog extends Context.Tag("@magnitudedev/icn/IcnCatalog")<IcnCatalog, IcnCatalogService>() {}
+/** Read-only Explore overlay (curated models, families, and legacy alias migration tables), fetched once on startup. */
+export interface IcnExploreService {
+  readonly snapshot: typeof ExploreResponse.Type
+}
+export class IcnExplore extends Context.Tag("@magnitudedev/icn/IcnExplore")<IcnExplore, IcnExploreService>() {}
 
 /**
- * Custom and unsupported local models ICN found in the configured locations and declarations.
+ * Local models ICN found in the configured locations and declarations (including managed installs).
  * `configure` replaces the whole local-models configuration (the same snapshot twice is a no-op);
  * `removeFiles` deletes Magnitude's copy of an added model and never touches other locations;
  * `pruneDrafters` deletes Magnitude's drafter packages that no model uses any more.
@@ -43,13 +43,6 @@ export interface IcnLocalModelsService
 }
 export class IcnLocalModels extends Context.Tag("@magnitudedev/icn/IcnLocalModels")<IcnLocalModels, IcnLocalModelsService>() {}
 
-export interface IcnCatalogInstallationsService
-  extends IcnObservedState<typeof CatalogInstallationsResponse.Type, CatalogInstallationsReadError> {}
-export class IcnCatalogInstallations extends Context.Tag("@magnitudedev/icn/IcnCatalogInstallations")<
-  IcnCatalogInstallations,
-  IcnCatalogInstallationsService
->() {}
-
 export interface IcnModelAssessmentsService
   extends IcnObservedState<typeof ModelAssessmentsSnapshot.Type, AssessmentsReadError> {}
 export class IcnModelAssessments extends Context.Tag("@magnitudedev/icn/IcnModelAssessments")<
@@ -62,21 +55,12 @@ export interface IcnLocalModelsOptions extends IcnModelDomainOptions {
   readonly reconciliationTimeout?: Duration.DurationInput
 }
 
-export const makeIcnCatalog = (
-  options: IcnModelDomainOptions = {},
-): Layer.Layer<IcnCatalog, CatalogReadError, IcnClient | IcnEvents> => Layer.scoped(IcnCatalog, Effect.gen(function* () {
-  const client = yield* IcnClient
-  const invalidations = yield* (yield* IcnEvents).subscribe
-  const read = client.catalog.listCatalogModels({})
-  const retryInterval = options.retryInterval ?? "1 second"
-  const initial = yield* read
-  const observed = yield* makeIcnObservedState(initial, read, dataEquivalence(), {
-    initiallyInitialized: true,
-  })
-  yield* refreshOnIcnEvents(invalidations, new Set(["catalog"]), observed.refresh, "ICN catalog", retryInterval)
-    .pipe(Effect.forkScoped)
-  return IcnCatalog.of(observed)
-}))
+export const makeIcnExplore = (): Layer.Layer<IcnExplore, ExploreReadError, IcnClient> =>
+  Layer.effect(IcnExplore, Effect.gen(function* () {
+    const client = yield* IcnClient
+    const snapshot = yield* client.explore.getExplore({})
+    return IcnExplore.of({ snapshot })
+  }))
 
 export const makeIcnLocalModels = (
   options: IcnLocalModelsOptions = {},
@@ -133,29 +117,4 @@ export const makeIcnModelAssessments = (
       retryInterval,
     ).pipe(Effect.forkScoped)
     return IcnModelAssessments.of(observed)
-  }))
-
-export const makeIcnCatalogInstallations = (
-  options: IcnModelDomainOptions = {},
-): Layer.Layer<IcnCatalogInstallations, CatalogInstallationsReadError, IcnClient | IcnEvents> =>
-  Layer.scoped(IcnCatalogInstallations, Effect.gen(function* () {
-    const client = yield* IcnClient
-    const invalidations = yield* (yield* IcnEvents).subscribe
-    const read = client.catalog.listCatalogInstallations({})
-    const retryInterval = options.retryInterval ?? "1 second"
-    const initial = yield* read
-    const observed = yield* makeIcnObservedState(
-      initial,
-      read,
-      dataEquivalence(),
-      { initiallyInitialized: true },
-    )
-    yield* refreshOnIcnEvents(
-      invalidations,
-      new Set(["catalog-installations"]),
-      observed.refresh,
-      "ICN catalog installations",
-      retryInterval,
-    ).pipe(Effect.forkScoped)
-    return IcnCatalogInstallations.of(observed)
   }))

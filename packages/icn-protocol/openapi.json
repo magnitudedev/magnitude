@@ -427,419 +427,6 @@
         }
       }
     },
-    "/api/v1/catalog/installations": {
-      "get": {
-        "tags": [
-          "catalog"
-        ],
-        "operationId": "listCatalogInstallations",
-        "responses": {
-          "200": {
-            "description": "Managed catalog installation occurrences",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CatalogInstallationsResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/catalog/installations/{operation_id}": {
-      "get": {
-        "tags": [
-          "catalog"
-        ],
-        "operationId": "getCatalogInstallation",
-        "parameters": [
-          {
-            "name": "operation_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CatalogInstallationOperation"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/catalog/installations/{operation_id}/acknowledge-failure": {
-      "post": {
-        "tags": [
-          "catalog"
-        ],
-        "operationId": "acknowledgeCatalogInstallationFailure",
-        "parameters": [
-          {
-            "name": "operation_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CatalogInstallationOperation"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/catalog/installations/{operation_id}/cancel": {
-      "post": {
-        "tags": [
-          "catalog"
-        ],
-        "operationId": "cancelCatalogInstallation",
-        "parameters": [
-          {
-            "name": "operation_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CatalogInstallationOperation"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/catalog/models": {
-      "get": {
-        "tags": [
-          "catalog"
-        ],
-        "operationId": "listCatalogModels",
-        "responses": {
-          "200": {
-            "description": "Catalog declarations and current managed local state",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CatalogModelsResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Catalog state unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/catalog/models/{model_id}": {
-      "get": {
-        "tags": [
-          "catalog"
-        ],
-        "operationId": "getCatalogModel",
-        "parameters": [
-          {
-            "name": "model_id",
-            "in": "path",
-            "description": "Canonical catalog model ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Exact catalog model",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CatalogModel"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Catalog model not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Catalog state unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/catalog/models/{model_id}/components/{component}/install": {
-      "post": {
-        "tags": [
-          "catalog"
-        ],
-        "operationId": "installCatalogComponent",
-        "parameters": [
-          {
-            "name": "model_id",
-            "in": "path",
-            "description": "Canonical model ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "component",
-            "in": "path",
-            "description": "The one component to fetch",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/CatalogComponent"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Catalog installation admission",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CatalogInstallationAdmission"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Catalog model not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Installation cannot be admitted",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Installation failed",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/catalog/models/{model_id}/install": {
-      "post": {
-        "tags": [
-          "catalog"
-        ],
-        "operationId": "installCatalogModel",
-        "parameters": [
-          {
-            "name": "model_id",
-            "in": "path",
-            "description": "Canonical catalog model ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Catalog installation admission",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CatalogInstallationAdmission"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Catalog model not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Installation cannot be admitted",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Installation failed",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/catalog/models/{model_id}/installation": {
-      "delete": {
-        "tags": [
-          "catalog"
-        ],
-        "operationId": "removeCatalogModelInstallation",
-        "parameters": [
-          {
-            "name": "model_id",
-            "in": "path",
-            "description": "Canonical model ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Managed catalog installation removal result",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CatalogInstallationRemoval"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Catalog model not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Model is live",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Removal failed",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/v1/chat/templates/apply": {
       "post": {
         "tags": [
@@ -1184,6 +771,36 @@
           },
           "reconnect": {
             "type": "none"
+          }
+        }
+      }
+    },
+    "/api/v1/explore": {
+      "get": {
+        "tags": [
+          "explore"
+        ],
+        "operationId": "getExplore",
+        "responses": {
+          "200": {
+            "description": "Read-only Explore overlay: curated models, families, and legacy alias maps",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExploreResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Explore feed unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -3300,7 +2917,7 @@
       },
       "CandidateVersion": {
         "type": "object",
-        "description": "One version of a candidate. `download_bytes` is what adding it downloads before any drafter:\nits files and the repository's projector, or nothing when it is already on this computer or\nis a local file used in place. `catalog_model` is the catalog model this version exactly is (the\nsame repository, commit and file), installed or not: adding the version installs that model.",
+        "description": "One version of a candidate. `download_bytes` is what adding it downloads before any drafter:\nits files and the repository's projector, or nothing when it is already on this computer or\nis a local file used in place.",
         "required": [
           "label",
           "modelId",
@@ -3338,9 +2955,6 @@
           "recommended": {
             "type": "boolean"
           },
-          "catalogModel": {
-            "$ref": "#/components/schemas/ModelId"
-          },
           "onThisComputer": {
             "$ref": "#/components/schemas/ModelId"
           },
@@ -3371,627 +2985,6 @@
           }
         },
         "additionalProperties": false
-      },
-      "CatalogBaseId": {
-        "type": "string"
-      },
-      "CatalogComponent": {
-        "type": "string",
-        "description": "A part of a catalog model's bundle that can be fetched on its own: the projector that gives\nits target image input, or its separate drafter.",
-        "enum": [
-          "Projector",
-          "Drafter"
-        ]
-      },
-      "CatalogDrafter": {
-        "type": "object",
-        "description": "A catalog model's separately packaged drafter: its method, the repository that publishes it\nand the bytes it adds to the download.",
-        "required": [
-          "method",
-          "repository",
-          "sizeBytes"
-        ],
-        "properties": {
-          "method": {
-            "$ref": "#/components/schemas/SpeculativeMethod"
-          },
-          "repository": {
-            "type": "string"
-          },
-          "sizeBytes": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          }
-        },
-        "additionalProperties": false
-      },
-      "CatalogInstallationAdmission": {
-        "oneOf": [
-          {
-            "type": "object",
-            "required": [
-              "_tag"
-            ],
-            "properties": {
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Current"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
-            "required": [
-              "operationId",
-              "_tag"
-            ],
-            "properties": {
-              "operationId": {
-                "$ref": "#/components/schemas/CatalogInstallationOperationId"
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Admitted"
-                ]
-              }
-            }
-          }
-        ]
-      },
-      "CatalogInstallationOperation": {
-        "type": "object",
-        "required": [
-          "operationId",
-          "modelId",
-          "state"
-        ],
-        "properties": {
-          "operationId": {
-            "$ref": "#/components/schemas/CatalogInstallationOperationId"
-          },
-          "modelId": {
-            "$ref": "#/components/schemas/ModelId"
-          },
-          "state": {
-            "$ref": "#/components/schemas/CatalogInstallationOperationState"
-          }
-        },
-        "additionalProperties": false
-      },
-      "CatalogInstallationOperationId": {
-        "type": "string"
-      },
-      "CatalogInstallationOperationState": {
-        "oneOf": [
-          {
-            "type": "object",
-            "required": [
-              "progress",
-              "_tag"
-            ],
-            "properties": {
-              "progress": {
-                "$ref": "#/components/schemas/CatalogInstallationProgress"
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Pending"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
-            "required": [
-              "progress",
-              "_tag"
-            ],
-            "properties": {
-              "progress": {
-                "$ref": "#/components/schemas/CatalogInstallationProgress"
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Running"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
-            "required": [
-              "progress",
-              "_tag"
-            ],
-            "properties": {
-              "progress": {
-                "$ref": "#/components/schemas/CatalogOptimizationProgress"
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Optimizing"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
-            "required": [
-              "_tag"
-            ],
-            "properties": {
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Completed"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
-            "required": [
-              "progress",
-              "failure",
-              "acknowledged",
-              "_tag"
-            ],
-            "properties": {
-              "progress": {
-                "$ref": "#/components/schemas/CatalogInstallationProgress"
-              },
-              "failure": {
-                "$ref": "#/components/schemas/DownloadFailure"
-              },
-              "acknowledged": {
-                "type": "boolean"
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Failed"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
-            "required": [
-              "progress",
-              "_tag"
-            ],
-            "properties": {
-              "progress": {
-                "$ref": "#/components/schemas/CatalogInstallationProgress"
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Cancelled"
-                ]
-              }
-            }
-          }
-        ]
-      },
-      "CatalogInstallationProgress": {
-        "type": "object",
-        "required": [
-          "stage",
-          "completedBytes",
-          "totalBytes"
-        ],
-        "properties": {
-          "stage": {
-            "$ref": "#/components/schemas/DownloadStage"
-          },
-          "completedBytes": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "totalBytes": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "bytesPerSecond": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          }
-        },
-        "additionalProperties": false
-      },
-      "CatalogInstallationRemoval": {
-        "oneOf": [
-          {
-            "type": "object",
-            "required": [
-              "reclaimedBytes",
-              "keptComponents",
-              "_tag"
-            ],
-            "properties": {
-              "reclaimedBytes": {
-                "type": "integer",
-                "format": "int64",
-                "minimum": 0
-              },
-              "keptComponents": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/CatalogComponent"
-                }
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Removed"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
-            "required": [
-              "reason",
-              "_tag"
-            ],
-            "properties": {
-              "reason": {
-                "$ref": "#/components/schemas/CatalogInstallationRetentionReason"
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Retained"
-                ]
-              }
-            }
-          }
-        ],
-        "description": "`kept_components`: the parts Magnitude stores for a model whose weights are found elsewhere\nthat the removal kept, because another model on this computer needs them."
-      },
-      "CatalogInstallationRetentionReason": {
-        "type": "string",
-        "enum": [
-          "SharedMaterial",
-          "ExternalOwnership"
-        ]
-      },
-      "CatalogInstallationsResponse": {
-        "type": "object",
-        "required": [
-          "operations"
-        ],
-        "properties": {
-          "operations": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/CatalogInstallationOperation"
-            }
-          }
-        }
-      },
-      "CatalogMissingComponent": {
-        "type": "object",
-        "description": "A catalog component absent from this computer while the model's exact target weights are\nfound elsewhere. It is not an update: the model serves without it until it is fetched.",
-        "required": [
-          "component",
-          "downloadBytes"
-        ],
-        "properties": {
-          "component": {
-            "$ref": "#/components/schemas/CatalogComponent"
-          },
-          "downloadBytes": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          }
-        },
-        "additionalProperties": false
-      },
-      "CatalogModel": {
-        "type": "object",
-        "description": "A recommended model variant and its state on this computer. `id` is its canonical Hugging\nFace model ID (`hf:<owner>/<repo>/<first-shard>`). `base_id` groups quant variants of the\nsame model into one recommendation ladder. `desired`: the model installing it fetches and\nserves here. `drafter_withheld`: it fits this computer only without its catalog drafter (or\nnot at all), so it is fetched, served and assessed without it, installed or not: it loads when\nit fits without it, and otherwise is refused with its own shortfall. `aliases` are the legacy\n`<base>:<variant>` ID and any external `local:` IDs whose target files match this variant,\nwhich clients resolve to `id` so references stored before an upgrade keep working.",
-        "required": [
-          "id",
-          "baseId",
-          "desired",
-          "drafterWithheld",
-          "displayName",
-          "variantLabel",
-          "description",
-          "releaseDate",
-          "license",
-          "sourceUrls",
-          "parameterization",
-          "developer",
-          "intelligence",
-          "quant",
-          "quantizationAware",
-          "localState"
-        ],
-        "properties": {
-          "id": {
-            "$ref": "#/components/schemas/ModelId"
-          },
-          "baseId": {
-            "$ref": "#/components/schemas/CatalogBaseId"
-          },
-          "desired": {
-            "$ref": "#/components/schemas/ReadyModel"
-          },
-          "drafterWithheld": {
-            "type": "boolean"
-          },
-          "displayName": {
-            "type": "string"
-          },
-          "variantLabel": {
-            "type": "string"
-          },
-          "description": {
-            "type": "string"
-          },
-          "releaseDate": {
-            "$ref": "#/components/schemas/ModelReleaseDate"
-          },
-          "license": {
-            "type": "string"
-          },
-          "sourceUrls": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "parameterization": {
-            "$ref": "#/components/schemas/ModelParameterization"
-          },
-          "developer": {
-            "$ref": "#/components/schemas/ModelDeveloper"
-          },
-          "intelligence": {
-            "type": "integer",
-            "format": "int32",
-            "minimum": 0
-          },
-          "quant": {
-            "$ref": "#/components/schemas/CatalogQuant"
-          },
-          "drafter": {
-            "$ref": "#/components/schemas/CatalogDrafter"
-          },
-          "quantizationAware": {
-            "type": "boolean"
-          },
-          "localState": {
-            "$ref": "#/components/schemas/CatalogModelState"
-          },
-          "aliases": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/ModelId"
-            }
-          }
-        },
-        "additionalProperties": false
-      },
-      "CatalogModelSelection": {
-        "type": "string",
-        "enum": [
-          "Desired",
-          "Effective"
-        ]
-      },
-      "CatalogModelState": {
-        "oneOf": [
-          {
-            "type": "object",
-            "required": [
-              "_tag"
-            ],
-            "properties": {
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "NotInstalled"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
-            "required": [
-              "effective",
-              "installation",
-              "updateState",
-              "missingComponents",
-              "storedComponents",
-              "_tag"
-            ],
-            "properties": {
-              "effective": {
-                "$ref": "#/components/schemas/EffectiveModel"
-              },
-              "installation": {
-                "$ref": "#/components/schemas/ModelInstallation"
-              },
-              "updateState": {
-                "$ref": "#/components/schemas/CatalogModelUpdate"
-              },
-              "missingComponents": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/CatalogMissingComponent"
-                }
-              },
-              "storedComponents": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/CatalogComponent"
-                }
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Installed"
-                ]
-              }
-            }
-          }
-        ],
-        "description": "A catalog model's state here. `stored_components`: the parts\nMagnitude stores for a model whose weights are only in another app's location (its projector\npackage and drafter), which Remove deletes while the found weights stay and keep serving."
-      },
-      "CatalogModelUpdate": {
-        "oneOf": [
-          {
-            "type": "object",
-            "required": [
-              "_tag"
-            ],
-            "properties": {
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Current"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
-            "required": [
-              "requiredDownloadBytes",
-              "parts",
-              "_tag"
-            ],
-            "properties": {
-              "requiredDownloadBytes": {
-                "type": "integer",
-                "format": "int64",
-                "minimum": 0
-              },
-              "parts": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/CatalogUpdatePart"
-                }
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Available"
-                ]
-              }
-            }
-          }
-        ]
-      },
-      "CatalogModelsResponse": {
-        "type": "object",
-        "required": [
-          "revision",
-          "reconciliationComplete",
-          "models",
-          "families"
-        ],
-        "properties": {
-          "revision": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "reconciliationComplete": {
-            "type": "boolean"
-          },
-          "models": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/CatalogModel"
-            }
-          },
-          "families": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/ModelFamily"
-            }
-          }
-        },
-        "additionalProperties": false
-      },
-      "CatalogOptimizationProgress": {
-        "type": "object",
-        "description": "Kernel tuning after a verified download, in tuning work units. `Waiting` has not finished and\nwaits for the device, which a resident or loading model holds (0 of 0); `Preparing` opens the\ndevice and counts the units (0 of 0); `device` is the device a load would select, once\npreviewed. A load of the model whose own Prepare tunes reports that Prepare's progress.",
-        "required": [
-          "stage",
-          "completed",
-          "total"
-        ],
-        "properties": {
-          "stage": {
-            "$ref": "#/components/schemas/CatalogOptimizationStage"
-          },
-          "completed": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "total": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "device": {
-            "$ref": "#/components/schemas/ModelLoadDevice"
-          }
-        },
-        "additionalProperties": false
-      },
-      "CatalogOptimizationStage": {
-        "type": "string",
-        "enum": [
-          "waiting",
-          "preparing",
-          "compiling",
-          "tuning"
-        ]
-      },
-      "CatalogQuant": {
-        "type": "object",
-        "description": "The quant a catalog model is: the repository that publishes it and its file quant name (for\nexample `UD-Q4_K_XL`), which states its bit width.",
-        "required": [
-          "repository",
-          "name"
-        ],
-        "properties": {
-          "repository": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      "CatalogUpdatePart": {
-        "type": "string",
-        "description": "What a catalog update brings: new model weights, a new projector (image input), or a new drafter.",
-        "enum": [
-          "Model",
-          "Projector",
-          "Drafter"
-        ]
       },
       "ChatCompletionChoice": {
         "type": "object",
@@ -5012,255 +4005,6 @@
           }
         }
       },
-      "CustomModel": {
-        "type": "object",
-        "description": "A model on this computer that is not a catalog model. `drafter_pending`: its drafter choice is\nautomatic and its automatic drafter isn't worked out yet, so it has no drafter for now rather\nthan none. `update_commit` is set only for an added model whose repository's `main` has moved to\na commit where its target file has other content. `aliases` are the retired catalog IDs whose\nMagnitude-managed target package this model holds, which clients resolve to this model so\nreferences stored before the model left the catalog keep working.",
-        "required": [
-          "modelId",
-          "origin",
-          "displayName",
-          "files",
-          "sizeBytes",
-          "drafterPending",
-          "profile",
-          "state"
-        ],
-        "properties": {
-          "modelId": {
-            "$ref": "#/components/schemas/ModelId"
-          },
-          "origin": {
-            "$ref": "#/components/schemas/CustomModelOrigin"
-          },
-          "displayName": {
-            "type": "string"
-          },
-          "variantLabel": {
-            "type": "string"
-          },
-          "variantOf": {
-            "$ref": "#/components/schemas/ModelId"
-          },
-          "developer": {
-            "$ref": "#/components/schemas/ModelDeveloper"
-          },
-          "files": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/CustomModelFile"
-            }
-          },
-          "sizeBytes": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "projector": {
-            "$ref": "#/components/schemas/CustomModelFile"
-          },
-          "drafter": {
-            "$ref": "#/components/schemas/AttachedDrafter"
-          },
-          "drafterPending": {
-            "type": "boolean"
-          },
-          "recommendedDrafter": {
-            "$ref": "#/components/schemas/DrafterCandidate"
-          },
-          "license": {
-            "type": "string"
-          },
-          "profile": {
-            "$ref": "#/components/schemas/ServingProfile"
-          },
-          "state": {
-            "$ref": "#/components/schemas/CustomModelState"
-          },
-          "updateCommit": {
-            "type": "string"
-          },
-          "aliases": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/ModelId"
-            }
-          }
-        },
-        "additionalProperties": false
-      },
-      "CustomModelCatalogAttribution": {
-        "oneOf": [
-          {
-            "type": "object",
-            "required": [
-              "_tag"
-            ],
-            "properties": {
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "NotInCatalog"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
-            "required": [
-              "failure",
-              "_tag"
-            ],
-            "properties": {
-              "failure": {
-                "$ref": "#/components/schemas/ModelFailure"
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Failed"
-                ]
-              }
-            }
-          }
-        ]
-      },
-      "CustomModelFile": {
-        "type": "object",
-        "required": [
-          "path",
-          "sizeBytes"
-        ],
-        "properties": {
-          "path": {
-            "type": "string"
-          },
-          "sizeBytes": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          }
-        },
-        "additionalProperties": false
-      },
-      "CustomModelOrigin": {
-        "oneOf": [
-          {
-            "type": "object",
-            "required": [
-              "repository",
-              "commit",
-              "_tag"
-            ],
-            "properties": {
-              "repository": {
-                "$ref": "#/components/schemas/HuggingFaceRepositoryId"
-              },
-              "commit": {
-                "type": "string"
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Added"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
-            "required": [
-              "source",
-              "_tag"
-            ],
-            "properties": {
-              "source": {
-                "$ref": "#/components/schemas/FoundSource"
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Found"
-                ]
-              }
-            }
-          }
-        ],
-        "description": "How a custom model came to be on this computer, which decides who owns its files."
-      },
-      "CustomModelPart": {
-        "type": "string",
-        "description": "Which part of a custom model a download fetches: without one, an added model's files at its\npinned commit with the drafter it downloads with; `Drafter`, only the drafter its choice\nresolves to; `Update`, an added model's files at the commit its repository has moved to.",
-        "enum": [
-          "Drafter",
-          "Update"
-        ]
-      },
-      "CustomModelState": {
-        "oneOf": [
-          {
-            "type": "object",
-            "required": [
-              "_tag"
-            ],
-            "properties": {
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "NotInstalled"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
-            "required": [
-              "installation",
-              "model",
-              "catalogAttribution",
-              "_tag"
-            ],
-            "properties": {
-              "installation": {
-                "$ref": "#/components/schemas/ResolvedModelInstallation"
-              },
-              "model": {
-                "$ref": "#/components/schemas/ReadyModel"
-              },
-              "catalogAttribution": {
-                "$ref": "#/components/schemas/CustomModelCatalogAttribution"
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Ready"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
-            "required": [
-              "installation",
-              "failure",
-              "_tag"
-            ],
-            "properties": {
-              "installation": {
-                "$ref": "#/components/schemas/ResolvedModelInstallation"
-              },
-              "failure": {
-                "$ref": "#/components/schemas/ModelFailure"
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Unavailable"
-                ]
-              }
-            }
-          }
-        ]
-      },
       "DefaultGenerationSettings": {
         "type": "object",
         "required": [
@@ -5555,10 +4299,10 @@
       },
       "DrafterCategory": {
         "type": "string",
-        "description": "Where a drafter candidate comes from, in the order automatic choice prefers: a separate drafter\nin the model's own repository or folder, the matched catalog model's drafter, MTP heads built\ninto the model, then a drafter the user entered, which is never chosen automatically.",
+        "description": "Where a drafter candidate comes from, in the order automatic choice prefers: a separate drafter\nin the model's own repository or folder, a curated Magnitude drafter, MTP heads built\ninto the model, then a drafter the user entered, which is never chosen automatically.",
         "enum": [
           "NextToModel",
-          "CatalogDrafter",
+          "CuratedDrafter",
           "BuiltIn",
           "Other"
         ]
@@ -5647,24 +4391,6 @@
       },
       "DrafterReference": {
         "oneOf": [
-          {
-            "type": "object",
-            "required": [
-              "modelId",
-              "_tag"
-            ],
-            "properties": {
-              "modelId": {
-                "$ref": "#/components/schemas/ModelId"
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Catalog"
-                ]
-              }
-            }
-          },
           {
             "type": "object",
             "required": [
@@ -5794,46 +4520,6 @@
         ],
         "description": "Whether the engine binds a model's drafter. `None` means no drafter was configured."
       },
-      "EffectiveModel": {
-        "oneOf": [
-          {
-            "type": "object",
-            "required": [
-              "model",
-              "_tag"
-            ],
-            "properties": {
-              "model": {
-                "$ref": "#/components/schemas/ReadyModel"
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Ready"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
-            "required": [
-              "failure",
-              "_tag"
-            ],
-            "properties": {
-              "failure": {
-                "$ref": "#/components/schemas/ModelFailure"
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Unavailable"
-                ]
-              }
-            }
-          }
-        ]
-      },
       "EnsureModelInstanceRequest": {
         "type": "object",
         "required": [
@@ -5901,6 +4587,206 @@
           "cuda",
           "vulkan"
         ]
+      },
+      "ExploreDrafter": {
+        "type": "object",
+        "description": "A curated Explore model's separately packaged drafter: its method, direct artifact reference,\npublishing repository, and download size.",
+        "required": [
+          "method",
+          "reference",
+          "repository",
+          "sizeBytes"
+        ],
+        "properties": {
+          "method": {
+            "$ref": "#/components/schemas/SpeculativeMethod"
+          },
+          "reference": {
+            "$ref": "#/components/schemas/DrafterReference"
+          },
+          "repository": {
+            "$ref": "#/components/schemas/HuggingFaceRepositoryId"
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ExploreModel": {
+        "type": "object",
+        "description": "Read-only Explore overlay metadata for a recommended Hugging Face model variant.\n`id` is its canonical Hugging Face model ID (`hf:<owner>/<repo>/<first-shard>`).\n`group_id` groups quant variants of the same model into one recommendation ladder.",
+        "required": [
+          "id",
+          "groupId",
+          "displayName",
+          "variantLabel",
+          "description",
+          "releaseDate",
+          "license",
+          "sourceUrls",
+          "parameterization",
+          "developer",
+          "intelligence",
+          "quant",
+          "quantizationAware",
+          "desired"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/ModelId"
+          },
+          "groupId": {
+            "type": "string"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "variantLabel": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "releaseDate": {
+            "$ref": "#/components/schemas/ModelReleaseDate"
+          },
+          "license": {
+            "type": "string"
+          },
+          "sourceUrls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "parameterization": {
+            "$ref": "#/components/schemas/ModelParameterization"
+          },
+          "developer": {
+            "$ref": "#/components/schemas/ModelDeveloper"
+          },
+          "intelligence": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "quant": {
+            "$ref": "#/components/schemas/ExploreQuant"
+          },
+          "quantizationAware": {
+            "type": "boolean"
+          },
+          "desired": {
+            "$ref": "#/components/schemas/ReadyModel"
+          },
+          "drafter": {
+            "$ref": "#/components/schemas/ExploreDrafter"
+          },
+          "legacyAliases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "ExploreProjector": {
+        "type": "object",
+        "description": "The projector bundled with a curated Explore quant, if it supports vision input.",
+        "required": [
+          "path",
+          "sizeBytes"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ExploreQuant": {
+        "type": "object",
+        "description": "The Hugging Face artifact for a curated Explore quant, sufficient to install it through\nthe unified Hugging Face add/download pipeline.",
+        "required": [
+          "repository",
+          "path",
+          "revision",
+          "name",
+          "downloadBytes"
+        ],
+        "properties": {
+          "repository": {
+            "$ref": "#/components/schemas/HuggingFaceRepositoryId"
+          },
+          "path": {
+            "$ref": "#/components/schemas/HuggingFaceArtifactSelector"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "projector": {
+            "$ref": "#/components/schemas/ExploreProjector"
+          },
+          "downloadBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ExploreResponse": {
+        "type": "object",
+        "description": "Read-only Explore feed: recommended models, supported model families, and one-way legacy\nalias migration maps for pre-upgrade `<base>:<variant>` model and drafter IDs.",
+        "required": [
+          "models",
+          "families"
+        ],
+        "properties": {
+          "models": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExploreModel"
+            }
+          },
+          "families": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelFamily"
+            }
+          },
+          "legacyAliases": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ModelId"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "legacyDrafterAliases": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/DrafterReference"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
       },
       "FoundSource": {
         "oneOf": [
@@ -5979,7 +4865,7 @@
             }
           }
         ],
-        "description": "Where a scanned custom model was found."
+        "description": "Where a scanned local model was found."
       },
       "FunctionCallOutput": {
         "oneOf": [
@@ -7400,10 +6286,8 @@
         "type": "string",
         "enum": [
           "hardware",
-          "catalog",
           "local-models",
           "model-assessments",
-          "catalog-installations",
           "downloads",
           "instances"
         ]
@@ -7750,6 +6634,157 @@
       "LabId": {
         "type": "string"
       },
+      "LocalModel": {
+        "type": "object",
+        "description": "A model on this computer (added via Magnitude or found in an external location).\n`drafter_pending`: its drafter choice is automatic and its automatic drafter isn't worked out\nyet, so it has no drafter for now rather than none. `drafter_withheld`: its drafter choice is\nautomatic and the model only fits this computer without its recommended drafter, so it is\nfetched and served without one. `update_commit` is set only for an added model whose\nrepository's `main` has moved to a commit where its target file has other content.\n`legacy_aliases` are historical `<base>:<variant>` IDs or matching external `local:` IDs that\nclients resolve to this model so references stored before an upgrade keep working.",
+        "required": [
+          "modelId",
+          "origin",
+          "displayName",
+          "files",
+          "sizeBytes",
+          "drafterPending",
+          "profile",
+          "state"
+        ],
+        "properties": {
+          "modelId": {
+            "$ref": "#/components/schemas/ModelId"
+          },
+          "origin": {
+            "$ref": "#/components/schemas/LocalModelOrigin"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "variantLabel": {
+            "type": "string"
+          },
+          "variantOf": {
+            "$ref": "#/components/schemas/ModelId"
+          },
+          "developer": {
+            "$ref": "#/components/schemas/ModelDeveloper"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LocalModelFile"
+            }
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "projector": {
+            "$ref": "#/components/schemas/LocalModelFile"
+          },
+          "drafter": {
+            "$ref": "#/components/schemas/AttachedDrafter"
+          },
+          "drafterPending": {
+            "type": "boolean"
+          },
+          "drafterWithheld": {
+            "type": "boolean"
+          },
+          "recommendedDrafter": {
+            "$ref": "#/components/schemas/DrafterCandidate"
+          },
+          "license": {
+            "type": "string"
+          },
+          "profile": {
+            "$ref": "#/components/schemas/ServingProfile"
+          },
+          "state": {
+            "$ref": "#/components/schemas/LocalModelState"
+          },
+          "updateCommit": {
+            "type": "string"
+          },
+          "legacyAliases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "LocalModelFile": {
+        "type": "object",
+        "required": [
+          "path",
+          "sizeBytes"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "LocalModelOrigin": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "repository",
+              "commit",
+              "_tag"
+            ],
+            "properties": {
+              "repository": {
+                "$ref": "#/components/schemas/HuggingFaceRepositoryId"
+              },
+              "commit": {
+                "type": "string"
+              },
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Added"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "source",
+              "_tag"
+            ],
+            "properties": {
+              "source": {
+                "$ref": "#/components/schemas/FoundSource"
+              },
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Found"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "How a local model came to be on this computer, which decides who owns its files."
+      },
+      "LocalModelPart": {
+        "type": "string",
+        "description": "Which part of a model a download fetches: without one, an added model's files at its pinned\ncommit with the drafter it downloads with; `Projector`, only its vision projector; `Drafter`,\nonly the drafter its choice resolves to; `Update`, an added model's files at the commit its\nrepository has moved to.",
+        "enum": [
+          "Projector",
+          "Drafter",
+          "Update"
+        ]
+      },
       "LocalModelRemoval": {
         "type": "object",
         "description": "The result of removing an added model's Magnitude-owned files. Files in external locations\nare never touched, so the model may remain as found.",
@@ -7772,6 +6807,68 @@
           }
         },
         "additionalProperties": false
+      },
+      "LocalModelState": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "_tag"
+            ],
+            "properties": {
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "NotInstalled"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "installation",
+              "model",
+              "_tag"
+            ],
+            "properties": {
+              "installation": {
+                "$ref": "#/components/schemas/ResolvedModelInstallation"
+              },
+              "model": {
+                "$ref": "#/components/schemas/ReadyModel"
+              },
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Ready"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "installation",
+              "failure",
+              "_tag"
+            ],
+            "properties": {
+              "installation": {
+                "$ref": "#/components/schemas/ResolvedModelInstallation"
+              },
+              "failure": {
+                "$ref": "#/components/schemas/ModelFailure"
+              },
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Unavailable"
+                ]
+              }
+            }
+          }
+        ]
       },
       "LocalModelsConfiguration": {
         "type": "object",
@@ -7812,7 +6909,7 @@
       },
       "LocalModelsResponse": {
         "type": "object",
-        "description": "`models` are the custom models to offer and assess; `hidden` are the ones the configuration\nhides, listed so a client can unhide them, and never assessed. `unsupported` are GGUF groups\nthat cannot be read at all, and directories inside a location that cannot be read (the rest of\nthe location is still listed); a readable model the engine rejects stays in `models` with an\n`Unsupported` assessment.",
+        "description": "`models` are the local models to offer and assess; `hidden` are the ones the configuration\nhides, listed so a client can unhide them, and never assessed. `unsupported` are GGUF groups\nthat cannot be read at all, and directories inside a location that cannot be read (the rest of\nthe location is still listed); a readable model the engine rejects stays in `models` with an\n`Unsupported` assessment.",
         "required": [
           "revision",
           "reconciliationComplete",
@@ -7832,13 +6929,13 @@
           "models": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/CustomModel"
+              "$ref": "#/components/schemas/LocalModel"
             }
           },
           "hidden": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/CustomModel"
+              "$ref": "#/components/schemas/LocalModel"
             }
           },
           "unsupported": {
@@ -8415,7 +7512,7 @@
             }
           }
         ],
-        "description": "One source's assessments. `Pending` until the source has been read (and, for custom models,\nreconciled)."
+        "description": "Model assessments snapshot. `Pending` until local models have been reconciled."
       },
       "ModelAssessmentEntry": {
         "type": "object",
@@ -8467,6 +7564,9 @@
               "fingerprint": {
                 "$ref": "#/components/schemas/ModelFingerprint"
               },
+              "drafterWithheld": {
+                "type": "boolean"
+              },
               "profiles": {
                 "type": "array",
                 "items": {
@@ -8501,48 +7601,16 @@
         "type": "string"
       },
       "ModelAssessmentSubject": {
-        "oneOf": [
-          {
-            "type": "object",
-            "required": [
-              "modelId",
-              "selection",
-              "_tag"
-            ],
-            "properties": {
-              "modelId": {
-                "$ref": "#/components/schemas/ModelId"
-              },
-              "selection": {
-                "$ref": "#/components/schemas/CatalogModelSelection"
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Catalog"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
-            "required": [
-              "modelId",
-              "_tag"
-            ],
-            "properties": {
-              "modelId": {
-                "$ref": "#/components/schemas/ModelId"
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Custom"
-                ]
-              }
-            }
+        "type": "object",
+        "required": [
+          "modelId"
+        ],
+        "properties": {
+          "modelId": {
+            "$ref": "#/components/schemas/ModelId"
           }
-        ]
+        },
+        "additionalProperties": false
       },
       "ModelAssessmentsSnapshot": {
         "type": "object",
@@ -8550,8 +7618,7 @@
         "required": [
           "revision",
           "environmentId",
-          "catalog",
-          "custom",
+          "models",
           "measurement"
         ],
         "properties": {
@@ -8563,10 +7630,7 @@
           "environmentId": {
             "$ref": "#/components/schemas/AssessmentEnvironmentId"
           },
-          "catalog": {
-            "$ref": "#/components/schemas/ModelAssessmentDomainSnapshot"
-          },
-          "custom": {
+          "models": {
             "$ref": "#/components/schemas/ModelAssessmentDomainSnapshot"
           },
           "measurement": {
@@ -8736,6 +7800,24 @@
                 "type": "string",
                 "enum": [
                   "Downloading"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "progress",
+              "_tag"
+            ],
+            "properties": {
+              "progress": {
+                "$ref": "#/components/schemas/ModelOptimizationProgress"
+              },
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "Optimizing"
                 ]
               }
             }
@@ -9103,62 +8185,6 @@
       "ModelId": {
         "type": "string",
         "description": "A model's identity. Two `local:` IDs are the same model exactly when their hashes match: the\nlabel is for reading only, so equality, order and hashing ignore it."
-      },
-      "ModelInstallation": {
-        "oneOf": [
-          {
-            "type": "object",
-            "required": [
-              "installedBytes",
-              "primaryPath",
-              "ownership",
-              "_tag"
-            ],
-            "properties": {
-              "installedBytes": {
-                "type": "integer",
-                "format": "int64",
-                "minimum": 0
-              },
-              "primaryPath": {
-                "type": "string"
-              },
-              "ownership": {
-                "$ref": "#/components/schemas/ModelInstallationOwnership"
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Resolved"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
-            "required": [
-              "installedBytes",
-              "ownership",
-              "_tag"
-            ],
-            "properties": {
-              "installedBytes": {
-                "type": "integer",
-                "format": "int64",
-                "minimum": 0
-              },
-              "ownership": {
-                "$ref": "#/components/schemas/ModelInstallationOwnership"
-              },
-              "_tag": {
-                "type": "string",
-                "enum": [
-                  "Unresolved"
-                ]
-              }
-            }
-          }
-        ]
       },
       "ModelInstallationOwnership": {
         "type": "string",
@@ -9655,6 +8681,43 @@
           }
         },
         "additionalProperties": false
+      },
+      "ModelOptimizationProgress": {
+        "type": "object",
+        "description": "Kernel tuning after a verified download, in tuning work units. `Waiting` has not finished and\nwaits for the device, which a resident or loading model holds (0 of 0); `Preparing` opens the\ndevice and counts the units (0 of 0); `device` is the device a load would select, once\npreviewed. A load of the model whose own Prepare tunes reports that Prepare's progress.",
+        "required": [
+          "stage",
+          "completed",
+          "total"
+        ],
+        "properties": {
+          "stage": {
+            "$ref": "#/components/schemas/ModelOptimizationStage"
+          },
+          "completed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "device": {
+            "$ref": "#/components/schemas/ModelLoadDevice"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ModelOptimizationStage": {
+        "type": "string",
+        "enum": [
+          "waiting",
+          "preparing",
+          "compiling",
+          "tuning"
+        ]
       },
       "ModelPackage": {
         "type": "object",
@@ -11973,7 +11036,7 @@
       },
       "StartModelDownloadRequest": {
         "type": "object",
-        "description": "A download of a custom model's `part`, by intent: the service works out its files from the\nlocal-models configuration and keeps the request until it ends, resolving it again after a\nrestart. Every `ModelDownload` it produces is for `model_id`.",
+        "description": "A download of a model's `part`, by intent: the service works out its files from the\nlocal-models configuration and keeps the request until it ends, resolving it again after a\nrestart. Every `ModelDownload` it produces is for `model_id`.",
         "required": [
           "modelId"
         ],
@@ -11982,7 +11045,7 @@
             "$ref": "#/components/schemas/ModelId"
           },
           "part": {
-            "$ref": "#/components/schemas/CustomModelPart"
+            "$ref": "#/components/schemas/LocalModelPart"
           }
         },
         "additionalProperties": false
@@ -12556,7 +11619,7 @@
             "type": "string"
           },
           "origin": {
-            "$ref": "#/components/schemas/CustomModelOrigin"
+            "$ref": "#/components/schemas/LocalModelOrigin"
           },
           "path": {
             "type": "string"

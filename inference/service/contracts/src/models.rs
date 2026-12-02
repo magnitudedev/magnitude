@@ -16,23 +16,16 @@ pub use schema::{
     AddedModel, AssessmentEnvironmentId, AttachedDrafter, AttachedDrafterState, CandidateDrafter,
     CandidateFile, CandidateInspection, CandidateInspectionEvent, CandidateInspectionPhase,
     CandidateInspectionProgress, CandidateInspectionRequest, CandidateSource, CandidateVersion,
-    CandidateVersionProgress, CatalogBaseId, CatalogComponent, CatalogDiagnostic, CatalogDrafter,
-    CatalogInstallationAdmission, CatalogInstallationOperation, CatalogInstallationOperationId,
-    CatalogInstallationOperationState, CatalogInstallationProgress, CatalogInstallationRemoval,
-    CatalogInstallationRetentionReason, CatalogInstallationsResponse, CatalogMissingComponent,
-    CatalogModel, CatalogModelSelection, CatalogModelState, CatalogModelUpdate,
-    CatalogModelsResponse, CatalogOptimizationProgress, CatalogOptimizationStage,
-    CatalogPackageAffiliation, CatalogPackageRole, CatalogQuant, CatalogUpdatePart,
-    CatalogVariantId, ColdExperts, CustomModel, CustomModelCatalogAttribution, CustomModelFile,
-    CustomModelOrigin, CustomModelPart, CustomModelState, DrafterAttachment, DrafterCandidate,
+    CandidateVersionProgress, ColdExperts, DrafterAttachment, DrafterCandidate,
     DrafterCandidatesRequest, DrafterCandidatesResponse, DrafterCategory, DrafterChoice,
-    DrafterLineage, DrafterPruning, DrafterReference, DrafterVerdict, EffectiveModel, FoundSource,
-    HuggingFaceArtifactSelector, HuggingFaceRepositoryId, InstalledCatalogAttribution,
-    InstalledModelPackage, InstalledModelPackagesResponse, KernelStatic, KnownUnsupportedReason,
-    LabId, LocalModelHash, LocalModelLabel, LocalModelRemoval, LocalModelsConfiguration,
-    LocalModelsResponse, MeasurementPhase, MeasurementProgress, MeasurementState, MemoryAssessment,
-    MemoryBreakdown, MemoryShortage,
-    ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntry,
+    DrafterLineage, DrafterPruning, DrafterReference, DrafterVerdict, EffectiveModel,
+    ExploreDrafter, ExploreModel, ExploreProjector, ExploreQuant, ExploreResponse, FoundSource,
+    HuggingFaceArtifactSelector, HuggingFaceRepositoryId, InstalledModelPackage,
+    InstalledModelPackagesResponse, KernelStatic, KnownUnsupportedReason, LabId, LocalModel,
+    LocalModelFile, LocalModelHash, LocalModelLabel, LocalModelOrigin, LocalModelPart,
+    LocalModelRemoval, LocalModelState, LocalModelsConfiguration, LocalModelsResponse,
+    MeasurementPhase, MeasurementProgress, MeasurementState, MemoryAssessment, MemoryBreakdown,
+    MemoryShortage, ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntry,
     ModelAssessmentEntryState, ModelAssessmentId, ModelAssessmentProfile, ModelAssessmentSubject,
     ModelAssessmentsSnapshot, ModelBundleInput, ModelCandidate, ModelCapabilities, ModelDeveloper,
     ModelDownload, ModelDownloadId, ModelDownloadState, ModelDownloadsResponse, ModelFailure,
@@ -40,18 +33,17 @@ pub use schema::{
     ModelFingerprint, ModelId, ModelInstallation, ModelInstallationOwnership, ModelInstance,
     ModelInstanceAllocation, ModelInstanceFailure, ModelInstanceId, ModelInstanceLifecycle,
     ModelInstanceMemoryDomain, ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadDevice,
-    ModelLoadPlan, ModelLoadStage, ModelMetadata, ModelPackage, ModelPackageId,
-    ModelPackageInstallationOrigin, ModelPackageOperand, ModelPackageProperties,
-    ModelPackageSource, ModelParameterization, ModelPerformance, ModelPlacement,
-    ModelReasoningCapabilities, ModelReleaseDate, ModelReleaseReason, ModelResidency, ModelRoot,
-    ModelRootKind, ModelServingConfiguration, ModelStoppingAllocation, ModelStreamingStatus,
-    PackageValidation, PerformanceEvidence, ProjectorVerdict, PromptGroupPlaces, ReadyModel,
-    RecommendableModel, RecommendableModelCatalog, ResolvedModelInstallation, ServableModelBundle,
-    ServingProfile, SpeculativeDraftSource,
-    SpeculativeDraftSourceInput, SpeculativeMethod, StartModelDownloadRequest,
-    StartModelDownloadResponse, StreamedBank, StreamingHostStatus, StreamingResize,
-    StreamingTableStatus, StreamingTierStatus, UnrecognizedUnsupportedReason,
-    UnsupportedLocalModel, WeightTypeCount,
+    ModelLoadPlan, ModelLoadStage, ModelMetadata, ModelOptimizationProgress,
+    ModelOptimizationStage, ModelPackage, ModelPackageId, ModelPackageInstallationOrigin,
+    ModelPackageOperand, ModelPackageProperties, ModelPackageSource, ModelParameterization,
+    ModelPerformance, ModelPlacement, ModelReasoningCapabilities, ModelReleaseDate,
+    ModelReleaseReason, ModelResidency, ModelRoot, ModelRootKind, ModelServingConfiguration,
+    ModelStoppingAllocation, ModelStreamingStatus, PackageValidation, PerformanceEvidence,
+    ProjectorVerdict, PromptGroupPlaces, ReadyModel, ResolvedModelInstallation,
+    ServableModelBundle, ServingProfile, SpeculativeDraftSource, SpeculativeDraftSourceInput,
+    SpeculativeMethod, StartModelDownloadRequest, StartModelDownloadResponse, StreamedBank,
+    StreamingHostStatus, StreamingResize, StreamingTableStatus, StreamingTierStatus,
+    UnrecognizedUnsupportedReason, UnsupportedLocalModel, WeightTypeCount,
 };
 
 /// The model contract types, in a module of their own for the lint their
@@ -84,7 +76,6 @@ mod schema {
     string_id!(ModelAssessmentId);
     string_id!(AssessmentEnvironmentId);
     string_id!(ModelInstanceId);
-    string_id!(CatalogInstallationOperationId);
     string_id!(LabId);
 
     /// A model's identity. Two `local:` IDs are the same model exactly when their hashes match: the
@@ -92,14 +83,6 @@ mod schema {
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(value_type = String))]
     #[derive(Debug, Clone)]
     pub struct ModelId(pub(super) String);
-
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(value_type = String))]
-    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub struct CatalogBaseId(pub(super) String);
-
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(value_type = String))]
-    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub struct CatalogVariantId(pub(super) String);
 
     /// A canonical Hugging Face model repository (`owner/repository`).
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(value_type = String))]
@@ -580,25 +563,6 @@ mod schema {
     }
 
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    pub enum CatalogPackageRole {
-        Target,
-        Dependency,
-    }
-
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    pub struct CatalogPackageAffiliation {
-        pub model_id: CatalogBaseId,
-        pub variant_id: CatalogVariantId,
-        pub package_id: ModelPackageId,
-        pub repository: String,
-        pub role: CatalogPackageRole,
-    }
-
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     pub struct InstalledModelPackage {
@@ -607,22 +571,6 @@ mod schema {
         pub path: PathBuf,
         pub origin: ModelPackageInstallationOrigin,
         pub validation: PackageValidation,
-        pub catalog_attribution: InstalledCatalogAttribution,
-    }
-
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-    pub enum InstalledCatalogAttribution {
-        NotCatalogTarget,
-        #[serde(rename_all = "camelCase")]
-        Attributed {
-            model_id: CatalogBaseId,
-            variant_id: CatalogVariantId,
-        },
-        Failed {
-            failure: ModelFailure,
-        },
     }
 
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -792,46 +740,6 @@ mod schema {
         pub country: String,
     }
 
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    pub struct RecommendableModel {
-        pub model_id: CatalogBaseId,
-        pub variant_id: CatalogVariantId,
-        pub configuration: ModelServingConfiguration,
-        pub display_name: String,
-        pub variant_label: String,
-        pub description: String,
-        pub release_date: ModelReleaseDate,
-        pub license: String,
-        pub parameterization: ModelParameterization,
-        pub developer: ModelDeveloper,
-        pub intelligence: u32,
-        pub quant: CatalogQuant,
-        pub quantization_aware: bool,
-    }
-
-    /// The quant a catalog model is: the repository that publishes it and its file quant name (for
-    /// example `UD-Q4_K_XL`), which states its bit width.
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    pub struct CatalogQuant {
-        pub repository: String,
-        pub name: String,
-    }
-
-    /// A catalog model's separately packaged drafter: its method, the repository that publishes it
-    /// and the bytes it adds to the download.
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    pub struct CatalogDrafter {
-        pub method: SpeculativeMethod,
-        pub repository: String,
-        pub size_bytes: u64,
-    }
-
     /// Whether Magnitude runs a model family now or will.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -852,89 +760,52 @@ mod schema {
         pub status: ModelFamilyStatus,
     }
 
+    /// The projector bundled with a curated Explore quant, if it supports vision input.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    pub struct CatalogDiagnostic {
-        pub model_id: CatalogBaseId,
-        pub variant_id: CatalogVariantId,
-        pub failure: ModelFailure,
+    pub struct ExploreProjector {
+        pub path: String,
+        pub size_bytes: u64,
     }
 
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-    pub enum CatalogModelUpdate {
-        Current,
-        #[serde(rename_all = "camelCase")]
-        Available {
-            required_download_bytes: u64,
-            parts: Vec<CatalogUpdatePart>,
-        },
-    }
-
-    /// What a catalog update brings: new model weights, a new projector (image input), or a new drafter.
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-    pub enum CatalogUpdatePart {
-        Model,
-        Projector,
-        Drafter,
-    }
-
-    /// A part of a catalog model's bundle that can be fetched on its own: the projector that gives
-    /// its target image input, or its separate drafter.
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-    pub enum CatalogComponent {
-        Projector,
-        Drafter,
-    }
-
-    /// A catalog component absent from this computer while the model's exact target weights are
-    /// found elsewhere. It is not an update: the model serves without it until it is fetched.
+    /// The Hugging Face artifact for a curated Explore quant, sufficient to install it through
+    /// the unified Hugging Face add/download pipeline.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    pub struct CatalogMissingComponent {
-        pub component: CatalogComponent,
+    pub struct ExploreQuant {
+        pub repository: HuggingFaceRepositoryId,
+        pub path: HuggingFaceArtifactSelector,
+        pub revision: String,
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub projector: Option<ExploreProjector>,
         pub download_bytes: u64,
     }
 
-    /// A catalog model's state here. `stored_components`: the parts
-    /// Magnitude stores for a model whose weights are only in another app's location (its projector
-    /// package and drafter), which Remove deletes while the found weights stay and keep serving.
+    /// A curated Explore model's separately packaged drafter: its method, direct artifact reference,
+    /// publishing repository, and download size.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-    pub enum CatalogModelState {
-        NotInstalled,
-        #[serde(rename_all = "camelCase")]
-        Installed {
-            effective: EffectiveModel,
-            installation: ModelInstallation,
-            update_state: CatalogModelUpdate,
-            missing_components: Vec<CatalogMissingComponent>,
-            stored_components: Vec<CatalogComponent>,
-        },
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ExploreDrafter {
+        pub method: SpeculativeMethod,
+        pub reference: DrafterReference,
+        pub repository: HuggingFaceRepositoryId,
+        pub size_bytes: u64,
     }
 
-    /// A recommended model variant and its state on this computer. `id` is its canonical Hugging
-    /// Face model ID (`hf:<owner>/<repo>/<first-shard>`). `base_id` groups quant variants of the
-    /// same model into one recommendation ladder. `desired`: the model installing it fetches and
-    /// serves here. `drafter_withheld`: it fits this computer only without its catalog drafter (or
-    /// not at all), so it is fetched, served and assessed without it, installed or not: it loads when
-    /// it fits without it, and otherwise is refused with its own shortfall. `aliases` are the legacy
-    /// `<base>:<variant>` ID and any external `local:` IDs whose target files match this variant,
-    /// which clients resolve to `id` so references stored before an upgrade keep working.
+    /// Read-only Explore overlay metadata for a recommended Hugging Face model variant.
+    /// `id` is its canonical Hugging Face model ID (`hf:<owner>/<repo>/<first-shard>`).
+    /// `group_id` groups quant variants of the same model into one recommendation ladder.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    pub struct CatalogModel {
+    pub struct ExploreModel {
         pub id: ModelId,
-        pub base_id: CatalogBaseId,
-        pub desired: ReadyModel,
-        pub drafter_withheld: bool,
+        pub group_id: String,
         pub display_name: String,
         pub variant_label: String,
         pub description: String,
@@ -944,27 +815,31 @@ mod schema {
         pub parameterization: ModelParameterization,
         pub developer: ModelDeveloper,
         pub intelligence: u32,
-        pub quant: CatalogQuant,
+        pub quant: ExploreQuant,
+        pub quantization_aware: bool,
+        pub desired: ReadyModel,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
-        pub drafter: Option<CatalogDrafter>,
-        pub quantization_aware: bool,
-        pub local_state: CatalogModelState,
-        #[serde(default)]
-        pub aliases: Vec<ModelId>,
+        pub drafter: Option<ExploreDrafter>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub legacy_aliases: Vec<String>,
     }
 
+    /// Read-only Explore feed: recommended models, supported model families, and one-way legacy
+    /// alias migration maps for pre-upgrade `<base>:<variant>` model and drafter IDs.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    pub struct CatalogModelsResponse {
-        pub revision: u64,
-        pub reconciliation_complete: bool,
-        pub models: Vec<CatalogModel>,
+    pub struct ExploreResponse {
+        pub models: Vec<ExploreModel>,
         pub families: Vec<ModelFamily>,
+        #[serde(default)]
+        pub legacy_aliases: std::collections::BTreeMap<String, ModelId>,
+        #[serde(default)]
+        pub legacy_drafter_aliases: std::collections::BTreeMap<String, DrafterReference>,
     }
 
-    /// Where a scanned custom model was found.
+    /// Where a scanned local model was found.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
     #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
@@ -979,11 +854,11 @@ mod schema {
         },
     }
 
-    /// How a custom model came to be on this computer, which decides who owns its files.
+    /// How a local model came to be on this computer, which decides who owns its files.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-    pub enum CustomModelOrigin {
+    pub enum LocalModelOrigin {
         Added {
             repository: HuggingFaceRepositoryId,
             commit: String,
@@ -996,7 +871,7 @@ mod schema {
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    pub struct CustomModelFile {
+    pub struct LocalModelFile {
         #[cfg_attr(feature = "openapi", schema(value_type = String))]
         pub path: PathBuf,
         pub size_bytes: u64,
@@ -1005,21 +880,12 @@ mod schema {
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-    pub enum CustomModelCatalogAttribution {
-        NotInCatalog,
-        Failed { failure: ModelFailure },
-    }
-
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-    pub enum CustomModelState {
+    pub enum LocalModelState {
         NotInstalled,
         #[serde(rename_all = "camelCase")]
         Ready {
             installation: ResolvedModelInstallation,
             model: ReadyModel,
-            catalog_attribution: CustomModelCatalogAttribution,
         },
         #[serde(rename_all = "camelCase")]
         Unavailable {
@@ -1161,10 +1027,6 @@ mod schema {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
     pub enum DrafterReference {
-        #[serde(rename_all = "camelCase")]
-        Catalog {
-            model_id: ModelId,
-        },
         Embedded,
         HuggingFace {
             repository: HuggingFaceRepositoryId,
@@ -1178,14 +1040,14 @@ mod schema {
     }
 
     /// Where a drafter candidate comes from, in the order automatic choice prefers: a separate drafter
-    /// in the model's own repository or folder, the matched catalog model's drafter, MTP heads built
+    /// in the model's own repository or folder, a curated Magnitude drafter, MTP heads built
     /// into the model, then a drafter the user entered, which is never chosen automatically.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
     #[serde(rename_all = "PascalCase")]
     pub enum DrafterCategory {
         NextToModel,
-        CatalogDrafter,
+        CuratedDrafter,
         BuiltIn,
         Other,
     }
@@ -1265,18 +1127,20 @@ mod schema {
         pub drafter: DrafterChoice,
     }
 
-    /// A model on this computer that is not a catalog model. `drafter_pending`: its drafter choice is
-    /// automatic and its automatic drafter isn't worked out yet, so it has no drafter for now rather
-    /// than none. `update_commit` is set only for an added model whose repository's `main` has moved to
-    /// a commit where its target file has other content. `aliases` are the retired catalog IDs whose
-    /// Magnitude-managed target package this model holds, which clients resolve to this model so
-    /// references stored before the model left the catalog keep working.
+    /// A model on this computer (added via Magnitude or found in an external location).
+    /// `drafter_pending`: its drafter choice is automatic and its automatic drafter isn't worked out
+    /// yet, so it has no drafter for now rather than none. `drafter_withheld`: its drafter choice is
+    /// automatic and the model only fits this computer without its recommended drafter, so it is
+    /// fetched and served without one. `update_commit` is set only for an added model whose
+    /// repository's `main` has moved to a commit where its target file has other content.
+    /// `legacy_aliases` are historical `<base>:<variant>` IDs or matching external `local:` IDs that
+    /// clients resolve to this model so references stored before an upgrade keep working.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    pub struct CustomModel {
+    pub struct LocalModel {
         pub model_id: ModelId,
-        pub origin: CustomModelOrigin,
+        pub origin: LocalModelOrigin,
         pub display_name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
@@ -1287,15 +1151,17 @@ mod schema {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
         pub developer: Option<ModelDeveloper>,
-        pub files: Vec<CustomModelFile>,
+        pub files: Vec<LocalModelFile>,
         pub size_bytes: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
-        pub projector: Option<CustomModelFile>,
+        pub projector: Option<LocalModelFile>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
         pub drafter: Option<AttachedDrafter>,
         pub drafter_pending: bool,
+        #[serde(default)]
+        pub drafter_withheld: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
         pub recommended_drafter: Option<DrafterCandidate>,
@@ -1303,12 +1169,12 @@ mod schema {
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
         pub license: Option<String>,
         pub profile: ServingProfile,
-        pub state: CustomModelState,
+        pub state: LocalModelState,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
         pub update_commit: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub aliases: Vec<ModelId>,
+        pub legacy_aliases: Vec<String>,
     }
 
     /// A GGUF found on this computer that the engine cannot execute, or a directory inside a model
@@ -1318,14 +1184,14 @@ mod schema {
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     pub struct UnsupportedLocalModel {
         pub display_name: String,
-        pub origin: CustomModelOrigin,
+        pub origin: LocalModelOrigin,
         #[cfg_attr(feature = "openapi", schema(value_type = String))]
         pub path: PathBuf,
         pub reasons: Vec<UnsupportedReason>,
         pub detail: String,
     }
 
-    /// `models` are the custom models to offer and assess; `hidden` are the ones the configuration
+    /// `models` are the local models to offer and assess; `hidden` are the ones the configuration
     /// hides, listed so a client can unhide them, and never assessed. `unsupported` are GGUF groups
     /// that cannot be read at all, and directories inside a location that cannot be read (the rest of
     /// the location is still listed); a readable model the engine rejects stays in `models` with an
@@ -1336,8 +1202,8 @@ mod schema {
     pub struct LocalModelsResponse {
         pub revision: u64,
         pub reconciliation_complete: bool,
-        pub models: Vec<CustomModel>,
-        pub hidden: Vec<CustomModel>,
+        pub models: Vec<LocalModel>,
+        pub hidden: Vec<LocalModel>,
         pub unsupported: Vec<UnsupportedLocalModel>,
     }
 
@@ -1472,8 +1338,7 @@ mod schema {
 
     /// One version of a candidate. `download_bytes` is what adding it downloads before any drafter:
     /// its files and the repository's projector, or nothing when it is already on this computer or
-    /// is a local file used in place. `catalog_model` is the catalog model this version exactly is (the
-    /// same repository, commit and file), installed or not: adding the version installs that model.
+    /// is a local file used in place.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1487,9 +1352,6 @@ mod schema {
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
         pub assessment: Option<ModelAssessment>,
         pub recommended: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "openapi", schema(nullable = false))]
-        pub catalog_model: Option<ModelId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
         pub on_this_computer: Option<ModelId>,
@@ -1601,32 +1463,9 @@ mod schema {
     }
 
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-    pub enum CatalogInstallationAdmission {
-        Current,
-        #[serde(rename_all = "camelCase")]
-        Admitted {
-            operation_id: CatalogInstallationOperationId,
-        },
-    }
-
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    pub struct CatalogInstallationProgress {
-        pub stage: DownloadStage,
-        pub completed_bytes: u64,
-        pub total_bytes: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "openapi", schema(nullable = false))]
-        pub bytes_per_second: Option<u64>,
-    }
-
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
-    pub enum CatalogOptimizationStage {
+    pub enum ModelOptimizationStage {
         Waiting,
         Preparing,
         Compiling,
@@ -1640,83 +1479,13 @@ mod schema {
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    pub struct CatalogOptimizationProgress {
-        pub stage: CatalogOptimizationStage,
+    pub struct ModelOptimizationProgress {
+        pub stage: ModelOptimizationStage,
         pub completed: u64,
         pub total: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
         pub device: Option<ModelLoadDevice>,
-    }
-
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-    pub enum CatalogInstallationOperationState {
-        Pending {
-            progress: CatalogInstallationProgress,
-        },
-        Running {
-            progress: CatalogInstallationProgress,
-        },
-        Optimizing {
-            progress: CatalogOptimizationProgress,
-        },
-        Completed,
-        Failed {
-            progress: CatalogInstallationProgress,
-            failure: DownloadFailure,
-            acknowledged: bool,
-        },
-        Cancelled {
-            progress: CatalogInstallationProgress,
-        },
-    }
-
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    pub struct CatalogInstallationOperation {
-        pub operation_id: CatalogInstallationOperationId,
-        pub model_id: ModelId,
-        pub state: CatalogInstallationOperationState,
-    }
-
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct CatalogInstallationsResponse {
-        pub operations: Vec<CatalogInstallationOperation>,
-    }
-
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    pub enum CatalogInstallationRetentionReason {
-        SharedMaterial,
-        ExternalOwnership,
-    }
-
-    /// `kept_components`: the parts Magnitude stores for a model whose weights are found elsewhere
-    /// that the removal kept, because another model on this computer needs them.
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-    pub enum CatalogInstallationRemoval {
-        #[serde(rename_all = "camelCase")]
-        Removed {
-            reclaimed_bytes: u64,
-            kept_components: Vec<CatalogComponent>,
-        },
-        Retained {
-            reason: CatalogInstallationRetentionReason,
-        },
-    }
-
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-    pub struct RecommendableModelCatalog {
-        pub models: Vec<RecommendableModel>,
-        pub diagnostics: Vec<CatalogDiagnostic>,
     }
 
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -1760,24 +1529,10 @@ mod schema {
     }
 
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    pub enum CatalogModelSelection {
-        Desired,
-        Effective,
-    }
-
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-    pub enum ModelAssessmentSubject {
-        #[serde(rename_all = "camelCase")]
-        Catalog {
-            model_id: ModelId,
-            selection: CatalogModelSelection,
-        },
-        #[serde(rename_all = "camelCase")]
-        Custom { model_id: ModelId },
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelAssessmentSubject {
+        pub model_id: ModelId,
     }
 
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -1998,6 +1753,8 @@ mod schema {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             #[cfg_attr(feature = "openapi", schema(nullable = false))]
             fingerprint: Option<ModelFingerprint>,
+            #[serde(default)]
+            drafter_withheld: bool,
             profiles: Vec<ModelAssessment>,
         },
         Dropped,
@@ -2011,8 +1768,7 @@ mod schema {
         pub state: ModelAssessmentEntryState,
     }
 
-    /// One source's assessments. `Pending` until the source has been read (and, for custom models,
-    /// reconciled).
+    /// Model assessments snapshot. `Pending` until local models have been reconciled.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
@@ -2035,13 +1791,12 @@ mod schema {
     pub struct ModelAssessmentsSnapshot {
         pub revision: u64,
         pub environment_id: AssessmentEnvironmentId,
-        pub catalog: ModelAssessmentDomainSnapshot,
-        pub custom: ModelAssessmentDomainSnapshot,
+        pub models: ModelAssessmentDomainSnapshot,
         /// Whether this machine's measurements, which speed estimates read, exist.
         pub measurement: MeasurementState,
     }
 
-    /// A download of a custom model's `part`, by intent: the service works out its files from the
+    /// A download of a model's `part`, by intent: the service works out its files from the
     /// local-models configuration and keeps the request until it ends, resolving it again after a
     /// restart. Every `ModelDownload` it produces is for `model_id`.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -2051,16 +1806,18 @@ mod schema {
         pub model_id: ModelId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
-        pub part: Option<CustomModelPart>,
+        pub part: Option<LocalModelPart>,
     }
 
-    /// Which part of a custom model a download fetches: without one, an added model's files at its
-    /// pinned commit with the drafter it downloads with; `Drafter`, only the drafter its choice
-    /// resolves to; `Update`, an added model's files at the commit its repository has moved to.
+    /// Which part of a model a download fetches: without one, an added model's files at its pinned
+    /// commit with the drafter it downloads with; `Projector`, only its vision projector; `Drafter`,
+    /// only the drafter its choice resolves to; `Update`, an added model's files at the commit its
+    /// repository has moved to.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "PascalCase")]
-    pub enum CustomModelPart {
+    pub enum LocalModelPart {
+        Projector,
         Drafter,
         Update,
     }
@@ -2081,6 +1838,9 @@ mod schema {
             total_bytes: u64,
             #[serde(default, skip_serializing_if = "Option::is_none")]
             bytes_per_second: Option<u64>,
+        },
+        Optimizing {
+            progress: ModelOptimizationProgress,
         },
         Completed,
         #[serde(rename_all = "camelCase")]
@@ -2199,63 +1959,6 @@ fn validate_normalized_component(value: &str, label: &str) -> Result<(), ModelId
         )));
     }
     Ok(())
-}
-
-impl CatalogBaseId {
-    pub fn new(value: impl Into<String>) -> Result<Self, ModelIdError> {
-        let value = value.into();
-        validate_normalized_component(&value, "catalog base")?;
-        if matches!(value.as_str(), "hf" | "local") || value.contains(':') || value.contains('/') {
-            return Err(model_id_error(
-                "catalog base must be one identity component other than hf or local",
-            ));
-        }
-        Ok(Self(value))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for CatalogBaseId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-impl CatalogVariantId {
-    pub fn new(value: impl Into<String>) -> Result<Self, ModelIdError> {
-        let value = value.into();
-        let mut components = value.split(':');
-        let format = components.next().unwrap_or_default();
-        let quality = components.next().unwrap_or_default();
-        if components.next().is_some() {
-            return Err(model_id_error(
-                "catalog variant must have format and quality components",
-            ));
-        }
-        validate_normalized_component(format, "catalog variant format")?;
-        validate_normalized_component(quality, "catalog variant quality")?;
-        if format.contains('/') || quality.contains('/') {
-            return Err(model_id_error(
-                "catalog variant components must not contain slashes",
-            ));
-        }
-        Ok(Self(value))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for CatalogVariantId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
 }
 
 impl LocalModelHash {
@@ -2412,10 +2115,6 @@ impl<'de> Deserialize<'de> for HuggingFaceArtifactSelector {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ParsedModelId {
-    Catalog {
-        base_id: CatalogBaseId,
-        variant_id: CatalogVariantId,
-    },
     HuggingFace {
         repository_id: HuggingFaceRepositoryId,
         artifact_selector: HuggingFaceArtifactSelector,
@@ -2427,11 +2126,6 @@ pub enum ParsedModelId {
 }
 
 impl ModelId {
-    #[must_use]
-    pub fn catalog(base_id: &CatalogBaseId, variant_id: &CatalogVariantId) -> Self {
-        Self(format!("{}:{}", base_id.0, variant_id.0))
-    }
-
     #[must_use]
     pub fn hugging_face(
         repository_id: &HuggingFaceRepositoryId,
@@ -2445,7 +2139,7 @@ impl ModelId {
         Self(format!("local:{}:{}", label.0, hash.0))
     }
 
-    /// What names the model: a `local:` ID's hash, or any other ID whole.
+    /// What names the model: a `local:` ID's hash, or an `hf:` ID whole.
     fn identity(&self) -> (bool, &str) {
         match self.0.strip_prefix("local:").and_then(|rest| rest.rsplit_once(':')) {
             Some((_, hash)) => (true, hash),
@@ -2495,13 +2189,9 @@ fn parse_model_id(value: &str) -> Result<ParsedModelId, ModelIdError> {
         });
     }
 
-    let mut components = value.splitn(2, ':');
-    let base_id = CatalogBaseId::new(components.next().unwrap_or_default())?;
-    let variant_id = CatalogVariantId::new(components.next().unwrap_or_default())?;
-    Ok(ParsedModelId::Catalog {
-        base_id,
-        variant_id,
-    })
+    Err(model_id_error(
+        "model ID must begin with hf: or local:",
+    ))
 }
 
 impl fmt::Display for ModelId {
@@ -2578,8 +2268,6 @@ macro_rules! impl_validated_string {
     };
 }
 
-impl_validated_string!(CatalogBaseId, CatalogBaseId::new);
-impl_validated_string!(CatalogVariantId, CatalogVariantId::new);
 impl_validated_string!(LocalModelHash, LocalModelHash::new);
 impl_validated_string!(LocalModelLabel, LocalModelLabel::new);
 
@@ -2588,8 +2276,7 @@ mod model_id_tests {
     use std::str::FromStr;
 
     use super::{
-        CatalogBaseId, CatalogVariantId, HuggingFaceArtifactSelector, LocalModelHash,
-        LocalModelLabel, ModelId, ParsedModelId,
+        HuggingFaceArtifactSelector, LocalModelHash, LocalModelLabel, ModelId, ParsedModelId,
     };
 
     #[test]
@@ -2646,18 +2333,14 @@ mod model_id_tests {
     }
 
     #[test]
-    fn composes_and_parses_catalog_identity_components() {
-        let base = CatalogBaseId::new("qwen3.5-4b").expect("base");
-        let variant = CatalogVariantId::new("gguf:q4").expect("variant");
-        let id = ModelId::catalog(&base, &variant);
-        assert_eq!(id.as_str(), "qwen3.5-4b:gguf:q4");
-        assert_eq!(
-            id.parsed(),
-            ParsedModelId::Catalog {
-                base_id: base,
-                variant_id: variant,
-            }
-        );
+    fn rejects_legacy_catalog_form_as_canonical_model_id() {
+        for value in [
+            "qwen3.5-4b:gguf:q4",
+            "LOCAL:model:41ad09c2e7f3",
+            "local:gguf:q4",
+        ] {
+            assert!(ModelId::from_str(value).is_err(), "accepted {value}");
+        }
     }
 
     #[test]
@@ -2703,18 +2386,6 @@ mod model_id_tests {
         ] {
             assert!(ModelId::from_str(value).is_err(), "accepted {value}");
         }
-        // Only the lowercase prefix makes a local ID; this is a catalog ID's shape.
-        assert!(matches!(
-            ModelId::from_str("LOCAL:model:41ad09c2e7f3").unwrap().parsed(),
-            ParsedModelId::Catalog { .. }
-        ));
-    }
-
-    #[test]
-    fn reserves_local_and_hf_as_catalog_bases() {
-        assert!(CatalogBaseId::new("local").is_err());
-        assert!(CatalogBaseId::new("hf").is_err());
-        assert!(ModelId::from_str("local:gguf:q4").is_err());
     }
 }
 
@@ -3193,11 +2864,11 @@ impl fmt::Debug for CandidateInspectionProgressSink {
     }
 }
 
-impl CatalogOptimizationProgress {
+impl ModelOptimizationProgress {
     #[must_use]
     pub const fn waiting(device: Option<ModelLoadDevice>) -> Self {
         Self {
-            stage: CatalogOptimizationStage::Waiting,
+            stage: ModelOptimizationStage::Waiting,
             completed: 0,
             total: 0,
             device,
@@ -3207,7 +2878,7 @@ impl CatalogOptimizationProgress {
     #[must_use]
     pub const fn preparing(device: Option<ModelLoadDevice>) -> Self {
         Self {
-            stage: CatalogOptimizationStage::Preparing,
+            stage: ModelOptimizationStage::Preparing,
             completed: 0,
             total: 0,
             device,
@@ -3218,9 +2889,7 @@ impl CatalogOptimizationProgress {
 impl ModelAssessmentSubject {
     #[must_use]
     pub fn model_id(&self) -> &ModelId {
-        match self {
-            Self::Catalog { model_id, .. } | Self::Custom { model_id } => model_id,
-        }
+        &self.model_id
     }
 }
 
@@ -3389,7 +3058,7 @@ pub trait InstalledModelPackages: Send + Sync + 'static {
     /// model loading or serving them (stops it, or refuses the removal), the removal waits for the
     /// readers left here, which are finite, and unpublishes them in one step. A refusal or a
     /// failure up to that step leaves the packages installed. Only the residency's remover
-    /// ([`CatalogPackageRemover`]) calls it.
+    /// ([`PackageRemover`]) calls it.
     fn remove_installed_packages<'a>(
         &'a self,
         package_ids: &'a [ModelPackageId],
@@ -3397,30 +3066,13 @@ pub trait InstalledModelPackages: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<u64, InventoryError>>;
 }
 
-pub trait RecommendableModelCatalogProvider: Send + Sync + 'static {
-    fn catalog(&self) -> BoxFuture<'_, Result<RecommendableModelCatalog, InventoryError>>;
+/// Read-only Explore overlay: recommended Hugging Face models, supported families, and legacy
+/// alias migration maps.
+pub trait ExploreCatalog: Send + Sync + 'static {
+    fn explore(&self) -> BoxFuture<'_, Result<ExploreResponse, InventoryError>>;
 }
 
-pub trait CatalogModels: Send + Sync + 'static {
-    fn list_catalog(&self) -> BoxFuture<'_, Result<CatalogModelsResponse, InventoryError>>;
-    fn install_catalog_model(
-        &self,
-        model_id: &ModelId,
-    ) -> BoxFuture<'_, Result<CatalogInstallationAdmission, InventoryError>>;
-    /// Fetches only `component` of an installed catalog model whose target is found elsewhere.
-    fn install_catalog_component(
-        &self,
-        model_id: &ModelId,
-        component: CatalogComponent,
-    ) -> BoxFuture<'_, Result<CatalogInstallationAdmission, InventoryError>>;
-    fn remove_catalog_model_installation(
-        &self,
-        model_id: &ModelId,
-    ) -> BoxFuture<'_, Result<CatalogInstallationRemoval, InventoryError>>;
-    fn watch_catalog(&self) -> BoxStream<'static, ModelDomainInvalidation>;
-}
-
-/// Custom models: the configuration ACN hands over, the models it yields, and rescans.
+/// Local models: the configuration ACN hands over, the models it yields, and rescans.
 pub trait LocalModels: Send + Sync + 'static {
     fn configuration(&self) -> BoxFuture<'_, Result<LocalModelsConfiguration, InventoryError>>;
     fn configure(
@@ -3433,8 +3085,8 @@ pub trait LocalModels: Send + Sync + 'static {
         &self,
         model_id: &ModelId,
     ) -> BoxFuture<'_, Result<LocalModelRemoval, InventoryError>>;
-    /// Removes the Magnitude-owned drafter packages that neither an installed catalog model nor
-    /// any custom model uses. Drafters in other locations are never touched.
+    /// Removes the Magnitude-owned drafter packages that no model uses. Drafters in other locations
+    /// are never touched.
     fn prune_drafters(&self) -> BoxFuture<'_, Result<DrafterPruning, InventoryError>>;
     fn watch_local(&self) -> BoxStream<'static, ModelDomainInvalidation>;
 }
@@ -3468,36 +3120,15 @@ pub struct ModelDomainInvalidation {
     pub revision: u64,
 }
 
-pub trait CatalogInstallations: Send + Sync + 'static {
-    fn watch_catalog_installations(&self) -> BoxStream<'static, CatalogInstallationsInvalidation>;
-    fn list_catalog_installations(
-        &self,
-    ) -> BoxFuture<'_, Result<CatalogInstallationsResponse, InventoryError>>;
-    fn cancel_catalog_installation(
-        &self,
-        id: &CatalogInstallationOperationId,
-    ) -> BoxFuture<'_, Result<CatalogInstallationOperation, InventoryError>>;
-    fn acknowledge_catalog_installation_failure(
-        &self,
-        id: &CatalogInstallationOperationId,
-    ) -> BoxFuture<'_, Result<CatalogInstallationOperation, InventoryError>>;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CatalogInstallationsInvalidation {
-    pub revision: u64,
-}
-
-/// Tunes a freshly installed catalog model's kernels for the device a load would select, so its
-/// first load does not. Reports progress until it finishes, `Waiting` while the job waits for the
-/// device; the future ends once the model is tuned, or tuning is unneeded or cannot finish, and
-/// dropping it stops the job. A failure is the optimizer's to log: the model is installed either
-/// way.
-pub trait CatalogModelOptimizer: Send + Sync + 'static {
-    fn optimize_catalog_model(
+/// Tunes a freshly downloaded model's kernels for the device a load would select, so its first load
+/// does not. Reports progress until it finishes, `Waiting` while the job waits for the device; the
+/// future ends once the model is tuned, or tuning is unneeded or cannot finish, and dropping it
+/// stops the job. A failure is the optimizer's to log: the model is installed either way.
+pub trait ModelOptimizer: Send + Sync + 'static {
+    fn optimize_model(
         &self,
         model_id: ModelId,
-        progress: Box<dyn Fn(CatalogOptimizationProgress) + Send + Sync>,
+        progress: Box<dyn Fn(ModelOptimizationProgress) + Send + Sync>,
     ) -> BoxFuture<'static, ()>;
 }
 
@@ -3517,8 +3148,8 @@ pub enum LoadedPackages {
 /// ([`InstalledModelPackages::remove_installed_packages`]). Whether it can is decided before the
 /// model is stopped: one meeting a download or another reader of the files refuses with a
 /// retryable error and changes nothing. It runs to its end whatever its caller does.
-pub trait CatalogPackageRemover: Send + Sync + 'static {
-    fn remove_catalog_packages(
+pub trait PackageRemover: Send + Sync + 'static {
+    fn remove_packages(
         &self,
         package_ids: Vec<ModelPackageId>,
         loaded: LoadedPackages,
@@ -3714,7 +3345,12 @@ mod custom_model_wire_tests {
                     "modelId": local,
                     "drafter": {
                         "_tag": "Reference",
-                        "reference": { "_tag": "Catalog", "modelId": "qwen3.6-35b-a3b:gguf:q4" }
+                        "reference": {
+                            "_tag": "HuggingFace",
+                            "repository": "magnitudedev/Qwen3.6-35B-A3B-DFlash-GGUF",
+                            "commit": "d".repeat(40),
+                            "path": "Qwen3.6-35B-A3B-DFlash.gguf"
+                        }
                     }
                 }
             ]
@@ -3733,8 +3369,8 @@ mod custom_model_wire_tests {
     }
 
     #[test]
-    fn custom_model_origins_name_their_found_source() {
-        let origin = CustomModelOrigin::Found {
+    fn local_model_origins_name_their_found_source() {
+        let origin = LocalModelOrigin::Found {
             source: FoundSource::Folder {
                 path: "/models".into(),
             },
@@ -3744,7 +3380,7 @@ mod custom_model_wire_tests {
             json!({ "_tag": "Found", "source": { "_tag": "Folder", "path": "/models" } })
         );
         assert_eq!(
-            serde_json::to_value(CustomModelOrigin::Found {
+            serde_json::to_value(LocalModelOrigin::Found {
                 source: FoundSource::Ollama
             })
             .expect("serialize"),
@@ -3753,7 +3389,7 @@ mod custom_model_wire_tests {
     }
 
     #[test]
-    fn drafter_verdicts_and_subjects_use_the_custom_vocabulary() {
+    fn drafter_verdicts_and_subjects_use_the_unified_vocabulary() {
         assert_eq!(
             serde_json::to_value(DrafterVerdict::Bound {
                 method: SpeculativeMethod::Mtp,
@@ -3776,14 +3412,14 @@ mod custom_model_wire_tests {
                 "detail": "projector: no vision projector"
             })
         );
-        let subject = ModelAssessmentSubject::Custom {
+        let subject = ModelAssessmentSubject {
             model_id: "local:model:000000000000"
                 .parse()
                 .expect("model ID"),
         };
         assert_eq!(
-            serde_json::to_value(&subject).expect("serialize")["_tag"],
-            "Custom"
+            serde_json::to_value(&subject).expect("serialize")["modelId"],
+            "local:model:000000000000"
         );
     }
 }

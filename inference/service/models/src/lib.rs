@@ -13,9 +13,6 @@ mod cache;
 pub mod candidate_files;
 mod catalog;
 mod catalog_acquisition;
-mod catalog_affiliations;
-mod catalog_installations;
-mod catalog_models;
 mod custom_models;
 pub mod developers;
 mod download;
@@ -48,22 +45,25 @@ pub use cache::{
     CachedModelAssessment, CachedModelPresentation, ModelCache, ModelCacheWorkspace, ModelIndexKind,
 };
 pub use catalog::{
-    CatalogLockAdvance, GeneratedReleaseCatalog, ReleaseBundleHeaders, ReleaseCatalog,
-    ReleaseRecommendableCatalog, ResolvingRecommendableCatalog, advance_model_catalog_lock,
-    catalog_lock_digest, catalog_intelligence_check, catalog_source_digest, load_release_catalog,
-    model_catalog_lock, model_developers, IntelligenceCheck,
+    CatalogBaseId, CatalogDiagnostic, CatalogLockAdvance, CatalogQuant, CatalogVariantId,
+    GeneratedReleaseCatalog, RecommendableModel, RecommendableModelCatalog, ReleaseBundleHeaders,
+    ReleaseCatalog, ReleaseRecommendableCatalog, ResolvingRecommendableCatalog,
+    advance_model_catalog_lock, catalog_intelligence_check, catalog_lock_digest,
+    catalog_source_digest, explore_model_id, load_release_catalog, model_catalog_lock,
+    model_developers, model_families, IntelligenceCheck,
 };
 pub use catalog_acquisition::{AcquiredCatalogModel, AcquiredDrafter, AcquiredFile};
-pub use catalog_installations::ManagedCatalogInstallations;
-pub use catalog_models::{CatalogRemovalPlan, ManagedCatalogModels};
 pub use custom_models::{
-    CatalogDrafterFit, CustomModelEnrichment, CustomModelEnrichmentResult, CustomModelFacts,
-    DrafterContent, ManagedLocalModels,
+    CustomModelEnrichment, CustomModelEnrichmentResult, CustomModelFacts, DrafterContent,
+    ManagedLocalModels,
 };
-pub use download_service::{CustomModelAcquisition, ManagedModelDownloads};
+pub use download_service::{ManagedModelDownloads, ModelAcquisition};
+pub use header_cache::HeaderSeed;
 pub use inventory::{DownloadSpace, InventoryConfig, ManagedModelStore};
 pub use local_roots::llama_cpp_flat_prefix;
-pub use model_domains::{ManagedModelServices, ModelDomainResolver, managed_model_services};
+pub use model_domains::{
+    ManagedExploreCatalog, ManagedModelServices, ModelDomainResolver, managed_model_services,
+};
 pub use package_service::{
     ServableModelBundleKey, canonical_package_id, servable_model_bundle_key,
     servable_model_bundle_key_for_bundle, serving_configuration_fingerprint,

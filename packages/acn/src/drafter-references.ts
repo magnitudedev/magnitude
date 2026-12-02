@@ -1,6 +1,6 @@
 import { Option, Schema } from "effect"
 import {
-  catalogDrafterName,
+  curatedDrafterName,
   DrafterCandidateSchema,
   DrafterReferenceSchema,
   type DrafterCandidate,
@@ -8,7 +8,7 @@ import {
   type SpeculativeMethod,
 } from "@magnitudedev/acn-protocol"
 import type * as Native from "@magnitudedev/icn-protocol/schemas"
-import type { CatalogModelSource } from "./local-model-sources"
+import type { ExploreModelSource } from "./local-model-sources"
 import { productUnsupportedReasons } from "./unsupported-reasons"
 
 /** An encoded optional field: present with its value, or absent; never present and undefined. */
@@ -18,7 +18,6 @@ export const presentField = <K extends string, A>(key: K, value: Option.Option<A
 /** A stable identity for one drafter, used to match candidates. */
 export const drafterReferenceKey = (reference: DrafterReference): string => {
   switch (reference._tag) {
-    case "Catalog": return `catalog:${reference.modelId}`
     case "Embedded": return "embedded"
     case "HuggingFace": return `hf:${reference.repository}@${reference.commit}/${reference.path}`
     case "Local": return `local:${reference.path}`
@@ -39,38 +38,38 @@ export interface DrafterNaming {
 const fileName = (path: string): string => path.split(/[\\/]/).at(-1) ?? path
 
 /**
- * The name and label of the drafter a catalog model ships, binding with `method`, such as
- * "Magnitude DFlash for Qwen3.5 4B" and "Trained for Qwen3.5 4B": the same form ICN gives a catalog
- * drafter candidate. The method is the drafter's own, never the catalog model's served one, which
- * has none when the model fits this computer only without its drafter.
+ * Matches a direct drafter reference against Explore's curated drafters to give it its curated
+ * presentation name (e.g. "Magnitude DFlash for Qwen3.6 35B-A3B").
  */
-export const catalogDrafterNaming = (
-  catalog: readonly CatalogModelSource[],
-  modelId: string,
+export const curatedDrafterNaming = (
+  explore: readonly ExploreModelSource[],
+  reference: DrafterReference,
   method: Option.Option<SpeculativeMethod>,
-): Option.Option<DrafterNaming> => Option.map(
-  Option.fromNullable(catalog.find(({ id, source }) =>
-    id === modelId || Option.exists(source.aliases, (aliases) => aliases.includes(modelId)))),
-  ({ source }) => ({
-    name: catalogDrafterName(source.displayName, method),
-    label: `Trained for ${source.displayName}`,
-  }),
-)
+): Option.Option<DrafterNaming> => {
+  const key = drafterReferenceKey(reference)
+  const matched = explore.find(({ source }) => Option.exists(source.drafter, (drafter) =>
+    Option.exists(productDrafterReference(drafter.reference), (candidate) => drafterReferenceKey(candidate) === key)))
+  return matched === undefined
+    ? Option.none()
+    : Option.some({
+        name: curatedDrafterName(matched.source.displayName, Option.orElse(method, () =>
+          Option.map(matched.source.drafter, (d) => d.method as SpeculativeMethod))),
+        label: `Trained for ${matched.source.displayName}`,
+      })
+}
 
 /**
- * How an attached drafter reads when no candidate describes it: a catalog drafter is named from the
- * catalog, and any other separate drafter, not being the recommendation, was chosen by the user.
+ * How an attached drafter reads when no candidate describes it: curated drafters take their Explore
+ * display name, built-in heads read as MTP heads, and any other separate drafter was chosen by the user.
  */
 export const drafterReferenceNaming = (
   reference: DrafterReference,
-  catalog: readonly CatalogModelSource[],
+  explore: readonly ExploreModelSource[],
   method: Option.Option<SpeculativeMethod>,
 ): DrafterNaming => {
+  const curated = curatedDrafterNaming(explore, reference, method)
+  if (Option.isSome(curated)) return curated.value
   switch (reference._tag) {
-    case "Catalog": return Option.getOrElse(catalogDrafterNaming(catalog, reference.modelId, method), () => ({
-      name: "Magnitude drafter",
-      label: "Trained by Magnitude",
-    }))
     case "Embedded": return { name: "MTP heads", label: "Built into this model" }
     case "HuggingFace": return { name: `${reference.repository}/${fileName(reference.path)}`, label: "Chosen by you" }
     case "Local": return { name: fileName(reference.path), label: "Chosen by you" }
@@ -78,27 +77,27 @@ export const drafterReferenceNaming = (
 }
 
 /**
- * ICN's candidate in product form; a candidate the protocol cannot represent is dropped. A catalog
- * drafter takes its name from the catalog, so it reads the same as the drafter once attached.
+ * ICN's candidate in product form; a candidate the protocol cannot represent is dropped.
  */
 export const productDrafterCandidate = (
   candidate: Native.DrafterCandidate,
-  catalog: readonly CatalogModelSource[],
-):Option.Option<DrafterCandidate> => Schema.decodeUnknownOption(DrafterCandidateSchema)({
-  category: candidate.category,
-  reference: candidate.reference,
-  ...Option.getOrElse(
-    candidate.reference._tag === "Catalog"
-      ? catalogDrafterNaming(catalog, candidate.reference.modelId, candidate.method)
-      : Option.none<DrafterNaming>(),
-    (): DrafterNaming => ({ name: candidate.name, label: candidate.label }),
-  ),
-  sizeBytes: candidate.sizeBytes,
-  lineage: candidate.lineage,
-  automatic: candidate.automatic,
-  onThisComputer: candidate.onThisComputer,
-  ...presentField("method", candidate.method),
-  verdict: candidate.verdict._tag === "Rejected"
-    ? { ...candidate.verdict, reasons: productUnsupportedReasons(candidate.verdict.reasons, candidate.verdict.detail) }
-    : candidate.verdict,
-})
+  explore: readonly ExploreModelSource[],
+): Option.Option<DrafterCandidate> => Option.flatMap(productDrafterReference(candidate.reference), (reference) =>
+  Schema.decodeUnknownOption(DrafterCandidateSchema)({
+    category: candidate.category,
+    reference: candidate.reference,
+    ...Option.getOrElse(
+      candidate.category === "CuratedDrafter"
+        ? curatedDrafterNaming(explore, reference, candidate.method as Option.Option<SpeculativeMethod>)
+        : Option.none<DrafterNaming>(),
+      (): DrafterNaming => ({ name: candidate.name, label: candidate.label }),
+    ),
+    sizeBytes: candidate.sizeBytes,
+    lineage: candidate.lineage,
+    automatic: candidate.automatic,
+    onThisComputer: candidate.onThisComputer,
+    ...presentField("method", candidate.method),
+    verdict: candidate.verdict._tag === "Rejected"
+      ? { ...candidate.verdict, reasons: productUnsupportedReasons(candidate.verdict.reasons, candidate.verdict.detail) }
+      : candidate.verdict,
+  }))

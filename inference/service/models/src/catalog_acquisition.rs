@@ -6,12 +6,14 @@ use std::path::{Path, PathBuf};
 
 use futures_util::StreamExt;
 use magnitude_service_contracts::models::{
-    ModelFile, ModelFileRole, ModelPackage, ModelPackageSource, RecommendableModel,
-    ServableModelBundle, SpeculativeDraftSource, SpeculativeMethod,
+    ModelFile, ModelFileRole, ModelPackage, ModelPackageSource, ServableModelBundle,
+    SpeculativeDraftSource, SpeculativeMethod,
 };
 use magnitude_service_contracts::{
     DownloadEventStream, InventoryError, ModelDownloadEvent, ModelSource,
 };
+
+use crate::catalog::RecommendableModel;
 
 use crate::inventory::{
     ManagedModelStore, catalog_components_present, components_for_catalog_package, hf_repo_dir,

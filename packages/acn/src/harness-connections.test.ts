@@ -16,10 +16,10 @@ const state = (
   served: Readonly<Record<string, number>> = {},
 ) => ({
   models: [
-    { _tag: "Catalog", modelId: "qwen3.5-4b:gguf:q4", catalogData: { aliases }, acquisitionState: { _tag: "NotInstalled" }, servingState: { _tag: "Assessing" } },
+    { modelId: "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf", legacyAliases: aliases, acquisitionState: { _tag: "NotInstalled" }, servingState: { _tag: "Assessing" } },
     ...offered.map((modelId) => ({
-      _tag: "Custom",
       modelId,
+      legacyAliases: [],
       acquisitionState: { _tag: "External", installation, residencyState: { _tag: "Unloaded" } },
       servingState: { _tag: "Assessed", assessment: {
         _tag: "Fits",
@@ -28,8 +28,8 @@ const state = (
       } },
     })),
     ...assessing.map((modelId) => ({
-      _tag: "Custom",
       modelId,
+      legacyAliases: [],
       acquisitionState: { _tag: "External", installation, residencyState: { _tag: "Unloaded" } },
       servingState: { _tag: "Assessing" },
     })),
@@ -110,9 +110,8 @@ describe("stale harness connections", () => {
   it("reconciles stale harness connections when a retired catalog model carries its legacy alias on a custom model", async () => {
     const retiredCustom = {
       models: [{
-        _tag: "Custom",
         modelId: "hf:unsloth/Qwen3.5-9B-GGUF/Qwen3.5-9B-UD-Q4_K_XL.gguf",
-        aliases: ["qwen3.5-9b:gguf:q4"],
+        legacyAliases: ["qwen3.5-9b:gguf:q4"],
         acquisitionState: { _tag: "External", installation, residencyState: { _tag: "Unloaded" } },
         servingState: { _tag: "Assessed", assessment: {
           _tag: "Fits",

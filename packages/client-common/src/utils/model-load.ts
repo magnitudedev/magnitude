@@ -1,6 +1,6 @@
 import type {
   LocalInferenceHardware,
-  CustomModelAcquisitionState,
+  LocalModelAcquisitionState,
   MemoryShortage,
   ModelInstanceAllocation,
   ModelInstanceFailure,
@@ -116,7 +116,7 @@ export const MODEL_OPTIMIZATION_PENDING = "Optimization pending"
 export const MODEL_OPTIMIZATION_PENDING_DETAIL = "One-time setup for this device runs when no model is loaded."
 
 /** Whether a model's optimization is pending while nothing of the model itself runs: a running model shows its own state. */
-export const modelOptimizationPendingIdle = (acquisition: CustomModelAcquisitionState): boolean =>
+export const modelOptimizationPendingIdle = (acquisition: LocalModelAcquisitionState): boolean =>
   acquisition._tag === "OptimizationPending" && !modelResidencyActive(acquisition.residencyState)
 
 /** Whether a model is requested, loading, ready or stopping. */

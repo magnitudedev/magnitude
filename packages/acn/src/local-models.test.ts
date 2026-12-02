@@ -1,60 +1,94 @@
 import { Option } from "effect"
 import { describe, expect, it } from "vitest"
-import { ModelIdSchema } from "@magnitudedev/acn-protocol"
+import { ReasoningEffortSchema } from "@magnitudedev/ai/provider/model"
+import {
+  AssessmentEnvironmentIdSchema,
+  HuggingFaceRepositoryIdSchema,
+  ModelAssessmentIdSchema,
+  ModelIdSchema,
+  type LocalModelOrigin,
+} from "@magnitudedev/acn-protocol"
 import type {
-  CatalogInstallationOperation,
-  CatalogModel,
   ModelAssessment,
   ModelAssessmentsSnapshot,
-  ReadyModel,
+  ModelDownloadEncoded,
 } from "@magnitudedev/icn-protocol/schemas"
 import {
-  assessmentTargetVisible,
-  catalogAcquisition,
-  catalogModelServingState,
-  catalogRemovalAcquisition,
   coordinatedAssessment,
   projectAssessment,
+  projectLocalAcquisition,
   projectLocalModelPreparation,
+  projectPresentLocalModel,
 } from "./local-models"
 import type { LocalModelSourcesState } from "./local-model-sources"
+import { addedId, customSource, nativeCustomModel, readyModel, targetDownload } from "./custom-models.test-support"
+
+const testModelId = ModelIdSchema.make("hf:owner/test-model-GGUF/test-model-Q4_K_M.gguf")
+const llamaModelId = ModelIdSchema.make("hf:meta/Llama-3.2-1B-Instruct-GGUF/Llama-3.2-1B-Instruct-Q4_K_M.gguf")
+
+const addedOrigin: LocalModelOrigin = {
+  _tag: "Added",
+  repository: HuggingFaceRepositoryIdSchema.make("owner/model-GGUF"),
+  commit: "c0ffee",
+}
+
+const fitsAssessment = {
+  _tag: "Fits" as const,
+  assessmentId: ModelAssessmentIdSchema.make("assessment"),
+  environmentId: AssessmentEnvironmentIdSchema.make("environment"),
+  profile: { contextLength: 32_768 },
+  served: { contextLength: 32_768 },
+  memory: {
+    domains: [],
+    totalRequiredBytes: 0,
+    requiredSystemMemoryBytes: 0,
+    breakdown: { weightsBytes: 0, contextBytes: 0, overheadBytes: 0 },
+  },
+  placement: { deviceBytes: 0, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
+  residency: {
+    _tag: "Resident" as const,
+    performance: { _tag: "Pending" as const, measurement: { _tag: "Measuring" as const, progress: Option.none() } },
+  },
+}
 
 describe("local model serving projection", () => {
   it("uses capabilities from the unified assessment result", () => {
-    const ready = {
-      profile: { contextLength: 32_768 },
-      metadata: {
-        format: "gguf",
-        architecture: "test",
-        quantization: "q4_k_m",
-        quantizationName: "Q4_K_M",
-        storageBytes: 1,
-        maximumContextLength: Option.some(32_768),
+    const entry = customSource(nativeCustomModel({
+      modelId: testModelId,
+      origin: { _tag: "Found", source: { _tag: "HuggingFaceCache" } },
+      state: {
+        _tag: "Ready",
+        installation: { _tag: "Resolved", installedBytes: 1, ownership: "External", primaryPath: "/models/test.gguf" },
+        model: readyModel,
       },
-      speculativeMethod: Option.none(),
-    } as unknown as ReadyModel
-    const assessment = {
-      _tag: "Assessed",
+    }))
+    const projected = projectPresentLocalModel({
+      entry,
+      explore: Option.none(),
+      allExplore: [],
       assessment: {
-        _tag: "Fits",
-        profile: { contextLength: 32_768 },
-        served: { contextLength: 32_768 },
-        residency: { _tag: "Resident", performance: { _tag: "Pending", measurement: { _tag: "Measuring", progress: Option.none() } } },
-      },
-      capabilities: {
-        vision: false,
-        tools: true,
-        structuredOutput: true,
-        reasoning: {
-          supported: true,
-          efforts: ["high"],
-          defaultEffort: Option.some("high"),
+        _tag: "Assessed",
+        assessment: fitsAssessment,
+        capabilities: {
+          vision: false,
+          tools: true,
+          structuredOutput: true,
+          reasoning: {
+            supported: true,
+            efforts: [ReasoningEffortSchema.make("high")],
+            defaultEffort: Option.some(ReasoningEffortSchema.make("high")),
+          },
         },
+        drafter: undefined,
+        drafterWithheld: false,
       },
-    } as unknown as Parameters<typeof catalogModelServingState>[1]
+      instances: [],
+      related: [],
+      drafterChoice: { _tag: "Auto" },
+    })
 
-    const state = catalogModelServingState(ready, assessment)
-
+    expect(Option.isSome(projected)).toBe(true)
+    const state = Option.getOrThrow(projected).servingState
     expect(state._tag).toBe("Assessed")
     if (state._tag !== "Assessed") return
     expect(state.capabilities.reasoning.defaultEffort).toEqual(Option.some("high"))
@@ -62,15 +96,15 @@ describe("local model serving projection", () => {
   })
 
   it("projects a non-reasoning model that accepts only an explicit none", () => {
-    const modelId = ModelIdSchema.make("llama-3.2-1b-instruct:gguf:q4")
     const snapshot = {
       revision: 1,
       environmentId: "environment",
-      catalog: {
+      measurement: { _tag: "Measured" },
+      models: {
         _tag: "Available",
         sourceRevision: 1,
         entries: [{
-          subject: { _tag: "Catalog", modelId, selection: "Desired" },
+          subject: { modelId: llamaModelId },
           state: {
             _tag: "Assessed",
             capabilities: {
@@ -81,6 +115,7 @@ describe("local model serving projection", () => {
             },
             templateFingerprint: "template",
             fingerprint: Option.none(),
+            drafterWithheld: Option.none(),
             profiles: [{
               _tag: "Fits",
               assessmentId: "assessment",
@@ -98,22 +133,23 @@ describe("local model serving projection", () => {
           },
         }],
       },
-      custom: { _tag: "Pending", sourceRevision: 1 },
     } as unknown as ModelAssessmentsSnapshot
-    const ready = {
-      profile: { contextLength: 4096 },
-      metadata: {
-        format: "gguf", architecture: "llama", quantization: "q4_k_m", quantizationName: "Q4_K_M",
-        storageBytes: 1, maximumContextLength: Option.some(131_072),
-      },
-      speculativeMethod: Option.none(),
-    } as unknown as ReadyModel
 
-    const assessment = coordinatedAssessment(snapshot, "catalog", modelId)
+    const assessment = coordinatedAssessment(snapshot, llamaModelId)
     expect(assessment?._tag).toBe("Assessed")
     if (assessment?._tag !== "Assessed") return
-    const state = catalogModelServingState(ready, assessment)
 
+    const entry = customSource(nativeCustomModel({ modelId: llamaModelId }))
+    const projected = projectPresentLocalModel({
+      entry,
+      explore: Option.none(),
+      allExplore: [],
+      assessment,
+      instances: [],
+      related: [],
+      drafterChoice: { _tag: "Auto" },
+    })
+    const state = Option.getOrThrow(projected).servingState
     expect(state._tag).toBe("Assessed")
     if (state._tag !== "Assessed") return
     expect(state.capabilities.reasoning).toEqual({
@@ -127,26 +163,40 @@ describe("local model serving projection", () => {
       message: "The selected GGUF artifact is invalid",
       retryable: false,
     }
-    expect(catalogModelServingState(undefined, undefined, nativeFailure)).toEqual({
+    const entry = customSource(nativeCustomModel({
+      modelId: testModelId,
+      state: {
+        _tag: "Unavailable",
+        installation: { _tag: "Resolved", installedBytes: 1, ownership: "External", primaryPath: "/models/test.gguf" },
+        failure: nativeFailure,
+      },
+    }))
+    const projected = projectPresentLocalModel({
+      entry,
+      explore: Option.none(),
+      allExplore: [],
+      assessment: undefined,
+      instances: [],
+      related: [],
+      drafterChoice: { _tag: "Auto" },
+    })
+    expect(Option.getOrThrow(projected).servingState).toEqual({
       _tag: "Failed",
-      profile: Option.none(),
+      profile: Option.some({ contextLength: 32_768 }),
       failure: nativeFailure,
     })
   })
 })
 
 describe("automatic assessment projection", () => {
-  const modelId = ModelIdSchema.make("test-model:gguf:q4")
-
   it("keeps a pending slice assessing", () => {
     const pending = {
       revision: 1,
       environmentId: "environment",
       measurement: { _tag: "Measured" },
-      catalog: { _tag: "Pending", sourceRevision: 1 },
-      custom: { _tag: "Pending", sourceRevision: 1 },
+      models: { _tag: "Pending", sourceRevision: 1 },
     } as unknown as ModelAssessmentsSnapshot
-    expect(coordinatedAssessment(pending, "catalog", modelId)).toBeUndefined()
+    expect(coordinatedAssessment(pending, testModelId)).toBeUndefined()
   })
 
   it("drops exact targets", () => {
@@ -154,29 +204,28 @@ describe("automatic assessment projection", () => {
       revision: 3,
       environmentId: "environment",
       measurement: { _tag: "Measured" },
-      catalog: {
+      models: {
         _tag: "Available",
         sourceRevision: 1,
         entries: [{
-          subject: { _tag: "Catalog", modelId, selection: "Desired" },
+          subject: { modelId: testModelId },
           state: { _tag: "Dropped" },
         }],
       },
-      custom: { _tag: "Pending", sourceRevision: 1 },
     } as unknown as ModelAssessmentsSnapshot
-    expect(coordinatedAssessment(targetFailure, "catalog", modelId)).toEqual({ _tag: "Dropped" })
-    expect(assessmentTargetVisible({ _tag: "Dropped" })).toBe(false)
+    expect(coordinatedAssessment(targetFailure, testModelId)).toEqual({ _tag: "Dropped" })
   })
 
   it("drops only the target whose capabilities violate the product contract", () => {
-    const badId = ModelIdSchema.make("bad-model:gguf:q4")
-    const entry = (id: typeof modelId, reasoning: unknown) => ({
-      subject: { _tag: "Catalog", modelId: id, selection: "Desired" },
+    const badId = ModelIdSchema.make("hf:owner/bad-model-GGUF/bad-model-Q4_K_M.gguf")
+    const entry = (id: typeof testModelId, reasoning: unknown) => ({
+      subject: { modelId: id },
       state: {
         _tag: "Assessed",
         capabilities: { vision: false, tools: true, structuredOutput: true, reasoning },
         templateFingerprint: "template",
         fingerprint: Option.none(),
+        drafterWithheld: Option.none(),
         profiles: [{
           _tag: "Fits",
           assessmentId: "assessment",
@@ -197,19 +246,18 @@ describe("automatic assessment projection", () => {
       revision: 1,
       environmentId: "environment",
       measurement: { _tag: "Measured" },
-      catalog: {
+      models: {
         _tag: "Available",
         sourceRevision: 1,
         entries: [
-          entry(modelId, { supported: true, efforts: ["none", "high"], defaultEffort: Option.some("high") }),
+          entry(testModelId, { supported: true, efforts: ["none", "high"], defaultEffort: Option.some("high") }),
           entry(badId, { supported: true, efforts: [], defaultEffort: Option.none() }),
         ],
       },
-      custom: { _tag: "Pending", sourceRevision: 1 },
     } as unknown as ModelAssessmentsSnapshot
 
-    expect(coordinatedAssessment(snapshot, "catalog", modelId)?._tag).toBe("Assessed")
-    expect(coordinatedAssessment(snapshot, "catalog", badId)).toEqual({ _tag: "Dropped" })
+    expect(coordinatedAssessment(snapshot, testModelId)?._tag).toBe("Assessed")
+    expect(coordinatedAssessment(snapshot, badId)).toEqual({ _tag: "Dropped" })
   })
 
   it("decodes pending assessments during Measuring with and without progress", () => {
@@ -221,8 +269,7 @@ describe("automatic assessment projection", () => {
         {
           revision: 2,
           environmentId: "env",
-          catalog: { _tag: "Pending", sourceRevision: 1 },
-          custom: { _tag: "Pending", sourceRevision: 1 },
+          models: { _tag: "Pending", sourceRevision: 1 },
           measurement: { _tag: "Measuring", progress },
         } as unknown as ModelAssessmentsSnapshot,
         {
@@ -250,11 +297,11 @@ describe("automatic assessment projection", () => {
       revision: 4,
       environmentId: "environment",
       measurement: { _tag: "Failed", retryAt: 1_000 },
-      catalog: {
+      models: {
         _tag: "Available",
         sourceRevision: 1,
         entries: [{
-          subject: { _tag: "Catalog", modelId, selection: "Desired" },
+          subject: { modelId: testModelId },
           state: {
             _tag: "Assessed",
             capabilities: {
@@ -263,6 +310,7 @@ describe("automatic assessment projection", () => {
               structuredOutput: true,
               reasoning: { supported: true, efforts: ["none", "high"], defaultEffort: Option.some("high") },
             },
+            drafterWithheld: Option.none(),
             profiles: [{
               _tag: "Fits",
               profile: { contextLength: 32_768 },
@@ -282,9 +330,8 @@ describe("automatic assessment projection", () => {
           },
         }],
       },
-      custom: { _tag: "Pending", sourceRevision: 1 },
     } as unknown as ModelAssessmentsSnapshot
-    const coordinated = coordinatedAssessment(snapshot, "catalog", modelId)
+    const coordinated = coordinatedAssessment(snapshot, testModelId)
     const fits = coordinated?._tag === "Assessed" && coordinated.assessment._tag === "Fits"
       ? coordinated.assessment
       : undefined
@@ -300,23 +347,22 @@ describe("automatic assessment projection", () => {
 describe("local model preparation projection", () => {
   const sources = (
     reconciliationComplete: boolean,
-    catalogModels: number,
+    exploreModels: number,
     discoveredModels: number,
   ): LocalModelSourcesState => ({
-    catalogRevision: 1,
     localModelsRevision: 1,
     reconciliationComplete,
-    catalogModels: Array.from({ length: catalogModels }) as unknown as LocalModelSourcesState["catalogModels"],
+    exploreModels: Array.from({ length: exploreModels }) as unknown as LocalModelSourcesState["exploreModels"],
     families: [],
-    customModels: Array.from({ length: discoveredModels }) as unknown as LocalModelSourcesState["customModels"],
+    legacyAliases: new Map(),
+    legacyDrafterAliases: new Map(),
+    localModels: Array.from({ length: discoveredModels }) as unknown as LocalModelSourcesState["localModels"],
     hiddenModels: [],
     unsupported: [],
   })
   const entries = (settled: number, total: number, prefix: string) => Array.from({ length: total }, (_, index) => ({
     subject: {
-      _tag: "Catalog" as const,
-      modelId: ModelIdSchema.make(`${prefix}:gguf:variant-${index}`),
-      selection: "Desired" as const,
+      modelId: ModelIdSchema.make(`hf:owner/${prefix}/variant-${index}.gguf`),
     },
     state: index < settled
       ? { _tag: "Dropped" as const }
@@ -330,12 +376,11 @@ describe("local model preparation projection", () => {
         revision: 1,
         environmentId: "environment",
         measurement: { _tag: "Measured" },
-        catalog: {
+        models: {
           _tag: "Available",
           sourceRevision: 1,
-          entries: entries(2, 4, "discovering-catalog"),
+          entries: entries(2, 4, "discovering"),
         },
-        custom: { _tag: "Pending", sourceRevision: 1 },
       } as unknown as ModelAssessmentsSnapshot,
     )
     const discovered = projectLocalModelPreparation(
@@ -344,15 +389,10 @@ describe("local model preparation projection", () => {
         revision: 2,
         environmentId: "environment",
         measurement: { _tag: "Measured" },
-        catalog: {
+        models: {
           _tag: "Available",
           sourceRevision: 1,
-          entries: entries(4, 4, "discovered-catalog"),
-        },
-        custom: {
-          _tag: "Available",
-          sourceRevision: 1,
-          entries: entries(1, 3, "discovered-local"),
+          entries: entries(5, 7, "discovered"),
         },
       } as unknown as ModelAssessmentsSnapshot,
     )
@@ -369,22 +409,17 @@ describe("local model preparation projection", () => {
     })
   })
 
-  it("is complete only when both assessment domains are complete", () => {
+  it("is complete once every entry in the unified models domain settles", () => {
     expect(projectLocalModelPreparation(
       sources(true, 2, 1),
       {
         revision: 1,
         environmentId: "environment",
         measurement: { _tag: "Measured" },
-        catalog: {
+        models: {
           _tag: "Available",
           sourceRevision: 1,
-          entries: entries(2, 2, "complete-catalog"),
-        },
-        custom: {
-          _tag: "Available",
-          sourceRevision: 1,
-          entries: entries(1, 1, "complete-local"),
+          entries: entries(3, 3, "complete"),
         },
       } as unknown as ModelAssessmentsSnapshot,
     )).toEqual({
@@ -401,15 +436,10 @@ describe("local model preparation projection", () => {
         revision: 2,
         environmentId: "environment",
         measurement: { _tag: "Measured" },
-        catalog: {
+        models: {
           _tag: "Available",
           sourceRevision: 1,
-          entries: entries(2, 2, "stale-catalog"),
-        },
-        custom: {
-          _tag: "Available",
-          sourceRevision: 1,
-          entries: entries(1, 1, "stale-local"),
+          entries: entries(3, 3, "stale"),
         },
       } as unknown as ModelAssessmentsSnapshot,
     )).toEqual({
@@ -427,12 +457,11 @@ describe("local model preparation projection", () => {
         revision: 3,
         environmentId: "environment",
         measurement: { _tag: "Measuring", progress: Option.some(progress) },
-        catalog: {
+        models: {
           _tag: "Available",
           sourceRevision: 1,
-          entries: entries(4, 4, "measuring-catalog"),
+          entries: entries(4, 4, "measuring"),
         },
-        custom: { _tag: "Available", sourceRevision: 1, entries: [] },
       } as unknown as ModelAssessmentsSnapshot,
     )).toEqual({
       discovery: { complete: true, modelsFound: 0 },
@@ -442,137 +471,88 @@ describe("local model preparation projection", () => {
   })
 })
 
-describe("catalog removal projection", () => {
-  const installed = {
-    _tag: "Installed" as const,
-    installation: {
-      _tag: "Resolved" as const,
-      installedBytes: 1,
-      primaryPath: "/models/model.gguf",
-      ownership: "Magnitude" as const,
-    },
-    residencyState: { _tag: "Unloaded" as const },
+describe("local acquisition projection", () => {
+  const installation = {
+    _tag: "Resolved" as const,
+    installedBytes: 1,
+    primaryPath: "/model.gguf",
+    ownership: "Magnitude" as const,
   }
+  const installedSource = (overrides: Readonly<Record<string, unknown>> = {}) =>
+    customSource(nativeCustomModel({
+      modelId: addedId,
+      origin: { _tag: "Added", repository: "owner/model-GGUF", commit: "c0ffee" },
+      sizeBytes: 7,
+      state: { _tag: "Ready", installation, model: readyModel },
+      ...overrides,
+    })).source
 
-  it("projects admitted and failed removals without losing installed evidence", () => {
-    expect(catalogRemovalAcquisition(installed, { _tag: "Removing" })).toMatchObject({
-      _tag: "Removing",
-      installation: installed.installation,
-    })
-    const failure = { code: "remove_failed", message: "Removal failed", retryable: true }
-    expect(catalogRemovalAcquisition(installed, { _tag: "RemoveFailed", failure })).toMatchObject({
-      _tag: "RemoveFailed",
-      installation: installed.installation,
-      failure,
-    })
-  })
+  const relatedTarget = (state: ModelDownloadEncoded["state"]) => [
+    { kind: "Target" as const, download: targetDownload("dl-1", state) },
+  ]
 
-  it("does not let a rejected removal hide an active update", () => {
-    const updating = {
-      _tag: "Updating" as const,
-      installation: installed.installation,
-      residencyState: installed.residencyState,
-      progress: {
-        stage: "downloading" as const,
-        completedBytes: 1,
-        totalBytes: 2,
-        bytesPerSecond: Option.some(1),
-      },
-    }
-    expect(catalogRemovalAcquisition(updating, { _tag: "Removing" })).toBe(updating)
-    expect(catalogRemovalAcquisition(updating, {
-      _tag: "RemoveFailed",
-      failure: { code: "catalog_installation_active", message: "active", retryable: false },
-    })).toBe(updating)
-  })
-})
-
-describe("catalog acquisition projection", () => {
-  it("does not let an obsolete failed occurrence override a now-current installation", () => {
-    const model = {
-      localState: {
-        _tag: "Installed",
-        installation: { _tag: "Resolved", installedBytes: 1, primaryPath: "/model.gguf", ownership: "Magnitude" },
-        updateState: { _tag: "Current" },
-      },
-    } as unknown as CatalogModel
-    const operation = {
-      state: {
-        _tag: "Failed",
-        acknowledged: false,
-        failure: { _tag: "NetworkUnavailable" },
-      },
-    } as unknown as CatalogInstallationOperation
-
-    expect(catalogAcquisition(model, operation, { _tag: "Unloaded" })).toMatchObject({ _tag: "Installed" })
-  })
-
-  it("names what a catalog update brings, calling a new projector image input", () => {
-    const model = {
-      desired: { metadata: { storageBytes: 7 } },
-      localState: {
-        _tag: "Installed",
-        installation: { _tag: "Resolved", installedBytes: 1, primaryPath: "/model.gguf", ownership: "Magnitude" },
-        updateState: { _tag: "Available", requiredDownloadBytes: 1_500, parts: ["Projector", "Drafter"] },
-      },
-    } as unknown as CatalogModel
-
-    expect(catalogAcquisition(model, undefined, { _tag: "Unloaded" })).toMatchObject({ _tag: "UpdateAvailable", parts: ["ImageInput", "Drafter"] })
+  it("projects an update when a newer commit is recorded", () => {
+    expect(projectLocalAcquisition(
+      addedOrigin,
+      installedSource({ updateCommit: "newcommit" }),
+      [],
+      { _tag: "Unloaded" },
+    )).toEqual(Option.some({
+      _tag: "UpdateAvailable",
+      installation,
+      residencyState: { _tag: "Unloaded" },
+      parts: ["Model"],
+    }))
   })
 
   it("projects post-download optimization as an installed model with its tuning progress", () => {
-    const installation = { _tag: "Resolved", installedBytes: 1, primaryPath: "/model.gguf", ownership: "Magnitude" }
-    const model = {
-      desired: { metadata: { storageBytes: 7 } },
-      localState: { _tag: "Installed", installation, updateState: { _tag: "Current" } },
-    } as unknown as CatalogModel
-    const operation = {
-      state: {
-        _tag: "Optimizing",
-        progress: { stage: "tuning", completed: 3, total: 12, device: Option.some({ id: "metal:0", backend: "metal" }) },
-      },
-    } as unknown as CatalogInstallationOperation
-
-    expect(catalogAcquisition(model, operation, { _tag: "Unloaded" })).toEqual({
+    const related = relatedTarget({
+      _tag: "Optimizing",
+      progress: { stage: "tuning", completed: 3, total: 12, device: { id: "metal:0", backend: "metal" } },
+    })
+    expect(projectLocalAcquisition(
+      addedOrigin,
+      installedSource(),
+      related,
+      { _tag: "Unloaded" },
+    )).toEqual(Option.some({
       _tag: "Optimizing",
       installation,
       residencyState: { _tag: "Unloaded" },
       progress: { stage: "tuning", completed: 3, total: 12, device: Option.some({ deviceId: "metal:0", backend: "metal" }) },
-    })
+    }))
   })
 
   it("projects an optimization waiting for the device as pending, neither tuning nor done", () => {
-    const installation = { _tag: "Resolved", installedBytes: 1, primaryPath: "/model.gguf", ownership: "Magnitude" }
-    const model = {
-      desired: { metadata: { storageBytes: 7 } },
-      localState: { _tag: "Installed", installation, updateState: { _tag: "Current" } },
-    } as unknown as CatalogModel
-    const operation = {
-      state: {
-        _tag: "Optimizing",
-        progress: { stage: "waiting", completed: 0, total: 0, device: Option.some({ id: "metal:0", backend: "metal" }) },
-      },
-    } as unknown as CatalogInstallationOperation
-
-    expect(catalogAcquisition(model, operation, { _tag: "Ready" } as never)).toEqual({
+    const related = relatedTarget({
+      _tag: "Optimizing",
+      progress: { stage: "waiting", completed: 0, total: 0, device: { id: "metal:0", backend: "metal" } },
+    })
+    expect(projectLocalAcquisition(
+      addedOrigin,
+      installedSource(),
+      related,
+      { _tag: "Ready" } as never,
+    )).toEqual(Option.some({
       _tag: "OptimizationPending",
       installation,
       residencyState: { _tag: "Ready" },
-    })
+    }))
   })
 
-  it("keeps an optimizing download finishing until the catalog observes its installation", () => {
-    const model = {
-      desired: { metadata: { storageBytes: 7 } },
-      localState: { _tag: "NotInstalled" },
-    } as unknown as CatalogModel
-    const operation = {
-      state: { _tag: "Optimizing", progress: { stage: "preparing", completed: 0, total: 0, device: Option.none() } },
-    } as unknown as CatalogInstallationOperation
-
-    expect(catalogAcquisition(model, operation, { _tag: "Unloaded" })).toEqual({
+  it("keeps an optimizing download finishing until the local store observes its installation", () => {
+    const related = relatedTarget({
+      _tag: "Optimizing",
+      progress: { stage: "preparing", completed: 0, total: 0 },
+    })
+    expect(projectLocalAcquisition(
+      addedOrigin,
+      installedSource({ state: { _tag: "NotInstalled" } }),
+      related,
+      { _tag: "Unloaded" },
+    )).toEqual(Option.some({
       _tag: "Installing",
       progress: { stage: "publishing", completedBytes: 7, totalBytes: 7, bytesPerSecond: Option.none() },
-    })
+    }))
   })
 })

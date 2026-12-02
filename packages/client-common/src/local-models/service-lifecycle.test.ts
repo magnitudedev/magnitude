@@ -14,7 +14,7 @@ import {
   useLocalModelsSelector,
   type AgentClient,
 } from "../index"
-import { CatalogFormModelIdSchema, LocalModelMutationFailed, type Change, type LocalModelsState } from "@magnitudedev/sdk"
+import { HuggingFaceFormModelIdSchema, LocalModelMutationFailed, type Change, type LocalModelsState } from "@magnitudedev/sdk"
 import { Queue, Stream } from "effect"
 import { clientServicesLayer, type ClientServices } from "../state/client-services"
 import type { AcnClientRequirements } from "../state/agent-client"
@@ -204,8 +204,8 @@ describe("shared local-model command hooks", () => {
           createElement(AgentClientProvider, { tag: client, children: [0, 1].map(id => createElement(Probe, { key: id, id })) })))
         await Effect.runPromise(Effect.sleep("20 millis"))
       })
-      const first = CatalogFormModelIdSchema.make("first:gguf:q4")
-      const second = CatalogFormModelIdSchema.make("second:gguf:q4")
+      const first = HuggingFaceFormModelIdSchema.make("hf:owner/first/first-q4.gguf")
+      const second = HuggingFaceFormModelIdSchema.make("hf:owner/second/second-q4.gguf")
       await act(async () => {
         actions.install(first)
         actions.install(second)
@@ -255,7 +255,7 @@ describe("shared local-model command hooks", () => {
           createElement(AgentClientProvider, { tag: client, children: createElement(Probe) })))
         await Effect.runPromise(Effect.sleep("20 millis"))
       })
-      const modelId = CatalogFormModelIdSchema.make("qwen3.8:gguf:q4")
+      const modelId = HuggingFaceFormModelIdSchema.make("hf:owner/qwen3.8/qwen3.8-q4.gguf")
       await act(async () => {
         actions.load(modelId)
         await Effect.runPromise(Effect.sleep("20 millis"))

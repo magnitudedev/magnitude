@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -7,25 +7,26 @@ use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use getrandom::fill;
 use magnitude_service_contracts::models::{
-    CustomModelPart, ModelDownload, ModelDownloadId, ModelDownloadState, ModelId, ModelDownloads,
-    ModelDownloadsInvalidation, ModelDownloadsResponse, ModelPackage, ModelPackageId,
-    ModelPackageSource, ServableModelBundle, StartModelDownloadRequest,
-    StartModelDownloadResponse,
+    LocalModelPart, ModelDownload, ModelDownloadId, ModelDownloadState, ModelDownloads,
+    ModelDownloadsInvalidation, ModelDownloadsResponse, ModelId, ModelOptimizationProgress,
+    ModelOptimizer, ModelPackage, ModelPackageId, ModelPackageSource, ServableModelBundle,
+    StartModelDownloadRequest, StartModelDownloadResponse,
 };
 use magnitude_service_contracts::{DownloadFailure, DownloadStage, InventoryError, ModelDownloadEvent};
 
 use crate::inventory::ManagedModelStore;
-use crate::requested_downloads::{RequestedDownload, RequestedDownloads};
+use crate::requested_downloads::RequestedDownload;
 
-/// What a download of a custom model fetches, worked out from the local-models configuration and
-/// the files here whenever it is requested or resumed: an added model's files at its pinned commit
-/// with the drafter it downloads with, only the drafter a model's choice resolves to, or an added
-/// model's files at the commit its repository has moved to. Nothing, when all of it is here.
-pub trait CustomModelAcquisition: Send + Sync + 'static {
+/// What a download of a model fetches, worked out from the local-models configuration, Explore
+/// defaults, and the files here whenever it is requested or resumed: an added model's files at its
+/// pinned commit with the drafter it downloads with, only its projector, only the drafter its
+/// choice resolves to, or an added model's files at the commit its repository has moved to.
+/// Nothing, when all of it is here.
+pub trait ModelAcquisition: Send + Sync + 'static {
     fn bundle(
         &self,
         model_id: ModelId,
-        part: Option<CustomModelPart>,
+        part: Option<LocalModelPart>,
     ) -> BoxFuture<'_, Result<Option<ServableModelBundle>, InventoryError>>;
 }
 
@@ -94,8 +95,10 @@ pub struct ManagedModelDownloads {
     manager: Arc<ManagedModelStore>,
     records: Arc<RwLock<BTreeMap<DownloadAttemptId, AttemptRecord>>>,
     downloads: Arc<RwLock<BTreeMap<ModelDownloadId, DownloadRecord>>>,
-    requests: Arc<Mutex<RequestedDownloads>>,
-    custom: Arc<OnceLock<Arc<dyn CustomModelAcquisition>>>,
+    requests: Arc<Mutex<crate::requested_downloads::RequestedDownloads>>,
+    acquisition: Arc<OnceLock<Arc<dyn ModelAcquisition>>>,
+    optimizer: Arc<OnceLock<Arc<dyn ModelOptimizer>>>,
+    optimization_jobs: Arc<Mutex<HashMap<ModelDownloadId, magnitude_service_utils::owner::Owner>>>,
     starts: Arc<tokio::sync::Mutex<()>>,
     revision: Arc<AtomicU64>,
     changes: tokio::sync::broadcast::Sender<ModelDownloadsInvalidation>,
@@ -114,6 +117,7 @@ struct DownloadRecord {
     bundle: ServableModelBundle,
     for_model: ModelId,
     attempt_ids: Vec<DownloadAttemptId>,
+    optimization: Option<ModelOptimizationProgress>,
     cancelled: bool,
     failure_acknowledged: bool,
     sequence: u64,
@@ -122,13 +126,15 @@ struct DownloadRecord {
 impl ManagedModelDownloads {
     pub async fn open(manager: Arc<ManagedModelStore>) -> Result<Self, InventoryError> {
         let (changes, _) = tokio::sync::broadcast::channel(64);
-        let requests = RequestedDownloads::load(manager.root());
+        let requests = crate::requested_downloads::RequestedDownloads::load(manager.root());
         Ok(Self {
             manager,
             records: Arc::new(RwLock::new(BTreeMap::new())),
             downloads: Arc::new(RwLock::new(BTreeMap::new())),
             requests: Arc::new(Mutex::new(requests)),
-            custom: Arc::new(OnceLock::new()),
+            acquisition: Arc::new(OnceLock::new()),
+            optimizer: Arc::new(OnceLock::new()),
+            optimization_jobs: Arc::new(Mutex::new(HashMap::new())),
             starts: Arc::new(tokio::sync::Mutex::new(())),
             revision: Arc::new(AtomicU64::new(0)),
             changes,
@@ -145,7 +151,8 @@ impl ManagedModelDownloads {
     }
 
     /// Ends every requested download whose download completed, was cancelled, or had its failure
-    /// dismissed; a running or undismissed failed download stays requested, so a restart resumes it.
+    /// dismissed; a running, optimizing, or undismissed failed download stays requested, so a
+    /// restart resumes it.
     fn settle_requests(&self) {
         let (Ok(attempts), Ok(downloads), Ok(mut requests)) =
             (self.records.read(), self.downloads.read(), self.requests.lock())
@@ -158,6 +165,7 @@ impl ManagedModelDownloads {
                     model_download(record, &attempts).state,
                     ModelDownloadState::Pending { .. }
                         | ModelDownloadState::Downloading { .. }
+                        | ModelDownloadState::Optimizing { .. }
                         | ModelDownloadState::Failed {
                             acknowledged: false,
                             ..
@@ -172,7 +180,7 @@ impl ManagedModelDownloads {
         }
     }
 
-    fn change_requests(&self, change: impl FnOnce(&mut RequestedDownloads) -> bool) {
+    fn change_requests(&self, change: impl FnOnce(&mut crate::requested_downloads::RequestedDownloads) -> bool) {
         let Ok(mut requests) = self.requests.lock() else {
             tracing::warn!("requested download lock poisoned");
             return;
@@ -183,7 +191,7 @@ impl ManagedModelDownloads {
     }
 
     /// Persist what this process changed of the requests; a failure keeps it for the next change.
-    fn persist_requests(&self, requests: &mut RequestedDownloads) {
+    fn persist_requests(&self, requests: &mut crate::requested_downloads::RequestedDownloads) {
         if let Err(error) = requests.persist(self.manager.root()) {
             tracing::warn!(%error, "failed to persist requested downloads");
         }
@@ -214,26 +222,68 @@ impl ManagedModelDownloads {
         self.change_requests(|requests| requests.forget_model(model));
     }
 
-    /// Installs what works out a custom model download's files. Until it is, custom downloads are
-    /// refused and none resumes.
-    pub fn set_custom_model_acquisition(&self, acquisition: Arc<dyn CustomModelAcquisition>) {
-        if self.custom.set(acquisition).is_err() {
-            tracing::warn!("the custom model acquisition was already installed");
+    /// Installs what works out a model download's files. Until it is, downloads are refused and
+    /// none resumes.
+    pub fn set_model_acquisition(&self, acquisition: Arc<dyn ModelAcquisition>) {
+        if self.acquisition.set(acquisition).is_err() {
+            tracing::warn!("the model acquisition was already installed");
         }
     }
 
-    /// Admits a custom model's download of `part`, resolving its files now.
-    pub(crate) async fn start_custom(
+    /// Installs the post-download kernel optimizer.
+    pub(crate) fn set_optimizer(&self, optimizer: Arc<dyn ModelOptimizer>) {
+        if self.optimizer.set(optimizer).is_err() {
+            tracing::warn!("the model optimizer was already installed");
+        }
+    }
+
+    /// Admits downloads interrupted by a restart, once the initial store scan completes.
+    pub async fn resume_requested_downloads(&self) {
+        if self.unresumed_requests().is_empty() {
+            return;
+        }
+        if let Err(error) = self.manager.ensure_installed_model_inventory().await {
+            tracing::warn!(%error, "could not scan inventory before resuming requested downloads");
+            return;
+        }
+        for request in self.unresumed_requests() {
+            if !self.is_unresumed(&request) {
+                continue;
+            }
+            match self
+                .start_model(request.model.clone(), request.part)
+                .await
+            {
+                Ok(StartModelDownloadResponse { download: Some(_) }) => {}
+                Ok(StartModelDownloadResponse { download: None }) => {
+                    self.forget_unresumed_request(&request);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        model = %request.model,
+                        %error,
+                        "could not resume interrupted download request"
+                    );
+                    if !matches!(error, InventoryError::NotReady(_) | InventoryError::Busy(_)) {
+                        self.forget_unresumed_request(&request);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Admits a model's download of `part`, resolving its files now.
+    pub(crate) async fn start_model(
         &self,
         model_id: ModelId,
-        part: Option<CustomModelPart>,
+        part: Option<LocalModelPart>,
     ) -> Result<StartModelDownloadResponse, InventoryError> {
-        let acquisition = self.custom.get().ok_or_else(|| {
-            InventoryError::NotReady("custom model downloads are not available yet".to_owned())
+        let acquisition = self.acquisition.get().ok_or_else(|| {
+            InventoryError::NotReady("model downloads are not available yet".to_owned())
         })?;
         let requested = RequestedDownload {
             model: model_id.clone(),
-            part: part.map(Into::into),
+            part,
         };
         match acquisition.bundle(model_id.clone(), part).await? {
             Some(bundle) => self.start_requested(bundle, model_id, requested).await,
@@ -357,11 +407,12 @@ impl ManagedModelDownloads {
             let mut record = DownloadRecord {
                 id: id.clone(),
                 bundle,
-                for_model,
+                for_model: for_model.clone(),
                 attempt_ids: admitted
                     .iter()
                     .map(|attempt| attempt_identity(attempt).0)
                     .collect(),
+                optimization: None,
                 cancelled: false,
                 failure_acknowledged: false,
                 sequence: 0,
@@ -383,9 +434,18 @@ impl ManagedModelDownloads {
             downloads.insert(id.clone(), record);
             drop(downloads);
             self.change_requests(|requests| {
-                requests.admitted(requested, id);
+                requests.admitted(requested, id.clone());
                 true
             });
+            if self.optimizer.get().is_some() {
+                let job = magnitude_service_utils::owner::spawn(
+                    "a model download's optimization",
+                    self.clone().run_optimization(id.clone(), for_model),
+                );
+                if let Ok(mut jobs) = self.optimization_jobs.lock() {
+                    jobs.insert(id, job);
+                }
+            }
             Some(projected)
         };
         if download.is_some() {
@@ -393,6 +453,71 @@ impl ManagedModelDownloads {
             self.invalidate();
         }
         Ok(StartModelDownloadResponse { download })
+    }
+
+    fn set_optimization(
+        &self,
+        id: &ModelDownloadId,
+        optimization: Option<ModelOptimizationProgress>,
+    ) {
+        let Ok(mut downloads) = self.downloads.write() else {
+            return;
+        };
+        if let Some(record) = downloads.get_mut(id) {
+            if record.optimization == optimization {
+                return;
+            }
+            record.optimization = optimization;
+            drop(downloads);
+            self.invalidate();
+        }
+    }
+
+    async fn run_optimization(self, id: ModelDownloadId, model_id: ModelId) {
+        self.follow_optimization(&id, model_id).await;
+        if let Ok(mut jobs) = self.optimization_jobs.lock() {
+            jobs.remove(&id);
+        }
+        self.set_optimization(&id, None);
+        self.prune_terminal_records();
+    }
+
+    async fn follow_optimization(&self, id: &ModelDownloadId, model_id: ModelId) {
+        let Some(optimizer) = self.optimizer.get().cloned() else {
+            return;
+        };
+        let mut changes = self.watch();
+        loop {
+            let state = {
+                let (Ok(attempts), Ok(downloads)) = (self.records.read(), self.downloads.read())
+                else {
+                    return;
+                };
+                downloads
+                    .get(id)
+                    .map(|record| model_download(record, &attempts).state)
+            };
+            match state {
+                Some(ModelDownloadState::Completed) => break,
+                Some(ModelDownloadState::Pending { .. } | ModelDownloadState::Downloading { .. }) => {
+                    if changes.next().await.is_none() {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+        self.set_optimization(id, Some(ModelOptimizationProgress::preparing(None)));
+        let downloads = self.clone();
+        let progress_id = id.clone();
+        optimizer
+            .optimize_model(
+                model_id,
+                Box::new(move |progress| {
+                    downloads.set_optimization(&progress_id, Some(progress));
+                }),
+            )
+            .await;
     }
 
     fn prune_terminal_records(&self) {
@@ -567,7 +692,9 @@ fn prune_terminal_maps(
         .filter(|record| {
             !matches!(
                 model_download(record, records).state,
-                ModelDownloadState::Pending { .. } | ModelDownloadState::Downloading { .. }
+                ModelDownloadState::Pending { .. }
+                    | ModelDownloadState::Downloading { .. }
+                    | ModelDownloadState::Optimizing { .. }
             )
         })
         .map(|record| (record.sequence, record.id.clone()))
@@ -737,6 +864,10 @@ fn model_download(
             completed_bytes,
             total_bytes,
         }
+    } else if let Some(progress) = &record.optimization {
+        ModelDownloadState::Optimizing {
+            progress: progress.clone(),
+        }
     } else {
         ModelDownloadState::Completed
     };
@@ -862,7 +993,7 @@ impl ModelDownloads for ManagedModelDownloads {
         &self,
         request: StartModelDownloadRequest,
     ) -> BoxFuture<'_, Result<StartModelDownloadResponse, InventoryError>> {
-        Box::pin(self.start_custom(request.model_id, request.part))
+        Box::pin(self.start_model(request.model_id, request.part))
     }
 
     fn list(&self) -> BoxFuture<'_, Result<ModelDownloadsResponse, InventoryError>> {
@@ -890,7 +1021,11 @@ impl ModelDownloads for ManagedModelDownloads {
             // Serialize with `start_requested` so a stale cancel cannot kill a newly-started
             // retry for the same package.
             let _start_guard = self.starts.lock().await;
-            let (record, unshared_attempt_ids) = {
+            enum CancelOutcome {
+                StopOptimization,
+                CancelAttempts(DownloadRecord, Vec<DownloadAttemptId>),
+            }
+            let outcome = {
                 let attempts = self.records.read().map_err(|_| {
                     InventoryError::Internal("download registry lock poisoned".to_owned())
                 })?;
@@ -901,11 +1036,14 @@ impl ModelDownloads for ManagedModelDownloads {
                     .get(&id)
                     .cloned()
                     .ok_or_else(|| InventoryError::NotFound(id.0.clone()))?;
-                if !matches!(
-                    model_download(&current, &attempts).state,
+                let state = model_download(&current, &attempts).state;
+                if matches!(state, ModelDownloadState::Optimizing { .. }) {
+                    CancelOutcome::StopOptimization
+                } else if !matches!(
+                    state,
                     ModelDownloadState::Pending { .. } | ModelDownloadState::Downloading { .. }
                 ) {
-                    (current, Vec::new())
+                    CancelOutcome::CancelAttempts(current, Vec::new())
                 } else {
                     downloads
                         .get_mut(&id)
@@ -923,8 +1061,34 @@ impl ModelDownloads for ManagedModelDownloads {
                         })
                         .cloned()
                         .collect::<Vec<_>>();
-                    (record, unshared_attempt_ids)
+                    CancelOutcome::CancelAttempts(record, unshared_attempt_ids)
                 }
+            };
+            let (record, unshared_attempt_ids) = match outcome {
+                CancelOutcome::StopOptimization => {
+                    let job = self
+                        .optimization_jobs
+                        .lock()
+                        .ok()
+                        .and_then(|mut jobs| jobs.remove(&id));
+                    if let Some(job) = job {
+                        job.abort();
+                        job.ended().await;
+                    }
+                    self.set_optimization(&id, None);
+                    self.prune_terminal_records();
+                    let attempts = self.records.read().map_err(|_| {
+                        InventoryError::Internal("download registry lock poisoned".to_owned())
+                    })?;
+                    let downloads = self.downloads.read().map_err(|_| {
+                        InventoryError::Internal("model download registry lock poisoned".to_owned())
+                    })?;
+                    let record = downloads
+                        .get(&id)
+                        .ok_or_else(|| InventoryError::NotFound(id.0.clone()))?;
+                    return Ok(model_download(record, &attempts));
+                }
+                CancelOutcome::CancelAttempts(record, unshared) => (record, unshared),
             };
             for attempt_id in unshared_attempt_ids {
                 let attempt = self
@@ -1126,7 +1290,7 @@ mod tests {
                     bytes_per_second: Some(4),
                 },
                 package: draft.clone(),
-                sequence: 1,
+            sequence: 1,
             },
         )]);
         let id = ModelDownloadId("model_download_test".to_owned());
@@ -1137,6 +1301,7 @@ mod tests {
             attempt_ids: vec![attempt_id],
             cancelled: false,
             failure_acknowledged: false,
+            optimization: None,
             sequence: 1,
         };
 
@@ -1171,7 +1336,7 @@ mod tests {
                     },
                 },
                 package: package.clone(),
-                sequence: 1,
+            sequence: 1,
             },
         )]);
         let record = DownloadRecord {
@@ -1181,6 +1346,7 @@ mod tests {
             attempt_ids: vec![attempt_id],
             cancelled: false,
             failure_acknowledged: false,
+            optimization: None,
             sequence: 1,
         };
 
@@ -1208,6 +1374,7 @@ mod tests {
             attempt_ids: vec![DownloadAttemptId("attempt_missing".to_owned())],
             cancelled: false,
             failure_acknowledged: false,
+            optimization: None,
             sequence: 1,
         };
 
@@ -1232,7 +1399,7 @@ mod tests {
                     package_id: package.id.clone(),
                 },
                 package: package.clone(),
-                sequence: 1,
+            sequence: 1,
             },
         )]);
         let first_id = ModelDownloadId("model_download_first".to_owned());
@@ -1246,6 +1413,7 @@ mod tests {
             attempt_ids: vec![attempt_id.clone()],
             cancelled: false,
             failure_acknowledged: false,
+            optimization: None,
             sequence: 1,
         };
         let mut downloads = BTreeMap::from([
@@ -1281,7 +1449,7 @@ mod tests {
                 AttemptRecord {
                     attempt,
                     package: package.clone(),
-                    sequence: 1,
+            sequence: 1,
                 },
             )
         };
@@ -1322,7 +1490,8 @@ mod tests {
                 attempt_ids: vec![target_id.clone(), draft_id.clone()],
                 cancelled: false,
                 failure_acknowledged: false,
-                sequence: 1,
+                optimization: None,
+            sequence: 1,
             },
         )]);
 
@@ -1343,7 +1512,8 @@ mod tests {
                 attempt_ids: vec![target_id.clone()],
                 cancelled: false,
                 failure_acknowledged: false,
-                sequence: 2,
+                optimization: None,
+            sequence: 2,
             },
         );
         assert!(unshared_live_siblings(&draft_id, &downloads, &attempts).is_empty());
@@ -1370,7 +1540,7 @@ mod tests {
                     total_bytes: 20,
                 },
                 package: package.clone(),
-                sequence: 1,
+            sequence: 1,
             },
         )]);
         let record = DownloadRecord {
@@ -1380,6 +1550,7 @@ mod tests {
             attempt_ids: vec![attempt_id],
             cancelled: true,
             failure_acknowledged: false,
+            optimization: None,
             sequence: 1,
         };
 
@@ -1416,7 +1587,7 @@ mod tests {
                 AttemptRecord {
                     attempt,
                     package: pkg.clone(),
-                    sequence: index + 1,
+            sequence: index + 1,
                 },
             );
             downloads.insert(
@@ -1430,7 +1601,8 @@ mod tests {
                     attempt_ids: vec![attempt_id],
                     cancelled: false,
                     failure_acknowledged: false,
-                    sequence: index + 1,
+                    optimization: None,
+            sequence: index + 1,
                 },
             );
         }
@@ -1523,7 +1695,7 @@ mod tests {
                         package_id: target.id.clone(),
                     },
                     package: target.clone(),
-                    sequence: 1,
+            sequence: 1,
                 },
             ),
             (
@@ -1538,7 +1710,7 @@ mod tests {
                         bytes_per_second: None,
                     },
                     package: draft.clone(),
-                    sequence: 2,
+            sequence: 2,
                 },
             ),
         ]);
@@ -1549,6 +1721,7 @@ mod tests {
             attempt_ids: vec![target_id, draft_id],
             cancelled: false,
             failure_acknowledged: false,
+            optimization: None,
             sequence: 1,
         };
 

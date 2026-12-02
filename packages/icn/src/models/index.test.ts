@@ -3,10 +3,10 @@ import { describe, expect, it } from "vitest"
 import { IcnClient, type IcnClientService } from "../client.js"
 import { IcnEvents } from "../events/index.js"
 import {
-  IcnCatalog,
+  IcnExplore,
   IcnLocalModels,
   IcnModelAssessments,
-  makeIcnCatalog,
+  makeIcnExplore,
   makeIcnLocalModels,
   makeIcnModelAssessments,
 } from "./index.js"
@@ -16,25 +16,22 @@ const eventsLayer = Layer.succeed(
   IcnEvents.of({ subscribe: Effect.succeed(Stream.never) }),
 )
 
-describe("ICN catalog", () => {
-  it("exposes an incomplete snapshot without opening an immortal polling loop", async () => {
-    const incomplete = { revision: 0, reconciliationComplete: false, models: [] }
+describe("ICN explore", () => {
+  it("fetches the read-only Explore snapshot once on startup", async () => {
+    const exploreSnapshot = { families: [], models: [] }
     const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const reads = yield* Ref.make(0)
-      const client = { catalog: { listCatalogModels: () => Ref.update(reads, (count) => count + 1).pipe(
-        Effect.as(incomplete),
+      const client = { explore: { getExplore: () => Ref.update(reads, (count) => count + 1).pipe(
+        Effect.as(exploreSnapshot),
       ) } } as unknown as IcnClientService
       return yield* Effect.gen(function* () {
-        const catalog = yield* IcnCatalog
-        return { state: yield* catalog.get, reads: yield* Ref.get(reads) }
-      }).pipe(Effect.provide(makeIcnCatalog({ retryInterval: "1 second" }).pipe(Layer.provide(
-        Layer.merge(
-          Layer.succeed(IcnClient, client),
-          eventsLayer,
-        ),
+        const explore = yield* IcnExplore
+        return { snapshot: explore.snapshot, reads: yield* Ref.get(reads) }
+      }).pipe(Effect.provide(makeIcnExplore().pipe(Layer.provide(
+        Layer.succeed(IcnClient, client),
       ))))
     })))
-    expect(result).toEqual({ state: { revision: 1, state: incomplete }, reads: 1 })
+    expect(result).toEqual({ snapshot: exploreSnapshot, reads: 1 })
   })
 })
 
@@ -109,8 +106,8 @@ describe("ICN automatic model assessments", () => {
     const snapshot = {
       revision: 4,
       environmentId: "environment",
-      catalog: { _tag: "Pending" as const, sourceRevision: 0 },
-      custom: { _tag: "Pending" as const, sourceRevision: 0 },
+      measurement: { _tag: "Measured" as const },
+      models: { _tag: "Pending" as const, sourceRevision: 0 },
     }
     const reads = { count: 0 }
     const client = { models: {

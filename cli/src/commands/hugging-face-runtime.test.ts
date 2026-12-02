@@ -1,7 +1,7 @@
 import { Effect, Option } from "effect"
 import { describe, expect, it, vi } from "vitest"
 import { HuggingFaceFormModelIdSchema, ModelSourceUnavailable } from "@magnitudedev/sdk"
-import { acquisitionHint, parseCatalogComponent, pull, pullComponent, pullJson, readSearch, renderInspection, renderPull, type PullResult } from "./hugging-face-runtime"
+import { acquisitionHint, parseModelPart, pull, pullPart, pullJson, readSearch, renderInspection, renderPull, type PullResult } from "./hugging-face-runtime"
 import type { CliModelsClient } from "./inference-client"
 import { parseDrafterArgument, parsePullReference } from "./model-references"
 import { fitsAssessment, makeHardware, makeInspection, TEST_REPOSITORY } from "./fixtures/inference"
@@ -56,62 +56,76 @@ describe("models show with a named version that doesn't run here", () => {
   })
 })
 
-describe("a version that is exactly a catalog model", () => {
-  it("points models show at the catalog model", () => {
+describe("adding a Hugging Face version through pull", () => {
+  it("points models show at pulling the recommended version", () => {
     const inspection = makeInspection({
-      versions: [{ ...recommended!, catalogModel: Option.some(catalogModel), assessment: Option.some(fitsAssessment()) }],
+      versions: [{ ...recommended!, assessment: Option.some(fitsAssessment()) }],
     })
     expect(acquisitionHint(inspection))
-      .toBe(`This is the recommended model ${catalogModel}, which comes with its drafter. Download: magnitude models pull ${catalogModel}`)
+      .toBe(`Download: magnitude models pull ${TEST_REPOSITORY}:Q4_K_P`)
   })
 
-  const routed = (outcome: "Started" | "AlreadyOnThisComputer"): PullResult => ({
+  const addedResult = (outcome: "Started" | "AlreadyOnThisComputer"): PullResult => ({
     _tag: "HuggingFace",
     repository: TEST_REPOSITORY,
     versionRequested: false,
-    added: { _tag: "Catalog", modelId: catalogModel, version: "Q4_K_P", outcome },
+    added: {
+      modelId: catalogModel,
+      version: "Q4_K_P",
+      drafter: Option.none(),
+      outcome,
+      drafterDownloadStarted: false,
+    },
   })
 
-  it("says models pull installed the catalog model instead of adding a Hugging Face model", () => {
-    expect(renderPull(routed("Started"))).toBe([
-      `${TEST_REPOSITORY}:Q4_K_P (the recommended version) is the recommended model ${catalogModel}, so Magnitude installs that model with its drafter.`,
+  it("renders started and already-on-disk Hugging Face pull outcomes", () => {
+    expect(renderPull(addedResult("Started"))).toBe([
+      `Downloading ${TEST_REPOSITORY}:Q4_K_P (the recommended version).`,
+      "Drafter: none",
       `Model ID: ${catalogModel}`,
       `Check progress: magnitude models show ${catalogModel}`,
       "",
     ].join("\n"))
-    expect(renderPull(routed("AlreadyOnThisComputer"))).toBe([
-      `${TEST_REPOSITORY}:Q4_K_P (the recommended version) is the recommended model ${catalogModel}, which is already on this computer. Nothing to download.`,
+    expect(renderPull(addedResult("AlreadyOnThisComputer"))).toBe([
+      `${TEST_REPOSITORY}:Q4_K_P (the recommended version) is already on this computer. Nothing to download.`,
+      "Drafter: none",
       `Model ID: ${catalogModel}`,
       `Load it: magnitude models load ${catalogModel}`,
       "",
     ].join("\n"))
   })
 
-  it("passes the service's catalog routing through pull and its JSON", async () => {
-    const addHuggingFaceModel = vi.fn(() => Effect.succeed({ _tag: "Catalog", modelId: catalogModel, version: "Q4_K_P", outcome: "Started" }))
+  it("passes the service's added model through pull and its JSON", async () => {
+    const addHuggingFaceModel = vi.fn(() => Effect.succeed({
+      modelId: catalogModel,
+      version: "Q4_K_P",
+      drafter: Option.none(),
+      outcome: "Started" as const,
+      drafterDownloadStarted: false,
+    }))
     const client = { models: { addHuggingFaceModel } } as unknown as CliModelsClient
     const reference = Effect.runSync(parsePullReference(TEST_REPOSITORY))
     const result = await Effect.runPromise(pull(client, TEST_REPOSITORY, reference, Effect.runSync(parseDrafterArgument("auto", "/work"))))
     expect(addHuggingFaceModel).toHaveBeenCalledWith(expect.objectContaining({ repository: TEST_REPOSITORY, drafter: { _tag: "Auto" } }))
-    expect(result).toEqual(routed("Started"))
+    expect(result).toEqual(addedResult("Started"))
     const document = await Effect.runPromise(pullJson.encode(result))
     expect(document).toEqual({
       _tag: "HuggingFace",
       repository: TEST_REPOSITORY,
       versionRequested: false,
-      added: { _tag: "Catalog", modelId: catalogModel, version: "Q4_K_P", outcome: "Started" },
+      added: { modelId: catalogModel, version: "Q4_K_P", outcome: "Started", drafterDownloadStarted: false },
     })
   })
 })
 
-describe("downloading one catalog component", () => {
-  it("downloads only the projector of a catalog model and says so", async () => {
-    const downloadCatalogComponent = vi.fn(() => Effect.succeed({ started: true }))
-    const syncLocalModel = vi.fn(() => Effect.die("only the component is downloaded"))
-    const client = { models: { downloadCatalogComponent, syncLocalModel } } as unknown as CliModelsClient
-    const component = Effect.runSync(parseCatalogComponent("projector"))
-    const result = await Effect.runPromise(pullComponent(client, catalogModel, component))
-    expect(downloadCatalogComponent).toHaveBeenCalledWith({ modelId: catalogModel, component: "Projector" })
+describe("downloading one model part", () => {
+  it("downloads only the projector of a model and says so", async () => {
+    const downloadModelPart = vi.fn(() => Effect.succeed({ started: true }))
+    const syncLocalModel = vi.fn(() => Effect.die("only the part is downloaded"))
+    const client = { models: { downloadModelPart, syncLocalModel } } as unknown as CliModelsClient
+    const part = Effect.runSync(parseModelPart("projector"))
+    const result = await Effect.runPromise(pullPart(client, catalogModel, part))
+    expect(downloadModelPart).toHaveBeenCalledWith({ modelId: catalogModel, part: "Projector" })
     expect(syncLocalModel).not.toHaveBeenCalled()
     expect(renderPull(result)).toBe([
       `Downloading only the image input for ${catalogModel}.`,
@@ -119,13 +133,13 @@ describe("downloading one catalog component", () => {
       "",
     ].join("\n"))
     expect(await Effect.runPromise(pullJson.encode(result)))
-      .toEqual({ _tag: "Component", modelId: catalogModel, component: "Projector", started: true })
+      .toEqual({ _tag: "Part", modelId: catalogModel, part: "Projector", started: true })
     expect(renderPull({ ...result, started: false } as PullResult)).toBe(`${catalogModel} already has its image input. Nothing to download.\n`)
   })
 
   it("accepts only projector or drafter", () => {
-    expect(Effect.runSync(parseCatalogComponent("Drafter"))).toBe("Drafter")
-    expect(Effect.runSync(Effect.flip(parseCatalogComponent("weights"))).message).toBe("--only takes projector or drafter, not weights.")
+    expect(Effect.runSync(parseModelPart("Drafter"))).toBe("Drafter")
+    expect(Effect.runSync(Effect.flip(parseModelPart("weights"))).message).toBe("--only takes projector or drafter, not weights.")
   })
 })
 

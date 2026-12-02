@@ -128,8 +128,8 @@ it("migrates historical legacy aliases and canonicalizes new records so usage mo
 
   const localState = {
     models: [
-      { _tag: "Catalog", modelId: canonicalLfm, catalogData: { aliases: [legacyLfm] } },
-      { _tag: "Custom", modelId: canonicalRetired, aliases: [legacyRetired] },
+      { modelId: canonicalLfm, legacyAliases: [legacyLfm] },
+      { modelId: canonicalRetired, legacyAliases: [legacyRetired] },
     ],
   }
   const localLayer = Layer.succeed(LocalModels, {

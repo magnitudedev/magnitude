@@ -201,7 +201,6 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 .with_model_domains(
                     Arc::new(runtime.clone()),
                     Arc::new(runtime.clone()),
-                    Arc::new(runtime.clone()),
                 )
                 .with_model_assessments(Arc::new(runtime.clone()))
                 .with_hardware(Arc::new(runtime.clone()))

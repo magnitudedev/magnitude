@@ -22,11 +22,8 @@ use magnitude_executor::platform::ReleaseRate;
 use magnitude_service_api::ModelInstanceController;
 use magnitude_service_contracts::models::{
     CandidateInspection, CandidateInspectionProgressSink, CandidateInspectionRequest,
-    CatalogComponent, CatalogInstallationAdmission, CatalogInstallationOperation,
-    CatalogInstallationOperationId, CatalogInstallationOperationState, CatalogInstallationRemoval,
-    CatalogInstallations, CatalogInstallationsInvalidation, CatalogInstallationsResponse,
-    CatalogModels, CatalogModelsResponse, DrafterCandidatesRequest, DrafterCandidatesResponse,
-    DrafterPruning, LocalModelRemoval, LocalModels, LocalModelsConfiguration, LocalModelsResponse,
+    DrafterCandidatesRequest, DrafterCandidatesResponse, DrafterPruning, ExploreCatalog,
+    ExploreResponse, LocalModelRemoval, LocalModels, LocalModelsConfiguration, LocalModelsResponse,
     ModelAssessment, ModelAssessments, ModelAssessmentsInvalidation, ModelAssessmentsSnapshot,
     ModelCandidate, ModelCandidates, ModelDomainInvalidation, ModelDownload, ModelDownloadId,
     ModelDownloadState, ModelDownloads, ModelDownloadsInvalidation, ModelDownloadsResponse,
@@ -98,6 +95,8 @@ impl StoreRuntime {
         inventory_config.local_models = local_models;
         inventory_config.catalog_models = config.release_catalog.catalog().models.clone();
         inventory_config.catalog_header_digests = config.release_catalog.file_header_digests();
+        inventory_config.header_seed =
+            Some(Arc::clone(&config.release_catalog) as Arc<dyn magnitude_service_models::HeaderSeed>);
         inventory_config.architectures = engine_architectures();
         inventory_config.scan_threads = seismic::threads::share();
         Ok(inventory_config)
@@ -212,19 +211,18 @@ impl StoreRuntime {
             assessor.clone(),
             lineage.clone(),
             architectures.clone(),
-            model_services.catalog.clone(),
             model_services.local.clone(),
             host.clone(),
         );
         candidates.start_enrichment(model_variants.clone());
-        model_downloads.set_custom_model_acquisition(candidates.clone());
+        model_downloads.set_model_acquisition(candidates.clone());
         let resume_task = magnitude_service_utils::owner::spawn("the requested downloads' resumption", {
-            let installations = model_services.installations.clone();
-            async move { installations.resume_requested_downloads().await }
+            let downloads = model_downloads.clone();
+            async move { downloads.resume_requested_downloads().await }
         });
         let assessments = ManagedModelAssessments::start(
             assessor,
-            model_services.catalog.clone(),
+            model_services.explore.clone(),
             model_services.local.clone(),
             measurement,
             host,
@@ -496,26 +494,12 @@ impl ModelStoreController for SwappableRuntime {
             let has_active_download = downloads_snapshot.downloads.iter().any(|download| {
                 matches!(
                     download.state,
-                    ModelDownloadState::Pending { .. } | ModelDownloadState::Downloading { .. }
+                    ModelDownloadState::Pending { .. }
+                        | ModelDownloadState::Downloading { .. }
+                        | ModelDownloadState::Optimizing { .. }
                 )
             });
             if has_active_download {
-                return Err(InventoryError::Busy(
-                    "Wait for active downloads to finish before changing the model storage folder."
-                        .to_owned(),
-                ));
-            }
-            let installations_snapshot =
-                old.model_services.installations.list_catalog_installations().await?;
-            let has_active_install = installations_snapshot.operations.iter().any(|operation| {
-                matches!(
-                    operation.state,
-                    CatalogInstallationOperationState::Pending { .. }
-                        | CatalogInstallationOperationState::Running { .. }
-                        | CatalogInstallationOperationState::Optimizing { .. }
-                )
-            });
-            if has_active_install {
                 return Err(InventoryError::Busy(
                     "Wait for active downloads to finish before changing the model storage folder."
                         .to_owned(),
@@ -568,57 +552,10 @@ impl ModelStoreController for SwappableRuntime {
     }
 }
 
-impl CatalogModels for SwappableRuntime {
-    fn list_catalog(&self) -> BoxFuture<'_, Result<CatalogModelsResponse, InventoryError>> {
+impl ExploreCatalog for SwappableRuntime {
+    fn explore(&self) -> BoxFuture<'_, Result<ExploreResponse, InventoryError>> {
         let active = self.active();
-        Box::pin(async move { active.model_services.catalog.list_catalog().await })
-    }
-
-    fn install_catalog_model(
-        &self,
-        model_id: &ModelId,
-    ) -> BoxFuture<'_, Result<CatalogInstallationAdmission, InventoryError>> {
-        let active = self.active();
-        let model_id = model_id.clone();
-        Box::pin(async move { active.model_services.catalog.install_catalog_model(&model_id).await })
-    }
-
-    fn install_catalog_component(
-        &self,
-        model_id: &ModelId,
-        component: CatalogComponent,
-    ) -> BoxFuture<'_, Result<CatalogInstallationAdmission, InventoryError>> {
-        let active = self.active();
-        let model_id = model_id.clone();
-        Box::pin(async move {
-            active
-                .model_services
-                .catalog
-                .install_catalog_component(&model_id, component)
-                .await
-        })
-    }
-
-    fn remove_catalog_model_installation(
-        &self,
-        model_id: &ModelId,
-    ) -> BoxFuture<'_, Result<CatalogInstallationRemoval, InventoryError>> {
-        let active = self.active();
-        let model_id = model_id.clone();
-        Box::pin(async move {
-            active
-                .model_services
-                .catalog
-                .remove_catalog_model_installation(&model_id)
-                .await
-        })
-    }
-
-    fn watch_catalog(&self) -> BoxStream<'static, ModelDomainInvalidation> {
-        self.swappable_watch(
-            |rt| rt.model_services.catalog.watch_catalog(),
-            |revision| ModelDomainInvalidation { revision },
-        )
+        Box::pin(async move { active.model_services.explore.explore().await })
     }
 }
 
@@ -665,58 +602,6 @@ impl LocalModels for SwappableRuntime {
             |rt| rt.model_services.local.watch_local(),
             |revision| ModelDomainInvalidation { revision },
         )
-    }
-}
-
-impl CatalogInstallations for SwappableRuntime {
-    fn watch_catalog_installations(&self) -> BoxStream<'static, CatalogInstallationsInvalidation> {
-        self.swappable_watch(
-            |rt| rt.model_services.installations.watch_catalog_installations(),
-            |revision| CatalogInstallationsInvalidation { revision },
-        )
-    }
-
-    fn list_catalog_installations(
-        &self,
-    ) -> BoxFuture<'_, Result<CatalogInstallationsResponse, InventoryError>> {
-        let active = self.active();
-        Box::pin(async move {
-            active
-                .model_services
-                .installations
-                .list_catalog_installations()
-                .await
-        })
-    }
-
-    fn cancel_catalog_installation(
-        &self,
-        id: &CatalogInstallationOperationId,
-    ) -> BoxFuture<'_, Result<CatalogInstallationOperation, InventoryError>> {
-        let active = self.active();
-        let id = id.clone();
-        Box::pin(async move {
-            active
-                .model_services
-                .installations
-                .cancel_catalog_installation(&id)
-                .await
-        })
-    }
-
-    fn acknowledge_catalog_installation_failure(
-        &self,
-        id: &CatalogInstallationOperationId,
-    ) -> BoxFuture<'_, Result<CatalogInstallationOperation, InventoryError>> {
-        let active = self.active();
-        let id = id.clone();
-        Box::pin(async move {
-            active
-                .model_services
-                .installations
-                .acknowledge_catalog_installation_failure(&id)
-                .await
-        })
     }
 }
 

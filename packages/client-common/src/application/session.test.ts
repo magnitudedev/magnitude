@@ -10,9 +10,9 @@ import { Client as EffectQueryClient } from "@magnitudedev/effect-query"
 import { AcnQueries } from "../operations"
 import { ClientEffectQuery } from "../state/client-effect-query"
 import { fakeAcnImplementationsLayer } from "../state/fake-acn-implementations"
-import { LocalInferenceDeviceIdSchema, LocalInferenceMemoryDomainIdSchema, type CatalogLocalModel, type LocalModelsState } from "@magnitudedev/sdk"
+import { LocalInferenceDeviceIdSchema, LocalInferenceMemoryDomainIdSchema, type LocalModel, type LocalModelsState } from "@magnitudedev/sdk"
 
-const observed = (residencyState: Extract<CatalogLocalModel["acquisitionState"], { _tag: "Installed" }>["residencyState"]): LocalModelsState => ({
+const observed = (residencyState: Extract<LocalModel["acquisitionState"], { _tag: "Installed" }>["residencyState"]): LocalModelsState => ({
   preparation: { discovery: { complete: true, modelsFound: 1 }, assessment: { complete: true, settledModels: 1, totalModels: 1 }, measurement: { _tag: "Measured" } },
   unsupported: [],
   hidden: [],
@@ -23,7 +23,7 @@ const observed = (residencyState: Extract<CatalogLocalModel["acquisitionState"],
 
 const ready = observed({ _tag: "Unloaded" })
 const none: LocalModelsState = { ...ready, models: [makeSetupModel(false)] }
-const downloading: LocalModelsState = { ...ready, models: [{ ...makeSetupModel(false), acquisitionState: { _tag: "Installing" } } as unknown as CatalogLocalModel] }
+const downloading: LocalModelsState = { ...ready, models: [{ ...makeSetupModel(false), acquisitionState: { _tag: "Installing" } } as unknown as LocalModel] }
 
 describe("desktop model retirement controls", () => {
   it("keeps Stop available while native cleanup is incomplete", () => {

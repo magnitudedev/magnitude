@@ -29,9 +29,8 @@ use magnitude_executor::platform::ReleaseRate;
 use magnitude_service_api::{AppState, app};
 use magnitude_service_contracts::HardwareProvider;
 use magnitude_service_contracts::models::{
-    CatalogModelState, CatalogModels as _, CustomModelState, LocalModels as _,
-    EffectiveModel, ModelInstance, ModelInstanceFailure, ModelInstanceId, ModelInstanceLifecycle,
-    ModelLoadDevice, ModelReleaseReason,
+    LocalModelState, LocalModels as _, ModelInstance, ModelInstanceFailure, ModelInstanceId,
+    ModelInstanceLifecycle, ModelLoadDevice, ModelReleaseReason,
 };
 use magnitude_service_models::{
     InventoryConfig, ManagedModelDownloads, ManagedModelServices, ManagedModelStore,
@@ -210,39 +209,22 @@ async fn ready_pair(
     services.local.refresh_local().await?;
     let ready_models = loop {
         let discovered = services.local.list_local().await?;
-        let catalog = services.catalog.list_catalog().await?;
         let ready = discovered
             .models
             .iter()
-            .filter(|model| matches!(model.state, CustomModelState::Ready { .. }))
+            .filter(|model| matches!(model.state, LocalModelState::Ready { .. }))
             .map(|model| model.model_id.to_string())
-            .chain(catalog.models.iter().filter_map(|model| {
-                matches!(
-                    &model.local_state,
-                    CatalogModelState::Installed {
-                        effective: EffectiveModel::Ready { .. },
-                        ..
-                    }
-                )
-                .then(|| model.id.to_string())
-            }))
             .collect::<Vec<_>>();
         if discovered.reconciliation_complete && ready.len() >= 2 {
             break ready;
         }
         assert!(
             started.elapsed() < Duration::from_secs(20),
-            "local models did not settle: ready {ready:?}; discovered {:?}; catalog {:?}",
+            "local models did not settle: ready {ready:?}; discovered {:?}",
             discovered
                 .models
                 .iter()
                 .map(|model| (model.model_id.to_string(), format!("{:?}", model.state)))
-                .collect::<Vec<_>>(),
-            catalog
-                .models
-                .iter()
-                .filter(|model| !matches!(model.local_state, CatalogModelState::NotInstalled))
-                .map(|model| (model.id.to_string(), format!("{:?}", model.local_state)))
                 .collect::<Vec<_>>()
         );
         tokio::time::sleep(Duration::from_millis(200)).await;

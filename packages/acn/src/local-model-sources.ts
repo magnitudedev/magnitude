@@ -1,30 +1,40 @@
-import { Context, Effect, Layer, ParseResult, Schema, Stream } from "effect"
-import { IcnCatalog, IcnLocalModels, type IcnLocalModelsService } from "@magnitudedev/icn"
+import { Context, Effect, Layer, Option, Schema, Stream } from "effect"
+import { IcnExplore, IcnLocalModels, type IcnLocalModelsService } from "@magnitudedev/icn"
 import {
-  CustomFormModelIdSchema,
+  DrafterReferenceSchema,
   HuggingFaceFormModelIdSchema,
+  ModelIdSchema,
+  type DrafterReference,
+  type HuggingFaceFormModelId,
+  type ModelId,
 } from "@magnitudedev/acn-protocol"
-import type { CatalogModel, CustomModel, ModelFamily, UnsupportedLocalModel } from "@magnitudedev/icn-protocol/schemas"
+import type {
+  ExploreModel,
+  LocalModel as NativeLocalModel,
+  ModelFamily,
+  UnsupportedLocalModel,
+} from "@magnitudedev/icn-protocol/schemas"
 import { materializeProjection } from "./materialized-projection"
 
-export interface CatalogModelSource {
-  readonly id: typeof HuggingFaceFormModelIdSchema.Type
-  readonly source: Omit<CatalogModel, "id">
+export interface ExploreModelSource {
+  readonly id: HuggingFaceFormModelId
+  readonly source: Omit<ExploreModel, "id">
 }
 
-export interface CustomModelSource {
-  readonly id: typeof CustomFormModelIdSchema.Type
-  readonly source: Omit<CustomModel, "modelId">
+export interface LocalModelSource {
+  readonly id: ModelId
+  readonly source: Omit<NativeLocalModel, "modelId">
 }
 
 export interface LocalModelSourcesState {
-  readonly catalogRevision: number
   readonly localModelsRevision: number
   readonly reconciliationComplete: boolean
-  readonly catalogModels: readonly CatalogModelSource[]
+  readonly exploreModels: readonly ExploreModelSource[]
   readonly families: readonly ModelFamily[]
-  readonly customModels: readonly CustomModelSource[]
-  readonly hiddenModels: readonly CustomModelSource[]
+  readonly legacyAliases: ReadonlyMap<string, ModelId>
+  readonly legacyDrafterAliases: ReadonlyMap<string, DrafterReference>
+  readonly localModels: readonly LocalModelSource[]
+  readonly hiddenModels: readonly LocalModelSource[]
   readonly unsupported: readonly UnsupportedLocalModel[]
 }
 
@@ -36,49 +46,66 @@ export interface LocalModelSourcesApi {
 
 export class LocalModelSources extends Context.Tag("LocalModelSources")<LocalModelSources, LocalModelSourcesApi>() {}
 
-const catalogModelId = (value: string): Effect.Effect<typeof HuggingFaceFormModelIdSchema.Type, ParseResult.ParseError> =>
-  Schema.decodeUnknown(HuggingFaceFormModelIdSchema)(value)
+const decodeExploreModelId = Schema.decodeUnknown(HuggingFaceFormModelIdSchema)
+const decodeModelIdOption = Schema.decodeUnknownOption(ModelIdSchema)
+const decodeDrafterRefOption = Schema.decodeUnknownOption(DrafterReferenceSchema)
 
 /** A row whose identity the protocol cannot carry is a native contract defect; it is logged, not fatal. */
-const customModelSources = (models: readonly CustomModel[]): Effect.Effect<readonly CustomModelSource[]> =>
+const localModelSources = (models: readonly NativeLocalModel[]): Effect.Effect<readonly LocalModelSource[]> =>
   Effect.forEach(models, ({ modelId, ...source }) =>
-    Schema.decodeUnknown(CustomFormModelIdSchema)(modelId).pipe(
-      Effect.map((id): readonly CustomModelSource[] => [{ id, source }]),
-      Effect.catchAll(() => Effect.logWarning("ICN published a custom model with a non-canonical ID").pipe(
+    Schema.decodeUnknown(ModelIdSchema)(modelId).pipe(
+      Effect.map((id): readonly LocalModelSource[] => [{ id, source }]),
+      Effect.catchAll(() => Effect.logWarning("ICN published a local model with a non-canonical ID").pipe(
         Effect.annotateLogs({ modelId }),
         Effect.as([]),
       )),
     )).pipe(Effect.map((rows) => rows.flat()))
 
-export const LocalModelSourcesLive: Layer.Layer<LocalModelSources, never, IcnCatalog | IcnLocalModels> =
+export const LocalModelSourcesLive: Layer.Layer<LocalModelSources, never, IcnExplore | IcnLocalModels> =
   Layer.scoped(LocalModelSources, Effect.gen(function* () {
-    const catalog = yield* IcnCatalog
+    const explore = (yield* IcnExplore).snapshot
     const localModels = yield* IcnLocalModels
-    const project = Effect.all({ catalog: catalog.get, local: localModels.get }).pipe(
-      Effect.flatMap(({ catalog, local }) => Effect.all({
-        catalogModels: Effect.forEach(catalog.state.models, ({ id, ...source }) => catalogModelId(id).pipe(
-          Effect.map((id): CatalogModelSource => ({ id, source })),
-        )),
-        customModels: customModelSources(local.state.models),
-        hiddenModels: customModelSources(local.state.hidden),
-      }).pipe(Effect.map(({ catalogModels, customModels, hiddenModels }): LocalModelSourcesState => ({
-        catalogRevision: catalog.state.revision,
+
+    const exploreModels = yield* Effect.forEach(explore.models, ({ id, ...source }) =>
+      decodeExploreModelId(id).pipe(Effect.map((decoded): ExploreModelSource => ({ id: decoded, source }))),
+    ).pipe(Effect.orDie)
+
+    const legacyAliases = new Map<string, ModelId>()
+    for (const [alias, canonical] of Object.entries(Option.getOrElse(explore.legacyAliases, () => ({})))) {
+      const decoded = decodeModelIdOption(canonical)
+      if (Option.isSome(decoded)) legacyAliases.set(alias, decoded.value)
+    }
+
+    const legacyDrafterAliases = new Map<string, DrafterReference>()
+    for (const [alias, ref] of Object.entries(Option.getOrElse(explore.legacyDrafterAliases, () => ({})))) {
+      const decoded = decodeDrafterRefOption(ref)
+      if (Option.isSome(decoded)) legacyDrafterAliases.set(alias, decoded.value)
+    }
+
+    const project = localModels.get.pipe(
+      Effect.flatMap((local) => Effect.all({
+        models: localModelSources(local.state.models),
+        hidden: localModelSources(local.state.hidden),
+      }).pipe(Effect.map(({ models, hidden }): LocalModelSourcesState => ({
         localModelsRevision: local.state.revision,
-        reconciliationComplete: catalog.state.reconciliationComplete && local.state.reconciliationComplete,
-        catalogModels,
-        families: catalog.state.families,
-        customModels,
-        hiddenModels,
+        reconciliationComplete: local.state.reconciliationComplete,
+        exploreModels,
+        families: explore.families,
+        legacyAliases,
+        legacyDrafterAliases,
+        localModels: models,
+        hiddenModels: hidden,
         unsupported: local.state.unsupported,
       })))),
       Effect.orDie,
     )
+
     const projection = yield* materializeProjection({
       project,
-      invalidations: Stream.merge(catalog.changes, localModels.changes),
-      equivalent: (left, right) => left.catalogRevision === right.catalogRevision
-        && left.localModelsRevision === right.localModelsRevision,
+      invalidations: localModels.changes,
+      equivalent: (left, right) => left.localModelsRevision === right.localModelsRevision,
     })
+
     return LocalModelSources.of({
       state: projection.get,
       changes: projection.changes,

@@ -2,7 +2,7 @@ import { useState } from "react"
 import { Cause, Option } from "effect"
 import { Result, useAtomValue } from "@effect-atom/atom-react"
 import { CaretDownIcon, CircleNotchIcon, LightningIcon, PlusIcon, WarningIcon, XCircleIcon } from "@phosphor-icons/react"
-import type { CustomLocalModel, DrafterCandidate, DrafterChoice, DrafterReference, DrafterTarget } from "@magnitudedev/sdk"
+import type { DrafterCandidate, DrafterChoice, DrafterReference, DrafterTarget, LocalModel } from "@magnitudedev/sdk"
 import { drafterCandidateDownloadBytes, drafterCandidateSelectable, drafterCandidateWarning, formatStorageSize, preselectedDrafterCandidate, useAgentClient } from "@magnitudedev/client-common"
 import { cn } from "@/lib/utils"
 import { Button } from "../ui/button"
@@ -59,8 +59,8 @@ export const drafterChoice = (selection: DrafterSelection, chosen: Option.Option
   selection._tag === "Auto" || selection._tag === "None" ? selection
     : Option.match(chosen, { onNone: () => ({ _tag: "None" }), onSome: candidate => ({ _tag: "Reference", reference: candidate.reference }) })
 
-/** The selection showing a custom model's attached drafter, No drafter once it was turned off, else the preselected one. */
-export const attachedSelection = (model: CustomLocalModel): DrafterSelection =>
+/** The selection showing a model's attached drafter, No drafter once it was turned off, else the preselected one. */
+export const attachedSelection = (model: LocalModel): DrafterSelection =>
   model.drafterChoice._tag === "None" ? { _tag: "None" }
     : model.drafterChoice._tag === "Reference" ? Option.match(model.drafter, {
       onNone: () => AUTO_DRAFTER,
@@ -181,7 +181,7 @@ export function DrafterSection({ target, selection, onSelect }: { target: Drafte
 }
 
 /** What confirming a drafter choice for a model already here does, as its button says it. */
-const dialogAction = (model: CustomLocalModel, selection: DrafterSelection, chosen: Option.Option<DrafterCandidate>) => {
+const dialogAction = (model: LocalModel, selection: DrafterSelection, chosen: Option.Option<DrafterCandidate>) => {
   const attached = Option.map(model.drafter, drafter => referenceKey(drafter.reference))
   return Option.match(chosen, {
     onNone: () => Option.isSome(attached) ? "Turn off drafter" : "Keep without a drafter",
@@ -193,9 +193,9 @@ const dialogAction = (model: CustomLocalModel, selection: DrafterSelection, chos
   })
 }
 
-/** The Drafter row's picker on a custom model already here: the same list, then a button that says what choosing does. */
+/** The Drafter row's picker on a model already here: the same list, then a button that says what choosing does. */
 export function DrafterDialog({ model, bits, onClose, onChoose }: {
-  model: CustomLocalModel; bits: number; onClose: () => void; onChoose: (choice: DrafterChoice) => void
+  model: LocalModel; bits: number; onClose: () => void; onChoose: (choice: DrafterChoice) => void
 }) {
   const target: DrafterTarget = { _tag: "Model", modelId: model.modelId }
   const [selection, setSelection] = useState(() => attachedSelection(model))

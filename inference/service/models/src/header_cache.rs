@@ -105,6 +105,20 @@ const MAX_SEGMENTS: usize = 4096;
 /// removed since: that read fails, and its caller discards the header and fetches it again. A
 /// head's list of headers changes under its record's lock, from what it holds then, so no
 /// header's reference is lost to another writer's.
+/// Read-only bundled GGUF headers (such as the release `MAGPLAN5` header bundle) that
+/// [`HeaderCache`] falls back to before hitting the network, so curated Explore models and
+/// drafters share the exact same header-cache and assessment path as arbitrary Hugging Face models.
+pub trait HeaderSeed: Send + Sync + std::fmt::Debug {
+    /// Returns the raw GGUF header bytes matching `digest` (lowercase 64-char hex sha256).
+    fn read_header(&self, digest: &str) -> Option<Vec<u8>>;
+    /// Whether `digest` is available in this read-only seed.
+    fn contains_header(&self, digest: &str) -> bool;
+    /// Looks up a bundled header digest by Hugging Face `(repository, commit, path)`.
+    fn lookup_file(&self, repository: &str, commit: &str, path: &str) -> Option<String>;
+    /// Looks up a bundled header digest by full-file Hub SHA-256.
+    fn lookup_content(&self, sha256: &str) -> Option<String>;
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct HeaderCache {
     store: Arc<Store>,
@@ -120,6 +134,8 @@ pub(crate) struct HeaderCache {
     evicting: Arc<AtomicBool>,
     /// This cache's pins as the store holds them, from the first [`HeaderCache::pin`].
     pins: Arc<Mutex<Option<Pins>>>,
+    /// Optional immutable read-only header bundle checked on disk-cache misses.
+    seed: Option<Arc<dyn HeaderSeed>>,
 }
 
 /// A cache's pins in the store: its lease among the caches that pin ([`Store::lease`]), whose
@@ -141,6 +157,15 @@ impl HeaderCache {
     /// The cache in `store`, bounded by `capacity` bytes of recipes and the chunks they reference,
     /// a header used within `grace` never evicted.
     pub(crate) fn new(store: Arc<Store>, capacity: u64, grace: Duration) -> Self {
+        Self::with_seed(store, capacity, grace, None)
+    }
+
+    pub(crate) fn with_seed(
+        store: Arc<Store>,
+        capacity: u64,
+        grace: Duration,
+        seed: Option<Arc<dyn HeaderSeed>>,
+    ) -> Self {
         Self {
             store,
             flights: Arc::new(Mutex::new(BTreeMap::new())),
@@ -150,7 +175,21 @@ impl HeaderCache {
             evicted: Arc::new(AtomicBool::new(false)),
             evicting: Arc::new(AtomicBool::new(false)),
             pins: Arc::new(Mutex::new(None)),
+            seed,
         }
+    }
+
+    pub(crate) fn lookup_seeded_file(
+        &self,
+        repository: &str,
+        commit: &str,
+        path: &str,
+    ) -> Option<String> {
+        self.seed.as_ref()?.lookup_file(repository, commit, path)
+    }
+
+    pub(crate) fn lookup_seeded_content(&self, sha256: &str) -> Option<String> {
+        self.seed.as_ref()?.lookup_content(sha256)
     }
 
     fn recipe(digest: &str) -> PathBuf {
@@ -166,19 +205,32 @@ impl HeaderCache {
         if !valid_digest(digest) {
             return None;
         }
-        let recipe = {
-            let shared = self.store.shared().ok()?;
-            let recipe = shared.read(&Self::recipe(digest), HEADER_LIMIT as u64).ok().flatten()?;
-            match self
-                .assemble(&shared, &recipe)
-                .filter(|header| hex_sha256(header) == digest)
-            {
-                Some(header) => return Some(header),
-                None => recipe,
-            }
-        };
-        self.discard(digest, &recipe);
-        None
+        let disk_recipe = self
+            .store
+            .shared()
+            .ok()
+            .and_then(|shared| {
+                let recipe = shared
+                    .read(&Self::recipe(digest), HEADER_LIMIT as u64)
+                    .ok()
+                    .flatten()?;
+                match self
+                    .assemble(&shared, &recipe)
+                    .filter(|header| hex_sha256(header) == digest)
+                {
+                    Some(header) => Some(Ok(header)),
+                    None => Some(Err(recipe)),
+                }
+            });
+        match disk_recipe {
+            Some(Ok(header)) => return Some(header),
+            Some(Err(recipe)) => self.discard(digest, &recipe),
+            None => {}
+        }
+        self.seed
+            .as_ref()
+            .and_then(|seed| seed.read_header(digest))
+            .filter(|header| hex_sha256(header) == digest)
     }
 
     /// The skeleton of the header with this sha256 (every chunk's payload absent), marked used,
@@ -188,16 +240,33 @@ impl HeaderCache {
         if !valid_digest(digest) {
             return None;
         }
-        let recipe = {
-            let shared = self.store.shared().ok()?;
-            let recipe = shared.read(&Self::recipe(digest), HEADER_LIMIT as u64).ok().flatten()?;
-            match skeleton(&self.store.root().join(CHUNKS), &recipe) {
-                Some(skeleton) => return Some(skeleton),
-                None => recipe,
-            }
-        };
-        self.discard(digest, &recipe);
-        None
+        let disk_recipe = self
+            .store
+            .shared()
+            .ok()
+            .and_then(|shared| {
+                let recipe = shared
+                    .read(&Self::recipe(digest), HEADER_LIMIT as u64)
+                    .ok()
+                    .flatten()?;
+                match skeleton(&self.store.root().join(CHUNKS), &recipe) {
+                    Some(skeleton) => Some(Ok(skeleton)),
+                    None => Some(Err(recipe)),
+                }
+            });
+        match disk_recipe {
+            Some(Ok(skeleton)) => return Some(skeleton),
+            Some(Err(recipe)) => self.discard(digest, &recipe),
+            None => {}
+        }
+        self.seed
+            .as_ref()
+            .and_then(|seed| seed.read_header(digest))
+            .filter(|header| hex_sha256(header) == digest)
+            .map(|bytes| Skeleton {
+                bytes,
+                absent: Vec::new(),
+            })
     }
 
     /// The bytes a recipe assembles, when it parses and every chunk it names is whole, read under
@@ -290,16 +359,16 @@ impl HeaderCache {
         if !valid_digest(digest) {
             return false;
         }
-        let Ok(shared) = self.store.shared() else {
-            return false;
-        };
-        let root = self.store.root();
-        shared
-            .read(&Self::recipe(digest), HEADER_LIMIT as u64)
-            .ok()
-            .flatten()
-            .and_then(|recipe| recipe_chunks(&recipe))
-            .is_some_and(|chunks| chunks.iter().all(|chunk| root.join(chunk).is_file()))
+        let on_disk = self.store.shared().ok().is_some_and(|shared| {
+            let root = self.store.root();
+            shared
+                .read(&Self::recipe(digest), HEADER_LIMIT as u64)
+                .ok()
+                .flatten()
+                .and_then(|recipe| recipe_chunks(&recipe))
+                .is_some_and(|chunks| chunks.iter().all(|chunk| root.join(chunk).is_file()))
+        });
+        on_disk || self.seed.as_ref().is_some_and(|seed| seed.contains_header(digest))
     }
 
     /// Stores `header`, returning its sha256, and evicts the least recently used headers no live

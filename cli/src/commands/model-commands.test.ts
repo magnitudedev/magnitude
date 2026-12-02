@@ -3,11 +3,10 @@ import {
   AssessmentEnvironmentIdSchema,
   HuggingFaceFormModelIdSchema,
   ModelAssessmentIdSchema,
-  CustomFormModelIdSchema,
+  LocalFormModelIdSchema,
   LocalInferenceDeviceIdSchema,
   LocalInferenceMemoryDomainIdSchema,
-  type CatalogLocalModel,
-  type CustomLocalModel,
+  type LocalModel,
   type ModelCatalogState,
 } from "@magnitudedev/sdk"
 import { servingAllocation, streamingStatus } from "@magnitudedev/client-common/fixtures/model"
@@ -137,7 +136,7 @@ describe("model mutations accept hf: and local: IDs", () => {
   ] as const)("models rm with a %s ID", async (_, model, expected) => {
     const { text, json, models } = await runBoth({
       getCatalog: succeed(catalogState([model])),
-      removeLocalModel: succeed({ keptComponents: [] }),
+      removeLocalModel: succeed(),
     }, (options) => removeModel(model.modelId, options))
     expect(models.removeLocalModel).toHaveBeenCalledWith({ modelId: model.modelId })
     expect(text).toBe(expected)
@@ -178,78 +177,43 @@ describe("model mutations accept hf: and local: IDs", () => {
     expect(json).toEqual({ modelId: ADDED_MODEL_ID, stopped: false })
   })
 
-  it("models rm of a found catalog model deletes only the parts Magnitude stores, and hides it without any", async () => {
-    const weightsPath = "/home/ada/.cache/huggingface/hub/models--unsloth--Qwen3.5-4B-MTP-GGUF/snapshots/c/Qwen3.5-4B-UD-Q4_K_XL.gguf"
-    const found = (storedComponents: readonly ("Projector" | "Drafter")[]) => makeInstalledCatalogModel({
-      acquisitionState: {
-        _tag: "Installed",
-        installation: { _tag: "Resolved", installedBytes: 1, primaryPath: weightsPath, ownership: "External" },
-        residencyState: { _tag: "Unloaded" },
-      },
-      storedComponents,
-    })
-    const withParts = found(["Projector", "Drafter"])
-    const { text, json, models } = await runBoth({
-      getCatalog: succeed(catalogState([withParts])),
-      removeLocalModel: succeed({ keptComponents: [] }),
-    }, (options) => removeModel(withParts.modelId, options))
-    expect(models.removeLocalModel).toHaveBeenCalledWith({ modelId: withParts.modelId })
-    expect(text).toBe([
-      `Removed the image input and drafter Magnitude downloaded for ${withParts.modelId}.`,
-      `It still runs from ${weightsPath}, which Magnitude never deletes.`,
-      `To stop listing it: magnitude models hide ${withParts.modelId}`,
+  it("models rm deletes an added Explore model and hides an externally found one", async () => {
+    const installed = makeInstalledCatalogModel()
+    const removed = await runBoth({
+      getCatalog: succeed(catalogState([installed])),
+      removeLocalModel: succeed(),
+    }, (options) => removeModel(installed.modelId, options))
+    expect(removed.models.removeLocalModel).toHaveBeenCalledWith({ modelId: installed.modelId })
+    expect(removed.text).toBe([
+      `Removed ${installed.modelId} from this computer.`,
+      `You can download it again with \`magnitude models pull ${installed.modelId}\`.`,
       "",
     ].join("\n"))
-    expect(json).toEqual({ modelId: withParts.modelId })
+    expect(removed.json).toEqual({ modelId: installed.modelId })
 
-    // With nothing of Magnitude's, Remove hides the found copy, as it hides any found model, and says so
-    // (QA linux-arch round 3c: it refused here while a found Hugging Face cache model was hidden).
+    const found = makeInstalledCatalogModel({
+      origin: Option.some({ _tag: "Found", source: { _tag: "HuggingFaceCache" } }),
+      acquisitionState: {
+        _tag: "External",
+        installation: {
+          _tag: "Resolved",
+          installedBytes: 1,
+          primaryPath: "/home/ada/.cache/huggingface/hub/models--unsloth--Qwen3.5-4B-MTP-GGUF/snapshots/c/Qwen3.5-4B-UD-Q4_K_XL.gguf",
+          ownership: "External",
+        },
+        residencyState: { _tag: "Unloaded" },
+      },
+    })
     const hidden = await runBoth({
-      getCatalog: succeed(catalogState([found([])])),
-      removeLocalModel: succeed({ keptComponents: [] }),
-    }, (options) => removeModel(withParts.modelId, options))
+      getCatalog: succeed(catalogState([found])),
+      removeLocalModel: succeed(),
+    }, (options) => removeModel(found.modelId, options))
     expect(hidden.text).toBe([
-      `Hid ${withParts.modelId} from Magnitude. Its files are untouched.`,
-      `Unhide it: magnitude models unhide ${withParts.modelId}`,
+      `Hid ${found.modelId} from Magnitude. Its files are untouched.`,
+      `Unhide it: magnitude models unhide ${found.modelId}`,
       "",
     ].join("\n"))
-
-    // A drafter still queued is Magnitude's own part too: Remove cancels it rather than hiding the model
-    // (QA mac round 4: it hid the model, which then looked like a catalog download).
-    const fetching = makeInstalledCatalogModel({
-      acquisitionState: {
-        _tag: "Updating",
-        installation: { _tag: "Resolved", installedBytes: 1, primaryPath: weightsPath, ownership: "External" },
-        residencyState: { _tag: "Unloaded" },
-        progress: { stage: "queued", completedBytes: 0, totalBytes: 685_000_000, bytesPerSecond: Option.none() },
-      },
-      storedComponents: [],
-    })
-    const cancelled = await runBoth({
-      getCatalog: succeed(catalogState([fetching])),
-      removeLocalModel: succeed({ keptComponents: [] }),
-    }, (options) => removeModel(fetching.modelId, options))
-    expect(cancelled.text).toBe([
-      `Cancelled the download Magnitude had in progress for ${fetching.modelId}.`,
-      `It still runs from ${weightsPath}, which Magnitude never deletes.`,
-      `To stop listing it: magnitude models hide ${fetching.modelId}`,
-      "",
-    ].join("\n"))
-
-    // A drafter another model serves with stays, and the removal says so rather than failing
-    // (QA linux-cuda round 4e: "uses files another model on this computer also uses" and "Removal failed").
-    const shared = await runBoth({
-      getCatalog: succeed(catalogState([withParts])),
-      removeLocalModel: succeed({ keptComponents: ["Drafter"] }),
-    }, (options) => removeModel(withParts.modelId, options))
-    expect(shared.text).toBe([
-      `Removed the image input Magnitude downloaded for ${withParts.modelId}.`,
-      `Kept the drafter Magnitude downloaded for ${withParts.modelId}: another model on this computer uses it.`,
-      `It still runs from ${weightsPath}, which Magnitude never deletes.`,
-      `To stop listing it: magnitude models hide ${withParts.modelId}`,
-      "",
-    ].join("\n"))
-    expect(shared.json).toEqual({ modelId: withParts.modelId })
+    expect(hidden.json).toEqual({ modelId: found.modelId })
   })
 
   it("models hide fails with the service's error for an ID that isn't on this computer", async () => {
@@ -298,7 +262,7 @@ describe("model mutations accept hf: and local: IDs", () => {
       `Check progress: magnitude models show ${modelId}`,
       "",
     ].join("\n"))
-    expect(json).toMatchObject({ modelId, drafter: { name: drafter.name, reference: { _tag: "Catalog" } }, drafterDownloadStarted: true })
+    expect(json).toMatchObject({ modelId, drafter: { name: drafter.name, reference: { _tag: "HuggingFace" } }, drafterDownloadStarted: true })
   })
 })
 
@@ -359,7 +323,7 @@ describe("model folders", () => {
 
 describe("adding models with a drafter", () => {
   it("models pull --drafter none sends the choice and prints the model ID", async () => {
-    const added = { _tag: "Custom", modelId: ADDED_MODEL_ID, version: "Q4_K_P", drafter: Option.none(), outcome: "Started", drafterDownloadStarted: false }
+    const added = { modelId: ADDED_MODEL_ID, version: "Q4_K_P", drafter: Option.none(), outcome: "Started", drafterDownloadStarted: false }
     const { text, json, models } = await runBoth({ addHuggingFaceModel: succeed(added) },
       (options) => commandEffect({
         effect: withClient((client) => Effect.flatMap(parseDrafterArgument("none"), (drafter) =>
@@ -380,7 +344,7 @@ describe("adding models with a drafter", () => {
       _tag: "HuggingFace",
       repository: TEST_REPOSITORY,
       versionRequested: true,
-      added: { _tag: "Custom", modelId: ADDED_MODEL_ID, version: "Q4_K_P", outcome: "Started", drafterDownloadStarted: false },
+      added: { modelId: ADDED_MODEL_ID, version: "Q4_K_P", outcome: "Started", drafterDownloadStarted: false },
     })
   })
 
@@ -421,7 +385,7 @@ describe("adding models with a drafter", () => {
 })
 
 describe("hidden models are addressable", () => {
-  const hidden = makeFoundModel({ modelId: CustomFormModelIdSchema.make("hf:a/b/c.gguf") })
+  const hidden = makeFoundModel({ modelId: HuggingFaceFormModelIdSchema.make("hf:a/b/c.gguf") })
 
   it("shows a hidden model's status, saying it is hidden", async () => {
     const { text, json, models } = await runBoth({
@@ -447,17 +411,18 @@ describe("hidden models are addressable", () => {
   it("removes a hidden model using what it knows about the model", async () => {
     const { text, models } = await runBoth({
       getCatalog: succeed(catalogState([], [], [hidden])),
-      removeLocalModel: succeed({ keptComponents: [] }),
+      removeLocalModel: succeed(),
     }, (options) => removeModel(hidden.modelId, options))
     expect(models.removeLocalModel).toHaveBeenCalledWith({ modelId: hidden.modelId })
     expect(text).toContain(`Hid ${hidden.modelId} from Magnitude. Its files are untouched.`)
   })
 
-  it("shows a hidden catalog model's catalog details", async () => {
+  it("shows a hidden Explore model's details", async () => {
     const catalog = makeInstalledCatalogModel()
     const { text, json } = await runBoth({
       getCatalog: succeed(catalogState([], [], [catalog])),
       getLocalEnvironment: succeed(makeHardware()),
+      listDrafterCandidates: succeed({ candidates: [], entered: Option.none() }),
     }, (options) => showModel(catalog.modelId, options))
     expect(text).toMatch(new RegExp(`Model ID\\s+${catalog.modelId}`))
     expect(text).toMatch(/Released\s+/)
@@ -479,7 +444,7 @@ const rowOf = (output: string, modelId: string): string => output.split("\n").fi
 
 describe("models list and model details", () => {
   const turnedOff = makeFoundModel({
-    modelId: CustomFormModelIdSchema.make("hf:z/off/off.gguf"),
+    modelId: HuggingFaceFormModelIdSchema.make("hf:z/off/off.gguf"),
     drafterChoice: { _tag: "None" },
   })
 
@@ -498,7 +463,7 @@ describe("models list and model details", () => {
 
   it("shows what a model is a variant of and its drafter in its details", () => {
     const catalog = makeInstalledCatalogModel()
-    const detail = (model: CustomLocalModel) => renderModelDetail({ model, models: [catalog], hardware: makeHardware(), drafters: { _tag: "NotApplicable" }, hidden: false })
+    const detail = (model: LocalModel) => renderModelDetail({ model, models: [catalog], hardware: makeHardware(), drafters: { _tag: "NotApplicable" }, hidden: false })
     expect(detail(makeAddedModel())).toMatch(/^ {2}Variant of\s+Qwen Test \(hf:unsloth\/Qwen-Test-GGUF\/Qwen-Test-UD-Q4_K_XL\.gguf\)$/m)
     expect(detail(makeAddedModel())).toMatch(/^ {2}Drafter\s+Magnitude DFlash for Qwen Test/m)
     expect(detail(makeFoundModel())).toMatch(/^ {2}Drafter\s+None · Faster with a drafter · Add \(900 MB\)$/m)
@@ -579,7 +544,7 @@ const allocation = {
 }
 const plan = { contextWindowTokens: 4096, requiredMemoryBytes: 10, device: { deviceId: LocalInferenceDeviceIdSchema.make("cuda:0"), backend: "cuda" as const } }
 
-const withEvidence = <M extends CatalogLocalModel | CustomLocalModel>(model: M): M => {
+const withEvidence = (model: LocalModel): LocalModel => {
   const serving = model.servingState
   if (serving._tag !== "Assessed" || serving.assessment._tag !== "Fits") return model
   return { ...model, servingState: { ...serving, assessment: { ...serving.assessment, memory: { domains: [memoryEvidence], totalRequiredBytes: 10, requiredSystemMemoryBytes: 0, breakdown: { weightsBytes: 7, contextBytes: 2, overheadBytes: 1 } } } } }
@@ -594,22 +559,22 @@ const residencies = [
 
 const leakyModels = () => {
   const catalog = withEvidence(makeInstalledCatalogModel())
-  const installed = catalog.acquisitionState as Extract<CatalogLocalModel["acquisitionState"], { _tag: "Installed" }>
+  const installed = catalog.acquisitionState as Extract<LocalModel["acquisitionState"], { _tag: "Installed" }>
   const catalogs = residencies.map((residencyState, index) => ({
     ...catalog,
     modelId: HuggingFaceFormModelIdSchema.make(`hf:unsloth/leak-${index}-GGUF/leak-${index}-Q4.gguf`),
     acquisitionState: { ...installed, residencyState },
-  }) as CatalogLocalModel)
+  }) as LocalModel)
   const optimizing = {
     ...catalog,
     modelId: HuggingFaceFormModelIdSchema.make("hf:unsloth/leak-optimizing-GGUF/leak-optimizing-Q4.gguf"),
     acquisitionState: { ...installed, _tag: "Optimizing", progress: { stage: "tuning", completed: 1, total: 2, device: Option.some(plan.device) } },
-  } as CatalogLocalModel
+  } as LocalModel
   const found = withEvidence(makeFoundModel())
-  const loadingFound = { ...found, acquisitionState: { ...found.acquisitionState, residencyState: residencies[0] } } as CustomLocalModel
-  const assessed = makeAddedModel().servingState as Extract<CustomLocalModel["servingState"], { _tag: "Assessed" }>
+  const loadingFound = { ...found, acquisitionState: { ...found.acquisitionState, residencyState: residencies[0] } } as LocalModel
+  const assessed = makeAddedModel().servingState as Extract<LocalModel["servingState"], { _tag: "Assessed" }>
   const tooLarge = makeFolderModel({
-    modelId: CustomFormModelIdSchema.make("local:too-large-q8_0:ffffffffffff"),
+    modelId: LocalFormModelIdSchema.make("local:too-large-q8_0:ffffffffffff"),
     servingState: { ...assessed, assessment: { _tag: "DoesNotFit", assessmentId: ModelAssessmentIdSchema.make("assessment_large"), environmentId: AssessmentEnvironmentIdSchema.make("environment_test"), profile: { contextLength: 4096 }, shortfall: { contextLength: 32_768 }, memoryDomains: [memoryEvidence], totalRequiredBytes: 10, deficitBytes: 4, limitingResource: "cuda0" } },
   })
   return { catalog, catalogs, optimizing, found, loadingFound, tooLarge, added: withEvidence(makeAddedModel()) }
@@ -619,12 +584,12 @@ describe("--json never leaks internals", () => {
   it("strips identities, managed paths, ownership, and ranking inputs from every command's document", async () => {
     const { catalog, catalogs, optimizing, found, loadingFound, tooLarge, added } = leakyModels()
     const all = [catalog, ...catalogs, optimizing, found, tooLarge, added]
-    const state: ModelCatalogState = catalogState(all, [], [withEvidence(makeFoundModel({ modelId: CustomFormModelIdSchema.make("hf:a/b/c.gguf") }))])
+    const state: ModelCatalogState = catalogState(all, [], [withEvidence(makeFoundModel({ modelId: HuggingFaceFormModelIdSchema.make("hf:a/b/c.gguf") }))])
     for (const model of all) expect(JSON.stringify(model), model.modelId).toMatch(internalKey)
 
     const documents: Record<string, unknown>[] = [
       encode(recommendationsJson, { catalog: state, models: [catalog], hardware: makeHardware(), developerCountry: Option.none(), recommended: [catalog, ...catalogs].map(recommendedModel), unmeasured: 0 }),
-      encode(modelsListJson, statusView({ models: all, hidden: [withEvidence(makeFoundModel({ modelId: CustomFormModelIdSchema.make("hf:a/b/c.gguf") }))] })),
+      encode(modelsListJson, statusView({ models: all, hidden: [withEvidence(makeFoundModel({ modelId: HuggingFaceFormModelIdSchema.make("hf:a/b/c.gguf") }))] })),
       ...all.map((model) => encode(modelDetailJson, { model, models: all, hardware: makeHardware(), drafters: { _tag:"Listed", candidates: makeDrafterCandidates() }, hidden: false })),
       encode(hardwareJson, { hardware: makeHardware(), models: [loadingFound] }),
       encode(hardwareJson, { hardware: makeHardware(), models: [catalogs[1]!] }),
@@ -667,7 +632,7 @@ describe("--json never leaks internals", () => {
     expect(detail.model).toMatchObject({ servingState: { assessment: { _tag: "DoesNotFit", totalRequiredBytes: 10, deficitBytes: 4 } } })
     const shown = encode(recommendationsJson, { catalog: catalogState([catalog]), models: [catalog], hardware: makeHardware(), developerCountry: Option.none(), recommended: [catalog].map(recommendedModel), unmeasured: 0 }).models as Record<string, unknown>[]
     expect(shown[0]!.model).toMatchObject({
-      catalogData: { intelligence: 75, quantizationAware: false },
+      explore: { intelligence: 75, quantizationAware: false },
       servingState: { assessment: { _tag: "Fits", memory: { totalRequiredBytes: 10, breakdown: { weightsBytes: 7, contextBytes: 2, overheadBytes: 1 } } } },
     })
   })

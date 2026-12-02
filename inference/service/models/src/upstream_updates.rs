@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use magnitude_service_contracts::{InventoryError, ModelSource};
 use magnitude_service_contracts::models::{
-    AddedModel, CatalogPackageRemover, CustomModel, CustomModelOrigin, LoadedPackages, ModelFileRole,
-    ModelPackageId, ModelPackageInstallationOrigin, PackageValidation,
+    AddedModel, HuggingFaceArtifactSelector, HuggingFaceRepositoryId, LoadedPackages, LocalModel,
+    LocalModelOrigin, ModelFileRole, ModelPackageId, ModelPackageInstallationOrigin,
+    ModelPackageSource, PackageValidation, PackageRemover,
 };
 use tokio::sync::Notify;
 
@@ -71,20 +72,35 @@ impl UpstreamUpdates {
     /// Sets each added model's `update_commit` from the last check of it.
     pub(crate) fn annotate<'a>(
         &self,
-        models: impl IntoIterator<Item = &'a mut CustomModel>,
+        models: impl IntoIterator<Item = &'a mut LocalModel>,
         added: &[AddedModel],
     ) {
         let Ok(entries) = self.entries.lock() else {
             return;
         };
         for model in models {
-            if !matches!(model.origin, CustomModelOrigin::Added { .. }) {
+            let LocalModelOrigin::Added { repository, commit } = &model.origin else {
                 continue;
-            }
+            };
             model.update_commit = added
                 .iter()
                 .find(|added| added.model_id() == model.model_id)
-                .and_then(|added| entries.get(&UpstreamKey::of(added)))
+                .map(UpstreamKey::of)
+                .or_else(|| {
+                    let magnitude_service_contracts::models::ParsedModelId::HuggingFace {
+                        artifact_selector,
+                        ..
+                    } = model.model_id.parsed()
+                    else {
+                        return None;
+                    };
+                    Some(UpstreamKey {
+                        repository: repository.as_str().to_owned(),
+                        commit: commit.clone(),
+                        target: crate::candidate_files::split_set(artifact_selector.as_str()),
+                    })
+                })
+                .and_then(|key| entries.get(&key))
                 .and_then(|entry| entry.update_commit.clone());
         }
     }
@@ -271,10 +287,71 @@ impl ModelDomainResolver {
     }
 }
 
+/// Effective added models: explicit `configuration.added` plus any valid Magnitude-owned
+/// Hugging Face target models already present in `~/.magnitude/models/hub` (e.g. upgraded from
+/// v0.3.14 before catalog removal).
+fn effective_added_models(
+    configured: &[AddedModel],
+    snapshot: &InstalledPackageSnapshot,
+    architectures: &crate::candidate_files::RecognizedArchitectures,
+) -> Vec<AddedModel> {
+    let mut added = configured.to_vec();
+    let mut seen = configured
+        .iter()
+        .map(AddedModel::model_id)
+        .collect::<BTreeSet<_>>();
+    for record in snapshot.records.values() {
+        if record.installed.origin != ModelPackageInstallationOrigin::Magnitude
+            || record.installed.validation != PackageValidation::Valid
+        {
+            continue;
+        }
+        let ModelPackageSource::HuggingFace {
+            repository,
+            revision,
+        } = &record.installed.package.source
+        else {
+            continue;
+        };
+        let Some(primary) = record.installed.package.primary_weights() else {
+            continue;
+        };
+        if !record
+            .primary
+            .as_ref()
+            .is_some_and(|p| matches!(p.role(architectures), crate::gguf::GgufRole::Model { .. }))
+        {
+            continue;
+        }
+        let (Ok(repo_id), Ok(selector)) = (
+            HuggingFaceRepositoryId::new(repository.clone()),
+            HuggingFaceArtifactSelector::new(primary.path.to_string_lossy().into_owned()),
+        ) else {
+            continue;
+        };
+        let candidate = AddedModel {
+            repository: repo_id,
+            path: selector,
+            revision: revision.clone(),
+            projector: record
+                .installed
+                .package
+                .files
+                .iter()
+                .find(|f| f.role == ModelFileRole::Projector)
+                .map(|f| f.path.to_string_lossy().into_owned()),
+        };
+        if seen.insert(candidate.model_id()) {
+            added.push(candidate);
+        }
+    }
+    added
+}
+
 /// Runs the checks and the removal of replaced copies in the background for as long as the
 /// resolver lives: after every configuration or inventory change, and every few minutes so a
 /// result is renewed once it is due. `remover` removes them, as it does every package.
-pub(crate) fn start(resolver: &Arc<ModelDomainResolver>, remover: Arc<dyn CatalogPackageRemover>) {
+pub(crate) fn start(resolver: &Arc<ModelDomainResolver>, remover: Arc<dyn PackageRemover>) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -292,13 +369,25 @@ pub(crate) fn start(resolver: &Arc<ModelDomainResolver>, remover: Arc<dyn Catalo
     });
 }
 
-async fn sweep(resolver: &ModelDomainResolver, remover: &dyn CatalogPackageRemover) {
+async fn sweep(resolver: &ModelDomainResolver, remover: &dyn PackageRemover) {
     let Ok(configuration) = resolver.inventory.local_models_configuration() else {
         return;
     };
+    let effective_added = resolver
+        .inventory
+        .installed_packages
+        .read()
+        .map(|snapshot| {
+            effective_added_models(
+                &configuration.added,
+                &snapshot,
+                &resolver.inventory.config.architectures,
+            )
+        })
+        .unwrap_or_else(|_| configuration.added.clone());
     if resolver
         .upstream
-        .check_due(&resolver.inventory, &configuration.added)
+        .check_due(&resolver.inventory, &effective_added)
         .await
     {
         resolver.local_models_changed();
@@ -314,7 +403,7 @@ async fn sweep(resolver: &ModelDomainResolver, remover: &dyn CatalogPackageRemov
         })
         .unwrap_or_default();
     for package_id in replaced {
-        match remover.remove_catalog_packages(vec![package_id.clone()], LoadedPackages::Keep).await {
+        match remover.remove_packages(vec![package_id.clone()], LoadedPackages::Keep).await {
             Ok(freed_bytes) => tracing::info!(
                 package_id = %package_id.0,
                 freed_bytes,
@@ -332,16 +421,17 @@ async fn sweep(resolver: &ModelDomainResolver, remover: &dyn CatalogPackageRemov
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::RecommendableModelCatalog;
     use crate::inventory::InventoryConfig;
     use magnitude_service_contracts::models::{
-        CustomModelState, HuggingFaceArtifactSelector, HuggingFaceRepositoryId, LocalModels as _,
-        LocalModelsConfiguration, RecommendableModelCatalog,
+        HuggingFaceArtifactSelector, HuggingFaceRepositoryId, LocalModelState, LocalModels as _,
+        LocalModelsConfiguration,
     };
 
     struct NoRemoval;
 
-    impl magnitude_service_contracts::models::CatalogPackageRemover for NoRemoval {
-        fn remove_catalog_packages(
+    impl magnitude_service_contracts::models::PackageRemover for NoRemoval {
+        fn remove_packages(
             &self,
             _package_ids: Vec<ModelPackageId>,
             _loaded: magnitude_service_contracts::models::LoadedPackages,
@@ -505,6 +595,7 @@ mod tests {
             ),
         ]);
         let (_directory, inventory) = store(endpoint).await;
+        let downloads = Arc::new(crate::ManagedModelDownloads::open(inventory.clone()).await.unwrap());
         let resolver = ModelDomainResolver::new(
             inventory,
             RecommendableModelCatalog {
@@ -512,8 +603,11 @@ mod tests {
                 diagnostics: Vec::new(),
             },
         );
-        let local =
-            crate::custom_models::ManagedLocalModels::new(resolver.clone(), Arc::new(NoRemoval));
+        let local = crate::custom_models::ManagedLocalModels::new(
+            resolver.clone(),
+            downloads,
+            Arc::new(NoRemoval),
+        );
         let configuration = LocalModelsConfiguration {
             added: vec![declaration(&pinned)],
             ..LocalModelsConfiguration::default()
@@ -521,7 +615,7 @@ mod tests {
         local.configure(configuration.clone()).await.unwrap();
         let before = local.list_local().await.unwrap();
         assert_eq!(before.models[0].update_commit, None);
-        assert_eq!(before.models[0].state, CustomModelState::NotInstalled);
+        assert_eq!(before.models[0].state, LocalModelState::NotInstalled);
 
         assert!(
             resolver
@@ -555,8 +649,8 @@ mod tests {
     #[test]
     fn a_replaced_copy_is_removed_only_once_the_pinned_copy_is_valid() {
         use magnitude_service_contracts::models::{
-            InstalledCatalogAttribution, InstalledModelPackage, ModelFile, ModelFileId,
-            ModelPackage, ModelPackageProperties, ModelPackageSource,
+            InstalledModelPackage, ModelFile, ModelFileId, ModelPackage, ModelPackageProperties,
+            ModelPackageSource,
         };
         use magnitude_service_contracts::{
             Integrity, InventoryEntryId, InventoryModel, InventoryProperties, ModelAvailability,
@@ -594,7 +688,6 @@ mod tests {
                     path: TARGET.into(),
                     origin: ModelPackageInstallationOrigin::Magnitude,
                     validation,
-                    catalog_attribution: InstalledCatalogAttribution::NotCatalogTarget,
                 },
                 model: InventoryModel {
                     id: InventoryEntryId(format!("entry-{commit}")),

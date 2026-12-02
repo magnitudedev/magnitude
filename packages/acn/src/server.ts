@@ -74,7 +74,6 @@ import { ModelSelectionLive } from "./model-selection"
 import { makeAcnIcn } from "./icn"
 import { LocalModelSourcesLive } from "./local-model-sources"
 import { LocalModelsLive } from "./local-models"
-import { LocalModelRemovalsLive } from "./local-model-removals"
 import { ModelCatalogLive } from "./model-catalog"
 import { RecommendationsLive } from "./recommendations"
 import { ModelCommandsLive } from "./model-commands"
@@ -88,7 +87,6 @@ import { CustomModelsLive } from "./custom-models"
 import { CustomModelReconcilerLive } from "./custom-model-reconciler"
 import { HuggingFaceAccountLive, HuggingFaceOAuthConfigLive } from "./hugging-face-account"
 import { CustomModelCommandsLive } from "./custom-model-commands"
-import { CatalogModelSyncLive } from "./catalog-model-sync"
 import { ModelLocationsLive } from "./model-locations"
 import { ACN_VERSION } from "./version"
 import { TracingLayer } from "./tracing"
@@ -314,8 +312,7 @@ const AcnServicesLayer = (dataDir: string) => {
   const withModelCatalog = Layer.provideMerge(Layer.merge(ModelCatalogLive, RecommendationsLive), withChats)
   const withModelSlots = Layer.provideMerge(ModelSlotControllerLive, withModelCatalog)
   const withCustomModelReconciliation = Layer.provideMerge(CustomModelReconcilerLive, withModelSlots)
-  const withCatalogModelSync = Layer.provideMerge(CatalogModelSyncLive, withCustomModelReconciliation)
-  const withCustomModelCommands = Layer.provideMerge(CustomModelCommandsLive, withCatalogModelSync)
+  const withCustomModelCommands = Layer.provideMerge(CustomModelCommandsLive, withCustomModelReconciliation)
   const withModelCommands = Layer.provideMerge(ModelCommandsLive, withCustomModelCommands)
   return Layer.provideMerge(CustomEndpointReconcilerLive, withModelCommands)
 }
@@ -325,10 +322,9 @@ const addLocalInferenceServices = <A, E, R>(
   dataDir: string
 ) => {
   const withIcn = Layer.provideMerge(makeAcnIcn(dataDir), base)
-  const withModelRemovals = Layer.provideMerge(LocalModelRemovalsLive, withIcn)
   const withSelection = Layer.provideMerge(
     ModelSelectionLive,
-    withModelRemovals
+    withIcn
   )
   const withCustomEndpoints = Layer.provideMerge(
     CustomEndpointsLive,

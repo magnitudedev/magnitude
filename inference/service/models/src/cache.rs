@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::header_cache::{HEADER_CAPACITY_BYTES, HEADER_EVICTION_GRACE, HeaderCache};
+use crate::header_cache::{HEADER_CAPACITY_BYTES, HEADER_EVICTION_GRACE, HeaderCache, HeaderSeed};
 
 /// One completed profile assessment. Its evidence key carries the assessment's identity:
 /// environment, bundle, profile and depths.
@@ -51,7 +51,6 @@ pub enum ModelIndexKind {
     HuggingFaceGgufHeader,
     HuggingFaceSearchShape,
     HuggingFaceWeightSample,
-    RecommendableModelCatalog,
     ModelAssessment,
     CandidateClassification,
     CandidatePresentation,
@@ -69,7 +68,6 @@ impl ModelIndexKind {
             Self::HuggingFaceGgufHeader => "sources/hugging-face/gguf-headers",
             Self::HuggingFaceSearchShape => "sources/hugging-face/search-shapes",
             Self::HuggingFaceWeightSample => "sources/hugging-face/weight-samples",
-            Self::RecommendableModelCatalog => "catalogs/recommendable-models",
             Self::ModelAssessment => "assessments/model-configurations",
             Self::CandidateClassification => "inspections/candidate-classification",
             Self::CandidatePresentation => "inspections/candidate-presentation",
@@ -123,11 +121,32 @@ impl ModelCache {
     /// A cache whose GGUF headers are bounded by `capacity` bytes: a build that must hold every header
     /// it reads until it ends (the release catalog's bundle) bounds them by none.
     pub fn with_header_capacity(cache_root: &Path, capacity: u64) -> Result<Self, seismic_io::StoreError> {
+        Self::with_header_capacity_and_seed(cache_root, capacity, None)
+    }
+
+    pub fn with_header_capacity_and_seed(
+        cache_root: &Path,
+        capacity: u64,
+        seed: Option<Arc<dyn HeaderSeed>>,
+    ) -> Result<Self, seismic_io::StoreError> {
         let store = Arc::new(Store::open(cache_root.to_path_buf(), Privacy::Owner)?);
         Ok(Self {
-            headers: HeaderCache::new(Arc::clone(&store), capacity, HEADER_EVICTION_GRACE),
+            headers: HeaderCache::with_seed(Arc::clone(&store), capacity, HEADER_EVICTION_GRACE, seed),
             store,
         })
+    }
+
+    #[must_use]
+    pub fn lookup_seeded_header(
+        &self,
+        repository: &str,
+        commit: &str,
+        path: &str,
+        content_sha256: Option<&str>,
+    ) -> Option<String> {
+        self.headers
+            .lookup_seeded_file(repository, commit, path)
+            .or_else(|| content_sha256.and_then(|sha| self.headers.lookup_seeded_content(sha)))
     }
 
     /// The inventory index as it is on disk, none where it is absent or is no JSON object.

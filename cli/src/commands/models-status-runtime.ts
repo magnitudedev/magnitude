@@ -1,9 +1,9 @@
 import {
-  catalogComponentName,
-  catalogComponentOffers,
-  catalogDrafterWithheldNote,
   catalogVariantOfName,
   customModelDrafterOffer,
+  drafterWithheldNote,
+  missingModelPartOffers,
+  modelPartName,
   PENDING_DRAFTER_LABEL,
   formatLocalModelDisplayName,
   formatModelLoadPercentage,
@@ -20,11 +20,11 @@ import {
   localModelServingState,
   preselectedDrafterCandidate,
   removalKind,
-  acquiringCatalogParts,
   deriveHardwareRoles,
   formatModelParameters,
   unsupportedLocalModelSourceTag,
   unsupportedReasonMessages,
+  type MissingModelPart,
   type RemovalKind,
 } from "@magnitudedev/client-common"
 import {
@@ -33,11 +33,7 @@ import {
   UnsupportedLocalModelSchema,
   LocalModelPreparationSchema,
   localModelIntelligence,
-  installedAcquisition,
-  type CatalogComponent,
-  type CatalogLocalModel,
-  type CatalogMissingComponent,
-  type CustomLocalModel,
+  localModelIsRecommended,
   type DrafterCandidate,
   type DrafterReference,
   type LocalInferenceHardware,
@@ -56,10 +52,10 @@ import {
   readCatalog,
   readHardware,
   withClient,
+  withResolvedModelId,
   type CliModelsClient,
 } from "./inference-client"
 import { LocalModelJsonSchema } from "./json-schemas"
-import { decodeModelId } from "./model-references"
 import {
   ensureTrailingNewline,
   jsonDocument,
@@ -102,9 +98,7 @@ const modelMutation = (
   render: (modelId: ModelId) => string,
   options: JsonOption,
 ) => commandEffect({
-  effect: decodeModelId(modelInput).pipe(
-    Effect.flatMap((modelId) => withClient(client => execute(client, modelId).pipe(Effect.as(modelId)))),
-  ),
+  effect: withResolvedModelId(modelInput, (client, modelId) => execute(client, modelId).pipe(Effect.as(modelId))),
   render,
   json: asJson(options, modelIdJson),
 })
@@ -116,58 +110,29 @@ export const cancelDownload = (modelInput: string, options: JsonOption = {}) => 
   options,
 )
 
-/** Magnitude's own parts of a catalog model whose weights are found elsewhere: those it stores, whether it is still fetching more, and where the weights are. */
-export interface StoredCatalogParts {
-  readonly components: readonly CatalogComponent[]
-  readonly fetching: boolean
-  readonly weightsPath: string
-}
-
-/** A catalog model's own parts when its weights are only in another app's location: what Remove deletes or cancels. */
-export const storedCatalogParts = (model: LocalModel): Option.Option<StoredCatalogParts> => {
-  if (model._tag !== "Catalog" || removalKind(model) !== "parts") return Option.none()
-  const installation = installedAcquisition(model.acquisitionState)?.installation
-  return installation?._tag === "Resolved"
-    ? Option.some({ components: model.storedComponents, fetching: acquiringCatalogParts(model), weightsPath: installation.primaryPath })
-    : Option.none()
-}
-
-/** What removing a model did, which follows who owns its files (`removalKind`): a found model, a catalog model's found copy included, is hidden. */
+/** What removing a model did, which follows who owns its files (`removalKind`): a found model is hidden. */
 export const renderRemoval = (
   modelId: ModelId,
   kind: Option.Option<RemovalKind>,
-  parts: Option.Option<StoredCatalogParts> = Option.none(),
-  kept: readonly CatalogComponent[] = [],
-  isCatalog = false,
+  isRecommended = false,
 ): string => {
-  if (Option.isSome(parts)) {
-    const names = (components: readonly CatalogComponent[]) =>
-      components.map((component) => catalogComponentName(component).toLowerCase()).join(" and ")
-    const removed = names(parts.value.components.filter((component) => !kept.includes(component)))
-    return (parts.value.fetching ? `Cancelled the download Magnitude had in progress for ${modelId}.\n` : "")
-      + (removed.length > 0 ? `Removed the ${removed} Magnitude downloaded for ${modelId}.\n` : "")
-      + (kept.length > 0 ? `Kept the ${names(kept)} Magnitude downloaded for ${modelId}: another model on this computer uses ${kept.length > 1 ? "them" : "it"}.\n` : "")
-      + `It still runs from ${parts.value.weightsPath}, which Magnitude never deletes.\n`
-      + `To stop listing it: magnitude models hide ${modelId}\n`
-  }
   switch (Option.getOrUndefined(kind)) {
     case "hide": return `Hid ${modelId} from Magnitude. Its files are untouched.\nUnhide it: magnitude models unhide ${modelId}\n`
-    default: return isCatalog
+    default: return isRecommended
       ? `Removed ${modelId} from this computer.\nYou can download it again with \`magnitude models pull ${modelId}\`.\n`
       : `Removed ${modelId}.\nMagnitude deleted only its own copy; files other apps manage are untouched.\n`
   }
 }
 
 export const removeModel = (modelInput: string, options: JsonOption = {}) => commandEffect({
-  effect: decodeModelId(modelInput).pipe(Effect.flatMap((modelId) => withClient((client) => Effect.gen(function* () {
+  effect: withResolvedModelId(modelInput, (client, modelId) => Effect.gen(function* () {
     const model = Option.fromNullable(addressableModels(yield* readCatalog(client)).find((candidate) => candidate.modelId === modelId))
     const kind = Option.map(model, removalKind)
-    const parts = Option.flatMap(model, storedCatalogParts)
-    const isCatalog = Option.exists(model, (candidate) => candidate._tag === "Catalog")
-    const { keptComponents } = yield* client.models.removeLocalModel({ modelId })
-    return { modelId, kind, parts, keptComponents, isCatalog }
-  })))),
-  render: ({ modelId, kind, parts, keptComponents, isCatalog }) => renderRemoval(modelId, kind, parts, keptComponents, isCatalog),
+    const isRecommended = Option.exists(model, localModelIsRecommended)
+    yield* client.models.removeLocalModel({ modelId })
+    return { modelId, kind, isRecommended }
+  })),
+  render: ({ modelId, kind, isRecommended }) => renderRemoval(modelId, kind, isRecommended),
   json: asJson(options, jsonDocument(ModelIdJsonSchema, ({ modelId }: { readonly modelId: ModelId }) => ({ modelId }))),
 })
 
@@ -178,9 +143,8 @@ const unsupportedAssessmentReason = (model: LocalModel): Option.Option<string> =
     : Option.none()
 }
 
-const drafterTransferStatus = (model: LocalModel): Option.Option<string> => {
-  if (model._tag !== "Custom") return Option.none()
-  return Option.flatMap(model.drafter, ({ availability, reference }) => {
+const drafterTransferStatus = (model: LocalModel): Option.Option<string> =>
+  Option.flatMap(model.drafter, ({ availability, reference }) => {
     switch (availability._tag) {
       case "Present": return Option.none()
       case "Downloading": return Option.some(
@@ -188,11 +152,10 @@ const drafterTransferStatus = (model: LocalModel): Option.Option<string> => {
       case "DownloadFailed": return Option.some(`Drafter download failed - ${downloadFailureText(availability.failure, drafterRepository(reference))}`)
     }
   })
-}
 
-/** A newer revision of a custom model's attached catalog drafter exists. */
+/** A newer revision of a model's attached drafter exists. */
 export const drafterUpdateAvailable = (model: LocalModel): boolean =>
-  model._tag === "Custom" && Option.exists(model.drafter, ({ updateAvailable, availability }) => updateAvailable && availability._tag !== "Downloading")
+  Option.exists(model.drafter, ({ updateAvailable, availability }) => updateAvailable && availability._tag !== "Downloading")
 
 const readyStatus = (model: LocalModel): string => Option.getOrElse(
   Option.orElse(unsupportedAssessmentReason(model).pipe(Option.map((reason) => `Can't run - ${reason}`)),
@@ -228,9 +191,9 @@ const modelStatus = (model: LocalModel): string => {
 
 const DRAFTER_TURNED_OFF = "Turned off"
 
-/** The catalog model a custom model is a variant of, by name when the catalog lists it. */
+/** The recommended model this model is a variant of, by name when listed. */
 const variantOfLabel = (model: LocalModel, models: readonly LocalModel[]): Option.Option<string> =>
-  model._tag === "Catalog" ? Option.none() : Option.map(model.presentation.variantOf, (variantOf) =>
+  Option.isSome(model.explore) ? Option.none() : Option.map(model.presentation.variantOf, (variantOf) =>
     Option.match(catalogVariantOfName(models, model.presentation.variantOf), {
       onNone: () => variantOf,
       onSome: (name) => `${name} (${variantOf})`,
@@ -240,7 +203,7 @@ const variantOfLabel = (model: LocalModel, models: readonly LocalModel[]): Optio
  * The attached drafter, "Turned off", that the automatic one is still being found, or the recommended drafter's offer
  * when it isn't the one attached.
  */
-const drafterSummary = (model: CustomLocalModel): Option.Option<string> => Option.match(model.drafter, {
+const drafterSummary = (model: LocalModel): Option.Option<string> => Option.match(model.drafter, {
   onSome: (drafter) => Option.some([
     drafter.name,
     ...Option.toArray(drafterTransferStatus(model)),
@@ -253,9 +216,9 @@ const drafterSummary = (model: CustomLocalModel): Option.Option<string> => Optio
       : Option.map(customModelDrafterOffer(model), ({ label }) => label),
 })
 
-/** Catalog models on this computer or with local work, and every custom model the service lists. */
+/** Models on this computer or with local work. */
 const modelsForStatus = (models: readonly LocalModel[]): LocalModel[] => models
-  .filter((model) => model._tag === "Custom" || model.acquisitionState._tag !== "NotInstalled")
+  .filter((model) => Option.isSome(model.origin) || model.acquisitionState._tag !== "NotInstalled")
   .sort((a, b) => formatLocalModelDisplayName(a).localeCompare(formatLocalModelDisplayName(b)) || a.modelId.localeCompare(b.modelId))
 
 export interface ModelsListView {
@@ -389,44 +352,47 @@ const installationFields = (model: LocalModel): readonly (readonly [string, stri
   ]
 }
 
-const componentCommand = (model: LocalModel, { component }: CatalogMissingComponent): string =>
-  `magnitude models pull ${model.modelId} --only ${component.toLowerCase()}`
+const partCommand = (model: LocalModel, { part }: MissingModelPart): string =>
+  `magnitude models pull ${model.modelId} --only ${part.toLowerCase()}`
 
-const componentSize = ({ downloadBytes }: CatalogMissingComponent): string =>
+const partSize = ({ downloadBytes }: MissingModelPart): string =>
   downloadBytes > 0 ? ` (${formatStorageSize(downloadBytes)})` : ""
 
 /**
- * One line per catalog component the model lacks, each with the command that downloads only it, and the
+ * One line per part the model lacks, each with the command that downloads only it, and the
  * drafter it runs without because it doesn't fit with it.
  */
-const catalogComponentFields = (model: LocalModel): readonly (readonly [string, string])[] => [
-  ...catalogComponentOffers(model).map((offer) => [
-    catalogComponentName(offer.component),
-    `Not downloaded${componentSize(offer)} - ${componentCommand(model, offer)}`,
+const missingPartFields = (model: LocalModel): readonly (readonly [string, string])[] => [
+  ...missingModelPartOffers(model).map((offer) => [
+    modelPartName(offer.part),
+    `Not downloaded${partSize(offer)} - ${partCommand(model, offer)}`,
   ] as const),
-  ...Option.toArray(Option.map(catalogDrafterWithheldNote(model), (note) => ["Drafter", note] as const)),
+  ...Option.toArray(Option.map(drafterWithheldNote(model), (note) => ["Drafter", note] as const)),
 ]
 
-/** The list's footer line for each catalog component a model lacks. */
+/** The list's footer line for each part a model lacks. */
 const catalogComponentHints = (models: readonly LocalModel[]): string[] => models.flatMap((model) =>
-  catalogComponentOffers(model).map((offer) =>
-    `${catalogComponentName(offer.component)} for ${formatLocalModelDisplayName(model)} isn't downloaded${componentSize(offer)}: ${componentCommand(model, offer)}`))
+  missingModelPartOffers(model).map((offer) =>
+    `${modelPartName(offer.part)} for ${formatLocalModelDisplayName(model)} isn't downloaded${partSize(offer)}: ${partCommand(model, offer)}`))
 
-const customSourceDetail = (model: CustomLocalModel): string => {
-  switch (model.origin._tag) {
-    case "Added": return `Hugging Face · ${model.origin.repository}`
-    case "Found": return model.origin.source._tag === "Folder"
-      ? `${model.presentation.sourceLabel} · ${model.origin.source.path}`
-      : model.presentation.sourceLabel
-  }
-}
+const sourceDetail = (model: LocalModel): string => Option.match(model.origin, {
+  onNone: () => modelSource(model),
+  onSome: (origin) => {
+    switch (origin._tag) {
+      case "Added": return `Hugging Face · ${origin.repository}`
+      case "Found": return origin.source._tag === "Folder"
+        ? `${Option.getOrElse(model.presentation.sourceLabel, () => "Folder")} · ${origin.source.path}`
+        : Option.getOrElse(model.presentation.sourceLabel, () => modelSource(model))
+    }
+  },
+})
 
-const attachedDrafterLabel = (model: CustomLocalModel): string => Option.isNone(model.drafter) && model.drafterChoice._tag === "Auto" && !model.drafterPending
+const attachedDrafterLabel = (model: LocalModel): string => Option.isNone(model.drafter) && model.drafterChoice._tag === "Auto" && !model.drafterPending
   ? Option.match(customModelDrafterOffer(model), { onNone: () => "None", onSome: ({ label }) => `None · ${label}` })
   : Option.getOrElse(drafterSummary(model), () => "None")
 
 /** The drafter this model uses: none when turned off, the named one, or under auto the attached or preselected one. */
-const currentDrafter = (model: CustomLocalModel, candidates: readonly DrafterCandidate[]): Option.Option<DrafterReference> => {
+const currentDrafter = (model: LocalModel, candidates: readonly DrafterCandidate[]): Option.Option<DrafterReference> => {
   switch (model.drafterChoice._tag) {
     case "None": return Option.none()
     case "Reference": return Option.some(model.drafterChoice.reference)
@@ -450,18 +416,30 @@ export interface ModelDetailView {
   readonly hidden: boolean
 }
 
-const customFields = (model: CustomLocalModel, models: readonly LocalModel[]): readonly (readonly [string, string])[] => [
-  ["Source", customSourceDetail(model)],
-  ...Option.match(variantOfLabel(model, models), { onNone: () => [], onSome: (label) => [["Variant of", label]] as const }),
-  ["Drafter", attachedDrafterLabel(model)],
-  ...(drafterUpdateAvailable(model)
-    ? [["Update", `A newer drafter is available - magnitude models pull ${model.modelId}`]] as const
-    : []),
-  ...Option.match(unsupportedAssessmentReason(model), { onNone: () => [], onSome: (reason) => [["Can't run", reason]] as const }),
-]
+const modelDetailFields = (model: LocalModel, models: readonly LocalModel[]): readonly (readonly [string, string])[] => {
+  const explore = Option.getOrUndefined(model.explore)
+  return [
+    ["Source", sourceDetail(model)],
+    ...(explore !== undefined ? [
+      ["Developer", `${explore.developer.name} (${explore.developer.country})`] as const,
+      ["Released", formatReleaseDate(explore.releaseDate)] as const,
+      ["Parameters", formatModelParameters(explore.parameterization)] as const,
+      ["Intelligence", Option.match(localModelIntelligence(model), { onNone: () => "Not rated", onSome: (score) => `${score}%` })] as const,
+      ["Hugging Face", `https://huggingface.co/${explore.quant.repository}`] as const,
+    ] : [
+      ...Option.match(variantOfLabel(model, models), { onNone: () => [], onSome: (label) => [["Variant of", label]] as const }),
+    ]),
+    ...(localModelIsInstalled(model) || Option.isSome(model.origin) ? [
+      ["Drafter", attachedDrafterLabel(model)] as const,
+      ...(drafterUpdateAvailable(model)
+        ? [["Update", `A newer drafter is available - magnitude models pull ${model.modelId}`]] as const
+        : []),
+    ] : []),
+    ...Option.match(unsupportedAssessmentReason(model), { onNone: () => [], onSome: (reason) => [["Can't run", reason]] as const }),
+  ]
+}
 
 const drafterSection = (view: ModelDetailView): string[] => {
-  if (view.model._tag !== "Custom") return []
   const model = view.model
   const change = `Change: magnitude models drafter ${model.modelId} <auto | none | drafter>`
   switch (view.drafters._tag) {
@@ -483,20 +461,12 @@ const formatReleaseDate = (value: string): string => {
     : new Intl.DateTimeFormat("en", { month: "long", year: "numeric", timeZone: "UTC" }).format(date)
 }
 
-const catalogFields = (model: CatalogLocalModel): readonly (readonly [string, string])[] => [
-  ["Source", modelSource(model)],
-  ["Developer", `${model.catalogData.developer.name} (${model.catalogData.developer.country})`],
-  ["Released", formatReleaseDate(model.catalogData.releaseDate)],
-  ["Parameters", formatModelParameters(model.catalogData.parameterization)],
-  ["Intelligence", Option.match(localModelIntelligence(model), { onNone: () => "Not rated", onSome: (score) => `${score}%` })],
-  ["Hugging Face", `https://huggingface.co/${model.catalogData.quant.repository}`],
-]
-
-/** The quants of the catalog model a catalog model is one rung of, smallest first; none for a custom model. */
-const catalogLadder = (model: LocalModel, models: readonly LocalModel[]): readonly LocalModel[] => {
-  if (model._tag !== "Catalog") return []
+/** The quants of the Explore ladder this model belongs to, smallest first; none for non-Explore models. */
+const exploreLadder = (model: LocalModel, models: readonly LocalModel[]): readonly LocalModel[] => {
+  const explore = Option.getOrUndefined(model.explore)
+  if (explore === undefined) return []
   return models
-    .filter((candidate) => candidate._tag === "Catalog" && candidate.catalogData.baseId === model.catalogData.baseId)
+    .filter((candidate) => Option.exists(candidate.explore, (data) => data.groupId === explore.groupId))
     .sort((left, right) => left.storageBytes - right.storageBytes)
 }
 
@@ -506,8 +476,9 @@ export const otherVersionsCommand = (model: LocalModel): string =>
 export const renderModelDetail = (view: ModelDetailView): string => {
   const { model, models } = view
   const memory = deriveHardwareRoles(view.hardware).servingMemory
-  const ladder = catalogLadder(model, models)
-  const description = model._tag === "Catalog" ? model.presentation.description.trim() : ""
+  const ladder = exploreLadder(model, models)
+  const isRecommended = localModelIsRecommended(model)
+  const description = isRecommended ? model.presentation.description.trim() : ""
   return ensureTrailingNewline([
     formatLocalModelDisplayName(model),
     ...(description.length > 0 ? [description] : []),
@@ -516,10 +487,10 @@ export const renderModelDetail = (view: ModelDetailView): string => {
       ["Quant", modelQuant(model)],
       ["Size", formatStorageSize(model.storageBytes)],
       ...(view.hidden ? [["Hidden", `Yes - unhide it: magnitude models unhide ${model.modelId}`]] as const : []),
-      ...(model._tag === "Custom" ? customFields(model, models) : catalogFields(model)),
+      ...modelDetailFields(model, models),
       ...Option.match(model.presentation.license, { onNone: () => [], onSome: (license) => [["License", license] as const] }),
       ...installationFields(model),
-      ...catalogComponentFields(model),
+      ...missingPartFields(model),
       ...(localModelIsInstalled(model) ? [["Runtime", residencyLabel(model)]] as const : []),
       ...Option.match(residencyFailureReason(model), { onNone: () => [], onSome: (reason) => [["Reason", reason]] as const }),
       ...Option.match(localModelAllocation(model), { onNone: () => [], onSome: (allocation) => [promptGroupPlacesFact(allocation)] }),
@@ -529,12 +500,12 @@ export const renderModelDetail = (view: ModelDetailView): string => {
       ...localModelExpertFacts(model, Option.some(view.hardware)),
       ...memoryBreakdownFields(model),
       ...(modelContext(model) === "—" ? [] : [["Context", modelContext(model)]] as const),
-      ...(model._tag === "Catalog" ? [["Acceleration", accelerationLabel(model)]] as const : []),
+      ...(isRecommended ? [["Acceleration", accelerationLabel(model)]] as const : []),
     ]),
     ...fitDetailSections(modelAssessment(model), memory),
     ...(ladder.length > 1 ? ["", "Quants", renderQuantLadder(ladder, Option.some(model.modelId), memory).trimEnd()] : []),
     ...drafterSection(view),
-    ...(model._tag === "Catalog" ? ["", `Other versions: ${otherVersionsCommand(model)}`] : []),
+    ...(isRecommended ? ["", `Other versions: ${otherVersionsCommand(model)}`] : []),
   ].join("\n"))
 }
 
@@ -553,7 +524,7 @@ export const modelDetailJson = jsonDocument(ModelDetailJsonSchema, ({ model, dra
 }))
 
 const listModelDrafters = (client: CliModelsClient, model: LocalModel): Effect.Effect<DrafterChoices> =>
-  model._tag !== "Custom"
+  !localModelIsInstalled(model) && Option.isNone(model.origin)
     ? Effect.succeed({ _tag: "NotApplicable" })
     : client.models.listDrafterCandidates({ target: { _tag: "Model", modelId: model.modelId }, other: Option.none() }).pipe(
         Effect.map(({ candidates }): DrafterChoices => ({ _tag: "Listed", candidates })),
@@ -669,8 +640,9 @@ export const stopInstance = (modelInput?: string, options: JsonOption = {}) => m
       json: asJson(options, jsonDocument(Schema.Struct({}), () => ({}))),
     })
   : commandEffect({
-      effect: decodeModelId(modelInput.trim()).pipe(Effect.flatMap((modelId) => withClient((client) =>
-        client.models.stopModel({ modelId }).pipe(Effect.map(({ stopped }) => ({ modelId, stopped })))))),
+      effect: withResolvedModelId(modelInput, (client, modelId) =>
+        client.models.stopModel({ modelId }).pipe(Effect.map(({ stopped }) => ({ modelId, stopped }))),
+      ),
       render: ({ modelId, stopped }) => stopped ? `Stopped ${modelId}.\n` : `${modelId} wasn't running.\n`,
       json: asJson(options, jsonDocument(
         Schema.Struct({ modelId: ModelIdSchema, stopped: Schema.Boolean }),

@@ -18,10 +18,8 @@ import {
 import {
   AutomaticModelLocationKindSchema,
   AddedModelSchema,
-  CatalogComponentSchema,
   CandidateInspectionUpdateSchema,
   CandidateInspectionSchema,
-  CustomFormModelIdSchema,
   DrafterCandidateSchema,
   DrafterChoiceSchema,
   DrafterTargetSchema,
@@ -30,6 +28,7 @@ import {
   HuggingFaceSearchQuerySchema,
   HuggingFaceSearchResponseSchema,
   LocalInferenceHardwareSchema,
+  LocalModelPartSchema,
   LocalModelSyncOutcomeSchema,
   ModelIdSchema,
   ModelLocationSchema,
@@ -111,9 +110,9 @@ const SyncLocalModel = Rpc.make("SyncLocalModel", {
   error: Schema.Union(LocalInferenceError, ModelVersionNotRunnable),
 }).pipe(atMostOnce)
 
-/** Fetches only one component a catalog model lacks (see CatalogMissingComponent); false when it is already here. */
-const DownloadCatalogComponent = Rpc.make("DownloadCatalogComponent", {
-  payload: Schema.Struct({ modelId: ModelIdSchema, component: CatalogComponentSchema }),
+/** Fetches only one part a model lacks (`Projector`, `Drafter`, or `Update`); false when it is already here. */
+const DownloadModelPart = Rpc.make("DownloadModelPart", {
+  payload: Schema.Struct({ modelId: ModelIdSchema, part: LocalModelPartSchema }),
   success: Schema.Struct({ started: Schema.Boolean }),
   error: LocalInferenceError,
 }).pipe(atMostOnce)
@@ -133,10 +132,10 @@ const AcknowledgeLocalModelSyncFailure = Rpc.make(
   }
 ).pipe(atMostOnce)
 
-/** `keptComponents`: the parts Magnitude stores for a found catalog model that the removal kept for another model. */
+/** Deletes Magnitude's copy of an added model; never deletes files in external locations. */
 const RemoveLocalModel = Rpc.make("RemoveLocalModel", {
   payload: Schema.Struct({ modelId: ModelIdSchema }),
-  success: Schema.Struct({ keptComponents: Schema.Array(CatalogComponentSchema) }),
+  success: Schema.Struct({}),
   error: LocalInferenceError,
 }).pipe(atMostOnce)
 
@@ -321,7 +320,7 @@ export const Models = {
   clearSlot: ClearSlot,
   setFavorite: SetFavorite,
   syncLocalModel: SyncLocalModel,
-  downloadCatalogComponent: DownloadCatalogComponent,
+  downloadModelPart: DownloadModelPart,
   cancelLocalModelSync: CancelLocalModelSync,
   acknowledgeLocalModelSyncFailure: AcknowledgeLocalModelSyncFailure,
   removeLocalModel: RemoveLocalModel,

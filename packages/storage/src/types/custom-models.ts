@@ -1,5 +1,4 @@
 import {
-  CustomFormModelIdSchema,
   HuggingFaceArtifactSelectorSchema,
   HuggingFaceFormModelIdSchema,
   HuggingFaceRepositoryIdSchema,
@@ -11,6 +10,8 @@ const PathSchema = Schema.NonEmptyTrimmedString.pipe(Schema.maxLength(4_096))
 const AbsolutePathSchema = PathSchema.pipe(Schema.filter((path) => path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path), {
   message: () => 'path must be absolute',
 }))
+/** Accepts canonical `hf:`/`local:` IDs and pre-upgrade legacy `<base>:<variant>` IDs so startup migration can rewrite them. */
+const ModelIdOrLegacySchema = Schema.NonEmptyTrimmedString.pipe(Schema.maxLength(512))
 
 const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -58,20 +59,21 @@ export const AddedModelSettingSchema = Schema.Struct({
 export type AddedModelSetting = typeof AddedModelSettingSchema.Type
 
 /**
- * The drafter a custom model is served with, as `config.json` spells it: `"none"`, `"builtin"` (its own MTP heads),
- * a catalog model ID (that model's drafter), `"hf:<owner>/<repo>/<path>@<revision>"` (a drafter on the Hub pinned to a
- * revision), or an absolute path (a drafter on disk). A model without one uses automatic choice.
+ * The drafter a model is served with, as `config.json` spells it: `"none"`, `"builtin"` (its own MTP heads),
+ * `"hf:<owner>/<repo>/<path>@<revision>"` (a drafter on the Hub pinned to a revision), or an absolute path
+ * (a drafter on disk). Pre-upgrade catalog-style drafter references decode as `LegacyAlias` so startup
+ * migration can rewrite them via `ExploreResponse.legacyDrafterAliases`.
  */
 export const DrafterSettingValueSchema = Schema.Union(
   Schema.TaggedStruct('None', {}),
   Schema.TaggedStruct('BuiltIn', {}),
-  Schema.TaggedStruct('Catalog', { modelId: ModelIdSchema }),
   Schema.TaggedStruct('HuggingFace', {
     repository: HuggingFaceRepositoryIdSchema,
     path: HuggingFaceArtifactSelectorSchema,
     revision: Schema.NonEmptyTrimmedString,
   }),
   Schema.TaggedStruct('Local', { path: AbsolutePathSchema }),
+  Schema.TaggedStruct('LegacyAlias', { alias: ModelIdOrLegacySchema }),
 )
 export type DrafterSetting = typeof DrafterSettingValueSchema.Type
 
@@ -80,7 +82,7 @@ const decodeDrafter = (value: string): Option.Option<unknown> => {
   if (value === 'builtin') return Option.some({ _tag: 'BuiltIn' })
   if (value.startsWith('hf:')) {
     const at = value.lastIndexOf('@')
-    if (at < 0) return Option.some({ _tag: 'Catalog', modelId: value })
+    if (at < 0) return Option.some({ _tag: 'LegacyAlias', alias: value })
     const parts = value.slice(3, at).split('/')
     return Option.some({
       _tag: 'HuggingFace',
@@ -89,17 +91,18 @@ const decodeDrafter = (value: string): Option.Option<unknown> => {
       revision: value.slice(at + 1),
     })
   }
+  const trimmed = value.trim()
   if (Schema.is(AbsolutePathSchema)(value)) return Option.some({ _tag: 'Local', path: value })
-  return Option.some({ _tag: 'Catalog', modelId: value })
+  return trimmed.length > 0 ? Option.some({ _tag: 'LegacyAlias', alias: trimmed }) : Option.none()
 }
 
 const encodeDrafter = (setting: DrafterSetting): string => {
   switch (setting._tag) {
     case 'None': return 'none'
     case 'BuiltIn': return 'builtin'
-    case 'Catalog': return setting.modelId
     case 'HuggingFace': return `hf:${setting.repository}/${setting.path}@${setting.revision}`
     case 'Local': return setting.path
+    case 'LegacyAlias': return setting.alias
   }
 }
 
@@ -119,18 +122,14 @@ export const DrafterSettingSchema = Schema.transformOrFail(
 )
 
 /**
- * Every user choice about custom models, under `models` in `config.json`, which users edit: automatic locations turned
- * on or off (`locations`; a missing one is on), folders and single GGUF files to scan (`paths`), models added from
- * Hugging Face (`added`), found models removed from the list (`hidden`), and drafters (`drafters`). It holds only
- * intent, in plain strings and readable IDs; its own schema, never the wire protocol's, so a protocol change never
- * changes the file. Each entry is validated on its own.
+ * Every user choice about local models, under `models` in `config.json`.
  */
 export const CustomModelsConfigSchema = Schema.Struct({
   locations: Schema.optionalWith(validEntries(ModelLocationNameSchema, Schema.Boolean), { default: () => ({}) }),
   paths: Schema.optionalWith(validItems(AbsolutePathSchema), { default: () => [] }),
   added: Schema.optionalWith(validEntries(HuggingFaceFormModelIdSchema, AddedModelSettingSchema), { default: () => ({}) }),
-  hidden: Schema.optionalWith(validItems(ModelIdSchema), { default: () => [] }),
-  drafters: Schema.optionalWith(validEntries(CustomFormModelIdSchema, DrafterSettingSchema), { default: () => ({}) }),
+  hidden: Schema.optionalWith(validItems(ModelIdOrLegacySchema), { default: () => [] }),
+  drafters: Schema.optionalWith(validEntries(ModelIdOrLegacySchema, DrafterSettingSchema), { default: () => ({}) }),
 })
 export type CustomModelsConfig = Schema.Schema.Type<typeof CustomModelsConfigSchema>
 

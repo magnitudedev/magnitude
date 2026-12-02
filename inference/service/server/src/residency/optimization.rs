@@ -18,7 +18,7 @@ use magnitude_engine::worker::{
 };
 use magnitude_engine::worker::protocol::LoadProgress;
 use magnitude_service_contracts::models::{
-    CatalogOptimizationProgress, CatalogOptimizationStage, ModelId, ModelLoadDevice,
+    ModelId, ModelLoadDevice, ModelOptimizationProgress, ModelOptimizationStage,
 };
 use magnitude_service_models::{ServableModelBundleKey, servable_model_bundle_key_for_bundle};
 use tokio::sync::watch;
@@ -28,7 +28,7 @@ use super::worker::EngineWorker;
 use super::{ModelOperationFailure, ResidencyWorker as _};
 use crate::device_lock::{DeviceHold, DeviceJob, DeviceLock};
 
-type Report = Arc<dyn Fn(CatalogOptimizationProgress) + Send + Sync>;
+type Report = Arc<dyn Fn(ModelOptimizationProgress) + Send + Sync>;
 
 /// The preparation jobs, one per bundle, running or waiting for the device, and the loads of
 /// each bundle requested and not yet ended.
@@ -184,7 +184,7 @@ impl Drop for LoadPreparation {
                 job.prepared = true;
                 job.changed.send_replace(());
             } else if std::mem::take(&mut job.load_reporting) && !job.running {
-                (job.report)(CatalogOptimizationProgress::waiting(job.device.clone()));
+                (job.report)(ModelOptimizationProgress::waiting(job.device.clone()));
             }
         });
     }
@@ -210,7 +210,7 @@ impl PreparationGuard {
     }
 
     /// Report the job's own progress.
-    fn report(&self, progress: CatalogOptimizationProgress) {
+    fn report(&self, progress: ModelOptimizationProgress) {
         self.job(|job, _| (job.report)(progress));
     }
 
@@ -247,7 +247,7 @@ impl PreparationGuard {
             job.running = false;
             job.worker = None;
             if !job.load_reporting {
-                (job.report)(CatalogOptimizationProgress::waiting(job.device.clone()));
+                (job.report)(ModelOptimizationProgress::waiting(job.device.clone()));
             }
         });
     }
@@ -345,7 +345,7 @@ async fn prepare(
                             "its model was loaded, and the load prepared it",
                         ));
                     };
-                    job.report(CatalogOptimizationProgress::preparing(Some(device.clone())));
+                    job.report(ModelOptimizationProgress::preparing(Some(device.clone())));
                     let mut preemption = hold.preemption();
                     let launcher = environment.launcher.clone();
                     let spawned = magnitude_service_utils::blocking::run(move || {
@@ -461,7 +461,7 @@ const REPORT_STEPS: u64 = 200;
 /// A job's reported progress from its worker's: preparation, then tuning by work units.
 struct OptimizationProgression {
     device: ModelLoadDevice,
-    reported: Option<(CatalogOptimizationStage, u64)>,
+    reported: Option<(ModelOptimizationStage, u64)>,
 }
 
 impl OptimizationProgression {
@@ -472,14 +472,14 @@ impl OptimizationProgression {
         }
     }
 
-    fn advance(&mut self, progress: LoadProgress) -> Option<CatalogOptimizationProgress> {
+    fn advance(&mut self, progress: LoadProgress) -> Option<ModelOptimizationProgress> {
         let (stage, completed, total) = match progress {
-            LoadProgress::Preparing => (CatalogOptimizationStage::Preparing, 0, 0),
+            LoadProgress::Preparing => (ModelOptimizationStage::Preparing, 0, 0),
             LoadProgress::Compiling { completed, total } => {
-                (CatalogOptimizationStage::Compiling, completed.min(total), total)
+                (ModelOptimizationStage::Compiling, completed.min(total), total)
             }
             LoadProgress::Tuning { completed, total, .. } => {
-                (CatalogOptimizationStage::Tuning, completed.min(total), total)
+                (ModelOptimizationStage::Tuning, completed.min(total), total)
             }
             LoadProgress::Initializing
             | LoadProgress::ImportingWeights { .. }
@@ -493,7 +493,7 @@ impl OptimizationProgression {
             return None;
         }
         self.reported = Some((stage, step));
-        Some(CatalogOptimizationProgress {
+        Some(ModelOptimizationProgress {
             stage,
             completed,
             total,
@@ -520,7 +520,7 @@ mod tests {
 
     /// A job's reports, in order.
     #[derive(Clone, Default)]
-    struct Reports(Arc<Mutex<Vec<CatalogOptimizationProgress>>>);
+    struct Reports(Arc<Mutex<Vec<ModelOptimizationProgress>>>);
 
     impl Reports {
         fn report(&self) -> Report {
@@ -528,7 +528,7 @@ mod tests {
             Arc::new(move |progress| reports.0.lock().unwrap().push(progress))
         }
 
-        fn last(&self) -> Option<CatalogOptimizationProgress> {
+        fn last(&self) -> Option<ModelOptimizationProgress> {
             self.0.lock().unwrap().last().cloned()
         }
     }
@@ -569,7 +569,7 @@ mod tests {
         });
         settle().await;
         assert!(!taking.is_finished(), "the job waits while a model is resident");
-        assert_eq!(reports.last(), Some(CatalogOptimizationProgress::waiting(Some(metal()))));
+        assert_eq!(reports.last(), Some(ModelOptimizationProgress::waiting(Some(metal()))));
         let other = jobs.request(bundle("resident"));
         drop(other);
         drop(resident);
@@ -593,14 +593,14 @@ mod tests {
         });
         settle().await;
         assert!(!taking.is_finished(), "the job leaves a free device to the requested load");
-        assert_eq!(reports.last(), Some(CatalogOptimizationProgress::waiting(Some(metal()))));
+        assert_eq!(reports.last(), Some(ModelOptimizationProgress::waiting(Some(metal()))));
         let share = device.try_share().unwrap();
         let mut load = jobs.load(bundle("downloaded"), metal());
         load.report(tuning(3, 10));
         assert_eq!(
             reports.last(),
-            Some(CatalogOptimizationProgress {
-                stage: CatalogOptimizationStage::Tuning,
+            Some(ModelOptimizationProgress {
+                stage: ModelOptimizationStage::Tuning,
                 completed: 3,
                 total: 10,
                 device: Some(metal()),
@@ -610,7 +610,7 @@ mod tests {
         load.report(tuning(10, 10));
         load.prepared();
         assert!(!taking.await.unwrap(), "the prepared model's job takes nothing");
-        assert_eq!(reports.last().map(|last| last.stage), Some(CatalogOptimizationStage::Tuning));
+        assert_eq!(reports.last().map(|last| last.stage), Some(ModelOptimizationStage::Tuning));
         drop(share);
         drop(request);
         assert!(device.try_job().is_some(), "the job released the device");
@@ -634,7 +634,7 @@ mod tests {
         let mut load = jobs.load(bundle("downloaded"), metal());
         load.report(tuning(3, 10));
         drop(load);
-        assert_eq!(reports.last(), Some(CatalogOptimizationProgress::waiting(Some(metal()))));
+        assert_eq!(reports.last(), Some(ModelOptimizationProgress::waiting(Some(metal()))));
         drop(share);
         settle().await;
         assert!(!taking.is_finished(), "the job waits while the load is requested");
@@ -661,7 +661,7 @@ mod tests {
             backend: ExecutionBackend::Metal,
         });
         let preparing = progression.advance(LoadProgress::Preparing).unwrap();
-        assert_eq!(preparing.stage, CatalogOptimizationStage::Preparing);
+        assert_eq!(preparing.stage, ModelOptimizationStage::Preparing);
         assert!(progression.advance(LoadProgress::Preparing).is_none());
         let compiling = progression
             .advance(LoadProgress::Compiling {
@@ -669,7 +669,7 @@ mod tests {
                 total: 40,
             })
             .unwrap();
-        assert_eq!(compiling.stage, CatalogOptimizationStage::Compiling);
+        assert_eq!(compiling.stage, ModelOptimizationStage::Compiling);
         assert_eq!((compiling.completed, compiling.total), (12, 40));
         let reported = (0..=10_000)
             .filter_map(|completed| {

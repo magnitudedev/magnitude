@@ -2,15 +2,13 @@ import { Option } from "effect"
 import type { ProviderModelId } from "@magnitudedev/ai/provider/model"
 import {
   installedAcquisition,
-  type CustomModelAcquisitionState,
-  type CustomModelOrigin,
   type DrafterCandidate,
   type LocalModel,
   type LocalModelAcquisitionState,
   type LocalModelAssessment,
+  type LocalModelOrigin,
   type LocalModelsState,
   type ModelCapabilities,
-  type ModelId,
   type ModelInstallation,
   type ModelResidency,
   type LocalModelServingState,
@@ -70,30 +68,32 @@ export const localModelCapabilities = (
     ? Option.some(serving.capabilities)
     : Option.none())
 
-/** A catalog model's rated intelligence; custom models have none. */
-export const localModelIntelligence = (model: LocalModel): Option.Option<number> =>
-  model._tag === "Catalog" ? Option.some(model.catalogData.intelligence) : Option.none()
+/** Whether a model is a curated Explore recommendation. */
+export const localModelIsRecommended = (model: LocalModel): boolean => Option.isSome(model.explore)
 
-/** The managed lifecycle of a catalog or added model; found models have none. */
+/** A recommended Explore model's rated intelligence; other models have none. */
+export const localModelIntelligence = (model: LocalModel): Option.Option<number> =>
+  Option.map(model.explore, ({ intelligence }) => intelligence)
+
+/** The managed lifecycle of an added or Explore model; found-only models have none. */
 export const localModelManagedAcquisition = (
   model: LocalModel,
-): Option.Option<LocalModelAcquisitionState> => {
-  const state: CustomModelAcquisitionState = model.acquisitionState
+): Option.Option<Exclude<LocalModelAcquisitionState, { readonly _tag: "External" | "Unavailable" }>> => {
+  const state = model.acquisitionState
   return state._tag === "External" || state._tag === "Unavailable" ? Option.none() : Option.some(state)
 }
 
-const localModelInstallation = (model: LocalModel): Option.Option<ModelInstallation> => {
-  const state: CustomModelAcquisitionState = model.acquisitionState
-  if (state._tag === "External" || state._tag === "Unavailable") return Option.some(state.installation)
-  return Option.map(Option.fromNullable(installedAcquisition(state)), ({ installation }) => installation)
-}
+const localModelInstallation = (model: LocalModel): Option.Option<ModelInstallation> =>
+  Option.map(Option.fromNullable(installedAcquisition(model.acquisitionState)), ({ installation }) => installation)
 
 /** The runtime residency of a model whose files are present and readable. */
 export const localModelResidency = (model: LocalModel): Option.Option<ModelResidency> => {
-  const state: CustomModelAcquisitionState = model.acquisitionState
-  if (state._tag === "External") return Option.some(state.residencyState)
+  const state = model.acquisitionState
   if (state._tag === "Unavailable") return Option.none()
-  return Option.map(Option.fromNullable(installedAcquisition(state)), ({ residencyState }) => residencyState)
+  const installed = installedAcquisition(state)
+  return installed === undefined || installed._tag === "Unavailable"
+    ? Option.none()
+    : Option.some(installed.residencyState)
 }
 
 export const localModelProviderModelId = (
@@ -108,27 +108,24 @@ export const localModelProviderModelId = (
     : Option.none()
 }
 
-/**
- * Stored IDs that now name this model: found-model IDs for a catalog model, or retired catalog IDs for a custom model.
- */
-export const localModelAliases = (model: LocalModel): readonly ModelId[] =>
-  model._tag === "Catalog" ? model.catalogData.aliases : (model.aliases ?? [])
+/** Legacy `<base>:<variant>` IDs that resolve to this model at ingress. */
+export const localModelAliases = (model: LocalModel): readonly string[] => model.legacyAliases
 
 /**
  * The model an ID names: the model with that identity (a `local:` ID stored with an older label included), or the
- * model it is an alias of (a found-model ID promoted into the catalog, or a retired catalog ID surfaced as custom).
+ * model whose legacy aliases include it.
  */
 export const findLocalModelById = (
   models: readonly LocalModel[],
-  modelId: ProviderModelId,
+  modelId: string,
 ): Option.Option<LocalModel> => Option.fromNullable(models.find((model) => sameModelId(model.modelId, modelId))
-  ?? models.find((model) => localModelAliases(model).some((alias) => sameModelId(alias, modelId))))
+  ?? models.find((model) => model.legacyAliases.some((alias) => alias === modelId)))
 
 /**
- * The ID a stored ID now names: a model's canonical ID for one of its aliases, a listed model's own for its identity
- * under an older `local:` label, and otherwise the ID itself.
+ * The ID a stored ID now names: a model's canonical ID for one of its legacy aliases, a listed model's own for its
+ * identity under an older `local:` label, and otherwise the ID itself.
  */
-export const canonicalLocalModelId = <Id extends ProviderModelId>(
+export const canonicalLocalModelId = <Id extends string>(
   models: readonly LocalModel[],
   modelId: Id,
 ): Id | LocalModel["modelId"] => Option.match(findLocalModelById(models, modelId), {
@@ -160,15 +157,15 @@ export const installedLocalModels = (
 ): readonly LocalModel[] =>
   state.models.filter(localModelIsInstalled)
 
-/** The name of the drafter a catalog model ships, such as "Magnitude DFlash for Qwen3.5 4B". */
-export const catalogDrafterName = (displayName: string, method: Option.Option<SpeculativeMethod>): string =>
+/** The name of a curated drafter, such as "Magnitude DFlash for Qwen3.5 4B". */
+export const curatedDrafterName = (displayName: string, method: Option.Option<SpeculativeMethod>): string =>
   Option.match(method, {
     onNone: () => `Magnitude drafter for ${displayName}`,
     onSome: (value) => `Magnitude ${value._tag === "Mtp" ? "MTP" : value._tag} for ${displayName}`,
   })
 
-/** The tag naming where a custom model's files came from. */
-export const customModelSourceLabel = (origin: CustomModelOrigin): string => {
+/** The tag naming where a local model's files came from. */
+export const localModelSourceLabel = (origin: LocalModelOrigin): string => {
   switch (origin._tag) {
     case "Added": return "Hugging Face"
     case "Found":

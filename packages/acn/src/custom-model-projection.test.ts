@@ -1,9 +1,10 @@
 import { Option, Schema } from "effect"
 import { describe, expect, it } from "vitest"
+import { DrafterReferenceSchema } from "@magnitudedev/acn-protocol"
 import { UnsupportedReason, type ModelAssessmentsSnapshot } from "@magnitudedev/icn-protocol/schemas"
-import { customModel, projectLocalModels } from "./local-models"
-import { currentDownload, customModelDownloads } from "./custom-model-downloads"
-import type { LocalModelSourcesState } from "./local-model-sources"
+import { projectLocalModels, projectPresentLocalModel } from "./local-models"
+import { currentDownload, modelDownloadsFor } from "./custom-model-downloads"
+import type { ExploreModelSource, LocalModelSourcesState } from "./local-model-sources"
 import {
   addedId,
   customModelsConfig,
@@ -29,6 +30,7 @@ const assessed = (assessment: Record<string, unknown>) => ({
   assessment: assessment as never,
   capabilities: capabilities as never,
   drafter: undefined,
+  drafterWithheld: false,
 })
 
 const fits = assessed({
@@ -53,12 +55,16 @@ const unsupported = assessed({
   detail: "",
 })
 
-const inputs = (entry = customSource(nativeCustomModel()), overrides: Partial<Parameters<typeof customModel>[0]> = {}) => ({
+const inputs = (
+  entry = customSource(nativeCustomModel()),
+  overrides: Partial<Parameters<typeof projectPresentLocalModel>[0]> = {},
+) => ({
   entry,
+  explore: Option.none<ExploreModelSource>(),
+  allExplore: [] as readonly ExploreModelSource[],
   assessment: fits,
   instances: [],
   related: [],
-  catalog: [],
   drafterChoice: { _tag: "Auto" } as const,
   ...overrides,
 })
@@ -70,11 +76,18 @@ const attachedDrafter = {
   updateAvailable: false,
 }
 
+const curatedExploreDrafterRef = Schema.decodeUnknownSync(DrafterReferenceSchema)({
+  _tag: "HuggingFace",
+  repository: "magnitudedev/Qwen3.6-35B-A3B-DFlash-GGUF",
+  commit: "dflashrev",
+  path: "Qwen3.6-35B-A3B-DFlash.gguf",
+})
+
 describe("custom model rows", () => {
   it("projects a found model as external, assessed, and unranked with its source tag", () => {
-    const row = Option.getOrThrow(customModel(inputs()))
-    expect(row.origin).toEqual({ _tag: "Found", source: { _tag: "HuggingFaceCache" } })
-    expect(row.presentation.sourceLabel).toBe("Hugging Face cache")
+    const row = Option.getOrThrow(projectPresentLocalModel(inputs()))
+    expect(row.origin).toEqual(Option.some({ _tag: "Found", source: { _tag: "HuggingFaceCache" } }))
+    expect(row.presentation.sourceLabel).toEqual(Option.some("Hugging Face cache"))
     expect(row.presentation.variantLabel).toBe("Q4_K_M")
     expect(row.presentation.sourceUrls).toEqual(["https://huggingface.co/other/found-GGUF"])
     expect(row.acquisitionState._tag).toBe("External")
@@ -82,22 +95,22 @@ describe("custom model rows", () => {
   })
 
   it("shows the license ICN read for a custom model, and none when it read nothing", () => {
-    const licensed = Option.getOrThrow(customModel(inputs(customSource(nativeCustomModel({ license: "apache-2.0" })))))
+    const licensed = Option.getOrThrow(projectPresentLocalModel(inputs(customSource(nativeCustomModel({ license: "apache-2.0" })))))
     expect(licensed.presentation.license).toEqual(Option.some("apache-2.0"))
-    expect(Option.getOrThrow(customModel(inputs())).presentation.license).toEqual(Option.none())
-    expect(Option.getOrThrow(customModel(inputs(customSource(nativeCustomModel({ license: "  " }))))).presentation.license)
+    expect(Option.getOrThrow(projectPresentLocalModel(inputs())).presentation.license).toEqual(Option.none())
+    expect(Option.getOrThrow(projectPresentLocalModel(inputs(customSource(nativeCustomModel({ license: "  " }))))).presentation.license)
       .toEqual(Option.none())
   })
 
   it("keeps an automatic drafter ICN hasn't worked out yet apart from no drafter", () => {
-    const pending = Option.getOrThrow(customModel(inputs(customSource(nativeCustomModel({ drafterPending: true })))))
+    const pending = Option.getOrThrow(projectPresentLocalModel(inputs(customSource(nativeCustomModel({ drafterPending: true })))))
     expect(pending.drafter).toEqual(Option.none())
     expect(pending.drafterPending).toBe(true)
-    expect(Option.getOrThrow(customModel(inputs())).drafterPending).toBe(false)
+    expect(Option.getOrThrow(projectPresentLocalModel(inputs())).drafterPending).toBe(false)
   })
 
   it("names a model by ICN's display name and the quantization its file names", () => {
-    const row = Option.getOrThrow(customModel(inputs(customSource(nativeCustomModel({
+    const row = Option.getOrThrow(projectPresentLocalModel(inputs(customSource(nativeCustomModel({
       displayName: "MiniCPM5 1B",
       variantLabel: "Q3_K_M",
     })))))
@@ -106,12 +119,12 @@ describe("custom model rows", () => {
   })
 
   it("lists unsupported external models apart and keeps an unsupported added model removable", () => {
-    expect(customModel(inputs(undefined, { assessment: unsupported }))).toEqual(Option.none())
+    expect(projectPresentLocalModel(inputs(undefined, { assessment: unsupported }))).toEqual(Option.none())
     const added = customSource(nativeCustomModel({
       modelId: addedId,
       origin: { _tag: "Added", repository: "owner/model-GGUF", commit: "c0ffee" },
     }))
-    const row = Option.getOrThrow(customModel(inputs(added, { assessment: unsupported })))
+    const row = Option.getOrThrow(projectPresentLocalModel(inputs(added, { assessment: unsupported })))
     expect(row.servingState._tag === "Assessed" && row.servingState.assessment._tag).toBe("Unsupported")
   })
 
@@ -121,27 +134,26 @@ describe("custom model rows", () => {
       origin: { _tag: "Added", repository: "owner/model-GGUF", commit: "c0ffee" },
       state: { _tag: "NotInstalled" },
     }))
-    const config = customModelsConfig()
-    const downloading = customModelDownloads(addedId, config, [targetDownload("d1", {
+    const downloading = modelDownloadsFor(addedId, [targetDownload("d1", {
       _tag: "Downloading", completedBytes: 5, totalBytes: 10, stage: "downloading", bytesPerSecond: 2,
     })])
-    expect(Option.getOrThrow(customModel(inputs(added, { related: downloading }))).acquisitionState).toEqual({
+    expect(Option.getOrThrow(projectPresentLocalModel(inputs(added, { related: downloading }))).acquisitionState).toEqual({
       _tag: "Installing",
       progress: { stage: "downloading", completedBytes: 5, totalBytes: 10, bytesPerSecond: Option.some(2) },
     })
-    expect(Option.getOrThrow(customModel(inputs(added, { related: downloading }))).servingState._tag).toBe("Assessing")
-    const failed = customModelDownloads(addedId, config, [targetDownload("d1", {
+    expect(Option.getOrThrow(projectPresentLocalModel(inputs(added, { related: downloading }))).servingState._tag).toBe("Assessing")
+    const failed = modelDownloadsFor(addedId, [targetDownload("d1", {
       _tag: "Failed", acknowledged: false, completedBytes: 5, totalBytes: 10, failure: { _tag: "NetworkUnavailable" },
     })])
-    expect(Option.getOrThrow(customModel(inputs(added, { related: failed }))).acquisitionState).toEqual({
+    expect(Option.getOrThrow(projectPresentLocalModel(inputs(added, { related: failed }))).acquisitionState).toEqual({
       _tag: "InstallFailed", failure: { _tag: "NetworkUnavailable" },
     })
-    expect(Option.getOrThrow(customModel(inputs(added, { related: [] }))).acquisitionState).toEqual({ _tag: "NotInstalled" })
+    expect(Option.getOrThrow(projectPresentLocalModel(inputs(added, { related: [] }))).acquisitionState).toEqual({ _tag: "NotInstalled" })
   })
 
   it("omits an external model whose files are gone and fails an unreadable one", () => {
-    expect(customModel(inputs(customSource(nativeCustomModel({ state: { _tag: "NotInstalled" } }))))).toEqual(Option.none())
-    const unreadable = Option.getOrThrow(customModel(inputs(customSource(nativeCustomModel({
+    expect(projectPresentLocalModel(inputs(customSource(nativeCustomModel({ state: { _tag: "NotInstalled" } }))))).toEqual(Option.none())
+    const unreadable = Option.getOrThrow(projectPresentLocalModel(inputs(customSource(nativeCustomModel({
       state: {
         _tag: "Unavailable",
         failure: { code: "unreadable", message: "Unreadable", retryable: false },
@@ -152,45 +164,47 @@ describe("custom model rows", () => {
     expect(unreadable.servingState._tag).toBe("Failed")
   })
 
-  it("reports a drafter-only download, its failure, and a catalog drafter update", () => {
-    const config = customModelsConfig()
+  it("reports a drafter-only download, its failure, and a curated drafter update", () => {
     const entry = customSource(nativeCustomModel({ drafter: { ...attachedDrafter, state: { _tag: "NotInstalled" } } }))
-    const downloading = customModelDownloads(foundId, config, [drafterDownload("dd", {
+    const downloading = modelDownloadsFor(foundId, [drafterDownload("dd", {
       _tag: "Pending", completedBytes: 0, totalBytes: 900,
     })])
-    expect(Option.getOrThrow(customModel(inputs(entry, { related: downloading }))).drafter).toMatchObject(Option.some({
+    expect(Option.getOrThrow(projectPresentLocalModel(inputs(entry, { related: downloading }))).drafter).toMatchObject(Option.some({
       availability: { _tag: "Downloading", progress: { stage: "queued", totalBytes: 900 } },
       updateAvailable: false,
     }))
-    const failed = customModelDownloads(foundId, config, [drafterDownload("dd", {
+    const failed = modelDownloadsFor(foundId, [drafterDownload("dd", {
       _tag: "Failed", acknowledged: false, completedBytes: 0, totalBytes: 900, failure: { _tag: "CorruptDownload" },
     })])
-    expect(Option.getOrThrow(customModel(inputs(entry, { related: failed }))).drafter).toMatchObject(Option.some({
+    expect(Option.getOrThrow(projectPresentLocalModel(inputs(entry, { related: failed }))).drafter).toMatchObject(Option.some({
       availability: { _tag: "DownloadFailed", failure: { _tag: "CorruptDownload" } },
     }))
-    const present = Option.getOrThrow(customModel(inputs(customSource(nativeCustomModel({ drafter: attachedDrafter })))))
+    const present = Option.getOrThrow(projectPresentLocalModel(inputs(customSource(nativeCustomModel({ drafter: attachedDrafter })))))
     expect(Option.map(present.drafter, ({ availability }) => availability._tag)).toEqual(Option.some("Present"))
 
-    // ICN reports the update on the attached drafter: a catalog drafter serving its earlier revision
-    // while the catalog has a newer one. ACN shows it for every model using the drafter, whether or
-    // not the catalog model itself is installed.
-    const catalogDrafter = (updateAvailable: boolean) => customSource(nativeCustomModel({
+    // ICN reports the update on the attached drafter: a curated drafter serving its earlier revision
+    // while Explore has a newer one. ACN shows it for every model using the drafter.
+    const curatedDrafter = (updateAvailable: boolean) => customSource(nativeCustomModel({
       drafter: {
         method: { _tag: "DFlash" },
-        reference: { _tag: "Catalog", modelId: "qwen3.6-35b-a3b:gguf:q4" },
+        reference: curatedExploreDrafterRef,
         state: { _tag: "Ready" },
         updateAvailable,
       },
     }))
-    const catalog = [{
-      id: "qwen3.6-35b-a3b:gguf:q4",
+    const allExplore = [{
+      id: "hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
       source: {
         displayName: "Qwen3.6 35B-A3B",
-        desired: { speculativeMethod: Option.some({ _tag: "DFlash" }) },
-        localState: { _tag: "NotInstalled" },
+        drafter: Option.some({
+          method: { _tag: "DFlash" },
+          reference: curatedExploreDrafterRef,
+          repository: "magnitudedev/Qwen3.6-35B-A3B-DFlash-GGUF",
+          sizeBytes: 1,
+        }),
       },
-    }] as never
-    expect(Option.map(Option.getOrThrow(customModel(inputs(catalogDrafter(true), { catalog }))).drafter,
+    }] as unknown as readonly ExploreModelSource[]
+    expect(Option.map(Option.getOrThrow(projectPresentLocalModel(inputs(curatedDrafter(true), { allExplore }))).drafter,
       ({ updateAvailable, name, label, availability }) => ({ updateAvailable, name, label, availability: availability._tag })))
       .toEqual(Option.some({
         updateAvailable: true,
@@ -198,14 +212,14 @@ describe("custom model rows", () => {
         label: "Trained for Qwen3.6 35B-A3B",
         availability: "Present",
       }))
-    expect(Option.map(Option.getOrThrow(customModel(inputs(catalogDrafter(false), { catalog }))).drafter,
+    expect(Option.map(Option.getOrThrow(projectPresentLocalModel(inputs(curatedDrafter(false), { allExplore }))).drafter,
       ({ updateAvailable }) => updateAvailable)).toEqual(Option.some(false))
   })
 })
 
 describe("attached drafters", () => {
   const recommendedDrafter = {
-    category: "CatalogDrafter",
+    category: "CuratedDrafter",
     reference: drafterReference,
     name: "Magnitude DFlash for Qwen3.5 4B",
     label: "Trained for Qwen3.5 4B",
@@ -224,7 +238,7 @@ describe("attached drafters", () => {
   }))
 
   it("offers a found model's automatic drafter that was never downloaded instead of reporting a failure", () => {
-    const row = Option.getOrThrow(customModel(inputs(recommendedButMissing, { assessment: withHeads })))
+    const row = Option.getOrThrow(projectPresentLocalModel(inputs(recommendedButMissing, { assessment: withHeads })))
     expect(row.drafter).toEqual(Option.none())
     expect(Option.map(row.recommendedDrafter, ({ verdict, sizeBytes }) => ({ verdict, sizeBytes }))).toEqual(Option.some({
       verdict: { _tag: "Bound", method: { _tag: "DFlash" }, memoryBytes: 1_530_000_000 },
@@ -233,7 +247,7 @@ describe("attached drafters", () => {
   })
 
   it("keeps a chosen drafter that is missing as an interrupted download with its own verdict", () => {
-    const row = Option.getOrThrow(customModel(inputs(recommendedButMissing, {
+    const row = Option.getOrThrow(projectPresentLocalModel(inputs(recommendedButMissing, {
       assessment: withHeads,
       drafterChoice: { _tag: "Reference", reference: drafterReference },
     })))
@@ -265,7 +279,7 @@ describe("attached drafters", () => {
         method: { _tag: "Mtp" },
       },
     }))
-    const row = Option.getOrThrow(customModel(inputs(imported)))
+    const row = Option.getOrThrow(projectPresentLocalModel(inputs(imported)))
     expect(row.drafter).toMatchObject(Option.some({
       name: "mtp-gemma-4-E2B-it-Q4_0.gguf",
       availability: { _tag: "Present" },
@@ -275,29 +289,27 @@ describe("attached drafters", () => {
 
   it("never gives a present drafter the verdict of a different method", () => {
     const present = customSource(nativeCustomModel({ drafter: attachedDrafter, recommendedDrafter }))
-    expect(Option.map(Option.getOrThrow(customModel(inputs(present, { assessment: withHeads }))).drafter, ({ verdict }) => verdict))
+    expect(Option.map(Option.getOrThrow(projectPresentLocalModel(inputs(present, { assessment: withHeads }))).drafter, ({ verdict }) => verdict))
       .toEqual(Option.some({ _tag: "Bound", method: { _tag: "DFlash" }, memoryBytes: 1_530_000_000 }))
     const assessedDFlash = { _tag: "Bound" as const, method: { _tag: "DFlash" as const }, memoryBytes: 1_600_000_000 }
-    expect(Option.map(Option.getOrThrow(customModel(inputs(present, { assessment: { ...fits, drafter: assessedDFlash } }))).drafter,
+    expect(Option.map(Option.getOrThrow(projectPresentLocalModel(inputs(present, { assessment: { ...fits, drafter: assessedDFlash } }))).drafter,
       ({ verdict }) => verdict)).toEqual(Option.some(assessedDFlash))
   })
 })
 
 describe("custom model downloads", () => {
   it("relates each download to the model it was started for: an added target, or a drafter alone", () => {
-    const config = customModelsConfig()
     const target = targetDownload("t", { _tag: "Completed" })
     const drafter = drafterDownload("d", { _tag: "Completed" })
     const addedDrafter = drafterDownload("ad", { _tag: "Completed" }, addedId)
     const downloads = [target, drafter, addedDrafter]
-    expect(customModelDownloads(addedId, config, downloads).map(({ kind, download }) => [kind, download.id]))
+    expect(modelDownloadsFor(addedId, downloads).map(({ kind, download }) => [kind, download.id]))
       .toEqual([["Target", "t"], ["Drafter", "ad"]])
-    expect(customModelDownloads(foundId, config, downloads).map(({ kind }) => kind)).toEqual(["Drafter"])
-    expect(customModelDownloads(localId, config, downloads)).toEqual([])
+    expect(modelDownloadsFor(foundId, downloads).map(({ kind }) => kind)).toEqual(["Drafter"])
+    expect(modelDownloadsFor(localId, downloads)).toEqual([])
   })
 
   it("lets a newer attempt supersede an older failure", () => {
-    const config = customModelsConfig()
     const failed = targetDownload("old", {
       _tag: "Failed", acknowledged: false, completedBytes: 5, totalBytes: 10, failure: { _tag: "NetworkUnavailable" },
     })
@@ -305,35 +317,33 @@ describe("custom model downloads", () => {
       modelId: addedId,
       origin: { _tag: "Added", repository: "owner/model-GGUF", commit: "c0ffee" },
     }))
-    const retried = customModelDownloads(addedId, config, [failed, targetDownload("new", { _tag: "Completed" })])
+    const retried = modelDownloadsFor(addedId, [failed, targetDownload("new", { _tag: "Completed" })])
     expect(currentDownload(retried, "Target")).toEqual(Option.none())
-    expect(Option.getOrThrow(customModel(inputs(added, { related: retried }))).acquisitionState._tag).toBe("Installed")
-    expect(currentDownload(customModelDownloads(addedId, config, [failed]), "Target").pipe(Option.map(({ id }) => id)))
+    expect(Option.getOrThrow(projectPresentLocalModel(inputs(added, { related: retried }))).acquisitionState._tag).toBe("Installed")
+    expect(currentDownload(modelDownloadsFor(addedId, [failed]), "Target").pipe(Option.map(({ id }) => id)))
       .toEqual(Option.some("old"))
   })
 
-  it("follows a catalog drafter's download, whose package names no attached repository file", () => {
-    const catalogDrafter = nativeDownload("catalog", foundId, {
-      repository: "magnitudedev/catalog-drafters", revision: "r1", path: "drafter.gguf",
+  it("follows a curated drafter's download, whose package names no attached repository file", () => {
+    const curatedDrafter = nativeDownload("curated", foundId, {
+      repository: "magnitudedev/curated-drafters", revision: "r1", path: "drafter.gguf",
     }, { _tag: "Downloading", completedBytes: 3, totalBytes: 9, stage: "downloading" })
-    const config = customModelsConfig({
-      drafters: { [foundId]: "qwen3.6-35b-a3b:gguf:q4" },
-    })
-    expect(customModelDownloads(foundId, config, [catalogDrafter]).map(({ kind }) => kind)).toEqual(["Drafter"])
+    expect(modelDownloadsFor(foundId, [curatedDrafter]).map(({ kind }) => kind)).toEqual(["Drafter"])
   })
 })
 
 describe("local models state", () => {
   const sources = (
-    models: LocalModelSourcesState["customModels"],
+    models: LocalModelSourcesState["localModels"],
     hiddenModels: LocalModelSourcesState["hiddenModels"] = [],
   ): LocalModelSourcesState => ({
-    catalogRevision: 1,
     localModelsRevision: 2,
     reconciliationComplete: true,
-    catalogModels: [],
+    exploreModels: [],
     families: [],
-    customModels: models,
+    legacyAliases: new Map(),
+    legacyDrafterAliases: new Map(),
+    localModels: models,
     hiddenModels,
     unsupported: [{
       displayName: "",
@@ -343,21 +353,22 @@ describe("local models state", () => {
       detail: "unknown architecture",
     } as never],
   })
-  const assessments = (modelIds: readonly string[]) => ({
+
+  const assessments = (modelIds: readonly string[], drafterWithheld = false) => ({
     revision: 1,
     environmentId: "environment",
     measurement: { _tag: "Measured" },
-    catalog: { _tag: "Available", sourceRevision: 1, entries: [] },
-    custom: {
+    models: {
       _tag: "Available",
       sourceRevision: 2,
       entries: modelIds.map((modelId) => ({
-        subject: { _tag: "Custom", modelId },
+        subject: { modelId },
         state: {
           _tag: "Assessed",
           capabilities,
           fingerprint: Option.none(),
           templateFingerprint: "t",
+          drafterWithheld: drafterWithheld ? Option.some(true) : Option.none(),
           profiles: [{
             _tag: "Fits",
             assessmentId: `a-${modelId}`,
@@ -377,6 +388,50 @@ describe("local models state", () => {
     },
   }) as unknown as ModelAssessmentsSnapshot
 
+  const exploreEntry = (
+    id: string,
+    groupId: string,
+    overrides: Readonly<Record<string, unknown>> = {},
+  ): ExploreModelSource => ({
+    id,
+    source: {
+      groupId,
+      legacyAliases: Option.none(),
+      description: "",
+      desired: {
+        metadata: {
+          format: "gguf",
+          architecture: "qwen35moe",
+          quantization: "q4_k_m",
+          quantizationName: "Q4_K_M",
+          storageBytes: 1,
+          maximumContextLength: Option.some(32_768),
+        },
+        profile: { contextLength: 32_768 },
+        speculativeMethod: Option.none(),
+      },
+      displayName: "Explore Model",
+      quant: {
+        repository: "owner/explore-GGUF",
+        revision: "rev1",
+        path: "model-Q4_K_M.gguf",
+        name: "Q4_K_M",
+        downloadBytes: 1,
+        projector: Option.none(),
+      },
+      drafter: Option.none(),
+      license: "apache-2.0",
+      parameterization: { architecture: "dense", totalParameters: 1 },
+      developer: { lab: "alibaba", name: "Alibaba", country: "CN" },
+      quantizationAware: false,
+      releaseDate: "2026-08-29",
+      sourceUrls: [],
+      intelligence: 1,
+      variantLabel: "Q4",
+      ...overrides,
+    },
+  }) as unknown as ExploreModelSource
+
   it("lists hidden models apart, never as callable rows, and keeps unsupported reasons renderable", () => {
     const state = projectLocalModels({
       source: sources([customSource(nativeCustomModel({ drafter: attachedDrafter }))], [customSource(nativeCustomModel({
@@ -384,9 +439,7 @@ describe("local models state", () => {
         files: [{ path: "/models/hidden.gguf", sizeBytes: 1 }],
       }))]),
       assessment: assessments([foundId]),
-      operations: [],
       runtime: [],
-      removals: new Map(),
       config: customModelsConfig({ hidden: ["hf:other/hidden-GGUF/hidden.gguf"] }),
       downloads: [],
     })
@@ -406,198 +459,124 @@ describe("local models state", () => {
       measurement: { _tag: "Measured" },
     })
   })
-  it("follows a found exact target through its projector and then its drafter without ever reporting an update", () => {
+
+  it("reports missing projector bytes on an external Explore copy without reporting an update", () => {
     const modelId = "hf:unsloth/gemma-4-E4B-it-qat-GGUF/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf"
-    const desired = { metadata: { storageBytes: 1 }, profile: { contextLength: 32_768 }, speculativeMethod: Option.none() }
-    const step = (ownership: string, missingComponents: readonly unknown[], speculative: boolean) => projectLocalModels({
-      source: { ...sources([]), catalogModels: [{
-        id: modelId,
-        source: {
-          baseId: "gemma-4-e4b-it-qat",
-          aliases: Option.none(), description: "", desired, displayName: "Gemma 4 E4B",
-          quant: { repository: "unsloth/gemma-4-E4B-it-qat-GGUF", name: "UD-Q4_K_XL" }, drafter: Option.none(),
-          license: "apache-2.0", parameterization: { architecture: "dense", totalParameters: 1 }, developer: { lab: "alibaba", name: "Alibaba", country: "CN" }, quantizationAware: true,
-          releaseDate: "2026-04-02", sourceUrls: [], intelligence: 1, variantLabel: "Q4 QAT",
-          localState: {
-            _tag: "Installed",
-            effective: { _tag: "Ready", model: { ...desired, speculativeMethod: speculative ? Option.some({ _tag: "Mtp" }) : Option.none() } },
-            installation: { _tag: "Resolved", installedBytes: 1, primaryPath: "/files/model.gguf", ownership },
-            updateState: { _tag: "Current" },
-            missingComponents,
-            storedComponents: [],
-          },
-          drafterWithheld: false,
-        },
-      } as unknown as LocalModelSourcesState["catalogModels"][number]] },
-      assessment: assessments([]),
-      operations: [],
+    const explore = exploreEntry(modelId, "gemma-4-e4b-it-qat", {
+      displayName: "Gemma 4 E4B",
+      variantLabel: "Q4 QAT",
+      quant: {
+        repository: "unsloth/gemma-4-E4B-it-qat-GGUF",
+        revision: "rev1",
+        path: "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf",
+        name: "UD-Q4_K_XL",
+        downloadBytes: 1,
+        projector: Option.some({ path: "mmproj.gguf", sizeBytes: 987_000_000 }),
+      },
+    })
+    const step = (hasProjector: boolean) => projectLocalModels({
+      source: {
+        ...sources([customSource(nativeCustomModel({
+          modelId,
+          ...(hasProjector ? { projector: { path: "/files/mmproj.gguf", sizeBytes: 987_000_000 } } : {}),
+        }))]),
+        exploreModels: [explore],
+      },
+      assessment: assessments([modelId]),
       runtime: [],
-      removals: new Map(),
       config: customModelsConfig(),
       downloads: [],
     }).models[0]
-    const projector = { component: "Projector", downloadBytes: 987_000_000 }
-    const drafter = { component: "Drafter", downloadBytes: 59_200_000 }
-    const observed = [
-      step("External", [projector, drafter], false),
-      step("Mixed", [drafter], false),
-      step("Mixed", [], true),
-    ].map((model) => model?._tag === "Catalog" ? [model.acquisitionState._tag, model.missingComponents] : undefined)
-    expect(observed).toEqual([
-      ["Installed", [projector, drafter]],
-      ["Installed", [drafter]],
-      ["Installed", []],
+
+    const lacking = step(false)
+    const complete = step(true)
+    expect(lacking?.acquisitionState._tag).toBe("External")
+    expect(lacking?.missingProjectorBytes).toEqual(Option.some(987_000_000))
+    expect(complete?.acquisitionState._tag).toBe("External")
+    expect(complete?.missingProjectorBytes).toEqual(Option.none())
+  })
+
+  it("reports a drafter withheld before an Explore model is installed, as assessment works it out per model", () => {
+    const modelId = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q8_K_XL.gguf"
+    const explore = exploreEntry(modelId, "qwen3.5-4b", {
+      displayName: "Qwen3.5 4B",
+      variantLabel: "Q8",
+      desired: {
+        metadata: {
+          format: "gguf",
+          architecture: "qwen35moe",
+          quantization: "q8_0",
+          quantizationName: "Q8_0",
+          storageBytes: 2_679_710_688,
+          maximumContextLength: Option.some(131_072),
+        },
+        profile: { contextLength: 131_072 },
+        speculativeMethod: Option.none(),
+      },
+    })
+    const offered = projectLocalModels({
+      source: { ...sources([]), exploreModels: [explore] },
+      assessment: assessments([modelId], true),
+      runtime: [],
+      config: customModelsConfig(),
+      downloads: [],
+    }).models[0]
+    expect([offered?.drafterWithheld, offered?.storageBytes, offered?.acquisitionState._tag]).toEqual([
+      true,
+      2_679_710_688,
+      "NotInstalled",
     ])
   })
 
-  it("reports a catalog drafter withheld before the model is installed, as ICN works it out per model", () => {
-    const project = (localState: unknown) => projectLocalModels({
-      source: { ...sources([]), catalogModels: [{
-        id: "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q8_K_XL.gguf",
-        source: {
-          baseId: "qwen3.5-4b",
-          aliases: Option.none(), description: "", displayName: "Qwen3.5 4B",
-          quant: { repository: "unsloth/Qwen3.5-4B-MTP-GGUF", name: "UD-Q8_K_XL" }, drafter: Option.none(),
-          desired: { metadata: { storageBytes: 2_679_710_688 }, profile: { contextLength: 131_072 }, speculativeMethod: Option.none() },
-          drafterWithheld: true,
-          license: "apache-2.0", parameterization: { architecture: "dense", totalParameters: 1 }, developer: { lab: "alibaba", name: "Alibaba", country: "CN" }, quantizationAware: false,
-          releaseDate: "2026-09-01", sourceUrls: [], intelligence: 1, variantLabel: "Q8",
-          localState,
-        },
-      } as unknown as LocalModelSourcesState["catalogModels"][number]] },
-      assessment: assessments([]),
-      operations: [],
-      runtime: [],
-      removals: new Map(),
-      config: customModelsConfig(),
-      downloads: [],
-    }).models[0]
-    const offered = project({ _tag: "NotInstalled" })
-    expect(offered?._tag === "Catalog" && [offered.drafterWithheld, offered.storageBytes]).toEqual([true, 2_679_710_688])
-  })
-
-  it("lists catalog models with their aliases and leaves hiding an external copy to ICN", () => {
-    const desired = {
-      metadata: { storageBytes: 1 },
-      profile: { contextLength: 32_768 },
-      speculativeMethod: Option.none(),
-    }
-    const catalogEntry = (id: string, baseId: string, alias: string, ownership: string, missingComponents: readonly unknown[] = []) => ({
-      id,
-      source: {
-        baseId,
-        aliases: Option.some([alias]),
-        description: "",
-        desired,
-        displayName: "Catalog Model",
-        quant: { repository: "owner/catalog-GGUF", name: "Q4_K_M" },
-        drafter: Option.none(),
-        license: "apache-2.0",
-        localState: {
-          _tag: "Installed",
-          effective: { _tag: "Ready", model: desired },
-          installation: { _tag: "Resolved", installedBytes: 1, primaryPath: `/files/${baseId}.gguf`, ownership },
-          updateState: { _tag: "Current" },
-          missingComponents,
-          storedComponents: [],
-        },
-        drafterWithheld: false,
-        parameterization: { architecture: "dense", totalParameters: 1 },
-        developer: { lab: "alibaba", name: "Alibaba", country: "CN" },
-        quantizationAware: false,
-        releaseDate: "2026-08-29",
-        sourceUrls: [],
-        intelligence: 1,
-        variantLabel: "Q4",
-      },
-    }) as unknown as LocalModelSourcesState["catalogModels"][number]
+  it("lists Explore models with their legacy aliases and moves hidden copies out of models", () => {
     const external = "hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
     const owned = "hf:unsloth/Qwen3.6-27B-GGUF/Qwen3.6-27B-UD-Q4_K_XL.gguf"
     const externalAlias = "qwen3.6-35b-a3b:gguf:q4"
     const ownedAlias = "qwen3.6-27b:gguf:q4"
-    const state = projectLocalModels({
-      source: { ...sources([]), catalogModels: [catalogEntry(external, "qwen3.6-35b-a3b", externalAlias, "External"), catalogEntry(owned, "qwen3.6-27b", ownedAlias, "Magnitude")] },
-      assessment: assessments([]),
-      operations: [],
-      runtime: [],
-      removals: new Map(),
-      config: customModelsConfig({ hidden: [external, owned] as never }),
-      downloads: [],
-    })
-    expect(state.models.map(({ modelId }) => modelId)).toEqual([external, owned])
-    expect(state.hidden).toEqual([])
-    expect(state.models[1]?._tag === "Catalog" && state.models[1].catalogData.aliases).toEqual([ownedAlias])
-    expect(state.models[0]?._tag === "Catalog" && state.models[0].catalogData.aliases).toEqual([externalAlias])
-    const hiddenCopy = projectLocalModels({
-      source: { ...sources([]), catalogModels: [catalogEntry(external, "qwen3.6-35b-a3b", externalAlias, "External")] },
-      assessment: assessments([]),
-      operations: [],
-      runtime: [],
-      removals: new Map(),
-      config: customModelsConfig({ hidden: [externalAlias] as never }),
-      downloads: [],
-    })
-    expect(hiddenCopy.models[0]?._tag === "Catalog" && hiddenCopy.models[0].catalogData.aliases).toEqual([])
+    const exploreExternal = exploreEntry(external, "qwen3.6-35b-a3b", { legacyAliases: Option.some([externalAlias]) })
+    const exploreOwned = exploreEntry(owned, "qwen3.6-27b", { legacyAliases: Option.some([ownedAlias]) })
 
-    // ICN no longer attributes a hidden external copy: the catalog model isn't installed and the copy
-    // is a hidden found model under its ID, until it is unhidden.
-    const alias = external
-    const notInstalled = { ...catalogEntry(external, "qwen3.6-35b-a3b", externalAlias, "External"), source: {
-      ...catalogEntry(external, "qwen3.6-35b-a3b", externalAlias, "External").source, localState: { _tag: "NotInstalled" },
-    } } as unknown as LocalModelSourcesState["catalogModels"][number]
+    const visible = projectLocalModels({
+      source: {
+        ...sources([
+          customSource(nativeCustomModel({ modelId: external })),
+          customSource(nativeCustomModel({
+            modelId: owned,
+            origin: { _tag: "Added", repository: "unsloth/Qwen3.6-27B-GGUF", commit: "rev1" },
+          })),
+        ]),
+        exploreModels: [exploreExternal, exploreOwned],
+      },
+      assessment: assessments([external, owned]),
+      runtime: [],
+      config: customModelsConfig(),
+      downloads: [],
+    })
+    expect(visible.models.map(({ modelId }) => modelId)).toEqual([external, owned])
+    expect(visible.models[0]?.legacyAliases).toEqual([externalAlias])
+    expect(visible.models[1]?.legacyAliases).toEqual([ownedAlias])
+    expect(visible.hidden).toEqual([])
+
     const hidden = projectLocalModels({
       source: {
-        ...sources([], [customSource(nativeCustomModel({ modelId: alias, files: [{ path: "/files/model.gguf", sizeBytes: 1 }] }))]),
-        catalogModels: [notInstalled],
+        ...sources([], [customSource(nativeCustomModel({ modelId: external, files: [{ path: "/files/model.gguf", sizeBytes: 1 }] }))]),
+        exploreModels: [exploreExternal],
       },
       assessment: assessments([]),
-      operations: [],
       runtime: [],
-      removals: new Map(),
-      config: customModelsConfig({ hidden: [alias] as never }),
+      config: customModelsConfig({ hidden: [external] }),
       downloads: [],
     })
-    expect(hidden.models.map((model) => [model.modelId, model.acquisitionState._tag])).toEqual([[external, "NotInstalled"]])
-    expect(hidden.hidden.map(({ modelId }) => modelId)).toEqual([alias])
-    const unhidden = projectLocalModels({
-      source: { ...sources([]), catalogModels: [catalogEntry(external, "qwen3.6-35b-a3b", externalAlias, "External")] },
-      assessment: assessments([]),
-      operations: [],
-      runtime: [],
-      removals: new Map(),
-      config: customModelsConfig(),
-      downloads: [],
-    })
-    expect(unhidden.models.map((model) => [model.modelId, model.acquisitionState._tag])).toEqual([[external, "Installed"]])
-    expect(unhidden.hidden).toEqual([])
-
-    // An exact target found without its projector is installed and current; the projector is
-    // reported on its own so clients can offer it, never as an update.
-    const lacking = projectLocalModels({
-      source: {
-        ...sources([]),
-        catalogModels: [catalogEntry(external, "qwen3.6-35b-a3b", externalAlias, "External", [{ component: "Projector", downloadBytes: 1_034_945_421 }])],
-      },
-      assessment: assessments([]),
-      operations: [],
-      runtime: [],
-      removals: new Map(),
-      config: customModelsConfig(),
-      downloads: [],
-    })
-    const [lackingModel] = lacking.models
-    expect(lackingModel?.acquisitionState._tag).toBe("Installed")
-    expect(lackingModel?._tag === "Catalog" && lackingModel.missingComponents)
-      .toEqual([{ component: "Projector", downloadBytes: 1_034_945_421 }])
-    expect(state.models.every((model) => model._tag === "Catalog" && model.missingComponents.length === 0)).toBe(true)
+    expect(hidden.models).toEqual([])
+    expect(hidden.hidden.map(({ modelId }) => modelId)).toEqual([external])
   })
 
   it("moves a found model the engine cannot run into the unsupported list with its reasons", () => {
     const unsupportedId = "hf:other/unsupported-GGUF/unsupported.gguf"
     const snapshot = assessments([foundId, unsupportedId]) as unknown as {
-      custom: { entries: Array<{ subject: { modelId: string }; state: { profiles: unknown[] } }> }
+      models: { entries: Array<{ subject: { modelId: string }; state: { profiles: unknown[] } }> }
     }
-    snapshot.custom.entries[1]!.state.profiles = [{
+    snapshot.models.entries[1]!.state.profiles = [{
       _tag: "Unsupported",
       profile: Option.some({ contextLength: 32_768 }),
       reasons: [{ _tag: "Architecture", architecture: "deepseek4" }],
@@ -610,9 +589,7 @@ describe("local models state", () => {
         files: [{ path: "/models/unsupported.gguf", sizeBytes: 1 }],
       }))]), unsupported: [] },
       assessment: snapshot as unknown as ModelAssessmentsSnapshot,
-      operations: [],
       runtime: [],
-      removals: new Map(),
       config: customModelsConfig(),
       downloads: [],
     })
@@ -626,12 +603,13 @@ describe("local models state", () => {
       detail: "unknown architecture deepseek4",
     }])
   })
+
   it("renders decoded engine reasons with optional fields and kernel statics", () => {
     const unsupportedId = "hf:unsloth/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_K_M.gguf"
     const snapshot = assessments([unsupportedId]) as unknown as {
-      custom: { entries: Array<{ state: { profiles: unknown[] } }> }
+      models: { entries: Array<{ state: { profiles: unknown[] } }> }
     }
-    snapshot.custom.entries[0]!.state.profiles = [{
+    snapshot.models.entries[0]!.state.profiles = [{
       _tag: "Unsupported",
       profile: Option.some({ contextLength: 40_960 }),
       reasons: [
@@ -649,9 +627,7 @@ describe("local models state", () => {
         files: [{ path: "/models/Qwen3-0.6B-Q4_K_M.gguf", sizeBytes: 1 }],
       }))]), unsupported: [] },
       assessment: snapshot as unknown as ModelAssessmentsSnapshot,
-      operations: [],
       runtime: [],
-      removals: new Map(),
       config: customModelsConfig(),
       downloads: [],
     })
@@ -668,9 +644,9 @@ describe("local models state", () => {
     const unsupportedId = "hf:unsloth/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_K_M.gguf"
     const decodeReasons = Schema.decodeUnknownSync(Schema.parseJson(Schema.Array(UnsupportedReason)))
     const snapshot = assessments([unsupportedId]) as unknown as {
-      custom: { entries: Array<{ state: { profiles: unknown[] } }> }
+      models: { entries: Array<{ state: { profiles: unknown[] } }> }
     }
-    snapshot.custom.entries[0]!.state.profiles = [{
+    snapshot.models.entries[0]!.state.profiles = [{
       _tag: "Unsupported",
       profile: Option.some({ contextLength: 40_960 }),
       reasons: decodeReasons(JSON.stringify([
@@ -686,9 +662,7 @@ describe("local models state", () => {
         files: [{ path: "/models/Qwen3-0.6B-Q4_K_M.gguf", sizeBytes: 1 }],
       }))]), unsupported: [] },
       assessment: snapshot as unknown as ModelAssessmentsSnapshot,
-      operations: [],
       runtime: [],
-      removals: new Map(),
       config: customModelsConfig(),
       downloads: [],
     })

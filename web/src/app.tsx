@@ -573,9 +573,9 @@ export function AppShell({ page, navigate, platform, serviceState, footer, child
     {narrow && open && <NavigationDrawer page={page} navigate={navigate} serviceState={serviceState} onClose={() => setOpen(false)} />}
   </div>
 }
-/** Models on this computer: the user's own, and catalog models installed or on their way. */
+/** Models on this computer: installed, external, or downloading. */
 const modelsOnComputer = (state: LocalModelsState) =>
-  state.models.filter(model => model._tag === "Custom" || model.acquisitionState._tag !== "NotInstalled").length
+  state.models.filter(model => Option.isSome(model.origin) || model.acquisitionState._tag !== "NotInstalled").length
 /** A page tab at the top of the sidebar, as main's sidebar drew them: icon and name, highlighted while its page shows. */
 function NavTab({ label, name, icon, current, onClick, status }: { label: string; name?: string; icon: ReactNode; current: boolean; onClick?: () => void; status?: ReactNode }) {
   return <Button variant="ghost" disabled={!onClick} onClick={onClick} aria-label={name} aria-current={current ? "page" : undefined}

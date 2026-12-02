@@ -14,7 +14,7 @@ let page = params.get('page') ?? 'models'
 const listeners = new Set<() => void>()
 const models = ['Qwen3.6 35B-A3B','Gemma 4 26B-A4B','Nemotron 3.5 Lightning 30B-A3B','Qwen3.5 4B','Gemma 4 12B'].map((name,index) => ({...makeSetupModel(true), modelId: `${['qwen','gemma','nemotron','qwen','gemma'][index]}-${index}:gguf:q4`, presentation:{...makeSetupModel(true).presentation,displayName:name}, storageBytes:17800000000, servingState:{...makeSetupModel(false).servingState,assessment:{...makeSetupModel(false).servingState.assessment,residency:{_tag:'Resident' as const,performance:{_tag:'Estimated' as const,samples:[{contextTokens:25000,estimatedTokensPerSecond:66},{contextTokens:50000,estimatedTokensPerSecond:59},{contextTokens:75000,estimatedTokensPerSecond:54},{contextTokens:100000,estimatedTokensPerSecond:49}]}}}}}))
 const preferenceModels = models.map((model, index) => ({ ...model,
- catalogData: { ...model.catalogData, intelligence: 10 + index * 20 },
+ explore: Option.map(model.explore, (explore) => ({ ...explore, intelligence: 10 + index * 20 })),
 }))
 const modelState = {models, preparation:{discovery:{complete:true,modelsFound:5},assessment:{complete:true,settledModels:5,totalModels:5},measurement:{_tag:'Measured' as const}},unsupported:[],hidden:[]}
 const servableModels = Schema.decodeUnknownSync(InferenceModelsResponseSchema)({

@@ -2274,7 +2274,7 @@ mod tests {
 
     fn test_target_with_key(model_id: &str, configuration_key: &str) -> ResolvedResidencyTarget {
         ResolvedResidencyTarget {
-            model_id: format!("{model_id}:gguf:test")
+            model_id: format!("hf:test/{model_id}/{model_id}.gguf")
                 .parse()
                 .expect("valid test model ID"),
             configuration: test_configuration(model_id),
@@ -2294,7 +2294,7 @@ mod tests {
             }
         });
         let (instance_id, model_id) = loads.recv().await.expect("first load admitted");
-        assert_eq!(model_id, "model-a:gguf:test");
+        assert_eq!(model_id, "hf:test/model-a/model-a.gguf");
         let second = tokio::spawn({
             let client = client.clone();
             async move {
@@ -2361,7 +2361,7 @@ mod tests {
         });
         let (replacement_id, replacement_model_id) =
             loads.recv().await.expect("replacement configuration load");
-        assert_eq!(replacement_model_id, "model-a:gguf:test");
+        assert_eq!(replacement_model_id, "hf:test/model-a/model-a.gguf");
         assert_ne!(replacement_id, first.id);
         assert!(matches!(
             replacement.await.expect("replacement task"),
@@ -2384,7 +2384,7 @@ mod tests {
             .await
             .expect("warm acquisition");
         let _ = loads.recv().await.expect("resident load");
-        let package = ModelPackageId("model-a:gguf:test".to_owned());
+        let package = ModelPackageId("hf:test/model-a/model-a.gguf".to_owned());
         let lifecycle = || async {
             client.snapshot().await.unwrap().instances.last().map(|instance| instance.lifecycle.clone())
         };
@@ -2429,7 +2429,7 @@ mod tests {
 
         client.stop(first_id.clone()).await.expect("first stop");
         let (second_id, second_model) = loads.recv().await.expect("second load admitted");
-        assert_eq!(second_model, "model-b:gguf:test");
+        assert_eq!(second_model, "hf:test/model-b/model-b.gguf");
         client
             .stop(first_id)
             .await
@@ -2447,7 +2447,7 @@ mod tests {
 
         client.stop(second_id).await.expect("second stop");
         let (third_id, third_model) = loads.recv().await.expect("third load admitted");
-        assert_eq!(third_model, "model-c:gguf:test");
+        assert_eq!(third_model, "hf:test/model-c/model-c.gguf");
         client.stop(third_id).await.expect("third stop");
         assert_explicit_stop(first.await.expect("first task"));
         assert_explicit_stop(second.await.expect("second task"));
@@ -2831,7 +2831,7 @@ mod tests {
 
         drop(lease);
         let (_, model_id) = loads.recv().await.expect("replacement load");
-        assert_eq!(model_id, "model-b:gguf:test");
+        assert_eq!(model_id, "hf:test/model-b/model-b.gguf");
         assert!(matches!(
             replacement.await.expect("replacement task"),
             Ok(ResidencyGrant::Ready(_))

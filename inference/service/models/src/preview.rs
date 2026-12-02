@@ -2552,13 +2552,25 @@ impl ManagedModelStore {
         commit: &str,
         file: &HuggingFaceRepositoryFile,
     ) -> Option<CachedRemoteHeader> {
-        self.cache
+        if let Some(header) = self
+            .cache
             .read_index::<CachedRemoteGgufHeader>(
                 ModelIndexKind::HuggingFaceGgufHeader,
                 &remote_header_evidence(self.client.endpoint(), repository, commit, &file.path),
             )
             .filter(|cached| cached.content == file.content)
             .map(|cached| cached.header)
+        {
+            return Some(header);
+        }
+        let sha256 = match &file.content {
+            ContentIdentity::Sha256 { value } => Some(value.as_str()),
+            _ => None,
+        };
+        let path_str = file.path.to_string_lossy();
+        self.cache
+            .lookup_seeded_header(repository, commit, &path_str, sha256)
+            .map(|digest| CachedRemoteHeader::Read { digest })
     }
 
     /// The exact package a repository-snapshot preview describes, identified as the same package
@@ -2602,24 +2614,16 @@ impl ManagedModelStore {
         })
     }
 
-    /// The catalog model whose installed target, in any location, has these bytes: the `local:`
-    /// digest and primary size of a file on disk. A copy of a catalog target's bytes, wherever it
-    /// is, is that catalog model.
+    /// The installed model, in any location, whose primary weights have these bytes: the `local:`
+    /// digest and primary size of a file on disk.
     #[must_use]
-    pub fn catalog_model_with_content(
+    pub fn installed_model_with_content(
         &self,
         local_digest: &str,
         primary_size: u64,
     ) -> Option<ModelId> {
         let snapshot = self.installed_packages.read().ok()?;
         snapshot.records.values().find_map(|record| {
-            let magnitude_service_contracts::models::InstalledCatalogAttribution::Attributed {
-                model_id,
-                variant_id,
-            } = &record.installed.catalog_attribution
-            else {
-                return None;
-            };
             let primary = record.installed.package.primary_weights()?;
             (primary.size_bytes == primary_size
                 && record
@@ -2627,16 +2631,8 @@ impl ManagedModelStore {
                     .as_ref()
                     .and_then(|evidence| evidence.local_digest.as_deref())
                     == Some(local_digest))
-            .then(|| {
-                self.config
-                    .catalog_models
-                    .iter()
-                    .find(|definition| {
-                        definition.model_id == *model_id && definition.variant_id == *variant_id
-                    })
-                    .map(crate::catalog_models::catalog_id)
-                    .unwrap_or_else(|| ModelId::catalog(model_id, variant_id))
-            })
+            .then(|| record.model_id())
+            .flatten()
         })
     }
 
@@ -4018,7 +4014,8 @@ mod tests {
     fn catalog_with_target(
         repository: &str,
         commit: &str,
-    ) -> magnitude_service_contracts::models::RecommendableModelCatalog {
+    ) -> crate::catalog::RecommendableModelCatalog {
+        use crate::catalog::{CatalogBaseId, CatalogQuant, CatalogVariantId, RecommendableModel, RecommendableModelCatalog};
         use magnitude_service_contracts::models::*;
         let package = ModelPackage {
             id: ModelPackageId("package_catalog".to_owned()),
@@ -4069,7 +4066,7 @@ mod tests {
                     country: "CN".to_owned(),
                 },
                 intelligence: 1,
-                quant: magnitude_service_contracts::models::CatalogQuant {
+                quant: crate::CatalogQuant {
                     repository: "publisher/model-GGUF".to_owned(),
                     name: "Q4_K_M".to_owned(),
                 },
@@ -4649,7 +4646,7 @@ mod tests {
                 .file("missing-Q4_K_M.gguf", 2_000_000_000, None),
         ]);
         let (_temporary, store) = stub_store(endpoint).await;
-        let gemma: ModelId = "gemma-test:gguf:q4".parse().unwrap();
+        let gemma: ModelId = "hf:unsloth/gemma-4-E2B-it-GGUF/gemma-4-E2B-it-UD-Q4_K_XL.gguf".parse().unwrap();
         let catalog = vec![(gemma.clone(), catalog_fingerprint("gemma-4-E2B-it-qat-UD-Q4_K_XL"))];
         let variants = |results: BTreeMap<String, Checked>| {
             results
@@ -4713,7 +4710,7 @@ mod tests {
                 ),
         ]);
         let (_temporary, store) = stub_store(endpoint).await;
-        let gemma: ModelId = "gemma-test:gguf:q4".parse().unwrap();
+        let gemma: ModelId = "hf:unsloth/gemma-4-E2B-it-GGUF/gemma-4-E2B-it-UD-Q4_K_XL.gguf".parse().unwrap();
         let discovery = shape_discovery(
             &store,
             &["gemma4", "qwen35"],
@@ -4821,7 +4818,7 @@ mod tests {
                 .file("Qwen3.5-4B-MTP-Q3_K_M.gguf", length, Some(moved)),
         ]);
         let (_temporary, store) = stub_store(endpoint).await;
-        let qwen: ModelId = "qwen-test:gguf:q4".parse().unwrap();
+        let qwen: ModelId = "hf:unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf".parse().unwrap();
         let results = search_all(&shape_discovery(
             &store,
             &["qwen35"],
@@ -4858,7 +4855,7 @@ mod tests {
                 .file("Bonsai-27B-PTQ1_0.gguf", length, Some(header)),
         ]);
         let (_temporary, store) = stub_store(endpoint).await;
-        let qwen: ModelId = "qwen-test:gguf:q4".parse().unwrap();
+        let qwen: ModelId = "hf:unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf".parse().unwrap();
         let results = search_all(&shape_discovery(
             &store,
             &["qwen35"],
@@ -5139,14 +5136,14 @@ mod tests {
         ]);
         let (_temporary, store) = stub_store(endpoint).await;
         let catalog = vec![(
-            "gemma-test:gguf:q4".parse::<ModelId>().unwrap(),
+            "hf:unsloth/gemma-4-E2B-it-GGUF/gemma-4-E2B-it-UD-Q4_K_XL.gguf".parse::<ModelId>().unwrap(),
             catalog_fingerprint("gemma-4-E2B-it-qat-UD-Q4_K_XL"),
         )];
         let results = search_all(&shape_discovery(&store, &["gemma4"], catalog)).await;
         for repository in ["someone/Listing-Refused-GGUF", "someone/Header-Refused-GGUF"] {
             assert_eq!(
                 results[repository].variant_of,
-                Some("gemma-test:gguf:q4".parse::<ModelId>().unwrap()),
+                Some("hf:unsloth/gemma-4-E2B-it-GGUF/gemma-4-E2B-it-UD-Q4_K_XL.gguf".parse::<ModelId>().unwrap()),
                 "{repository}: a refused read was never cached, and the check ran again once \
                  Retry-After passed"
             );
@@ -5250,7 +5247,7 @@ mod tests {
                 ),
         ]);
         let (_temporary, store) = stub_store(endpoint).await;
-        let qwen: ModelId = "qwen-test:gguf:q4".parse().unwrap();
+        let qwen: ModelId = "hf:unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf".parse().unwrap();
         let catalog = vec![(qwen.clone(), catalog_fingerprint(fixture))];
         let variant = || async {
             search_all(&shape_discovery(&store, &["qwen35"], catalog.clone()))
