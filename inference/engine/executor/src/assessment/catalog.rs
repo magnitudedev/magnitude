@@ -41,16 +41,14 @@ use std::path::Path;
 /// declaration's domain at its shapes fails here, not at a device's load.
 const REQUIRED: [&str; 2] = ["qwen3.8-flash-next:gguf:q6", "deepseek-v4.1-flash:gguf:mxfp4"];
 
-/// Whether the catalog serves a model: its support level
-/// (`catalog/models.json`) is neither disabled nor deprecated.
+/// Whether the catalog serves a model: it is listed in `catalog/models.json`.
 pub(super) fn serves() -> impl Fn(&str) -> bool + Sync {
-    let levels = support_levels();
-    move |name| !matches!(levels.get(name).map(String::as_str), Some("disabled" | "deprecated"))
+    let models = catalog_model_ids();
+    move |name| models.contains(name)
 }
 
-/// Each catalog model's support level (`catalog/models.json`), by catalog
-/// model ID.
-fn support_levels() -> BTreeMap<String, String> {
+/// Every catalog model ID declared in `catalog/models.json`.
+fn catalog_model_ids() -> std::collections::BTreeSet<String> {
     let catalog: serde_json::Value =
         serde_json::from_slice(include_bytes!("../../../../catalog/models.json")).unwrap();
     catalog["models"]
@@ -59,18 +57,12 @@ fn support_levels() -> BTreeMap<String, String> {
         .iter()
         .flat_map(|model| {
             let id = model["id"].as_str().unwrap();
-            let level = model["support"]["level"].as_str().unwrap();
             model["sources"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .flat_map(|source| source["variants"].as_array().unwrap())
-                .map(move |variant| {
-                    (
-                        format!("{id}:{}", variant["variantId"].as_str().unwrap()),
-                        level.to_owned(),
-                    )
-                })
+                .map(move |variant| format!("{id}:{}", variant["variantId"].as_str().unwrap()))
         })
         .collect()
 }

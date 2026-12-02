@@ -1,14 +1,14 @@
 import { Context, Effect, Layer, ParseResult, Schema, Stream } from "effect"
 import { IcnCatalog, IcnLocalModels, type IcnLocalModelsService } from "@magnitudedev/icn"
 import {
-  CatalogFormModelIdSchema,
   CustomFormModelIdSchema,
+  HuggingFaceFormModelIdSchema,
 } from "@magnitudedev/acn-protocol"
 import type { CatalogModel, CustomModel, ModelFamily, UnsupportedLocalModel } from "@magnitudedev/icn-protocol/schemas"
 import { materializeProjection } from "./materialized-projection"
 
 export interface CatalogModelSource {
-  readonly id: typeof CatalogFormModelIdSchema.Type
+  readonly id: typeof HuggingFaceFormModelIdSchema.Type
   readonly source: Omit<CatalogModel, "id">
 }
 
@@ -36,8 +36,8 @@ export interface LocalModelSourcesApi {
 
 export class LocalModelSources extends Context.Tag("LocalModelSources")<LocalModelSources, LocalModelSourcesApi>() {}
 
-const catalogModelId = (value: string): Effect.Effect<typeof CatalogFormModelIdSchema.Type, ParseResult.ParseError> =>
-  Schema.decodeUnknown(CatalogFormModelIdSchema)(value)
+const catalogModelId = (value: string): Effect.Effect<typeof HuggingFaceFormModelIdSchema.Type, ParseResult.ParseError> =>
+  Schema.decodeUnknown(HuggingFaceFormModelIdSchema)(value)
 
 /** A row whose identity the protocol cannot carry is a native contract defect; it is logged, not fatal. */
 const customModelSources = (models: readonly CustomModel[]): Effect.Effect<readonly CustomModelSource[]> =>

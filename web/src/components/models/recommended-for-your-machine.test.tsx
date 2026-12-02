@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
 import { Option } from "effect"
-import { CatalogFormModelIdSchema, type LocalModel, type RecommendedModel } from "@magnitudedev/sdk"
+import { HuggingFaceFormModelIdSchema, type LocalModel, type RecommendedModel } from "@magnitudedev/sdk"
 import { makeSetupModel } from "@magnitudedev/client-common/fixtures/model"
 import { hardwareBenchmarkView, type HardwareBenchmarkView } from "./benchmark"
 import { offeredFromRecommendation } from "./data"
@@ -10,10 +10,10 @@ import { RecommendedForYourMachine, selectedModel, useRecommendedSelection } fro
 import type { Recommendation } from "./recommendations"
 
 const GB = 1e9
-const ladder = [4, 6].map(bits => ({ ...makeSetupModel(false), modelId: CatalogFormModelIdSchema.make(`flash:gguf:q${bits}`), storageBytes: bits * 20 * GB }) as LocalModel)
+const ladder = [4, 6].map(bits => ({ ...makeSetupModel(false), modelId: HuggingFaceFormModelIdSchema.make(`hf:unsloth/flash-GGUF/flash-q${bits}.gguf`), storageBytes: bits * 20 * GB }) as LocalModel)
 const recommendation = {
   base: "flash", name: "Qwen3.8 Flash Next", developer: { lab: "alibaba", name: "Alibaba", country: "CN" },
-  chosen: Option.some("flash:gguf:q4"), rungs: ladder.map(model => model.modelId),
+  chosen: Option.some("hf:unsloth/flash-GGUF/flash-q4.gguf"), rungs: ladder.map(model => model.modelId),
 } as unknown as RecommendedModel
 const recommendations: readonly Recommendation[] = [
   { model: offeredFromRecommendation(recommendation, new Map(ladder.map(model => [model.modelId, model])), "Device", null)!, note: "Smartest that runs well here" },
@@ -64,8 +64,8 @@ describe("Recommended for your machine", () => {
       renderToStaticMarkup(<Probe />)
       return quant
     }
-    expect(chosen(new Set())).toBe("flash:gguf:q4")
-    expect(chosen(new Set(["flash:gguf:q6"]))).toBe("flash:gguf:q6")
+    expect(chosen(new Set())).toBe("hf:unsloth/flash-GGUF/flash-q4.gguf")
+    expect(chosen(new Set(["hf:unsloth/flash-GGUF/flash-q6.gguf"]))).toBe("hf:unsloth/flash-GGUF/flash-q6.gguf")
   })
 
   it("maps every benchmark phase and edge state consistently", () => {

@@ -1,12 +1,12 @@
 import { Effect, Option } from "effect"
 import { describe, expect, it, vi } from "vitest"
-import { CatalogFormModelIdSchema, ModelSourceUnavailable } from "@magnitudedev/sdk"
+import { HuggingFaceFormModelIdSchema, ModelSourceUnavailable } from "@magnitudedev/sdk"
 import { acquisitionHint, parseCatalogComponent, pull, pullComponent, pullJson, readSearch, renderInspection, renderPull, type PullResult } from "./hugging-face-runtime"
 import type { CliModelsClient } from "./inference-client"
 import { parseDrafterArgument, parsePullReference } from "./model-references"
 import { fitsAssessment, makeHardware, makeInspection, TEST_REPOSITORY } from "./fixtures/inference"
 
-const catalogModel = CatalogFormModelIdSchema.make("qwen-test:gguf:q4")
+const catalogModel = HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen-Test-GGUF/Qwen-Test-UD-Q4_K_XL.gguf")
 const [tooLarge, onDisk, recommended, unsupported] = makeInspection().versions
 
 describe("models show with a named version that doesn't run here", () => {

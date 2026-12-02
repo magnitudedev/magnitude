@@ -8,7 +8,7 @@ use magnitude_service_contracts::InventoryError;
 use magnitude_service_contracts::models::{
     CatalogBaseId, CatalogComponent, CatalogDrafter, CatalogInstallationAdmission, CatalogInstallationRemoval,
     CatalogMissingComponent, CatalogModel, CatalogModelState, CatalogVariantId,
-    CatalogModelUpdate, CatalogModels, CatalogModelsResponse, CatalogPackageRole, CatalogSupport,
+    CatalogModelUpdate, CatalogModels, CatalogModelsResponse, CatalogPackageRole,
     CatalogUpdatePart,
     EffectiveModel,
     InstalledCatalogAttribution, InstalledModelPackage, ModelAssessmentSubject,
@@ -98,60 +98,34 @@ fn held_outside_store<'a>(
     })
 }
 
-/// Unavailable catalog models cannot be installed or loaded; their files remain removable.
-pub(crate) fn reject_unavailable(
-    model_id: &ModelId,
-    definition: &RecommendableModel,
-) -> Result<(), InventoryError> {
-    match &definition.support {
-        CatalogSupport::Supported { .. } => Ok(()),
-        CatalogSupport::Disabled { reason, .. } => Err(InventoryError::ModelOperation {
-            code: "catalog_model_disabled".to_owned(),
-            message: format!("catalog model {model_id} is disabled ({reason})"),
-            retryable: false,
-        }),
-        CatalogSupport::Deprecated { replacement, reason, .. } => Err(InventoryError::ModelOperation {
-            code: "catalog_model_deprecated".to_owned(),
-            message: format!("catalog model {model_id} is deprecated ({reason}); use {replacement}"),
-            retryable: false,
-        }),
-    }
-}
-
 impl ModelDomainResolver {
     pub fn serving_configuration(
         &self,
         model_id: &ModelId,
     ) -> Result<ModelServingConfiguration, InventoryError> {
-        match model_id.parsed() {
-            ParsedModelId::Catalog { .. } => {
-                reject_unavailable(model_id, self.catalog_definition(model_id)?)?;
-                self.effective_catalog_configuration(model_id)
-            }
-            ParsedModelId::HuggingFace { .. } | ParsedModelId::Local { .. } => {
-                self.custom_serving_configuration(model_id)
-            }
+        let model_id = self.canonical_model_id(model_id.clone())?;
+        if self.catalog_definition(&model_id).is_ok() {
+            self.effective_catalog_configuration(&model_id)
+        } else {
+            self.custom_serving_configuration(&model_id)
         }
     }
 
-    /// The model a request names: a custom ID a catalog model lists as an alias (the ID a copy of
-    /// its exact target had as a found model before it was attributed) is that catalog model; a
+    /// The model a request names: a legacy `<base>:<variant>` ID or external copy alias of a
+    /// current recommended model resolves to that recommended model's canonical `hf:` ID; a
     /// retired catalog ID whose installed target package is still in Magnitude's store resolves to
-    /// that target's custom ID; every other ID is itself.
+    /// that target's `hf:` custom ID; every other ID is itself.
     pub fn canonical_model_id(&self, model_id: ModelId) -> Result<ModelId, InventoryError> {
+        if let Some(definition) = self.catalog.models.iter().find(|definition| {
+            catalog_id(definition) == model_id || legacy_catalog_id(definition) == model_id
+        }) {
+            return Ok(catalog_id(definition));
+        }
         if let ParsedModelId::Catalog {
             base_id,
             variant_id,
         } = model_id.parsed()
         {
-            if self
-                .catalog
-                .models
-                .iter()
-                .any(|model| model.model_id == base_id && model.variant_id == variant_id)
-            {
-                return Ok(model_id);
-            }
             let retired_packages = self
                 .inventory
                 .catalog_affiliations
@@ -200,7 +174,13 @@ impl ModelDomainResolver {
         let aliased = catalog_aliases(records.records.values(), None)
             .into_iter()
             .find(|(_, aliases)| aliases.contains(&model_id))
-            .map(|((base, variant), _)| ModelId::catalog(&base, &variant));
+            .and_then(|((base, variant), _)| {
+                self.catalog
+                    .models
+                    .iter()
+                    .find(|definition| definition.model_id == base && definition.variant_id == variant)
+                    .map(catalog_id)
+            });
         Ok(aliased.unwrap_or(model_id))
     }
 
@@ -418,10 +398,15 @@ impl ModelDomainResolver {
                         &local_files,
                         self.catalog_drafter_fit(&catalog_id(definition)),
                     );
-                    model.aliases = aliases
-                        .get(&(definition.model_id.clone(), definition.variant_id.clone()))
-                        .map(|aliases| aliases.iter().cloned().collect())
-                        .unwrap_or_default();
+                    let mut model_aliases = BTreeSet::new();
+                    model_aliases.insert(legacy_catalog_id(definition));
+                    if let Some(external) =
+                        aliases.get(&(definition.model_id.clone(), definition.variant_id.clone()))
+                    {
+                        model_aliases.extend(external.iter().cloned());
+                    }
+                    model_aliases.remove(&model.id);
+                    model.aliases = model_aliases.into_iter().collect();
                     model
                 })
                 .collect(),
@@ -436,11 +421,12 @@ impl ModelDomainResolver {
         component: CatalogComponent,
     ) -> Result<Option<ServableModelBundle>, InventoryError> {
         let definition = self.catalog_definition(id)?;
+        let canonical = catalog_id(definition);
         let model = self
             .catalog_snapshot()?
             .models
             .into_iter()
-            .find(|model| model.id == *id)
+            .find(|model| model.id == canonical)
             .ok_or_else(|| InventoryError::NotFound(id.to_string()))?;
         let CatalogModelState::Installed {
             missing_components, ..
@@ -475,7 +461,7 @@ impl ModelDomainResolver {
         self.catalog
             .models
             .iter()
-            .find(|definition| catalog_id(definition) == *id)
+            .find(|definition| catalog_id(definition) == *id || legacy_catalog_id(definition) == *id)
             .ok_or_else(|| InventoryError::NotFound(id.to_string()))
     }
 
@@ -875,6 +861,7 @@ fn catalog_model(
     let desired = desired_configuration(definition, fit);
     CatalogModel {
         id: catalog_id(definition),
+        base_id: definition.model_id.clone(),
         desired: ready_model(&desired.bundle, desired.profile),
         drafter_withheld: fit.withheld,
         display_name: definition.display_name.clone(),
@@ -894,7 +881,7 @@ fn catalog_model(
             .collect(),
         parameterization: definition.parameterization.clone(),
         developer: definition.developer.clone(),
-        support: definition.support.clone(),
+        intelligence: definition.intelligence,
         quant: definition.quant.clone(),
         drafter: catalog_drafter(definition),
         quantization_aware: definition.quantization_aware,
@@ -1475,8 +1462,33 @@ fn catalog_aliases<'a>(
     aliases
 }
 
-pub(crate) fn catalog_id(definition: &RecommendableModel) -> ModelId {
+/// The legacy `<base>:<variant>` ID a recommended model carried before unified Hugging Face IDs;
+/// kept as an alias so stored references, slots, harnesses and CLI invocations migrate seamlessly.
+pub(crate) fn legacy_catalog_id(definition: &RecommendableModel) -> ModelId {
     ModelId::catalog(&definition.model_id, &definition.variant_id)
+}
+
+/// The canonical Hugging Face ID of a recommended model (`hf:<owner>/<repo>/<first-shard>`).
+pub(crate) fn catalog_id(definition: &RecommendableModel) -> ModelId {
+    let target = catalog_target(definition);
+    if let (
+        magnitude_service_contracts::models::ModelPackageSource::HuggingFace { repository, .. },
+        Some(primary),
+    ) = (&target.source, target.primary_weights())
+        && let Some(selector) = primary
+            .path
+            .components()
+            .map(|component| component.as_os_str().to_str())
+            .collect::<Option<Vec<_>>>()
+            .map(|parts| parts.join("/"))
+        && let (Ok(repo_id), Ok(selector_id)) = (
+            magnitude_service_contracts::models::HuggingFaceRepositoryId::new(repository.clone()),
+            magnitude_service_contracts::models::HuggingFaceArtifactSelector::new(selector),
+        )
+    {
+        return ModelId::hugging_face(&repo_id, &selector_id);
+    }
+    legacy_catalog_id(definition)
 }
 
 /// Ownership is of the model's own weights: where the selected target's copies are. A catalog
@@ -1536,7 +1548,7 @@ mod tests {
     use std::path::PathBuf;
 
     use magnitude_service_contracts::models::{
-        CatalogBaseId, CatalogPackageAffiliation, CatalogSupport,
+        CatalogBaseId, CatalogPackageAffiliation,
         CatalogVariantId, ModelFile, ModelFileId, ModelFileRole, ModelPackage,
         ModelPackageProperties, ModelPackageSource, ModelParameterization, ModelReleaseDate,
         PackageValidation, ResolvedModelInstallation, ServingProfile, SpeculativeDraftSource,
@@ -1609,7 +1621,7 @@ mod tests {
                 name: "Alibaba".to_owned(),
                 country: "CN".to_owned(),
             },
-            support: CatalogSupport::Supported { intelligence: 1 },
+            intelligence: 1,
             quant: magnitude_service_contracts::models::CatalogQuant {
                 repository: "publisher/model-GGUF".to_owned(),
                 name: "Q4_K_M".to_owned(),
@@ -1709,41 +1721,6 @@ mod tests {
         );
         assert_eq!(ready.metadata.storage_bytes, 25);
         assert_eq!(ready.speculative_method, Some(SpeculativeMethod::DFlash));
-    }
-
-    #[test]
-    fn unavailable_catalog_models_are_rejected_with_their_reason_or_replacement() {
-        let mut model = definition(ServableModelBundle::Standalone {
-            package: package("target", 1),
-        });
-        let id = catalog_id(&model);
-        assert!(reject_unavailable(&id, &model).is_ok());
-        model.support = CatalogSupport::Disabled {
-            reason: "not yet qualified".to_owned(),
-            intelligence: None,
-        };
-        let Err(InventoryError::ModelOperation { code, message, .. }) = reject_unavailable(&id, &model) else {
-            panic!("a disabled model must be rejected");
-        };
-        assert_eq!(code, "catalog_model_disabled");
-        assert!(message.contains("not yet qualified"));
-        model.support = CatalogSupport::Deprecated {
-            since: "2026-09-27".to_owned(),
-            replacement: "replacement:gguf:q4".parse().expect("model ID"),
-            reason: "unsupported architecture".to_owned(),
-            intelligence: None,
-        };
-        let Err(InventoryError::ModelOperation {
-            code,
-            message,
-            retryable,
-        }) = reject_unavailable(&id, &model)
-        else {
-            panic!("a deprecated model must be rejected");
-        };
-        assert_eq!(code, "catalog_model_deprecated");
-        assert!(message.contains("replacement:gguf:q4"));
-        assert!(!retryable);
     }
 
     #[test]

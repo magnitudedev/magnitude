@@ -2627,7 +2627,16 @@ impl ManagedModelStore {
                     .as_ref()
                     .and_then(|evidence| evidence.local_digest.as_deref())
                     == Some(local_digest))
-            .then(|| ModelId::catalog(model_id, variant_id))
+            .then(|| {
+                self.config
+                    .catalog_models
+                    .iter()
+                    .find(|definition| {
+                        definition.model_id == *model_id && definition.variant_id == *variant_id
+                    })
+                    .map(crate::catalog_models::catalog_id)
+                    .unwrap_or_else(|| ModelId::catalog(model_id, variant_id))
+            })
         })
     }
 
@@ -4059,7 +4068,7 @@ mod tests {
                     name: "Alibaba".to_owned(),
                     country: "CN".to_owned(),
                 },
-                support: CatalogSupport::Supported { intelligence: 1 },
+                intelligence: 1,
                 quant: magnitude_service_contracts::models::CatalogQuant {
                     repository: "publisher/model-GGUF".to_owned(),
                     name: "Q4_K_M".to_owned(),

@@ -261,7 +261,7 @@ fn gemma4_dialect_equivalence_and_invariant_rejection() {
 fn lfm2_and_muse_and_qwen_dialect_equivalence_and_rejection() {
     // LFM2 MoE: rope.scaling.type = "none", expert_weights_norm = true,
     // expert_weights_scale = 1.0, and 3D shortconv.conv.weight.
-    let lfm2 = headers::target("lfm2.5-24b-a2b:gguf:q4");
+    let lfm2 = headers::artifact("lfm2.5-24b-a2b-q4");
     assert_dialect_equivalent(&lfm2, inspect_target, |dir| {
         set_metadata(
             dir,

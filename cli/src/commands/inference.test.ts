@@ -3,6 +3,7 @@ import { Effect, Option, Stream } from "effect"
 import {
   CatalogFormModelIdSchema,
   CustomFormModelIdSchema,
+  HuggingFaceFormModelIdSchema,
   DirectoryNotFound,
   LocalInferenceAcceleratorIdSchema,
   LocalInferenceDeviceIdSchema,
@@ -290,10 +291,10 @@ describe("recommendations, families, and assessment progress", () => {
     expect(lines.slice(3, 9)).toEqual([
       "1. Qwen Test (UD-Q4_K_XL) - Alibaba (CN) - Intelligence 75%",
       "   4-bit unsloth UD-Q4_K_XL - 17.2 GB - ~24 tok/s - 32K context - Fits in GPU",
-      "   Model ID: qwen-test:gguf:q4",
+      "   Model ID: hf:unsloth/Qwen-Test-GGUF/Qwen-Test-UD-Q4_K_XL.gguf",
       "   Acceleration DFlash - tools, structured output",
       "   QUANT                       SIZE     SPEED      CONTEXT  PLACEMENT    MODEL ID",
-      "   4-bit unsloth UD-Q4_K_XL *  17.2 GB  ~24 tok/s  32K      Fits in GPU  qwen-test:gguf:q4",
+      "   4-bit unsloth UD-Q4_K_XL *  17.2 GB  ~24 tok/s  32K      Fits in GPU  hf:unsloth/Qwen-Test-GGUF/Qwen-Test-UD-Q4_K_XL.gguf",
     ])
   })
 
@@ -362,7 +363,7 @@ describe("recommendations, families, and assessment progress", () => {
 
   it("shows every quant of a catalog model, and where the chosen one's bytes are and its speed at each depth", () => {
     const small = makeCatalogModel()
-    const large = makeCatalogModel({ modelId: CatalogFormModelIdSchema.make("qwen-test:gguf:q8"), storageBytes: small.storageBytes * 2 })
+    const large = makeCatalogModel({ modelId: HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen-Test-GGUF/Qwen-Test-UD-Q8_K_XL.gguf"), storageBytes: small.storageBytes * 2 })
     const lines = renderModelDetail({ model: small, models: [small, large], hardware: makeHardware(), drafters: { _tag: "NotApplicable" }, hidden: false }).split("\n")
     const placement = lines.indexOf("Placement - Fits in GPU")
     expect(lines.slice(placement, placement + 8)).toEqual([
@@ -377,8 +378,8 @@ describe("recommendations, families, and assessment progress", () => {
     ])
     const quants = lines.indexOf("Quants")
     expect(lines[quants + 1]).toMatch(/^QUANT\s+SIZE\s+SPEED\s+CONTEXT\s+PLACEMENT\s+MODEL ID$/)
-    expect(lines[quants + 2]).toMatch(/^4-bit unsloth UD-Q4_K_XL \*\s+17\.2 GB\s+~24 tok\/s\s+32K\s+Fits in GPU\s+qwen-test:gguf:q4$/)
-    expect(lines[quants + 3]).toMatch(/qwen-test:gguf:q8$/)
+    expect(lines[quants + 2]).toMatch(/^4-bit unsloth UD-Q4_K_XL \*\s+17\.2 GB\s+~24 tok\/s\s+32K\s+Fits in GPU\s+hf:unsloth\/Qwen-Test-GGUF\/Qwen-Test-UD-Q4_K_XL\.gguf$/)
+    expect(lines[quants + 3]).toMatch(/hf:unsloth\/Qwen-Test-GGUF\/Qwen-Test-UD-Q8_K_XL\.gguf$/)
   })
 
   it("prints the search command for other versions in catalog details", () => {
@@ -466,7 +467,7 @@ describe("candidate inspection", () => {
       expect.stringMatching(/^DRAFTER\s+SIZE\s+VERDICT\s+NOTE\s+USE$/),
       expect.stringMatching(/^ {2}HauhauCS\/Qwen-Test-Uncensored-GGUF\/dflash\.gguf\s+1\.2 GB\s+Can't be used: Its drafter wasn't built for this model\s+In this repository\s+/),
     ])
-    expect(lines[22]).toMatch(/^\* Magnitude DFlash for Qwen Test\s+900 MB\s+Works · DFlash\s+Recommended · Trained for Qwen Test\s+qwen-test:gguf:q4$/)
+    expect(lines[22]).toMatch(/^\* Magnitude DFlash for Qwen Test\s+900 MB\s+Works · DFlash\s+Recommended · Trained for Qwen Test\s+hf:unsloth\/Qwen-Test-GGUF\/Qwen-Test-UD-Q4_K_XL\.gguf$/)
     expect(lines[23]).toMatch(/^ {2}MTP heads\s+Included\s+Works · MTP\s+Built into this model\s+built-in$/)
     expect(lines[24]).toMatch(/^ {2}None\s+—\s+—\s+Run without a drafter\s+none$/)
     expect(lines.at(-3)).toBe("Download size: 24.3 GB (model 23.4 GB + drafter 900 MB)")
@@ -771,7 +772,7 @@ describe("models list and show", () => {
       _tag: "Installing",
       progress: { stage: "downloading", completedBytes: 50, totalBytes: 100, bytesPerSecond: Option.none() },
     })
-    const output = renderModelsList(statusView({ models: [downloading, makeInstalledCatalogModel({ modelId: CatalogFormModelIdSchema.make("other:gguf:q8") })] }))
+    const output = renderModelsList(statusView({ models: [downloading, makeInstalledCatalogModel({ modelId: HuggingFaceFormModelIdSchema.make("hf:unsloth/other-GGUF/other-Q8.gguf") })] }))
     expect(output).toContain("Downloading 50%")
     expect(output).toContain("Unloaded")
     expect(output).toContain(downloading.modelId)
@@ -861,7 +862,7 @@ describe("models list and show", () => {
       hardware: makeHardware(), drafters: { _tag:"Listed", candidates: makeDrafterCandidates() }, hidden: false,
     })
     expect(output).toContain(`Source        Hugging Face · ${TEST_REPOSITORY}`)
-    expect(output).toContain("Variant of    Qwen Test (qwen-test:gguf:q4)")
+    expect(output).toContain("Variant of    Qwen Test (hf:unsloth/Qwen-Test-GGUF/Qwen-Test-UD-Q4_K_XL.gguf)")
     expect(output).toMatch(/^ {2}Drafter {7}Magnitude DFlash for Qwen Test$/m)
     expect(output).toMatch(/^DRAFTER\s+SIZE\s+VERDICT\s+NOTE\s+USE$/m)
     expect(output).toMatch(/\* Magnitude DFlash for Qwen Test/)
@@ -1025,7 +1026,7 @@ describe("--json output", () => {
   it("encodes Option fields as present or absent keys", () => {
     const search = encode(searchJson, { query: "q", response: makeSearchResponse(), memory: "Device" })
     const results = search.results as Record<string, unknown>[]
-    expect(results[0]).toMatchObject({ repository: TEST_REPOSITORY, variantOf: "qwen-test:gguf:q4", downloads: 48_213 })
+    expect(results[0]).toMatchObject({ repository: TEST_REPOSITORY, variantOf: "hf:unsloth/Qwen-Test-GGUF/Qwen-Test-UD-Q4_K_XL.gguf", downloads: 48_213 })
     expect(results[1]).not.toHaveProperty("variantOf")
     expect(results[1]).not.toHaveProperty("unsupported")
     expect(JSON.stringify(search)).not.toContain("\"_id\":\"Option\"")

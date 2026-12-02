@@ -40,7 +40,7 @@ fn width(projector: &magnitude_artifacts::gguf::Directory) -> u64 {
 #[test]
 fn another_models_projector_is_a_mismatch() {
     use magnitude_artifacts::UnsupportedReason;
-    let gemma = headers::projector("gemma-4-e4b-it-qat:gguf:q4");
+    let gemma = headers::projector("gemma-4-12b-it-qat:gguf:q4");
     let own = headers::artifact("minicpm-v-4.7-1b-mmproj");
     for error in [
         minicpm::describe_projector(&gemma, width(&gemma)).unwrap_err(),

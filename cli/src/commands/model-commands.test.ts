@@ -1,7 +1,7 @@
 import { Effect, Option, Stream } from "effect"
 import {
   AssessmentEnvironmentIdSchema,
-  CatalogFormModelIdSchema,
+  HuggingFaceFormModelIdSchema,
   ModelAssessmentIdSchema,
   CustomFormModelIdSchema,
   LocalInferenceDeviceIdSchema,
@@ -499,7 +499,7 @@ describe("models list and model details", () => {
   it("shows what a model is a variant of and its drafter in its details", () => {
     const catalog = makeInstalledCatalogModel()
     const detail = (model: CustomLocalModel) => renderModelDetail({ model, models: [catalog], hardware: makeHardware(), drafters: { _tag: "NotApplicable" }, hidden: false })
-    expect(detail(makeAddedModel())).toMatch(/^ {2}Variant of\s+Qwen Test \(qwen-test:gguf:q4\)$/m)
+    expect(detail(makeAddedModel())).toMatch(/^ {2}Variant of\s+Qwen Test \(hf:unsloth\/Qwen-Test-GGUF\/Qwen-Test-UD-Q4_K_XL\.gguf\)$/m)
     expect(detail(makeAddedModel())).toMatch(/^ {2}Drafter\s+Magnitude DFlash for Qwen Test/m)
     expect(detail(makeFoundModel())).toMatch(/^ {2}Drafter\s+None · Faster with a drafter · Add \(900 MB\)$/m)
     expect(detail(turnedOff)).toMatch(/^ {2}Drafter\s+Turned off$/m)
@@ -514,7 +514,7 @@ describe("models list and model details", () => {
 
   it("names the variant by its ID when the catalog doesn't list it", () => {
     const output = renderModelDetail({ model: makeFoundModel(), models: [], hardware: makeHardware(), drafters: { _tag: "NotApplicable" }, hidden: false })
-    expect(output).toMatch(/^ {2}Variant of\s+qwen-test:gguf:q4$/m)
+    expect(output).toMatch(/^ {2}Variant of\s+hf:unsloth\/Qwen-Test-GGUF\/Qwen-Test-UD-Q4_K_XL\.gguf$/m)
   })
 
   it("shows a turned-off drafter in details and marks none as the current choice", () => {
@@ -597,12 +597,12 @@ const leakyModels = () => {
   const installed = catalog.acquisitionState as Extract<CatalogLocalModel["acquisitionState"], { _tag: "Installed" }>
   const catalogs = residencies.map((residencyState, index) => ({
     ...catalog,
-    modelId: CatalogFormModelIdSchema.make(`leak-${index}:gguf:q4`),
+    modelId: HuggingFaceFormModelIdSchema.make(`hf:unsloth/leak-${index}-GGUF/leak-${index}-Q4.gguf`),
     acquisitionState: { ...installed, residencyState },
   }) as CatalogLocalModel)
   const optimizing = {
     ...catalog,
-    modelId: CatalogFormModelIdSchema.make("leak-optimizing:gguf:q4"),
+    modelId: HuggingFaceFormModelIdSchema.make("hf:unsloth/leak-optimizing-GGUF/leak-optimizing-Q4.gguf"),
     acquisitionState: { ...installed, _tag: "Optimizing", progress: { stage: "tuning", completed: 1, total: 2, device: Option.some(plan.device) } },
   } as CatalogLocalModel
   const found = withEvidence(makeFoundModel())

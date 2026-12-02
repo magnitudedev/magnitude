@@ -1,6 +1,6 @@
 import { Option } from "effect"
 import { localModelResidency, type CustomLocalModel, type DrafterTarget, type LocalModel, type LocalModelAssessment, type LocalModelDeveloper, type LocalModelFamily, type ModelResidency, type ModelTransferProgress, type RecommendedModel, type SpeculativeMethod, type UnsupportedLocalModel } from "@magnitudedev/sdk"
-import { catalogModelReplacement, catalogSupportLabel, describeCatalogDeprecation, describeModelLoadFailure, fitPlacementPhrase, modelDownloadFailureMessage, modelFailureLabel, formatStorageSize, ladderBitWidths, localModelQuantName, localModelSizeBytes, quantBitWidth, unsupportedReasonMessages, type LocalModelCommandStatus, type ServingMemory } from "@magnitudedev/client-common"
+import { describeModelLoadFailure, fitPlacementPhrase, modelDownloadFailureMessage, modelFailureLabel, formatStorageSize, ladderBitWidths, localModelQuantName, localModelSizeBytes, quantBitWidth, unsupportedReasonMessages, type LocalModelCommandStatus, type ServingMemory } from "@magnitudedev/client-common"
 import { labForDeveloper } from "../model-logo"
 import { modelCommandNotice } from "../model-error"
 import type { DiscoveredModel } from "./onboarding"
@@ -139,25 +139,6 @@ const drafterOf = (model: LocalModel): OwnedModel["drafter"] => {
 const isActiveResidency = (residency: ModelResidency | undefined) =>
   residency?._tag === "Requested" || residency?._tag === "Loading" || residency?._tag === "Ready" || residency?._tag === "Stopping"
 
-/** Catalog support warning for an unavailable (deprecated or disabled) catalog model. */
-const supportOf = (model: LocalModel, catalog: readonly LocalModel[]): OwnedModel["support"] => {
-  if (model._tag !== "Catalog") return null
-  const { support } = model.catalogData
-  switch (support._tag) {
-    case "Supported": return null
-    case "Deprecated": return {
-      kind: "Deprecated",
-      label: Option.getOrElse(catalogSupportLabel(support), () => "Deprecated"),
-      summary: describeCatalogDeprecation(support, catalogModelReplacement(catalog, support)),
-    }
-    case "Disabled": return {
-      kind: "Disabled",
-      label: Option.getOrElse(catalogSupportLabel(support), () => "Disabled"),
-      summary: support.reason,
-    }
-  }
-}
-
 /** How the model last failed, from a rejected Load click or residency failure, with any diagnostic report kept for Details. */
 const failureOf = (model: LocalModel, commandStatus?: LocalModelCommandStatus): OwnedModel["failure"] => {
   const residency = Option.getOrUndefined(localModelResidency(model))
@@ -189,7 +170,6 @@ const unsupportedOf = (assessment: LocalModelAssessment | null): string | null =
 export const ownedModel = (
   model: LocalModel,
   memory: ServingMemory,
-  catalog: readonly LocalModel[] = [],
   commandStatus?: LocalModelCommandStatus,
 ): OwnedModel => {
   const developer = Option.getOrNull(developerOf(model))
@@ -209,7 +189,6 @@ export const ownedModel = (
     drafter: drafterOf(model),
     drafterChoosable: model._tag === "Custom",
     searchText: `${model.presentation.displayName} ${quant.repository ?? ""} ${quant.name}`,
-    support: supportOf(model, catalog),
     unsupported: unsupportedOf(assessment),
     assessmentFailure: model.servingState._tag === "Failed" ? (model.servingState.failure.message || "Couldn’t check how this model runs") : null,
     failure: failureOf(model, commandStatus),

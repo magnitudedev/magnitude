@@ -953,9 +953,12 @@ impl ManagedModelStore {
             || self.config.catalog_models.iter().any(|model| {
                 let target = catalog_target(model);
                 (target.id == package.id || exact_target_weights(target, package))
-                    && configuration
+                    && (configuration
                         .hidden
-                        .contains(&ModelId::catalog(&model.model_id, &model.variant_id))
+                        .contains(&crate::catalog_models::catalog_id(model))
+                        || configuration
+                            .hidden
+                            .contains(&crate::catalog_models::legacy_catalog_id(model)))
             })
     }
 

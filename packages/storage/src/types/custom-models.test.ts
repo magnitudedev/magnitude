@@ -16,6 +16,7 @@ const config = {
   hidden: [local],
   drafters: {
     [added]: 'qwen3-8b:gguf:q4',
+    'hf:owner/recommended/variant.gguf': 'hf:unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf',
     [finetune]: 'none',
     [local]: 'hf:z-lab/Qwen3-8B-DFlash/model.gguf@def456',
     'hf:owner/repository/model.gguf': '/Users/x/drafter.gguf',
@@ -37,6 +38,7 @@ describe('custom models configuration', () => {
     })
     expect(Object.values(decoded.drafters)).toEqual([
       { _tag: 'Catalog', modelId: 'qwen3-8b:gguf:q4' },
+      { _tag: 'Catalog', modelId: 'hf:unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf' },
       { _tag: 'None' },
       { _tag: 'HuggingFace', repository: 'z-lab/Qwen3-8B-DFlash', path: 'model.gguf', revision: 'def456' },
       { _tag: 'Local', path: '/Users/x/drafter.gguf' },
@@ -59,7 +61,7 @@ describe('custom models configuration', () => {
       drafters: {
         [finetune]: 'none',
         'qwen3.5-4b:gguf:q4': 'none',
-        [local]: 'hf:z-lab/Qwen3-8B-DFlash/model.gguf',
+        [local]: 'hf:z-lab/Qwen3-8B-DFlash/model.gguf@',
         [added]: 'auto',
       },
     }), String)

@@ -11,7 +11,7 @@ use magnitude_artifacts::catalog_headers::{
 };
 use magnitude_service_contracts::ComponentRole;
 use magnitude_service_contracts::models::{
-    CatalogBaseId, CatalogDiagnostic, CatalogQuant, CatalogSupport, CatalogVariantId, LabId,
+    CatalogBaseId, CatalogDiagnostic, CatalogQuant, CatalogVariantId, LabId,
     ModelDeveloper, ModelFailure, ModelFamily, ModelFamilyStatus, ModelFileRole, ModelId,
     ModelPackage, ModelPackageSource, ModelParameterization,
     ModelReleaseDate, ModelServingConfiguration, PackageValidation, ParsedModelId,
@@ -132,6 +132,15 @@ impl CatalogSource {
                 .iter()
                 .filter_map(|model| {
                     Some((CatalogBaseId::new(model.id.clone()).ok()?, LabId(model.lab.clone())))
+                })
+                .collect(),
+            self.models
+                .iter()
+                .flat_map(|model| {
+                    model
+                        .sources
+                        .iter()
+                        .map(move |source| (source.repository.to_lowercase(), LabId(model.lab.clone())))
                 })
                 .collect(),
         )
@@ -265,15 +274,13 @@ pub fn catalog_intelligence_check(
     Ok(source
         .models
         .iter()
-        .filter_map(|model| {
-            model.intelligence.as_ref().map(|intelligence| IntelligenceCheck {
-                model: model.id.clone(),
-                eci: intelligence.eci,
-                declared: intelligence.percent,
-                computed: (100.0 * expected_benchmark_score(intelligence.eci, &benchmarks)
-                    / frontier_score)
-                    .round() as u32,
-            })
+        .map(|model| IntelligenceCheck {
+            model: model.id.clone(),
+            eci: model.intelligence.eci,
+            declared: model.intelligence.percent,
+            computed: (100.0 * expected_benchmark_score(model.intelligence.eci, &benchmarks)
+                / frontier_score)
+                .round() as u32,
         })
         .collect())
 }
@@ -290,65 +297,11 @@ struct CatalogModel {
     sources: Vec<CatalogModelSource>,
     #[serde(default)]
     speculative_decoding: Option<CatalogSpeculativeDecoding>,
-    /// Required of every supported model (`valid_model_score`).
-    #[serde(default)]
-    intelligence: Option<IntelligenceScore>,
-    support: DeclaredSupport,
-}
-
-/// What the release promises for a catalog model, as the catalog declares it beside the model's
-/// score; the service's `CatalogSupport` carries the two together.
-#[derive(Clone, Deserialize)]
-#[serde(tag = "level", rename_all = "camelCase", deny_unknown_fields)]
-enum DeclaredSupport {
-    Supported,
-    Disabled {
-        reason: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    Deprecated {
-        since: String,
-        replacement: ModelId,
-        reason: String,
-    },
-}
-
-impl DeclaredSupport {
-    fn is_deprecated(&self) -> bool {
-        matches!(self, Self::Deprecated { .. })
-    }
-
-    fn is_available(&self) -> bool {
-        matches!(self, Self::Supported)
-    }
+    /// Required of every recommended model (`valid_intelligence`).
+    intelligence: IntelligenceScore,
 }
 
 impl CatalogModel {
-    /// The model's support with its intelligence, which `catalog_source` requires of every supported
-    /// model (`valid_model_score`).
-    fn rated_support(&self) -> CatalogSupport {
-        let intelligence = self.intelligence.as_ref().map(|intelligence| intelligence.percent);
-        match &self.support {
-            DeclaredSupport::Supported => CatalogSupport::Supported {
-                intelligence: intelligence.expect("catalog_source scores every supported model"),
-            },
-            DeclaredSupport::Disabled { reason } => CatalogSupport::Disabled {
-                reason: reason.clone(),
-                intelligence,
-            },
-            DeclaredSupport::Deprecated {
-                since,
-                replacement,
-                reason,
-            } => CatalogSupport::Deprecated {
-                since: since.clone(),
-                replacement: replacement.clone(),
-                reason: reason.clone(),
-                intelligence,
-            },
-        }
-    }
-
     /// Every variant, with the source that publishes it.
     fn variants(&self) -> impl Iterator<Item = (&CatalogModelSource, &CatalogVariant)> {
         self.sources
@@ -633,7 +586,7 @@ fn catalog_source() -> Result<CatalogSource, InventoryError> {
                         }
                     }
                 })
-            || !valid_model_score(model, &source.intelligence_frontier)
+            || !valid_intelligence(&model.intelligence, &source.intelligence_frontier)
             || !source.labs.iter().any(|lab| lab.id == model.lab)
             || !ids.insert(model.id.as_str())
             || model.variants().any(|(_, variant)| {
@@ -645,16 +598,6 @@ fn catalog_source() -> Result<CatalogSource, InventoryError> {
                 model.id
             )));
         }
-    }
-    if let Some(model) = source
-        .models
-        .iter()
-        .find(|model| !valid_catalog_support(model, &source))
-    {
-        return Err(InventoryError::Integrity(format!(
-            "invalid catalog support declaration {}",
-            model.id
-        )));
     }
     Ok(source)
 }
@@ -695,49 +638,6 @@ fn valid_families(families: &[CatalogFamily], labs: &[CatalogLab]) -> bool {
                     valid_non_empty(architecture) && architectures.insert(architecture.as_str())
                 })
         })
-}
-
-/// A deprecation names its date and reason, and its replacement is an exact supported catalog
-/// configuration of another model.
-fn valid_catalog_support(model: &CatalogModel, source: &CatalogSource) -> bool {
-    match &model.support {
-        DeclaredSupport::Supported => true,
-        DeclaredSupport::Disabled { reason } => valid_non_empty(reason),
-        DeclaredSupport::Deprecated {
-            since,
-            replacement,
-            reason,
-        } => {
-            ModelReleaseDate::new(since.clone()).is_ok()
-                && valid_non_empty(reason)
-                && {
-                    let ParsedModelId::Catalog {
-                        base_id,
-                        variant_id,
-                    } = replacement.parsed()
-                    else {
-                        return false;
-                    };
-                    base_id.as_str() != model.id
-                        && source.models.iter().any(|candidate| {
-                            candidate.id == base_id.as_str()
-                                && candidate.support.is_available()
-                                && candidate
-                                    .variants()
-                                    .any(|(_, variant)| variant.variant_id == variant_id.as_str())
-                        })
-                }
-        }
-    }
-}
-
-/// Every supported model has a score; a disabled or deprecated one, never ranked, may have none, and
-/// a score it has is valid.
-fn valid_model_score(model: &CatalogModel, frontier: &IntelligenceFrontier) -> bool {
-    match &model.intelligence {
-        Some(intelligence) => valid_intelligence(intelligence, frontier),
-        None => !model.support.is_available(),
-    }
 }
 
 fn valid_intelligence_frontier(frontier: &IntelligenceFrontier) -> bool {
@@ -880,9 +780,7 @@ pub enum CatalogLockAdvance {
     Models(BTreeSet<String>),
 }
 
-/// Advance the selected catalog entries' repositories to their current commits. A repository a
-/// deprecated model resolves from is never advanced: its locked revision is what keeps existing
-/// installs identifiable.
+/// Advance the selected catalog entries' repositories to their current commits.
 pub async fn advance_model_catalog_lock(
     models: Arc<ManagedModelStore>,
     advance: CatalogLockAdvance,
@@ -894,24 +792,14 @@ pub async fn advance_model_catalog_lock(
         InventoryError::Integrity(format!("invalid model catalog lock: {error}"))
     })?;
     if let CatalogLockAdvance::Models(ids) = &advance
-        && let Some(id) = ids.iter().find(|id| {
-            source
-                .models
-                .iter()
-                .find(|model| model.id == **id)
-                .is_none_or(|model| model.support.is_deprecated())
-        })
+        && let Some(id) = ids
+            .iter()
+            .find(|id| !source.models.iter().any(|model| model.id == **id))
     {
         return Err(InventoryError::InvalidRequest(format!(
-            "{id} is not an advanceable catalog model; deprecated models keep their locked revisions"
+            "{id} is not a catalog model"
         )));
     }
-    let kept = source
-        .models
-        .iter()
-        .filter(|model| model.support.is_deprecated())
-        .flat_map(CatalogModel::repositories)
-        .collect::<BTreeSet<_>>();
     let advanced = source
         .models
         .iter()
@@ -920,7 +808,6 @@ pub async fn advance_model_catalog_lock(
             CatalogLockAdvance::Models(ids) => ids.contains(&model.id),
         })
         .flat_map(CatalogModel::repositories)
-        .filter(|repository| !kept.contains(repository))
         .collect::<BTreeSet<_>>();
     let repositories = source
         .models
@@ -2112,7 +1999,7 @@ fn recommendable_model(
         license: source.license.clone(),
         parameterization: declaration.parameterization.clone(),
         developer: catalog.developer(declaration),
-        support: declaration.rated_support(),
+        intelligence: declaration.intelligence.percent,
         quant: CatalogQuant {
             repository: source.repository.clone(),
             name: variant.format.clone(),
@@ -2171,6 +2058,22 @@ fn catalog_from_planner_inputs(
         return Err(InventoryError::Integrity(
             "planner bundle contains models absent from the source catalog".to_owned(),
         ));
+    }
+    let mut seen_ids = BTreeSet::new();
+    for model in &models {
+        let id = crate::catalog_models::catalog_id(model);
+        if !matches!(id.parsed(), ParsedModelId::HuggingFace { .. }) {
+            return Err(InventoryError::Integrity(format!(
+                "recommended model {}:{} does not have a canonical Hugging Face model ID",
+                model.model_id.as_str(),
+                model.variant_id.as_str()
+            )));
+        }
+        if !seen_ids.insert(id.clone()) {
+            return Err(InventoryError::Integrity(format!(
+                "duplicate canonical Hugging Face model ID in recommendations: {id}"
+            )));
+        }
     }
     Ok(RecommendableModelCatalog {
         models,
@@ -2902,78 +2805,16 @@ mod tests {
     }
 
     #[test]
-    fn deprecation_names_a_supported_exact_replacement() {
-        let source = catalog_source().expect("catalog source should be valid");
-        let mut model = source
-            .models
-            .iter()
-            .find(|model| model.support.is_deprecated())
-            .expect("the authored catalog deprecates a model")
-            .clone();
-        assert!(valid_catalog_support(&model, &source));
-        let deprecated = |since: &str, replacement: &str, reason: &str| {
-            DeclaredSupport::Deprecated {
-                since: since.to_owned(),
-                replacement: replacement.parse().expect("model ID"),
-                reason: reason.to_owned(),
-            }
-        };
-        for (support, valid) in [
-            (deprecated("2026-09-27", "qwen3.5-4b:gguf:q4", "x"), true),
-            (deprecated("2026-02-30", "qwen3.5-4b:gguf:q4", "unsupported"), false),
-            (deprecated("2026-09-27", "qwen3.5-4b:gguf:q4", ""), false),
-            (deprecated("2026-09-27", "qwen3.5-4b:gguf:q3", "x"), false),
-            (deprecated("2026-09-27", "missing:gguf:q4", "x"), false),
-            (deprecated("2026-09-27", &format!("{}:gguf:q1-qat", model.id), "x"), false),
-            (
-                deprecated("2026-09-27", "hf:owner/repo/model.gguf", "x"),
-                false,
-            ),
-            (
-                DeclaredSupport::Disabled {
-                    reason: String::new(),
-                },
-                false,
-            ),
-        ] {
-            model.support = support;
-            assert_eq!(valid_catalog_support(&model, &source), valid);
-        }
-    }
-
-    #[test]
-    fn authored_lock_covers_every_model_including_deprecated_ones() {
+    fn authored_lock_covers_every_model() {
         let lock = model_catalog_lock().expect("authored lock should be valid");
         let source = catalog_source().expect("catalog source should be valid");
         assert!(
             source
                 .models
                 .iter()
-                .filter(|model| model.support.is_deprecated())
                 .flat_map(CatalogModel::repositories)
                 .all(|repository| lock.contains_key(repository))
         );
-    }
-
-    #[test]
-    fn a_replacement_is_never_itself_deprecated() {
-        let mut source = catalog_source().expect("catalog source should be valid");
-        let replacement = source
-            .models
-            .iter_mut()
-            .find(|model| model.id == "qwen3.5-4b")
-            .expect("replacement model");
-        replacement.support = DeclaredSupport::Deprecated {
-            since: "2026-09-27".to_owned(),
-            replacement: "qwen3.5-4b:gguf:q4".parse().expect("model ID"),
-            reason: "superseded".to_owned(),
-        };
-        let deprecated = source
-            .models
-            .iter()
-            .find(|model| model.id == "bonsai-8b-q1")
-            .expect("deprecated model");
-        assert!(!valid_catalog_support(deprecated, &source));
     }
 
     #[test]
@@ -3030,10 +2871,7 @@ mod tests {
              Current,False,{since},150.0,0.1\n"
         );
         let checks = catalog_intelligence_check(&csv).expect("the difficulties parse");
-        assert_eq!(
-            checks.len(),
-            source.models.iter().filter(|model| model.intelligence.is_some()).count()
-        );
+        assert_eq!(checks.len(), source.models.len());
         let frontier = source.intelligence_frontier.eci;
         let current = [BenchmarkDifficulty {
             difficulty: 150.0,
@@ -3059,7 +2897,7 @@ mod tests {
         let frontier = &source.intelligence_frontier;
         assert!(valid_intelligence_frontier(frontier));
         for model in &source.models {
-            assert!(valid_model_score(model, frontier));
+            assert!(valid_intelligence(&model.intelligence, frontier));
         }
         let scored = |eci: f64, percent: u32, provenance: IntelligenceProvenance| IntelligenceScore {
             eci,
@@ -3105,31 +2943,6 @@ mod tests {
             benchmarks_since: frontier.as_of_date.clone(),
             ..frontier.clone()
         }));
-    }
-
-    #[test]
-    fn only_a_supported_model_needs_a_score() {
-        let source = catalog_source().expect("catalog source should be valid");
-        let frontier = &source.intelligence_frontier;
-        let mut model = source
-            .models
-            .iter()
-            .find(|model| model.support.is_available())
-            .expect("the catalog has a supported model")
-            .clone();
-        assert!(valid_model_score(&model, frontier));
-        model.intelligence = None;
-        assert!(!valid_model_score(&model, frontier));
-        model.support = DeclaredSupport::Deprecated {
-            since: "2026-01-01".to_owned(),
-            replacement: "qwen3.5-4b:gguf:q4".parse().expect("model ID"),
-            reason: "superseded".to_owned(),
-        };
-        assert!(valid_model_score(&model, frontier));
-        model.support = DeclaredSupport::Disabled {
-            reason: "not implemented yet".to_owned(),
-        };
-        assert!(valid_model_score(&model, frontier));
     }
 
     #[test]

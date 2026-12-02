@@ -4,10 +4,8 @@ import {
   formatModelDisplayName,
   installedAcquisition,
   localModelServingState,
-  type CatalogFormModelId,
-  type CatalogDeprecation,
-  type CatalogLocalModel,
-  type CatalogSupport,
+  parseModelId,
+  type HuggingFaceFormModelId,
   type LocalInferenceBackend,
   type LocalModel,
   type ModelParameterization,
@@ -49,31 +47,6 @@ export const localModelQuantizationAware = (model: LocalModel): boolean =>
 export const quantizationAwareTooltip =
   "QAT (quantization-aware training): trained at this precision, so it keeps close to full quality at a smaller size."
 
-/** The label a catalog model carries when its release does not promise full support. */
-export const catalogSupportLabel = (support: CatalogSupport): Option.Option<string> => {
-  switch (support._tag) {
-    case "Supported": return Option.none()
-    case "Disabled": return Option.some("Disabled")
-    case "Deprecated": return Option.some("Deprecated")
-  }
-}
-
-/** The catalog configuration a deprecated model names as its replacement, when it is listed. */
-export const catalogModelReplacement = (
-  models: readonly LocalModel[],
-  deprecation: CatalogDeprecation,
-): Option.Option<CatalogLocalModel> => Option.fromNullable(models.find((candidate): candidate is CatalogLocalModel =>
-  candidate._tag === "Catalog" && candidate.modelId === deprecation.replacement))
-
-/** One sentence reporting a deprecated installed model and what to use instead. */
-export const describeCatalogDeprecation = (
-  deprecation: CatalogDeprecation,
-  replacement: Option.Option<CatalogLocalModel>,
-): string => Option.match(replacement, {
-  onNone: () => `No longer supported: ${deprecation.reason} Switch to ${deprecation.replacement}.`,
-  onSome: (model) => `No longer supported: ${deprecation.reason} Switch to ${formatLocalModelDisplayName(model)}.`,
-})
-
 export const formatSpeculativeMethod = (method: SpeculativeMethod): string =>
   method._tag === "Mtp" ? "MTP" : method._tag
 
@@ -92,15 +65,20 @@ export const localModelSourceTag = (model: LocalModel): Option.Option<string> =>
 export const unsupportedLocalModelSourceTag = (model: UnsupportedLocalModel): string =>
   customModelSourceLabel(model.origin)
 
-const catalogBase = (modelId: string): string => modelId.slice(0, modelId.indexOf(":"))
-
-/** The catalog model's name for "Variant of <model>", matched by base model so any listed variant names it. */
+/** The recommended model's name for "Variant of <model>", matched by model ID, alias, or repository. */
 export const catalogVariantOfName = (
   models: readonly LocalModel[],
-  variantOf: Option.Option<CatalogFormModelId>,
-): Option.Option<string> => Option.flatMap(variantOf, (modelId) =>
-  Option.fromNullable(models.find((model) =>
-    model._tag === "Catalog" && catalogBase(model.modelId) === catalogBase(modelId))?.presentation.displayName))
+  variantOf: Option.Option<HuggingFaceFormModelId>,
+): Option.Option<string> => Option.flatMap(variantOf, (modelId) => {
+  const exact = models.find((model) =>
+    model._tag === "Catalog" && (model.modelId === modelId || model.catalogData.aliases.includes(modelId)))
+  if (exact !== undefined) return Option.some(exact.presentation.displayName)
+  const parsed = parseModelId(modelId)
+  if (parsed._tag !== "HuggingFace") return Option.none()
+  const repo = parsed.repositoryId.toLowerCase()
+  return Option.fromNullable(models.find((model) =>
+    model._tag === "Catalog" && model.catalogData.quant.repository.toLowerCase() === repo)?.presentation.displayName)
+})
 
 const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1_000
 

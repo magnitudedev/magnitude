@@ -658,7 +658,7 @@
           {
             "name": "model_id",
             "in": "path",
-            "description": "Canonical catalog model ID",
+            "description": "Canonical model ID",
             "required": true,
             "schema": {
               "type": "string"
@@ -789,7 +789,7 @@
           {
             "name": "model_id",
             "in": "path",
-            "description": "Canonical catalog model ID",
+            "description": "Canonical model ID",
             "required": true,
             "schema": {
               "type": "string"
@@ -3372,6 +3372,9 @@
         },
         "additionalProperties": false
       },
+      "CatalogBaseId": {
+        "type": "string"
+      },
       "CatalogComponent": {
         "type": "string",
         "description": "A part of a catalog model's bundle that can be fetched on its own: the projector that gives\nits target image input, or its separate drafter.",
@@ -3699,9 +3702,10 @@
       },
       "CatalogModel": {
         "type": "object",
-        "description": "A catalog variant and its state on this computer. `desired`: the model installing it fetches\nand serves here. `drafter_withheld`: it fits this computer only without its catalog drafter (or\nnot at all), so it is fetched, served and assessed without it, installed or not: it loads when\nit fits without it, and otherwise is refused with its own shortfall. `aliases` are the `hf:` IDs\nits target's files found in an external location (a Hugging Face cache) would have as custom\nmodels, which clients resolve to this model, so references made before the file was attributed\nkeep working.",
+        "description": "A recommended model variant and its state on this computer. `id` is its canonical Hugging\nFace model ID (`hf:<owner>/<repo>/<first-shard>`). `base_id` groups quant variants of the\nsame model into one recommendation ladder. `desired`: the model installing it fetches and\nserves here. `drafter_withheld`: it fits this computer only without its catalog drafter (or\nnot at all), so it is fetched, served and assessed without it, installed or not: it loads when\nit fits without it, and otherwise is refused with its own shortfall. `aliases` are the legacy\n`<base>:<variant>` ID and any external `local:` IDs whose target files match this variant,\nwhich clients resolve to `id` so references stored before an upgrade keep working.",
         "required": [
           "id",
+          "baseId",
           "desired",
           "drafterWithheld",
           "displayName",
@@ -3712,7 +3716,7 @@
           "sourceUrls",
           "parameterization",
           "developer",
-          "support",
+          "intelligence",
           "quant",
           "quantizationAware",
           "localState"
@@ -3720,6 +3724,9 @@
         "properties": {
           "id": {
             "$ref": "#/components/schemas/ModelId"
+          },
+          "baseId": {
+            "$ref": "#/components/schemas/CatalogBaseId"
           },
           "desired": {
             "$ref": "#/components/schemas/ReadyModel"
@@ -3754,8 +3761,10 @@
           "developer": {
             "$ref": "#/components/schemas/ModelDeveloper"
           },
-          "support": {
-            "$ref": "#/components/schemas/CatalogSupport"
+          "intelligence": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
           },
           "quant": {
             "$ref": "#/components/schemas/CatalogQuant"
@@ -3974,88 +3983,6 @@
           }
         },
         "additionalProperties": false
-      },
-      "CatalogSupport": {
-        "oneOf": [
-          {
-            "type": "object",
-            "description": "Intended to be available as a supported catalog model.",
-            "required": [
-              "intelligence",
-              "level"
-            ],
-            "properties": {
-              "intelligence": {
-                "type": "integer",
-                "format": "int32",
-                "minimum": 0
-              },
-              "level": {
-                "type": "string",
-                "enum": [
-                  "supported"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
-            "description": "Temporarily unavailable or not yet supported. Never installed or loaded.",
-            "required": [
-              "reason",
-              "level"
-            ],
-            "properties": {
-              "reason": {
-                "type": "string"
-              },
-              "intelligence": {
-                "type": "integer",
-                "format": "int32",
-                "minimum": 0
-              },
-              "level": {
-                "type": "string",
-                "enum": [
-                  "disabled"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
-            "description": "Never offered for new installs and never loaded. An installed copy stays identifiable and\nremovable, and points at its replacement.",
-            "required": [
-              "since",
-              "replacement",
-              "reason",
-              "level"
-            ],
-            "properties": {
-              "since": {
-                "type": "string"
-              },
-              "replacement": {
-                "$ref": "#/components/schemas/ModelId"
-              },
-              "reason": {
-                "type": "string"
-              },
-              "intelligence": {
-                "type": "integer",
-                "format": "int32",
-                "minimum": 0
-              },
-              "level": {
-                "type": "string",
-                "enum": [
-                  "deprecated"
-                ]
-              }
-            }
-          }
-        ],
-        "description": "What the release promises for a catalog model, with its `intelligence`: its expected score on\ncurrent benchmarks as a whole percentage of the frontier model's, from Epoch AI's Capabilities\nIndex. Only a supported model is ranked, so only a supported model must have one. It is\nindependent of assessment, which says what one device can do with it."
       },
       "CatalogUpdatePart": {
         "type": "string",
@@ -5087,7 +5014,7 @@
       },
       "CustomModel": {
         "type": "object",
-        "description": "A model on this computer that is not a catalog model. `drafter_pending`: its drafter choice is\nautomatic and its automatic drafter isn't worked out yet, so it has no drafter for now rather\nthan none. `update_commit` is set only for an added model whose repository's `main` has moved to\na commit where its target file has other content.",
+        "description": "A model on this computer that is not a catalog model. `drafter_pending`: its drafter choice is\nautomatic and its automatic drafter isn't worked out yet, so it has no drafter for now rather\nthan none. `update_commit` is set only for an added model whose repository's `main` has moved to\na commit where its target file has other content. `aliases` are the retired catalog IDs whose\nMagnitude-managed target package this model holds, which clients resolve to this model so\nreferences stored before the model left the catalog keep working.",
         "required": [
           "modelId",
           "origin",
@@ -5151,6 +5078,12 @@
           },
           "updateCommit": {
             "type": "string"
+          },
+          "aliases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelId"
+            }
           }
         },
         "additionalProperties": false

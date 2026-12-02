@@ -2,7 +2,6 @@ import { Option, Schema } from "effect"
 import { describe, expect, it } from "vitest"
 import {
   AssessmentEnvironmentIdSchema,
-  CatalogSupportSchema,
   CountryCodeSchema,
   HuggingFaceRepositoryIdSchema,
   LabIdSchema,
@@ -12,9 +11,7 @@ import {
   ModelAssessmentIdSchema,
   ModelVariantLabelSchema,
   QuantNameSchema,
-  localModelIsAvailable,
-  type AvailableCatalogLocalModel,
-  type CatalogSupport,
+  type CatalogLocalModel,
   type LocalModel,
   type LocalModelsState,
   type ServingProfile,
@@ -74,6 +71,7 @@ const assessed = (modelId: string, source: "Catalog" | "Discovered"): LocalModel
     return Schema.validateSync(LocalModelSchema)({
       _tag: "Custom",
       modelId: providerModelId,
+      aliases: [],
       origin: { _tag: "Found", source: { _tag: "HuggingFaceCache" } },
       presentation: {
         displayName: "Model",
@@ -105,11 +103,11 @@ const assessed = (modelId: string, source: "Catalog" | "Discovered"): LocalModel
       sourceUrls: [],
     },
     catalogData: {
+      baseId: "model",
       releaseDate: "2026-08-29",
       parameterization: { architecture: "dense", totalParameters: 1 },
       developer: { lab: LabIdSchema.make("alibaba"), name: "Alibaba", country: CountryCodeSchema.make("CN") },
       intelligence: 1,
-      support: { _tag: "Supported" },
       quant: { repository: HuggingFaceRepositoryIdSchema.make("publisher/model-GGUF"), name: QuantNameSchema.make("Q4_K_M") },
       drafter: Option.none(),
       quantizationAware: false,
@@ -123,28 +121,15 @@ const assessed = (modelId: string, source: "Catalog" | "Discovered"): LocalModel
   })
 }
 
-const catalogAssessed = (modelId: string): AvailableCatalogLocalModel => {
+const catalogAssessed = (modelId: string): CatalogLocalModel => {
   const model = assessed(modelId, "Catalog")
-  if (model._tag !== "Catalog" || !localModelIsAvailable(model)) throw new Error("expected a supported catalog model")
+  if (model._tag !== "Catalog") throw new Error("expected a catalog model")
   return model
-}
-
-/** The same model as the release disables or deprecates it: still rated. */
-const unavailable = (model: AvailableCatalogLocalModel, support: CatalogSupport): LocalModel => {
-  const { intelligence } = model.catalogData
-  return Schema.validateSync(LocalModelSchema)({
-    ...model,
-    catalogData: {
-      ...model.catalogData,
-      support,
-      intelligence: support._tag === "Supported" ? intelligence : Option.some(intelligence),
-    },
-  })
 }
 
 describe("local provider offerings", () => {
   it("preserves canonical catalog and custom model IDs unchanged", () => {
-    const catalog = assessed("qwen3.5-4b:gguf:q4", "Catalog")
+    const catalog = assessed("hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf", "Catalog")
     const discovered = assessed("hf:owner/repository/model-q5.gguf", "Discovered")
     const projection = projectLocalProviderOfferings([catalog, discovered])
 
@@ -157,7 +142,7 @@ describe("local provider offerings", () => {
   })
 
   it("does not fabricate offerings or provider metadata before assessment", () => {
-    const model = catalogAssessed("qwen3.5-4b:gguf:q4")
+    const model = catalogAssessed("hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf")
     const projection = projectLocalProviderOfferings([{
       ...model,
       servingState: { _tag: "Assessing", profile: { contextLength: 32_768 } },
@@ -189,7 +174,7 @@ describe("local provider offerings", () => {
   })
 
   it("preserves resource and compatibility reasons in provider catalog entries", () => {
-    const model = catalogAssessed("qwen3.5-4b:gguf:q4")
+    const model = catalogAssessed("hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf")
     if (model.servingState._tag !== "Assessed") throw new Error("expected assessed model")
     const serving = model.servingState
     const doesNotFit: LocalModel = {
@@ -223,29 +208,8 @@ describe("local provider offerings", () => {
     })
   })
 
-  it("never offers a deprecated catalog model even when it fits and is installed", () => {
-    const model = catalogAssessed("bonsai-8b-q1:gguf:q1-qat")
-    const deprecated = unavailable(model, Schema.decodeUnknownSync(CatalogSupportSchema)({
-      _tag: "Deprecated",
-      since: "2026-09-27",
-      replacement: "qwen3.5-4b:gguf:q4",
-      reason: "unsupported architecture",
-    }))
-    const projection = projectLocalProviderOfferings([deprecated])
-    expect(projection.offerings).toEqual([])
-    expect(projection.entries[0]?.availability).toEqual({ _tag: "Disabled", reason: "deprecated" })
-  })
-
-  it("never offers a disabled catalog model even when it fits and is installed", () => {
-    const model = catalogAssessed("lfm3-1.7b:gguf:q4-qat")
-    const disabled = unavailable(model, { _tag: "Disabled", reason: "not yet qualified" })
-    const projection = projectLocalProviderOfferings([disabled])
-    expect(projection.offerings).toEqual([])
-    expect(projection.entries[0]?.availability).toEqual({ _tag: "Disabled", reason: "catalog_disabled" })
-  })
-
   it("does not make temporary startup or assessment emptiness authoritative", () => {
-    const model = catalogAssessed("qwen3.5-4b:gguf:q4")
+    const model = catalogAssessed("hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf")
     const state = (overrides: Partial<LocalModelsState> = {}): LocalModelsState => ({
       preparation: {
         discovery: { complete: true, modelsFound: 1 },

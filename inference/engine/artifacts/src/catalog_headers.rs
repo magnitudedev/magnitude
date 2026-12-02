@@ -260,6 +260,48 @@ pub fn artifacts() -> Vec<ArtifactHeader> {
             "06087538ebffc3fa8993a316f652166ca3297a41",
             "FP8/GLM-5.3-Flash-FP8-00001-of-00007.gguf",
         ),
+        (
+            "qwen3.5-9b-q4",
+            "unsloth/Qwen3.5-9B-MTP-GGUF",
+            "9716a636ee4bddc3fed678220b7a33dd2a4160ae",
+            "Qwen3.5-9B-UD-Q4_K_XL.gguf",
+        ),
+        (
+            "lfm2.5-24b-a2b-q4",
+            "LiquidAI/LFM2.5-24B-A2B-GGUF",
+            "d790f111166905bfb36a81e12a403701ac23a1ca",
+            "LFM2.5-24B-A2B-Q4_K_M.gguf",
+        ),
+        (
+            "lfm2.5-24b-a2b-q6",
+            "LiquidAI/LFM2.5-24B-A2B-GGUF",
+            "d790f111166905bfb36a81e12a403701ac23a1ca",
+            "LFM2.5-24B-A2B-Q6_K.gguf",
+        ),
+        (
+            "lfm2.5-24b-a2b-q8",
+            "LiquidAI/LFM2.5-24B-A2B-GGUF",
+            "d790f111166905bfb36a81e12a403701ac23a1ca",
+            "LFM2.5-24B-A2B-Q8_0.gguf",
+        ),
+        (
+            "nemotron-3-super-120b-a12b-mxfp4",
+            "unsloth/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF",
+            "036038fb30334a2d56a146c6f0d4871ab5edccbb",
+            "MXFP4_MOE/NVIDIA-Nemotron-3-Super-120B-A12B-MXFP4_MOE-00001-of-00003.gguf",
+        ),
+        (
+            "nemotron-3-super-120b-a12b-q4",
+            "unsloth/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF",
+            "036038fb30334a2d56a146c6f0d4871ab5edccbb",
+            "UD-Q4_K_XL/NVIDIA-Nemotron-3-Super-120B-A12B-UD-Q4_K_XL-00001-of-00003.gguf",
+        ),
+        (
+            "nemotron-3-ultra-550b-a55b-mxfp4",
+            "unsloth/NVIDIA-Nemotron-3-Ultra-550B-A55B-GGUF",
+            "2fb7d5b3f4eae7aedb18b4839b6a6300111e46f6",
+            "MXFP4_MOE/NVIDIA-Nemotron-3-Ultra-550B-A55B-MXFP4_MOE-00001-of-00009.gguf",
+        ),
     ]
     .into_iter()
     .map(|(name, repository, revision, path)| ArtifactHeader {

@@ -32,7 +32,7 @@ use magnitude_service_contracts::{
 };
 
 use crate::candidate_files::RecognizedArchitectures;
-use crate::catalog_models::catalog_id;
+use crate::catalog_models::{catalog_id, legacy_catalog_id};
 use crate::developers::DeveloperEvidence;
 use crate::gguf::{GgufBaseModel, GgufRole};
 use crate::inventory::{
@@ -303,7 +303,7 @@ impl ModelDomainResolver {
             .map_err(|_| InventoryError::Internal("enrichment lock poisoned".to_owned()))?
             .clone();
         let catalog_drafters = self.catalog_drafter_revisions();
-        let retired_catalog_targets = self.retired_catalog_target_packages();
+        let retired_catalog_targets = self.retired_catalog_targets();
         let records =
             self.inventory.installed_packages.read().map_err(|_| {
                 InventoryError::Internal("installed package lock poisoned".to_owned())
@@ -352,8 +352,8 @@ impl ModelDomainResolver {
     }
 
     /// Every Magnitude-installed target package affiliated with a catalog model that is no longer
-    /// in the current release catalog.
-    fn retired_catalog_target_packages(&self) -> BTreeSet<ModelPackageId> {
+    /// in the current release catalog, mapped to the retired catalog ID(s) affiliated with it.
+    fn retired_catalog_targets(&self) -> BTreeMap<ModelPackageId, BTreeSet<ModelId>> {
         let current = self
             .catalog
             .models
@@ -361,16 +361,22 @@ impl ModelDomainResolver {
             .map(|definition| (&definition.model_id, &definition.variant_id))
             .collect::<BTreeSet<_>>();
         let Ok(affiliations) = self.inventory.catalog_affiliations.read() else {
-            return BTreeSet::new();
+            return BTreeMap::new();
         };
-        affiliations
-            .entries()
-            .filter(|affiliation| {
-                affiliation.role == CatalogPackageRole::Target
-                    && !current.contains(&(&affiliation.model_id, &affiliation.variant_id))
-            })
-            .map(|affiliation| affiliation.package_id.clone())
-            .collect()
+        let mut retired = BTreeMap::<ModelPackageId, BTreeSet<ModelId>>::new();
+        for affiliation in affiliations.entries().filter(|affiliation| {
+            affiliation.role == CatalogPackageRole::Target
+                && !current.contains(&(&affiliation.model_id, &affiliation.variant_id))
+        }) {
+            retired
+                .entry(affiliation.package_id.clone())
+                .or_default()
+                .insert(ModelId::catalog(
+                    &affiliation.model_id,
+                    &affiliation.variant_id,
+                ));
+        }
+        retired
     }
 
     /// The separate drafter packages custom models use (the drafter each serves with, or downloads
@@ -928,7 +934,7 @@ impl<'a> CopyGroup<'a> {
         &self,
         model_id: &ModelId,
         configuration: &LocalModelsConfiguration,
-        retired_catalog_targets: &BTreeSet<ModelPackageId>,
+        retired_catalog_targets: &BTreeMap<ModelPackageId, BTreeSet<ModelId>>,
     ) -> Option<(HuggingFaceRepositoryId, String)> {
         if configuration
             .added
@@ -939,7 +945,7 @@ impl<'a> CopyGroup<'a> {
         }
         self.occurrences.iter().find_map(|occurrence| {
             if occurrence.origin() != ModelPackageInstallationOrigin::Magnitude
-                || !retired_catalog_targets.contains(&occurrence.record.installed.package.id)
+                || !retired_catalog_targets.contains_key(&occurrence.record.installed.package.id)
             {
                 return None;
             }
@@ -978,6 +984,41 @@ fn file_stem(path: &Path) -> String {
         .to_owned()
 }
 
+fn retired_catalog_aliases(
+    snapshot: &InstalledPackageSnapshot,
+    retired_catalog_targets: &BTreeMap<ModelPackageId, BTreeSet<ModelId>>,
+) -> BTreeMap<ModelId, Vec<ModelId>> {
+    // A retired catalog ID aliases a custom model only when every Magnitude-stored target package
+    // affiliated with that retired catalog ID resolves to the same custom ID (matching
+    // `ModelDomainResolver::canonical_model_id`).
+    let mut by_catalog = BTreeMap::<ModelId, BTreeSet<ModelId>>::new();
+    for record in snapshot.records.values() {
+        if record.installed.origin != ModelPackageInstallationOrigin::Magnitude {
+            continue;
+        }
+        let Some(retired_ids) = retired_catalog_targets.get(&record.installed.package.id) else {
+            continue;
+        };
+        let Some(custom_id) = record.model_id() else {
+            continue;
+        };
+        for retired_id in retired_ids {
+            by_catalog
+                .entry(retired_id.clone())
+                .or_default()
+                .insert(custom_id.clone());
+        }
+    }
+    let mut by_custom = BTreeMap::<ModelId, Vec<ModelId>>::new();
+    for (retired_id, custom_ids) in by_catalog {
+        let mut iter = custom_ids.into_iter();
+        if let (Some(custom_id), None) = (iter.next(), iter.next()) {
+            by_custom.entry(custom_id).or_default().push(retired_id);
+        }
+    }
+    by_custom
+}
+
 fn project(
     snapshot: &InstalledPackageSnapshot,
     configuration: &LocalModelsConfiguration,
@@ -985,7 +1026,7 @@ fn project(
     enrichment: &dyn CustomModelEnrichment,
     inventory: &ManagedModelStore,
     catalog_drafters: &CatalogDrafterRevisions,
-    retired_catalog_targets: &BTreeSet<ModelPackageId>,
+    retired_catalog_targets: &BTreeMap<ModelPackageId, BTreeSet<ModelId>>,
 ) -> LocalProjection {
     let managed_root = inventory.config.root.as_path();
     let architectures = &inventory.config.architectures;
@@ -1072,19 +1113,22 @@ fn project(
     }
 
     let hidden = configuration.hidden.iter().collect::<BTreeSet<_>>();
+    let retired_aliases = retired_catalog_aliases(snapshot, retired_catalog_targets);
     let context = ModelContext {
         configuration,
         architectures,
         catalog,
         catalog_drafters,
         retired_catalog_targets,
+        retired_aliases: &retired_aliases,
         enrichment,
         cache: inventory.derived_cache(),
         occurrences: &occurrences,
         present: &present,
     };
     for (model_id, (added, group)) in identified {
-        // Hidden by its ID, or as an external copy of a catalog model the configuration hides.
+        // Hidden by its ID, by one of its retired catalog aliases, or as an external copy of a
+        // catalog model the configuration hides.
         let hidden_copy = group
             .occurrences
             .iter()
@@ -1092,7 +1136,14 @@ fn project(
         let Some(projected) = context.model(model_id, added, &group) else {
             continue;
         };
-        if hidden_copy || hidden.contains(&projected.model.model_id) {
+        if hidden_copy
+            || hidden.contains(&projected.model.model_id)
+            || projected
+                .model
+                .aliases
+                .iter()
+                .any(|alias| hidden.contains(alias))
+        {
             projection.hidden.push(projected);
         } else {
             projection.models.push(projected);
@@ -1179,7 +1230,8 @@ struct ModelContext<'a> {
     architectures: &'a RecognizedArchitectures,
     catalog: &'a RecommendableModelCatalog,
     catalog_drafters: &'a CatalogDrafterRevisions,
-    retired_catalog_targets: &'a BTreeSet<ModelPackageId>,
+    retired_catalog_targets: &'a BTreeMap<ModelPackageId, BTreeSet<ModelId>>,
+    retired_aliases: &'a BTreeMap<ModelId, Vec<ModelId>>,
     enrichment: &'a dyn CustomModelEnrichment,
     cache: &'a crate::ModelCache,
     occurrences: &'a [Occurrence<'a>],
@@ -1199,6 +1251,7 @@ impl ModelContext<'_> {
             catalog,
             catalog_drafters,
             retired_catalog_targets,
+            retired_aliases,
             enrichment,
             cache,
             occurrences,
@@ -1463,6 +1516,10 @@ impl ModelContext<'_> {
                 .map(|occurrence| occurrence.record.installed.package.id.clone())
                 .collect(),
             model: CustomModel {
+                aliases: retired_aliases
+                    .get(&model_id)
+                    .cloned()
+                    .unwrap_or_default(),
                 model_id,
                 origin,
                 display_name,
@@ -1582,6 +1639,7 @@ impl ModelContext<'_> {
                 },
                 state: CustomModelState::NotInstalled,
                 update_commit: None,
+                aliases: Vec::new(),
                 model_id: model_id.clone(),
             },
             configuration: Err(ModelFailure {
@@ -1660,7 +1718,7 @@ fn catalog_drafter_method(
     catalog
         .models
         .iter()
-        .find(|definition| catalog_id(definition) == *model_id)
+        .find(|definition| catalog_id(definition) == *model_id || legacy_catalog_id(definition) == *model_id)
         .and_then(|definition| match &definition.configuration.bundle {
             ServableModelBundle::SpeculativeDecoding { method, .. } => Some(method.clone()),
             ServableModelBundle::Standalone { .. } => None,
@@ -1779,13 +1837,13 @@ fn locate_drafter(
     match &reference {
         DrafterReference::Embedded => embedded(reference),
         DrafterReference::Catalog { model_id } => {
-            let Some(definition) = catalog
-                .models
-                .iter()
-                .find(|definition| catalog_id(definition) == *model_id)
-            else {
+            let Some(definition) = catalog.models.iter().find(|definition| {
+                catalog_id(definition) == *model_id || legacy_catalog_id(definition) == *model_id
+            }) else {
                 return rejected(reference.clone(), format!("{model_id} is not in the catalog"));
             };
+            let canonical_id = catalog_id(definition);
+            let legacy_id = legacy_catalog_id(definition);
             match &definition.configuration.bundle {
                 ServableModelBundle::SpeculativeDecoding {
                     draft_source: SpeculativeDraftSource::Separate { draft },
@@ -1799,7 +1857,9 @@ fn locate_drafter(
                     // A catalog drafter with a new revision keeps serving with the earlier
                     // revision of that catalog model's drafter until it is updated.
                     let earlier = || {
-                        let revisions = catalog_drafters.get(model_id)?;
+                        let revisions = catalog_drafters
+                            .get(&canonical_id)
+                            .or_else(|| catalog_drafters.get(&legacy_id))?;
                         holding(None, &|occurrence| {
                             revisions.contains(&occurrence.record.installed.package.id)
                         })
@@ -2080,6 +2140,7 @@ impl LocalModels for ManagedLocalModels {
         let model_id = model_id.clone();
         Box::pin(async move {
             self.inventory().ensure_installed_model_inventory().await?;
+            let model_id = self.resolver.canonical_model_id(model_id)?;
             let projection = self.resolver.local_projection()?;
             let projected = projection
                 .models
@@ -3999,9 +4060,7 @@ mod tests {
                 name: "Alibaba".to_owned(),
                 country: "CN".to_owned(),
             },
-            support: magnitude_service_contracts::models::CatalogSupport::Supported {
-                intelligence: 0,
-            },
+            intelligence: 0,
             quant: magnitude_service_contracts::models::CatalogQuant {
                 repository: "publisher/model-GGUF".to_owned(),
                 name: "Q4_K_M".to_owned(),
@@ -4039,10 +4098,12 @@ mod tests {
         );
         let catalog = vec![catalog_definition(found)];
         let catalog_model_id = catalog_id(&catalog[0]);
+        let legacy_model_id = legacy_catalog_id(&catalog[0]);
+        assert_eq!(catalog_model_id, found_id);
 
         let attributed = |fixture: &Fixture| {
             let catalog = fixture.resolver.catalog_snapshot().unwrap();
-            assert_eq!(catalog.models[0].aliases, [found_id.clone()]);
+            assert_eq!(catalog.models[0].aliases, [legacy_model_id.clone()]);
             matches!(
                 catalog.models[0].local_state,
                 CatalogModelState::Installed { .. }
@@ -4061,9 +4122,16 @@ mod tests {
                 .unwrap(),
             catalog_model_id
         );
+        assert_eq!(
+            fixture
+                .resolver
+                .canonical_model_id(legacy_model_id.clone())
+                .unwrap(),
+            catalog_model_id
+        );
 
-        // Hidden by its own ID or by the catalog ID it is the exact target of.
-        for entry in [found_id.clone(), catalog_model_id.clone()] {
+        // Hidden by its own ID or by the legacy catalog ID it is the exact target of.
+        for entry in [found_id.clone(), legacy_model_id.clone()] {
             let hidden = LocalModelsConfiguration {
                 hidden: vec![entry.clone()],
                 ..shown.clone()
@@ -8184,8 +8252,14 @@ mod tests {
             &"c".repeat(40),
             &[("Model.gguf", drafter_bytes("model"))],
         );
+        publish_managed(
+            &fixture.store,
+            "owner/Drafted-GGUF",
+            &"d".repeat(40),
+            &[("Drafted.gguf", drafter_bytes("drafted"))],
+        );
         fixture.apply(LocalModelsConfiguration::default()).await;
-        let package = fixture
+        let packages = fixture
             .inventory()
             .list_installed()
             .await
@@ -8193,15 +8267,24 @@ mod tests {
             .packages
             .into_iter()
             .map(|entry| entry.package)
-            .next()
-            .expect("the published package");
-        let plain = catalog_definition(package.clone());
-        let mut drafted = catalog_definition(package.clone());
+            .collect::<Vec<_>>();
+        let plain_package = packages
+            .iter()
+            .find(|package| package.files.iter().any(|file| file.path == Path::new("Model.gguf")))
+            .expect("the plain package")
+            .clone();
+        let drafted_package = packages
+            .iter()
+            .find(|package| package.files.iter().any(|file| file.path == Path::new("Drafted.gguf")))
+            .expect("the drafted package")
+            .clone();
+        let plain = catalog_definition(plain_package);
+        let mut drafted = catalog_definition(drafted_package.clone());
         drafted.model_id =
             magnitude_service_contracts::models::CatalogBaseId::new("drafted").unwrap();
         drafted.configuration.bundle = ServableModelBundle::SpeculativeDecoding {
-            target: package.clone(),
-            draft_source: SpeculativeDraftSource::Separate { draft: package },
+            target: drafted_package.clone(),
+            draft_source: SpeculativeDraftSource::Separate { draft: drafted_package },
             method: SpeculativeMethod::Mtp,
         };
         let (plain_id, drafted_id) = (catalog_id(&plain), catalog_id(&drafted));
@@ -9896,8 +9979,9 @@ mod tests {
         let mut definition = catalog_definition(target);
         definition.model_id = CatalogBaseId::new("minicpm5-1b").unwrap();
         definition.variant_id = CatalogVariantId::new("gguf:q4").unwrap();
-        let retired_catalog_id = catalog_id(&definition);
+        let retired_catalog_id = legacy_catalog_id(&definition);
         let custom_id: ModelId = format!("hf:{repository}/{file}").parse().unwrap();
+        assert_eq!(catalog_id(&definition), custom_id);
 
         // Install/observe under the release catalog that includes the model, persisting its
         // affiliation in `catalog-affiliations.json`.
@@ -9914,6 +9998,7 @@ mod tests {
         let listed = fixture.apply(LocalModelsConfiguration::default()).await;
         assert_eq!(ids(&listed.models), [custom_id.to_string()]);
         let model = &listed.models[0];
+        assert_eq!(model.aliases, [retired_catalog_id.clone()]);
         assert_eq!(
             model.origin,
             CustomModelOrigin::Added {
@@ -9932,7 +10017,15 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(
+            fixture
+                .resolver
+                .canonical_model_id(retired_catalog_id.clone())
+                .unwrap(),
+            custom_id
+        );
         assert!(fixture.resolver.serving_configuration(&custom_id).is_ok());
+        assert!(fixture.resolver.serving_configuration(&retired_catalog_id).is_ok());
         assert_eq!(
             fixture
                 .resolver

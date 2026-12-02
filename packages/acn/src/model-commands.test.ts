@@ -5,10 +5,18 @@ import { modelCommandFailure, type ModelCommandsApi } from "./model-commands"
 import { CustomModelCommands, type CustomModelCommandsApi } from "./custom-model-commands"
 import { LocalModels } from "./local-models"
 
-const UPGRADED_ALIAS = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
+const MODEL_A = "hf:owner/model-a-GGUF/model-a-test.gguf"
+const MODEL_B = "hf:owner/model-b-GGUF/model-b-test.gguf"
+const MODEL_C = "hf:owner/model-c-GGUF/model-c-test.gguf"
+const RETIRED_MODEL = "hf:owner/retired-GGUF/retired-q4.gguf"
+const RETIRED_ALIAS = "retired:gguf:q4"
+const UPGRADED_ALIAS = "model-a:gguf:test"
 const localModels = {
   state: Effect.succeed({
-    models: [{ _tag: "Catalog", modelId: "model-a:gguf:test", catalogData: { aliases: [UPGRADED_ALIAS] }, storedComponents: [], servingState: { _tag: "Assessing" } }],
+    models: [
+      { _tag: "Catalog", modelId: MODEL_A, catalogData: { aliases: [UPGRADED_ALIAS] }, storedComponents: [], servingState: { _tag: "Assessing" } },
+      { _tag: "Custom", modelId: RETIRED_MODEL, aliases: [RETIRED_ALIAS], servingState: { _tag: "Assessing" } },
+    ],
     unsupported: [],
     hidden: [],
   }),
@@ -21,7 +29,7 @@ const customCommands = {
   cancelSync: (modelId: string) => Effect.sync(() => { customCalls.push(`custom cancel ${modelId}`); return {} }),
   acknowledgeSyncFailure: (modelId: string) => Effect.sync(() => { customCalls.push(`custom acknowledge ${modelId}`); return {} }),
   hide: (modelId: string) => Effect.sync(() => { customCalls.push(`custom hide ${modelId}`) }),
-  externalCatalogFiles: (modelId: string) => Effect.succeed(modelId === "model-c:gguf:test"
+  externalCatalogFiles: (modelId: string) => Effect.succeed(modelId === MODEL_C
     ? Option.some({ path: "/home/ada/.cache/huggingface/hub/models--o--r/snapshots/c/m.gguf", location: Option.some("HuggingFaceCache") })
     : Option.none()),
 } as unknown as CustomModelCommandsApi
@@ -158,7 +166,7 @@ it("stops a running model before removing it, and removes an idle model without 
   const { LocalModelRemovals } = await import("./local-model-removals")
   const calls: string[] = []
   const snapshot = Schema.decodeUnknownSync(ModelInstancesSnapshot)({ revision: 1, instances: [{
-    id: "loaded-instance", modelId: "model-a:gguf:test",
+    id: "loaded-instance", modelId: MODEL_A,
     lifecycle: { _tag: "Loading", fraction: 0.5, stage: "loading_weights" },
   }] })
   const { ModelIdSchema } = await import("@magnitudedev/acn-protocol")
@@ -173,16 +181,18 @@ it("stops a running model before removing it, and removes an idle model without 
     Effect.provideService(IcnClient, { models: { stopModelInstance: ({ path }: { path: { instance_id: string } }) => Effect.sync(() => { calls.push(`stop ${path.instance_id}`); return {} }) } } as never),
     Effect.provideService(LocalModelRemovals, { remove: (modelId: string) => Effect.sync(() => { calls.push(`remove ${modelId}`); return {} }) } as never),
     Effect.provideService(ModelSlotController, {} as never),
-    Effect.provideService(IcnCatalog, {} as never),
+    Effect.provideService(IcnCatalog, {
+      get: Effect.succeed({ revision: 1, state: { models: [{ id: MODEL_A }, { id: MODEL_B }, { id: MODEL_C }] } }),
+    } as never),
     Effect.provideService(IcnCatalogInstallations, { get: Effect.succeed({ state: { operations: [] } }) } as never),
   )
-  await Effect.runPromise(remove("model-a:gguf:test"))
-  await Effect.runPromise(remove("model-b:gguf:test"))
+  await Effect.runPromise(remove(MODEL_A))
+  await Effect.runPromise(remove(MODEL_B))
   await Effect.runPromise(remove("hf:owner/repo/model-Q4_K_M.gguf"))
-  await Effect.runPromise(remove("model-c:gguf:test"))
-  expect(calls).toEqual(["stop loaded-instance", "remove model-a:gguf:test", "remove model-b:gguf:test"])
+  await Effect.runPromise(remove(MODEL_C))
+  expect(calls).toEqual(["stop loaded-instance", `remove ${MODEL_A}`, `remove ${MODEL_B}`])
   expect(customCalls).toContain("custom remove hf:owner/repo/model-Q4_K_M.gguf")
-  expect(customCalls).toContain("custom hide model-c:gguf:test")
+  expect(customCalls).toContain(`custom hide ${MODEL_C}`)
 })
 
 it("removes only the parts Magnitude stores or is fetching for a catalog model whose weights are found elsewhere, and hides one without any", async () => {
@@ -192,11 +202,12 @@ it("removes only the parts Magnitude stores or is fetching for a catalog model w
   const { ModelSlotController } = await import("./model-slot-controller")
   const { LocalModelRemovalsLive } = await import("./local-model-removals")
   const calls: string[] = []
+  const QWEN_4B = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
   const cachePath = "/home/ada/.cache/huggingface/hub/models--unsloth--Qwen3.5-4B-MTP-GGUF/snapshots/c/Qwen3.5-4B-UD-Q4_K_XL.gguf"
   const external = (storedComponents: readonly string[]) => ({
     _tag: "Catalog",
-    modelId: "qwen3.5-4b:gguf:q4",
-    catalogData: { aliases: [] },
+    modelId: QWEN_4B,
+    catalogData: { aliases: ["qwen3.5-4b:gguf:q4"] },
     acquisitionState: {
       _tag: "Installed",
       installation: { _tag: "Resolved", installedBytes: 1, primaryPath: cachePath, ownership: "External" },
@@ -207,7 +218,7 @@ it("removes only the parts Magnitude stores or is fetching for a catalog model w
   })
   const remove = (storedComponents: readonly string[], removal: unknown, operationState = "Completed") => Effect.gen(function* () {
     const commands = yield* ModelCommands
-    return yield* commands.remove(Schema.decodeUnknownSync(ModelIdSchema)("qwen3.5-4b:gguf:q4"))
+    return yield* commands.remove(Schema.decodeUnknownSync(ModelIdSchema)(QWEN_4B))
   }).pipe(
     Effect.provide(ModelCommandsLive.pipe(Layer.provide(CatalogModelSyncLive), Layer.provide(LocalModelRemovalsLive))),
     Effect.provideService(CustomModelCommands, {
@@ -226,9 +237,12 @@ it("removes only the parts Magnitude stores or is fetching for a catalog model w
         return {}
       }),
     } } as never),
-    Effect.provideService(IcnCatalog, { refresh: Effect.void } as never),
+    Effect.provideService(IcnCatalog, {
+      get: Effect.succeed({ revision: 1, state: { models: [{ id: QWEN_4B }] } }),
+      refresh: Effect.void,
+    } as never),
     Effect.provideService(IcnCatalogInstallations, {
-      get: Effect.succeed({ state: { operations: [{ operationId: "op-drafter", modelId: "qwen3.5-4b:gguf:q4", state: { _tag: operationState } }] } }),
+      get: Effect.succeed({ state: { operations: [{ operationId: "op-drafter", modelId: QWEN_4B, state: { _tag: operationState } }] } }),
       refresh: Effect.void,
     } as never),
     Effect.provideService(IcnLocalModels, { pruneDrafters: Effect.void } as never),
@@ -237,12 +251,12 @@ it("removes only the parts Magnitude stores or is fetching for a catalog model w
 
   // The projector and drafter Magnitude stores are removed; ICN keeps the found weights.
   expect(await Effect.runPromise(remove(["Projector", "Drafter"], { _tag: "Removed", reclaimedBytes: 2, keptComponents: [] }))).toEqual({ keptComponents: [] })
-  expect(calls).toEqual(["remove qwen3.5-4b:gguf:q4"])
+  expect(calls).toEqual([`remove ${QWEN_4B}`])
 
   // With nothing of Magnitude's, Remove never reaches ICN and hides the found copy, as it hides any found model.
   customCalls.length = 0
   expect(await Effect.runPromise(remove([], { _tag: "Removed", reclaimedBytes: 0, keptComponents: [] }))).toEqual({ keptComponents: [] })
-  expect(customCalls).toEqual(["custom hide qwen3.5-4b:gguf:q4"])
+  expect(customCalls).toEqual([`custom hide ${QWEN_4B}`])
   expect(calls).toHaveLength(1)
 
   // A drafter another model serves with stays, and ICN still completes the removal, so the model is never left as a
@@ -251,7 +265,7 @@ it("removes only the parts Magnitude stores or is fetching for a catalog model w
   customCalls.length = 0
   expect(await Effect.runPromise(remove(["Drafter"], { _tag: "Removed", reclaimedBytes: 0, keptComponents: ["Drafter"] })))
     .toEqual({ keptComponents: ["Drafter"] })
-  expect(calls).toEqual(["remove qwen3.5-4b:gguf:q4"])
+  expect(calls).toEqual([`remove ${QWEN_4B}`])
   expect(customCalls).toEqual([])
 
   // A drafter still queued is Magnitude's own part too: Remove cancels its installation and never hides the model,
@@ -265,7 +279,7 @@ it("removes only the parts Magnitude stores or is fetching for a catalog model w
   // With a stored projector beside the queued drafter, the drafter is cancelled and the projector removed.
   calls.length = 0
   expect(await Effect.runPromise(remove(["Projector"], { _tag: "Removed", reclaimedBytes: 1, keptComponents: [] }, "Running"))).toEqual({ keptComponents: [] })
-  expect(calls).toEqual(["cancel op-drafter", "remove qwen3.5-4b:gguf:q4"])
+  expect(calls).toEqual(["cancel op-drafter", `remove ${QWEN_4B}`])
 })
 
 it("reports whether a catalog sync installs, updates, or finds the model current", async () => {
@@ -276,7 +290,7 @@ it("reports whether a catalog sync installs, updates, or finds the model current
   const { LocalModelRemovals } = await import("./local-model-removals")
   const sync = (localState: string, admission: string) => Effect.gen(function* () {
     const commands = yield* ModelCommands
-    return (yield* commands.sync(Schema.decodeUnknownSync(ModelIdSchema)("model-a:gguf:test"))).outcome
+    return (yield* commands.sync(Schema.decodeUnknownSync(ModelIdSchema)(MODEL_A))).outcome
   }).pipe(
     Effect.provide(ModelCommandsLive.pipe(Layer.provide(CatalogModelSyncLive))),
     Effect.provideService(CustomModelCommands, customCommands),
@@ -286,7 +300,7 @@ it("reports whether a catalog sync installs, updates, or finds the model current
       catalog: { installCatalogModel: () => Effect.succeed({ _tag: admission, operationId: "op" }) },
     } as never),
     Effect.provideService(IcnCatalog, {
-      get: Effect.succeed({ revision: 1, state: { models: [{ id: "model-a:gguf:test", localState: { _tag: localState } }] } }),
+      get: Effect.succeed({ revision: 1, state: { models: [{ id: MODEL_A, localState: { _tag: localState } }] } }),
       refresh: Effect.void,
     } as never),
     Effect.provideService(IcnCatalogInstallations, { refresh: Effect.void } as never),
@@ -312,6 +326,12 @@ it("refuses to download a catalog model that does not fit or that the catalog dr
     installation: { _tag: "Resolved", installedBytes: 1, primaryPath: "/models/m.gguf", ownership: "Managed" },
     residencyState: { _tag: "Unloaded" },
   }
+  const TOO_LARGE = "hf:owner/too-large-GGUF/too-large-q4.gguf"
+  const TOO_LARGE_PARTIAL = "hf:owner/too-large-partial-GGUF/too-large-partial-q4.gguf"
+  const INSTALLED_TOO_LARGE = "hf:owner/installed-too-large-GGUF/installed-too-large-q4.gguf"
+  const ASSESSING = "hf:owner/assessing-GGUF/assessing-q4.gguf"
+  const FITS = "hf:owner/fits-GGUF/fits-q4.gguf"
+  const DROPPED = "hf:owner/dropped-GGUF/dropped-q4.gguf"
   const catalogModel = (modelId: string, servingState: unknown, acquisitionState: unknown) =>
     ({ _tag: "Catalog", modelId, catalogData: { aliases: [] }, servingState, acquisitionState })
   const installs: string[] = []
@@ -324,12 +344,11 @@ it("refuses to download a catalog model that does not fit or that the catalog dr
     Effect.provideService(CustomModelCommands, customCommands),
     Effect.provideService(LocalModels, { state: Effect.succeed({
       models: [
-        catalogModel("too-large:gguf:q4", doesNotFit, { _tag: "NotInstalled" }),
-        catalogModel("too-large-partial:gguf:q4", doesNotFit, { _tag: "InstallFailed", failure: {} }),
-        catalogModel("installed-too-large:gguf:q4", doesNotFit, { ...installed, _tag: "UpdateAvailable" }),
-        catalogModel("assessing:gguf:q4", { _tag: "Assessing", profile: {} }, { _tag: "NotInstalled" }),
-        catalogModel("fits:gguf:q4", { _tag: "Assessed", assessment: { _tag: "Fits" } }, { _tag: "NotInstalled" }),
-        { ...catalogModel("disabled:gguf:q4", { _tag: "Assessed", assessment: { _tag: "Fits" } }, { _tag: "NotInstalled" }), catalogData: { aliases: [], support: { _tag: "Disabled" } } },
+        catalogModel(TOO_LARGE, doesNotFit, { _tag: "NotInstalled" }),
+        catalogModel(TOO_LARGE_PARTIAL, doesNotFit, { _tag: "InstallFailed", failure: {} }),
+        catalogModel(INSTALLED_TOO_LARGE, doesNotFit, { ...installed, _tag: "UpdateAvailable" }),
+        catalogModel(ASSESSING, { _tag: "Assessing", profile: {} }, { _tag: "NotInstalled" }),
+        catalogModel(FITS, { _tag: "Assessed", assessment: { _tag: "Fits" } }, { _tag: "NotInstalled" }),
       ],
       unsupported: [],
       hidden: [],
@@ -344,8 +363,8 @@ it("refuses to download a catalog model that does not fit or that the catalog dr
     } as never),
     Effect.provideService(IcnCatalog, {
       get: Effect.succeed({ revision: 1, state: { models: [
-        { id: "installed-too-large:gguf:q4", localState: { _tag: "Installed" } },
-        ...["too-large:gguf:q4", "too-large-partial:gguf:q4", "assessing:gguf:q4", "fits:gguf:q4", "disabled:gguf:q4", "dropped:gguf:q4"].map((id) => ({ id, localState: { _tag: "NotInstalled" } })),
+        { id: INSTALLED_TOO_LARGE, localState: { _tag: "Installed" } },
+        ...[TOO_LARGE, TOO_LARGE_PARTIAL, ASSESSING, FITS, DROPPED].map((id) => ({ id, localState: { _tag: "NotInstalled" } })),
       ] } }),
       refresh: Effect.void,
     } as never),
@@ -354,26 +373,23 @@ it("refuses to download a catalog model that does not fit or that the catalog dr
     Effect.provideService(LocalModelRemovals, { forget: () => Effect.void } as never),
   )
 
-  for (const model of ["too-large:gguf:q4", "too-large-partial:gguf:q4"]) {
+  for (const model of [TOO_LARGE, TOO_LARGE_PARTIAL]) {
     const refused = await Effect.runPromise(sync(model))
     expect(refused._tag === "Left" && refused.left).toBeInstanceOf(ModelVersionNotRunnable)
     expect(refused).toMatchObject({ _tag: "Left", left: { reference: model, version: model, verdict: { _tag: "DoesNotFit", deficitBytes } } })
   }
   expect(installs).toEqual([])
-  expect(await Effect.runPromise(sync("installed-too-large:gguf:q4"))).toMatchObject({ _tag: "Right", right: "Updating" })
-  expect(await Effect.runPromise(sync("assessing:gguf:q4"))).toMatchObject({ _tag: "Right", right: "Installing" })
-  expect(await Effect.runPromise(sync("fits:gguf:q4"))).toMatchObject({ _tag: "Right", right: "Installing" })
-  expect(installs).toEqual(["installed-too-large:gguf:q4", "assessing:gguf:q4", "fits:gguf:q4"])
+  expect(await Effect.runPromise(sync(INSTALLED_TOO_LARGE))).toMatchObject({ _tag: "Right", right: "Updating" })
+  expect(await Effect.runPromise(sync(ASSESSING))).toMatchObject({ _tag: "Right", right: "Installing" })
+  expect(await Effect.runPromise(sync(FITS))).toMatchObject({ _tag: "Right", right: "Installing" })
+  expect(installs).toEqual([INSTALLED_TOO_LARGE, ASSESSING, FITS])
   // Dropped by its assessment: the catalog has it but no longer lists it here, so it would download and appear nowhere.
-  const dropped = await Effect.runPromise(sync("dropped:gguf:q4"))
+  const dropped = await Effect.runPromise(sync(DROPPED))
   expect(dropped).toMatchObject({ _tag: "Left", left: { _tag: "LocalModelMutationFailed", code: "catalog_model_not_offered" } })
   // An ID the catalog never had is said to be no model, not one whose check failed.
   const unknown = await Effect.runPromise(sync("lfm3-1.7b:gguf:q5"))
-  expect(unknown).toMatchObject({ _tag: "Left", left: { _tag: "LocalModelMutationFailed", code: "catalog_model_not_found", message: "There’s no model lfm3-1.7b:gguf:q5." } })
-  expect(installs).toEqual(["installed-too-large:gguf:q4", "assessing:gguf:q4", "fits:gguf:q4"])
-  // A disabled model is listed: ICN answers it with its own reason, so it is passed on, not refused here.
-  await Effect.runPromise(sync("disabled:gguf:q4"))
-  expect(installs).toEqual(["installed-too-large:gguf:q4", "assessing:gguf:q4", "fits:gguf:q4", "disabled:gguf:q4"])
+  expect(unknown).toMatchObject({ _tag: "Left", left: { _tag: "LocalModelMutationFailed", code: "model_not_found", message: "There’s no model lfm3-1.7b:gguf:q5." } })
+  expect(installs).toEqual([INSTALLED_TOO_LARGE, ASSESSING, FITS])
 })
 
 it("downloads only the named component of a catalog model and refuses custom models", async () => {
@@ -400,16 +416,19 @@ it("downloads only the named component of a catalog model and refuses custom mod
         }),
       },
     } as never),
-    Effect.provideService(IcnCatalog, { refresh: Effect.void } as never),
+    Effect.provideService(IcnCatalog, {
+      get: Effect.succeed({ revision: 1, state: { models: [{ id: MODEL_A }] } }),
+      refresh: Effect.void,
+    } as never),
     Effect.provideService(IcnCatalogInstallations, { refresh: Effect.void } as never),
     Effect.provideService(ModelSlotController, {} as never),
     Effect.provideService(LocalModelRemovals, {} as never),
   )
-  expect(await Effect.runPromise(download("model-a:gguf:test", "Admitted"))).toEqual({ started: true })
-  expect(await Effect.runPromise(download("model-a:gguf:test", "Current"))).toEqual({ started: false })
+  expect(await Effect.runPromise(download(MODEL_A, "Admitted"))).toEqual({ started: true })
+  expect(await Effect.runPromise(download(MODEL_A, "Current"))).toEqual({ started: false })
   expect(requested).toEqual([
-    { path: { model_id: "model-a:gguf:test", component: "Projector" } },
-    { path: { model_id: "model-a:gguf:test", component: "Projector" } },
+    { path: { model_id: MODEL_A, component: "Projector" } },
+    { path: { model_id: MODEL_A, component: "Projector" } },
   ])
   const refused = await Effect.runPromise(download("hf:owner/repo/model-Q4_K_M.gguf", "Admitted").pipe(Effect.flip))
   expect(refused._tag === "LocalModelMutationFailed" && refused.code).toBe("catalog_component_requires_catalog_model")
@@ -432,13 +451,11 @@ describe("load acknowledgement", () => {
         Effect.either,
         Effect.provide(ModelCommandsLive.pipe(Layer.provide(CatalogModelSyncLive))),
         Effect.provideService(CustomModelCommands, customCommands),
-    Effect.provideService(LocalModels, localModels),
-    Effect.provideService(CustomModelCommands, customCommands),
-    Effect.provideService(LocalModels, localModels),
+        Effect.provideService(LocalModels, localModels),
         Effect.provideService(IcnInstances, { get: SubscriptionRef.get(instances), changes: instances.changes } as never),
         Effect.provideService(IcnClient, { models: { ensureModelInstance: ({ payload }: { payload: { modelId: string } }) => ensure(payload.modelId) } } as never),
         Effect.provideService(ModelSlotController, {
-          state: Effect.succeed({ slots: { primary: { _tag: "ConfiguredLocal", selection: { providerModelId: "model-a:gguf:test" } } } }),
+          state: Effect.succeed({ slots: { primary: { _tag: "ConfiguredLocal", selection: { providerModelId: MODEL_A } } } }),
           refresh: Effect.sync(() => { slotsRefreshed.push("primary") }),
         } as never),
         Effect.provideService(IcnCatalog, {} as never),
@@ -449,7 +466,7 @@ describe("load acknowledgement", () => {
     return { run, publish, slotsRefreshed }
   }
   const loading = (revision: number) => ({ revision, instances: [{
-    id: "instance-1", modelId: "model-a:gguf:test",
+    id: "instance-1", modelId: MODEL_A,
     lifecycle: { _tag: "Loading", stage: "optimizing", fraction: 0.1 },
   }] })
 
@@ -462,7 +479,7 @@ describe("load acknowledgement", () => {
       Effect.onInterrupt(() => Effect.sync(() => { demandInterrupted = true })),
     ))
     const outcome = await fixture.run((commands) => Effect.gen(function* () {
-      const load = yield* commands.loadModel(Schema.decodeUnknownSync(ModelIdSchema)("model-a:gguf:test")).pipe(Effect.fork)
+      const load = yield* commands.loadModel(Schema.decodeUnknownSync(ModelIdSchema)(MODEL_A)).pipe(Effect.fork)
       yield* Effect.yieldNow()
       expect(Option.isNone(yield* Fiber.poll(load))).toBe(true)
       yield* fixture.publish(loading(2))
@@ -473,19 +490,19 @@ describe("load acknowledgement", () => {
     }))
 
     expect(outcome).toMatchObject({ _tag: "Right", right: {} })
-    expect(demands).toEqual(["model-a:gguf:test"])
+    expect(demands).toEqual([MODEL_A])
   })
 
   it("delivers the warm demand for an already admitted model and acknowledges without waiting", async () => {
     const { ModelIdSchema } = await import("@magnitudedev/acn-protocol")
     const demands: string[] = []
     const fixture = await loadFixture(loading(1), (modelId) => Effect.sync(() => { demands.push(modelId) }).pipe(Effect.zipRight(Effect.never)))
-    const outcome = await fixture.run((commands) => commands.loadModel(Schema.decodeUnknownSync(ModelIdSchema)("model-a:gguf:test")).pipe(
+    const outcome = await fixture.run((commands) => commands.loadModel(Schema.decodeUnknownSync(ModelIdSchema)(MODEL_A)).pipe(
       Effect.zipLeft(Effect.yieldNow()),
     ))
 
     expect(outcome).toMatchObject({ _tag: "Right", right: {} })
-    expect(demands).toEqual(["model-a:gguf:test"])
+    expect(demands).toEqual([MODEL_A])
   })
 
   it("loads the catalog model when a request names the ID its files had as a found model before an upgrade", async () => {
@@ -496,7 +513,22 @@ describe("load acknowledgement", () => {
       Effect.zipLeft(Effect.yieldNow()),
     ))
     expect(outcome).toMatchObject({ _tag: "Right", right: {} })
-    expect(demands).toEqual(["model-a:gguf:test"])
+    expect(demands).toEqual([MODEL_A])
+  })
+
+  it("loads a retired catalog model by its legacy ID through its custom model alias", async () => {
+    const { ModelIdSchema } = await import("@magnitudedev/acn-protocol")
+    const demands: string[] = []
+    const retiredLoading = { revision: 1, instances: [{
+      id: "instance-retired", modelId: RETIRED_MODEL,
+      lifecycle: { _tag: "Loading", stage: "optimizing", fraction: 0.1 },
+    }] }
+    const fixture = await loadFixture(retiredLoading, (modelId) => Effect.sync(() => { demands.push(modelId) }).pipe(Effect.zipRight(Effect.never)))
+    const outcome = await fixture.run((commands) => commands.loadModel(Schema.decodeUnknownSync(ModelIdSchema)(RETIRED_ALIAS)).pipe(
+      Effect.zipLeft(Effect.yieldNow()),
+    ))
+    expect(outcome).toMatchObject({ _tag: "Right", right: {} })
+    expect(demands).toEqual([RETIRED_MODEL])
   })
 
   it("reports a demand rejected before admission", async () => {
@@ -505,7 +537,7 @@ describe("load acknowledgement", () => {
       _tag: "GeneratedClientRemoteError", operationId: "ensureModelInstance", status: 409, headers: {},
       body: { error: { code: "memory_shortage", message: "Not enough memory", type: "model_error", param: Option.none() } },
     }))
-    const outcome = await fixture.run((commands) => commands.loadModel(Schema.decodeUnknownSync(ModelIdSchema)("model-a:gguf:test")))
+    const outcome = await fixture.run((commands) => commands.loadModel(Schema.decodeUnknownSync(ModelIdSchema)(MODEL_A)))
 
     expect(outcome).toMatchObject({ _tag: "Left", left: { _tag: "LocalModelMutationFailed", code: "memory_shortage" } })
   })

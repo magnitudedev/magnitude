@@ -14,7 +14,7 @@ use magnitude_service_contracts::models::{
     CandidateDrafter, CandidateInspectionPhase, CandidateInspectionProgress,
     CandidateInspectionProgressSink, CandidateInspectionRequest, CandidateSource,
     CatalogInstallationAdmission, CatalogInstallationRemoval, CatalogModels, CatalogModelsResponse,
-    CatalogSupport, CustomModel, CustomModelOrigin, CustomModelState, DrafterCandidatesRequest,
+    CustomModel, CustomModelOrigin, CustomModelState, DrafterCandidatesRequest,
     FoundSource,
     DrafterCategory, DrafterLineage, DrafterReference, DrafterVerdict, HuggingFaceRepositoryId,
     KnownUnsupportedReason, LocalModelRemoval, LocalModels, LocalModelsConfiguration,
@@ -1149,7 +1149,7 @@ async fn llama_test_catalog(
                 name: "Alibaba".to_owned(),
                 country: "CN".to_owned(),
             },
-            support: CatalogSupport::Supported { intelligence: 1 },
+            intelligence: 1,
             quant: magnitude_service_contracts::models::CatalogQuant {
                 repository: "publisher/model-GGUF".to_owned(),
                 name: "Q4_K_M".to_owned(),
@@ -1158,7 +1158,7 @@ async fn llama_test_catalog(
         }],
         diagnostics: Vec::new(),
     };
-    (catalog, ModelId::catalog(&base, &variant))
+    (catalog, llama_test_id())
 }
 
 async fn fixture_with(
@@ -1885,6 +1885,7 @@ fn custom_model(model_id: ModelId, size_bytes: u64) -> CustomModel {
             context_length: 8192,
         },
         update_commit: None,
+        aliases: Vec::new(),
         state: CustomModelState::Unavailable {
             installation:
                 magnitude_service_contracts::models::ResolvedModelInstallation::Resolved {
@@ -2606,7 +2607,7 @@ async fn an_added_models_download_carries_the_exact_packages_a_rescan_produces()
     };
     let model_id = added.model_id();
     // The catalog's ID, as `llama_test_catalog` names it, chosen as the added model's drafter.
-    let catalog_id: ModelId = "llama-test:gguf:q8".parse().unwrap();
+    let catalog_id = llama_test_id();
     let fixture = fixture_scanning(
         Vec::new(),
         LocalModelsConfiguration {
@@ -4142,7 +4143,7 @@ async fn a_found_models_automatic_drafter_follows_its_folder_and_the_catalog_dra
     })
     .await;
     let catalog = DrafterReference::Catalog {
-        model_id: "llama-test:gguf:q8".parse().unwrap(),
+        model_id: llama_test_id(),
     };
     fixture
         .rescan_until(
@@ -4233,7 +4234,7 @@ async fn a_model_sharing_a_header_with_another_never_takes_the_drafter_in_its_fo
         path: beside.clone(),
     };
     let catalog = DrafterReference::Catalog {
-        model_id: "llama-test:gguf:q8".parse().unwrap(),
+        model_id: llama_test_id(),
     };
 
     let first = fixture
@@ -4320,7 +4321,7 @@ async fn a_load_after_a_file_moves_reads_it_where_it_is_now_without_a_restart() 
         path: beside.clone(),
     };
     let catalog = DrafterReference::Catalog {
-        model_id: "llama-test:gguf:q8".parse().unwrap(),
+        model_id: llama_test_id(),
     };
 
     let listed = fixture
@@ -4552,7 +4553,15 @@ async fn qwen_catalog_model(models: &Arc<ManagedModelStore>) -> RecommendableMod
 }
 
 fn qwen_catalog_id() -> ModelId {
-    "qwen3.5-4b:gguf:q4".parse().unwrap()
+    format!("hf:{QWEN_TARGET}/{QWEN_FILE}").parse().unwrap()
+}
+
+fn qwen36_catalog_id() -> ModelId {
+    format!("hf:{QWEN36_TARGET}/{QWEN36_FILE}").parse().unwrap()
+}
+
+fn qwen38_catalog_id() -> ModelId {
+    format!("hf:{QWEN38_TARGET}/{QWEN38_FILE}").parse().unwrap()
 }
 
 // Catalog drafters matched by shape ---------------------------------------------------------------
@@ -4734,7 +4743,7 @@ async fn a_variant_without_lineage_is_offered_its_catalog_drafter_as_untested() 
     let (fixture, blobs) = found_qwen(OLLAMA_QWEN36_FILE).await;
     let (variant_of, candidates) =
         found_variant_and_drafters(&fixture, blobs.path(), OLLAMA_QWEN36_FILE).await;
-    assert_eq!(variant_of, Some("qwen3.6-35b-a3b:gguf:q4".parse().unwrap()));
+    assert_eq!(variant_of, Some(qwen36_catalog_id()));
     let listed = candidates
         .iter()
         .map(|candidate| {
@@ -4753,7 +4762,7 @@ async fn a_variant_without_lineage_is_offered_its_catalog_drafter_as_untested() 
             (
                 DrafterCategory::CatalogDrafter,
                 DrafterReference::Catalog {
-                    model_id: "qwen3.6-35b-a3b:gguf:q4".parse().unwrap()
+                    model_id: qwen36_catalog_id()
                 },
                 DrafterLineage::Fingerprint,
                 Some(SpeculativeMethod::DFlash),
@@ -4782,7 +4791,7 @@ async fn a_variant_carrying_its_catalog_models_weights_gets_its_catalog_drafter_
         found_qwen_with_weights(OLLAMA_QWEN36_FILE, Some("ollama-qwen3.6-35b-a3b")).await;
     let (variant_of, candidates) =
         found_variant_and_drafters(&fixture, blobs.path(), OLLAMA_QWEN36_FILE).await;
-    assert_eq!(variant_of, Some("qwen3.6-35b-a3b:gguf:q4".parse().unwrap()));
+    assert_eq!(variant_of, Some(qwen36_catalog_id()));
     let catalog = &candidates[0];
     assert_eq!(
         (
@@ -4802,7 +4811,7 @@ async fn a_variant_carrying_its_catalog_models_weights_gets_its_catalog_drafter_
     assert_eq!(
         preselected(&candidates).reference,
         DrafterReference::Catalog {
-            model_id: "qwen3.6-35b-a3b:gguf:q4".parse().unwrap()
+            model_id: qwen36_catalog_id()
         },
         "{candidates:#?}"
     );
@@ -4890,7 +4899,7 @@ async fn a_catalog_drafter_matched_by_shape_alone_is_never_automatic() {
     let (variant_of, rejected_candidates) =
         found_variant_and_drafters(&rejected_fixture, rejected_folder.path(), QWEN36_27B_FILE)
             .await;
-    assert_eq!(variant_of, Some("qwen3.8-27b:gguf:q4".parse().unwrap()));
+    assert_eq!(variant_of, Some(qwen38_catalog_id()));
     assert!(
         rejected_candidates.is_empty(),
         "explicit weight-lineage rejection must not fall back to shape-only catalog drafter: {rejected_candidates:#?}"
@@ -4904,7 +4913,7 @@ async fn a_catalog_drafter_matched_by_shape_alone_is_never_automatic() {
         QWEN36_27B_FILE,
     )
     .await;
-    assert_eq!(variant_of, Some("qwen3.8-27b:gguf:q4".parse().unwrap()));
+    assert_eq!(variant_of, Some(qwen38_catalog_id()));
     let listed = candidates
         .iter()
         .map(|candidate| {
@@ -5769,7 +5778,7 @@ const LM_STUDIO_QWEN36_27B: &str = "lmstudio-community/Qwen3.6-27B-GGUF";
 const QUANTIZED_FILE: &str = "Llama-Q4_K_M.gguf";
 
 fn llama_test_id() -> ModelId {
-    "llama-test:gguf:q8".parse().unwrap()
+    format!("hf:{CATALOG_TARGET}/llama-Q8_0.gguf").parse().unwrap()
 }
 
 fn quantized_llama() -> StubFile {
@@ -6069,6 +6078,7 @@ impl CatalogModels for ListedCatalog {
     fn list_catalog(&self) -> BoxFuture<'_, Result<CatalogModelsResponse, InventoryError>> {
         let model = magnitude_service_contracts::models::CatalogModel {
             id: self.0.clone(),
+            base_id: magnitude_service_contracts::models::CatalogBaseId::new("llama-test").unwrap(),
             desired: magnitude_service_contracts::models::ReadyModel {
                 metadata: magnitude_service_contracts::models::ModelMetadata {
                     format: "gguf".to_owned(),
@@ -6098,7 +6108,7 @@ impl CatalogModels for ListedCatalog {
                 name: "Alibaba".to_owned(),
                 country: "CN".to_owned(),
             },
-            support: CatalogSupport::Supported { intelligence: 1 },
+            intelligence: 1,
             quant: magnitude_service_contracts::models::CatalogQuant {
                 repository: "publisher/model-GGUF".to_owned(),
                 name: "Q4_K_M".to_owned(),

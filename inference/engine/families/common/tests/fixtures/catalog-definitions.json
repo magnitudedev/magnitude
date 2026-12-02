@@ -1,7 +1,4 @@
 {
-  "bonsai-8b-q1:gguf:q1-qat": {
-    "target": "unrecognized"
-  },
   "deepseek-v4.1-flash:gguf:mxfp4": {
     "target": "rejected"
   },
@@ -9,50 +6,8 @@
     "target": "33bf12f14680728ab17545918f108ebb6ef53c65be6b34c7423b4f73146558f0",
     "draft": "rejected"
   },
-  "gemma-4-26b-a4b-it-qat:gguf:q4": {
-    "target": "c1922cfae4b4fac4eeae8d76770a853529568c70191f22e79263cdc2d88113a1",
-    "draft": "rejected"
-  },
-  "gemma-4-31b-it-qat:gguf:q4": {
-    "target": "e663afb88223a8d71e29f8246bcc73f6028fd819431fa236b8f1e6de8a3902a6",
-    "draft": "rejected"
-  },
-  "gemma-4-e4b-it-qat:gguf:q4": {
-    "target": "e4527262286a49c84047970b84879ab954baba71803c59be95aea28c040210b4",
-    "draft": "rejected"
-  },
-  "glm-5.2:gguf:q4": {
-    "target": "unrecognized"
-  },
-  "glm-5.2:gguf:q5": {
-    "target": "unrecognized"
-  },
-  "glm-5.2:gguf:q6": {
-    "target": "unrecognized"
-  },
-  "glm-5.2:gguf:q8": {
-    "target": "unrecognized"
-  },
   "glm-5.3-flash:gguf:fp8": {
     "target": "c3776689a5d8d52bbe527f1b41153b064e6767b970bfe0bbde1e533d09c89867"
-  },
-  "laguna-s-2.1:gguf:q4": {
-    "target": "unrecognized"
-  },
-  "laguna-s-2.1:gguf:q6": {
-    "target": "unrecognized"
-  },
-  "laguna-s-2.1:gguf:q8": {
-    "target": "unrecognized"
-  },
-  "lfm2.5-24b-a2b:gguf:q4": {
-    "target": "810080bfc9dadcb410f3139a1cf70cc31f86683d4f49344416a169902ab86c5b"
-  },
-  "lfm2.5-24b-a2b:gguf:q6": {
-    "target": "810080bfc9dadcb410f3139a1cf70cc31f86683d4f49344416a169902ab86c5b"
-  },
-  "lfm2.5-24b-a2b:gguf:q8": {
-    "target": "810080bfc9dadcb410f3139a1cf70cc31f86683d4f49344416a169902ab86c5b"
   },
   "lfm3-1.7b:gguf:q4-qat": {
     "target": "9edeedc264001f618a76f76a5cc42c021114cbe02dd8e3910efbf7f0765077c9"
@@ -76,15 +31,6 @@
     "target": "54a78c4267ace2123bd5450fa1fc4f8d9ec05e67524bea2b22d6d92867ddd04c",
     "draft": "f2e36db88b406b1e8cc01fcc06351a8a47f138a3f1bbac24dec9919bdfbaf0cb"
   },
-  "nemotron-3-super-120b-a12b:gguf:mxfp4": {
-    "target": "c01ed713c1b3418e8ab08c4f93d9d49c2e4302c9431dc1ea5765106298fae7b8"
-  },
-  "nemotron-3-super-120b-a12b:gguf:q4": {
-    "target": "c01ed713c1b3418e8ab08c4f93d9d49c2e4302c9431dc1ea5765106298fae7b8"
-  },
-  "nemotron-3-ultra-550b-a55b:gguf:mxfp4": {
-    "target": "7026aee74a08168e90b27dfe14f1af3408f7626ea968625264fea7053bfc7fd0"
-  },
   "nemotron-3.5-bolt-74b-a9b:gguf:iq2-qat": {
     "target": "0d169e37e266e30956264b1e229598e5263e5028650d95084c211f8f15c92d9f",
     "draft": "98be6c7fdbbe2579088bb0d387fc3e3664bb0331f180022a53819c2600f74dbb"
@@ -105,18 +51,6 @@
     "target": "e669ff8c85de75639e7dfac72e1f732ec4c9ce40837b740d70edd661862f5938",
     "draft": "ffa40e8fdd0640680e328f2895490a865dda50ac42f30e7222d45fb516563367"
   },
-  "qwen3.5-122b-a10b:gguf:q4": {
-    "target": "fd32a1466a8fc14d61282588aed922183b845e6bc8a04a63d23cf5bbd8f703be"
-  },
-  "qwen3.5-122b-a10b:gguf:q5": {
-    "target": "fd32a1466a8fc14d61282588aed922183b845e6bc8a04a63d23cf5bbd8f703be"
-  },
-  "qwen3.5-122b-a10b:gguf:q6": {
-    "target": "fd32a1466a8fc14d61282588aed922183b845e6bc8a04a63d23cf5bbd8f703be"
-  },
-  "qwen3.5-122b-a10b:gguf:q8": {
-    "target": "fd32a1466a8fc14d61282588aed922183b845e6bc8a04a63d23cf5bbd8f703be"
-  },
   "qwen3.5-4b:gguf:q4": {
     "target": "71ec3cadbd66c73e886962fb761ffc8ca97215b29a3003531f9d43b72f1a75af",
     "draft": "d733a79d2af57bd2a1418babc5d31a61a88b941e656d2bded19844242b3e6f63"
@@ -132,18 +66,6 @@
   "qwen3.5-4b:gguf:q8": {
     "target": "71ec3cadbd66c73e886962fb761ffc8ca97215b29a3003531f9d43b72f1a75af",
     "draft": "d733a79d2af57bd2a1418babc5d31a61a88b941e656d2bded19844242b3e6f63"
-  },
-  "qwen3.5-9b:gguf:q4": {
-    "target": "0460bf948ef690493498fb0cc519798bd8647a9be5045a7807b81ed8b2d01861",
-    "draft": "f39d3a881e0f6ae155c3030fde3d5d786a5f74333f5ede4b2ff519ed35264ec2"
-  },
-  "qwen3.5-9b:gguf:q6": {
-    "target": "0460bf948ef690493498fb0cc519798bd8647a9be5045a7807b81ed8b2d01861",
-    "draft": "f39d3a881e0f6ae155c3030fde3d5d786a5f74333f5ede4b2ff519ed35264ec2"
-  },
-  "qwen3.5-9b:gguf:q8": {
-    "target": "0460bf948ef690493498fb0cc519798bd8647a9be5045a7807b81ed8b2d01861",
-    "draft": "f39d3a881e0f6ae155c3030fde3d5d786a5f74333f5ede4b2ff519ed35264ec2"
   },
   "qwen3.6-35b-a3b:gguf:q2": {
     "target": "c09de800783dfaccf553bd9d753ad1fe5a23556631aba0c21b58f53bc22081c4",

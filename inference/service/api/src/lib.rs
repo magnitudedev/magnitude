@@ -1161,11 +1161,6 @@ async fn install_catalog_model(
     let parsed_id = model_id
         .parse::<ModelId>()
         .map_err(|error| ApiError::invalid(error.to_string()))?;
-    if !matches!(parsed_id.parsed(), ParsedModelId::Catalog { .. }) {
-        return Err(ApiError::invalid(
-            "catalog installation requires a catalog model ID",
-        ));
-    }
     state
         .catalog_models
         .as_ref()
@@ -1178,7 +1173,7 @@ async fn install_catalog_model(
 
 #[utoipa::path(post, path = "/api/v1/catalog/models/{model_id}/components/{component}/install", operation_id = "installCatalogComponent", tag = "catalog",
     params(
-        ("model_id" = String, Path, description = "Canonical catalog model ID"),
+        ("model_id" = String, Path, description = "Canonical model ID"),
         ("component" = CatalogComponent, Path, description = "The one component to fetch")
     ),
     responses(
@@ -1195,11 +1190,6 @@ async fn install_catalog_component(
     let parsed_id = model_id
         .parse::<ModelId>()
         .map_err(|error| ApiError::invalid(error.to_string()))?;
-    if !matches!(parsed_id.parsed(), ParsedModelId::Catalog { .. }) {
-        return Err(ApiError::invalid(
-            "catalog installation requires a catalog model ID",
-        ));
-    }
     state
         .catalog_models
         .as_ref()
@@ -1211,7 +1201,7 @@ async fn install_catalog_component(
 }
 
 #[utoipa::path(delete, path = "/api/v1/catalog/models/{model_id}/installation", operation_id = "removeCatalogModelInstallation", tag = "catalog",
-    params(("model_id" = String, Path, description = "Canonical catalog model ID")),
+    params(("model_id" = String, Path, description = "Canonical model ID")),
     responses(
         (status = 200, description = "Managed catalog installation removal result", body = CatalogInstallationRemoval),
         (status = 404, description = "Catalog model not found", body = ErrorResponse),
@@ -1226,11 +1216,6 @@ async fn remove_catalog_model_installation(
     let parsed_id = model_id
         .parse::<ModelId>()
         .map_err(|error| ApiError::invalid(error.to_string()))?;
-    if !matches!(parsed_id.parsed(), ParsedModelId::Catalog { .. }) {
-        return Err(ApiError::invalid(
-            "catalog removal requires a catalog model ID",
-        ));
-    }
     state
         .catalog_models
         .as_ref()
@@ -1418,11 +1403,6 @@ async fn remove_local_model_files(
     let model_id = model_id
         .parse::<ModelId>()
         .map_err(|error| ApiError::invalid(error.to_string()))?;
-    if matches!(model_id.parsed(), ParsedModelId::Catalog { .. }) {
-        return Err(ApiError::invalid(
-            "local-model removal requires a custom model ID",
-        ));
-    }
     local_models_domain(&state)?
         .remove_local(&model_id)
         .await
@@ -3123,6 +3103,7 @@ mod tests {
                 context_length: 8192,
             },
             update_commit: None,
+            aliases: Vec::new(),
             state: CustomModelState::Ready {
                 installation: ResolvedModelInstallation::Resolved {
                     installed_bytes: 100,
@@ -3711,7 +3692,7 @@ mod tests {
 
         let (status, _) = send(
             test_app(state),
-            Request::delete("/api/v1/local-models/qwen3.6-35b-a3b:gguf:q4/files")
+            Request::delete("/api/v1/local-models/not-a-valid-model-id/files")
                 .body(Body::empty())
                 .unwrap(),
         )

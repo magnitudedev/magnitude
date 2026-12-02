@@ -25,6 +25,7 @@ import {
   CatalogFormModelIdSchema,
   CustomFormModelIdSchema,
   DrafterReferenceSchema,
+  HuggingFaceFormModelIdSchema,
   HuggingFaceRepositoryIdSchema,
   type HuggingFaceRepositoryId,
   LocalModelMutationFailed,
@@ -226,7 +227,7 @@ const harness = (options: {
             _tag: "Model",
             architecture: Option.some("qwen35moe"),
             unsupported: [],
-            variantOf: Option.some("qwen3.6-35b-a3b:gguf:q4"),
+            variantOf: Option.some("hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"),
             developer: Option.some({ lab: "alibaba", name: "Alibaba", country: "CN" }),
             base: Option.none(),
             recommended: Option.some({
@@ -391,7 +392,7 @@ describe("finding models", () => {
       repository: repository as HuggingFaceRepositoryId, commit: "c", architecture: Option.none(), restricted: false,
     }))
     const qwen = await check("HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive")
-    expect(qwen).toMatchObject({ _tag: "Model", variantOf: Option.some("qwen3.6-35b-a3b:gguf:q4"), unsupported: Option.none() })
+    expect(qwen).toMatchObject({ _tag: "Model", variantOf: Option.some("hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"), unsupported: Option.none() })
     expect(qwen._tag === "Model" && qwen.recommended.pipe(Option.map(({ label, downloadBytes, assessment }) =>
       [label, downloadBytes, assessment._tag]))).toEqual(Option.some(["Q2_K", 60, "Unsupported"]))
     expect(await check("unsloth/DeepSeek-V4-Flash-GGUF")).toMatchObject({
@@ -744,7 +745,7 @@ describe("adding models", () => {
   })
 
   it("installs the catalog model a version exactly is instead of declaring a Hugging Face model", async () => {
-    const catalogModel = "qwen3.6-35b-a3b:gguf:q4"
+    const catalogModel = "hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
     const { run, recorded } = harness({ inspect: inspection(undefined, catalogModel) })
     const result = await run((commands, models) => Effect.gen(function* () {
       const before = yield* models.get
@@ -758,7 +759,7 @@ describe("adding models", () => {
   })
 
   it("reports an installed catalog model as already on this computer and installs nothing", async () => {
-    const catalogModel = "qwen3.6-35b-a3b:gguf:q4"
+    const catalogModel = "hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
     const { run, recorded } = harness({ inspect: inspection(catalogModel, catalogModel), catalogInstalled: [catalogModel] })
     const added = await run((commands) => commands.addHuggingFaceModel({
       repository, revision: Option.none(), version: Option.some("Q4_K_M"), drafter: { _tag: "Auto" }, force: false,
@@ -769,13 +770,14 @@ describe("adding models", () => {
   })
 
   it("refuses a drafter choice for a catalog model, which keeps its own", async () => {
-    const { run, recorded } = harness({ inspect: inspection(undefined, "qwen3.6-35b-a3b:gguf:q4") })
+    const catalogModel = "hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
+    const { run, recorded } = harness({ inspect: inspection(undefined, catalogModel) })
     const result = await run((commands) => commands.addHuggingFaceModel({
       repository, revision: Option.none(), version: Option.none(), drafter: { _tag: "None" }, force: false,
     }).pipe(Effect.either))
     expect(result._tag === "Left" && result.left).toMatchObject({
       _tag: "InvalidModelReference",
-      message: "owner/model-GGUF is the recommended model qwen3.6-35b-a3b:gguf:q4, which comes with its drafter.",
+      message: `owner/model-GGUF is the recommended model ${catalogModel}, which comes with its drafter.`,
     })
     expect(recorded.catalogSyncs).toEqual([])
   })
@@ -891,8 +893,8 @@ describe("hiding a model that isn't on this computer", () => {
   })
 
   it("hides a catalog model named by its alias by its catalog ID", async () => {
-    const external = CatalogFormModelIdSchema.make("qwen3.6-35b-a3b:gguf:q4")
-    const alias = CustomFormModelIdSchema.make("hf:unsloth/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-Q4_K_M.gguf")
+    const external = HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf")
+    const alias = CatalogFormModelIdSchema.make("qwen3.6-35b-a3b:gguf:q4")
     const { run } = harness({
       catalogRows: [{
         _tag: "Catalog",
@@ -1204,7 +1206,7 @@ describe("stored IDs following the models they name", () => {
   })
 
   it("renames a catalog model's alias in hidden to its catalog ID, and drops a drafter choice for it", async () => {
-    const external = CatalogFormModelIdSchema.make("qwen3.6-35b-a3b:gguf:q4")
+    const external = HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf")
     const alias = CustomFormModelIdSchema.make("local:qwen3.6-35b-a3b-q4_k_m:abcdefabcdef")
     const { run } = harness({
       config: customModelsConfig({ hidden: [alias], drafters: { [alias]: "none" } }),
@@ -1517,8 +1519,8 @@ describe("catalog models found elsewhere", () => {
       residencyState: { _tag: "Unloaded" },
     },
   }) as unknown as LocalModelsState["models"][number]
-  const external = CatalogFormModelIdSchema.make("qwen3.6-35b-a3b:gguf:q4")
-  const owned = CatalogFormModelIdSchema.make("qwen3.6-27b:gguf:q4")
+  const external = HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf")
+  const owned = HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen3.6-27B-GGUF/Qwen3.6-27B-UD-Q4_K_XL.gguf")
   const cachePath = "/nonexistent-home/.cache/huggingface/hub/models--o--r/snapshots/c/m.gguf"
 
   it("hides a catalog model whose files are only in an external location by its catalog ID, and refuses one Magnitude owns", async () => {

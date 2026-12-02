@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server"
-import { Option, Schema } from "effect"
+import { Option } from "effect"
 import { describe, expect, it } from "vitest"
-import { CatalogFormModelIdSchema, CatalogSupportSchema, LocalModelMutationFailed, QuantNameSchema, type LocalModel } from "@magnitudedev/sdk"
+import { LocalModelMutationFailed, type LocalModel } from "@magnitudedev/sdk"
 import type { LocalModelCommandStatus } from "@magnitudedev/client-common"
 import { makeSetupModel, streamedReadyResidency } from "@magnitudedev/client-common/fixtures/model"
 import { modelLabs } from "../model-logo"
@@ -17,43 +17,6 @@ const model = ownedModel(baseModel, "Device")
 const EMPTY = <p>No models are downloaded yet.</p>
 const list = <YourModels models={[model]} action={() => null} onExploreQuants={() => {}} onRemove={() => {}} onDrafter={() => {}} />
 const noopActions = { loadPending: false, onLoad: () => {}, onStop: () => {}, onCancel: () => {}, onRetryInstall: () => {} }
-
-const replacementModel: LocalModel = {
-  ...makeSetupModel(false),
-  modelId: CatalogFormModelIdSchema.make("qwen3.8-27b:gguf:iq2"),
-  presentation: { ...baseModel.presentation, displayName: "Qwen3.8 27B" },
-  catalogData: {
-    ...baseModel.catalogData,
-    quant: { ...baseModel.catalogData.quant, name: QuantNameSchema.make("IQ2_M") },
-  },
-}
-
-const deprecatedModel: LocalModel = {
-  ...baseModel,
-  modelId: CatalogFormModelIdSchema.make("qwen3.5-9b:gguf:q4"),
-  presentation: { ...baseModel.presentation, displayName: "Qwen3.5 9B" },
-  catalogData: {
-    ...baseModel.catalogData,
-    intelligence: Option.none(),
-    support: Schema.decodeUnknownSync(CatalogSupportSchema)({
-      _tag: "Deprecated",
-      since: "2026-11-18",
-      replacement: replacementModel.modelId,
-      reason: "Superseded by Qwen3.8 27B at 2-bit, which is far smarter at a similar size.",
-    }) as Extract<typeof CatalogSupportSchema.Type, { readonly _tag: "Deprecated" }>,
-  },
-}
-
-const disabledModel: LocalModel = {
-  ...baseModel,
-  modelId: CatalogFormModelIdSchema.make("disabled-model:gguf:q4"),
-  presentation: { ...baseModel.presentation, displayName: "Disabled Model" },
-  catalogData: {
-    ...baseModel.catalogData,
-    intelligence: Option.none(),
-    support: { _tag: "Disabled", reason: "Full serving path is unfinished." },
-  },
-}
 
 describe("the user's models", () => {
   it("shows the empty state, then Hidden, while every model is hidden, with no search or filters and no 'No models match.'", () => {
@@ -134,41 +97,6 @@ describe("the user's models", () => {
     expect(runningHtml).toContain("Stop")
   })
 
-  it("surfaces a deprecated owned catalog model with its badge and replacement, and omits the broken Load button", () => {
-    const deprecated = ownedModel(deprecatedModel, "Device", [deprecatedModel, replacementModel])
-    const html = renderToStaticMarkup(
-      <YourModels
-        models={[deprecated]}
-        action={view => modelRowAction(view, deprecatedModel, noopActions)}
-        onExploreQuants={() => {}}
-        onRemove={() => {}}
-        onDrafter={() => {}}
-      />,
-    )
-    expect(html).toContain("Deprecated")
-    expect(html).toContain("No longer supported")
-    expect(html).toContain("Superseded by Qwen3.8 27B at 2-bit, which is far smarter at a similar size.")
-    expect(html).toContain("Switch to Qwen3.8 27B (IQ2_M).")
-    expect(html).not.toMatch(/>Load<\/button>/)
-    expect(nestsControls(html)).toBe(false)
-  })
-
-  it("surfaces a disabled owned catalog model with its reason and omits Load", () => {
-    const disabled = ownedModel(disabledModel, "Device", [disabledModel])
-    const html = renderToStaticMarkup(
-      <YourModels
-        models={[disabled]}
-        action={view => modelRowAction(view, disabledModel, noopActions)}
-        onExploreQuants={() => {}}
-        onRemove={() => {}}
-        onDrafter={() => {}}
-      />,
-    )
-    expect(html).toContain("Disabled")
-    expect(html).toContain("Full serving path is unfinished.")
-    expect(html).not.toMatch(/>Load<\/button>/)
-  })
-
   it("surfaces a rejected Load click on the row when residency stays unloaded", () => {
     const failedLoad: LocalModelCommandStatus = {
       pending: false,
@@ -182,7 +110,7 @@ describe("the user's models", () => {
         })),
       }],
     }
-    const failed = ownedModel(baseModel, "Device", [baseModel], failedLoad)
+    const failed = ownedModel(baseModel, "Device", failedLoad)
     expect(failed.failure?.detail).toContain("PRIVATE")
     const html = renderToStaticMarkup(
       <YourModels
@@ -208,7 +136,7 @@ describe("the user's models", () => {
       pendingOperations: [],
       failures: [{ operation: "load", rejection: Option.none() }],
     }
-    const failed = ownedModel(baseModel, "Device", [baseModel], transportFailed)
+    const failed = ownedModel(baseModel, "Device", transportFailed)
     const failedHtml = renderToStaticMarkup(
       <YourModels
         models={[failed]}
@@ -240,6 +168,7 @@ describe("the user's models", () => {
     const unsupported: LocalModel = {
       _tag: "Custom",
       modelId: "hf:magnitudedev/d1-2B-GGUF/d1-2B-Q4_K_M.gguf" as never,
+      aliases: [],
       origin: { _tag: "Added", repository: "magnitudedev/d1-2B-GGUF" as never, commit: "1a75d474b9b3b91f150e391a42ef96cf134401e9" },
       presentation: {
         displayName: "d1 2B",
@@ -289,6 +218,7 @@ describe("the user's models", () => {
     const unsupportedUnavailable: LocalModel = {
       _tag: "Custom",
       modelId: "hf:org/repo/model.gguf" as never,
+      aliases: [],
       origin: { _tag: "Added", repository: "org/repo" as never, commit: "1a75d474b9b3b91f150e391a42ef96cf134401e9" },
       presentation: {
         displayName: "Unsupported Model",

@@ -1,7 +1,7 @@
 import { Option, Schema } from "effect"
-import { AssessmentEnvironmentIdSchema, CatalogFormModelIdSchema, CountryCodeSchema, LabIdSchema, LocalInferenceDeviceIdSchema, CustomFormModelIdSchema, HuggingFaceRepositoryIdSchema, LocalModelFitResidencySchema, ModelAssessmentIdSchema, ModelReleaseDateSchema, ModelStreamingStatusSchema, ModelVariantLabelSchema, QuantNameSchema, type AvailableCatalogLocalModel, type CustomLocalModel, type LocalModel, type LocalModelFitResidency, type ModelInstanceAllocation, type ModelResidency, type ModelStreamingStatus } from "@magnitudedev/sdk"
-export const providerModelId = CatalogFormModelIdSchema.make("setup-model:gguf:q4")
-export const makeSetupModel = (installed: boolean): AvailableCatalogLocalModel => {
+import { AssessmentEnvironmentIdSchema, CatalogBaseIdSchema, CountryCodeSchema, LabIdSchema, LocalInferenceDeviceIdSchema, CustomFormModelIdSchema, HuggingFaceFormModelIdSchema, HuggingFaceRepositoryIdSchema, LocalModelFitResidencySchema, ModelAssessmentIdSchema, ModelReleaseDateSchema, ModelStreamingStatusSchema, ModelVariantLabelSchema, QuantNameSchema, type CatalogLocalModel, type CustomLocalModel, type LocalModel, type LocalModelFitResidency, type ModelInstanceAllocation, type ModelResidency, type ModelStreamingStatus } from "@magnitudedev/sdk"
+export const providerModelId = HuggingFaceFormModelIdSchema.make("hf:owner/Setup-Model-GGUF/Setup-Model-Q4_K_M.gguf")
+export const makeSetupModel = (installed: boolean): CatalogLocalModel => {
   return {
     _tag: "Catalog",
     modelId: providerModelId,
@@ -14,11 +14,11 @@ export const makeSetupModel = (installed: boolean): AvailableCatalogLocalModel =
       sourceUrls: [],
     },
     catalogData: {
+        baseId: CatalogBaseIdSchema.make("setup-model"),
         releaseDate: ModelReleaseDateSchema.make("2026-01-01"),
         parameterization: { architecture: "dense", totalParameters: 1 },
         developer: { lab: LabIdSchema.make("alibaba"), name: "Alibaba", country: CountryCodeSchema.make("CN") },
         intelligence: 1,
-        support: { _tag: "Supported" },
         quant: { repository: HuggingFaceRepositoryIdSchema.make("owner/Setup-Model-GGUF"), name: QuantNameSchema.make("Q4_K_M") },
         drafter: Option.none(),
         quantizationAware: false,
@@ -87,6 +87,7 @@ export const makeFoundModel = (
 ): CustomLocalModel => ({
   _tag: "Custom",
   modelId: customModelId,
+  aliases: [],
   origin: { _tag: "Found", source: { _tag: "HuggingFaceCache" } },
   presentation: {
     displayName: "Setup Model Uncensored",

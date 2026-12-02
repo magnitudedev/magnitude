@@ -61,9 +61,6 @@ export function modelRowAction(
     case "Ready": return <span className="flex items-center gap-2"><Status tone="running">Running</Status>{stop}</span>
     case "Stopping": return <Status busy>Stopping…</Status>
   }
-  if (view.support !== null) {
-    return <Status tone="warning" title={view.support.summary}>{view.support.kind === "Deprecated" ? "No longer supported" : view.support.label}</Status>
-  }
   if (state._tag === "InstallFailed" || state._tag === "UpdateFailed") {
     return <span className="flex items-center gap-2">
       <Status tone="failed" title={modelDownloadFailureMessage(state.failure)}>Download failed</Status>
@@ -136,8 +133,8 @@ export function ModelsScreen({ onExplore, empty }: { onExplore: (search: { reado
   const memory = deriveHardwareRoles(hardware.value).servingMemory
   const onComputer = models.value.models.filter(model => !removed.has(model.modelId) && (model._tag === "Custom" || model.acquisitionState._tag !== "NotInstalled"))
   const byId = new Map<string, LocalModel>(onComputer.map(model => [model.modelId, model]))
-  const owned = onComputer.map(model => ownedModel(model, memory, models.value.models, commandStatuses.get(model.modelId)))
-  const hidden = models.value.hidden.map(model => ownedModel(model, memory, models.value.models))
+  const owned = onComputer.map(model => ownedModel(model, memory, commandStatuses.get(model.modelId)))
+  const hidden = models.value.hidden.map(model => ownedModel(model, memory))
   const action = (view: OwnedModel) => {
     const model = byId.get(view.modelId)
     if (!model) return null

@@ -63,12 +63,6 @@ export const modelCommandNotice = (failure: LocalModelCommandFailure): NoticeCon
       case "model_does_not_fit": return {
         title: "This model doesn’t fit this computer", description: "It needs more memory than this computer can provide. Choose a smaller model.",
       }
-      case "catalog_model_deprecated": return {
-        title: "This model is deprecated", description: "It can no longer be loaded. Switch to its replacement or choose another model.",
-      }
-      case "catalog_model_disabled": return {
-        title: "This model is disabled", description: "It can’t be loaded in this version of Magnitude. Choose another model.",
-      }
       case "prices_pending": return {
         title: "Still measuring this computer", description: "Wait for measurement to finish, then try loading it again.",
       }

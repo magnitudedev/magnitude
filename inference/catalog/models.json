@@ -7,26 +7,159 @@
     "url": "https://epoch.ai/benchmarks/eci"
   },
   "labs": [
-    { "id": "alibaba", "name": "Alibaba", "country": "CN", "huggingFaceOrganizations": ["Qwen"] },
-    { "id": "google", "name": "Google", "country": "US", "huggingFaceOrganizations": ["google"] },
-    { "id": "liquid", "name": "Liquid AI", "country": "US", "huggingFaceOrganizations": ["LiquidAI"] },
-    { "id": "nvidia", "name": "NVIDIA", "country": "US", "huggingFaceOrganizations": ["nvidia"] },
-    { "id": "meta", "name": "Meta", "country": "US", "huggingFaceOrganizations": ["meta-llama", "facebook", "meta-models"] },
-    { "id": "deepseek", "name": "DeepSeek", "country": "CN", "huggingFaceOrganizations": ["deepseek-ai"] },
-    { "id": "poolside", "name": "Poolside", "country": "US", "huggingFaceOrganizations": ["poolside"] },
-    { "id": "zai", "name": "Z.ai", "country": "CN", "huggingFaceOrganizations": ["zai-org"] },
-    { "id": "prismml", "name": "PrismML", "country": "US", "huggingFaceOrganizations": ["prism-ml"] },
-    { "id": "thinkingmachines", "name": "Thinking Machines Lab", "country": "US", "huggingFaceOrganizations": ["thinkingmachines"] }
+    {
+      "id": "alibaba",
+      "name": "Alibaba",
+      "country": "CN",
+      "huggingFaceOrganizations": [
+        "Qwen"
+      ]
+    },
+    {
+      "id": "google",
+      "name": "Google",
+      "country": "US",
+      "huggingFaceOrganizations": [
+        "google"
+      ]
+    },
+    {
+      "id": "liquid",
+      "name": "Liquid AI",
+      "country": "US",
+      "huggingFaceOrganizations": [
+        "LiquidAI"
+      ]
+    },
+    {
+      "id": "nvidia",
+      "name": "NVIDIA",
+      "country": "US",
+      "huggingFaceOrganizations": [
+        "nvidia"
+      ]
+    },
+    {
+      "id": "meta",
+      "name": "Meta",
+      "country": "US",
+      "huggingFaceOrganizations": [
+        "meta-llama",
+        "facebook",
+        "meta-models"
+      ]
+    },
+    {
+      "id": "deepseek",
+      "name": "DeepSeek",
+      "country": "CN",
+      "huggingFaceOrganizations": [
+        "deepseek-ai"
+      ]
+    },
+    {
+      "id": "poolside",
+      "name": "Poolside",
+      "country": "US",
+      "huggingFaceOrganizations": [
+        "poolside"
+      ]
+    },
+    {
+      "id": "zai",
+      "name": "Z.ai",
+      "country": "CN",
+      "huggingFaceOrganizations": [
+        "zai-org"
+      ]
+    },
+    {
+      "id": "prismml",
+      "name": "PrismML",
+      "country": "US",
+      "huggingFaceOrganizations": [
+        "prism-ml"
+      ]
+    },
+    {
+      "id": "thinkingmachines",
+      "name": "Thinking Machines Lab",
+      "country": "US",
+      "huggingFaceOrganizations": [
+        "thinkingmachines"
+      ]
+    }
   ],
   "families": [
-    { "name": "Qwen 3.5–3.8", "lab": "alibaba", "architectures": ["qwen35", "qwen35moe", "qwen4exp"], "status": "supported" },
-    { "name": "Gemma 4", "lab": "google", "architectures": ["gemma4"], "status": "supported" },
-    { "name": "LFM 2.5 and 3", "lab": "liquid", "architectures": ["lfm2", "lfm2moe", "lfm3"], "status": "supported" },
-    { "name": "Nemotron 3 and 3.5", "lab": "nvidia", "architectures": ["nemotron_h_moe"], "status": "supported" },
-    { "name": "Muse Glimmer", "lab": "meta", "architectures": ["muse-glimmer"], "status": "supported" },
-    { "name": "Inkling 2", "lab": "thinkingmachines", "architectures": ["inkling2", "inkling2_loop"], "status": "supported" },
-    { "name": "DeepSeek V4.1", "lab": "deepseek", "architectures": ["deepseek41"], "status": "supported" },
-    { "name": "GLM-5.3 Flash", "lab": "zai", "architectures": ["glm5-next"], "status": "supported" }
+    {
+      "name": "Qwen 3.5–3.8",
+      "lab": "alibaba",
+      "architectures": [
+        "qwen35",
+        "qwen35moe",
+        "qwen4exp"
+      ],
+      "status": "supported"
+    },
+    {
+      "name": "Gemma 4",
+      "lab": "google",
+      "architectures": [
+        "gemma4"
+      ],
+      "status": "supported"
+    },
+    {
+      "name": "LFM 2.5 and 3",
+      "lab": "liquid",
+      "architectures": [
+        "lfm2",
+        "lfm2moe",
+        "lfm3"
+      ],
+      "status": "supported"
+    },
+    {
+      "name": "Nemotron 3 and 3.5",
+      "lab": "nvidia",
+      "architectures": [
+        "nemotron_h_moe"
+      ],
+      "status": "supported"
+    },
+    {
+      "name": "Muse Glimmer",
+      "lab": "meta",
+      "architectures": [
+        "muse-glimmer"
+      ],
+      "status": "supported"
+    },
+    {
+      "name": "Inkling 2",
+      "lab": "thinkingmachines",
+      "architectures": [
+        "inkling2",
+        "inkling2_loop"
+      ],
+      "status": "supported"
+    },
+    {
+      "name": "DeepSeek V4.1",
+      "lab": "deepseek",
+      "architectures": [
+        "deepseek41"
+      ],
+      "status": "supported"
+    },
+    {
+      "name": "GLM-5.3 Flash",
+      "lab": "zai",
+      "architectures": [
+        "glm5-next"
+      ],
+      "status": "supported"
+    }
   ],
   "models": [
     {
@@ -35,17 +168,53 @@
       "lab": "alibaba",
       "description": "Compact dense model for machines where responsiveness and footprint matter most.",
       "releaseDate": "2026-03-02",
-      "parameterization": { "architecture": "dense", "totalParameters": 4000000000 },
-      "support": { "level": "supported" },
+      "parameterization": {
+        "architecture": "dense",
+        "totalParameters": 4000000000
+      },
       "sources": [
         {
           "repository": "unsloth/Qwen3.5-4B-MTP-GGUF",
-          "variants": [{"variantId": "gguf:q4", "format": "UD-Q4_K_XL", "variantLabel": "Q4", "quantizationAware": false}, {"variantId": "gguf:q5", "format": "UD-Q5_K_XL", "variantLabel": "Q5", "quantizationAware": false}, {"variantId": "gguf:q6", "format": "UD-Q6_K_XL", "variantLabel": "Q6", "quantizationAware": false}, {"variantId": "gguf:q8", "format": "UD-Q8_K_XL", "variantLabel": "Q8", "quantizationAware": false}],
-          "projector": { "path": "mmproj-BF16.gguf" },
+          "variants": [
+            {
+              "variantId": "gguf:q4",
+              "format": "UD-Q4_K_XL",
+              "variantLabel": "Q4",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q5",
+              "format": "UD-Q5_K_XL",
+              "variantLabel": "Q5",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q6",
+              "format": "UD-Q6_K_XL",
+              "variantLabel": "Q6",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q8",
+              "format": "UD-Q8_K_XL",
+              "variantLabel": "Q8",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
           "license": "apache-2.0"
         }
       ],
-      "speculativeDecoding": { "method": "dflash", "draft": { "type": "file", "repository": "magnitudedev/Qwen3.5-4B-DFlash-GGUF", "path": "Qwen3.5-4B-DFlash-Q8_0.gguf" } },
+      "speculativeDecoding": {
+        "method": "dflash",
+        "draft": {
+          "type": "file",
+          "repository": "magnitudedev/Qwen3.5-4B-DFlash-GGUF",
+          "path": "Qwen3.5-4B-DFlash-Q8_0.gguf"
+        }
+      },
       "intelligence": {
         "eci": 137.9,
         "percent": 21,
@@ -60,51 +229,69 @@
       }
     },
     {
-      "id": "qwen3.5-9b",
-      "displayName": "Qwen3.5 9B",
-      "lab": "alibaba",
-      "description": "Small dense model with a substantial capability gain over the 4B tier.",
-      "releaseDate": "2026-03-02",
-      "parameterization": { "architecture": "dense", "totalParameters": 9000000000 },
-      "support": {
-        "level": "deprecated",
-        "since": "2026-11-18",
-        "replacement": "qwen3.8-27b:gguf:iq2",
-        "reason": "Superseded by Qwen3.8 27B at 2-bit, which is far smarter at a similar size."
-      },
-      "sources": [
-        {
-          "repository": "unsloth/Qwen3.5-9B-MTP-GGUF",
-          "variants": [{"variantId": "gguf:q4", "format": "UD-Q4_K_XL", "variantLabel": "Q4", "quantizationAware": false}, {"variantId": "gguf:q6", "format": "UD-Q6_K_XL", "variantLabel": "Q6", "quantizationAware": false}, {"variantId": "gguf:q8", "format": "Q8_0", "variantLabel": "Q8", "quantizationAware": false}],
-          "projector": { "path": "mmproj-BF16.gguf" },
-          "license": "apache-2.0"
-        }
-      ],
-      "speculativeDecoding": { "method": "dflash", "draft": { "type": "file", "repository": "magnitudedev/Qwen3.5-9B-DFlash-GGUF", "path": "Qwen3.5-9B-DFlash-Q8_0.gguf" } }
-    },
-    {
       "id": "qwen3.8-27b",
       "displayName": "Qwen3.8 27B",
       "lab": "alibaba",
       "description": "Large dense multimodal model with frontier-class agentic coding capability for its size.",
       "releaseDate": "2026-08-13",
-      "parameterization": { "architecture": "dense", "totalParameters": 27000000000 },
-      "support": { "level": "supported" },
+      "parameterization": {
+        "architecture": "dense",
+        "totalParameters": 27000000000
+      },
       "sources": [
         {
           "repository": "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF",
-          "variants": [{"variantId": "gguf:iq2", "format": "IQ2_S", "path": "Qwen3.8-27B-GSQ-RCO-IQ2_S.gguf", "variantLabel": "IQ2", "quantizationAware": false}, {"variantId": "gguf:iq3", "format": "IQ3_S", "path": "Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf", "variantLabel": "IQ3", "quantizationAware": false}],
-          "projector": { "path": "mmproj-Qwen3.8-27B-BF16.gguf" },
+          "variants": [
+            {
+              "variantId": "gguf:iq2",
+              "format": "IQ2_S",
+              "path": "Qwen3.8-27B-GSQ-RCO-IQ2_S.gguf",
+              "variantLabel": "IQ2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:iq3",
+              "format": "IQ3_S",
+              "path": "Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf",
+              "variantLabel": "IQ3",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-Qwen3.8-27B-BF16.gguf"
+          },
           "license": "apache-2.0"
         },
         {
           "repository": "unsloth/Qwen3.8-27B-GGUF",
-          "variants": [{"variantId": "gguf:q4", "format": "UD-Q4_K_XL", "variantLabel": "Q4", "quantizationAware": false}, {"variantId": "gguf:q6", "format": "UD-Q6_K_XL", "variantLabel": "Q6", "quantizationAware": false}],
-          "projector": { "path": "mmproj-BF16.gguf" },
+          "variants": [
+            {
+              "variantId": "gguf:q4",
+              "format": "UD-Q4_K_XL",
+              "variantLabel": "Q4",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q6",
+              "format": "UD-Q6_K_XL",
+              "variantLabel": "Q6",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
           "license": "apache-2.0"
         }
       ],
-      "speculativeDecoding": { "method": "dflash2", "draft": { "type": "file", "repository": "magnitudedev/Qwen3.8-27B-DFlash2-GGUF", "path": "Qwen3.8-27B-DFlash2-Q8_0.gguf" } },
+      "speculativeDecoding": {
+        "method": "dflash2",
+        "draft": {
+          "type": "file",
+          "repository": "magnitudedev/Qwen3.8-27B-DFlash2-GGUF",
+          "path": "Qwen3.8-27B-DFlash2-Q8_0.gguf"
+        }
+      },
       "intelligence": {
         "eci": 152.4,
         "percent": 48,
@@ -130,30 +317,69 @@
       "lab": "alibaba",
       "description": "Large multimodal MoE preview of Qwen's next-generation architecture with strong agentic reasoning and low active compute.",
       "releaseDate": "2026-08-26",
-      "parameterization": { "architecture": "mixtureOfExperts", "totalParameters": 180000000000, "activeParameters": 6000000000 },
-      "support": { "level": "supported" },
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 180000000000,
+        "activeParameters": 6000000000
+      },
       "sources": [
         {
           "repository": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
-          "variants": [{"variantId": "gguf:q2", "format": "Q2_0", "variantLabel": "Q2", "quantizationAware": false}, {"variantId": "gguf:iq3", "format": "IQ3_S", "variantLabel": "IQ3", "quantizationAware": false}],
+          "variants": [
+            {
+              "variantId": "gguf:q2",
+              "format": "Q2_0",
+              "variantLabel": "Q2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:iq3",
+              "format": "IQ3_S",
+              "variantLabel": "IQ3",
+              "quantizationAware": false
+            }
+          ],
           "license": "apache-2.0"
         },
         {
           "repository": "unsloth/Qwen3.8-Flash-Next-GGUF",
-          "variants": [{"variantId": "gguf:q6", "format": "UD-Q6_K_XL", "variantLabel": "Q6", "quantizationAware": false}],
-          "projector": { "path": "mmproj-BF16.gguf" },
+          "variants": [
+            {
+              "variantId": "gguf:q6",
+              "format": "UD-Q6_K_XL",
+              "variantLabel": "Q6",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
           "license": "qwen-community-1.0"
         },
         {
           "repository": "magnitudedev/Qwen3.8-Flash-Next-NVFP4-GGUF",
-          "variants": [{"variantId": "gguf:nvfp4", "format": "NVFP4", "path": "Qwen3.8-Flash-Next-NVFP4-00001-of-00003.gguf", "variantLabel": "NVFP4", "quantizationAware": false}],
-          "projector": { "path": "mmproj-Qwen3.8-Flash-Next-NVFP4-BF16.gguf" },
+          "variants": [
+            {
+              "variantId": "gguf:nvfp4",
+              "format": "NVFP4",
+              "path": "Qwen3.8-Flash-Next-NVFP4-00001-of-00003.gguf",
+              "variantLabel": "NVFP4",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-Qwen3.8-Flash-Next-NVFP4-BF16.gguf"
+          },
           "license": "nvidia-open-model-license"
         }
       ],
       "speculativeDecoding": {
         "method": "mtp",
-        "draft": { "type": "file", "repository": "unsloth/Qwen3.8-Flash-Next-GGUF", "path": "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf" }
+        "draft": {
+          "type": "file",
+          "repository": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "path": "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"
+        }
       },
       "intelligence": {
         "eci": 154.1,
@@ -174,13 +400,43 @@
       "lab": "alibaba",
       "description": "Efficient MoE coding model with a large knowledge footprint and low active compute.",
       "releaseDate": "2026-04-15",
-      "parameterization": { "architecture": "mixtureOfExperts", "totalParameters": 35000000000, "activeParameters": 3000000000 },
-      "support": { "level": "supported" },
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 35000000000,
+        "activeParameters": 3000000000
+      },
       "sources": [
         {
           "repository": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF",
-          "variants": [{"variantId": "gguf:q2", "format": "UD-Q2_K_XL", "variantLabel": "Q2", "quantizationAware": false}, {"variantId": "gguf:q3", "format": "UD-Q3_K_XL", "variantLabel": "Q3", "quantizationAware": false}, {"variantId": "gguf:q4", "format": "UD-Q4_K_XL", "variantLabel": "Q4", "quantizationAware": false}, {"variantId": "gguf:q6", "format": "UD-Q6_K_XL", "variantLabel": "Q6", "quantizationAware": false}],
-          "projector": { "path": "mmproj-BF16.gguf" },
+          "variants": [
+            {
+              "variantId": "gguf:q2",
+              "format": "UD-Q2_K_XL",
+              "variantLabel": "Q2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q3",
+              "format": "UD-Q3_K_XL",
+              "variantLabel": "Q3",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q4",
+              "format": "UD-Q4_K_XL",
+              "variantLabel": "Q4",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q6",
+              "format": "UD-Q6_K_XL",
+              "variantLabel": "Q6",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
           "license": "apache-2.0"
         }
       ],
@@ -218,17 +474,53 @@
       "lab": "meta",
       "description": "Dense multimodal model purpose-built for autonomous agentic tasks on consumer hardware.",
       "releaseDate": "2026-08-10",
-      "parameterization": { "architecture": "dense", "totalParameters": 29600000000 },
-      "support": { "level": "supported" },
+      "parameterization": {
+        "architecture": "dense",
+        "totalParameters": 29600000000
+      },
       "sources": [
         {
           "repository": "unsloth/Muse-Glimmer-30B-GGUF",
-          "variants": [{"variantId": "gguf:q4", "format": "UD-Q4_K_XL", "variantLabel": "Q4", "quantizationAware": false}, {"variantId": "gguf:q5", "format": "UD-Q5_K_XL", "variantLabel": "Q5", "quantizationAware": false}, {"variantId": "gguf:q6", "format": "UD-Q6_K_XL", "variantLabel": "Q6", "quantizationAware": false}, {"variantId": "gguf:q8", "format": "UD-Q8_K_XL", "variantLabel": "Q8", "quantizationAware": false}],
-          "projector": { "path": "mmproj-Muse-Glimmer-30B-Q8_0.gguf" },
+          "variants": [
+            {
+              "variantId": "gguf:q4",
+              "format": "UD-Q4_K_XL",
+              "variantLabel": "Q4",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q5",
+              "format": "UD-Q5_K_XL",
+              "variantLabel": "Q5",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q6",
+              "format": "UD-Q6_K_XL",
+              "variantLabel": "Q6",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q8",
+              "format": "UD-Q8_K_XL",
+              "variantLabel": "Q8",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-Muse-Glimmer-30B-Q8_0.gguf"
+          },
           "license": "apache-2.0"
         }
       ],
-      "speculativeDecoding": { "method": "dflash", "draft": { "type": "file", "repository": "magnitudedev/Muse-Glimmer-30B-DFlash-GGUF", "path": "dflash-kquant.gguf" } },
+      "speculativeDecoding": {
+        "method": "dflash",
+        "draft": {
+          "type": "file",
+          "repository": "magnitudedev/Muse-Glimmer-30B-DFlash-GGUF",
+          "path": "dflash-kquant.gguf"
+        }
+      },
       "intelligence": {
         "eci": 146.4,
         "percent": 35,
@@ -243,72 +535,32 @@
       }
     },
     {
-      "id": "gemma-4-e4b-it-qat",
-      "displayName": "Gemma 4 E4B",
-      "lab": "google",
-      "description": "Small dense model with per-layer embeddings that materially improves capability over the E2B tier while remaining practical on memory-constrained machines.",
-      "releaseDate": "2026-04-02",
-      "parameterization": { "architecture": "dense", "totalParameters": 8000000000 },
-      "support": {
-        "level": "deprecated",
-        "since": "2026-11-18",
-        "replacement": "nemotron-3.5-bolt-e4b:gguf:q4",
-        "reason": "Superseded by Nemotron 3.5 Bolt E4B, NVIDIA’s tuned Gemma 4 E4B at a similar size."
-      },
-      "sources": [
-        {
-          "repository": "unsloth/gemma-4-E4B-it-qat-GGUF",
-          "variants": [{"variantId": "gguf:q4", "format": "UD-Q4_K_XL", "variantLabel": "Q4 QAT", "quantizationAware": true}],
-          "projector": { "path": "mmproj-BF16.gguf" },
-          "license": "apache-2.0"
-        }
-      ],
-      "speculativeDecoding": {
-        "method": "mtp",
-        "draft": {
-          "type": "file",
-          "repository": "magnitudedev/gemma-4-E4B-it-qat-MTP-GGUF",
-          "path": "gemma-4-E4B-it-qat-MTP-Q4_0.gguf"
-        }
-      }
-    },
-    {
-      "id": "lfm2.5-24b-a2b",
-      "displayName": "Liquid LFM2.5 24B-A2B",
-      "lab": "liquid",
-      "description": "Reasoning MoE for fast on-device agents, coding, and tool use.",
-      "releaseDate": "2026-10-13",
-      "parameterization": {
-        "architecture": "mixtureOfExperts",
-        "totalParameters": 23971585280,
-        "activeParameters": 2450000000
-      },
-      "support": {
-        "level": "deprecated",
-        "since": "2026-11-18",
-        "replacement": "qwen3.6-35b-a3b:gguf:q4",
-        "reason": "Superseded by Qwen3.6 35B-A3B, which is smarter at a similar size."
-      },
-      "sources": [
-        {
-          "repository": "LiquidAI/LFM2.5-24B-A2B-GGUF",
-          "variants": [{"variantId": "gguf:q4", "format": "Q4_K_M", "variantLabel": "Q4", "quantizationAware": false}, {"variantId": "gguf:q6", "format": "Q6_K", "variantLabel": "Q6", "quantizationAware": false}, {"variantId": "gguf:q8", "format": "Q8_0", "variantLabel": "Q8", "quantizationAware": false}],
-          "license": "lfm1.0"
-        }
-      ]
-    },
-    {
       "id": "lfm3-1.7b",
       "displayName": "Liquid LFM3 1.7B",
       "lab": "liquid",
       "description": "Compact hybrid Liquid model for fast on-device agents and tool use, with a quantization-aware distilled (QAD) Q4.",
       "releaseDate": "2026-10-27",
-      "parameterization": { "architecture": "dense", "totalParameters": 1728801536 },
-      "support": { "level": "supported" },
+      "parameterization": {
+        "architecture": "dense",
+        "totalParameters": 1728801536
+      },
       "sources": [
         {
           "repository": "LiquidAI/LFM3-1.7B-GGUF",
-          "variants": [{"variantId": "gguf:q4-qat", "format": "QAD-Q4_0", "variantLabel": "Q4 QAT", "quantizationAware": true}, {"variantId": "gguf:q8", "format": "Q8_0", "variantLabel": "Q8", "quantizationAware": false}],
+          "variants": [
+            {
+              "variantId": "gguf:q4-qat",
+              "format": "QAD-Q4_0",
+              "variantLabel": "Q4 QAT",
+              "quantizationAware": true
+            },
+            {
+              "variantId": "gguf:q8",
+              "format": "Q8_0",
+              "variantLabel": "Q8",
+              "quantizationAware": false
+            }
+          ],
           "license": "lfm1.0"
         }
       ],
@@ -326,39 +578,29 @@
       }
     },
     {
-      "id": "bonsai-8b-q1",
-      "displayName": "Bonsai 8B 1-bit",
-      "lab": "prismml",
-      "description": "Extremely compact 1-bit model for machines that cannot fit conventional small-model quantizations.",
-      "releaseDate": "2026-03-31",
-      "parameterization": { "architecture": "dense", "totalParameters": 8190000000 },
-      "support": {
-        "level": "deprecated",
-        "since": "2026-09-27",
-        "replacement": "qwen3.5-4b:gguf:q4",
-        "reason": "Superseded by the supported Qwen3.5 4B Q4 compact configuration."
-      },
-      "sources": [
-        {
-          "repository": "prism-ml/Bonsai-8B-gguf",
-          "variants": [{"variantId": "gguf:q1-qat", "format": "Q1_0", "variantLabel": "Q1 QAT", "quantizationAware": true}],
-          "license": "apache-2.0"
-        }
-      ]
-    },
-    {
       "id": "gemma-4-12b-it-qat",
       "displayName": "Gemma 4 12B",
       "lab": "google",
       "description": "Mid-size dense model with native tool use, reasoning, and multimodal capability.",
       "releaseDate": "2026-06-03",
-      "parameterization": { "architecture": "dense", "totalParameters": 11950000000 },
-      "support": { "level": "supported" },
+      "parameterization": {
+        "architecture": "dense",
+        "totalParameters": 11950000000
+      },
       "sources": [
         {
           "repository": "unsloth/gemma-4-12B-it-qat-GGUF",
-          "variants": [{"variantId": "gguf:q4", "format": "UD-Q4_K_XL", "variantLabel": "Q4 QAT", "quantizationAware": true}],
-          "projector": { "path": "mmproj-BF16.gguf" },
+          "variants": [
+            {
+              "variantId": "gguf:q4",
+              "format": "UD-Q4_K_XL",
+              "variantLabel": "Q4 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
           "license": "apache-2.0"
         }
       ],
@@ -384,126 +626,26 @@
       }
     },
     {
-      "id": "gemma-4-26b-a4b-it-qat",
-      "displayName": "Gemma 4 26B-A4B",
-      "lab": "google",
-      "description": "Mid-size MoE model balancing a substantial weight footprint with low active compute.",
-      "releaseDate": "2026-04-02",
-      "parameterization": { "architecture": "mixtureOfExperts", "totalParameters": 25200000000, "activeParameters": 3800000000 },
-      "support": {
-        "level": "deprecated",
-        "since": "2026-11-18",
-        "replacement": "qwen3.6-35b-a3b:gguf:q3",
-        "reason": "Superseded by Qwen3.6 35B-A3B, which is smarter at a similar size."
-      },
-      "sources": [
-        {
-          "repository": "unsloth/gemma-4-26B-A4B-it-qat-GGUF",
-          "variants": [{"variantId": "gguf:q4", "format": "UD-Q4_K_XL", "variantLabel": "Q4 QAT", "quantizationAware": true}],
-          "projector": { "path": "mmproj-BF16.gguf" },
-          "license": "apache-2.0"
-        }
-      ],
-      "speculativeDecoding": {
-        "method": "mtp",
-        "draft": {
-          "type": "file",
-          "repository": "magnitudedev/gemma-4-26B-A4B-it-qat-MTP-GGUF",
-          "path": "gemma-4-26B-A4B-it-qat-MTP-Q4_0.gguf"
-        }
-      }
-    },
-    {
-      "id": "gemma-4-31b-it-qat",
-      "displayName": "Gemma 4 31B",
-      "lab": "google",
-      "description": "Large dense Gemma model with the strongest measured coding score in its family.",
-      "releaseDate": "2026-04-02",
-      "parameterization": { "architecture": "dense", "totalParameters": 30700000000 },
-      "support": {
-        "level": "deprecated",
-        "since": "2026-11-18",
-        "replacement": "qwen3.8-27b:gguf:q4",
-        "reason": "Superseded by Qwen3.8 27B, which is smarter at a similar size."
-      },
-      "sources": [
-        {
-          "repository": "unsloth/gemma-4-31B-it-qat-GGUF",
-          "variants": [{"variantId": "gguf:q4", "format": "UD-Q4_K_XL", "variantLabel": "Q4 QAT", "quantizationAware": true}],
-          "projector": { "path": "mmproj-BF16.gguf" },
-          "license": "apache-2.0"
-        }
-      ],
-      "speculativeDecoding": {
-        "method": "mtp",
-        "draft": {
-          "type": "file",
-          "repository": "magnitudedev/gemma-4-31B-it-qat-MTP-GGUF",
-          "path": "gemma-4-31B-it-qat-MTP-Q4_0.gguf"
-        }
-      }
-    },
-    {
-      "id": "laguna-s-2.1",
-      "displayName": "Laguna S 2.1 118B-A8B",
-      "lab": "poolside",
-      "description": "High-capability MoE model designed for agentic coding and long-horizon software work.",
-      "releaseDate": "2026-07-21",
-      "parameterization": { "architecture": "mixtureOfExperts", "totalParameters": 117600000000, "activeParameters": 8500000000 },
-      "support": { "level": "disabled", "reason": "Laguna full-model support is not implemented yet." },
-      "sources": [
-        {
-          "repository": "unsloth/Laguna-S-2.1-GGUF",
-          "variants": [{"variantId": "gguf:q4", "format": "UD-Q4_K_XL", "variantLabel": "Q4", "quantizationAware": false}, {"variantId": "gguf:q6", "format": "UD-Q6_K_XL", "variantLabel": "Q6", "quantizationAware": false}, {"variantId": "gguf:q8", "format": "UD-Q8_K_XL", "variantLabel": "Q8", "quantizationAware": false}],
-          "license": "openmdw-1.1"
-        }
-      ]
-    },
-    {
-      "id": "qwen3.5-122b-a10b",
-      "displayName": "Qwen3.5 122B-A10B",
-      "lab": "alibaba",
-      "description": "Workstation-class MoE model with a large knowledge footprint and moderate active compute.",
-      "releaseDate": "2026-02-24",
-      "parameterization": { "architecture": "mixtureOfExperts", "totalParameters": 122000000000, "activeParameters": 10000000000 },
-      "support": { "level": "disabled", "reason": "The 122B MoE model's full serving path is unfinished." },
-      "sources": [
-        {
-          "repository": "unsloth/Qwen3.5-122B-A10B-MTP-GGUF",
-          "variants": [{"variantId": "gguf:q4", "format": "UD-Q4_K_XL", "variantLabel": "Q4", "quantizationAware": false}, {"variantId": "gguf:q5", "format": "UD-Q5_K_XL", "variantLabel": "Q5", "quantizationAware": false}, {"variantId": "gguf:q6", "format": "UD-Q6_K_XL", "variantLabel": "Q6", "quantizationAware": false}, {"variantId": "gguf:q8", "format": "UD-Q8_K_XL", "variantLabel": "Q8", "quantizationAware": false}],
-          "projector": { "path": "mmproj-BF16.gguf" },
-          "license": "apache-2.0"
-        }
-      ]
-    },
-    {
-      "id": "nemotron-3-super-120b-a12b",
-      "displayName": "NVIDIA Nemotron 3 Super 120B-A12B",
-      "lab": "nvidia",
-      "description": "Workstation-class hybrid MoE model designed for agentic workflows.",
-      "releaseDate": "2026-03-11",
-      "parameterization": { "architecture": "mixtureOfExperts", "totalParameters": 120000000000, "activeParameters": 12000000000 },
-      "support": { "level": "disabled", "reason": "The 120B Super model's full serving path is unfinished." },
-      "sources": [
-        {
-          "repository": "unsloth/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF",
-          "variants": [{"variantId": "gguf:q4", "format": "UD-Q4_K_XL", "variantLabel": "Q4 QAT", "quantizationAware": true}, {"variantId": "gguf:mxfp4", "format": "MXFP4_MOE", "variantLabel": "MXFP4 QAT", "quantizationAware": true}],
-          "license": "nvidia-nemotron-open-model-license"
-        }
-      ]
-    },
-    {
       "id": "nemotron-3.5-bolt-e4b",
       "displayName": "Nemotron 3.5 Bolt E4B",
       "lab": "nvidia",
       "description": "Compact dense model built on Gemma 4 E4B and tuned by NVIDIA, sized for 8GB machines.",
       "releaseDate": "2026-10-23",
-      "parameterization": { "architecture": "dense", "totalParameters": 7520000000 },
-      "support": { "level": "supported" },
+      "parameterization": {
+        "architecture": "dense",
+        "totalParameters": 7520000000
+      },
       "sources": [
         {
           "repository": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB",
-          "variants": [{"variantId": "gguf:q4", "format": "Q4_K_M", "variantLabel": "Q4", "quantizationAware": false}],
+          "variants": [
+            {
+              "variantId": "gguf:q4",
+              "format": "Q4_K_M",
+              "variantLabel": "Q4",
+              "quantizationAware": false
+            }
+          ],
           "license": "openmdw-1.1"
         }
       ],
@@ -535,13 +677,26 @@
       "lab": "nvidia",
       "description": "Compressed hybrid MoE vision model with 2-bit expert weights, sized for 24GB machines.",
       "releaseDate": "2026-10-15",
-      "parameterization": { "architecture": "mixtureOfExperts", "totalParameters": 74000000000, "activeParameters": 9000000000 },
-      "support": { "level": "supported" },
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 74000000000,
+        "activeParameters": 9000000000
+      },
       "sources": [
         {
           "repository": "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF",
-          "variants": [{"variantId": "gguf:iq2-qat", "format": "IQ2_XXS", "path": "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf", "variantLabel": "IQ2 QAT", "quantizationAware": true}],
-          "projector": { "path": "mmproj-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf" },
+          "variants": [
+            {
+              "variantId": "gguf:iq2-qat",
+              "format": "IQ2_XXS",
+              "path": "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf",
+              "variantLabel": "IQ2 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf"
+          },
           "license": "openmdw-1.1"
         }
       ],
@@ -572,13 +727,43 @@
       "lab": "nvidia",
       "description": "Workstation-class hybrid MoE vision model for reasoning, coding, and agentic workflows.",
       "releaseDate": "2026-10-15",
-      "parameterization": { "architecture": "mixtureOfExperts", "totalParameters": 120000000000, "activeParameters": 12000000000 },
-      "support": { "level": "supported" },
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 120000000000,
+        "activeParameters": 12000000000
+      },
       "sources": [
         {
           "repository": "unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF",
-          "variants": [{"variantId": "gguf:q2", "format": "UD-Q2_K_XL", "variantLabel": "Q2", "quantizationAware": false}, {"variantId": "gguf:q3", "format": "UD-Q3_K_XL", "variantLabel": "Q3", "quantizationAware": false}, {"variantId": "gguf:q4", "format": "UD-Q4_K_XL", "variantLabel": "Q4", "quantizationAware": false}, {"variantId": "gguf:q6", "format": "UD-Q6_K_XL", "variantLabel": "Q6", "quantizationAware": false}],
-          "projector": { "path": "mmproj-BF16.gguf" },
+          "variants": [
+            {
+              "variantId": "gguf:q2",
+              "format": "UD-Q2_K_XL",
+              "variantLabel": "Q2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q3",
+              "format": "UD-Q3_K_XL",
+              "variantLabel": "Q3",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q4",
+              "format": "UD-Q4_K_XL",
+              "variantLabel": "Q4",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q6",
+              "format": "UD-Q6_K_XL",
+              "variantLabel": "Q6",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
           "license": "openmdw-1.1"
         }
       ],
@@ -609,28 +794,64 @@
       "lab": "deepseek",
       "description": "Multimodal MoE model with a causal encoder-decoder, Engram memory and low active compute.",
       "releaseDate": "2026-10-17",
-      "parameterization": { "architecture": "mixtureOfExperts", "totalParameters": 552000000000, "activeParameters": 16000000000 },
-      "support": { "level": "supported" },
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 552000000000,
+        "activeParameters": 16000000000
+      },
       "sources": [
         {
           "repository": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",
-          "variants": [{"variantId": "gguf:iq2-xxs", "format": "IQ2_XXS", "path": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf", "variantLabel": "IQ2", "quantizationAware": false}],
-          "projector": { "path": "mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf" },
+          "variants": [
+            {
+              "variantId": "gguf:iq2-xxs",
+              "format": "IQ2_XXS",
+              "path": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf",
+              "variantLabel": "IQ2",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf"
+          },
           "license": "mit"
         },
         {
           "repository": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
-          "variants": [{"variantId": "gguf:iq3", "format": "UD-IQ3_XXS", "variantLabel": "IQ3", "quantizationAware": false}],
-          "projector": { "path": "mmproj-BF16.gguf" },
+          "variants": [
+            {
+              "variantId": "gguf:iq3",
+              "format": "UD-IQ3_XXS",
+              "variantLabel": "IQ3",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
           "license": "mit"
         },
         {
           "repository": "magnitudedev/DeepSeek-V4.1-Flash-1017-GGUF",
-          "variants": [{"variantId": "gguf:mxfp4", "format": "MXFP4_MOE", "variantLabel": "MXFP4 QAT", "quantizationAware": true}],
+          "variants": [
+            {
+              "variantId": "gguf:mxfp4",
+              "format": "MXFP4_MOE",
+              "variantLabel": "MXFP4 QAT",
+              "quantizationAware": true
+            }
+          ],
           "license": "mit"
         }
       ],
-      "speculativeDecoding": { "method": "dspark", "draft": { "type": "file", "repository": "magnitudedev/DeepSeek-V4.1-Flash-1017-GGUF", "path": "DeepSeek-V4.1-Flash-1017-DSpark.gguf" } },
+      "speculativeDecoding": {
+        "method": "dspark",
+        "draft": {
+          "type": "file",
+          "repository": "magnitudedev/DeepSeek-V4.1-Flash-1017-GGUF",
+          "path": "DeepSeek-V4.1-Flash-1017-DSpark.gguf"
+        }
+      },
       "intelligence": {
         "eci": 159.4,
         "percent": 67,
@@ -646,23 +867,56 @@
       "lab": "zai",
       "description": "Multimodal MoE model with hybrid linear and latent attention, hyper-connections and low active compute.",
       "releaseDate": "2026-08-25",
-      "parameterization": { "architecture": "mixtureOfExperts", "totalParameters": 321300000000, "activeParameters": 18000000000 },
-      "support": { "level": "supported" },
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 321300000000,
+        "activeParameters": 18000000000
+      },
       "sources": [
         {
           "repository": "unsloth/GLM-5.3-Flash-GGUF",
-          "variants": [{"variantId": "gguf:iq2", "format": "UD-IQ2_XXS", "variantLabel": "IQ2", "quantizationAware": false}, {"variantId": "gguf:iq3", "format": "UD-IQ3_XXS", "variantLabel": "IQ3", "quantizationAware": false}],
-          "projector": { "path": "mmproj-BF16.gguf" },
+          "variants": [
+            {
+              "variantId": "gguf:iq2",
+              "format": "UD-IQ2_XXS",
+              "variantLabel": "IQ2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:iq3",
+              "format": "UD-IQ3_XXS",
+              "variantLabel": "IQ3",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
           "license": "mit"
         },
         {
           "repository": "magnitudedev/GLM-5.3-Flash-GGUF",
-          "variants": [{"variantId": "gguf:nvfp4", "format": "NVFP4", "path": "NVFP4/GLM-5.3-Flash-NVFP4-00001-of-00004.gguf", "variantLabel": "NVFP4", "quantizationAware": false}],
-          "projector": { "path": "mmproj-BF16.gguf" },
+          "variants": [
+            {
+              "variantId": "gguf:nvfp4",
+              "format": "NVFP4",
+              "path": "NVFP4/GLM-5.3-Flash-NVFP4-00001-of-00004.gguf",
+              "variantLabel": "NVFP4",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
           "license": "mit"
         }
       ],
-      "speculativeDecoding": { "method": "mtp", "draft": { "type": "embedded" } },
+      "speculativeDecoding": {
+        "method": "mtp",
+        "draft": {
+          "type": "embedded"
+        }
+      },
       "intelligence": {
         "eci": 153.78,
         "percent": 52,
@@ -673,72 +927,65 @@
       }
     },
     {
-      "id": "nemotron-3-ultra-550b-a55b",
-      "displayName": "NVIDIA Nemotron 3 Ultra 550B-A55B",
-      "lab": "nvidia",
-      "description": "Frontier workstation/server MoE model for exceptionally high-memory systems.",
-      "releaseDate": "2026-06-04",
-      "parameterization": { "architecture": "mixtureOfExperts", "totalParameters": 550000000000, "activeParameters": 55000000000 },
-      "support": { "level": "disabled", "reason": "The 550B Ultra MXFP4 MoE serving path is unfinished." },
-      "sources": [
-        {
-          "repository": "unsloth/NVIDIA-Nemotron-3-Ultra-550B-A55B-GGUF",
-          "variants": [{"variantId": "gguf:mxfp4", "format": "MXFP4_MOE", "variantLabel": "MXFP4 QAT", "quantizationAware": true}],
-          "license": "openmdw-1.1"
-        }
-      ],
-      "intelligence": {
-        "eci": 147.0,
-        "percent": 36,
-        "provenance": {
-          "kind": "epochPublished",
-          "url": "https://epoch.ai/benchmarks/eci"
-        }
-      }
-    },
-    {
-      "id": "glm-5.2",
-      "displayName": "GLM 5.2 753B-A40B",
-      "lab": "zai",
-      "description": "Largest catalog tier, intended only for exceptionally high-memory systems.",
-      "releaseDate": "2026-06-16",
-      "parameterization": { "architecture": "mixtureOfExperts", "totalParameters": 753329940480, "activeParameters": 40000000000 },
-      "support": { "level": "disabled", "reason": "GLM DSA attention and its indexer are not implemented yet." },
-      "sources": [
-        {
-          "repository": "unsloth/GLM-5.2-GGUF",
-          "variants": [{"variantId": "gguf:q4", "format": "UD-Q4_K_XL", "variantLabel": "Q4", "quantizationAware": false}, {"variantId": "gguf:q5", "format": "UD-Q5_K_XL", "variantLabel": "Q5", "quantizationAware": false}, {"variantId": "gguf:q6", "format": "UD-Q6_K_XL", "variantLabel": "Q6", "quantizationAware": false}, {"variantId": "gguf:q8", "format": "UD-Q8_K_XL", "variantLabel": "Q8", "quantizationAware": false}],
-          "license": "mit"
-        }
-      ],
-      "speculativeDecoding": { "method": "mtp", "draft": { "type": "embedded" } }
-    },
-    {
       "id": "inkling-2-mini",
       "displayName": "Inkling 2 Mini",
       "lab": "thinkingmachines",
       "description": "Compact multimodal MoE model with looped core layers, block attention residuals, and low active compute.",
       "releaseDate": "2026-11-20",
-      "parameterization": { "architecture": "mixtureOfExperts", "totalParameters": 26400000000, "activeParameters": 5400000000 },
-      "support": { "level": "supported" },
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 26400000000,
+        "activeParameters": 5400000000
+      },
       "sources": [
         {
           "repository": "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
           "variants": [
-            {"variantId": "gguf:q2", "format": "Q2_K_XL", "path": "Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf", "variantLabel": "Q2", "quantizationAware": false},
-            {"variantId": "gguf:iq3", "format": "IQ3_S", "path": "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf", "variantLabel": "IQ3", "quantizationAware": false}
+            {
+              "variantId": "gguf:q2",
+              "format": "Q2_K_XL",
+              "path": "Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf",
+              "variantLabel": "Q2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:iq3",
+              "format": "IQ3_S",
+              "path": "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf",
+              "variantLabel": "IQ3",
+              "quantizationAware": false
+            }
           ],
-          "projector": { "path": "mmproj-Inkling-2-Mini-BF16.gguf" },
+          "projector": {
+            "path": "mmproj-Inkling-2-Mini-BF16.gguf"
+          },
           "license": "apache-2.0"
         },
         {
           "repository": "magnitudedev/Inkling-2-Mini-GGUF",
-          "variants": [{"variantId": "gguf:nvfp4", "format": "NVFP4", "path": "Inkling-2-Mini-NVFP4.gguf", "variantLabel": "NVFP4 QAT", "quantizationAware": true}],
-          "projector": { "path": "mmproj-Inkling-2-Mini-BF16.gguf" },
+          "variants": [
+            {
+              "variantId": "gguf:nvfp4",
+              "format": "NVFP4",
+              "path": "Inkling-2-Mini-NVFP4.gguf",
+              "variantLabel": "NVFP4 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-Inkling-2-Mini-BF16.gguf"
+          },
           "license": "apache-2.0"
         }
       ],
-      "speculativeDecoding": { "method": "dflash2", "draft": { "type": "file", "repository": "magnitudedev/Inkling-2-Mini-DFlash2-GGUF", "path": "Inkling-2-Mini-DFlash2-BF16.gguf" } },
+      "speculativeDecoding": {
+        "method": "dflash2",
+        "draft": {
+          "type": "file",
+          "repository": "magnitudedev/Inkling-2-Mini-DFlash2-GGUF",
+          "path": "Inkling-2-Mini-DFlash2-BF16.gguf"
+        }
+      },
       "intelligence": {
         "eci": 145.0,
         "percent": 33,
@@ -757,26 +1004,58 @@
       "lab": "thinkingmachines",
       "description": "Large multimodal MoE model with block attention residuals, dynamic short convolutions, and 17B active parameters.",
       "releaseDate": "2026-11-20",
-      "parameterization": { "architecture": "mixtureOfExperts", "totalParameters": 594000000000, "activeParameters": 17000000000 },
-      "support": { "level": "supported" },
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 594000000000,
+        "activeParameters": 17000000000
+      },
       "sources": [
         {
           "repository": "unsloth/Inkling-2-Small-GGUF",
           "variants": [
-            {"variantId": "gguf:iq2", "format": "UD-IQ2_XXS", "variantLabel": "IQ2", "quantizationAware": false},
-            {"variantId": "gguf:q3", "format": "UD-Q3_K_XL", "variantLabel": "Q3", "quantizationAware": false}
+            {
+              "variantId": "gguf:iq2",
+              "format": "UD-IQ2_XXS",
+              "variantLabel": "IQ2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q3",
+              "format": "UD-Q3_K_XL",
+              "variantLabel": "Q3",
+              "quantizationAware": false
+            }
           ],
-          "projector": { "path": "mmproj-BF16.gguf" },
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
           "license": "apache-2.0"
         },
         {
           "repository": "magnitudedev/Inkling-2-Small-GGUF",
-          "variants": [{"variantId": "gguf:nvfp4", "format": "NVFP4", "path": "Inkling-2-Small-NVFP4-00001-of-00010.gguf", "variantLabel": "NVFP4 QAT", "quantizationAware": true}],
-          "projector": { "path": "mmproj-Inkling-2-Small-BF16.gguf" },
+          "variants": [
+            {
+              "variantId": "gguf:nvfp4",
+              "format": "NVFP4",
+              "path": "Inkling-2-Small-NVFP4-00001-of-00010.gguf",
+              "variantLabel": "NVFP4 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-Inkling-2-Small-BF16.gguf"
+          },
           "license": "apache-2.0"
         }
       ],
-      "speculativeDecoding": { "method": "dspark", "draft": { "type": "file", "repository": "magnitudedev/Inkling-2-Small-GGUF", "path": "Inkling-2-Small-DSpark.gguf" } },
+      "speculativeDecoding": {
+        "method": "dspark",
+        "draft": {
+          "type": "file",
+          "repository": "magnitudedev/Inkling-2-Small-GGUF",
+          "path": "Inkling-2-Small-DSpark.gguf"
+        }
+      },
       "intelligence": {
         "eci": 154.0,
         "percent": 52,

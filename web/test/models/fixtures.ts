@@ -1,13 +1,13 @@
 import { Option } from "effect"
 import {
-  AssessmentEnvironmentIdSchema, CatalogFormModelIdSchema, CustomFormModelIdSchema, HuggingFaceArtifactSelectorSchema,
-  CountryCodeSchema, HuggingFaceRepositoryIdSchema, LabIdSchema, ModelAssessmentIdSchema, ModelReleaseDateSchema, ModelVariantLabelSchema, QuantNameSchema,
-  type AvailableCatalogLocalModel, type CandidateInspection, type CandidateVersion, type CustomLocalModel, type CustomModelOrigin,
+  AssessmentEnvironmentIdSchema, CatalogBaseIdSchema, CustomFormModelIdSchema, HuggingFaceArtifactSelectorSchema,
+  CountryCodeSchema, HuggingFaceFormModelIdSchema, HuggingFaceRepositoryIdSchema, LabIdSchema, ModelAssessmentIdSchema, ModelReleaseDateSchema, ModelVariantLabelSchema, QuantNameSchema,
+  type CatalogLocalModel, type CandidateInspection, type CandidateVersion, type CustomLocalModel, type CustomModelOrigin,
   type AttachedDrafter, type AttachedDrafterAvailability, type DrafterCandidate, type LocalModelAssessment, type UnsupportedLocalModel, type UnsupportedReason,
 } from "@magnitudedev/sdk"
 
 const GB = 1_000_000_000
-export const catalogId = CatalogFormModelIdSchema.make("qwen3.6-35b-a3b:gguf:q4")
+export const catalogId = HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf")
 export const repository = HuggingFaceRepositoryIdSchema.make("HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive")
 const environmentId = AssessmentEnvironmentIdSchema.make("environment")
 const assessmentId = ModelAssessmentIdSchema.make("assessment")
@@ -35,12 +35,12 @@ export const unreadable: LocalModelAssessment = {
   _tag: "Unsupported", environmentId, profile: Option.none(), reasons: [{ _tag: "Unreadable" }], detail: "file is shorter than its header declares",
 }
 
-export const catalogModel = (): AvailableCatalogLocalModel => ({
+export const catalogModel = (): CatalogLocalModel => ({
   _tag: "Catalog",
   modelId: catalogId,
   storageBytes: 24 * GB,
   presentation: { displayName: "Qwen3.6 35B-A3B", variantLabel: ModelVariantLabelSchema.make("Q4"), description: "", license: Option.some("apache-2.0"), sourceUrls: [] },
-  catalogData: { releaseDate: ModelReleaseDateSchema.make("2026-01-01"), parameterization: { architecture: "dense", totalParameters: 1 }, intelligence: 1, developer: { lab: LabIdSchema.make("alibaba"), name: "Alibaba", country: CountryCodeSchema.make("CN") }, support: { _tag: "Supported" }, quant: { repository: HuggingFaceRepositoryIdSchema.make("unsloth/Qwen3.6-35B-A3B-MTP-GGUF"), name: QuantNameSchema.make("UD-Q4_K_XL") }, drafter: Option.none(), quantizationAware: false, aliases: [] },
+  catalogData: { baseId: CatalogBaseIdSchema.make("qwen3.6-35b-a3b"), releaseDate: ModelReleaseDateSchema.make("2026-01-01"), parameterization: { architecture: "dense", totalParameters: 1 }, intelligence: 1, developer: { lab: LabIdSchema.make("alibaba"), name: "Alibaba", country: CountryCodeSchema.make("CN") }, quant: { repository: HuggingFaceRepositoryIdSchema.make("unsloth/Qwen3.6-35B-A3B-MTP-GGUF"), name: QuantNameSchema.make("UD-Q4_K_XL") }, drafter: Option.none(), quantizationAware: false, aliases: [] },
   acquisitionState: { _tag: "Installed", installation: { _tag: "Resolved", installedBytes: 24 * GB, primaryPath: "/models/qwen.gguf", ownership: "Magnitude" }, residencyState: { _tag: "Unloaded" } },
   servingState: { _tag: "Assessed", capabilities, speculativeMethod: Option.none(), metadata, assessment: fits },
   missingComponents: [],
@@ -79,6 +79,7 @@ export const customModel = (origin: CustomModelOrigin, overrides: Partial<Custom
   _tag: "Custom",
   modelId: CustomFormModelIdSchema.make(origin._tag === "Added" || origin._tag === "Found" && origin.source._tag === "HuggingFaceCache"
     ? `hf:${repository}/Qwen-Q4_K_P.gguf` : "local:qwen3.6-35b-a3b-uncensored-q4_k_p:aaaaaaaaaaaa"),
+  aliases: [],
   origin,
   presentation: { displayName: "Qwen3.6 35B A3B Uncensored", variantLabel: ModelVariantLabelSchema.make("Q4_K_P"), sourceLabel: sourceLabel(origin), variantOf: Option.some(catalogId), developer: Option.none(), license: Option.none(), sourceUrls: [] },
   drafter: Option.none(),

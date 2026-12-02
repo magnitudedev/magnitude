@@ -757,7 +757,7 @@ fn publication_binary_headers_bind() {
         ("Muse-Glimmer-30B-DFlash", PAIRS[1].1),
         ("Qwen3.6-27B-DFlash", Header::Artifact("qwen3.6-27b-q4")),
         ("Qwen3.5-4B-DFlash", catalog_target("qwen3.5-4b:gguf:q4")),
-        ("Qwen3.5-9B-DFlash", catalog_target("qwen3.5-9b:gguf:q4")),
+        ("Qwen3.5-9B-DFlash", Header::Artifact("qwen3.5-9b-q4")),
         ("Qwen3.8-27B-DFlash2", QWEN38_TARGET),
         ("Qwen3.8-27B-DSpark", QWEN38_TARGET),
         ("MiniCPM5-2B-DSpark", PAIRS[5].1),

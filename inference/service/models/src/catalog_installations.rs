@@ -13,11 +13,10 @@ use magnitude_service_contracts::models::{
     CatalogInstallationRetentionReason, CatalogInstallations, CatalogInstallationsInvalidation,
     CatalogInstallationsResponse, CatalogModelOptimizer, CatalogOptimizationProgress,
     CatalogPackageRemover, CustomModelPart, LoadedPackages, ModelDownload, ModelDownloadId, ModelDownloadState,
-    ModelDownloads, ModelId, ModelPackageId, ParsedModelId, ServableModelBundle,
+    ModelDownloads, ModelId, ModelPackageId, ServableModelBundle,
 };
 
 use crate::ManagedModelDownloads;
-use crate::catalog_models::reject_unavailable;
 use crate::model_domains::ModelDomainResolver;
 use crate::requested_downloads::{RequestedDownload, RequestedPart};
 
@@ -232,14 +231,14 @@ impl ManagedCatalogInstallations {
     ) -> BoxFuture<'a, Result<CatalogInstallationAdmission, InventoryError>> {
         Box::pin(async move {
             let _mutation = self.mutations.lock().await;
-            reject_unavailable(id, self.resolver.catalog_definition(id)?)?;
-            self.reject_active(id).await?;
-            let bundle = self.resolver.desired_catalog_configuration(id)?.bundle;
+            let canonical = crate::catalog_models::catalog_id(self.resolver.catalog_definition(id)?);
+            self.reject_active(&canonical).await?;
+            let bundle = self.resolver.desired_catalog_configuration(&canonical)?.bundle;
             let requested = RequestedDownload {
-                model: id.clone(),
+                model: canonical.clone(),
                 part: None,
             };
-            self.admit(id, bundle, requested).await
+            self.admit(&canonical, bundle, requested).await
         })
     }
 
@@ -252,15 +251,18 @@ impl ManagedCatalogInstallations {
     ) -> BoxFuture<'a, Result<CatalogInstallationAdmission, InventoryError>> {
         Box::pin(async move {
             let _mutation = self.mutations.lock().await;
-            reject_unavailable(id, self.resolver.catalog_definition(id)?)?;
-            self.reject_active(id).await?;
-            match self.resolver.catalog_component_download(id, component)? {
+            let canonical = crate::catalog_models::catalog_id(self.resolver.catalog_definition(id)?);
+            self.reject_active(&canonical).await?;
+            match self
+                .resolver
+                .catalog_component_download(&canonical, component)?
+            {
                 Some(bundle) => {
                     let requested = RequestedDownload {
-                        model: id.clone(),
+                        model: canonical.clone(),
                         part: Some(component.into()),
                     };
-                    self.admit(id, bundle, requested).await
+                    self.admit(&canonical, bundle, requested).await
                 }
                 None => Ok(CatalogInstallationAdmission::Current),
             }
@@ -358,7 +360,8 @@ impl ManagedCatalogInstallations {
         id: &ModelId,
     ) -> Result<CatalogInstallationRemoval, InventoryError> {
         let _mutation = self.mutations.lock().await;
-        self.resolver.catalog_definition(id)?;
+        let canonical = crate::catalog_models::catalog_id(self.resolver.catalog_definition(id)?);
+        let id = &canonical;
         let operation_ids = self
             .operations
             .read()
@@ -446,32 +449,36 @@ impl ManagedCatalogInstallations {
             if !self.downloads.is_unresumed(&requested) {
                 continue;
             }
-            let model = &requested.model;
-            let admitted = match (model.parsed(), requested.part) {
-                (ParsedModelId::Catalog { .. }, None) => self.install(model).await.map(drop),
-                (ParsedModelId::Catalog { .. }, Some(RequestedPart::Projector)) => self
-                    .install_component(model, CatalogComponent::Projector)
+            let model = self
+                .resolver
+                .canonical_model_id(requested.model.clone())
+                .unwrap_or_else(|_| requested.model.clone());
+            let is_catalog = self.resolver.catalog_definition(&model).is_ok();
+            let admitted = match (is_catalog, requested.part) {
+                (true, None) => self.install(&model).await.map(drop),
+                (true, Some(RequestedPart::Projector)) => self
+                    .install_component(&model, CatalogComponent::Projector)
                     .await
                     .map(drop),
-                (ParsedModelId::Catalog { .. }, Some(RequestedPart::Drafter)) => self
-                    .install_component(model, CatalogComponent::Drafter)
+                (true, Some(RequestedPart::Drafter)) => self
+                    .install_component(&model, CatalogComponent::Drafter)
                     .await
                     .map(drop),
-                (_, Some(RequestedPart::Projector))
-                | (ParsedModelId::Catalog { .. }, Some(RequestedPart::Update)) => {
+                (false, Some(RequestedPart::Projector))
+                | (true, Some(RequestedPart::Update)) => {
                     Err(InventoryError::InvalidRequest(format!(
                         "{model} has no such part to download"
                     )))
                 }
-                (_, None) => self.downloads.start_custom(model.clone(), None).await.map(drop),
-                (_, Some(RequestedPart::Drafter)) => self
+                (false, None) => self.downloads.start_custom(model, None).await.map(drop),
+                (false, Some(RequestedPart::Drafter)) => self
                     .downloads
-                    .start_custom(model.clone(), Some(CustomModelPart::Drafter))
+                    .start_custom(model, Some(CustomModelPart::Drafter))
                     .await
                     .map(drop),
-                (_, Some(RequestedPart::Update)) => self
+                (false, Some(RequestedPart::Update)) => self
                     .downloads
-                    .start_custom(model.clone(), Some(CustomModelPart::Update))
+                    .start_custom(model, Some(CustomModelPart::Update))
                     .await
                     .map(drop),
             };

@@ -50,7 +50,7 @@ fn another_models_projector_is_a_mismatch() {
         .and_then(Value::unsigned)
         .unwrap();
     for (projector, width) in [
-        (headers::projector("gemma-4-e4b-it-qat:gguf:q4"), width),
+        (headers::projector("gemma-4-12b-it-qat:gguf:q4"), width),
         (own, width + 1),
     ] {
         let error =
@@ -283,7 +283,7 @@ fn recognizes_only_the_target() {
     for other in [
         headers::draft(VARIANTS[0]),
         headers::projector(VARIANTS[0]),
-        headers::target("laguna-s-2.1:gguf:q4"),
+        headers::target("qwen3.5-4b:gguf:q4"),
     ] {
         assert!(!recognize(&other));
     }

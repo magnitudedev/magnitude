@@ -3177,9 +3177,7 @@ mod tests {
                 name: "Alibaba".to_owned(),
                 country: "CN".to_owned(),
             },
-            support: magnitude_service_contracts::models::CatalogSupport::Supported {
-                intelligence: 0,
-            },
+            intelligence: 0,
             quant: magnitude_service_contracts::models::CatalogQuant {
                 repository: "publisher/model-GGUF".to_owned(),
                 name: "Q4_K_M".to_owned(),
@@ -3966,21 +3964,23 @@ mod tests {
                 diagnostics: Vec::new(),
             },
         );
-        let catalog_id = magnitude_service_contracts::models::ModelId::catalog(
+        let legacy_catalog_id = magnitude_service_contracts::models::ModelId::catalog(
             &definition.model_id,
             &definition.variant_id,
         );
+        let canonical_catalog_id = crate::catalog_models::catalog_id(&definition);
+        assert_eq!(canonical_catalog_id, found_id);
         assert_eq!(
             resolver.canonical_model_id(found_id.clone()).unwrap(),
-            catalog_id
+            canonical_catalog_id
         );
         assert_eq!(
-            resolver.canonical_model_id(catalog_id.clone()).unwrap(),
-            catalog_id
+            resolver.canonical_model_id(legacy_catalog_id.clone()).unwrap(),
+            canonical_catalog_id
         );
         assert_eq!(
             resolver.catalog_snapshot().unwrap().models[0].aliases,
-            vec![found_id.clone()]
+            vec![legacy_catalog_id.clone()]
         );
         drop(resolver);
 
@@ -4005,7 +4005,7 @@ mod tests {
         );
         assert_eq!(
             resolver.catalog_snapshot().unwrap().models[0].aliases,
-            vec![found_id.clone()]
+            vec![legacy_catalog_id.clone()]
         );
         drop(resolver);
         assert_eq!(

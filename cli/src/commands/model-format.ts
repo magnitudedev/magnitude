@@ -1,6 +1,4 @@
 import {
-  catalogModelReplacement,
-  describeCatalogDeprecation,
   fitPlacementPhrase,
   formatQuantLabel,
   ladderBitWidths,
@@ -111,22 +109,6 @@ export const memoryBreakdownFields = (model: LocalModel): readonly (readonly [st
     onNone: () => parts,
     onSome: (unserved) => `${parts} (${unserved})`,
   })]]
-}
-
-export const supportFields = (
-  model: LocalModel,
-  models: readonly LocalModel[],
-): readonly (readonly [string, string])[] => {
-  if (model._tag !== "Catalog") return []
-  const support = model.catalogData.support
-  switch (support._tag) {
-    case "Supported": return []
-    case "Disabled": return [["Support", `Disabled - ${support.reason}`]]
-    case "Deprecated": return [
-      ["Support", describeCatalogDeprecation(support, catalogModelReplacement(models.filter(isCatalogModel), support))],
-      ["Switch", `magnitude models pull ${support.replacement}`],
-    ]
-  }
 }
 
 export const accelerationLabel = (model: LocalModel): string => {

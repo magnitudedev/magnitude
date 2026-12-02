@@ -34,10 +34,10 @@ const LIGHTNING: [&str; 3] = [
     "nemotron-3.5-lightning-30b-a3b-q8",
 ];
 const SUPER: [&str; 2] = [
-    "nemotron-3-super-120b-a12b:gguf:mxfp4",
-    "nemotron-3-super-120b-a12b:gguf:q4",
+    "nemotron-3-super-120b-a12b-mxfp4",
+    "nemotron-3-super-120b-a12b-q4",
 ];
-const ULTRA: &str = "nemotron-3-ultra-550b-a55b:gguf:mxfp4";
+const ULTRA: &str = "nemotron-3-ultra-550b-a55b-mxfp4";
 
 /// NVIDIA's 24GB Bolt release (IQ2_XXS experts, NVFP4 state space).
 fn bolt() -> Directory {
@@ -239,7 +239,7 @@ fn every_lightning_variant_binds_with_its_prediction_block_skipped() {
 #[test]
 fn super_and_ultra_bind_latent_experts() {
     for file in SUPER {
-        let definition = inspect(&headers::target(file)).unwrap_or_else(|error| panic!("{file}: {error}"));
+        let definition = inspect(&headers::artifact(file)).unwrap_or_else(|error| panic!("{file}: {error}"));
         check(
             &definition,
             &Expected {
@@ -257,7 +257,7 @@ fn super_and_ultra_bind_latent_experts() {
             },
         );
     }
-    let definition = inspect(&headers::target(ULTRA)).unwrap();
+    let definition = inspect(&headers::artifact(ULTRA)).unwrap();
     check(
         &definition,
         &Expected {
@@ -450,7 +450,7 @@ fn recognizes_only_the_nemotron_h_architecture() {
         assert!(recognize(&headers::artifact(file)).is_ok(), "{file}");
     }
     for file in SUPER.iter().chain([&ULTRA]) {
-        assert!(recognize(&headers::target(file)).is_ok(), "{file}");
+        assert!(recognize(&headers::artifact(file)).is_ok(), "{file}");
     }
     let draft = headers::artifact("nemotron-3.5-lightning-30b-a3b-dflash");
     assert!(matches!(recognize(&draft), Err(Error::Architecture(_))));

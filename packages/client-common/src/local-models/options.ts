@@ -1,5 +1,4 @@
 import { Option } from "effect"
-import { localModelIsAvailable } from "@magnitudedev/sdk"
 import type {
   LocalInferenceHardware,
   LocalModel,
@@ -55,7 +54,6 @@ export const localModelOptions = (
   const representedModelIds = new Set(installed.map(({ model }) => model.modelId))
   const downloadable = models.models.flatMap((model): readonly LocalModelOption[] => {
     if (model._tag !== "Catalog"
-      || !localModelIsAvailable(model)
       || representedModelIds.has(model.modelId)
       || model.servingState._tag !== "Assessed"
       || model.servingState.assessment._tag !== "Fits") return []

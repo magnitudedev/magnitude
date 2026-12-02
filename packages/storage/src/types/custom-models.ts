@@ -1,5 +1,4 @@
 import {
-  CatalogFormModelIdSchema,
   CustomFormModelIdSchema,
   HuggingFaceArtifactSelectorSchema,
   HuggingFaceFormModelIdSchema,
@@ -66,7 +65,7 @@ export type AddedModelSetting = typeof AddedModelSettingSchema.Type
 export const DrafterSettingValueSchema = Schema.Union(
   Schema.TaggedStruct('None', {}),
   Schema.TaggedStruct('BuiltIn', {}),
-  Schema.TaggedStruct('Catalog', { modelId: CatalogFormModelIdSchema }),
+  Schema.TaggedStruct('Catalog', { modelId: ModelIdSchema }),
   Schema.TaggedStruct('HuggingFace', {
     repository: HuggingFaceRepositoryIdSchema,
     path: HuggingFaceArtifactSelectorSchema,
@@ -81,8 +80,9 @@ const decodeDrafter = (value: string): Option.Option<unknown> => {
   if (value === 'builtin') return Option.some({ _tag: 'BuiltIn' })
   if (value.startsWith('hf:')) {
     const at = value.lastIndexOf('@')
-    const parts = value.slice(3, at < 0 ? undefined : at).split('/')
-    return at < 0 ? Option.none() : Option.some({
+    if (at < 0) return Option.some({ _tag: 'Catalog', modelId: value })
+    const parts = value.slice(3, at).split('/')
+    return Option.some({
       _tag: 'HuggingFace',
       repository: parts.slice(0, 2).join('/'),
       path: parts.slice(2).join('/'),

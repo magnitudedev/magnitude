@@ -1,17 +1,17 @@
 import { Context, Effect, Layer } from "effect"
-import type { CatalogComponent, CatalogFormModelId, LocalModelMutationFailed, LocalModelSyncOutcome } from "@magnitudedev/acn-protocol"
+import type { CatalogComponent, HuggingFaceFormModelId, LocalModelMutationFailed, LocalModelSyncOutcome, ModelId } from "@magnitudedev/acn-protocol"
 import { IcnCatalog, IcnCatalogInstallations, IcnClient } from "@magnitudedev/icn"
 import { LocalModelRemovals } from "./local-model-removals"
 import { icnCommandFailure } from "./icn-command-failure"
 
-/** Installing or updating a catalog model, whichever command asked for it. */
+/** Installing or updating a recommended model, whichever command asked for it. */
 export interface CatalogModelSyncApi {
-  readonly installed: (modelId: CatalogFormModelId) => Effect.Effect<boolean>
-  /** Whether the catalog has the model at all, whatever its assessment found. */
-  readonly listed: (modelId: CatalogFormModelId) => Effect.Effect<boolean>
-  readonly sync: (modelId: CatalogFormModelId) => Effect.Effect<{ readonly outcome: LocalModelSyncOutcome }, LocalModelMutationFailed>
+  readonly installed: (modelId: ModelId) => Effect.Effect<boolean>
+  /** Whether the recommended list has the model at all, whatever its assessment found. */
+  readonly listed: (modelId: ModelId) => Effect.Effect<boolean>
+  readonly sync: (modelId: HuggingFaceFormModelId) => Effect.Effect<{ readonly outcome: LocalModelSyncOutcome }, LocalModelMutationFailed>
   /** Fetches only one component the model lacks; false when it is already here. */
-  readonly downloadComponent: (modelId: CatalogFormModelId, component: CatalogComponent) =>
+  readonly downloadComponent: (modelId: HuggingFaceFormModelId, component: CatalogComponent) =>
     Effect.Effect<{ readonly started: boolean }, LocalModelMutationFailed>
 }
 export class CatalogModelSync extends Context.Tag("CatalogModelSync")<CatalogModelSync, CatalogModelSyncApi>() {}
@@ -25,9 +25,9 @@ export const CatalogModelSyncLive: Layer.Layer<
   const catalog = yield* IcnCatalog
   const installations = yield* IcnCatalogInstallations
   const removals = yield* LocalModelRemovals
-  const installed = (modelId: CatalogFormModelId) => catalog.get.pipe(Effect.map(({ state }) =>
+  const installed = (modelId: ModelId) => catalog.get.pipe(Effect.map(({ state }) =>
     state.models.some((model) => model.id === modelId && model.localState._tag === "Installed")))
-  const listed = (modelId: CatalogFormModelId) => catalog.get.pipe(Effect.map(({ state }) => state.models.some((model) => model.id === modelId)))
+  const listed = (modelId: ModelId) => catalog.get.pipe(Effect.map(({ state }) => state.models.some((model) => model.id === modelId)))
   return CatalogModelSync.of({
     listed,
     installed,

@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { Option } from "effect"
 import { Result, useAtomSet } from "@effect-atom/atom-react"
-import type { CatalogFormModelId, CustomLocalModel } from "@magnitudedev/sdk"
+import type { CustomLocalModel, HuggingFaceFormModelId } from "@magnitudedev/sdk"
 import { deriveHardwareRoles, formatStorageSize, useLocalInferenceHardware, useLocalModelMutations, useLocalModels } from "@magnitudedev/client-common"
 import { useSession } from "../../session"
 import { useServiceObservation } from "../../service-view"
@@ -59,7 +59,7 @@ export function OnboardingScreen() {
     setUsOnly={setUsOnly}
     owned={owned}
     storage={<ModelStorageInline freeDiskBytes={machine?.freeDiskBytes ?? null} />}
-    onDownload={(_, quant) => { install(quant.key as CatalogFormModelId); recordOnboardingCompleted(true); complete(Option.some(quant.key as CatalogFormModelId)) }}
-    onUse={quant => { recordOnboardingCompleted(true); complete(Option.some(quant.key as CatalogFormModelId)) }}
+    onDownload={(_, quant) => { install(quant.key as HuggingFaceFormModelId); recordOnboardingCompleted(true); complete(Option.some(quant.key as HuggingFaceFormModelId)) }}
+    onUse={quant => { recordOnboardingCompleted(true); complete(Option.some(quant.key as HuggingFaceFormModelId)) }}
     onFinish={() => { recordOnboardingCompleted(true); complete(Option.none()) }} />
 }

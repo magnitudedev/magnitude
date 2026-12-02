@@ -788,8 +788,6 @@ export const ProviderModelDisabledReasonSchema = Schema.Literal(
   "installation_unavailable",
   "unsupported_model",
   "invalid_configuration",
-  "catalog_disabled",
-  "deprecated",
 )
 export type ProviderModelDisabledReason = typeof ProviderModelDisabledReasonSchema.Type
 
@@ -816,32 +814,6 @@ export const ProviderModelCatalogEntrySchema = Schema.Struct({
 }).pipe(Schema.filter((model) => new Set(model.supportedSlots).size === model.supportedSlots.length,
   { message: () => "supported model slots must be unique" }))
 export type ProviderModelCatalogEntry = typeof ProviderModelCatalogEntrySchema.Type
-
-const CatalogDeprecationDateSchema = Schema.String.pipe(
-  Schema.filter(isRealIsoCalendarDate, {
-    message: () => "catalog deprecation date must be a real YYYY-MM-DD calendar date",
-  }),
-  Schema.brand("CatalogDeprecationDate"),
-)
-
-const SupportedCatalogSupportSchema = Schema.TaggedStruct("Supported", {})
-const DisabledCatalogSupportSchema = Schema.TaggedStruct("Disabled", { reason: NonEmptyString })
-const DeprecatedCatalogSupportSchema = Schema.TaggedStruct("Deprecated", {
-  since: CatalogDeprecationDateSchema,
-  replacement: CatalogFormModelIdSchema,
-  reason: NonEmptyString,
-})
-
-/**
- * What the release promises for a catalog model, independent of this device's assessment. A disabled or deprecated
- * model is never recommended, ranked, installed, or loaded.
- */
-export const CatalogSupportSchema = Schema.Union(
-  SupportedCatalogSupportSchema,
-  DisabledCatalogSupportSchema,
-  DeprecatedCatalogSupportSchema,
-)
-export type CatalogSupport = typeof CatalogSupportSchema.Type
 
 export const SpeculativeMethodSchema = Schema.Union(
   Schema.TaggedStruct("Mtp", {}),
@@ -889,42 +861,23 @@ export const CatalogDrafterSchema = Schema.Struct({
 })
 export type CatalogDrafter = typeof CatalogDrafterSchema.Type
 
-const LocalModelCatalogDataFields = {
+/**
+ * A recommended model's curated facts. `baseId` groups quant variants of the same model into one
+ * recommendation ladder. `aliases` are the legacy `<base>:<variant>` ID and any external `local:` IDs
+ * whose files match this model; a request or stored reference naming one resolves to this model. A
+ * hidden external copy keeps its own ID and is not an alias here.
+ */
+export const LocalModelCatalogDataSchema = Schema.Struct({
+  baseId: CatalogBaseIdSchema,
   releaseDate: ModelReleaseDateSchema,
   parameterization: ModelParameterizationSchema,
   developer: LocalModelDeveloperSchema,
   quant: CatalogQuantSchema,
   drafter: Schema.optionalWith(CatalogDrafterSchema, { as: "Option", exact: true }),
   quantizationAware: Schema.Boolean,
-  aliases: Schema.Array(CustomFormModelIdSchema),
-} as const
-
-const AvailableCatalogDataSchema = Schema.Struct({
-  ...LocalModelCatalogDataFields,
-  support: SupportedCatalogSupportSchema,
+  aliases: Schema.Array(ModelIdSchema),
   intelligence: IntelligenceScoreSchema,
 })
-const DisabledCatalogDataSchema = Schema.Struct({
-  ...LocalModelCatalogDataFields,
-  support: DisabledCatalogSupportSchema,
-  intelligence: Schema.optionalWith(IntelligenceScoreSchema, { as: "Option", exact: true }),
-})
-const DeprecatedCatalogDataSchema = Schema.Struct({
-  ...LocalModelCatalogDataFields,
-  support: DeprecatedCatalogSupportSchema,
-  intelligence: Schema.optionalWith(IntelligenceScoreSchema, { as: "Option", exact: true }),
-})
-const UnavailableCatalogDataSchema = Schema.Union(DisabledCatalogDataSchema, DeprecatedCatalogDataSchema)
-/**
- * A catalog model's catalog facts. `aliases` are the IDs its files would have as found models (the
- * catalog's exact target found in another app's location); a request naming one means this model. A
- * hidden external copy keeps its own ID and is not an alias here. Only a supported model must be rated.
- */
-export const LocalModelCatalogDataSchema = Schema.Union(
-  AvailableCatalogDataSchema,
-  DisabledCatalogDataSchema,
-  DeprecatedCatalogDataSchema,
-)
 export type LocalModelCatalogData = typeof LocalModelCatalogDataSchema.Type
 
 /** What a fitting model's required memory holds: its weights, the conversation at the served context, and the rest. */
@@ -1264,7 +1217,7 @@ export type DrafterVerdict = typeof DrafterVerdictSchema.Type
 
 /** Which drafter: a catalog model's own drafter, MTP heads inside the target, or a GGUF elsewhere. */
 export const DrafterReferenceSchema = Schema.Union(
-  Schema.TaggedStruct("Catalog", { modelId: CatalogFormModelIdSchema }),
+  Schema.TaggedStruct("Catalog", { modelId: ModelIdSchema }),
   Schema.TaggedStruct("Embedded", {}),
   Schema.TaggedStruct("HuggingFace", {
     repository: HuggingFaceRepositoryIdSchema,
@@ -1345,7 +1298,7 @@ export const CustomModelPresentationSchema = Schema.Struct({
   displayName: NonEmptyString,
   variantLabel: ModelVariantLabelSchema,
   sourceLabel: NonEmptyString,
-  variantOf: Schema.optionalWith(CatalogFormModelIdSchema, { as: "Option", exact: true }),
+  variantOf: Schema.optionalWith(HuggingFaceFormModelIdSchema, { as: "Option", exact: true }),
   developer: Schema.optionalWith(LocalModelDeveloperSchema, { as: "Option", exact: true }),
   license: Schema.optionalWith(NonEmptyString, { as: "Option", exact: true }),
   sourceUrls: Schema.Array(HttpsUrlSchema),
@@ -1403,7 +1356,7 @@ export type CatalogMissingComponent = typeof CatalogMissingComponentSchema.Type
  */
 export const CatalogLocalModelFields = {
   ...LocalModelFields,
-  modelId: CatalogFormModelIdSchema,
+  modelId: HuggingFaceFormModelIdSchema,
   storageBytes: NonNegativeSafeInteger,
   acquisitionState: LocalModelAcquisitionStateSchema,
   missingComponents: Schema.Array(CatalogMissingComponentSchema),
@@ -1411,31 +1364,23 @@ export const CatalogLocalModelFields = {
   drafterWithheld: Schema.Boolean,
 } as const
 
-/** A supported catalog model, which is always rated. */
-export const AvailableCatalogLocalModelSchema = Schema.TaggedStruct("Catalog", {
+/** A recommended model. */
+export const CatalogLocalModelSchema = Schema.TaggedStruct("Catalog", {
   ...CatalogLocalModelFields,
-  catalogData: AvailableCatalogDataSchema,
+  catalogData: LocalModelCatalogDataSchema,
   servingState: CatalogLocalModelServingStateSchema,
 })
-export type AvailableCatalogLocalModel = typeof AvailableCatalogLocalModelSchema.Type
-
-/** A disabled or deprecated catalog model: shown with its reason, never recommended. */
-export const UnavailableCatalogLocalModelSchema = Schema.TaggedStruct("Catalog", {
-  ...CatalogLocalModelFields,
-  catalogData: UnavailableCatalogDataSchema,
-  servingState: CatalogLocalModelServingStateSchema,
-})
-export type UnavailableCatalogLocalModel = typeof UnavailableCatalogLocalModelSchema.Type
-
-export const CatalogLocalModelSchema = Schema.Union(AvailableCatalogLocalModelSchema, UnavailableCatalogLocalModelSchema)
 export type CatalogLocalModel = typeof CatalogLocalModelSchema.Type
 
 /**
- * A model on this computer that is not a catalog model. `drafterPending`: its drafter choice is automatic and its
- * automatic drafter isn't worked out yet, so it has no drafter for now rather than none.
+ * A model on this computer that is not a recommended model. `drafterPending`: its drafter choice is automatic and its
+ * automatic drafter isn't worked out yet, so it has no drafter for now rather than none. `aliases` are the retired
+ * legacy catalog IDs whose Magnitude-managed target package this model holds; a request or stored reference naming one
+ * resolves to this model.
  */
 export const CustomLocalModelSchema = Schema.TaggedStruct("Custom", {
   modelId: CustomFormModelIdSchema,
+  aliases: Schema.optionalWith(Schema.Array(ModelIdSchema), { default: () => [] }),
   origin: CustomModelOriginSchema,
   presentation: CustomModelPresentationSchema,
   drafter: Schema.optionalWith(AttachedDrafterSchema, { as: "Option", exact: true }),
@@ -1575,7 +1520,7 @@ export const HuggingFaceRepositoryCheckSchema = Schema.Union(
   Schema.TaggedStruct("NotAModel", {}),
   Schema.TaggedStruct("Model", {
     architecture: Schema.optionalWith(NonEmptyString, { as: "Option", exact: true }),
-    variantOf: Schema.optionalWith(CatalogFormModelIdSchema, { as: "Option", exact: true }),
+    variantOf: Schema.optionalWith(HuggingFaceFormModelIdSchema, { as: "Option", exact: true }),
     developer: Schema.optionalWith(LocalModelDeveloperSchema, { as: "Option", exact: true }),
     base: Schema.optionalWith(HuggingFaceModelBaseSchema, { as: "Option", exact: true }),
     unsupported: Schema.optionalWith(Schema.NonEmptyArray(UnsupportedReasonSchema), { as: "Option", exact: true }),
@@ -1611,7 +1556,7 @@ export const CandidateVersionSchema = Schema.Struct({
   downloadBytes: NonNegativeSafeInteger,
   assessment: Schema.optionalWith(LocalModelAssessmentSchema, { as: "Option", exact: true }),
   recommended: Schema.Boolean,
-  catalogModel: Schema.optionalWith(CatalogFormModelIdSchema, { as: "Option", exact: true }),
+  catalogModel: Schema.optionalWith(HuggingFaceFormModelIdSchema, { as: "Option", exact: true }),
   onThisComputer: Schema.optionalWith(ModelIdSchema, { as: "Option", exact: true }),
   drafter: Schema.optionalWith(DrafterCandidateSchema, { as: "Option", exact: true }),
 })
@@ -1619,7 +1564,7 @@ export type CandidateVersion = typeof CandidateVersionSchema.Type
 
 const AddOutcomeSchema = Schema.Literal("Started", "AlreadyOnThisComputer")
 
-/** What adding a version did: declared a custom model, or, for a version that is exactly a catalog model, installed that model. */
+/** What adding a version did: declared a custom model, or, for a version that is exactly a recommended model, installed that model. */
 export const AddedModelSchema = Schema.Union(
   Schema.TaggedStruct("Custom", {
     modelId: CustomFormModelIdSchema,
@@ -1629,7 +1574,7 @@ export const AddedModelSchema = Schema.Union(
     drafterDownloadStarted: Schema.Boolean,
   }),
   Schema.TaggedStruct("Catalog", {
-    modelId: CatalogFormModelIdSchema,
+    modelId: HuggingFaceFormModelIdSchema,
     version: NonEmptyString,
     outcome: AddOutcomeSchema,
   }),
@@ -1641,7 +1586,7 @@ export const CandidateInspectionSchema = Schema.Struct({
   source: CandidateSourceSchema,
   displayName: NonEmptyString,
   license: Schema.optionalWith(NonEmptyString, { as: "Option", exact: true }),
-  variantOf: Schema.optionalWith(CatalogFormModelIdSchema, { as: "Option", exact: true }),
+  variantOf: Schema.optionalWith(HuggingFaceFormModelIdSchema, { as: "Option", exact: true }),
   developer: Schema.optionalWith(LocalModelDeveloperSchema, { as: "Option", exact: true }),
   versions: Schema.Array(CandidateVersionSchema),
   selectedVersion: Schema.optionalWith(NonEmptyString, { as: "Option", exact: true }),
@@ -2073,8 +2018,8 @@ export const RecommendedModelSchema = Schema.Struct({
   name: NonEmptyString,
   developer: LocalModelDeveloperSchema,
   intelligence: Schema.optionalWith(IntelligenceScoreSchema, { as: "Option", exact: true }),
-  chosen: Schema.optionalWith(CatalogFormModelIdSchema, { as: "Option", exact: true }),
-  rungs: Schema.NonEmptyArray(CatalogFormModelIdSchema),
+  chosen: Schema.optionalWith(HuggingFaceFormModelIdSchema, { as: "Option", exact: true }),
+  rungs: Schema.NonEmptyArray(HuggingFaceFormModelIdSchema),
   meetsTarget: Schema.Boolean,
 }).pipe(Schema.filter((model) => Option.match(model.chosen, {
   onNone: () => !model.meetsTarget,
@@ -2086,7 +2031,7 @@ export type RecommendedModel = typeof RecommendedModelSchema.Type
 export const RoomShortfallSchema = Schema.Struct({
   base: CatalogBaseIdSchema,
   name: NonEmptyString,
-  rung: CatalogFormModelIdSchema,
+  rung: HuggingFaceFormModelIdSchema,
   missingBytes: Schema.Positive,
 })
 export type RoomShortfall = typeof RoomShortfallSchema.Type

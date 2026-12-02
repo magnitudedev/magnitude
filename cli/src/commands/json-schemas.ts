@@ -5,7 +5,7 @@ import {
   CustomLocalModelSchema,
   CustomLocalModelServingStateSchema,
   CustomModelAcquisitionStateSchema,
-  CatalogFormModelIdSchema,
+  HuggingFaceFormModelIdSchema,
   HuggingFaceRecommendedVersionSchema,
   HuggingFaceSearchResultSchema,
   LocalInferenceAcceleratorSchema,
@@ -197,7 +197,7 @@ export const CandidateInspectionJsonSchema = Schema.Struct({
 export const HuggingFaceSearchResponseJsonSchema = Schema.Struct({
   results: Schema.Array(Schema.Struct({
     ...HuggingFaceSearchResultSchema.fields,
-    variantOf: optional(CatalogFormModelIdSchema),
+    variantOf: optional(HuggingFaceFormModelIdSchema),
     unsupported: optional(Schema.NonEmptyArray(UnsupportedReasonSchema)),
     recommended: optional(Schema.Struct({
       ...HuggingFaceRecommendedVersionSchema.fields,

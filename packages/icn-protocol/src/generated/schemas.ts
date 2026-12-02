@@ -341,6 +341,10 @@ export const CandidateVersionProgress = S.Struct({
 export type CandidateVersionProgress = S.Schema.Type<typeof CandidateVersionProgress>
 export type CandidateVersionProgressEncoded = S.Schema.Encoded<typeof CandidateVersionProgress>
 
+export const CatalogBaseId = S.String
+export type CatalogBaseId = S.Schema.Type<typeof CatalogBaseId>
+export type CatalogBaseIdEncoded = S.Schema.Encoded<typeof CatalogBaseId>
+
 export const CatalogComponent = S.Union(S.Literal("Projector"), S.Literal("Drafter"))
 export type CatalogComponent = S.Schema.Type<typeof CatalogComponent>
 export type CatalogComponentEncoded = S.Schema.Encoded<typeof CatalogComponent>
@@ -493,6 +497,7 @@ export const CatalogModel = S.Struct({
     exact: true,
     as: "Option",
   }),
+  baseId: S.suspend((): S.Schema<CatalogBaseId, CatalogBaseIdEncoded> => CatalogBaseId),
   description: S.String,
   desired: S.suspend((): S.Schema<ReadyModel, ReadyModelEncoded> => ReadyModel),
   developer: S.suspend((): S.Schema<ModelDeveloper, ModelDeveloperEncoded> => ModelDeveloper),
@@ -503,6 +508,7 @@ export const CatalogModel = S.Struct({
   ),
   drafterWithheld: S.Boolean,
   id: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
+  intelligence: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
   license: S.String,
   localState: S.suspend((): S.Schema<CatalogModelState, CatalogModelStateEncoded> => CatalogModelState),
   parameterization: S.suspend(
@@ -512,7 +518,6 @@ export const CatalogModel = S.Struct({
   quantizationAware: S.Boolean,
   releaseDate: S.suspend((): S.Schema<ModelReleaseDate, ModelReleaseDateEncoded> => ModelReleaseDate),
   sourceUrls: S.Array(S.String),
-  support: S.suspend((): S.Schema<CatalogSupport, CatalogSupportEncoded> => CatalogSupport),
   variantLabel: S.String,
 })
 export type CatalogModel = S.Schema.Type<typeof CatalogModel>
@@ -589,36 +594,6 @@ export const CatalogQuant = S.Struct({
 })
 export type CatalogQuant = S.Schema.Type<typeof CatalogQuant>
 export type CatalogQuantEncoded = S.Schema.Encoded<typeof CatalogQuant>
-
-export const CatalogSupport = S.Union(
-  S.extend(
-    S.Struct({
-      intelligence: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
-      level: S.Literal("supported"),
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-  S.extend(
-    S.Struct({
-      intelligence: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
-      level: S.Literal("disabled"),
-      reason: S.String,
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-  S.extend(
-    S.Struct({
-      intelligence: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
-      level: S.Literal("deprecated"),
-      reason: S.String,
-      replacement: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
-      since: S.String,
-    }),
-    S.Record({ key: S.String, value: JsonValue }),
-  ),
-)
-export type CatalogSupport = S.Schema.Type<typeof CatalogSupport>
-export type CatalogSupportEncoded = S.Schema.Encoded<typeof CatalogSupport>
 
 export const CatalogUpdatePart = S.Union(S.Literal("Model"), S.Literal("Projector"), S.Literal("Drafter"))
 export type CatalogUpdatePart = S.Schema.Type<typeof CatalogUpdatePart>
@@ -1082,6 +1057,10 @@ export type CountTokensResponse = S.Schema.Type<typeof CountTokensResponse>
 export type CountTokensResponseEncoded = S.Schema.Encoded<typeof CountTokensResponse>
 
 export const CustomModel = S.Struct({
+  aliases: S.optionalWith(S.Array(S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId)), {
+    exact: true,
+    as: "Option",
+  }),
   developer: S.optionalWith(
     S.suspend((): S.Schema<ModelDeveloper, ModelDeveloperEncoded> => ModelDeveloper),
     { exact: true, as: "Option" },

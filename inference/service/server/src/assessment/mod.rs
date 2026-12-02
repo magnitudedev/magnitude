@@ -17,7 +17,7 @@ use futures_util::{StreamExt, future::BoxFuture, stream::BoxStream};
 use magnitude_service_contracts::InventoryError;
 use magnitude_service_contracts::models::{
     AssessmentEnvironmentId, CatalogModel, CatalogModelSelection, CatalogModelState, CatalogModels,
-    CatalogSupport, CustomModel, CustomModelState, EffectiveModel, LocalModels, MeasurementState,
+    CustomModel, CustomModelState, EffectiveModel, LocalModels, MeasurementState,
     ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntry, ModelAssessmentEntryState,
     ModelAssessmentSubject, ModelAssessments, ModelAssessmentsInvalidation,
     ModelAssessmentsSnapshot, ModelFailure as DomainModelFailure, ModelId, ServingProfile,
@@ -153,16 +153,10 @@ enum AssessmentDomain {
     Custom,
 }
 
-/// The catalog models to assess and the profile each is assessed at. A disabled or deprecated
-/// model can't be installed, so one not on this computer is left out: no verdict on it answers
-/// anything. A deprecated copy already installed is still shown with its verdict.
+/// The catalog models to assess and the profile each is assessed at.
 fn catalog_candidates(models: Vec<CatalogModel>) -> Vec<(ModelAssessmentSubject, ServingProfile)> {
     models
         .into_iter()
-        .filter(|model| {
-            matches!(model.support, CatalogSupport::Supported { .. })
-                || matches!(model.local_state, CatalogModelState::Installed { .. })
-        })
         .filter_map(|model| {
             let (selection, profile) = match model.local_state {
                 CatalogModelState::NotInstalled => {

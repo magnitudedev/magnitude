@@ -5,6 +5,7 @@ import { dirname, join, posix, win32 } from "node:path"
 import {
   canonicalLocalModelId,
   HarnessConnectionFailed,
+  localModelAliases,
   localModelProviderModelId,
   localModelServingProfile,
   type HarnessConnectOutcome,
@@ -50,7 +51,7 @@ const failed = (error: HarnessConnectionError) => new HarnessConnectionFailed({
 const commandHelperPath = () => join(dirname(process.env.MAGNITUDE_NATIVE_HOST ?? join(dirname(process.execPath), "desktop-host.node")), "magnitude-command")
 
 const aliasKey = ({ models }: LocalModelsState): string => models
-  .flatMap((model) => model._tag === "Catalog" ? model.catalogData.aliases.map((alias) => `${alias}\0${model.modelId}`) : [])
+  .flatMap((model) => localModelAliases(model).map((alias) => `${alias}\0${model.modelId}`))
   .sort()
   .join("\n")
 

@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest"
 import { Cause, Effect, Option } from "effect"
-import { CatalogFormModelIdSchema } from "@magnitudedev/acn-protocol"
+import { HuggingFaceFormModelIdSchema } from "@magnitudedev/acn-protocol"
 import { catalogRemovalOutcome, type LocalModelRemovalsApi } from "./local-model-removals"
 
-const modelId = CatalogFormModelIdSchema.make("qwen3.5-4b:gguf:q4")
+const modelId = HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf")
 
 describe("catalog removal outcomes", () => {
   it("accepts an actual removal, with the parts it kept for another model", async () => {

@@ -2,9 +2,9 @@ import { Context, Effect, Layer, Stream, SubscriptionRef } from "effect"
 import {
   LocalModelMutationFailed,
   type CatalogComponent,
+  type HuggingFaceFormModelId,
   type LocalInferenceError,
   type ModelFailure,
-  type CatalogFormModelId,
 } from "@magnitudedev/acn-protocol"
 import { IcnCatalog, IcnClient, IcnLocalModels } from "@magnitudedev/icn"
 import type { CatalogInstallationRemoval } from "@magnitudedev/icn-protocol/schemas"
@@ -20,11 +20,11 @@ export interface CatalogRemoval {
 }
 
 export interface LocalModelRemovalsApi {
-  readonly state: Effect.Effect<ReadonlyMap<CatalogFormModelId, LocalModelRemovalState>>
+  readonly state: Effect.Effect<ReadonlyMap<HuggingFaceFormModelId, LocalModelRemovalState>>
   readonly changes: Stream.Stream<void>
-  readonly remove: (modelId: CatalogFormModelId) => Effect.Effect<CatalogRemoval, LocalInferenceError>
+  readonly remove: (modelId: HuggingFaceFormModelId) => Effect.Effect<CatalogRemoval, LocalInferenceError>
   /** A new installation supersedes an earlier removal's failure. */
-  readonly forget: (modelId: CatalogFormModelId) => Effect.Effect<void>
+  readonly forget: (modelId: HuggingFaceFormModelId) => Effect.Effect<void>
 }
 
 export class LocalModelRemovals extends Context.Tag("LocalModelRemovals")<
@@ -33,7 +33,7 @@ export class LocalModelRemovals extends Context.Tag("LocalModelRemovals")<
 >() {}
 
 /** ICN retains an installation it doesn't own outright: only another app's copy (hide it instead), or shared files. */
-export const catalogRemovalOutcome = (modelId: CatalogFormModelId) => (
+export const catalogRemovalOutcome = (modelId: HuggingFaceFormModelId) => (
   result: CatalogInstallationRemoval,
 ): Effect.Effect<CatalogRemoval, LocalModelMutationFailed> => result._tag === "Removed"
   ? Effect.succeed({ keptComponents: result.keptComponents })
@@ -50,15 +50,15 @@ export const catalogRemovalOutcome = (modelId: CatalogFormModelId) => (
 const CATALOG_MODEL_NOT_INSTALLED = "catalog_model_not_installed"
 
 /** Removing a model that isn't installed changes nothing, so it is never a failed removal. */
-export const notInstalledRemoval = (modelId: CatalogFormModelId) => new LocalModelMutationFailed({
+export const notInstalledRemoval = (modelId: HuggingFaceFormModelId) => new LocalModelMutationFailed({
   code: "model_not_installed",
   message: `${modelId} is not installed on this computer, so there is nothing to remove.`,
   retryable: false,
 })
 
 const updated = (
-  current: ReadonlyMap<CatalogFormModelId, LocalModelRemovalState>,
-  update: (next: Map<CatalogFormModelId, LocalModelRemovalState>) => void,
+  current: ReadonlyMap<HuggingFaceFormModelId, LocalModelRemovalState>,
+  update: (next: Map<HuggingFaceFormModelId, LocalModelRemovalState>) => void,
 ) => {
   const next = new Map(current)
   update(next)
@@ -74,12 +74,12 @@ export const LocalModelRemovalsLive: Layer.Layer<
     const client = yield* IcnClient
     const catalog = yield* IcnCatalog
     const localModels = yield* IcnLocalModels
-    const removals = yield* SubscriptionRef.make<ReadonlyMap<CatalogFormModelId, LocalModelRemovalState>>(new Map())
-    const clear = (modelId: CatalogFormModelId) =>
+    const removals = yield* SubscriptionRef.make<ReadonlyMap<HuggingFaceFormModelId, LocalModelRemovalState>>(new Map())
+    const clear = (modelId: HuggingFaceFormModelId) =>
       SubscriptionRef.update(removals, (current) => current.has(modelId)
         ? updated(current, (next) => next.delete(modelId))
         : current)
-    const remove = (modelId: CatalogFormModelId) => Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
+    const remove = (modelId: HuggingFaceFormModelId) => Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
       const admitted = yield* SubscriptionRef.modify(removals, (current) => current.get(modelId)?._tag === "Removing"
         ? [false, current]
         : [true, updated(current, (next) => next.set(modelId, { _tag: "Removing" }))])

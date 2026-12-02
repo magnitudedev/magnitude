@@ -22,7 +22,6 @@ interface RungFixture {
   readonly installed?: boolean
   readonly tools?: boolean
   readonly speedUnavailable?: boolean
-  readonly support?: "Supported" | "Disabled"
   readonly country?: string
   readonly intelligence?: number
   readonly quantName?: string
@@ -48,25 +47,28 @@ interface FixtureModel {
   readonly quant: { readonly name: string; readonly repository: string }
 }
 
+const hf = (id: string): string => {
+  const [base, , variant] = id.split(":")
+  return `hf:unsloth/${base}-GGUF/${base}-${variant}.gguf`
+}
+
 const rung = (fixture: RungFixture): FixtureModel => {
   const fits = fixture.fits ?? true
-  const support = fixture.support ?? "Supported"
   const fallbackQuant = defaultQuant(fixture.id)
   const quant = {
     name: fixture.quantName ?? fallbackQuant.name,
     repository: fixture.quantRepository ?? fallbackQuant.repository,
   }
+  const baseId = fixture.id.split(":")[0]!
   const model = {
     _tag: "Catalog",
-    modelId: fixture.id,
+    modelId: hf(fixture.id),
     storageBytes: fixture.storageBytes,
-    presentation: { displayName: fixture.id.split(":")[0], variantLabel: "Q4", description: "", license: Option.none(), sourceUrls: [] },
+    presentation: { displayName: baseId, variantLabel: "Q4", description: "", license: Option.none(), sourceUrls: [] },
     catalogData: {
+      baseId,
       developer: { lab: "lab", name: "Lab", country: fixture.country ?? "US" },
-      support: { _tag: support, reason: "withheld" },
-      intelligence: support === "Disabled"
-        ? Option.fromNullable(fixture.intelligence)
-        : fixture.intelligence ?? 50,
+      intelligence: fixture.intelligence ?? 50,
       drafter: Option.some({ method: { _tag: "Mtp" }, repository: "publisher/drafter", sizeBytes: 1 * GB }),
     },
     acquisitionState: fixture.installed ? { _tag: "Installed" } : { _tag: "NotInstalled" },
@@ -115,7 +117,7 @@ const hardware = (freeBytes?: number): LocalInferenceHardware =>
 const project = (entries: readonly FixtureModel[], options: { freeBytes?: number; country?: string } = {}) => {
   const recommendations = projectRecommendations({
     models: entries.map(({ model }) => model),
-    catalog: entries.map(({ model, quant }) => source(model.modelId, model.modelId.startsWith("deepseek") ? "deepseek41" : "qwen35", quant)),
+    catalog: entries.map(({ model, quant }) => source(model.modelId, model._tag === "Catalog" && model.catalogData.baseId.startsWith("deepseek") ? "deepseek41" : "qwen35", quant)),
     families,
     hardware: hardware(options.freeBytes),
     developerCountry: Option.map(Option.fromNullable(options.country), CountryCodeSchema.make),
@@ -140,8 +142,8 @@ describe("recommendations", () => {
       rung({ id: "flash:gguf:iq3", storageBytes: 85 * GB, tokensPerSecond: 35, quantName: "IQ3_S", quantRepository: "ISTA-DASLab/Flash-GSQ-RCO-GGUF" }),
       rung({ id: "flash:gguf:q2", storageBytes: 67 * GB, tokensPerSecond: 45, quantName: "Q2_0", quantRepository: "ISTA-DASLab/Flash-GSQ-RCO-GGUF" }),
     ])
-    expect(model?.rungs).toEqual(["flash:gguf:q2", "flash:gguf:iq3", "flash:gguf:nvfp4", "flash:gguf:q6"])
-    expect(model?.chosen).toEqual(Option.some("flash:gguf:q2"))
+    expect(model?.rungs).toEqual(["flash:gguf:q2", "flash:gguf:iq3", "flash:gguf:nvfp4", "flash:gguf:q6"].map(hf))
+    expect(model?.chosen).toEqual(Option.some(hf("flash:gguf:q2")))
     expect(model?.meetsTarget).toBe(true)
   })
 
@@ -151,9 +153,9 @@ describe("recommendations", () => {
       rung({ id: "glm:gguf:iq3", storageBytes: 122 * GB, tokensPerSecond: 20, quantName: "UD-IQ3_XXS", quantRepository: "unsloth/GLM-GGUF" }),
       rung({ id: "glm:gguf:nvfp4", storageBytes: 187 * GB, tokensPerSecond: 18, quantName: "NVFP4", quantRepository: "magnitudedev/GLM-GGUF", ...nvfp4 }),
     ]
-    expect(project(glm({})).models[0]?.chosen).toEqual(Option.some("glm:gguf:nvfp4"))
-    expect(project(glm({ fits: false })).models[0]?.chosen).toEqual(Option.some("glm:gguf:iq2"))
-    expect(project(glm({ streamed: true, tokensPerSecond: 2 })).models[0]?.chosen).toEqual(Option.some("glm:gguf:iq2"))
+    expect(project(glm({})).models[0]?.chosen).toEqual(Option.some(hf("glm:gguf:nvfp4")))
+    expect(project(glm({ fits: false })).models[0]?.chosen).toEqual(Option.some(hf("glm:gguf:iq2")))
+    expect(project(glm({ streamed: true, tokensPerSecond: 2 })).models[0]?.chosen).toEqual(Option.some(hf("glm:gguf:iq2")))
   })
 
   it("picks 2-bit on Unsloth-only Q2–Q6 ladders and smallest (Q4) on Q4–Q8 ladders", () => {
@@ -162,14 +164,14 @@ describe("recommendations", () => {
       rung({ id: "moe:gguf:q4", storageBytes: 24 * GB, tokensPerSecond: 30 }),
       rung({ id: "moe:gguf:q6", storageBytes: 34 * GB, tokensPerSecond: 20 }),
     ])
-    expect(moe?.chosen).toEqual(Option.some("moe:gguf:q2"))
+    expect(moe?.chosen).toEqual(Option.some(hf("moe:gguf:q2")))
 
     const { models: [dense] } = project([
       rung({ id: "dense:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 60 }),
       rung({ id: "dense:gguf:q6", storageBytes: 5 * GB, tokensPerSecond: 45 }),
       rung({ id: "dense:gguf:q8", storageBytes: 7 * GB, tokensPerSecond: 35 }),
     ])
-    expect(dense?.chosen).toEqual(Option.some("dense:gguf:q4"))
+    expect(dense?.chosen).toEqual(Option.some(hf("dense:gguf:q4")))
   })
 
   it("skips a rung without room on disk unless it is already downloaded", () => {
@@ -177,8 +179,8 @@ describe("recommendations", () => {
       rung({ id: "big:gguf:iq2", storageBytes: 10 * GB, tokensPerSecond: 40 }),
       rung({ id: "big:gguf:nvfp4", storageBytes: 20 * GB, tokensPerSecond: 25, installed }),
     ]
-    expect(project(ladder(false), { freeBytes: 15 * GB }).models[0]?.chosen).toEqual(Option.some("big:gguf:iq2"))
-    expect(project(ladder(true), { freeBytes: 15 * GB }).models[0]?.chosen).toEqual(Option.some("big:gguf:nvfp4"))
+    expect(project(ladder(false), { freeBytes: 15 * GB }).models[0]?.chosen).toEqual(Option.some(hf("big:gguf:iq2")))
+    expect(project(ladder(true), { freeBytes: 15 * GB }).models[0]?.chosen).toEqual(Option.some(hf("big:gguf:nvfp4")))
   })
 
   it("chooses no rung without room on disk, even when none reaches 10 tok/s, and none still being measured", () => {
@@ -199,7 +201,7 @@ describe("recommendations", () => {
     ]
     const recommendations = project(stuck, { freeBytes: 100 * GB })
     expect(recommendations.complete).toBe(false)
-    expect(recommendations.models[0]?.chosen).toEqual(Option.some("qwen:gguf:iq2"))
+    expect(recommendations.models[0]?.chosen).toEqual(Option.some(hf("qwen:gguf:iq2")))
     expect(project([rung({ id: "lfm:gguf:q4", storageBytes: 1 * GB })]).models[0]?.chosen).toEqual(Option.none())
   })
 
@@ -209,7 +211,7 @@ describe("recommendations", () => {
       rung({ id: "lfm:gguf:q8", storageBytes: 2 * GB, speedUnavailable: true }),
     ]
     const [model] = project(cpu).models
-    expect(model?.chosen).toEqual(Option.some("lfm:gguf:q4"))
+    expect(model?.chosen).toEqual(Option.some(hf("lfm:gguf:q4")))
     expect(model?.meetsTarget).toBe(false)
   })
 
@@ -221,7 +223,7 @@ describe("recommendations", () => {
     ]
     const short = project(models, { freeBytes: 16 * GB })
     expect(short.models[0]?.base).toBe("small")
-    expect(short.roomShortfall).toEqual(Option.some({ base: "big", name: "big", rung: "big:gguf:nvfp4", missingBytes: 157 * GB }))
+    expect(short.roomShortfall).toEqual(Option.some({ base: "big", name: "big", rung: hf("big:gguf:nvfp4"), missingBytes: 157 * GB }))
     expect(project(models, { freeBytes: 200 * GB }).roomShortfall).toEqual(Option.none())
     expect(project(models).roomShortfall).toEqual(Option.none())
     const larger = project([rung({ id: "big:gguf:iq2", storageBytes: 10 * GB, tokensPerSecond: 40 }), ...models.slice(1, 2)], { freeBytes: 16 * GB })
@@ -233,14 +235,14 @@ describe("recommendations", () => {
       rung({ id: "slow:gguf:iq2", storageBytes: 103 * GB, tokensPerSecond: 7 }),
       rung({ id: "slow:gguf:nvfp4", storageBytes: 187 * GB, tokensPerSecond: 2, streamed: true }),
     ])
-    expect(residentVsStreamed?.chosen).toEqual(Option.some("slow:gguf:iq2"))
+    expect(residentVsStreamed?.chosen).toEqual(Option.some(hf("slow:gguf:iq2")))
     expect(residentVsStreamed?.meetsTarget).toBe(false)
 
     const { models: [allStreamed] } = project([
       rung({ id: "stream:gguf:iq2", storageBytes: 103 * GB, tokensPerSecond: 5, streamed: true }),
       rung({ id: "stream:gguf:nvfp4", storageBytes: 187 * GB, tokensPerSecond: 2, streamed: true }),
     ])
-    expect(allStreamed?.chosen).toEqual(Option.some("stream:gguf:iq2"))
+    expect(allStreamed?.chosen).toEqual(Option.some(hf("stream:gguf:iq2")))
     expect(allStreamed?.meetsTarget).toBe(false)
   })
 
@@ -273,14 +275,13 @@ describe("recommendations", () => {
     ])
   })
 
-  it("leaves out disabled models except those of a family that is coming soon, which have no chosen rung", () => {
+  it("lists models of a family that is coming soon with no chosen rung", () => {
     const { models } = project([
       rung({ id: "qwen:gguf:q4", storageBytes: 1 * GB, tokensPerSecond: 50 }),
-      rung({ id: "withheld:gguf:q4", storageBytes: 1 * GB, tokensPerSecond: 50, support: "Disabled" }),
-      rung({ id: "deepseek:gguf:mxfp4", storageBytes: 1 * GB, tokensPerSecond: 50, support: "Disabled" }),
+      rung({ id: "deepseek:gguf:mxfp4", storageBytes: 1 * GB, tokensPerSecond: 50 }),
     ])
     expect(models.map(({ base, chosen }) => [base, Option.getOrNull(chosen)])).toEqual([
-      ["qwen", "qwen:gguf:q4"],
+      ["qwen", hf("qwen:gguf:q4")],
       ["deepseek", null],
     ])
   })

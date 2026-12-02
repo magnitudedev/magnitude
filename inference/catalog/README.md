@@ -23,8 +23,7 @@ Index](https://epoch.ai/benchmarks/eci) (ECI), its ECI, and `benchmarksSince`: c
 is measured on the benchmarks Epoch rates that were released on or after that date (two years
 before `asOfDate`). A model's `intelligence` is its ECI and `percent`, its expected score on those
 benchmarks as a whole percentage of the frontier model's, from Epoch's fitted benchmark difficulty
-and slope. Every supported model has one; a disabled or deprecated model, never ranked, may have
-none. Its `provenance` says where the ECI comes from: `epochPublished` (Epoch rates the model),
+and slope. Every model in `models.json` has one. Its `provenance` says where the ECI comes from: `epochPublished` (Epoch rates the model),
 `epochData` (fitted with Epoch's difficulties to Epoch's own results for the model, naming the
 benchmarks) or `bridged` (predicted from other published evaluations, calibrated on models Epoch
 rates, with the method and evidence). After changing an ECI, the frontier or the window, check every

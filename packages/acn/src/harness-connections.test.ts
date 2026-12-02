@@ -16,7 +16,7 @@ const state = (
   served: Readonly<Record<string, number>> = {},
 ) => ({
   models: [
-    { _tag: "Catalog", modelId: "qwen3.5-4b:gguf:q4", catalogData: { aliases, support: { _tag: "Supported" } }, acquisitionState: { _tag: "NotInstalled" }, servingState: { _tag: "Assessing" } },
+    { _tag: "Catalog", modelId: "qwen3.5-4b:gguf:q4", catalogData: { aliases }, acquisitionState: { _tag: "NotInstalled" }, servingState: { _tag: "Assessing" } },
     ...offered.map((modelId) => ({
       _tag: "Custom",
       modelId,
@@ -105,6 +105,24 @@ describe("stale harness connections", () => {
       return calls
     }))
     expect(calls).toBe(1)
+  })
+
+  it("reconciles stale harness connections when a retired catalog model carries its legacy alias on a custom model", async () => {
+    const retiredCustom = {
+      models: [{
+        _tag: "Custom",
+        modelId: "hf:unsloth/Qwen3.5-9B-GGUF/Qwen3.5-9B-UD-Q4_K_XL.gguf",
+        aliases: ["qwen3.5-9b:gguf:q4"],
+        acquisitionState: { _tag: "External", installation, residencyState: { _tag: "Unloaded" } },
+        servingState: { _tag: "Assessed", assessment: {
+          _tag: "Fits",
+          profile: { contextLength: 262_144 },
+          served: { contextLength: 32_768 },
+        } },
+      }],
+      hidden: [],
+    } as unknown as LocalModelsState
+    expect(await syncsAfter(state([], ["local:abc"]), [retiredCustom])).toEqual([0, 1])
   })
 })
 

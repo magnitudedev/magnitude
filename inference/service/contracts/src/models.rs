@@ -22,7 +22,7 @@ pub use schema::{
     CatalogInstallationRetentionReason, CatalogInstallationsResponse, CatalogMissingComponent,
     CatalogModel, CatalogModelSelection, CatalogModelState, CatalogModelUpdate,
     CatalogModelsResponse, CatalogOptimizationProgress, CatalogOptimizationStage,
-    CatalogPackageAffiliation, CatalogPackageRole, CatalogQuant, CatalogSupport, CatalogUpdatePart,
+    CatalogPackageAffiliation, CatalogPackageRole, CatalogQuant, CatalogUpdatePart,
     CatalogVariantId, ColdExperts, CustomModel, CustomModelCatalogAttribution, CustomModelFile,
     CustomModelOrigin, CustomModelPart, CustomModelState, DrafterAttachment, DrafterCandidate,
     DrafterCandidatesRequest, DrafterCandidatesResponse, DrafterCategory, DrafterChoice,
@@ -781,36 +781,6 @@ mod schema {
         },
     }
 
-    /// What the release promises for a catalog model, with its `intelligence`: its expected score on
-    /// current benchmarks as a whole percentage of the frontier model's, from Epoch AI's Capabilities
-    /// Index. Only a supported model is ranked, so only a supported model must have one. It is
-    /// independent of assessment, which says what one device can do with it.
-    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(tag = "level", rename_all = "camelCase", deny_unknown_fields)]
-    pub enum CatalogSupport {
-        /// Intended to be available as a supported catalog model.
-        Supported { intelligence: u32 },
-        /// Temporarily unavailable or not yet supported. Never installed or loaded.
-        Disabled {
-            reason: String,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            #[cfg_attr(feature = "openapi", schema(nullable = false))]
-            intelligence: Option<u32>,
-        },
-        /// Never offered for new installs and never loaded. An installed copy stays identifiable and
-        /// removable, and points at its replacement.
-        #[serde(rename_all = "camelCase")]
-        Deprecated {
-            since: String,
-            replacement: ModelId,
-            reason: String,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            #[cfg_attr(feature = "openapi", schema(nullable = false))]
-            intelligence: Option<u32>,
-        },
-    }
-
     /// The lab that develops a model, from the catalog's lab table. `country` is its ISO 3166-1
     /// alpha-2 code.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -836,7 +806,7 @@ mod schema {
         pub license: String,
         pub parameterization: ModelParameterization,
         pub developer: ModelDeveloper,
-        pub support: CatalogSupport,
+        pub intelligence: u32,
         pub quant: CatalogQuant,
         pub quantization_aware: bool,
     }
@@ -949,18 +919,20 @@ mod schema {
         },
     }
 
-    /// A catalog variant and its state on this computer. `desired`: the model installing it fetches
-    /// and serves here. `drafter_withheld`: it fits this computer only without its catalog drafter (or
+    /// A recommended model variant and its state on this computer. `id` is its canonical Hugging
+    /// Face model ID (`hf:<owner>/<repo>/<first-shard>`). `base_id` groups quant variants of the
+    /// same model into one recommendation ladder. `desired`: the model installing it fetches and
+    /// serves here. `drafter_withheld`: it fits this computer only without its catalog drafter (or
     /// not at all), so it is fetched, served and assessed without it, installed or not: it loads when
-    /// it fits without it, and otherwise is refused with its own shortfall. `aliases` are the `hf:` IDs
-    /// its target's files found in an external location (a Hugging Face cache) would have as custom
-    /// models, which clients resolve to this model, so references made before the file was attributed
-    /// keep working.
+    /// it fits without it, and otherwise is refused with its own shortfall. `aliases` are the legacy
+    /// `<base>:<variant>` ID and any external `local:` IDs whose target files match this variant,
+    /// which clients resolve to `id` so references stored before an upgrade keep working.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     pub struct CatalogModel {
         pub id: ModelId,
+        pub base_id: CatalogBaseId,
         pub desired: ReadyModel,
         pub drafter_withheld: bool,
         pub display_name: String,
@@ -971,7 +943,7 @@ mod schema {
         pub source_urls: Vec<String>,
         pub parameterization: ModelParameterization,
         pub developer: ModelDeveloper,
-        pub support: CatalogSupport,
+        pub intelligence: u32,
         pub quant: CatalogQuant,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
@@ -1296,7 +1268,9 @@ mod schema {
     /// A model on this computer that is not a catalog model. `drafter_pending`: its drafter choice is
     /// automatic and its automatic drafter isn't worked out yet, so it has no drafter for now rather
     /// than none. `update_commit` is set only for an added model whose repository's `main` has moved to
-    /// a commit where its target file has other content.
+    /// a commit where its target file has other content. `aliases` are the retired catalog IDs whose
+    /// Magnitude-managed target package this model holds, which clients resolve to this model so
+    /// references stored before the model left the catalog keep working.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1333,6 +1307,8 @@ mod schema {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
         pub update_commit: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub aliases: Vec<ModelId>,
     }
 
     /// A GGUF found on this computer that the engine cannot execute, or a directory inside a model
@@ -3113,18 +3089,6 @@ impl ServableModelBundle {
                 SpeculativeDraftSource::Separate { draft } => vec![target.id.clone(), draft.id.clone()],
             },
         }
-    }
-}
-
-impl CatalogSupport {
-    #[must_use]
-    pub fn is_deprecated(&self) -> bool {
-        matches!(self, Self::Deprecated { .. })
-    }
-
-    #[must_use]
-    pub fn is_available(&self) -> bool {
-        matches!(self, Self::Supported { .. })
     }
 }
 

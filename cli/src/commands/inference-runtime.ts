@@ -83,7 +83,7 @@ const catalogModels = (catalog: ModelCatalogState): readonly CatalogLocalModel[]
   catalogProducts(catalog).flatMap((model) => model._tag === "Catalog" ? [model] : [])
 
 const failedCount = (models: readonly CatalogLocalModel[]): number => models.filter((model) =>
-  model.catalogData.support._tag === "Supported" && model.servingState._tag === "Failed").length
+  model.servingState._tag === "Failed").length
 
 /** Recommendations wait for each quant's speed measurement, which continues after the model itself is assessed. */
 const assessmentNotice = (models: readonly CatalogLocalModel[], unmeasured: number): string[] => {

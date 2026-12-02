@@ -20,25 +20,27 @@ import {
 } from "@magnitudedev/client-common"
 import {
   CatalogComponentSchema,
-  CatalogFormModelIdSchema,
   CustomFormModelIdSchema,
   DrafterCandidateSchema,
+  HuggingFaceFormModelIdSchema,
   HuggingFaceRepositoryIdSchema,
   LocalModelSyncOutcomeSchema,
+  ModelIdSchema,
   Models,
   ModelSourceUnavailable,
   ModelVersionNotRunnable,
   type CandidateInspection,
   type CandidateVersion,
   type CatalogComponent,
-  type CatalogFormModelId,
   type DrafterCandidate,
   type DrafterChoice,
   type DrafterTarget,
+  type HuggingFaceFormModelId,
   type HuggingFaceRecommendedVersion,
   type HuggingFaceSearchResult,
   type LocalModel,
   type LocalModelSyncOutcome,
+  type ModelId,
   type UnsupportedReason,
   HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES,
 } from "@magnitudedev/sdk"
@@ -88,7 +90,7 @@ const baseLabel = (result: HuggingFaceSearchResult): string => Option.match(resu
  * absent when the check couldn't be made.
  */
 export interface CheckedSearchResult extends HuggingFaceSearchResult {
-  readonly variantOf: Option.Option<CatalogFormModelId>
+  readonly variantOf: Option.Option<HuggingFaceFormModelId>
   readonly unsupported: Option.Option<readonly [UnsupportedReason, ...UnsupportedReason[]]>
   readonly recommended: Option.Option<HuggingFaceRecommendedVersion>
 }
@@ -281,7 +283,7 @@ export interface InspectionView {
   readonly memory: ServingMemory
 }
 
-const variantOfLabel = (models: readonly LocalModel[], variantOf: CatalogFormModelId): string =>
+const variantOfLabel = (models: readonly LocalModel[], variantOf: HuggingFaceFormModelId): string =>
   Option.getOrElse(catalogVariantOfName(models, Option.some(variantOf)), () => variantOf)
 
 const inspectionHeader = (inspection: CandidateInspection, models: readonly LocalModel[]): string[] => {
@@ -496,6 +498,7 @@ export const drafterReferenceMatches = (input: string, reference: DrafterCandida
     case "Local":
       return absolutePath(typed) === reference.path
     case "Catalog":
+      return typed === reference.modelId
     case "Embedded":
       return false
   }
@@ -537,7 +540,7 @@ const AddedModelSchema = Models.addHuggingFaceModel.successSchema
 
 export const PullResultSchema = Schema.Union(
   Schema.TaggedStruct("Catalog", {
-    modelId: CatalogFormModelIdSchema,
+    modelId: ModelIdSchema,
     outcome: LocalModelSyncOutcomeSchema,
   }),
   Schema.TaggedStruct("Custom", {
@@ -545,7 +548,7 @@ export const PullResultSchema = Schema.Union(
     outcome: LocalModelSyncOutcomeSchema,
   }),
   Schema.TaggedStruct("Component", {
-    modelId: CatalogFormModelIdSchema,
+    modelId: ModelIdSchema,
     component: CatalogComponentSchema,
     started: Schema.Boolean,
   }),
@@ -698,10 +701,10 @@ export const parseCatalogComponent = (value: string): Effect.Effect<CatalogCompo
   }
 }
 
-/** Downloads only one component a catalog model lacks, such as the projector its found target came without. */
+/** Downloads only one component a recommended model lacks, such as the projector its found target came without. */
 export const pullComponent = (
   client: CliModelsClient,
-  modelId: CatalogFormModelId,
+  modelId: ModelId,
   component: CatalogComponent,
 ): Effect.Effect<PullResult, unknown> => client.models.downloadCatalogComponent({ modelId, component }).pipe(
   Effect.map(({ started }) => ({ _tag: "Component" as const, modelId, component, started })))
@@ -714,7 +717,7 @@ export const pullModel = (
     const reference = yield* parsePullReference(modelInput.trim())
     if (options.only !== undefined) {
       const component = yield* parseCatalogComponent(options.only)
-      if (reference._tag !== "Catalog" || options.drafter !== undefined || options.force === true) {
+      if ((reference._tag !== "Catalog" && reference._tag !== "Custom") || options.drafter !== undefined || options.force === true) {
         return yield* new ModelCommandError({ message: "--only applies only to a recommended model, without --drafter or --force." })
       }
       return yield* withClient((client) => pullComponent(client, reference.modelId, component))

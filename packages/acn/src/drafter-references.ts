@@ -49,7 +49,8 @@ export const catalogDrafterNaming = (
   modelId: string,
   method: Option.Option<SpeculativeMethod>,
 ): Option.Option<DrafterNaming> => Option.map(
-  Option.fromNullable(catalog.find(({ id }) => id === modelId)),
+  Option.fromNullable(catalog.find(({ id, source }) =>
+    id === modelId || Option.exists(source.aliases, (aliases) => aliases.includes(modelId)))),
   ({ source }) => ({
     name: catalogDrafterName(source.displayName, method),
     label: `Trained for ${source.displayName}`,

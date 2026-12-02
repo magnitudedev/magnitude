@@ -7,7 +7,6 @@ import {
   comparisonTokensPerSecond,
   localModelCapabilities,
   localModelIntelligence,
-  parseModelId,
   type CatalogBaseId,
   type CatalogLocalModel,
   type CountryCode,
@@ -156,8 +155,8 @@ const recommendationOrder = Order.combine(
 
 /**
  * The tested models in the order they are recommended for this machine. A model's rungs are its catalog variants,
- * smallest to largest. Disabled and deprecated models are left out, except those of a family that is coming soon,
- * which are listed with no chosen rung. It is complete once every rung of a listed model has been measured.
+ * smallest to largest. Models of a family that is coming soon are listed with no chosen rung. It is complete once
+ * every rung of a listed model has been measured.
  */
 export const projectRecommendations = (inputs: RecommendationInputs): RecommendationsState => {
   const familyStatus = new Map(inputs.families.flatMap((family) =>
@@ -170,17 +169,13 @@ export const projectRecommendations = (inputs: RecommendationInputs): Recommenda
     familyStatus.get(architectures.get(model.modelId) ?? "") === "ComingSoon"
   const catalogModels = inputs.models.filter((model): model is CatalogLocalModel =>
     model._tag === "Catalog"
-    && (model.catalogData.support._tag === "Supported" || comingSoon(model))
     // Harnesses call tools, so a model known not to support them is never recommended.
     && !Option.exists(localModelCapabilities(model), (capabilities) => !capabilities.tools)
     && Option.match(inputs.developerCountry, {
       onNone: () => true,
       onSome: (country) => model.catalogData.developer.country === country,
     }))
-  const ladders = Array.groupBy(catalogModels, (model) => {
-    const parsed = parseModelId(model.modelId)
-    return parsed._tag === "Catalog" ? parsed.baseId : model.modelId
-  })
+  const ladders = Array.groupBy(catalogModels, (model) => model.catalogData.baseId)
   const ranked = (freeBytes: Option.Option<number>) => {
     let measured = 0
     let rungs = 0

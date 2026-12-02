@@ -1,7 +1,7 @@
 import { Option, Schema } from "effect"
 import { describe, expect, it } from "vitest"
 import {
-  CatalogFormModelIdSchema,
+  HuggingFaceFormModelIdSchema,
   DrafterNotUsable,
   LocalInferenceDeviceIdSchema,
   ModelVersionNotRunnable,
@@ -322,9 +322,9 @@ describe("custom models in client projections", () => {
     expect(localModelSourceTag(makeSetupModel(true))).toEqual(Option.some("Magnitude"))
     expect(localModelSourceTag(makeSetupModel(false))).toEqual(Option.none())
     expect(catalogVariantOfName([makeSetupModel(false)], found.presentation.variantOf)).toEqual(Option.some("Setup Model"))
-    expect(catalogVariantOfName([], Option.some(CatalogFormModelIdSchema.make("other:gguf:q4")))).toEqual(Option.none())
+    expect(catalogVariantOfName([], Option.some(HuggingFaceFormModelIdSchema.make("hf:owner/other/other-q4.gguf")))).toEqual(Option.none())
     const listed = makeSetupModel(false)
-    const otherVariant = CatalogFormModelIdSchema.make(`${listed.modelId.slice(0, listed.modelId.indexOf(":"))}:gguf:q2`)
+    const otherVariant = HuggingFaceFormModelIdSchema.make("hf:owner/Setup-Model-GGUF/Setup-Model-Q2_K.gguf")
     expect(catalogVariantOfName([listed], Option.some(otherVariant))).toEqual(Option.some("Setup Model"))
     const unavailable = makeFoundModel({
       acquisitionState: {

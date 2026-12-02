@@ -1,6 +1,6 @@
 import { Option } from "effect"
 import { describe, expect, it } from "vitest"
-import { CatalogFormModelIdSchema, CustomFormModelIdSchema, HuggingFaceRepositoryIdSchema } from "@magnitudedev/sdk"
+import { CustomFormModelIdSchema, HuggingFaceFormModelIdSchema, HuggingFaceRepositoryIdSchema } from "@magnitudedev/sdk"
 import type { LocalInferenceHardware } from "@magnitudedev/sdk"
 import { localModelConnectionOptions, targetPhysicalMemoryBytes } from "./options"
 import { makeFoundModel, makeSetupModel } from "../application/fixtures/model"
@@ -9,7 +9,7 @@ describe("connection model choices", () => {
   it("includes all five available catalog, Hugging Face and found models", () => {
     const catalog = ["Gemma", "Liquid", "MiniCPM"].map(name => ({
       ...makeSetupModel(true),
-      modelId: CatalogFormModelIdSchema.make(`${name.toLowerCase()}:gguf:q4`),
+      modelId: HuggingFaceFormModelIdSchema.make(`hf:owner/${name.toLowerCase()}/${name.toLowerCase()}-q4.gguf`),
       presentation: { ...makeSetupModel(true).presentation, displayName: name },
     }))
     const found = makeFoundModel({ modelId: CustomFormModelIdSchema.make("local:community-q4:abcdef123456") })

@@ -2,9 +2,6 @@ import { Option } from "effect"
 import type { ProviderModelId } from "@magnitudedev/ai/provider/model"
 import {
   installedAcquisition,
-  type AvailableCatalogLocalModel,
-  type CatalogSupport,
-  type CustomLocalModel,
   type CustomModelAcquisitionState,
   type CustomModelOrigin,
   type DrafterCandidate,
@@ -13,6 +10,7 @@ import {
   type LocalModelAssessment,
   type LocalModelsState,
   type ModelCapabilities,
+  type ModelId,
   type ModelInstallation,
   type ModelResidency,
   type LocalModelServingState,
@@ -72,27 +70,9 @@ export const localModelCapabilities = (
     ? Option.some(serving.capabilities)
     : Option.none())
 
-export type CatalogDeprecation = Extract<CatalogSupport, { readonly _tag: "Deprecated" }>
-
-export const localModelIsAvailable = (
-  model: LocalModel,
-): model is AvailableCatalogLocalModel | CustomLocalModel => model._tag !== "Catalog"
-  || model.catalogData.support._tag === "Supported"
-
-/** A catalog model's rated intelligence; a custom model and a disabled model without a score have none. */
-export const localModelIntelligence = (model: LocalModel): Option.Option<number> => {
-  if (model._tag !== "Catalog") return Option.none()
-  const { intelligence } = model.catalogData
-  return typeof intelligence === "number" ? Option.some(intelligence) : intelligence
-}
-
-/** A deprecated catalog model is never recommended, installed, or loaded. */
-export const localModelDeprecation = (
-  model: LocalModel,
-): Option.Option<CatalogDeprecation> => model._tag === "Catalog"
-  && model.catalogData.support._tag === "Deprecated"
-  ? Option.some(model.catalogData.support)
-  : Option.none()
+/** A catalog model's rated intelligence; custom models have none. */
+export const localModelIntelligence = (model: LocalModel): Option.Option<number> =>
+  model._tag === "Catalog" ? Option.some(model.catalogData.intelligence) : Option.none()
 
 /** The managed lifecycle of a catalog or added model; found models have none. */
 export const localModelManagedAcquisition = (
@@ -121,7 +101,6 @@ export const localModelProviderModelId = (
 ): Option.Option<ProviderModelId> => {
   const serving = Option.getOrUndefined(localModelServingState(model))
   if (serving?._tag !== "Assessed" || serving.assessment._tag !== "Fits") return Option.none()
-  if (!localModelIsAvailable(model)) return Option.none()
   if (model.acquisitionState._tag === "External") return Option.some(model.modelId)
   return Option.exists(localModelManagedAcquisition(model), (state) =>
     installedAcquisition(state) !== undefined && state._tag !== "Removing")
@@ -130,18 +109,24 @@ export const localModelProviderModelId = (
 }
 
 /**
+ * Stored IDs that now name this model: found-model IDs for a catalog model, or retired catalog IDs for a custom model.
+ */
+export const localModelAliases = (model: LocalModel): readonly ModelId[] =>
+  model._tag === "Catalog" ? model.catalogData.aliases : (model.aliases ?? [])
+
+/**
  * The model an ID names: the model with that identity (a `local:` ID stored with an older label included), or the
- * catalog model it is an alias of (its files' ID as a found model).
+ * model it is an alias of (a found-model ID promoted into the catalog, or a retired catalog ID surfaced as custom).
  */
 export const findLocalModelById = (
   models: readonly LocalModel[],
   modelId: ProviderModelId,
 ): Option.Option<LocalModel> => Option.fromNullable(models.find((model) => sameModelId(model.modelId, modelId))
-  ?? models.find((model) => model._tag === "Catalog" && model.catalogData.aliases.some((alias) => sameModelId(alias, modelId))))
+  ?? models.find((model) => localModelAliases(model).some((alias) => sameModelId(alias, modelId))))
 
 /**
- * The ID a stored ID now names: a catalog model's for one of its aliases, a listed model's own for its identity under
- * an older `local:` label, and otherwise the ID itself.
+ * The ID a stored ID now names: a model's canonical ID for one of its aliases, a listed model's own for its identity
+ * under an older `local:` label, and otherwise the ID itself.
  */
 export const canonicalLocalModelId = <Id extends ProviderModelId>(
   models: readonly LocalModel[],

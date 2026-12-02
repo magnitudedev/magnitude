@@ -1,17 +1,17 @@
 import { Context, Effect, Fiber, Layer, Option, Schema, Stream } from "effect"
 import {
-  CatalogFormModelIdSchema,
   CustomFormModelIdSchema,
+  HuggingFaceFormModelIdSchema,
   ModelIdSchema,
   ModelSlotMutationRejected,
   ModelVersionNotRunnable,
   PRIMARY_SLOT_ID,
   LocalModelMutationFailed,
   type CatalogComponent,
+  type HuggingFaceFormModelId,
   type LocalInferenceError,
   type LocalModelSyncOutcome,
   type ModelId,
-  type CatalogFormModelId,
   type ModelLoadPlan,
   type SlotId,
 } from "@magnitudedev/acn-protocol"
@@ -86,7 +86,7 @@ export const ModelCommandsLive: Layer.Layer<
    * here has been assessed, one the catalog has but no longer lists here (its assessment failed, so it can't run here)
    * is refused too: it would download and then appear nowhere. An ID the catalog doesn't have is refused as such.
    */
-  const downloadable = (modelId: CatalogFormModelId) => Effect.all([localModels.state, catalogSync.listed(modelId)]).pipe(Effect.flatMap(([{ models, preparation }, inCatalog]): Effect.Effect<CatalogFormModelId, ModelVersionNotRunnable | LocalModelMutationFailed> => {
+  const downloadable = (modelId: HuggingFaceFormModelId) => Effect.all([localModels.state, catalogSync.listed(modelId)]).pipe(Effect.flatMap(([{ models, preparation }, inCatalog]): Effect.Effect<HuggingFaceFormModelId, ModelVersionNotRunnable | LocalModelMutationFailed> => {
     if (!inCatalog) return Effect.fail(new LocalModelMutationFailed({
       code: "catalog_model_not_found",
       message: `There’s no model ${modelId}.`,
@@ -157,12 +157,25 @@ export const ModelCommandsLive: Layer.Layer<
   }).pipe(Effect.mapError((cause) => modelCommandFailure("stop", cause)))
   const byForm = <A, CatalogError, CustomError>(
     requested: ModelId,
-    catalogCommand: (id: CatalogFormModelId) => Effect.Effect<A, CatalogError>,
+    catalogCommand: (id: HuggingFaceFormModelId) => Effect.Effect<A, CatalogError>,
     customCommand: (id: typeof CustomFormModelIdSchema.Type) => Effect.Effect<A, CustomError>,
-  ) => canonical(requested).pipe(Effect.flatMap((modelId): Effect.Effect<A, CatalogError | CustomError> => Schema.is(CatalogFormModelIdSchema)(modelId)
-    ? catalogCommand(modelId)
-    : customCommand(Schema.decodeSync(CustomFormModelIdSchema)(modelId))))
-  const catalogCancel = (modelId: CatalogFormModelId) => operationFor(modelId).pipe(
+  ): Effect.Effect<A, CatalogError | CustomError | LocalModelMutationFailed> =>
+    Effect.gen(function* () {
+      const modelId = yield* canonical(requested)
+      const inCatalog = yield* catalogSync.listed(modelId)
+      if (inCatalog && Schema.is(HuggingFaceFormModelIdSchema)(modelId)) {
+        return yield* catalogCommand(modelId)
+      }
+      if (Schema.is(CustomFormModelIdSchema)(modelId)) {
+        return yield* customCommand(modelId)
+      }
+      return yield* new LocalModelMutationFailed({
+        code: "model_not_found",
+        message: `There’s no model ${modelId}.`,
+        retryable: false,
+      })
+    })
+  const catalogCancel = (modelId: HuggingFaceFormModelId) => operationFor(modelId).pipe(
       Effect.mapError((cause) => modelCommandFailure("cancel_sync", cause)),
       Effect.flatMap((operation) => operation === undefined
         || (operation.state._tag !== "Pending" && operation.state._tag !== "Running"
@@ -173,7 +186,7 @@ export const ModelCommandsLive: Layer.Layer<
             Effect.tap(() => installations.refresh.pipe(Effect.ignore)), Effect.as({}),
           )),
     )
-  const catalogAcknowledge = (modelId: CatalogFormModelId) => operationFor(modelId).pipe(
+  const catalogAcknowledge = (modelId: HuggingFaceFormModelId) => operationFor(modelId).pipe(
       Effect.mapError((cause) => modelCommandFailure("acknowledge_sync_failure", cause)),
       Effect.flatMap((operation) => operation?.state._tag !== "Failed" || operation.state.acknowledged
         ? Effect.succeed({})
@@ -182,19 +195,19 @@ export const ModelCommandsLive: Layer.Layer<
             Effect.tap(() => installations.refresh.pipe(Effect.ignore)), Effect.as({}),
           )),
     )
-  /** Whether Magnitude stores parts (a projector or drafter) of a catalog model whose weights are found elsewhere. */
-  const storesComponents = (modelId: CatalogFormModelId) => localModels.state.pipe(Effect.map(({ models, hidden }) =>
+  /** Whether Magnitude stores parts (a projector or drafter) of a recommended model whose weights are found elsewhere. */
+  const storesComponents = (modelId: HuggingFaceFormModelId) => localModels.state.pipe(Effect.map(({ models, hidden }) =>
     [...models, ...hidden].some((model) => model._tag === "Catalog" && model.modelId === modelId && model.storedComponents.length > 0)))
-  const installing = (modelId: CatalogFormModelId) => operationFor(modelId).pipe(
+  const installing = (modelId: HuggingFaceFormModelId) => operationFor(modelId).pipe(
     Effect.map((operation) => operation !== undefined && (operation.state._tag === "Pending"
       || operation.state._tag === "Running" || operation.state._tag === "Optimizing")),
     Effect.mapError((cause) => modelCommandFailure("remove", cause)),
   )
-  // Remove never deletes files Magnitude doesn't own. A catalog model whose weights are found elsewhere loses only
+  // Remove never deletes files Magnitude doesn't own. A recommended model whose weights are found elsewhere loses only
   // Magnitude's own parts, the ones it stores and any it is still fetching (that installation is cancelled), and
   // keeps running from the found file; with none, it is hidden instead, as Remove hides any found model.
   const keptNothing = { keptComponents: [] }
-  const catalogRemove = (modelId: CatalogFormModelId) => Effect.all([custom.externalCatalogFiles(modelId), storesComponents(modelId)]).pipe(
+  const catalogRemove = (modelId: HuggingFaceFormModelId) => Effect.all([custom.externalCatalogFiles(modelId), storesComponents(modelId)]).pipe(
     Effect.flatMap(([external, stored]) => Option.isNone(external)
       ? stopModel(modelId).pipe(Effect.zipRight(removals.remove(modelId)))
       : installing(modelId).pipe(Effect.flatMap((fetching) => stopModel(modelId).pipe(

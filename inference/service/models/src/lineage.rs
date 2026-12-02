@@ -156,14 +156,17 @@ impl CatalogLineage {
             .map(catalog_match)
     }
 
-    /// The catalog variant `model_id` names.
+    /// The catalog variant `model_id` names (by its canonical `hf:` ID or legacy `<base>:<variant>` ID).
     #[must_use]
     pub fn variant(&self, model_id: &ModelId) -> Option<CatalogLineageMatch> {
         self.catalog
             .models
             .iter()
+            .find(|model| {
+                crate::catalog_models::catalog_id(model) == *model_id
+                    || crate::catalog_models::legacy_catalog_id(model) == *model_id
+            })
             .map(catalog_match)
-            .find(|candidate| &candidate.model_id == model_id)
     }
 
     /// Every catalog model whose target repository or upstream intersects `lineage` (lowercased
@@ -346,7 +349,7 @@ fn upstream(first_hop: Vec<String>, second_hop: Vec<Vec<String>>) -> BTreeSet<St
 
 fn catalog_match(model: &RecommendableModel) -> CatalogLineageMatch {
     CatalogLineageMatch {
-        model_id: ModelId::catalog(&model.model_id, &model.variant_id),
+        model_id: crate::catalog_models::catalog_id(model),
         model: model.clone(),
     }
 }

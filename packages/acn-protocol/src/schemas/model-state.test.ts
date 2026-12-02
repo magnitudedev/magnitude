@@ -5,7 +5,6 @@ import {
   CatalogBaseIdSchema,
   CatalogVariantIdSchema,
   CatalogLocalModelServingStateSchema,
-  CatalogSupportSchema,
   CandidateInspectionSchema,
   CustomLocalModelServingStateSchema,
   LocalModelsStateSchema,
@@ -33,18 +32,18 @@ const localId = "local:gemma-4-12b-instruct-q8_0:41ad09c2e7f3"
 
 const catalogModel = {
   _tag: "Catalog",
-  modelId: "model:gguf:q4",
+  modelId: "hf:publisher/model-GGUF/model-Q4_K_M.gguf",
   storageBytes: 1,
   presentation: { displayName: "Model", variantLabel: "Q4", description: "", sourceUrls: [] },
   catalogData: {
+    baseId: "model",
     releaseDate: "2026-08-29",
     parameterization: { architecture: "dense", totalParameters: 1 },
     developer: { lab: "alibaba", name: "Alibaba", country: "CN" },
     intelligence: 1,
-    support: { _tag: "Supported" },
     quant: { repository: "publisher/model-GGUF", name: "Q4_K_M" },
     quantizationAware: false,
-    aliases: [],
+    aliases: ["model:gguf:q4"],
   },
   acquisitionState: { _tag: "NotInstalled" },
   missingComponents: [],
@@ -78,32 +77,12 @@ const foundModel = {
   storageBytes: 1,
 } as const
 
-describe("CatalogSupportSchema", () => {
-  it("requires a disabled reason and a deprecated replacement", () => {
-    expect(() => Schema.decodeUnknownSync(CatalogSupportSchema)({ _tag: "Disabled", reason: "" })).toThrow()
-    expect(() => Schema.decodeUnknownSync(CatalogSupportSchema)({
-      _tag: "Deprecated", since: "2026-09-27", reason: "superseded",
-    })).toThrow()
-    expect(() => Schema.decodeUnknownSync(CatalogSupportSchema)({
-      _tag: "Deprecated", since: "2026-09-27", reason: "superseded", replacement: "model:gguf:q4",
-    })).not.toThrow()
-  })
-
-  it("rates every supported model, and lets a disabled or deprecated one go unrated", () => {
+describe("LocalModelCatalogDataSchema", () => {
+  it("rates every catalog model", () => {
     const { intelligence: _intelligence, ...unrated } = catalogModel.catalogData
     const decode = Schema.decodeUnknownSync(LocalModelSchema)
     expect(() => decode({ ...catalogModel, catalogData: unrated })).toThrow()
-    expect(() => decode({
-      ...catalogModel,
-      catalogData: {
-        ...unrated,
-        support: { _tag: "Deprecated", since: "2026-09-27", reason: "superseded", replacement: "other:gguf:q4" },
-      },
-    })).not.toThrow()
-    expect(() => decode({
-      ...catalogModel,
-      catalogData: { ...unrated, support: { _tag: "Disabled", reason: "not implemented yet" } },
-    })).not.toThrow()
+    expect(() => decode(catalogModel)).not.toThrow()
   })
 })
 
@@ -224,7 +203,11 @@ describe("LocalModelSchema invariants", () => {
     })).toThrow()
     expect(() => Schema.decodeUnknownSync(LocalModelSchema)({
       ...catalogModel,
-      modelId: "hf:owner/repository/model.gguf",
+      modelId: "model:gguf:q4",
+    })).toThrow()
+    expect(() => Schema.decodeUnknownSync(LocalModelSchema)({
+      ...catalogModel,
+      modelId: localId,
     })).toThrow()
     const found = Schema.decodeUnknownSync(LocalModelSchema)(foundModel)
     expect(found._tag).toBe("Custom")
@@ -723,19 +706,22 @@ describe("comparisonTokensPerSecond", () => {
 })
 
 describe("RecommendedModelSchema", () => {
+  const q2 = "hf:owner/model-GGUF/model-Q2_K.gguf"
+  const q4 = "hf:owner/model-GGUF/model-Q4_K_M.gguf"
+  const q8 = "hf:owner/model-GGUF/model-Q8_0.gguf"
   const recommendation = {
     base: "model",
     name: "Model",
     developer: { lab: "google", name: "Google", country: "US" },
     intelligence: 40,
-    chosen: "model:gguf:q4",
-    rungs: ["model:gguf:q2", "model:gguf:q4"],
+    chosen: q4,
+    rungs: [q2, q4],
     meetsTarget: true,
   }
 
   it("requires the chosen rung among the rungs, and a speed only of a chosen rung", () => {
     expect(() => Schema.decodeUnknownSync(RecommendedModelSchema)(recommendation)).not.toThrow()
-    expect(() => Schema.decodeUnknownSync(RecommendedModelSchema)({ ...recommendation, chosen: "model:gguf:q8" }))
+    expect(() => Schema.decodeUnknownSync(RecommendedModelSchema)({ ...recommendation, chosen: q8 }))
       .toThrow()
     const { chosen: _chosen, ...unchosen } = recommendation
     expect(() => Schema.decodeUnknownSync(RecommendedModelSchema)(unchosen)).toThrow()

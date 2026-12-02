@@ -3,15 +3,16 @@ import { dataEquivalence } from "@magnitudedev/utils/data-equivalence"
 import {
   LocalModelAssessmentSchema,
   LocalModelDoesNotFitAssessmentSchema,
+  CatalogBaseIdSchema,
   CatalogLocalModelSchema,
-  CatalogFormModelIdSchema,
   CustomLocalModelSchema,
-  CustomFormModelIdSchema,
   CustomModelOriginSchema,
   DrafterVerdictSchema,
+  HuggingFaceFormModelIdSchema,
   LocalModelDeveloperSchema,
   CatalogDrafterSchema,
   CatalogQuantSchema,
+  ModelIdSchema,
   ModelReleaseDateSchema,
   ModelVariantLabelSchema,
   ModelCapabilitiesSchema,
@@ -102,8 +103,9 @@ const decodeDeveloper = Schema.decodeUnknownSync(LocalModelDeveloperSchema)
 const decodeQuant = Schema.decodeUnknownSync(CatalogQuantSchema)
 const decodeDrafter = Schema.decodeUnknownSync(CatalogDrafterSchema)
 const decodeOptionalDeveloper = Schema.decodeUnknownOption(LocalModelDeveloperSchema)
-const decodeCustomFormModelId = Schema.decodeUnknownOption(CustomFormModelIdSchema)
-const decodeCatalogFormModelId = Schema.decodeUnknownOption(CatalogFormModelIdSchema)
+const decodeCatalogBaseId = Schema.decodeUnknownSync(CatalogBaseIdSchema)
+const decodeModelId = Schema.decodeUnknownOption(ModelIdSchema)
+const decodeHuggingFaceFormModelId = Schema.decodeUnknownOption(HuggingFaceFormModelIdSchema)
 const decodeCustomModelOrigin = Schema.decodeUnknownSync(CustomModelOriginSchema)
 
 const failure = (code: string, message: string, retryable = false): ModelFailure => ({ code, message, retryable })
@@ -417,43 +419,20 @@ const catalogModel = (
     drafterWithheld: source.drafterWithheld,
   }
   const catalogData = {
+    baseId: decodeCatalogBaseId(source.baseId),
     releaseDate: decodeReleaseDate(source.releaseDate),
     parameterization: source.parameterization,
     developer: decodeDeveloper(source.developer),
     quant: decodeQuant(source.quant),
     drafter: Option.map(source.drafter, decodeDrafter),
     quantizationAware: source.quantizationAware,
+    intelligence: source.intelligence,
     aliases: Option.getOrElse(source.aliases, () => [])
       .filter((alias) => !hidden.some((hiddenId) => sameModelId(hiddenId, alias))).flatMap((alias) =>
-      Option.toArray(decodeCustomFormModelId(alias))),
+      Option.toArray(decodeModelId(alias))),
   }
   const servingState = catalogModelServingState(ready, assessment, unavailableFailure)
-  const standing = () => {
-    const support = source.support
-    switch (support.level) {
-      case "supported": return {
-        catalogData: { ...catalogData, support: { _tag: "Supported" as const }, intelligence: support.intelligence },
-        servingState,
-      }
-      case "disabled": return {
-        catalogData: {
-          ...catalogData,
-          support: { _tag: "Disabled" as const, reason: support.reason },
-          intelligence: support.intelligence,
-        },
-        servingState,
-      }
-      case "deprecated": return {
-        catalogData: {
-          ...catalogData,
-          support: { _tag: "Deprecated" as const, since: support.since, replacement: support.replacement, reason: support.reason },
-          intelligence: support.intelligence,
-        },
-        servingState,
-      }
-    }
-  }
-  return validateCatalogLocalModel({ ...model, ...standing() })
+  return validateCatalogLocalModel({ ...model, catalogData, servingState })
 }
 
 const unavailableAssessment = failure(
@@ -621,6 +600,7 @@ export const customModel = (inputs: CustomModelInputs): Option.Option<CustomLoca
   return Option.some(validateCustomLocalModel({
     _tag: "Custom",
     modelId: entry.id,
+    aliases: Option.getOrElse(entry.source.aliases, () => []).flatMap((id) => Option.toArray(decodeModelId(id))),
     origin,
     presentation: {
       displayName: entry.source.displayName.trim().length > 0
@@ -631,7 +611,7 @@ export const customModel = (inputs: CustomModelInputs): Option.Option<CustomLoca
         () => ready !== undefined && ready.metadata.quantizationName.length > 0 ? ready.metadata.quantizationName : "GGUF",
       )),
       sourceLabel: customModelSourceLabel(origin),
-      variantOf: Option.flatMap(entry.source.variantOf, decodeCatalogFormModelId),
+      variantOf: Option.flatMap(entry.source.variantOf, decodeHuggingFaceFormModelId),
       developer: Option.flatMap(entry.source.developer, decodeOptionalDeveloper),
       license: Option.filter(Option.map(entry.source.license, (license) => license.trim()), (license) => license.length > 0),
       sourceUrls: sourceUrls(entry.id),

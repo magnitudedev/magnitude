@@ -382,6 +382,24 @@ export const ModelSlotControllerLive: Layer.Layer<
         yield* modelSelection.updateSlot(slotId, Option.none()).pipe(Effect.orDie)
       }
     }
+    if (localReady) {
+      const migrated = new Set<string>()
+      for (const reference of [
+        ...configured.recentModels.primary,
+        ...configured.recentModels.secondary,
+        ...configured.favorites,
+      ]) {
+        if (reference.providerId !== LOCAL_PROVIDER_ID || migrated.has(reference.providerModelId)) continue
+        const canonical = canonicalLocalModelId(local.models, reference.providerModelId)
+        if (canonical !== reference.providerModelId) {
+          migrated.add(reference.providerModelId)
+          yield* modelSelection.replaceModel(
+            { providerId: LOCAL_PROVIDER_ID, providerModelId: reference.providerModelId },
+            { providerId: LOCAL_PROVIDER_ID, providerModelId: canonical },
+          ).pipe(Effect.orDie)
+        }
+      }
+    }
   })
 
   const reconcileAndRebuild = reconcileSelections.pipe(Effect.zipRight(rebuild))

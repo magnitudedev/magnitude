@@ -4,7 +4,6 @@ import { dirname, basename, isAbsolute, normalize, sep } from "node:path"
 import {
   CandidateInspectionSchema,
   canonicalLocalModelId,
-  CatalogFormModelIdSchema,
   CustomFormModelIdSchema,
   DirectoryAccessDenied,
   DirectoryNotFound,
@@ -18,6 +17,7 @@ import {
   DrafterCandidateSchema,
   LocalModelMutationFailed,
   localModelIsInstalled,
+  ModelIdSchema,
   ModelRepositoryNotFound,
   ModelSourceUnavailable,
   HuggingFaceAccessRequired,
@@ -29,7 +29,6 @@ import {
   type CandidateInspection,
   type CandidateInspectionProgress,
   type CandidateInspectionUpdate,
-  type CatalogFormModelId,
   type CustomFormModelId,
   type CustomLocalModel,
   type AddedModel,
@@ -176,7 +175,7 @@ export interface CustomModelCommandsApi {
   ) => Effect.Effect<ChosenDrafter, CustomModelMutationError>
   readonly hide: (modelId: ModelId) => Effect.Effect<void, LocalModelMutationFailed>
   readonly unhide: (modelId: ModelId) => Effect.Effect<void, LocalModelMutationFailed>
-  readonly externalCatalogFiles: (modelId: CatalogFormModelId) => Effect.Effect<Option.Option<ExternalModelFiles>>
+  readonly externalCatalogFiles: (modelId: HuggingFaceFormModelId) => Effect.Effect<Option.Option<ExternalModelFiles>>
   readonly addFolder: (path: string) => Effect.Effect<void, ModelLocationError>
   readonly removeFolder: (path: string) => Effect.Effect<void, ModelLocationError>
   readonly setLocationEnabled: (
@@ -411,7 +410,7 @@ export const CustomModelCommandsLive: Layer.Layer<
         downloadBytes: version.downloadBytes,
         assessment: Option.map(version.assessment, (assessment) => projectAssessment(snapshot, assessment)),
         recommended: version.recommended,
-        catalogModel: Option.flatMap(version.catalogModel, Schema.decodeUnknownOption(CatalogFormModelIdSchema)),
+        catalogModel: Option.flatMap(version.catalogModel, Schema.decodeUnknownOption(HuggingFaceFormModelIdSchema)),
         onThisComputer: version.onThisComputer,
         drafter: Option.flatMap(version.drafter, (drafter) => productDrafterCandidate(drafter, catalogModels)),
       }
@@ -714,14 +713,16 @@ export const CustomModelCommandsLive: Layer.Layer<
       model._tag === "Custom" && sameModelId(model.modelId, modelId)),
   )))
 
-  /** A catalog model's ID for one of its aliases: the ID its files have as a found model. */
+  /** A recommended model's ID for one of its aliases (legacy `<base>:<variant>` or external `local:` copy). */
   const catalogModelForAlias = (modelId: ModelId) => sources.state.pipe(Effect.map(({ catalogModels }) => Option.fromNullable(
-    catalogModels.find(({ source }) => Option.exists(source.aliases, (aliases) => aliases.some((alias) => sameModelId(alias, modelId))))?.id)))
+    catalogModels.find(({ id, source }) => id === modelId
+      || Option.exists(source.aliases, (aliases) => aliases.some((alias) => sameModelId(alias, modelId))))?.id)))
 
-  const isKnownCatalogModel = (modelId: CatalogFormModelId) => Effect.gen(function* () {
+  const isKnownCatalogModel = (modelId: ModelId) => Effect.gen(function* () {
     const { catalogModels } = yield* sources.state
     const state = yield* localModels.state
-    return catalogModels.some(({ id }) => id === modelId) || [...state.models, ...state.hidden].some((model) => model.modelId === modelId)
+    return catalogModels.some(({ id }) => id === modelId)
+      || [...state.models, ...state.hidden].some((model) => model._tag === "Catalog" && model.modelId === modelId)
   })
 
   const modelAcquisition = (modelId: CustomFormModelId) => Effect.gen(function* () {
@@ -730,13 +731,13 @@ export const CustomModelCommandsLive: Layer.Layer<
     return { config, related }
   })
 
-  /** The IDs a catalog model's external files have as found models; hiding them hides that copy. */
-  const catalogAliases = (modelId: CatalogFormModelId) => sources.state.pipe(Effect.map(({ catalogModels }) =>
+  /** The alias IDs a recommended model carries (legacy `<base>:<variant>` and external found-copy IDs). */
+  const catalogAliases = (modelId: ModelId) => sources.state.pipe(Effect.map(({ catalogModels }) =>
     Option.getOrElse(Option.flatMap(Option.fromNullable(catalogModels.find(({ id }) => id === modelId)), ({ source }) => source.aliases), () => [])
-      .flatMap((alias) => Option.toArray(Schema.decodeUnknownOption(CustomFormModelIdSchema)(alias)))))
+      .flatMap((alias) => Option.toArray(Schema.decodeUnknownOption(ModelIdSchema)(alias)))))
 
-  /** A catalog model whose weights are all in an external location is a found copy: hidden, never deleted. */
-  const externalCatalogFiles = (modelId: CatalogFormModelId) => Effect.gen(function* () {
+  /** A recommended model whose weights are all in an external location is a found copy: hidden, never deleted. */
+  const externalCatalogFiles = (modelId: HuggingFaceFormModelId) => Effect.gen(function* () {
     const state = yield* localModels.state
     const model = [...state.models, ...state.hidden].find((candidate) => candidate.modelId === modelId)
     if (model?._tag !== "Catalog" || !("installation" in model.acquisitionState)) return Option.none<ExternalModelFiles>()
@@ -972,13 +973,13 @@ export const CustomModelCommandsLive: Layer.Layer<
     }).pipe(Effect.catchAll(toMutation)),
 
     hide: (requested) => Effect.gen(function* () {
-      // An alias names its catalog model. A catalog model found only in an external location is hidden by its catalog
-      // ID, and ICN then stops attributing its copies to it; hiding it again changes nothing.
+      // An alias names its recommended model. A recommended model found only in an external location is hidden by its
+      // model ID, and ICN then stops attributing its copies to it; hiding it again changes nothing.
       const modelId: ModelId = Option.getOrElse(yield* catalogModelForAlias(requested), () => requested)
       const config = yield* customModels.get
-      if (Schema.is(CatalogFormModelIdSchema)(modelId)) {
-        if (!(yield* isKnownCatalogModel(modelId))) return yield* notFound(modelId)
-        if (!isHidden(config, modelId) && Option.isNone(yield* externalCatalogFiles(modelId))) {
+      if (yield* isKnownCatalogModel(modelId)) {
+        const hfId = Schema.decodeUnknownOption(HuggingFaceFormModelIdSchema)(modelId)
+        if (!isHidden(config, modelId) && Option.isNone(Option.isSome(hfId) ? yield* externalCatalogFiles(hfId.value) : Option.none())) {
           return yield* catalogHideRefusal(modelId)
         }
       } else {
@@ -997,9 +998,9 @@ export const CustomModelCommandsLive: Layer.Layer<
     externalCatalogFiles,
 
     unhide: (requested) => Effect.gen(function* () {
-      // An alias names its catalog model, which shows again with every copy hidden by the ID it has as a found model.
+      // An alias names its recommended model, which shows again with every copy hidden by the ID it has as a found model.
       const modelId: ModelId = Option.getOrElse(yield* catalogModelForAlias(requested), () => requested)
-      const shownIds: readonly ModelId[] = Schema.is(CatalogFormModelIdSchema)(modelId)
+      const shownIds: readonly ModelId[] = (yield* isKnownCatalogModel(modelId))
         ? [modelId, ...yield* catalogAliases(modelId)]
         : [modelId]
       yield* customModels.modify((config) => Effect.succeed([undefined, {
@@ -1114,13 +1115,18 @@ export const CustomModelCommandsLive: Layer.Layer<
     )))),
     Effect.forkScoped,
   )
-  // Stored IDs follow the models they name: a catalog model's alias becomes its catalog ID once the catalog lists
-  // it, and an older `local:` label the current one.
+  // Stored IDs follow the models they name: legacy `<base>:<variant>` IDs become canonical `hf:` IDs,
+  // external aliases become canonical IDs, and older `local:` labels become the current one.
   yield* localModels.changes.pipe(
     Stream.runForEach(() => Effect.gen(function* () {
       const { models, hidden } = yield* localModels.state
+      const catalogIds = new Set<string>(models.filter((model) => model._tag === "Catalog").map(({ modelId }) => modelId))
       yield* customModels.modify((config) => Effect.succeed([undefined,
-        withCanonicalReferences(config, (modelId) => canonicalLocalModelId([...models, ...hidden], modelId))] as const))
+        withCanonicalReferences(
+          config,
+          (modelId) => canonicalLocalModelId([...models, ...hidden], modelId),
+          (modelId) => catalogIds.has(modelId),
+        )] as const))
     }).pipe(
       Effect.catchAll((error) => Effect.logWarning(`Unable to rename stored model references: ${error.message}`)),
     )),

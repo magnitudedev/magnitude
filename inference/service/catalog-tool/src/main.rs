@@ -38,7 +38,7 @@ struct Cli {
 enum Command {
     /// Advance the curated model source lock to current upstream commits.
     ///
-    /// Without `--model`, every model that is not deprecated advances. With it, only the named
+    /// Without `--model`, every catalog model advances. With it, only the named
     /// models advance and every other entry keeps its locked revisions.
     UpdateLock {
         #[arg(long)]

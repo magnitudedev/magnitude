@@ -407,16 +407,17 @@ describe("local models state", () => {
     })
   })
   it("follows a found exact target through its projector and then its drafter without ever reporting an update", () => {
-    const modelId = "gemma-4-e4b-it-qat:gguf:q4"
+    const modelId = "hf:unsloth/gemma-4-E4B-it-qat-GGUF/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf"
     const desired = { metadata: { storageBytes: 1 }, profile: { contextLength: 32_768 }, speculativeMethod: Option.none() }
     const step = (ownership: string, missingComponents: readonly unknown[], speculative: boolean) => projectLocalModels({
       source: { ...sources([]), catalogModels: [{
         id: modelId,
         source: {
+          baseId: "gemma-4-e4b-it-qat",
           aliases: Option.none(), description: "", desired, displayName: "Gemma 4 E4B",
           quant: { repository: "unsloth/gemma-4-E4B-it-qat-GGUF", name: "UD-Q4_K_XL" }, drafter: Option.none(),
           license: "apache-2.0", parameterization: { architecture: "dense", totalParameters: 1 }, developer: { lab: "alibaba", name: "Alibaba", country: "CN" }, quantizationAware: true,
-          releaseDate: "2026-04-02", sourceUrls: [], support: { level: "supported", intelligence: 1 }, variantLabel: "Q4 QAT",
+          releaseDate: "2026-04-02", sourceUrls: [], intelligence: 1, variantLabel: "Q4 QAT",
           localState: {
             _tag: "Installed",
             effective: { _tag: "Ready", model: { ...desired, speculativeMethod: speculative ? Option.some({ _tag: "Mtp" }) : Option.none() } },
@@ -452,14 +453,15 @@ describe("local models state", () => {
   it("reports a catalog drafter withheld before the model is installed, as ICN works it out per model", () => {
     const project = (localState: unknown) => projectLocalModels({
       source: { ...sources([]), catalogModels: [{
-        id: "qwen3.5-4b:gguf:q8",
+        id: "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q8_K_XL.gguf",
         source: {
+          baseId: "qwen3.5-4b",
           aliases: Option.none(), description: "", displayName: "Qwen3.5 4B",
           quant: { repository: "unsloth/Qwen3.5-4B-MTP-GGUF", name: "UD-Q8_K_XL" }, drafter: Option.none(),
           desired: { metadata: { storageBytes: 2_679_710_688 }, profile: { contextLength: 131_072 }, speculativeMethod: Option.none() },
           drafterWithheld: true,
           license: "apache-2.0", parameterization: { architecture: "dense", totalParameters: 1 }, developer: { lab: "alibaba", name: "Alibaba", country: "CN" }, quantizationAware: false,
-          releaseDate: "2026-09-01", sourceUrls: [], support: { level: "supported", intelligence: 1 }, variantLabel: "Q8",
+          releaseDate: "2026-09-01", sourceUrls: [], intelligence: 1, variantLabel: "Q8",
           localState,
         },
       } as unknown as LocalModelSourcesState["catalogModels"][number]] },
@@ -480,10 +482,11 @@ describe("local models state", () => {
       profile: { contextLength: 32_768 },
       speculativeMethod: Option.none(),
     }
-    const catalogEntry = (id: string, ownership: string, missingComponents: readonly unknown[] = []) => ({
+    const catalogEntry = (id: string, baseId: string, alias: string, ownership: string, missingComponents: readonly unknown[] = []) => ({
       id,
       source: {
-        aliases: Option.some([`hf:owner/${id}/model.gguf`]),
+        baseId,
+        aliases: Option.some([alias]),
         description: "",
         desired,
         displayName: "Catalog Model",
@@ -493,7 +496,7 @@ describe("local models state", () => {
         localState: {
           _tag: "Installed",
           effective: { _tag: "Ready", model: desired },
-          installation: { _tag: "Resolved", installedBytes: 1, primaryPath: `/files/${id}.gguf`, ownership },
+          installation: { _tag: "Resolved", installedBytes: 1, primaryPath: `/files/${baseId}.gguf`, ownership },
           updateState: { _tag: "Current" },
           missingComponents,
           storedComponents: [],
@@ -504,14 +507,16 @@ describe("local models state", () => {
         quantizationAware: false,
         releaseDate: "2026-08-29",
         sourceUrls: [],
-        support: { level: "supported", intelligence: 1 },
+        intelligence: 1,
         variantLabel: "Q4",
       },
     }) as unknown as LocalModelSourcesState["catalogModels"][number]
-    const external = "qwen3.6-35b-a3b:gguf:q4"
-    const owned = "qwen3.6-27b:gguf:q4"
+    const external = "hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
+    const owned = "hf:unsloth/Qwen3.6-27B-GGUF/Qwen3.6-27B-UD-Q4_K_XL.gguf"
+    const externalAlias = "qwen3.6-35b-a3b:gguf:q4"
+    const ownedAlias = "qwen3.6-27b:gguf:q4"
     const state = projectLocalModels({
-      source: { ...sources([]), catalogModels: [catalogEntry(external, "External"), catalogEntry(owned, "Magnitude")] },
+      source: { ...sources([]), catalogModels: [catalogEntry(external, "qwen3.6-35b-a3b", externalAlias, "External"), catalogEntry(owned, "qwen3.6-27b", ownedAlias, "Magnitude")] },
       assessment: assessments([]),
       operations: [],
       runtime: [],
@@ -521,24 +526,24 @@ describe("local models state", () => {
     })
     expect(state.models.map(({ modelId }) => modelId)).toEqual([external, owned])
     expect(state.hidden).toEqual([])
-    expect(state.models[1]?._tag === "Catalog" && state.models[1].catalogData.aliases).toEqual([`hf:owner/${owned}/model.gguf`])
-    expect(state.models[0]?._tag === "Catalog" && state.models[0].catalogData.aliases).toEqual([`hf:owner/${external}/model.gguf`])
+    expect(state.models[1]?._tag === "Catalog" && state.models[1].catalogData.aliases).toEqual([ownedAlias])
+    expect(state.models[0]?._tag === "Catalog" && state.models[0].catalogData.aliases).toEqual([externalAlias])
     const hiddenCopy = projectLocalModels({
-      source: { ...sources([]), catalogModels: [catalogEntry(external, "External")] },
+      source: { ...sources([]), catalogModels: [catalogEntry(external, "qwen3.6-35b-a3b", externalAlias, "External")] },
       assessment: assessments([]),
       operations: [],
       runtime: [],
       removals: new Map(),
-      config: customModelsConfig({ hidden: [`hf:owner/${external}/model.gguf`] as never }),
+      config: customModelsConfig({ hidden: [externalAlias] as never }),
       downloads: [],
     })
     expect(hiddenCopy.models[0]?._tag === "Catalog" && hiddenCopy.models[0].catalogData.aliases).toEqual([])
 
     // ICN no longer attributes a hidden external copy: the catalog model isn't installed and the copy
-    // is a hidden found model under its alias, until it is unhidden.
-    const alias = `hf:owner/${external}/model.gguf`
-    const notInstalled = { ...catalogEntry(external, "External"), source: {
-      ...catalogEntry(external, "External").source, localState: { _tag: "NotInstalled" },
+    // is a hidden found model under its ID, until it is unhidden.
+    const alias = external
+    const notInstalled = { ...catalogEntry(external, "qwen3.6-35b-a3b", externalAlias, "External"), source: {
+      ...catalogEntry(external, "qwen3.6-35b-a3b", externalAlias, "External").source, localState: { _tag: "NotInstalled" },
     } } as unknown as LocalModelSourcesState["catalogModels"][number]
     const hidden = projectLocalModels({
       source: {
@@ -555,7 +560,7 @@ describe("local models state", () => {
     expect(hidden.models.map((model) => [model.modelId, model.acquisitionState._tag])).toEqual([[external, "NotInstalled"]])
     expect(hidden.hidden.map(({ modelId }) => modelId)).toEqual([alias])
     const unhidden = projectLocalModels({
-      source: { ...sources([]), catalogModels: [catalogEntry(external, "External")] },
+      source: { ...sources([]), catalogModels: [catalogEntry(external, "qwen3.6-35b-a3b", externalAlias, "External")] },
       assessment: assessments([]),
       operations: [],
       runtime: [],
@@ -571,7 +576,7 @@ describe("local models state", () => {
     const lacking = projectLocalModels({
       source: {
         ...sources([]),
-        catalogModels: [catalogEntry(external, "External", [{ component: "Projector", downloadBytes: 1_034_945_421 }])],
+        catalogModels: [catalogEntry(external, "qwen3.6-35b-a3b", externalAlias, "External", [{ component: "Projector", downloadBytes: 1_034_945_421 }])],
       },
       assessment: assessments([]),
       operations: [],

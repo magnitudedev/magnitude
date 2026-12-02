@@ -214,18 +214,28 @@ export const isHidden = (config: CustomModelsConfig, modelId: ModelId): boolean 
   config.hidden.some((hidden) => sameModelId(hidden, modelId))
 
 /**
- * Stored IDs renamed to the ones they now name (`canonical`: a catalog model's for one of its aliases, a listed
- * model's own for an older `local:` label of it): `hidden` entries and `drafters` keys. A drafter choice for a model
- * that is now a catalog model goes: a catalog model always serves with its catalog drafter.
+ * Stored IDs renamed to the ones they now name (`canonical`: a model's canonical ID for one of its aliases, or a
+ * listed model's own for an older `local:` label of it): `hidden` entries, `drafters` keys, and `Catalog` drafter
+ * references. A drafter choice for a model that is currently a recommended model goes: a recommended model always
+ * serves with its curated drafter.
  */
 export const withCanonicalReferences = (
   config: CustomModelsConfig,
   canonical: (modelId: ModelId) => ModelId,
+  isCatalog: (modelId: ModelId) => boolean = () => false,
 ): CustomModelsConfig => {
   const hidden = [...new Set(config.hidden.map(canonical))]
-  const drafters = Object.entries(config.drafters).flatMap(([id, setting]) =>
-    Option.toArray(Option.map(Schema.decodeUnknownOption(CustomFormModelIdSchema)(canonical(id as ModelId)),
-      (renamed) => [renamed, setting] as const)))
+  const drafters = Object.entries(config.drafters).flatMap(([id, setting]) => {
+    if (setting === undefined) return []
+    const renamed = canonical(id as ModelId)
+    if (isCatalog(renamed)) return []
+    const customId = Schema.decodeUnknownOption(CustomFormModelIdSchema)(renamed)
+    if (Option.isNone(customId)) return []
+    const canonicalSetting: DrafterSetting = setting._tag === "Catalog"
+      ? { _tag: "Catalog", modelId: canonical(setting.modelId) }
+      : setting
+    return [[customId.value, canonicalSetting] as const]
+  })
   return { ...config, hidden, drafters: Object.fromEntries(drafters) }
 }
 

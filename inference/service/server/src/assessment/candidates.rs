@@ -22,7 +22,7 @@ use magnitude_service_contracts::models::{
     AddedModel, CustomModelPart,
     CandidateDrafter, CandidateFile, CandidateInspection, CandidateInspectionProgressSink,
     CandidateInspectionRequest, CandidateSource, CandidateVersion, CatalogModelState, CatalogModels,
-    CatalogSupport, CustomModel,
+    CustomModel,
     CustomModelOrigin, CustomModelState, DrafterCandidate, DrafterCandidatesRequest,
     DrafterCandidatesResponse, DrafterCategory, DrafterChoice, DrafterLineage, DrafterReference,
     DrafterVerdict, HuggingFaceRepositoryId, LocalModels, ModelAssessment, ModelAssessmentProfile,
@@ -1038,11 +1038,7 @@ impl ManagedModelCandidates {
             };
             let pending = models
                 .into_iter()
-                .filter(|model| {
-                    model.desired.speculative_method.is_some()
-                        && (matches!(model.support, CatalogSupport::Supported { .. })
-                            || matches!(model.local_state, CatalogModelState::Installed { .. }))
-                })
+                .filter(|model| model.desired.speculative_method.is_some())
                 .filter_map(|model| {
                     let check_built_in_heads =
                         matches!(model.local_state, CatalogModelState::Installed { .. });
@@ -2936,9 +2932,10 @@ impl ManagedModelCandidates {
         model_id: &'a ModelId,
         reach: Reach,
     ) -> BoxFuture<'a, Result<DrafterTarget, InventoryError>> {
-        match model_id.parsed() {
-            ParsedModelId::Catalog { .. } => self.catalog_target(model_id, reach),
-            _ => self.custom_target(model_id, reach),
+        if self.lineage.variant(model_id).is_some() {
+            self.catalog_target(model_id, reach)
+        } else {
+            self.custom_target(model_id, reach)
         }
     }
 
@@ -3354,20 +3351,50 @@ impl ManagedModelCandidates {
             let mut candidates = in_choice_order(candidates);
             let mut entered = None;
             if let Some(other) = other {
-                let mut related = target.lineage.clone();
-                if let Some((matched, _)) = &matched {
-                    related.extend(self.lineage.lineage_of(&matched.model_id).await);
-                }
-                let candidate = self.other_drafter(&target, &related, other).await?;
-                let key = reference_key(&candidate.reference);
-                match candidates
-                    .iter()
-                    .find(|listed| self.drafter_file_key(&listed.reference) == key)
+                if let Some(matched_catalog) = other
+                    .trim()
+                    .parse::<ModelId>()
+                    .ok()
+                    .and_then(|id| self.lineage.variant(&id))
                 {
-                    Some(listed) => entered = Some(listed.reference.clone()),
-                    None => {
+                    if let Some(listed) = candidates.iter().find(|listed| {
+                        matches!(
+                            &listed.reference,
+                            DrafterReference::Catalog { model_id }
+                                if *model_id == matched_catalog.model_id
+                        )
+                    }) {
+                        entered = Some(listed.reference.clone());
+                    } else if let Some(candidate) = self
+                        .catalog_drafter(
+                            &target,
+                            &matched_catalog,
+                            DrafterLineage::None,
+                            &InspectionProgress::silent(),
+                        )
+                        .await
+                    {
+                        let candidate = decide(candidate);
                         entered = Some(candidate.reference.clone());
                         candidates.push(candidate);
+                    }
+                }
+                if entered.is_none() {
+                    let mut related = target.lineage.clone();
+                    if let Some((matched, _)) = &matched {
+                        related.extend(self.lineage.lineage_of(&matched.model_id).await);
+                    }
+                    let candidate = self.other_drafter(&target, &related, other).await?;
+                    let key = reference_key(&candidate.reference);
+                    match candidates
+                        .iter()
+                        .find(|listed| self.drafter_file_key(&listed.reference) == key)
+                    {
+                        Some(listed) => entered = Some(listed.reference.clone()),
+                        None => {
+                            entered = Some(candidate.reference.clone());
+                            candidates.push(candidate);
+                        }
                     }
                 }
             }

@@ -28,12 +28,10 @@ import {
   type RemovalKind,
 } from "@magnitudedev/client-common"
 import {
-  CatalogFormModelIdSchema,
   DrafterCandidateSchema,
   ModelIdSchema,
   UnsupportedLocalModelSchema,
   LocalModelPreparationSchema,
-  localModelDeprecation,
   localModelIntelligence,
   installedAcquisition,
   type CatalogComponent,
@@ -81,7 +79,6 @@ import {
   memoryBreakdownFields,
   modelMemoryBytes,
   modelMemory,
-  supportFields,
   accelerationLabel,
   UNLOADED,
   residencyLabel,
@@ -141,6 +138,7 @@ export const renderRemoval = (
   kind: Option.Option<RemovalKind>,
   parts: Option.Option<StoredCatalogParts> = Option.none(),
   kept: readonly CatalogComponent[] = [],
+  isCatalog = false,
 ): string => {
   if (Option.isSome(parts)) {
     const names = (components: readonly CatalogComponent[]) =>
@@ -154,7 +152,7 @@ export const renderRemoval = (
   }
   switch (Option.getOrUndefined(kind)) {
     case "hide": return `Hid ${modelId} from Magnitude. Its files are untouched.\nUnhide it: magnitude models unhide ${modelId}\n`
-    default: return Schema.is(CatalogFormModelIdSchema)(modelId)
+    default: return isCatalog
       ? `Removed ${modelId} from this computer.\nYou can download it again with \`magnitude models pull ${modelId}\`.\n`
       : `Removed ${modelId}.\nMagnitude deleted only its own copy; files other apps manage are untouched.\n`
   }
@@ -165,10 +163,11 @@ export const removeModel = (modelInput: string, options: JsonOption = {}) => com
     const model = Option.fromNullable(addressableModels(yield* readCatalog(client)).find((candidate) => candidate.modelId === modelId))
     const kind = Option.map(model, removalKind)
     const parts = Option.flatMap(model, storedCatalogParts)
+    const isCatalog = Option.exists(model, (candidate) => candidate._tag === "Catalog")
     const { keptComponents } = yield* client.models.removeLocalModel({ modelId })
-    return { modelId, kind, parts, keptComponents }
+    return { modelId, kind, parts, keptComponents, isCatalog }
   })))),
-  render: ({ modelId, kind, parts, keptComponents }) => renderRemoval(modelId, kind, parts, keptComponents),
+  render: ({ modelId, kind, parts, keptComponents, isCatalog }) => renderRemoval(modelId, kind, parts, keptComponents, isCatalog),
   json: asJson(options, jsonDocument(ModelIdJsonSchema, ({ modelId }: { readonly modelId: ModelId }) => ({ modelId }))),
 })
 
@@ -207,10 +206,6 @@ const withUpdate = (model: LocalModel): string => {
 
 const modelStatus = (model: LocalModel): string => {
   const acquisition = model.acquisitionState
-  const deprecation = Option.getOrUndefined(localModelDeprecation(model))
-  if (deprecation !== undefined && acquisition._tag !== "Removing" && acquisition._tag !== "RemoveFailed") {
-    return `Deprecated - switch to ${deprecation.replacement}`
-  }
   switch (acquisition._tag) {
     case "Removing": return "Removing"
     case "Installing": return `Downloading ${percent(acquisition.progress.completedBytes, acquisition.progress.totalBytes)}`
@@ -500,9 +495,8 @@ const catalogFields = (model: CatalogLocalModel): readonly (readonly [string, st
 /** The quants of the catalog model a catalog model is one rung of, smallest first; none for a custom model. */
 const catalogLadder = (model: LocalModel, models: readonly LocalModel[]): readonly LocalModel[] => {
   if (model._tag !== "Catalog") return []
-  const base = (modelId: string) => modelId.slice(0, modelId.indexOf(":"))
   return models
-    .filter((candidate) => candidate._tag === "Catalog" && base(candidate.modelId) === base(model.modelId))
+    .filter((candidate) => candidate._tag === "Catalog" && candidate.catalogData.baseId === model.catalogData.baseId)
     .sort((left, right) => left.storageBytes - right.storageBytes)
 }
 
@@ -524,7 +518,6 @@ export const renderModelDetail = (view: ModelDetailView): string => {
       ...(view.hidden ? [["Hidden", `Yes - unhide it: magnitude models unhide ${model.modelId}`]] as const : []),
       ...(model._tag === "Custom" ? customFields(model, models) : catalogFields(model)),
       ...Option.match(model.presentation.license, { onNone: () => [], onSome: (license) => [["License", license] as const] }),
-      ...supportFields(model, models),
       ...installationFields(model),
       ...catalogComponentFields(model),
       ...(localModelIsInstalled(model) ? [["Runtime", residencyLabel(model)]] as const : []),
