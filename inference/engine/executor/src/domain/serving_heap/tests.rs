@@ -82,6 +82,10 @@ fn cheaper_than_the_bank(ledger: &Ledger) -> u64 {
 fn a_claim_taking_under_a_granule_of_the_bank_sheds_a_slot_and_then_allocates() {
     for backend in bank_backends() {
         let (mut domain, mut bindings) = banked(backend, 4, 4);
+        // Yield the initial idle state slab so multi-slab VMM blocks (CUDA 2 MiB)
+        // do not leave un-reclaimable `Pool(State)` spare that would cause
+        // `free + spare` to reclaim a bank slot before the sub-slot claim.
+        domain.shrink_state(&mut bindings, wake()).unwrap();
         let row = bank_row(&domain);
         let ledger = domain.resources.ledgers().device().clone();
         let start = Instant::now();

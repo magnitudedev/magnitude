@@ -307,6 +307,10 @@ fn a_group_opens_with_one_place_where_nothing_yields() {
     use crate::memory::ledger::CommittedKind;
     for backend in bank_backends() {
         let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
+        // Yield the initial idle state slab first so multi-slab VMM blocks
+        // (e.g. CUDA 2 MiB blocks holding a single 64 KiB slab) do not release
+        // new free room during `open_group`'s own `yield_state()`.
+        domain.shrink_state(&mut bindings, crate::CompletionWake::new(|| {})).unwrap();
         let ledger = domain.resources.ledgers().device().clone();
         // Another holding takes every byte that yields at once.
         let (_all, _) = ledger.change(|keeping| ledger.claim_units(&keeping.claims(), CommittedKind::Scratch, std::num::NonZeroU64::new(1).unwrap(), u64::MAX));
@@ -428,13 +432,23 @@ fn an_open_refused_short_keeps_the_prefix_cache() {
     let ledger = domain.resources.ledgers().device().clone();
     let _prefix = ledger.cache(CacheKind::Prefix, 4096, crate::memory::ledger::Reclaim::Deferred).expect("the prefix fits");
     let (room, _) = ledger.change(|keeping| ledger.claim_units(&keeping.claims(), CommittedKind::Scratch, std::num::NonZeroU64::new(1).unwrap(), u64::MAX));
+    // Also claim any in-pool spare slabs already backed inside `holder`'s live
+    // multi-slab VMM block (e.g. CUDA 2 MiB block holding a single 64 KiB slab),
+    // which non-pooled `Scratch` cannot reclaim but another `PoolClass::State`
+    // request could otherwise sub-allocate in place.
+    let state_spare = ledger.estimate().cache_of(CacheKind::Spare);
+    let state_pin = (state_spare > 0).then(|| {
+        ledger
+            .change(|keeping| ledger.claim(&keeping.claims(), crate::memory::ledger::Need::RequestSlot { bytes: state_spare }))
+            .expect("pin remaining in-pool state spare slabs")
+    });
     assert!(
         matches!(domain.open_served(&mut bindings, refused, None), Err(crate::domain::DomainError::Capacity(_))),
         "nothing is left for a second request"
     );
     assert!(domain.resident(refused).is_none(), "a refused open holds nothing");
     assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), 4096, "a refused open yields no prefix");
-    drop(room);
+    drop((state_pin, room));
     assert!(domain.open_served(&mut bindings, refused, None).unwrap().is_empty(), "it opens once room frees");
 }
 
@@ -624,6 +638,10 @@ fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots()
 
     for backend in bank_backends() {
         let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
+        // Yield the initial idle state slab so multi-slab VMM blocks (CUDA 2 MiB)
+        // do not leave un-reclaimable `Pool(State)` spare that would cause
+        // `_spare_pin` to fall through and reclaim a bank slot early.
+        domain.shrink_state(&mut bindings, crate::CompletionWake::new(|| {})).unwrap();
         let ledger = domain.resources.ledgers().device().clone();
         let device = domain.domain.device().clone();
         let demand = super::class_demand(&domain.execution, &mut domain.resources, &domain.family, &device, 3).unwrap();

@@ -1216,6 +1216,10 @@ pub struct FakeBank {
     /// What its slots above the floor hold on the domain's ledger, as the
     /// served bank's cache does.
     cache: Arc<crate::experts::cache::BankCache>,
+    /// What its one-slot floor holds on the domain's ledger
+    /// (`CommittedKind::BankFloor`), matching `ServedBank::new` so the floor
+    /// slot is never miscounted as `PoolClass::Records` `CacheKind::Spare`.
+    floor: std::sync::OnceLock<crate::memory::ledger::Claim>,
     /// The pool entries of the stores its host tier's slots lie in, which
     /// it charges their bytes as the backend charges a pool's blocks
     /// ([`Self::hold_cache`]).
@@ -1339,6 +1343,7 @@ impl FakeBank {
             tier_copy: std::sync::Mutex::new(None),
             covers: std::sync::atomic::AtomicU64::new(1),
             cache,
+            floor: std::sync::OnceLock::new(),
             pools: std::sync::OnceLock::new(),
             decided: std::sync::Mutex::new(Vec::new()),
             discarded: std::sync::Mutex::new(Vec::new()),
@@ -1368,6 +1373,12 @@ impl FakeBank {
         ledger
             .change(|_| (0..committed).try_for_each(|_| self.slots.add_slab(seismic::SlabFill::Unwritten).map(drop)))
             .expect("the fixture's ledger holds its bank");
+        if committed > 0 {
+            let floor = ledger
+                .change(|keeping| ledger.claim(&keeping.claims(), crate::memory::ledger::Need::BankFloor { bytes: self.row() }))
+                .expect("the fixture's ledger holds its bank floor");
+            assert!(self.floor.set(floor).is_ok(), "invariant violated: a fake bank holds its floor twice");
+        }
         let above = committed.saturating_sub(1) * self.row();
         let cache = ledger
             .cache(
