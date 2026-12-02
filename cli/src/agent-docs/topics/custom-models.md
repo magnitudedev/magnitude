@@ -73,8 +73,8 @@ you name is checked like the others but is never chosen automatically.
   `owner/repo:path.gguf`) or a local GGUF path.
 
 A drafter the engine rejects for the model is refused with the reason. One whose lineage doesn't
-match is allowed and marked untested. Recommended models keep the drafter Magnitude ships with them, so
-`models drafter` refuses them. `models show <model-id>` shows the drafter in use and every choice
+match is allowed and marked untested. You can change or turn off the drafter on any installed model,
+including recommended models (`models drafter <model-id> auto|none|<ref>`). `models show <model-id>` shows the drafter in use and every choice
 with its label, its verdict, and the argument that selects it. A found or added model whose
 recommended drafter isn't on this computer shows "Faster with a drafter · Add"; `models drafter
 <model-id> auto` downloads only the drafter. A drafter whose bytes are already in any location, another

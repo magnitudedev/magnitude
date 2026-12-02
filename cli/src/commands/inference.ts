@@ -66,7 +66,7 @@ export const registerInferenceCommands = (program: Command): void => {
     .option("--json", JSON_HELP)
     .action((modelId, options) => loadRuntime().then(({ execute, removeModel }) => execute(removeModel(modelId, options))))
   models.command("drafter")
-    .description("Add, change, or turn off the drafter of a model that isn't a recommended model")
+    .description("Add, change, or turn off the drafter of an installed model")
     .argument("<model-id>", "Canonical model ID from `magnitude models list`")
     .argument("<drafter>", DRAFTER_HELP)
     .option("--json", JSON_HELP)
