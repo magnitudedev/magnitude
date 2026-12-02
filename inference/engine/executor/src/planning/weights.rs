@@ -3420,12 +3420,9 @@ impl ModelLoadPlan {
             .collect())
     }
 
-    /// Every device allocation of the load's weights
-    /// ([`Self::weight_device_allocations`]) tagged with its owning component
-    /// index (`0` target, `1` head, `2` vision) in the order the load imports
-    /// them, each storage once: what a replay of the device's per-entry block
-    /// allocator places.
-    pub fn device_allocations(&self) -> Result<Vec<(usize, u64)>, String> {
+    /// Device-store allocation sizes `(owner, bytes)` for non-bank resident
+    /// weights (weights outside the expert bank's unpooled allocations).
+    pub fn non_bank_device_allocations(&self) -> Result<Vec<(usize, u64)>, String> {
         let capacity = self.target.len()
             + self.head().map_or(0, <[WeightPlan]>::len)
             + self.vision.as_ref().map_or(0, Vec::len);
@@ -3438,6 +3435,16 @@ impl ModelLoadPlan {
             }
             Ok(())
         })?;
+        Ok(allocations)
+    }
+
+    /// Every device allocation of the load's weights
+    /// ([`Self::weight_device_allocations`]) tagged with its owning component
+    /// index (`0` target, `1` head, `2` vision) in the order the load imports
+    /// them, each storage once: what a replay of the device's per-entry block
+    /// allocator places.
+    pub fn device_allocations(&self) -> Result<Vec<(usize, u64)>, String> {
+        let mut allocations = self.non_bank_device_allocations()?;
         if let Some(bank) = &self.bank {
             for bytes in bank.unpooled_device_allocations()? {
                 allocations.push((0, bytes));
