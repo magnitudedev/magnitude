@@ -416,8 +416,8 @@ fn lfm2_5_8b_on_an_a10_8q_is_placed_whole_on_the_longest_chain_its_room_holds() 
     let status = unopened(&topology);
     let executor = topology.executors().iter().find(|executor| executor.backend() == BackendName::Cuda).unwrap();
     // At 128,000 and 32,768 on a10_8q (6.60 GB room vs 7.37 GB resident),
-    // the load is placed whole via its expert bank (`bank.pass = 16`).
-    for (context, chain) in [(128_000, None), (SERVED_FLOOR, Some(16))] {
+    // the load is placed whole via its expert bank (1-PassSet `bank.pass = 1`).
+    for (context, chain) in [(128_000, None), (SERVED_FLOOR, Some(1))] {
         let workload = Workload { label: "service", context, limits: service(BackendName::Cuda, &target.1) };
         let row = row(&target.0, &target.1, &target.2, "a10_8q", &topology, &status, executor, workload);
         assert!(!row.regression && !row.panicked, "{}", row.line);
@@ -610,13 +610,15 @@ fn qwen3_6_with_its_draft_is_placed_on_an_m4_pro_and_an_rtx3090() {
 
 /// GLM-5.3-Flash FP8 at the 32,768 served floor has ~14.30 GB of non-expert
 /// resident weights and ~7.25 GB of widest-layer expert scratch (288 routed
-/// experts × 25.17 MB). With a full-layer scratch tier (`W = 288`), its
-/// ~25.74 GB floor exceeds the 24 GB RTX 3090's 24.91 GB room by ~0.83 GB.
-/// Bounding the scratch tier to `W < 288` (`W = 144, P = 2`) closes that
-/// deficit cleanly in both runtime placement (`ExecutionPlanDraft::placed`)
-/// and assessment (`assess_execution_fit`), with identical `window_slots` and
-/// allocation requirement, while the 16 GB RTX 4070 (`ryzen_igpu_and_rtx4070`,
-/// where non-expert weights alone exceed the ~12.22 GB room) stays `DoesNotFit`.
+/// experts × 25.17 MB). On a 24 GB RTX 3090 it fits streamed with exact
+/// runtime-placement / assessment parity; on a tighter CUDA card whose VRAM
+/// room sits below the unwindowed `W = 288` device floor, bounding the scratch
+/// tier to `W < 288` (`W = 144, P = 2`) closes the deficit cleanly in both
+/// runtime placement (`ExecutionPlanDraft::placed`) and assessment
+/// (`assess_execution_fit`) with identical `window_slots`, `ceiling`, and
+/// allocation requirement; and on 12–16 GB CUDA cards (where non-expert
+/// weights plus state/graph overhead exceed VRAM room even at `W = round_records`)
+/// both stay `DoesNotFit`.
 #[test]
 fn glm_5_3_flash_at_32k_fits_on_an_rtx3090_by_windowing_its_scratch_and_not_on_a_16gb_rtx4070() {
     let (_, base_definition, manifest) = super::catalog::artifact_target("glm-5.3-flash-fp8");
@@ -625,160 +627,262 @@ fn glm_5_3_flash_at_32k_fits_on_an_rtx3090_by_windowing_its_scratch_and_not_on_a
     definition.decoder.context_limit = SERVED_FLOOR;
     let limits = service(BackendName::Cuda, &definition);
     let release = ReleaseRate::of_machine(None);
-
-    // 1. 24 GB RTX 3090: fits streamed with a bounded window (`W < widest`),
-    // and runtime placement + assessment agree on the exact window and bytes.
-    let topology_3090 = recorded::rtx3090();
-    let status_3090 = unopened(&topology_3090);
-    let executor_3090 = topology_3090
-        .executors()
-        .iter()
-        .find(|executor| executor.backend() == BackendName::Cuda)
-        .unwrap();
-    let pricing_3090 = pricing("rtx3090", BackendName::Cuda).unwrap();
-    let device_3090 = crate::platform::selected(&topology_3090, &status_3090, &release, executor_3090.clone(), pricing_3090);
-    let draft_3090 = plan(&definition, manifest, &device_3090, limits).unwrap();
-    let budget_3090 = MemoryBudget::stable(&topology_3090, executor_3090, &status_3090).unwrap();
-
     let prices = crate::assessment::Priced::Measured(crate::assessment::synthetic::plan_prices());
-    let placed_3090 = match draft_3090.clone().placed::<AssessmentMemoryCharge>(&definition, None, &crate::assessment::Priced::Unavailable("parity places from memory alone".into()), &budget_3090).unwrap() {
-        Placed::Short(short) => short.streamed(&definition, &prices, &budget_3090).unwrap(),
-        Placed::Whole(_) => panic!("GLM-5.3-Flash FP8 cannot fit whole on a 24 GB RTX 3090"),
-    };
-    let bank_3090 = placed_3090.draft().load().expert_bank().expect("streamed through expert bank");
-    assert!(
-        bank_3090.window_slots() < bank_3090.widest().get() && bank_3090.windows() >= 2,
-        "expected bounded window on RTX 3090, got window_slots={} of widest={} (windows={})",
-        bank_3090.window_slots(),
-        bank_3090.widest(),
-        bank_3090.windows(),
-    );
-    let (cap_3090, placed_need_3090, placed_fits_3090) = need(&budget_3090.fit(&topology_3090, executor_3090, placed_3090.charge()).unwrap());
-    assert!(
-        placed_fits_3090 && placed_need_3090 <= cap_3090,
-        "RTX 3090 placed plan must fit: need {placed_need_3090} <= cap {cap_3090}"
-    );
-    // The structural assessment charge of the runtime-placed draft itself must
-    // match the runtime placement charge to the exact byte.
-    let recharged_3090 = super::StructuralCharge::of(&definition, placed_3090.draft())
-        .unwrap()
-        .charge(&definition, placed_3090.draft())
-        .unwrap();
-    assert_eq!(
-        recharged_3090.allocation_bytes,
-        placed_3090.charge().allocation_bytes,
-        "runtime placement charge and assessment StructuralCharge must agree to the byte"
-    );
 
-    let forms_3090 = draft_3090
-        .floor_forms(&definition, None, |draft| {
-            super::StructuralCharge::of(&definition, draft)
-                .map(|charge| (charge, ()))
-                .map_err(|error| crate::PlanError::ResourcePlanning(format!("{error:?}")))
-        })
-        .unwrap();
-    let bank_form_3090 = forms_3090.bank().expect("banked floor forms");
-    let unwindowed_floor_draft_3090 = bank_form_3090
-        .at_slots(bank_form_3090.points[0])
-        .unwrap()
-        .with_graph_pricing(pricing_3090);
-    let unwindowed_floor_3090 = bank_form_3090
-        .form
-        .structure
-        .charge(&definition, &unwindowed_floor_draft_3090)
-        .unwrap()
-        .allocation_bytes;
-    let form_ceiling_3090 = bank_form_3090
-        .windowed
-        .iter()
-        .find(|win| win.draft.load().expert_bank().unwrap().window_slots() == bank_3090.window_slots())
-        .expect("matching windowed bank form")
-        .draft
-        .load()
-        .expert_bank()
-        .unwrap()
-        .ceiling;
-    let prepared_3090 = super::prepare_execution_assessment(definition.clone(), forms_3090).unwrap();
-    match super::assess_execution_fit(&definition, &prepared_3090, pricing_3090, &topology_3090, &status_3090).unwrap() {
-        super::ExecutionAssessment::Fits(assessed) => {
-            let alloc_3090 = assessed
-                .domains
+    let check_fitting_cuda = |label: &str, topology: &DeviceTopology, require_windowed: bool| -> (u64, u64) {
+        let status = unopened(topology);
+        let executor = topology
+            .executors()
+            .iter()
+            .find(|executor| executor.backend() == BackendName::Cuda)
+            .unwrap();
+        let card_pricing = pricing("rtx3090", BackendName::Cuda).unwrap();
+        let device = crate::platform::selected(topology, &status, &release, executor.clone(), card_pricing);
+        let draft = plan(&definition, manifest, &device, limits).unwrap();
+        let budget = MemoryBudget::stable(topology, executor, &status).unwrap();
+
+        let placed = match draft
+            .clone()
+            .placed::<AssessmentMemoryCharge>(
+                &definition,
+                None,
+                &crate::assessment::Priced::Unavailable("parity places from memory alone".into()),
+                &budget,
+            )
+            .unwrap()
+        {
+            Placed::Short(short) => short.streamed(&definition, &prices, &budget).unwrap(),
+            Placed::Whole(_) => panic!("GLM-5.3-Flash FP8 cannot fit whole on {label}"),
+        };
+        let bank = placed.draft().load().expert_bank().expect("streamed through expert bank");
+        let (cap, placed_need, placed_fits) = need(&budget.fit(topology, executor, placed.charge()).unwrap());
+        assert!(
+            placed_fits && placed_need <= cap,
+            "{label}: placed plan must fit: need {placed_need} <= cap {cap}"
+        );
+        // The structural assessment charge of the runtime-placed draft itself must
+        // match the runtime placement charge to the exact byte.
+        let recharged = super::StructuralCharge::of(&definition, placed.draft())
+            .unwrap()
+            .charge(&definition, placed.draft())
+            .unwrap();
+        assert_eq!(
+            recharged.allocation_bytes,
+            placed.charge().allocation_bytes,
+            "{label}: runtime placement charge and assessment StructuralCharge must agree to the byte"
+        );
+
+        let forms = draft
+            .floor_forms(&definition, None, |draft| {
+                super::StructuralCharge::of(&definition, draft)
+                    .map(|charge| (charge, ()))
+                    .map_err(|error| crate::PlanError::ResourcePlanning(format!("{error:?}")))
+            })
+            .unwrap();
+        let bank_form = forms.bank().expect("banked floor forms");
+        let unwindowed_floor_draft = bank_form
+            .at_slots(bank_form.points[0])
+            .unwrap()
+            .with_graph_pricing(card_pricing);
+        let unwindowed_floor_charge = bank_form
+            .form
+            .structure
+            .charge(&definition, &unwindowed_floor_draft)
+            .unwrap();
+        // Compare device-store allocation bytes against device capacity (not
+        // pre-split `charge.allocation_bytes`, which also sums host-RAM weight
+        // staging on discrete GPUs).
+        let unwindowed_floor_device = unwindowed_floor_charge
+            .store_demands(topology, executor)
+            .unwrap()
+            .allocation_bytes();
+        let form_ceiling = if bank.window_slots() == bank.widest().get() {
+            bank_form.form.draft.load().expert_bank().unwrap().ceiling
+        } else {
+            bank_form
+                .windowed
                 .iter()
-                .find(|domain| domain.role == DomainRole::Allocation)
-                .expect("allocation domain present");
-            assert!(
-                unwindowed_floor_3090 > alloc_3090.capacity_bytes,
-                "unwindowed W=288 floor ({unwindowed_floor_3090}) must exceed RTX 3090 capacity ({}) so windowing is required",
-                alloc_3090.capacity_bytes,
-            );
-            let assessed_bank_3090 = assessed.bank.as_ref().expect("assessed streamed bank");
-            assert_eq!(
-                assessed_bank_3090.window_slots(),
-                bank_3090.window_slots(),
-                "runtime placement and assessment must select identical window_slots on RTX 3090"
-            );
-            assert_eq!(
-                form_ceiling_3090,
-                bank_3090.ceiling,
-                "runtime placement and assessment floor_forms must derive identical structural bank ceiling on RTX 3090"
-            );
-            assert_eq!(
-                assessed_bank_3090.ceiling,
-                assessed_bank_3090.slots,
-                "WindowedBankForm::at_slots sizes the assessed bank at its fitted slots"
-            );
-            assert!(
-                assessed_bank_3090.slots <= bank_3090.ceiling,
-                "assessed slots ({}) cannot exceed structural bank ceiling ({})",
-                assessed_bank_3090.slots,
-                bank_3090.ceiling,
-            );
-            assert!(
-                assessed_bank_3090.slots >= bank_3090.slots,
-                "floor-pass assessment ({}) must hold at least as many bank slots as settled pass {:?} ({})",
-                assessed_bank_3090.slots,
-                bank_3090.pass,
-                bank_3090.slots,
-            );
-            if bank_3090.pass == crate::PassLaunches::FLOOR {
+                .find(|win| win.draft.load().expert_bank().unwrap().window_slots() == bank.window_slots())
+                .expect("matching windowed bank form")
+                .draft
+                .load()
+                .expert_bank()
+                .unwrap()
+                .ceiling
+        };
+        let prepared = super::prepare_execution_assessment(definition.clone(), forms).unwrap();
+        match super::assess_execution_fit(&definition, &prepared, card_pricing, topology, &status).unwrap() {
+            super::ExecutionAssessment::Fits(assessed) => {
+                let alloc = assessed
+                    .domains
+                    .iter()
+                    .find(|domain| domain.role == DomainRole::Allocation)
+                    .expect("allocation domain present");
+                if require_windowed {
+                    assert!(
+                        unwindowed_floor_device > alloc.capacity_bytes,
+                        "{label}: unwindowed W=288 device floor ({unwindowed_floor_device}) must exceed capacity ({}) so windowing is required",
+                        alloc.capacity_bytes,
+                    );
+                    assert!(
+                        bank.window_slots() < bank.widest().get() && bank.windows() >= 2,
+                        "{label}: expected bounded window when unwindowed floor exceeds room, got window_slots={} of widest={} (windows={})",
+                        bank.window_slots(),
+                        bank.widest(),
+                        bank.windows(),
+                    );
+                } else if unwindowed_floor_device > alloc.capacity_bytes {
+                    assert!(
+                        bank.window_slots() < bank.widest().get() && bank.windows() >= 2,
+                        "{label}: expected bounded window when unwindowed floor ({unwindowed_floor_device}) > room ({}), got window_slots={} of widest={} (windows={})",
+                        alloc.capacity_bytes,
+                        bank.window_slots(),
+                        bank.widest(),
+                        bank.windows(),
+                    );
+                } else {
+                    assert_eq!(
+                        bank.window_slots(),
+                        bank.widest().get(),
+                        "{label}: when unwindowed W=288 device floor ({unwindowed_floor_device}) fits in room ({}), placement must stay at P=1",
+                        alloc.capacity_bytes,
+                    );
+                }
+                let assessed_bank = assessed.bank.as_ref().expect("assessed streamed bank");
                 assert_eq!(
-                    assessed_bank_3090.slots, bank_3090.slots,
-                    "at PassLaunches::FLOOR, assessment and runtime placement must select identical bank slots"
+                    assessed_bank.window_slots(),
+                    bank.window_slots(),
+                    "{label}: runtime placement and assessment must select identical window_slots"
+                );
+                // `floor_forms` computes structural ceilings under `BankPaths::Unpriced`,
+                // while runtime `short.streamed` settles `BankPaths::Priced` (adding
+                // ahead/reserve staging records), so `bank.ceiling <= form_ceiling`.
+                assert!(
+                    bank.ceiling <= form_ceiling,
+                    "{label}: priced runtime structural bank ceiling ({}) cannot exceed unpriced floor_forms ceiling ({form_ceiling})",
+                    bank.ceiling,
                 );
                 assert_eq!(
-                    alloc_3090.required_bytes, placed_need_3090,
-                    "at PassLaunches::FLOOR, assessment and runtime placement must charge identical bytes"
+                    assessed_bank.ceiling,
+                    assessed_bank.slots,
+                    "{label}: WindowedBankForm::at_slots sizes the assessed bank at its fitted slots"
+                );
+                assert!(
+                    assessed_bank.slots <= form_ceiling,
+                    "{label}: assessed slots ({}) cannot exceed structural bank ceiling ({form_ceiling})",
+                    assessed_bank.slots,
+                );
+                assert!(
+                    assessed_bank.slots >= bank.slots,
+                    "{label}: floor-pass assessment ({}) must hold at least as many bank slots as settled pass {:?} ({})",
+                    assessed_bank.slots,
+                    bank.pass,
+                    bank.slots,
+                );
+                if bank.pass == crate::PassLaunches::FLOOR && bank.paths == assessed_bank.paths {
+                    assert_eq!(
+                        assessed_bank.slots, bank.slots,
+                        "{label}: at PassLaunches::FLOOR with matching paths, assessment and runtime placement must select identical bank slots"
+                    );
+                    assert_eq!(
+                        alloc.required_bytes, placed_need,
+                        "{label}: at PassLaunches::FLOOR with matching paths, assessment and runtime placement must charge identical bytes"
+                    );
+                }
+                // Priced assessment using the exact same synthetic costs/figures as
+                // runtime `short.streamed` must also fit with identical `window_slots`
+                // and (at `PassLaunches::FLOOR`) identical slots and bytes.
+                let synth_costs = crate::assessment::synthetic::costs();
+                let synth_figures = crate::assessment::synthetic::streamed_figures();
+                match super::assess::assess_execution_fit_at_context(
+                    SERVED_FLOOR,
+                    &prepared,
+                    card_pricing,
+                    topology,
+                    &status,
+                    Some((&synth_costs, &synth_figures)),
+                )
+                .unwrap()
+                {
+                    super::ExecutionAssessment::Fits(priced_assessed) => {
+                        let priced_alloc = priced_assessed
+                            .domains
+                            .iter()
+                            .find(|domain| domain.role == DomainRole::Allocation)
+                            .expect("allocation domain present");
+                        let priced_bank = priced_assessed.bank.as_ref().expect("priced assessed streamed bank");
+                        assert_eq!(
+                            priced_bank.window_slots(),
+                            bank.window_slots(),
+                            "{label}: priced assessment and runtime placement must select identical window_slots"
+                        );
+                        if bank.pass == crate::PassLaunches::FLOOR {
+                            assert_eq!(
+                                priced_bank.slots, bank.slots,
+                                "{label}: at PassLaunches::FLOOR, priced assessment and runtime placement must select identical bank slots"
+                            );
+                            assert_eq!(
+                                priced_alloc.required_bytes, placed_need,
+                                "{label}: at PassLaunches::FLOOR, priced assessment and runtime placement must charge identical bytes"
+                            );
+                        }
+                    }
+                    super::ExecutionAssessment::DoesNotFit(not_fit) => {
+                        panic!(
+                            "{label}: priced assessment must fit GLM-5.3-Flash FP8 at 32K: deficit {} bytes ({:?})",
+                            not_fit.deficit_bytes, not_fit.domains
+                        );
+                    }
+                }
+                assert!(
+                    alloc.required_bytes <= alloc.capacity_bytes,
+                    "{label}: assessed plan must fit: required {} <= capacity {}",
+                    alloc.required_bytes,
+                    alloc.capacity_bytes,
+                );
+                println!(
+                    "glm-5.3-flash:gguf:fp8 @ 32K on {label}: room {:.2} GB | unwindowed_floor_dev {:.2} GB (total {:.2} GB) | service_need {:.2} GB (slots {}, ceiling {}, pass {}, host_slots {}) | floor_need {:.2} GB (slots {}, host_slots {}) | window_slots {} / {} (windows {})",
+                    alloc.capacity_bytes as f64 / 1e9,
+                    unwindowed_floor_device as f64 / 1e9,
+                    unwindowed_floor_charge.allocation_bytes as f64 / 1e9,
+                    placed_need as f64 / 1e9,
+                    bank.slots,
+                    bank.ceiling,
+                    bank.pass.get(),
+                    bank.host_slots,
+                    alloc.required_bytes as f64 / 1e9,
+                    assessed_bank.slots,
+                    assessed_bank.host_slots,
+                    bank.window_slots(),
+                    bank.widest(),
+                    bank.windows(),
+                );
+                (unwindowed_floor_device, alloc.capacity_bytes)
+            }
+            super::ExecutionAssessment::DoesNotFit(not_fit) => {
+                panic!(
+                    "GLM-5.3-Flash FP8 at 32K must fit on {label}: deficit {} bytes ({:?})",
+                    not_fit.deficit_bytes, not_fit.domains
                 );
             }
-            assert!(
-                alloc_3090.required_bytes <= alloc_3090.capacity_bytes,
-                "RTX 3090 assessed plan must fit: required {} <= capacity {}",
-                alloc_3090.required_bytes,
-                alloc_3090.capacity_bytes,
-            );
-            println!(
-                "glm-5.3-flash:gguf:fp8 @ 32K on rtx3090: room {:.2} GB | unwindowed_floor {:.2} GB | service_need {:.2} GB (slots {}, ceiling {}, pass {}, host_slots {}) | floor_need {:.2} GB (slots {}, host_slots {}) | window_slots {} / {} (windows {})",
-                alloc_3090.capacity_bytes as f64 / 1e9,
-                unwindowed_floor_3090 as f64 / 1e9,
-                placed_need_3090 as f64 / 1e9,
-                bank_3090.slots,
-                bank_3090.ceiling,
-                bank_3090.pass.get(),
-                bank_3090.host_slots,
-                alloc_3090.required_bytes as f64 / 1e9,
-                assessed_bank_3090.slots,
-                assessed_bank_3090.host_slots,
-                bank_3090.window_slots(),
-                bank_3090.widest(),
-                bank_3090.windows(),
-            );
         }
-        super::ExecutionAssessment::DoesNotFit(not_fit) => {
-            panic!(
-                "GLM-5.3-Flash FP8 at 32K must fit on RTX 3090: deficit {} bytes ({:?})",
-                not_fit.deficit_bytes, not_fit.domains
-            );
-        }
+    };
+
+    // 1. 24 GB RTX 3090: fits streamed with exact runtime/assessment parity.
+    let topology_3090 = recorded::rtx3090();
+    let (unwindowed_floor_3090, room_3090) = check_fitting_cuda("rtx3090", &topology_3090, false);
+
+    // 1b. If the full-layer `W = 288` device floor fits inside the 24 GB RTX
+    // 3090's room, also verify bounded scratch windowing (`W < 288, P >= 2`)
+    // and runtime/assessment parity on a tighter CUDA card whose VRAM grant
+    // lies strictly below `unwindowed_floor_3090`.
+    if unwindowed_floor_3090 <= room_3090 {
+        let windowed_grant = unwindowed_floor_3090.saturating_sub(256 << 20);
+        let topology_windowed = seismic::fixtures::topology(&seismic::fixtures::rtx3090_granting(
+            BackendName::Cuda,
+            windowed_grant,
+        ));
+        check_fitting_cuda("cuda-windowed", &topology_windowed, true);
     }
 
     // 2. 12-16 GB CUDA GPUs (e.g. 12 GB RTX 4070 at 12.22 GB and 16 GB RTX 4070

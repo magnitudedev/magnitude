@@ -220,43 +220,100 @@ fn a_non_parking_pass_retires_graced_tier_records_from_its_rings() {
     use crate::experts::horizon::{Reader, Tier};
 
     let harness = lending("front-ring-retire", EXPERTS, 4, 2, WORDS.choices as u32 + 1, DECODE, 11, Placer::Tier, false);
-    let seeding = harness.step();
-    harness.request_at(&seeding, 0, &[0, 1, 2, 3]);
-    harness.request_at(&seeding, 1, &[0, 1]);
-    seeding.complete().unwrap();
+    // Seed layer 0's four incumbents across two steps (`[0, 1]` then `[2, 3]`)
+    // and layer 1's `[0, 1]` on the second step, followed by one decay step
+    // routing the unseen skips `[4, 5, 6, 7]` (layer 0) and `[2, 3]` (layer 1)
+    // without fetching them. That leaves all six incumbents kept with zero
+    // carryover prefetch and a strict `Tier::HOST` (`V + H`) ranking order:
+    // `(0, 0..4)` (1/3 steps) < `(1, 0..2)` (1/2 steps) < skips (certain
+    // `p = 1.0` uses), so layer 0's four skips grace all four layer-0
+    // incumbents first and layer 1's front ring retires them mid-step.
+    let seed_0 = harness.step();
+    harness.request_at(&seed_0, 0, &[0, 1]);
+    harness.route_at(&seed_0, 1, &[]);
+    seed_0.complete().unwrap();
     harness.staging_free();
+    harness.retired();
+    harness.tier_ready();
+    let seed_1 = harness.step();
+    harness.request_at(&seed_1, 0, &[2, 3]);
+    harness.request_at(&seed_1, 1, &[0, 1]);
+    seed_1.complete().unwrap();
+    harness.staging_free();
+    harness.retired();
+    harness.tier_ready();
+    eventually("decode history never ranked", || harness.watcher.shared().telemetry.fed_all());
+    harness.tier_ready();
+    let decay = harness.step();
+    let next_step_sequence = decay.sequence() + 1;
+    harness.route_at(&decay, 0, &[4, 5, 6, 7]);
+    harness.route_at(&decay, 1, &[2, 3]);
+    decay.complete().unwrap();
+    harness.staging_free();
+    harness.retired();
     harness.tier_ready();
     eventually("decode history never ranked", || harness.watcher.shared().telemetry.fed_all());
     harness.tier_ready();
 
     // With 11 tier records and reserve 5 (demand 4 + 1 ahead), 6 unprotected
-    // incumbents stay kept (four at layer 0 ranked below the skips' certain
-    // uses, and `(1, 0..2)` read every step) and 5 records are ready.
-    // Skipping `[4, 5, 6, 7]` at layer 0 lands all 4 and graces layer 0's
-    // four incumbents, leaving only 1 ready record; reading layer 1's front
-    // ring of `[2, 3]` advances residency past layer 0, retiring those 4
-    // graced records to ready while `step` still runs so `(1, 3)` claims a
-    // record and lands mid-step.
-    let step = harness.two_row_step();
-    {
+    // incumbents stay kept (four at layer 0 ranked below both `(1, 0..2)` and
+    // the skips' certain uses, and `(1, 0..2)` ranked below layer 1's skips)
+    // and 5 records are ready. Skipping `[4, 5, 6, 7]` at layer 0 lands all 4
+    // and graces layer 0's four incumbents, leaving only 1 ready record;
+    // reading layer 1's front ring of `[2, 3]` advances residency past layer 0,
+    // retiring those 4 graced records to ready while `step` still runs so
+    // `(1, 3)` claims a record and lands mid-step.
+    let (counts, diag, l1_kept, l0_lacked, l1_lacked, victims, rank_checks) = {
         let state = residency::lock(&harness.watcher.state);
         let directory = &state.core.directory;
         let host = directory.host(0);
-        assert_eq!((host.records(), host.reserve(), host.ready()), (11, 5, 5), "record counts before the pass");
-        assert!(directory.in_tier(1, 0) && directory.in_tier(1, 1), "layer 1's incumbents kept");
-        assert!((4..8).all(|expert| !directory.in_tier(0, expert)), "layer 0's skips lacked");
-        assert!((2..4).all(|expert| !directory.in_tier(1, expert)), "layer 1's skips lacked");
+        let counts = (host.records(), host.reserve(), host.ready());
+        let l0_all: Vec<_> = (0..EXPERTS).filter(|&e| directory.in_tier(0, e)).collect();
+        let l1_all: Vec<_> = (0..EXPERTS).filter(|&e| directory.in_tier(1, e)).collect();
+        let diag = format!(
+            "graced={} l0={l0_all:?} l1={l1_all:?} inbound={}",
+            host.graced(),
+            state.prefetch.describe(),
+        );
+        let l1_kept = directory.in_tier(1, 0) && directory.in_tier(1, 1);
+        let l0_lacked = (4..8).all(|expert| !directory.in_tier(0, expert));
+        let l1_lacked = (2..4).all(|expert| !directory.in_tier(1, expert));
         let victims: Vec<usize> = (0..EXPERTS).filter(|&expert| directory.in_tier(0, expert)).collect();
-        assert_eq!(victims.len(), 4, "four layer-0 incumbents kept before the pass: {victims:?}");
         let reuse = directory.reuse_now();
+        let mut rank_checks = Vec::new();
         for &victim in &victims {
             let victim_rank = reuse.rank(0, victim, Tier::HOST, Reader::Move, None);
             for skip in 4..8 {
-                let skip_rank = reuse.rank_of(0, skip, reuse.expected_with(0, skip, Tier::HOST, step.sequence() + 1, 1.0));
-                assert!(victim_rank < skip_rank, "incumbent (0, {victim}) must rank below skip (0, {skip})");
+                let skip_rank = reuse.rank_of(0, skip, reuse.expected_with(0, skip, Tier::HOST, next_step_sequence + 1, 1.0));
+                rank_checks.push((0, victim, skip, victim_rank, skip_rank));
+            }
+            for l1 in 0..2 {
+                let l1_rank = reuse.rank(1, l1, Tier::HOST, Reader::Move, None);
+                rank_checks.push((0, victim, l1, victim_rank, l1_rank));
             }
         }
+        for l1 in 0..2 {
+            let l1_rank = reuse.rank(1, l1, Tier::HOST, Reader::Move, None);
+            for skip in 2..4 {
+                let skip_rank = reuse.rank_of(1, skip, reuse.expected_with(1, skip, Tier::HOST, next_step_sequence + 1, 1.0));
+                rank_checks.push((1, l1, skip, l1_rank, skip_rank));
+            }
+        }
+        (counts, diag, l1_kept, l0_lacked, l1_lacked, victims, rank_checks)
+    };
+    assert_eq!(counts, (11, 5, 5), "record counts before the pass ({diag})");
+    assert!(l1_kept, "layer 1's incumbents kept");
+    assert!(l0_lacked, "layer 0's skips lacked");
+    assert!(l1_lacked, "layer 1's skips lacked");
+    assert_eq!(victims.len(), 4, "four layer-0 incumbents kept before the pass: {victims:?}");
+    for (layer, victim, other, victim_rank, other_rank) in rank_checks {
+        assert!(
+            victim_rank < other_rank,
+            "incumbent ({layer}, {victim}) ({victim_rank:?}) must rank below ({other}) ({other_rank:?})"
+        );
     }
+    let step = harness.two_row_step();
+    assert_eq!(step.sequence(), next_step_sequence);
     harness.front_at(&step, 0, &[4, 5, 6, 7]);
     eventually("layer 0's fourth skip never landed", || harness.in_tier(0, 7).is_some());
     harness.front_at(&step, 1, &[2, 3]);
