@@ -1407,6 +1407,35 @@ describe("drafter and download recovery", () => {
     expect(result.outcome).toBe("DownloadingDrafter")
     expect(recorded.started).toEqual([startedDrafter(foundId)])
   })
+
+  it("reports Installing when syncing an added model whose target download is already active", async () => {
+    const { run, recorded } = harness({
+      config: customModelsConfig({ added: { [addedId]: { revision: "c0ffee" } } }),
+      customModels: [nativeCustomModel({
+        modelId: addedId,
+        origin: { _tag: "Added", repository: "owner/model-GGUF", commit: "c0ffee" },
+        state: { _tag: "NotInstalled" },
+      })],
+      downloads: [targetDownload("target", { _tag: "Downloading", stage: "downloading", completedBytes: 4, totalBytes: 10, bytesPerSecond: 2 })],
+    })
+    const result = await run((commands) => commands.sync(addedId))
+    expect(result.outcome).toBe("Installing")
+    expect(recorded.started).toEqual([])
+  })
+
+  it("reports DownloadingDrafter or Updating when syncing while a drafter download is already active", async () => {
+    for (const [updateAvailable, expected] of [[false, "DownloadingDrafter"], [true, "Updating"]] as const) {
+      const { run, recorded } = harness({
+        customModels: [nativeCustomModel({
+          drafter: { method: { _tag: "DFlash" }, reference: drafterReference, state: { _tag: updateAvailable ? "Ready" : "NotInstalled" }, updateAvailable },
+        })],
+        downloads: [drafterDownload("drafter", { _tag: "Downloading", stage: "downloading", completedBytes: 3, totalBytes: 9, bytesPerSecond: 1 })],
+      })
+      const result = await run((commands) => commands.sync(foundId))
+      expect(result.outcome).toBe(expected)
+      expect(recorded.started).toEqual([])
+    }
+  })
 })
 
 describe("drafter updates", () => {
@@ -1590,6 +1619,24 @@ describe("added model updates", () => {
     }))
     expect(result.synced.outcome).toBe("AlreadyCurrent")
     expect(result.config.added[addedId]).toEqual({ revision: "c0ffee", projector: Option.none() })
+    expect(recorded.started).toEqual([])
+  })
+
+  it("reports Updating when syncing while a target update download is already active", async () => {
+    const { run, recorded } = updating({ downloads: [running] })
+    const result = await run((commands) => commands.sync(addedId))
+    expect(result.outcome).toBe("Updating")
+    expect(recorded.started).toEqual([])
+  })
+
+  it("reports AlreadyCurrent when an installed target is only optimizing", async () => {
+    const optimizing = update({
+      _tag: "Optimizing",
+      progress: { stage: "waiting", completed: 0, total: 1 },
+    })
+    const { run, recorded } = harness({ config: config(), customModels: [addedReady()], downloads: [optimizing] })
+    const result = await run((commands) => commands.sync(addedId))
+    expect(result.outcome).toBe("AlreadyCurrent")
     expect(recorded.started).toEqual([])
   })
 })

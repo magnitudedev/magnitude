@@ -76,6 +76,7 @@ import {
   downloadHasUnacknowledgedFailure,
   downloadIsActive,
   modelDownloadsFor,
+  transferProgress,
   type RelatedDownload,
 } from "./custom-model-downloads"
 import {
@@ -935,27 +936,45 @@ export const CustomModelCommandsLive: Layer.Layer<
       }
 
       if (Option.isNone(row) && !added) return yield* notFound(modelId)
+      const isAdded = added || Option.exists(row, (r) => Option.exists(r.origin, (o) => o._tag === "Added"))
       const attached = Option.flatMap(row, ({ drafter }) => drafter)
       const acquisition = Option.map(row, ({ acquisitionState }) => acquisitionState._tag)
-      const targetActive = Option.exists(currentDownload(related, "Target"), downloadIsActive)
-      const targetMissing = added && !targetActive
-        && Option.match(acquisition, { onNone: () => true, onSome: (tag) => tag === "NotInstalled" || tag === "InstallFailed" })
+      const targetDownload = currentDownload(related, "Target")
+      const targetActive = Option.exists(targetDownload, downloadIsActive)
       const current = { outcome: "AlreadyCurrent" as LocalModelSyncOutcome }
+      if (targetActive) {
+        const installed = Option.exists(row, localModelIsInstalled)
+        if (installed && !Option.exists(targetDownload, (download) => Option.isSome(transferProgress(download)))) {
+          return current
+        }
+        return { outcome: installed ? "Updating" as const : "Installing" as const }
+      }
+      const targetMissing = isAdded
+        && Option.match(acquisition, { onNone: () => true, onSome: (tag) => tag === "NotInstalled" || tag === "InstallFailed" })
       if (targetMissing) {
         return Option.isSome(yield* downloads.start(modelId, Option.none())) ? { outcome: "Installing" as const } : current
       }
       const updateCommit = Option.flatMap(Option.fromNullable(sourceState.localModels.find(({ id }) => id === modelId)),
         ({ source }) => source.updateCommit)
-      if ((added || Option.exists(row, (r) => Option.exists(r.origin, (o) => o._tag === "Added")))
-        && Option.isSome(updateCommit) && !targetActive
+      if (isAdded
+        && Option.isSome(updateCommit)
         && Option.exists(acquisition, (tag) => tag === "UpdateAvailable" || tag === "UpdateFailed")) {
         yield* downloads.start(modelId, Option.some("Update"))
         return { outcome: "Updating" as const }
       }
+      if (Option.exists(currentDownload(related, "Projector"), (download) => Option.isSome(transferProgress(download)))) {
+        return { outcome: "Updating" as const }
+      }
       const drafterUpdate = Option.exists(attached, ({ updateAvailable }) => updateAvailable)
       const drafterMissing = Option.exists(attached, ({ availability }) => availability._tag === "DownloadFailed")
-      const drafterActive = Option.exists(currentDownload(related, "Drafter"), downloadIsActive)
-      if ((!drafterUpdate && !drafterMissing) || drafterActive || targetActive) return current
+      const drafterDownload = currentDownload(related, "Drafter")
+      const drafterActive = Option.exists(drafterDownload, downloadIsActive)
+      if (drafterActive) {
+        return Option.exists(drafterDownload, (download) => Option.isSome(transferProgress(download)))
+          ? { outcome: drafterUpdate ? "Updating" as const : "DownloadingDrafter" as const }
+          : current
+      }
+      if (!drafterUpdate && !drafterMissing) return current
       const started = Option.isSome(yield* downloads.start(modelId, Option.some("Drafter")))
       return started ? { outcome: drafterUpdate ? "Updating" as const : "DownloadingDrafter" as const } : current
     }).pipe(Effect.mapError((cause) =>
