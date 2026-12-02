@@ -2608,15 +2608,22 @@ impl Prefetch {
         };
         // Beyond what its group's reserve (`HostRecords::reserve`) holds
         // past the reads ahead's staging, whose landings it counts already;
-        // none for the cover. For speculative `Carryover` and `Interest` reads,
-        // pass the full `reserve()` so `HostRecords::displaced_for_mut` always
+        // none for the cover. For speculative `Carryover` reads (and `Interest`
+        // reads on a tier with decode cache capacity beyond its reserve), pass
+        // the full `reserve()` so `HostRecords::displaced_for_mut` always
         // evaluates the real coldest resident victim on a full tier instead of
-        // silently bypassing victim ranking via the demand reserve pool.
+        // silently bypassing victim ranking via the demand reserve pool. On a
+        // pure-reserve tier (`capacity() == 0`, e.g. `Placer::Bank` where no
+        // cache residents exist above the reserve), `Interest` keeps only the
+        // demand portion (`reserve - ahead_staging`) so front-row hints can
+        // still land in the ahead staging slots.
+        let host = core.directory.host(core.layers[rep].group);
         let keep = match claim_kind {
-            AheadClaim::Carryover { .. } | AheadClaim::Interest { .. } => {
-                core.directory.host(core.layers[rep].group).reserve()
+            AheadClaim::Carryover { .. } => host.reserve(),
+            AheadClaim::Interest { .. } if host.capacity() > 0 => host.reserve(),
+            AheadClaim::Interest { .. } | AheadClaim::None => {
+                ahead_staging.map_or(0, |ahead| host.reserve().saturating_sub(ahead))
             }
-            AheadClaim::None => ahead_staging.map_or(0, |ahead| core.directory.host(core.layers[rep].group).reserve().saturating_sub(ahead)),
         };
         let claim = match claim_kind {
             AheadClaim::Interest { step, p, path_cost } => {
