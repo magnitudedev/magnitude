@@ -1555,7 +1555,7 @@ mod tests {
         assert_eq!(find(&cache, &a, 4096).1, Some(a_64));
         assert_eq!(find(&cache, &a, 4096).2, 4096 - 64);
         for entry in &cache.entries {
-            let (fallback_id, saved_tokens) = PrefixCache::compute_fallback(&cache.entries, entry);
+            let (fallback_id, saved_tokens) = PrefixCache::compute_fallback(&cache.entries, entry, cache.thresholds().min_prefix_hit);
             assert_eq!(
                 (entry.fallback_id, entry.saved_tokens),
                 (fallback_id, saved_tokens)
