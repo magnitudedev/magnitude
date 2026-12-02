@@ -284,6 +284,7 @@ impl Claim {
         if entry.bytes > target {
             state.resize(self.id(), target);
         }
+        state.entry(self.id()).reserved_floor = if kept > 0 { target } else { 0 };
         kept
     }
 

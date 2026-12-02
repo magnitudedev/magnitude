@@ -292,7 +292,8 @@ impl State {
         // reservations across batches/points, released whole when their holder
         // drops.
         if !matches!(entry.holding, Holding::Pool(_) | Holding::Committed(CommittedKind::Upload | CommittedKind::Measurement)) {
-            self.resize(id, entry.bytes - held);
+            let next = entry.bytes.saturating_sub(held).max(entry.reserved_floor).max(allocated);
+            self.resize(id, next);
         }
     }
 }

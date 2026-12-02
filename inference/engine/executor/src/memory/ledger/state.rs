@@ -531,7 +531,19 @@ impl State {
     pub(super) fn insert(&mut self, holding: Holding, bytes: u64) -> EntryId {
         let id = self.next;
         self.next += 1;
-        self.held.insert(id, Entry { holding, bytes, allocated: 0, wired: 0, releasing: 0, claimed: 0, value: Value::NONE });
+        self.held.insert(
+            id,
+            Entry {
+                holding,
+                bytes,
+                allocated: 0,
+                wired: 0,
+                releasing: 0,
+                claimed: 0,
+                reserved_floor: 0,
+                value: Value::NONE,
+            },
+        );
         self.count(holding, bytes, true);
         id
     }
@@ -620,7 +632,9 @@ impl State {
         }
         self.count(entry.holding, entry.bytes, false);
         self.count(entry.holding, bytes, true);
-        self.entry(id).bytes = bytes;
+        let entry = self.entry(id);
+        entry.bytes = bytes;
+        entry.reserved_floor = entry.reserved_floor.min(bytes);
     }
 
     /// Entry `from`'s bytes, and what of them is allocated, join committed
@@ -644,7 +658,11 @@ impl State {
         );
         self.count(entry.holding, entry.bytes, false);
         self.count(holding, entry.bytes, true);
-        self.entry(id).holding = holding;
+        let entry = self.entry(id);
+        entry.holding = holding;
+        if !matches!(holding, Holding::Committed(_)) {
+            entry.reserved_floor = 0;
+        }
     }
 
     /// Entry `id` was let go: its bytes are free.

@@ -4281,3 +4281,103 @@ fn hybrid_kv_history_growth_reserves_history_block_with_small_free_room() {
         .change(|_| state_pool.take(&state_pool.change(), HISTORY_BLOCK, Pageable))
         .expect("128 KiB history block allocates physically");
 }
+
+/// Regression test: a `CommittedKind::Arena` peak reserve preserved via
+/// `Claim::fit_allocated_with_reserve` must NOT evaporate when temporary or
+/// replaced scratch buffers are freed (`State::entry_freed`), so background
+/// `CacheKind::Bank` growth cannot steal the runtime-scratch reserve; while an
+/// unreserved `fit_allocated()` claim still shrinks on free and dropping the
+/// claim releases the entire reservation whole.
+#[test]
+fn arena_reserved_floor_survives_temporary_frees_and_blocks_bank_growth() {
+    const MIB: u64 = 1 << 20;
+    const BUDGET: u64 = 512 * MIB;
+    const INITIAL_CLAIM: u64 = 200 * MIB;
+    const PERMANENT: u64 = 40 * MIB;
+    const RESERVE: u64 = 60 * MIB;
+    const TEMP: u64 = 30 * MIB;
+
+    let mut clock = Clock::new();
+    let scope = Ledgers::new();
+    let ledger = scope.ledger(
+        seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([5; 16])),
+        shape(),
+    );
+    let records_pool = ledger
+        .pool_block(PoolClass::Records, NonZeroU64::new(64 * MIB).unwrap())
+        .blocks;
+    ledger.read(ledger.sampled(clock.next()), device(BUDGET, BUDGET));
+
+    let mut arena = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Arena, INITIAL_CLAIM))
+        .expect("arena claim fits");
+    let arena_entry = arena.entry();
+    ledger
+        .change(|_| arena_entry.take(&arena_entry.change(), PERMANENT, Pageable))
+        .expect("permanent arena allocation fits");
+    let kept = arena.fit_allocated_with_reserve(RESERVE);
+    assert_eq!(kept, RESERVE);
+    assert_eq!(arena.bytes(), PERMANENT + RESERVE);
+    assert_eq!(arena.allocated_bytes(), PERMANENT);
+
+    // Allocate and drop a temporary buffer inside the reserve (modelling
+    // per-step `upload_i32` or evicted `BoundBarFamily` prefill scratch).
+    ledger
+        .change(|_| arena_entry.take(&arena_entry.change(), TEMP, Pageable))
+        .expect("temp arena allocation fits in reserve");
+    assert_eq!(arena.allocated_bytes(), PERMANENT + TEMP);
+    ledger.change(|_| arena_entry.freed(&arena_entry.change(), TEMP, Pageable));
+    assert_eq!(
+        arena.bytes(),
+        PERMANENT + RESERVE,
+        "reserved_floor must keep Arena reservation intact across temporary frees"
+    );
+    assert_eq!(arena.allocated_bytes(), PERMANENT);
+
+    // Background bank growth can take only free room outside `PERMANENT + RESERVE`.
+    let bank_room = BUDGET - (PERMANENT + RESERVE);
+    assert_eq!(ledger.estimate().free(), bank_room);
+    assert!(
+        ledger.cache(CacheKind::Bank, bank_room + MIB, super::Reclaim::Unbacked).is_err(),
+        "bank cache must not steal unallocated bytes protected by reserved_floor"
+    );
+    let bank = ledger
+        .cache(CacheKind::Bank, bank_room, super::Reclaim::Unbacked)
+        .expect("bank fills remaining free room");
+    ledger
+        .change(|_| records_pool.take(&records_pool.change(), bank_room, Pageable))
+        .expect("bank physically fills non-reserved VRAM");
+    assert_eq!(ledger.estimate().free(), 0);
+    assert_eq!(ledger.estimate().allocatable(), RESERVE);
+
+    // Subsequent lazy runtime scratch up to the full `RESERVE` still succeeds.
+    ledger
+        .change(|_| arena_entry.take(&arena_entry.change(), RESERVE, Pageable))
+        .expect("full runtime-scratch reserve allocates cleanly with bank at ceiling");
+    assert_eq!(arena.bytes(), PERMANENT + RESERVE);
+    assert_eq!(arena.allocated_bytes(), PERMANENT + RESERVE);
+
+    // Freeing all allocations while holding `arena` keeps `reserved_floor`;
+    // dropping `arena` releases the entire reservation whole.
+    ledger.change(|_| arena_entry.freed(&arena_entry.change(), PERMANENT + RESERVE, Pageable));
+    assert_eq!(arena.bytes(), PERMANENT + RESERVE);
+    drop(arena_entry);
+    drop(arena);
+    assert_eq!(ledger.estimate().free(), PERMANENT + RESERVE);
+    drop(bank);
+    ledger.change(|_| records_pool.freed(&records_pool.change(), bank_room, Pageable));
+    assert_eq!(ledger.estimate().free(), BUDGET);
+
+    // Unreserved `fit_allocated()` (`reserve == 0`) still shrinks on free.
+    let mut unreserved = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Arena, 100 * MIB))
+        .expect("unreserved claim fits");
+    let unreserved_entry = unreserved.entry();
+    ledger
+        .change(|_| unreserved_entry.take(&unreserved_entry.change(), 40 * MIB, Pageable))
+        .expect("unreserved alloc fits");
+    unreserved.fit_allocated();
+    assert_eq!(unreserved.bytes(), 40 * MIB);
+    ledger.change(|_| unreserved_entry.freed(&unreserved_entry.change(), 10 * MIB, Pageable));
+    assert_eq!(unreserved.bytes(), 30 * MIB, "unreserved claim must still shrink on free");
+}

@@ -254,6 +254,13 @@ pub struct Entry {
     /// allocate only once the holder's granules free them, not yet read by
     /// the holder (`Cached::take_claimed`). A shortage's yield is none of it.
     pub claimed: u64,
+    /// Non-shrinking reservation floor set by [`Claim::fit_allocated_with_reserve`]:
+    /// `entry_freed` never shrinks `bytes` below `reserved_floor` while this
+    /// committed claim lives, preventing reusable runtime-scratch reserves from
+    /// evaporating across temporary frees and being stolen by background cache
+    /// growth. Released whole when the claim drops. Always `<= bytes`, and `0`
+    /// for unreserved claims and cache entries.
+    pub reserved_floor: u64,
     pub value: Value,
 }
 
