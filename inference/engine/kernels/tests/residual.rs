@@ -5,7 +5,7 @@
 mod common;
 mod declared;
 
-use magnitude_kernels::{moe_tail, per_layer_inputs, post_norm_residual};
+use magnitude_kernels::{gated_post_norm_residual, moe_tail, per_layer_inputs, post_norm_residual};
 use seismic_lang::{
     checked::CheckedModule,
     entry::ElementBindings,
@@ -364,6 +364,83 @@ fn native_per_layer_inputs_match_portable_body() {
                 .collect::<Vec<_>>();
             assert_within_terms(
                 &format!("{:?} per_layer_inputs L {layers} M {rows} {table:?}", device.backend()),
+                &read_f32(&outcome.value),
+                &expected,
+                &terms,
+                4e-6,
+            );
+        }
+    }
+}
+
+#[test]
+fn native_gated_post_norm_residual_matches_portable_body() {
+    let module = crate::common::kernels();
+    for device in devices() {
+        let charges = seismic::Charges::tally(&device);
+        for (width, (rows, outputs), norm_dtype, gate_dtype) in [
+            (WIDTHS[0], (1, 1), DType::F32, DType::F32),
+            (WIDTHS[1], (9, 5), DType::BF16, DType::BF16),
+            (WIDTHS[2], (16, 16), DType::F32, DType::BF16),
+            // Exceeds 8192 register-cache threshold (uncached path) + tail elements.
+            (8453, (7, 4), DType::F32, DType::F32),
+        ] {
+            let residual = pattern(rows * width, 43, 40.0);
+            let mut projected = pattern(outputs * width, 47, 120.0);
+            projected[width / 3] = 3.0e4;
+            let norm = stored(norm_dtype, &pattern(width, 53, 2.0));
+            // Precomputed per-channel residual gate values, including boundary 0 and 1.
+            let mut gate_raw = pattern(width, 59, 1.0);
+            gate_raw[0] = 0.0;
+            gate_raw[1] = 1.0;
+            let gate = stored(gate_dtype, &gate_raw);
+            let selected = out_rows(rows, outputs);
+            let epsilon = 1e-6f32;
+            let expected = interpret(
+                module,
+                "gated_post_norm_residual",
+                &[("NW", norm_dtype), ("GW", gate_dtype)],
+                vec![
+                    floats(DType::F32, &[rows, width], &residual),
+                    floats(DType::F32, &[outputs, width], &projected),
+                    floats(norm_dtype, &[width], &norm),
+                    floats(gate_dtype, &[width], &gate),
+                    ints(&[outputs], &selected),
+                    Input::F32(epsilon),
+                ],
+            );
+            let kernel = declared::prepared(
+                &device,
+                &gated_post_norm_residual::native_entry_with(gated_post_norm_residual::Elements {
+                    NW: element(norm_dtype),
+                    GW: element(gate_dtype),
+                }),
+                &seismic::NativeSpecialization::new(),
+            )
+            .unwrap();
+            let outcome = kernel
+                .call(&charges, gated_post_norm_residual::Args {
+                    residual: &tensor(&device, DType::F32, &[rows as u64, width as u64], &residual),
+                    projected: &tensor(&device, DType::F32, &[outputs as u64, width as u64], &projected),
+                    norm: &tensor(&device, norm_dtype, &[width as u64], &norm),
+                    gate: &tensor(&device, gate_dtype, &[width as u64], &gate),
+                    out_rows: &i32_tensor(&device, &[outputs as u64], &selected),
+                    epsilon,
+                })
+                .unwrap();
+            let inverses = projected.chunks_exact(width).map(|row| inverse(row, epsilon)).collect::<Vec<_>>();
+            let terms = (0..outputs * width)
+                .map(|flat| {
+                    let (o, i) = (flat / width, flat % width);
+                    let normalized = f64::from(projected[flat]).abs() * inverses[o] * f64::from(norm[i]).abs();
+                    f64::from(residual[selected[o] as usize * width + i]).abs() * f64::from(gate[i]).abs() + normalized
+                })
+                .collect::<Vec<_>>();
+            assert_within_terms(
+                &format!(
+                    "{:?} gated_post_norm_residual D {width} O {outputs} NW {norm_dtype:?} GW {gate_dtype:?}",
+                    device.backend()
+                ),
                 &read_f32(&outcome.value),
                 &expected,
                 &terms,

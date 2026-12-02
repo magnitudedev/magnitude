@@ -3,7 +3,7 @@
 // (`lib/routed/down.cuh`), published into the result for
 // `routed_down_sited`.
 #define KERNEL_A SEISMIC_ELEMENT_A
-#define ROUTED_SOURCE_ROWS SEISMIC_CONST_SOURCE_ROWS
+#define ROUTED_SOURCE_ROWS SEISMIC_DIM_XS
 #define ROUTED_PROJECTED_OUT SEISMIC_OUT_PUBLISHED
 #define ROUTED_PROJECTED_S0 SEISMIC_PUBLISHED_STRIDE_0
 #define ROUTED_PROJECTED_S1 SEISMIC_PUBLISHED_STRIDE_1
@@ -30,6 +30,8 @@ __device__ __forceinline__ bool routed_down_left_absent(const int *step, unsigne
                                                         const int *routing, unsigned long long routing0,
                                                         unsigned long long routing1, unsigned flight,
                                                         unsigned width, unsigned choice) {
+    if (flight == 0u)
+        return false;
     return routed_down_left_absent_at(routed_down_routing_slot(step, step0, routing, routing0, flight),
                                       routing1, width, choice);
 }
@@ -37,6 +39,8 @@ __device__ __forceinline__ bool routed_down_left_absent(const int *step, unsigne
 #define ROUTED_DOWN_LATE_FAST_EXIT                                                                                    \
     do {                                                                                                              \
         if ((int)SEISMIC_PARAM_MODE == 3) {                                                                           \
+            if (SEISMIC_DIM_FLIGHT == 0)                                                                              \
+                return;                                                                                               \
             const int *routing_slot = routed_down_routing_slot(                                                       \
                 reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_STEP)), SEISMIC_STEP_STRIDE_0,               \
                 reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ROUTING)), SEISMIC_ROUTING_STRIDE_0,         \

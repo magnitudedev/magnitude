@@ -46,6 +46,45 @@ native post_norm_residual for cpu from "cpu/post_norm_residual.rs":
         shared_bytes (D * 4)
 
 
+# A gated sandwich-norm tail (Ergo): per-channel precomputed residual gate
+# (`gate[col]`) and branch-gated norm (`norm[col]`):
+#   result[row, col] = residual[out_rows[row], col] * f32(gate[col]) + projected[row, col] * inverse * f32(norm[col])
+fn gated_post_norm_residual[M, O, D](residual: &tensor[M, D] f32,
+    projected: &tensor[O, D] f32, norm: &tensor[D] NW, gate: &tensor[D] GW,
+    out_rows: &tensor[O] i32, epsilon: f32) -> tensor[O, D] f32:
+    let mut result = tensor[O, D] f32
+    parallel for row in 0..O:
+        let p = projected[row]
+        let inverse = rsqrt(sum_any_order(p * p) / f32(D) + epsilon)
+        parallel for col in 0..D:
+            result[row, col] = residual[out_rows[row], col] * f32(gate[col]) + projected[row, col] * inverse * f32(norm[col])
+    return result
+
+# One threadgroup per output row: the square sum, then the gated update.
+native gated_post_norm_residual for metal from "metal/gated_post_norm_residual.metal":
+    launch gated_post_norm_residual:
+        threadgroups (O, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native gated_post_norm_residual for cuda from "cuda/gated_post_norm_residual.cu":
+    launch gated_post_norm_residual:
+        threadgroups (O, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native gated_post_norm_residual for vulkan from "vulkan/gated_post_norm_residual.comp":
+    launch gated_post_norm_residual:
+        threadgroups (O, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (128)
+
+# CPU: one work item per output row, the norm and gate decoded into its shared bytes.
+native gated_post_norm_residual for cpu from "cpu/gated_post_norm_residual.rs":
+    launch gated_post_norm_residual:
+        threadgroups (O, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes (D * 8)
+
+
 # The tail of a feed-forward with a dense branch beside the routed experts:
 # each branch output is normalized with its own norm, their sum normalized
 # again, then added to the residual:

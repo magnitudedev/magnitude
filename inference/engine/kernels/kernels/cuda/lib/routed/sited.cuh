@@ -13,12 +13,16 @@
 #define ROUTED_SITE_STEP                                                                                   \
     streaming_step(reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_STEP)), SEISMIC_STEP_STRIDE_0)
 
+#ifndef ROUTED_SOURCE_ROWS
+#define ROUTED_SOURCE_ROWS SEISMIC_CONST_SOURCE_ROWS
+#endif
+
 #define ROUTED_SITE_AWAIT(m)                                                                               \
     __shared__ int site_answered;                                                                          \
     __shared__ u64 site_slot;                                                                              \
     if (threadIdx.x == 0) {                                                                                \
         const int *sources = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES));           \
-        if (SEISMIC_DIM_FLIGHT > 0 &&                                                                      \
+        if (SEISMIC_DIM_FLIGHT > 0 && ROUTED_SOURCE_ROWS > SEISMIC_CONST_SOURCE_SITE &&                    \
             streaming_site_any(sources, SEISMIC_SOURCES_STRIDE_0, SEISMIC_SOURCES_STRIDE_1,                \
                 SEISMIC_SOURCES_STRIDE_2, (unsigned)(SEISMIC_DIM_M * SEISMIC_DIM_K))) {                    \
             const u64 site_step = ROUTED_SITE_STEP;                                                        \

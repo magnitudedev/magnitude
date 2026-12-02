@@ -1891,6 +1891,32 @@ fn routed_gate_up_part[M, H, E, K, F, GS, US, TR, LB, FLIGHT, P](normalized: &te
                     product[row, choice, feature] = gated[0, feature]
 
 
+fn up_choice[M, H, E, F, US, TR](up_rows: &tensor[M, H] f32, expert_up: &tensor[E, F, H] EUW,
+    tier_up: &tensor[TR, F, H] EUW, up_scale: &tensor[US] f32, activation: i32,
+    row: i32, expert: i32, record: i32, out: &mut tensor[1, F] A)
+    where US >= 0 and TR >= 0:
+    if record == -1:
+        for feature in 0..F:
+            out[0, feature] = 0.0
+    else:
+        let mut up_factor = f32(1.0)
+        if US > 0:
+            up_factor = up_scale[expert]
+        let mut up = tensor[1, F] A
+        let mut activated = tensor[1, F] A
+        for feature in 0..F:
+            let mut u = f32(0.0)
+            for source in 0..H:
+                if record >= 0:
+                    u = fma(up_rows[row, source], f32(expert_up[record, feature, source]), u)
+                else:
+                    u = fma(up_rows[row, source], f32(tier_up[-2 - record, feature, source]), u)
+            up[0, feature] = u * up_factor
+        activate(up, activated, activation)
+        for feature in 0..F:
+            out[0, feature] = activated[0, feature]
+
+
 # Decode expansion (M <= VERIFY_ROWS), up-only experts: per choice,
 # A(act(A(us * up))) (`activation`: 2 ReLU²; `us` the choice's expert's
 # `up_scale`), its weights read where `decode_source` names.
@@ -1905,27 +1931,42 @@ fn routed_up[M, H, E, K, F, US, XS, TR](normalized: &tensor[M, H] A,
         for choice in 0..K:
             let expert = routes[row, choice]
             let record = decode_source(sources, i32(row), i32(choice), expert)
-            if record == -1:
-                for feature in 0..F:
-                    product[row, choice, feature] = 0.0
-            else:
-                let mut up_factor = f32(1.0)
-                if US > 0:
-                    up_factor = up_scale[expert]
-                let mut up = tensor[1, F] A
+            let mut activated = tensor[1, F] A
+            up_choice(up_rows, expert_up, tier_up, up_scale, activation, i32(row), expert, record, activated)
+            for feature in 0..F:
+                product[row, choice, feature] = activated[0, feature]
+    return product
+
+
+# Streamed plain-expansion counterpart to `routed_gate_up_part`: writes selected
+# choices into `product` according to `late` (0: all, 1: left-absent and now
+# sourced, 2: bank-resident hits, 3: all sourced).
+fn routed_up_part[M, H, E, K, F, US, TR, FLIGHT, P](normalized: &tensor[M, H] A,
+    routes: &tensor[M, K] i32, sources: &tensor[SOURCE_ROWS, M, K] i32, expert_up: &tensor[E, F, H] EUW,
+    tier_up: &tensor[TR, F, H] EUW, up_scale: &tensor[US] f32, activation: i32,
+    routing: &tensor[FLIGHT, ROUTING_WORDS(P)] i32, step: &tensor[STEP_WORDS] i32, late: i32,
+    product: &mut tensor[M, K, F] A)
+    where US >= 0 and TR >= 0 and FLIGHT > 0 and FLIGHT < 65536 and P >= M * K and M <= VERIFY_ROWS:
+    let mut up_rows = tensor[M, H] f32
+    operand_rows(normalized, operands(expert_up), up_rows)
+    let slot = flight_slot[FLIGHT = FLIGHT](step_sequence(step))
+    for row in 0..M:
+        for choice in 0..K:
+            let expert = routes[row, choice]
+            let record = decode_source(sources, i32(row), i32(choice), expert)
+            let absent = routing[slot, ROUTING_SOURCE(P, row * K + choice)] == -1
+            let mut mine = true
+            if late == 1:
+                mine = absent and record != -1
+            if late == 2:
+                mine = record >= 0
+            if late == 3:
+                mine = record != -1
+            if mine:
                 let mut activated = tensor[1, F] A
-                for feature in 0..F:
-                    let mut u = f32(0.0)
-                    for source in 0..H:
-                        if record >= 0:
-                            u = fma(up_rows[row, source], f32(expert_up[record, feature, source]), u)
-                        else:
-                            u = fma(up_rows[row, source], f32(tier_up[-2 - record, feature, source]), u)
-                    up[0, feature] = u * up_factor
-                activate(up, activated, activation)
+                up_choice(up_rows, expert_up, tier_up, up_scale, activation, i32(row), expert, record, activated)
                 for feature in 0..F:
                     product[row, choice, feature] = activated[0, feature]
-    return product
 
 
 # A decode step's down projection of each choice (`routed_output`,
@@ -2132,12 +2173,27 @@ native routed_up for metal from "metal/routed_up.metal":
     records (expert_up, tier_up)
     project routed choice (expert_up)
 
+native routed_up_part for metal from "metal/routed_up_part.metal":
+    static (H, K, F, US)
+    records (expert_up, tier_up)
+    project routed choice (expert_up)
+
 native routed_up for cuda from "cuda/routed_up.cu":
     static (H, K, F, US)
     records (expert_up, tier_up)
     project routed choice (expert_up)
 
+native routed_up_part for cuda from "cuda/routed_up_part.cu":
+    static (H, K, F, US)
+    records (expert_up, tier_up)
+    project routed choice (expert_up)
+
 native routed_up for vulkan from "vulkan/routed_up.comp":
+    static (H, K, F, US)
+    records (expert_up, tier_up)
+    project routed choice (expert_up)
+
+native routed_up_part for vulkan from "vulkan/routed_up_part.comp":
     static (H, K, F, US)
     records (expert_up, tier_up)
     project routed choice (expert_up)
@@ -2883,12 +2939,13 @@ fn routed_site_request[M, H, K, FLIGHT, R](step: &tensor[STEP_WORDS] i32,
     site_publish[FLIGHT = FLIGHT, R = R](step, routes, sources, weights, normalized, site, site_rows)
 
 # Whether any choice of the step is the CPU's (SOURCE_SITE >= 0).
-fn any_sited[M, K](sources: &tensor[SOURCE_ROWS, M, K] i32) -> bool:
+fn any_sited[XS, M, K](sources: &tensor[XS, M, K] i32) -> bool where XS >= 0:
     let mut sited = false
-    for row in 0..M:
-        for choice in 0..K:
-            if sources[SOURCE_SITE, row, choice] >= 0:
-                sited = true
+    if XS > SOURCE_SITE:
+        for row in 0..M:
+            for choice in 0..K:
+                if sources[SOURCE_SITE, row, choice] >= 0:
+                    sited = true
     return sited
 
 
@@ -2913,20 +2970,24 @@ fn any_sited[M, K](sources: &tensor[SOURCE_ROWS, M, K] i32) -> bool:
 #   (`routing[slot, ROUTING_SOURCE(P, row * K + choice)] == -1`) that the
 #   landing has since sourced (`record != -1`), leaving every other choice
 #   untouched in `published`.
-fn routed_down_project[M, H, E, K, F, TR, FLIGHT, P](product: &tensor[M, K, F] A, routes: &tensor[M, K] i32,
-    sources: &tensor[SOURCE_ROWS, M, K] i32, expert_down: &tensor[E, H, F] EDW,
+fn routed_down_project[M, H, E, K, F, XS, TR, FLIGHT, P](product: &tensor[M, K, F] A, routes: &tensor[M, K] i32,
+    sources: &tensor[XS, M, K] i32, expert_down: &tensor[E, H, F] EDW,
     tier_down: &tensor[TR, H, F] EDW, routing: &tensor[FLIGHT, ROUTING_WORDS(P)] i32,
     step: &tensor[STEP_WORDS] i32, mode: i32, published: &mut tensor[M, K, H] A)
-    where TR >= 0 and FLIGHT > 0 and FLIGHT < 65536 and P >= M * K and M <= VERIFY_ROWS:
-    let slot = flight_slot[FLIGHT = FLIGHT](step_sequence(step))
+    where XS >= 0 and TR >= 0 and FLIGHT >= 0 and FLIGHT < 65536 and P >= 0 and (FLIGHT == 0 or P >= M * K) and M <= VERIFY_ROWS:
+    let mut slot = i32(0)
+    if FLIGHT > 0:
+        slot = flight_slot[FLIGHT = FLIGHT](step_sequence(step))
     for row in 0..M:
         for choice in 0..K:
             let record = decode_source(sources, i32(row), i32(choice), routes[row, choice])
-            let absent = routing[slot, ROUTING_SOURCE(P, row * K + choice)] == -1
             let mut active = true
             if mode == 2:
                 active = record != -1
             if mode == 3:
+                let mut absent = false
+                if FLIGHT > 0:
+                    absent = routing[slot, ROUTING_SOURCE(P, row * K + choice)] == -1
                 active = absent and record != -1
             if active:
                 let mut down_row = tensor[F] f32
@@ -2941,21 +3002,154 @@ fn routed_down_project[M, H, E, K, F, TR, FLIGHT, P](product: &tensor[M, K, F] A
                                 projected = fma(down_row[feature], f32(tier_down[-2 - record, column, feature]), projected)
                     published[row, choice, column] = projected
 
-fn routed_down_sited[M, H, K, FLIGHT, SW](base: &tensor[M, H] f32,
-    published: &tensor[M, K, H] A, sources: &tensor[SOURCE_ROWS, M, K] i32, weights: &tensor[M, K] f32,
+fn routed_down_sited[M, H, K, XS, FLIGHT, SW](base: &tensor[M, H] f32,
+    published: &tensor[M, K, H] A, sources: &tensor[XS, M, K] i32, weights: &tensor[M, K] f32,
     step: &tensor[STEP_WORDS] i32, site: &await mut tensor[FLIGHT, SW] i32,
     site_output: &await tensor[FLIGHT, VERIFY_ROWS, H] f32) -> tensor[M, H] R
-    where FLIGHT >= 0 and FLIGHT < 65536 and M <= VERIFY_ROWS and ((FLIGHT == 0 and SW == 0) or (FLIGHT > 0 and SW % 2 == 0 and SW >= SLOT_PAYLOAD)):
+    where XS >= 0 and FLIGHT >= 0 and FLIGHT < 65536 and M <= VERIFY_ROWS and ((FLIGHT == 0 and SW == 0) or (FLIGHT > 0 and SW % 2 == 0 and SW >= SLOT_PAYLOAD)):
     let mut value = tensor[M, H] R
-    let q = step_sequence(step)
     let mut slot = i32(0)
     let mut answered = false
-    if FLIGHT > 0:
+    if FLIGHT > 0 and XS > SOURCE_SITE:
+        let q = step_sequence(step)
         slot = flight_slot[FLIGHT = FLIGHT](q)
         if any_sited(sources):
             answered = slot_succeeded(site, slot, q)
     decode_join(base, published, weights, site_output, slot, answered, value)
     return value
+
+native routed_down_project for cpu from "cpu/routed_down_project.rs":
+    records (expert_down, tier_down)
+    project quantized rows (EDW) over (M * K, F) operand (product)
+    launch routed_down_project_rows:
+        threadgroups (ceil_div(H, ROWS), M * K, 1)
+        threads_per_threadgroup (1, 1, 1)
+
+native routed_down_sited for cpu from "cpu/routed_down_sited.rs":
+    launch routed_down_sited:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes (H * 8)
+
+
+# Per-expert RMSNorm over grouped or choice-published expert outputs `[B, T, H]`:
+# for each active block `b` (`i32(b) < used[0]`) with `e = experts[b]` in `0..E`
+# and row `t`, normalizes `rows[b, t]` in F32 and scales by `norm[e]` into
+# `result[b, t]`; active blocks with out-of-range `e` (`e < 0` or `e >= E`)
+# write zeros without reading `norm`; inactive blocks (`i32(b) >= used[0]`) are
+# skipped without reading `experts`, `rows`, or `norm` and leave `result[b]`
+# untouched.
+fn routed_expert_norm[B, T, H, E](rows: &tensor[B, T, H] A,
+    experts: &tensor[B] i32, used: &tensor[1] i32, norm: &tensor[E, H] NW,
+    epsilon: f32, result: &mut tensor[B, T, H] A):
+    parallel for b in 0..B:
+        if i32(b) < used[0]:
+            let e = experts[b]
+            parallel for t in 0..T:
+                if e >= 0 and e < i32(E):
+                    let r = f32(rows[b, t])
+                    let inverse = rsqrt(sum_any_order(r * r) / f32(H) + epsilon)
+                    parallel for h in 0..H:
+                        result[b, t, h] = f32(rows[b, t, h]) * inverse * f32(norm[e, h])
+                else:
+                    parallel for h in 0..H:
+                        result[b, t, h] = f32(0.0)
+
+native routed_expert_norm for metal from "metal/routed_expert_norm.metal":
+    launch routed_expert_norm:
+        threadgroups (T, B, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native routed_expert_norm for cuda from "cuda/routed_expert_norm.cu":
+    launch routed_expert_norm:
+        threadgroups (T, B, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native routed_expert_norm for vulkan from "vulkan/routed_expert_norm.comp":
+    launch routed_expert_norm:
+        threadgroups (T, B, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (128)
+
+native routed_expert_norm for cpu from "cpu/routed_expert_norm.rs":
+    launch routed_expert_norm:
+        threadgroups (T, B, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes (H * 8)
+
+# Fused norm-aware unsited combine over choice-published expert outputs `[M, K, H]`:
+# for each row `m` and choice `k` with `e = routes[m, k]` in `0..E`, normalizes
+# `published[m, k]` in F32 with `norm[e]`, rounds each normalized value to `A`
+# (matching unfused `routed_expert_norm` + weighted combine), weights by
+# `weights[m, k]`, accumulates in choice order, and adds to `base[m]`. Choices
+# with out-of-range `e` are skipped.
+fn routed_down_norm_combine[M, H, K, E](
+    base: &tensor[M, H] f32,
+    published: &tensor[M, K, H] A,
+    routes: &tensor[M, K] i32,
+    weights: &tensor[M, K] f32,
+    norm: &tensor[E, H] NW,
+    epsilon: f32) -> tensor[M, H] R
+    where M <= VERIFY_ROWS:
+    let mut normed = tensor[M, K, H] A
+    parallel for row in 0..M:
+        parallel for k in 0..K:
+            let e = routes[row, k]
+            if e >= 0 and e < i32(E):
+                let p = f32(published[row, k])
+                let inv = rsqrt(sum_any_order(p * p) / f32(H) + epsilon)
+                parallel for h in 0..H:
+                    normed[row, k, h] = f32(published[row, k, h]) * inv * f32(norm[e, h])
+            else:
+                parallel for h in 0..H:
+                    normed[row, k, h] = f32(0.0)
+    let mut result = tensor[M, H] R
+    parallel for row in 0..M:
+        parallel for h in 0..H:
+            let mut sum = f32(0.0)
+            for k in 0..K:
+                let e = routes[row, k]
+                if e >= 0 and e < i32(E):
+                    sum = fma(weights[row, k], f32(normed[row, k, h]), sum)
+            result[row, h] = base[row, h] + sum
+    return result
+
+native routed_down_norm_combine for metal from "metal/routed_down_norm_combine.metal":
+    scratch inv_rms bytes (M * K * 4)
+    launch routed_down_norm_combine_rms:
+        threadgroups (K, M, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_down_norm_combine_sum:
+        threadgroups (ceil_div(H, 1024), M, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native routed_down_norm_combine for cuda from "cuda/routed_down_norm_combine.cu":
+    scratch inv_rms bytes (M * K * 4)
+    launch routed_down_norm_combine_rms:
+        threadgroups (K, M, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_down_norm_combine_sum:
+        threadgroups (ceil_div(H, 1024), M, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native routed_down_norm_combine for vulkan from "vulkan/routed_down_norm_combine.comp":
+    scratch inv_rms bytes (M * K * 4)
+    launch routed_down_norm_combine_rms:
+        threadgroups (K, M, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (128)
+    launch routed_down_norm_combine_sum:
+        threadgroups (ceil_div(H, 1024), M, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native routed_down_norm_combine for cpu from "cpu/routed_down_norm_combine.rs":
+    scratch inv_rms bytes (M * K * 4)
+    launch routed_down_norm_combine_rms:
+        threadgroups (K, M, 1)
+        threads_per_threadgroup (1, 1, 1)
+    launch routed_down_norm_combine_sum:
+        threadgroups (ceil_div(H, 256), M, 1)
+        threads_per_threadgroup (1, 1, 1)
 
 # A streamed decode layer's combine, Qwen's fused form, in two entries by
 # every rule of the general form's: `routed_output_project` publishes each

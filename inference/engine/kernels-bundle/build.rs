@@ -83,11 +83,10 @@ const STREAMING_ENTRIES: &[&str] = &[
     "routed_select_streamed",
     "routed_land",
     "routed_site_request",
-    "routed_down_project",
-    "routed_down_sited",
     "routed_output_project",
     "routed_output_sited",
     "routed_gate_up_part",
+    "routed_up_part",
     "routed_step",
     "routed_scratch_request",
     "routed_round",
@@ -317,6 +316,10 @@ const STREAMING_LIBRARIES: &[(&str, &str)] = &[
     (
         "lib/routed/gate_up",
         "the decode expansion's body, shared by `routed_gate_up` and `routed_gate_up_part`",
+    ),
+    (
+        "lib/routed/up",
+        "the decode up-only expansion's body, shared by `routed_up` and `routed_up_part`",
     ),
     (
         "lib/routed/output_sum",

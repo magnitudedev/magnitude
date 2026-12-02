@@ -7,6 +7,7 @@
 // (`lib/routed/sited.h`), after the slot-order sum.
 
 #define KERNEL_A SEISMIC_ELEMENT_A
+#define ROUTED_SOURCE_ROWS SEISMIC_DIM_XS
 #include "lib/streaming/control.h"
 #include "../streaming/site.hpp"
 #include "lib/routed/routed.h"
@@ -75,8 +76,10 @@ kernel void routed_down_sited(
     ulong q = 0ul;
     ulong slot = 0ul;
     if (tid == 0u) {
-        q = streaming_step(step, SEISMIC_STEP_STRIDE_0);
-        slot = SEISMIC_DIM_FLIGHT > 0 ? (q % ulong(SEISMIC_DIM_FLIGHT)) : 0ul;
+        if (SEISMIC_DIM_FLIGHT > 0 && SEISMIC_DIM_XS > SEISMIC_CONST_SOURCE_SITE) {
+            q = streaming_step(step, SEISMIC_STEP_STRIDE_0);
+            slot = q % ulong(SEISMIC_DIM_FLIGHT);
+        }
         slot_shared = slot;
     }
     const bool answered = routed::site_answered(sources, site + slot * SEISMIC_SITE_STRIDE_0, q, &ready, tid, seismic_words);

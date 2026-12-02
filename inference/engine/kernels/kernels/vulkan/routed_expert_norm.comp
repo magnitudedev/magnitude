@@ -1,0 +1,140 @@
+// routed_expert_norm: per-expert RMSNorm over `[B, T, H]` rows in F32,
+// writing `A(f32(rows[b, t, h]) * inverse * f32(norm[e, h]))` for `e = experts[b]`,
+// or zeros when `e < 0 || e >= E`. One workgroup of 256 invocations per `(b, t)`.
+// The Vulkan form of `metal/routed_expert_norm.metal`.
+#include <seismic/element.glsl>
+#include "lib/core/reduce.glsl"
+
+#define ROUTED_NORM_ROWS ELEMENT_OF(SEISMIC_ROWS)
+#define ROUTED_NORM_WEIGHT ELEMENT_OF(SEISMIC_NORM)
+
+vec4 routed_expert_norm_fma4(vec4 a, vec4 b, vec4 c) {
+    return vec4(seismic_fma_rn(a.x, b.x, c.x), seismic_fma_rn(a.y, b.y, c.y),
+        seismic_fma_rn(a.z, b.z, c.z), seismic_fma_rn(a.w, b.w, c.w));
+}
+
+float routed_expert_norm_sum4(vec4 v) {
+    return (v.x + v.y) + (v.z + v.w);
+}
+
+// Shared: one partial per subgroup (reduce_group_sum at float 0).
+void routed_expert_norm() {
+    const uint64_t b = gl_WorkGroupID.y;
+    const int used_blocks = element_i32_index(SEISMIC_PTR(SEISMIC_BUFFER_USED), 0ul);
+    if (used_blocks <= 0 || b >= uint64_t(used_blocks)) {
+        return;
+    }
+    const uint64_t width = SEISMIC_DIM_H;
+    const uint64_t width8 = width & ~7ul;
+    const uint64_t t = gl_WorkGroupID.x;
+    const uint thread = SEISMIC_THREAD;
+    const uint64_t threads = uint64_t(gl_WorkGroupSize.x);
+    const uint64_t step8 = threads * 8ul;
+    const uint64_t base_i = uint64_t(thread) * 8ul;
+    const Out result = out_offset(SEISMIC_OUT_RESULT, b * SEISMIC_RESULT_STRIDE_0 + t * SEISMIC_RESULT_STRIDE_1);
+    const int e = element_i32_index(SEISMIC_PTR(SEISMIC_BUFFER_EXPERTS), b * SEISMIC_EXPERTS_STRIDE_0);
+    if (e < 0 || uint64_t(e) >= SEISMIC_DIM_E) {
+        if (SEISMIC_RESULT_STRIDE_2 == 1ul && stored_aligned16(out_stored(result, 0ul))) {
+            for (uint64_t i = base_i; i < width8; i += step8) {
+                out_put8(result, i, vec4(0.0), vec4(0.0));
+            }
+            for (uint64_t i = width8 + uint64_t(thread); i < width; i += threads) {
+                out_put(result, i, 0.0);
+            }
+        } else {
+            for (uint64_t i = uint64_t(thread); i < width; i += threads) {
+                out_put(result, i * SEISMIC_RESULT_STRIDE_2, 0.0);
+            }
+        }
+        return;
+    }
+    const float epsilon = element_word_f32(SEISMIC_PARAM_EPSILON);
+    const uint64_t row_offset = b * SEISMIC_ROWS_STRIDE_0 + t * SEISMIC_ROWS_STRIDE_1;
+    const uint64_t row_base = SEISMIC_PTR(SEISMIC_BUFFER_ROWS)
+        + row_offset * uint64_t(ELEMENT_BYTES(ROUTED_NORM_ROWS));
+    const bool r_vec8 = SEISMIC_ROWS_STRIDE_2 == 1ul && (row_base & 15ul) == 0ul;
+    // Cache up to 4 × 8 = 32 floats per thread (width8 <= 8192 for 256 threads)
+    // in VGPRs so `rows[b, t]` is read once from DRAM across both passes.
+    const bool cache_r = r_vec8 && width8 <= step8 * 4ul;
+    vec4 r_even[4];
+    vec4 r_odd[4];
+    float squares = 0.0;
+    if (cache_r) {
+        vec4 sq4 = vec4(0.0);
+        [[unroll]] for (uint slot = 0u; slot < 4u; ++slot) {
+            const uint64_t i = base_i + uint64_t(slot) * step8;
+            if (i < width8) {
+                vec4 even, odd;
+                element_load8(ROUTED_NORM_ROWS, row_base, i, even, odd);
+                r_even[slot] = even;
+                r_odd[slot] = odd;
+                sq4 = routed_expert_norm_fma4(even, even, sq4);
+                sq4 = routed_expert_norm_fma4(odd, odd, sq4);
+            }
+        }
+        squares = routed_expert_norm_sum4(sq4);
+        seismic_strided_from(uint64_t, i, width8, uint64_t(thread), width, threads) {
+            const float v = element_at(ROUTED_NORM_ROWS, row_base, i);
+            squares = seismic_fma_rn(v, v, squares);
+        }
+    } else if (r_vec8) {
+        vec4 sq4 = vec4(0.0);
+        seismic_strided(uint64_t, i, base_i, width8, step8) {
+            vec4 even, odd;
+            element_load8(ROUTED_NORM_ROWS, row_base, i, even, odd);
+            sq4 = routed_expert_norm_fma4(even, even, sq4);
+            sq4 = routed_expert_norm_fma4(odd, odd, sq4);
+        }
+        squares = routed_expert_norm_sum4(sq4);
+        seismic_strided_from(uint64_t, i, width8, uint64_t(thread), width, threads) {
+            const float v = element_at(ROUTED_NORM_ROWS, row_base, i);
+            squares = seismic_fma_rn(v, v, squares);
+        }
+    } else {
+        seismic_strided(uint64_t, i, uint64_t(thread), width, threads) {
+            const float v = element_at(ROUTED_NORM_ROWS, SEISMIC_PTR(SEISMIC_BUFFER_ROWS),
+                row_offset + i * SEISMIC_ROWS_STRIDE_2);
+            squares = seismic_fma_rn(v, v, squares);
+        }
+    }
+    squares = reduce_group_sum(squares, 0u);
+    const float inverse = inversesqrt(seismic_div_rn(squares, float(width)) + epsilon);
+    const uint64_t norm_offset = uint64_t(e) * SEISMIC_NORM_STRIDE_0;
+    const uint64_t norm_base = SEISMIC_PTR(SEISMIC_BUFFER_NORM)
+        + norm_offset * uint64_t(ELEMENT_BYTES(ROUTED_NORM_WEIGHT));
+    const bool update_vec8 = r_vec8 && SEISMIC_NORM_STRIDE_1 == 1ul
+        && SEISMIC_RESULT_STRIDE_2 == 1ul && (norm_base & 15ul) == 0ul
+        && stored_aligned16(out_stored(result, 0ul));
+    if (update_vec8) {
+        if (cache_r) {
+            [[unroll]] for (uint slot = 0u; slot < 4u; ++slot) {
+                const uint64_t i = base_i + uint64_t(slot) * step8;
+                if (i < width8) {
+                    vec4 n_even, n_odd;
+                    element_load8(ROUTED_NORM_WEIGHT, norm_base, i, n_even, n_odd);
+                    out_put8(result, i, r_even[slot] * inverse * n_even, r_odd[slot] * inverse * n_odd);
+                }
+            }
+        } else {
+            for (uint64_t i = base_i; i < width8; i += step8) {
+                vec4 r_ev, r_od, n_even, n_odd;
+                element_load8(ROUTED_NORM_ROWS, row_base, i, r_ev, r_od);
+                element_load8(ROUTED_NORM_WEIGHT, norm_base, i, n_even, n_odd);
+                out_put8(result, i, r_ev * inverse * n_even, r_od * inverse * n_odd);
+            }
+        }
+        for (uint64_t i = width8 + uint64_t(thread); i < width; i += threads) {
+            const float rv = element_at(ROUTED_NORM_ROWS, row_base, i);
+            const float nv = element_at(ROUTED_NORM_WEIGHT, norm_base, i);
+            out_put(result, i, rv * inverse * nv);
+        }
+    } else {
+        for (uint64_t i = uint64_t(thread); i < width; i += threads) {
+            const float rv = element_at(ROUTED_NORM_ROWS, SEISMIC_PTR(SEISMIC_BUFFER_ROWS),
+                row_offset + i * SEISMIC_ROWS_STRIDE_2);
+            const float nv = element_at(ROUTED_NORM_WEIGHT, SEISMIC_PTR(SEISMIC_BUFFER_NORM),
+                norm_offset + i * SEISMIC_NORM_STRIDE_1);
+            out_put(result, i * SEISMIC_RESULT_STRIDE_2, rv * inverse * nv);
+        }
+    }
+}

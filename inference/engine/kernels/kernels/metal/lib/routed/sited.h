@@ -40,13 +40,17 @@ struct PublishedProjections {
     }
 };
 
+#ifndef ROUTED_SOURCE_ROWS
+#define ROUTED_SOURCE_ROWS SEISMIC_CONST_SOURCE_ROWS
+#endif
+
 // Whether the CPU answered step `q`'s request at `slot`, the step's slot of
 // the site table, `ready` the group's word. Every thread calls it.
 inline bool site_answered(device const int *sources, SYSTEM int *slot, ulong q, threadgroup int *ready, uint tid,
     constant ulong *seismic_words) {
     if (tid == 0) {
         const uint choices = uint(SEISMIC_DIM_M) * uint(SEISMIC_DIM_K);
-        *ready = SEISMIC_DIM_FLIGHT > 0
+        *ready = SEISMIC_DIM_FLIGHT > 0 && ROUTED_SOURCE_ROWS > SEISMIC_CONST_SOURCE_SITE
             && streaming_site_any(sources, SEISMIC_SOURCES_STRIDE_0, SEISMIC_SOURCES_STRIDE_1,
                    SEISMIC_SOURCES_STRIDE_2, choices)
             && streaming_await_slot(slot, SEISMIC_SITE_STRIDE_1, q);

@@ -5,6 +5,7 @@
 // invocation 0 reads the CPU's answer when a choice is the CPU's
 // (`lib/routed/sited.glsl`).
 #define KERNEL_A SEISMIC_ELEMENT_A
+#define ROUTED_SOURCE_ROWS SEISMIC_DIM_XS
 #include "lib/core/activation.glsl"
 #include "lib/streaming/control.glsl"
 #include "../streaming/site.hpp"
@@ -15,7 +16,11 @@
 #include "lib/routed/down_sum.glsl"
 
 void routed_down_sited() {
-    const uint64_t q = streaming_step(SEISMIC_PTR(SEISMIC_BUFFER_STEP), SEISMIC_STEP_STRIDE_0);
-    const uint64_t slot = SEISMIC_DIM_FLIGHT > 0ul ? streaming_modulo(q, SEISMIC_DIM_FLIGHT) : 0ul;
+    uint64_t q = 0ul;
+    uint64_t slot = 0ul;
+    if (SEISMIC_DIM_FLIGHT > 0ul && SEISMIC_DIM_XS > SEISMIC_CONST_SOURCE_SITE) {
+        q = streaming_step(SEISMIC_PTR(SEISMIC_BUFFER_STEP), SEISMIC_STEP_STRIDE_0);
+        slot = streaming_modulo(q, SEISMIC_DIM_FLIGHT);
+    }
     routed_down_sum_channel(routed_site_answered(q, slot), slot);
 }

@@ -1,0 +1,116 @@
+// routed_down_norm_combine on Vulkan (contract and portable body in routed.seismic):
+// Two-launch fused norm-aware unsited combine with tiny `[M, K]` `inv_rms` scratch:
+// 1. `routed_down_norm_combine_rms`: workgroup `(k, m)` of 256 invocations computes
+//    `inv_rms[m * K + k] = (e >= 0 && e < E) ? inversesqrt(sum_sq / H + epsilon) : 0.0`.
+// 2. `routed_down_norm_combine_sum`: workgroup `(tile, m)` of 256 invocations (4 channels/invocation)
+//    accumulates `weights[m, k] * A(published[m, k, h] * inv_rms[m * K + k] * norm[e, h])`
+//    in choice order, adds `base[m, h]`, and writes `result[m, h]`.
+#include <seismic/element.glsl>
+#include "lib/core/reduce.glsl"
+
+#define ROUTED_COMBINE_PUB ELEMENT_OF(SEISMIC_PUBLISHED)
+#define ROUTED_COMBINE_NORM ELEMENT_OF(SEISMIC_NORM)
+
+vec4 routed_down_norm_combine_fma4(vec4 a, vec4 b, vec4 c) {
+    return vec4(seismic_fma_rn(a.x, b.x, c.x), seismic_fma_rn(a.y, b.y, c.y),
+        seismic_fma_rn(a.z, b.z, c.z), seismic_fma_rn(a.w, b.w, c.w));
+}
+
+float routed_down_norm_combine_sum4(vec4 v) {
+    return (v.x + v.y) + (v.z + v.w);
+}
+
+// Shared: one partial per subgroup (reduce_group_sum at float 0).
+void routed_down_norm_combine_rms() {
+    const uint64_t k = gl_WorkGroupID.x;
+    const uint64_t m = gl_WorkGroupID.y;
+    const uint thread = SEISMIC_THREAD;
+    const uint64_t slot = m * SEISMIC_DIM_K + k;
+    const int e = element_i32_index(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES),
+        m * SEISMIC_ROUTES_STRIDE_0 + k * SEISMIC_ROUTES_STRIDE_1);
+    if (e < 0 || uint64_t(e) >= SEISMIC_DIM_E) {
+        if (thread == 0u) {
+            element_f32_put(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_INV_RMS) + slot * 4ul, 0.0);
+        }
+        return;
+    }
+    const uint64_t width = SEISMIC_DIM_H;
+    const uint64_t width8 = width & ~7ul;
+    const uint64_t threads = uint64_t(gl_WorkGroupSize.x);
+    const uint64_t step8 = threads * 8ul;
+    const uint64_t base_i = uint64_t(thread) * 8ul;
+    const uint64_t row_offset = m * SEISMIC_PUBLISHED_STRIDE_0 + k * SEISMIC_PUBLISHED_STRIDE_1;
+    const uint64_t row_base = SEISMIC_PTR(SEISMIC_BUFFER_PUBLISHED)
+        + row_offset * uint64_t(ELEMENT_BYTES(ROUTED_COMBINE_PUB));
+    const bool p_vec8 = SEISMIC_PUBLISHED_STRIDE_2 == 1ul && (row_base & 15ul) == 0ul;
+    float squares = 0.0;
+    if (p_vec8) {
+        vec4 sq4 = vec4(0.0);
+        seismic_strided(uint64_t, i, base_i, width8, step8) {
+            vec4 even, odd;
+            element_load8(ROUTED_COMBINE_PUB, row_base, i, even, odd);
+            sq4 = routed_down_norm_combine_fma4(even, even, sq4);
+            sq4 = routed_down_norm_combine_fma4(odd, odd, sq4);
+        }
+        squares = routed_down_norm_combine_sum4(sq4);
+        seismic_strided_from(uint64_t, i, width8, uint64_t(thread), width, threads) {
+            const float v = element_at(ROUTED_COMBINE_PUB, row_base, i);
+            squares = seismic_fma_rn(v, v, squares);
+        }
+    } else {
+        seismic_strided(uint64_t, i, uint64_t(thread), width, threads) {
+            const float v = element_at(ROUTED_COMBINE_PUB, SEISMIC_PTR(SEISMIC_BUFFER_PUBLISHED),
+                row_offset + i * SEISMIC_PUBLISHED_STRIDE_2);
+            squares = seismic_fma_rn(v, v, squares);
+        }
+    }
+    squares = reduce_group_sum(squares, 0u);
+    if (thread == 0u) {
+        const float epsilon = element_word_f32(SEISMIC_PARAM_EPSILON);
+        const float inverse = inversesqrt(seismic_div_rn(squares, float(width)) + epsilon);
+        element_f32_put(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_INV_RMS) + slot * 4ul, inverse);
+    }
+}
+
+void routed_down_norm_combine_sum() {
+    const uint64_t width = SEISMIC_DIM_H;
+    const uint64_t n = (uint64_t(gl_WorkGroupID.x) * uint64_t(gl_WorkGroupSize.x) + uint64_t(SEISMIC_THREAD)) * 4ul;
+    if (n >= width) {
+        return;
+    }
+    const uint64_t m = gl_WorkGroupID.y;
+    const uint64_t K = SEISMIC_DIM_K;
+    const uint64_t E = SEISMIC_DIM_E;
+    const uint64_t base_ptr = SEISMIC_PTR(SEISMIC_BUFFER_BASE);
+    const uint64_t pub_ptr = SEISMIC_PTR(SEISMIC_BUFFER_PUBLISHED);
+    const uint64_t routes_ptr = SEISMIC_PTR(SEISMIC_BUFFER_ROUTES);
+    const uint64_t weights_ptr = SEISMIC_PTR(SEISMIC_BUFFER_WEIGHTS);
+    const uint64_t norm_ptr = SEISMIC_PTR(SEISMIC_BUFFER_NORM);
+    const uint64_t inv_ptr = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_INV_RMS);
+    const Out result = out_offset(SEISMIC_RESULT_0_OUT, m * SEISMIC_RESULT_0_STRIDE_0);
+    const uint64_t base_row = m * SEISMIC_BASE_STRIDE_0;
+    const uint64_t routes_row = m * SEISMIC_ROUTES_STRIDE_0;
+    const uint64_t weights_row = m * SEISMIC_WEIGHTS_STRIDE_0;
+    const uint64_t pub_row_m = m * SEISMIC_PUBLISHED_STRIDE_0;
+    const uint64_t inv_row = m * K;
+
+    for (uint64_t i = 0ul; i < 4ul && n + i < width; ++i) {
+        const uint64_t col = n + i;
+        float sum = 0.0;
+        for (uint64_t k = 0ul; k < K; ++k) {
+            const int e = element_i32_index(routes_ptr, routes_row + k * SEISMIC_ROUTES_STRIDE_1);
+            if (e < 0 || uint64_t(e) >= E) {
+                continue;
+            }
+            const float w = element_f32_at(weights_ptr + (weights_row + k * SEISMIC_WEIGHTS_STRIDE_1) * 4ul);
+            const float inv = element_f32_at(inv_ptr + (inv_row + k) * 4ul);
+            const float p = element_at(ROUTED_COMBINE_PUB, pub_ptr,
+                pub_row_m + k * SEISMIC_PUBLISHED_STRIDE_1 + col * SEISMIC_PUBLISHED_STRIDE_2);
+            const float nv = element_at(ROUTED_COMBINE_NORM, norm_ptr,
+                uint64_t(e) * SEISMIC_NORM_STRIDE_0 + col * SEISMIC_NORM_STRIDE_1);
+            sum = seismic_fma_rn(w, element_round(ROUTED_COMBINE_PUB, p * inv * nv), sum);
+        }
+        const float b = element_f32_at(base_ptr + (base_row + col * SEISMIC_BASE_STRIDE_1) * 4ul);
+        out_put(result, col * SEISMIC_RESULT_0_STRIDE_1, b + sum);
+    }
+}
