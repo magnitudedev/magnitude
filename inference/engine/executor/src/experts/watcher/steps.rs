@@ -1185,6 +1185,15 @@ impl Steps {
         first
     }
 
+    /// Claim slot ownership for test-played step `sequence` so `while_owned`
+    /// authorizes exchange answers for it.
+    #[cfg(test)]
+    pub(in crate::experts) fn own_played(&self, sequence: Step) {
+        let mut state = self.lock();
+        let idx = self.slot(sequence);
+        state.slots[idx] = Some(NonZeroU64::new(sequence).expect("sequences begin at one"));
+    }
+
     /// Step `sequence` of a group a test began ([`Self::begin_group`])
     /// ended: the frontier advanced past it where it was the least
     /// running.

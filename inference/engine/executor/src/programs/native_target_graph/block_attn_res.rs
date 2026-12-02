@@ -208,8 +208,8 @@ pub(crate) struct PreparedBlockAttnRes {
     pub(super) hidden: u64,
     pub(super) activation: Element,
     pub(super) fuse_controller_gates: bool,
-    prefill_submission: crate::programs::graph::PrefillSubmission,
-    limits: crate::ResourceLimits,
+    pub(super) prefill_submission: crate::programs::graph::PrefillSubmission,
+    pub(super) limits: crate::ResourceLimits,
     pub(crate) plan: BlockAttnResPlan,
     pub(super) schedule: super::block_attn_res_graph::BarSchedule,
     pub(crate) tap_points: Vec<TapPoint>,
@@ -1040,6 +1040,52 @@ impl PreparedBlockAttnRes {
         row_classes: &[u64],
         tap_points: Vec<TapPoint>,
     ) -> Result<Self, String> {
+        Self::prepare_from_load_inner(
+            device,
+            load,
+            limits,
+            decoder,
+            handles,
+            row_classes,
+            tap_points,
+            false,
+        )
+    }
+
+    /// Sharded multi-GPU variant that also compiles F32-output `AttentionOutput`
+    /// projections for `post_conv` layers (so `AllReduce` sums exact F32 partials).
+    pub(crate) fn prepare_from_load_sharded(
+        device: &Device,
+        load: &ModelLoadPlan,
+        limits: crate::ResourceLimits,
+        decoder: &Decoder,
+        handles: &AttestedTarget,
+        row_classes: &[u64],
+        tap_points: Vec<TapPoint>,
+    ) -> Result<Self, String> {
+        Self::prepare_from_load_inner(
+            device,
+            load,
+            limits,
+            decoder,
+            handles,
+            row_classes,
+            tap_points,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_from_load_inner(
+        device: &Device,
+        load: &ModelLoadPlan,
+        limits: crate::ResourceLimits,
+        decoder: &Decoder,
+        handles: &AttestedTarget,
+        row_classes: &[u64],
+        tap_points: Vec<TapPoint>,
+        sharded_f32_attn_out: bool,
+    ) -> Result<Self, String> {
         let streamed_routed =
             prepare_streamed_routed_blocks(device, load, limits, decoder, handles, row_classes)
                 .map_err(|e| e.to_string())?;
@@ -1116,6 +1162,7 @@ impl PreparedBlockAttnRes {
             attested_rel_bias,
             Some(&handles.block_attn_res_projects),
             Some(&handles.block_attn_res_segments),
+            sharded_f32_attn_out,
         )
     }
 
@@ -1174,6 +1221,7 @@ impl PreparedBlockAttnRes {
             None,
             None,
             None,
+            false,
         )
     }
 
@@ -1191,6 +1239,7 @@ impl PreparedBlockAttnRes {
         attested_segments: Option<
             &HashMap<ProjectSegmentsKey, RangedKernels<project_segments::Entry>>,
         >,
+        sharded_f32_attn_out: bool,
     ) -> Result<Self, String> {
         let plan = BlockAttnResPlan::of(decoder).map_err(|e| e.to_string())?;
         let schedule = super::block_attn_res_graph::BarSchedule::of(decoder, &plan)?;
@@ -1398,6 +1447,7 @@ impl PreparedBlockAttnRes {
         let mut v_norms = HashMap::new();
         let mut projects: HashMap<ProjectRowsKey, RangedKernels<project_rows::Entry>> =
             HashMap::new();
+        let mut extra_sharded_wo: Vec<WeightMeta> = Vec::new();
         let mut project_segments_map: HashMap<
             ProjectSegmentsKey,
             RangedKernels<project_segments::Entry>,
@@ -1632,6 +1682,9 @@ impl PreparedBlockAttnRes {
                                 Element::f32()
                             };
                             ensure_project_g(activation, w, out_elem, 1)?;
+                            if sharded_f32_attn_out && sublayer.post_conv.is_some() {
+                                extra_sharded_wo.push(w);
+                            }
                         }
                         // Prepare segmented attention input projections (`Q + Gate + RelQuery`
                         // reused across all passes, plus `Key + Value` on Pass 1) for all M and
@@ -1688,6 +1741,41 @@ impl PreparedBlockAttnRes {
                     }
                     _ => {}
                 }
+            }
+        }
+
+        drop(ensure_project_g);
+        for w in extra_sharded_wo {
+            let key = ProjectRowsKey {
+                activation,
+                weight: w.element,
+                output: Element::f32(),
+                groups: 1,
+                k: w.k,
+                n: w.n,
+                scale_extent: w.scale_extent,
+                bound_extent: w.bound_extent,
+            };
+            if !projects.contains_key(&key) {
+                let ranged = RangedKernels::new(vec![(
+                    1..u64::MAX,
+                    prepare_kernel(
+                        device,
+                        project_rows::native_entry_with(project_rows::Elements {
+                            A: activation,
+                            W: w.element,
+                            Y: Element::f32(),
+                        }),
+                        &[
+                            ("G", 1),
+                            ("K", w.k),
+                            ("N", w.n),
+                            ("WS", w.scale_extent),
+                            ("WB", w.bound_extent),
+                        ],
+                    )?,
+                )]);
+                projects.insert(key, ranged);
             }
         }
 
@@ -3674,6 +3762,7 @@ mod tests {
             Some(admitted_kernel),
             None,
             None,
+            false,
         )
         .expect("prepare_with carries admitted kernel");
         assert_eq!(
@@ -3698,6 +3787,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .expect("prepare_with falls back to canonical default");
         assert_eq!(
@@ -3761,6 +3851,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .expect("baseline prepares");
         let mut attested_projects = baseline.projects.clone();
@@ -3834,6 +3925,7 @@ mod tests {
             None,
             Some(&attested_projects),
             Some(&attested_segments),
+            false,
         )
         .expect("prepare_with carries attested ranged projections");
 
@@ -3866,6 +3958,7 @@ mod tests {
             None,
             Some(&empty_projects),
             Some(&attested_segments),
+            false,
         )
         .err()
         .expect("missing attested project_rows must fail in production");
@@ -4037,6 +4130,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .expect("prepare bar");
         prepared_bar.split_shapes = split_shapes.clone();

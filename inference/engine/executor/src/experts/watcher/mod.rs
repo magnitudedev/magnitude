@@ -566,6 +566,17 @@ impl Shared {
         self.tell(crate::experts::interest::Told::Closed(request));
     }
 
+    /// Commit an ephemeral transactional working request `from` into its
+    /// caller request `into`, merging per-request pass counts and route
+    /// history before retiring `from`.
+    pub fn merge_request(
+        &self,
+        from: crate::operation::RequestId,
+        into: crate::operation::RequestId,
+    ) {
+        self.tell(crate::experts::interest::Told::MergeRequest { from, into });
+    }
+
     /// An MTP head draft launched after a verify step completed: the drive is
     /// idle for `estimated_seconds` until the next verify step begins.
     pub fn draft_window(&self, estimated_seconds: f64) {
@@ -1290,6 +1301,45 @@ impl Watcher {
     /// `Free + StageIdle` are exhausted, and replenishing `Free` headroom at
     /// the end of the same lock hold.
     #[allow(clippy::too_many_arguments)]
+    /// Resolve a `front_sources` / `back_sources` word (`>= 0` VRAM slot or
+    /// `<= -2` host-tier record) to its expert index in `group`.
+    pub(in crate::experts) fn decode_source_expert(
+        &self,
+        group: usize,
+        raw_word: i32,
+    ) -> Option<u32> {
+        let held = residency::lock_deferred(&self.state);
+        held.core
+            .directory
+            .decode_source_expert(group, raw_word)
+            .map(|(_, e)| e)
+    }
+
+    /// Return the actual host-tier record slot holding `(layer, expert)` in
+    /// `group`, or `None` if not currently resident in host RAM.
+    pub(in crate::experts) fn host_tier_slot(
+        &self,
+        group: usize,
+        layer: usize,
+        expert: u32,
+    ) -> Option<u32> {
+        let held = residency::lock_deferred(&self.state);
+        held.core.directory.host_tier_slot(group, layer, expert)
+    }
+
+    /// Synchronously retire completed prefill seed commits through
+    /// `steps.frontier()` and snapshot strictly `Record::Held` GPU Tier-0
+    /// slots, returning `None` if any seed, `LinkMover` promotion, or
+    /// `DemandLanding` commitment is still pending settlement.
+    pub(in crate::experts) fn snapshot_settled_gpu_tier0_slots(
+        &self,
+        stacks: &[(u32, u32, u32)],
+    ) -> Option<Vec<(u32, u32, u32, u32)>> {
+        let mut held = residency::lock_deferred(&self.state);
+        let _ = held.retire();
+        held.core.directory.snapshot_settled_gpu_tier0_slots(stacks)
+    }
+
     pub(in crate::experts) fn claim_demand_slots(
         &self,
         group: usize,

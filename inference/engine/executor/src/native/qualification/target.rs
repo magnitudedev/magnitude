@@ -379,7 +379,19 @@ impl<'a> QualificationView<'a> {
             .map_err(|error| qualification_dynamic("readout_features_rows", &label, error))?
             .value;
         require_finite_nonzero(&features, "readout_features_rows", &label)?;
-        let vocabulary = self.geometry.active_vocabulary();
+        let vocabulary = self
+            .load
+            .weights()
+            .find(|w| {
+                w.role
+                    == magnitude_family_contracts::WeightRole {
+                        scope: magnitude_family_contracts::WeightScope::Target,
+                        kind: magnitude_family_contracts::WeightKind::Output,
+                    }
+            })
+            .map_or(self.geometry.active_vocabulary(), |w| {
+                w.shape[0].min(self.geometry.active_vocabulary())
+            });
         let readout = match &self.programs.target.readout.head {
             ReadoutHeadKernels::Qualified {
                 packed,

@@ -337,6 +337,8 @@ pub(crate) struct SelectedRowsTuning {
     pub weight: Element,
     pub activation: Element,
     pub epsilon: f32,
+    /// Optional declared output rows; `None` projects onto every row.
+    pub rows: Option<u64>,
 }
 
 pub(crate) struct SelectedRowsCase {
@@ -383,7 +385,10 @@ impl EntryTuning for SelectedRowsTuning {
         let (vocabulary, hidden) = vocabulary_shape(inputs)?;
         let (parts, norm) = inputs.readout_form(WeightScope::Target, hidden)?;
         Ok(vec![
-            ("V", vocabulary),
+            (
+                "V",
+                self.rows.map_or(vocabulary, |rows| rows.min(vocabulary)),
+            ),
             ("D", hidden),
             ("PT", parts),
             ("NM", norm),
@@ -415,15 +420,19 @@ impl EntryTuning for SelectedRowsTuning {
             weight: self.weight,
             activation: self.activation,
             epsilon: self.epsilon,
-            rows: None,
+            rows: self.rows,
         }
         .rotation(inputs, point)?;
         let (vocabulary, _) = vocabulary_shape(inputs)?;
+        let vocabulary = self.rows.map_or(vocabulary, |rows| rows.min(vocabulary));
         // Candidates spread over the whole vocabulary, as a constrained or
         // speculative candidate set is.
         let stride = vocabulary / SELECTED_TOKENS;
         let tokens = (0..SELECTED_TOKENS)
-            .map(|index| i32::try_from(index * stride).map_err(|_| "vocabulary exceeds i32"))
+            .map(|index| {
+                i32::try_from((index * stride).min(vocabulary.saturating_sub(1)))
+                    .map_err(|_| "vocabulary exceeds i32")
+            })
             .collect::<Result<Vec<_>, _>>()?;
         head.into_iter()
             .map(|head| {

@@ -366,6 +366,32 @@ fn draft_readout_tuning_preserves_the_complete_artifact_vocabulary() {
             vocabulary
         );
     }
+
+    // Compute-sharded readout over a physically `AxisSlice::Full` output.weight:
+    // both `HeadRowsTuning` and `SelectedRowsTuning` must specialize `V` to the
+    // declared `rows` shard width (e.g. `active_vocabulary()`), never the full
+    // physical `output.weight` row count.
+    let shard_vocab = vocabulary / 2;
+    let sharded_head = readout::HeadRowsTuning {
+        rows: Some(shard_vocab),
+        ..separate
+    };
+    let sharded_selected = readout::SelectedRowsTuning {
+        norm: Element::f16(),
+        weight: Element::f16(),
+        activation: Element::bf16(),
+        epsilon: 1e-6,
+        rows: Some(shard_vocab),
+    };
+    for statics in [
+        sharded_head.statics(&inputs).unwrap(),
+        sharded_selected.statics(&inputs).unwrap(),
+    ] {
+        assert_eq!(
+            statics.iter().find(|(name, _)| *name == "V").unwrap().1,
+            shard_vocab
+        );
+    }
 }
 
 #[test]

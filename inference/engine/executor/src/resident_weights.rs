@@ -313,6 +313,7 @@ pub(crate) fn import_target(
     charges: &seismic::Charges,
     host_tables: &crate::memory::ledger::Held,
     open_bank: bool,
+    place_process: bool,
 ) -> Result<ResidentTarget, ResidencyError> {
     validate_definition_package(definition, package)?;
     let decoder = &definition.decoder;
@@ -444,7 +445,7 @@ pub(crate) fn import_target(
         fusion,
         per_layer,
         bank: if open_bank {
-            residency.open_expert_bank(charges, target, package.draft())?
+            residency.open_expert_bank_with_placement(charges, target, package.draft(), place_process)?
         } else {
             None
         },

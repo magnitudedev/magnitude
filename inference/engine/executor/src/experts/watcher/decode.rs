@@ -653,12 +653,14 @@ impl Decode {
         let placer = core.extents.placer;
         // Each absent expert answers once, the last the slot.
         let pending = Arc::new(std::sync::atomic::AtomicUsize::new(absent.len()));
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let answer_of = |expert: usize| Answer {
             layer,
             file: file.clone(),
             sequence,
             choices: named(expert).collect(),
             pending: pending.clone(),
+            failed: failed.clone(),
             placer,
             steps: shared.steps.clone(),
             parks: shared.parks.clone(),

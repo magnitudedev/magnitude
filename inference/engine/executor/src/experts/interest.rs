@@ -682,6 +682,10 @@ pub(in crate::experts) enum Told {
     Discarded { step: Step, request: RequestId },
     /// Request `request` closed: none of its passes will come.
     Closed(RequestId),
+    /// Commit an ephemeral transactional working request `from` into its
+    /// caller request `into`, merging per-request pass counts and token route
+    /// history before retiring `from` (without firing request-close telemetry).
+    MergeRequest { from: RequestId, into: RequestId },
     /// An MTP head draft launched after a verify step completed: the drive is
     /// idle for `estimated_seconds` until the next verify step begins
     /// (`Told::Began`).
@@ -1543,6 +1547,7 @@ impl TokenLayerStats {
 /// Compact flat per-layer routed expert IDs for one committed token in
 /// [`RequestRouteHistory`] (one contiguous buffer per token instead of `L`
 /// per-layer `Vec` allocations).
+#[derive(Clone)]
 struct TokenLayerExperts {
     experts: Box<[u16]>,
     offsets: Box<[u16]>,
@@ -1606,6 +1611,11 @@ impl TokenLayerExperts {
 /// experts with high precision, calibrated like any other `Source::Token`).
 #[derive(Default)]
 struct RequestRouteHistory {
+    /// True first `(token, experts)` ever pushed for this request, retained
+    /// even when bounded `tokens`/`experts` evict older entries (so merging an
+    /// ephemeral transactional request always learns the exact boundary bigram
+    /// `(caller.last_token, tx.first_token)` even at `max_history_tokens == 1`).
+    first: Option<(TokenId, TokenLayerExperts)>,
     tokens: VecDeque<TokenId>,
     /// `experts[pos].layer(layer)` holds the expert IDs routed for `tokens[pos]` at `layer`.
     experts: VecDeque<TokenLayerExperts>,
@@ -1613,6 +1623,9 @@ struct RequestRouteHistory {
 
 impl RequestRouteHistory {
     fn push(&mut self, token: TokenId, per_layer: TokenLayerExperts, max_tokens: usize) {
+        if self.first.is_none() {
+            self.first = Some((token, per_layer.clone()));
+        }
         let cap = max_tokens.max(1);
         while self.tokens.len() >= cap {
             self.tokens.pop_front();
@@ -1715,6 +1728,38 @@ impl TokenRoutes {
 
     fn remove_request(&mut self, request: RequestId) {
         self.per_request.remove(&request);
+    }
+
+    fn merge_request(&mut self, from: RequestId, into: RequestId) {
+        if from == into {
+            return;
+        }
+        let Some(mut src) = self.per_request.remove(&from) else {
+            return;
+        };
+        let max_history_tokens = self.max_history_tokens;
+        let max_experts = self.max_experts;
+        let decay_at = self.decay_at;
+        let prev = self.per_request.get(&into).and_then(RequestRouteHistory::last_token);
+        if let (Some(prev_tok), Some((first_tok, first_experts))) = (prev, src.first.as_ref()) {
+            for layer in 0..self.layers {
+                let experts = first_experts.layer(layer);
+                if !experts.is_empty() {
+                    self.bigram_mut((prev_tok, *first_tok))[layer].observe(
+                        experts,
+                        max_experts,
+                        decay_at,
+                    );
+                }
+            }
+        }
+        let dst = self.per_request.entry(into).or_default();
+        if dst.first.is_none() {
+            dst.first = src.first;
+        }
+        while let (Some(tok), Some(exp)) = (src.tokens.pop_front(), src.experts.pop_front()) {
+            dst.push(tok, exp, max_history_tokens);
+        }
     }
 
     fn unigram_mut(&mut self, token: TokenId) -> &mut Vec<TokenLayerStats> {
@@ -2072,6 +2117,7 @@ impl Ledger {
             Told::Decided { step, request, verdict } => self.verdict(step, request, &verdict),
             Told::Discarded { step, request } => self.discard(step, request),
             Told::Closed(request) => self.close(request),
+            Told::MergeRequest { from, into } => self.merge_request(from, into),
             Told::DraftWindow { estimated_seconds } => {
                 assert!(
                     estimated_seconds.is_finite() && estimated_seconds >= 0.0,
@@ -2682,6 +2728,19 @@ impl Ledger {
                 true
             }
         });
+    }
+
+    /// Merge an ephemeral transactional working request `from` into its caller
+    /// request `into` and retire `from`.
+    fn merge_request(&mut self, from: RequestId, into: RequestId) {
+        if from == into {
+            return;
+        }
+        if let Some(passes) = self.passes.remove(&from) {
+            *self.passes.entry(into).or_default() += passes;
+        }
+        self.token_routes.merge_request(from, into);
+        self.close(from);
     }
 
     /// A front ring of `request`'s pass of step `step` at `layer` is read:
@@ -4557,5 +4616,157 @@ mod tests {
         assert_eq!(preds_l2.len(), 1);
         assert_eq!(preds_l2[0].0, 25);
         assert!((preds_l2[0].1 - 0.5).abs() < 1e-6, "2/(2+2) = 0.5, got {}", preds_l2[0].1);
+    }
+
+    #[test]
+    fn interleaved_request_history_isolation_close_cleanup_and_transactional_retry() {
+        let time = Time::new(&[vec![64]], 8);
+        let stands = Stands::new(time.clone());
+        let mut ledger = Ledger::new(vec![0, 0], 4, time, stands);
+
+        let req_a = RequestId(10);
+        let req_b = RequestId(20);
+        let run_decode_step =
+            |ledger: &mut Ledger, step: u64, req: RequestId, pos: u64, tok: u32, e0: u16, e1: u16| {
+                ledger.tell(Told::Began {
+                    step,
+                    launch: Launched::Decode {
+                        rows: Box::new([DecodeRow {
+                            position: pos,
+                            request: req,
+                            ahead: None,
+                            token: Some(TokenId(tok)),
+                        }]),
+                        padding: 0,
+                    },
+                });
+                ledger.tell(Told::Completed {
+                    step,
+                    chose: vec![vec![], vec![]],
+                    guesses: Some(0),
+                    row_experts: vec![vec![(0, e0)], vec![(0, e1)]],
+                    physical_rows: 1,
+                    layer_misses: Vec::new(),
+                });
+                ledger.tell(Told::Ended { step, completed: true });
+            };
+
+        // 1. Interleave A and B decode steps; assert strict per-request history & pass isolation.
+        run_decode_step(&mut ledger, 1, req_a, 0, 101, 1, 2);
+        run_decode_step(&mut ledger, 2, req_b, 0, 201, 3, 4);
+        run_decode_step(&mut ledger, 3, req_a, 1, 102, 5, 6);
+        run_decode_step(&mut ledger, 4, req_b, 1, 202, 7, 8);
+
+        assert_eq!(ledger.passes.get(&req_a).copied(), Some(2));
+        assert_eq!(ledger.passes.get(&req_b).copied(), Some(2));
+        let hist_a: Vec<u32> = ledger.token_routes.per_request[&req_a]
+            .tokens
+            .iter()
+            .map(|t| t.0)
+            .collect();
+        let hist_b: Vec<u32> = ledger.token_routes.per_request[&req_b]
+            .tokens
+            .iter()
+            .map(|t| t.0)
+            .collect();
+        assert_eq!(hist_a, vec![101, 102]);
+        assert_eq!(hist_b, vec![201, 202]);
+
+        // 2. Closing A retires A's per-request state without touching B.
+        ledger.tell(Told::Closed(req_a));
+        assert!(!ledger.passes.contains_key(&req_a));
+        assert!(!ledger.token_routes.per_request.contains_key(&req_a));
+        assert_eq!(ledger.passes.get(&req_b).copied(), Some(2));
+        assert_eq!(ledger.token_routes.per_request[&req_b].tokens.len(), 2);
+
+        // 3. Transactional failed-chunk retry vs DIRECT uninterrupted control in
+        //    separate ledgers (NO MergeRequest on control!), including capacity 1
+        //    so boundary bigram A->B (never A->C) is verified directly.
+        let run_direct = |max_history_tokens: usize| -> Ledger {
+            let time = Time::new(&[vec![64]], 8);
+            let stands = Stands::new(time.clone());
+            let mut l = Ledger::new(vec![0, 0], 4, time, stands);
+            l.token_routes.max_history_tokens = max_history_tokens;
+            let req = RequestId(30);
+            run_decode_step(&mut l, 1, req, 0, 300, 1, 1); // A
+            run_decode_step(&mut l, 2, req, 1, 301, 2, 2); // B
+            run_decode_step(&mut l, 3, req, 2, 302, 3, 3); // C
+            l
+        };
+        let run_retry = |max_history_tokens: usize| -> Ledger {
+            let time = Time::new(&[vec![64]], 8);
+            let stands = Stands::new(time.clone());
+            let mut l = Ledger::new(vec![0, 0], 4, time, stands);
+            l.token_routes.max_history_tokens = max_history_tokens;
+            let req = RequestId(40);
+            let tx_fail = RequestId(41);
+            let tx_ok = RequestId(42);
+            run_decode_step(&mut l, 1, req, 0, 300, 1, 1); // A
+            // Aborted attempt: chunk B completes on tx_fail, chunk C refuses -> Closed(tx_fail).
+            run_decode_step(&mut l, 2, tx_fail, 1, 301, 2, 2);
+            l.tell(Told::Closed(tx_fail));
+            assert!(!l.passes.contains_key(&tx_fail));
+            assert!(!l.token_routes.per_request.contains_key(&tx_fail));
+            assert_eq!(l.passes.get(&req).copied(), Some(1));
+            assert_eq!(
+                l.token_routes.per_request[&req]
+                    .tokens
+                    .iter()
+                    .map(|t| t.0)
+                    .collect::<Vec<_>>(),
+                vec![300],
+                "aborted chunk must not pollute caller request history"
+            );
+            // Clean retry of B, C on tx_ok -> MergeRequest into req.
+            run_decode_step(&mut l, 3, tx_ok, 1, 301, 2, 2); // B
+            run_decode_step(&mut l, 4, tx_ok, 2, 302, 3, 3); // C
+            l.tell(Told::MergeRequest { from: tx_ok, into: req });
+            assert!(!l.passes.contains_key(&tx_ok));
+            assert!(!l.token_routes.per_request.contains_key(&tx_ok));
+            l
+        };
+
+        for cap in [1usize, 16usize] {
+            let direct = run_direct(cap);
+            let retried = run_retry(cap);
+            assert_eq!(
+                retried.passes.get(&RequestId(40)),
+                direct.passes.get(&RequestId(30)),
+                "cap={cap}: pass count mismatch vs direct control"
+            );
+            let direct_toks: Vec<u32> = direct.token_routes.per_request[&RequestId(30)]
+                .tokens
+                .iter()
+                .map(|t| t.0)
+                .collect();
+            let retried_toks: Vec<u32> = retried.token_routes.per_request[&RequestId(40)]
+                .tokens
+                .iter()
+                .map(|t| t.0)
+                .collect();
+            assert_eq!(
+                retried_toks, direct_toks,
+                "cap={cap}: per-request history mismatch vs direct control"
+            );
+            let mut direct_bigrams: Vec<(u32, u32)> = direct
+                .token_routes
+                .bigrams
+                .keys()
+                .map(|&(a, b)| (a.0, b.0))
+                .collect();
+            let mut retried_bigrams: Vec<(u32, u32)> = retried
+                .token_routes
+                .bigrams
+                .keys()
+                .map(|&(a, b)| (a.0, b.0))
+                .collect();
+            direct_bigrams.sort_unstable();
+            retried_bigrams.sort_unstable();
+            assert_eq!(direct_bigrams, vec![(300, 301), (301, 302)]);
+            assert_eq!(
+                retried_bigrams, direct_bigrams,
+                "cap={cap}: bigram keys must match direct A->B, B->C (never A->C)"
+            );
+        }
     }
 }

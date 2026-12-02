@@ -982,6 +982,14 @@ pub struct ResidencyStore {
     pools: crate::experts::LoadPools,
 }
 
+fn matches_planned_descriptor(weight: &WeightPlan, descriptor: &WeightDescriptor) -> bool {
+    weight.descriptor == *descriptor
+        || (!weight.slice.is_full()
+            && weight.descriptor.name == descriptor.name
+            && weight.shape == descriptor.shape
+            && weight.descriptor.transforms == descriptor.transforms)
+}
+
 impl ResidencyStore {
     /// The store of a load's target import: `weights` is the import's claim
     /// on `ledgers`, which the tier of the plan's bank takes its backing
@@ -1151,7 +1159,7 @@ impl ResidencyStore {
             .weights()
             .find(|weight| {
                 weight.component.identity == artifact.identity()
-                    && weight.descriptor == *descriptor
+                    && matches_planned_descriptor(weight, descriptor)
                     && weight.streamed().is_some()
             })
             .cloned()
@@ -1361,6 +1369,16 @@ impl ResidencyStore {
         artifact: &GgufArtifact,
         draft: Option<&GgufArtifact>,
     ) -> Result<Option<Arc<crate::experts::ExpertBank>>, WeightImportError> {
+        self.open_expert_bank_with_placement(charges, artifact, draft, true)
+    }
+
+    pub(crate) fn open_expert_bank_with_placement(
+        &mut self,
+        charges: &seismic::Charges,
+        artifact: &GgufArtifact,
+        draft: Option<&GgufArtifact>,
+        place_process: bool,
+    ) -> Result<Option<Arc<crate::experts::ExpertBank>>, WeightImportError> {
         let Some(plan) = self.execution.load().expert_bank() else {
             return Ok(None);
         };
@@ -1375,7 +1393,7 @@ impl ResidencyStore {
         // CPU pool's and landings' (`ExpertBank::lines`); the load's pricing
         // adds what the measurement job stored (`assessment::host_lines`).
         let lines = crate::assessment::BankLines::of_bank(plan).map_err(|error| invalid(error.to_string()))?;
-        let bank = crate::experts::ExpertBank::open(charges, plan, artifact, draft, &sites, rounds.as_deref(), lines, &self.cpu_site, self.pools.clone(), (self.changes.clone(), self.host_backing.take()))?;
+        let bank = crate::experts::ExpertBank::open_with_placement(charges, plan, artifact, draft, &sites, rounds.as_deref(), lines, &self.cpu_site, self.pools.clone(), (self.changes.clone(), self.host_backing.take()), place_process)?;
         // Each stack through the entry a resident load imports it with, from
         // a read around the file cache: no expert byte stays in it. For an
         // elastic bank that grew whole after `release_upload()` (`!plan.resident`),
@@ -1444,7 +1462,8 @@ impl ResidencyStore {
             .execution
             .weights()
             .find(|weight| {
-                weight.component.identity == artifact.identity() && weight.descriptor == *descriptor
+                weight.component.identity == artifact.identity()
+                    && matches_planned_descriptor(weight, descriptor)
             })
             .cloned()
             .ok_or_else(|| {
@@ -1463,7 +1482,7 @@ impl ResidencyStore {
         if let Some(weight) = self.resident.get(&key) {
             return Ok(weight);
         }
-        let source = ImportArtifactTensor::from_gguf(artifact, descriptor)?;
+        let source = ImportArtifactTensor::from_gguf(artifact, &planned.descriptor)?;
         let stored = source.stored();
         let bytes = crate::programs::native_import::stored_source_bytes(stored)
             .map_err(|error| invalid(error.to_string()))?;
@@ -1493,7 +1512,8 @@ impl ResidencyStore {
             .execution
             .weights()
             .find(|weight| {
-                weight.component.identity == artifact.identity() && weight.descriptor == *descriptor
+                weight.component.identity == artifact.identity()
+                    && matches_planned_descriptor(weight, descriptor)
             })
             .and_then(|weight| weight.resident.dtype())
             .ok_or_else(|| {
@@ -1554,7 +1574,8 @@ impl ResidencyStore {
             .execution
             .weights()
             .find(|weight| {
-                weight.component.identity == artifact.identity() && weight.descriptor == *descriptor
+                weight.component.identity == artifact.identity()
+                    && matches_planned_descriptor(weight, descriptor)
             })
             .cloned()
             .ok_or_else(|| {
@@ -1573,9 +1594,9 @@ impl ResidencyStore {
                 descriptor.name
             )));
         }
-        let source = ImportArtifactTensor::from_gguf(artifact, descriptor)?;
+        let source = ImportArtifactTensor::from_gguf(artifact, &planned.descriptor)?;
         let stored = source.stored();
-        validate_request(descriptor, stored, target)?;
+        validate_request(&planned.descriptor, stored, target)?;
         let actual_source = stored
             .source_element()
             .ok_or_else(|| invalid("unsupported source representation"))?;
@@ -1640,10 +1661,15 @@ impl ResidencyStore {
                 ),
             }
         };
-        // The importer uploads the transformed source: its logical shape in
-        // the upload representation.
+        // The importer uploads the transformed (or sliced) source: its logical
+        // shape in the upload representation.
+        let upload_shape = if planned.slice.is_full() {
+            descriptor.shape.as_slice()
+        } else {
+            planned.shape.as_slice()
+        };
         let uploaded = upload
-            .canonical_byte_len(&descriptor.shape)
+            .canonical_byte_len(upload_shape)
             .map_err(|error| invalid(error.to_string()))?;
         if planned.source != actual_source
             || planned.upload != upload
@@ -1895,7 +1921,22 @@ impl ResidencyStore {
         host_tables: &crate::memory::ledger::Held,
         observer: ImportObserver,
     ) -> Result<crate::ResidentTarget, crate::ResidencyError> {
-        self.load_target_inner(charges, definition, package, host_tables, observer, true)
+        self.load_target_inner(charges, definition, package, host_tables, observer, true, true)
+    }
+
+    /// Multi-GPU variant of [`Self::load_target`] allowing secondary ranks
+    /// (`place_process = false`) to open their `ExpertBank` without reclaiming
+    /// the process-wide CPU placement already held by rank 0.
+    pub fn load_target_with_placement(
+        &mut self,
+        charges: &seismic::Charges,
+        definition: &magnitude_family_contracts::ModelDefinition,
+        package: &magnitude_artifacts::Package,
+        host_tables: &crate::memory::ledger::Held,
+        observer: ImportObserver,
+        place_process: bool,
+    ) -> Result<crate::ResidentTarget, crate::ResidencyError> {
+        self.load_target_inner(charges, definition, package, host_tables, observer, true, place_process)
     }
 
     /// Import the target's non-banked weights without opening its expert bank.
@@ -1909,7 +1950,7 @@ impl ResidencyStore {
         host_tables: &crate::memory::ledger::Held,
         observer: ImportObserver,
     ) -> Result<crate::ResidentTarget, crate::ResidencyError> {
-        self.load_target_inner(charges, definition, package, host_tables, observer, false)
+        self.load_target_inner(charges, definition, package, host_tables, observer, false, true)
     }
 
     fn load_target_inner(
@@ -1920,6 +1961,7 @@ impl ResidencyStore {
         host_tables: &crate::memory::ledger::Held,
         mut observer: ImportObserver,
         open_bank: bool,
+        place_process: bool,
     ) -> Result<crate::ResidentTarget, crate::ResidencyError> {
         crate::resident_weights::validate_definition_package(definition, package)?;
         let weights = self.execution.load().target().to_vec();
@@ -1961,6 +2003,7 @@ impl ResidencyStore {
                     charges,
                     host_tables,
                     open_bank,
+                    place_process,
                 )
             });
         let mut progress = self
@@ -2643,6 +2686,7 @@ mod tests {
             scale: None,
             bound: 0,
             holding: crate::Holding::Whole,
+            slice: crate::mesh::AxisSlice::Full,
         };
         let sliced = stored
             .clone()
@@ -2802,6 +2846,7 @@ mod tests {
             scale: None,
             bound: 0,
             holding: crate::Holding::Streamed(streamed),
+            slice: crate::mesh::AxisSlice::Full,
         };
         let base_key = ResidencyKey::for_plan(&base_plan, true);
 

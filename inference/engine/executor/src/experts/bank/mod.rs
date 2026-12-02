@@ -8,7 +8,10 @@ mod open;
 #[cfg(test)]
 pub(in crate::experts) use open::group_tier_reserve;
 mod reactor;
-pub(crate) use reactor::{DecodeReactor, UnifiedDecodeFlight};
+pub use reactor::{MeshBankStats, MeshRateSource, MissedExpertTrace};
+pub(crate) use reactor::{
+    DecodeReactor, MeshBankCounters, MeshReactorPeer, OmittedPickRegistry, UnifiedDecodeFlight,
+};
 mod resize;
 mod served;
 pub(crate) mod derived;
@@ -275,6 +278,75 @@ impl ExpertBank {
         &self.transport
     }
 
+    /// Attach a multi-GPU [`MeshReactorPeer`] to this bank's [`DecodeReactor`]
+    /// so `P >= 2` streamed decode routes through `MeshWatcher`,
+    /// `MeshExpertBank`, and `serve_mesh_misses`.
+    pub(crate) fn attach_mesh_peer(&self, peer: MeshReactorPeer) {
+        if let Some(reactor) = &self.decode_reactor {
+            reactor.attach_mesh_peer(peer);
+        }
+    }
+
+    /// Resolve a `front_sources` / `back_sources` word (`>= 0` VRAM slot or
+    /// `<= -2` host-tier record) at `layer` to its exact expert ID.
+    pub(crate) fn decode_source_expert(&self, layer: usize, raw_word: i32) -> Option<u32> {
+        let group = self.plan.layers().get(layer)?.group;
+        self.watcher.decode_source_expert(group, raw_word)
+    }
+
+    /// Return the actual host-tier record slot holding `(layer, expert)`, or
+    /// `None` if it is file-backed / not resident in host RAM.
+    pub(crate) fn host_tier_slot(&self, layer: usize, expert: u32) -> Option<u32> {
+        let group = self.plan.layers().get(layer)?.group;
+        let stack = self.plan.stack_of(layer);
+        self.watcher.host_tier_slot(group, stack, expert)
+    }
+
+    /// Settle pending decode reactor retirements and completed prefill seed
+    /// commits, then snapshot every settled Tier-0 `(group, physical_stack,
+    /// expert, slot_id)` entry strictly from `Record::Held`.
+    ///
+    /// - Propagates any terminal `DecodeReactor::drain()` error as `Err(...)`
+    ///   (never disguising a terminal fault as `Ok(None)`).
+    /// - Returns `Ok(None)` if any seed commit, `LinkMover` promotion, or
+    ///   `DemandLanding` commitment is still pending settlement so the caller
+    ///   defers snapshot publication and watermark advancement together.
+    /// - Returns `Ok(Some(Vec::new()))` when genuinely settled and empty.
+    pub(crate) fn snapshot_settled_tier0_slots(
+        &self,
+    ) -> Result<Option<Vec<(u32, u32, u32, u32)>>, String> {
+        if let Some(reactor) = &self.decode_reactor {
+            reactor.drain()?;
+        }
+        let stacks: Vec<(u32, u32, u32)> = self
+            .plan
+            .layers()
+            .stack_representatives()
+            .iter()
+            .enumerate()
+            .map(|(stack_id, &rep)| {
+                let layer = &self.plan.layers()[rep];
+                (layer.group as u32, stack_id as u32, layer.experts as u32)
+            })
+            .collect();
+        Ok(self.watcher.snapshot_settled_gpu_tier0_slots(&stacks))
+    }
+
+    /// Reserve one strictly monotonic generation number from this bank's
+    /// transport `TransferId` sequence for quiescent `MeshExpertBank`
+    /// reconciliation.
+    pub(crate) fn reserve_transfer_generation(&self) -> u64 {
+        self.transport.reserve_transfer_generation()
+    }
+
+    /// Latest measured per-layer [`magnitude_cost_model::ExpertLines`] for this
+    /// bank, if pricing has completed.
+    pub(crate) fn priced_lines(
+        &self,
+    ) -> Option<std::sync::Arc<[magnitude_cost_model::ExpertLines]>> {
+        self.watcher.shared().priced()
+    }
+
     /// Prepare one unified zero-switch 3-tier streamed decode flight for
     /// streamed layer `layer` over `rows` rows.
     pub(crate) fn prepare_unified_decode_flight(
@@ -318,6 +390,15 @@ impl ExpertBank {
         }
     }
 
+    /// Highest unified decode flight generation reserved/issued on this bank's
+    /// [`DecodeReactor`] (`0` when no reactor is active or no flight was issued).
+    pub(crate) fn decode_last_issued_gen(&self) -> u64 {
+        match &self.decode_reactor {
+            Some(reactor) => reactor.last_issued_gen(),
+            None => 0,
+        }
+    }
+
     /// Drain all unified decode flights in the async [`DecodeReactor`], retire
     /// all pending landings, and return any reactor error.
     pub(crate) fn drain_decode_reactor(&self) -> Result<(), String> {
@@ -339,6 +420,7 @@ impl ExpertBank {
         rows: u64,
         prev_landings: Vec<super::transport::DecodeLanding>,
         mask_hits_back: bool,
+        preserve_back_sources: bool,
         slot_idx: usize,
         mut signal_host_gate: impl FnMut(bool, &[seismic::TransferSync]) -> Result<(), String>,
         signal_file_gate: impl FnOnce(bool, &[seismic::TransferSync]) -> Result<(), String>,
@@ -355,7 +437,7 @@ impl ExpertBank {
             slot_idx,
             None,
             true,
-            false,
+            preserve_back_sources,
             |g, tier_records, replenish_target, nonblocking| {
                 // Keep `prev_to_finish` off the pre-gate critical path and
                 // allow `try_lock_deferred` -> lock-free tail decode-stage
@@ -453,6 +535,22 @@ impl ExpertBank {
     /// producer-enqueued hardware DMA instead of SM zero-copy `routed_copy`.
     pub fn tier_copy_dma(&self) -> bool {
         self.plan.tier_copy_dma()
+    }
+
+    /// Retire per-request token history and pass counters in this bank's
+    /// watcher when a logical request/sequence is closed.
+    pub(crate) fn closed(&self, request: crate::operation::RequestId) {
+        self.watcher.shared().closed(request);
+    }
+
+    /// Commit an ephemeral transactional working request's per-request watcher
+    /// history into the caller's logical request ID.
+    pub(crate) fn commit_request(
+        &self,
+        from: crate::operation::RequestId,
+        into: crate::operation::RequestId,
+    ) {
+        self.watcher.shared().merge_request(from, into);
     }
 
     /// Track an in-flight prefill `Pass` completion emitted immediately after

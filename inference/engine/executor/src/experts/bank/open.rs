@@ -109,6 +109,35 @@ impl ExpertBank {
         pools: LoadPools,
         (changes, host_backing): (std::sync::Arc<crate::memory::ledger::Changes>, Option<crate::memory::ledger::Claim>),
     ) -> Result<Arc<Self>, crate::residency::WeightImportError> {
+        Self::open_with_placement(
+            charges,
+            plan,
+            artifact,
+            draft,
+            sites,
+            rounds,
+            lines,
+            cpu,
+            pools,
+            (changes, host_backing),
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_with_placement(
+        charges: &seismic::Charges,
+        plan: &ExpertBankPlan,
+        artifact: &GgufArtifact,
+        draft: Option<&GgufArtifact>,
+        sites: &[Option<crate::native::BankSite>],
+        rounds: Option<&[seismic::NativeKernel<magnitude_kernels::routed_round::Entry>]>,
+        lines: std::sync::Arc<[crate::assessment::BankLines]>,
+        cpu: &crate::assessment::StoredCpuSite,
+        pools: LoadPools,
+        (changes, host_backing): (std::sync::Arc<crate::memory::ledger::Changes>, Option<crate::memory::ledger::Claim>),
+        place_process: bool,
+    ) -> Result<Arc<Self>, crate::residency::WeightImportError> {
         // A layer whose CPU site its qualification refused serves every miss
         // over the link: never silently, and with why.
         for (layer, reason) in plan.refused_sites() {
@@ -463,6 +492,7 @@ impl ExpertBank {
             cpu,
             slots.clone(),
             host_slots.clone(),
+            place_process,
         )?;
         let host_stores_direct = host_stores.clone();
         let host = host_stores
@@ -561,6 +591,7 @@ fn watch(
     cpu: &crate::assessment::StoredCpuSite,
     slots: Arc<AtomicU64>,
     host_slots: Arc<AtomicU64>,
+    place_process: bool,
 ) -> Result<
     (
         Watcher,
@@ -1192,7 +1223,7 @@ fn watch(
         } else {
             None
         };
-    let compute = super::HostCompute::serving(site_layers, &threads)?;
+    let compute = super::HostCompute::serving_with_placement(site_layers, &threads, place_process)?;
     let tables = watched.iter().map(|layer| layer.scratch.clone()).collect();
     Watcher::start(WatcherParts {
         layers: watched,
