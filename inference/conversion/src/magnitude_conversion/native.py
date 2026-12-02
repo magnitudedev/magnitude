@@ -29,7 +29,7 @@ import errno
 import math
 import os
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -244,6 +244,27 @@ class AlignedShardsWriter(gguf.GGUFWriter):
         key = gguf.Keys.General.ALIGNMENT
         for kv_data in self.kv_data[1:]:
             kv_data[key] = self.kv_data[0][key]
+
+    def _pack_val(
+        self,
+        val: Any,
+        vtype: gguf.GGUFValueType,
+        add_vtype: bool,
+        sub_type: gguf.GGUFValueType | None = None,
+    ) -> bytes:
+        if (
+            vtype == gguf.GGUFValueType.ARRAY
+            and isinstance(val, Sequence)
+            and len(val) == 0
+            and sub_type is not None
+        ):
+            kv_data = bytearray()
+            if add_vtype:
+                kv_data += self._pack("I", vtype)
+            kv_data += self._pack("I", sub_type)
+            kv_data += self._pack("Q", 0)
+            return bytes(kv_data)
+        return super()._pack_val(val, vtype, add_vtype, sub_type=sub_type)
 
 
 def add_file_metadata(writer: gguf.GGUFWriter, source_repo_url: str, shards: frozenset[int] | None) -> None:

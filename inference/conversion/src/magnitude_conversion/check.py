@@ -34,6 +34,15 @@ from conversion.base import LazyTorchTensor, gguf
 from .exact import negative_exp_f32
 from .deepseek41 import DeepseekV41, DeepseekV41DSpark, DeepseekV41Vision
 from .dflash2 import DFlash2Draft, map_dflash2_tensor_name
+from .ergo import (
+    ErgoDSpark,
+    ErgoText,
+    _TRANSPOSE_2D_SUFFIXES,
+    _is_mxfp8_non_routed,
+    map_ergo_dspark_tensor_name,
+    map_ergo_tensor_name,
+    quantize_mxfp8,
+)
 from .glm5next import Glm5Next, Glm5NextVision
 from .inkling2 import (
     Inkling2DSpark,
@@ -51,8 +60,8 @@ T = gguf.GGMLQuantizationType
 _CHUNK = 1 << 28
 _RAW = {torch.bfloat16: T.BF16, torch.float16: T.F16, torch.float32: T.F32}  # checkpoint types stored as they are
 Model = (
-    DeepseekV41 | DeepseekV41DSpark | DeepseekV41Vision | DFlash2Draft | Glm5Next | Glm5NextVision
-    | Inkling2Text | Inkling2DSpark | Inkling2Vision
+    DeepseekV41 | DeepseekV41DSpark | DeepseekV41Vision | DFlash2Draft | ErgoText | ErgoDSpark
+    | Glm5Next | Glm5NextVision | Inkling2Text | Inkling2DSpark | Inkling2Vision
 )
 
 
@@ -391,6 +400,76 @@ def _inkling2_expected(model: Inkling2Text | Inkling2DSpark | Inkling2Vision,
             add(gguf_name, Expected(qtype, ref.shape, _once(lambda r=ref: _raw(r.load()))))
 
 
+def _ergo_expected(model: ErgoText | ErgoDSpark, add: Callable[[str, Expected], None]) -> None:
+    """Independent byte-exact expectations for Ergo text and Ergo DSpark GGUFs."""
+    if isinstance(model, ErgoDSpark):
+        for name, ref in model.tensors.items():
+            add(
+                map_ergo_dspark_tensor_name(name),
+                Expected(_RAW[ref.dtype], ref.shape, _once(lambda r=ref: _raw(r.load()))),
+            )
+        return
+
+    q_rows = model.num_heads * model.head_dim
+    kv_rows = model.num_kv_heads * model.head_dim
+    for orig_name, (new_bid, ref) in model.wqkv_tensors.items():
+        splits = (
+            (f"blk.{new_bid}.attn_q.weight", 0, q_rows),
+            (f"blk.{new_bid}.attn_k.weight", q_rows, q_rows + kv_rows),
+            (f"blk.{new_bid}.attn_v.weight", q_rows + kv_rows, q_rows + 2 * kv_rows),
+        )
+        for gguf_name, start, end in splits:
+            shape = (end - start, model.hidden_size)
+            if model.non_routed_quant == "mxfp8":
+                add(gguf_name, Expected(
+                    T.F8_E4M3, shape, _once(lambda r=ref, s=start, e=end: quantize_mxfp8(r.load()[s:e])[0].reshape(-1))
+                ))
+                add(scale_name(gguf_name), Expected(
+                    T.I8, (shape[0], shape[1] // 32),
+                    _once(lambda r=ref, s=start, e=end: quantize_mxfp8(r.load()[s:e])[1].view(np.uint8).reshape(-1)),
+                ))
+            else:
+                add(gguf_name, Expected(
+                    _RAW[ref.dtype], shape, _once(lambda r=ref, s=start, e=end: _raw(r.load()[s:e]))
+                ))
+
+    for orig_name, (new_bid, ref) in model.dense_tensors.items():
+        gguf_name, _ = map_ergo_tensor_name(orig_name, new_bid)
+        transpose_2d = orig_name.endswith(_TRANSPOSE_2D_SUFFIXES)
+        transpose_3d = orig_name.endswith((".feed_forward.up_proj", ".feed_forward.down_proj")) and len(ref.shape) == 3
+        if transpose_2d:
+            out_shape: tuple[int, ...] = (ref.shape[1], ref.shape[0])
+            load_fn = lambda r=ref: r.load().transpose(0, 1).contiguous()
+        elif transpose_3d:
+            out_shape = (ref.shape[0], ref.shape[2], ref.shape[1])
+            load_fn = lambda r=ref: r.load().transpose(1, 2).contiguous()
+        else:
+            out_shape = ref.shape
+            load_fn = lambda r=ref: r.load()
+
+        if model.non_routed_quant == "mxfp8" and _is_mxfp8_non_routed(gguf_name):
+            add(gguf_name, Expected(
+                T.F8_E4M3, out_shape, _once(lambda fn=load_fn: quantize_mxfp8(fn())[0].reshape(-1))
+            ))
+            add(scale_name(gguf_name), Expected(
+                T.I8, (out_shape[0], out_shape[1] // 32),
+                _once(lambda fn=load_fn: quantize_mxfp8(fn())[1].view(np.uint8).reshape(-1)),
+            ))
+        else:
+            add(gguf_name, Expected(_RAW[ref.dtype], out_shape, _once(lambda fn=load_fn: _raw(fn()))))
+
+    for spec in model.mxfp4_experts.values():
+        experts = spec.shape[0]
+
+        def mxfp4_chunks(s=spec, n_exp=experts) -> Iterator[np.ndarray]:
+            for e in range(n_exp):
+                packed = s.weight.load_expert(e).view(torch.uint8).numpy()
+                scales = s.scale.load_expert(e).view(torch.uint8).numpy()
+                yield mxfp4_blocks(packed, scales)
+
+        add(spec.gguf_name, Expected(T.MXFP4, spec.shape, mxfp4_chunks))
+
+
 def expected_tensors(model: Model) -> dict[str, Expected]:
     out: dict[str, Expected] = {}
 
@@ -398,6 +477,10 @@ def expected_tensors(model: Model) -> dict[str, Expected]:
         if name in out:
             raise ValueError(f"two sources for {name}")
         out[name] = e
+
+    if isinstance(model, (ErgoText, ErgoDSpark)):
+        _ergo_expected(model, add)
+        return out
 
     if isinstance(model, DFlash2Draft):
         for name, ref in model.tensors.items():
@@ -521,10 +604,10 @@ def check(model: Model, first_shard: Path, only: frozenset[int] | None = None) -
 
     if field(gguf.Keys.General.SOURCE_REPO_URL) != model._source_repo_url:
         raise ValueError(f"general.source.repo_url is {field(gguf.Keys.General.SOURCE_REPO_URL)!r}")
-    if isinstance(model, Inkling2Text):
+    if isinstance(model, (Inkling2Text, ErgoText)):
         if field(gguf.Keys.General.FILE_TYPE) != model.file_type:
             raise ValueError(f"general.file_type is {field(gguf.Keys.General.FILE_TYPE)}, {model.file_type!r} expected")
-    elif isinstance(model, (DFlash2Draft, Inkling2DSpark, Inkling2Vision)):
+    elif isinstance(model, (DFlash2Draft, ErgoDSpark, Inkling2DSpark, Inkling2Vision)):
         if field(gguf.Keys.General.FILE_TYPE) != gguf.LlamaFileType.MOSTLY_BF16:
             raise ValueError(f"general.file_type is {field(gguf.Keys.General.FILE_TYPE)}, MOSTLY_BF16 expected")
     elif (file_type := RULES[type(model)].file_type) is not None:

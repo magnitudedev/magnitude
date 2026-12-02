@@ -6,6 +6,7 @@ from pathlib import Path
 import torch
 
 from magnitude_references.families.deepseek41 import DeepSeek41Reference
+from magnitude_references.families.ergo import ErgoReference
 from magnitude_references.families.gemma4 import Gemma4Reference
 from magnitude_references.families.glm5next import Glm5NextReference
 from magnitude_references.families.glm5next_vision import Glm5NextVisionReference
@@ -24,6 +25,7 @@ from magnitude_references.model import Reference
 # and the logits producer `reference:<family>`.
 REFERENCES: dict[str, tuple[str, type[Reference]]] = {
     "deepseek41": ("deepseek41", DeepSeek41Reference),
+    "ergo": ("ergo", ErgoReference),
     "llama": ("llama", LlamaReference),
     "lfm2": ("lfm2", Lfm2Reference),
     "lfm2moe": ("lfm2", Lfm2Reference),

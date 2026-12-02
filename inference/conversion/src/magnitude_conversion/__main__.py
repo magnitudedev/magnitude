@@ -31,7 +31,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from . import check, deepseek41, dflash2, glm5next, inkling2, llama, verify
+from . import check, deepseek41, dflash2, ergo, glm5next, inkling2, llama, verify
 
 logger = logging.getLogger("magnitude_conversion")
 
@@ -62,8 +62,10 @@ def main() -> None:
     convert.add_argument("--split-max-size", type=_size, default=0)
     convert.add_argument("--upstream-f32", action="store_true",
                          help="upstream's own conversion with every tensor F32, for upstream llama.cpp to run")
+    convert.add_argument("--non-routed-quant", choices=ergo.NON_ROUTED_QUANTS, default="none",
+                         help="Ergo: optional quantization for 2D non-routed projections and embeddings")
     # check reads the file's shards as they are: it writes nothing, so neither option applies
-    commands.choices["check"].set_defaults(split_max_size=0, upstream_f32=False)
+    commands.choices["check"].set_defaults(split_max_size=0, upstream_f32=False, non_routed_quant="none")
     commands.add_parser("verify-publish").add_argument("gguf", type=Path)
     logits = commands.add_parser("llama-logits")
     for name in ("gguf", "tokens", "logits"):
@@ -98,14 +100,37 @@ def main() -> None:
                 parser.error("--pool is a DeepSeek V4.1 option")
             if args.upstream_f32:
                 parser.error("--upstream-f32 is a GLM-5.3-Flash option")
+            if args.non_routed_quant != "none":
+                parser.error("--non-routed-quant is an Ergo option")
             model = dflash2.build(args.part, args.checkpoint, args.gguf, **common)
+        elif any(arch in ergo.DSPARK_ARCHITECTURES for arch in architectures):
+            if args.pool is not None:
+                parser.error("--pool is a DeepSeek V4.1 option")
+            if args.upstream_f32:
+                parser.error("--upstream-f32 is a GLM-5.3-Flash option")
+            if args.non_routed_quant != "none":
+                parser.error("--non-routed-quant is an Ergo text option")
+            part = "dspark" if args.part == "text" else args.part
+            model = ergo.build(part, args.checkpoint, args.gguf, **common)
+        elif model_type in ergo.MODEL_TYPES:
+            if args.pool is not None:
+                parser.error("--pool is a DeepSeek V4.1 option")
+            if args.upstream_f32:
+                parser.error("--upstream-f32 is a GLM-5.3-Flash option")
+            model = ergo.build(
+                args.part, args.checkpoint, args.gguf, non_routed_quant=args.non_routed_quant, **common
+            )
         elif model_type == "deepseek_v41":
             if args.upstream_f32:
                 parser.error("--upstream-f32 is a GLM-5.3-Flash option")
+            if args.non_routed_quant != "none":
+                parser.error("--non-routed-quant is an Ergo option")
             model = deepseek41.build(args.part, args.checkpoint, args.gguf, pool=args.pool, **common)
         elif model_type == "glm5_next":
             if args.pool is not None:
                 parser.error("--pool is a DeepSeek V4.1 option")
+            if args.non_routed_quant != "none":
+                parser.error("--non-routed-quant is an Ergo option")
             if args.upstream_f32:
                 if args.part != "text" or args.split_max_size or args.shards is not None:
                     parser.error("--upstream-f32 writes the text model in one file")
@@ -117,6 +142,8 @@ def main() -> None:
                 parser.error("--pool is a DeepSeek V4.1 option")
             if args.upstream_f32:
                 parser.error("--upstream-f32 is a GLM-5.3-Flash option")
+            if args.non_routed_quant != "none":
+                parser.error("--non-routed-quant is an Ergo option")
             model = inkling2.build(args.part, args.checkpoint, args.gguf, **common)
         else:
             parser.error(f"no converter for model_type {model_type!r}")
