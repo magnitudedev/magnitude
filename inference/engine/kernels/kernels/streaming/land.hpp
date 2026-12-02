@@ -421,6 +421,10 @@ STREAMING_FN void streaming_land(STREAMING_LAND_PARAM, STREAMING_SYSTEM_WORDS la
             }
         }
     }
+    // Every thread has finished reading `STREAMING_GROUP` (including the
+    // exit check on `STREAMING_LAND_CLAIM`) before callers such as
+    // `streaming_tier_wait` reuse the same shared group words.
+    streaming_barrier();
     // The arrival: the last restores every counter.
     if (tid == 0u) {
         streaming_system_fence();
