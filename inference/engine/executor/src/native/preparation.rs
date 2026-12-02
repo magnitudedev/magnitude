@@ -14,7 +14,7 @@ use super::tuning::{
     general_routed::{
         RoutedDownProjectTuning, RoutedDownTuning, RoutedExpandDecodeTuning, RoutedExpertTilesTuning, RoutedGateUpTuning,
         RoutedGatedTilesTuning, RoutedScatterTuning, RoutedSelectStreamedTuning,
-        RoutedSelectTuning, RoutedUpTilesTuning, RoutedUpTuning, routing_shape,
+        RoutedSelectTuning, RoutedUpPartTuning, RoutedUpTilesTuning, RoutedUpTuning, routing_shape,
     },
     post_norm::{
         ProjectRowsCaller, ProjectRowsTuning, ProjectSegmentsCaller, ProjectSegmentsTuning,
@@ -61,10 +61,12 @@ use magnitude_kernels::{
     corrector_factors, corrector_features, corrector_nodes, corrector_path, corrector_rows,
     draft_convolve_input, draft_convolve_residual, draft_convolve_residual_norm, draft_gated_rows,
     draft_select_chain, draft_top_k, feature_copy,
-    feature_rows, import_dense, indexer_keys, indexer_score, moe_tail, ngram_add, ngram_gate,
+    feature_rows, gated_post_norm_residual, import_dense, indexer_keys, indexer_score, moe_tail,
+    ngram_add, ngram_gate,
     ngram_inject, ngram_rows, pool_rows, rows_topk, select_unit_segments, unit_reads,
     packing_bound,
     per_layer_inputs, place_logits_rows, post_norm_residual, repack_weight, repeat_rows,
+    routed_down_norm_combine, routed_expert_norm,
     select_compact_rows, selection_notice, shortlist_token_rows, guess_chain, stored_rows, stream_collapse, stream_join, stream_mix_sinkhorn, tap_rows,
     token_confidence, widen_rows,
 };
@@ -610,6 +612,7 @@ impl Walks<'_> {
             resident_downs: HashMap::new(),
             resident_choices: HashMap::new(),
             resident_gate_ups: HashMap::new(),
+            resident_ups: HashMap::new(),
             drafter: self.plan.drafter().map(|drafter| match drafter {
                 DrafterProgramPlan::Head(_) => PreparedDrafter::Head(Box::default()),
                 DrafterProgramPlan::SharedHead(_) => PreparedDrafter::SharedHead(Box::default()),
@@ -759,6 +762,7 @@ struct Preparation<'a> {
     /// Each gated general binding's resident gate/up, which a streamed
     /// layer's gate/up passes follow.
     resident_gate_ups: HashMap<GeneralRoutedBinding, RoutedGateUpTuning>,
+    resident_ups: HashMap<GeneralRoutedBinding, RoutedUpTuning>,
     drafter: Option<PreparedDrafter>,
     vision: Option<VisionKernels>,
     /// The search whose units the walk prepares; none for a walk of every
@@ -1829,6 +1833,16 @@ impl<'a> Preparation<'a> {
                     scopes,
                 )?
                 .map(SublayerOutput::PostNorm),
+            SublayerTail::GatedPostNorm { norm, gate } => self
+                .gated_post_norm(
+                    WeightKind::AttentionOutput,
+                    output,
+                    activation,
+                    norm,
+                    gate,
+                    scopes,
+                )?
+                .map(SublayerOutput::GatedPostNorm),
         };
         Ok(match (project, history, output, grouped, absorbed, selection, low_rank_query, picked) {
             (
@@ -2229,6 +2243,16 @@ impl<'a> Preparation<'a> {
                     scopes,
                 )?
                 .map(SublayerOutput::PostNorm),
+            SublayerTail::GatedPostNorm { norm, gate } => self
+                .gated_post_norm(
+                    WeightKind::RecurrentOutput,
+                    binding.output,
+                    binding.activation,
+                    norm,
+                    gate,
+                    scopes,
+                )?
+                .map(SublayerOutput::GatedPostNorm),
         };
         Ok(match (project, rows, output) {
             (Some(project), Some(rows), Some(output)) => Some(ShortConvKernels {
@@ -2398,21 +2422,38 @@ impl<'a> Preparation<'a> {
             scales: _,
         } = binding;
         let hidden = self.hidden;
-        let expand = self.projection(DenseExpandTuning {
-            hidden,
-            features,
-            norm,
-            gate,
-            up,
-            activation,
-            gate_kind: WeightKind::DenseGate,
-            up_kind: WeightKind::DenseUp,
-            function,
-            limit,
-            scopes: scopes.clone(),
-            epsilon: self.epsilon,
-            pre_normed: false,
-        })?;
+        let expand = match gate {
+            Some(gate) => self
+                .projection(DenseExpandTuning {
+                    hidden,
+                    features,
+                    norm,
+                    gate,
+                    up,
+                    activation,
+                    gate_kind: WeightKind::DenseGate,
+                    up_kind: WeightKind::DenseUp,
+                    function,
+                    limit,
+                    scopes: scopes.clone(),
+                    epsilon: self.epsilon,
+                    pre_normed: false,
+                })?
+                .map(DenseExpansionKernel::Gated),
+            None => self
+                .projection(DenseUpTuning {
+                    hidden,
+                    features,
+                    norm,
+                    up,
+                    activation,
+                    up_kind: WeightKind::DenseUp,
+                    function,
+                    scopes: scopes.clone(),
+                    epsilon: self.epsilon,
+                })?
+                .map(DenseExpansionKernel::Plain),
+        };
         let output = match tail {
             SublayerTail::Residual => self
                 .projection(DenseOutputTuning {
@@ -2427,6 +2468,9 @@ impl<'a> Preparation<'a> {
             SublayerTail::PostNorm { norm, .. } => self
                 .post_norm(WeightKind::DenseDown, down, activation, norm, scopes)?
                 .map(SublayerOutput::PostNorm),
+            SublayerTail::GatedPostNorm { norm, gate } => self
+                .gated_post_norm(WeightKind::DenseDown, down, activation, norm, gate, scopes)?
+                .map(SublayerOutput::GatedPostNorm),
         };
         Ok(match (expand, output) {
             (Some(expand), Some(output)) => Some(DenseKernels { expand, output }),
@@ -3568,6 +3612,36 @@ impl<'a> Preparation<'a> {
             .map(|(project, residual)| PostNormKernels { project, residual }))
     }
 
+    /// A gated post-norm tail: the output projection `kind` into F32 rows, then
+    /// the row op that normalizes and spherically gates them into the residual.
+    fn gated_post_norm(
+        &mut self,
+        kind: WeightKind,
+        weight: Element,
+        activation: Element,
+        norm: Element,
+        gate: Element,
+        scopes: Vec<WeightScope>,
+    ) -> Result<Option<GatedPostNormKernels>, CatalogFailure> {
+        let project = self.projection(ProjectRowsTuning::single(
+            weight,
+            activation,
+            kind,
+            1,
+            Element::f32(),
+            scopes,
+        ))?;
+        let residual = fixed!(
+            self.spec,
+            gated_post_norm_residual,
+            format!("NW={},GW={}", norm.name(), gate.name()),
+            gated_post_norm_residual::Elements { NW: norm, GW: gate }
+        );
+        Ok(project
+            .zip(residual)
+            .map(|(project, residual)| GatedPostNormKernels { project, residual }))
+    }
+
     /// The experts a decode launch of `scopes` reads its gate and up stacks
     /// at, and its down stack at ([`decode_experts`]), of a layer of
     /// `experts`: the bank's slots where the load serves them.
@@ -3619,7 +3693,9 @@ impl<'a> Preparation<'a> {
                 .zip(grouped)
                 .map(|(decode, grouped)| ExpertKernels::Gated { decode, grouped })
         } else {
-            let decode = self.served_projection(DECODE_SERVED, RoutedUpTuning(decode()))?;
+            let resident_up = RoutedUpTuning(decode());
+            let decode = self.served_projection(DECODE_SERVED, resident_up.clone())?;
+            self.resident_ups.insert(binding, resident_up);
             let grouped =
                 self.served_pass_projection(GROUPED_SERVED, &scopes, RoutedUpTilesTuning(tiles()))?;
             decode
@@ -3632,7 +3708,7 @@ impl<'a> Preparation<'a> {
             experts: down_experts,
         };
         let down = self.served_projection(DECODE_SERVED, resident_down.clone())?;
-        self.resident_downs.insert(binding, resident_down);
+        self.resident_downs.insert(binding, resident_down.clone());
         let group = self.spec.tuned(
             &mut self.tuning,
             &RoutedGroupTuning {
@@ -3681,14 +3757,21 @@ impl<'a> Preparation<'a> {
                         })?
                         .map(DenseExpansionKernel::Plain),
                 };
-                let output = self.projection(DenseOutputTuning {
-                    hidden: shape.hidden,
-                    features: shared_features,
-                    down,
-                    activation,
-                    down_kind: WeightKind::SharedDown,
-                    scopes: scopes.clone(),
-                })?;
+                let output = match binding.shared_output_norm {
+                    Some(norm) => self
+                        .post_norm(WeightKind::SharedDown, down, activation, norm, scopes.clone())?
+                        .map(SublayerOutput::PostNorm),
+                    None => self
+                        .projection(DenseOutputTuning {
+                            hidden: shape.hidden,
+                            features: shared_features,
+                            down,
+                            activation,
+                            down_kind: WeightKind::SharedDown,
+                            scopes: scopes.clone(),
+                        })?
+                        .map(SublayerOutput::Residual),
+                };
                 Some(expansion.zip(output))
             }
             (None, None) => None,
@@ -3716,11 +3799,78 @@ impl<'a> Preparation<'a> {
                     down: up,
                     activation,
                     down_kind: WeightKind::LatentUp,
-                    scopes,
+                    scopes: scopes.clone(),
                 })?;
                 Some(project.zip(output))
             }
             None => None,
+        };
+        let expert_norm = match binding.expert_output_norm {
+            Some(norm_element) => {
+                let norm = fixed!(
+                    self.spec,
+                    routed_expert_norm,
+                    format!("A={},NW={}", activation.name(), norm_element.name()),
+                    routed_expert_norm::Elements {
+                        A: activation,
+                        NW: norm_element,
+                    }
+                );
+                let case = RoutedDownProjectTuning {
+                    resident: resident_down.clone(),
+                    layers: scopes.clone(),
+                    bank: None,
+                };
+                let project =
+                    self.served_projection_following(DECODE_SERVED, case, resident_down)?;
+                let sum_element = crate::operators::routed::graph::sum_element(&binding);
+                let combine = fixed!(
+                    self.spec,
+                    routed_down_norm_combine,
+                    format!(
+                        "A={},NW={},R={}",
+                        activation.name(),
+                        norm_element.name(),
+                        sum_element.name()
+                    ),
+                    routed_down_norm_combine::Elements {
+                        A: activation,
+                        NW: norm_element,
+                        R: sum_element,
+                    }
+                );
+                Some(
+                    norm.zip(project)
+                        .zip(combine)
+                        .map(|((norm, project), combine)| ExpertOutputNormKernels {
+                            norm,
+                            project,
+                            combine,
+                        }),
+                )
+            }
+            None => None,
+        };
+        let tail = match binding.tail {
+            SublayerTail::Residual => None,
+            SublayerTail::PostNorm { norm, .. } => Some(
+                fixed!(
+                    self.spec,
+                    post_norm_residual,
+                    format!("NW={}", norm.name()),
+                    post_norm_residual::Elements { NW: norm }
+                )
+                .map(GeneralRoutedTailKernel::PostNorm),
+            ),
+            SublayerTail::GatedPostNorm { norm, gate } => Some(
+                fixed!(
+                    self.spec,
+                    gated_post_norm_residual,
+                    format!("NW={},GW={}", norm.name(), gate.name()),
+                    gated_post_norm_residual::Elements { NW: norm, GW: gate }
+                )
+                .map(GeneralRoutedTailKernel::GatedPostNorm),
+            ),
         };
         // `None` anywhere is a tuning count or a missing implementation.
         Ok(match (select, experts, down, group, scatter) {
@@ -3735,6 +3885,16 @@ impl<'a> Preparation<'a> {
                     Some(None) => return Ok(None),
                     None => None,
                 };
+                let expert_norm = match expert_norm {
+                    Some(Some(expert_norm)) => Some(expert_norm),
+                    Some(None) => return Ok(None),
+                    None => None,
+                };
+                let tail = match tail {
+                    Some(Some(tail)) => Some(tail),
+                    Some(None) => return Ok(None),
+                    None => None,
+                };
                 Some(GeneralRoutedKernels {
                     select,
                     experts,
@@ -3743,6 +3903,8 @@ impl<'a> Preparation<'a> {
                     scatter,
                     shared,
                     latent,
+                    expert_norm,
+                    tail,
                 })
             }
             _ => None,
@@ -3831,7 +3993,7 @@ impl<'a> Preparation<'a> {
         let list_grid = spec.fixed(&bindings, &[], routed_list_grid::native_entry())?;
         let combine = self.bank_combine(slot, bank, layers, &bindings)?;
         let site = self.bank_site(slot, bank, &bindings)?;
-        let gate_up = self.bank_gate_up(slot, bank, layers, &bindings)?;
+        let expansion = self.bank_expansion(slot, bank, layers, &bindings)?;
         let stage_host = if bank.tier > 0
             && <magnitude_kernels::routed_stage_host::Entry as seismic::EntryContract>::contract_node_shape(
                 self.spec.backend(),
@@ -3884,9 +4046,9 @@ impl<'a> Preparation<'a> {
             Some(None) => return Ok(None),
             site => site.flatten(),
         };
-        let gate_up = match gate_up {
+        let expansion = match expansion {
             Some(None) => return Ok(None),
-            gate_up => gate_up.flatten(),
+            expansion => expansion.flatten(),
         };
         let stage_host = match stage_host {
             Some(None) => return Ok(None),
@@ -3903,45 +4065,64 @@ impl<'a> Preparation<'a> {
             placement,
             site,
             combine,
-            gate_up,
+            expansion,
             stage_host,
         }))
     }
 
-    /// The gate/up passes of a streamed layer of feed-forward `slot` whose
-    /// bank is `bank` (`routed_gate_up_part`), over its streamed `layers`:
-    /// none of up-only experts, whose expansion runs once after the tier
-    /// wait; `Some(None)` where it is a count or a listing. It follows the
-    /// binding's resident gate/up range by range
+    /// The expansion passes of a streamed layer of feed-forward `slot` whose
+    /// bank is `bank` (`routed_gate_up_part` for gated experts,
+    /// `routed_up_part` for plain experts), over its streamed `layers`;
+    /// `Some(None)` where it is a count or a listing. Each follows its
+    /// binding's resident expansion range by range
     /// (`Specializer::tuned_ranges_following`), so each choice's product
-    /// keeps that gate/up's bits at every row.
-    fn bank_gate_up(
+    /// keeps that expansion's bits at every row.
+    fn bank_expansion(
         &mut self,
         slot: crate::planning::BankedFeedForward,
         bank: crate::BankBinding,
         layers: &[WeightScope],
         bindings: &str,
-    ) -> Result<Option<Option<RangedKernels<magnitude_kernels::routed_gate_up_part::Entry>>>, CatalogFailure> {
+    ) -> Result<Option<Option<super::BankExpansionPart>>, CatalogFailure> {
         use crate::planning::BankedFeedForward;
-        let unprepared = || CatalogFailure::Preparation {
-            entry: "routed_gate_up_part",
+        let unprepared = |entry| CatalogFailure::Preparation {
+            entry,
             bindings: bindings.to_owned(),
-            outcome: "a streamed layer's gate/up was not prepared before it".into(),
+            outcome: "a streamed layer's expansion was not prepared before it".into(),
         };
         let layers = layers.to_vec();
         match slot {
             BankedFeedForward::Routed(b) => {
-                let resident = self.resident_choices.get(&b).cloned().ok_or_else(unprepared)?;
+                let resident = self
+                    .resident_choices
+                    .get(&b)
+                    .cloned()
+                    .ok_or_else(|| unprepared("routed_gate_up_part"))?;
                 let case = RoutedGateUpPartTuning { resident: resident.clone(), layers, bank };
-                self.served_projection_following(DECODE_SERVED, case, resident).map(Some)
+                self.served_projection_following(DECODE_SERVED, case, resident)
+                    .map(|r| Some(r.map(super::BankExpansionPart::Gated)))
             }
-            BankedFeedForward::GeneralRouted(b) | BankedFeedForward::Parallel(crate::ParallelBinding { routed: b, .. }) => {
-                if !b.shape.experts_expansion.gated {
-                    return Ok(None);
+            BankedFeedForward::GeneralRouted(b)
+            | BankedFeedForward::Parallel(crate::ParallelBinding { routed: b, .. }) => {
+                if b.shape.experts_expansion.gated {
+                    let resident = self
+                        .resident_gate_ups
+                        .get(&b)
+                        .cloned()
+                        .ok_or_else(|| unprepared("routed_gate_up_part"))?;
+                    let case = RoutedGateUpPartTuning { resident: resident.clone(), layers, bank };
+                    self.served_projection_following(DECODE_SERVED, case, resident)
+                        .map(|r| Some(r.map(super::BankExpansionPart::Gated)))
+                } else {
+                    let resident = self
+                        .resident_ups
+                        .get(&b)
+                        .cloned()
+                        .ok_or_else(|| unprepared("routed_up_part"))?;
+                    let case = RoutedUpPartTuning { resident: resident.clone(), layers, bank };
+                    self.served_projection_following(DECODE_SERVED, case, resident)
+                        .map(|r| Some(r.map(super::BankExpansionPart::Plain)))
                 }
-                let resident = self.resident_gate_ups.get(&b).cloned().ok_or_else(unprepared)?;
-                let case = RoutedGateUpPartTuning { resident: resident.clone(), layers, bank };
-                self.served_projection_following(DECODE_SERVED, case, resident).map(Some)
             }
         }
     }
@@ -3997,7 +4178,11 @@ impl<'a> Preparation<'a> {
                 let resident = self.resident_downs.get(&b).cloned().ok_or_else(|| {
                     failure("routed_down_project", "a streamed layer's down was not prepared before it".into())
                 })?;
-                let case = RoutedDownProjectTuning { resident: resident.clone(), layers: layers.to_vec(), bank };
+                let case = RoutedDownProjectTuning {
+                    resident: resident.clone(),
+                    layers: layers.to_vec(),
+                    bank: Some(bank),
+                };
                 let project = self.served_projection_following(DECODE_SERVED, case, resident)?;
                 let sited = self.spec.fixed(
                     bindings,

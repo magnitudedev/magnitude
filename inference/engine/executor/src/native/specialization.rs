@@ -925,7 +925,7 @@ mod tests {
     use magnitude_kernels::{
         routed_down, routed_down_project, routed_gate_up, routed_gate_up_part, routed_output,
         routed_output_project, routed_output_streamed, routed_route_shared, routed_route_streamed, routed_select,
-        routed_select_streamed,
+        routed_select_streamed, routed_up, routed_up_part,
     };
     use seismic::BackendName;
 
@@ -987,6 +987,7 @@ mod tests {
             follows::<routed_route_shared::Entry, routed_route_streamed::Entry>(backend);
             follows::<routed_select::Entry, routed_select_streamed::Entry>(backend);
             follows::<routed_gate_up::Entry, routed_gate_up_part::Entry>(backend);
+            follows::<routed_up::Entry, routed_up_part::Entry>(backend);
             follows::<routed_output::Entry, routed_output_project::Entry>(backend);
             if matches!(backend, BackendName::Cuda) {
                 follows::<routed_output::Entry, routed_output_streamed::Entry>(backend);

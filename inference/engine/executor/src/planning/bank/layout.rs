@@ -432,6 +432,9 @@ pub struct BankSubstrate {
     pub(in crate::planning) has_side_queue: bool,
     /// Whether the target device runs under Windows WDDM (`Executor::is_wddm`).
     pub wddm: bool,
+    /// Upper bound on CPU site worker threads on the target machine, derived
+    /// from the target's `Machine::site_worker_bound` / `StoredCpuSite::workers`.
+    pub(in crate::planning) site_workers: u64,
 }
 
 impl BankSubstrate {
@@ -446,7 +449,13 @@ impl BankSubstrate {
             host,
             has_side_queue: backend.fills_beside_compute(),
             wddm: false,
+            site_workers: 1,
         }
+    }
+
+    pub fn with_site_workers(mut self, site_workers: u64) -> Self {
+        self.site_workers = site_workers.max(1);
+        self
     }
 }
 

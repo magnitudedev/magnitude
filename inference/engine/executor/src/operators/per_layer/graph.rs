@@ -397,6 +397,9 @@ pub(crate) fn per_layer<'a, G: GraphDraft + 'a>(
                 gate_scale: (&weights.gate.scale.tensor).into(),
             },        )?
         .value;
+    let PostNorm::Scaled { epsilon, scale } = *tail else {
+        return Err("per-layer conditioning does not admit a gated post-norm tail".into());
+    };
     post_norm(
         graph,
         entries.output,
@@ -411,6 +414,7 @@ pub(crate) fn per_layer<'a, G: GraphDraft + 'a>(
             inputs: width.clone(),
             outputs: hidden.clone(),
         },
-        tail,
+        epsilon.f32(),
+        scale.f32(),
     )
 }

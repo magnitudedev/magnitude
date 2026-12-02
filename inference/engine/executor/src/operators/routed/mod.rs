@@ -28,9 +28,9 @@ pub(crate) mod streamed;
 use crate::error::PlanError;
 use crate::programs::graph::facts::Numbers;
 use seismic::Argument;
-use crate::{DenseScales, RoutedBinding, ScalableWeight};
+use crate::{DenseScales, RoutedBinding, ScalableWeight, SublayerTail};
 use magnitude_family_contracts::{
-    ActivationFunction, Decoder, ExpertSelection, FeedForwardUp, GluLimit, Operator,
+    ActivationFunction, Decoder, ExpertSelection, FeedForwardUp, GluLimit, Operator, OutputForm,
     RouteNormalization, RoutedFfn, RouterInput, ScoreFunction, SharedExpert, SharedExpertGate,
     WeightKind,
 };
@@ -222,6 +222,10 @@ pub struct GeneralRoutedShape {
     pub expert_scale: bool,
     /// Whether the router reads its own normalization of the residual.
     pub router_norm: bool,
+    /// Shared expert output RMSNorm epsilon as F32 bits, when present.
+    pub shared_output_norm_epsilon: Option<u32>,
+    /// Per-expert output RMSNorm epsilon as F32 bits, when present.
+    pub expert_output_norm_epsilon: Option<u32>,
 }
 
 impl GeneralRoutedShape {
@@ -259,6 +263,15 @@ impl GeneralRoutedShape {
             bias: matches!(router.selection, ExpertSelection::TopK { bias: Some(_) }),
             expert_scale: routed.expert_scale.is_some(),
             router_norm: matches!(router.input, RouterInput::Residual(_)),
+            shared_output_norm_epsilon: routed
+                .shared
+                .as_ref()
+                .and_then(|shared| shared.output_norm.as_ref())
+                .map(|norm| (norm.epsilon as f32).to_bits()),
+            expert_output_norm_epsilon: routed
+                .expert_output_norm
+                .as_ref()
+                .map(|norm| (norm.epsilon as f32).to_bits()),
         })
     }
 
@@ -280,6 +293,12 @@ impl GeneralRoutedShape {
                 bias: self.bias,
                 expert_scale: self.expert_scale,
                 router_norm: self.router_norm,
+                shared_output_norm: self
+                    .shared_output_norm_epsilon
+                    .map(|bits| f64::from(f32::from_bits(bits))),
+                expert_output_norm: self
+                    .expert_output_norm_epsilon
+                    .map(|bits| f64::from(f32::from_bits(bits))),
             },
             GeneralRoutedNumbers {
                 hidden: self.hidden,
@@ -330,6 +349,10 @@ pub(crate) struct GeneralRoutedForm<R = Argument<f64>> {
     pub bias: bool,
     pub expert_scale: bool,
     pub router_norm: bool,
+    /// Shared expert output RMSNorm epsilon, when present.
+    pub shared_output_norm: Option<R>,
+    /// Per-expert output RMSNorm epsilon, when present.
+    pub expert_output_norm: Option<R>,
 }
 
 impl<R> Numbers<R> for GeneralRoutedForm<R> {
@@ -344,6 +367,8 @@ impl<R> Numbers<R> for GeneralRoutedForm<R> {
             bias: self.bias,
             expert_scale: self.expert_scale,
             router_norm: self.router_norm,
+            shared_output_norm: self.shared_output_norm.map(&mut *f),
+            expert_output_norm: self.expert_output_norm.map(f),
         }
     }
 }
@@ -446,6 +471,12 @@ pub struct GeneralRoutedBinding {
     pub latent: Option<(Element, Element)>,
     /// `(gate, up, down)` of the shared expert; `gate` absent for up-only.
     pub shared: Option<(Option<Element>, Element, Element)>,
+    /// Shared expert output RMSNorm weight element, when present.
+    pub shared_output_norm: Option<Element>,
+    /// Per-expert output RMSNorm weight element, when present.
+    pub expert_output_norm: Option<Element>,
+    /// How the sublayer joins the residual (`OutputForm`).
+    pub tail: SublayerTail,
     pub activation: Element,
     pub scales: GeneralRoutedScales,
 }
@@ -514,9 +545,12 @@ pub(crate) fn is_fused(routed: &RoutedFfn) -> bool {
         && router.scale == 1.0
         && silu_gated(&routed.expert_up)
         && routed.expert_scale.is_none()
+        && routed.expert_output_norm.is_none()
         && routed.latent.is_none()
         && routed.shared.as_ref().is_some_and(|shared| {
-            silu_gated(&shared.up) && matches!(shared.gate, SharedExpertGate::Sigmoid(_))
+            silu_gated(&shared.up)
+                && matches!(shared.gate, SharedExpertGate::Sigmoid(_))
+                && shared.output_norm.is_none()
         })
 }
 
@@ -583,6 +617,9 @@ pub(super) fn weights<'a>(routed: &'a RoutedFfn, push: &mut super::WeightPush<'_
     if let Some(scale) = &routed.expert_scale {
         push(WeightKind::ExpertScale, scale);
     }
+    if let Some(norm) = &routed.expert_output_norm {
+        push(WeightKind::ExpertOutputNorm, &norm.weight);
+    }
     if let Some(latent) = &routed.latent {
         push(WeightKind::LatentDown, &latent.down);
         push(WeightKind::LatentUp, &latent.up);
@@ -593,6 +630,9 @@ pub(super) fn weights<'a>(routed: &'a RoutedFfn, push: &mut super::WeightPush<'_
         }
         push(WeightKind::SharedUp, shared.up.up());
         push(WeightKind::SharedDown, &shared.down);
+        if let Some(norm) = &shared.output_norm {
+            push(WeightKind::SharedOutputNorm, &norm.weight);
+        }
     }
 }
 
@@ -674,6 +714,7 @@ pub(super) fn fused_binding(
 /// accumulator-scale port, `scalable` one it binds with one.
 pub(super) fn binding(
     routed: &RoutedFfn,
+    output: &OutputForm,
     hidden: u64,
     lookup: impl Fn(WeightKind) -> Result<Element, PlanError>,
     scalable: impl Fn(WeightKind) -> Result<ScalableWeight, PlanError>,
@@ -730,6 +771,15 @@ pub(super) fn binding(
         }
         None => None,
     };
+    let shared_output_norm = shape
+        .shared_output_norm_epsilon
+        .map(|_| lookup(WeightKind::SharedOutputNorm))
+        .transpose()?;
+    let expert_output_norm = shape
+        .expert_output_norm_epsilon
+        .map(|_| lookup(WeightKind::ExpertOutputNorm))
+        .transpose()?;
+    let tail = super::tail(output, &lookup)?;
     Ok(GeneralRoutedBinding {
         shape,
         norm,
@@ -744,6 +794,9 @@ pub(super) fn binding(
         expert_down: expert_down.element,
         latent,
         shared,
+        shared_output_norm,
+        expert_output_norm,
+        tail,
         activation,
         scales,
     })
@@ -790,6 +843,7 @@ mod tests {
             ),
             expert_down: descriptor("ffn_down_exps", &[EXPERTS, HIDDEN, FEATURES]),
             expert_scale: None,
+            expert_output_norm: None,
             latent: None,
             shared: Some(SharedExpert {
                 intermediate: FEATURES,
@@ -799,6 +853,7 @@ mod tests {
                 ),
                 down: descriptor("ffn_down_shexp", &[HIDDEN, FEATURES]),
                 gate: SharedExpertGate::None,
+                output_norm: None,
             }),
         }
     }
@@ -852,6 +907,8 @@ mod tests {
                 bias: true,
                 expert_scale: false,
                 router_norm: false,
+                shared_output_norm_epsilon: None,
+                expert_output_norm_epsilon: None,
             }
         );
     }

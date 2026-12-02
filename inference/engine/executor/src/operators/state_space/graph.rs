@@ -481,6 +481,7 @@ mod tests {
                     expert_up: relu2(tensor(name("ffn_up_exps"), vec![experts, features, width])),
                     expert_down: tensor(name("ffn_down_exps"), vec![experts, width, features]),
                     expert_scale: None,
+                    expert_output_norm: None,
                     latent: latent.map(|width| LatentExperts {
                         width,
                         down: tensor(name("ffn_latent_down"), vec![width, HIDDEN]),
@@ -491,6 +492,7 @@ mod tests {
                         up: relu2(tensor(name("ffn_up_shexp"), vec![shared, HIDDEN])),
                         down: tensor(name("ffn_down_shexp"), vec![HIDDEN, shared]),
                         gate: SharedExpertGate::None,
+                        output_norm: None,
                     }),
                 })),
                 post_conv: None,

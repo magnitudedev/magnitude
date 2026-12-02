@@ -176,6 +176,9 @@ impl SiteTensors {
 pub(crate) struct SiteScales {
     pub gate: Option<Arc<[f32]>>,
     pub up: Option<Arc<[f32]>>,
+    /// Per-expert output RMSNorm weights `[E, H]` as F32, present iff
+    /// [`SiteShape::expert_output_norm`] is `Some`.
+    pub output_norm: Option<Arc<[f32]>>,
 }
 
 impl SiteScales {
@@ -213,6 +216,8 @@ pub(crate) struct SiteShape {
     pub function: i32,
     /// The expansion's clamp (`functions::clamped_glu`'s `limit`).
     pub limit: Option<GluLimit>,
+    /// Per-expert output RMSNorm epsilon as F32 bits, when present.
+    pub expert_output_norm: Option<u32>,
 }
 
 impl SiteShape {
@@ -228,6 +233,7 @@ impl SiteShape {
             features: to(form.record.up.matrix[0])?,
             function: form.function,
             limit: form.limit,
+            expert_output_norm: form.expert_output_norm,
         })
     }
 
@@ -321,6 +327,22 @@ impl SiteLayer {
             if let Some(scales) = scales.as_ref().filter(|scales| scales.len() != shape.experts) {
                 return Err(format!("{} {stack} scales of a layer of {} experts", scales.len(), shape.experts));
             }
+        }
+        match (shape.expert_output_norm, &scales.output_norm) {
+            (Some(_), Some(weights)) => {
+                let expected = shape.experts * shape.hidden;
+                if weights.len() != expected {
+                    return Err(format!(
+                        "{} output_norm weights of a layer of {} experts x {} hidden",
+                        weights.len(),
+                        shape.experts,
+                        shape.hidden
+                    ));
+                }
+            }
+            (None, None) => {}
+            (Some(_), None) => return Err("site shape has expert_output_norm without weights".to_owned()),
+            (None, Some(_)) => return Err("site has output_norm weights without expert_output_norm epsilon".to_owned()),
         }
         let floats = shape.flight() * shape.rows * shape.hidden;
         Ok(Self {
@@ -732,12 +754,15 @@ struct Expert {
     down_tiles_at: Option<usize>,
 }
 
-/// A request's stages, in order (module docs): gather, expand, join, then
-/// project.
+/// A request's stages, in order (module docs): gather, expand, join, project,
+/// then optional per-expert RMSNorm + weighted combine (`NORM_COMBINE`, 0 units
+/// when `expert_output_norm` is `None`).
 const GATHER: usize = 0;
 const EXPAND: usize = 1;
 const JOIN: usize = 2;
-const STAGES: usize = 4;
+const PROJECT: usize = 3;
+const NORM_COMBINE: usize = 4;
+const STAGES: usize = 5;
 
 /// The low bits of a cell's `progress` that count its stages finished.
 const STAGE_BITS: u32 = 3;
@@ -878,7 +903,7 @@ struct Cell {
 unsafe impl Sync for Cell {}
 
 impl Cell {
-    fn new(layer: usize, shape: SiteShape, workers: usize) -> Self {
+    fn new(layer: usize, shape: SiteShape, output_norm: Option<Arc<[f32]>>, workers: usize) -> Self {
         Self {
             layer,
             taken: AtomicU64::new(0),
@@ -886,7 +911,7 @@ impl Cell {
             progress: AtomicU64::new(0),
             units: std::array::from_fn(|_| AtomicUsize::new(0)),
             step: AtomicU64::new(0),
-            work: UnsafeCell::new(Work::empty(shape, workers)),
+            work: UnsafeCell::new(Work::empty(shape, output_norm, workers)),
             shares: (0..workers).map(|_| Share::new()).collect(),
             marks: std::array::from_fn(|_| AtomicU64::new(0)),
             served: AtomicU64::new(0),
@@ -941,12 +966,12 @@ pub struct SiteServed {
     pub terms: [std::time::Duration; SITE_TERMS],
 }
 
-/// The terms of [`SiteServed`]: issue, gather, expand, join, project,
+/// The terms of [`SiteServed`]: issue, gather, expand, join, project, norm,
 /// publish.
 pub const SITE_TERMS: usize = MARKS;
 
 /// Each term's name, as [`SiteServed::terms`] orders them.
-pub const SITE_TERM_NAMES: [&str; SITE_TERMS] = ["issue", "gather", "expand", "join", "project", "publish"];
+pub const SITE_TERM_NAMES: [&str; SITE_TERMS] = ["issue", "gather", "expand", "join", "project", "norm", "publish"];
 
 impl SiteServed {
     /// What was served since `before`, an earlier reading of the same site.
@@ -1020,10 +1045,19 @@ struct Work {
     /// Whether `expand` assigns whole `Q8_GROUP`s across `(expert, group)`
     /// without K-splitting, activating and quantizing inline and skipping `JOIN`.
     no_k_split: bool,
-    /// Reusable per-worker scratch buffers for the `expand` and `project`
-    /// stages (each worker index is claimed by at most one thread per stage,
-    /// and stages never overlap).
+    /// Reusable per-worker scratch buffers for the `expand`, `project`, and
+    /// `norm_combine` stages (each worker index is claimed by at most one
+    /// thread per stage, and stages never overlap).
     scratch: Box<[UnsafeCell<WorkerScratch>]>,
+    /// Per-expert output RMSNorm weights `[E, H]`, cloned once from
+    /// [`SiteLayer`] when `shape.expert_output_norm.is_some()`.
+    output_norm: Option<Arc<[f32]>>,
+    /// Per-entry unnormalized `down` outputs `[entry_rows.len(), H]` written in
+    /// `PROJECT` and read in `NORM_COMBINE`; empty when `expert_output_norm` is `None`.
+    down_out: Vec<UnsafeCell<f32>>,
+    /// Per-worker partial sum-of-squares `[workers, entry_rows.len()]` written
+    /// in `PROJECT` and reduced in `NORM_COMBINE`; empty when `expert_output_norm` is `None`.
+    norm_sum_sq: Vec<UnsafeCell<f32>>,
     workers: usize,
     shape: SiteShape,
 }
@@ -1088,7 +1122,7 @@ unsafe fn writable<T>(cells: &[UnsafeCell<T>]) -> &mut [T] {
 }
 
 impl Work {
-    fn empty(shape: SiteShape, workers: usize) -> Self {
+    fn empty(shape: SiteShape, output_norm: Option<Arc<[f32]>>, workers: usize) -> Self {
         Self {
             slot: 0,
             step: 0,
@@ -1106,6 +1140,9 @@ impl Work {
             q_tiles: Vec::new(),
             no_k_split: false,
             scratch: (0..workers).map(|_| UnsafeCell::default()).collect(),
+            output_norm,
+            down_out: Vec::new(),
+            norm_sum_sq: Vec::new(),
             workers,
             shape,
         }
@@ -1230,6 +1267,19 @@ impl Work {
                 }
             }
         }
+        if self.shape.expert_output_norm.is_some() {
+            let down_len = rows * shape.hidden;
+            if self.down_out.len() < down_len {
+                self.down_out.resize_with(down_len, || UnsafeCell::new(0.0));
+            }
+            let sum_sq_len = self.workers * rows;
+            if self.norm_sum_sq.len() < sum_sq_len {
+                self.norm_sum_sq.resize_with(sum_sq_len, || UnsafeCell::new(0.0));
+            }
+            for cell in &mut self.norm_sum_sq[..sum_sq_len] {
+                *cell.get_mut() = 0.0;
+            }
+        }
     }
 
     /// Drop pinned [`HeldWeights`] handles while retaining all buffer
@@ -1240,10 +1290,12 @@ impl Work {
 
     /// Each stage's units: an expert's row of gather, a share a worker of
     /// expand and project, a q8 block of an expert's products of join (or 0
-    /// when `no_k_split` quantizes inline in expand).
+    /// when `no_k_split` quantizes inline in expand), and a share a worker of
+    /// norm_combine (or 0 when `expert_output_norm` is `None`).
     fn units(&self) -> [usize; STAGES] {
         let join_units = if self.no_k_split { 0 } else { self.experts.len() * quant::blocks(self.shape.features) };
-        [self.entry_rows.len(), self.workers, join_units, self.workers]
+        let norm_units = if self.shape.expert_output_norm.is_some() { self.workers } else { 0 };
+        [self.entry_rows.len(), self.workers, join_units, self.workers, norm_units]
     }
 
     /// Run unit `unit` of stage `stage`, claimed, writing the output at
@@ -1260,7 +1312,9 @@ impl Work {
             // SAFETY: the caller's contract.
             JOIN => unsafe { self.join(unit / blocks, unit % blocks) },
             // SAFETY: the caller's contract.
-            _ => unsafe { self.project(unit, output) },
+            PROJECT => unsafe { self.project(unit, output) },
+            // SAFETY: the caller's contract.
+            _ => unsafe { self.norm_combine(unit, output) },
         }
     }
 
@@ -1597,6 +1651,29 @@ impl Work {
         }
     }
 
+    /// Project one expert's `down` weights over `channel_start..` for all of
+    /// its active entries into `dots` (`[expert.rows, width]`), dispatching to
+    /// either the tiled Q8 kernel or `project_arithmetic`.
+    ///
+    /// # Safety
+    /// The join stage is finished (no expand/join write is in flight).
+    unsafe fn project_expert_down(&self, expert: &Expert, channel_start: usize, features: usize, blocks: usize, dots: &mut [f32]) {
+        if let Some(tiles_at) = expert.down_tiles_at {
+            // SAFETY: no expand/join write is in flight (the caller's contract).
+            let q_tiles = unsafe { values(&self.q_tiles[tiles_at..tiles_at + quant::tiles(expert.rows, blocks)]) };
+            expert.down.tile_q8(channel_start, q_tiles, expert.rows, dots);
+        } else {
+            let named = expert.at..expert.at + expert.rows;
+            // SAFETY: no expand/join write is in flight (the caller's contract).
+            let products = unsafe { values(&self.products[named.start * features..named.end * features]) };
+            let quantized = expert.down.quantized().then(|| {
+                // SAFETY: no expand/join write is in flight (the caller's contract).
+                unsafe { values(&self.quantized[named.start * blocks..named.end * blocks]) }
+            });
+            projection::project_arithmetic(&expert.down, channel_start, products, quantized, dots);
+        }
+    }
+
     /// Stage four, share `worker`'s channels ([`share`], whole tiles): the
     /// weighted sum of every expert's down rows over each of its rows'
     /// quantized products, one call an expert; a row no entry names is zero.
@@ -1604,6 +1681,11 @@ impl Work {
     /// # Safety
     /// The join stage is finished.
     unsafe fn project(&self, worker: usize, output: *mut f32) {
+        if self.shape.expert_output_norm.is_some() {
+            // SAFETY: the caller's contract (join stage is finished).
+            unsafe { self.project_for_norm(worker) };
+            return;
+        }
         let (hidden, rows, features) = (self.shape.hidden, self.shape.rows, self.shape.features);
         let tiles = share(worker, self.workers, hidden.div_ceil(TILE));
         if tiles.is_empty() {
@@ -1621,22 +1703,111 @@ impl Work {
         for expert in &self.experts {
             let named = expert.at..expert.at + expert.rows;
             let dots = &mut scratch.b[..named.len() * width];
-            if let Some(tiles_at) = expert.down_tiles_at {
-                // SAFETY: no expand/join write is in flight (the caller's contract).
-                let q_tiles = unsafe { values(&self.q_tiles[tiles_at..tiles_at + quant::tiles(expert.rows, blocks)]) };
-                expert.down.tile_q8(channels.start, q_tiles, expert.rows, dots);
-            } else {
-                // SAFETY: no expand/join write is in flight (the caller's contract).
-                let products = unsafe { values(&self.products[named.start * features..named.end * features]) };
-                let quantized = expert.down.quantized().then(|| {
-                    // SAFETY: no expand/join write is in flight (the caller's contract).
-                    unsafe { values(&self.quantized[named.start * blocks..named.end * blocks]) }
-                });
-                projection::project_arithmetic(&expert.down, channels.start, products, quantized, dots);
-            }
+            // SAFETY: join stage is finished (the caller's contract).
+            unsafe { self.project_expert_down(expert, channels.start, features, blocks, dots) };
             for (&(row, weight), dots) in self.entry_rows[named].iter().zip(dots.chunks_exact(width)) {
                 for (sum, dot) in scratch.a[row * width..(row + 1) * width].iter_mut().zip(dots) {
                     *sum += weight * dot;
+                }
+            }
+        }
+        for row in 0..rows {
+            // SAFETY: this worker alone writes these channels of the slot's
+            // output, which no device work reads before the answer.
+            let out = unsafe { std::slice::from_raw_parts_mut(output.add((self.slot * rows + row) * hidden + channels.start), width) };
+            out.copy_from_slice(&scratch.a[row * width..(row + 1) * width]);
+        }
+    }
+
+    /// Stage four (per-expert RMSNorm path): projects each expert's `down` over
+    /// share `worker`'s channels into `self.down_out` and accumulates each
+    /// entry's partial sum of squares into `self.norm_sum_sq[worker, entry]`.
+    ///
+    /// # Safety
+    /// The join stage is finished.
+    unsafe fn project_for_norm(&self, worker: usize) {
+        let (hidden, features) = (self.shape.hidden, self.shape.features);
+        let tiles = share(worker, self.workers, hidden.div_ceil(TILE));
+        if tiles.is_empty() {
+            return;
+        }
+        let channels = tiles.start * TILE..(tiles.end * TILE).min(hidden);
+        let width = channels.len();
+        let entry_count = self.entry_rows.len();
+        // SAFETY: unit `worker` of PROJECT is claimed by this thread alone.
+        let scratch = unsafe { &mut *self.scratch[worker].get() };
+        let most = self.experts.iter().map(|expert| expert.rows).max().unwrap_or(0);
+        scratch.b.resize(most * width, 0.0);
+        // SAFETY: `norm_sum_sq[worker * entry_count..][..entry_count]` is
+        // written by this worker alone.
+        let sum_sq_out = unsafe { writable(&self.norm_sum_sq[worker * entry_count..][..entry_count]) };
+        let blocks = quant::blocks(features);
+        for expert in &self.experts {
+            let named = expert.at..expert.at + expert.rows;
+            let dots = &mut scratch.b[..named.len() * width];
+            // SAFETY: join stage is finished (the caller's contract).
+            unsafe { self.project_expert_down(expert, channels.start, features, blocks, dots) };
+            for (local, dots) in dots.chunks_exact(width).enumerate() {
+                let entry_idx = expert.at + local;
+                // SAFETY: `channels` is disjoint across workers, so no other
+                // worker writes `down_out[entry_idx, channels]`.
+                let dst = unsafe { writable(&self.down_out[entry_idx * hidden + channels.start..][..width]) };
+                dst.copy_from_slice(dots);
+                let mut partial = 0.0f32;
+                for &v in dots {
+                    partial += v * v;
+                }
+                sum_sq_out[entry_idx] = partial;
+            }
+        }
+    }
+
+    /// Stage five (per-expert RMSNorm path): reduces each entry's partial
+    /// `sum_sq` across workers, computes `inv_rms`, scales `down_out` by
+    /// `inv_rms * norm[expert, h]`, and accumulates routing-weighted results
+    /// into `output` over share `worker`'s channels.
+    ///
+    /// # Safety
+    /// The project stage is finished.
+    unsafe fn norm_combine(&self, worker: usize, output: *mut f32) {
+        let (hidden, rows) = (self.shape.hidden, self.shape.rows);
+        let tiles = share(worker, self.workers, hidden.div_ceil(TILE));
+        if tiles.is_empty() {
+            return;
+        }
+        let channels = tiles.start * TILE..(tiles.end * TILE).min(hidden);
+        let width = channels.len();
+        let entry_count = self.entry_rows.len();
+        let epsilon = f32::from_bits(self.shape.expert_output_norm.expect("norm_combine runs only when expert_output_norm is set"));
+        let norm_weights = self.output_norm.as_deref().expect("output_norm weights present when expert_output_norm is set");
+        // SAFETY: unit `worker` of NORM_COMBINE is claimed by this thread alone.
+        let scratch = unsafe { &mut *self.scratch[worker].get() };
+        scratch.a.clear();
+        scratch.a.resize(rows * width, 0.0);
+        scratch.b.resize(entry_count, 0.0);
+        // SAFETY: PROJECT is finished, so no write to `norm_sum_sq` or `down_out` is in flight.
+        let sum_sq_all = unsafe { values(&self.norm_sum_sq[..self.workers * entry_count]) };
+        let down_out = unsafe { values(&self.down_out[..entry_count * hidden]) };
+        // Each worker reduces `W * entry_count` floats locally in L1 (~20–100 ns
+        // for decode/verify `entry_count <= 32, W <= 16`) rather than paying an
+        // extra cross-core stage barrier (~500+ ns) to publish a shared `inv_rms`.
+        let inv_h = 1.0f32 / hidden as f32;
+        for entry_idx in 0..entry_count {
+            let mut sum_sq = 0.0f32;
+            for w in 0..self.workers {
+                sum_sq += sum_sq_all[w * entry_count + entry_idx];
+            }
+            scratch.b[entry_idx] = (sum_sq * inv_h + epsilon).sqrt().recip();
+        }
+        for expert in &self.experts {
+            let norm_row = &norm_weights[expert.expert * hidden + channels.start..][..width];
+            for entry_idx in expert.at..expert.at + expert.rows {
+                let (row, weight) = self.entry_rows[entry_idx];
+                let inv_rms = scratch.b[entry_idx];
+                let down_slice = &down_out[entry_idx * hidden + channels.start..][..width];
+                let acc = &mut scratch.a[row * width..(row + 1) * width];
+                for ((sum, &d), &n) in acc.iter_mut().zip(down_slice).zip(norm_row) {
+                    *sum += weight * (d * inv_rms * n);
                 }
             }
         }
@@ -1754,10 +1925,12 @@ impl Site {
         let cells = layers
             .iter()
             .enumerate()
-            .flat_map(|(index, layer)| (0..layer.shape.flight()).map(move |_| (index, layer.shape)))
+            .flat_map(|(index, layer)| {
+                (0..layer.shape.flight()).map(move |_| (index, layer.shape, layer.scales.output_norm.clone()))
+            })
             .collect::<Vec<_>>();
         Ok(Self {
-            cells: cells.iter().map(|&(layer, shape)| Cell::new(layer, shape, workers)).collect(),
+            cells: cells.iter().map(|(layer, shape, norm)| Cell::new(*layer, *shape, norm.clone(), workers)).collect(),
             order: cells.iter().map(|_| AtomicUsize::new(0)).collect(),
             layers,
             noticer: AtomicUsize::new(usize::MAX),

@@ -576,6 +576,7 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
             &[experts.count, hidden, experts.intermediate],
         )?,
         expert_scale: Some(expert_scale),
+        expert_output_norm: None,
         latent: None,
         shared: None,
     })))

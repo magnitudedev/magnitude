@@ -10,7 +10,7 @@ use super::cases::scale_extent;
 use super::routed::{
     BankOperands, ExpansionScales, GroupedTables, MERGED_PASS_FROM, ResidentGateUp, RoutedShape,
     bank_sources, bank_statics, decode_points, group, grouped_pass_points, grouped_points,
-    no_sources, no_tier, routes,
+    no_sources, no_tier, routes, words, written,
 };
 use super::{
     CaseState, EntryTuning, ModelInputs, PointShape, RoutedWork, TuningInputs, TuningLimits,
@@ -23,7 +23,7 @@ use crate::planning::BankBinding;
 use magnitude_family_contracts::{WeightKind, WeightScope};
 use magnitude_kernels::{
     routed_down, routed_down_project, routed_experts, routed_experts_up, routed_gate_up,
-    routed_scatter, routed_select, routed_select_streamed, routed_up,
+    routed_scatter, routed_select, routed_select_streamed, routed_up, routed_up_part,
 };
 use seismic::{BuildError, Element, Tensor};
 
@@ -569,6 +569,121 @@ impl EntryTuning for RoutedUpTuning {
     });
 }
 
+/// `routed_up_part`: a streamed plain-expansion layer's up in passes over one
+/// product, following its resident `routed_up` (`Specializer::tuned_following`).
+#[derive(Clone)]
+pub(crate) struct RoutedUpPartTuning {
+    pub resident: RoutedUpTuning,
+    pub layers: Vec<WeightScope>,
+    pub bank: BankBinding,
+}
+
+pub(crate) struct RoutedUpPartCase {
+    up: RoutedExpandDecodeCase,
+    sources: Tensor,
+    routing: Tensor,
+    step: Tensor,
+    product: CaseState,
+}
+
+impl EntryTuning for RoutedUpPartTuning {
+    type Entry = routed_up_part::Entry;
+    type Case = RoutedUpPartCase;
+
+    fn launches(&self) -> usize {
+        self.layers.len()
+    }
+
+    fn bindings(&self) -> String {
+        self.resident.bindings()
+    }
+
+    fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
+        self.resident.statics(inputs)
+    }
+
+    fn routed_work(&self) -> Option<RoutedWork> {
+        self.resident.routed_work()
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        self.resident.unit_work(statics)
+    }
+
+    fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
+        decode_points(limits)
+    }
+
+    fn rotation(
+        &self,
+        inputs: &mut TuningInputs<'_, '_>,
+        point: &PointShape,
+    ) -> Result<Vec<Self::Case>, BuildError> {
+        let shape = RoutedShape {
+            experts: self.resident.0.experts,
+            ..routing_shape(&self.resident.0.binding)
+        };
+        let rows = point.rows;
+        let table = routes(rows, shape);
+        let activation = self.resident.0.binding.activation;
+        let region = self.bank.words;
+        let over = RoutedUpTuning(RoutedExpandDecodeTuning {
+            scopes: self.layers.clone(),
+            ..self.resident.0.clone()
+        });
+        over.rotation(inputs, point)?
+            .into_iter()
+            .map(|up| {
+                Ok(RoutedUpPartCase {
+                    up,
+                    sources: bank_sources(inputs, rows, shape.selected, &table)?,
+                    routing: words(inputs, &[region.flight, region.routing_words()])?,
+                    step: words(inputs, &[magnitude_kernels::constants::STEP_WORDS])?,
+                    product: written(
+                        inputs,
+                        inputs.scratch(activation, &[rows, shape.selected, shape.features])?,
+                    )?,
+                })
+            })
+            .collect()
+    }
+
+    fn args<'a>(case: &'a mut Self::Case) -> routed_up_part::Args<'a> {
+        let RoutedUpPartCase { up, sources, routing, step, product } = case;
+        let routed_up::Args {
+            normalized,
+            routes,
+            sources: _,
+            expert_up,
+            tier_up,
+            up_scale,
+            activation,
+        } = RoutedUpTuning::args(up);
+        routed_up_part::Args {
+            normalized,
+            routes,
+            sources,
+            expert_up,
+            tier_up,
+            up_scale,
+            activation,
+            routing,
+            step,
+            late: 0,
+            product: product.tensor_mut(),
+        }
+    }
+
+    fn state(case: &Self::Case) -> Vec<(&'static str, &CaseState)> {
+        vec![("product", &case.product)]
+    }
+
+    generated_entry!(routed_up_part, this => routed_up_part::Elements {
+        EUW: this.resident.0.binding.expert_up,
+        A: this.resident.0.binding.activation,
+    });
+}
+
 /// `routed_down`: the selected experts' down projections, weighted in slot
 /// order, onto the base (decode rows).
 #[derive(Clone)]
@@ -712,9 +827,11 @@ impl EntryTuning for RoutedDownTuning {
 pub(crate) struct RoutedDownProjectTuning {
     /// The resident down it follows, over every layer of the binding.
     pub resident: RoutedDownTuning,
-    /// The streamed layers that launch it.
+    /// The streamed (or resident) layers that launch it.
     pub layers: Vec<WeightScope>,
-    pub bank: crate::BankBinding,
+    /// `Some(bank)` for streamed layers (`FLIGHT > 0`); `None` for resident
+    /// layers using `expert_output_norm` (`FLIGHT = 0, P = 0`).
+    pub bank: Option<crate::BankBinding>,
 }
 
 pub(crate) struct RoutedDownProjectCase {
@@ -762,14 +879,23 @@ impl EntryTuning for RoutedDownProjectTuning {
         let shape = self.resident.binding.shape;
         let routing_shape_cfg = RoutedShape { experts: self.resident.experts, ..routing_shape(&self.resident.binding) };
         let table = routes(point.rows, routing_shape_cfg);
-        let region = self.bank.words;
         let step_words = magnitude_kernels::constants::STEP_WORDS;
         over.rotation(inputs, point)?
             .into_iter()
             .enumerate()
             .map(|(index, mut down)| {
-                down.sources = bank_sources(inputs, point.rows, shape.selected, &table)?;
-                let routing = Tensor::words(&inputs.charges, Element::i32(), &[region.flight, region.routing_words()])?;
+                let routing = match self.bank {
+                    Some(bank) => {
+                        down.sources = bank_sources(inputs, point.rows, shape.selected, &table)?;
+                        let region = bank.words;
+                        Tensor::words(&inputs.charges, Element::i32(), &[region.flight, region.routing_words()])?
+                    }
+                    None => Tensor::words(
+                        &inputs.charges,
+                        Element::i32(),
+                        &[0, magnitude_kernels::constants::ROUTING_WORDS(0)],
+                    )?,
+                };
                 let step = Tensor::words(&inputs.charges, Element::i32(), &[step_words])?;
                 let published = inputs.activation(
                     self.resident.binding.activation,

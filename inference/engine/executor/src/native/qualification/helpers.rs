@@ -928,6 +928,21 @@ fn qualify_attention_output(
                 .map_err(|e| qualification_dynamic("project_rows", label, e))?;
             qualify_post_norm(charges, tail, &fixture.residual, &source, &fixture.output, norm, label)?
         }
+        (SublayerOutput::GatedPostNorm(tail), SublayerTail::GatedPostNorm { norm, gate }) => {
+            let source = gated
+                .reshape(&[1, output_q * output_w])
+                .map_err(|e| qualification_dynamic("project_rows", label, e))?;
+            qualify_gated_post_norm(
+                charges,
+                tail,
+                &fixture.residual,
+                &source,
+                &fixture.output,
+                norm,
+                gate,
+                label,
+            )?
+        }
         _ => {
             return Err(qualification_dynamic(
                 "attention_output",
@@ -951,20 +966,39 @@ pub(super) fn qualify_post_norm(
     norm: Element,
     label: &str,
 ) -> Result<Tensor, CatalogFailure> {
+    let rows = residual.extents()[0];
     let hidden = residual.extents()[1];
     let projected = kernels
         .project
-        .first()
+        .for_rows(&seismic::Dim::from(rows))
         .call(charges, project_rows::Args {
             source,
             weight,
-            weight_scale: &unit_scale(charges, kernels.project.first(), "WS", "project_rows", label)?,
-            weight_bound: &any_row_bound(charges, kernels.project.first(), "WB", "project_rows", label)?,
+            weight_scale: &unit_scale(
+                charges,
+                kernels.project.for_rows(&seismic::Dim::from(rows)),
+                "WS",
+                "project_rows",
+                label,
+            )?,
+            weight_bound: &any_row_bound(
+                charges,
+                kernels.project.for_rows(&seismic::Dim::from(rows)),
+                "WB",
+                "project_rows",
+                label,
+            )?,
         })
         .map_err(|e| qualification_dynamic("project_rows", label, e))?
         .value;
     let norm = semantic_zeros(charges, norm, &[hidden], "post_norm_residual", label)?;
-    let out_rows = semantic_i32(charges, &[1], &[0], "post_norm_residual", label)?;
+    let out_rows = semantic_i32(
+        charges,
+        &[rows],
+        &(0..rows as i32).collect::<Vec<_>>(),
+        "post_norm_residual",
+        label,
+    )?;
     Ok(kernels
         .residual
         .call(charges, post_norm_residual::Args {
@@ -976,6 +1010,55 @@ pub(super) fn qualify_post_norm(
             scale: 1.0,
         })
         .map_err(|e| qualification_dynamic("post_norm_residual", label, e))?
+        .value)
+}
+
+/// A gated post-norm tail over `residual`: `source` projected to F32 by zero
+/// `weight`, normalized with zero norm and unit precomputed residual gate
+/// weights into `residual`, preserving `residual` verbatim.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn qualify_gated_post_norm(
+    charges: &seismic::Charges,
+    kernels: &GatedPostNormKernels,
+    residual: &Tensor,
+    source: &Tensor,
+    weight: &Tensor,
+    norm: Element,
+    gate: Element,
+    label: &str,
+) -> Result<Tensor, CatalogFailure> {
+    let rows = residual.extents()[0];
+    let hidden = residual.extents()[1];
+    let project = kernels.project.for_rows(&seismic::Dim::from(rows));
+    let projected = project
+        .call(charges, project_rows::Args {
+            source,
+            weight,
+            weight_scale: &unit_scale(charges, project, "WS", "project_rows", label)?,
+            weight_bound: &any_row_bound(charges, project, "WB", "project_rows", label)?,
+        })
+        .map_err(|e| qualification_dynamic("project_rows", label, e))?
+        .value;
+    let norm = semantic_zeros(charges, norm, &[hidden], "gated_post_norm_residual", label)?;
+    let gate = semantic_ones(charges, gate, &[hidden], "gated_post_norm_residual", label)?;
+    let out_rows = semantic_i32(
+        charges,
+        &[rows],
+        &(0..rows as i32).collect::<Vec<_>>(),
+        "gated_post_norm_residual",
+        label,
+    )?;
+    Ok(kernels
+        .residual
+        .call(charges, magnitude_kernels::gated_post_norm_residual::Args {
+            residual,
+            projected: &projected,
+            norm: &norm,
+            gate: &gate,
+            out_rows: &out_rows,
+            epsilon: 1.0e-8,
+        })
+        .map_err(|e| qualification_dynamic("gated_post_norm_residual", label, e))?
         .value)
 }
 

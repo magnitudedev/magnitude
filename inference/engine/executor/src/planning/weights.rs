@@ -1832,6 +1832,12 @@ pub enum SublayerTail {
         norm: Element,
         scaled: bool,
     },
+    /// `r_gate(gate)·residual + sigmoid(gate)·RMS(projection)·norm`, the norm
+    /// and residual-scale weights' elements (`OutputForm::GatedPostNorm`).
+    GatedPostNorm {
+        norm: Element,
+        gate: Element,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1890,7 +1896,8 @@ pub struct DenseBinding {
     /// of different widths (Gemma's double-wide layers) need their own.
     pub features: u64,
     pub norm: Element,
-    pub gate: Element,
+    /// Absent for non-gated (`FeedForwardUp::Plain`) dense feed-forwards.
+    pub gate: Option<Element>,
     pub up: Element,
     pub down: Element,
     pub activation: Element,
@@ -4609,7 +4616,9 @@ fn push_weight(
     // to F32 and the device imports that dense F32 tensor into `dense_resident`
     // (F32 for fixed-f32 roles, or the activation dtype for packed vision
     // weights).
-    let (upload, resident) = if stored_dense.is_none()
+    let (upload, resident) = if crate::import_transforms::produces_f32(descriptor) {
+        (Element::f32(), Element::dense(dense_resident))
+    } else if stored_dense.is_none()
         && (fixed_dense || matches!(role.kind, WeightKind::Vision(_)))
     {
         if value_packets(source).is_none() {
@@ -4676,6 +4685,42 @@ fn push_weight(
         Ok(())
     };
     stores(stored, crate::import_transforms::grid(descriptor).map(|(name, _)| name))?;
+    if let Some(companion_name) = crate::import_transforms::companion_sigmoid(descriptor) {
+        let companion = inventory.get(companion_name).ok_or_else(|| {
+            format!(
+                "weight {:?}: its companion sigmoid tensor {companion_name:?} is absent from its component",
+                descriptor.name
+            )
+        })?;
+        let companion_element = match companion.encoding {
+            Encoding::F32 => Element::f32(),
+            Encoding::F16 => Element::f16(),
+            Encoding::BF16 => Element::bf16(),
+            encoding => {
+                return Err(format!(
+                    "weight {:?}: companion sigmoid tensor {companion_name:?} has non-dense encoding {encoding:?}",
+                    descriptor.name
+                ));
+            }
+        };
+        let companion_matches = match (logical.as_slice(), companion.shape.as_slice()) {
+            ([h], [c]) | ([h], [1, c]) | ([h], [c, 1]) => c == h,
+            _ => false,
+        };
+        if !companion_matches {
+            return Err(format!(
+                "weight {:?}: companion sigmoid tensor {companion_name:?} has shape {:?}, expected {logical:?}",
+                descriptor.name, companion.shape
+            ));
+        }
+        let expected_bytes = representation_bytes(companion_element, &companion.shape)?;
+        if companion.nbytes != expected_bytes {
+            return Err(format!(
+                "weight {:?}: companion sigmoid tensor {companion_name:?} stores {} bytes, expected {expected_bytes}",
+                descriptor.name, companion.nbytes
+            ));
+        }
+    }
     // Each part the weight appends is stored as its tensor is and read as
     // it is, to its rows (`ImportTransform::AppendRows`, of a matrix or
     // vector, admitted above).

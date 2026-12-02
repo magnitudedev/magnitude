@@ -30,7 +30,7 @@ use magnitude_kernels::{
     constants, routed_copy, routed_gate_up, routed_gate_up_part,
     routed_land, routed_list_grid, routed_pass_map, routed_round,
     routed_route_streamed, routed_scratch_grids, routed_scratch_request, routed_seed_commit,
-    routed_select_streamed, routed_step, step_words,
+    routed_select_streamed, routed_step, routed_up, routed_up_part, step_words,
 };
 
 /// The fixture step's sequence.
@@ -83,7 +83,7 @@ pub(super) fn qualify_bank(
         placement,
         site,
         combine: _,
-        gate_up,
+        expansion,
         stage_host: _,
     } = kernels;
     let served = Served::of(banked, route, feed_forward, label)?;
@@ -416,7 +416,7 @@ pub(super) fn qualify_bank(
         Served::Fused { binding, kernels, .. } => {
             qualify_routed(charges, *binding, kernels, rows, &reads)?;
             match &kernels.decode {
-                crate::native::RoutedDecodeKernels::SharedRoute { choices, .. } => Some(ResidentKernel {
+                crate::native::RoutedDecodeKernels::SharedRoute { choices, .. } => ResidentExpansion::Gated(ResidentKernel {
                     kernel: choices.first(),
                     hidden: binding.hidden,
                     features: binding.features,
@@ -432,7 +432,7 @@ pub(super) fn qualify_bank(
         Served::General { binding, kernels, .. } => {
             qualify_general_routed(charges, *binding, kernels, &reads)?;
             match &kernels.experts {
-                crate::native::ExpertKernels::Gated { decode, .. } => Some(ResidentKernel {
+                crate::native::ExpertKernels::Gated { decode, .. } => ResidentExpansion::Gated(ResidentKernel {
                     kernel: decode.first(),
                     hidden: binding.shape.expert_hidden,
                     features: binding.shape.intermediate,
@@ -440,19 +440,44 @@ pub(super) fn qualify_bank(
                     activation: binding.shape.experts_expansion.activation,
                     limit: binding.shape.experts_expansion.limit,
                 }),
-                crate::native::ExpertKernels::Plain { .. } => None,
+                crate::native::ExpertKernels::Plain { decode, .. } => ResidentExpansion::Plain(ResidentUpKernel {
+                    kernel: decode.first(),
+                    hidden: binding.shape.expert_hidden,
+                    features: binding.shape.intermediate,
+                    element: binding.activation,
+                    activation: binding.shape.experts_expansion.activation,
+                }),
             }
         }
     };
-    if let Some(part) = gate_up {
-        let resident = resident.expect("a bank's gate/up passes are a gated layer's (`bank_gate_up`)");
-        qualify_gate_up(charges, binding, part.first(), resident, &reads, &step, label)?;
+    match (expansion, resident) {
+        (Some(BankExpansionPart::Gated(part)), ResidentExpansion::Gated(resident)) => {
+            qualify_gate_up(charges, binding, part.first(), resident, &reads, &step, label)?;
+        }
+        (Some(BankExpansionPart::Plain(part)), ResidentExpansion::Plain(resident)) => {
+            qualify_up(charges, binding, part.first(), resident, &reads, &step, label)?;
+        }
+        (None, _) => {}
+        _ => {
+            return Err(qualification_dynamic(
+                "routed_bank",
+                label,
+                "bank expansion passes disagree with the layer's expansion form",
+            ));
+        }
     }
 
     Ok(site.as_ref().map(|site| match requirement {
         Some(requirement) => super::site::site_verdict(charges, &binding, site.form, requirement, cache),
         None => crate::assessment::Priced::Unavailable("the numerical profile approves no CPU site".into()),
     }))
+}
+
+/// A layer's resident decode expansion (`routed_gate_up` or `routed_up`),
+/// which its streamed passes follow.
+enum ResidentExpansion<'a> {
+    Gated(ResidentKernel<'a>),
+    Plain(ResidentUpKernel<'a>),
 }
 
 /// A gated layer's resident gate/up (`routed_gate_up`) at its dimensions,
@@ -464,6 +489,16 @@ struct ResidentKernel<'a> {
     element: Element,
     activation: i32,
     limit: Option<magnitude_family_contracts::GluLimit>,
+}
+
+/// A plain-expansion layer's resident up (`routed_up`) at its dimensions,
+/// which its streamed passes follow.
+struct ResidentUpKernel<'a> {
+    kernel: &'a NativeKernel<routed_up::Entry>,
+    hidden: u64,
+    features: u64,
+    element: Element,
+    activation: i32,
 }
 
 /// A gated layer's gate/up passes (`routed_gate_up_part`) of one decode
@@ -575,6 +610,143 @@ fn qualify_gate_up(
     let wanted = [&one[..row], &ones[row..]].concat();
     if late != wanted {
         return Err(failed(&"the late pass wrote other than the absent choice's row"));
+    }
+    Ok(())
+}
+
+/// A plain-expansion layer's up passes (`routed_up_part`) of one decode row,
+/// mirroring [`qualify_gate_up`].
+fn qualify_up(
+    charges: &seismic::Charges,
+    binding: BankBinding,
+    part: &NativeKernel<routed_up_part::Entry>,
+    resident: ResidentUpKernel<'_>,
+    reads: &ExpertReads,
+    step: &Tensor,
+    label: &str,
+) -> Result<(), CatalogFailure> {
+    let entry = "routed_up_part";
+    let failed = |error: &dyn fmt::Display| qualification_dynamic(entry, label, error);
+    let ResidentUpKernel { kernel: resident, hidden, features, element, activation } = resident;
+    let selected = binding.selected;
+    let choices = usize::try_from(selected).map_err(|error| failed(&error))?;
+    let sources = |first: i32| {
+        let records = (0..choices).map(|choice| [first, 1, -1][choice.min(2)]).collect::<Vec<_>>();
+        semantic_i32(
+            charges,
+            &[SOURCE_ROWS, 1, selected],
+            &magnitude_kernels::source_words(&records, &vec![-1; choices]),
+            entry,
+            label,
+        )
+    };
+    let (absent, sourced) = (sources(-1)?, sources(0)?);
+    let (flight, routing_words) = (binding.words.flight, binding.words.routing_words());
+    let slot = u64::from(SEQUENCE.unsigned_abs()) % flight * routing_words;
+    let unrouted = (0..selected)
+        .map(|choice| (slot + binding.words.routing_source(choice), if choice == 1 { 1 } else { -1 }))
+        .collect::<Vec<_>>();
+    let routing = shared_words(charges, &[flight, routing_words], &unrouted, entry, label)?;
+    let normalized = semantic_ones(charges, element, &[1, hidden], entry, label)?;
+    let experts = (0..i32::try_from(selected).map_err(|error| failed(&error))?).collect::<Vec<_>>();
+    let routes = semantic_i32(charges, &[1, selected], &experts, entry, label)?;
+    let tier = reads.tier_records(label)?;
+    let up_scale = unit_scale(charges, part, "US", entry, label)?;
+    let mut product = semantic_zeros(charges, element, &[1, selected, features], entry, label)?;
+    let pass = |sources: &Tensor, late: i32, product: &mut Tensor| {
+        part.call(charges, routed_up_part::Args {
+            normalized: &normalized,
+            routes: &routes,
+            sources,
+            expert_up: &reads.records.up,
+            tier_up: &tier.up,
+            up_scale: &up_scale,
+            activation,
+            routing: &routing,
+            step,
+            late,
+            product,
+        })
+        .map(drop)
+        .map_err(|error| failed(&error))
+    };
+    pass(&absent, 0, &mut product)?;
+    pass(&sourced, 1, &mut product)?;
+    let one = resident
+        .call(charges, routed_up::Args {
+            normalized: &normalized,
+            routes: &routes,
+            sources: &sourced,
+            expert_up: &reads.records.up,
+            tier_up: &tier.up,
+            up_scale: &up_scale,
+            activation,
+        })
+        .map_err(|error| failed(&error))?
+        .value;
+    let mut marked = semantic_ones(charges, element, &[1, selected, features], entry, label)?;
+    let ones = marked.read_to_host().map_err(|error| failed(&error))?;
+    pass(&sourced, 1, &mut marked)?;
+    let [passes, one, late] =
+        [&product, &one, &marked].map(|tensor| tensor.read_to_host().map_err(|error| failed(&error)));
+    let (one, late) = (one?, late?);
+    if passes? != one {
+        return Err(failed(&"the early and late passes differ from the resident up's one pass"));
+    }
+    let row = one.len() / choices;
+    let wanted = [&one[..row], &ones[row..]].concat();
+    if late != wanted {
+        return Err(failed(&"the late pass wrote other than the absent choice's row"));
+    }
+    // Production 3-pass split masking (`unified_decode_general`):
+    // `late = 2` hits on `front_sources` -> `late = 3` host misses on
+    // `back_sources` -> `late = 3` file misses on `file_sources` into a single
+    // `product` tensor must agree exactly with `routed_up` over the combined
+    // active choices.
+    let masked = |records: Vec<i32>| {
+        semantic_i32(
+            charges,
+            &[SOURCE_ROWS, 1, selected],
+            &magnitude_kernels::source_words(&records, &vec![-1; choices]),
+            entry,
+            label,
+        )
+    };
+    let front_records = (0..choices).map(|c| if c == 0 { 0 } else { -1 }).collect::<Vec<_>>();
+    let back_records = (0..choices).map(|c| if c == 1 { 1 } else { -1 }).collect::<Vec<_>>();
+    let file_records = (0..choices).map(|c| if c == 2 { 0 } else { -1 }).collect::<Vec<_>>();
+    let combined_records = (0..choices)
+        .map(|c| match c {
+            0 => 0,
+            1 => 1,
+            2 => 0,
+            _ => -1,
+        })
+        .collect::<Vec<_>>();
+    let front_sources = masked(front_records)?;
+    let back_sources = masked(back_records)?;
+    let file_sources = masked(file_records)?;
+    let combined_sources = masked(combined_records)?;
+    let mut split_product = semantic_zeros(charges, element, &[1, selected, features], entry, label)?;
+    pass(&front_sources, 2, &mut split_product)?;
+    pass(&back_sources, 3, &mut split_product)?;
+    pass(&file_sources, 3, &mut split_product)?;
+    let split_one = resident
+        .call(charges, routed_up::Args {
+            normalized: &normalized,
+            routes: &routes,
+            sources: &combined_sources,
+            expert_up: &reads.records.up,
+            tier_up: &tier.up,
+            up_scale: &up_scale,
+            activation,
+        })
+        .map_err(|error| failed(&error))?
+        .value;
+    let split_passes = split_product.read_to_host().map_err(|error| failed(&error))?;
+    let split_ref = split_one.read_to_host().map_err(|error| failed(&error))?;
+    if split_passes != split_ref {
+        return Err(failed(&"3-pass split masking (late=2/3/3) differs from resident up over combined choices"));
     }
     Ok(())
 }
@@ -1174,10 +1346,8 @@ mod tests {
             },
             site: None,
             combine: None,
-            // A gated record's passes, at the activations the fixtures
-            // route in.
-            gate_up: gated.map(|gate| {
-                every_row(prepare(
+            expansion: Some(match gated {
+                Some(gate) => BankExpansionPart::Gated(every_row(prepare(
                     device,
                     routed_gate_up_part::native_entry_with(routed_gate_up_part::Elements {
                         EGW: gate.resident,
@@ -1185,7 +1355,15 @@ mod tests {
                         A: Element::bf16(),
                     }),
                     &[("H", HIDDEN), ("K", bank.selected), ("F", FEATURES), ("GS", 0), ("US", 0), ("LB", 0)],
-                ))
+                ))),
+                None => BankExpansionPart::Plain(every_row(prepare(
+                    device,
+                    routed_up_part::native_entry_with(routed_up_part::Elements {
+                        EUW: up.resident,
+                        A: Element::bf16(),
+                    }),
+                    &[("H", HIDDEN), ("K", bank.selected), ("F", FEATURES), ("US", 0)],
+                ))),
             }),
         }
     }
@@ -1318,6 +1496,485 @@ mod tests {
         general_up_only_bank(&metal(), None);
     }
 
+    /// Production 3-pass split unified decode graph (`unified_decode_general`)
+    /// for a plain ReLU² layer with mixed hits, host misses, and file misses:
+    /// - Three `routed_up_part` passes into three separate `product` locals
+    ///   (`late=2` hits on `front_sources`, `late=3` host misses on
+    ///   `back_sources`, `late=3` file misses on `file_sources`);
+    /// - Three `routed_down_project` passes (`mode=1`, `mode=2`, `mode=2`)
+    ///   writing into one shared `published` local;
+    /// - Real `seismic::timeline::Wait` gates (`land_gate` between `DecodeHits`
+    ///   and `DecodeBack_Host`, `file_gate` between `DecodeBack_Host` and
+    ///   `DecodeBack_File`) with a host thread populating each miss record only
+    ///   after the preceding pass completes and before signaling its gate;
+    /// - Combined via `routed_down_norm_combine` over the shared `published`
+    ///   tensor and checked for exact match (both per-choice `published` and
+    ///   combined output) against the single-pass resident `routed_up` +
+    ///   `routed_down_project(mode=0)` + `routed_down_norm_combine` reference
+    ///   over all active choices.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    #[cfg_attr(not(target_os = "macos"), ignore = "the bank fixture here is Metal's")]
+    fn plain_unified_decode_three_pass_graph_with_waits_matches_resident() {
+        use std::time::Duration;
+
+        let device = metal();
+        let charges = seismic::Charges::tally(&device);
+        let bank = BankBinding { tier: 2, placer: Placer::Tier, ..bank(false, Down::Q8) };
+        let (bf16, f32_el, q8, q8_src) = (
+            Element::bf16(),
+            Element::f32(),
+            bank.record.up.resident,
+            bank.record.up.source,
+        );
+        let statics = [
+            ("H", HIDDEN),
+            ("E", EXPERTS),
+            ("K", SELECTED),
+            ("ES", 0),
+            ("F", FEATURES),
+            ("T", TILE_ROWS),
+            ("US", 0),
+            ("CD", 1),
+        ];
+        let up_resident = prepare(
+            &device,
+            routed_up::native_entry_with(routed_up::Elements { EUW: q8, A: bf16 }),
+            &statics,
+        );
+        let up_part = prepare(
+            &device,
+            routed_up_part::native_entry_with(routed_up_part::Elements { EUW: q8, A: bf16 }),
+            &[("H", HIDDEN), ("K", SELECTED), ("F", FEATURES), ("US", 0)],
+        );
+        let project = prepare(
+            &device,
+            routed_down_project::native_entry_with(routed_down_project::Elements { EDW: q8, A: bf16 }),
+            &statics,
+        );
+        let combine = prepare(
+            &device,
+            magnitude_kernels::routed_down_norm_combine::native_entry_with(
+                magnitude_kernels::routed_down_norm_combine::Elements {
+                    A: bf16,
+                    NW: bf16,
+                    R: f32_el,
+                },
+            ),
+            &statics,
+        );
+
+        // Helper: pack a single Q8_0 [1, rows, cols] record with a given f16 scale
+        // and constant i8 quant into the device's resident `q8g32s` layout.
+        let pack_q8_record = |rows: u64, cols: u64, scale_f16: u16, quant: i8| -> Vec<u8> {
+            let blocks = usize::try_from((rows * cols) / 32).unwrap();
+            let mut raw = Vec::with_capacity(blocks * 34);
+            let scale_bytes = scale_f16.to_le_bytes();
+            let q_byte = quant as u8;
+            for _ in 0..blocks {
+                raw.extend_from_slice(&scale_bytes);
+                raw.extend(std::iter::repeat_n(q_byte, 32));
+            }
+            q8.repack_host(q8_src, &[1, rows, cols], &raw)
+                .expect("q8_0 repacks into resident q8g32s")
+        };
+
+        // Four distinct experts:
+        // - choice 0: hit in bank record 0 (quant = 1)
+        // - choice 1: host miss in tier record 0 (quant = 2, populated before land_gate)
+        // - choice 2: file miss in tier record 1 (quant = 3, populated before file_gate)
+        // - choice 3: hit in bank record 1 (quant = 4)
+        let up_scale_f16: u16 = 0x2400; // 2^-6 = 0.015625
+        let down_scale_f16: u16 = 0x2000; // 2^-7 = 0.0078125
+        let up_bank_0 = pack_q8_record(FEATURES, HIDDEN, up_scale_f16, 1);
+        let up_tier_0 = pack_q8_record(FEATURES, HIDDEN, up_scale_f16, 2);
+        let up_tier_1 = pack_q8_record(FEATURES, HIDDEN, up_scale_f16, 3);
+        let up_bank_1 = pack_q8_record(FEATURES, HIDDEN, up_scale_f16, 4);
+        let down_bank_0 = pack_q8_record(HIDDEN, FEATURES, down_scale_f16, 1);
+        let down_tier_0 = pack_q8_record(HIDDEN, FEATURES, down_scale_f16, 2);
+        let down_tier_1 = pack_q8_record(HIDDEN, FEATURES, down_scale_f16, 3);
+        let down_bank_1 = pack_q8_record(HIDDEN, FEATURES, down_scale_f16, 4);
+
+        let mut expert_up = Tensor::zeros(&charges, q8, &[2, FEATURES, HIDDEN]).unwrap();
+        expert_up.write_from_host(&[up_bank_0.as_slice(), up_bank_1.as_slice()].concat()).unwrap();
+        let mut expert_down = Tensor::zeros(&charges, q8, &[2, HIDDEN, FEATURES]).unwrap();
+        expert_down.write_from_host(&[down_bank_0.as_slice(), down_bank_1.as_slice()].concat()).unwrap();
+
+        // Host-shared tier tensors start zeroed so any pass that runs before
+        // its timeline gate would read zeros instead of the staged miss record.
+        let tier_up = Tensor::shared(&charges, q8, &[2, FEATURES, HIDDEN]).unwrap();
+        let tier_down = Tensor::shared(&charges, q8, &[2, HIDDEN, FEATURES]).unwrap();
+        let up_record_bytes = up_tier_0.len() as u64;
+        let down_record_bytes = down_tier_0.len() as u64;
+
+        let label = "plain_unified_decode_three_pass_graph";
+        let normalized = semantic_ones(&charges, bf16, &[1, HIDDEN], "routed_up_part", label).unwrap();
+        let routes = semantic_i32(&charges, &[1, SELECTED], &[0, 1, 2, 3], "routed_up_part", label).unwrap();
+        let up_scale = unit_scale(&charges, &up_part, "US", "routed_up_part", label).unwrap();
+        let step = shared_words(
+            &charges,
+            &[STEP_WORDS],
+            &sparse(&step_words(SEQUENCE as u64, 0)),
+            "routed_up_part",
+            label,
+        )
+        .unwrap();
+        let (flight, routing_words) = (bank.words.flight, bank.words.routing_words());
+        let routing = shared_words(&charges, &[flight, routing_words], &[], "routed_up_part", label).unwrap();
+
+        let site_none = vec![-1i32; SELECTED as usize];
+        let make_sources = |records: &[i32]| {
+            semantic_i32(
+                &charges,
+                &[SOURCE_ROWS, 1, SELECTED],
+                &magnitude_kernels::source_words(records, &site_none),
+                "routed_up_part",
+                label,
+            )
+            .unwrap()
+        };
+        let front_sources = make_sources(&[0, -1, -1, 1]);
+        let back_sources = make_sources(&[-1, -2, -1, -1]);
+        let file_sources = make_sources(&[-1, -1, -3, -1]);
+        let combined_sources = make_sources(&[0, -2, -3, 1]);
+
+        let base = Tensor::zeros(&charges, f32_el, &[1, HIDDEN]).unwrap();
+        let mut weights = Tensor::zeros(&charges, f32_el, &[1, SELECTED]).unwrap();
+        let weight_bytes: Vec<u8> = [0.5f32, 0.25, 0.15, 0.1]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        weights.write_from_host(&weight_bytes).unwrap();
+        let expert_norm = semantic_ones(&charges, bf16, &[EXPERTS, HIDDEN], "routed_down_norm_combine", label).unwrap();
+
+        // Build the production 3-pass split unified decode graph:
+        // DecodeHits -> hits_done -> land_gate -> DecodeBack_Host -> host_done -> file_gate -> DecodeBack_File -> file_done -> routed_down_norm_combine
+        let mut graph = device.native_graph();
+        let mut port = |tensor: &Tensor| graph.port(tensor.element(), &tensor.extents()).unwrap();
+        let p_normalized = port(&normalized);
+        let p_routes = port(&routes);
+        let p_front = port(&front_sources);
+        let p_back = port(&back_sources);
+        let p_file = port(&file_sources);
+        let p_expert_up = port(&expert_up);
+        let p_tier_up = port(&tier_up);
+        let p_expert_down = port(&expert_down);
+        let p_tier_down = port(&tier_down);
+        let p_up_scale = port(&up_scale);
+        let p_routing = port(&routing);
+        let p_step = port(&step);
+        let p_base = port(&base);
+        let p_weights = port(&weights);
+        let p_expert_norm = port(&expert_norm);
+
+        let product_dims = [
+            ("M", 1u64),
+            ("H", HIDDEN),
+            ("E", 2),
+            ("K", SELECTED),
+            ("F", FEATURES),
+            ("US", 0),
+            ("TR", 2),
+            ("FLIGHT", flight),
+            ("P", routing_words),
+        ];
+        let published_dims = [
+            ("M", 1u64),
+            ("H", HIDDEN),
+            ("XS", HIDDEN),
+            ("E", 2),
+            ("K", SELECTED),
+            ("F", FEATURES),
+            ("TR", 2),
+            ("FLIGHT", flight),
+            ("P", routing_words),
+        ];
+        let mut hit_product = graph.local_for(&up_part, "product", &product_dims).unwrap();
+        let mut host_product = graph.local_for(&up_part, "product", &product_dims).unwrap();
+        let mut file_product = graph.local_for(&up_part, "product", &product_dims).unwrap();
+        let mut published = graph.local_for(&project, "published", &published_dims).unwrap();
+
+        // Pass 1: DecodeHits (late=2, mode=1)
+        graph
+            .enqueue(
+                &up_part,
+                routed_up_part::WorkflowArgs {
+                    normalized: p_normalized.tensor().into(),
+                    routes: p_routes.tensor().into(),
+                    sources: p_front.tensor().into(),
+                    expert_up: p_expert_up.tensor().into(),
+                    tier_up: p_tier_up.tensor().into(),
+                    up_scale: p_up_scale.tensor().into(),
+                    activation: 2i32.into(),
+                    routing: p_routing.tensor().into(),
+                    step: p_step.tensor().into(),
+                    late: 2i32.into(),
+                    product: hit_product.tensor_mut().into(),
+                },
+            )
+            .unwrap();
+        graph
+            .enqueue(
+                &project,
+                routed_down_project::WorkflowArgs {
+                    product: hit_product.tensor().into(),
+                    routes: p_routes.tensor().into(),
+                    sources: p_front.tensor().into(),
+                    expert_down: p_expert_down.tensor().into(),
+                    tier_down: p_tier_down.tensor().into(),
+                    routing: p_routing.tensor().into(),
+                    step: p_step.tensor().into(),
+                    mode: 1i32.into(),
+                    published: published.tensor_mut().into(),
+                },
+            )
+            .unwrap();
+        let hits_done_port = graph.timeline(seismic::timeline::Signal);
+        let land_gate_port = graph.timeline(seismic::timeline::Wait);
+
+        // Pass 2: DecodeBack_Host (late=3, mode=2)
+        graph
+            .enqueue(
+                &up_part,
+                routed_up_part::WorkflowArgs {
+                    normalized: p_normalized.tensor().into(),
+                    routes: p_routes.tensor().into(),
+                    sources: p_back.tensor().into(),
+                    expert_up: p_expert_up.tensor().into(),
+                    tier_up: p_tier_up.tensor().into(),
+                    up_scale: p_up_scale.tensor().into(),
+                    activation: 2i32.into(),
+                    routing: p_routing.tensor().into(),
+                    step: p_step.tensor().into(),
+                    late: 3i32.into(),
+                    product: host_product.tensor_mut().into(),
+                },
+            )
+            .unwrap();
+        graph
+            .enqueue(
+                &project,
+                routed_down_project::WorkflowArgs {
+                    product: host_product.tensor().into(),
+                    routes: p_routes.tensor().into(),
+                    sources: p_back.tensor().into(),
+                    expert_down: p_expert_down.tensor().into(),
+                    tier_down: p_tier_down.tensor().into(),
+                    routing: p_routing.tensor().into(),
+                    step: p_step.tensor().into(),
+                    mode: 2i32.into(),
+                    published: published.tensor_mut().into(),
+                },
+            )
+            .unwrap();
+        let host_done_port = graph.timeline(seismic::timeline::Signal);
+        let file_gate_port = graph.timeline(seismic::timeline::Wait);
+
+        // Pass 3: DecodeBack_File (late=3, mode=2)
+        graph
+            .enqueue(
+                &up_part,
+                routed_up_part::WorkflowArgs {
+                    normalized: p_normalized.tensor().into(),
+                    routes: p_routes.tensor().into(),
+                    sources: p_file.tensor().into(),
+                    expert_up: p_expert_up.tensor().into(),
+                    tier_up: p_tier_up.tensor().into(),
+                    up_scale: p_up_scale.tensor().into(),
+                    activation: 2i32.into(),
+                    routing: p_routing.tensor().into(),
+                    step: p_step.tensor().into(),
+                    late: 3i32.into(),
+                    product: file_product.tensor_mut().into(),
+                },
+            )
+            .unwrap();
+        graph
+            .enqueue(
+                &project,
+                routed_down_project::WorkflowArgs {
+                    product: file_product.tensor().into(),
+                    routes: p_routes.tensor().into(),
+                    sources: p_file.tensor().into(),
+                    expert_down: p_expert_down.tensor().into(),
+                    tier_down: p_tier_down.tensor().into(),
+                    routing: p_routing.tensor().into(),
+                    step: p_step.tensor().into(),
+                    mode: 2i32.into(),
+                    published: published.tensor_mut().into(),
+                },
+            )
+            .unwrap();
+        let file_done_port = graph.timeline(seismic::timeline::Signal);
+
+        // Combine all choices from the single shared `published` tensor.
+        let routed = graph
+            .enqueue(
+                &combine,
+                magnitude_kernels::routed_down_norm_combine::WorkflowArgs {
+                    base: p_base.tensor().into(),
+                    published: published.tensor().into(),
+                    routes: p_routes.tensor().into(),
+                    weights: p_weights.tensor().into(),
+                    norm: p_expert_norm.tensor().into(),
+                    epsilon: 1.0e-5f32.into(),
+                },
+            )
+            .unwrap()
+            .value;
+        graph.export(published.tensor()).unwrap();
+        graph.export(&routed).unwrap();
+
+        let plan = graph.seal().unwrap();
+        let family = seismic::NativeGraphFamily::new(&[plan.clone()], 1).unwrap();
+        let mut slot = family.new_slot(&charges, &[family.upload_bytes()]).unwrap();
+        let outputs = family.new_output_slot(&charges).unwrap().activate(&plan).unwrap();
+
+        let hits_done = seismic::Timeline::<seismic::timeline::Reached>::new(&device).unwrap();
+        let land_gate = seismic::Timeline::<seismic::timeline::Gate>::new(&device).unwrap();
+        let host_done = seismic::Timeline::<seismic::timeline::Reached>::new(&device).unwrap();
+        let file_gate = seismic::Timeline::<seismic::timeline::Gate>::new(&device).unwrap();
+        let file_done = seismic::Timeline::<seismic::timeline::Reached>::new(&device).unwrap();
+
+        let mut bindings = plan.bindings();
+        for (port, tensor) in [
+            (&p_normalized, &normalized),
+            (&p_routes, &routes),
+            (&p_front, &front_sources),
+            (&p_back, &back_sources),
+            (&p_file, &file_sources),
+            (&p_expert_up, &expert_up),
+            (&p_tier_up, &tier_up),
+            (&p_expert_down, &expert_down),
+            (&p_tier_down, &tier_down),
+            (&p_up_scale, &up_scale),
+            (&p_routing, &routing),
+            (&p_step, &step),
+            (&p_base, &base),
+            (&p_weights, &weights),
+            (&p_expert_norm, &expert_norm),
+        ] {
+            bindings.set(&charges, port, tensor).unwrap();
+        }
+        bindings.set_timeline(hits_done_port, &hits_done, 1).unwrap();
+        bindings.set_timeline(land_gate_port, &land_gate, 1).unwrap();
+        bindings.set_timeline(host_done_port, &host_done, 1).unwrap();
+        bindings.set_timeline(file_gate_port, &file_gate, 1).unwrap();
+        bindings.set_timeline(file_done_port, &file_done, 1).unwrap();
+
+        let mut active = slot.activate(&plan).unwrap();
+        let ready = active.attach(bindings, outputs).unwrap();
+
+        // Host staging thread: populates host-miss record 0 only after
+        // DecodeHits completes and before opening land_gate; populates
+        // file-miss record 1 only after DecodeBack_Host completes and before
+        // opening file_gate.
+        let stager = {
+            let (hits_done, land_gate, host_done, file_gate, file_done) = (
+                hits_done.clone(),
+                land_gate.clone(),
+                host_done.clone(),
+                file_gate.clone(),
+                file_done.clone(),
+            );
+            let (tier_up, tier_down) = (tier_up.clone(), tier_down.clone());
+            std::thread::spawn(move || {
+                assert!(hits_done.wait(1, Duration::from_secs(10)).unwrap(), "DecodeHits did not complete");
+                assert!(!host_done.reached(1).unwrap(), "DecodeBack_Host ran before land_gate");
+                assert!(!file_done.reached(1).unwrap(), "DecodeBack_File ran before file_gate");
+                // SAFETY: DecodeBack_Host waits on land_gate; no earlier pass reads tier record 0.
+                unsafe {
+                    tier_up.write_shared(0, &up_tier_0).unwrap();
+                    tier_down.write_shared(0, &down_tier_0).unwrap();
+                }
+                land_gate.signal(1).unwrap();
+
+                assert!(host_done.wait(1, Duration::from_secs(10)).unwrap(), "DecodeBack_Host did not complete");
+                assert!(!file_done.reached(1).unwrap(), "DecodeBack_File ran before file_gate");
+                // SAFETY: DecodeBack_File waits on file_gate; no earlier pass reads tier record 1.
+                unsafe {
+                    tier_up.write_shared(up_record_bytes, &up_tier_1).unwrap();
+                    tier_down.write_shared(down_record_bytes, &down_tier_1).unwrap();
+                }
+                file_gate.signal(1).unwrap();
+            })
+        };
+
+        let (outputs, completion) = ready.submit().unwrap();
+        assert!(file_done.wait(1, Duration::from_secs(10)).unwrap(), "DecodeBack_File did not complete");
+        completion.wait().unwrap();
+        stager.join().unwrap();
+
+        let split_published = outputs.exported(published.tensor()).unwrap().read_to_host().unwrap();
+        let split_routed = outputs.exported(&routed).unwrap().read_to_host().unwrap();
+
+        // Single-pass resident reference over all active choices (hits + host misses + file misses).
+        let ref_product = up_resident
+            .call(
+                &charges,
+                routed_up::Args {
+                    normalized: &normalized,
+                    routes: &routes,
+                    sources: &combined_sources,
+                    expert_up: &expert_up,
+                    tier_up: &tier_up,
+                    up_scale: &up_scale,
+                    activation: 2,
+                },
+            )
+            .unwrap()
+            .value;
+        let mut ref_published_tensor = Tensor::zeros(&charges, bf16, &[1, SELECTED, HIDDEN]).unwrap();
+        project
+            .call(
+                &charges,
+                routed_down_project::Args {
+                    product: &ref_product,
+                    routes: &routes,
+                    sources: &combined_sources,
+                    expert_down: &expert_down,
+                    tier_down: &tier_down,
+                    routing: &routing,
+                    step: &step,
+                    mode: 0,
+                    published: &mut ref_published_tensor,
+                },
+            )
+            .unwrap();
+        let ref_routed_tensor = combine
+            .call(
+                &charges,
+                magnitude_kernels::routed_down_norm_combine::Args {
+                    base: &base,
+                    published: &ref_published_tensor,
+                    routes: &routes,
+                    weights: &weights,
+                    norm: &expert_norm,
+                    epsilon: 1.0e-5,
+                },
+            )
+            .unwrap()
+            .value;
+
+        let ref_published = ref_published_tensor.read_to_host().unwrap();
+        let ref_routed = ref_routed_tensor.read_to_host().unwrap();
+
+        // Every one of the 4 choices (2 hits, 1 host miss, 1 file miss) must be non-zero.
+        let choice_bytes = ref_published.len() / SELECTED as usize;
+        for choice in 0..SELECTED as usize {
+            let slice = &split_published[choice * choice_bytes..(choice + 1) * choice_bytes];
+            assert!(slice.iter().any(|&b| b != 0), "choice {choice} in shared published is all zeros");
+        }
+        assert_eq!(
+            split_published, ref_published,
+            "3-pass waited graph shared published differs from single-pass resident reference",
+        );
+        assert_eq!(
+            split_routed, ref_routed,
+            "3-pass waited graph combined output differs from single-pass resident reference",
+        );
+    }
+
     /// A sited general layer's CPU site is admitted against the reference:
     /// its q8 arithmetic over representative Q8_0 records and rows is within
     /// the standard α of f32 math over the stored weights, and not within a
@@ -1366,6 +2023,8 @@ mod tests {
                 bias: false,
                 expert_scale: false,
                 router_norm: false,
+                shared_output_norm_epsilon: None,
+                expert_output_norm_epsilon: None,
             },
             norm: bf16,
             router_norm: bf16,
@@ -1375,6 +2034,9 @@ mod tests {
             expert_down: q8,
             latent: None,
             shared: None,
+            shared_output_norm: None,
+            expert_output_norm: None,
+            tail: crate::SublayerTail::Residual,
             activation: bf16,
             scales: Default::default(),
         };
@@ -1405,6 +2067,8 @@ mod tests {
             scatter: prepare(&device, routed_scatter::native_entry_with(routed_scatter::Elements { A: bf16, R: f32 }), &statics),
             shared: None,
             latent: None,
+            expert_norm: None,
+            tail: None,
         };
         let select = prepare(&device, routed_select_streamed::native_entry_with(routed_select_streamed::Elements {
                 NW: bf16,
@@ -1418,6 +2082,7 @@ mod tests {
                 activation: bf16,
                 function: binding.shape.experts_expansion.activation,
                 limit: binding.shape.experts_expansion.limit,
+                expert_output_norm: binding.shape.expert_output_norm_epsilon,
             };
             kernels.site = Some(BankSite {
                 request: prepare(&device, routed_site_request::native_entry_with(routed_site_request::Elements { A: bf16 }), &statics),

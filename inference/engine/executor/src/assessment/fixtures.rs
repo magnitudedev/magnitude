@@ -377,6 +377,7 @@ pub(crate) fn declared_model(
                     true,
                 ),
                 expert_scale: None,
+                expert_output_norm: None,
                 latent: None,
                 shared: Some(SharedExpert {
                     intermediate: shared_intermediate,
@@ -402,6 +403,7 @@ pub(crate) fn declared_model(
                         vec![c.hidden],
                         false,
                     )),
+                    output_norm: None,
                 }),
             })),
         };

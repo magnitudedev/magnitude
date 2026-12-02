@@ -72,6 +72,11 @@ pub(super) struct Grouped<'t, S> {
     pub block_experts: &'t WorkflowTensor,
     pub used: &'t WorkflowTensor,
     pub reads: Reads<S>,
+    /// Optional destination port (`PassPorts::experts`) that `expand` may
+    /// populate directly via an out-param kernel (`routed_expert_norm`),
+    /// avoiding a trailing `graph.store` copy. Set the flag to `true` when
+    /// `expand` writes directly into the port.
+    pub output_into: Option<(&'t mut NativePort, &'t mut bool)>,
 }
 
 /// A whole layer's grouped experts over its class's `rows` rows of
@@ -97,6 +102,7 @@ pub(super) fn class<'a, G: GraphDraft + 'a, S: Clone>(
         [routes, input],
         [&first, &rows_read],
         [None, None],
+        None,
         Sources { stacks, map: None },
         rows,
         blocks,
@@ -141,12 +147,14 @@ pub(super) fn pass<'a, G: GraphDraft + 'a, S: Clone, W: crate::programs::native_
         None => (Sources { stacks, map: None }, None),
     };
     let PassPorts { crossing, experts: into, inverse, rows: read, first, .. } = ports;
+    let mut stored = false;
     let pass = grouped(
         graph,
         group,
         [crossing.routes.tensor(), crossing.normalized.tensor()],
         [first.tensor(), read.tensor()],
         [Some(inverse), reads],
+        Some((into, &mut stored)),
         sources,
         rows,
         blocks.clone(),
@@ -154,7 +162,9 @@ pub(super) fn pass<'a, G: GraphDraft + 'a, S: Clone, W: crate::programs::native_
         constants,
         expand,
     )?;
-    graph.store(&pass.output, into)?;
+    if !stored {
+        graph.store(&pass.output, into)?;
+    }
     Ok(pass.output)
 }
 
@@ -170,6 +180,7 @@ fn grouped<'a, G: GraphDraft + 'a, S: Clone>(
     [routes, input]: [&WorkflowTensor; 2],
     [first, rows_read]: [&WorkflowTensor; 2],
     [inverse, counts]: [Option<&mut NativePort>; 2],
+    output_into: Option<(&mut NativePort, &mut bool)>,
     sources: Sources<S>,
     rows: &Dim,
     blocks: Dim,
@@ -243,6 +254,7 @@ fn grouped<'a, G: GraphDraft + 'a, S: Clone>(
             block_experts: block_experts.tensor(),
             used: used.tensor(),
             reads,
+            output_into,
         },
     )?;
     Ok(ExpertsPass { output, inverse: inverse.tensor().clone(), blocks })

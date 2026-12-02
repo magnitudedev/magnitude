@@ -410,6 +410,7 @@ impl Geometry {
                         &[hidden, shared],
                     )?,
                     gate: SharedExpertGate::None,
+                    output_norm: None,
                 })
             })
             .transpose()?;
@@ -447,6 +448,7 @@ impl Geometry {
                 &[experts, expert_hidden, intermediate],
             )?,
             expert_scale: None,
+            expert_output_norm: None,
             latent,
             shared,
         })))

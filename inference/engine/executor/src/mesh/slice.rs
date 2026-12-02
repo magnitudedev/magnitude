@@ -627,9 +627,9 @@ pub fn slice_stored_upload_bytes(
 ) -> Result<Vec<u8>, String> {
     let shape = stored.shape();
     match stored {
-        Stored::Dense { tensor, parts } => {
-            if !parts.is_empty() {
-                return Err("cannot axis-slice a stored tensor with appended parts directly".into());
+        Stored::Dense { tensor, parts, companion } => {
+            if !parts.is_empty() || companion.is_some() {
+                return Err("cannot axis-slice a stored tensor with appended parts or companion directly".into());
             }
             let encoding = match tensor.dtype {
                 seismic::DType::F32 => Encoding::F32,

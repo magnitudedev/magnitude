@@ -70,7 +70,7 @@ pub(crate) fn split<G: GraphDraft>(
     let [dense_scope, routed_scope] = DenseBesideRouted::scopes(sublayer);
     let (expansion, dense) = crate::operators::dense_ffn::graph::split(load, dense_scope, &branches.dense.up)?;
     let shape = GeneralRoutedShape::of(hidden, branches.routed).map_err(|error| error.to_string())?;
-    let (routed_topology, routed) = crate::operators::routed::graph::split(load, routed_scope, &shape, bank)?;
+    let (routed_topology, routed) = crate::operators::routed::graph::split(load, routed_scope, &shape, None, bank)?;
     Ok((
         ParallelTopology { dense: expansion, routed: routed_topology, scale: f64::from(scale) },
         ParallelNumbers { dense, routed },

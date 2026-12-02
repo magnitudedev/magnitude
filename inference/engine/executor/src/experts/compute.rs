@@ -375,6 +375,42 @@ impl Machine {
         within.ok_or_else(|| format!("no pool of at most {workers} workers on a memory-attached performance core"))
     }
 
+    /// The pool selected for a CPU site: at most `workers` where a stored
+    /// measurement sized it, otherwise `self.widest()`. Single owner shared by
+    /// runtime pool opening (`experts::site::bank::site_lines`) and planning
+    /// host-RAM demand (`Self::site_worker_bound`).
+    pub(crate) fn site_pool(&self, workers: Option<usize>) -> Result<ComputeThreads, String> {
+        match workers {
+            Some(workers) => self.at_most(workers),
+            None => self.widest(),
+        }
+    }
+
+    /// Upper bound on CPU site worker threads on `topology` beside `executor`
+    /// (`read_cores = 0.0`, optional stored `workers`), using the exact
+    /// [`Self::site_pool`] sizing rule without querying
+    /// `std::thread::available_parallelism()`.
+    pub(crate) fn site_worker_bound(
+        topology: &seismic::DeviceTopology,
+        executor: &seismic::Executor,
+        workers: Option<usize>,
+    ) -> u64 {
+        let processors = &topology.host().processors;
+        let host_node = topology
+            .physical_device(executor.physical())
+            .map_or(seismic::HostNode::Any, |device| device.host_node());
+        let machine = Self::of(
+            processors,
+            processors.quota().get(),
+            busy_threads(1, 0.),
+            host_node,
+        );
+        machine
+            .site_pool(workers)
+            .or_else(|_| machine.widest())
+            .map_or(1, |threads| threads.count() as u64)
+    }
+
     /// The candidate ([`Self::candidates`]) whose site stage (`stage`, a
     /// request's time on a pool of its own, measured alone) is the least,
     /// of the fewest workers within the least's resolution ([`fewest_at_least`]).

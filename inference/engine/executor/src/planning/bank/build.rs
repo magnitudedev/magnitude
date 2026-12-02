@@ -70,7 +70,7 @@ impl ModelLoadPlan {
         flights: FlightDepth,
         substrate: BankSubstrate,
     ) -> Result<Self, PlanError> {
-        let BankSubstrate { backend, allocations, host, has_side_queue, wddm } = substrate;
+        let BankSubstrate { backend, allocations, host, has_side_queue, wddm, site_workers } = substrate;
         if self.bank.is_some() {
             return Err(PlanError::Topology("the load plan already streams its experts"));
         }
@@ -180,6 +180,7 @@ impl ModelLoadPlan {
                 selected: routed.selected,
                 resident,
                 shared_down,
+                expert_output_norm: routed.expert_output_norm.is_some(),
             });
         }
         let _ = target_shape.ok_or(PlanError::Unstreamed(UnstreamedExperts::Unrouted))?;
@@ -257,6 +258,7 @@ impl ModelLoadPlan {
             flights,
             tables,
             sites: BankSites::Unadmitted,
+            site_workers: site_workers.max(1),
             paths: BankPaths::Unpriced,
             prefill_stage: None,
             recording: self.recorded_routes,

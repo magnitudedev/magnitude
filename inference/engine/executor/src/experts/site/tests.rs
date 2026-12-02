@@ -13,7 +13,7 @@ const RECORDS: usize = 3;
 
 /// Each of the fixture's experts' gate and up scales.
 fn scales() -> SiteScales {
-    SiteScales { gate: Some([0.5, 1.25, 2.0].into()), up: Some([1.5, 0.75, 1.0].into()) }
+    SiteScales { gate: Some([0.5, 1.25, 2.0].into()), up: Some([1.5, 0.75, 1.0].into()), output_norm: None }
 }
 
 /// A layer of gated bf16 records of F = 128 features and H = 64 channels,
@@ -36,6 +36,7 @@ fn clamped_fixture(device: &seismic::Device, limit: Option<GluLimit>) -> (SiteLa
         features: 128,
         function: functions::SILU,
         limit,
+        expert_output_norm: None,
     };
     let pattern = |count: usize, seed: u32| {
         (0..count)
@@ -246,7 +247,7 @@ fn a_malformed_request_panics_when_read() {
     for (step, entry, named) in malformed {
         layer.request(step, &[entry], &rows());
         let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut work = Work::empty(layer.shape, 1);
+            let mut work = Work::empty(layer.shape, layer.scales.output_norm.clone(), 1);
             layer.prepare(layer.shape.slot(step), step, &mut work);
         }));
         let why = read.err().unwrap_or_else(|| panic!("step {step}'s request is read"));
@@ -420,6 +421,7 @@ fn packed_shape(rows: usize, choices: usize, experts: usize, h: usize, f: usize)
         features: f,
         function: functions::SILU,
         limit: None,
+        expert_output_norm: None,
     }
 }
 
@@ -436,7 +438,7 @@ fn packed_records_are_served_where_they_lie() {
     let values = [tensors.gate.as_ref().unwrap(), &tensors.up, &tensors.down]
         .map(|records| (0..2).flat_map(|record| records.values(record)).collect::<Vec<_>>());
     let shape = packed_shape(2, 2, 2, h, f);
-    let layer = SiteLayer::owned(&seismic::Charges::tally(&device), tensors, SiteScales { gate: None, up: None }, shape).unwrap();
+    let layer = SiteLayer::owned(&seismic::Charges::tally(&device), tensors, SiteScales { gate: None, up: None, output_norm: None }, shape).unwrap();
     let compute = HostCompute::start(vec![layer], &threads(3)).unwrap();
     let handle = compute.handle();
     let _flight = handle.flight().unwrap();
@@ -479,7 +481,7 @@ fn an_expert_of_several_rows_answers_each_as_alone() {
     let (h, f, rows) = (512usize, 256usize, 4usize);
     let x = (0..rows * h).map(|index| ((index * 53 % 211) as f32 / 211.0 - 0.5) * 2.0).collect::<Vec<_>>();
     for workers in [1usize, 3, 5] {
-        let layer = SiteLayer::owned(&charges, packed(&device, h, f, 2), SiteScales { gate: None, up: None }, packed_shape(rows, 2, 2, h, f)).unwrap();
+        let layer = SiteLayer::owned(&charges, packed(&device, h, f, 2), SiteScales { gate: None, up: None, output_norm: None }, packed_shape(rows, 2, 2, h, f)).unwrap();
         let compute = HostCompute::start(vec![layer], &threads(workers)).unwrap();
         let handle = compute.handle();
         let _flight = handle.flight().unwrap();
@@ -616,7 +618,7 @@ fn tiled_formats_multi_row_matches_single_row_bit_for_bit() {
             up: build(name, source, f, h, 22),
             down: build(name, source, h, f, 33),
         };
-        let ref_layer = SiteLayer::owned(&charges, ref_tensors, SiteScales { gate: None, up: None }, packed_shape(max_rows, 2, 2, h, f)).unwrap();
+        let ref_layer = SiteLayer::owned(&charges, ref_tensors, SiteScales { gate: None, up: None, output_norm: None }, packed_shape(max_rows, 2, 2, h, f)).unwrap();
         let ref_compute = HostCompute::start(vec![ref_layer], &threads(1)).unwrap();
         let ref_handle = ref_compute.handle();
         let ref_flight = ref_handle.flight().unwrap();
@@ -642,7 +644,7 @@ fn tiled_formats_multi_row_matches_single_row_bit_for_bit() {
                 up: build(name, source, f, h, 22),
                 down: build(name, source, h, f, 33),
             };
-            let layer = SiteLayer::owned(&charges, tensors, SiteScales { gate: None, up: None }, packed_shape(max_rows, 2, 2, h, f)).unwrap();
+            let layer = SiteLayer::owned(&charges, tensors, SiteScales { gate: None, up: None, output_norm: None }, packed_shape(max_rows, 2, 2, h, f)).unwrap();
             let compute = HostCompute::start(vec![layer], &threads(workers)).unwrap();
             let handle = compute.handle();
             let flight = handle.flight().unwrap();
@@ -702,4 +704,231 @@ fn wait_site_ready_terminates_on_stop_and_timeout() {
         || "test measurement".to_string(),
     )
     .expect("matching step returns Ok immediately");
+}
+
+/// CPU-sited per-expert RMSNorm matches the FP32 reference across multiple
+/// experts, multiple rows, non-trivial routing weights, and varying worker
+/// counts (including `workers > H / TILE` so some workers own empty channel
+/// tiles), and departs significantly from the unnormalized output.
+#[test]
+fn per_expert_output_norm_matches_reference_across_workers_and_rows() {
+    let device = cpu();
+    let charges = seismic::Charges::tally(&device);
+    let (rows, choices, experts, h, f) = (3usize, 3usize, 4usize, 64usize, 128usize);
+    let epsilon = 1.0e-5f32;
+    let pattern = |count: usize, seed: u32| {
+        (0..count)
+            .map(|index| ((index as u32).wrapping_mul(2_654_435_761).wrapping_add(seed) >> 20) as f32 / 4096.0 - 0.5)
+            .map(Bf16::round)
+            .collect::<Vec<_>>()
+    };
+    let values = [pattern(experts * f * h, 11), pattern(experts * f * h, 22), pattern(experts * h * f, 33)];
+    let norm_weights: Arc<[f32]> = (0..experts * h)
+        .map(|index| 0.5 + (((index as u32).wrapping_mul(2_654_435_761).wrapping_add(44) >> 20) as f32 / 4096.0) * 1.5)
+        .collect();
+    let gate_scales: Arc<[f32]> = [0.75, 1.25, 0.5, 1.5].into();
+    let up_scales: Arc<[f32]> = [1.0, 0.8, 1.4, 0.6].into();
+    let element = seismic::Element::bf16();
+    let make_records = |data: &[f32], r: usize, c: usize| {
+        let bytes = data.iter().flat_map(|v| Bf16::narrow(*v).to_le_bytes()).collect::<Vec<u8>>();
+        let tensor = Tensor::shared(&charges, element, &[experts as u64, r as u64, c as u64]).unwrap();
+        let records = Records::rows(&tensor, (r * c * 2) as u64, experts as u64).unwrap();
+        for record in 0..experts {
+            let at = record * r * c * 2;
+            // SAFETY: no work uses the records.
+            unsafe { records.tensor(record as u64).write_shared(0, &bytes[at..at + r * c * 2]).unwrap() };
+        }
+        SiteRecords::new(records, r, c, element).unwrap()
+    };
+    let x: Vec<f32> = (0..rows * h).map(|index| ((index * 41 % 103) as f32 / 103.0 - 0.5) * 3.0).collect();
+    let entries = vec![
+        (0, 2, 0.65f32, 2),
+        (0, 0, 0.35, 0),
+        (1, 2, 0.45, 2),
+        (1, 3, 0.55, 3),
+        (2, 1, 0.80, 1),
+        (2, 3, 0.20, 3),
+    ];
+
+    let dot = |w: &[f32], v: &[f32]| w.iter().zip(v).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum::<f64>() as f32;
+    let mut expected = vec![0.0f32; rows * h];
+    let mut unnormed = vec![0.0f32; rows * h];
+    for &(row, record, weight, expert) in &entries {
+        let xr = &x[row * h..(row + 1) * h];
+        let product = (0..f)
+            .map(|feat| {
+                let at = (record * f + feat) * h;
+                let g = gate_scales[expert] * dot(&values[0][at..at + h], xr);
+                let u = up_scales[expert] * dot(&values[1][at..at + h], xr);
+                functions::glu::<F32>(functions::SILU, g, u)
+            })
+            .collect::<Vec<_>>();
+        let down: Vec<f32> = (0..h)
+            .map(|ch| {
+                let at = (record * h + ch) * f;
+                dot(&values[2][at..at + f], &product)
+            })
+            .collect();
+        let mean_sq = down.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / h as f64;
+        let inv_rms = (mean_sq + f64::from(epsilon)).sqrt().recip();
+        let norm_row = &norm_weights[expert * h..(expert + 1) * h];
+        for ch in 0..h {
+            unnormed[row * h + ch] += weight * down[ch];
+            expected[row * h + ch] += weight * (f64::from(down[ch]) * inv_rms * f64::from(norm_row[ch])) as f32;
+        }
+    }
+
+    let shape = SiteShape {
+        table: magnitude_kernels::SlotTable::site(2, (rows * choices) as u64),
+        rows,
+        choices,
+        experts,
+        hidden: h,
+        features: f,
+        function: functions::SILU,
+        limit: None,
+        expert_output_norm: Some(epsilon.to_bits()),
+    };
+    let scale = expected.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(scale > 0.1, "non-trivial expected output scale {scale}");
+
+    // Test 1, 2, 5 workers (H / TILE = 4, so 5 workers also exercises empty channel tiles).
+    for workers in [1usize, 2, 5] {
+        let tensors = SiteTensors {
+            gate: Some(make_records(&values[0], f, h)),
+            up: make_records(&values[1], f, h),
+            down: make_records(&values[2], h, f),
+        };
+        let scales = SiteScales {
+            gate: Some(gate_scales.clone()),
+            up: Some(up_scales.clone()),
+            output_norm: Some(norm_weights.clone()),
+        };
+        let layer = SiteLayer::owned(&charges, tensors, scales, shape).unwrap();
+        let compute = HostCompute::start(vec![layer], &threads(workers)).unwrap();
+        let handle = compute.handle();
+        let _flight = handle.flight().unwrap();
+        let layer = &handle.layers()[0];
+        layer.request(1, &entries, &x);
+        assert_eq!(answer(layer, 1, 1), 1);
+        let output = layer.output(1);
+        let max_err = output
+            .iter()
+            .zip(&expected)
+            .map(|(got, want)| (got - want).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 0.03 * scale,
+            "{workers} workers: max_err {max_err} exceeds 3% of scale {scale}"
+        );
+        let unnormed_diff = output
+            .iter()
+            .zip(&unnormed)
+            .map(|(got, raw)| (got - raw).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            unnormed_diff > 0.1 * scale,
+            "{workers} workers: normed output should depart from unnormed ({unnormed_diff} vs scale {scale})"
+        );
+    }
+}
+
+/// Mixed host/device route behavior under per-expert RMSNorm: only host-assigned
+/// choices appear in `site_output` (properly normed and weighted), while rows
+/// with no host choices are exactly zero; a request with zero host entries also
+/// writes all zeros.
+#[test]
+fn per_expert_output_norm_mixed_host_device_routes_zero_unassigned_rows() {
+    let device = cpu();
+    let charges = seismic::Charges::tally(&device);
+    let (rows, choices, experts, h, f) = (4usize, 2usize, 3usize, 64usize, 128usize);
+    let epsilon = 1.0e-6f32;
+    let pattern = |count: usize, seed: u32| {
+        (0..count)
+            .map(|index| ((index as u32).wrapping_mul(2_654_435_761).wrapping_add(seed) >> 20) as f32 / 4096.0 - 0.5)
+            .map(Bf16::round)
+            .collect::<Vec<_>>()
+    };
+    let values = [pattern(experts * f * h, 51), pattern(experts * f * h, 52), pattern(experts * h * f, 53)];
+    let norm_weights: Arc<[f32]> = (0..experts * h)
+        .map(|index| 0.75 + (((index as u32).wrapping_mul(2_654_435_761).wrapping_add(54) >> 20) as f32 / 4096.0))
+        .collect();
+    let element = seismic::Element::bf16();
+    let make_records = |data: &[f32], r: usize, c: usize| {
+        let bytes = data.iter().flat_map(|v| Bf16::narrow(*v).to_le_bytes()).collect::<Vec<u8>>();
+        let tensor = Tensor::shared(&charges, element, &[experts as u64, r as u64, c as u64]).unwrap();
+        let records = Records::rows(&tensor, (r * c * 2) as u64, experts as u64).unwrap();
+        for record in 0..experts {
+            let at = record * r * c * 2;
+            // SAFETY: no work uses the records.
+            unsafe { records.tensor(record as u64).write_shared(0, &bytes[at..at + r * c * 2]).unwrap() };
+        }
+        SiteRecords::new(records, r, c, element).unwrap()
+    };
+    let shape = SiteShape {
+        table: magnitude_kernels::SlotTable::site(2, (rows * choices) as u64),
+        rows,
+        choices,
+        experts,
+        hidden: h,
+        features: f,
+        function: functions::SILU,
+        limit: None,
+        expert_output_norm: Some(epsilon.to_bits()),
+    };
+    let tensors = SiteTensors {
+        gate: Some(make_records(&values[0], f, h)),
+        up: make_records(&values[1], f, h),
+        down: make_records(&values[2], h, f),
+    };
+    let scales = SiteScales { gate: None, up: None, output_norm: Some(norm_weights.clone()) };
+    let layer = SiteLayer::owned(&charges, tensors, scales, shape).unwrap();
+    let compute = HostCompute::start(vec![layer], &threads(3)).unwrap();
+    let handle = compute.handle();
+    let _flight = handle.flight().unwrap();
+    let layer = &handle.layers()[0];
+    let x: Vec<f32> = (0..rows * h).map(|index| ((index * 37 % 97) as f32 / 97.0 - 0.5) * 2.0).collect();
+
+    // Only rows 1 and 3 have host-assigned choices; rows 0 and 2 are device-only (absent from site request).
+    let host_entries = vec![(1, 0, 0.4f32, 0), (1, 2, 0.6, 2), (3, 1, 0.9, 1)];
+    layer.request(1, &host_entries, &x);
+    assert_eq!(answer(layer, 1, 1), 1);
+    let output = layer.output(1);
+
+    // Rows 0 and 2 must be identically zero.
+    assert!(output[0..h].iter().all(|&v| v == 0.0), "device-only row 0 must be zero");
+    assert!(output[2 * h..3 * h].iter().all(|&v| v == 0.0), "device-only row 2 must be zero");
+
+    // Rows 1 and 3 must match the normed FP32 reference for the host-assigned choices alone.
+    let dot = |w: &[f32], v: &[f32]| w.iter().zip(v).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum::<f64>() as f32;
+    let mut expected = vec![0.0f32; rows * h];
+    for &(row, record, weight, expert) in &host_entries {
+        let xr = &x[row * h..(row + 1) * h];
+        let product = (0..f)
+            .map(|feat| {
+                let at = (record * f + feat) * h;
+                functions::glu::<F32>(functions::SILU, dot(&values[0][at..at + h], xr), dot(&values[1][at..at + h], xr))
+            })
+            .collect::<Vec<_>>();
+        let down: Vec<f32> = (0..h).map(|ch| dot(&values[2][(record * h + ch) * f..][..f], &product)).collect();
+        let mean_sq = down.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / h as f64;
+        let inv_rms = (mean_sq + f64::from(epsilon)).sqrt().recip();
+        let norm_row = &norm_weights[expert * h..(expert + 1) * h];
+        for ch in 0..h {
+            expected[row * h + ch] += weight * (f64::from(down[ch]) * inv_rms * f64::from(norm_row[ch])) as f32;
+        }
+    }
+    let scale = expected.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    for row in [1usize, 3] {
+        for ch in 0..h {
+            let got = output[row * h + ch];
+            let want = expected[row * h + ch];
+            assert!((got - want).abs() <= 0.03 * scale, "row {row} ch {ch}: {got} vs {want}");
+        }
+    }
+
+    // Empty host request (all choices on device) clears all rows to zero.
+    layer.request(2, &[], &x);
+    assert_eq!(answer(layer, 0, 2), 2);
+    assert!(layer.output(0).iter().all(|&v| v == 0.0), "empty host request must zero all rows");
 }

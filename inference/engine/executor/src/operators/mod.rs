@@ -350,6 +350,10 @@ pub(crate) fn tail(
             norm: lookup(WeightKind::PostNorm)?,
             scaled: true,
         }),
+        OutputForm::GatedPostNorm { .. } => Ok(SublayerTail::GatedPostNorm {
+            norm: lookup(WeightKind::PostNorm)?,
+            gate: lookup(WeightKind::ResidualScale)?,
+        }),
     }
 }
 
@@ -800,6 +804,13 @@ fn sublayer_weights<'a>(
             weights.push((role(scope, WeightKind::PostNorm), &norm.weight));
             weights.push((role(scope, WeightKind::LayerScale), layer_scale));
         }
+        OutputForm::GatedPostNorm {
+            norm,
+            residual_scale,
+        } => {
+            weights.push((role(scope, WeightKind::PostNorm), &norm.weight));
+            weights.push((role(scope, WeightKind::ResidualScale), residual_scale));
+        }
     }
 }
 
@@ -1058,7 +1069,7 @@ pub(crate) fn is_fixed_dense_weight(kind: WeightKind, descriptor: &WeightDescrip
     if kind == WeightKind::AttentionSinks {
         return descriptor.shape.len() == 1;
     }
-    is_fixed_dense_role(kind)
+    is_fixed_dense_role(kind) || crate::import_transforms::produces_f32(descriptor)
 }
 
 /// The dense element a role becomes resident in.
@@ -1314,7 +1325,9 @@ impl PairedBlock<'_> {
 /// before it joins the residual.
 pub(crate) fn post_norm_epsilon(output: &OutputForm) -> Option<f64> {
     match output {
-        OutputForm::PostNorm(norm) | OutputForm::ScaledPostNorm { norm, .. } => Some(norm.epsilon),
+        OutputForm::PostNorm(norm)
+        | OutputForm::ScaledPostNorm { norm, .. }
+        | OutputForm::GatedPostNorm { norm, .. } => Some(norm.epsilon),
         OutputForm::Residual | OutputForm::BlockCommit | OutputForm::Scatter => None,
     }
 }
@@ -1646,6 +1659,7 @@ pub(crate) fn feed_forward_slot(
         }
         FeedForward::GeneralRouted(operator) => Slot::GeneralRouted(routed::binding(
             operator,
+            sublayer.output,
             hidden,
             local,
             local_scalable,
@@ -1759,7 +1773,9 @@ pub(crate) fn paired_block(block: &Block) -> Result<PairedBlock<'_>, PlanError> 
                 Operator::RoutedFfn(routed) => routed_feed_forward(routed, input.epsilon())?,
                 op => return Err(unsupported_operator(op, "feed-forward")),
             };
-            if !matches!(op, FeedForward::Dense(_)) && !joins(&feed_forward.output) {
+            if !matches!(op, FeedForward::Dense(_) | FeedForward::GeneralRouted(_))
+                && !joins(&feed_forward.output)
+            {
                 return Err(PlanError::Unsupported(
                     "sublayer post-norm after this operator",
                 ));

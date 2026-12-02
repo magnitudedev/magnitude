@@ -66,7 +66,13 @@ pub(crate) fn admit_site(charges: &seismic::Charges, request: &SiteRequest) -> R
     };
     let shape = SiteShape { experts: records, ..shape };
     let scale = |seed| pattern(records, seed, 0.5).iter().map(|scale| scale.abs() + 0.5).collect::<std::sync::Arc<[f32]>>();
-    let scales = SiteScales { gate: held.gate.is_some().then(|| scale(13)), up: Some(scale(17)) };
+    let output_norm = shape.expert_output_norm.map(|_| {
+        pattern(records * hidden, 19, 0.5)
+            .iter()
+            .map(|w| w.abs() + 0.5)
+            .collect::<std::sync::Arc<[f32]>>()
+    });
+    let scales = SiteScales { gate: held.gate.is_some().then(|| scale(13)), up: Some(scale(17)), output_norm };
     let layer = SiteLayer::owned(charges, tensors, scales.clone(), shape).map_err(|error| failed(&error))?;
     // No file is read beside a qualification: the read engine needs no core.
     let threads = crate::experts::Machine::discover(&charges.device(), 0.).and_then(|machine| machine.widest()).map_err(|error| failed(&error))?;
@@ -133,8 +139,20 @@ pub(crate) fn admit_site(charges: &seismic::Charges, request: &SiteRequest) -> R
                 }
             })
             .collect::<Vec<_>>();
+        let mut down = (0..hidden)
+            .map(|channel| dot(matrix(&held.down, record, channel, features), &product))
+            .collect::<Vec<_>>();
+        if let (Some(eps_bits), Some(norm_weights)) = (shape.expert_output_norm, &scales.output_norm) {
+            let eps = f32::from_bits(eps_bits);
+            let mean_sq = down.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / hidden as f64;
+            let inv_rms = (mean_sq + f64::from(eps)).sqrt().recip();
+            let norm_row = &norm_weights[expert * hidden..(expert + 1) * hidden];
+            for (v, &n) in down.iter_mut().zip(norm_row) {
+                *v = (f64::from(*v) * inv_rms * f64::from(n)) as f32;
+            }
+        }
         for channel in 0..hidden {
-            reference[row * hidden + channel] += weight * dot(matrix(&held.down, record, channel, features), &product);
+            reference[row * hidden + channel] += weight * down[channel];
         }
     }
     let bits = |values: &[f32]| values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
@@ -252,6 +270,7 @@ mod tests {
                     experts: 128,
                     function: functions::SILU,
                     limit,
+                    expert_output_norm: None,
                     flight: 2,
                     widest: magnitude_kernels::constants::VERIFY_ROWS * 8,
                 },
@@ -273,5 +292,41 @@ mod tests {
             let reason = refused.expect_err("alpha 0.01 must refuse q8 arithmetic");
             eprintln!("{resident_name} GluLimit(10.0) tight check: {reason}");
         }
+    }
+
+    /// CPU sites with per-expert output RMSNorm are admitted identically to
+    /// unnormalized sites under the standard BF16 precision requirement.
+    #[test]
+    fn expert_output_norm_cpu_site_is_admitted() {
+        let _placement = crate::test_support::process_placement();
+        let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let profile = ResolvedNumericalProfile::standard();
+        let source = Element::bf16();
+        let resident = Element::bf16();
+        let requirement = profile.requirement_with_weights(Some(seismic::DType::BF16), [resident]);
+        let (hidden, features) = (256u64, 128u64);
+        let tensor = |matrix| RecordTensor { source, resident, matrix };
+        let request = SiteRequest {
+            form: CpuForm {
+                record: RecordTensors {
+                    gate: Some(tensor([features, hidden])),
+                    up: tensor([features, hidden]),
+                    down: tensor([hidden, features]),
+                },
+                choices: 4,
+                experts: 16,
+                function: functions::SILU,
+                limit: None,
+                expert_output_norm: Some(1.0e-5f32.to_bits()),
+                flight: 2,
+                widest: magnitude_kernels::constants::VERIFY_ROWS * 4,
+            },
+            tier: 4,
+            activation: Element::bf16(),
+            requirement,
+        };
+        let verdict = admit_site(&charges, &request).unwrap_or_else(|error| panic!("pool failed: {error}"));
+        assert!(verdict.is_ok(), "expert_output_norm site refused: {}", verdict.unwrap_err());
     }
 }

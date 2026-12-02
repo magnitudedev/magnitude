@@ -97,12 +97,14 @@ impl ExpertBank {
     /// files `artifact` stores the expert stacks in; each streamed layer's
     /// admitted CPU site (`sites`) served by its host compute executor, its
     /// lines those the job stored (`cpu`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         charges: &seismic::Charges,
         plan: &ExpertBankPlan,
         artifact: &GgufArtifact,
         draft: Option<&GgufArtifact>,
         sites: &[Option<crate::native::BankSite>],
+        expert_output_norms: &[Option<Arc<[f32]>>],
         rounds: Option<&[seismic::NativeKernel<magnitude_kernels::routed_round::Entry>]>,
         lines: std::sync::Arc<[crate::assessment::BankLines]>,
         cpu: &crate::assessment::StoredCpuSite,
@@ -115,6 +117,7 @@ impl ExpertBank {
             artifact,
             draft,
             sites,
+            expert_output_norms,
             rounds,
             lines,
             cpu,
@@ -131,6 +134,7 @@ impl ExpertBank {
         artifact: &GgufArtifact,
         draft: Option<&GgufArtifact>,
         sites: &[Option<crate::native::BankSite>],
+        expert_output_norms: &[Option<Arc<[f32]>>],
         rounds: Option<&[seismic::NativeKernel<magnitude_kernels::routed_round::Entry>]>,
         lines: std::sync::Arc<[crate::assessment::BankLines]>,
         cpu: &crate::assessment::StoredCpuSite,
@@ -494,6 +498,7 @@ impl ExpertBank {
             &scratch,
             vram_stage.as_ref().map(|(r, v)| (*r, v.as_slice())),
             sites,
+            expert_output_norms,
             rounds,
             lines,
             cpu,
@@ -596,6 +601,7 @@ fn watch(
     scratch: &[RecordTensors<Tensor>],
     vram_stage: Option<(u64, &[[Tensor; 2]])>,
     sites: &[Option<crate::native::BankSite>],
+    expert_output_norms: &[Option<Arc<[f32]>>],
     rounds: Option<&[seismic::NativeKernel<magnitude_kernels::routed_round::Entry>]>,
     lines: std::sync::Arc<[crate::assessment::BankLines]>,
     cpu: &crate::assessment::StoredCpuSite,
@@ -652,7 +658,7 @@ fn watch(
     let read_cores = seismic_io::read_cores(artifact.sources().map(|source| &**source), &urgent)
         .map_err(|error| format!("the read engine's cores: {error}"))?;
     let machine = super::Machine::discover(&device, read_cores)?;
-    let (site_layers, lines, threads) = site_lines(plan, layout, Some(&tiers), sites, lines, &machine, cpu, steps.pulse())?;
+    let (site_layers, lines, threads) = site_lines(plan, layout, Some(&tiers), sites, expert_output_norms, lines, &machine, cpu, steps.pulse())?;
     let mut files = Vec::<std::path::PathBuf>::new();
     let mut watched = Vec::with_capacity(layout.layers.len());
     let mut bank_maps = Vec::new();

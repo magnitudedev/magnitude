@@ -509,7 +509,7 @@ fn prepare_non_streamed_routed_block(
     let (topology, numbers) = {
         let bank: LayerBank<'_, '_, seismic::NativeGraph> =
             if is_whole { LayerBank::Home } else { LayerBank::Held };
-        let (top, nums) = general_split(load, ffn_scope, shape, &bank)?;
+        let (top, nums) = general_split(load, ffn_scope, shape, None, &bank)?;
         (Numbers::map(top, &mut Argument::from), constant(nums))
     };
     let mut decode_map = BTreeMap::new();
@@ -820,7 +820,7 @@ fn prepare_streamed_routed_blocks(
                 parks: &mut dummy_parks,
                 unified: None,
             });
-            let (top, nums) = general_split(load, ffn_scope, &shape, &bank)?;
+            let (top, nums) = general_split(load, ffn_scope, &shape, None, &bank)?;
             (Numbers::map(top, &mut Argument::from), constant(nums))
         };
 
@@ -3209,6 +3209,7 @@ mod tests {
                 },
                 expert_down: ed,
                 expert_scale: None,
+                expert_output_norm: None,
                 latent: None,
                 shared: None,
             };

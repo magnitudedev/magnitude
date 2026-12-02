@@ -6273,6 +6273,7 @@ impl ShardedRank {
                                         &self.load_plan,
                                         ffn_scope,
                                         &gen_shape,
+                                        None,
                                         &dummy_bank,
                                     )
                                     .map_err(|e| {
@@ -6768,6 +6769,7 @@ impl ShardedRank {
                                 &self.load_plan,
                                 ffn_scope,
                                 &gen_shape,
+                                None,
                                 &bank,
                             )
                             .map_err(|e| format!("block {block_idx} general routed split: {e}"))?;
@@ -21060,6 +21062,7 @@ mod tests {
                         load_plan,
                         ffn_scope,
                         &gen_shape,
+                        None,
                         &LayerBank::<NativeGraph>::Held,
                     )
                     .expect("general split");
@@ -21864,6 +21867,7 @@ mod tests {
                             load_plan,
                             ffn_scope,
                             &gen_shape,
+                            None,
                             &LayerBank::<NativeGraph>::Held,
                         )
                         .expect("general split");

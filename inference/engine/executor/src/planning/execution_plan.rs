@@ -1220,7 +1220,11 @@ impl ExecutionPlanDraft {
             self.device.executor.is_wddm(),
             definition,
         ) {
-            Ok(substrate) => substrate,
+            Ok(substrate) => substrate.with_site_workers(crate::experts::Machine::site_worker_bound(
+                self.device.topology(),
+                &self.device.executor,
+                None,
+            )),
             Err(error) => return unstreamed(error),
         };
         let places = self.prompt_places(definition);
@@ -2647,6 +2651,7 @@ impl ExecutionPlanDraft {
             host,
             has_side_queue: backend.fills_beside_compute(),
             wddm: false,
+            site_workers: 1,
         }
     }
 
@@ -4271,7 +4276,7 @@ pub(crate) fn bank_substrate(
             reason: "its backend places no host storage beside its device's own".to_owned(),
         }));
     };
-    Ok(super::BankSubstrate { backend, allocations, host, has_side_queue, wddm })
+    Ok(super::BankSubstrate { backend, allocations, host, has_side_queue, wddm, site_workers: 1 })
 }
 
 /// Refuse a backend without every entry of the bank of each routed form

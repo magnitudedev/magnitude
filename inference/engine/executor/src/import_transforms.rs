@@ -190,6 +190,36 @@ pub(crate) fn admit_transforms(
                     ));
                 }
             }
+            ImportTransform::SphericalResidualSkip => {
+                if !dense
+                    || shape.len() != 1
+                    || !matches!(
+                        descriptor.transforms.as_slice(),
+                        [ImportTransform::SphericalResidualSkip]
+                            | [ImportTransform::Flatten, ImportTransform::SphericalResidualSkip]
+                    )
+                {
+                    return Err(format!(
+                        "{:?}: spherical residual skip requires a 1D dense vector as the weight's only transform (optionally after Flatten)",
+                        descriptor.name
+                    ));
+                }
+            }
+            ImportTransform::MultiplyBySigmoid { .. } => {
+                if !dense
+                    || shape.len() != 1
+                    || !matches!(
+                        descriptor.transforms.as_slice(),
+                        [ImportTransform::MultiplyBySigmoid { .. }]
+                            | [ImportTransform::Flatten, ImportTransform::MultiplyBySigmoid { .. }]
+                    )
+                {
+                    return Err(format!(
+                        "{:?}: multiply-by-sigmoid requires a 1D dense vector as the weight's only transform (optionally after Flatten)",
+                        descriptor.name
+                    ));
+                }
+            }
             _ => {}
         }
         // The shape after this transform: its prefix's, which also checks
@@ -352,6 +382,12 @@ pub(crate) fn apply(
                     descriptor.name
                 ));
             }
+            ImportTransform::SphericalResidualSkip | ImportTransform::MultiplyBySigmoid { .. } => {
+                return Err(format!(
+                    "{:?}: a spherical gate transform is computed by `upload_bytes`",
+                    descriptor.name
+                ));
+            }
         }
     }
     Ok(planes.planar(&shape))
@@ -432,6 +468,38 @@ pub(crate) fn upload_bytes(
     }
     if plan.descriptor.is_draft_q8_0() {
         return crate::shortlist::quantize_q8_0(plan.source, shape, &bytes);
+    }
+    match plan.descriptor.transforms.as_slice() {
+        [ImportTransform::SphericalResidualSkip]
+        | [ImportTransform::Flatten, ImportTransform::SphericalResidualSkip] => {
+            let dtype = plan.source.dtype().ok_or_else(|| {
+                format!(
+                    "{:?}: spherical residual skip requires dense storage, not {}",
+                    plan.descriptor.name,
+                    plan.source.name()
+                )
+            })?;
+            return transform_spherical_residual_skip(dtype, &bytes);
+        }
+        [ImportTransform::MultiplyBySigmoid { tensor }]
+        | [ImportTransform::Flatten, ImportTransform::MultiplyBySigmoid { tensor }] => {
+            let dtype = plan.source.dtype().ok_or_else(|| {
+                format!(
+                    "{:?}: multiply-by-sigmoid requires dense storage, not {}",
+                    plan.descriptor.name,
+                    plan.source.name()
+                )
+            })?;
+            let companion = stored.companion().ok_or_else(|| {
+                format!(
+                    "{:?}: companion sigmoid tensor {tensor:?} was not loaded",
+                    plan.descriptor.name
+                )
+            })?;
+            let companion_bytes = companion.read().map_err(|error| error.to_string())?;
+            return transform_multiply_by_sigmoid(dtype, &bytes, companion.dtype, &companion_bytes);
+        }
+        _ => {}
     }
     let grid = stored
         .grid()
@@ -591,6 +659,100 @@ fn f32_scale(scale: f32) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Whether `descriptor`'s host transform outputs F32 values regardless of its
+/// stored dense dtype (`SphericalResidualSkip` or `MultiplyBySigmoid`).
+pub(crate) fn produces_f32(descriptor: &WeightDescriptor) -> bool {
+    matches!(
+        descriptor.transforms.as_slice(),
+        [ImportTransform::SphericalResidualSkip]
+            | [ImportTransform::Flatten, ImportTransform::SphericalResidualSkip]
+            | [ImportTransform::MultiplyBySigmoid { .. }]
+            | [ImportTransform::Flatten, ImportTransform::MultiplyBySigmoid { .. }]
+    )
+}
+
+/// The stored companion tensor whose sigmoid scales `descriptor`
+/// (`ImportTransform::MultiplyBySigmoid`), when it has one.
+pub(crate) fn companion_sigmoid(descriptor: &WeightDescriptor) -> Option<&str> {
+    match descriptor.transforms.as_slice() {
+        [ImportTransform::MultiplyBySigmoid { tensor }]
+        | [ImportTransform::Flatten, ImportTransform::MultiplyBySigmoid { tensor }] => {
+            Some(tensor.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// Decode a dense F32/F16/BF16 byte slice into exact F64 values.
+fn decode_dense_f64(dtype: seismic::DType, bytes: &[u8]) -> Result<Vec<f64>, String> {
+    match dtype {
+        seismic::DType::F32 => {
+            if !bytes.len().is_multiple_of(4) {
+                return Err("F32 vector byte length is not a multiple of 4".into());
+            }
+            Ok(bytes
+                .chunks_exact(4)
+                .map(|word| f64::from(f32::from_le_bytes(word.try_into().expect("four bytes"))))
+                .collect())
+        }
+        seismic::DType::F16 | seismic::DType::BF16 => {
+            if !bytes.len().is_multiple_of(2) {
+                return Err(format!("{dtype:?} vector byte length is not a multiple of 2"));
+            }
+            Ok(bytes
+                .chunks_exact(2)
+                .map(|word| {
+                    let bits = u16::from_le_bytes(word.try_into().expect("two bytes"));
+                    seismic::exact_f64(dtype, u32::from(bits))
+                })
+                .collect())
+        }
+        other => Err(format!("unsupported dense floating dtype {other:?}")),
+    }
+}
+
+/// Map each element `g` of a dense 1D vector to `sqrt(1 - sigmoid(g)^2)` in
+/// F64, stably avoiding cancellation for large positive `g`, rounded to F32.
+fn transform_spherical_residual_skip(dtype: seismic::DType, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let values = decode_dense_f64(dtype, bytes)?;
+    let mut out = Vec::with_capacity(values.len() * 4);
+    for g in values {
+        let s = 1.0 / (1.0 + (-g).exp());
+        let r = if g < 1.0 {
+            (1.0 - s * s).sqrt()
+        } else {
+            s * (2.0 * (-g).exp() + (-2.0 * g).exp()).sqrt()
+        };
+        out.extend_from_slice(&(r as f32).to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Multiply each element `w` of a dense 1D vector by `sigmoid(g)` from a
+/// companion dense 1D vector in F64, rounded to F32.
+fn transform_multiply_by_sigmoid(
+    dtype: seismic::DType,
+    bytes: &[u8],
+    companion_dtype: seismic::DType,
+    companion_bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    let weights = decode_dense_f64(dtype, bytes)?;
+    let gates = decode_dense_f64(companion_dtype, companion_bytes)?;
+    if weights.len() != gates.len() {
+        return Err(format!(
+            "multiply-by-sigmoid length mismatch: weight has {} elements, gate has {}",
+            weights.len(),
+            gates.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(weights.len() * 4);
+    for (w, g) in weights.into_iter().zip(gates) {
+        let s = 1.0 / (1.0 + (-g).exp());
+        out.extend_from_slice(&((w * s) as f32).to_le_bytes());
+    }
+    Ok(out)
 }
 
 /// The stored tensor holding `descriptor`'s second-level scale, when it has
@@ -1175,5 +1337,111 @@ mod tests {
                 "{label}: admit_transforms must reject unsupported shortlist composition"
             );
         }
+    }
+
+    #[test]
+    fn spherical_residual_skip_and_multiply_by_sigmoid_transform_dense_vectors_in_f64() {
+        let skip_desc = descriptor(&[5], vec![ImportTransform::SphericalResidualSkip]);
+        assert!(produces_f32(&skip_desc));
+        assert_eq!(companion_sigmoid(&skip_desc), None);
+        assert_eq!(admit(&skip_desc, &[5], Element::bf16()).unwrap(), [5]);
+        assert_eq!(admit(&skip_desc, &[5], Element::f32()).unwrap(), [5]);
+        assert!(admit(&skip_desc, &[5], Element::named("gguf_q8_0").unwrap()).is_err());
+        assert!(admit(&skip_desc, &[2, 5], Element::f32()).is_err());
+
+        let gs = [-20.0f32, -1.0, 0.0, 1.0, 15.0];
+        let skip_bytes = transform_spherical_residual_skip(seismic::DType::F32, &f32s(&gs)).unwrap();
+        let skip_vals: Vec<f32> = skip_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for (&g, &r) in gs.iter().zip(&skip_vals) {
+            let g64 = f64::from(g);
+            let s = 1.0 / (1.0 + (-g64).exp());
+            let expected = if g64 < 1.0 {
+                (1.0 - s * s).sqrt()
+            } else {
+                s * (2.0 * (-g64).exp() + (-2.0 * g64).exp()).sqrt()
+            } as f32;
+            assert_eq!(r.to_bits(), expected.to_bits(), "g={g}");
+        }
+        assert!(skip_vals[4] > 0.0 && skip_vals[4].is_finite(), "large g stays positive and finite");
+
+        let mul_desc = descriptor(
+            &[5],
+            vec![ImportTransform::MultiplyBySigmoid {
+                tensor: "gate".into(),
+            }],
+        );
+        assert!(produces_f32(&mul_desc));
+        assert_eq!(companion_sigmoid(&mul_desc), Some("gate"));
+        assert_eq!(admit(&mul_desc, &[5], Element::bf16()).unwrap(), [5]);
+
+        let ws = [1.5f32, -2.0, 0.5, 3.0, 4.0];
+        // Also verify BF16 decoding round-trip (top 16 bits of F32).
+        let bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter()
+                .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+                .collect()
+        };
+        let mul_bytes = transform_multiply_by_sigmoid(
+            seismic::DType::BF16,
+            &bf16_bytes(&ws),
+            seismic::DType::BF16,
+            &bf16_bytes(&gs),
+        )
+        .unwrap();
+        let mul_vals: Vec<f32> = mul_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for ((&w, &g), &out) in ws.iter().zip(&gs).zip(&mul_vals) {
+            let w64 = f64::from(f32::from_bits(w.to_bits() & 0xffff_0000));
+            let g64 = f64::from(f32::from_bits(g.to_bits() & 0xffff_0000));
+            let expected = (w64 / (1.0 + (-g64).exp())) as f32;
+            assert_eq!(out.to_bits(), expected.to_bits(), "w={w}, g={g}");
+        }
+    }
+
+    #[test]
+    fn spherical_residual_skip_and_multiply_by_sigmoid_accept_preceding_flatten() {
+        let skip_flat = descriptor(
+            &[5],
+            vec![
+                ImportTransform::Flatten,
+                ImportTransform::SphericalResidualSkip,
+            ],
+        );
+        assert!(produces_f32(&skip_flat));
+        assert_eq!(companion_sigmoid(&skip_flat), None);
+        assert_eq!(admit(&skip_flat, &[1, 5], Element::bf16()).unwrap(), [5]);
+        assert_eq!(admit(&skip_flat, &[5, 1], Element::f32()).unwrap(), [5]);
+        assert_eq!(admit(&skip_flat, &[5], Element::f32()).unwrap(), [5]);
+        assert!(admit(&skip_flat, &[1, 5], Element::named("gguf_q8_0").unwrap()).is_err());
+
+        let mul_flat = descriptor(
+            &[5],
+            vec![
+                ImportTransform::Flatten,
+                ImportTransform::MultiplyBySigmoid {
+                    tensor: "gate".into(),
+                },
+            ],
+        );
+        assert!(produces_f32(&mul_flat));
+        assert_eq!(companion_sigmoid(&mul_flat), Some("gate"));
+        assert_eq!(admit(&mul_flat, &[1, 5], Element::bf16()).unwrap(), [5]);
+        assert_eq!(admit(&mul_flat, &[5, 1], Element::f32()).unwrap(), [5]);
+        assert_eq!(admit(&mul_flat, &[5], Element::f32()).unwrap(), [5]);
+        // Reject unsupported compositions (e.g. Scale before SphericalResidualSkip).
+        let bad_skip = descriptor(
+            &[5],
+            vec![
+                ImportTransform::Scale { factor: 2.0 },
+                ImportTransform::SphericalResidualSkip,
+            ],
+        );
+        assert!(!produces_f32(&bad_skip));
+        assert!(admit(&bad_skip, &[5], Element::f32()).is_err());
     }
 }

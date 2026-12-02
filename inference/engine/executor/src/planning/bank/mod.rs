@@ -111,6 +111,11 @@ pub struct BankLayer {
     /// distinct `RoutedKind`s (`Self::routed_kinds`). `None` for non-fused
     /// layers where `SharedDown` runs in its own `dense_output` call.
     pub shared_down: Option<(Element, u64, Vec<u64>)>,
+    /// Whether this layer applies per-expert output RMSNorm
+    /// (`RoutedFfn::expert_output_norm`), requiring a persistent host F32
+    /// `[E, H]` copy and per-flight-slot CPU site staging buffers (`down_out`,
+    /// `norm_sum_sq`) when served by a CPU site.
+    pub expert_output_norm: bool,
 }
 
 /// One expert stack as its model file stores it: `experts` experts of one
@@ -259,6 +264,10 @@ pub struct ExpertBankPlan {
     pub tables: Vec<BankTable>,
     /// Which layers hold a CPU site's words and buffers ([`Self::sited`]).
     pub sites: BankSites,
+    /// Upper bound on CPU site worker threads on the target machine, derived
+    /// from the target's `Machine::site_worker_bound` / `StoredCpuSite::workers`
+    /// so [`Self::site_host_demand`] never queries OS parallelism.
+    pub site_workers: u64,
     /// Its model store's path as the plan priced it ([`BankPaths`]).
     pub paths: BankPaths,
     /// Measured CE DMA H2D, bulk host-mapped SM-pull, and VRAM-local HBM
@@ -762,6 +771,11 @@ impl ExpertBankPlan {
             return Err(format!("a CPU site admitted for streamed layer {layer}, which can hold none"));
         }
         Ok(Self { sites: BankSites::Admitted(sites), ..self })
+    }
+
+    /// The plan with an explicit target CPU site worker bound (at least 1).
+    pub fn with_site_workers(self, workers: u64) -> Self {
+        Self { site_workers: workers.max(1), ..self }
     }
 
     /// The binding of streamed layer `layer`'s bank entries.
@@ -1705,16 +1719,60 @@ impl ExpertBankPlan {
         self.storage_demand()?.checked_bytes().ok_or_else(|| "bank storage demand overflows".to_owned())
     }
 
+    /// Host RAM held by CPU site layers with per-expert output RMSNorm:
+    /// - persistent host F32 `[E, H]` `output_norm` copy (`E * H * 4` bytes per
+    ///   normed sited layer);
+    /// - per-flight-slot CPU site staging buffers (`down_out`:
+    ///   `FLIGHT * VERIFY_ROWS * K * H * 4` bytes, plus `norm_sum_sq`:
+    ///   `FLIGHT * workers * VERIFY_ROWS * K * 4` bytes).
+    pub fn site_host_demand(&self) -> Result<ClaimDemand, String> {
+        let mut host = 0u64;
+        let workers = self.site_workers.max(1);
+        let flight = self.site_slots();
+        for (index, layer) in self.layers().iter().enumerate() {
+            if !self.sited(index) || !layer.expert_output_norm {
+                continue;
+            }
+            let hidden = self.groups()[layer.group].record.down.matrix[0];
+            let entries = constants::VERIFY_ROWS
+                .checked_mul(layer.selected)
+                .ok_or("CPU site output norm entries overflow")?;
+            let output_norm_bytes = layer
+                .experts
+                .checked_mul(hidden)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or("CPU site output norm bytes overflow")?;
+            let down_out_bytes = flight
+                .checked_mul(entries)
+                .and_then(|n| n.checked_mul(hidden))
+                .and_then(|n| n.checked_mul(4))
+                .ok_or("CPU site down_out bytes overflow")?;
+            let norm_sum_sq_bytes = flight
+                .checked_mul(workers)
+                .and_then(|n| n.checked_mul(entries))
+                .and_then(|n| n.checked_mul(4))
+                .ok_or("CPU site norm_sum_sq bytes overflow")?;
+            host = host
+                .checked_add(output_norm_bytes)
+                .and_then(|h| h.checked_add(down_out_bytes))
+                .and_then(|h| h.checked_add(norm_sum_sq_bytes))
+                .ok_or("CPU site host bytes overflow")?;
+        }
+        Ok(ClaimDemand { host, ..ClaimDemand::default() })
+    }
+
     /// The physical demand of the layout, its floor's placed words and its
     /// pools' granules at its load ([`Self::bytes`]).
     pub fn storage_demand(&self) -> Result<ClaimDemand, String> {
         let (layout, floor) = (self.layout()?, self.placed_allocations(NonZeroU64::MIN)?);
         let shared_stage = ClaimDemand { device: self.shared_decode_stage_bytes()?, ..ClaimDemand::default() };
         let slab_tables = self.slab_table_demand()?;
+        let site_host = self.site_host_demand()?;
         self.demand(layout.iter().chain(&floor))?
             .checked_plus(self.pooled_demand()?)
             .and_then(|d| d.checked_plus(shared_stage))
             .and_then(|d| d.checked_plus(slab_tables))
+            .and_then(|d| d.checked_plus(site_host))
             .ok_or_else(|| "bank storage demand overflows".to_owned())
     }
 

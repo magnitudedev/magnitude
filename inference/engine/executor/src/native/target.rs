@@ -8,12 +8,12 @@ use magnitude_kernels::{
     attention_append_dense, attention_append_k8v4, attention_decode, attention_decode_k8v4,
     attention_output, attention_prefill, attention_prefill_k8v4, attention_project, dense_expand,
     dense_output, embedding_rows, gated_delta_chunk, gated_delta_project,
-    gated_delta_project_convolved, gated_delta_step, gated_delta_step_convolved, kimi_delta_chunk,
-    kimi_delta_step,
+    gated_delta_project_convolved, gated_delta_step, gated_delta_step_convolved,
+    gated_post_norm_residual, kimi_delta_chunk, kimi_delta_step,
     post_norm_residual, project_rows, readout_exact_rows, readout_features_rows, readout_head_rows,
     readout_planes_rows, readout_refine_rows, readout_selected_rows, readout_top_rows,
-    routed_combine, routed_expand, routed_experts, routed_group, routed_output, routed_route,
-    routed_route_shared,
+    routed_combine, routed_down_norm_combine, routed_down_project, routed_expand, routed_expert_norm,
+    routed_experts, routed_group, routed_output, routed_route, routed_route_shared,
 };
 use magnitude_kernels::{
     dense_up, feature_rows, routed_down, routed_experts_up, routed_gate_up, routed_scatter,
@@ -109,15 +109,22 @@ pub struct ExpertBankKernels {
     /// early-hit `routed_down_project(mode=0)` with `routed_land` and finish
     /// landed misses in `routed_down_project(mode=3)` + `routed_down_sited`.
     pub combine: Option<BankCombine>,
-    /// A gated layer's decode gate/up in two passes over one product
-    /// (`routed_gate_up_part`): its held choices before its tier wait, the
-    /// choices the wait sourced after it. None of up-only experts, whose
-    /// expansion (`routed_up`) runs once after the wait.
-    pub gate_up: Option<RangedKernels<magnitude_kernels::routed_gate_up_part::Entry>>,
+    /// A streamed layer's decode expansion in passes over one product:
+    /// `routed_gate_up_part` for gated experts, `routed_up_part` for plain
+    /// experts.
+    pub expansion: Option<BankExpansionPart>,
     /// Unified device-classified 3-tier decode staging + on-device self-gate
     /// (`routed_stage_host`, 4 CTAs x 256 threads), prepared on CUDA discrete
     /// (`bank.tier > 0`) banks.
     pub stage_host: Option<NativeKernel<magnitude_kernels::routed_stage_host::Entry>>,
+}
+
+/// A streamed layer's decode expansion in passes over one product:
+/// `routed_gate_up_part` for gated experts, `routed_up_part` for plain experts.
+#[derive(Clone, Debug)]
+pub enum BankExpansionPart {
+    Gated(RangedKernels<magnitude_kernels::routed_gate_up_part::Entry>),
+    Plain(RangedKernels<magnitude_kernels::routed_up_part::Entry>),
 }
 
 /// A streamed layer's CPU site entry (streaming_words.seismic's request
@@ -224,6 +231,9 @@ pub struct SiteForm {
     pub activation: seismic::Element,
     pub function: i32,
     pub limit: Option<magnitude_family_contracts::GluLimit>,
+    /// Per-expert output RMSNorm epsilon as F32 bits, when present.
+    #[serde(default)]
+    pub expert_output_norm: Option<u32>,
 }
 
 impl SiteForm {
@@ -236,12 +246,14 @@ impl SiteForm {
                 function: crate::operators::routed::FUSED_ACTIVATION,
                 // The fused form's experts are unclamped (`is_fused`).
                 limit: None,
+                expert_output_norm: None,
             },
             BankedFeedForward::GeneralRouted(binding)
             | BankedFeedForward::Parallel(crate::ParallelBinding { routed: binding, .. }) => Self {
                 activation: binding.activation,
                 function: binding.shape.experts_expansion.activation,
                 limit: binding.shape.experts_expansion.limit,
+                expert_output_norm: binding.shape.expert_output_norm_epsilon,
             },
         }
     }
@@ -270,7 +282,7 @@ impl ExpertBankKernels {
         use magnitude_kernels::{
             routed_copy, routed_gate_up_part, routed_land, routed_list_grid,
             routed_pass_map, routed_round, routed_route_streamed, routed_scratch_grids, routed_scratch_request,
-            routed_seed_commit, routed_select_streamed, routed_step,
+            routed_seed_commit, routed_select_streamed, routed_step, routed_up_part,
         };
         type Declares = fn(seismic::BackendName) -> bool;
         fn declares<E: seismic::EntryContract>(backend: seismic::BackendName) -> bool {
@@ -280,10 +292,11 @@ impl ExpertBankKernels {
             BankRouteForm::Fused => declares::<routed_route_streamed::Entry>,
             BankRouteForm::General => declares::<routed_select_streamed::Entry>,
         };
-        let bank: [Declares; 11] = [
+        let bank: [Declares; 12] = [
             route,
             declares::<routed_land::Entry>,
             declares::<routed_gate_up_part::Entry>,
+            declares::<routed_up_part::Entry>,
             declares::<routed_step::Entry>,
             declares::<routed_scratch_request::Entry>,
             declares::<routed_round::Entry>,
@@ -630,12 +643,19 @@ pub enum SelectedPrefillKernel {
 pub enum SublayerOutput<K> {
     Residual(K),
     PostNorm(PostNormKernels),
+    GatedPostNorm(GatedPostNormKernels),
 }
 
 #[derive(Clone, Debug)]
 pub struct PostNormKernels {
     pub project: RangedKernels<project_rows::Entry>,
     pub residual: NativeKernel<post_norm_residual::Entry>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GatedPostNormKernels {
+    pub project: RangedKernels<project_rows::Entry>,
+    pub residual: NativeKernel<gated_post_norm_residual::Entry>,
 }
 
 /// The fused attention entries of one history codec: `decode` for decode row
@@ -783,7 +803,7 @@ pub enum DenseDecodeKernels {
 
 #[derive(Clone, Debug)]
 pub struct DenseKernels {
-    pub expand: RangedKernels<dense_expand::Entry>,
+    pub expand: DenseExpansionKernel,
     pub output: SublayerOutput<RangedKernels<dense_output::Entry>>,
 }
 
@@ -847,15 +867,39 @@ pub struct GeneralRoutedKernels {
     /// Grouped rows: tiles, and the unpermuted weighted sum onto the base.
     pub group: NativeKernel<routed_group::Entry>,
     pub scatter: NativeKernel<routed_scatter::Entry>,
-    /// The shared expert: expansion, then its down projection onto the
-    /// residual.
-    pub shared: Option<(DenseExpansionKernel, RangedKernels<dense_output::Entry>)>,
+    /// The shared expert: expansion, then its down projection (or post-norm
+    /// tail when `SharedExpert::output_norm` is present) onto the root.
+    pub shared: Option<(
+        DenseExpansionKernel,
+        SublayerOutput<RangedKernels<dense_output::Entry>>,
+    )>,
     /// A latent operator's down projection (into activations) and up
     /// projection onto the base.
     pub latent: Option<(
         RangedKernels<project_rows::Entry>,
         RangedKernels<dense_output::Entry>,
     )>,
+    /// Per-expert output RMSNorm (`RoutedFfn::expert_output_norm`), together
+    /// with the resident split-down kernels (`routed_down_project` +
+    /// `routed_down_sited` at `FLIGHT = 0`) used on decode rows.
+    pub expert_norm: Option<ExpertOutputNormKernels>,
+    /// Sublayer post-norm or gated post-norm tail over the branch sum.
+    pub tail: Option<GeneralRoutedTailKernel>,
+}
+
+/// Per-expert output RMSNorm and its unsited decode split-down + fused norm-combine kernels.
+#[derive(Clone, Debug)]
+pub struct ExpertOutputNormKernels {
+    pub norm: NativeKernel<routed_expert_norm::Entry>,
+    pub project: RangedKernels<routed_down_project::Entry>,
+    pub combine: NativeKernel<routed_down_norm_combine::Entry>,
+}
+
+/// Post-norm or gated post-norm tail applied to a general routed branch's F32 output.
+#[derive(Clone, Debug)]
+pub enum GeneralRoutedTailKernel {
+    PostNorm(NativeKernel<post_norm_residual::Entry>),
+    GatedPostNorm(NativeKernel<gated_post_norm_residual::Entry>),
 }
 
 /// The routed experts' expansion entries: decode, then grouped.

@@ -2065,6 +2065,9 @@ pub struct CpuForm {
     pub(crate) function: i32,
     /// The site's expansion clamp (`functions::clamped_glu`'s `limit`).
     pub(crate) limit: Option<magnitude_family_contracts::GluLimit>,
+    /// Per-expert output RMSNorm epsilon as F32 bits, when present.
+    #[serde(default)]
+    pub(crate) expert_output_norm: Option<u32>,
     /// The site table's slots, and the choices of the decode form's widest
     /// launch it holds.
     pub(crate) flight: u64,
@@ -2098,6 +2101,7 @@ impl CpuForm {
             experts: 256,
             function: crate::operators::routed::FUSED_ACTIVATION,
             limit: None,
+            expert_output_norm: None,
             flight: crate::planning::FlightDepth::PIPELINED.steps(1),
             widest: CHOICES * magnitude_kernels::constants::VERIFY_ROWS,
         }))
@@ -2130,6 +2134,7 @@ impl CpuForm {
             experts: binding.experts,
             function: form.function,
             limit: form.limit,
+            expert_output_norm: form.expert_output_norm,
             flight: binding.words.site().slots(),
             widest: binding.words.choices,
         }
@@ -2153,6 +2158,9 @@ impl CpuForm {
         // the one it had before sites clamped.
         if self.limit.is_some() {
             configuration.insert("limit".to_owned(), crate::operators::glu_limit_word(self.limit));
+        }
+        if let Some(eps) = self.expert_output_norm {
+            configuration.insert("expert_output_norm".to_owned(), u64::from(eps));
         }
         for (name, tensor) in self.record.iter() {
             configuration.insert(format!("{name:?}_{}_n", tensor.resident.name()), tensor.matrix[0]);
@@ -2589,6 +2597,7 @@ mod tests {
             experts: 16,
             function: 0,
             limit: None,
+            expert_output_norm: None,
             flight: 4,
             widest: 4 * magnitude_kernels::constants::VERIFY_ROWS,
         };

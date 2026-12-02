@@ -493,6 +493,13 @@ pub enum OutputForm {
         /// `[1]`.
         layer_scale: WeightDescriptor,
     },
+    /// Per-channel spherical gated post-norm residual:
+    /// `sigmoid(scale) · RMS(y)·w + sqrt(1 - sigmoid(scale)^2) · residual`.
+    GatedPostNorm {
+        norm: RmsNorm,
+        /// `[hidden]`.
+        residual_scale: WeightDescriptor,
+    },
 }
 
 /// The operator of one sublayer, each carrying its geometry and weights.
@@ -1639,6 +1646,9 @@ pub struct SharedExpert {
     pub up: FeedForwardUp,
     pub down: WeightDescriptor,
     pub gate: SharedExpertGate,
+    /// Optional RMSNorm applied to the shared expert output before adding to the routed sum.
+    #[serde(default)]
+    pub output_norm: Option<RmsNorm>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1654,6 +1664,10 @@ pub struct RoutedFfn {
     pub expert_down: WeightDescriptor,
     /// Per-expert output multiplier, `[experts]`.
     pub expert_scale: Option<WeightDescriptor>,
+    /// Optional per-expert RMSNorm applied to each expert's down projection
+    /// before routing-weight accumulation (`weight` shape `[experts, expert_hidden]`).
+    #[serde(default)]
+    pub expert_output_norm: Option<RmsNorm>,
     pub latent: Option<LatentExperts>,
     pub shared: Option<SharedExpert>,
 }
@@ -2199,6 +2213,13 @@ pub(crate) fn validate_blocks(blocks: &[Block], context: &Context) -> Result<(),
                 OutputForm::ScaledPostNorm { norm, layer_scale } => {
                     validate_rms(norm, context.hidden, "sublayer post norm")?;
                     expect_shape(layer_scale, &[1], "sublayer layer scale")?;
+                }
+                OutputForm::GatedPostNorm {
+                    norm,
+                    residual_scale,
+                } => {
+                    validate_rms(norm, context.hidden, "sublayer post norm")?;
+                    expect_shape(residual_scale, &[context.hidden], "sublayer residual scale")?;
                 }
             }
             match &sublayer.op {
@@ -3414,6 +3435,16 @@ fn validate_routed(routed: &RoutedFfn, hidden: u64) -> Result<(), DefinitionErro
     if let Some(scale) = &routed.expert_scale {
         expect_shape(scale, &[routed.experts], "routed expert scale")?;
     }
+    if let Some(norm) = &routed.expert_output_norm {
+        if !norm.epsilon.is_finite() || norm.epsilon <= 0.0 {
+            return Err(DefinitionError::new("invalid routed expert output norm epsilon"));
+        }
+        expect_shape(
+            &norm.weight,
+            &[routed.experts, expert_hidden],
+            "routed expert output norm",
+        )?;
+    }
     if let Some(latent) = &routed.latent {
         if latent.width == 0 {
             return Err(DefinitionError::new("invalid latent expert width"));
@@ -3433,6 +3464,9 @@ fn validate_routed(routed: &RoutedFfn, hidden: u64) -> Result<(), DefinitionErro
         )?;
         if let SharedExpertGate::Sigmoid(gate) = &shared.gate {
             expect_shape(gate, &[hidden], "shared expert gate")?;
+        }
+        if let Some(norm) = &shared.output_norm {
+            validate_rms(norm, hidden, "shared expert output norm")?;
         }
     }
     Ok(())

@@ -252,6 +252,9 @@ fn sharded_mesh_unsupported_output_form(
                 magnitude_family_contracts::OutputForm::ScaledPostNorm { .. } => {
                     return Some("ScaledPostNorm");
                 }
+                magnitude_family_contracts::OutputForm::GatedPostNorm { .. } => {
+                    return Some("GatedPostNorm");
+                }
             }
         }
     }

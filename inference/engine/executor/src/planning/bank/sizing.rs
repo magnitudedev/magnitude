@@ -329,11 +329,14 @@ impl ExpertBankPlan {
             .then_some(Ok(("decode_stage", ClaimDemand { device: shared_stage, ..ClaimDemand::default() })));
         let slab_tables = self.slab_table_demand()?;
         let slab_tables_entry = (slab_tables.bytes() > 0).then_some(Ok(("slab_tables", slab_tables)));
+        let site_host = self.site_host_demand()?;
+        let site_host_entry = (site_host.bytes() > 0).then_some(Ok(("layer: CPU site host", site_host)));
         let owned = owned
             .map(|(owner, allocation)| Ok::<_, String>((owner, allocation.storage_demand(self.host())?)))
             .chain(pooled.into_iter().map(Ok))
             .chain(shared_stage_entry)
-            .chain(slab_tables_entry);
+            .chain(slab_tables_entry)
+            .chain(site_host_entry);
         for owned in owned {
             let (owner, demand) = owned?;
             match charges.iter_mut().find(|(of, _)| *of == owner) {

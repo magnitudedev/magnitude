@@ -14,26 +14,32 @@ use super::fused_graph::{TILE_ROWS, decodes};
 use super::grouped::{ExpertsPass, Grouped};
 use super::split::{Crossing, PassPorts, Split};
 use super::streamed::{
-    BankCombineEntry, BankForm, BankNumbers, BankRoute, LayerBank, DecodeReads, ResidentGateUp, RouteLocals, RoutedStep, StepChoices, StepInputs,
+    BankCombineEntry, BankForm, BankNumbers, BankRoute, LayerBank, DecodeReads, ResidentGateUp, ResidentUp, RouteLocals, RoutedStep, StepChoices, StepInputs,
     StreamedLayer,
 };
 use super::{GeneralRoutedForm, GeneralRoutedNumbers, SharedExpertNumbers};
+use crate::operators::output::{CheckedPostNormEntries, PostNorm, PostNormShape, TailEntries, post_norm};
 use crate::operators::scalar;
 use seismic::Argument;
 use crate::planning::{BankPart, RecordTensors};
 use crate::programs::graph::facts::Numbers;
-use crate::native::{DenseExpansionKernel, ExpertKernels, GeneralRoutedKernels};
+use crate::native::{
+    DenseExpansionKernel, ExpertKernels, ExpertOutputNormKernels, GeneralRoutedKernels,
+    GeneralRoutedTailKernel,
+};
 use crate::programs::graph::{GraphError, draft::GraphDraft};
 use crate::programs::native_constants::GraphConstant;
 use crate::programs::native_target_graph::{
     PlannedWeights, WeightPart, WeightPort, WeightScale, packed_weight, scaled_weight, weight, weight_port,
 };
-use crate::{GeneralRoutedBinding, GeneralRoutedShape, ModelLoadPlan};
+use crate::{GeneralRoutedBinding, GeneralRoutedShape, ModelLoadPlan, SublayerTail};
 use magnitude_family_contracts::{WeightKind, WeightRole, WeightScope};
 use magnitude_kernels::{
-    dense_expand, dense_output, dense_up, project_rows, routed_down, routed_down_project,
-    routed_down_sited, routed_experts, routed_experts_up, routed_gate_up, routed_group,
-    routed_scatter, routed_select, routed_select_streamed, routed_up,
+    dense_expand, dense_output, dense_up, gated_post_norm_residual, post_norm_residual,
+    project_rows, routed_down, routed_down_norm_combine, routed_down_project, routed_down_sited,
+    routed_expert_norm,
+    routed_experts, routed_experts_up, routed_gate_up, routed_group, routed_scatter,
+    routed_select, routed_select_streamed, routed_up,
 };
 use seismic::{Dim, Element, NativeGraph, NativePort, WorkflowTensor};
 
@@ -42,6 +48,7 @@ use seismic::{Dim, Element, NativeGraph, NativePort, WorkflowTensor};
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct GeneralRoutedTopology<R = Argument<f64>> {
     pub form: GeneralRoutedForm<R>,
+    pub post_norm: Option<PostNorm<R>>,
     pub bank: BankForm,
     pub chunk_div: u64,
 }
@@ -49,7 +56,12 @@ pub(crate) struct GeneralRoutedTopology<R = Argument<f64>> {
 impl<R> Numbers<R> for GeneralRoutedTopology<R> {
     type Of<E> = GeneralRoutedTopology<E>;
     fn map<E>(self, f: &mut impl FnMut(R) -> E) -> GeneralRoutedTopology<E> {
-        GeneralRoutedTopology { form: self.form.map(f), bank: self.bank, chunk_div: self.chunk_div }
+        GeneralRoutedTopology {
+            form: self.form.map(&mut *f),
+            post_norm: self.post_norm.map(|post_norm| post_norm.map(&mut *f)),
+            bank: self.bank,
+            chunk_div: self.chunk_div,
+        }
     }
 }
 
@@ -74,12 +86,13 @@ pub(crate) fn split<G: GraphDraft>(
     load: &ModelLoadPlan,
     scope: WeightScope,
     shape: &GeneralRoutedShape,
+    post_norm: Option<PostNorm<f64>>,
     bank: &LayerBank<'_, '_, G>,
 ) -> Result<(GeneralRoutedTopology<f64>, GeneralRoutedLayer<u64>), GraphError> {
     let (form, numbers) = shape.split();
     let (bank, bank_numbers) = super::streamed::split(load, scope, bank)?;
     Ok((
-        GeneralRoutedTopology { form, bank, chunk_div: load.pass_chunk_div() },
+        GeneralRoutedTopology { form, post_norm, bank, chunk_div: load.pass_chunk_div() },
         GeneralRoutedLayer { shape: numbers, bank: bank_numbers },
     ))
 }
@@ -112,6 +125,33 @@ pub(crate) enum ExpansionEntry<'a, G: GraphDraft + 'a> {
     Plain(G::Ranged<'a, dense_up::Entry>),
 }
 
+/// Per-expert output RMSNorm and its unsited decode split-down + fused norm-combine entries.
+pub(crate) struct ExpertOutputNormEntries<'a, G: GraphDraft + 'a> {
+    pub norm: G::Binding<'a, routed_expert_norm::Entry>,
+    pub project: G::Ranged<'a, routed_down_project::Entry>,
+    pub combine: G::Binding<'a, routed_down_norm_combine::Entry>,
+}
+
+impl<'a, G: GraphDraft + 'a> Copy for ExpertOutputNormEntries<'a, G> {}
+impl<'a, G: GraphDraft + 'a> Clone for ExpertOutputNormEntries<'a, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+/// Post-norm or gated post-norm tail entry applied to a general routed branch's F32 output.
+pub(crate) enum GeneralRoutedTailEntry<'a, G: GraphDraft + 'a> {
+    PostNorm(G::Binding<'a, post_norm_residual::Entry>),
+    GatedPostNorm(G::Binding<'a, gated_post_norm_residual::Entry>),
+}
+
+impl<'a, G: GraphDraft + 'a> Copy for GeneralRoutedTailEntry<'a, G> {}
+impl<'a, G: GraphDraft + 'a> Clone for GeneralRoutedTailEntry<'a, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 /// A general routed layer's entries; each projection's by row range.
 pub(crate) struct GeneralRoutedGraphEntries<'a, G: GraphDraft + 'a> {
     pub select: G::Binding<'a, routed_select::Entry>,
@@ -119,11 +159,13 @@ pub(crate) struct GeneralRoutedGraphEntries<'a, G: GraphDraft + 'a> {
     pub down: G::Ranged<'a, routed_down::Entry>,
     pub group: G::Binding<'a, routed_group::Entry>,
     pub scatter: G::Binding<'a, routed_scatter::Entry>,
-    pub shared: Option<(ExpansionEntry<'a, G>, G::Ranged<'a, dense_output::Entry>)>,
+    pub shared: Option<(ExpansionEntry<'a, G>, TailEntries<'a, G, dense_output::Entry>)>,
     pub latent: Option<(
         G::Ranged<'a, project_rows::Entry>,
         G::Ranged<'a, dense_output::Entry>,
     )>,
+    pub expert_norm: Option<ExpertOutputNormEntries<'a, G>>,
+    pub tail: Option<GeneralRoutedTailEntry<'a, G>>,
 }
 
 impl<'a, G: GraphDraft + 'a> Copy for GeneralRoutedGraphEntries<'a, G> {}
@@ -166,12 +208,31 @@ impl<'a> From<&'a GeneralRoutedKernels> for GeneralRoutedGraphEntries<'a, Native
                         DenseExpansionKernel::Gated(kernel) => ExpansionEntry::Gated(kernel),
                         DenseExpansionKernel::Plain(kernel) => ExpansionEntry::Plain(kernel),
                     },
-                    output,
+                    output.into(),
                 )
             }),
             latent: kernels.latent.as_ref().map(|(down, up)| (down, up)),
+            expert_norm: kernels.expert_norm.as_ref().map(
+                |ExpertOutputNormKernels { norm, project, combine }| ExpertOutputNormEntries {
+                    norm,
+                    project,
+                    combine,
+                },
+            ),
+            tail: kernels.tail.as_ref().map(|tail| match tail {
+                GeneralRoutedTailKernel::PostNorm(kernel) => GeneralRoutedTailEntry::PostNorm(kernel),
+                GeneralRoutedTailKernel::GatedPostNorm(kernel) => {
+                    GeneralRoutedTailEntry::GatedPostNorm(kernel)
+                }
+            }),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CheckedGeneralRoutedTail {
+    PostNorm([(&'static str, Element); 1]),
+    GatedPostNorm([(&'static str, Element); 2]),
 }
 
 /// Entry element assignments from the program binding.
@@ -188,8 +249,15 @@ pub(crate) struct CheckedGeneralRoutedEntries {
     shared_expand: [(&'static str, Element); 4],
     shared_up: [(&'static str, Element); 3],
     shared_output: [(&'static str, Element); 2],
+    shared_output_norm: Option<CheckedPostNormEntries>,
     latent_down: [(&'static str, Element); 3],
     latent_up: [(&'static str, Element); 2],
+    expert_norm: Option<(
+        [(&'static str, Element); 2],
+        [(&'static str, Element); 2],
+        [(&'static str, Element); 3],
+    )>,
+    tail: Option<CheckedGeneralRoutedTail>,
     binding: GeneralRoutedBinding,
 }
 
@@ -248,8 +316,27 @@ impl CheckedGeneralRoutedEntries {
             ],
             shared_up: [("NW", binding.norm), ("UW", shared_up), ("A", a)],
             shared_output: [("DW", shared_down), ("A", a)],
+            shared_output_norm: binding
+                .shared_output_norm
+                .map(|norm| CheckedPostNormEntries::new(shared_down, a, norm)),
             latent_down: [("A", a), ("W", latent_down), ("Y", a)],
             latent_up: [("DW", latent_up), ("A", a)],
+            expert_norm: binding.expert_output_norm.map(|norm| {
+                (
+                    [("A", a), ("NW", norm)],
+                    [("EDW", binding.expert_down), ("A", a)],
+                    [("A", a), ("NW", norm), ("R", sum_element(&binding))],
+                )
+            }),
+            tail: match binding.tail {
+                SublayerTail::Residual => None,
+                SublayerTail::PostNorm { norm, .. } => {
+                    Some(CheckedGeneralRoutedTail::PostNorm([("NW", norm)]))
+                }
+                SublayerTail::GatedPostNorm { norm, gate } => Some(
+                    CheckedGeneralRoutedTail::GatedPostNorm([("NW", norm), ("GW", gate)]),
+                ),
+            },
             binding,
         }
     }
@@ -281,12 +368,30 @@ impl CheckedGeneralRoutedEntries {
                     } else {
                         ExpansionEntry::Plain(G::bind_ranged(&self.shared_up[..]))
                     },
-                    G::bind_ranged(&self.shared_output[..]),
+                    match &self.shared_output_norm {
+                        None => TailEntries::Residual(G::bind_ranged(&self.shared_output[..])),
+                        Some(post_norm) => TailEntries::PostNorm(post_norm.entries()),
+                    },
                 )
             }),
             latent: shape
                 .latent
                 .then_some((G::bind_ranged(&self.latent_down[..]), G::bind_ranged(&self.latent_up[..]))),
+            expert_norm: self.expert_norm.as_ref().map(|(norm, project, combine)| {
+                ExpertOutputNormEntries {
+                    norm: G::bind(&norm[..]),
+                    project: G::bind_ranged(&project[..]),
+                    combine: G::bind(&combine[..]),
+                }
+            }),
+            tail: self.tail.as_ref().map(|tail| match tail {
+                CheckedGeneralRoutedTail::PostNorm(norm) => {
+                    GeneralRoutedTailEntry::PostNorm(G::bind(&norm[..]))
+                }
+                CheckedGeneralRoutedTail::GatedPostNorm(norm) => {
+                    GeneralRoutedTailEntry::GatedPostNorm(G::bind(&norm[..]))
+                }
+            }),
         }
     }
 }
@@ -401,6 +506,9 @@ struct ExpertStacks {
     up: NativePort,
     down: NativePort,
     up_scale: WeightScale,
+    /// Per-expert output RMSNorm weight (`[experts, expert_hidden]`), always
+    /// resident in Tier 0 when `RoutedFfn::expert_output_norm` is present.
+    output_norm: Option<WorkflowTensor>,
 }
 
 impl ExpertStacks {
@@ -429,7 +537,12 @@ impl ExpertStacks {
         let up = stack(graph, weights, WeightKind::ExpertUp)?;
         let down = stack(graph, weights, WeightKind::ExpertDown)?;
         let up_scale = WeightScale::per_expert(graph, planned, role(WeightKind::ExpertUp), weights, constants)?;
-        Ok(Self { gate, up, down, up_scale })
+        let output_norm = form
+            .expert_output_norm
+            .is_some()
+            .then(|| weight(graph, planned, scope, WeightKind::ExpertOutputNorm, weights))
+            .transpose()?;
+        Ok(Self { gate, up, down, up_scale, output_norm })
     }
 
     /// The stacks' tensors.
@@ -507,7 +620,7 @@ impl SumBase {
     #[allow(clippy::too_many_arguments)]
     fn of_base<'a, G: GraphDraft + 'a>(
         graph: &mut G,
-        shared: Option<(ExpansionEntry<'a, G>, G::Ranged<'a, dense_output::Entry>)>,
+        shared: Option<(ExpansionEntry<'a, G>, TailEntries<'a, G, dense_output::Entry>)>,
         planned: &(impl PlannedWeights + ?Sized),
         scope: WeightScope,
         weights: &mut Vec<(WeightPort, NativePort)>,
@@ -541,7 +654,7 @@ impl SumBase {
             }
         };
         let base = match (shared, form.shared, &shape.shared) {
-            (Some((expansion, output)), Some(form), Some(SharedExpertNumbers { features, activation })) => {
+            (Some((expansion, output)), Some(shared_form), Some(SharedExpertNumbers { features, activation })) => {
                 let residual = residual.ok_or("a shared expert reads no residual")?;
                 let activation = scalar(activation, "a shared expert's activation code")?;
                 let norm = match norm {
@@ -551,11 +664,11 @@ impl SumBase {
                 let table = row_table.as_ref().ok_or("general routed row table is absent")?.clone();
                 let dimensions =
                     [("M", rows.clone()), ("O", rows.clone()), ("H", shape.hidden.clone()), ("F", features.clone())];
-                let product = match (expansion, form.gated) {
+                let product = match (expansion, shared_form.gated) {
                     (ExpansionEntry::Gated(entry), true) => {
                         let gate = packed_weight(graph, planned, scope, WeightKind::SharedGate, weights, constants)?;
                         let up = packed_weight(graph, planned, scope, WeightKind::SharedUp, weights, constants)?;
-                        let glu_limit = crate::operators::GluLimitBinding::new(&table, form.limit);
+                        let glu_limit = crate::operators::GluLimitBinding::new(&table, shared_form.limit);
                         graph
                             .enqueue(
                                 G::pick(entry, rows),
@@ -610,31 +723,57 @@ impl SumBase {
                     _ => return Err("shared expert entries disagree with its weights".into()),
                 };
                 let down = packed_weight(graph, planned, scope, WeightKind::SharedDown, weights, constants)?;
-                let inject = GraphConstant::absent_rows(graph, rows, Some("M"), constants)?;
-                graph
-                    .enqueue(
-                        G::pick(output, rows),
-                        &[
-                            dimensions.as_slice(),
-                            &[
-                                ("SN", Dim::from(1)),
-                                ("IN", Dim::from(0)),
-                                ("DS", down.operands.scale.extent.clone()),
-                                ("DB", down.operands.bound.extent.clone()),
-                            ],
-                        ]
-                        .concat(),
-                        dense_output::WorkflowArgs {
-                            residual: (&root).into(),
-                            inject: (&inject).into(),
-                            product: (&product).into(),
-                            down_weight: (&down.weight).into(),
-                            out_rows: (&table).into(),
-                            down_scale: (&down.operands.scale.tensor).into(),
-                            down_bound: (&down.operands.bound.tensor).into(),
-                        },
-                    )?
-                    .value
+                match (output, form.shared_output_norm) {
+                    (TailEntries::Residual(output), None) => {
+                        let inject = GraphConstant::absent_rows(graph, rows, Some("M"), constants)?;
+                        graph
+                            .enqueue(
+                                G::pick(output, rows),
+                                &[
+                                    dimensions.as_slice(),
+                                    &[
+                                        ("SN", Dim::from(1)),
+                                        ("IN", Dim::from(0)),
+                                        ("DS", down.operands.scale.extent.clone()),
+                                        ("DB", down.operands.bound.extent.clone()),
+                                    ],
+                                ]
+                                .concat(),
+                                dense_output::WorkflowArgs {
+                                    residual: (&root).into(),
+                                    inject: (&inject).into(),
+                                    product: (&product).into(),
+                                    down_weight: (&down.weight).into(),
+                                    out_rows: (&table).into(),
+                                    down_scale: (&down.operands.scale.tensor).into(),
+                                    down_bound: (&down.operands.bound.tensor).into(),
+                                },
+                            )?
+                            .value
+                    }
+                    (TailEntries::PostNorm(entries), Some(shared_eps)) => {
+                        let shared_norm =
+                            weight(graph, planned, scope, WeightKind::SharedOutputNorm, weights)?;
+                        post_norm(
+                            graph,
+                            entries,
+                            &root,
+                            (&product).into(),
+                            &down,
+                            &shared_norm,
+                            &table,
+                            PostNormShape {
+                                rows: rows.clone(),
+                                out: rows.clone(),
+                                inputs: features.clone(),
+                                outputs: shape.hidden.clone(),
+                            },
+                            shared_eps.f32(),
+                            1.0_f32.into(),
+                        )?
+                    }
+                    _ => return Err("shared expert output entries disagree with its output norm".into()),
+                }
             }
             (None, None, None) => root,
             _ => return Err("shared expert entries disagree with its weights".into()),
@@ -647,7 +786,7 @@ impl SumBase {
     #[allow(clippy::too_many_arguments)]
     fn of<'a, G: GraphDraft + 'a>(
         graph: &mut G,
-        shared: Option<(ExpansionEntry<'a, G>, G::Ranged<'a, dense_output::Entry>)>,
+        shared: Option<(ExpansionEntry<'a, G>, TailEntries<'a, G, dense_output::Entry>)>,
         planned: &(impl PlannedWeights + ?Sized),
         scope: WeightScope,
         weights: &mut Vec<(WeightPort, NativePort)>,
@@ -759,16 +898,18 @@ impl SumBase {
 /// A general layer's experts (gated `routed_experts` or up-only
 /// `routed_experts_up`) over a grouping (`grouped`), with the `stacks`'
 /// scales.
+#[allow(clippy::too_many_arguments)]
 fn expand<'a, G: GraphDraft + 'a>(
     graph: &mut G,
     entries: ExpertEntries<'a, G>,
+    expert_norm: Option<G::Binding<'a, routed_expert_norm::Entry>>,
     stacks: &ExpertStacks,
     grouped: Grouped<'_, RecordTensors<WorkflowTensor>>,
     form: &GeneralRoutedForm,
     shape: &GeneralRoutedNumbers,
     chunk_div: u64,
 ) -> Result<WorkflowTensor, GraphError> {
-    let Grouped { rows, blocks, first, rows_read, input, order, block_experts, used, reads } = grouped;
+    let Grouped { rows, blocks, first, rows_read, input, order, block_experts, used, reads, output_into } = grouped;
     let [mapped, step_words] = reads.map_dimensions();
     let chunk_div = chunk_div.max(1);
     let dimensions = [
@@ -786,7 +927,7 @@ fn expand<'a, G: GraphDraft + 'a>(
     let activation = scalar(&shape.activation, "an expert activation code")?;
     let (map, step, records) = (&reads.map, &reads.step, &reads.records);
     let RecordTensors { gate, up, down } = &reads.stacks;
-    Ok(match (entries, gate, &records.gate, &stacks.gate) {
+    let output = match (entries, gate, &records.gate, &stacks.gate) {
         (ExpertEntries::Gated { grouped, .. }, Some(gate), Some(records_gate), Some((_, gate_scale))) => {
             let glu_limit = crate::operators::GluLimitBinding::new(first, form.experts_expansion.limit);
             graph
@@ -851,7 +992,156 @@ fn expand<'a, G: GraphDraft + 'a>(
                 .value
         }
         _ => return Err("expert entries disagree with its weights".into()),
-    })
+    };
+    match (expert_norm, &stacks.output_norm, form.expert_output_norm) {
+        (Some(entry), Some(norm), Some(epsilon)) => {
+            let norm_dims = [
+                ("B", blocks.clone()),
+                ("T", Dim::from(TILE_ROWS)),
+                ("H", shape.expert_hidden.clone()),
+                ("E", shape.experts.clone()),
+            ];
+            if let Some((into, stored)) = output_into {
+                graph.enqueue(
+                    entry,
+                    &norm_dims,
+                    routed_expert_norm::WorkflowArgs {
+                        rows: (&output).into(),
+                        experts: block_experts.into(),
+                        used: used.into(),
+                        norm: norm.into(),
+                        epsilon: epsilon.f32(),
+                        result: into.tensor_mut().into(),
+                    },
+                )?;
+                *stored = true;
+                Ok(into.tensor().clone())
+            } else {
+                let mut normed = graph.local_for(entry, "result", &norm_dims)?;
+                graph.enqueue(
+                    entry,
+                    &norm_dims,
+                    routed_expert_norm::WorkflowArgs {
+                        rows: (&output).into(),
+                        experts: block_experts.into(),
+                        used: used.into(),
+                        norm: norm.into(),
+                        epsilon: epsilon.f32(),
+                        result: normed.tensor_mut().into(),
+                    },
+                )?;
+                Ok(normed.tensor().clone())
+            }
+        }
+        (None, None, None) => Ok(output),
+        _ => Err("expert output norm entries disagree with its weights".into()),
+    }
+}
+
+/// Apply per-expert RMSNorm to choice-published decode outputs `[M, K, H]`
+/// using `routes` `[M, K]`, returning normalized `[M, K, H]`. Used only on
+/// sited streamed decode layers (before `park_site` + `routed_down_sited`).
+#[allow(clippy::too_many_arguments)]
+fn apply_expert_norm_decode<'a, G: GraphDraft + 'a>(
+    graph: &mut G,
+    entry: G::Binding<'a, routed_expert_norm::Entry>,
+    published: &WorkflowTensor,
+    routes: &WorkflowTensor,
+    norm: &WorkflowTensor,
+    rows: &Dim,
+    shape: &GeneralRoutedNumbers,
+    epsilon: Argument<f32>,
+    constants: &mut Vec<GraphConstant>,
+) -> Result<seismic::WorkflowTensorView, GraphError> {
+    let total = rows * &shape.selected;
+    let rows_view = published.reshape(&[total.clone(), Dim::from(1u64), shape.expert_hidden.clone()]);
+    let experts_view = routes.reshape(&[total.clone()]);
+    let all_used = GraphConstant::i32(graph, &[i32::MAX])?;
+    let used_tensor = all_used.port().tensor().clone();
+    constants.push(all_used);
+    let norm_dims = [
+        ("B", total),
+        ("T", Dim::from(1u64)),
+        ("H", shape.expert_hidden.clone()),
+        ("E", shape.experts.clone()),
+    ];
+    let mut normed = graph.local_for(entry, "result", &norm_dims)?;
+    graph.enqueue(
+        entry,
+        &norm_dims,
+        routed_expert_norm::WorkflowArgs {
+            rows: (&rows_view).into(),
+            experts: (&experts_view).into(),
+            used: (&used_tensor).into(),
+            norm: norm.into(),
+            epsilon,
+            result: normed.tensor_mut().into(),
+        },
+    )?;
+    Ok(normed.tensor().reshape(&[rows.clone(), shape.selected.clone(), shape.expert_hidden.clone()]))
+}
+
+/// Unsited decode down-projection + fused per-expert RMSNorm + weighted combine:
+/// `routed_down_project(mode=0)` -> `routed_down_norm_combine`.
+#[allow(clippy::too_many_arguments)]
+fn decode_down_norm_unsited<'a, G: GraphDraft + 'a>(
+    graph: &mut G,
+    project: G::Ranged<'a, routed_down_project::Entry>,
+    combine: G::Binding<'a, routed_down_norm_combine::Entry>,
+    down_dimensions: &[(&str, Dim)],
+    flight: Dim,
+    choices: Dim,
+    routing: &WorkflowTensor,
+    step: &WorkflowTensor,
+    product: &WorkflowTensor,
+    routes: &WorkflowTensor,
+    sources: &seismic::WorkflowTensorView,
+    expert_down: &WorkflowTensor,
+    tier_down: &seismic::WorkflowTensorView,
+    base_onto: &WorkflowTensor,
+    weights: &WorkflowTensor,
+    norm_weight: &WorkflowTensor,
+    norm_epsilon: Argument<f32>,
+    rows: &Dim,
+    shape: &GeneralRoutedNumbers,
+) -> Result<WorkflowTensor, GraphError> {
+    let project_dims = [down_dimensions, &[("FLIGHT", flight), ("P", choices)]].concat();
+    let project_entry = G::pick(project, rows);
+    let mut published = graph.local_for(project_entry, "published", &project_dims)?;
+    graph.enqueue(
+        project_entry,
+        &project_dims,
+        routed_down_project::WorkflowArgs {
+            product: product.into(),
+            routes: routes.into(),
+            sources: sources.into(),
+            expert_down: expert_down.into(),
+            tier_down: tier_down.into(),
+            routing: routing.into(),
+            step: step.into(),
+            mode: 0.into(),
+            published: published.tensor_mut().into(),
+        },
+    )?;
+    Ok(graph
+        .enqueue(
+            combine,
+            &[
+                ("M", rows.clone()),
+                ("H", shape.expert_hidden.clone()),
+                ("K", shape.selected.clone()),
+                ("E", shape.experts.clone()),
+            ],
+            routed_down_norm_combine::WorkflowArgs {
+                base: base_onto.into(),
+                published: published.tensor().into(),
+                routes: routes.into(),
+                weights: weights.into(),
+                norm: norm_weight.into(),
+                epsilon: norm_epsilon,
+            },
+        )?
+        .value)
 }
 
 /// The routed sum of `rows` rows of `residual` after their experts'
@@ -861,7 +1151,7 @@ fn expand<'a, G: GraphDraft + 'a>(
 #[allow(clippy::too_many_arguments)]
 fn combine<'a, G: GraphDraft + 'a>(
     graph: &mut G,
-    shared: Option<(ExpansionEntry<'a, G>, G::Ranged<'a, dense_output::Entry>)>,
+    shared: Option<(ExpansionEntry<'a, G>, TailEntries<'a, G, dense_output::Entry>)>,
     scatter: G::Binding<'a, routed_scatter::Entry>,
     latent_up: Option<G::Ranged<'a, dense_output::Entry>>,
     planned: &(impl PlannedWeights + ?Sized),
@@ -927,9 +1217,10 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
     select: G::Binding<'a, routed_select::Entry>,
     experts: ExpertEntries<'a, G>,
     down: G::Ranged<'a, routed_down::Entry>,
-    shared: Option<(ExpansionEntry<'a, G>, G::Ranged<'a, dense_output::Entry>)>,
+    shared: Option<(ExpansionEntry<'a, G>, TailEntries<'a, G, dense_output::Entry>)>,
     latent_down: Option<G::Ranged<'a, project_rows::Entry>>,
     latent_up: Option<G::Ranged<'a, dense_output::Entry>>,
+    expert_norm: Option<ExpertOutputNormEntries<'a, G>>,
     planned: &W,
     scope: WeightScope,
     part: WeightPart,
@@ -1091,65 +1382,105 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
     let mut expert_dims = shape.expert_dimensions(rows);
     expert_dims[2] = ("E", experts_read);
     let map_dimension = back_reads.dimensions();
-    let split_hits = matches!(experts, ExpertEntries::Gated { .. }) && layer.can_split_hits();
+    let split_hits = layer.can_split_hits();
     if split_hits {
-        let (expert_gate, gate_scale) = stacks
-            .gate
-            .as_ref()
-            .ok_or("a gated unified decode layer lacks expert_gate")?;
         let mut hits_expert_dims = expert_dims.clone();
         hits_expert_dims[2] = ("E", layer.numbers().stage_base.clone());
-        let glu_limit = crate::operators::GluLimitBinding::new(routes.tensor(), form.experts_expansion.limit);
-        let hit_gate_up_dims = [
-            hits_expert_dims.as_slice(),
-            &[
-                ("GS", gate_scale.extent.clone()),
-                ("US", stacks.up_scale.extent.clone()),
-                glu_limit.dim(),
-            ],
-            &map_dimension,
-        ]
-        .concat();
-        let gate_up_dims = [
-            expert_dims.as_slice(),
-            &[
-                ("GS", gate_scale.extent.clone()),
-                ("US", stacks.up_scale.extent.clone()),
-                glu_limit.dim(),
-            ],
-            &map_dimension,
-        ]
-        .concat();
-        let front_tier_gate = front_reads.tier.gate.as_ref().ok_or("a gated layer's reads lack its gate")?;
-        let back_tier_gate = back_reads.tier.gate.as_ref().ok_or("a gated layer's reads lack its gate")?;
         // Disjoint resident slice `[0 .. stage_base)` so `DecodeHits` forks
         // concurrently with `routed_stage_host` writing `[stage_base .. records)`.
         let stage_base = layer.numbers().stage_base.clone();
-        let expert_gate_hits = expert_gate.tensor().slice_leading(0, &stage_base);
         let expert_up_hits = stacks.up.tensor().slice_leading(0, &stage_base);
         let expert_down_hits = stacks.down.tensor().slice_leading(0, &stage_base);
-        let hit_product = layer.gate_up_part_mode(
-            graph,
-            routed_gate_up::WorkflowArgs {
-                normalized: (&input).into(),
-                routes: routes.tensor().into(),
-                sources: (&front_reads.sources).into(),
-                expert_gate: (&expert_gate_hits).into(),
-                expert_up: (&expert_up_hits).into(),
-                tier_gate: front_tier_gate.into(),
-                tier_up: (&front_reads.tier.up).into(),
-                activation,
-                gate_scale: (&gate_scale.tensor).into(),
-                up_scale: (&stacks.up_scale.tensor).into(),
-                glu_limit: glu_limit.port().into(),
-            },
-            &hit_gate_up_dims,
-            rows,
-            ports.step.tensor(),
-            routing.tensor(),
-            2,
-            None,
-        )?;
+        let expand_part = |graph: &mut G,
+                           layer: &mut StreamedLayer<'_, 'a, G, W>,
+                           reads: &DecodeReads,
+                           e_dims: &[(&str, Dim)],
+                           hits_slice: bool,
+                           late: i32|
+         -> Result<WorkflowTensor, GraphError> {
+            match (experts, stacks.gate.as_ref()) {
+                (ExpertEntries::Gated { .. }, Some((expert_gate, gate_scale))) => {
+                    let glu_limit =
+                        crate::operators::GluLimitBinding::new(routes.tensor(), form.experts_expansion.limit);
+                    let gate_up_dims = [
+                        e_dims,
+                        &[
+                            ("GS", gate_scale.extent.clone()),
+                            ("US", stacks.up_scale.extent.clone()),
+                            glu_limit.dim(),
+                        ],
+                        &map_dimension,
+                    ]
+                    .concat();
+                    let tier_gate = reads.tier.gate.as_ref().ok_or("a gated layer's reads lack its gate")?;
+                    let gate_view = hits_slice.then(|| expert_gate.tensor().slice_leading(0, &stage_base));
+                    let expert_gate_arg = match &gate_view {
+                        Some(view) => view.into(),
+                        None => expert_gate.tensor().into(),
+                    };
+                    let expert_up_arg = if hits_slice {
+                        (&expert_up_hits).into()
+                    } else {
+                        stacks.up.tensor().into()
+                    };
+                    layer.gate_up_part_mode(
+                        graph,
+                        routed_gate_up::WorkflowArgs {
+                            normalized: (&input).into(),
+                            routes: routes.tensor().into(),
+                            sources: (&reads.sources).into(),
+                            expert_gate: expert_gate_arg,
+                            expert_up: expert_up_arg,
+                            tier_gate: tier_gate.into(),
+                            tier_up: (&reads.tier.up).into(),
+                            activation,
+                            gate_scale: (&gate_scale.tensor).into(),
+                            up_scale: (&stacks.up_scale.tensor).into(),
+                            glu_limit: glu_limit.port().into(),
+                        },
+                        &gate_up_dims,
+                        rows,
+                        ports.step.tensor(),
+                        routing.tensor(),
+                        late,
+                        None,
+                    )
+                }
+                (ExpertEntries::Plain { .. }, None) => {
+                    let up_dims = [
+                        e_dims,
+                        &[("US", stacks.up_scale.extent.clone())],
+                        &map_dimension,
+                    ]
+                    .concat();
+                    let expert_up_arg = if hits_slice {
+                        (&expert_up_hits).into()
+                    } else {
+                        stacks.up.tensor().into()
+                    };
+                    layer.up_part_mode(
+                        graph,
+                        routed_up::WorkflowArgs {
+                            normalized: (&input).into(),
+                            routes: routes.tensor().into(),
+                            sources: (&reads.sources).into(),
+                            expert_up: expert_up_arg,
+                            tier_up: (&reads.tier.up).into(),
+                            up_scale: (&stacks.up_scale.tensor).into(),
+                            activation,
+                        },
+                        &up_dims,
+                        rows,
+                        ports.step.tensor(),
+                        routing.tensor(),
+                        late,
+                        None,
+                    )
+                }
+                _ => Err("general routed experts and their kernel entries disagree".into()),
+            }
+        };
+        let hit_product = expand_part(graph, layer, &front_reads, &hits_expert_dims, true, 2)?;
         let Some((BankCombineEntry::General { project, sited }, site_dimensions)) = layer.site_combine() else {
             return Err("unified split-hits decode requires general site_combine entries".into());
         };
@@ -1188,28 +1519,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
         let land_gate = graph.timeline(seismic::timeline::Wait);
         // DecodeBack_Host: Phase A HostTier misses only (`late == 3`, `mode == 2`,
         // early-return on `-1` for Hits & Phase B choices).
-        let host_miss_product = layer.gate_up_part_mode(
-            graph,
-            routed_gate_up::WorkflowArgs {
-                normalized: (&input).into(),
-                routes: routes.tensor().into(),
-                sources: (&back_reads.sources).into(),
-                expert_gate: expert_gate.tensor().into(),
-                expert_up: stacks.up.tensor().into(),
-                tier_gate: back_tier_gate.into(),
-                tier_up: (&back_reads.tier.up).into(),
-                activation,
-                gate_scale: (&gate_scale.tensor).into(),
-                up_scale: (&stacks.up_scale.tensor).into(),
-                glu_limit: glu_limit.port().into(),
-            },
-            &gate_up_dims,
-            rows,
-            ports.step.tensor(),
-            routing.tensor(),
-            3,
-            None,
-        )?;
+        let host_miss_product = expand_part(graph, layer, &back_reads, &expert_dims, false, 3)?;
         graph.enqueue(
             project_entry,
             &down_dimensions,
@@ -1246,29 +1556,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
         );
         // DecodeBack_File: Phase B NVMe misses only (`late == 3`, `mode == 2`,
         // early-return in <3 us when `!file_pending` and all entries are `-1`).
-        let file_tier_gate = file_reads.tier.gate.as_ref().ok_or("a gated layer's reads lack its gate")?;
-        let file_miss_product = layer.gate_up_part_mode(
-            graph,
-            routed_gate_up::WorkflowArgs {
-                normalized: (&input).into(),
-                routes: routes.tensor().into(),
-                sources: (&file_reads.sources).into(),
-                expert_gate: expert_gate.tensor().into(),
-                expert_up: stacks.up.tensor().into(),
-                tier_gate: file_tier_gate.into(),
-                tier_up: (&file_reads.tier.up).into(),
-                activation,
-                gate_scale: (&gate_scale.tensor).into(),
-                up_scale: (&stacks.up_scale.tensor).into(),
-                glu_limit: glu_limit.port().into(),
-            },
-            &gate_up_dims,
-            rows,
-            ports.step.tensor(),
-            routing.tensor(),
-            3,
-            None,
-        )?;
+        let file_miss_product = expand_part(graph, layer, &file_reads, &expert_dims, false, 3)?;
         graph.enqueue(
             project_entry,
             &down_dimensions,
@@ -1284,19 +1572,44 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                 published: published.tensor_mut().into(),
             },
         )?;
+        let normed = match (expert_norm, &stacks.output_norm, form.expert_output_norm) {
+            (Some(norm_entries), Some(norm_weight), Some(norm_eps)) => Some(apply_expert_norm_decode(
+                graph,
+                norm_entries.norm,
+                published.tensor(),
+                routes.tensor(),
+                norm_weight,
+                rows,
+                shape,
+                norm_eps.f32(),
+                constants,
+            )?),
+            (None, None, None) => None,
+            _ => return Err("expert output norm entries disagree with its weights".into()),
+        };
         let mut site = ports.site.expect("split-hits unified decode binds Site").into_combine();
         layer.park_site(graph);
+        let published_arg = match &normed {
+            Some(view) => view.into(),
+            None => published.tensor().into(),
+        };
         let routed = graph
             .enqueue(
                 sited,
                 &[
-                    &[expert_dims[0].clone(), expert_dims[1].clone(), expert_dims[3].clone(), expert_dims[4].clone()],
+                    &[
+                        expert_dims[0].clone(),
+                        expert_dims[1].clone(),
+                        expert_dims[3].clone(),
+                        expert_dims[4].clone(),
+                        map_dimension[0].clone(),
+                    ],
                     site_dimensions.as_slice(),
                 ]
                 .concat(),
                 routed_down_sited::WorkflowArgs {
                     base: (&base.onto).into(),
-                    published: published.tensor().into(),
+                    published: published_arg,
                     sources: (&back_reads.sources).into(),
                     weights: route_weights.tensor().into(),
                     step: ports.step.tensor().into(),
@@ -1384,8 +1697,102 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
     };
     let down_dimensions = [expert_dims.as_slice(), &map_dimension].concat();
     let policy_words = ports.policy.tensor().clone();
-    let routed = match (ports.site, layer.site_combine()) {
-        (Some(site), Some((BankCombineEntry::General { project, sited }, site_dimensions))) => {
+    let routed = match (
+        expert_norm,
+        &stacks.output_norm,
+        form.expert_output_norm,
+        ports.site,
+        layer.site_combine(),
+    ) {
+        (Some(norm_entries), Some(norm_weight), Some(norm_eps), Some(site), Some((BankCombineEntry::General { project, sited }, site_dimensions))) => {
+            let mut site = site.into_combine();
+            let project_dims = [
+                down_dimensions.as_slice(),
+                &[("FLIGHT", layer.numbers().flight.clone()), ("P", layer.numbers().choices.clone())],
+            ]
+            .concat();
+            let project_entry = G::pick(project, rows);
+            let mut published = graph.local_for(project_entry, "published", &project_dims)?;
+            graph.enqueue(
+                project_entry,
+                &project_dims,
+                routed_down_project::WorkflowArgs {
+                    product: (&product).into(),
+                    routes: routes.tensor().into(),
+                    sources: (&back_reads.sources).into(),
+                    expert_down: stacks.down.tensor().into(),
+                    tier_down: (&back_reads.tier.down).into(),
+                    routing: routing.tensor().into(),
+                    step: ports.step.tensor().into(),
+                    mode: 0.into(),
+                    published: published.tensor_mut().into(),
+                },
+            )?;
+            let normed = apply_expert_norm_decode(
+                graph,
+                norm_entries.norm,
+                published.tensor(),
+                routes.tensor(),
+                norm_weight,
+                rows,
+                shape,
+                norm_eps.f32(),
+                constants,
+            )?;
+            layer.park_site(graph);
+            graph
+                .enqueue(
+                    sited,
+                    &[
+                        &[
+                            expert_dims[0].clone(),
+                            expert_dims[1].clone(),
+                            expert_dims[3].clone(),
+                            expert_dims[4].clone(),
+                            map_dimension[0].clone(),
+                        ],
+                        site_dimensions.as_slice(),
+                    ]
+                    .concat(),
+                    routed_down_sited::WorkflowArgs {
+                        base: (&base.onto).into(),
+                        published: (&normed).into(),
+                        sources: (&back_reads.sources).into(),
+                        weights: route_weights.tensor().into(),
+                        step: ports.step.tensor().into(),
+                        site: site.table.tensor_mut().into(),
+                        site_output: site.output.tensor().into(),
+                    },
+                )?
+                .value
+        }
+        (Some(norm_entries), Some(norm_weight), Some(norm_eps), None, _) => {
+            let project = layer
+                .general_combine()
+                .map_or(norm_entries.project, |(project, _)| project);
+            decode_down_norm_unsited(
+                graph,
+                project,
+                norm_entries.combine,
+                &down_dimensions,
+                layer.numbers().flight.clone(),
+                layer.numbers().choices.clone(),
+                routing.tensor(),
+                ports.step.tensor(),
+                &product,
+                routes.tensor(),
+                &back_reads.sources,
+                stacks.down.tensor(),
+                &back_reads.tier.down,
+                &base.onto,
+                route_weights.tensor(),
+                norm_weight,
+                norm_eps.f32(),
+                rows,
+                shape,
+            )?
+        }
+        (None, None, None, Some(site), Some((BankCombineEntry::General { project, sited }, site_dimensions))) => {
             let mut site = site.into_combine();
             let project_dims = [
                 down_dimensions.as_slice(),
@@ -1414,7 +1821,13 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                 .enqueue(
                     sited,
                     &[
-                        &[expert_dims[0].clone(), expert_dims[1].clone(), expert_dims[3].clone(), expert_dims[4].clone()],
+                        &[
+                            expert_dims[0].clone(),
+                            expert_dims[1].clone(),
+                            expert_dims[3].clone(),
+                            expert_dims[4].clone(),
+                            map_dimension[0].clone(),
+                        ],
                         site_dimensions.as_slice(),
                     ]
                     .concat(),
@@ -1430,7 +1843,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                 )?
                 .value
         }
-        _ => graph
+        (None, None, None, _, _) => graph
             .enqueue(
                 G::pick(down, rows),
                 &down_dimensions,
@@ -1446,6 +1859,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                 },
             )?
             .value,
+        _ => return Err("expert output norm entries disagree with its weights".into()),
     };
     let output = base.finish(graph, latent_up, planned, scope, weights, constants, routed, rows, shape)?;
     Ok((output, ports.inputs.take()))
@@ -1460,12 +1874,18 @@ fn general_split_combine<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
     down: G::Ranged<'a, routed_down::Entry>,
     down_dimensions: &[(&str, Dim)],
     dimensions: &[(&str, Dim)],
-    resident_args: routed_down::WorkflowArgs<'_>,
+    resident_args: Option<routed_down::WorkflowArgs<'_>>,
     base_onto: &WorkflowTensor,
     published: &WorkflowTensor,
+    routes: &WorkflowTensor,
     sources: &seismic::WorkflowTensorView,
     weights_tensor: &WorkflowTensor,
-    expert_hidden: &Dim,
+    expert_norm: Option<(
+        ExpertOutputNormEntries<'a, G>,
+        &WorkflowTensor,
+        Argument<f32>,
+    )>,
+    shape: &GeneralRoutedNumbers,
     rows: &Dim,
     constants: &mut Vec<GraphConstant>,
 ) -> Result<(Option<StepInputs>, WorkflowTensor), GraphError> {
@@ -1473,6 +1893,79 @@ fn general_split_combine<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
     let (_, sited_entry) = layer
         .general_combine()
         .ok_or("split_published requires general combine entries")?;
+    let xs = down_dimensions
+        .iter()
+        .find(|(name, _)| *name == "XS")
+        .cloned()
+        .ok_or("routed_down_sited missing XS dimension")?;
+    let expert_hidden = &shape.expert_hidden;
+    if let Some((norm_entries, norm_weight, norm_epsilon)) = expert_norm {
+        let summed = match &mut ports.site {
+            Some(site) => {
+                let normed = apply_expert_norm_decode(
+                    graph,
+                    norm_entries.norm,
+                    published,
+                    routes,
+                    norm_weight,
+                    rows,
+                    shape,
+                    norm_epsilon,
+                    constants,
+                )?;
+                let site_dimensions = [
+                    ("FLIGHT", layer.numbers().site_slots.clone()),
+                    ("SW", layer.numbers().site_width.clone()),
+                ];
+                layer.park_site(graph);
+                graph
+                    .enqueue(
+                        sited_entry,
+                        &[
+                            &[
+                                dimensions[0].clone(),
+                                dimensions[1].clone(),
+                                dimensions[3].clone(),
+                                dimensions[4].clone(),
+                                xs,
+                            ],
+                            site_dimensions.as_slice(),
+                        ]
+                        .concat(),
+                        routed_down_sited::WorkflowArgs {
+                            base: base_onto.into(),
+                            published: (&normed).into(),
+                            sources: sources.into(),
+                            weights: weights_tensor.into(),
+                            step: ports.step.tensor().into(),
+                            site: site.table.tensor_mut().into(),
+                            site_output: site.output.tensor().into(),
+                        },
+                    )?
+                    .value
+            }
+            None => graph
+                .enqueue(
+                    norm_entries.combine,
+                    &[
+                        ("M", rows.clone()),
+                        ("H", shape.expert_hidden.clone()),
+                        ("K", shape.selected.clone()),
+                        ("E", shape.experts.clone()),
+                    ],
+                    routed_down_norm_combine::WorkflowArgs {
+                        base: base_onto.into(),
+                        published: published.into(),
+                        routes: routes.into(),
+                        weights: weights_tensor.into(),
+                        norm: norm_weight.into(),
+                        epsilon: norm_epsilon,
+                    },
+                )?
+                .value,
+        };
+        return Ok((sequence, summed));
+    }
     let combine_policy = if ports.site.is_some() {
         magnitude_kernels::constants::POLICY_WHOLE
     } else {
@@ -1482,7 +1975,7 @@ fn general_split_combine<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
         .enqueue_under(
             G::pick(down, rows),
             down_dimensions,
-            resident_args,
+            resident_args.ok_or("general_split_combine without expert_norm requires resident_args")?,
             &ports.policy,
             combine_policy,
             LaunchEncoding::WhileSet,
@@ -1521,7 +2014,13 @@ fn general_split_combine<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
         .enqueue_under(
             sited_entry,
             &[
-                &[dimensions[0].clone(), dimensions[1].clone(), dimensions[3].clone(), dimensions[4].clone()],
+                &[
+                    dimensions[0].clone(),
+                    dimensions[1].clone(),
+                    dimensions[3].clone(),
+                    dimensions[4].clone(),
+                    xs,
+                ],
                 site_dimensions.as_slice(),
             ]
             .concat(),
@@ -1615,7 +2114,17 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
     let mut streamed = StreamedLayer::of(planned, &topology.bank, numbers.bank.as_ref(), scope, bank)?;
     let decode = decodes(rows);
     let scratch = streamed.is_some() && !decode;
-    let GeneralRoutedGraphEntries { select, experts, down, group, scatter, shared, latent } = entries;
+    let GeneralRoutedGraphEntries {
+        select,
+        experts,
+        down,
+        group,
+        scatter,
+        shared,
+        latent,
+        expert_norm,
+        ..
+    } = entries;
     let (latent_down, latent_up) = (latent.map(|(down, _)| down), latent.map(|(_, up)| up));
     match (split, &mut streamed) {
         (None, _) if !scratch => {}
@@ -1666,7 +2175,7 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
         if let Some(layer) = streamed.as_mut().filter(|layer| layer.is_unified_decode()) {
             let residual = residual.ok_or("a routed unified decode layer reads no residual")?;
             return unified_decode_general(
-                graph, layer, select, experts, down, shared, latent_down, latent_up, planned, scope, part, weights,
+                graph, layer, select, experts, down, shared, latent_down, latent_up, expert_norm, planned, scope, part, weights,
                 constants, residual, sum, rows, form, shape, epsilon, probe, probe_out,
             );
         }
@@ -1715,7 +2224,18 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
             rows,
             [&group_experts, &shape.selected],
             constants,
-            |graph, grouped| expand(graph, experts, &stacks, grouped, form, shape, topology.chunk_div),
+            |graph, grouped| {
+                expand(
+                    graph,
+                    experts,
+                    expert_norm.map(|e| e.norm),
+                    &stacks,
+                    grouped,
+                    form,
+                    shape,
+                    topology.chunk_div,
+                )
+            },
         )?;
         let output = combine(
             graph,
@@ -1935,6 +2455,7 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
                         &reads.sources,
                         stacks.records(),
                         &choices,
+                        form.expert_output_norm.is_some(),
                         constants,
                     )?;
                     (product, Some(published))
@@ -1947,48 +2468,83 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
             }
         }
         (ExpertEntries::Plain { decode, .. }, None) => {
-            if let Some((layer, step)) = &mut waiting {
-                layer.settle(graph, step, stacks.records(), &choices, constants)?;
+            let up_dimensions =
+                [dimensions.as_slice(), &[("US", up_scale.extent.clone())], &map_dimension].concat();
+            let args = || routed_up::WorkflowArgs {
+                normalized: (&input).into(),
+                routes: (&routes_tensor).into(),
+                sources: (&reads.sources).into(),
+                expert_up: (&expert_up).into(),
+                tier_up: (&reads.tier.up).into(),
+                up_scale: (&up_scale.tensor).into(),
+                activation,
+            };
+            match &mut waiting {
+                Some((layer, step)) if layer.general_combine().is_some() && layer.has_up_part() => {
+                    let (product, published) = layer.up_and_down_project(
+                        graph,
+                        step,
+                        ResidentUp { args, dimensions: &up_dimensions },
+                        &down_dimensions,
+                        &expert_down,
+                        &reads.tier.down,
+                        &reads.sources,
+                        stacks.records(),
+                        &choices,
+                        form.expert_output_norm.is_some(),
+                        constants,
+                    )?;
+                    (product, Some(published))
+                }
+                Some((layer, step)) if layer.has_up_part() => (
+                    layer.up(
+                        graph,
+                        step,
+                        ResidentUp { args, dimensions: &up_dimensions },
+                        stacks.records(),
+                        &choices,
+                        constants,
+                    )?,
+                    None,
+                ),
+                Some((layer, step)) => {
+                    layer.settle(graph, step, stacks.records(), &choices, constants)?;
+                    (graph.enqueue(G::pick(decode, rows), &up_dimensions, args())?.value, None)
+                }
+                None => (graph.enqueue(G::pick(decode, rows), &up_dimensions, args())?.value, None),
             }
-            (
-                graph
-                    .enqueue(
-                        G::pick(decode, rows),
-                        &[dimensions.as_slice(), &[("US", up_scale.extent.clone())], &map_dimension].concat(),
-                        routed_up::WorkflowArgs {
-                            normalized: (&input).into(),
-                            routes: (&routes_tensor).into(),
-                            sources: (&reads.sources).into(),
-                            expert_up: (&expert_up).into(),
-                            tier_up: (&reads.tier.up).into(),
-                            up_scale: (&up_scale.tensor).into(),
-                            activation,
-                        },
-                    )?
-                    .value,
-                None,
-            )
         }
         _ => return Err("expert entries disagree with its weights".into()),
     };
-    let policy_words = match &reads.policy {
-        Some(policy) => policy.clone(),
-        None => {
-            let constant = GraphConstant::i32(graph, &[0; magnitude_kernels::constants::POLICY_WORDS as usize])?;
-            let tensor = constant.port().tensor().clone();
-            constants.push(constant);
-            tensor
-        }
+    let norm_info = match (expert_norm, &stacks.output_norm, form.expert_output_norm) {
+        (Some(entries), Some(weight), Some(eps)) => Some((entries, weight, eps.f32())),
+        (None, None, None) => None,
+        _ => return Err("expert output norm entries disagree with its weights".into()),
     };
-    let resident_args = || routed_down::WorkflowArgs {
-        base: (&base.onto).into(),
-        product: (&product).into(),
-        routes: (&routes_tensor).into(),
-        sources: (&reads.sources).into(),
-        weights: (&weights_tensor).into(),
-        expert_down: stacks.down.tensor().into(),
-        tier_down: (&reads.tier.down).into(),
-        policy: (&policy_words).into(),
+    let policy_words = if norm_info.is_none() {
+        Some(match &reads.policy {
+            Some(policy) => policy.clone(),
+            None => {
+                let constant = GraphConstant::i32(graph, &[0; magnitude_kernels::constants::POLICY_WORDS as usize])?;
+                let tensor = constant.port().tensor().clone();
+                constants.push(constant);
+                tensor
+            }
+        })
+    } else {
+        None
+    };
+    let resident_args = || {
+        policy_words.as_ref().map(|policy_words| routed_down::WorkflowArgs {
+            base: (&base.onto).into(),
+            product: (&product).into(),
+            routes: (&routes_tensor).into(),
+            sources: (&reads.sources).into(),
+            weights: (&weights_tensor).into(),
+            expert_down: stacks.down.tensor().into(),
+            tier_down: (&reads.tier.down).into(),
+            policy: policy_words.into(),
+        })
     };
     let (sequence, routed) = match (waiting, split_published) {
         (Some((layer, RoutedStep { ports, .. })), Some(published)) => general_split_combine(
@@ -2001,13 +2557,159 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
             resident_args(),
             &base.onto,
             &published,
+            &routes_tensor,
             &reads.sources,
             &weights_tensor,
-            &shape.expert_hidden,
+            norm_info,
+            shape,
             rows,
             constants,
         )?,
         (waiting, _) => {
+            if let Some((norm_entries, norm_weight, norm_eps)) = norm_info {
+                match waiting {
+                    Some((layer, RoutedStep { mut ports, routing, .. })) => {
+                        let sequence = ports.inputs.take();
+                        let routed = match (ports.site, layer.site_combine()) {
+                            (
+                                Some(site),
+                                Some((BankCombineEntry::General { project, sited }, site_dimensions)),
+                            ) => {
+                                let mut site = site.into_combine();
+                                let project_dims = [
+                                    down_dimensions.as_slice(),
+                                    &[
+                                        ("FLIGHT", layer.numbers().flight.clone()),
+                                        ("P", layer.numbers().choices.clone()),
+                                    ],
+                                ]
+                                .concat();
+                                let project_entry = G::pick(project, rows);
+                                let mut published =
+                                    graph.local_for(project_entry, "published", &project_dims)?;
+                                graph.enqueue(
+                                    project_entry,
+                                    &project_dims,
+                                    routed_down_project::WorkflowArgs {
+                                        product: (&product).into(),
+                                        routes: (&routes_tensor).into(),
+                                        sources: (&reads.sources).into(),
+                                        expert_down: stacks.down.tensor().into(),
+                                        tier_down: (&reads.tier.down).into(),
+                                        routing: routing.tensor().into(),
+                                        step: ports.step.tensor().into(),
+                                        mode: 0.into(),
+                                        published: published.tensor_mut().into(),
+                                    },
+                                )?;
+                                let normed = apply_expert_norm_decode(
+                                    graph,
+                                    norm_entries.norm,
+                                    published.tensor(),
+                                    &routes_tensor,
+                                    norm_weight,
+                                    rows,
+                                    shape,
+                                    norm_eps,
+                                    constants,
+                                )?;
+                                layer.park_site(graph);
+                                graph
+                                    .enqueue(
+                                        sited,
+                                        &[
+                                            &[
+                                                dimensions[0].clone(),
+                                                dimensions[1].clone(),
+                                                dimensions[3].clone(),
+                                                dimensions[4].clone(),
+                                                map_dimension[0].clone(),
+                                            ],
+                                            site_dimensions.as_slice(),
+                                        ]
+                                        .concat(),
+                                        routed_down_sited::WorkflowArgs {
+                                            base: (&base.onto).into(),
+                                            published: (&normed).into(),
+                                            sources: (&reads.sources).into(),
+                                            weights: (&weights_tensor).into(),
+                                            step: ports.step.tensor().into(),
+                                            site: site.table.tensor_mut().into(),
+                                            site_output: site.output.tensor().into(),
+                                        },
+                                    )?
+                                    .value
+                            }
+                            _ => {
+                                let project = layer
+                                    .general_combine()
+                                    .map_or(norm_entries.project, |(project, _)| project);
+                                decode_down_norm_unsited(
+                                    graph,
+                                    project,
+                                    norm_entries.combine,
+                                    &down_dimensions,
+                                    layer.numbers().flight.clone(),
+                                    layer.numbers().choices.clone(),
+                                    routing.tensor(),
+                                    ports.step.tensor(),
+                                    &product,
+                                    &routes_tensor,
+                                    &reads.sources,
+                                    stacks.down.tensor(),
+                                    &reads.tier.down,
+                                    &base.onto,
+                                    &weights_tensor,
+                                    norm_weight,
+                                    norm_eps,
+                                    rows,
+                                    shape,
+                                )?
+                            }
+                        };
+                        (sequence, routed)
+                    }
+                    None => {
+                        let empty_routing = GraphConstant::empty_of(
+                            graph,
+                            Element::i32(),
+                            &[
+                                Dim::from(0),
+                                Dim::from(magnitude_kernels::constants::ROUTING_WORDS(0)),
+                            ],
+                            constants,
+                        )?;
+                        let step_const = GraphConstant::i32(
+                            graph,
+                            &[0; magnitude_kernels::constants::STEP_WORDS as usize],
+                        )?;
+                        let step_tensor = step_const.port().tensor().clone();
+                        constants.push(step_const);
+                        let routed = decode_down_norm_unsited(
+                            graph,
+                            norm_entries.project,
+                            norm_entries.combine,
+                            &down_dimensions,
+                            Dim::from(0),
+                            Dim::from(0),
+                            &empty_routing,
+                            &step_tensor,
+                            &product,
+                            &routes_tensor,
+                            &reads.sources,
+                            stacks.down.tensor(),
+                            &reads.tier.down,
+                            &base.onto,
+                            &weights_tensor,
+                            norm_weight,
+                            norm_eps,
+                            rows,
+                            shape,
+                        )?;
+                        (None, routed)
+                    }
+                }
+            } else {
             let (sequence, sited) = match waiting {
                 Some((layer, RoutedStep { mut ports, routing, .. })) => {
                     let sequence = ports.inputs.take();
@@ -2022,7 +2724,14 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
                 Some((layer, mut site, (BankCombineEntry::General { project, sited }, site_dimensions), policy, step, routing)) => {
                     let whole = magnitude_kernels::constants::POLICY_WHOLE;
                     let resident = graph
-                        .enqueue_under(G::pick(down, rows), &down_dimensions, resident_args(), &policy, whole, LaunchEncoding::WhileSet)?
+                        .enqueue_under(
+                            G::pick(down, rows),
+                            &down_dimensions,
+                            resident_args().expect("policy_words present when norm_info is None"),
+                            &policy,
+                            whole,
+                            LaunchEncoding::WhileSet,
+                        )?
                         .value;
                     let routing = match routing {
                         Some(routing) => routing,
@@ -2058,7 +2767,13 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
                         .enqueue_under(
                             sited,
                             &[
-                                &[dimensions[0].clone(), dimensions[1].clone(), dimensions[3].clone(), dimensions[4].clone()],
+                                &[
+                                    dimensions[0].clone(),
+                                    dimensions[1].clone(),
+                                    dimensions[3].clone(),
+                                    dimensions[4].clone(),
+                                    map_dimension[0].clone(),
+                                ],
                                 site_dimensions.as_slice(),
                             ]
                             .concat(),
@@ -2082,9 +2797,16 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
                 Some((_, _, (BankCombineEntry::Fused { .. } | BankCombineEntry::FusedInline(_), _), _, _, _)) => {
                     return Err("a general layer's bank holds another form's combine".into());
                 }
-                None => graph.enqueue(G::pick(down, rows), &down_dimensions, resident_args())?.value,
+                None => graph
+                    .enqueue(
+                        G::pick(down, rows),
+                        &down_dimensions,
+                        resident_args().expect("policy_words present when norm_info is None"),
+                    )?
+                    .value,
             };
             (sequence, routed)
+            }
         }
     };
     let output = base.finish(graph, latent_up, planned, scope, weights, constants, routed, rows, shape)?;
@@ -2125,7 +2847,18 @@ pub(crate) fn general_pass<'a, G: GraphDraft + 'a>(
         rows,
         [&shape.experts, &shape.selected],
         constants,
-        |graph, grouped| expand(graph, entries.experts, &stacks, grouped, form, shape, topology.chunk_div),
+        |graph, grouped| {
+            expand(
+                graph,
+                entries.experts,
+                entries.expert_norm.map(|e| e.norm),
+                &stacks,
+                grouped,
+                form,
+                shape,
+                topology.chunk_div,
+            )
+        },
     )
 }
 

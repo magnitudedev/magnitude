@@ -242,6 +242,7 @@ impl Layers<'_> {
                 },
                 expert_down: weight("ffn_down_exps.weight", &[e.count, hidden, e.intermediate])?,
                 expert_scale: None,
+                expert_output_norm: None,
                 latent: None,
                 shared: None,
             })),

@@ -23,6 +23,7 @@ pub(crate) fn cuda(host: HostTier) -> BankSubstrate {
         host,
         has_side_queue: true,
         wddm: false,
+        site_workers: 1,
     }
 }
 
@@ -47,6 +48,7 @@ fn a_fixture_of_more_experts_admits_a_partial_bank() {
             host,
             has_side_queue: backend.fills_beside_compute(),
             wddm: false,
+            site_workers: 1,
         };
         let floor = resident.bank_floor(&definition, 1, FlightDepth::PIPELINED, substrate).unwrap();
         let [floor, half, whole] = [floor, 64, 128].map(|slots| {
@@ -261,6 +263,7 @@ fn bank_of(groups: &[usize], slots: u64, experts: impl Fn(usize) -> u64, form: R
                     selected: 8,
                     resident: form.each(|_| Ok::<_, ()>(resident())).unwrap(),
                     shared_down: None,
+                    expert_output_norm: false,
                 });
             }
             BankGroup {
@@ -304,6 +307,7 @@ fn bank_of(groups: &[usize], slots: u64, experts: impl Fn(usize) -> u64, form: R
         flights: FlightDepth::PIPELINED,
         tables: Vec::new(),
         sites: BankSites::Unadmitted,
+        site_workers: 1,
         paths: BankPaths::Priced { line: LINE, records: PATHS },
         prefill_stage: None,
         recording: false,
@@ -1354,6 +1358,7 @@ fn a_discrete_vulkan_conveyor_lies_in_its_host_tier() {
                 host,
                 has_side_queue: executor.has_side_queue(),
                 wddm: executor.is_wddm(),
+                site_workers: 1,
             },
         )
         .unwrap();
@@ -1396,6 +1401,7 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
                 host: HostTier::Linked,
                 has_side_queue: true,
                 wddm: false,
+                site_workers: 1,
             },
         )
         .unwrap();
@@ -1418,6 +1424,7 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
                 host: HostTier::Linked,
                 has_side_queue: false,
                 wddm: false,
+                site_workers: 1,
             },
         )
         .unwrap();
@@ -1442,6 +1449,7 @@ fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
                 host: HostTier::Unified(Parking::AtBoundaries),
                 has_side_queue: true,
                 wddm: false,
+                site_workers: 1,
             },
         )
         .unwrap();
@@ -1900,6 +1908,64 @@ fn every_byte_the_bank_demands_has_its_owner() {
         assert_eq!(total, plan.storage_demand().unwrap());
         assert!(charges.iter().any(|&(owner, _)| owner == "staging"), "{charges:?}");
     }
+}
+
+/// CPU site host demand accounts for persistent `[E, H]` F32 `output_norm`
+/// weights and per-flight-slot `down_out` + `norm_sum_sq` buffers on normed
+/// sited layers using the plan's target-derived `site_workers` bound
+/// (independently of host CPU count), reconciles with `charges()`, and drops
+/// when a site is refused.
+#[test]
+fn cpu_site_host_demand_accounts_norm_weights_and_flight_buffers() {
+    let plan = beside(bank(&[2], 26), HostTier::Linked).with_site_workers(4);
+    let base_demand = plan.storage_demand().unwrap();
+    // Non-normed plan returns 0 regardless of site_workers.
+    assert_eq!(plan.site_host_demand().unwrap(), ClaimDemand::default());
+
+    let mut normed = plan.clone();
+    let mut layers = normed.layers().iter().cloned().collect::<Vec<_>>();
+    layers[0].expert_output_norm = true;
+    let flight = normed.site_slots();
+    let hidden = normed.groups()[layers[0].group].record.down.matrix[0];
+    let entries = VERIFY_ROWS * layers[0].selected;
+    let expected_host_4 = layers[0].experts * hidden * 4
+        + flight * entries * hidden * 4
+        + flight * 4 * entries * 4;
+    let structured = conveyor::Structured::new(
+        normed.selected(),
+        normed.host(),
+        normed.groups().to_vec(),
+        BankLayers::new(layers).unwrap(),
+        None,
+        VERIFY_ROWS,
+    )
+    .unwrap();
+    normed.structured = structured;
+
+    // 4-worker plan charges `flight * 4 * VERIFY_ROWS * K * 4` for `norm_sum_sq`
+    // independently of the host's CPU count.
+    let site_host_4 = normed.site_host_demand().unwrap();
+    assert_eq!(site_host_4, ClaimDemand { host: expected_host_4, ..ClaimDemand::default() });
+    assert_eq!(
+        normed.storage_demand().unwrap().host,
+        base_demand.host + expected_host_4,
+    );
+    let charges = normed.charges().unwrap();
+    let total = charges.iter().try_fold(ClaimDemand::default(), |total, &(_, demand)| total.checked_plus(demand)).unwrap();
+    assert_eq!(total, normed.storage_demand().unwrap());
+    assert!(charges.iter().any(|&(owner, demand)| owner == "layer: CPU site host" && demand == site_host_4));
+
+    // Changing `site_workers` from 4 to 8 increases `site_host_demand().host`
+    // by exactly `flight * 4 * VERIFY_ROWS * K * 4` per normed sited layer.
+    let normed_8 = normed.clone().with_site_workers(8);
+    let site_host_8 = normed_8.site_host_demand().unwrap();
+    assert_eq!(site_host_8.host - site_host_4.host, flight * 4 * entries * 4);
+
+    // Refusing layer 0's site drops its CPU site host demand to zero.
+    let refused = normed
+        .with_sites(vec![LayerSite::Refused("refused".into()), LayerSite::Served])
+        .unwrap();
+    assert_eq!(refused.site_host_demand().unwrap(), ClaimDemand::default());
 }
 
 /// Rounds deliver every expert, half the staging at a time; a step's
@@ -3109,6 +3175,7 @@ fn banked_separate_drafter_fronts_target_without_chaining() {
         host: HostTier::Linked,
         has_side_queue: false,
         wddm: false,
+        site_workers: 1,
     };
 
     // 1. Banked plain (no drafter): neither fronts_target nor chains_front.
@@ -3484,6 +3551,7 @@ fn decode_dma_tracks_resident_flag_across_load_growth() {
         host: HostTier::Linked,
         has_side_queue: true,
         wddm: false,
+        site_workers: 1,
     };
 
     // Whole resident bank (`with_whole_expert_bank`) sets `resident == true` and
@@ -3560,6 +3628,7 @@ fn wddm_disables_cuda_decode_dma_while_keeping_tier_copy_dma() {
         host: HostTier::Linked,
         has_side_queue: true,
         wddm: true,
+        site_workers: 1,
     };
     let wddm_load = resident
         .clone()
@@ -3626,6 +3695,7 @@ fn with_bank_residency_untied_schedule_preserves_whole_and_rejects_partial() {
         host: HostTier::Linked,
         has_side_queue: true,
         wddm: false,
+        site_workers: 1,
     };
 
     let tied_whole = base

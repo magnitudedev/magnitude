@@ -322,11 +322,11 @@ fn call_from_sized(
 ) -> Result<Call, AssessmentError> {
     let launches = Launches::from_sized_call(sized, words);
 
-    // A streamed gated layer runs `routed_gate_up_part` and
+    // A streamed layer runs `routed_gate_up_part` / `routed_up_part` and
     // `routed_down_project` twice around `routed_land`: the early pass owns
     // the expert slab work and routed layer tag; the late pass carries only
     // its launch count.
-    if sized.entry == "routed_gate_up_part" {
+    if matches!(sized.entry, "routed_gate_up_part" | "routed_up_part") {
         if seen.gate_up_part {
             return Ok(Call {
                 launches,
@@ -353,6 +353,7 @@ fn call_from_sized(
             "routed_gate_up"
             | "routed_gate_up_part"
             | "routed_up"
+            | "routed_up_part"
             | "routed_output"
             | "routed_output_project"
             | "routed_down"
@@ -426,6 +427,24 @@ fn call_from_sized(
                         product(n, k, "expert slab elements")?,
                         "expert slab FLOPs",
                     )?,
+                },
+            )?;
+        } else if port.extents.len() == 2
+            && is_routed_block
+            && matches!(sized.entry, "routed_expert_norm" | "routed_down_norm_combine")
+        {
+            let [_, h] = port.extents[..] else {
+                unreachable!()
+            };
+            let slab_bytes = port
+                .element
+                .canonical_byte_len(&[1, h])
+                .map_err(|error| demand_error(format!("expert norm slab: {error}")))?;
+            add(
+                &mut expert_slab_bytes,
+                Bytes {
+                    format: format_of(port.element),
+                    bytes: slab_bytes,
                 },
             )?;
         } else {
@@ -1458,5 +1477,95 @@ pub(crate) mod tests {
                 .any(|c| c.launches.kernel().name() == "message_gate_mix_norm"),
             "looped-core pass 1 must emit cross-pass message_gate_mix_norm"
         );
+    }
+
+    #[test]
+    fn routed_expert_norm_and_down_norm_combine_price_as_selected_expert_slabs_without_matmul_flops() {
+        use crate::programs::graph::sizing::SizedBoundPort;
+
+        fn one_launch(
+            _: BackendName,
+            _: &[(&str, Element)],
+            _: &[(&str, u64)],
+            _: &[(&str, u64, bool)],
+        ) -> Result<u64, seismic::ContractError> {
+            Ok(1)
+        }
+
+        let (definition, manifest) = synthetic_inkling2_fixture(false);
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            crate::ComponentSelection {
+                head: false,
+                vision: false,
+            },
+            crate::resident_layout(crate::ExecutionPath::Native, BackendName::Cpu),
+            PlannedMethod::Plain,
+            crate::assessment::assess::tests::LIMITS,
+        )
+        .unwrap();
+        let programs = load.program_plan(&definition, KvCodec::Dense).unwrap();
+        let layout = ModelStateLayout::derive(&definition.decoder, &[], KvCodec::Dense, 0).unwrap();
+        let slot = &programs.target().blocks()[0];
+
+        let (experts, selected, hidden) = (64u64, 6u64, 256u64);
+        let elem = Element::bf16();
+        let full_bytes = elem.canonical_byte_len(&[experts, hidden]).unwrap();
+        let one_row_bytes = elem.canonical_byte_len(&[1, hidden]).unwrap();
+
+        let ctx = BlockContext {
+            index: 0,
+            slot,
+            routed: Some((experts, selected)),
+            streamed_layer: None,
+            recurrent_first: 0,
+            ngram_first: 0,
+            layout: &layout,
+        };
+
+        for entry in ["routed_expert_norm", "routed_down_norm_combine"] {
+            let sized = SizedCall {
+                entry,
+                backend: BackendName::Cpu,
+                elements: vec![("N".into(), elem)],
+                dimensions: vec![("E".into(), experts), ("H".into(), hidden)],
+                bound_ports: vec![SizedBoundPort {
+                    parameter_ordinal: 0,
+                    element: elem,
+                    extents: vec![experts, hidden],
+                    bytes: full_bytes,
+                    is_weight: true,
+                    is_upload: false,
+                }],
+                timeline_before: 0,
+                eval_launches: one_launch,
+            };
+            let mut seen = SeenTwoPass::default();
+            let call = call_from_sized(&sized, &[], definition.decoder.vocabulary, Some(&ctx), &mut seen)
+                .unwrap();
+
+            assert!(
+                call.work.weights.is_empty(),
+                "{entry}: [E, H] norm weight must not be priced as reading all E rows"
+            );
+            assert!(
+                call.work.row_flops.is_empty(),
+                "{entry}: [E, H] norm weight must not be priced as a dense matmul"
+            );
+            let exp = call
+                .work
+                .experts
+                .as_ref()
+                .unwrap_or_else(|| panic!("{entry}: expected per-selected-expert slab work"));
+            assert_eq!(exp.experts, experts);
+            assert_eq!(exp.selected, selected);
+            assert_eq!(exp.slab_bytes.len(), 1);
+            assert_eq!(exp.slab_bytes[0].bytes, one_row_bytes);
+            assert!(
+                exp.slab_flops.is_empty(),
+                "{entry}: elementwise RMSNorm must add zero matmul FLOPs"
+            );
+        }
     }
 }

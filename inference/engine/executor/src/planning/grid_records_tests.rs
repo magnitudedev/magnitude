@@ -199,6 +199,7 @@ fn fp8_experts_under_tile_grids_stream_records_of_their_stored_parts() {
                         host,
                         has_side_queue: backend.fills_beside_compute(),
                         wddm: false,
+                        site_workers: 1,
                     },
                 )
                 .unwrap_or_else(|error| panic!("{case}: {error:?}"));

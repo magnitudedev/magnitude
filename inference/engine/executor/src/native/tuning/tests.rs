@@ -4160,12 +4160,14 @@ fn a_streamed_load_searches_every_streamed_case_on_the_device() {
                 expert_up: silu(&name("ffn_gate_exps"), &name("ffn_up_exps"), &[experts, features, hidden]),
                 expert_down: descriptor(&name("ffn_down_exps"), &[experts, hidden, features]),
                 expert_scale: None,
+                expert_output_norm: None,
                 latent: None,
                 shared: shared.then(|| SharedExpert {
                     intermediate: features,
                     up: silu(&name("ffn_gate_shexp"), &name("ffn_up_shexp"), &[features, hidden]),
                     down: descriptor(&name("ffn_down_shexp"), &[hidden, features]),
                     gate: SharedExpertGate::Sigmoid(descriptor(&name("ffn_gate_inp_shexp"), &[hidden])),
+                    output_norm: None,
                 }),
             }))
         };

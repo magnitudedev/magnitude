@@ -570,30 +570,53 @@ fn qualify_dense(
         &label,
     )?;
     let inject = rows.inject(charges, 1, "dense_output", &label)?;
-    let gate = semantic_zeros(charges, binding.gate, &[f, hidden], "target_dense", &label)?;
     let up = semantic_zeros(charges, binding.up, &[f, hidden], "target_dense", &label)?;
     let down = semantic_zeros(charges, binding.down, &[hidden, f], "target_dense", &label)?;
     let scale =
         |extent| semantic_ones(charges, Element::f32(), &[extent], "target_dense", &label);
-    let product = kernels
-        .expand
-        .first()
-        .call(charges, dense_expand::Args {
-            residual: &input,
-            norm: &norm,
-            gate_weight: &gate,
-            up_weight: &up,
-            out_rows: &fixture.out_rows,
-            eps: 1.0e-5,
-            activation: 0,
-            gate_scale: &scale(binding.scales.gate)?,
-            up_scale: &scale(binding.scales.up)?,
-            gate_bound: &any_row_bound(charges, kernels.expand.first(), "GB", "dense_expand", &label)?,
-            up_bound: &any_row_bound(charges, kernels.expand.first(), "UB", "dense_expand", &label)?,
-            glu_limit: &glu_limit(charges, binding.limit, "dense_expand", &label)?,
-        })
-        .map_err(|error| qualification_dynamic("dense_expand", &label, error))?
-        .value;
+    let product = match (&kernels.expand, binding.gate) {
+        (DenseExpansionKernel::Gated(expand), Some(gate_elem)) => {
+            let gate = semantic_zeros(charges, gate_elem, &[f, hidden], "target_dense", &label)?;
+            let expand = expand.first();
+            expand
+                .call(charges, dense_expand::Args {
+                    residual: &input,
+                    norm: &norm,
+                    gate_weight: &gate,
+                    up_weight: &up,
+                    out_rows: &fixture.out_rows,
+                    eps: 1.0e-5,
+                    activation: binding.function,
+                    gate_scale: &scale(binding.scales.gate)?,
+                    up_scale: &scale(binding.scales.up)?,
+                    gate_bound: &any_row_bound(charges, expand, "GB", "dense_expand", &label)?,
+                    up_bound: &any_row_bound(charges, expand, "UB", "dense_expand", &label)?,
+                    glu_limit: &glu_limit(charges, binding.limit, "dense_expand", &label)?,
+                })
+                .map_err(|error| qualification_dynamic("dense_expand", &label, error))?
+                .value
+        }
+        (DenseExpansionKernel::Plain(expand), None) => expand
+            .first()
+            .call(charges, dense_up::Args {
+                residual: &input,
+                norm: &norm,
+                up_weight: &up,
+                out_rows: &fixture.out_rows,
+                eps: 1.0e-5,
+                activation: binding.function,
+                up_scale: &scale(binding.scales.up)?,
+            })
+            .map_err(|error| qualification_dynamic("dense_up", &label, error))?
+            .value,
+        _ => {
+            return Err(qualification_dynamic(
+                "dense_expand",
+                &label,
+                "dense expansion entries disagree with the binding",
+            ));
+        }
+    };
     let result = match (&kernels.output, binding.tail) {
         (SublayerOutput::Residual(output), SublayerTail::Residual) => {
             let output = output.first();
@@ -618,6 +641,18 @@ fn qualify_dense(
                 &product,
                 &down,
                 norm,
+                &label,
+            )?
+        }
+        (SublayerOutput::GatedPostNorm(tail), SublayerTail::GatedPostNorm { norm, gate }) => {
+            qualify_gated_post_norm(
+                charges,
+                tail,
+                &fixture.hidden_residual,
+                &product,
+                &down,
+                norm,
+                gate,
                 &label,
             )?
         }
@@ -1559,20 +1594,40 @@ pub(super) fn qualify_general_routed(
                         ));
                     }
                 };
-                let output = output.for_rows(&at);
-                let inject = zeros(Element::f32(), &[rows, 0])?;
-                output
-                    .call(charges, dense_output::Args {
-                        residual: &residual,
-                        inject: &inject,
-                        product: &product,
-                        down_weight: &zeros(down, &[h, s])?,
-                        out_rows: &out_rows,
-                        down_scale: &scale(scales.shared.down)?,
-                        down_bound: &any_row_bound(charges, output, "DB", "dense_output", &label)?,
-                    })
-                    .map_err(failed!("dense_output"))?
-                    .value
+                match (output, binding.shared_output_norm) {
+                    (SublayerOutput::Residual(output), None) => {
+                        let output = output.for_rows(&at);
+                        let inject = zeros(Element::f32(), &[rows, 0])?;
+                        output
+                            .call(charges, dense_output::Args {
+                                residual: &residual,
+                                inject: &inject,
+                                product: &product,
+                                down_weight: &zeros(down, &[h, s])?,
+                                out_rows: &out_rows,
+                                down_scale: &scale(scales.shared.down)?,
+                                down_bound: &any_row_bound(charges, output, "DB", "dense_output", &label)?,
+                            })
+                            .map_err(failed!("dense_output"))?
+                            .value
+                    }
+                    (SublayerOutput::PostNorm(tail), Some(norm_elem)) => qualify_post_norm(
+                        charges,
+                        tail,
+                        &residual,
+                        &product,
+                        &zeros(down, &[h, s])?,
+                        norm_elem,
+                        &label,
+                    )?,
+                    _ => {
+                        return Err(qualification_dynamic(
+                            "dense_output",
+                            &label,
+                            "shared expert output entries disagree with its output norm",
+                        ));
+                    }
+                }
             }
             (None, None, None) => residual.clone(),
             _ => {
@@ -1663,27 +1718,71 @@ pub(super) fn qualify_general_routed(
                         .value
                 }
             };
-            kernels
-                .down
-                .for_rows(&at)
-                .call(charges, routed_down::Args {
-                    base: &sum_base,
-                    product: &product,
-                    routes: &chosen,
-                    sources: &sources,
-                    weights: &weights,
-                    expert_down: &reads.records.down,
-                    tier_down: &tier.down,
-                    policy: &semantic_i32(
-                        charges,
-                        &[magnitude_kernels::constants::POLICY_WORDS],
-                        &[0; magnitude_kernels::constants::POLICY_WORDS as usize],
-                        "routed_down",
+            match (&kernels.expert_norm, binding.expert_output_norm) {
+                (Some(expert_norm), Some(norm_elem)) => {
+                    let project = expert_norm.project.for_rows(&at);
+                    let mut published = zeros(binding.activation, &[rows, k, x])?;
+                    let empty_routing = zeros(
+                        Element::i32(),
+                        &[0, magnitude_kernels::constants::ROUTING_WORDS(0)],
+                    )?;
+                    let step_words = zeros(Element::i32(), &[magnitude_kernels::constants::STEP_WORDS])?;
+                    project
+                        .call(charges, magnitude_kernels::routed_down_project::Args {
+                            product: &product,
+                            routes: &chosen,
+                            sources: &sources,
+                            expert_down: &reads.records.down,
+                            tier_down: &tier.down,
+                            routing: &empty_routing,
+                            step: &step_words,
+                            mode: 0,
+                            published: &mut published,
+                        })
+                        .map_err(failed!("routed_down_project"))?;
+                    let expert_norm_w = zeros(norm_elem, &[e, x])?;
+                    expert_norm
+                        .combine
+                        .call(charges, magnitude_kernels::routed_down_norm_combine::Args {
+                            base: &sum_base,
+                            published: &published,
+                            routes: &chosen,
+                            weights: &weights,
+                            norm: &expert_norm_w,
+                            epsilon: 1.0e-5,
+                        })
+                        .map_err(failed!("routed_down_norm_combine"))?
+                        .value
+                }
+                (None, None) => kernels
+                    .down
+                    .for_rows(&at)
+                    .call(charges, routed_down::Args {
+                        base: &sum_base,
+                        product: &product,
+                        routes: &chosen,
+                        sources: &sources,
+                        weights: &weights,
+                        expert_down: &reads.records.down,
+                        tier_down: &tier.down,
+                        policy: &semantic_i32(
+                            charges,
+                            &[magnitude_kernels::constants::POLICY_WORDS],
+                            &[0; magnitude_kernels::constants::POLICY_WORDS as usize],
+                            "routed_down",
+                            &label,
+                        )?,
+                    })
+                    .map_err(failed!("routed_down"))?
+                    .value,
+                _ => {
+                    return Err(qualification_dynamic(
+                        "routed_expert_norm",
                         &label,
-                    )?,
-                })
-                .map_err(failed!("routed_down"))?
-                .value
+                        "expert output norm entries disagree with the binding",
+                    ));
+                }
+            }
         } else {
             let group_chosen =
                 distinct_routes_bounded(charges, rows, k, local_e, "routed_group", &label)?;
@@ -1760,6 +1859,32 @@ pub(super) fn qualify_general_routed(
                         .value
                 }
             };
+            let expert_output = match (&kernels.expert_norm, binding.expert_output_norm) {
+                (Some(expert_norm), Some(norm_elem)) => {
+                    let expert_norm_w = zeros(norm_elem, &[e, x])?;
+                    let mut normed = zeros(binding.activation, expert_output.extents())?;
+                    expert_norm
+                        .norm
+                        .call(charges, magnitude_kernels::routed_expert_norm::Args {
+                            rows: &expert_output,
+                            experts: &block_experts,
+                            used: &used,
+                            norm: &expert_norm_w,
+                            epsilon: 1.0e-5,
+                            result: &mut normed,
+                        })
+                        .map_err(failed!("routed_expert_norm"))?;
+                    normed
+                }
+                (None, None) => expert_output,
+                _ => {
+                    return Err(qualification_dynamic(
+                        "routed_expert_norm",
+                        &label,
+                        "expert output norm entries disagree with the binding",
+                    ));
+                }
+            };
             kernels
                 .scatter
                 .call(charges, routed_scatter::Args {
@@ -1790,7 +1915,51 @@ pub(super) fn qualify_general_routed(
             }
             _ => routed,
         };
-        require_f32_values(&result, &values, "routed_down", &label)?;
+        let (result, expected) = match (&kernels.tail, binding.tail) {
+            (None, SublayerTail::Residual) => (result, values),
+            (Some(GeneralRoutedTailKernel::PostNorm(tail_kernel)), SublayerTail::PostNorm { norm, .. }) => {
+                let tail_norm = zeros(norm, &[h])?;
+                let combined = tail_kernel
+                    .call(charges, post_norm_residual::Args {
+                        residual: &residual,
+                        projected: &result,
+                        norm: &tail_norm,
+                        out_rows: &out_rows,
+                        epsilon: 1.0e-8,
+                        scale: 1.0,
+                    })
+                    .map_err(failed!("post_norm_residual"))?
+                    .value;
+                (combined, values)
+            }
+            (
+                Some(GeneralRoutedTailKernel::GatedPostNorm(tail_kernel)),
+                SublayerTail::GatedPostNorm { norm, gate },
+            ) => {
+                let tail_norm = zeros(norm, &[h])?;
+                let tail_gate = semantic_ones(charges, gate, &[h], "gated_post_norm_residual", &label)?;
+                let combined = tail_kernel
+                    .call(charges, magnitude_kernels::gated_post_norm_residual::Args {
+                        residual: &residual,
+                        projected: &result,
+                        norm: &tail_norm,
+                        gate: &tail_gate,
+                        out_rows: &out_rows,
+                        epsilon: 1.0e-8,
+                    })
+                    .map_err(failed!("gated_post_norm_residual"))?
+                    .value;
+                (combined, values)
+            }
+            _ => {
+                return Err(qualification_dynamic(
+                    "post_norm_residual",
+                    &label,
+                    "general routed tail entries disagree with the binding's tail",
+                ));
+            }
+        };
+        require_f32_values(&result, &expected, "routed_down", &label)?;
     }
     Ok(())
 }
@@ -1880,6 +2049,18 @@ fn qualify_short_conv(
             .value,
         (SublayerOutput::PostNorm(tail), SublayerTail::PostNorm { norm, .. }) => {
             qualify_post_norm(charges, tail, hidden_residual, &gated, &output, norm, &label)?
+        }
+        (SublayerOutput::GatedPostNorm(tail), SublayerTail::GatedPostNorm { norm, gate }) => {
+            qualify_gated_post_norm(
+                charges,
+                tail,
+                hidden_residual,
+                &gated,
+                &output,
+                norm,
+                gate,
+                &label,
+            )?
         }
         _ => {
             return Err(qualification_dynamic(
@@ -2420,6 +2601,8 @@ mod tests {
                 bias: false,
                 expert_scale: false,
                 router_norm: false,
+                shared_output_norm_epsilon: None,
+                expert_output_norm_epsilon: None,
             },
             norm: bf16,
             router_norm: bf16,
@@ -2429,6 +2612,9 @@ mod tests {
             expert_down: bf16,
             latent: None,
             shared: None,
+            shared_output_norm: None,
+            expert_output_norm: None,
+            tail: crate::SublayerTail::Residual,
             activation: bf16,
             scales: Default::default(),
         };
@@ -2453,6 +2639,8 @@ mod tests {
             scatter: prepare(&device, routed_scatter::native_entry_with(routed_scatter::Elements { A: bf16, R: f32 }), &statics, &[]),
             shared: None,
             latent: None,
+            expert_norm: None,
+            tail: None,
         };
         let reads = ExpertReads::general(&charges, general_binding).unwrap();
         qualify_general_routed(&charges, general_binding, &general_kernels, &reads).unwrap();
@@ -2583,6 +2771,8 @@ mod tests {
                 bias: true,
                 expert_scale: false,
                 router_norm: false,
+                shared_output_norm_epsilon: None,
+                expert_output_norm_epsilon: None,
             },
             norm: bf16,
             router_norm: bf16,
@@ -2592,6 +2782,9 @@ mod tests {
             expert_down: iq3xxs,
             latent: None,
             shared: Some((Some(q5k), q5k, q6k)),
+            shared_output_norm: None,
+            expert_output_norm: None,
+            tail: crate::SublayerTail::Residual,
             activation: bf16,
             scales: Default::default(),
         };
@@ -2659,14 +2852,16 @@ mod tests {
                     &statics,
                     &[],
                 ))),
-                every_row(prepare(
+                SublayerOutput::Residual(every_row(prepare(
                     &device,
                     dense_output::native_entry_with(dense_output::Elements { DW: q6k, A: bf16 }),
                     &statics,
                     &[],
-                )),
+                ))),
             )),
             latent: None,
+            expert_norm: None,
+            tail: None,
         };
         let reads = ExpertReads::general(&charges, binding).unwrap();
         qualify_general_routed(&charges, binding, &kernels, &reads).unwrap();

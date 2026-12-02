@@ -369,6 +369,28 @@ impl WeightDescriptor {
                         )));
                     }
                 }
+                ImportTransform::SphericalResidualSkip => {
+                    if shape.len() != 1 {
+                        return Err(DefinitionError::new(format!(
+                            "spherical residual skip of {:?} requires a 1D vector, not {shape:?}",
+                            self.name
+                        )));
+                    }
+                }
+                ImportTransform::MultiplyBySigmoid { tensor } => {
+                    if shape.len() != 1 {
+                        return Err(DefinitionError::new(format!(
+                            "sigmoid gate of {:?} requires a 1D vector, not {shape:?}",
+                            self.name
+                        )));
+                    }
+                    if tensor.is_empty() || *tensor == self.name {
+                        return Err(DefinitionError::new(format!(
+                            "sigmoid gate tensor of {:?} must name another stored tensor",
+                            self.name
+                        )));
+                    }
+                }
             }
         }
         Ok(shape)
@@ -465,6 +487,15 @@ pub enum ImportTransform {
     /// `gguf_q8_0` on import: verified proposals spend zero target fidelity
     /// while cutting draft DRAM traffic nearly in half.
     DraftQ8_0,
+    /// Map each element `g` of a 1D dense vector to `sqrt(1 - sigmoid(g)^2)`
+    /// in F64, rounded to F32, so the spherical residual skip gate is derived
+    /// once at import time rather than per row in the kernel.
+    SphericalResidualSkip,
+    /// Multiply each element `w` of a 1D dense vector by `sigmoid(g)` from the
+    /// named 1D dense tensor `tensor` in the same container in F64, rounded to
+    /// F32, so the spherical branch gate is folded into the post-norm weight
+    /// once at import time.
+    MultiplyBySigmoid { tensor: String },
 }
 
 impl ImportTransform {
@@ -736,7 +767,8 @@ impl std::hash::Hash for ImportTransform {
                 plane.hash(state);
                 depth.hash(state);
             }
-            Self::Shortlist | Self::DraftQ4_0 | Self::DraftQ8_0 => {}
+            Self::Shortlist | Self::DraftQ4_0 | Self::DraftQ8_0 | Self::SphericalResidualSkip => {}
+            Self::MultiplyBySigmoid { tensor } => tensor.hash(state),
         }
     }
 }
@@ -812,6 +844,8 @@ pub enum WeightKind {
     /// A sublayer's or branch's output normalization.
     PostNorm,
     LayerScale,
+    /// Per-channel spherical residual gate scale (`OutputForm::GatedPostNorm`).
+    ResidualScale,
     /// A hyper-connection site's weights: a sublayer's mix (sublayer
     /// scope) or the exit's (target scope).
     HyperConnectionNorm,
@@ -923,11 +957,15 @@ pub enum WeightKind {
     ExpertUp,
     ExpertDown,
     ExpertScale,
+    /// Per-expert output RMSNorm scale (`[experts, expert_hidden]`).
+    ExpertOutputNorm,
     LatentDown,
     LatentUp,
     SharedGate,
     SharedUp,
     SharedDown,
+    /// Shared-expert output RMSNorm scale (`[hidden]`).
+    SharedOutputNorm,
     PerLayerGate,
     PerLayerProjection,
     NGramTable,
@@ -3100,6 +3138,7 @@ mod tests {
                 },
                 expert_down: weight(&format!("{name}.down"), &[4, HIDDEN, 4]),
                 expert_scale: None,
+                expert_output_norm: None,
                 latent: None,
                 shared: None,
             })),

@@ -229,6 +229,9 @@ pub enum Stored {
     Dense {
         tensor: StoredTensor,
         parts: Vec<StoredPart>,
+        /// Companion dense tensor read alongside `tensor` by a host import
+        /// transform (`ImportTransform::MultiplyBySigmoid`).
+        companion: Option<StoredTensor>,
     },
     /// Blocks of `encoding`, scaled by their own scales or, with a `grid`,
     /// by its block scales (`seismic::GgufScales`).
@@ -276,6 +279,15 @@ impl Stored {
         Self::Dense {
             tensor,
             parts: Vec::new(),
+            companion: None,
+        }
+    }
+
+    /// Companion dense tensor read alongside this weight (`MultiplyBySigmoid`).
+    pub fn companion(&self) -> Option<&StoredTensor> {
+        match self {
+            Self::Dense { companion, .. } => companion.as_ref(),
+            Self::GgmlBlocks { .. } => None,
         }
     }
 
@@ -360,6 +372,7 @@ impl Stored {
                     ..tensor.clone()
                 },
                 parts: Vec::new(),
+                companion: None,
             }),
             Self::GgmlBlocks { source, offset, nbytes, shape, encoding, grid, .. } => Ok(Self::GgmlBlocks {
                 source: source.clone(),
@@ -455,6 +468,29 @@ impl Stored {
             })
             .collect::<Result<Vec<_>, WeightImportError>>()?;
         let tensor = artifact.tensor(&descriptor.name)?;
+        let companion = crate::import_transforms::companion_sigmoid(descriptor)
+            .map(|name| {
+                let companion = artifact.tensor(name)?;
+                let dtype = match companion.encoding {
+                    Encoding::F32 => DType::F32,
+                    Encoding::F16 => DType::F16,
+                    Encoding::BF16 => DType::BF16,
+                    encoding => {
+                        return Err(invalid(format!(
+                            "companion tensor {name:?} of {:?} has non-dense encoding {encoding:?}",
+                            descriptor.name
+                        )));
+                    }
+                };
+                Ok::<_, WeightImportError>(StoredTensor {
+                    source: companion.source,
+                    offset: companion.offset,
+                    nbytes: companion.nbytes,
+                    dtype,
+                    shape: companion.shape,
+                })
+            })
+            .transpose()?;
         match tensor.encoding {
             Encoding::F32 | Encoding::F16 | Encoding::BF16 => {
                 assert!(grid.is_none(), "an admitted dense weight {:?} has no scale grid", descriptor.name);
@@ -472,6 +508,7 @@ impl Stored {
                         shape: tensor.shape,
                     },
                     parts,
+                    companion,
                 })
             }
             encoding => Ok(Self::GgmlBlocks {
@@ -1432,7 +1469,33 @@ impl ResidencyStore {
         // CPU pool's and landings' (`ExpertBank::lines`); the load's pricing
         // adds what the measurement job stored (`assessment::host_lines`).
         let lines = crate::assessment::BankLines::of_bank(plan).map_err(|error| invalid(error.to_string()))?;
-        let bank = crate::experts::ExpertBank::open_with_placement(charges, plan, artifact, draft, &sites, rounds.as_deref(), lines, &self.cpu_site, self.pools.clone(), (self.changes.clone(), self.host_backing.take()), place_process)?;
+        let load = self.execution.load();
+        let expert_output_norms: Vec<Option<Arc<[f32]>>> = sites
+            .iter()
+            .enumerate()
+            .map(|(index, site)| {
+                if site.as_ref().and_then(|s| s.form.expert_output_norm).is_none() {
+                    return Ok(None);
+                }
+                let scope = plan.layers()[index].scope;
+                let role = WeightRole {
+                    scope,
+                    kind: magnitude_family_contracts::WeightKind::ExpertOutputNorm,
+                };
+                let is_draft = plan.layers()[index].is_draft();
+                let weight = load
+                    .weights()
+                    .find(|weight| weight.role == role)
+                    .ok_or_else(|| invalid(format!("streamed layer {index}'s CPU site has expert_output_norm without a planned weight")))?;
+                let source_artifact = if is_draft {
+                    draft.ok_or_else(|| invalid("a banked draft layer has no draft artifact"))?
+                } else {
+                    artifact
+                };
+                read_expert_output_norm(source_artifact, weight).map(Some)
+            })
+            .collect::<Result<Vec<_>, WeightImportError>>()?;
+        let bank = crate::experts::ExpertBank::open_with_placement(charges, plan, artifact, draft, &sites, &expert_output_norms, rounds.as_deref(), lines, &self.cpu_site, self.pools.clone(), (self.changes.clone(), self.host_backing.take()), place_process)?;
         // Each stack through the entry a resident load imports it with, from
         // a read around the file cache: no expert byte stays in it. For an
         // elastic bank that grew whole after `release_upload()` (`!plan.resident`),
@@ -1684,6 +1747,8 @@ impl ResidencyStore {
                 )
                 .ok_or_else(|| invalid("unsupported draft q8_0 resident representation"))?,
             )
+        } else if crate::import_transforms::produces_f32(descriptor) {
+            (Element::f32(), Element::dense(target))
         } else {
             match stored {
                 Stored::Dense { .. } => (actual_source, Element::dense(target)),
@@ -2278,6 +2343,43 @@ pub(crate) fn import_scale_sliced(
     let bytes = slice_scale_bytes(&values, scale, slice)?;
     Tensor::from_host(charges, Element::f32(), &[scale.extent], &bytes)
         .map_err(|error| WeightImportError::allocating(seismic::Contract::DeviceOnly, &error))
+}
+
+/// Read a layer's per-expert output RMSNorm weights (`[E, H]`) from `artifact`
+/// as host F32 for the CPU site.
+fn read_expert_output_norm(
+    artifact: &GgufArtifact,
+    weight: &crate::WeightPlan,
+) -> Result<Arc<[f32]>, WeightImportError> {
+    let Stored::Dense { tensor: stored, .. } = Stored::from_gguf(artifact, &weight.descriptor)? else {
+        return Err(invalid(format!(
+            "expert output norm {:?} is not stored dense",
+            weight.descriptor.name
+        )));
+    };
+    let bytes = stored.read()?;
+    let f32_bytes = match stored.dtype {
+        DType::F32 => bytes,
+        dtype => Element::f32()
+            .repack_host(Element::dense(dtype), &stored.shape, &bytes)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "expert output norm {:?} has unsupported dtype {dtype:?}",
+                    weight.descriptor.name
+                ))
+            })?,
+    };
+    if f32_bytes.len() % 4 != 0 {
+        return Err(invalid(format!(
+            "expert output norm {:?} has {} bytes, no whole f32s",
+            weight.descriptor.name,
+            f32_bytes.len()
+        )));
+    }
+    Ok(f32_bytes
+        .chunks_exact(4)
+        .map(|word| f32::from_le_bytes(word.try_into().expect("four bytes")))
+        .collect())
 }
 
 /// Attribution only. Timed encoders add overhead, and one import entry has

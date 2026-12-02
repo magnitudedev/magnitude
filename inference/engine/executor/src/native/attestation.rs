@@ -111,6 +111,7 @@ pub(crate) fn output_tails(block: crate::TargetBlockProgramSlot) -> [Option<Subl
         },
         match block.feed_forward() {
             Some(FeedForwardProgramSlot::Dense(binding)) => Some(binding.tail),
+            Some(FeedForwardProgramSlot::GeneralRouted(binding)) => Some(binding.tail),
             Some(FeedForwardProgramSlot::Parallel(binding)) => Some(SublayerTail::PostNorm {
                 norm: binding.norm,
                 scaled: binding.scaled,

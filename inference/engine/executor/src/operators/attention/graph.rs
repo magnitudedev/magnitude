@@ -15,7 +15,9 @@
 //! amplitude of every rotated pair) and the unit row are graph constants,
 //! bound once with the weights.
 
-use crate::operators::output::{CheckedPostNormEntries, PostNormShape, TailEntries, post_norm};
+use crate::operators::output::{
+    CheckedTailEntries, PostNorm, PostNormShape, TailEntries, gated_post_norm, post_norm,
+};
 use crate::operators::{InputForm, Join, SublayerInput, scalar};
 use crate::programs::graph::{
     GraphError,
@@ -34,7 +36,7 @@ use crate::planning::{GateSpec, KeyValueSpec, RoundingArguments, ValueSpec, axis
 use crate::programs::native_target_graph::{
     PackedWeight, PlannedWeights, WeightOperands, WeightPort, packed_weight, weight,
 };
-use crate::{AttentionBinding, AttentionShape, SublayerTail};
+use crate::{AttentionBinding, AttentionShape};
 use crate::{
     native::{
         AttentionHistoryKernels, AttentionKernels, DenseDecodeKernels, PoolKernel,
@@ -313,7 +315,7 @@ pub(crate) struct CheckedAttentionEntries {
     output: [(&'static str, Element); 2],
     grouped: Option<[(&'static str, Element); 3]>,
     absorbed: Option<[(&'static str, Element); 3]>,
-    post_norm: Option<CheckedPostNormEntries>,
+    tail: Option<CheckedTailEntries>,
     history: CodecSpec,
     /// Whether the graphs may list their launch's history row tiles
     /// (`StateResourcePlan::lists_history_tiles`, for a program whose
@@ -574,14 +576,7 @@ impl CheckedAttentionEntries {
                     ("Y", binding.activation),
                 ]
             }),
-            post_norm: match binding.tail {
-                SublayerTail::Residual => None,
-                SublayerTail::PostNorm { norm, .. } => Some(CheckedPostNormEntries::new(
-                    binding.output,
-                    binding.activation,
-                    norm,
-                )),
-            },
+            tail: CheckedTailEntries::from_tail(binding.tail, binding.output, binding.activation),
             history: binding.history,
         })
     }
@@ -614,10 +609,7 @@ impl CheckedAttentionEntries {
         Ok(AttentionGraphEntries {
             project: G::bind_ranged(&self.project),
             history,
-            output: match &self.post_norm {
-                None => TailEntries::Residual(G::bind_ranged(&self.output[..])),
-                Some(post_norm) => TailEntries::PostNorm(post_norm.entries()),
-            },
+            output: CheckedTailEntries::tail_entries(&self.tail, &self.output[..]),
             grouped: self.grouped.as_ref().map(|grouped| G::bind_ranged(&grouped[..])),
             absorbed: self.absorbed.as_ref().map(|absorbed| G::bind_ranged(&absorbed[..])),
             selection: self.selection.as_ref().map(|selection| {
@@ -727,8 +719,10 @@ pub(crate) struct AttentionWeights {
     pub output: Option<PackedWeight>,
     /// A grouped output's first projection (`a`), when it is grouped.
     pub grouped: Option<PackedWeight>,
-    /// The sublayer's post-norm weight, when its tail is a post-norm.
+    /// The sublayer's post-norm weight, when its tail is a post-norm or gated post-norm.
     pub post_norm: Option<WorkflowTensor>,
+    /// The sublayer's residual-scale gate weight, when its tail is a gated post-norm.
+    pub residual_scale: Option<WorkflowTensor>,
     /// A selected read's weights, held apart: only an operator that selects
     /// has them.
     pub selection: Option<Box<SelectionWeights>>,
@@ -1436,6 +1430,9 @@ impl AttentionWeights {
                 .is_some()
                 .then(|| weight(graph, planned, scope, WeightKind::PostNorm, ports))
                 .transpose()?,
+            residual_scale: matches!(topology.post_norm, Some(PostNorm::Gated { .. }))
+                .then(|| weight(graph, planned, scope, WeightKind::ResidualScale, ports))
+                .transpose()?,
             picked: match block.picked {
                 Some(PickedPart::Indexed(indexed)) if attends => {
                     let index = indexed.source;
@@ -1570,6 +1567,7 @@ impl AttentionWeights {
         Self {
             input_norm: Some(input_norm),
             post_norm: None,
+            residual_scale: None,
             selection: None,
             picked: None,
             ..self.clone()
@@ -2006,8 +2004,13 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
         }
         _ => return Err("grouped attention output entries, weights and form disagree".into()),
     };
-    let mixed = match (kernels.output, &weights.post_norm, &topology.post_norm) {
-        (TailEntries::Residual(output), None, None) => {
+    let mixed = match (
+        kernels.output,
+        &weights.post_norm,
+        &weights.residual_scale,
+        &topology.post_norm,
+    ) {
+        (TailEntries::Residual(output), None, None, None) => {
             let [streams, injected] = join.dimensions();
             let inject = join.inject(graph, rows.clone(), constants)?;
             graph
@@ -2035,7 +2038,12 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
                 )?
                 .value
         }
-        (TailEntries::PostNorm(entries), Some(norm), Some(tail)) => {
+        (
+            TailEntries::PostNorm(entries),
+            Some(norm),
+            None,
+            Some(PostNorm::Scaled { epsilon, scale }),
+        ) => {
             let out_rows = GraphConstant::row_identity(graph, rows.clone(), Some("M"))?;
             let inputs = q * w;
             let mixed = post_norm(
@@ -2052,7 +2060,36 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
                     inputs,
                     outputs: hidden.clone(),
                 },
-                tail,
+                epsilon.f32(),
+                scale.f32(),
+            )?;
+            constants.push(out_rows);
+            mixed
+        }
+        (
+            TailEntries::GatedPostNorm(entries),
+            Some(norm),
+            Some(gate),
+            Some(PostNorm::Gated { epsilon }),
+        ) => {
+            let out_rows = GraphConstant::row_identity(graph, rows.clone(), Some("M"))?;
+            let inputs = q * w;
+            let mixed = gated_post_norm(
+                graph,
+                entries,
+                residual,
+                (&attended.reshape(&[rows.clone(), inputs.clone()])).into(),
+                output_weight,
+                norm,
+                gate,
+                out_rows.port().tensor(),
+                PostNormShape {
+                    rows: rows.clone(),
+                    out: rows.clone(),
+                    inputs,
+                    outputs: hidden.clone(),
+                },
+                epsilon.f32(),
             )?;
             constants.push(out_rows);
             mixed
@@ -2986,7 +3023,7 @@ mod tests {
                         shape.widths.width as usize,
                     ),
                 },
-                tail: SublayerTail::Residual,
+                tail: crate::SublayerTail::Residual,
                 selection: None,
                 grouped: None,
                 picked: None,

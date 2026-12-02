@@ -92,19 +92,12 @@ impl<'a> QualificationView<'a> {
                 (FeedForwardProgramSlot::Dense(binding), AttestedFeedForward::Dense(kernels)) => {
                     let intermediate = self.weight_shape(
                         scope,
-                        magnitude_family_contracts::WeightKind::DenseGate,
-                        "dense_expand",
+                        magnitude_family_contracts::WeightKind::DenseUp,
+                        "dense_up",
                     )?[0];
                     let input = form.input(charges, 1, hidden, "head", &label)?;
                     let norm = form.norm(charges, binding.norm, hidden, "head", &label)?;
                     let inject = form.inject(charges, 1, "dense_output", &label)?;
-                    let gate = semantic_zeros(
-                        charges,
-                        binding.gate,
-                        &[intermediate, hidden],
-                        "head",
-                        &label,
-                    )?;
                     let up = semantic_zeros(
                         charges,
                         binding.up,
@@ -119,49 +112,90 @@ impl<'a> QualificationView<'a> {
                         "head",
                         &label,
                     )?;
-                    let product = kernels
-                        .expand
-                        .first()
-                        .call(charges, dense_expand::Args {
-                            residual: &input,
-                            norm: &norm,
-                            gate_weight: &gate,
-                            up_weight: &up,
-                            out_rows: &out_rows,
-                            eps: 1.0e-5,
-                            activation: 0,
-                            gate_scale: &unit_scale(
+                    let product = match (&kernels.expand, binding.gate) {
+                        (DenseExpansionKernel::Gated(expand), Some(gate_elem)) => {
+                            let gate = semantic_zeros(
                                 charges,
-                                kernels.expand.first(),
-                                "GS",
+                                gate_elem,
+                                &[intermediate, hidden],
+                                "head",
+                                &label,
+                            )?;
+                            let expand = expand.first();
+                            expand
+                                .call(charges, dense_expand::Args {
+                                    residual: &input,
+                                    norm: &norm,
+                                    gate_weight: &gate,
+                                    up_weight: &up,
+                                    out_rows: &out_rows,
+                                    eps: 1.0e-5,
+                                    activation: binding.function,
+                                    gate_scale: &unit_scale(
+                                        charges,
+                                        expand,
+                                        "GS",
+                                        "dense_expand",
+                                        &label,
+                                    )?,
+                                    up_scale: &unit_scale(
+                                        charges,
+                                        expand,
+                                        "US",
+                                        "dense_expand",
+                                        &label,
+                                    )?,
+                                    gate_bound: &any_row_bound(
+                                        charges,
+                                        expand,
+                                        "GB",
+                                        "dense_expand",
+                                        &label,
+                                    )?,
+                                    up_bound: &any_row_bound(
+                                        charges,
+                                        expand,
+                                        "UB",
+                                        "dense_expand",
+                                        &label,
+                                    )?,
+                                    glu_limit: &glu_limit(
+                                        charges,
+                                        binding.limit,
+                                        "dense_expand",
+                                        &label,
+                                    )?,
+                                })
+                                .map_err(|error| qualification_dynamic("dense_expand", &label, error))?
+                                .value
+                        }
+                        (DenseExpansionKernel::Plain(expand), None) => expand
+                            .first()
+                            .call(charges, dense_up::Args {
+                                residual: &input,
+                                norm: &norm,
+                                up_weight: &up,
+                                out_rows: &out_rows,
+                                eps: 1.0e-5,
+                                activation: binding.function,
+                                up_scale: &unit_scale(
+                                    charges,
+                                    expand.first(),
+                                    "US",
+                                    "dense_up",
+                                    &label,
+                                )?,
+                            })
+                            .map_err(|error| qualification_dynamic("dense_up", &label, error))?
+                            .value,
+                        _ => {
+                            return Err(qualification_dynamic(
                                 "dense_expand",
                                 &label,
-                            )?,
-                            up_scale: &unit_scale(
-                                charges,
-                                kernels.expand.first(),
-                                "US",
-                                "dense_expand",
-                                &label,
-                            )?,
-                            gate_bound: &any_row_bound(
-                                charges,
-                                kernels.expand.first(),
-                                "GB",
-                                "dense_expand",
-                                &label,
-                            )?,
-                            up_bound: &any_row_bound(
-                                charges,
-                                kernels.expand.first(),
-                                "UB",
-                                "dense_expand",
-                                &label,
-                            )?,
-                            glu_limit: &glu_limit(charges, binding.limit, "dense_expand", &label)?,
-                        })
-                        .map_err(|error| qualification_dynamic("dense_expand", &label, error))?
-                        .value;
+                                "draft head dense expansion entries disagree with the binding",
+                            ));
+                        }
+                    };
                     let SublayerOutput::Residual(output) = &kernels.output else {
                         return Err(qualification_dynamic(
                             "dense_output",

@@ -4,11 +4,12 @@
 //! row op that normalizes each row first (`post_norm_residual`), since the
 //! norm spans a whole output row that a column-tiled epilogue cannot form.
 
-use crate::native::{PostNormKernels, RangedKernels, SublayerOutput};
+use crate::native::{GatedPostNormKernels, PostNormKernels, RangedKernels, SublayerOutput};
 use crate::programs::graph::facts::Numbers;
 use crate::programs::graph::{GraphError, draft::GraphDraft};
 use crate::programs::native_target_graph::{PackedWeight, WeightOperands};
-use magnitude_kernels::{post_norm_residual, project_rows};
+use crate::SublayerTail;
+use magnitude_kernels::{gated_post_norm_residual, post_norm_residual, project_rows};
 use seismic::{
     Argument, Dim, Element, EntryContract, NativeGraph, WorkflowTensor, WorkflowTensorRef,
 };
@@ -18,6 +19,7 @@ use seismic::{
 pub(crate) enum TailEntries<'a, G: GraphDraft + 'a, E: EntryContract + 'a> {
     Residual(G::Ranged<'a, E>),
     PostNorm(PostNormEntries<'a, G>),
+    GatedPostNorm(GatedPostNormEntries<'a, G>),
 }
 
 impl<'a, G: GraphDraft + 'a, E: EntryContract + 'a> Copy for TailEntries<'a, G, E> {}
@@ -39,6 +41,18 @@ impl<'a, G: GraphDraft + 'a> Clone for PostNormEntries<'a, G> {
     }
 }
 
+pub(crate) struct GatedPostNormEntries<'a, G: GraphDraft + 'a> {
+    pub project: G::Ranged<'a, project_rows::Entry>,
+    pub residual: G::Binding<'a, gated_post_norm_residual::Entry>,
+}
+
+impl<'a, G: GraphDraft + 'a> Copy for GatedPostNormEntries<'a, G> {}
+impl<'a, G: GraphDraft + 'a> Clone for GatedPostNormEntries<'a, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 impl<'a, E: EntryContract + 'a> From<&'a SublayerOutput<RangedKernels<E>>>
     for TailEntries<'a, NativeGraph, E>
 {
@@ -47,6 +61,9 @@ impl<'a, E: EntryContract + 'a> From<&'a SublayerOutput<RangedKernels<E>>>
             SublayerOutput::Residual(kernel) => Self::Residual(kernel),
             SublayerOutput::PostNorm(PostNormKernels { project, residual }) => {
                 Self::PostNorm(PostNormEntries { project, residual })
+            }
+            SublayerOutput::GatedPostNorm(GatedPostNormKernels { project, residual }) => {
+                Self::GatedPostNorm(GatedPostNormEntries { project, residual })
             }
         }
     }
@@ -78,31 +95,147 @@ impl CheckedPostNormEntries {
     }
 }
 
-/// One post-norm tail over `source` (`[rows, K]` activation rows) with the
-/// `[N, K]` output projection `weight` (and its accumulator-scale port):
-/// the `out_rows` rows of `residual`
-/// plus the normalized projection under `post_norm`'s epsilon, times its
-/// scale (1, or the layer's output scale of `OutputForm::ScaledPostNorm`),
-/// as `[out, N]` F32 rows.
+/// Entry element assignments of a gated post-norm tail from the program binding:
+/// the output projection's weight and activation elements, the norm's, and the
+/// residual-scale gate's.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CheckedGatedPostNormEntries {
+    project: [(&'static str, Element); 3],
+    residual: [(&'static str, Element); 2],
+}
+
+impl CheckedGatedPostNormEntries {
+    pub(crate) fn new(weight: Element, activation: Element, norm: Element, gate: Element) -> Self {
+        Self {
+            project: [("A", activation), ("W", weight), ("Y", Element::f32())],
+            residual: [("NW", norm), ("GW", gate)],
+        }
+    }
+
+    pub(crate) fn entries<G: crate::programs::graph::draft::ElementBoundDraft>(
+        &self,
+    ) -> GatedPostNormEntries<'_, G> {
+        GatedPostNormEntries {
+            project: G::bind_ranged(&self.project),
+            residual: G::bind(&self.residual),
+        }
+    }
+}
+
+/// Checked tail entries for any non-residual `SublayerTail`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CheckedTailEntries {
+    PostNorm(CheckedPostNormEntries),
+    GatedPostNorm(CheckedGatedPostNormEntries),
+}
+
+impl CheckedTailEntries {
+    pub(crate) fn from_tail(
+        tail: SublayerTail,
+        weight: Element,
+        activation: Element,
+    ) -> Option<Self> {
+        match tail {
+            SublayerTail::Residual => None,
+            SublayerTail::PostNorm { norm, .. } => {
+                Some(Self::PostNorm(CheckedPostNormEntries::new(weight, activation, norm)))
+            }
+            SublayerTail::GatedPostNorm { norm, gate } => Some(Self::GatedPostNorm(
+                CheckedGatedPostNormEntries::new(weight, activation, norm, gate),
+            )),
+        }
+    }
+
+    pub(crate) fn tail_entries<'a, G: crate::programs::graph::draft::ElementBoundDraft + 'a, E: EntryContract + 'a>(
+        this: &'a Option<Self>,
+        residual: &'a [(&'static str, Element)],
+    ) -> TailEntries<'a, G, E> {
+        match this {
+            None => TailEntries::Residual(G::bind_ranged(residual)),
+            Some(Self::PostNorm(post_norm)) => TailEntries::PostNorm(post_norm.entries()),
+            Some(Self::GatedPostNorm(gated)) => TailEntries::GatedPostNorm(gated.entries()),
+        }
+    }
+}
+
+/// Apply `post_norm_residual` to an already-computed F32 `[out, outputs]`
+/// `projected` tensor and `residual`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn post_norm<'a, G: GraphDraft + 'a, D: Into<Dim>>(
+pub(crate) fn post_norm_tail<'a, G: GraphDraft + 'a, D: Into<Dim>>(
     graph: &mut G,
-    entries: PostNormEntries<'a, G>,
+    entry: G::Binding<'a, post_norm_residual::Entry>,
     residual: &WorkflowTensor,
-    source: WorkflowTensorRef<'_>,
-    weight: &PackedWeight,
+    projected: &WorkflowTensor,
     norm: &WorkflowTensor,
     out_rows: &WorkflowTensor,
-    shape: PostNormShape<D>,
-    post_norm: &PostNorm,
+    rows: D,
+    out: D,
+    outputs: D,
+    epsilon: Argument<f32>,
+    scale: Argument<f32>,
 ) -> Result<WorkflowTensor, GraphError> {
-    let PostNormShape {
-        rows,
-        out,
-        inputs,
-        outputs,
-    } = shape;
-    let [rows, out, inputs, outputs] = [rows, out, inputs, outputs].map(Into::<Dim>::into);
+    let [rows, out, outputs] = [rows, out, outputs].map(Into::<Dim>::into);
+    Ok(graph
+        .enqueue(
+            entry,
+            &[("M", &rows), ("O", &out), ("D", &outputs)],
+            post_norm_residual::WorkflowArgs {
+                residual: residual.into(),
+                projected: projected.into(),
+                norm: norm.into(),
+                out_rows: out_rows.into(),
+                epsilon,
+                scale,
+            },
+        )?
+        .value)
+}
+
+/// Apply `gated_post_norm_residual` to an already-computed F32 `[out, outputs]`
+/// `projected` tensor and `residual`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gated_post_norm_tail<'a, G: GraphDraft + 'a, D: Into<Dim>>(
+    graph: &mut G,
+    entry: G::Binding<'a, gated_post_norm_residual::Entry>,
+    residual: &WorkflowTensor,
+    projected: &WorkflowTensor,
+    norm: &WorkflowTensor,
+    gate: &WorkflowTensor,
+    out_rows: &WorkflowTensor,
+    rows: D,
+    out: D,
+    outputs: D,
+    epsilon: Argument<f32>,
+) -> Result<WorkflowTensor, GraphError> {
+    let [rows, out, outputs] = [rows, out, outputs].map(Into::<Dim>::into);
+    Ok(graph
+        .enqueue(
+            entry,
+            &[("M", &rows), ("O", &out), ("D", &outputs)],
+            gated_post_norm_residual::WorkflowArgs {
+                residual: residual.into(),
+                projected: projected.into(),
+                norm: norm.into(),
+                gate: gate.into(),
+                out_rows: out_rows.into(),
+                epsilon,
+            },
+        )?
+        .value)
+}
+
+/// Project `source` (`[out, inputs]` activation rows) through the
+/// `[outputs, inputs]` output projection `weight` into F32 `[out, outputs]`
+/// rows for a post-norm tail.
+fn project_output_rows<'a, G: GraphDraft + 'a>(
+    graph: &mut G,
+    entry: G::Ranged<'a, project_rows::Entry>,
+    source: WorkflowTensorRef<'_>,
+    weight: &PackedWeight,
+    out: &Dim,
+    inputs: &Dim,
+    outputs: &Dim,
+) -> Result<WorkflowTensor, GraphError> {
     let PackedWeight {
         weight,
         operands:
@@ -111,14 +244,14 @@ pub(crate) fn post_norm<'a, G: GraphDraft + 'a, D: Into<Dim>>(
                 bound: weight_bound,
             },
     } = weight;
-    let projected = graph
+    Ok(graph
         .enqueue(
-            G::pick(entries.project, &out),
+            G::pick(entry, out),
             &[
-                ("M", &out),
+                ("M", out),
                 ("G", &Dim::from(1)),
-                ("K", &inputs),
-                ("N", &outputs),
+                ("K", inputs),
+                ("N", outputs),
                 ("WS", &weight_scale.extent),
                 ("WB", &weight_bound.extent),
             ],
@@ -129,37 +262,130 @@ pub(crate) fn post_norm<'a, G: GraphDraft + 'a, D: Into<Dim>>(
                 weight_bound: (&weight_bound.tensor).into(),
             },
         )?
-        .value;
-    Ok(graph
-        .enqueue(
-            entries.residual,
-            &[("M", &rows), ("O", &out), ("D", &outputs)],
-            post_norm_residual::WorkflowArgs {
-                residual: residual.into(),
-                projected: (&projected).into(),
-                norm: norm.into(),
-                out_rows: out_rows.into(),
-                epsilon: post_norm.epsilon.f32(),
-                scale: post_norm.scale.f32(),
-            },
-        )?
         .value)
 }
 
-/// A post-norm tail's reals: its norm's epsilon and its output scale (1,
-/// or the layer's output scale). A sublayer without a post-norm tail has
-/// none (`Option<PostNorm>`). Its reals `R`: the model's (`f64`), a key's
+/// One post-norm tail over `source` (`[rows, K]` activation rows) with the
+/// `[N, K]` output projection `weight` (and its accumulator-scale port):
+/// the `out_rows` rows of `residual`
+/// plus the normalized projection under `epsilon`, times `scale` (1, or the
+/// layer's output scale of `OutputForm::ScaledPostNorm`), as `[out, N]` F32
+/// rows.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn post_norm<'a, G: GraphDraft + 'a, D: Into<Dim>>(
+    graph: &mut G,
+    entries: PostNormEntries<'a, G>,
+    residual: &WorkflowTensor,
+    source: WorkflowTensorRef<'_>,
+    weight: &PackedWeight,
+    norm: &WorkflowTensor,
+    out_rows: &WorkflowTensor,
+    shape: PostNormShape<D>,
+    epsilon: Argument<f32>,
+    scale: Argument<f32>,
+) -> Result<WorkflowTensor, GraphError> {
+    let PostNormShape {
+        rows,
+        out,
+        inputs,
+        outputs,
+    } = shape;
+    let [rows, out, inputs, outputs] = [rows, out, inputs, outputs].map(Into::<Dim>::into);
+    let projected = project_output_rows(
+        graph,
+        entries.project,
+        source,
+        weight,
+        &out,
+        &inputs,
+        &outputs,
+    )?;
+    post_norm_tail(
+        graph,
+        entries.residual,
+        residual,
+        &projected,
+        norm,
+        out_rows,
+        rows,
+        out,
+        outputs,
+        epsilon,
+        scale,
+    )
+}
+
+/// One gated post-norm tail over `source` (`[rows, K]` activation rows) with
+/// the `[N, K]` output projection `weight` (and its accumulator-scale port):
+/// `gate * residual[out_rows] + RMS(projected) * norm`, as `[out, N]` F32 rows.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gated_post_norm<'a, G: GraphDraft + 'a, D: Into<Dim>>(
+    graph: &mut G,
+    entries: GatedPostNormEntries<'a, G>,
+    residual: &WorkflowTensor,
+    source: WorkflowTensorRef<'_>,
+    weight: &PackedWeight,
+    norm: &WorkflowTensor,
+    gate: &WorkflowTensor,
+    out_rows: &WorkflowTensor,
+    shape: PostNormShape<D>,
+    epsilon: Argument<f32>,
+) -> Result<WorkflowTensor, GraphError> {
+    let PostNormShape {
+        rows,
+        out,
+        inputs,
+        outputs,
+    } = shape;
+    let [rows, out, inputs, outputs] = [rows, out, inputs, outputs].map(Into::<Dim>::into);
+    let projected = project_output_rows(
+        graph,
+        entries.project,
+        source,
+        weight,
+        &out,
+        &inputs,
+        &outputs,
+    )?;
+    gated_post_norm_tail(
+        graph,
+        entries.residual,
+        residual,
+        &projected,
+        norm,
+        gate,
+        out_rows,
+        rows,
+        out,
+        outputs,
+        epsilon,
+    )
+}
+
+/// A post-norm tail's reals: either a scaled post-norm (`OutputForm::PostNorm`
+/// or `OutputForm::ScaledPostNorm`, with norm epsilon and output scale), or a
+/// per-channel gated post-norm (`OutputForm::GatedPostNorm`, with norm epsilon
+/// and resident residual gate weights). A sublayer without a post-norm tail
+/// has none (`Option<PostNorm>`). Its reals `R`: the model's (`f64`), a key's
 /// (`RealIndex`), or its builder's arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct PostNorm<R = Argument<f64>> {
-    pub epsilon: R,
-    pub scale: R,
+pub(crate) enum PostNorm<R = Argument<f64>> {
+    Scaled { epsilon: R, scale: R },
+    Gated { epsilon: R },
 }
 
 impl<R> Numbers<R> for PostNorm<R> {
     type Of<E> = PostNorm<E>;
     fn map<E>(self, f: &mut impl FnMut(R) -> E) -> PostNorm<E> {
-        PostNorm { epsilon: f(self.epsilon), scale: f(self.scale) }
+        match self {
+            Self::Scaled { epsilon, scale } => PostNorm::Scaled {
+                epsilon: f(epsilon),
+                scale: f(scale),
+            },
+            Self::Gated { epsilon } => PostNorm::Gated {
+                epsilon: f(epsilon),
+            },
+        }
     }
 }
 
@@ -330,5 +556,138 @@ mod tests {
             Some(FeedForwardProgramSlot::Dense(dense))
                 if matches!(dense.tail, SublayerTail::PostNorm { scaled: true, .. })
         ));
+    }
+
+    #[test]
+    fn gated_post_norm_and_routed_norms_plan_seal_and_assess_on_every_backend() {
+        use magnitude_family_contracts::{
+            ActivationFunction, ExpertSelection, FeedForwardUp, Operator, RouteNormalization,
+            RoutedFfn, Router, RouterInput, ScoreFunction, SharedExpert, SharedExpertGate,
+        };
+        let mut definition = fixture_definition();
+        let hidden = definition.decoder.hidden;
+        let experts = 8u64;
+        let features = 64u64;
+        let rms = |name: &str, shape: &[u64]| RmsNorm {
+            weight: WeightDescriptor::stored(name, shape.to_vec()),
+            epsilon: 1e-6,
+        };
+        definition.decoder.blocks[0].sublayers[0].output = OutputForm::GatedPostNorm {
+            norm: rms("post_attn_norm", &[hidden]),
+            residual_scale: WeightDescriptor::stored("attn_residual_scale", [hidden]),
+        };
+        let routed = RoutedFfn {
+            experts,
+            selected: 2,
+            intermediate: features,
+            router: Router {
+                weight: WeightDescriptor::stored("router", [experts, hidden]),
+                input: RouterInput::Operator,
+                score: ScoreFunction::Softmax,
+                selection: ExpertSelection::TopK { bias: None },
+                media_bias: None,
+                normalization: RouteNormalization::Sum,
+                scale: 1.0,
+            },
+            expert_up: FeedForwardUp::Gated {
+                activation: ActivationFunction::Silu,
+                limit: None,
+                gate: WeightDescriptor::stored("exp_gate", [experts, features, hidden]),
+                up: WeightDescriptor::stored("exp_up", [experts, features, hidden]),
+            },
+            expert_down: WeightDescriptor::stored("exp_down", [experts, hidden, features]),
+            expert_scale: None,
+            expert_output_norm: Some(rms("exp_out_norm", &[experts, hidden])),
+            latent: None,
+            shared: Some(SharedExpert {
+                intermediate: features,
+                up: FeedForwardUp::Gated {
+                    activation: ActivationFunction::Silu,
+                    limit: None,
+                    gate: WeightDescriptor::stored("sh_gate", [features, hidden]),
+                    up: WeightDescriptor::stored("sh_up", [features, hidden]),
+                },
+                down: WeightDescriptor::stored("sh_down", [hidden, features]),
+                gate: SharedExpertGate::None,
+                output_norm: Some(rms("sh_out_norm", &[hidden])),
+            }),
+        };
+        definition.decoder.blocks[0].sublayers[1].op = Operator::RoutedFfn(Box::new(routed));
+        definition.decoder.blocks[0].sublayers[1].output = OutputForm::GatedPostNorm {
+            norm: rms("post_ffn_norm", &[hidden]),
+            residual_scale: WeightDescriptor::stored("ffn_residual_scale", [hidden]),
+        };
+
+        crate::operators::admit(&definition, false).unwrap();
+        let manifest = fixture_manifest(&definition);
+        let limits = ResourceLimits {
+            max_launch_rows: 64,
+            max_prefill_rows: 64,
+            max_launch_slots: 64,
+            max_selected_rows: 64,
+            max_drafting_slots: 64,
+            exported_logits_rows: 0,
+            max_images_per_request: 1,
+            max_image_cells: 0,
+            lookahead: false,
+            chain_capacity: std::num::NonZeroUsize::MIN,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        for backend in [
+            BackendName::Cpu,
+            BackendName::Metal,
+            BackendName::Cuda,
+            BackendName::Vulkan,
+        ] {
+            let load = ModelLoadPlan::derive(
+                &manifest,
+                &definition,
+                ComponentSelection {
+                    head: false,
+                    vision: false,
+                },
+                resident_layout(ExecutionPath::Native, backend),
+                crate::PlannedMethod::Plain,
+                crate::planning::fixtures::LIMITS,
+            )
+            .unwrap();
+            let plan = load.program_plan(&definition, KvCodec::Dense).unwrap();
+            let block = plan.target().blocks()[0];
+            let MixerProgramSlot::Attention(attention) = block.mixer() else {
+                panic!("the fixture mixes with attention");
+            };
+            assert!(matches!(attention.tail, SublayerTail::GatedPostNorm { .. }));
+            let Some(FeedForwardProgramSlot::GeneralRouted(routed_binding)) = block.feed_forward()
+            else {
+                panic!("expected GeneralRouted");
+            };
+            assert!(matches!(routed_binding.tail, SublayerTail::GatedPostNorm { .. }));
+            assert!(routed_binding.shared_output_norm.is_some());
+            assert!(routed_binding.expert_output_norm.is_some());
+            let state = ResourcePlanner::state_plan(
+                &definition,
+                &load,
+                PlannedMethod::Plain,
+                KvCodec::Dense,
+                limits,
+                ResourceCapacity {
+                    domain_bytes: 1024 * 1024 * 1024,
+                    tensor_operations: crate::TensorOperations::Absent,
+                    allocations: seismic::NativeAllocations::EXACT,
+                },
+            )
+            .unwrap();
+            checked_target_family_storage(
+                backend,
+                &load,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                limits,
+            )
+            .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
+            demand_on(&definition, &load, KvCodec::Dense, backend)
+                .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
+        }
     }
 }

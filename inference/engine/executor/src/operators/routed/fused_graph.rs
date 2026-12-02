@@ -1468,7 +1468,7 @@ fn expand<'a, G: GraphDraft + 'a>(
     chunk_div: u64,
 ) -> Result<WorkflowTensor, GraphError> {
     let ExpertWeights { gate_scale, up_scale, .. } = experts;
-    let Grouped { rows, blocks, first, rows_read, input, order, block_experts, used, reads } = grouped;
+    let Grouped { rows, blocks, first, rows_read, input, order, block_experts, used, reads, output_into: _ } = grouped;
     let [expert_gate, expert_up, expert_down] = &reads.stacks;
     let [records_gate, records_up, records_down] = &reads.records;
     let [mapped, step_words] = reads.map_dimensions();

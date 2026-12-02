@@ -36,13 +36,14 @@ use super::routed::fused_graph::{
     self as routed_graph, CheckedRoutedEntries, ExpertShape, RoutedGraphEntries, RoutedTopology,
 };
 use super::routed::graph::{
-    CheckedGeneralRoutedEntries, GeneralRoutedGraphEntries, GeneralRoutedLayer, GeneralRoutedTopology,
-    RoutedSum, general_pass, general_routed, split as general_split,
+    CheckedGeneralRoutedEntries, GeneralRoutedGraphEntries, GeneralRoutedLayer,
+    GeneralRoutedTailEntry, GeneralRoutedTopology, RoutedSum, general_pass, general_routed,
+    split as general_split,
 };
 use super::routed::split::{PassPorts, Split};
 use super::routed::streamed::{BankForm, BankNumbers, LayerBank, scratch_fill};
 use super::routed::ExpansionForm;
-use super::output::PostNorm;
+use super::output::{PostNorm, gated_post_norm_tail, post_norm_tail};
 use super::short_conv::graph::{
     CheckedShortConvEntries, ShortConvBlock, ShortConvGraphEntries, ShortConvTopology, short_conv,
 };
@@ -54,7 +55,6 @@ use super::streams::{ResidualCarry, SinkhornTopology, StreamsGeometry};
 use super::{
     FeedForward, InputForm, Join, Mixer, PairedBlock, SublayerInput, SublayerSource,
     attention as attention_operator, bank_component_index, dense_ffn, gated_delta,
-    post_norm_epsilon,
 };
 use crate::native::{AttestedFeedForward, AttestedMixer, OutputScales};
 use crate::programs::graph::{
@@ -81,7 +81,18 @@ use seismic::{
 /// The post-norm tail of a sublayer ending in `output`, at the layer's
 /// output `scale`; none of a residual tail.
 fn post_norm(output: &OutputForm, scale: f32) -> Option<PostNorm<f64>> {
-    post_norm_epsilon(output).map(|epsilon| PostNorm { epsilon, scale: f64::from(scale) })
+    match output {
+        OutputForm::PostNorm(norm) | OutputForm::ScaledPostNorm { norm, .. } => {
+            Some(PostNorm::Scaled {
+                epsilon: norm.epsilon,
+                scale: f64::from(scale),
+            })
+        }
+        OutputForm::GatedPostNorm { norm, .. } => Some(PostNorm::Gated {
+            epsilon: norm.epsilon,
+        }),
+        OutputForm::Residual | OutputForm::BlockCommit | OutputForm::Scatter => None,
+    }
 }
 
 /// A block's state ports and their per-launch controls: its attention
@@ -861,7 +872,8 @@ impl BlockSublayers<'_> {
                         }
                         let shape =
                             GeneralRoutedShape::of(hidden, operator).map_err(|error| error.to_string())?;
-                        let (topology, numbers) = general_split(load, scope, &shape, bank)?;
+                        let post_norm = post_norm(sublayer.output, output_scales.feed_forward);
+                        let (topology, numbers) = general_split(load, scope, &shape, post_norm, bank)?;
                         (FeedForwardTopology::GeneralRouted(topology), FeedForwardNumbers::GeneralRouted(numbers))
                     }
                     FeedForward::Parallel(branches) => {
@@ -1400,8 +1412,76 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                 };
                 return match read {
                     None | Some(ReadTopology::Norm) => {
+                        let sum = if topology.post_norm.is_some() {
+                            RoutedSum::Branch
+                        } else {
+                            RoutedSum::Residual
+                        };
                         let (output, sequence) =
-                            routed(graph, weights, constants, carry.as_ref().map(|c| &c.rows), RoutedSum::Residual)?;
+                            routed(graph, weights, constants, carry.as_ref().map(|c| &c.rows), sum)?;
+                        let output = match (front, &topology.post_norm, entries.tail) {
+                            (true, _, _) | (false, None, None) => output,
+                            (
+                                false,
+                                Some(PostNorm::Scaled { epsilon, scale }),
+                                Some(GeneralRoutedTailEntry::PostNorm(entry)),
+                            ) => {
+                                let residual = &carry
+                                    .as_ref()
+                                    .ok_or("a post-norm general routed layer reads no residual carry")?
+                                    .rows;
+                                let norm = weight(graph, planned, scope, WeightKind::PostNorm, weights)?;
+                                let out_rows = GraphConstant::row_identity(graph, rows, Some("M"))?;
+                                let combined = post_norm_tail(
+                                    graph,
+                                    entry,
+                                    residual,
+                                    &output,
+                                    &norm,
+                                    out_rows.port().tensor(),
+                                    rows.clone(),
+                                    rows.clone(),
+                                    numbers.shape.hidden.clone(),
+                                    epsilon.f32(),
+                                    scale.f32(),
+                                )?;
+                                constants.push(out_rows);
+                                combined
+                            }
+                            (
+                                false,
+                                Some(PostNorm::Gated { epsilon }),
+                                Some(GeneralRoutedTailEntry::GatedPostNorm(entry)),
+                            ) => {
+                                let residual = &carry
+                                    .as_ref()
+                                    .ok_or("a gated post-norm general routed layer reads no residual carry")?
+                                    .rows;
+                                let norm = weight(graph, planned, scope, WeightKind::PostNorm, weights)?;
+                                let gate = weight(graph, planned, scope, WeightKind::ResidualScale, weights)?;
+                                let out_rows = GraphConstant::row_identity(graph, rows, Some("M"))?;
+                                let combined = gated_post_norm_tail(
+                                    graph,
+                                    entry,
+                                    residual,
+                                    &output,
+                                    &norm,
+                                    &gate,
+                                    out_rows.port().tensor(),
+                                    rows.clone(),
+                                    rows.clone(),
+                                    numbers.shape.hidden.clone(),
+                                    epsilon.f32(),
+                                )?;
+                                constants.push(out_rows);
+                                combined
+                            }
+                            _ => {
+                                return Err(
+                                    "general routed tail entries disagree with its post-norm tail".into(),
+                                );
+                            }
+                        };
                         let pre = carry.as_ref().and_then(|c| c.pre.clone());
                         Ok((carried(output, pre), sequence))
                     }

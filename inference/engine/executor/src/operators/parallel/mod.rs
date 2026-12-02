@@ -153,6 +153,7 @@ pub(super) fn binding(
         },
         routed: routed::binding(
             branches.routed,
+            &OutputForm::Residual,
             hidden,
             |kind| lookup(routed, kind),
             |kind| scalable(routed, kind),
