@@ -106,7 +106,7 @@ impl DeviceTopology {
         let mut access = self
             .access_paths()
             .iter()
-            .map(|path| access_key(path))
+            .map(access_key)
             .collect::<Vec<_>>();
         access.sort_by_key(Value::to_string);
 
@@ -118,6 +118,7 @@ impl DeviceTopology {
                     "executor": selector(path.by()),
                     "from": store(path.from()),
                     "to": store(path.to()),
+                    "interconnect": path.interconnect(),
                 })
             })
             .collect::<Vec<_>>();

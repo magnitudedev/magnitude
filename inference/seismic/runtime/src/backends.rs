@@ -711,6 +711,23 @@ impl OpenedKind {
         }
     }
 
+    /// Raw CUDA driver `CUstream` handle for the compute stream; `None` on
+    /// non-CUDA backends.
+    pub(crate) fn cuda_compute_stream_raw(&self) -> Option<*mut std::ffi::c_void> {
+        match self {
+            Self::Cuda(device) => Some(device.service().compute_stream_raw()),
+            _ => None,
+        }
+    }
+
+    /// CUDA device ordinal; `None` on non-CUDA backends.
+    pub(crate) fn cuda_ordinal(&self) -> Option<u32> {
+        match self {
+            Self::Cuda(device) => Some(device.service().ordinal()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn workflow(&self, charges: &Charges) -> Result<WorkflowDraftKind, WorkflowError> {
         Ok(match self {
             Self::Cpu(device) => {

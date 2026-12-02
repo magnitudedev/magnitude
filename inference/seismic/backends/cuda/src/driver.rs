@@ -231,6 +231,8 @@ driver! {
     device_get: unsafe extern "system" fn(*mut c_int, c_int) -> ResultCode => "cuDeviceGet",
     device_name: unsafe extern "system" fn(*mut c_char, c_int, c_int) -> ResultCode => "cuDeviceGetName",
     device_attribute: unsafe extern "system" fn(*mut c_int, c_int, c_int) -> ResultCode => "cuDeviceGetAttribute",
+    device_can_access_peer: unsafe extern "system" fn(*mut c_int, c_int, c_int) -> ResultCode => "cuDeviceCanAccessPeer",
+    ctx_enable_peer_access: unsafe extern "system" fn(Handle, c_uint) -> ResultCode => "cuCtxEnablePeerAccess",
     device_total_memory: unsafe extern "system" fn(*mut usize, c_int) -> ResultCode => "cuDeviceTotalMem_v2",
     memory_info: unsafe extern "system" fn(*mut usize, *mut usize) -> ResultCode => "cuMemGetInfo_v2",
     driver_version: unsafe extern "system" fn(*mut c_int) -> ResultCode => "cuDriverGetVersion",
@@ -281,6 +283,12 @@ driver! {
         // its word and value set on an executable graph.
         graph_add_batch_mem_op_node: unsafe extern "system" fn(*mut Handle, Handle, *const Handle, usize, *const BatchMemOpNodeParams) -> ResultCode => "cuGraphAddBatchMemOpNode",
         graph_exec_batch_mem_op_node_set_params: unsafe extern "system" fn(Handle, Handle, *const BatchMemOpNodeParams) -> ResultCode => "cuGraphExecBatchMemOpNodeSetParams",
+        // Driver API 11.7+: batched stream memory operations on a stream.
+        stream_batch_mem_op: unsafe extern "system" fn(Handle, c_uint, *mut StreamMemOp, c_uint) -> ResultCode => "cuStreamBatchMemOp_v2",
+        // Driver API 8.0+: peer-to-peer link capability attributes.
+        device_get_p2p_attribute: unsafe extern "system" fn(*mut c_int, c_int, c_int, c_int) -> ResultCode => "cuDeviceGetP2PAttribute",
+        // Driver API 11.1+: event wait node in a graph.
+        graph_add_event_wait_node: unsafe extern "system" fn(*mut Handle, Handle, *const Handle, usize, Handle) -> ResultCode => "cuGraphAddEventWaitNode",
         // Driver API 11.4+: identifies the exposed device, including a MIG
         // partition, rather than its parent GPU.
         device_uuid_v2: unsafe extern "system" fn(*mut [u8; 16], c_int) -> ResultCode => "cuDeviceGetUuid_v2",
@@ -394,6 +402,37 @@ impl Driver {
             )?;
         }
         Ok(value)
+    }
+
+    /// `cuDeviceCanAccessPeer`: whether `device` can directly access `peer`'s
+    /// memory over PCIe P2P or NVLink.
+    pub fn can_access_peer(&self, device: c_int, peer: c_int) -> Result<bool, DriverError> {
+        let mut can_access = 0;
+        unsafe {
+            self.check(
+                (self.device_can_access_peer)(&mut can_access, device, peer),
+                "peer access query",
+            )?;
+        }
+        Ok(can_access != 0)
+    }
+
+    /// `cuDeviceGetP2PAttribute`: query one P2P link attribute between `src`
+    /// and `dst` ordinals. Returns `Ok(None)` if the driver predates CUDA 8.0.
+    pub fn p2p_attribute(
+        &self,
+        attrib: c_int,
+        src: c_int,
+        dst: c_int,
+    ) -> Result<Option<i32>, DriverError> {
+        let Some(query) = self.device_get_p2p_attribute else {
+            return Ok(None);
+        };
+        let mut value = 0;
+        unsafe {
+            self.check(query(&mut value, attrib, src, dst), "P2P attribute query")?;
+        }
+        Ok(Some(value))
     }
 }
 
@@ -826,6 +865,11 @@ impl Context {
         self.ordinal
     }
 
+    /// The raw `CUcontext` handle.
+    pub(crate) fn raw(&self) -> Handle {
+        self.raw
+    }
+
     /// The driver allocated `bytes` outside the resident set
     /// ([`Context::driver_memory`]).
     pub(crate) fn driver_allocated(&self, bytes: u64) {
@@ -850,13 +894,17 @@ impl Context {
                 (self.driver.context_get)(&mut previous),
                 "current context query",
             )?;
-            self.driver
-                .check((self.driver.context_set)(self.raw), "set current context")?;
+            let switched = previous != self.raw;
+            if switched {
+                self.driver
+                    .check((self.driver.context_set)(self.raw), "set current context")?;
+            }
+            Ok(Current {
+                driver: &self.driver,
+                previous,
+                switched,
+            })
         }
-        Ok(Current {
-            driver: &self.driver,
-            previous,
-        })
     }
 }
 
@@ -886,6 +934,7 @@ impl DropInChange for ContextInner {
                     .map(|()| Current {
                         driver: &self.driver,
                         previous,
+                        switched: true,
                     })
             };
             if let Ok(_current) = entered {
@@ -1344,12 +1393,15 @@ impl Drop for Event {
 pub(crate) struct Current<'a> {
     driver: &'a Driver,
     previous: Handle,
+    switched: bool,
 }
 
 impl Drop for Current<'_> {
     fn drop(&mut self) {
-        unsafe {
-            (self.driver.context_set)(self.previous);
+        if self.switched {
+            unsafe {
+                (self.driver.context_set)(self.previous);
+            }
         }
     }
 }
@@ -2079,10 +2131,10 @@ const _: () = assert!(size_of::<StreamMemOp>() == 48);
 /// `CUDA_BATCH_MEM_OP_NODE_PARAMS`.
 #[repr(C)]
 pub(crate) struct BatchMemOpNodeParams {
-    context: Handle,
-    count: c_uint,
-    operations: *mut StreamMemOp,
-    flags: c_uint,
+    pub(crate) context: Handle,
+    pub(crate) count: c_uint,
+    pub(crate) operations: *mut StreamMemOp,
+    pub(crate) flags: c_uint,
 }
 
 /// A 32-bit stream memory operation on a word at a device address.
@@ -2091,6 +2143,8 @@ pub(crate) enum WordOperation {
     /// Wait until the word reaches the value (`CU_STREAM_WAIT_VALUE_GEQ`,
     /// compared cyclically: `word - value` as I32 at least 0).
     Wait,
+    /// Wait until the word equals the value (`CU_STREAM_WAIT_VALUE_EQ`).
+    WaitEq,
     /// Write the value once the work before completes, its writes visible
     /// first (`CU_STREAM_WRITE_VALUE_DEFAULT`, with its memory barrier).
     Write,
@@ -2098,18 +2152,19 @@ pub(crate) enum WordOperation {
 
 impl WordOperation {
     /// Its flags, a stream's (`cuStreamWaitValue32`, `cuStreamWriteValue32`)
-    /// and a graph node's alike: `CU_STREAM_WAIT_VALUE_GEQ` and
-    /// `CU_STREAM_WRITE_VALUE_DEFAULT`.
+    /// and a graph node's alike: `CU_STREAM_WAIT_VALUE_GEQ` (0),
+    /// `CU_STREAM_WAIT_VALUE_EQ` (1), and `CU_STREAM_WRITE_VALUE_DEFAULT` (0).
     pub(crate) fn flags(self) -> u32 {
         match self {
             Self::Wait | Self::Write => 0,
+            Self::WaitEq => 1,
         }
     }
 
-    fn of(self, address: u64, value: u32) -> StreamMemOp {
+    pub(crate) fn of(self, address: u64, value: u32) -> StreamMemOp {
         // CU_STREAM_MEM_OP_WAIT_VALUE_32 and _WRITE_VALUE_32.
         let operation = match self {
-            Self::Wait => 1,
+            Self::Wait | Self::WaitEq => 1,
             Self::Write => 2,
         };
         StreamMemOp { operation, address, value: u64::from(value), flags: self.flags(), alias: 0, reserved: 0 }
@@ -2189,8 +2244,8 @@ impl GraphFrontier {
 /// them, each after every current sink of the DAG.
 pub(crate) struct Graph {
     raw: Handle,
-    /// Leading host-to-device upload-mirror memcpy node, where present.
-    upload: Option<Handle>,
+    /// Host-to-device upload-mirror memcpy nodes, in order of addition.
+    uploads: Vec<Handle>,
     /// Every kernel node, in order of addition.
     nodes: Vec<Handle>,
     /// Every event-record node of a mark ([`Self::push_mark`]), in order of
@@ -2198,6 +2253,9 @@ pub(crate) struct Graph {
     marks: Vec<Handle>,
     /// Every word-operation node, in order of addition.
     operations: Vec<Handle>,
+    /// Every external op node (`push_batch_mem_ops`, `push_raw_kernel`), in
+    /// order of addition.
+    external_ops: Vec<Handle>,
     dag: GraphFrontier,
     context: Arc<Context>,
 }
@@ -2214,20 +2272,20 @@ impl Graph {
         }
         Ok(Self {
             raw,
-            upload: None,
+            uploads: Vec::new(),
             nodes: Vec::new(),
             marks: Vec::new(),
             operations: Vec::new(),
+            external_ops: Vec::new(),
             dag: GraphFrontier::new(),
             context: context.clone(),
         })
     }
 
-    /// Add the leading host-to-device memcpy node mirroring pinned host upload
-    /// storage into device VRAM, ordered before every subsequent node in the
-    /// graph's DAG.
+    /// Add a host-to-device memcpy node mirroring pinned host upload storage
+    /// into device VRAM, ordered after every current sink and before every
+    /// subsequent node in the graph's DAG.
     pub fn push_upload(&mut self, dst_device: u64, src_host: *const u8, bytes: usize) -> Result<(), DriverError> {
-        assert!(self.upload.is_none(), "a graph holds at most one upload mirror node");
         let add = graph_symbol(self.context.driver.graph_add_memcpy_node)?;
         let _current = self.context.enter()?;
         let mut raw = std::ptr::null_mut();
@@ -2239,7 +2297,7 @@ impl Graph {
                 "kernel graph memcpy node",
             )?;
         }
-        self.upload = Some(raw);
+        self.uploads.push(raw);
         self.dag.commit_barrier(raw, false);
         Ok(())
     }
@@ -2353,9 +2411,61 @@ impl Graph {
         Ok(())
     }
 
-    /// Leading upload-mirror memcpy node, where present.
-    pub fn upload_node(&self) -> Option<Handle> {
-        self.upload
+    /// Add a batched stream memory-operation node (`cuGraphAddBatchMemOpNode`)
+    /// as a DAG barrier after every current sink.
+    pub fn push_batch_mem_ops(
+        &mut self,
+        ops: &[StreamMemOp],
+        has_wait: bool,
+    ) -> Result<Handle, DriverError> {
+        let add = graph_symbol(self.context.driver.graph_add_batch_mem_op_node)?;
+        let count = c_uint::try_from(ops.len()).map_err(|_| DriverError {
+            operation: "kernel graph batch mem op node",
+            code: 0,
+            description: "batch mem op count exceeds u32".into(),
+        })?;
+        let _current = self.context.enter()?;
+        let mut raw = std::ptr::null_mut();
+        let dependencies = self.dag.barrier_dependencies();
+        let mut owned: Vec<StreamMemOp> = ops.to_vec();
+        let params = BatchMemOpNodeParams {
+            context: self.context.raw,
+            count,
+            operations: owned.as_mut_ptr(),
+            flags: 0,
+        };
+        unsafe {
+            self.context.driver.check(
+                add(&mut raw, self.raw, dependencies.as_ptr(), dependencies.len(), &params),
+                "kernel graph batch mem op node",
+            )?;
+        }
+        self.external_ops.push(raw);
+        self.dag.commit_barrier(raw, has_wait);
+        Ok(raw)
+    }
+
+    /// Add an external kernel node (`cuGraphAddKernelNode_v2`) as a DAG barrier
+    /// after every current sink.
+    pub fn push_raw_kernel(&mut self, node: &KernelNodeParams) -> Result<Handle, DriverError> {
+        let add = graph_symbol(self.context.driver.graph_add_kernel_node)?;
+        let _current = self.context.enter()?;
+        let mut raw = std::ptr::null_mut();
+        let dependencies = self.dag.barrier_dependencies();
+        unsafe {
+            self.context.driver.check(
+                add(&mut raw, self.raw, dependencies.as_ptr(), dependencies.len(), node),
+                "kernel graph external kernel node",
+            )?;
+        }
+        self.external_ops.push(raw);
+        self.dag.commit_barrier(raw, false);
+        Ok(raw)
+    }
+
+    /// Upload-mirror memcpy node `index`, by order of addition.
+    pub fn upload_node_at(&self, index: usize) -> Option<Handle> {
+        self.uploads.get(index).copied()
     }
 
     /// Kernel node `index`, by order of addition.
@@ -2371,6 +2481,11 @@ impl Graph {
     /// Word-operation node `index`, by order of addition.
     pub fn word(&self, index: usize) -> Handle {
         self.operations[index]
+    }
+
+    /// External-op node `index`, by order of addition.
+    pub fn external_op(&self, index: usize) -> Handle {
+        self.external_ops[index]
     }
 
     /// An executable graph of the nodes added. The graph is kept by the
@@ -2491,6 +2606,29 @@ impl GraphExec {
             self.context
                 .driver
                 .check(set(self.raw, node, &params), "kernel graph word operation update")
+        }
+    }
+
+    /// Update a batched stream memory-operation node (`cuGraphExecBatchMemOpNodeSetParams`).
+    pub fn set_batch_mem_ops(&self, node: Handle, ops: &[StreamMemOp]) -> Result<(), DriverError> {
+        let set = graph_symbol(self.context.driver.graph_exec_batch_mem_op_node_set_params)?;
+        let count = c_uint::try_from(ops.len()).map_err(|_| DriverError {
+            operation: "kernel graph batch mem op update",
+            code: 0,
+            description: "batch mem op count exceeds u32".into(),
+        })?;
+        let _current = self.context.enter()?;
+        let mut owned: Vec<StreamMemOp> = ops.to_vec();
+        let params = BatchMemOpNodeParams {
+            context: self.context.raw,
+            count,
+            operations: owned.as_mut_ptr(),
+            flags: 0,
+        };
+        unsafe {
+            self.context
+                .driver
+                .check(set(self.raw, node, &params), "kernel graph batch mem op update")
         }
     }
 

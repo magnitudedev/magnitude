@@ -848,6 +848,20 @@ pub mod device {
         pub fn graph_replays(&self) -> crate::native::GraphReplays {
             self.native.graph_replays()
         }
+        /// `(replayed, direct_fallback)` counts for whole-step `DirectGraph`
+        /// submissions on this device.
+        pub fn whole_step_graph_counts(&self) -> (u64, u64) {
+            self.native.whole_step_counts()
+        }
+        /// Reserve budget in this device's graph ledger for `graphs` whole-step
+        /// graphs of `launches_per_graph` launches each.
+        pub fn hold_whole_step_graph(
+            self: &Arc<Self>,
+            launches_per_graph: u64,
+            graphs: u64,
+        ) -> Result<crate::native::GraphHold, seismic_compiler::errors::ExecutionError> {
+            crate::native::GraphHold::whole_step(self, launches_per_graph, graphs)
+        }
         /// Cumulative host wall time (seconds) spent recording/instantiating
         /// graphs on this device.
         pub fn graph_record_seconds(&self) -> f64 {
@@ -967,6 +981,15 @@ pub mod device {
                 #[cfg(not(target_os = "macos"))]
                 OpenedKind::Vulkan(_) => false,
             }
+        }
+        /// Raw CUDA driver `CUstream` handle for this device's compute stream,
+        /// or `None` on non-CUDA backends.
+        pub fn cuda_compute_stream_raw(&self) -> Option<*mut std::ffi::c_void> {
+            self.kind.cuda_compute_stream_raw()
+        }
+        /// CUDA device ordinal for this device, or `None` on non-CUDA backends.
+        pub fn cuda_ordinal(&self) -> Option<u32> {
+            self.kind.cuda_ordinal()
         }
         /// Whether `Region::Upload` and shared slot uploads are mirrored from
         /// pinned host memory into device-local VRAM before GPU kernels read
@@ -2341,6 +2364,17 @@ pub mod tensor {
             Ok(layout::canonical(representation, extents)?.byte_len)
         }
 
+        /// Whether a canonical tensor of `representation` and `extents` admits
+        /// `slice_leading(start, end)`, without allocating a device tensor.
+        pub fn can_leading_slice(
+            representation: RepresentationId,
+            extents: &[u64],
+            start: u64,
+            end: u64,
+        ) -> bool {
+            layout::can_leading_slice(representation, extents, start, end)
+        }
+
         /// A zero-filled tensor in storage the host writes and reads in
         /// place while device work that uses it is queued or running
         /// (`Contract::Shared`).
@@ -3231,25 +3265,7 @@ pub mod tensor {
                             end - start,
                         );
                     }
-                    if start / slabs.rows_per_slab != (end - 1) / slabs.rows_per_slab {
-                        return Err(TensorError::SlabLayout(
-                            "slice crosses a slab boundary".into(),
-                        ));
-                    }
-                    let local = usize::try_from(start / slabs.rows_per_slab).map_err(|_| {
-                        TensorError::SlabLayout("slab index exceeds host domain".into())
-                    })?;
-                    let region = slabs
-                        .slots
-                        .region_view(
-                            slabs.first + local,
-                            slabs.region,
-                            self.representation,
-                            &slabs.slab_extents,
-                        )?
-                        .ok_or_else(|| TensorError::SlabLayout("slice refers to a free slab".into()))?;
-                    let local_start = start % slabs.rows_per_slab;
-                    region.slice_leading(local_start, local_start + end - start)
+                    self.physical_slab_slice(start, end)
                 }
                 TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => {
                     if let Some(stride) = self.record_stride {
@@ -3293,6 +3309,53 @@ pub mod tensor {
                 }
             }
         }
+        /// Return a plain (non-slab) leading slice over `[start, end)` within a
+        /// single backing slab, even when `[start, end)` spans an entire slab
+        /// (unlike `slice_leading`, which keeps whole-slab spans as slab views).
+        /// For plain/upload tensors, identical to `slice_leading(start, end)`.
+        pub fn physical_slab_slice(&self, start: u64, end: u64) -> Result<Self, TensorError> {
+            match &self.backing {
+                TensorBacking::Slabs { view: slabs, .. } => {
+                    if start > end || end > self.extents[0] {
+                        return Err(TensorError::SliceOutOfBounds {
+                            extent: self.extents[0],
+                            start,
+                            end,
+                        });
+                    }
+                    if start == end {
+                        return Err(TensorError::SlabLayout(
+                            "physical slab slice requires a non-empty row range".into(),
+                        ));
+                    }
+                    if start / slabs.rows_per_slab != (end - 1) / slabs.rows_per_slab {
+                        return Err(TensorError::SlabLayout(
+                            "slice crosses a slab boundary".into(),
+                        ));
+                    }
+                    let local = usize::try_from(start / slabs.rows_per_slab).map_err(|_| {
+                        TensorError::SlabLayout("slab index exceeds host domain".into())
+                    })?;
+                    let region = slabs
+                        .slots
+                        .region_view(
+                            slabs.first + local,
+                            slabs.region,
+                            self.representation,
+                            &slabs.slab_extents,
+                        )?
+                        .ok_or_else(|| {
+                            TensorError::SlabLayout("slice refers to a free slab".into())
+                        })?;
+                    let local_start = start % slabs.rows_per_slab;
+                    region.slice_leading(local_start, local_start + (end - start))
+                }
+                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => {
+                    self.slice_leading(start, end)
+                }
+            }
+        }
+
         pub fn reshape(&self, extents: &[u64]) -> Result<Self, TensorError> {
             match &self.backing {
                 TensorBacking::Slabs {

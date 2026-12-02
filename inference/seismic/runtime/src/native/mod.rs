@@ -219,6 +219,9 @@ pub(crate) struct NativeState {
     metal_placement: Mutex<hazard::PlacementScratch>,
     /// What the graphs the device keeps may be made of.
     graph_budget: Mutex<GraphBudget>,
+    /// Whole-step `DirectGraph` replay vs direct-fallback submission counts.
+    whole_step_replayed: std::sync::atomic::AtomicU64,
+    whole_step_direct_fallback: std::sync::atomic::AtomicU64,
     /// Permanent 256-byte zeroed device allocation reused by CUDA layout graph
     /// recording (`over_placeholders`), allocated and accounted once to the
     /// device's own entry so newly instantiated graphs never reference an
@@ -232,22 +235,42 @@ pub(crate) struct NativeState {
 /// its backend as the driver takes it, never predicted here.
 #[derive(Default)]
 struct GraphBudget {
+    /// Ordinary replay-cache graph budget shared by `cuda_replays` /
+    /// `vulkan_replays` / `metal_schedules`.
     census: GraphCensus,
+    /// Private whole-step graph holds excluded from ordinary replay budget so
+    /// `ordinary + private` can never overspend total admitted device budget.
+    private_census: GraphCensus,
     holds: usize,
 }
 
 impl GraphBudget {
-    /// The budget's census becoming `census`: the bytes of what the device's
-    /// graphs cost (`DeviceInner::graph_cost`) the change gives up, none for
-    /// a growth.
-    fn charge(&mut self, device: &DeviceInner, census: GraphCensus) -> Result<u64, ExecutionError> {
+    fn total_census(&self) -> GraphCensus {
+        self.census
+            .plus(self.private_census)
+            .expect("a device's combined graph budget fits u64")
+    }
+
+    /// The budget's census becoming `(census, private_census)`: the bytes of
+    /// what the device's graphs cost (`DeviceInner::graph_cost`) the change
+    /// gives up, none for a growth.
+    fn charge(
+        &mut self,
+        device: &DeviceInner,
+        census: GraphCensus,
+        private_census: GraphCensus,
+    ) -> Result<u64, ExecutionError> {
         let cost = |census| {
             let bytes = device.graph_cost.bytes(census).expect("a device's graph budget's memory fits u64");
             bytes.device + bytes.upload
         };
-        let before = cost(self.census);
+        let total = census
+            .plus(private_census)
+            .expect("a device's combined graph budget fits u64");
+        let before = cost(self.total_census());
         self.census = census;
-        Ok(before.saturating_sub(cost(census)))
+        self.private_census = private_census;
+        Ok(before.saturating_sub(cost(total)))
     }
 }
 
@@ -306,6 +329,26 @@ impl NativeState {
         self.graph_budget.lock().expect("graph budget lock is never poisoned").census
     }
 
+    pub(crate) fn record_whole_step_replay(&self) {
+        self.whole_step_replayed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_whole_step_direct_fallback(&self) {
+        self.whole_step_direct_fallback
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `(replayed, direct_fallback)` counts for whole-step `DirectGraph` submissions.
+    pub fn whole_step_counts(&self) -> (u64, u64) {
+        (
+            self.whole_step_replayed
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.whole_step_direct_fallback
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     /// Track a live plan key so its `by_plan` counters are pruned when dropped.
     pub(crate) fn register_plan_key(&self, backend: BackendName, plan: u64) {
         match backend {
@@ -354,6 +397,34 @@ impl NativeState {
 pub struct GraphHold {
     device: Arc<DeviceInner>,
     census: GraphCensus,
+    /// When `true`, this hold is a private whole-step allowance excluded from
+    /// the device's ordinary replay-cache budget (`GraphBudget::census`).
+    private: bool,
+    /// Portion of `self.census` currently debited by live compiled whole-step
+    /// descriptors (and any permanently quarantined whole-step descriptors).
+    debited: Mutex<GraphCensus>,
+}
+
+/// RAII debit against a private [`GraphHold`], ensuring multiple live
+/// [`graph::CompiledWholeStep`] descriptors cannot concurrently over-borrow the
+/// same hold's census. Dropping credits the hold back; `std::mem::forget` on
+/// quarantine keeps the debit permanently held.
+pub(crate) struct WholeStepGraphReservation {
+    hold: Arc<GraphHold>,
+    census: GraphCensus,
+}
+
+impl Drop for WholeStepGraphReservation {
+    fn drop(&mut self) {
+        let mut debited = self
+            .hold
+            .debited
+            .lock()
+            .expect("whole-step graph debit lock is never poisoned");
+        *debited = debited
+            .minus(self.census)
+            .expect("whole-step reservation census is part of hold debit");
+    }
 }
 
 impl GraphHold {
@@ -363,9 +434,93 @@ impl GraphHold {
     fn new(device: &Arc<DeviceInner>, census: GraphCensus) -> Result<Self, ExecutionError> {
         let mut budget = device.native.graph_budget.lock().expect("graph budget lock is never poisoned");
         let grown = budget.census.plus(census).expect("a device's graph budget fits u64");
-        budget.charge(device, grown)?;
+        let private_census = budget.private_census;
+        budget.charge(device, grown, private_census)?;
         budget.holds += 1;
-        Ok(Self { device: device.clone(), census })
+        Ok(Self {
+            device: device.clone(),
+            census,
+            private: false,
+            debited: Mutex::new(GraphCensus::default()),
+        })
+    }
+
+    /// Reserve private budget in `device`'s graph ledger for `graphs`
+    /// whole-step graphs of `launches_per_graph` launches each (including
+    /// embedded external ops), excluded from the device's ordinary replay
+    /// budget. Released automatically on `Drop`.
+    pub fn whole_step(
+        device: &Arc<DeviceInner>,
+        launches_per_graph: u64,
+        graphs: u64,
+    ) -> Result<Self, ExecutionError> {
+        let one = GraphCensus::launch(0)
+            .times(launches_per_graph)
+            .and_then(GraphCensus::graph)
+            .ok_or_else(|| {
+                ExecutionError::SubmissionFailed("whole-step graph census overflows".into())
+            })?;
+        let census = one.times(graphs).ok_or_else(|| {
+            ExecutionError::SubmissionFailed("whole-step graph census overflows".into())
+        })?;
+        let mut budget = device
+            .native
+            .graph_budget
+            .lock()
+            .expect("graph budget lock is never poisoned");
+        let ordinary = budget.census;
+        let grown_private = budget
+            .private_census
+            .plus(census)
+            .expect("a device's private graph budget fits u64");
+        budget.charge(device, ordinary, grown_private)?;
+        Ok(Self {
+            device: device.clone(),
+            census,
+            private: true,
+            debited: Mutex::new(GraphCensus::default()),
+        })
+    }
+
+    /// The private graph census reserved by this hold.
+    pub fn census(&self) -> GraphCensus {
+        self.census
+    }
+
+    /// The portion of [`Self::census`] currently debited by live whole-step
+    /// reservations.
+    pub fn debited_census(&self) -> GraphCensus {
+        *self
+            .debited
+            .lock()
+            .expect("whole-step graph debit lock is never poisoned")
+    }
+
+    /// Atomically debit `required` from this hold's private census, returning a
+    /// RAII reservation guard that credits back on `Drop`. Returns `None` if
+    /// `debited + required` would exceed `self.census`.
+    pub(crate) fn try_reserve_whole_step(
+        self: &Arc<Self>,
+        required: GraphCensus,
+    ) -> Option<WholeStepGraphReservation> {
+        let mut debited = self
+            .debited
+            .lock()
+            .expect("whole-step graph debit lock is never poisoned");
+        let next = debited.plus(required)?;
+        if !next.within(self.census) {
+            return None;
+        }
+        *debited = next;
+        Some(WholeStepGraphReservation {
+            hold: Arc::clone(self),
+            census: required,
+        })
+    }
+
+    /// Whether this hold belongs to `device`.
+    pub(crate) fn is_for_device(&self, device: &Arc<DeviceInner>) -> bool {
+        Arc::ptr_eq(&self.device, device)
     }
 }
 
@@ -376,6 +531,7 @@ impl GraphHold {
     /// more than their owners do. The bytes the device is no longer
     /// charged, none for a growth.
     fn resize(&mut self, census: GraphCensus) -> Result<u64, ExecutionError> {
+        debug_assert!(!self.private, "private whole-step holds are not resized");
         let shrinks = census.within(self.census);
         let (budget, freed) = {
             let mut budget = self.device.native.graph_budget.lock().expect("graph budget lock is never poisoned");
@@ -384,7 +540,8 @@ impl GraphHold {
                 .minus(self.census)
                 .and_then(|rest| rest.plus(census))
                 .expect("a hold's census is part of its device's budget");
-            let freed = budget.charge(&self.device, resized)?;
+            let private_census = budget.private_census;
+            let freed = budget.charge(&self.device, resized, private_census)?;
             (budget.census, freed)
         };
         self.census = census;
@@ -398,10 +555,12 @@ impl GraphHold {
     /// charged.
     fn release(self) -> u64 {
         let hold = std::mem::ManuallyDrop::new(self);
-        // SAFETY: `hold` is never used or dropped again; its device is read
-        // out of it once, and dropped once `unhold` returns.
+        // SAFETY: `hold` is never used or dropped again; its fields are read
+        // out once, and dropped once `unhold` returns.
         let device = unsafe { std::ptr::read(&hold.device) };
-        Self::unhold(&device, hold.census)
+        let debited = unsafe { std::ptr::read(&hold.debited) };
+        drop(debited);
+        Self::unhold(&device, hold.census, hold.private)
     }
 
     /// The budget shrinks by `census`, a hold's. Once no hold is live the
@@ -410,12 +569,28 @@ impl GraphHold {
     /// hold dropped would otherwise never be freed). A submission that
     /// records or fits graphs holds its runs' holds throughout, so this
     /// never runs beneath one. The bytes the device is no longer charged.
-    fn unhold(device: &Arc<DeviceInner>, census: GraphCensus) -> u64 {
+    fn unhold(device: &Arc<DeviceInner>, census: GraphCensus, private: bool) -> u64 {
+        if private {
+            let mut budget = device
+                .native
+                .graph_budget
+                .lock()
+                .expect("graph budget lock is never poisoned");
+            let ordinary = budget.census;
+            let shrunk_private = budget
+                .private_census
+                .minus(census)
+                .expect("a private hold's census is part of its device's private budget");
+            return budget
+                .charge(device, ordinary, shrunk_private)
+                .expect("a smaller census reserves nothing, so its charge is never refused");
+        }
         let (unheld, shrunk, freed) = {
             let mut budget = device.native.graph_budget.lock().expect("graph budget lock is never poisoned");
             let shrunk = budget.census.minus(census).expect("a hold's census is part of its device's budget");
+            let private_census = budget.private_census;
             let freed = budget
-                .charge(device, shrunk)
+                .charge(device, shrunk, private_census)
                 .expect("a smaller census reserves nothing, so its charge is never refused");
             budget.holds -= 1;
             (budget.holds == 0, shrunk, freed)
@@ -634,7 +809,7 @@ impl Drop for SlotGraphs {
 
 impl Drop for GraphHold {
     fn drop(&mut self) {
-        Self::unhold(&self.device, self.census);
+        Self::unhold(&self.device, self.census, self.private);
     }
 }
 
@@ -3702,6 +3877,27 @@ pub(crate) trait DispatchList {
     fn upload_mirror(&self, _call: usize) -> Option<(&Allocation, &Allocation, u64)> {
         None
     }
+    /// External CUDA operations (`DirectExternalOp`) placed at `boundary`,
+    /// before call `boundary` (`count()` after the last), in order.
+    fn cuda_external_ops(&self, _boundary: usize) -> &[seismic_cuda::DirectExternalOp] {
+        &[]
+    }
+    /// Whether any boundary carries external CUDA operations.
+    fn has_cuda_external_ops(&self) -> bool {
+        false
+    }
+    /// Private `GraphHold` census authorizing whole-sequence CUDA graph
+    /// recording when `has_cuda_external_ops()` is true (`None` = unauthorized,
+    /// must fall back to direct stream launch without borrowing unrelated
+    /// device graph budget).
+    fn whole_step_hold_budget(&self) -> Option<GraphCensus> {
+        None
+    }
+    /// Optional fault-injection hook for testing direct-fallback partial
+    /// enqueue: fail after issuing `n` CUDA external ops in direct mode.
+    fn fail_direct_after_external_ops(&self) -> Option<usize> {
+        None
+    }
     /// True view extent (`site_bytes`) and optional suballocation owner
     /// `(lease_identity, WeakDep)` (e.g. [`crate::pool::SlabHold`] for pooled
     /// views inside a shared `PoolBlock`) for each buffer bound by call
@@ -3739,6 +3935,29 @@ pub struct NativeSubmission {
     /// Completion-owned resource lease acquired before matching, updating, or
     /// issuing work; dropped only after `Drop` retires `route` first.
     _lease: graph_replays::BindingLease,
+}
+
+impl NativeSubmission {
+    /// Wrap a directly launched CUDA `DirectSubmission` (e.g. from a cached
+    /// immutable [`graph::CompiledWholeStep`]) into a [`NativeSubmission`]
+    /// retaining `retained` until completion retires.
+    pub(super) fn from_cuda_direct(
+        submission: seismic_cuda::direct::DirectSubmission,
+        retained: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Self {
+        let mut lease = graph_replays::BindingLease::new();
+        lease.push(retained);
+        Self {
+            route: Arc::new(RouteSubmission::Committed(Committed::Cuda(submission))),
+            gates: Vec::new(),
+            barriers: Vec::new(),
+            _lease: lease,
+        }
+    }
+
+    pub(super) fn completion(&self) -> Arc<dyn DeviceCompletion> {
+        self.route.clone()
+    }
 }
 
 impl Drop for NativeSubmission {
@@ -4566,6 +4785,7 @@ fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Res
             opened.service(),
             &first.public_device.native.cuda_replays,
             first.public_device.native.graph_budget(),
+            &first.public_device.native,
             work,
         ),
         #[cfg(not(target_os = "macos"))]
@@ -5409,5 +5629,48 @@ mod graph_segments_tests {
             graph,
         };
         assert_eq!(graph_segments(&list, Some(&[direct_run])), vec![(0..2, 2), (2..4, 4)]);
+    }
+
+    #[test]
+    fn whole_step_graph_hold_debits_exclusively_across_live_reservations() {
+        use super::{GraphCensus, GraphHold};
+        let device = crate::devices::Devices::discover(&[])
+            .expect("discover devices")
+            .open_backend(seismic_lang::registry::BackendName::Cpu)
+            .expect("open CPU device");
+        let hold = Arc::new(
+            GraphHold::whole_step(&device, 64, 1).expect("reserve 1 whole-step graph"),
+        );
+        let full = hold.census();
+        assert_eq!(hold.debited_census(), GraphCensus::default());
+
+        // First live compile debits the full census of `hold`.
+        let first = hold
+            .try_reserve_whole_step(full)
+            .expect("first live compile reserves full hold census");
+        assert_eq!(hold.debited_census(), full);
+
+        // Second concurrent compile against the SAME hold MUST be refused while
+        // the first reservation is live (cannot over-borrow the full census).
+        assert!(
+            hold.try_reserve_whole_step(full).is_none(),
+            "second live compile must not over-borrow an already-debited GraphHold"
+        );
+        let one_launch = GraphCensus::graph(GraphCensus::launch(0)).unwrap();
+        assert!(
+            hold.try_reserve_whole_step(one_launch).is_none(),
+            "even a 1-launch graph must be refused when hold census is fully debited"
+        );
+
+        // Dropping the first reservation credits the hold back so a subsequent
+        // compile succeeds.
+        drop(first);
+        assert_eq!(hold.debited_census(), GraphCensus::default());
+        let second = hold
+            .try_reserve_whole_step(full)
+            .expect("compile succeeds once prior reservation is dropped");
+        assert_eq!(hold.debited_census(), full);
+        drop(second);
+        assert_eq!(hold.debited_census(), GraphCensus::default());
     }
 }
