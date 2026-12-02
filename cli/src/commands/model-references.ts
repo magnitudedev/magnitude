@@ -1,9 +1,11 @@
 import { homedir } from "node:os"
 import { isAbsolute, join, resolve } from "node:path"
 import {
+  ExploreGroupIdSchema,
   HuggingFaceRepositoryIdSchema,
   ModelIdSchema,
   type DrafterReference,
+  type ExploreGroupId,
   type HuggingFaceRepositoryId,
   type ModelId,
 } from "@magnitudedev/sdk"
@@ -95,17 +97,27 @@ export const parseHuggingFaceReference = (input: string): Option.Option<HuggingF
 export const huggingFaceFileOfModelId = (modelId: string): Option.Option<string> =>
   /^hf:[^/]+\/[^/]+\/.+\.gguf$/i.test(modelId) ? Option.some(modelId.slice("hf:".length)) : Option.none()
 
+export const MODEL_REFERENCE_MESSAGE = "Expected a model ID, a Hugging Face link, or owner/repo[:QUANT]"
+
+/** Whether a string can name an Explore model group without its quant (such as `lfm3-1.7b`). */
+export const isExploreGroupReference = (input: string): boolean =>
+  Schema.is(ExploreGroupIdSchema)(input) && !/\s/.test(input) && !isLocalPathReference(input)
+
 export type PullReference =
   | { readonly _tag: "Model"; readonly modelId: ModelId }
   | { readonly _tag: "Legacy"; readonly alias: string }
+  | { readonly _tag: "ExploreGroup"; readonly groupId: ExploreGroupId }
   | { readonly _tag: "HuggingFace"; readonly reference: HuggingFaceReference }
 
 export const parsePullReference = (input: string): Effect.Effect<PullReference, ModelCommandError> => {
+  if (input.length === 0 || isLocalPathReference(input)) return fail(`${MODEL_REFERENCE_MESSAGE}: ${input}`)
   if (isModelId(input)) return Effect.succeed({ _tag: "Model", modelId: input })
   if (isLegacyModelAlias(input)) return Effect.succeed({ _tag: "Legacy", alias: input })
   return Option.match(parseHuggingFaceReference(input), {
-    onNone: () => fail(`Expected a model ID, a Hugging Face link, or owner/repo[:QUANT]: ${input}`),
     onSome: (reference) => Effect.succeed({ _tag: "HuggingFace" as const, reference }),
+    onNone: () => isExploreGroupReference(input)
+      ? Effect.succeed({ _tag: "ExploreGroup" as const, groupId: input as ExploreGroupId })
+      : fail(`${MODEL_REFERENCE_MESSAGE}: ${input}`),
   })
 }
 

@@ -645,6 +645,34 @@ describe("pull and model mutations", () => {
     expect(result).toMatchObject({ _tag: "Right", right: { _tag: "Model", modelId: model.modelId, outcome: "Installing" } })
   })
 
+  it("resolves an Explore group slug in models pull to the chosen quant just like models show", async () => {
+    const model = makeCatalogModel()
+    const { client, models } = fakeClient({
+      getCatalog: () => Effect.succeed(catalogState([model])),
+      getRecommendations: () => Effect.succeed({
+        models: [{
+          base: "lfm3-1.7b" as never,
+          developer: { id: "liquid" as never, name: "Liquid AI", country: "US" as never },
+          chosen: Option.some(model.modelId),
+          rungs: [model.modelId],
+          meetsTarget: true,
+        }],
+        families: [],
+        rungs: 1,
+        measured: 1,
+      }),
+      syncLocalModel: () => Effect.succeed({ outcome: "Installing" }),
+    })
+    const result = await run(pull(client, "lfm3-1.7b", pullReference("lfm3-1.7b"), drafterArgument("auto")))
+    expect(models.syncLocalModel).toHaveBeenCalledWith({ modelId: model.modelId })
+    expect(result).toMatchObject({ _tag: "Right", right: { _tag: "Model", modelId: model.modelId, outcome: "Installing" } })
+
+    const unknown = await run(pull(client, "owner", pullReference("owner"), drafterArgument("auto")))
+    expect(unknown._tag === "Left" && (unknown.left as { message: string }).message).toBe(
+      "Expected a model ID, a Hugging Face link, or owner/repo[:QUANT]: owner",
+    )
+  })
+
   it("passes on the service's refusal of a model that doesn't fit, which can't be forced", async () => {
     const model = makeCatalogModel()
     const { client } = fakeClient({

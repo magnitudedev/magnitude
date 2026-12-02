@@ -15,8 +15,9 @@ import {
 const pullReference = (input: string) => Effect.runSync(Effect.either(parsePullReference(input)))
 
 describe("model references", () => {
-  it("parses canonical IDs, legacy aliases, and Hugging Face repositories for pull", () => {
+  it("parses canonical IDs, legacy aliases, Explore group slugs, and Hugging Face repositories for pull", () => {
     expect(pullReference("qwen-test:gguf:q4")).toEqual(Either.right({ _tag: "Legacy", alias: "qwen-test:gguf:q4" }))
+    expect(pullReference("lfm3-1.7b")).toEqual(Either.right({ _tag: "ExploreGroup", groupId: "lfm3-1.7b" }))
     expect(pullReference("hf:owner/repo/model.gguf")).toEqual(Either.right({ _tag: "Model", modelId: "hf:owner/repo/model.gguf" }))
     expect(pullReference("HauhauCS/Qwen-GGUF:Q4_K_P")).toEqual(Either.right({
       _tag: "HuggingFace",
@@ -24,8 +25,9 @@ describe("model references", () => {
     }))
     expect(pullReference("HauhauCS/Qwen-GGUF")).toMatchObject(Either.right({ reference: { version: Option.none() } }))
     expect(Either.isLeft(pullReference("owner/repo:"))).toBe(true)
-    expect(Either.isLeft(pullReference("owner"))).toBe(true)
+    expect(Either.isLeft(pullReference("not a model"))).toBe(true)
     expect(Either.isLeft(pullReference("a/b/c"))).toBe(true)
+    expect(Either.isLeft(pullReference("models/q.gguf"))).toBe(true)
   })
 
   it("reads the Hugging Face file a model ID names", () => {

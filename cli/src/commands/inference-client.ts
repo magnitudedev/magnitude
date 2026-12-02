@@ -1,7 +1,7 @@
-import { findLocalModelById, type CountryCode, type LocalModel, type MagnitudeClient, type ModelCatalogState, type ModelId } from "@magnitudedev/sdk"
+import { findLocalModelById, type CountryCode, type ExploreGroupId, type LocalModel, type MagnitudeClient, type ModelCatalogState, type ModelId } from "@magnitudedev/sdk"
 import { Context, Effect, Option, type Scope } from "effect"
 import { existingAcnConnection } from "../server/acn-connection"
-import { ModelCommandError, parseModelIdReference, type ModelIdReference } from "./model-references"
+import { MODEL_REFERENCE_MESSAGE, ModelCommandError, parseModelIdReference, type ModelIdReference } from "./model-references"
 
 export type CliModelsClient = Pick<MagnitudeClient, "models" | "huggingFace">
 
@@ -55,6 +55,21 @@ const resolveModelIdReference = (client: CliModelsClient, ref: ModelIdReference)
 /** Resolves a canonical model ID or legacy `<base>:<variant>` alias against the catalog. */
 export const resolveModelId = (client: CliModelsClient, input: string): Effect.Effect<ModelId, unknown> =>
   parseModelIdReference(input.trim()).pipe(Effect.flatMap((ref) => resolveModelIdReference(client, ref)))
+
+/** Resolves an Explore group slug (`lfm3-1.7b`) to the quant chosen for this computer (or its first rung). */
+export const resolveExploreGroupModelId = (
+  client: CliModelsClient,
+  groupId: ExploreGroupId,
+): Effect.Effect<ModelId, unknown> =>
+  readRecommendations(client, Option.none()).pipe(
+    Effect.map(({ models }) => Option.fromNullable(models.find(({ base }) => base === groupId.toLowerCase())).pipe(
+      Option.flatMap(({ chosen, rungs }) => Option.orElse(chosen, () => Option.fromNullable(rungs[0]))),
+    )),
+    Effect.flatMap(Option.match({
+      onNone: () => Effect.fail(new ModelCommandError({ message: `${MODEL_REFERENCE_MESSAGE}: ${groupId}` })),
+      onSome: Effect.succeed,
+    })),
+  )
 
 /** Validates the model ID syntax before connecting to the service, then resolves legacy aliases if needed. */
 export const withResolvedModelId = <A>(

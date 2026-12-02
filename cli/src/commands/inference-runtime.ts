@@ -12,9 +12,7 @@ import {
 } from "@magnitudedev/client-common"
 import {
   CountryCodeSchema,
-  ExploreGroupIdSchema,
   LocalModelFamilySchema,
-  ModelIdSchema,
   TARGET_TOKENS_PER_SECOND,
   localModelIntelligence,
   localModelIsRecommended,
@@ -33,6 +31,7 @@ import {
   readCatalog,
   readHardware,
   readRecommendations,
+  resolveExploreGroupModelId,
   resolveModelId,
   withClient,
 } from "./inference-client"
@@ -41,10 +40,8 @@ import { inspectionJson, readInspection, renderInspection, type InspectionView }
 import { ExploreModelJsonSchema, LocalInferenceHardwareJsonSchema, LocalModelJsonSchema } from "./json-schemas"
 import {
   huggingFaceFileOfModelId,
-  isLegacyModelAlias,
-  isLocalPathReference,
   ModelCommandError,
-  parseHuggingFaceReference,
+  parsePullReference,
 } from "./model-references"
 import {
   modelDetailResultJson,
@@ -310,37 +307,30 @@ export const renderShowResult = (result: ShowResult): string => result._tag === 
   ? renderModelDetailResult(result.result)
   : renderInspection(result.view)
 
-const SHOW_REFERENCE = "Expected a model ID, a Hugging Face link, or owner/repo[:QUANT]"
-
 export const showModel = (input: string, options: JsonOption = {}) => commandEffect({
   effect: Effect.gen(function* () {
     const reference = input.trim()
-    if (reference.length === 0 || isLocalPathReference(reference)) {
-      return yield* new ModelCommandError({ message: `${SHOW_REFERENCE}: ${reference}` })
+    const parsed = yield* parsePullReference(reference)
+    switch (parsed._tag) {
+      case "Model":
+      case "Legacy":
+        return yield* withClient((client) => Effect.gen(function* () {
+          const modelId = yield* resolveModelId(client, reference)
+          // A Hugging Face model's ID names its file, so one not on this computer is shown as that file in its repository.
+          const hubFile = huggingFaceFileOfModelId(modelId)
+          if (Option.isSome(hubFile) && !(yield* knowsModel(client, modelId))) {
+            return { _tag: "Repository" as const, view: yield* readInspection(client, hubFile.value) }
+          }
+          return { _tag: "Model" as const, result: yield* readModelDetail(client, modelId) }
+        }))
+      case "ExploreGroup":
+        return yield* withClient((client) => resolveExploreGroupModelId(client, parsed.groupId).pipe(
+          Effect.flatMap((modelId) => readModelDetail(client, modelId)),
+          Effect.map((result) => ({ _tag: "Model" as const, result })),
+        ))
+      case "HuggingFace":
+        return { _tag: "Repository" as const, view: yield* withClient((client) => readInspection(client, reference)) }
     }
-    if (Schema.is(ModelIdSchema)(reference) || isLegacyModelAlias(reference)) {
-      return yield* withClient((client) => Effect.gen(function* () {
-        const modelId = yield* resolveModelId(client, reference)
-        // A Hugging Face model's ID names its file, so one not on this computer is shown as that file in its repository.
-        const hubFile = huggingFaceFileOfModelId(modelId)
-        if (Option.isSome(hubFile) && !(yield* knowsModel(client, modelId))) {
-          return { _tag: "Repository" as const, view: yield* readInspection(client, hubFile.value) }
-        }
-        return { _tag: "Model" as const, result: yield* readModelDetail(client, modelId) }
-      }))
-    }
-    if (Option.isNone(parseHuggingFaceReference(reference))) {
-      // An Explore model named without its quant (`lfm3-1.7b`) is shown at the quant chosen for this computer.
-      if (!Schema.is(ExploreGroupIdSchema)(reference)) return yield* new ModelCommandError({ message: `${SHOW_REFERENCE}: ${reference}` })
-      const rung = yield* withClient((client) => readRecommendations(client, Option.none())).pipe(
-        Effect.map(({ models }) => Option.fromNullable(models.find(({ base }) => base === reference.toLowerCase())).pipe(
-          Option.flatMap(({ chosen, rungs }) => Option.orElse(chosen, () => Option.fromNullable(rungs[0])))),
-        ),
-      )
-      if (Option.isNone(rung)) return yield* new ModelCommandError({ message: `${SHOW_REFERENCE}: ${reference}` })
-      return { _tag: "Model" as const, result: yield* withClient((client) => readModelDetail(client, rung.value)) }
-    }
-    return { _tag: "Repository" as const, view: yield* withClient((client) => readInspection(client, reference)) }
   }),
   render: renderShowResult,
   json: asJson(options, showResultJson),

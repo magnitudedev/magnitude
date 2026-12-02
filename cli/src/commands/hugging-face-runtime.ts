@@ -45,7 +45,7 @@ import {
 } from "@magnitudedev/sdk"
 import { Effect, Option, Schema, Stream } from "effect"
 import { renderDrafterChoices } from "./drafter-output"
-import { catalogProducts, knowsModel, readCatalog, readHardware, resolveModelId, withClient, type CliModelsClient } from "./inference-client"
+import { catalogProducts, knowsModel, readCatalog, readHardware, resolveExploreGroupModelId, resolveModelId, withClient, type CliModelsClient } from "./inference-client"
 import { CandidateInspectionJsonSchema, HuggingFaceSearchResponseJsonSchema } from "./json-schemas"
 import {
   absolutePath,
@@ -650,6 +650,10 @@ export const pull = (
       return resolveModelId(client, reference.alias).pipe(
         Effect.flatMap((modelId) => pull(client, input, { _tag: "Model", modelId }, drafter, force)),
       )
+    case "ExploreGroup":
+      return resolveExploreGroupModelId(client, reference.groupId).pipe(
+        Effect.flatMap((modelId) => pull(client, input, { _tag: "Model", modelId }, drafter, force)),
+      )
     case "Model": {
       const { modelId } = reference
       return Effect.gen(function* () {
@@ -695,15 +699,21 @@ export const pullModel = (
     const reference = yield* parsePullReference(modelInput.trim())
     if (options.only !== undefined) {
       const part = yield* parseModelPart(options.only)
-      if ((reference._tag !== "Model" && reference._tag !== "Legacy") || options.drafter !== undefined || options.force === true) {
+      if (reference._tag === "HuggingFace" || options.drafter !== undefined || options.force === true) {
         return yield* new ModelCommandError({ message: "--only applies only to a model ID, without --drafter or --force." })
       }
-      return yield* withClient((client) => resolveModelId(client, modelInput).pipe(
-        Effect.flatMap((modelId) => pullPart(client, modelId, part)),
-      ))
+      return yield* withClient((client) => (
+        reference._tag === "ExploreGroup"
+          ? resolveExploreGroupModelId(client, reference.groupId)
+          : resolveModelId(client, modelInput)
+      ).pipe(Effect.flatMap((modelId) => pullPart(client, modelId, part))))
     }
-    if ((reference._tag === "Model" || reference._tag === "Legacy") && options.drafter !== undefined) {
-      const id = reference._tag === "Model" ? reference.modelId : reference.alias
+    if (reference._tag !== "HuggingFace" && options.drafter !== undefined) {
+      const id = reference._tag === "Model"
+        ? reference.modelId
+        : reference._tag === "Legacy"
+          ? reference.alias
+          : reference.groupId
       return yield* new ModelCommandError({
         message: `Change this model's drafter with: magnitude models drafter ${id} <auto | none | drafter>`,
       })
