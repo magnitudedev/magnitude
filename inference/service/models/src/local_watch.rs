@@ -291,7 +291,13 @@ impl RootWatcher {
             } else {
                 RecursiveMode::NonRecursive
             };
-            if let Err(error) = watcher.watch(watch_path, mode) {
+            #[cfg(windows)]
+            let watch_result = std::fs::metadata(watch_path)
+                .map_err(|error| notify::Error::io(error).add_path(watch_path.clone()))
+                .and_then(|_| watcher.watch(watch_path, mode));
+            #[cfg(not(windows))]
+            let watch_result = watcher.watch(watch_path, mode);
+            if let Err(error) = watch_result {
                 let message = error.to_string();
                 if should_warn_watch_error(prior_errors, watch_path, &message) {
                     tracing::warn!(
