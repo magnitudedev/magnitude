@@ -1973,6 +1973,108 @@ impl ReleaseCatalog {
         self
     }
 
+    /// This catalog with in-memory release planner headers for `model`'s target (and optional
+    /// separate draft) so `bundle_headers` serves virtual in-memory `target/...` / `draft/...`
+    /// paths as a shipped release bundle does. For tests that carry no planner bundle file.
+    pub fn with_bundle_headers(
+        mut self,
+        model: &RecommendableModel,
+        target_headers: BTreeMap<PathBuf, Vec<u8>>,
+        draft_headers: BTreeMap<PathBuf, Vec<u8>>,
+    ) -> Result<Self, InventoryError> {
+        let mut raw_inputs = BTreeMap::<String, Vec<u8>>::new();
+        let mut build_pkg = |package: &ModelPackage,
+                             headers: &BTreeMap<PathBuf, Vec<u8>>|
+         -> Result<ReleasePlannerPackage, InventoryError> {
+            let primary = package
+                .primary_weights()
+                .ok_or_else(|| InventoryError::NotReady("package has no primary weights".to_owned()))?;
+            let mut components = Vec::with_capacity(package.files.len());
+            for file in &package.files {
+                let bytes = headers.get(&file.path).ok_or_else(|| {
+                    InventoryError::Integrity(format!(
+                        "missing test header for {}",
+                        file.path.display()
+                    ))
+                })?;
+                let digest = planner_bundle::sha256(bytes);
+                let header_size_bytes = u64::try_from(bytes.len()).map_err(|_| {
+                    InventoryError::Integrity("planner header is too large".to_owned())
+                })?;
+                raw_inputs.entry(digest.clone()).or_insert_with(|| bytes.clone());
+                let role = match file.role {
+                    ModelFileRole::Weights => ComponentRole::Weights,
+                    ModelFileRole::Projector => ComponentRole::Projector,
+                    ModelFileRole::Draft => ComponentRole::Draft,
+                    ModelFileRole::Mtp => ComponentRole::Mtp,
+                    ModelFileRole::Auxiliary => ComponentRole::Auxiliary,
+                };
+                components.push(ReleasePlannerComponent {
+                    component: ModelComponent {
+                        path: file.path.clone(),
+                        role,
+                        size_bytes: file.size_bytes,
+                        content: magnitude_service_contracts::ContentIdentity::Sha256 {
+                            value: file.sha256.clone(),
+                        },
+                        shard_index: None,
+                        relationship: None,
+                    },
+                    header_digest: digest,
+                    header_size_bytes,
+                });
+            }
+            Ok(ReleasePlannerPackage {
+                package: package.clone(),
+                validation: PackageValidation::Valid,
+                properties: InventoryProperties::Pending,
+                primary_gguf: primary.path.clone(),
+                components,
+                weight_sample: None,
+            })
+        };
+        let bundle = &model.configuration.bundle;
+        let (target_pkg, draft_pkg) = match bundle {
+            ServableModelBundle::Standalone { package } => (package, None),
+            ServableModelBundle::SpeculativeDecoding {
+                target,
+                draft_source,
+                ..
+            } => (
+                target,
+                match draft_source {
+                    SpeculativeDraftSource::Embedded => None,
+                    SpeculativeDraftSource::Separate { draft } => Some(draft),
+                },
+            ),
+        };
+        let target = build_pkg(target_pkg, &target_headers)?;
+        let draft = match draft_pkg {
+            Some(pkg) if !draft_headers.is_empty() => Some(build_pkg(pkg, &draft_headers)?),
+            _ => None,
+        };
+        let mut planner_inputs = (*self.planner_inputs).clone();
+        planner_inputs.insert(
+            servable_model_bundle_key_for_bundle(bundle),
+            ReleasePlannerInput {
+                model_id: model.model_id.clone(),
+                variant_id: model.variant_id.clone(),
+                target,
+                draft,
+            },
+        );
+        let manifest = serde_json::to_vec(&ReleasePlannerManifest {
+            planner_inputs: planner_inputs.clone(),
+        })
+        .map_err(|error| InventoryError::Internal(error.to_string()))?;
+        let bytes = planner_bundle::encode(&manifest, &raw_inputs, |_, _| {})
+            .map_err(InventoryError::Integrity)?;
+        let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+        self.planner_inputs = Arc::new(planner_inputs);
+        self.planner_bundle = Arc::new(PlannerBundle::parse(bytes).map_err(InventoryError::Integrity)?);
+        Ok(self)
+    }
+
     /// The weight sample of a catalog bundle's target, when the release bundle carries one.
     #[must_use]
     pub fn target_weight_sample(&self, bundle_key: &ServableModelBundleKey) -> Option<&WeightSample> {
@@ -2010,6 +2112,11 @@ impl ReleaseBundleHeaders {
     #[must_use]
     pub fn draft(&self) -> Option<&Path> {
         self.draft.as_deref()
+    }
+
+    #[must_use]
+    pub fn contains(&self, path: &Path) -> bool {
+        self.files.contains_key(path)
     }
 }
 

@@ -5281,6 +5281,132 @@ async fn a_catalog_model_with_built_in_heads_serves_them_while_its_catalog_draft
     );
 }
 
+/// Regression: assessing an explicit Hugging Face drafter (`chosen_candidate` -> `other_drafter` ->
+/// `drafter_verdict` with `ModelMethod::Auto`) against a catalog target backed by in-memory
+/// `ReleaseBundleHeaders` (virtual `target/...` paths not on disk) must resolve the target header
+/// from `ReleaseBundleHeaders` rather than failing `std::fs::metadata("target/...")` with
+/// `NotFound` / Windows `os error 3`, and `enrich_model` must also reuse an already-assessed
+/// non-automatic candidate on `Reach::Local`.
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_hf_drafter_against_release_bundle_catalog_target_resolves() {
+    use super::Reach;
+    use magnitude_service_contracts::models::DrafterChoice;
+    let requirements = Requirements::of(QWEN_FILE).await;
+    let budget = (requirements.heads + requirements.dflash) / 2;
+    let dflash_ref = DrafterReference::HuggingFace {
+        repository: HuggingFaceRepositoryId::new(QWEN_DRAFT.to_owned()).unwrap(),
+        commit: commit('2'),
+        path: QWEN_DRAFT_FILE.to_owned(),
+    };
+    let local_models = LocalModelsConfiguration {
+        drafters: vec![magnitude_service_contracts::models::DrafterAttachment {
+            model_id: qwen_catalog_id(),
+            drafter: DrafterChoice::Reference {
+                reference: dflash_ref.clone(),
+            },
+        }],
+        ..LocalModelsConfiguration::default()
+    };
+    let fixture = fixture_from(
+        Vec::new(),
+        local_models.clone(),
+        false,
+        BTreeMap::new(),
+        true,
+        requirements.with_budget(budget),
+    )
+    .await;
+    let catalog = fixture.assessor.release_catalog().catalog().clone();
+    let qwen_model = catalog
+        .models
+        .iter()
+        .find(|model| model.model_id.as_str() == "qwen3.5-4b")
+        .expect("qwen catalog model")
+        .clone();
+    let target_file = fixture_file(&format!("headers/{QWEN_FILE}.gz"), QWEN_FILE);
+    let draft_file = fixture_file(&format!("headers/{QWEN_DRAFT_FILE}.gz"), QWEN_DRAFT_FILE);
+    let release = Arc::new(
+        ReleaseCatalog::without_material(catalog.clone())
+            .expect("release catalog")
+            .with_bundle_headers(
+                &qwen_model,
+                BTreeMap::from([(PathBuf::from(QWEN_FILE), target_file.header)]),
+                BTreeMap::from([(PathBuf::from(QWEN_DRAFT_FILE), draft_file.header)]),
+            )
+            .expect("release bundle headers"),
+    );
+    assert!(
+        release
+            .bundle_headers(&qwen_model.configuration.bundle)
+            .expect("bundle headers")
+            .is_some(),
+        "catalog target must use virtual ReleaseBundleHeaders paths"
+    );
+    let resolver = ModelDomainResolver::new(Arc::clone(&fixture.models), catalog);
+    let assessor = Arc::new(ModelAssessor::new(
+        Arc::clone(&fixture.models),
+        resolver,
+        release,
+        requirements.with_budget(budget),
+    ));
+    let candidates = ManagedModelCandidates::new(
+        assessor,
+        Arc::clone(&fixture.lineage),
+        super::engine_architectures(),
+        Arc::new(StubLocal(Vec::new(), local_models)),
+        crate::assessment::HostDevice::new(&crate::device_lock::DeviceLock::default(), false),
+    );
+
+    // 1. Direct `chosen_candidate` (`other_drafter` -> `drafter_verdict`) with virtual target
+    //    paths and an empty `listed` slice must resolve via `StoredHeaders::release`.
+    let target = candidates
+        .model_target(&qwen_catalog_id(), Reach::Hub)
+        .await
+        .expect("catalog target");
+    assert!(
+        !target.material.target_shards[0].exists(),
+        "virtual ReleaseBundleHeaders target path must not exist on disk: {:?}",
+        target.material.target_shards
+    );
+    let checked = candidates
+        .chosen_candidate(&target, &dflash_ref, &[])
+        .await
+        .expect("chosen_candidate must assess explicit HF drafter against ReleaseBundleHeaders");
+    assert!(
+        matches!(
+            checked.verdict,
+            DrafterVerdict::Bound {
+                method: SpeculativeMethod::DFlash,
+                ..
+            }
+        ),
+        "expected Bound(DFlash), got {:?}",
+        checked.verdict
+    );
+
+    // 2. `enrich_model` on `Reach::Local` reuses the already-assessed non-automatic DFlash
+    //    candidate without failing or requiring a Hub round-trip.
+    let enriched = candidates
+        .enrich_model(&qwen_catalog_id(), Reach::Local)
+        .await
+        .expect("local enrichment");
+    let chosen = enriched
+        .chosen
+        .expect("non-automatic chosen drafter must populate enriched.chosen on Reach::Local");
+    assert_eq!(chosen.reference, dflash_ref);
+    assert!(
+        matches!(
+            chosen.verdict,
+            DrafterVerdict::Bound {
+                method: SpeculativeMethod::DFlash,
+                ..
+            }
+        ),
+        "expected Bound(DFlash), got {:?}",
+        chosen.verdict
+    );
+}
+
 fn folder_root(path: &std::path::Path) -> magnitude_service_contracts::models::ModelRoot {
     magnitude_service_contracts::models::ModelRoot {
         kind: magnitude_service_contracts::models::ModelRootKind::Folder,
@@ -6330,7 +6456,7 @@ async fn a_damaged_skeleton_payload_is_assessed_from_the_header_s_file() {
     let (_directory, store, path, digest, whole) = damaged_cached_header().await;
     let known = BTreeMap::from([(path.clone(), digest.clone())]);
     let served = std::sync::atomic::AtomicUsize::new(0);
-    let assessed = super::StoredHeaders::read(&store, known, |headers| {
+    let assessed = super::StoredHeaders::read(&store, known, None, |headers| {
         served.fetch_add(1, Ordering::Relaxed);
         header_answer(&headers.header(&path).unwrap().directory)
     });
@@ -6367,7 +6493,7 @@ async fn a_lost_skeleton_is_not_served_again_when_its_discard_fails() {
         .collect::<Vec<_>>();
     let known = BTreeMap::from([(path.clone(), digest)]);
     let passes = std::sync::atomic::AtomicUsize::new(0);
-    let assessed = super::StoredHeaders::read(&store, known, |headers| {
+    let assessed = super::StoredHeaders::read(&store, known, None, |headers| {
         let pass = passes.fetch_add(1, Ordering::Relaxed) + 1;
         assert!(pass <= 2, "a skeleton found lost is served again");
         for (file, bytes) in &cache {

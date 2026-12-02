@@ -110,6 +110,10 @@ struct DrafterMaterial {
 struct StoredHeaders {
     store: Arc<ManagedModelStore>,
     known: BTreeMap<PathBuf, String>,
+    /// Optional in-memory release headers for a catalog target whose virtual
+    /// `target/...` paths do not exist on disk, when paired with a separate
+    /// disk/preview drafter header in `known` or on disk.
+    release: Option<magnitude_service_models::ReleaseBundleHeaders>,
     /// The digests whose skeleton lost a payload in an earlier pass of the same read: never
     /// served again, whether or not discarding the cache entry took effect.
     lost: BTreeSet<String>,
@@ -127,11 +131,13 @@ impl StoredHeaders {
     fn read<T>(
         store: &Arc<ManagedModelStore>,
         known: BTreeMap<PathBuf, String>,
+        release: Option<magnitude_service_models::ReleaseBundleHeaders>,
         read: impl Fn(&Self) -> T,
     ) -> T {
         let mut headers = Self {
             store: Arc::clone(store),
             known,
+            release,
             lost: BTreeSet::new(),
             served: Mutex::default(),
         };
@@ -197,6 +203,11 @@ impl StoredHeaders {
 
 impl HeaderSource for StoredHeaders {
     fn header(&self, path: &Path) -> Result<FileHeader, ArtifactError> {
+        if let Some(release) = &self.release
+            && release.contains(path)
+        {
+            return release.header(path);
+        }
         let size = std::fs::metadata(path)?.len();
         let directory = match self.known.get(path).and_then(|digest| self.cached(digest)) {
             Some(directory) => directory?,
@@ -210,6 +221,15 @@ impl HeaderSource for StoredHeaders {
             }
         };
         Ok(FileHeader { directory, size })
+    }
+
+    fn same_file(&self, left: &Path, right: &Path) -> Result<bool, ArtifactError> {
+        if let Some(release) = &self.release
+            && (release.contains(left) || release.contains(right))
+        {
+            return Ok(left == right);
+        }
+        FileHeaders.same_file(left, right)
     }
 }
 
@@ -736,13 +756,23 @@ impl ManagedModelCandidates {
                 DrafterCategory::NextToModel | DrafterCategory::CuratedDrafter
             ) && candidate.automatic
         });
-        let drafters = automatic(all_candidates);
+        let drafters = automatic(all_candidates.clone());
         let chosen = match self.chosen_drafter(model_id).await {
             Some(reference) => {
                 if reach == Reach::Hub {
                     self.learn_drafter_content(&reference).await;
                 }
-                self.chosen_candidate(&target, &reference, &drafters).await
+                if drafters.iter().any(|candidate| candidate.reference == reference) {
+                    None
+                } else if let Some(candidate) = all_candidates
+                    .iter()
+                    .find(|candidate| candidate.reference == reference)
+                    .cloned()
+                {
+                    Some(candidate)
+                } else {
+                    self.chosen_candidate(&target, &reference, &drafters).await
+                }
             }
             None => None,
         };
@@ -1202,13 +1232,16 @@ impl ManagedModelCandidates {
         drafter: Option<&DrafterMaterial>,
         method: ModelMethod,
     ) -> Result<(ModelPackagePaths, CandidateHeaderSource), InventoryError> {
-        if drafter.is_none()
-            && let Some(target_pkg) = &target.package
-            && let Some(headers) = self.assessor.release_catalog().bundle_headers(
+        let release = match &target.package {
+            Some(target_pkg) => self.assessor.release_catalog().bundle_headers(
                 &ServableModelBundle::Standalone {
                     package: target_pkg.clone(),
                 },
-            )?
+            )?,
+            None => None,
+        };
+        if drafter.is_none()
+            && let Some(headers) = release
         {
             let paths = ModelPackagePaths {
                 target_shards: headers.target_shards().to_vec(),
@@ -1230,12 +1263,13 @@ impl ManagedModelCandidates {
             .chain(drafter.iter().flat_map(|drafter| &drafter.headers))
             .map(|(path, digest)| (path.clone(), digest.clone()))
             .collect::<BTreeMap<_, _>>();
-        let source = if known.is_empty() {
+        let source = if known.is_empty() && release.is_none() {
             CandidateHeaderSource::Files
         } else {
             CandidateHeaderSource::Stored {
                 store: Arc::clone(self.models()),
                 known,
+                release,
             }
         };
         Ok((paths, source))
@@ -4338,6 +4372,7 @@ enum CandidateHeaderSource {
     Stored {
         store: Arc<ManagedModelStore>,
         known: BTreeMap<PathBuf, String>,
+        release: Option<magnitude_service_models::ReleaseBundleHeaders>,
     },
 }
 
@@ -4350,9 +4385,11 @@ impl CandidateHeaderSource {
         match self {
             Self::Release(headers) => ModelAssessor::prepare_from_headers(paths, &headers, structure),
             Self::Files => ModelAssessor::prepare_from_headers(paths, &FileHeaders, structure),
-            Self::Stored { store, known } => StoredHeaders::read(&store, known, |headers| {
-                ModelAssessor::prepare_from_headers(paths, headers, structure)
-            }),
+            Self::Stored { store, known, release } => {
+                StoredHeaders::read(&store, known, release, |headers| {
+                    ModelAssessor::prepare_from_headers(paths, headers, structure)
+                })
+            }
         }
     }
 }
@@ -5622,7 +5659,7 @@ fn read_cached_in_store<T>(
     digest: &str,
     read: impl Fn(&Directory) -> Option<T>,
 ) -> Option<T> {
-    StoredHeaders::read(store, BTreeMap::new(), |headers| {
+    StoredHeaders::read(store, BTreeMap::new(), None, |headers| {
         let directory = magnitude_service_models::gguf::known_tensors(headers.cached(digest)?);
         read(&directory.ok()?)
     })
