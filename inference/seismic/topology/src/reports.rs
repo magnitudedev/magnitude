@@ -440,6 +440,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             tensor_operations: false,
             prefers_direct_prefill: false,
             has_side_queue: false,
+            wddm: false,
             properties: reports.cpu.properties,
         });
         if reports.cpu.availability == Availability::Available {
@@ -486,6 +487,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             tensor_operations: metal.tensor_operations,
             prefers_direct_prefill: false,
             has_side_queue: false,
+            wddm: false,
             properties: metal.properties,
         });
         if metal.admission.is_err() {
@@ -554,6 +556,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             tensor_operations: false,
             prefers_direct_prefill: cuda.prefers_direct_prefill,
             has_side_queue: true,
+            wddm: cuda.luid.is_some(),
             properties: cuda.properties,
         });
         let paths = match placement {
@@ -639,6 +642,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             tensor_operations: false,
             prefers_direct_prefill: false,
             has_side_queue: vulkan.has_side_queue,
+            wddm: false,
             properties: vulkan.properties,
         });
         // A device whose memory is the host's: its heaps together state one

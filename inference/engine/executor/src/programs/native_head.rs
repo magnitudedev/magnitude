@@ -3604,6 +3604,7 @@ mod composition_tests {
             seismic::NativeAllocations::EXACT,
             Some(crate::planning::HostTier::Linked),
             true,
+            false,
             &definition,
         )
         .unwrap();

@@ -51,15 +51,17 @@ struct StreamSyncPool {
 }
 
 /// Upper bound on idle pooled events per kind so a burst never hoards handles.
-const MAX_POOLED_EVENTS: usize = 256;
+const MAX_POOLED_EVENTS: usize = 512;
 
 /// Number of `CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING` events
-/// pre-warmed at device open for unobserved compute submissions.
-const PREWARM_SYNC_EVENTS: usize = 32;
+/// pre-warmed at device open for unobserved compute submissions (large enough
+/// that 40–80+ layer models with pipelined step overlap never call
+/// `cuEventCreate` while a host-gated `WAIT_VALUE_32` flight is active).
+const PREWARM_SYNC_EVENTS: usize = 256;
 
 /// Number of `CU_EVENT_DISABLE_TIMING` events pre-warmed at device open for
-/// `TransferQueue` / `TransferSync` batches.
-const PREWARM_STREAM_SYNC_EVENTS: usize = 64;
+/// `TransferQueue` / `TransferSync` batches and host-gated flight tracking.
+const PREWARM_STREAM_SYNC_EVENTS: usize = 256;
 
 /// A pooled CUDA [`Event`] returned automatically to its owning [`EventPool`]
 /// on drop without invoking `cuEventDestroy_v2` on hot or host-gated paths.

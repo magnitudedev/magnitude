@@ -1,5 +1,35 @@
 # @magnitudedev/cli
 
+## 0.3.14
+
+### Patch Changes
+
+- [`054cfb0`](https://github.com/magnitudedev/magnitude/commit/054cfb06e70afda203a108b9c0105eaee7839474) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows WDDM CUDA streamed-MoE decode deadlocks by detecting WDDM via `cuDeviceGetLuid` (`Executor::is_wddm`) and gating unified `decode_dma` (`BatchMemOp(WAIT_VALUE_32)` compute-stream parks) off on WDDM while keeping Linux, Windows TCC, and prefill `tier_copy_dma` intact.
+
+## 0.3.13
+
+### Patch Changes
+
+- [`da548ed`](https://github.com/magnitudedev/magnitude/commit/da548ed103dd19e71e35b53e082cff8d58f5333c) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Vulkan GLSL empty `struct packets_packet` syntax error (`packets.glsl:602`) that prevented vision-enabled (`vision_norm`) and banked MoE (`routed_output_sited`) models from compiling on Vulkan.
+
+- [`829c293`](https://github.com/magnitudedev/magnitude/commit/829c293c8236d7d93df38c521f4181758780623f) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows WDDM CUDA streamed-MoE decode deadlocks by synchronizing the transfer stream directly with `cuStreamSynchronize` without holding `TransferInner::issuing`, removing `cuLaunchHostFunc` from host-gated CUDA graph replays, and pre-warming `EventPool` for multi-step 40+ layer overlap.
+
+## 0.3.12
+
+### Patch Changes
+
+- [`3759598`](https://github.com/magnitudedev/magnitude/commit/3759598a77f1580b21f69aaf84fd65acaad2e3ac) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Stabilize chat kernel optimization status copy and anchor the right-aligned progress counter with `tabular-nums` so loading status no longer jumps during tuning.
+
+- [`3759598`](https://github.com/magnitudedev/magnitude/commit/3759598a77f1580b21f69aaf84fd65acaad2e3ac) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Separate Linux cgroup v2 `memory.high` from `memory.max` in host memory discovery, gate and back off discrete-GPU host-RAM bank passes during planning, and preserve Host RAM vs GPU VRAM store attribution in `memory_shortage` diagnostics ([#156](https://github.com/magnitudedev/magnitude/issues/156)).
+
+- [`3759598`](https://github.com/magnitudedev/magnitude/commit/3759598a77f1580b21f69aaf84fd65acaad2e3ac) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Pair repository-root vision projectors (`mmproj`) for subdirectory-sharded VLMs ([#301](https://github.com/magnitudedev/magnitude/issues/301)), partition target vs banked drafter streaming misses in `SpeculativePrice::streamed` ([#294](https://github.com/magnitudedev/magnitude/issues/294), [#326](https://github.com/magnitudedev/magnitude/issues/326)), and enforce matching operand recipes on `gated_delta_project_convolved` ([#328](https://github.com/magnitudedev/magnitude/issues/328)).
+
+- [`3759598`](https://github.com/magnitudedev/magnitude/commit/3759598a77f1580b21f69aaf84fd65acaad2e3ac) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Vulkan SPIR-V uniformity contract violations in DFlash2 kernels (`draft_select_chain` and `draft_top_k`) and stop misclassifying `owner/repo:file.gguf` drafter references as local paths in the CLI ([#327](https://github.com/magnitudedev/magnitude/issues/327)).
+
+- [`3759598`](https://github.com/magnitudedev/magnitude/commit/3759598a77f1580b21f69aaf84fd65acaad2e3ac) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Eliminate heavy GRF register spilling, local-array bloat, and cold-compile stalls across Vulkan decode kernels (`dense_expand`, `dense_output`, `gated_delta_project`, `routed_gate_up`, `routed_output`, `attention_decode`) and replace the `units = 1` fallback on Intel and other non-AMD/NVIDIA Vulkan GPUs ([#314](https://github.com/magnitudedev/magnitude/issues/314)).
+
+- [`3759598`](https://github.com/magnitudedev/magnitude/commit/3759598a77f1580b21f69aaf84fd65acaad2e3ac) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Prevent whole-bank MTP speculative decode from poisoning `T(0)` baseline timings or locking into slower passes by isolating cold/chained/re-anchor timings, accounting for flight-boundary observation overhead, and adding symmetric verify/plain backoff ([#322](https://github.com/magnitudedev/magnitude/issues/322)).
+
 ## 0.3.11
 
 ### Patch Changes

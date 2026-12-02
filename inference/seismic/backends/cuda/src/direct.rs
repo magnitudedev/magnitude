@@ -508,20 +508,14 @@ struct WordNode {
 
 enum WordKind {
     Wait,
-    /// A write's: the event recorded as it lands, which the waiters' wake
-    /// follows ([`DirectBatch::replay`]), and the wake of the word it binds
-    /// ([`DirectGraph::bind_word`]).
-    Write {
-        written: Event,
-        wake: Arc<Wake>,
-    },
+    Write,
 }
 
 impl WordKind {
     fn operation(&self) -> driver::WordOperation {
         match self {
             Self::Wait => driver::WordOperation::Wait,
-            Self::Write { .. } => driver::WordOperation::Write,
+            Self::Write => driver::WordOperation::Write,
         }
     }
 }
@@ -587,21 +581,11 @@ impl DirectGraphBuilder {
 
     /// Add a write after the nodes added so far: `word` becomes `value` once
     /// they complete, their writes visible first (as
-    /// [`DirectBatch::write_word`]), followed by an event-record node of its
-    /// own the word's waiters wake behind as each replay lands it
-    /// ([`DirectBatch::replay`]). A replay binds its word and value
-    /// ([`DirectGraph::bind_word`]). It counts as two launches of the
-    /// graph's memory.
+    /// [`DirectBatch::write_word`]). A replay binds its word and value
+    /// ([`DirectGraph::bind_word`]). It counts as one launch of the graph's
+    /// memory.
     pub fn write_word(&mut self, word: &HostWord, value: u32) -> Result<(), ExecutionError> {
-        let written = Event::new(self.device.context()).map_err(|error| self.driver_error(0, error))?;
-        self.push_word(
-            word,
-            value,
-            WordKind::Write {
-                written,
-                wake: word.wake.clone(),
-            },
-        )
+        self.push_word(word, value, WordKind::Write)
     }
 
     fn push_word(&mut self, word: &HostWord, value: u32, kind: WordKind) -> Result<(), ExecutionError> {
@@ -611,10 +595,6 @@ impl DirectGraphBuilder {
             .push_word(kind.operation(), address, value)
             .map_err(|error| self.driver_error(0, error))?;
         self.count_launch()?;
-        if let WordKind::Write { written, .. } = &kind {
-            self.graph.push_event(written).map_err(|error| self.driver_error(0, error))?;
-            self.count_launch()?;
-        }
         self.words.push(WordNode { id, address, value, kind });
         Ok(())
     }
@@ -781,9 +761,6 @@ impl DirectGraph {
                 .set_word(self.graph.word(index), node.kind.operation(), address, value)
                 .map_err(submission)?;
             (node.id, node.address, node.value) = (id, address, value);
-        }
-        if let WordKind::Write { wake, .. } = &mut node.kind {
-            *wake = word.wake.clone();
         }
         Ok(())
     }
@@ -968,24 +945,18 @@ impl DirectGraph {
 
 /// A 32-bit word in pinned host memory mapped into the device's address
 /// space, which the host and the device's stream both write and wait on.
-/// A host thread waiting for it sleeps ([`Self::wait`]): every write, the
-/// host's, a stream's ([`DirectBatch::write_word`]) or a graph's
-/// ([`DirectGraphBuilder::write_word`]), wakes it.
+/// Host writes wake waiters immediately via [`Wake`]; GPU writes are observed
+/// lock-free without issuing `cuLaunchHostFunc` (which takes the CUDA driver's
+/// context write-lock and can deadlock against parked `WAIT_VALUE_32` graphs
+/// on WDDM).
 pub struct HostWord {
     id: u64,
     mapped: driver::HostMapped,
     wake: Arc<Wake>,
-    /// Reusable sync-only event serialized across `cuEventRecord` +
-    /// `cuStreamWaitEvent` so `wake_after` never calls `cuEventCreate` /
-    /// `cuEventDestroy_v2` on hot transfer or compute paths.
-    written: Mutex<Event>,
 }
 
-/// What a [`HostWord`]'s waiters sleep on, which every write of the word
-/// notifies. Its mutex is a leaf lock — never held across a waiter's
-/// predicate — because [`wake_after_write`] runs on CUDA's `cuLaunchHostFunc`
-/// thread, which driver teardown (`cuMemHostUnregister`, `cuMemFree`) waits
-/// for while holding internal driver locks.
+/// What a [`HostWord`]'s waiters sleep on between short lock-free polls,
+/// notified immediately on host writes ([`HostWord::store`] / [`HostWord::wake`]).
 pub(crate) struct Wake {
     generation: Mutex<u64>,
     changed: Condvar,
@@ -1004,91 +975,40 @@ impl Wake {
     }
 
     fn wait(&self, reached: impl Fn() -> bool, timeout: std::time::Duration) -> bool {
+        if reached() {
+            return true;
+        }
         let deadline = std::time::Instant::now() + timeout;
+        let mut spins = 0u32;
         loop {
-            let seen = *self.generation.lock().expect("host word wake lock");
             if reached() {
                 return true;
             }
             let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 return false;
             };
-            let guard = self.generation.lock().expect("host word wake lock");
-            if *guard != seen {
-                continue;
+            if spins < 64 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else if spins < 128 {
+                std::thread::yield_now();
+                spins += 1;
+            } else {
+                let seen = *self.generation.lock().expect("host word wake lock");
+                if reached() {
+                    return true;
+                }
+                let guard = self.generation.lock().expect("host word wake lock");
+                if *guard != seen {
+                    continue;
+                }
+                let _ = self
+                    .changed
+                    .wait_timeout(guard, left.min(std::time::Duration::from_micros(200)))
+                    .expect("host word wake lock");
             }
-            let _ = self.changed.wait_timeout(guard, left).expect("host word wake lock");
         }
     }
-
-    /// Wake the waiters once `written`'s last record, on `writer`,
-    /// completes: `writer`'s wake stream waits for it, then runs the wake,
-    /// so no work of `writer` waits for the host and no other stream's work
-    /// holds the wake ([`driver::Stream::wakes`]).
-    fn behind(self: &Arc<Self>, writer: &driver::Stream, written: &Event) -> Result<(), ExecutionError> {
-        let context = writer.context();
-        let wakes_stream = writer.wakes().map_err(submission)?;
-        let wakes = wakes_stream.raw();
-        let _current = context.enter().map_err(submission)?;
-        let issue = context.enqueue();
-        // SAFETY: both handles are this context's; the event may be
-        // destroyed once the wait is queued, and the wake's reference is the
-        // host function's to release.
-        unsafe {
-            context.driver.check(issue.stream_wait_event(wakes, written.raw()), "wake wait").map_err(submission)?;
-            let wake = Arc::into_raw(self.clone()).cast_mut().cast::<c_void>();
-            let status = issue.launch_host_function(wakes, wake_after_write, wake);
-            if status != 0 {
-                drop(Arc::from_raw(wake.cast::<Wake>().cast_const()));
-            }
-            context.driver.check(status, "wake launch").map_err(submission)?;
-        }
-        wakes_stream.flush_submission().map_err(submission)
-    }
-}
-
-/// Host callback run on `stream.wakes()` once a `WordKind::Wait` graph finishes
-/// on the GPU, releasing its `HostGatedFlightGuard` so any waiting
-/// `Context::changing_memory()` call can proceed.
-unsafe extern "system" fn drop_host_gated_flight(data: *mut c_void) {
-    // SAFETY: `release_host_gated_behind` boxed one `HostGatedFlightGuard`.
-    drop(unsafe { Box::from_raw(data.cast::<driver::HostGatedFlightGuard>()) });
-}
-
-fn release_host_gated_behind(
-    guard: driver::HostGatedFlightGuard,
-    stream: &driver::Stream,
-    finished: &Event,
-) -> Result<(), ExecutionError> {
-    let context = stream.context();
-    let wakes_stream = stream.wakes().map_err(submission)?;
-    let wakes = wakes_stream.raw();
-    let _current = context.enter().map_err(submission)?;
-    let issue = context.enqueue();
-    unsafe {
-        context
-            .driver
-            .check(issue.stream_wait_event(wakes, finished.raw()), "host-gated release wait")
-            .map_err(submission)?;
-        let boxed = Box::into_raw(Box::new(guard)).cast::<c_void>();
-        let status = issue.launch_host_function(wakes, drop_host_gated_flight, boxed);
-        if status != 0 {
-            drop(Box::from_raw(boxed.cast::<driver::HostGatedFlightGuard>()));
-        }
-        context
-            .driver
-            .check(status, "host-gated release launch")
-            .map_err(submission)?;
-    }
-    wakes_stream.flush_submission().map_err(submission)
-}
-
-/// The host function a stream runs behind a device write of a word: `data`
-/// is the word's [`Wake`], an `Arc` leaked for it ([`Wake::behind`]).
-unsafe extern "system" fn wake_after_write(data: *mut c_void) {
-    // SAFETY: `Wake::behind` leaked one reference for this call.
-    let wake = unsafe { Arc::from_raw(data.cast::<Wake>().cast_const()) };
-    wake.notify();
 }
 
 impl HostWord {
@@ -1106,12 +1026,10 @@ impl HostWord {
     ) -> Result<Self, ExecutionError> {
         let mapped = driver::HostMapped::new(context, entry, 4)?;
         mapped.write_at(0, &0u32.to_le_bytes());
-        let written = Event::sync_only(context).map_err(submission)?;
         Ok(Self {
             id: NEXT_HOST_WORD_ID.fetch_add(1, Ordering::Relaxed),
             mapped,
             wake: Arc::new(Wake::new()),
-            written: Mutex::new(written),
         })
     }
 
@@ -1121,20 +1039,7 @@ impl HostWord {
         self.wake.notify();
     }
 
-    /// Wake the word's waiters once `stream`'s work queued so far completes,
-    /// a device write of the word among it: an event recorded behind it,
-    /// which `stream`'s wake stream waits for before it runs their wake, so
-    /// no work of `stream` waits for the host. Every stream write
-    /// of a host word is followed by this, and every graph write by its own
-    /// event's wake ([`DirectBatch::replay`]), so every host wait sleeps.
-    pub(crate) fn wake_after(&self, stream: &driver::Stream) -> Result<(), ExecutionError> {
-        let written = self.written.lock().expect("host word event lock");
-        written.record(stream).map_err(submission)?;
-        self.wake.behind(stream, &written)
-    }
-
-    /// Wait at most `timeout` until `reached` holds of the word, sleeping
-    /// between its writes; whether it did.
+    /// Wait at most `timeout` until `reached` holds of the word; whether it did.
     pub fn wait(&self, reached: impl Fn(u32) -> bool, timeout: std::time::Duration) -> bool {
         self.wake.wait(|| reached(self.load()), timeout)
     }
@@ -1499,32 +1404,36 @@ impl DirectBatch {
     /// at least 0): the host gate.
     pub fn wait_word(&mut self, word: &HostWord, value: u32) -> Result<(), ExecutionError> {
         // Acquire the device's host-gated flight permit BEFORE issuing
-        // `cuStreamWaitValue32`, and release it on `stream.wakes()` once a
-        // sync event recorded immediately behind the wait completes on GPU.
-        // This prevents any concurrent `Context::changing_memory()` call
-        // (`cuMemRelease` / `cuMemFree` / `cuGraphInstantiate`) from taking
-        // the CUDA driver context lock and deadlocking against `DecodeReactor`
-        // while the compute stream is parked on `word`, without blocking a
-        // later graph instantiation in the same multi-layer batch.
-        let unblocked = Event::sync_only(self.device.context()).map_err(submission)?;
+        // `cuStreamWaitValue32`, and track flight completion with a pooled
+        // `CU_EVENT_DISABLE_TIMING` event (`cuEventQuery`) instead of
+        // `cuLaunchHostFunc` (which takes the driver context write-lock and can
+        // deadlock on WDDM). This prevents any concurrent
+        // `Context::changing_memory()` call (`cuMemRelease` / `cuMemFree` /
+        // `cuGraphInstantiate`) from deadlocking against `DecodeReactor` while
+        // the compute stream is parked on `word`.
+        let unblocked = self
+            .device
+            .event_pool()
+            .acquire_stream_sync(self.stream.context())
+            .map_err(submission)?;
         let guard = self.device.begin_host_gated_flight();
         self.word_operation(word, value, driver::WordOperation::Wait.flags(), |issue, stream, address, value, flags| unsafe {
             issue.wait_value_32(stream, address, value, flags)
         })?;
         unblocked.record(&self.stream).map_err(submission)?;
         self.stream.flush_submission().map_err(submission)?;
-        release_host_gated_behind(guard, &self.stream, &unblocked)?;
+        guard.release_when(move || unblocked.query().unwrap_or(true));
         Ok(())
     }
 
     /// `word` becomes `value` once the stream's preceding work completes,
     /// its writes visible first (`cuStreamWriteValue32` with its memory
-    /// barrier); the word's waiters wake then ([`HostWord::wake_after`]).
+    /// barrier).
     pub fn write_word(&mut self, word: &HostWord, value: u32) -> Result<(), ExecutionError> {
         self.word_operation(word, value, driver::WordOperation::Write.flags(), |issue, stream, address, value, flags| unsafe {
             issue.write_value_32(stream, address, value, flags)
         })?;
-        word.wake_after(&self.stream)
+        self.stream.flush_submission().map_err(submission)
     }
 
     fn word_operation(
@@ -1582,17 +1491,21 @@ impl DirectBatch {
         self.fence.arm(&self.stream);
         graph.launched.record(&self.stream).map_err(submission)?;
         if let Some(guard) = host_gated {
+            // Track flight completion with a pooled `CU_EVENT_DISABLE_TIMING`
+            // event (`cuEventQuery`) instead of `cuLaunchHostFunc` (which
+            // takes the driver context write-lock and can deadlock on WDDM).
+            let done = self
+                .device
+                .event_pool()
+                .acquire_stream_sync(self.stream.context())
+                .map_err(submission)?;
+            done.record(&self.stream).map_err(submission)?;
             // On Windows WDDM, flush the compute stream immediately so a
             // host-gated graph (`BatchMemOp(WAIT_VALUE_32)`) reaches the GPU
             // before later layers in the same batch spin on `completed_gen`
             // ahead of `DirectBatch::commit()`.
             self.stream.flush_submission().map_err(submission)?;
-            release_host_gated_behind(guard, &self.stream, &graph.launched)?;
-        }
-        for node in &graph.words {
-            if let WordKind::Write { written, wake } = &node.kind {
-                wake.behind(&self.stream, written)?;
-            }
+            guard.release_when(move || done.query().unwrap_or(true));
         }
         Ok(())
     }

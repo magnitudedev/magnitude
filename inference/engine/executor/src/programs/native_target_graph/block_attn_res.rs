@@ -3957,6 +3957,7 @@ mod tests {
             seismic::NativeAllocations::EXACT,
             Some(host),
             plan_backend.fills_beside_compute(),
+            false,
             &definition,
         )
         .expect("bank substrate");

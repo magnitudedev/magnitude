@@ -70,7 +70,7 @@ impl ModelLoadPlan {
         flights: FlightDepth,
         substrate: BankSubstrate,
     ) -> Result<Self, PlanError> {
-        let BankSubstrate { backend, allocations, host, has_side_queue } = substrate;
+        let BankSubstrate { backend, allocations, host, has_side_queue, wddm } = substrate;
         if self.bank.is_some() {
             return Err(PlanError::Topology("the load plan already streams its experts"));
         }
@@ -233,6 +233,7 @@ impl ModelLoadPlan {
             structured,
             backend,
             has_side_queue,
+            wddm,
             allocations,
             blocks,
             slots,

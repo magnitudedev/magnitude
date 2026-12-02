@@ -811,6 +811,11 @@ impl Device {
     pub fn fills_beside_compute(&self) -> bool {
         self.inner.fills_beside_compute()
     }
+    /// Whether this opened device runs under Windows WDDM
+    /// ([`Executor::is_wddm`]).
+    pub fn is_wddm(&self) -> bool {
+        self.inner.is_wddm()
+    }
     /// Whether this device mirrors graph upload regions from pinned host
     /// memory (`Contract::Upload`) into device-local VRAM (`Contract::DeviceOnly`).
     pub fn mirrors_upload_to_device(&self) -> bool {

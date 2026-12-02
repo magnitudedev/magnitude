@@ -432,6 +432,9 @@ pub struct Executor {
     /// / fill DMA beside compute (CUDA: always true; Vulkan: true when
     /// `DeviceInfo::side_family.is_some()`; Metal / CPU: false).
     has_side_queue: bool,
+    /// Whether this executor runs under Windows WDDM (`CudaReport::luid.is_some()`
+    /// on CUDA; false on Linux, Windows TCC, and non-CUDA backends).
+    wddm: bool,
     /// Hardware properties queried from the backend API for contract evaluation
     /// (shared memory, threadgroup size, subgroup width, compute units).
     properties: Option<seismic_lang::device::DeviceProperties>,
@@ -501,6 +504,12 @@ impl Executor {
     /// backend supports it AND the device actually exposes a side queue.
     pub fn fills_beside_compute(&self) -> bool {
         self.backend().fills_beside_compute() && self.has_side_queue
+    }
+    /// Whether this executor runs under Windows WDDM (`cuDeviceGetLuid`
+    /// returns `Some` on CUDA; always false on Linux, Windows TCC, and
+    /// non-CUDA backends).
+    pub fn is_wddm(&self) -> bool {
+        self.wddm
     }
     /// Hardware properties queried from the backend API, when reported.
     pub fn properties(&self) -> Option<seismic_lang::device::DeviceProperties> {
@@ -1045,6 +1054,7 @@ impl Builder {
             tensor_operations: executor.tensor_operations,
             prefers_direct_prefill: executor.prefers_direct_prefill,
             has_side_queue: executor.has_side_queue,
+            wddm: executor.wddm,
             properties: executor.properties,
             placed: Default::default(),
         });
@@ -1094,6 +1104,8 @@ pub(crate) struct ExecutorReport {
     pub(crate) prefers_direct_prefill: bool,
     /// Distinct side queue for async transfers / fill DMA beside compute.
     pub(crate) has_side_queue: bool,
+    /// Windows WDDM display driver model (`CudaReport::luid.is_some()` on CUDA).
+    pub(crate) wddm: bool,
     /// Hardware properties queried from the backend API, when reported.
     pub(crate) properties: Option<seismic_lang::device::DeviceProperties>,
 }

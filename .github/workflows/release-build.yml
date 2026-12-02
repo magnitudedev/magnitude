@@ -29,7 +29,6 @@ permissions:
 env:
   BUN_VERSION: "1.4.2"
   RUST_VERSION: "1.91.1"
-  NPM_VERSION: "11.6.2"
   MAGNITUDE_SOURCE_COMMIT: ${{ inputs.source_commit }}
   MAGNITUDE_APPLE_DISTRIBUTION: ${{ inputs.apple_distribution && 'developer-id' || 'adhoc' }}
 
@@ -65,18 +64,37 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source_commit }}
-      - uses: oven-sh/setup-bun@v2
+      - name: Cache catalog bundle
+        id: catalog-bundle
+        uses: actions/cache@v4
+        with:
+          path: inference/target/catalog-inputs/model-planner-inputs.bundle
+          key: catalog-bundle-v1-${{ hashFiles('inference/catalog/**', 'inference/service/models/**', 'inference/service/catalog-tool/**', 'inference/engine/artifacts/**') }}
+      - if: steps.catalog-bundle.outputs.cache-hit != 'true'
+        uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
-      - uses: dtolnay/rust-toolchain@stable
+      - if: steps.catalog-bundle.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUST_VERSION }}
-      - uses: ./.github/actions/build-cache
+      - if: steps.catalog-bundle.outputs.cache-hit != 'true'
+        uses: ./.github/actions/build-cache
         with:
           scope: catalog
           source_commit: ${{ inputs.source_commit }}
-      - run: bun install --frozen-lockfile
-      - run: bun run icn:catalog:build-bundle
+      - name: Cache Hugging Face catalog headers
+        if: steps.catalog-bundle.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.magnitude/cache
+          key: catalog-hf-headers-v1-${{ hashFiles('inference/catalog/models.lock.json') }}
+          restore-keys: |
+            catalog-hf-headers-v1-
+      - if: steps.catalog-bundle.outputs.cache-hit != 'true'
+        run: bun install --frozen-lockfile
+      - if: steps.catalog-bundle.outputs.cache-hit != 'true'
+        run: bun run icn:catalog:build-bundle
       - uses: actions/upload-artifact@v4
         with:
           name: catalog-inputs
@@ -266,6 +284,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source_commit }}
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath @(
+              $env:GITHUB_WORKSPACE,
+              $env:RUNNER_TEMP,
+              "$env:USERPROFILE\.cargo",
+              "$env:USERPROFILE\.bun"
+            ) -ErrorAction SilentlyContinue
+          } catch {}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -286,10 +315,14 @@ jobs:
           $installerRoot = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
           $installation = & (Join-Path $installerRoot 'vswhere.exe') -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (!$installation) { throw 'Visual Studio C++ Build Tools are required.' }
-          $arguments = @('modify', '--installPath', "`"$installation`"", '--add', 'Microsoft.VisualStudio.Component.VC.CMake.Project', '--quiet', '--norestart')
-          $setup = Start-Process -FilePath (Join-Path $installerRoot 'setup.exe') -ArgumentList $arguments -Wait -PassThru
-          if ($setup.ExitCode -notin @(0, 3010)) { throw "Visual Studio component installation failed ($($setup.ExitCode))." }
-          if (!(Test-Path (Join-Path $installation 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'))) { throw 'Visual Studio CMake installation is incomplete.' }
+          $cmake = Join-Path $installation 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+          $ninja = Join-Path $installation 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
+          if (!(Test-Path $cmake) -or !(Test-Path $ninja)) {
+            $arguments = @('modify', '--installPath', "`"$installation`"", '--add', 'Microsoft.VisualStudio.Component.VC.CMake.Project', '--quiet', '--norestart')
+            $setup = Start-Process -FilePath (Join-Path $installerRoot 'setup.exe') -ArgumentList $arguments -Wait -PassThru
+            if ($setup.ExitCode -notin @(0, 3010)) { throw "Visual Studio component installation failed ($($setup.ExitCode))." }
+          }
+          if (!(Test-Path $cmake) -or !(Test-Path $ninja)) { throw 'Visual Studio CMake installation is incomplete.' }
       - name: Install Windows installer tools
         shell: pwsh
         run: |
@@ -343,7 +376,10 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
-      - run: sudo apt-get update && sudo apt-get install -y rpm libarchive-tools xvfb dbus-x11 xfwm4 x11-utils xauth desktop-file-utils libglib2.0-bin
+      - name: Install Linux consumer tools
+        uses: ./.github/actions/linux-build-tools
+        with:
+          packages: rpm libarchive-tools xvfb dbus-x11 xfwm4 x11-utils xauth desktop-file-utils libglib2.0-bin
       - run: bun install --frozen-lockfile
       - uses: actions/download-artifact@v4
         with:
@@ -450,6 +486,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source_commit }}
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath @(
+              $env:GITHUB_WORKSPACE,
+              $env:RUNNER_TEMP,
+              "$env:USERPROFILE\.cargo",
+              "$env:USERPROFILE\.bun"
+            ) -ErrorAction SilentlyContinue
+          } catch {}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -470,7 +517,7 @@ jobs:
           MAGNITUDE_WINDOWS_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
 
   docker:
-    needs: [matrix, linux-consumer]
+    needs: [matrix, host-linux]
     if: inputs.docker_repository != ''
     permissions:
       contents: read
@@ -498,8 +545,10 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-      - run: npm install --global "npm@${NPM_VERSION}"
-      - run: sudo apt-get update && sudo apt-get install -y binutils rpm libarchive-tools xvfb dbus-x11 xfwm4 x11-utils xauth desktop-file-utils libglib2.0-bin
+      - name: Install candidate validation tools
+        uses: ./.github/actions/linux-build-tools
+        with:
+          packages: binutils rpm libarchive-tools xvfb dbus-x11 xfwm4 x11-utils xauth desktop-file-utils libglib2.0-bin
       - run: bun install --frozen-lockfile
       - uses: actions/download-artifact@v4
         with:

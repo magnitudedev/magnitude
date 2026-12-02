@@ -88,10 +88,14 @@ jobs:
         with:
           name: host-${{ matrix.host }}
           path: ${{ runner.temp }}/artifacts
+      - name: Install Linux packaging tools
+        if: inputs.candidate
+        uses: ./.github/actions/linux-build-tools
+        with:
+          packages: binutils rpm libarchive-tools
       - name: Assemble the candidate for this architecture
         if: inputs.candidate
         run: |
-          sudo apt-get update && sudo apt-get install -y binutils rpm libarchive-tools
           bun run packages/release/scripts/assemble.ts "$RUNNER_TEMP/artifacts" "$RUNNER_TEMP/candidate" --host "${{ matrix.host }}"
           echo "CANDIDATE=$RUNNER_TEMP/candidate" >> "$GITHUB_ENV"
         env:

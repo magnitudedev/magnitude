@@ -885,6 +885,20 @@ fn windows_wddm_local_budget_caps_discrete_cuda_grant_and_attaches_source() {
     assert_consistent(&topology);
     let gpu = PhysicalIdentity::Uuid(uuid);
     let cuda = executor(&topology, BackendName::Cuda, &gpu);
+    assert!(cuda.is_wddm(), "CUDA device with an adapter LUID is Windows WDDM");
+    let cpu = topology
+        .executors()
+        .iter()
+        .find(|exec| exec.backend() == BackendName::Cpu)
+        .expect("CPU executor exists");
+    assert!(!cpu.is_wddm(), "CPU executor is never WDDM");
+    let linux_rtx = crate::fixtures::recorded::rtx3090();
+    let linux_cuda = linux_rtx
+        .executors()
+        .iter()
+        .find(|exec| exec.backend() == BackendName::Cuda)
+        .expect("Linux RTX 3090 CUDA executor exists");
+    assert!(!linux_cuda.is_wddm(), "CUDA device without an adapter LUID (Linux / TCC) is not WDDM");
     let device_path = topology
         .access_path(cuda.paths(Contract::DeviceOnly)[0])
         .expect("CUDA DeviceOnly path exists");

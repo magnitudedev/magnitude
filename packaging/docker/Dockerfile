@@ -32,8 +32,11 @@ LABEL org.opencontainers.image.title="Magnitude" \
 RUN --mount=type=bind,target=/context <<'EOF'
 set -eu
 test "$(dpkg --print-architecture)" = "${TARGETARCH}"
-apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
+if [ "${TARGETARCH}" = "amd64" ] && [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+  sed -i 's|http://archive.ubuntu.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources
+fi
+apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=15 update
+DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=15 install --yes --no-install-recommends \
   ca-certificates curl tini libvulkan1 mesa-vulkan-drivers
 rm -rf /var/lib/apt/lists/*
 cli=/opt/magnitude/cli

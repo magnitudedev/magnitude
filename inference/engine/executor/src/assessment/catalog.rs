@@ -358,6 +358,7 @@ pub(super) fn recorded_substrate(
         recorded_allocations(backend),
         recorded_host_tier(backend),
         backend.fills_beside_compute(),
+        recorded_wddm(backend),
         definition,
     )?;
     crate::planning::routed_experts(definition)?;
@@ -499,6 +500,20 @@ fn recorded_host_tier(backend: BackendName) -> Option<crate::planning::HostTier>
         }
     }
     None
+}
+
+fn recorded_wddm(backend: BackendName) -> bool {
+    use seismic::fixtures::recorded;
+    [recorded::m4_pro(), recorded::rtx3090()]
+        .iter()
+        .find_map(|topology| {
+            topology
+                .executors()
+                .iter()
+                .find(|executor| executor.backend() == backend)
+                .map(seismic::Executor::is_wddm)
+        })
+        .unwrap_or(false)
 }
 
 /// The assessment terms `load` of `definition` derives on `backend`: its

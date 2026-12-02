@@ -772,10 +772,10 @@ impl TransferInner {
                 .validate_for_device(&self.device)
                 .map_err(TransferError::RefusedBeforeIssue)?;
         }
-        let _issuing = self.issuing.lock().expect("transfer queue lock is never poisoned");
         match (&self.queue.kind, gate.inner().kind()) {
             #[cfg(not(target_os = "windows"))]
             (TransferKind::Cuda(queue), super::timeline::TimelineKind::Cuda(sides)) => {
+                let _issuing = self.issuing.lock().expect("transfer queue lock is never poisoned");
                 let wait_events: Vec<&seismic_cuda::Event> = wait_fences
                     .iter()
                     .map(|fence| {
@@ -797,7 +797,15 @@ impl TransferInner {
                         .wait(Duration::from_secs(60))
                         .map_err(|e| TransferError::Execution(ExecutionError::SubmissionFailed(e.to_string())))?;
                 }
-                queue.synchronize().map_err(TransferError::Execution)?;
+                // Do NOT hold `self.issuing` across the transfer wait: background
+                // `Copies` shares this `TransferInner` and must not stall or block
+                // `decode-dma-reactor`. Check the host-mapped completion word
+                // lock-free first; only invoke direct `cuStreamSynchronize` (no
+                // `cuEventCreate`/`cuEventDestroy_v2`) when copies are still in flight.
+                let latest = self.next.load(Ordering::Acquire).saturating_sub(1);
+                if latest > 0 && !queue.completed(latest as u32).map_err(TransferError::Execution)? {
+                    queue.synchronize().map_err(TransferError::Execution)?;
+                }
                 gate.signal(value).map_err(TransferError::Execution)
             }
             _ => {
@@ -806,7 +814,8 @@ impl TransferInner {
                         .wait(Duration::from_secs(60))
                         .map_err(|e| TransferError::Execution(ExecutionError::SubmissionFailed(e.to_string())))?;
                 }
-                let latest = self.next.load(Ordering::Relaxed).saturating_sub(1);
+                let _issuing = self.issuing.lock().expect("transfer queue lock is never poisoned");
+                let latest = self.next.load(Ordering::Acquire).saturating_sub(1);
                 if latest > 0 {
                     while !self
                         .queue
@@ -1012,7 +1021,7 @@ impl TransferInner {
                 TransferSyncHandle::Vulkan(Arc::clone(queue))
             }
         };
-        self.next.store(value + 1, Ordering::Relaxed);
+        self.next.store(value + 1, Ordering::Release);
         let fence: Arc<dyn DeviceCompletion> = Arc::new(BatchFence { queue: self.queue.clone(), value });
         for (allocation, write) in &access {
             allocation.record_device_use(DeviceQueue::Transfer(self.queue_id), fence.clone(), *write);
@@ -1050,7 +1059,7 @@ impl TransferInner {
                 Err(TransferError::RefusedBeforeIssue(error))
             }
             Err(seismic_cuda::transfer::CopyError::PossiblyIssued(error)) => {
-                self.next.store(value + 1, Ordering::Relaxed);
+                self.next.store(value + 1, Ordering::Release);
                 let fence: Arc<dyn DeviceCompletion> = Arc::new(BatchFence { queue: self.queue.clone(), value });
                 for (allocation, write) in access {
                     allocation.record_device_use(DeviceQueue::Transfer(self.queue_id), fence.clone(), *write);
@@ -1750,5 +1759,169 @@ mod tests {
         transfer.signal_gate(&gate, 33).unwrap();
         drainer.join().unwrap().unwrap();
         assert_eq!(sides.gate.load(), 33);
+    }
+
+    /// Mirrors real Windows WDDM streamed-MoE decode (`DecodeReactor` + `StepSubmitter`
+    /// + background `Copies`):
+    /// - Replays 120 host-gated `DirectGraph`s (`wait_word(land_gate)` +
+    ///   `write_word(completed_gen)`) with 8-slot ring backpressure (well past the
+    ///   old 32-event pool limit and step 2->3 overlap).
+    /// - Reactor thread issues pinned host->VRAM `cuMemcpyHtoDAsync` (`copy_synced`)
+    ///   + `signal_gate` on the shared `TransferInner`.
+    /// - Background promoter thread concurrently issues pinned host->VRAM `copy`
+    ///   batches on the exact same `TransferInner`.
+    #[test]
+    fn cuda_wddm_host_gated_graph_and_concurrent_h2d_never_deadlock() {
+        let devices = crate::devices::Devices::discover(&[]).unwrap();
+        let Ok(exec) = devices.executor_of(seismic_lang::registry::BackendName::Cuda) else {
+            return;
+        };
+        let device = devices.open(exec).unwrap();
+        let OpenedKind::Cuda(opened) = &device.kind else {
+            unreachable!();
+        };
+        let transfer = Arc::new(TransferInner::new(&device).unwrap());
+        let gate = Arc::new(
+            crate::native::timeline::TimelineHost::<crate::native::timeline::Gate>::new(&device)
+                .unwrap(),
+        );
+        let completed = Arc::new(
+            crate::native::timeline::TimelineHost::<crate::native::timeline::Reached>::new(&device)
+                .unwrap(),
+        );
+        let super::super::timeline::TimelineKind::Cuda(gate_sides) = gate.inner().kind() else {
+            unreachable!();
+        };
+        let super::super::timeline::TimelineKind::Cuda(done_sides) = completed.inner().kind() else {
+            unreachable!();
+        };
+
+        let charges = crate::memory::Charges::tally(&device);
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let elems = 256 * 1024u64; // 1 MiB pinned H2D buffer
+        let bytes = (elems * 4) as usize;
+        // Allocate pinned host storage via `Contract::Shared` (works on Linux,
+        // Windows TCC, and Windows WDDM alike, unlike `MappedRegionInner::new`).
+        let host_src = Arc::new(TensorInner::shared(&charges, i32s, &[elems]).unwrap());
+        let dev_dst_reactor = Arc::new(
+            TensorInner::from_host(&charges, i32s, &[elems], &vec![0u8; bytes]).unwrap(),
+        );
+        let dev_dst_bg = Arc::new(
+            TensorInner::from_host(&charges, i32s, &[elems], &vec![0u8; bytes]).unwrap(),
+        );
+
+        const SLOTS: usize = 8;
+        const TOTAL_FLIGHTS: u64 = 120;
+        let mut graphs = Vec::with_capacity(SLOTS);
+        for _ in 0..SLOTS {
+            let mut builder = seismic_cuda::direct::DirectGraphBuilder::new(opened.service())
+                .unwrap();
+            builder.wait_word(&gate_sides.gate, 1).unwrap();
+            builder.write_word(&done_sides.reached, 1).unwrap();
+            graphs.push(builder.instantiate().unwrap());
+        }
+
+        let submitted = Arc::new(AtomicU64::new(0));
+        let stop_bg = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // Thread B: DecodeReactor servicing every flight via pinned H2D + `signal_gate`.
+        let reactor_transfer = Arc::clone(&transfer);
+        let reactor_gate = Arc::clone(&gate);
+        let reactor_submitted = Arc::clone(&submitted);
+        let reactor_src = Arc::clone(&host_src);
+        let reactor_dst = Arc::clone(&dev_dst_reactor);
+        let reactor = std::thread::spawn(move || {
+            for gen in 1u64..=TOTAL_FLIGHTS {
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                while reactor_submitted.load(Ordering::Acquire) < gen {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "reactor timed out waiting for submission of gen {gen}"
+                    );
+                    std::thread::yield_now();
+                }
+                let (_val, _sync) = reactor_transfer
+                    .copy_synced(&[TransferItem::Run(TransferRun {
+                        source: &reactor_src,
+                        source_offset: 0,
+                        destination: &reactor_dst,
+                        destination_offset: 0,
+                        bytes: bytes as u64,
+                    })])
+                    .unwrap();
+                reactor_transfer.signal_gate(&reactor_gate, gen).unwrap();
+            }
+        });
+
+        // Thread C: Background `Copies` concurrently issuing pinned H2D batches on the
+        // exact same `TransferInner`.
+        let bg_transfer = Arc::clone(&transfer);
+        let bg_stop = Arc::clone(&stop_bg);
+        let bg_src = Arc::clone(&host_src);
+        let bg_dst = Arc::clone(&dev_dst_bg);
+        let bg = std::thread::spawn(move || {
+            while !bg_stop.load(Ordering::Acquire) {
+                let _ = bg_transfer.copy(&[TransferItem::Run(TransferRun {
+                    source: &bg_src,
+                    source_offset: 0,
+                    destination: &bg_dst,
+                    destination_offset: 0,
+                    bytes: bytes as u64,
+                })]);
+                std::thread::yield_now();
+            }
+        });
+
+        // Thread A: Submission thread replaying 120 host-gated graphs with 8-slot ring
+        // reuse and retaining 40+ submissions across pipelined steps.
+        let mut retained_submissions = Vec::new();
+        for gen in 1u64..=TOTAL_FLIGHTS {
+            let slot = ((gen - 1) as usize) % SLOTS;
+            if gen > SLOTS as u64 {
+                let prev = gen - SLOTS as u64;
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                while !completed.reached(prev).unwrap() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "WDDM host-gated graph replay stalled waiting for slot {slot} prev_gen={prev} current={} gate={}",
+                        completed.current().unwrap(),
+                        gate_sides.gate.load(),
+                    );
+                    std::thread::yield_now();
+                }
+            }
+            let graph = &mut graphs[slot];
+            graph.bind_word(0, &gate_sides.gate, gen as u32).unwrap();
+            graph.bind_word(1, &done_sides.reached, gen as u32).unwrap();
+            let mut batch = seismic_cuda::direct::DirectBatch::unobserved(
+                opened.service(),
+                seismic_cuda::NativeStream::Compute,
+            )
+            .unwrap();
+            batch.replay(graph).unwrap();
+            retained_submissions.push(batch.commit().unwrap());
+            submitted.store(gen, Ordering::Release);
+            // Retire older step submissions once > 64 are held (mirrors 40-layer step overlap).
+            if retained_submissions.len() > 64 {
+                let oldest = retained_submissions.remove(0);
+                let _ = oldest.completed();
+            }
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !completed.reached(TOTAL_FLIGHTS).unwrap() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "final drain stalled at current={} gate={}",
+                completed.current().unwrap(),
+                gate_sides.gate.load(),
+            );
+            std::thread::yield_now();
+        }
+        stop_bg.store(true, Ordering::Release);
+        reactor.join().unwrap();
+        bg.join().unwrap();
+        assert_eq!(completed.current().unwrap(), TOTAL_FLIGHTS);
+        assert_eq!(gate_sides.gate.load(), TOTAL_FLIGHTS as u32);
     }
 }

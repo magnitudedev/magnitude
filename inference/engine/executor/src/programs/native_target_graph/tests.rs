@@ -397,6 +397,7 @@ mod shared_graph_tests {
             seismic::NativeAllocations::EXACT,
             Some(host),
             backend.fills_beside_compute(),
+            false,
             &definition,
         )
         .unwrap();
@@ -1336,6 +1337,7 @@ mod resource_template_tests {
             seismic::NativeAllocations::EXACT,
             Some(host),
             backend.fills_beside_compute(),
+            false,
             &definition,
         )
         .unwrap();
@@ -1493,6 +1495,7 @@ mod sinkhorn_graph_tests {
                 seismic::NativeAllocations::EXACT,
                 Some(tier),
                 backend.fills_beside_compute(),
+                false,
                 &definition,
             )
             .unwrap();
@@ -1531,6 +1534,7 @@ mod sinkhorn_graph_tests {
             seismic::NativeAllocations::EXACT,
             Some(HostTier::Unified(Parking::InKernels)),
             backend.fills_beside_compute(),
+            false,
             &definition,
         )
         .unwrap();
@@ -1622,6 +1626,7 @@ mod sinkhorn_graph_tests {
                 seismic::NativeAllocations::EXACT,
                 Some(HostTier::Linked),
                 backend.fills_beside_compute(),
+                false,
                 &definition,
             )
             .unwrap_or_else(|e| panic!("{label}: bank_substrate failed: {e}"));
@@ -1720,6 +1725,7 @@ mod sinkhorn_graph_tests {
             seismic::NativeAllocations::EXACT,
             Some(HostTier::Linked),
             backend.fills_beside_compute(),
+            false,
             &definition,
         )
         .unwrap();
@@ -1810,6 +1816,7 @@ mod sinkhorn_graph_tests {
                 seismic::NativeAllocations::EXACT,
                 Some(HostTier::Linked),
                 non_cuda.fills_beside_compute(),
+                false,
                 &definition,
             )
             .unwrap_or_else(|e| panic!("{non_cuda:?}: bank_substrate failed: {e}"));
@@ -2122,6 +2129,7 @@ mod sinkhorn_graph_tests {
             seismic::NativeAllocations::EXACT,
             Some(HostTier::Linked),
             backend.fills_beside_compute(),
+            false,
             &definition,
         )
         .unwrap();
@@ -2233,6 +2241,7 @@ mod sinkhorn_graph_tests {
             seismic::NativeAllocations::EXACT,
             Some(HostTier::Linked),
             backend.fills_beside_compute(),
+            false,
             &definition,
         )
         .unwrap();

@@ -23,8 +23,6 @@ type Launch = unsafe extern "system" fn(
     *mut *mut c_void,
 ) -> ResultCode;
 type StreamValue = unsafe extern "system" fn(Handle, u64, u32, c_uint) -> ResultCode;
-/// `CUhostFn`: a host function a stream runs once its preceding work completes.
-pub(crate) type HostFunction = unsafe extern "system" fn(*mut c_void);
 
 /// The driver's enqueue calls, private to this module.
 pub(crate) struct Enqueue {
@@ -39,7 +37,6 @@ pub(crate) struct Enqueue {
     memset_d2d32_async: unsafe extern "system" fn(u64, usize, c_uint, usize, usize, Handle) -> ResultCode,
     event_record: unsafe extern "system" fn(Handle, Handle) -> ResultCode,
     stream_wait_event: unsafe extern "system" fn(Handle, Handle, c_uint) -> ResultCode,
-    launch_host_function: unsafe extern "system" fn(Handle, HostFunction, *mut c_void) -> ResultCode,
     // Driver API 11.7+: stream memory operations on a 32-bit word.
     stream_wait_value_32: Option<StreamValue>,
     stream_write_value_32: Option<StreamValue>,
@@ -75,7 +72,6 @@ impl Enqueue {
                 memset_d2d32_async: required(library, "cuMemsetD2D32Async")?,
                 event_record: required(library, "cuEventRecord")?,
                 stream_wait_event: required(library, "cuStreamWaitEvent")?,
-                launch_host_function: required(library, "cuLaunchHostFunc")?,
                 stream_wait_value_32: optional(library, "cuStreamWaitValue32_v2"),
                 stream_write_value_32: optional(library, "cuStreamWriteValue32_v2"),
                 graph_launch: optional(library, "cuGraphLaunch"),
@@ -139,11 +135,6 @@ impl Enqueue {
     /// `cuStreamWaitEvent`: `stream`'s later work waits for `event`.
     pub unsafe fn stream_wait_event(&self, stream: Handle, event: Handle) -> ResultCode {
         unsafe { (self.stream_wait_event)(stream, event, 0) }
-    }
-    /// `cuLaunchHostFunc`: `stream` runs `function(data)` once its preceding
-    /// work completes.
-    pub unsafe fn launch_host_function(&self, stream: Handle, function: HostFunction, data: *mut c_void) -> ResultCode {
-        unsafe { (self.launch_host_function)(stream, function, data) }
     }
     pub unsafe fn wait_value_32(&self, stream: Handle, address: u64, value: u32, flags: c_uint) -> Option<ResultCode> {
         self.stream_wait_value_32.map(|wait| unsafe { wait(stream, address, value, flags) })

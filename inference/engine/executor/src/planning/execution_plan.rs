@@ -1122,6 +1122,7 @@ impl ExecutionPlanDraft {
             self.device.executor.limits().allocations(),
             self.device.host_tier(),
             self.device.executor.has_side_queue(),
+            self.device.executor.is_wddm(),
             definition,
         ) {
             Ok(substrate) => substrate,
@@ -2302,6 +2303,7 @@ impl ExecutionPlanDraft {
             allocations: seismic::NativeAllocations::EXACT,
             host,
             has_side_queue: backend.fills_beside_compute(),
+            wddm: false,
         }
     }
 
@@ -3869,6 +3871,7 @@ pub(crate) fn bank_substrate(
     allocations: seismic::NativeAllocations,
     host: Option<HostTier>,
     has_side_queue: bool,
+    wddm: bool,
     definition: &ModelDefinition,
 ) -> Result<super::BankSubstrate, PlanError> {
     streams_experts(backend, definition)?;
@@ -3878,7 +3881,7 @@ pub(crate) fn bank_substrate(
             reason: "its backend places no host storage beside its device's own".to_owned(),
         }));
     };
-    Ok(super::BankSubstrate { backend, allocations, host, has_side_queue })
+    Ok(super::BankSubstrate { backend, allocations, host, has_side_queue, wddm })
 }
 
 /// Refuse a backend without every entry of the bank of each routed form

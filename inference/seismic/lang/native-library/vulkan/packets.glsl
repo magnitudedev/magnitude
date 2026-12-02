@@ -599,6 +599,9 @@ struct packets_packet {
     bool aligned;    // dense: `values` is 16-byte aligned, so every whole
                      // 8-element step of it may load as one vec4 pair
 #endif
+#if !PACKETS_DETAIL_ANY_PACKED && !PACKETS_DETAIL_ANY_DENSE
+    uint unused;     // GLSL forbids empty structs when included without packet weight slots
+#endif
 };
 
 // Coefficient group `g`'s scale and bias (a group's bias is the first's
@@ -1232,6 +1235,9 @@ packets_packet packets_load(const int kind, uint64_t row, packets_rows16 geometr
     packet.values = 0ul;
     packet.valid = 0u;
     packet.aligned = false;
+#endif
+#if !PACKETS_DETAIL_ANY_PACKED && !PACKETS_DETAIL_ANY_DENSE
+    packet.unused = 0u;
 #endif
 #if PACKETS_DETAIL_ANY_DENSE
     if (packets_detail_dense(kind)) {
