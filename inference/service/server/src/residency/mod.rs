@@ -3116,7 +3116,7 @@ mod tests {
             }
         });
         let (first_id, first_model) = loads.recv().await.expect("first load admitted");
-        assert_eq!(first_model, "model-a:gguf:test");
+        assert_eq!(first_model, "hf:test/model-a/model-a.gguf");
 
         let second = tokio::spawn({
             let client = client.clone();
@@ -3127,7 +3127,7 @@ mod tests {
             }
         });
         let (second_id, second_model) = loads.recv().await.expect("second load preempts first");
-        assert_eq!(second_model, "model-b:gguf:test");
+        assert_eq!(second_model, "hf:test/model-b/model-b.gguf");
         assert_ne!(first_id, second_id);
         assert_explicit_stop(first.await.expect("first task"));
 
@@ -3176,7 +3176,7 @@ mod tests {
             }
         });
         let (second_id, second_model) = loads.recv().await.expect("warm load preempts inference");
-        assert_eq!(second_model, "model-b:gguf:test");
+        assert_eq!(second_model, "hf:test/model-b/model-b.gguf");
         assert_ne!(first_id, second_id);
         assert_explicit_stop(first.await.expect("preempted inference gets stopped error"));
 
@@ -3210,7 +3210,7 @@ mod tests {
             }
         });
         let (second_id, second_model) = loads.recv().await.expect("inference preempts warm load");
-        assert_eq!(second_model, "model-b:gguf:test");
+        assert_eq!(second_model, "hf:test/model-b/model-b.gguf");
         assert_ne!(first_id, second_id);
         assert_explicit_stop(first.await.expect("warm load superseded"));
 
@@ -3257,7 +3257,7 @@ mod tests {
             .recv()
             .await
             .expect("cancelling first inference immediately advances to second");
-        assert_eq!(second_model, "model-b:gguf:test");
+        assert_eq!(second_model, "hf:test/model-b/model-b.gguf");
         assert_ne!(first_id, second_id);
 
         client.stop(second_id).await.expect("cleanup stop");
@@ -3406,7 +3406,7 @@ mod tests {
         // Release model-a's sequence: model-c starts directly.
         drop(held_sequence);
         let (c_id, c_model) = loads.recv().await.expect("model-c starts directly");
-        assert_eq!(c_model, "model-c:gguf:test");
+        assert_eq!(c_model, "hf:test/model-c/model-c.gguf");
         assert_explicit_stop(a.await.expect("model-a task"));
 
         client.stop(c_id).await.expect("cleanup stop");
@@ -3485,7 +3485,7 @@ mod tests {
             };
             let (loaded_id, loaded_model) = loads.recv().await.unwrap();
             assert_eq!(loaded_id, instance.id);
-            assert_eq!(loaded_model, format!("{model}:gguf:test"));
+            assert_eq!(loaded_model, format!("hf:test/{model}/{model}.gguf"));
             client.stop(instance.id.clone()).await.expect("unload succeeds");
             let snapshot = client.snapshot().await.unwrap();
             assert!(snapshot.instances.iter().any(|entry| {

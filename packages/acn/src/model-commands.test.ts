@@ -310,27 +310,28 @@ describe("load acknowledgement", () => {
 
   it("cancels prior warm demands when rapidly switching A -> B -> C without failing superseded callers", async () => {
     const { Deferred } = await import("effect")
-    const { IcnClient, IcnInstances, IcnCatalog, IcnCatalogInstallations } = await import("@magnitudedev/icn")
+    const { IcnClient, IcnInstances } = await import("@magnitudedev/icn")
     const { ModelInstancesSnapshot } = await import("@magnitudedev/icn-protocol/schemas")
     const { ModelIdSchema } = await import("@magnitudedev/acn-protocol")
     const { ModelCommands, ModelCommandsLive } = await import("./model-commands")
     const { ModelSlotController } = await import("./model-slot-controller")
-    const { LocalModelRemovals } = await import("./local-model-removals")
     const decode = Schema.decodeUnknownSync(ModelInstancesSnapshot)
+    const modelB = "hf:test/model-b/model-b-q4.gguf"
+    const modelC = "hf:test/model-c/model-c-q4.gguf"
     const instances = await Effect.runPromise(SubscriptionRef.make(decode({ revision: 1, instances: [] })))
     const started: string[] = []
     const interrupted: string[] = []
     const startedSignals = {
-      "model-a:gguf:test": await Effect.runPromise(Deferred.make<void>()),
-      "model-b:gguf:test": await Effect.runPromise(Deferred.make<void>()),
-      "model-c:gguf:test": await Effect.runPromise(Deferred.make<void>()),
+      [MODEL_A]: await Effect.runPromise(Deferred.make<void>()),
+      [modelB]: await Effect.runPromise(Deferred.make<void>()),
+      [modelC]: await Effect.runPromise(Deferred.make<void>()),
     }
     const multiLocalModels = {
       state: Effect.succeed({
         models: [
-          { _tag: "Catalog", modelId: "model-a:gguf:test", catalogData: { aliases: [] }, storedComponents: [], servingState: { _tag: "Assessing" } },
-          { _tag: "Catalog", modelId: "model-b:gguf:test", catalogData: { aliases: [] }, storedComponents: [], servingState: { _tag: "Assessing" } },
-          { _tag: "Catalog", modelId: "model-c:gguf:test", catalogData: { aliases: [] }, storedComponents: [], servingState: { _tag: "Assessing" } },
+          { modelId: MODEL_A, legacyAliases: [], servingState: { _tag: "Assessing" } },
+          { modelId: modelB, legacyAliases: [], servingState: { _tag: "Assessing" } },
+          { modelId: modelC, legacyAliases: [], servingState: { _tag: "Assessing" } },
         ],
         unsupported: [],
         hidden: [],
@@ -340,21 +341,21 @@ describe("load acknowledgement", () => {
     const outcome = await Effect.runPromise(Effect.gen(function* () {
       const commands = yield* ModelCommands
       const id = (m: string) => Schema.decodeUnknownSync(ModelIdSchema)(m)
-      const loadA = yield* commands.loadModel(id("model-a:gguf:test")).pipe(Effect.fork)
-      yield* Deferred.await(startedSignals["model-a:gguf:test"])
-      const loadB = yield* commands.loadModel(id("model-b:gguf:test")).pipe(Effect.fork)
-      yield* Deferred.await(startedSignals["model-b:gguf:test"])
-      const loadC = yield* commands.loadModel(id("model-c:gguf:test")).pipe(Effect.fork)
-      yield* Deferred.await(startedSignals["model-c:gguf:test"])
+      const loadA = yield* commands.loadModel(id(MODEL_A)).pipe(Effect.fork)
+      yield* Deferred.await(startedSignals[MODEL_A]!)
+      const loadB = yield* commands.loadModel(id(modelB)).pipe(Effect.fork)
+      yield* Deferred.await(startedSignals[modelB]!)
+      const loadC = yield* commands.loadModel(id(modelC)).pipe(Effect.fork)
+      yield* Deferred.await(startedSignals[modelC]!)
       yield* SubscriptionRef.set(instances, decode({
         revision: 2,
-        instances: [{ id: "inst-c", modelId: "model-c:gguf:test", lifecycle: { _tag: "Loading", stage: "preparing", fraction: 0 } }],
+        instances: [{ id: "inst-c", modelId: modelC, lifecycle: { _tag: "Loading", stage: "preparing", fraction: 0 } }],
       }))
       const [resA, resB, resC] = yield* Effect.all([Fiber.join(loadA), Fiber.join(loadB), Fiber.join(loadC)])
       yield* Effect.yieldNow()
       return { resA, resB, resC, interruptedBeforeScopeClose: [...interrupted] }
     }).pipe(
-      Effect.provide(ModelCommandsLive.pipe(Layer.provide(CatalogModelSyncLive))),
+      Effect.provide(ModelCommandsLive),
       Effect.provideService(CustomModelCommands, customCommands),
       Effect.provideService(LocalModels, multiLocalModels),
       Effect.provideService(IcnInstances, { get: SubscriptionRef.get(instances), changes: instances.changes, refresh: Effect.void } as never),
@@ -369,18 +370,15 @@ describe("load acknowledgement", () => {
         },
       } as never),
       Effect.provideService(ModelSlotController, {} as never),
-      Effect.provideService(IcnCatalog, {} as never),
-      Effect.provideService(IcnCatalogInstallations, {} as never),
-      Effect.provideService(LocalModelRemovals, {} as never),
     ))
 
     expect(outcome).toEqual({
       resA: {},
       resB: {},
       resC: {},
-      interruptedBeforeScopeClose: ["model-a:gguf:test", "model-b:gguf:test"],
+      interruptedBeforeScopeClose: [MODEL_A, modelB],
     })
-    expect(started).toEqual(["model-a:gguf:test", "model-b:gguf:test", "model-c:gguf:test"])
+    expect(started).toEqual([MODEL_A, modelB, modelC])
   })
 
   it("joins a duplicate warm load for the same model instead of interrupting it", async () => {
@@ -396,7 +394,7 @@ describe("load acknowledgement", () => {
         Effect.onInterrupt(() => Effect.sync(() => { interrupted = true })),
       ))
     const outcome = await fixture.run((commands) => Effect.gen(function* () {
-      const id = Schema.decodeUnknownSync(ModelIdSchema)("model-a:gguf:test")
+      const id = Schema.decodeUnknownSync(ModelIdSchema)(MODEL_A)
       const first = yield* commands.loadModel(id).pipe(Effect.fork)
       yield* Deferred.await(demandStarted)
       const second = yield* commands.loadModel(id).pipe(Effect.fork)
@@ -409,23 +407,23 @@ describe("load acknowledgement", () => {
     }))
 
     expect(outcome).toMatchObject({ _tag: "Right", right: [{}, {}] })
-    expect(demands).toEqual(["model-a:gguf:test"])
+    expect(demands).toEqual([MODEL_A])
   })
 
   it("cancels a pending warm demand on stopActiveModel and stopModel, refreshes instances, and supports load -> unload -> load", async () => {
     const { Deferred } = await import("effect")
-    const { IcnClient, IcnInstances, IcnCatalog, IcnCatalogInstallations } = await import("@magnitudedev/icn")
+    const { IcnClient, IcnInstances } = await import("@magnitudedev/icn")
     const { ModelInstancesSnapshot } = await import("@magnitudedev/icn-protocol/schemas")
     const { ModelIdSchema } = await import("@magnitudedev/acn-protocol")
     const { ModelCommands, ModelCommandsLive } = await import("./model-commands")
     const { ModelSlotController } = await import("./model-slot-controller")
-    const { LocalModelRemovals } = await import("./local-model-removals")
     const decode = Schema.decodeUnknownSync(ModelInstancesSnapshot)
+    const modelB = "hf:test/model-b/model-b-q4.gguf"
     const instances = await Effect.runPromise(SubscriptionRef.make(decode({
       revision: 1,
       instances: [{
         id: "inst-a",
-        modelId: "model-a:gguf:test",
+        modelId: MODEL_A,
         lifecycle: { _tag: "Stopping", reason: "replacement", allocation: { _tag: "Planned" } },
       }],
     })))
@@ -438,8 +436,8 @@ describe("load acknowledgement", () => {
     const multiLocalModels = {
       state: Effect.succeed({
         models: [
-          { _tag: "Catalog", modelId: "model-a:gguf:test", catalogData: { aliases: [] }, storedComponents: [], servingState: { _tag: "Assessing" } },
-          { _tag: "Catalog", modelId: "model-b:gguf:test", catalogData: { aliases: [] }, storedComponents: [], servingState: { _tag: "Assessing" } },
+          { modelId: MODEL_A, legacyAliases: [], servingState: { _tag: "Assessing" } },
+          { modelId: modelB, legacyAliases: [], servingState: { _tag: "Assessing" } },
         ],
         unsupported: [],
         hidden: [],
@@ -451,7 +449,7 @@ describe("load acknowledgement", () => {
       const id = (m: string) => Schema.decodeUnknownSync(ModelIdSchema)(m)
 
       // 1. Model A is Stopping, Model B is requested (pending admission), then stopActiveModel fires.
-      const loadB = yield* commands.loadModel(id("model-b:gguf:test")).pipe(Effect.fork)
+      const loadB = yield* commands.loadModel(id(modelB)).pipe(Effect.fork)
       yield* Deferred.await(nextDemandStarted)
       yield* commands.stopActiveModel
       const bOutcome = yield* Fiber.join(loadB)
@@ -460,30 +458,30 @@ describe("load acknowledgement", () => {
       //    refresh observes the newly admitted instance and stopModel stops it too.
       nextDemandStarted = yield* Deferred.make<void>()
       yield* SubscriptionRef.set(instances, decode({ revision: 2, instances: [] }))
-      const loadB2 = yield* commands.loadModel(id("model-b:gguf:test")).pipe(Effect.fork)
+      const loadB2 = yield* commands.loadModel(id(modelB)).pipe(Effect.fork)
       yield* Deferred.await(nextDemandStarted)
       publishOnRefresh = {
         revision: 3,
-        instances: [{ id: "inst-b-race", modelId: "model-b:gguf:test", lifecycle: { _tag: "Loading", stage: "preparing", fraction: 0 } }],
+        instances: [{ id: "inst-b-race", modelId: modelB, lifecycle: { _tag: "Loading", stage: "preparing", fraction: 0 } }],
       }
-      const stopB2 = yield* commands.stopModel(id("model-b:gguf:test"))
+      const stopB2 = yield* commands.stopModel(id(modelB))
       const b2Outcome = yield* Fiber.join(loadB2)
 
       // 3. After unload, loading Model A again starts a fresh demand cleanly.
       nextDemandStarted = yield* Deferred.make<void>()
       publishOnRefresh = null
       yield* SubscriptionRef.set(instances, decode({ revision: 4, instances: [] }))
-      const loadA = yield* commands.loadModel(id("model-a:gguf:test")).pipe(Effect.fork)
+      const loadA = yield* commands.loadModel(id(MODEL_A)).pipe(Effect.fork)
       yield* Deferred.await(nextDemandStarted)
       yield* SubscriptionRef.set(instances, decode({
         revision: 5,
-        instances: [{ id: "inst-a-2", modelId: "model-a:gguf:test", lifecycle: { _tag: "Loading", stage: "preparing", fraction: 0 } }],
+        instances: [{ id: "inst-a-2", modelId: MODEL_A, lifecycle: { _tag: "Loading", stage: "preparing", fraction: 0 } }],
       }))
       const aOutcome = yield* Fiber.join(loadA)
       yield* Effect.yieldNow()
       return { bOutcome, stopB2, b2Outcome, aOutcome, interruptedBeforeScopeClose: [...interrupted] }
     }).pipe(
-      Effect.provide(ModelCommandsLive.pipe(Layer.provide(CatalogModelSyncLive))),
+      Effect.provide(ModelCommandsLive),
       Effect.provideService(CustomModelCommands, customCommands),
       Effect.provideService(LocalModels, multiLocalModels),
       Effect.provideService(IcnInstances, {
@@ -509,9 +507,6 @@ describe("load acknowledgement", () => {
         },
       } as never),
       Effect.provideService(ModelSlotController, {} as never),
-      Effect.provideService(IcnCatalog, {} as never),
-      Effect.provideService(IcnCatalogInstallations, {} as never),
-      Effect.provideService(LocalModelRemovals, {} as never),
     ))
 
     expect(outcome).toEqual({
@@ -519,9 +514,9 @@ describe("load acknowledgement", () => {
       stopB2: { stopped: true },
       b2Outcome: {},
       aOutcome: {},
-      interruptedBeforeScopeClose: ["model-b:gguf:test", "model-b:gguf:test"],
+      interruptedBeforeScopeClose: [modelB, modelB],
     })
-    expect(started).toEqual(["model-b:gguf:test", "model-b:gguf:test", "model-a:gguf:test"])
+    expect(started).toEqual([modelB, modelB, MODEL_A])
     expect(stopped).toEqual(["inst-a", "inst-b-race"])
     expect(refreshes).toBe(2)
   })
