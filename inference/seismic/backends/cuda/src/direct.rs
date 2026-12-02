@@ -1448,18 +1448,31 @@ impl DirectBatch {
         // `Context::changing_memory()` call (`cuMemRelease` / `cuMemFree` /
         // `cuGraphInstantiate`) from deadlocking against `DecodeReactor` while
         // the compute stream is parked on `word`.
-        let unblocked = self
-            .device
-            .event_pool()
-            .acquire_stream_sync(self.stream.context())
-            .map_err(submission)?;
-        let guard = self.device.begin_host_gated_flight();
+        //
+        // If `self.host_gated` is already held (via `mark_host_gated()`), it
+        // already guards the entire batch through `DirectBatch::end()`, so we
+        // skip acquiring a redundant permit and deferred event.
+        let per_wait = if self.host_gated.is_none() {
+            let unblocked = self
+                .device
+                .event_pool()
+                .acquire_stream_sync(self.stream.context())
+                .map_err(submission)?;
+            let guard = self.device.begin_host_gated_flight();
+            Some((guard, unblocked))
+        } else {
+            None
+        };
         self.word_operation(word, value, driver::WordOperation::Wait.flags(), |issue, stream, address, value, flags| unsafe {
             issue.wait_value_32(stream, address, value, flags)
         })?;
-        unblocked.record(&self.stream).map_err(submission)?;
-        self.stream.flush_submission().map_err(submission)?;
-        guard.release_when(move || unblocked.query().unwrap_or(true));
+        if let Some((guard, unblocked)) = per_wait {
+            unblocked.record(&self.stream).map_err(submission)?;
+            self.stream.flush_submission().map_err(submission)?;
+            guard.release_when(move || unblocked.query().unwrap_or(true));
+        } else {
+            self.stream.flush_submission().map_err(submission)?;
+        }
         Ok(())
     }
 
@@ -1511,10 +1524,11 @@ impl DirectBatch {
         // has finished any lazy `Graph::instantiate` / `GraphExec::drop`
         // (`Context::changing_memory()`), and immediately BEFORE launching a
         // graph containing a host-gated wait (`WordKind::Wait` or an in-kernel
-        // spinning `TimelineNode::Park`).
-        // Released via `done.query()` once the graph completes on GPU.
-        let host_gated = graph
-            .is_host_gated()
+        // spinning `TimelineNode::Park`). When `self.host_gated` is already
+        // held for this batch, it covers this replay through `end()`, so skip
+        // acquiring a redundant permit while still flushing immediately.
+        let is_host_gated = graph.is_host_gated();
+        let host_gated = (is_host_gated && self.host_gated.is_none())
             .then(|| self.device.begin_host_gated_flight());
         graph.exec.raw().launch(&self.stream).map_err(submission)?;
         if !self
@@ -1542,6 +1556,8 @@ impl DirectBatch {
             // ahead of `DirectBatch::commit()`.
             self.stream.flush_submission().map_err(submission)?;
             guard.release_when(move || done.query().unwrap_or(true));
+        } else if is_host_gated {
+            self.stream.flush_submission().map_err(submission)?;
         }
         Ok(())
     }
