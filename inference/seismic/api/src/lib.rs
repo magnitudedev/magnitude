@@ -961,6 +961,42 @@ impl fmt::Debug for Device {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Element(RepresentationId);
 
+/// The host's native decoder of one element's rows of `k` values
+/// ([`Element::host_row_decoder`]).
+#[derive(Clone, Copy, Debug)]
+pub struct HostRowDecoder {
+    element: Element,
+    operand: seismic_native_cpu::WeightOperand,
+    k: usize,
+    dense_stride: usize,
+}
+
+impl HostRowDecoder {
+    /// `bytes`, the canonical bytes of `rows` rows of the element (in a
+    /// tiled layout, whole tiles but the last), decoded into `out`'s
+    /// `rows * k` values in row-major order.
+    ///
+    /// # Panics
+    /// Where `bytes` is not the canonical bytes of `rows` rows or `out` not
+    /// `rows * k` values.
+    pub fn decode_rows(&self, bytes: &[u8], rows: usize, out: &mut [f32]) {
+        let canonical = self
+            .element
+            .canonical_byte_len(&[rows as u64, self.k as u64])
+            .expect("a matrix of the element");
+        assert_eq!(bytes.len() as u64, canonical, "the canonical bytes of {rows} rows");
+        assert_eq!(out.len(), rows * self.k, "{rows} rows of values");
+        // SAFETY: `bytes` holds exactly the canonical rows of the operand's
+        // element (asserted above) and outlives the view.
+        let weights = unsafe {
+            seismic_native_cpu::Weights::from_raw(bytes.as_ptr(), rows, self.k, self.dense_stride, self.operand)
+        };
+        for (row, values) in out.chunks_exact_mut(self.k).enumerate() {
+            weights.decode_row(row, values);
+        }
+    }
+}
+
 /// An element is kept by its unique storage name ([`Element::name`]), the
 /// registry's stable identity of it; a name the registry no longer holds
 /// reads as no element.
@@ -1251,6 +1287,18 @@ impl Element {
         }
         .ok()?;
         data.values().ok()
+    }
+    /// The host's native decoder of rows of `k` values stored as this
+    /// element: the CPU components' own decode of the rows its projections
+    /// read (`seismic_native_cpu::Weights::decode_row`), what host-side
+    /// import work (a drafter's shortlist) reads a weight through instead of
+    /// [`Element::decode_host`]'s per-value reference interpreter. `None`
+    /// where the host has no CPU tier or no component reads this element.
+    pub fn host_row_decoder(self, k: usize) -> Option<HostRowDecoder> {
+        let tier = seismic_native_cpu::Tier::detected()?;
+        let operand = seismic_native_cpu::WeightOperand::of(tier, self.0)?;
+        let dense_stride = operand.dense_bytes().map_or(0, |bytes| bytes * k);
+        Some(HostRowDecoder { element: self, operand, k, dense_stride })
     }
     /// Rows of `columns` values stored as `source`, through the registered
     /// conversion of `source` into this storage, whose values are integer
