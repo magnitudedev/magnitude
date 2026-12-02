@@ -906,6 +906,10 @@ pub(super) struct BarStepBuffers {
     pub(super) ffn_in_buf: Tensor,
     pub(super) ffn_in_3d: Tensor,
     pub(super) ffn_out_buf: Tensor,
+    /// Reusable pinned/shared `[m, 2]` i32 guess buffer for `TargetTokens::Host`
+    /// steps (e.g. DFlash2 verify), avoiding per-step `Tensor::from_host`
+    /// allocations, blocking transfer syncs, and CUDA graph address rebinds.
+    pub(super) host_guesses: Tensor,
 }
 
 impl BarStepBuffers {
@@ -974,6 +978,8 @@ impl BarStepBuffers {
         let ffn_in_3d = ffn_in_buf.reshape(&[1, m, h]).map_err(|e| e.to_string())?;
         let ffn_out_buf =
             Tensor::zeros(charges, Element::f32(), &[m, h]).map_err(|e| e.to_string())?;
+        let host_guesses =
+            Tensor::shared(charges, Element::i32(), &[m, 2]).map_err(|e| e.to_string())?;
         Ok(Self {
             sources_buf,
             bank_buf,
@@ -982,6 +988,7 @@ impl BarStepBuffers {
             ffn_in_buf,
             ffn_in_3d,
             ffn_out_buf,
+            host_guesses,
         })
     }
 }
@@ -5219,10 +5226,10 @@ fn queue_routed_decode_step(
     use_resident: bool,
     ffn_in_buf: &Tensor,
     ffn_out_buf: &Tensor,
+    host_guesses_buf: &Tensor,
     prep_routed: &super::block_attn_res::PreparedStreamedRoutedBlock,
     bound_routed: &super::block_attn_res::BoundStreamedRoutedBlock,
     step: &mut BarChainStep<'_>,
-    retained_layer_bufs: &mut Vec<Box<dyn std::any::Any + Send>>,
     on_compute: &mut impl FnMut(BarComputeAction<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
     let stage = if use_resident {
@@ -5244,7 +5251,6 @@ fn queue_routed_decode_step(
     if let Some(port) = &stage.output {
         bindings.set(charges, port, ffn_out_buf).map_err(|e| e.to_string())?;
     }
-    let mut host_guesses_owned = None;
     let mut reserved_unified: Option<ReservedUnifiedFlight> = None;
     if !use_resident && bound_routed.fill.is_some() {
         let br = step
@@ -5286,16 +5292,18 @@ fn queue_routed_decode_step(
                         flat[2 * i + 1] = pair[1];
                     }
                     let bytes = i32_le_bytes(&flat);
-                    let g_t = Tensor::from_host(charges, Element::i32(), &[m, 2], &bytes)
+                    // SAFETY: `host_guesses_buf` belongs to this step's own
+                    // `BarStepBuffers` (either a decode-ring slot fenced until
+                    // prior completion before checkout or a fresh prefill step
+                    // buffer), and `stage.plan` has not been queued yet.
+                    unsafe { host_guesses_buf.write_shared(0, &bytes) }
                         .map_err(|e| e.to_string())?;
-                    bindings.set(charges, g_port, &g_t).map_err(|e| e.to_string())?;
-                    host_guesses_owned = Some(g_t);
+                    bindings
+                        .set(charges, g_port, host_guesses_buf)
+                        .map_err(|e| e.to_string())?;
                 }
             }
         }
-    }
-    if let Some(g_t) = host_guesses_owned {
-        retained_layer_bufs.push(Box::new(g_t));
     }
     let mut active = step.routed_slot.activate(&stage.plan).map_err(|e| e.to_string())?;
     if let (Some(inputs), Some(br)) = (&stage.step_inputs, &step.bank_run) {
@@ -5390,7 +5398,7 @@ pub(crate) fn queue_sealed_chain(
     let mut ring_guard = ring_family
         .as_ref()
         .map(|f| f.decode_ring.lock().expect("bar decode ring lock"));
-    let mut retained_layer_bufs: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+    let retained_layer_bufs: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
     let mut returned_grouped_bufs: Vec<(
         Arc<BoundBarFamily>,
         crate::operators::routed::split::SplitLayer<u64>,
@@ -5560,7 +5568,7 @@ pub(crate) fn queue_sealed_chain(
                 // Resident, whole-bank, or streamed decode: single sealed graph per step.
                 for (s_idx, step) in steps.iter_mut().enumerate() {
                     let ps = &mut prepped[s_idx];
-                    let (_, ffn_in_buf, ffn_out_buf, _) = step_parts!(ps);
+                    let (bufs, ffn_in_buf, ffn_out_buf, _) = step_parts!(ps);
                     queue_routed_decode_step(
                         charges,
                         b_idx,
@@ -5568,10 +5576,10 @@ pub(crate) fn queue_sealed_chain(
                         use_resident,
                         ffn_in_buf,
                         ffn_out_buf,
+                        &bufs.host_guesses,
                         prep_routed,
                         bound_routed,
                         step,
-                        &mut retained_layer_bufs,
                         &mut on_compute,
                     )?;
                 }

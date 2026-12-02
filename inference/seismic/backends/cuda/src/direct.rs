@@ -491,6 +491,10 @@ pub struct DirectGraphBuilder {
     rest: Option<Arc<Event>>,
     /// Each word-operation node as bound now, in order of addition.
     words: Vec<WordNode>,
+    /// Whether this graph waits on a host signal — either via a stream memory
+    /// wait (`WordKind::Wait` / `BatchMemOp(WAIT_VALUE_32)`) or via an
+    /// in-kernel spinning park (`TimelineNode::Park`).
+    host_gated: bool,
     /// The launches added so far ([`DirectGraph::census`]).
     launches: GraphCensus,
 }
@@ -529,6 +533,7 @@ impl DirectGraphBuilder {
             nodes: Vec::new(),
             rest: None,
             words: Vec::new(),
+            host_gated: false,
             launches: GraphCensus::default(),
         })
     }
@@ -567,11 +572,19 @@ impl DirectGraphBuilder {
         Ok(())
     }
 
+    /// Mark this graph as containing a host-gated wait (such as an in-kernel
+    /// spinning park) so [`DirectBatch::replay`] acquires a host-gated flight
+    /// permit and flushes the stream before driver memory operations can race.
+    pub fn mark_host_gated(&mut self) {
+        self.host_gated = true;
+    }
+
     /// Add a gate after the nodes added so far: the graph's later nodes run
     /// once `word` reaches `value` (compared as [`DirectBatch::wait_word`]
     /// does). A replay binds its word and value ([`DirectGraph::bind_word`]).
     /// It counts as a launch of the graph's memory.
     pub fn wait_word(&mut self, word: &HostWord, value: u32) -> Result<(), ExecutionError> {
+        self.host_gated = true;
         self.push_word(word, value, WordKind::Wait)
     }
 
@@ -675,6 +688,7 @@ impl DirectGraphBuilder {
             upload: self.upload,
             nodes: self.nodes,
             words: self.words,
+            host_gated: self.host_gated,
             census,
         })
     }
@@ -726,11 +740,19 @@ pub struct DirectGraph {
     nodes: Vec<GraphNode>,
     /// Each word-operation node as the executable binds it now.
     words: Vec<WordNode>,
+    /// Whether this graph waits on a host signal (via `WordKind::Wait` or an
+    /// in-kernel spinning `TimelineNode::Park`).
+    host_gated: bool,
     /// What the graph is made of, as its driver memory follows it.
     census: GraphCensus,
 }
 
 impl DirectGraph {
+    /// Whether this graph waits on a host signal (either `WordKind::Wait` or
+    /// an in-kernel spinning park).
+    pub fn is_host_gated(&self) -> bool {
+        self.host_gated
+    }
     /// Its launches.
     pub fn census(&self) -> GraphCensus {
         self.census
@@ -1169,6 +1191,10 @@ pub struct DirectBatch {
     /// [`DirectSubmission`] so every `CUgraphExec` outlives its in-flight
     /// execution (or is quarantined on an unfenced failure).
     replayed: Vec<Arc<GraphExecOwner>>,
+    /// Active host-gated flight permit acquired for direct (non-graphed)
+    /// launches that park on a host signal in this batch; deferred onto the
+    /// batch's end event on [`Self::end`].
+    host_gated: Option<driver::HostGatedFlightGuard>,
 }
 
 impl DirectBatch {
@@ -1188,6 +1214,7 @@ impl DirectBatch {
             started: false,
             marks: None,
             replayed: Vec::new(),
+            host_gated: None,
         })
     }
 
@@ -1203,6 +1230,7 @@ impl DirectBatch {
             started: true,
             marks: None,
             replayed: Vec::new(),
+            host_gated: None,
         })
     }
 
@@ -1218,6 +1246,7 @@ impl DirectBatch {
             started: true,
             marks: None,
             replayed: Vec::new(),
+            host_gated: None,
         }
     }
 
@@ -1228,6 +1257,14 @@ impl DirectBatch {
         self.fence.disarm();
     }
 
+    /// Acquire a host-gated flight permit for this batch before issuing direct
+    /// stream-ordered work that waits on a host signal (such as an in-kernel
+    /// spinning park).
+    pub fn mark_host_gated(&mut self) {
+        if self.host_gated.is_none() {
+            self.host_gated = Some(self.device.begin_host_gated_flight());
+        }
+    }
     /// Record `self.start` on `self.stream` immediately before the batch's
     /// first work-issuing call, so upstream `follow` / `follow_event` waits
     /// precede `start` and are not billed into `device_seconds()`.
@@ -1473,12 +1510,11 @@ impl DirectBatch {
         // Acquire the device's host-gated flight permit AFTER `replays.replay`
         // has finished any lazy `Graph::instantiate` / `GraphExec::drop`
         // (`Context::changing_memory()`), and immediately BEFORE launching a
-        // graph containing `WordKind::Wait` (`BatchMemOp(WAIT_VALUE_32)`).
-        // Released via `stream.wakes()` once `graph.launched` completes on GPU.
+        // graph containing a host-gated wait (`WordKind::Wait` or an in-kernel
+        // spinning `TimelineNode::Park`).
+        // Released via `done.query()` once the graph completes on GPU.
         let host_gated = graph
-            .words
-            .iter()
-            .any(|node| matches!(node.kind, WordKind::Wait))
+            .is_host_gated()
             .then(|| self.device.begin_host_gated_flight());
         graph.exec.raw().launch(&self.stream).map_err(submission)?;
         if !self
@@ -1544,9 +1580,15 @@ impl DirectBatch {
             started,
             marks,
             replayed,
+            host_gated,
         } = self;
         let end_timed = start.is_some();
         let pool = device.event_pool().clone();
+        let host_done = if host_gated.is_some() {
+            Some(pool.acquire_stream_sync(device.context()))
+        } else {
+            None
+        };
         let end = if end_timed {
             pool.acquire_timed(device.context())
         } else {
@@ -1558,13 +1600,24 @@ impl DirectBatch {
                     start.record(&stream)?;
                 }
             }
+            let done = match host_done {
+                Some(Ok(done)) => {
+                    done.record(&stream)?;
+                    Some(done)
+                }
+                Some(Err(error)) => return Err(error),
+                None => None,
+            };
             end.record(&stream)?;
             stream.flush_submission()?;
-            Ok(end)
+            Ok((end, done))
         });
         match end {
-            Ok(end) => {
+            Ok((end, done)) => {
                 fence.disarm();
+                if let (Some(guard), Some(done)) = (host_gated, done) {
+                    guard.release_when(move || done.query().unwrap_or(true));
+                }
                 Ok(DirectSubmission {
                     pool,
                     start,
@@ -1577,7 +1630,9 @@ impl DirectBatch {
             }
             Err(error) => {
                 fence.disarm();
-                Err(match stream.synchronize() {
+                let sync = stream.synchronize();
+                drop(host_gated);
+                Err(match sync {
                     Ok(()) => submission(error),
                     Err(waited) => {
                         // Stream could not be fenced or synchronized: quarantine

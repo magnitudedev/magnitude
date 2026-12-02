@@ -427,6 +427,12 @@ pub(crate) struct ContextInner {
     /// default stream it would also wait for every later queued launch of
     /// the blocking execution streams (a pipelined next step).
     transfer: Handle,
+    /// Pre-allocated `CU_EVENT_BLOCKING_SYNC` events reused by
+    /// [`Context::synchronize`] and [`transfer_and_sync`] so uploads, downloads,
+    /// and stream waits never call `cuEventCreate` or `cuEventDestroy_v2`
+    /// while a host-gated compute flight is active (avoiding driver context
+    /// lock deadlocks on Windows WDDM).
+    blocking_events: std::sync::Mutex<Vec<Handle>>,
     /// Where the device's memory is the host's, what the driver holds for
     /// the process outside its resident set: each allocation below adds
     /// itself as it is made and takes itself off as it is freed (device
@@ -497,6 +503,7 @@ impl Context {
             raw,
             ordinal,
             transfer: std::ptr::null_mut(),
+            blocking_events: std::sync::Mutex::new(Vec::new()),
             driver_memory: OnceLock::new(),
             own_entry: OnceLock::new(),
             stack: stack_growth(ordinal),
@@ -510,10 +517,52 @@ impl Context {
             let _current = context.enter()?;
             let mut stream = std::ptr::null_mut();
             unsafe { context.driver.check((context.driver.stream_create)(&mut stream, CU_STREAM_NON_BLOCKING), "transfer stream creation")? };
+            // Pre-warm blocking sync events while the context is idle so
+            // runtime uploads/downloads/waits never call `cuEventCreate` or
+            // `cuEventDestroy_v2` during host-gated flights.
+            let mut events = Vec::with_capacity(2);
+            for _ in 0..2 {
+                let mut event = std::ptr::null_mut();
+                if unsafe { (context.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC) } == 0 && !event.is_null() {
+                    events.push(event);
+                }
+            }
+            *context
+                .blocking_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = events;
             stream
         };
         context.raise_stack(RESERVED_STACK_BYTES)?;
         Ok(Arc::new(context))
+    }
+
+    /// Borrow a pooled `CU_EVENT_BLOCKING_SYNC` handle for this context,
+    /// creating one only on pool miss. Caller must have already entered this
+    /// context and must return the handle via [`Self::release_blocking_event`].
+    fn acquire_blocking_event(&self, what: &'static str) -> Result<Handle, DriverError> {
+        if let Some(event) = self
+            .blocking_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+        {
+            return Ok(event);
+        }
+        let mut event = std::ptr::null_mut();
+        unsafe { self.driver.check((self.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC), what)? };
+        Ok(event)
+    }
+
+    /// Return a `CU_EVENT_BLOCKING_SYNC` handle to this context's pool so it
+    /// is never destroyed via `cuEventDestroy_v2` during active flights.
+    fn release_blocking_event(&self, event: Handle) {
+        if !event.is_null() {
+            self.blocking_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(event);
+        }
     }
 
     /// Wait for every command queued on `stream` to complete, the thread
@@ -521,13 +570,12 @@ impl Context {
     /// them. This is the one way the host waits for a stream.
     pub(crate) fn synchronize(&self, stream: Handle, what: &'static str) -> Result<(), DriverError> {
         let _current = self.enter()?;
-        let mut event = std::ptr::null_mut();
-        unsafe { self.driver.check((self.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC), what)? };
+        let event = self.acquire_blocking_event(what)?;
         let waited = self
             .driver
             .check(unsafe { self.enqueue().event_record(event, stream) }, what)
             .and_then(|()| self.driver.check(unsafe { (self.driver.event_synchronize)(event) }, what));
-        unsafe { (self.driver.event_destroy)(event) };
+        self.release_blocking_event(event);
         waited
     }
 
@@ -866,7 +914,13 @@ impl DropInChange for ContextInner {
     /// The context's release, which returns the stack and retained graph pool
     /// memory it holds, runs before the fields' charges drop inside one change.
     fn before_drop(&mut self) {
-        if !self.transfer.is_null() {
+        let blocking_events = std::mem::take(
+            &mut *self
+                .blocking_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if !self.transfer.is_null() || !blocking_events.is_empty() {
             let mut previous = std::ptr::null_mut();
             let entered = unsafe {
                 self.driver
@@ -881,8 +935,17 @@ impl DropInChange for ContextInner {
                     })
             };
             if let Ok(_current) = entered {
-                unsafe {
-                    (self.driver.stream_destroy)(self.transfer);
+                for event in blocking_events {
+                    if !event.is_null() {
+                        unsafe {
+                            (self.driver.event_destroy)(event);
+                        }
+                    }
+                }
+                if !self.transfer.is_null() {
+                    unsafe {
+                        (self.driver.stream_destroy)(self.transfer);
+                    }
                 }
             }
         }
@@ -1789,13 +1852,7 @@ fn transfer_and_sync(
     let _current = context.enter()?;
     let driver = &context.driver;
     run_transfer_and_sync(
-        || {
-            let mut event = std::ptr::null_mut();
-            unsafe {
-                driver.check((driver.event_create)(&mut event, EVENT_BLOCKING_SYNC), sync_operation)?;
-            }
-            Ok(event)
-        },
+        || context.acquire_blocking_event(sync_operation),
         || driver.check(enqueue(), operation),
         |&event| {
             driver.check(
@@ -1807,9 +1864,7 @@ fn transfer_and_sync(
         || unsafe {
             (driver.stream_synchronize)(context.transfer);
         },
-        |event| unsafe {
-            (driver.event_destroy)(event);
-        },
+        |event| context.release_blocking_event(event),
     )
 }
 

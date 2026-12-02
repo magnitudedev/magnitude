@@ -315,7 +315,10 @@ struct Segment<'l> {
 
 enum SegmentWork<'l> {
     Empty,
-    Direct(Range<usize>),
+    Direct {
+        calls: Range<usize>,
+        host_gated: bool,
+    },
     Graphed(GraphedSegment<'l>),
 }
 
@@ -354,7 +357,12 @@ fn issue(
                 for segment in &segments {
                     match &segment.work {
                         SegmentWork::Empty => {}
-                        SegmentWork::Direct(calls) => launch_direct_segment(batch, list, calls.clone(), &encoded)?,
+                        SegmentWork::Direct { calls, host_gated } => {
+                            if *host_gated {
+                                batch.mark_host_gated();
+                            }
+                            launch_direct_segment(batch, list, calls.clone(), &encoded)?
+                        }
                         SegmentWork::Graphed(graph) => replay_segment(batch, device, replays, list, &keys, &encoded, graph)?,
                     }
                     stamps(batch, list.stamps(segment.boundary))?;
@@ -390,10 +398,14 @@ fn plan_segments<'l, 'r>(
 ) -> Result<(Vec<Segment<'l>>, TakenGraphs<'r, DirectGraph>), CallError> {
     enum Pending<'l> {
         Empty,
-        Direct(Range<usize>),
+        Direct {
+            calls: Range<usize>,
+            host_gated: bool,
+        },
         Graphed {
             calls: Range<usize>,
             words: Vec<(&'l HostWord, u32)>,
+            host_gated: bool,
         },
     }
 
@@ -409,14 +421,21 @@ fn plan_segments<'l, 'r>(
                 !keys.run(&calls).holds_timelines,
                 "a direct (launched) run must not hold timelines inside an unsplit segment"
             );
-            Pending::Direct(calls)
+            let host_gated = keys
+                .run(&calls)
+                .held_timelines(&calls)
+                .any(|(_, node)| matches!(node, TimelineNode::Wait | TimelineNode::Park));
+            Pending::Direct { calls, host_gated }
         } else {
             let run = keys.run(&calls);
             assert_eq!(calls, run.calls, "a graphed run is one graph");
             let words = held_operations(list, keys, &calls);
+            let host_gated = run
+                .held_timelines(&calls)
+                .any(|(_, node)| matches!(node, TimelineNode::Wait | TimelineNode::Park));
             shaped_graphs.push(shaped(list, keys, &calls, encoded, &words));
             graphed_layouts.push(&run.graph);
-            Pending::Graphed { calls, words }
+            Pending::Graphed { calls, words, host_gated }
         };
         pending.push((work, boundary));
     }
@@ -448,14 +467,14 @@ fn plan_segments<'l, 'r>(
         .map(|(work, boundary)| {
             let work = match work {
                 Pending::Empty => SegmentWork::Empty,
-                Pending::Direct(calls) => SegmentWork::Direct(calls),
-                Pending::Graphed { calls, words } => {
+                Pending::Direct { calls, host_gated } => SegmentWork::Direct { calls, host_gated },
+                Pending::Graphed { calls, words, host_gated } => {
                     let (shaped, identity) = resolved
                         .next()
                         .expect("one resolved entry per graphed segment");
                     match identity {
                         Some(identity) => SegmentWork::Graphed(GraphedSegment { calls, words, shaped, identity }),
-                        None => SegmentWork::Direct(calls),
+                        None => SegmentWork::Direct { calls, host_gated },
                     }
                 }
             };
@@ -790,8 +809,11 @@ fn record<L: DispatchList>(
                 TimelineNode::Park => {
                     // A parking kernel spins on a host word; isolate it in the
                     // DAG (`alone = true`) so it never shares the GPU with
-                    // concurrent kernels.
+                    // concurrent kernels, and mark the graph host-gated so
+                    // `DirectBatch::replay` guards WDDM/driver memory ops and
+                    // flushes immediately.
                     parked_call = true;
+                    builder.mark_host_gated();
                 }
                 TimelineNode::Publish => {}
             }
