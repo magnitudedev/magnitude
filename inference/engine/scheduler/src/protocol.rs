@@ -102,6 +102,14 @@ impl RoomGrant {
         Self::new().1
     }
 
+    /// A grant answered immediately with `answer` (for owners that resolve a
+    /// measurement room claim synchronously without a background shrink).
+    pub fn answered(answer: RoomAnswer) -> Self {
+        let (mut granter, grant) = Self::new();
+        granter.fill(answer);
+        grant
+    }
+
     pub fn poll_answer(&mut self, context: &mut Context<'_>) -> Poll<RoomAnswer> {
         let mut state = self.0.lock().unwrap();
         match state.answer.take() {

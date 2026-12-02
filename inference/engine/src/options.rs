@@ -530,6 +530,31 @@ impl ModelPolicy {
     }
 }
 
+/// Unified single- or multi-device selection carried on [`ExecutionManifest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceSelection {
+    /// Single-device execution (`P == 1`) via [`DeviceRequest`].
+    Single(DeviceRequest),
+    /// Explicit ordered list of devices (`P >= 1`) forming a unified mesh.
+    Mesh(Vec<seismic::ExecutorSelector>),
+    /// Automatic multi-device selection across all usable GPUs of `backend`
+    /// (or the first usable backend when `None`).
+    AutoMesh {
+        backend: Option<seismic::BackendName>,
+    },
+}
+
+impl DeviceSelection {
+    /// True iff this selection explicitly targets a single device (`P == 1`).
+    pub fn is_single(&self) -> bool {
+        match self {
+            Self::Single(_) => true,
+            Self::Mesh(selectors) => selectors.len() <= 1,
+            Self::AutoMesh { .. } => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExecutionManifest {
     pub package: PackageManifest,
@@ -538,6 +563,9 @@ pub struct ExecutionManifest {
     pub service: ServiceLimits,
     pub path: ExecutionPath,
     pub device: DeviceRequest,
+    /// Multi-device or single-device selection (`DeviceSelection::Single(device)`
+    /// for `P == 1`).
+    pub device_selection: DeviceSelection,
     /// The kernel cache directory the host names; `None` caches nothing.
     pub kernel_cache: Option<PathBuf>,
     /// The model store of the opened target (`Package::store`): where the
@@ -701,6 +729,7 @@ impl ExecutionManifest {
             service,
             path,
             device,
+            device_selection: DeviceSelection::Single(device),
             kernel_cache,
             model_store,
             release,
@@ -713,6 +742,26 @@ impl ExecutionManifest {
     /// Return a copy of this manifest stamped with the decided [`PlanForm`].
     pub fn with_plan_form(mut self, form: magnitude_executor::PlanForm) -> Self {
         self.plan_form = Some(form);
+        self
+    }
+
+    /// Return a copy of this manifest configured with `selection` (`P >= 1`).
+    pub fn with_device_selection(mut self, selection: DeviceSelection) -> Self {
+        match &selection {
+            DeviceSelection::Single(req) => self.device = *req,
+            DeviceSelection::Mesh(selectors) => {
+                if let Some(&first) = selectors.first() {
+                    self.device = DeviceRequest::Selector(first);
+                }
+            }
+            DeviceSelection::AutoMesh { backend } => {
+                self.device = match backend {
+                    Some(b) => DeviceRequest::Backend(*b),
+                    None => DeviceRequest::Automatic,
+                };
+            }
+        }
+        self.device_selection = selection;
         self
     }
 }
