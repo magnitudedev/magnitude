@@ -218,6 +218,41 @@ impl DeviceLedgers {
         }
     }
 
+    /// Clone these ledgers with a distinct synthetic host store sharing the
+    /// same `Changes` coordinator so unit tests can exercise split-store
+    /// discrete-GPU paths (such as host-parking an evicted idle drafter) on
+    /// any host without needing physical discrete VRAM.
+    #[cfg(test)]
+    pub(crate) fn with_split_host_store(&self, total: u64, free: u64) -> (Self, Ledger) {
+        let host = Ledger {
+            store: Arc::new(Store {
+                identity: seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([0xD5; 16])),
+                state: Mutex::new(State::default()),
+                changes: self.device.store.changes.clone(),
+                pressure: Arc::default(),
+                footprints: self.device.store.footprints.clone(),
+            }),
+            shape: self.host.shape.clone(),
+        };
+        let at = std::time::Instant::now();
+        host.read(
+            host.sampled(at),
+            Reading::device(
+                total,
+                free,
+                seismic::Lag { release: std::time::Duration::ZERO, growth: std::time::Duration::ZERO },
+            ),
+        );
+        (
+            Self {
+                device: self.device.clone(),
+                host: host.clone(),
+                reached_host: self.reached_host.clone(),
+            },
+            host,
+        )
+    }
+
     /// Whether the stores `device` reaches hold `demand` beside every
     /// committed claim, at `reading`'s OS figures with every holding since
     /// counted: [`Self::claim_at`]'s check, holding nothing.

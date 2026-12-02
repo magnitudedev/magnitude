@@ -98,6 +98,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             request.0
         );
         let needs_vision = !entry.images.is_empty();
+        // If an earlier relief pass took the idle drafter head on a discrete
+        // GPU, park it to host RAM before opening the new request so later
+        // restoration needs zero `head_upload_peak_bytes` staging.
+        let _ = self.try_park_idle_drafter();
         let reserved = crate::memory::ledger::RequestRows::of(&self.execution).opening(rows);
         let changes = self.resources.ledgers().changes().clone();
         let mut reservation = changes

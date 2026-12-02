@@ -323,6 +323,13 @@ impl AllocatedResources {
         &self.ledgers
     }
 
+    /// Replace this load's ledgers in unit tests (e.g. to exercise split-store
+    /// discrete-GPU paths on unified/CPU hosts).
+    #[cfg(test)]
+    pub(crate) fn set_test_ledgers(&mut self, ledgers: crate::memory::ledger::DeviceLedgers) {
+        self.ledgers = ledgers;
+    }
+
     /// Per-contract claim demand [`Self::grow_class`] of `slots` allocates.
     pub(crate) fn class_demand(&mut self, slots: crate::StartupSlots) -> Result<crate::memory::ClaimDemand, &'static str> {
         self.class_pools(slots).try_fold(crate::memory::ClaimDemand::default(), |demand, (pool, slots)| {

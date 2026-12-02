@@ -1030,8 +1030,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     pub fn release_yielded(&mut self, bindings: &mut StateBindings, wake: crate::CompletionWake) -> Result<Yielded, DomainError> {
         self.idle_optional();
         let mut freed = self.take_finished_state_pool_release();
-        if let Some(cache) = self.head_component.take_idle_if(IdleCache::taken) {
-            self.unload_component(OptionalComponent::Drafter, cache);
+        if self.head_component.idle_cache().is_some_and(IdleCache::taken) {
+            if !self.try_park_idle_drafter() {
+                if let Some(cache) = self.head_component.take_idle_if(IdleCache::taken) {
+                    self.unload_component(OptionalComponent::Drafter, cache);
+                }
+            }
             freed = true;
         }
         if let Some(cache) = self.vision_component.take_idle_if(IdleCache::taken) {
@@ -1143,6 +1147,61 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 self.unload_component(OptionalComponent::Vision, taken);
             }
         }
+    }
+
+    /// Park a taken idle drafter head into host RAM on discrete GPUs so its
+    /// VRAM frees immediately while later restoration (`restore_from_parked`)
+    /// needs zero `head_upload_peak_bytes` staging and zero disk re-import.
+    /// Returns `true` when parked in host RAM; returns `false` on unified
+    /// stores, when host RAM cannot admit the park, or when unparkable so the
+    /// caller falls back to unloading it.
+    pub(super) fn try_park_idle_drafter(&mut self) -> bool {
+        if !self.head_component.idle_cache().is_some_and(IdleCache::taken) {
+            return false;
+        }
+        let changes = self.resources.ledgers().changes().clone();
+        changes.change(|keeping| {
+            let claiming = keeping.claims();
+            let ledgers = self.resources.ledgers();
+            if ledgers.host().store() == ledgers.device().store() {
+                return false;
+            }
+            let Ok(own_bytes) = self.head_component.own_bytes() else {
+                return false;
+            };
+            let Some(unit) = std::num::NonZeroU64::new(own_bytes) else {
+                return false;
+            };
+            let (host_claim, units) = ledgers.host().claim_units(
+                &claiming,
+                crate::memory::ledger::CommittedKind::Component,
+                unit,
+                1,
+            );
+            if units != 1 {
+                return false;
+            }
+            let began = std::time::Instant::now();
+            self.family.unbind_optional(OptionalComponent::Drafter);
+            match self.head_component.park_to_host(Some(host_claim)) {
+                Ok(Some(bytes)) => {
+                    tracing::info!(
+                        bytes,
+                        park_ms = began.elapsed().as_secs_f64() * 1000.0,
+                        "parked evicted drafter head to host RAM"
+                    );
+                    true
+                }
+                Ok(None) => false,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "failed to park evicted drafter head to host RAM; falling back to unload"
+                    );
+                    false
+                }
+            }
+        })
     }
 
     /// The open stands: the kept components are its loaders' and

@@ -1520,3 +1520,127 @@ fn whole_bank_mtp_expands_without_empty_fresh_cliff_and_narrows_on_partial_or_dr
         partial_regime.pass
     );
 }
+
+/// On discrete GPUs (`host.store() != device.store()`), releasing or opening
+/// past an idle drafter whose cache relief took parks its weights into host RAM
+/// (under a `CommittedKind::Component` host claim) instead of unloading them,
+/// so later restoration via `bind_component(Head)` needs zero disk re-import
+/// and releases the host claim. When host RAM cannot admit the park or on
+/// unified memory (`host.store() == device.store()`), both paths fall back
+/// cleanly to unloading the drafter.
+#[test]
+fn discrete_gpu_parks_taken_idle_drafter_to_host_and_falls_back_cleanly() {
+    use crate::domain::{ProgramFamily as _, ReservationLane, Yielded};
+    use crate::memory::ledger::{CacheKind, Frees, ReliefBoundary};
+
+    let (directory, _, mut domain, mut bindings) =
+        crate::domain::fixtures::loaded::drafted("discrete-parks-taken-idle-drafter");
+
+    let unified_ledgers = domain.resources.ledgers().clone();
+    let device_ledger = unified_ledgers.device().clone();
+
+    let take_idle_drafter = |domain: &mut crate::domain::ExecutorDomain, device_ledger: &Ledger| -> u64 {
+        domain.idle_optional();
+        let cached = device_ledger.estimate().cache_of(CacheKind::Drafter);
+        assert!(cached > 0, "bound drafter must idle as CacheKind::Drafter");
+        let total_cache = device_ledger.estimate().cache().max(cached);
+        let plan = device_ledger
+            .plan_relief(total_cache, Relief::CacheOnly, Frees::Room)
+            .expect("idle drafter yields to relief");
+        let relieved = device_ledger.change(|keeping| {
+            device_ledger.execute(&keeping.claims(), plan, ReliefBoundary::Idle)
+        });
+        assert!(relieved.yielded > 0, "relief must take the idle drafter cache");
+        assert!(
+            domain.head_component.idle_cache().is_some_and(super::IdleCache::taken),
+            "relief marked the idle drafter cache taken"
+        );
+        cached
+    };
+
+    // 1. Discrete GPU (`host.store() != device.store()`), `release_yielded`:
+    //    parks the taken idle drafter into host RAM, frees device weights,
+    //    unbinds the family, holds a host claim, and restores cleanly.
+    let (split_ledgers, host_ledger) = unified_ledgers.with_split_host_store(1 << 30, 1 << 30);
+    domain.bind_component(ReservationLane::Head).unwrap();
+    assert!(domain.family.head_is_bound());
+    assert!(domain.head_component.imported());
+    let own_bytes = domain.head_component.own_bytes().unwrap();
+    assert!(own_bytes > 0, "real MTP head has non-zero resident weight bytes");
+    domain.served.drafter = 7;
+
+    domain.resources.set_test_ledgers(split_ledgers.clone());
+    take_idle_drafter(&mut domain, &device_ledger);
+    assert!(
+        matches!(domain.release_yielded(&mut bindings, wake()).unwrap(), Yielded::Released { .. }),
+        "release_yielded reports released after parking the taken drafter"
+    );
+    assert!(domain.head_component.is_parked(), "taken idle drafter must be parked in host RAM");
+    assert!(!domain.head_component.imported(), "parking must release device weight allocations");
+    assert!(!domain.family.head_is_bound(), "parking must unbind the drafter on the family");
+    assert!(domain.head_component.idle_cache().is_none(), "idle cache must be dropped once parked");
+    assert_eq!(device_ledger.estimate().cache_of(CacheKind::Drafter), 0);
+    assert_eq!(domain.served.drafter, 7, "parking preserves drafter served count");
+    assert!(
+        host_ledger.estimate().committed() >= own_bytes,
+        "host ledger must hold the parked drafter claim ({} >= {own_bytes})",
+        host_ledger.estimate().committed()
+    );
+
+    // Restoring from parked rebinds the drafter and frees the host claim
+    // (restore `unified_ledgers` for `bind_component`'s `Machine::Still` host grant read).
+    domain.resources.set_test_ledgers(unified_ledgers.clone());
+    domain.bind_component(ReservationLane::Head).unwrap();
+    assert!(domain.family.head_is_bound());
+    assert!(domain.head_component.imported());
+    assert!(!domain.head_component.is_parked());
+    assert_eq!(host_ledger.estimate().committed(), 0, "restoring drops the host park claim");
+
+    // 2. Discrete GPU, `open_state_at` (`open_served`): parks the taken idle
+    //    drafter into host RAM before opening the incoming request.
+    domain.resources.set_test_ledgers(split_ledgers);
+    take_idle_drafter(&mut domain, &device_ledger);
+    domain
+        .install_input(crate::RequestId(1), magnitude_family_contracts::PreparedModelInput::continuation_only())
+        .unwrap();
+    assert!(domain.open_served(&mut bindings, crate::RequestId(1), None).unwrap().is_empty());
+    assert!(domain.head_component.is_parked(), "open_state_at must park a taken idle drafter on discrete GPUs");
+    assert!(!domain.head_component.imported());
+    assert!(host_ledger.estimate().committed() >= own_bytes);
+    domain.close(crate::RequestId(1)).unwrap();
+
+    // 3. Discrete GPU with full host RAM (`free = 0`): falls back cleanly to
+    //    unloading the taken idle drafter and leaves zero host claim.
+    domain.resources.set_test_ledgers(unified_ledgers.clone());
+    domain.bind_component(ReservationLane::Head).unwrap();
+    assert_eq!(host_ledger.estimate().committed(), 0);
+    let (tight_host_ledgers, tight_host) = unified_ledgers.with_split_host_store(1 << 30, 0);
+    domain.resources.set_test_ledgers(tight_host_ledgers);
+    take_idle_drafter(&mut domain, &device_ledger);
+    assert!(
+        matches!(domain.release_yielded(&mut bindings, wake()).unwrap(), Yielded::Released { .. }),
+        "host-full fallback still releases the taken drafter"
+    );
+    assert!(!domain.head_component.is_parked(), "full host RAM must fall back to unloading");
+    assert!(!domain.head_component.imported());
+    assert!(domain.head_component.idle_cache().is_none());
+    assert_eq!(domain.served.drafter, 0, "unloading resets drafter served count");
+    assert_eq!(tight_host.estimate().committed(), 0);
+
+    // 4. Unified store (`host.store() == device.store()`): never parks,
+    //    falls back cleanly to unloading the taken idle drafter.
+    domain.resources.set_test_ledgers(unified_ledgers);
+    domain.bind_component(ReservationLane::Head).unwrap();
+    take_idle_drafter(&mut domain, &device_ledger);
+    assert!(!domain.try_park_idle_drafter(), "unified store must never park drafter to host");
+    assert!(
+        matches!(domain.release_yielded(&mut bindings, wake()).unwrap(), Yielded::Released { .. }),
+        "unified store unloads taken idle drafter"
+    );
+    assert!(!domain.head_component.is_parked());
+    assert!(!domain.head_component.imported());
+    assert!(domain.head_component.idle_cache().is_none());
+
+    drop(domain);
+    let _ = std::fs::remove_dir_all(directory);
+}
