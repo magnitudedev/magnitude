@@ -1566,6 +1566,7 @@ mod tests {
             bytes,
             allocated_bytes: bytes,
             mapped: std::ptr::null_mut(),
+            owner: None,
             dedicated: false,
             free: Mutex::new(FreeRanges::new(bytes)),
             held: Held::Charged({
