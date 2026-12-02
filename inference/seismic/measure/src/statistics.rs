@@ -256,13 +256,54 @@ impl Timing {
         }
     }
 
+    /// Derive a relative median stopping tolerance directly from the probe's
+    /// observed interquartile range (`iqr`) and hardware timer quantization
+    /// (`timer_resolution_s`) relative to `median`.
+    pub fn tolerance_from_noise(iqr: f64, median: f64, timer_resolution_s: f64) -> f64 {
+        if !median.is_finite() || median <= 0.0 {
+            return MEDIAN_TOLERANCE;
+        }
+        let rel_iqr = if iqr.is_finite() && iqr > 0.0 { iqr / median } else { 0.0 };
+        let rel_timer = if timer_resolution_s.is_finite() && timer_resolution_s > 0.0 {
+            (2.0 * timer_resolution_s) / median
+        } else {
+            0.0
+        };
+        rel_iqr.max(rel_timer).clamp(1e-4, 0.5)
+    }
+
+    /// Whether the interval lies within `tolerance` of the median on either
+    /// side, so sampling may stop.
+    pub fn resolved_with(&self, tolerance: f64) -> bool {
+        let tol = tolerance.clamp(0.0, 1.0);
+        self.interval.is_some_and(|(lower, upper)| {
+            lower >= self.median * (1. - tol) && upper <= self.median * (1. + tol)
+        })
+    }
+
     /// Whether the interval lies within [`MEDIAN_TOLERANCE`] of the median
     /// on either side, so sampling may stop.
     pub fn resolved(&self) -> bool {
-        self.interval.is_some_and(|(lower, upper)| {
-            lower >= self.median * (1. - MEDIAN_TOLERANCE)
-                && upper <= self.median * (1. + MEDIAN_TOLERANCE)
-        })
+        self.resolved_with(MEDIAN_TOLERANCE)
+    }
+}
+
+#[cfg(test)]
+mod m18_noise_tolerance_tests {
+    use super::*;
+
+    #[test]
+    fn timing_tolerance_derives_from_iqr_and_timer_resolution() {
+        // Low-noise GPU (1% IQR, 32 ns timer on 100 µs kernel) -> 1% tolerance (not 10%).
+        let low = Timing::tolerance_from_noise(1.0e-6, 100.0e-6, 32.0e-9);
+        assert!((low - 0.01).abs() < 1e-12);
+        // Coarse timer dominates on 1 µs kernel with 50 ns timer -> 2*50ns / 1µs = 10%.
+        let coarse = Timing::tolerance_from_noise(1.0e-8, 1.0e-6, 50.0e-9);
+        assert!((coarse - 0.10).abs() < 1e-12);
+        // `resolved_with` respects derived tolerance.
+        let t = Timing { median: 100.0e-6, interval: Some((98.0e-6, 102.0e-6)), samples: 16 };
+        assert!(!t.resolved_with(low));
+        assert!(t.resolved_with(0.025));
     }
 }
 

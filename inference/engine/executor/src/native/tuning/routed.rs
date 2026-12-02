@@ -1706,6 +1706,7 @@ pub(crate) struct RoutedExpertsTuning {
     pub activation: Element,
     pub shape: RoutedShape,
     pub scopes: Vec<WeightScope>,
+    pub chunk_div: u64,
 }
 
 pub(crate) struct RoutedExpertsCase {
@@ -1722,6 +1723,8 @@ pub(crate) struct RoutedExpertsCase {
     scales: ExpansionScales,
     /// No clamp: the host port `[0, LB]` at LB = 0.
     glu_limit: Tensor,
+    /// Chunk divisor host port `[0, CD]`.
+    chunk_div: Tensor,
 }
 
 impl RoutedExpertsTuning {
@@ -1759,6 +1762,7 @@ impl EntryTuning for RoutedExpertsTuning {
             ("F", self.shape.features),
             ("T", TILE_ROWS),
             ("LB", GluLimit::word(None)),
+            ("CD", self.chunk_div.max(1)),
         ];
         statics.extend(ExpansionScales::statics(inputs, &self.scopes, true)?);
         Ok(statics)
@@ -1809,6 +1813,7 @@ impl EntryTuning for RoutedExpertsTuning {
                     expert_down: inputs.weight(scope, WeightKind::ExpertDown)?,
                     scales: ExpansionScales::at(inputs, scope, true)?,
                     glu_limit: inputs.i32s(&[0, GluLimit::word(None)], &[])?,
+                    chunk_div: inputs.i32s(&[0, self.chunk_div.max(1)], &[])?,
                 })
             })
             .collect()
@@ -1834,6 +1839,7 @@ impl EntryTuning for RoutedExpertsTuning {
             gate_scale: &case.scales.gate,
             up_scale: &case.scales.up,
             glu_limit: &case.glu_limit,
+            chunk_div: &case.chunk_div,
         }
     }
 

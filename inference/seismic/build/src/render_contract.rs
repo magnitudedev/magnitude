@@ -1352,6 +1352,9 @@ impl<'a> ExprCtx<'a> {
                     ElementQuery::DenseBytes => {
                         format!("seismic::contract::rt::query_dense_bytes(__e_{idx})")
                     }
+                    ElementQuery::DenseKind => {
+                        format!("seismic::contract::rt::query_dense_kind(__e_{idx})")
+                    }
                     ElementQuery::Axis(axis) => format!(
                         "seismic::contract::rt::query_axis({:?}, __e_{idx})",
                         axis.name()

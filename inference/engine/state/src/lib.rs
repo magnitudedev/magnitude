@@ -98,7 +98,10 @@ impl Error {
     /// rows' slabs are not backed, or every recurrent bank is claimed. Any
     /// other error is a fault.
     pub fn until_provisioned(&self) -> bool {
-        matches!(self, Self::Unbacked | Self::BanksExhausted { .. })
+        matches!(
+            self,
+            Self::Unbacked | Self::BanksExhausted { .. } | Self::Capacity { .. }
+        )
     }
 }
 

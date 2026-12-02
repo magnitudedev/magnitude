@@ -82,11 +82,33 @@ pub(in crate::experts) fn host_source(placer: crate::planning::Placer, record: u
     }
 }
 
-/// The most source bytes one piece of a landing's conversion converts: the
-/// unit the host executor's workers share a record's conversion in, the
-/// size its conversion was measured at (`seismic::cpu::repack`'s
-/// `mma16_record_rate`), whatever size the record was read in.
-const CONVERSION_PIECE: usize = 128 << 10;
+/// Derive the per-piece source byte size for host-side expert conversion from
+/// the record's byte size and available worker threads, bounded to a single
+/// L2-resident working set (`<= 256 KiB`) and aligned to at least one quant
+/// tile (`row_bytes`).
+fn conversion_piece_bytes(record_bytes: usize, worker_threads: usize, row_bytes: usize) -> usize {
+    const L2_WORKING_SET: usize = 256 << 10;
+    let workers = worker_threads.max(1);
+    let per_worker = record_bytes.div_ceil(workers).min(L2_WORKING_SET);
+    per_worker.max(row_bytes.max(1))
+}
+
+#[cfg(test)]
+mod m16_conversion_piece_tests {
+    use super::*;
+
+    #[test]
+    fn conversion_piece_scales_with_record_bytes_and_workers() {
+        // 1 MiB record across 16 workers -> 64 KiB/piece (not hardcoded 128 KiB).
+        assert_eq!(conversion_piece_bytes(1 << 20, 16, 4096), 64 << 10);
+        // 1 MiB record across 4 workers -> 256 KiB/piece (L2-bounded).
+        assert_eq!(conversion_piece_bytes(1 << 20, 4, 4096), 256 << 10);
+        // 8 MiB record across 4 workers -> capped at 256 KiB L2 working set.
+        assert_eq!(conversion_piece_bytes(8 << 20, 4, 4096), 256 << 10);
+        // Never smaller than one quant tile row.
+        assert_eq!(conversion_piece_bytes(2048, 8, 4096), 4096);
+    }
+}
 
 /// A landing launch's landing list (streaming_words.seismic's: a decode
 /// layer's, `routed_land`; a scratch round's of a layer, `routed_round`),
@@ -379,7 +401,10 @@ impl LandedRecord {
             }
             Conversion::Rows { conversion, rows, k } => {
                 let row = conversion.source_bytes(conversion.tile(), k);
-                let tiles = std::num::NonZeroUsize::new((CONVERSION_PIECE / row).max(1))
+                let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+                let record_bytes = usize::try_from(stored).unwrap_or(usize::MAX);
+                let piece_bytes = conversion_piece_bytes(record_bytes, workers, row);
+                let tiles = std::num::NonZeroUsize::new((piece_bytes / row).max(1))
                     .expect("at least one tile a piece");
                 conversion.pieces(k, rows, tiles).expect("a tier tensor's rows convert").collect()
             }
@@ -541,8 +566,10 @@ pub(in crate::experts) struct LandingAccount {
     hinted: LandingTerms,
     pub waits: std::sync::atomic::AtomicU64,
     pub waited: std::sync::atomic::AtomicU64,
-    /// The landings the device converted (`routed_land`).
+    /// The landings the device converted (`routed_land` or GPU `routed_round`).
     pub device: std::sync::atomic::AtomicU64,
+    /// Resident bytes converted on the device by completed GPU prefill batches.
+    pub device_bytes: std::sync::atomic::AtomicU64,
 }
 
 impl LandingAccount {
@@ -572,11 +599,17 @@ impl LandingAccount {
                 ms(load(&terms.worked), landings),
             )
         };
+        let device = load(&self.device);
+        let device_bytes = load(&self.device_bytes);
+        let device_str = if device_bytes > 0 {
+            format!("on the device {device} ({:.1} MB)", device_bytes as f64 / 1e6)
+        } else {
+            format!("on the device {device}")
+        };
         format!(
-            "landings, each term a landing's mean: {}; {}; on the device {}; waits for a record {} ({:.1} ms in all)",
+            "landings, each term a landing's mean: {}; {}; {device_str}; waits for a record {} ({:.1} ms in all)",
             terms("demand", &self.demand),
             terms("hinted", &self.hinted),
-            load(&self.device),
             load(&self.waits),
             ms(load(&self.waited), 1),
         )
@@ -771,6 +804,214 @@ pub(in crate::experts) struct PipelinedLanding {
     state: std::sync::Arc<PipelinedState>,
 }
 
+/// Lazy host-tier fallback payload for a direct GPU-repacked demand miss:
+/// untouched on the normal VRAM-allocated path (dropped unmapped when GPU H2D
+/// retires, releasing `StagingPool` immediately with zero CPU conversion), and
+/// submitted at `Urgency::waited()` ONLY if `DemandSlotClaim::Overflow` occurs.
+struct RawHostFallback {
+    grant: Grant,
+    tensors: Vec<LandingTensor>,
+    account: std::sync::Arc<LandingAccount>,
+    compute: super::compute::Compute,
+    then: Box<dyn FnOnce() + Send>,
+}
+
+struct RawDirectState {
+    fallback: std::sync::Mutex<Option<RawHostFallback>>,
+    ended: Ended,
+}
+
+impl RawDirectState {
+    /// Submit the deferred HostTier CPU conversion at demand priority for a
+    /// rare VRAM `Overflow`, transferring `ended` ownership to `PipelinedLanding`.
+    fn run_fallback(&self) {
+        let Some(fb) = self.fallback.lock().expect("raw direct fallback").take() else {
+            return;
+        };
+        let pipelined = PipelinedLanding::new(
+            fb.grant,
+            fb.tensors.len(),
+            Urgency::waited(),
+            fb.account,
+            self.ended.clone(),
+            fb.then,
+        );
+        for tensor in fb.tensors {
+            // SAFETY: NVMe read has finished, staging is held until `ended` is
+            // set by `pipelined`, and the HostTier record is unmapped until
+            // `grant.map()` fires at `pipelined` completion.
+            unsafe { pipelined.submit_tensor(tensor, &fb.compute) };
+        }
+    }
+}
+
+enum RawH2dHoldInner {
+    Pipelined(std::sync::Arc<PipelinedState>),
+    Direct(std::sync::Arc<RawDirectState>),
+}
+
+/// Guard keeping a demand landing's raw staging record pinned until GPU raw
+/// H2D + repack has retired on `DecodeBack`.
+pub(in crate::experts) struct RawH2dHold {
+    inner: RawH2dHoldInner,
+}
+
+/// Ownership ticket for a full-duplex async D2H HostTier warm copy: maps
+/// `grant` and marks `ended` landed (`true`) ONLY once the D2H transfer event
+/// completes; dropping without calling [`Self::finish(true)`] cleanly drops
+/// `grant` unmapped and marks `ended` unlanded (`false`).
+pub(in crate::experts) struct D2hWarmTicket {
+    grant: Option<Grant>,
+    ended: Ended,
+    then: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl D2hWarmTicket {
+    /// Complete the HostTier warm copy: `ok == true` maps `HostTier` and fires
+    /// `ended.set(true)`; `ok == false` drops `grant` unmapped and fires
+    /// `ended.set(false)`.
+    pub fn finish(mut self, ok: bool) {
+        let grant = self.grant.take();
+        let then = self.then.take();
+        if ok {
+            if let Some(grant) = grant {
+                grant.map();
+            }
+            if self.ended.get().is_none() {
+                self.ended.set(true);
+            }
+            if let Some(then) = then {
+                then();
+            }
+        } else {
+            drop(grant);
+            if self.ended.get().is_none() {
+                self.ended.set(false);
+            }
+        }
+    }
+}
+
+impl Drop for D2hWarmTicket {
+    fn drop(&mut self) {
+        let _ = self.grant.take();
+        let _ = self.then.take();
+        if self.ended.get().is_none() {
+            self.ended.set(false);
+        }
+    }
+}
+
+impl RawH2dHold {
+    /// Take ownership of the HostTier `Grant` + `Ended` handle to warm
+    /// `HostTier` via full-duplex async D2H after GPU `repack_weight` lands
+    /// into VRAM. Returns `None` if already taken or not a `Direct` hold.
+    pub fn take_d2h_ticket(&self) -> Option<D2hWarmTicket> {
+        let RawH2dHoldInner::Direct(state) = &self.inner else {
+            return None;
+        };
+        let fb = state.fallback.lock().expect("raw direct fallback").take()?;
+        Some(D2hWarmTicket {
+            grant: Some(fb.grant),
+            ended: state.ended.clone(),
+            then: Some(fb.then),
+        })
+    }
+
+    /// Create a direct zero-CPU-repack hold whose `StagingPool` record is
+    /// released immediately when GPU H2D retires (dropping `grant` unmapped so
+    /// `Directory::unlanded` frees the `HostTier` slot cleanly), while retaining
+    /// lazy `Urgency::waited()` CPU fallback for rare VRAM `Overflow`.
+    pub fn direct(
+        grant: Grant,
+        tensors: Vec<LandingTensor>,
+        account: std::sync::Arc<LandingAccount>,
+        compute: super::compute::Compute,
+        ended: Ended,
+        then: impl FnOnce() + Send + 'static,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            inner: RawH2dHoldInner::Direct(std::sync::Arc::new(RawDirectState {
+                fallback: std::sync::Mutex::new(Some(RawHostFallback {
+                    grant,
+                    tensors,
+                    account,
+                    compute,
+                    then: Box::new(then),
+                })),
+                ended,
+            })),
+        })
+    }
+}
+
+impl Drop for RawH2dHold {
+    fn drop(&mut self) {
+        match &self.inner {
+            RawH2dHoldInner::Pipelined(state) => state.tensor_done(),
+            RawH2dHoldInner::Direct(state) => {
+                // If `run_fallback` was never called (normal VRAM-allocated
+                // path or aborted flight), drop `grant` unmapped and mark
+                // `ended` false so `Prefetch::settle` immediately releases
+                // `StagingPool` and frees the unused `HostTier` slot.
+                let unused = state.fallback.lock().expect("raw direct fallback").take();
+                if unused.is_some() {
+                    drop(unused);
+                    if state.ended.get().is_none() {
+                        state.ended.set(false);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One raw stored tensor region in pinned host staging ready for direct H2D
+/// copy + GPU `repack_weight` on `Placer::Tier`.
+#[derive(Clone)]
+pub(in crate::experts) struct RawRegionSource {
+    pub tensor: seismic::Tensor,
+    pub lead: u64,
+    pub bytes: u64,
+}
+
+/// Raw stored expert payload published directly from NVMe read completion to
+/// Phase B decode DMA so `file_gate` bypasses host CPU `RowConversion`.
+#[derive(Clone)]
+pub(in crate::experts) struct RawFileEntry {
+    pub tier_record: usize,
+    pub regions: Vec<RawRegionSource>,
+    pub hold: Option<std::sync::Arc<RawH2dHold>>,
+    pub urgency: std::sync::Arc<Urgency>,
+    pub ended: Ended,
+}
+
+impl RawFileEntry {
+    /// Fallback for rare VRAM slot overflow: trigger HostTier CPU conversion
+    /// at demand priority and wait until the HostTier record is whole and mapped.
+    pub fn wait_host_ready(&mut self, events: &super::events::Events) -> bool {
+        if let Some(hold) = self.hold.take() {
+            match &hold.inner {
+                RawH2dHoldInner::Direct(state) => state.run_fallback(),
+                RawH2dHoldInner::Pipelined(_) => self.urgency.hasten(),
+            }
+            drop(hold);
+        } else {
+            self.urgency.hasten();
+        }
+        loop {
+            if let Some(landed) = self.ended.get() {
+                return landed;
+            }
+            let seen = events.seen();
+            if let Some(landed) = self.ended.get() {
+                return landed;
+            }
+            events.wait_at_most(seen, std::time::Duration::from_millis(1));
+        }
+    }
+}
+
 impl PipelinedLanding {
     pub fn new(
         grant: Grant,
@@ -780,6 +1021,35 @@ impl PipelinedLanding {
         ended: Ended,
         then: impl FnOnce() + Send + 'static,
     ) -> Self {
+        Self::new_inner(grant, tensor_count, 0, urgency, account, ended, then).0
+    }
+
+    /// Like [`Self::new`], reserving one extra hold token ([`RawH2dHold`]) so
+    /// `ended` (and `StagingPool::release`) cannot fire until both the
+    /// background HostTier conversion and the direct GPU raw H2D consumer drop
+    /// their hold.
+    pub fn with_extra_hold(
+        grant: Grant,
+        tensor_count: usize,
+        urgency: std::sync::Arc<Urgency>,
+        account: std::sync::Arc<LandingAccount>,
+        ended: Ended,
+        then: impl FnOnce() + Send + 'static,
+    ) -> (Self, std::sync::Arc<RawH2dHold>) {
+        let (landing, hold) = Self::new_inner(grant, tensor_count, 1, urgency, account, ended, then);
+        (landing, hold.expect("extra_holds == 1 always produces RawH2dHold"))
+    }
+
+    fn new_inner(
+        grant: Grant,
+        tensor_count: usize,
+        extra_holds: usize,
+        urgency: std::sync::Arc<Urgency>,
+        account: std::sync::Arc<LandingAccount>,
+        ended: Ended,
+        then: impl FnOnce() + Send + 'static,
+    ) -> (Self, Option<std::sync::Arc<RawH2dHold>>) {
+        let total = tensor_count + extra_holds;
         let state = std::sync::Arc::new(PipelinedState {
             grant: std::sync::Mutex::new(Some(grant)),
             ended,
@@ -787,13 +1057,14 @@ impl PipelinedLanding {
             urgency,
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             failed: std::sync::atomic::AtomicBool::new(false),
-            remaining: std::sync::atomic::AtomicUsize::new(tensor_count),
+            remaining: std::sync::atomic::AtomicUsize::new(total),
             account,
             submitted: std::sync::OnceLock::new(),
             began: std::sync::OnceLock::new(),
             worked: std::sync::atomic::AtomicU64::new(0),
         });
-        if tensor_count == 0 {
+        let hold = (extra_holds > 0).then(|| std::sync::Arc::new(RawH2dHold { inner: RawH2dHoldInner::Pipelined(state.clone()) }));
+        if total == 0 {
             if let Some(grant) = state.grant.lock().expect("a pipelined landing's grant").take() {
                 grant.map();
             }
@@ -802,7 +1073,7 @@ impl PipelinedLanding {
                 then();
             }
         }
-        Self { state }
+        (Self { state }, hold)
     }
 
     /// Submit one completed tensor's conversion job to `compute`.
@@ -933,7 +1204,30 @@ impl Answer {
             for &choice in &self.choices {
                 self.file.store(sequence, 0, constants::FILE_ENTRY(choice as u64) + constants::FILE_RECORD, source);
             }
-            let woke_decode = self.transport.publish_decode_file_ready(self.layer, sequence, &self.choices, source);
+            let _woke_decode = self.transport.publish_decode_file_ready(self.layer, sequence, &self.choices, source);
+            let slot = self.pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1;
+            if slot {
+                self.file.answer(sequence, 0, false);
+                self.transport.notify_decode_file_ready();
+                self.steps.events().notify();
+            }
+            seismic_io::timeline::note(seismic_io::timeline::Kind::Noted("answer"), sequence as u64, (self.layer as i64, record.is_some() as i64, slot as i64));
+        });
+        self.parks.settle();
+    }
+
+    /// Answer each choice immediately upon NVMe read completion with raw
+    /// pinned-staging regions (`raw`) so Phase B decode DMA can upload raw
+    /// stored bytes and run GPU `repack_weight` on the transfer stream without
+    /// waiting for host CPU `RowConversion`.
+    pub fn publish_raw(&self, record: u32, raw: RawFileEntry) {
+        let source = host_source(self.placer, record as usize);
+        let sequence = self.sequence;
+        self.steps.while_owned(sequence, |_| {
+            for &choice in &self.choices {
+                self.file.store(sequence, 0, constants::FILE_ENTRY(choice as u64) + constants::FILE_RECORD, source);
+            }
+            let woke_decode = self.transport.publish_decode_file_ready_raw(self.layer, sequence, &self.choices, source, raw);
             let slot = self.pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1;
             if slot {
                 self.file.answer(sequence, 0, false);
@@ -941,7 +1235,7 @@ impl Answer {
             if slot || woke_decode {
                 self.steps.events().notify();
             }
-            seismic_io::timeline::note(seismic_io::timeline::Kind::Noted("answer"), sequence as u64, (self.layer as i64, record.is_some() as i64, slot as i64));
+            seismic_io::timeline::note(seismic_io::timeline::Kind::Noted("answer"), sequence as u64, (self.layer as i64, 1, slot as i64));
         });
         self.parks.settle();
     }
@@ -1162,5 +1456,43 @@ mod tests {
         }
         assert_eq!(ended_fail.get(), Some(false));
         assert_eq!(map_fail.load(0), -1, "failed pipelined landing must leave tier record unmapped");
+    }
+
+    #[test]
+    fn pipelined_landing_with_extra_hold_waits_for_raw_h2d_hold_before_mapping_and_ending() {
+        let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
+        let events = Arc::new(Events::default());
+        let map = Words::on_cpu(&device, 2, -1);
+        let mut host = HostRecords::new(
+            1,
+            1,
+            vec![(0, 2, Some(LandingMap::Tier(map.clone())))],
+            Resolution::AfterStore,
+            (0, 0),
+            Arc::new(InboundTable::new(&[2])),
+        );
+        let crate::experts::host_records::Claim::Taken(grant) =
+            host.claim((0, 0), 0, Taking::Out, (|_, _| (), |_, _| true))
+        else {
+            panic!("claim ready tier record");
+        };
+        let ended = Ended::new(&events);
+        let urgency = Urgency::ahead(seismic_io::Want::undated(0.0));
+        let (pipelined, hold) = PipelinedLanding::with_extra_hold(
+            grant,
+            0,
+            urgency.clone(),
+            Arc::new(LandingAccount::default()),
+            ended.clone(),
+            || {},
+        );
+        // Zero tensors converted, but RawH2dHold is still alive: must NOT map or end yet.
+        assert_eq!(ended.get(), None, "ended must stay None while RawH2dHold is alive");
+        assert_eq!(map.load(0), -1, "HostTier map must stay -1 while RawH2dHold is alive");
+        drop(pipelined);
+        assert_eq!(ended.get(), None);
+        drop(hold);
+        assert_eq!(ended.get(), Some(true), "dropping RawH2dHold must complete ended");
+        assert_eq!(map.load(0), 0, "HostTier map must publish tier record once hold drops");
     }
 }

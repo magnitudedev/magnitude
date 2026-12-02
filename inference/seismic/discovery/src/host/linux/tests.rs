@@ -216,6 +216,58 @@ fn pressure_is_none_without_psi_and_the_cgroups_without_the_machines() {
     assert_eq!(sample(&*machine).pressure, Some(PressureLevel::Critical));
 }
 
+/// Instantaneous PSI stall rate (`Δtotal_us / Δwall_us`) drops immediately to
+/// `Normal` once a stall ends even while Linux's 10-second `avg10` moving
+/// average remains elevated, preventing multi-second HostRam shrink ratchets.
+#[test]
+fn psi_tracker_uses_instantaneous_total_rate_and_ignores_stale_avg10_tail() {
+    use super::memory::{parse_psi_reading, PsiTracker};
+    use std::path::Path;
+    use std::time::Instant;
+
+    let mut tracker = PsiTracker::default();
+    let path = Path::new("/proc/pressure/memory");
+    let t0 = Instant::now();
+
+    // First sample falls back to `avg10` (active full stall >= 0.5%).
+    let r0 = parse_psi_reading(
+        "some avg10=2.40 avg60=0.40 avg300=0.10 total=100000\nfull avg10=0.80 avg60=0.15 avg300=0.05 total=50000\n",
+    )
+    .expect("valid psi");
+    assert_eq!(tracker.observe(1, path, t0, r0), PressureLevel::Critical);
+
+    // 500 ms later: stall has completely stopped (`Δtotal = 0`), even though
+    // `avg10` is still 0.72% (decays over 10s). Instantaneous rate is 0% -> Normal!
+    let r1 = parse_psi_reading(
+        "some avg10=2.10 avg60=0.40 avg300=0.10 total=100000\nfull avg10=0.72 avg60=0.15 avg300=0.05 total=50000\n",
+    )
+    .expect("valid psi");
+    assert_eq!(
+        tracker.observe(1, path, t0 + Duration::from_millis(500), r1),
+        PressureLevel::Normal
+    );
+
+    // 500 ms later: genuine ongoing `some` stall of 8_000 us over 500_000 us (1.6% >= 1.0%) -> Warn.
+    let r2 = parse_psi_reading(
+        "some avg10=1.80 avg60=0.40 avg300=0.10 total=108000\nfull avg10=0.60 avg60=0.15 avg300=0.05 total=50000\n",
+    )
+    .expect("valid psi");
+    assert_eq!(
+        tracker.observe(1, path, t0 + Duration::from_millis(1000), r2),
+        PressureLevel::Warn
+    );
+
+    // 500 ms later: genuine ongoing `full` stall of 4_000 us over 500_000 us (0.8% >= 0.5%) -> Critical.
+    let r3 = parse_psi_reading(
+        "some avg10=2.00 avg60=0.40 avg300=0.10 total=112000\nfull avg10=0.20 avg60=0.15 avg300=0.05 total=54000\n",
+    )
+    .expect("valid psi");
+    assert_eq!(
+        tracker.observe(1, path, t0 + Duration::from_millis(1500), r3),
+        PressureLevel::Critical
+    );
+}
+
 /// Without `/proc/vmstat` there is no harm, even with the own cgroup's
 /// refaults.
 #[test]

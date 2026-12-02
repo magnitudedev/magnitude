@@ -67,7 +67,7 @@ impl ExpertBankPlan {
         let held = self.member_layers(group).map(|layer| self.layer_vram_slots(layer, slots)).sum::<u64>();
         let landing = match self.placer() {
             Placer::Tier => 0,
-            Placer::Bank => self.tier_reserve(),
+            Placer::Bank => self.group_tier_reserve(),
         };
         (held + landing).max(self.least_records(group))
     }
@@ -86,8 +86,8 @@ impl ExpertBankPlan {
     /// once: the lender's lent records, one window of scratch
     /// ([`Self::window_slots`]) for every group and, where the conveyor lies
     /// in the bank's own records (the one store, [`ConveyorCarrier::Bank`]),
-    /// the conveyor beside it ([`Self::scratch`]), and there the tier's
-    /// reserve ([`Self::tier_reserve`]), which holds graces a claim cannot
+    /// the conveyor beside it ([`Self::scratch`]), and there the group's
+    /// tier reserve ([`Self::group_tier_reserve`]), which holds graces a claim cannot
     /// take; none of any other group, whose experts a prompt group never
     /// takes. The one place the prompt group's need is stated.
     pub fn prompt_records(&self, group: usize) -> u64 {
@@ -96,7 +96,7 @@ impl ExpertBankPlan {
         }
         let lent = self.scratch().lender.records;
         match self.placer() {
-            Placer::Bank => lent + self.tier_reserve(),
+            Placer::Bank => lent + self.group_tier_reserve(),
             Placer::Tier => lent,
         }
     }
@@ -130,7 +130,7 @@ impl ExpertBankPlan {
     pub fn decode_records(&self, group: usize) -> u64 {
         match self.placer() {
             Placer::Tier => 0,
-            Placer::Bank => self.request_records(group) + self.tier_reserve(),
+            Placer::Bank => self.request_records(group) + self.group_tier_reserve(),
         }
     }
 
@@ -303,16 +303,23 @@ impl ExpertBankPlan {
 
     /// What the bank demands ([`Self::storage_demand`]), by the part that
     /// owns each byte: its layout's ([`BankLayout::owned`]), the places a
-    /// group holds at its floor's one, and its pools' granules
-    /// ([`Self::pooled_charges`]), each part's sum.
+    /// group holds at its floor's one, its shared tail decode-stage backing,
+    /// and its pools' granules ([`Self::pooled_charges`]), each part's sum.
     pub fn charges(&self) -> Result<Vec<(&'static str, ClaimDemand)>, String> {
         let (layout, floor) = (self.layout()?, self.placed_allocations(NonZeroU64::MIN)?);
         let mut charges = Vec::<(&'static str, ClaimDemand)>::new();
         let owned = layout.owned().into_iter().chain(floor.iter().map(|allocation| ("places", allocation)));
         let pooled = self.pooled_charges()?;
+        let shared_stage = self.shared_decode_stage_bytes()?;
+        let shared_stage_entry = (shared_stage > 0)
+            .then_some(Ok(("decode_stage", ClaimDemand { device: shared_stage, ..ClaimDemand::default() })));
+        let slab_tables = self.slab_table_demand()?;
+        let slab_tables_entry = (slab_tables.bytes() > 0).then_some(Ok(("slab_tables", slab_tables)));
         let owned = owned
             .map(|(owner, allocation)| Ok::<_, String>((owner, allocation.storage_demand(self.host())?)))
-            .chain(pooled.into_iter().map(Ok));
+            .chain(pooled.into_iter().map(Ok))
+            .chain(shared_stage_entry)
+            .chain(slab_tables_entry);
         for owned in owned {
             let (owner, demand) = owned?;
             match charges.iter_mut().find(|(of, _)| *of == owner) {

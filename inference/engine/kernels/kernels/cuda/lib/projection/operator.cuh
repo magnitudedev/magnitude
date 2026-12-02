@@ -136,13 +136,14 @@ __device__ __forceinline__ void gemm(u8 *shared, const u8 *rows, u64 stride, con
                                      const WA &wa, const WB &wb, const Epi &epi, float *partials, u64 part,
                                      u64 parts) {
     seismic_dependency_start();
-    const u64 column = gemm_column<Shape>();
+    using ActiveShape = projection::GemmActiveShape<Shape, WA, WB, S8, Operands>;
+    const u64 column = gemm_column<ActiveShape>();
     if (column < gemm_columns(N)) {
         if constexpr (Same<WB, NoWeight>::value)
-            gemm_run_split<Shape, S8, ENTRIES, Operands>(shared, rows, stride, groups, M, K, column, N, wa, epi,
-                                                         partials, part, parts);
+            gemm_run_split<ActiveShape, S8, ENTRIES, Operands>(shared, rows, stride, groups, M, K, column, N, wa, epi,
+                                                               partials, part, parts);
         else
-            gemm_run<Shape, S8, ENTRIES, Operands>(shared, rows, stride, groups, M, K, column, N, wa, wb, epi);
+            gemm_run<ActiveShape, S8, ENTRIES, Operands>(shared, rows, stride, groups, M, K, column, N, wa, wb, epi);
     }
 }
 
@@ -502,6 +503,19 @@ template <class Segments, int I = 0> __host__ __device__ constexpr bool segments
     }
 }
 
+// Resolve the physical tile schedule shared across all segments of `Segments`
+// before computing `gemm_column`, `gemm_band`, or `zero_segment`.
+template <class Shape, bool S8, class Operands, class Segments> struct SegmentedActiveShapeHelper {
+    static constexpr bool DENSE64 =
+        Shape::DENSE_MODE == 2 && !S8 && segments_all_dense16<Segments>() && Shape::WARPS == 8 && Shape::BM >= 32;
+    using type = typename projection::SelectType<
+        DENSE64,
+        projection::GemmShape<64, 2, 4, Shape::STAGES, Shape::ORDERED, Shape::ROTATE, Shape::SPAN>,
+        projection::DenseModeShape<Shape, (Shape::DENSE_MODE == 1)>>::type;
+};
+template <class Shape, bool S8, class Operands, class Segments>
+using SegmentedActiveShape = typename SegmentedActiveShapeHelper<Shape, S8, Operands, Segments>::type;
+
 // The segmented GEMM of one row band over the staged (or plain in-place) rows:
 // block column `gemm_column` of the segments in order.
 template <class Shape, bool S8, bool ENTRIES, class Operands, class Flags = AllInt8Flags, class Segments>
@@ -509,8 +523,7 @@ __device__ __forceinline__ void gemm_segmented(u8 *shared, const u8 *rows, const
                                                const Segments &s, unsigned zero, const u8 *s8_rows = nullptr,
                                                u64 row_stride = 0) {
     seismic_dependency_start();
-    using ActiveShape =
-        projection::DenseModeShape<Shape, (Shape::DENSE_MODE == 2 && !S8 && segments_all_dense16<Segments>())>;
+    using ActiveShape = SegmentedActiveShape<Shape, S8, Operands, Segments>;
     const u8 *s8_src = s8_rows != nullptr ? s8_rows : rows;
     const u64 stride = row_stride != 0 ? row_stride : K;
     u64 column = gemm_column<ActiveShape>();
@@ -520,9 +533,8 @@ __device__ __forceinline__ void gemm_segmented(u8 *shared, const u8 *rows, const
         columns[i] = gemm_columns(s.rows[i]);
     const int segment = locate_segment(column, columns);
     if constexpr (Segments::ZEROES) if (zero != 0 && segment < 2) {
-        constexpr u32 ZERO_BM = ActiveShape::DENSE_MODE == 2 ? 64u : (u32)ActiveShape::BM;
-        zero_segment(s, segment, M, gemm_band<ActiveShape>() * ZERO_BM, ZERO_BM, column * 128, 128, threadIdx.x,
-                     ActiveShape::THREADS);
+        zero_segment(s, segment, M, gemm_band<ActiveShape>() * (u32)ActiveShape::BM, (u32)ActiveShape::BM,
+                     column * 128, 128, threadIdx.x, ActiveShape::THREADS);
         return;
     }
     gemm_segmented_dispatch<0, ActiveShape, S8, ENTRIES, Operands, Flags>(shared, rows, stride, s8_src, groups, M, K,
@@ -566,8 +578,7 @@ template <class Shape, bool S8, bool ENTRIES, class Operands, class Segments>
 __device__ __forceinline__ void gemm_segmented_split(u8 *shared, const u8 *rows, const void *groups, u32 M, u64 K,
                                                      const Segments &s, float *partials, u64 part, u64 parts,
                                                      unsigned zero) {
-    using ActiveShape =
-        projection::DenseModeShape<Shape, (Shape::DENSE_MODE == 2 && !S8 && segments_all_dense16<Segments>())>;
+    using ActiveShape = SegmentedActiveShape<Shape, S8, Operands, Segments>;
     if (parts <= 1) {
         gemm_segmented<ActiveShape, S8, ENTRIES, Operands>(shared, rows, groups, M, K, s, zero);
         return;
@@ -1159,43 +1170,46 @@ template <class WA, class Epi>
 __device__ __forceinline__ void ordered_gemm_block(u8 *shared_raw, const u8 *rows, u64 row_stride, u64 col_stride,
                                                    u32 M, u64 K, u64 N, u64 tile_m, u64 tile_n, const WA &wa,
                                                    const Epi &epi) {
-    // 32x16x64 double-buffered F32 outer-product microkernel preserving the exact
-    // 8-lane reference reduction order (`((l0+l4)+(l2+l6))+((l1+l5)+(l3+l7))`).
+    // 32x32x32 double-buffered F32 outer-product microkernel (128 threads = 4 warps =
+    // 16 8-lane groups, 8x8 accumulators per group) preserving the exact 8-lane
+    // reference reduction order (`((l0+l4)+(l2+l6))+((l1+l5)+(l3+l7))`).
     // Transposed layout for vectorized float4 (LDS.128) loads in the inner loop:
-    //   x_buf[2][64][36] (18,432 B, stride 36 ≡ 4 mod 32 -> conflict-free across u=0..7)
-    //   w_buf[2][64][20] (10,240 B, stride 20 -> 16B aligned for float4 loads)
-    // Total: 28,672 B.
+    //   x_buf[2][32][36] (9,216 B, stride 36 -> 16B aligned for float4 loads)
+    //   w_buf[2][32][36] (9,216 B, stride 36 -> 16B aligned for float4 loads)
+    // Total: 18,432 B.
     constexpr u32 X_STRIDE = 36u;
-    constexpr u32 W_STRIDE = 20u;
-    constexpr u32 X_STAGE = 64u * X_STRIDE;
-    constexpr u32 W_STAGE = 64u * W_STRIDE;
+    constexpr u32 W_STRIDE = 36u;
+    constexpr u32 X_STAGE = 32u * X_STRIDE;
+    constexpr u32 W_STAGE = 32u * W_STRIDE;
     float *x_buf = reinterpret_cast<float *>(shared_raw);
     float *w_buf = x_buf + 2u * X_STAGE;
 
     const u32 tid = threadIdx.x;
     const u32 u = tid & 7u;
-    const u32 c_quad = (tid >> 3u) & 3u;
-    const u32 r_quad = tid >> 5u;
+    const u32 warp = tid >> 5u;
+    const u32 wm = warp & 1u;
+    const u32 wn = warp >> 1u;
+    const u32 sub = (tid >> 3u) & 3u;
+    const u32 r_group = wm * 2u + (sub & 1u);
+    const u32 c_group = wn * 2u + (sub >> 1u);
 
-    const u32 x_r = tid >> 3u;
-    const u32 x_g = tid & 7u;
+    const u32 x_r = tid >> 2u;
+    const u32 x_g = tid & 3u;
     const u64 g_xrow = tile_m * 32ull + (u64)x_r;
 
-    const u32 w_r = tid >> 4u;
-    const u32 pkt_off = (tid >> 3u) & 1u;
-    const u32 w_u = tid & 7u;
-    const u64 g_wrow = tile_n * 16ull + (u64)w_r;
+    const u32 w_r = tid >> 2u;
+    const u32 w_g = tid & 3u;
+    const u64 g_wrow = tile_n * 32ull + (u64)w_r;
 
     const u64 packets = (K + 31ull) / 32ull;
     if (packets == 0ull)
         return;
-    const u64 chunks = (packets + 1ull) / 2ull;
 
-    auto load_x = [&](u64 chunk, float (&out)[8]) {
-        const u64 k0 = chunk * 64ull;
+    auto load_x = [&](u64 p, float (&out)[8]) {
+        const u64 k0 = p * 32ull;
         if (g_xrow < M) {
             const u64 idx = g_xrow * row_stride + k0 + 8ull * (u64)x_g;
-            if (col_stride == 1ull && k0 + 64ull <= K &&
+            if (col_stride == 1ull && k0 + 32ull <= K &&
                 ((reinterpret_cast<u64>(rows + idx * Act::bytes) & 15u) == 0u)) {
                 element::span<Act, 8, true>(rows, idx, out);
             } else {
@@ -1217,95 +1231,113 @@ __device__ __forceinline__ void ordered_gemm_block(u8 *shared_raw, const u8 *row
         for (u32 i = 0u; i < 8u; ++i)
             dst[i * X_STRIDE] = vals[i];
     };
-    auto load_w = [&](u64 chunk, float (&out)[4]) {
-        const u64 p = chunk * 2ull + (u64)pkt_off;
-        if (p < packets) {
-            packets::row_packet8(wa, g_wrow, N, p, K, w_u, out);
+
+    const u32 pkt_r = tid >> 3u;
+    const u32 pkt_u = tid & 7u;
+    auto load_w = [&](u64 p, float (&out0)[8], float (&out1)[4]) {
+        if constexpr (WA::DENSE) {
+            (void)out1;
+            const u64 k0 = p * 32ull;
+            if (g_wrow < N) {
+                const u64 idx = g_wrow * wa.stride + k0 + 8ull * (u64)w_g;
+                if (wa.col_stride == 1ull && k0 + 32ull <= K &&
+                    ((reinterpret_cast<u64>(wa.base + idx * WA::Elem::bytes) & 15u) == 0u)) {
+                    element::span<typename WA::Elem, 8, true>(wa.base, idx, out0);
+                } else {
+#pragma unroll
+                    for (u32 i = 0u; i < 8u; ++i)
+                        out0[i] = wa.ordered_at(g_wrow, k0 + 8ull * (u64)w_g + (u64)i, K);
+                }
+            } else {
+#pragma unroll
+                for (u32 i = 0u; i < 8u; ++i)
+                    out0[i] = 0.0f;
+            }
         } else {
+            float lo[4];
+            packets::row_packet8(wa, tile_n * 32ull + (u64)pkt_r, N, p, K, pkt_u, lo);
+            packets::row_packet8(wa, tile_n * 32ull + (u64)pkt_r + 16ull, N, p, K, pkt_u, out1);
 #pragma unroll
             for (u32 s = 0u; s < 4u; ++s)
-                out[s] = 0.0f;
+                out0[s] = lo[s];
         }
     };
-    auto store_w = [&](u32 stage, const float (&vals)[4]) {
-        float *dst = w_buf + stage * W_STAGE + (pkt_off * 32u + w_u) * W_STRIDE + w_r;
+    auto store_w = [&](u32 stage, const float (&vals0)[8], const float (&vals1)[4]) {
+        if constexpr (WA::DENSE) {
+            (void)vals1;
+            float *dst = w_buf + stage * W_STAGE + (8u * w_g) * W_STRIDE + w_r;
 #pragma unroll
-        for (u32 s = 0u; s < 4u; ++s)
-            dst[(8u * s) * W_STRIDE] = vals[s];
+            for (u32 i = 0u; i < 8u; ++i)
+                dst[i * W_STRIDE] = vals0[i];
+        } else {
+            float *dst0 = w_buf + stage * W_STAGE + pkt_u * W_STRIDE + pkt_r;
+            float *dst1 = dst0 + 16u;
+#pragma unroll
+            for (u32 s = 0u; s < 4u; ++s) {
+                dst0[(8u * s) * W_STRIDE] = vals0[s];
+                dst1[(8u * s) * W_STRIDE] = vals1[s];
+            }
+        }
     };
 
-    float acc[4][4];
+    float acc[8][8];
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 8; ++i)
 #pragma unroll
-        for (int j = 0; j < 4; ++j)
+        for (int j = 0; j < 8; ++j)
             acc[i][j] = 0.0f;
 
     {
-        float xv[8], wv[4];
+        float xv[8], wv0[8], wv1[4];
         load_x(0ull, xv);
-        load_w(0ull, wv);
+        load_w(0ull, wv0, wv1);
         store_x(0u, xv);
-        store_w(0u, wv);
+        store_w(0u, wv0, wv1);
     }
     __syncthreads();
 
-    for (u64 chunk = 0ull; chunk < chunks; ++chunk) {
-        const u32 cur = static_cast<u32>(chunk & 1ull);
+    for (u64 p = 0ull; p < packets; ++p) {
+        const u32 cur = static_cast<u32>(p & 1ull);
         const u32 nxt = cur ^ 1u;
-        const float *cur_x = x_buf + cur * X_STAGE + u * X_STRIDE + 4u * r_quad;
-        const float *cur_w = w_buf + cur * W_STAGE + u * W_STRIDE + 4u * c_quad;
+        const float *cur_x = x_buf + cur * X_STAGE + u * X_STRIDE + 8u * r_group;
+        const float *cur_w = w_buf + cur * W_STAGE + u * W_STRIDE + 8u * c_group;
 
-        float next_x[8], next_w[4];
-        const bool has_next = (chunk + 1ull) < chunks;
+        float next_x[8], next_w0[8], next_w1[4];
+        const bool has_next = (p + 1ull) < packets;
         if (has_next) {
-            load_x(chunk + 1ull, next_x);
-            load_w(chunk + 1ull, next_w);
+            load_x(p + 1ull, next_x);
+            load_w(p + 1ull, next_w0, next_w1);
         }
 
-        const bool full_chunk = (chunk * 2ull + 1ull) < packets;
-        if (full_chunk) {
 #pragma unroll
-            for (u32 s = 0u; s < 8u; ++s) {
-                const float4 x4 = *reinterpret_cast<const float4 *>(cur_x + (8u * s) * X_STRIDE);
-                const float4 w4 = *reinterpret_cast<const float4 *>(cur_w + (8u * s) * W_STRIDE);
-                const float xv[4] = {x4.x, x4.y, x4.z, x4.w};
-                const float wv[4] = {w4.x, w4.y, w4.z, w4.w};
+        for (u32 s = 0u; s < 4u; ++s) {
+            const float4 x0 = *reinterpret_cast<const float4 *>(cur_x + (8u * s) * X_STRIDE);
+            const float4 x1 = *reinterpret_cast<const float4 *>(cur_x + (8u * s) * X_STRIDE + 4u);
+            const float4 w0 = *reinterpret_cast<const float4 *>(cur_w + (8u * s) * W_STRIDE);
+            const float4 w1 = *reinterpret_cast<const float4 *>(cur_w + (8u * s) * W_STRIDE + 4u);
+            const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+            const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
 #pragma unroll
-                for (u32 i = 0u; i < 4u; ++i)
+            for (u32 i = 0u; i < 8u; ++i)
 #pragma unroll
-                    for (u32 j = 0u; j < 4u; ++j)
-                        acc[i][j] = seismic_fma_rn(xv[i], wv[j], acc[i][j]);
-            }
-        } else {
-#pragma unroll
-            for (u32 s = 0u; s < 4u; ++s) {
-                const float4 x4 = *reinterpret_cast<const float4 *>(cur_x + (8u * s) * X_STRIDE);
-                const float4 w4 = *reinterpret_cast<const float4 *>(cur_w + (8u * s) * W_STRIDE);
-                const float xv[4] = {x4.x, x4.y, x4.z, x4.w};
-                const float wv[4] = {w4.x, w4.y, w4.z, w4.w};
-#pragma unroll
-                for (u32 i = 0u; i < 4u; ++i)
-#pragma unroll
-                    for (u32 j = 0u; j < 4u; ++j)
-                        acc[i][j] = seismic_fma_rn(xv[i], wv[j], acc[i][j]);
-            }
+                for (u32 j = 0u; j < 8u; ++j)
+                    acc[i][j] = seismic_fma_rn(xv[i], wv[j], acc[i][j]);
         }
 
         if (has_next) {
             store_x(nxt, next_x);
-            store_w(nxt, next_w);
+            store_w(nxt, next_w0, next_w1);
             __syncthreads();
         }
     }
 
 #pragma unroll
-    for (u32 i = 0u; i < 4u; ++i) {
-        const u32 out_r = static_cast<u32>(tile_m * 32ull) + 4u * r_quad + i;
+    for (u32 i = 0u; i < 8u; ++i) {
+        const u32 out_r = static_cast<u32>(tile_m * 32ull) + 8u * r_group + i;
 #pragma unroll
-        for (u32 j = 0u; j < 4u; ++j) {
+        for (u32 j = 0u; j < 8u; ++j) {
             const float sum = ordered_combine8(acc[i][j]);
-            const u64 out_c = tile_n * 16ull + 4ull * (u64)c_quad + (u64)j;
+            const u64 out_c = tile_n * 32ull + 8ull * (u64)c_group + (u64)j;
             if (u == 0u && out_r < M && out_c < N)
                 epi(out_r, out_c, sum, 0.0f);
         }
@@ -1441,11 +1473,11 @@ __device__ __forceinline__ void ordered_gemm_segmented(u8 *shared_raw, const u8 
     u64 tiles[Segments::COUNT];
 #pragma unroll
     for (int i = 0; i < Segments::COUNT; ++i)
-        tiles[i] = (s.rows[i] + 15ull) / 16ull;
+        tiles[i] = (s.rows[i] + 31ull) / 32ull;
     u64 local = blockIdx.x;
     const int segment = locate_segment(local, tiles);
     if constexpr (Segments::ZEROES) if ((zero & (1u << segment)) != 0u) {
-        zero_segment(s, segment, M, blockIdx.y * 32u, 32u, local * 16ull, 16u, threadIdx.x, blockDim.x);
+        zero_segment(s, segment, M, blockIdx.y * 32u, 32u, local * 32ull, 32u, threadIdx.x, blockDim.x);
         return;
     }
     ordered_gemm_segmented_dispatch<0>(shared_raw, rows, row_stride, col_stride, M, K, local, segment, s);

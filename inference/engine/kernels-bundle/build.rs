@@ -285,6 +285,11 @@ const TREE_EXCEPTIONS: &[(&str, &[BackendName], &str)] = &[
         &[BackendName::Cuda],
         "the CUDA Tensor-Core `m16n8k16` low-rank gate projection and stable tanh blend shared by `message_gate_mix.cu` and `message_gate_mix_norm.cu`; Metal, Vulkan, and CPU keep their scalar K-projection fallback inline in those entries",
     ),
+    (
+        "lib/core/block_attn_res",
+        &[BackendName::Cuda],
+        "shared CUDA multi-query softmax coefficient reduction, dynamic SMEM layout, and source-row scoring/mixing helpers for `block_attn_res_mix.cu` and `block_attn_res_mix_norm.cu`; Metal, Vulkan, and CPU keep theirs inline in those entries",
+    ),
 ];
 
 /// Expert streaming's library files, on the backends that stream

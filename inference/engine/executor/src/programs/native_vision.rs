@@ -2497,6 +2497,12 @@ impl PreparedVisionGraphs {
 
     /// The bytes of the distinct graph constants a binding uploads
     /// ([`Self::bind_weights`]).
+    pub fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
+        crate::programs::native_constants::distinct_storage_allocations(
+            self.variants.iter().flat_map(|variant| variant.ports.constants.iter()),
+        )
+    }
+
     pub fn binding_constant_bytes(&self) -> Result<u64, String> {
         distinct_storage_bytes(self.variants.iter().flat_map(|variant| variant.ports.constants.iter()))
     }

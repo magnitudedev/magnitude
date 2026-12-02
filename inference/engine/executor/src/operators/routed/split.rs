@@ -281,8 +281,7 @@ fn fixed((element, extents): Extents<Dim>) -> Extents {
 /// The ports of a merge set's pass (`OnceStage::Pass`): the crossed rows it
 /// groups, over the pass's rows; the merged experts it writes and its rows'
 /// positions in them; and the count and first row it groups, one entry of
-/// the row table each. The merged experts' tiles are its graph's
-/// ([`PassPorts::of`]): ports outlive their graph's dimensions.
+/// the row table each.
 #[derive(Clone)]
 pub(crate) struct PassPorts {
     pub crossing: PassCrossing<NativePort>,
@@ -385,7 +384,8 @@ impl SplitPorts {
                 let experts = graph.port(merged.experts.0, &merged.experts.1)?;
                 let (element, selected) = (merged.inverse.0, merged.inverse.1[1].clone());
                 let inverse = graph.port(element, &[rows.clone(), selected])?;
-                Some(SplitBuild::Back(BackPorts { crossing, experts, inverse }, merged.blocks()))
+                let blocks = merged.blocks();
+                Some(SplitBuild::Back(BackPorts { crossing, experts, inverse }, blocks))
             }
         })
     }
@@ -404,14 +404,16 @@ impl PassPorts {
     ) -> Result<(Self, Dim), GraphError> {
         let crossing = Crossing::at(form, layer, rows).pass().try_map(|value| crossed(graph, value))?;
         let merged = Merged::at(form, layer, capacity)?;
+        let experts = graph.port(merged.experts.0, &merged.experts.1)?;
+        let blocks = merged.blocks();
         let ports = Self {
             crossing,
-            experts: graph.port(merged.experts.0, &merged.experts.1)?,
+            experts,
             inverse: graph.port(merged.inverse.0, &merged.inverse.1)?,
             rows: graph.port(Element::i32(), &[1u64])?,
             first: graph.port(Element::i32(), &[1u64])?,
         };
-        Ok((ports, merged.blocks()))
+        Ok((ports, blocks))
     }
 }
 
@@ -512,14 +514,17 @@ impl SplitValues<Extents> {
         let crossing = Crossing::of(routed, geometry, chain_rows);
         let merged = Merged::of(routed, geometry, pass_rows)?;
         Ok(Self {
-            merged: Merged { inverse: (merged.inverse.0, vec![chain_rows, routed.selected]), ..merged },
+            merged: Merged {
+                inverse: (merged.inverse.0, vec![chain_rows, routed.selected]),
+                ..merged
+            },
             crossing,
         })
     }
 
     /// These values over a group of `rows` rows: the crossing and the merged
     /// positions are a group's, a row each; the merged experts and row table
-    /// are the pass's (`of`).
+    /// are the pass's.
     pub(crate) fn at_rows(&self, rows: u64) -> Self {
         let at = |(element, extents): &Extents| {
             (*element, std::iter::once(rows).chain(extents[1..].iter().copied()).collect())
@@ -534,8 +539,9 @@ impl SplitValues<Extents> {
                 pre: self.crossing.pre.as_ref().map(at),
             },
             merged: Merged {
+                experts: self.merged.experts.clone(),
                 inverse: at(&self.merged.inverse),
-                ..self.merged.clone()
+                table: self.merged.table.clone(),
             },
         }
     }

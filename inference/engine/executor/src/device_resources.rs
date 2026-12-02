@@ -369,6 +369,11 @@ impl FeatureRef {
     pub fn rows(&self) -> usize {
         self.allocation.rows()
     }
+
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) fn raw_tensor(&self) -> Option<Tensor> {
+        self.allocation.tensor().ok().cloned()
+    }
 }
 
 impl ConditioningRef {

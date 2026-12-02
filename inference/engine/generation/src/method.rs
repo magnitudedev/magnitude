@@ -375,6 +375,12 @@ pub trait Method: Send + Sync {
     fn requires(&self) -> MethodRequirements;
     /// The most proposals one round may draft.
     fn proposals(&self) -> usize;
+    /// The most proposals one verification pass may carry (at least
+    /// [`Self::proposals`]; wider when zero-cost suffix leaf-grafting extends
+    /// a block drafter's linear verify spine).
+    fn max_verify_proposals(&self) -> usize {
+        self.proposals()
+    }
     fn create(&self, checkpoint: Option<&MethodCheckpoint>)
     -> Result<Box<dyn MethodState>, String>;
     /// Whether its generations decode in front passes

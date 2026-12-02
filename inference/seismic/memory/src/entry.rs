@@ -126,6 +126,13 @@ pub trait Entry: Send + Sync + 'static {
     /// `bytes` of the entry, taken as `wiring`, returned to the OS or the
     /// driver, as they are freed, inside `change`.
     fn freed(&self, change: &Change, bytes: u64, wiring: Wiring);
+    /// Remaining unallocated bytes already claimed on this entry, if known.
+    /// Block sub-allocators use this to bound a new per-entry shared block to
+    /// the entry's remaining claim so small entries never allocate an
+    /// unshareable 64 MiB block.
+    fn remaining_claim_bytes(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Bytes charged to an entry, held with what they back and freed from it

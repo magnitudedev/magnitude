@@ -360,6 +360,13 @@ impl Wait {
         }
     }
 
+    /// `absorbed` queued pieces were coalesced into the piece being taken.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn absorb(&mut self, absorbed: usize) {
+        assert!(self.queued > absorbed, "absorbing {absorbed} pieces leaves none to take (queued={})", self.queued);
+        self.queued -= absorbed;
+    }
+
     /// The time waiting since it last was served (or submitted), to `now`.
     fn waited(&mut self, book: &mut Book, now: Instant) {
         let ahead = book.ahead(now);

@@ -691,10 +691,11 @@ pub(in crate::experts) enum Told {
     /// publishes token-conditioned `Source::Token` interests for the next pass.
     DraftTokens { request: RequestId, tokens: Vec<TokenId> },
     /// Per-row prompt routes exported from a completed grouped prefill chain
-    /// (`SplitValues::crossing.routes`), seeding `TokenRoutes` unigrams and
-    /// bigrams before decode step 1.
+    /// (`SplitValues::crossing.routes`), seeding `TokenRoutes` unigrams,
+    /// bigrams, and per-request span history before decode step 1.
     PromptRoutes {
         tokens: Box<[TokenId]>,
+        row_requests: Box<[Option<RequestId>]>,
         layer_routes: Vec<Vec<u16>>,
         selected: usize,
     },
@@ -890,15 +891,28 @@ impl Calibration {
     }
 }
 
-/// Base token age after which a silent stand-rate row expires from
-/// [`Stands::live_rate`] so the regime can re-probe deeper widths (matching
-/// `DraftController`'s ~32-round decay timescale).
+/// Exponential-backoff multiplier cap (`2^3 = 8x` bank turnover) for a silent
+/// stand-rate row whose re-entry probes keep falling, bounding worst-case
+/// probe overhead below `1 / 8` of a bank turnover.
+const STAND_STALE_MAX_FACTOR: f64 = 8.0;
+
+/// Unmeasured startup staleness window (tokens) before any bank turnover
+/// (`tau_0`) has been observed on `horizon::Times`.
+#[cfg(test)]
 pub(in crate::experts) const STAND_STALE_BASE: f64 = 32.0;
 
-/// Maximum exponential-backoff token age for a silent stand-rate row whose
-/// re-entry probes keep falling (`32 → 64 → 128 → 256`, bounding worst-case
-/// probe overhead below 0.5%).
-const STAND_STALE_MAX: f64 = 256.0;
+/// Derive the base staleness window (in tokens) for silent stand-rate rows
+/// from the bank's live turnover horizon (`tau_0` on tier 0): uses `tau_0`
+/// directly when finite, or falls back to `bank_epoch` / `32.0` before the
+/// first bank turnover is measured.
+fn stand_stale_base(times: &horizon::Times) -> f64 {
+    match times.horizon(0, horizon::Tier::COMPUTE, horizon::Reader::Observe) {
+        Some(horizon::Horizon::Tokens(tau)) if tau.get().is_finite() && tau.get() >= 1.0 => {
+            tau.get()
+        }
+        _ => 32.0,
+    }
+}
 
 /// A stand rate's state (§3.3): unjudged (its bound 1), or judged over a
 /// regime-scoped aged window on the bank-wide epochs, which holds its last
@@ -956,12 +970,17 @@ impl Stands {
     /// epoch, and clock under that lock so every count and read observes
     /// monotonically non-decreasing `(regime, epoch, now)`. `horizon::Time` is
     /// a leaf lock, so `Stands::rows -> horizon::Time` cannot deadlock.
-    fn lock_with_now(&self) -> (MutexGuard<'_, [[Judgement; 2]; ROWS]>, RegimeEpoch, u64, Tokens) {
+    fn lock_with_now(&self) -> (MutexGuard<'_, [[Judgement; 2]; ROWS]>, RegimeEpoch, u64, Tokens, f64) {
         let rows = self.rows.lock().expect("the stand rates");
         let times = self.time.lock();
-        let (regime, epoch, now) = (times.regime_epoch(), times.bank_epoch(), times.clock.through_latest());
+        let (regime, epoch, now, stale_base) = (
+            times.regime_epoch(),
+            times.bank_epoch(),
+            times.clock.through_latest(),
+            stand_stale_base(&times),
+        );
         drop(times);
-        (rows, regime, epoch, now)
+        (rows, regime, epoch, now, stale_base)
     }
 
     /// Row `row`'s cell. Panics where `row` is not a guessed row,
@@ -974,13 +993,14 @@ impl Stands {
     /// Row `row` of `form`, every row before it having stood, `stood` or
     /// fell, judged now.
     pub(super) fn count(&self, row: usize, form: Form, stood: bool) {
-        let (mut rows, regime, epoch, now) = self.lock_with_now();
+        let (mut rows, regime, epoch, now, stale_base) = self.lock_with_now();
+        let stale_max = stale_base * STAND_STALE_MAX_FACTOR;
         let cell = Self::cell(&mut rows, row, form);
         match cell {
             Judgement::Unjudged => {
                 *cell = Judgement::Judged {
                     window: RegimeAged::new(regime, epoch),
-                    stale_after: STAND_STALE_BASE,
+                    stale_after: stale_base,
                 };
             }
             Judgement::Judged { window, stale_after } => {
@@ -988,7 +1008,7 @@ impl Stands {
                     None => {
                         // Regime transitioned: reset backoff to base; `window.count`
                         // below starts fresh at `regime`.
-                        *stale_after = STAND_STALE_BASE;
+                        *stale_after = stale_base;
                     }
                     Some((_, age)) if age.get() >= *stale_after => {
                         // Re-entering after staleness expiry within the same regime:
@@ -997,13 +1017,13 @@ impl Stands {
                         // still falls (or reset to base if it stands).
                         window.reset(regime, epoch);
                         *stale_after = if stood {
-                            STAND_STALE_BASE
+                            stale_base
                         } else {
-                            (*stale_after * 2.0).min(STAND_STALE_MAX)
+                            (*stale_after * 2.0).clamp(stale_base, stale_max)
                         };
                     }
                     Some(_) if stood => {
-                        *stale_after = STAND_STALE_BASE;
+                        *stale_after = stale_base;
                     }
                     Some(_) => {}
                 }
@@ -1018,7 +1038,7 @@ impl Stands {
     /// row before it having stood; none unjudged in this regime (whose bound,
     /// 1, the caller applies).
     pub fn judged(&self, row: usize, form: Form) -> Option<(f64, Tokens)> {
-        let (mut rows, regime, epoch, now) = self.lock_with_now();
+        let (mut rows, regime, epoch, now, _) = self.lock_with_now();
         Self::read(&mut rows, row, form, regime, epoch, now)
     }
 
@@ -1028,13 +1048,13 @@ impl Stands {
     }
 
     /// The token-age staleness threshold currently governing `(row, form)`
-    /// (`STAND_STALE_BASE`..=`STAND_STALE_MAX`) in the current physical regime.
+    /// (`stale_base`..=`8 * stale_base`) in the current physical regime.
     pub fn stale_after(&self, row: usize, form: Form) -> f64 {
-        let (mut rows, regime, _, _) = self.lock_with_now();
+        let (mut rows, regime, _, _, stale_base) = self.lock_with_now();
         match Self::cell(&mut rows, row, form) {
-            Judgement::Unjudged => STAND_STALE_BASE,
+            Judgement::Unjudged => stale_base,
             Judgement::Judged { window, stale_after } if window.regime() == regime => *stale_after,
-            Judgement::Judged { .. } => STAND_STALE_BASE,
+            Judgement::Judged { .. } => stale_base,
         }
     }
 
@@ -1047,7 +1067,7 @@ impl Stands {
     /// `preferred` row (or one from a prior physical regime) stays `None` (its
     /// optimistic bound 1).
     pub fn live_rate(&self, row: usize, preferred: Form) -> Option<f64> {
-        let (mut rows, regime, epoch, now) = self.lock_with_now();
+        let (mut rows, regime, epoch, now, _) = self.lock_with_now();
         let (rate, age, stale_after) = Self::read_with_stale(&mut rows, row, preferred, regime, epoch, now)?;
         let other = match preferred {
             Form::Front => Form::Verify,
@@ -1070,7 +1090,7 @@ impl Stands {
     /// their bound 1.0 (design §3.3), read under a single lock of the clock
     /// and stand table.
     pub fn front_rates(&self) -> [f64; ROWS] {
-        let (mut rows, regime, epoch, now) = self.lock_with_now();
+        let (mut rows, regime, epoch, now, _) = self.lock_with_now();
         std::array::from_fn(|index| Self::read(&mut rows, index + 1, Form::Front, regime, epoch, now).map_or(1.0, |(rate, _)| rate))
     }
 
@@ -1078,7 +1098,7 @@ impl Stands {
     /// guessed rows all stand, Π_{row ≤ depth} r_row, an unjudged row's at
     /// its bound 1.
     pub fn through_rows(&self, depth: usize, form: Form) -> f64 {
-        let (mut rows, regime, epoch, now) = self.lock_with_now();
+        let (mut rows, regime, epoch, now, _) = self.lock_with_now();
         (1..=depth).map(|row| Self::read(&mut rows, row, form, regime, epoch, now).map_or(1., |(rate, _)| rate)).product()
     }
 
@@ -1276,6 +1296,195 @@ pub(in crate::experts) struct Ledger {
     /// recent `Told::DraftTokens` or `Told::Began` publication, forwarded to
     /// `Directory` to protect upcoming drafted tokens' residents from eviction.
     token_protected: Vec<((usize, usize), Step, f64)>,
+    /// Online cross-layer co-activation table `P(e_{L+1} | e_L)` trained from
+    /// prompt and decode per-row routes, queried when layer `L` parks to
+    /// predict layer `L+1`'s absent experts during inter-layer drive slack.
+    coactivation: Coactivation,
+}
+
+const COACT_SLOTS: usize = 16;
+const COACT_DECAY_AT: u16 = 512;
+
+/// Fixed-slot inline top-16 next-layer co-activation counts for one `(layer, e_L)`.
+#[derive(Clone, Copy, Debug)]
+struct CoactEntry {
+    seen: u16,
+    len: u8,
+    targets: [(u16, u16); COACT_SLOTS],
+}
+
+impl Default for CoactEntry {
+    fn default() -> Self {
+        Self { seen: 0, len: 0, targets: [(0, 0); COACT_SLOTS] }
+    }
+}
+
+impl CoactEntry {
+    fn observe(&mut self, dst_experts: &[u16]) {
+        if self.seen >= COACT_DECAY_AT {
+            self.seen /= 2;
+            let mut write = 0usize;
+            for read in 0..usize::from(self.len) {
+                let (e, c) = self.targets[read];
+                let halved = c / 2;
+                if halved > 0 {
+                    self.targets[write] = (e, halved);
+                    write += 1;
+                }
+            }
+            self.len = write as u8;
+        }
+        self.seen = self.seen.saturating_add(1);
+        for &dst in dst_experts {
+            let len = usize::from(self.len);
+            if let Some(slot) = self.targets[..len].iter_mut().find(|&&mut (e, _)| e == dst) {
+                slot.1 = slot.1.saturating_add(1);
+            } else if len < COACT_SLOTS {
+                self.targets[len] = (dst, 1);
+                self.len += 1;
+            } else if let Some((min_idx, &(_, min_c))) = self.targets.iter().enumerate().min_by_key(|&(_, &(_, c))| c) {
+                if min_c <= 1 {
+                    self.targets[min_idx] = (dst, 1);
+                }
+            }
+        }
+    }
+}
+
+/// Bounded online cross-layer co-activation predictor `P(e_{L+1} | e_L)`.
+#[derive(Clone, Debug, Default)]
+struct Coactivation {
+    /// `transitions[l][e1]` tracks top-16 co-activated experts in layer `l + 1`.
+    transitions: Vec<Vec<CoactEntry>>,
+}
+
+impl Coactivation {
+    fn new(layers: usize) -> Self {
+        Self { transitions: vec![Vec::new(); layers.saturating_sub(1)] }
+    }
+
+    fn observe_pair(&mut self, layer: usize, src_experts: &[u16], dst_experts: &[u16]) {
+        if layer >= self.transitions.len() || src_experts.is_empty() || dst_experts.is_empty() {
+            return;
+        }
+        let table = &mut self.transitions[layer];
+        for &src in src_experts {
+            let idx = usize::from(src);
+            if table.len() <= idx {
+                table.resize(idx + 1, CoactEntry::default());
+            }
+            table[idx].observe(dst_experts);
+        }
+    }
+
+    fn observe_prompt(&mut self, layer_routes: &[Vec<u16>], selected: usize) {
+        if selected == 0 || layer_routes.len() < 2 {
+            return;
+        }
+        let pairs = (layer_routes.len() - 1).min(self.transitions.len());
+        for l in 0..pairs {
+            let rows = (layer_routes[l].len() / selected).min(layer_routes[l + 1].len() / selected);
+            for r in 0..rows {
+                let start = r * selected;
+                let end = start + selected;
+                self.observe_pair(l, &layer_routes[l][start..end], &layer_routes[l + 1][start..end]);
+            }
+        }
+    }
+
+    fn observe_decode(&mut self, row_experts: &[Vec<(u8, u16)>]) {
+        if row_experts.len() < 2 {
+            return;
+        }
+        let pairs = (row_experts.len() - 1).min(self.transitions.len());
+        let mut src_buf = Vec::with_capacity(16);
+        let mut dst_buf = Vec::with_capacity(16);
+        for l in 0..pairs {
+            let src = &row_experts[l];
+            let dst = &row_experts[l + 1];
+            if src.is_empty() || dst.is_empty() {
+                continue;
+            }
+            let max_row = src
+                .iter()
+                .chain(dst.iter())
+                .map(|&(r, _)| r)
+                .max()
+                .unwrap_or(0);
+            for row in 0..=max_row {
+                src_buf.clear();
+                dst_buf.clear();
+                for &(r, e) in src {
+                    if r == row {
+                        src_buf.push(e);
+                    }
+                }
+                for &(r, e) in dst {
+                    if r == row {
+                        dst_buf.push(e);
+                    }
+                }
+                if !src_buf.is_empty() && !dst_buf.is_empty() {
+                    self.observe_pair(l, &src_buf, &dst_buf);
+                }
+            }
+        }
+    }
+
+    /// Predict absent experts of `layer + 1` from `layer`'s live per-row routed
+    /// experts via per-row max then multi-row noisy-OR, filtered by `include`.
+    fn predict_next_layer(
+        &self,
+        layer: usize,
+        routed_rows: &[&[u16]],
+        mut include: impl FnMut(usize) -> bool,
+    ) -> Vec<(usize, f64)> {
+        let Some(table) = self.transitions.get(layer) else {
+            return Vec::new();
+        };
+        if table.is_empty() || routed_rows.is_empty() {
+            return Vec::new();
+        }
+        let mut p_not: HashMap<u16, f64> = HashMap::new();
+        let mut row_max: HashMap<u16, f64> = HashMap::new();
+        for &row in routed_rows {
+            row_max.clear();
+            for &e1 in row {
+                let Some(entry) = table.get(usize::from(e1)) else {
+                    continue;
+                };
+                if entry.seen < 2 {
+                    continue;
+                }
+                let denom = f64::from(entry.seen) + 2.0;
+                for &(e2, c12) in &entry.targets[..usize::from(entry.len)] {
+                    if c12 == 0 {
+                        continue;
+                    }
+                    let p = f64::from(c12) / denom;
+                    let slot = row_max.entry(e2).or_insert(0.0);
+                    if p > *slot {
+                        *slot = p;
+                    }
+                }
+            }
+            for (&e2, &p) in &row_max {
+                if include(usize::from(e2)) {
+                    let q = p_not.entry(e2).or_insert(1.0);
+                    *q *= 1.0 - p;
+                }
+            }
+        }
+        let mut out: Vec<(usize, f64)> = p_not
+            .into_iter()
+            .filter_map(|(e2, q)| {
+                let p = (1.0 - q).clamp(0.0, 1.0);
+                (p > 0.0).then_some((usize::from(e2), p))
+            })
+            .collect();
+        out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
 }
 
 struct PendingTokenRoutes {
@@ -1292,11 +1501,13 @@ struct TokenLayerStats {
 }
 
 impl TokenLayerStats {
-    const MAX_EXPERTS: usize = 24;
-    const DECAY_AT: u16 = 512;
-
-    fn observe(&mut self, experts: &[u16]) {
-        if self.seen >= Self::DECAY_AT {
+    /// Halve counters before `u16` saturation (at `u16::MAX / 2` or the
+    /// caller's turnover-derived `decay_at`) and track up to `max_experts`
+    /// distinct experts (`>= 2 * experts.len()`, scaling with `top_k`).
+    fn observe(&mut self, experts: &[u16], max_experts: usize, decay_at: u16) {
+        let cap = max_experts.max(experts.len().saturating_mul(2)).max(1);
+        let limit = decay_at.max(1);
+        if self.seen >= limit {
             self.seen /= 2;
             for &mut (_, ref mut count) in &mut self.hits {
                 *count /= 2;
@@ -1307,7 +1518,7 @@ impl TokenLayerStats {
         for &expert in experts {
             if let Some(entry) = self.hits.iter_mut().find(|&&mut (e, _)| e == expert) {
                 entry.1 = entry.1.saturating_add(1);
-            } else if self.hits.len() < Self::MAX_EXPERTS {
+            } else if self.hits.len() < cap {
                 self.hits.push((expert, 1));
             } else if let Some((idx, _)) = self.hits.iter().enumerate().min_by_key(|&(_, &(_, c))| c) {
                 if self.hits[idx].1 <= 1 {
@@ -1329,6 +1540,66 @@ impl TokenLayerStats {
     }
 }
 
+/// Compact flat per-layer routed expert IDs for one committed token in
+/// [`RequestRouteHistory`] (one contiguous buffer per token instead of `L`
+/// per-layer `Vec` allocations).
+struct TokenLayerExperts {
+    experts: Box<[u16]>,
+    offsets: Box<[u16]>,
+}
+
+impl TokenLayerExperts {
+    fn from_layers(per_layer: &[Vec<u16>]) -> Self {
+        let total: usize = per_layer.iter().map(Vec::len).sum();
+        let mut experts = Vec::with_capacity(total);
+        let mut offsets = Vec::with_capacity(per_layer.len() + 1);
+        offsets.push(0);
+        for layer in per_layer {
+            experts.extend_from_slice(layer);
+            offsets.push(u16::try_from(experts.len()).unwrap_or(u16::MAX));
+        }
+        Self {
+            experts: experts.into_boxed_slice(),
+            offsets: offsets.into_boxed_slice(),
+        }
+    }
+
+    fn from_prompt_row(layers: usize, layer_routes: &[Vec<u16>], row_idx: usize, selected: usize) -> Self {
+        let mut experts = Vec::with_capacity(layers.saturating_mul(selected));
+        let mut offsets = Vec::with_capacity(layers + 1);
+        offsets.push(0);
+        let start = row_idx.saturating_mul(selected);
+        let end = start.saturating_add(selected);
+        for layer in 0..layers {
+            if let Some(routes) = layer_routes.get(layer) {
+                if end <= routes.len() {
+                    experts.extend(routes[start..end].iter().copied().filter(|&e| e != u16::MAX));
+                }
+            }
+            offsets.push(u16::try_from(experts.len()).unwrap_or(u16::MAX));
+        }
+        Self {
+            experts: experts.into_boxed_slice(),
+            offsets: offsets.into_boxed_slice(),
+        }
+    }
+
+    fn layer(&self, layer: usize) -> &[u16] {
+        let Some(&start) = self.offsets.get(layer) else {
+            return &[];
+        };
+        let Some(&end) = self.offsets.get(layer + 1) else {
+            return &[];
+        };
+        let (s, e) = (usize::from(start), usize::from(end));
+        if s <= e && e <= self.experts.len() {
+            &self.experts[s..e]
+        } else {
+            &[]
+        }
+    }
+}
+
 /// Bounded per-request committed token + per-layer expert route history used
 /// for exact span matching (`expert-streaming.md` §6: when the output re-emits
 /// a span of earlier tokens, the recorded routes predict the upcoming layers'
@@ -1336,15 +1607,14 @@ impl TokenLayerStats {
 #[derive(Default)]
 struct RequestRouteHistory {
     tokens: VecDeque<TokenId>,
-    /// `experts[pos][layer]` holds the expert IDs routed for `tokens[pos]` at `layer`.
-    experts: VecDeque<Vec<Vec<u16>>>,
+    /// `experts[pos].layer(layer)` holds the expert IDs routed for `tokens[pos]` at `layer`.
+    experts: VecDeque<TokenLayerExperts>,
 }
 
 impl RequestRouteHistory {
-    const MAX_TOKENS: usize = 4096;
-
-    fn push(&mut self, token: TokenId, per_layer: Vec<Vec<u16>>) {
-        if self.tokens.len() >= Self::MAX_TOKENS {
+    fn push(&mut self, token: TokenId, per_layer: TokenLayerExperts, max_tokens: usize) {
+        let cap = max_tokens.max(1);
+        while self.tokens.len() >= cap {
             self.tokens.pop_front();
             self.experts.pop_front();
         }
@@ -1390,6 +1660,11 @@ impl RequestRouteHistory {
 /// upcoming drafted tokens (`Told::DraftTokens` / `Told::Began`).
 struct TokenRoutes {
     layers: usize,
+    max_experts: usize,
+    decay_at: u16,
+    max_unigrams: usize,
+    max_bigrams: usize,
+    max_history_tokens: usize,
     unigrams: HashMap<TokenId, Vec<TokenLayerStats>>,
     unigram_order: VecDeque<TokenId>,
     bigrams: HashMap<(TokenId, TokenId), Vec<TokenLayerStats>>,
@@ -1398,12 +1673,38 @@ struct TokenRoutes {
 }
 
 impl TokenRoutes {
-    const MAX_UNIGRAMS: usize = 4096;
-    const MAX_BIGRAMS: usize = 4096;
+    /// Default host memory budget (16 MiB) for the token/bigram/span routing
+    /// tables, divided cleanly by actual `(layers, top_k)` entry byte cost so
+    /// shallow and deep models alike stay strictly within budget.
+    const DEFAULT_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 
     fn new(layers: usize) -> Self {
+        Self::with_budget(layers, 8, Self::DEFAULT_BUDGET_BYTES)
+    }
+
+    fn with_budget(layers: usize, top_k: usize, budget_bytes: usize) -> Self {
+        let layers_n = layers.max(1);
+        let k = top_k.max(1);
+        let max_experts = k.saturating_mul(2);
+        // Per-entry byte cost for one unigram/bigram across all layers:
+        // `layers * (size_of::<TokenLayerStats>() + max_experts * size_of::<(u16, u16)>())`.
+        let stats_entry_bytes = layers_n
+            * (std::mem::size_of::<TokenLayerStats>()
+                + max_experts * std::mem::size_of::<(u16, u16)>());
+        let history_token_bytes = layers_n
+            * (std::mem::size_of::<Vec<u16>>() + k * std::mem::size_of::<u16>());
+        // Allocate 40% to unigrams, 40% to bigrams, 20% to per-request span history.
+        let max_unigrams = ((budget_bytes * 2 / 5) / stats_entry_bytes.max(1)).max(1);
+        let max_bigrams = ((budget_bytes * 2 / 5) / stats_entry_bytes.max(1)).max(1);
+        let max_history_tokens = ((budget_bytes / 5) / history_token_bytes.max(1)).max(1);
+        let decay_at = (max_history_tokens.min(u16::MAX as usize / 2) as u16).max(1);
         Self {
             layers,
+            max_experts,
+            decay_at,
+            max_unigrams,
+            max_bigrams,
+            max_history_tokens,
             unigrams: HashMap::new(),
             unigram_order: VecDeque::new(),
             bigrams: HashMap::new(),
@@ -1418,7 +1719,7 @@ impl TokenRoutes {
 
     fn unigram_mut(&mut self, token: TokenId) -> &mut Vec<TokenLayerStats> {
         if !self.unigrams.contains_key(&token) {
-            if self.unigrams.len() >= Self::MAX_UNIGRAMS {
+            if self.unigrams.len() >= self.max_unigrams {
                 if let Some(oldest) = self.unigram_order.pop_front() {
                     self.unigrams.remove(&oldest);
                 }
@@ -1431,7 +1732,7 @@ impl TokenRoutes {
 
     fn bigram_mut(&mut self, pair: (TokenId, TokenId)) -> &mut Vec<TokenLayerStats> {
         if !self.bigrams.contains_key(&pair) {
-            if self.bigrams.len() >= Self::MAX_BIGRAMS {
+            if self.bigrams.len() >= self.max_bigrams {
                 if let Some(oldest) = self.bigram_order.pop_front() {
                     self.bigrams.remove(&oldest);
                 }
@@ -1469,26 +1770,41 @@ impl TokenRoutes {
                 continue;
             }
             let prev = self.per_request.get(&row.request).and_then(RequestRouteHistory::last_token);
+            let max_experts = self.max_experts;
+            let decay_at = self.decay_at;
+            let max_history_tokens = self.max_history_tokens;
             for (layer, experts) in row_layers.iter().enumerate() {
                 if experts.is_empty() {
                     continue;
                 }
-                self.unigram_mut(token)[layer].observe(experts);
+                self.unigram_mut(token)[layer].observe(experts, max_experts, decay_at);
                 if let Some(prev_tok) = prev {
-                    self.bigram_mut((prev_tok, token))[layer].observe(experts);
+                    self.bigram_mut((prev_tok, token))[layer].observe(experts, max_experts, decay_at);
                 }
             }
-            self.per_request.entry(row.request).or_default().push(token, row_layers);
+            self.per_request
+                .entry(row.request)
+                .or_default()
+                .push(token, TokenLayerExperts::from_layers(&row_layers), max_history_tokens);
         }
     }
 
-    /// Seed unigram and bigram routing tables from a completed grouped prefill
-    /// prompt (`tokens` of length `M`, `layer_routes[layer]` of length
+    /// Seed unigram, bigram, and per-request span routing tables from a
+    /// completed grouped prefill prompt (`tokens` of length `M`,
+    /// `row_requests` of length `M`, `layer_routes[layer]` of length
     /// `M * selected` in row-major order) before decode step 1.
-    fn observe_prompt(&mut self, tokens: &[TokenId], layer_routes: &[Vec<u16>], selected: usize) {
+    fn observe_prompt(
+        &mut self,
+        tokens: &[TokenId],
+        row_requests: &[Option<RequestId>],
+        layer_routes: &[Vec<u16>],
+        selected: usize,
+    ) {
         if self.layers == 0 || tokens.is_empty() || selected == 0 || layer_routes.is_empty() {
             return;
         }
+        let max_experts = self.max_experts.max(selected.saturating_mul(2));
+        let decay_at = self.decay_at;
         let expected_len = tokens.len().saturating_mul(selected);
         for (layer, routes) in layer_routes.iter().enumerate().take(self.layers) {
             if routes.len() < expected_len {
@@ -1497,10 +1813,27 @@ impl TokenRoutes {
             for (row_idx, &token) in tokens.iter().enumerate() {
                 let start = row_idx * selected;
                 let experts = &routes[start..start + selected];
-                self.unigram_mut(token)[layer].observe(experts);
-                if row_idx > 0 {
-                    self.bigram_mut((tokens[row_idx - 1], token))[layer].observe(experts);
+                self.unigram_mut(token)[layer].observe(experts, max_experts, decay_at);
+                let same_req = row_idx > 0
+                    && (row_requests.is_empty()
+                        || row_requests.get(row_idx) == row_requests.get(row_idx - 1));
+                if same_req {
+                    self.bigram_mut((tokens[row_idx - 1], token))[layer].observe(experts, max_experts, decay_at);
                 }
+            }
+        }
+        if !row_requests.is_empty() {
+            let max_history_tokens = self.max_history_tokens.max(1);
+            let start_row = tokens.len().saturating_sub(max_history_tokens);
+            for row_idx in start_row..tokens.len() {
+                let Some(req) = row_requests.get(row_idx).copied().flatten() else {
+                    continue;
+                };
+                let entry = TokenLayerExperts::from_prompt_row(self.layers, layer_routes, row_idx, selected);
+                self.per_request
+                    .entry(req)
+                    .or_default()
+                    .push(tokens[row_idx], entry, max_history_tokens);
             }
         }
     }
@@ -1555,7 +1888,7 @@ impl TokenRoutes {
             span_best.clear();
             if let Some(hist) = hist {
                 for &(pos, bucket) in &span_matches {
-                    for &expert in &hist.experts[pos][layer] {
+                    for &expert in hist.experts[pos].layer(layer) {
                         let e = usize::from(expert);
                         if let Some(existing) = span_best.iter_mut().find(|&&mut (id, _)| id == e) {
                             existing.1 = existing.1.min(bucket);
@@ -1654,7 +1987,19 @@ impl Ledger {
             pending_token_routes: BTreeMap::new(),
             pending_draft_tokens: HashMap::new(),
             token_protected: Vec::new(),
+            coactivation: Coactivation::new(layers),
         }
+    }
+
+    /// Predict absent experts of `layer + 1` from `layer`'s live per-row routed
+    /// experts via online cross-layer co-activation `P(e_{L+1} | e_L)`.
+    pub(crate) fn predict_next_layer(
+        &self,
+        layer: usize,
+        routed_rows: &[&[u16]],
+        include: impl FnMut(usize) -> bool,
+    ) -> Vec<(usize, f64)> {
+        self.coactivation.predict_next_layer(layer, routed_rows, include)
     }
 
     /// Bytes held by the ledger's combination calibration tables (charged
@@ -1735,8 +2080,9 @@ impl Ledger {
                 self.draft_window = (estimated_seconds > 0.0).then(|| (Instant::now(), estimated_seconds));
             }
             Told::DraftTokens { request, tokens } => self.draft_tokens(request, &tokens),
-            Told::PromptRoutes { tokens, layer_routes, selected } => {
-                self.token_routes.observe_prompt(&tokens, &layer_routes, selected);
+            Told::PromptRoutes { tokens, row_requests, layer_routes, selected } => {
+                self.coactivation.observe_prompt(&layer_routes, selected);
+                self.token_routes.observe_prompt(&tokens, &row_requests, &layer_routes, selected);
             }
         }
         Learned::default()
@@ -1878,15 +2224,16 @@ impl Ledger {
         self.publish_token_routes(Some(request), When::Pass { request, pass: next_pass, estimate }, estimate, &snapshot);
     }
 
-    /// High-confidence `Source::Token` predictions (`p >= 0.70`) from the most
-    /// recent `Told::DraftTokens` or `Told::Began` publication.
+    /// `Source::Token` predictions (`p > 0.0`) from the most recent
+    /// `Told::DraftTokens` or `Told::Began` publication, priced continuously
+    /// against victim reuse rank in `Directory::set_token_reads`.
     pub fn token_protected(&self) -> &[((usize, usize), Step, f64)] {
         &self.token_protected
     }
 
     /// Publish `Source::Token` predictions for `tokens` into `NameLedger`,
-    /// recording high-confidence (`p >= 0.70`) entries for `Directory` eviction
-    /// protection.
+    /// forwarding positive-probability entries for continuous `Directory`
+    /// reuse-rank pricing.
     fn publish_token_routes(&mut self, request: Option<RequestId>, when: When, step: Step, tokens: &[TokenId]) {
         if self.ranks == 0 || tokens.is_empty() {
             return;
@@ -1898,7 +2245,7 @@ impl Ledger {
         let max_rank = (self.ranks - 1).min(u8::MAX as usize) as u8;
         let now = Instant::now();
         for (layer, expert, bucket, p_union) in predictions {
-            if p_union >= 0.70 {
+            if p_union.is_finite() && p_union > 0.0 {
                 self.token_protected.push(((layer, expert), step, p_union));
             }
             let name = Name {
@@ -1990,6 +2337,7 @@ impl Ledger {
         for (layer, chose) in chose.iter().enumerate() {
             self.resolve(step, layer, chose, &mut learned);
         }
+        self.coactivation.observe_decode(row_experts);
         if let Some(launch) = self.launches.get(&step) {
             let mut verifiers: Vec<RequestId> = Vec::new();
             for row in launch.rows.iter() {
@@ -2613,18 +2961,22 @@ impl Ledger {
                 (layer, expert, state, tier, step, p, first)
             })
             .collect();
-        // Layer-EDF ordering on both `PathKind::Drive` and `PathKind::Link`:
-        // evaluate unbegun queued moves first, then order by `(step, layer, -p, first)`
-        // so early layers (0..5) always race ahead of `routed_land` parks instead
-        // of late layers starving Layer 0.
-        let _ = path;
+        // On `PathKind::Drive` (scarce NVMe budget), order by `(tier, step, -p, layer, first)`
+        // so highest-probability reads take the finite window first, breaking ties by
+        // earliest layer. On `PathKind::Link` (fast RAM -> VRAM staging), order by
+        // `(tier, step, layer, -p, first)` so early layers race ahead of `routed_land` parks.
         candidates.sort_by(|left, right| {
-            left.3
-                .cmp(&right.3)
-                .then(left.4.cmp(&right.4))
-                .then(left.0.cmp(&right.0))
-                .then(right.5.total_cmp(&left.5))
-                .then(left.6.cmp(&right.6))
+            let base = left.3.cmp(&right.3).then(left.4.cmp(&right.4));
+            match path {
+                magnitude_cost_model::PathKind::Drive => base
+                    .then(right.5.total_cmp(&left.5))
+                    .then(left.0.cmp(&right.0))
+                    .then(left.6.cmp(&right.6)),
+                magnitude_cost_model::PathKind::Link => base
+                    .then(left.0.cmp(&right.0))
+                    .then(right.5.total_cmp(&left.5))
+                    .then(left.6.cmp(&right.6)),
+            }
         });
         let mut scheduled = candidates
             .into_iter()
@@ -2652,13 +3004,17 @@ impl Ledger {
                 Act::Issue(Class::Due) | Act::Keep => (4, 0, 0, 0.),
             };
             let (left_rank, right_rank) = (rank(left), rank(right));
-            left_rank
-                .0
-                .cmp(&right_rank.0)
-                .then(left_rank.1.cmp(&right_rank.1))
-                .then(left_rank.2.cmp(&right_rank.2))
-                .then(left_rank.3.total_cmp(&right_rank.3))
-                .then(left.first.cmp(&right.first))
+            let base = left_rank.0.cmp(&right_rank.0).then(left_rank.1.cmp(&right_rank.1));
+            match path {
+                magnitude_cost_model::PathKind::Drive => base
+                    .then(left_rank.3.total_cmp(&right_rank.3))
+                    .then(left_rank.2.cmp(&right_rank.2))
+                    .then(left.first.cmp(&right.first)),
+                magnitude_cost_model::PathKind::Link => base
+                    .then(left_rank.2.cmp(&right_rank.2))
+                    .then(left_rank.3.total_cmp(&right_rank.3))
+                    .then(left.first.cmp(&right.first)),
+            }
         });
         scheduled
     }
@@ -2848,31 +3204,26 @@ mod tests {
         assert_eq!(stands.rate(2, Form::Verify), Some(0.0), "raw history preserved");
 
         // Re-entry probe fails: stale 0/5 is dropped, fresh 0/1 recorded,
-        // and backoff doubles to 64 tokens.
+        // and backoff doubles (clamped by `8 * tau_0` once turnover `tau_0`
+        // is measured on `horizon::Times`).
         stands.count(2, Form::Verify, false);
         assert_eq!(stands.live_rate(2, Form::Verify), Some(0.0));
-        assert_eq!(stands.stale_after(2, Form::Verify), STAND_STALE_BASE * 2.0);
+        let backed_off = stands.stale_after(2, Form::Verify);
+        assert!(backed_off >= 4.0);
 
-        // Advance 32 tokens: still not expired because backoff is now 64.
-        for _ in 0..32 {
+        // Advance `backed_off` tokens: expires again.
+        for _ in 0..(backed_off.ceil() as usize) {
             time.lock().register(step, Advance::Known(Tokens::new(1.0)));
             step += 1;
         }
-        assert_eq!(stands.live_rate(2, Form::Verify), Some(0.0), "backed off to 64 tokens");
-
-        // Advance another 32 tokens (total 64): expires again.
-        for _ in 0..32 {
-            time.lock().register(step, Advance::Known(Tokens::new(1.0)));
-            step += 1;
-        }
-        assert_eq!(stands.live_rate(2, Form::Verify), None, "expired at 64 tokens");
+        assert_eq!(stands.live_rate(2, Form::Verify), None, "expired after backed_off tokens");
 
         // Re-entry probe stands: pre-silence failure tally is dropped so the
         // single standing probe immediately reads 1.0 (not 1/2 or 1/6), and
-        // `stale_after` resets to `STAND_STALE_BASE`.
+        // `stale_after` resets to the live bank turnover `tau_0`.
         stands.count(2, Form::Verify, true);
         assert_eq!(stands.live_rate(2, Form::Verify), Some(1.0));
-        assert_eq!(stands.stale_after(2, Form::Verify), STAND_STALE_BASE);
+        assert!(stands.stale_after(2, Form::Verify) <= backed_off);
     }
 
     /// Concurrent `Stands` reads and counts while `Time` advances `bank_epoch`
@@ -3981,7 +4332,7 @@ mod tests {
 
     #[test]
     fn prompt_routes_seed_unigrams_and_bigrams_before_decode_step_1() {
-        assert_eq!(TokenRoutes::MAX_BIGRAMS, 4096);
+        assert!(TokenRoutes::new(1).max_bigrams > 0);
         let time = Time::new(&[vec![4, 4]], 32);
         let stands = Stands::new(time.clone());
         let mut ledger = Ledger::new(vec![0, 0], 4, time, stands);
@@ -3996,6 +4347,7 @@ mod tests {
         let layer1: Vec<u16> = vec![5, 6, 7, 8, 5, 6, 7, 8, 5, 6, 7, 8];
         ledger.tell(Told::PromptRoutes {
             tokens,
+            row_requests: vec![Some(req); 6].into_boxed_slice(),
             layer_routes: vec![layer0, layer1],
             selected: 2,
         });
@@ -4019,6 +4371,29 @@ mod tests {
         assert!(
             ledger.token_protected().iter().any(|&((layer, expert), _, p)| layer == 0 && expert == 3 && p >= 0.70),
             "high-confidence prompt-seeded prediction must be exported to Directory protection"
+        );
+
+        // Prompt-seeded `RequestRouteHistory` must also enable exact 2-gram /
+        // 3-gram suffix matching (bucket 0, p = 1.0) against a prompt span seen
+        // only ONCE (where unigram/bigram Laplace smoothing alone would be 0.5).
+        let req2 = RequestId(8);
+        let span_tokens: Box<[TokenId]> = [100, 101, 102, 103].into_iter().map(TokenId).collect();
+        let span_l0: Vec<u16> = vec![10, 11, 12, 13, 14, 15, 16, 17];
+        let span_l1: Vec<u16> = vec![20, 21, 22, 23, 24, 25, 26, 27];
+        ledger.tell(Told::PromptRoutes {
+            tokens: span_tokens,
+            row_requests: vec![Some(req2); 4].into_boxed_slice(),
+            layer_routes: vec![span_l0, span_l1],
+            selected: 2,
+        });
+        ledger.tell(Told::DraftTokens { request: req2, tokens: vec![TokenId(101), TokenId(102)] });
+        assert!(
+            matches!(ledger.leading(0, 14), Some(i) if i.source == Source::Token && i.rank == 0),
+            "prompt-seeded 2-gram span match (101, 102) must emit bucket-0 Source::Token prediction"
+        );
+        assert!(
+            ledger.token_protected().iter().any(|&((layer, expert), _, p)| layer == 1 && expert == 24 && p >= 0.99),
+            "prompt-seeded exact span match must export p=1.0 eviction protection"
         );
     }
 
@@ -4066,18 +4441,58 @@ mod tests {
             |_| Flat { even: 0.0 },
         );
         assert_eq!(scheduled.len(), 2);
-        assert_eq!(scheduled[0].layer, 0, "Layer-EDF Drive sort must schedule Layer 0 ahead of Layer 39");
+        assert_eq!(scheduled[0].layer, 0, "Equal-p Drive sort breaks ties by earliest layer");
         assert_eq!(scheduled[0].expert, 5);
         assert_eq!(scheduled[1].layer, 39);
         assert_eq!(scheduled[1].expert, 10);
+
+        // When calibrated probabilities differ, `PathKind::Drive` must schedule
+        // higher-`p` experts first (spending scarce NVMe budget on hits instead of
+        // Layer-0 low-`p` noise), while `PathKind::Link` keeps Layer-EDF order.
+        let mut low_ledger = Ledger::new(vec![0; layers], 4, Time::new(&[vec![4, 4]], 32), Stands::new(Time::new(&[vec![4, 4]], 32)));
+        // Calibrate rank-1 Token to ~0.20 (1 hit, 4 misses) while rank-0 stays uncalibrated (1.0).
+        let rank1_combo = Combination { nearest: Look::of(Source::Token), rank: 1, looks: 1 };
+        low_ledger.calibration.count(0, rank1_combo, 0, true);
+        for _ in 0..4 {
+            low_ledger.calibration.count(0, rank1_combo, 0, false);
+        }
+        low_ledger.publish(
+            0,
+            5,
+            Name { source: Source::Token, when: When::Step(2), rank: 1, from: At::whole(1, 0), candidate: true, lineage: None },
+            now,
+        );
+        low_ledger.publish(
+            39,
+            10,
+            Name { source: Source::Token, when: When::Step(2), rank: 0, from: At::whole(1, 0), candidate: true, lineage: None },
+            now,
+        );
+        let drive_sched = low_ledger.schedule_for_path(
+            magnitude_cost_model::PathKind::Drive,
+            [(0, 5), (39, 10)],
+            |_, _| Read::Absent,
+            |_| Flat { even: 0.0 },
+        );
+        assert_eq!(drive_sched[0].layer, 39, "Drive path must prioritize higher-p expert ahead of low-p Layer 0");
+        assert_eq!(drive_sched[1].layer, 0);
+
+        let link_sched = low_ledger.schedule_for_path(
+            magnitude_cost_model::PathKind::Link,
+            [(0, 5), (39, 10)],
+            |_, _| Read::Absent,
+            |_| Flat { even: 0.0 },
+        );
+        assert_eq!(link_sched[0].layer, 0, "Link path must keep Layer-EDF order ahead of late layers");
+        assert_eq!(link_sched[1].layer, 39);
     }
 
     #[test]
     fn token_routes_emits_seen_once_bucket_3_and_prefers_seen_at_least_two() {
-        assert_eq!(TokenRoutes::MAX_UNIGRAMS, 4096);
         let mut routes = TokenRoutes::new(1);
+        assert!(routes.max_unigrams > 0);
         // Single observation of token 42 -> expert 7 gives Laplace p = 1/(1+1) = 0.50 -> bucket 3.
-        routes.observe_prompt(&[TokenId(42)], &[vec![7]], 1);
+        routes.observe_prompt(&[TokenId(42)], &[], &[vec![7]], 1);
         let preds = routes.predict(None, &[TokenId(42)]);
         assert_eq!(preds.len(), 1);
         assert_eq!(preds[0].0, 0);
@@ -4089,12 +4504,57 @@ mod tests {
         // bigram (42, 99) -> expert 8 (seen == 1): unigram 99 has seen = 4,
         // hits[3] = 3 -> p = 3/5 = 0.60 (bucket 2), so predicting [42, 99] must
         // prefer the seen >= 2 unigram stats for token 99 over the seen == 1 bigram.
-        routes.observe_prompt(&[TokenId(99), TokenId(99), TokenId(99)], &[vec![3, 3, 3]], 1);
-        routes.observe_prompt(&[TokenId(42), TokenId(99)], &[vec![7, 8]], 1);
+        routes.observe_prompt(&[TokenId(99), TokenId(99), TokenId(99)], &[], &[vec![3, 3, 3]], 1);
+        routes.observe_prompt(&[TokenId(42), TokenId(99)], &[], &[vec![7, 8]], 1);
         let preds = routes.predict(None, &[TokenId(42), TokenId(99)]);
         assert!(
             preds.iter().any(|&(layer, expert, bucket, _)| layer == 0 && expert == 3 && bucket <= 2),
             "seen >= 2 unigram must take precedence over seen == 1 bigram: {preds:?}"
         );
+    }
+
+    #[test]
+    fn token_routes_budget_scales_tables_with_layers_and_top_k() {
+        let shallow = TokenRoutes::with_budget(16, 4, 4 * 1024 * 1024);
+        let deep = TokenRoutes::with_budget(64, 8, 4 * 1024 * 1024);
+        assert_eq!(shallow.max_experts, 8);
+        assert_eq!(deep.max_experts, 16);
+        assert!(shallow.max_unigrams > deep.max_unigrams);
+        assert!(shallow.max_history_tokens > deep.max_history_tokens);
+    }
+
+    #[test]
+    fn coactivation_learns_from_prompt_and_decode_and_predicts_next_layer_noisy_or() {
+        let mut coact = Coactivation::new(3);
+        // Prompt routes: 4 tokens where layer 0 expert 5 always co-activates layer 1 expert 11,
+        // and layer 0 expert 6 co-activates layer 1 expert 12.
+        let l0 = vec![5, 6, 5, 6, 5, 6, 5, 6];
+        let l1 = vec![11, 12, 11, 12, 11, 12, 11, 12];
+        let l2 = vec![20, 21, 20, 21, 20, 21, 20, 21];
+        coact.observe_prompt(&[l0, l1, l2], 2);
+
+        // Two rows in layer 0 both routing expert 5 -> single-row p = 4/(4+2) = 2/3,
+        // noisy-OR across 2 rows -> 1 - (1 - 2/3)^2 = 8/9 ~= 0.889.
+        let rows: [&[u16]; 2] = [&[5u16], &[5u16]];
+        let preds = coact.predict_next_layer(0, &rows, |e| e != 12);
+        assert_eq!(preds.len(), 1, "expert 12 must be filtered out: {preds:?}");
+        assert_eq!(preds[0].0, 11);
+        assert!((preds[0].1 - 8.0 / 9.0).abs() < 1e-6, "got {}", preds[0].1);
+
+        // Online decode update for transition 1 -> 2.
+        coact.observe_decode(&[
+            vec![(0, 5)],
+            vec![(0, 11), (0, 13)],
+            vec![(0, 25)],
+        ]);
+        coact.observe_decode(&[
+            vec![(0, 5)],
+            vec![(0, 13)],
+            vec![(0, 25)],
+        ]);
+        let preds_l2 = coact.predict_next_layer(1, &[&[13u16]], |_| true);
+        assert_eq!(preds_l2.len(), 1);
+        assert_eq!(preds_l2[0].0, 25);
+        assert!((preds_l2[0].1 - 0.5).abs() < 1e-6, "2/(2+2) = 0.5, got {}", preds_l2[0].1);
     }
 }

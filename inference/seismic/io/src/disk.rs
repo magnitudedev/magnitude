@@ -209,6 +209,12 @@ impl Reader {
         self.volume.shape.knee
     }
 
+    /// The bulk-prefill (`Standing::Streamed`) in-flight byte depth derived
+    /// from the volume's measured curve (`Shape::stream_due`).
+    pub fn stream_due(&self) -> u64 {
+        self.volume.shape.stream_due
+    }
+
     /// The volume its file lies on, whose counts every reader of it shares
     /// ([`crate::accounting::totals`]).
     pub fn volume(&self) -> Volume {

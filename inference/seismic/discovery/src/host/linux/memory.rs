@@ -386,39 +386,122 @@ fn zones_info(zoneinfo: &str, keep: impl Fn(usize) -> bool) -> (u64, u64, u64, u
 /// kernel built without PSI, booted `psi=0`, a cgroup with
 /// `cgroup.pressure` 0, a sandbox's `/proc`).
 fn pressure(sys: &impl Sys, cgroups: &Cgroups) -> Option<PressureLevel> {
-    let machine = psi_level(sys, Path::new("/proc/pressure/memory"));
+    let at = Instant::now();
+    let sys_key = sys as *const _ as *const () as usize;
+    let machine = psi_level(sys, sys_key, at, Path::new("/proc/pressure/memory"));
     let cgroup = cgroups
         .unified()
-        .and_then(|directory| psi_level(sys, &directory.join("memory.pressure")));
+        .and_then(|directory| psi_level(sys, sys_key, at, &directory.join("memory.pressure")));
     machine.max(cgroup)
 }
 
-/// The pressure level a PSI file `path` reports over the last ten seconds:
-/// critical where every runnable task stalled meaningfully (`full avg10 >= 0.5`),
-/// warn where some task stalled meaningfully (`some avg10 >= 1.0`), avoiding
-/// false triggers on microsecond background allocation stalls; none where the
-/// file is missing.
-///
-/// # Panics
-/// Where the file reads no level.
-fn psi_level(sys: &impl Sys, path: &Path) -> Option<PressureLevel> {
-    let text = sys.text(path)?;
-    Some(parse_psi(&text).unwrap_or_else(|| panic!("invariant violated: {} reads {text:?}", path.display())))
+/// Parsed fields of a Linux PSI file (`/proc/pressure/memory` or
+/// `memory.pressure`): 10-second moving averages (percent) and cumulative
+/// monotonic stall microseconds (`total=`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PsiReading {
+    pub(super) some_avg10: f64,
+    pub(super) full_avg10: f64,
+    pub(super) some_total_us: Option<u64>,
+    pub(super) full_total_us: Option<u64>,
 }
 
-fn parse_psi(text: &str) -> Option<PressureLevel> {
-    let avg10 = |kind: &str| -> Option<f64> {
-        text.lines()
-            .find_map(|line| line.strip_prefix(kind))?
-            .split_whitespace()
-            .find_map(|field| field.strip_prefix("avg10="))?
-            .parse()
-            .ok()
-    };
-    Some(match (avg10("some ")?, avg10("full ")?) {
+/// Minimum elapsed wall interval before computing instantaneous PSI stall rate
+/// `Δtotal_us / Δwall_us` from consecutive readings; shorter gaps fall back to
+/// `avg10` so sub-10ms back-to-back reads do not amplify timer granularity.
+const PSI_MIN_DELTA: Duration = Duration::from_millis(10);
+
+/// Stateful tracker converting cumulative Linux PSI `total=<us>` counters into
+/// instantaneous stall percentages (`100 * Δtotal_us / Δwall_us`) between
+/// consecutive samples, avoiding multi-second shrink ratchets caused by
+/// Linux's 10-second `avg10` decay tail after a transient stall has ended.
+#[derive(Default)]
+pub(super) struct PsiTracker {
+    prev: std::collections::HashMap<(usize, std::path::PathBuf), (Instant, u64, u64)>,
+}
+
+impl PsiTracker {
+    pub(super) fn observe(
+        &mut self,
+        scope: usize,
+        path: &Path,
+        at: Instant,
+        reading: PsiReading,
+    ) -> PressureLevel {
+        let (some_pct, full_pct) = match (reading.some_total_us, reading.full_total_us) {
+            (Some(some_us), Some(full_us)) => {
+                let key = (scope, path.to_path_buf());
+                let prev = self.prev.get(&key).copied();
+                let rates = prev.and_then(|(prev_at, prev_some, prev_full)| {
+                    let dt = at.checked_duration_since(prev_at)?;
+                    if dt < PSI_MIN_DELTA {
+                        return None;
+                    }
+                    let dt_us = dt.as_secs_f64() * 1e6;
+                    if dt_us <= 0.0 {
+                        return None;
+                    }
+                    let d_some = some_us.saturating_sub(prev_some) as f64;
+                    let d_full = full_us.saturating_sub(prev_full) as f64;
+                    Some((100.0 * d_some / dt_us, 100.0 * d_full / dt_us))
+                });
+                // Advance the baseline only on first observation or once
+                // `PSI_MIN_DELTA` has elapsed so rapid polls do not starve the
+                // delta window.
+                if prev.is_none() || rates.is_some() {
+                    self.prev.insert(key, (at, some_us, full_us));
+                }
+                rates.unwrap_or((reading.some_avg10, reading.full_avg10))
+            }
+            _ => (reading.some_avg10, reading.full_avg10),
+        };
+        classify_psi(some_pct, full_pct)
+    }
+}
+
+fn classify_psi(some_pct: f64, full_pct: f64) -> PressureLevel {
+    match (some_pct, full_pct) {
         (_, full) if full >= 0.5 => PressureLevel::Critical,
         (some, _) if some >= 1.0 => PressureLevel::Warn,
         _ => PressureLevel::Normal,
+    }
+}
+
+/// The pressure level a PSI file `path` reports: instantaneous stall rate
+/// `Δtotal_us / Δwall_us` between samples (falling back to `avg10` on the
+/// first reading or when `total=` is absent), critical at `full >= 0.5%`,
+/// warn at `some >= 1.0%`; none where the file is missing.
+///
+/// # Panics
+/// Where the file reads no level.
+fn psi_level(sys: &impl Sys, scope: usize, at: Instant, path: &Path) -> Option<PressureLevel> {
+    let text = sys.text(path)?;
+    let reading = parse_psi_reading(&text)
+        .unwrap_or_else(|| panic!("invariant violated: {} reads {text:?}", path.display()));
+    static TRACKER: std::sync::OnceLock<std::sync::Mutex<PsiTracker>> = std::sync::OnceLock::new();
+    let mut tracker = TRACKER
+        .get_or_init(|| std::sync::Mutex::new(PsiTracker::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Some(tracker.observe(scope, path, at, reading))
+}
+
+pub(super) fn parse_psi_reading(text: &str) -> Option<PsiReading> {
+    let field = |kind: &str, key: &str| -> Option<&str> {
+        text.lines()
+            .find_map(|line| line.strip_prefix(kind))?
+            .split_whitespace()
+            .find_map(|entry| entry.strip_prefix(key))
+    };
+    let some_avg10 = field("some ", "avg10=")?.parse().ok()?;
+    let full_avg10 = field("full ", "avg10=")?.parse().ok()?;
+    let some_total_us = field("some ", "total=").and_then(|v| v.parse().ok());
+    let full_total_us = field("full ", "total=").and_then(|v| v.parse().ok());
+    Some(PsiReading {
+        some_avg10,
+        full_avg10,
+        some_total_us,
+        full_total_us,
     })
 }
 

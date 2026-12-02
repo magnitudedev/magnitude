@@ -8,11 +8,12 @@
 //   128 threads). Each K/V + rel_proj tile is loaded from HBM ONCE into shared
 //   memory and reused across all `G` query heads of `(row, kv_head)`, followed
 //   by `attention_rel_bias_merge`.
-// - Prefill (M > VERIFY_ROWS): Tensor-Core FlashAttention-2 (`BM = 64, BN = 32`,
-//   4 warps = 128 threads, `mma.sync.aligned.m16n8k16` BF16/F16 with FP32
-//   accumulators, 2-stage `cp.async` swizzled K/V tiles, online softmax with
-//   on-the-fly `rel_query · rel_proj[d]` or `rel_bias`, sinks, and output gate),
-//   with an exact 4-warp F32 fallback for F32 activations or non-TC widths.
+// - Prefill (M > VERIFY_ROWS): Tensor-Core FlashAttention-2 (`BM = 64, BN = 64`,
+//   4 warps = 128 threads, `mma.sync.aligned.m16n8k16` BF16/F16 with optional
+//   F16-acc (`ACC_F16`) or FP32 accumulators, 2-stage K + 1-stage V `cp.async`
+//   swizzled pipeline, online softmax with on-the-fly `rel_query · rel_proj[d]`
+//   or `rel_bias`, sinks, and output gate), with an exact 4-warp F32 fallback
+//   for F32 activations or non-TC widths.
 // - Supports CUDA Programmatic Dependent Launch (`SEISMIC_PROGRAMMATIC_DEPENDENCY`).
 
 #define KERNEL_A SEISMIC_ELEMENT_A
@@ -35,7 +36,7 @@ static_assert(MAX_REGS * 32 >= SEISMIC_CONST_REL_BIAS_MAX_WIDTH,
 constexpr float LOG2E = 1.4426950408889634f;
 constexpr float LN2 = 0.6931471805599453f;
 constexpr float NEG_INF = -3.402823466e38f;
-constexpr int MAX_RQ_REGS = 32;
+constexpr int MAX_RQ_REGS = 16;
 
 __device__ __forceinline__ u64 split_parts(u64 m) {
     return m > 1u ? u64(SEISMIC_CONST_REL_BIAS_PARTS) * 2u : u64(SEISMIC_CONST_REL_BIAS_PARTS);
@@ -115,6 +116,25 @@ __device__ __forceinline__ void append_kv_warp(
     const auto hv = history_value.row(static_cast<u64>(dest), slab_rows, SEISMIC_HISTORY_VALUE_STRIDE_0);
     const u64 k_base = row * SEISMIC_KEY_STRIDE_0 + kv_head * SEISMIC_KEY_STRIDE_1;
     const u64 v_base = row * SEISMIC_VALUE_STRIDE_0 + kv_head * SEISMIC_VALUE_STRIDE_1;
+    if constexpr (activation::Act::bytes == 2) {
+        if (SEISMIC_KEY_STRIDE_2 == 1u && SEISMIC_VALUE_STRIDE_2 == 1u
+            && SEISMIC_HISTORY_KEY_STRIDE_2 == 1u && SEISMIC_HISTORY_VALUE_STRIDE_2 == 1u
+            && (W & 7u) == 0u
+            && (SEISMIC_KEY_STRIDE_0 & 7u) == 0u && (SEISMIC_KEY_STRIDE_1 & 7u) == 0u
+            && (SEISMIC_VALUE_STRIDE_0 & 7u) == 0u && (SEISMIC_VALUE_STRIDE_1 & 7u) == 0u
+            && (SEISMIC_HISTORY_KEY_STRIDE_0 & 7u) == 0u && (SEISMIC_HISTORY_KEY_STRIDE_1 & 7u) == 0u
+            && (SEISMIC_HISTORY_VALUE_STRIDE_0 & 7u) == 0u && (SEISMIC_HISTORY_VALUE_STRIDE_1 & 7u) == 0u
+            && ((reinterpret_cast<u64>(key) | reinterpret_cast<u64>(value)
+                 | reinterpret_cast<u64>(hk.stored()) | reinterpret_cast<u64>(hv.stored())) & 15u) == 0u) {
+            const u64 k_off = kv_head * SEISMIC_HISTORY_KEY_STRIDE_1;
+            const u64 v_off = kv_head * SEISMIC_HISTORY_VALUE_STRIDE_1;
+            for (u64 c = static_cast<u64>(lane) * 8u; c < W; c += 256u) {
+                hk.move_stored_aligned16(k_off + c, element::stored<activation::Act>(key, k_base + c));
+                hv.move_stored_aligned16(v_off + c, element::stored<activation::Act>(value, v_base + c));
+            }
+            return;
+        }
+    }
     for (u64 c = static_cast<u64>(lane); c < W; c += 32u) {
         hk.put(kv_head * SEISMIC_HISTORY_KEY_STRIDE_1 + c * SEISMIC_HISTORY_KEY_STRIDE_2,
             element::at<activation::Act>(key, k_base + c * SEISMIC_KEY_STRIDE_2));
@@ -176,9 +196,12 @@ __device__ __forceinline__ float eval_rel_bias_cached(
                     rb = seismic_fma_rn(rq_reg[12 + i], p3[i], rb);
                 }
             } else {
-                for (u64 k = 0; k < DR; ++k) {
-                    rb = seismic_fma_rn(rq_reg[k],
-                        element::at<activation::Act>(rel_proj, rp_base + k * rp_s1), rb);
+#pragma unroll
+                for (int k = 0; k < MAX_RQ_REGS; ++k) {
+                    if (static_cast<u64>(k) < DR) {
+                        rb = seismic_fma_rn(rq_reg[k],
+                            element::at<activation::Act>(rel_proj, rp_base + static_cast<u64>(k) * rp_s1), rb);
+                    }
                 }
             }
         } else {
@@ -204,8 +227,10 @@ __device__ __forceinline__ void load_rq_reg(
         return;
     const u64 rq_base = row * SEISMIC_REL_QUERY_STRIDE_0 + q_head * SEISMIC_REL_QUERY_STRIDE_1;
     const u64 rq_s2 = SEISMIC_REL_QUERY_STRIDE_2;
-    for (u64 k = 0; k < DR; ++k)
-        rq_reg[k] = element::at<activation::Act>(rel_query, rq_base + k * rq_s2);
+#pragma unroll
+    for (int k = 0; k < MAX_RQ_REGS; ++k)
+        if (static_cast<u64>(k) < DR)
+            rq_reg[k] = element::at<activation::Act>(rel_query, rq_base + static_cast<u64>(k) * rq_s2);
 }
 
 // Scalar 1-warp scan used for F32 prefill fallback or non-TC widths.
@@ -834,7 +859,8 @@ __device__ __forceinline__ void grouped_partial_impl(
 
 // ---------------------------------------------------------------------------
 // Tensor-Core FlashAttention-2 Prefill (M > VERIFY_ROWS, BF16 / F16, W in {64, 128})
-// BM = 64 Q rows (4 warps x 16 rows), BN = 32 K/V rows, 2-stage cp.async pipeline.
+// BM = 64 Q rows (4 warps x 16 rows), BN = 64 K/V rows, 2-stage K + 1-stage V
+// cp.async pipeline overlapping V and next-K loads with Q@K^T, rel_bias, and softmax.
 // ---------------------------------------------------------------------------
 #if ELEMENT_KIND(KERNEL_A) == ELEMENT_BF16 || ELEMENT_KIND(KERNEL_A) == ELEMENT_F16
 
@@ -885,10 +911,12 @@ struct MmaOps {
 // One 16x8 MMA step of the tiled relative-position bias for `DR == 16`:
 // computes `R_Q[16, 16] @ R_rev[8*M_BLK .. 8*M_BLK+7, 16]^T` (where
 // `R_rev[v] = rel_proj[base_d + 15 - v]`, zero-padded outside `[0, RE)`),
-// then warp-shuffles the shifted diagonal entries into `sc[4][4]`.
-template <int M_BLK, bool USE_ACC_F16>
+// then warp-shuffles the shifted diagonal entries into `sc[N_TILES][4]`.
+// Runs in native `Act` (F32 accumulator) even when `USE_ACC_F16` is enabled so
+// `rel_proj` and `rel_query` incur zero BF16->F16->F32 conversion overhead.
+template <int M_BLK, int N_TILES>
 __device__ __forceinline__ void tc_rel_bias_step(
-    float (&sc)[4][4], const u32 (&rq_frag)[4], const u8 *rel_proj,
+    float (&sc)[N_TILES][4], const u32 (&rq_frag)[4], const u8 *rel_proj,
     u64 RE, long long base_d, int g, int t,
     int lane0, int lane_even, int v_a_base, int v_b_base,
     const seismic_words_t &seismic_words_value) {
@@ -904,35 +932,17 @@ __device__ __forceinline__ void tc_rel_bias_step(
             rel_proj + static_cast<u64>(d_v) * SEISMIC_REL_PROJ_STRIDE_0 * 2u);
         fb[0] = __ldg(rp_row + t);
         fb[1] = __ldg(rp_row + t + 4);
-        if constexpr (USE_ACC_F16 && ELEMENT_KIND(KERNEL_A) == ELEMENT_BF16) {
-            fb[0] = bf16x2_to_f16x2(fb[0]);
-            fb[1] = bf16x2_to_f16x2(fb[1]);
-        }
     }
 
-    float bm[4];
-    if constexpr (USE_ACC_F16) {
-#if __CUDA_ARCH__ >= 800
-        u32 rb_h2[2] = {0u, 0u};
-        seismic_mma_m16n8k16_f16_acc16(rb_h2, rq_frag, fb);
-        const float2 r0 = seismic_unpack_f16x2(rb_h2[0]);
-        const float2 r1 = seismic_unpack_f16x2(rb_h2[1]);
-        bm[0] = r0.x;
-        bm[1] = r0.y;
-        bm[2] = r1.x;
-        bm[3] = r1.y;
-#endif
-    } else {
-        bm[0] = bm[1] = bm[2] = bm[3] = 0.0f;
-        MmaOps::mma(bm, rq_frag, fb);
-    }
+    float bm[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    MmaOps::mma(bm, rq_frag, fb);
 
     if constexpr (M_BLK >= 1) {
         const float a_even = __shfl_sync(0xffffffffu, bm[0], lane_even);
         const float a_odd = __shfl_sync(0xffffffffu, bm[1], lane0);
         const float ra0 = (g & 1) ? a_even : a_odd;
         const float ra1 = (g & 1) ? a_odd : a_even;
-        if constexpr (M_BLK <= 4) {
+        if constexpr (M_BLK <= N_TILES) {
             constexpr int n = M_BLK - 1;
             const int v0 = v_a_base + 8 * n;
             if (v0 >= 8 * M_BLK && v0 < 8 * M_BLK + 8)
@@ -940,7 +950,7 @@ __device__ __forceinline__ void tc_rel_bias_step(
             if (v0 + 1 >= 8 * M_BLK && v0 + 1 < 8 * M_BLK + 8)
                 sc[n][1] += ra1;
         }
-        if constexpr (M_BLK >= 2) {
+        if constexpr (M_BLK >= 2 && M_BLK <= N_TILES + 1) {
             constexpr int n = M_BLK - 2;
             const int v0 = v_a_base + 8 * n;
             if (v0 >= 8 * M_BLK && v0 < 8 * M_BLK + 8)
@@ -949,12 +959,12 @@ __device__ __forceinline__ void tc_rel_bias_step(
                 sc[n][1] += ra1;
         }
     }
-    if constexpr (M_BLK <= 4) {
+    if constexpr (M_BLK <= N_TILES) {
         const float b_even = __shfl_sync(0xffffffffu, bm[2], lane_even);
         const float b_odd = __shfl_sync(0xffffffffu, bm[3], lane0);
         const float rb0 = (g & 1) ? b_even : b_odd;
         const float rb1 = (g & 1) ? b_odd : b_even;
-        if constexpr (M_BLK <= 3) {
+        if constexpr (M_BLK <= N_TILES - 1) {
             constexpr int n = M_BLK;
             const int v0 = v_b_base + 8 * n;
             if (v0 >= 8 * M_BLK && v0 < 8 * M_BLK + 8)
@@ -970,6 +980,20 @@ __device__ __forceinline__ void tc_rel_bias_step(
             if (v0 + 1 >= 8 * M_BLK && v0 + 1 < 8 * M_BLK + 8)
                 sc[n][3] += rb1;
         }
+    }
+}
+
+template <int M_BLK, int MAX_M_BLK, int N_TILES>
+__device__ __forceinline__ void tc_rel_bias_steps(
+    float (&sc)[N_TILES][4], const u32 (&rq_frag)[4], const u8 *rel_proj,
+    u64 RE, long long base_d, int g, int t,
+    int lane0, int lane_even, int v_a_base, int v_b_base,
+    const seismic_words_t &seismic_words_value) {
+    if constexpr (M_BLK < MAX_M_BLK) {
+        tc_rel_bias_step<M_BLK, N_TILES>(sc, rq_frag, rel_proj, RE, base_d, g, t,
+            lane0, lane_even, v_a_base, v_b_base, seismic_words_value);
+        tc_rel_bias_steps<M_BLK + 1, MAX_M_BLK, N_TILES>(sc, rq_frag, rel_proj, RE, base_d, g, t,
+            lane0, lane_even, v_a_base, v_b_base, seismic_words_value);
     }
 }
 
@@ -993,12 +1017,13 @@ __device__ __forceinline__ void tc_prefill_impl(
     float scale, int gate_function,
     const seismic_words_t &seismic_words_value) {
     constexpr int BM = 64;
-    constexpr int BN = 32;
+    constexpr int BN = 64;
+    constexpr int N_TILES = BN / 8;
+    constexpr int K_PV_STEPS = BN / 16;
     constexpr int CHUNKS = W_CONST / 8;
     constexpr int K_STEPS = W_CONST / 16;
     constexpr int OUT_N = W_CONST / 8;
     constexpr int STAGE_TILE_BYTES = BN * W_CONST * 2;
-    constexpr int STAGE_BYTES = 2 * STAGE_TILE_BYTES;
 #if __CUDA_ARCH__ >= 800
     constexpr bool USE_ACC_F16 = (ACC_F16 != 0u);
 #else
@@ -1050,29 +1075,17 @@ __device__ __forceinline__ void tc_prefill_impl(
     }
 
     // Cache the warp's 16x16 rel_query A-fragment in 4 registers per thread when
-    // DR == 16 (zero local memory, -12 regs vs per-row caching). When USE_ACC_F16
-    // on BF16, convert to F16 once here to match `seismic_mma_m16n8k16_f16_acc16`.
+    // DR == 16 (native `Act` for zero-conversion `MmaOps::mma` in rel_bias).
     const bool use_rel_dr16 = DR == 16u && SEISMIC_REL_PROJ_STRIDE_1 == 1u
         && (SEISMIC_REL_PROJ_STRIDE_0 & 1u) == 0u
         && (reinterpret_cast<u64>(rel_proj) & 3u) == 0u;
     u32 rq_frag[4] = {0u, 0u, 0u, 0u};
-    if (use_rel_dr16) {
+    if (use_rel_dr16)
         load_rq_frag16(rq_frag, rel_query, row_a, valid_a, row_b, valid_b, q_head, t, seismic_words_value);
-        if constexpr (USE_ACC_F16 && ELEMENT_KIND(KERNEL_A) == ELEMENT_BF16) {
-            rq_frag[0] = bf16x2_to_f16x2(rq_frag[0]);
-            rq_frag[1] = bf16x2_to_f16x2(rq_frag[1]);
-            rq_frag[2] = bf16x2_to_f16x2(rq_frag[2]);
-            rq_frag[3] = bf16x2_to_f16x2(rq_frag[3]);
-        }
-    }
 
-    const long long total_a = valid_a ? count_total_keys(visible, fresh, row_a, R, M, seismic_words_value) : 0LL;
-    const long long total_b = valid_b ? count_total_keys(visible, fresh, row_b, R, M, seismic_words_value) : 0LL;
-    const u64 rb_base_a = valid_a ? (row_a * SEISMIC_REL_BIAS_STRIDE_0 + q_head * SEISMIC_REL_BIAS_STRIDE_1) : 0u;
-    const u64 rb_base_b = valid_b ? (row_b * SEISMIC_REL_BIAS_STRIDE_0 + q_head * SEISMIC_REL_BIAS_STRIDE_1) : 0u;
-    const u64 rq_base_a = valid_a ? (row_a * SEISMIC_REL_QUERY_STRIDE_0 + q_head * SEISMIC_REL_QUERY_STRIDE_1) : 0u;
-    const u64 rq_base_b = valid_b ? (row_b * SEISMIC_REL_QUERY_STRIDE_0 + q_head * SEISMIC_REL_QUERY_STRIDE_1) : 0u;
-    const long long rel_limit = (DR > 0u) ? static_cast<long long>(RE) : static_cast<long long>(EXT);
+    const int total_a = valid_a ? static_cast<int>(count_total_keys(visible, fresh, row_a, R, M, seismic_words_value)) : 0;
+    const int total_b = valid_b ? static_cast<int>(count_total_keys(visible, fresh, row_b, R, M, seismic_words_value)) : 0;
+    const int rel_limit = (DR > 0u) ? static_cast<int>(RE) : static_cast<int>(EXT);
 
     float o[OUT_N][4];
 #pragma unroll
@@ -1080,8 +1093,8 @@ __device__ __forceinline__ void tc_prefill_impl(
         o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
     float maximum[2] = {NEG_INF, NEG_INF};
     float denominator[2] = {0.0f, 0.0f};
-    long long ord_a = 0LL;
-    long long ord_b = 0LL;
+    int ord_a = 0;
+    int ord_b = 0;
 
     const u64 slab_rows = SEISMIC_PARAM_SLAB_ROWS;
     const u64 hk_s0 = SEISMIC_HISTORY_KEY_STRIDE_0;
@@ -1090,67 +1103,65 @@ __device__ __forceinline__ void tc_prefill_impl(
     const u64 hv_s1 = SEISMIC_HISTORY_VALUE_STRIDE_1;
     const u64 tile_end = min(tile_row0 + static_cast<u64>(BM), M);
 
-    auto k_stage = [&](int s) -> u8 * { return shared_raw + s * STAGE_BYTES; };
-    auto v_stage = [&](int s) -> u8 * { return shared_raw + s * STAGE_BYTES + STAGE_TILE_BYTES; };
+    auto k_stage = [&](int s) -> u8 * { return shared_raw + s * STAGE_TILE_BYTES; };
+    auto v_stage = [&]() -> u8 * { return shared_raw + 2 * STAGE_TILE_BYTES; };
 
-    auto stage_history_tile = [&](int s, long long k_first, long long uhi) {
-        u8 *kt = k_stage(s);
-        u8 *vt = v_stage(s);
-        const u8 *safe_k = slab::region(history_key.reads(), static_cast<u64>(k_first) / slab_rows);
-        const u8 *safe_v = slab::region(history_value.reads(), static_cast<u64>(k_first) / slab_rows);
+    auto stage_plane = [&](u8 *dst, const u8 *fresh_ptr, u64 fresh_s0, u64 fresh_s1,
+                           const element::SlabOut<activation::Act> &hist_slab, u64 hist_s0, u64 hist_s1,
+                           bool is_fresh, int k_first, int uhi) {
+        const u8 *safe_hist = is_fresh ? nullptr : slab::region(hist_slab.reads(), static_cast<u64>(k_first) / slab_rows);
+#pragma unroll 4
         for (int idx = tid; idx < BN * CHUNKS; idx += 128) {
             const int r = idx / CHUNKS;
             const int ch = idx % CHUNKS;
-            const long long tok = k_first + r;
+            const int tok = k_first + r;
             const bool in_bounds = tok < uhi;
-            const u8 *src_k = safe_k;
-            const u8 *src_v = safe_v;
-            if (in_bounds) {
-                const u64 s_idx = static_cast<u64>(tok) / slab_rows;
-                const u64 in_s = static_cast<u64>(tok) % slab_rows;
-                src_k = slab::region(history_key.reads(), s_idx) + (in_s * hk_s0 + kv_head * hk_s1 + static_cast<u64>(ch) * 8u) * 2u;
-                src_v = slab::region(history_value.reads(), s_idx) + (in_s * hv_s0 + kv_head * hv_s1 + static_cast<u64>(ch) * 8u) * 2u;
+            const u8 *src;
+            if (!is_fresh) {
+                src = safe_hist;
+                if (in_bounds) {
+                    const u64 s_idx = static_cast<u64>(tok) / slab_rows;
+                    const u64 in_s = static_cast<u64>(tok) % slab_rows;
+                    src = slab::region(hist_slab.reads(), s_idx)
+                        + (in_s * hist_s0 + kv_head * hist_s1 + static_cast<u64>(ch) * 8u) * 2u;
+                }
+            } else {
+                const u64 safe_tok = in_bounds ? static_cast<u64>(tok) : static_cast<u64>(k_first);
+                src = fresh_ptr + (safe_tok * fresh_s0 + kv_head * fresh_s1 + static_cast<u64>(ch) * 8u) * 2u;
             }
-            const u32 off = tc_swizzle<CHUNKS>(r, ch);
-            seismic_cp_async_16_zfill(kt + off, src_k, in_bounds ? 16u : 0u);
-            seismic_cp_async_16_zfill(vt + off, src_v, in_bounds ? 16u : 0u);
+            seismic_cp_async_16_zfill(dst + tc_swizzle<CHUNKS>(r, ch), src, in_bounds ? 16u : 0u);
         }
         seismic_cp_async_commit();
     };
 
-    auto stage_fresh_tile = [&](int s, long long k_first, long long uhi) {
-        u8 *kt = k_stage(s);
-        u8 *vt = v_stage(s);
+    auto convert_tile_bf16_to_f16 = [&](u8 *tile_ptr) {
+        uint4 *p4 = reinterpret_cast<uint4 *>(tile_ptr);
+#pragma unroll 4
         for (int idx = tid; idx < BN * CHUNKS; idx += 128) {
-            const int r = idx / CHUNKS;
-            const int ch = idx % CHUNKS;
-            const long long tok = k_first + r;
-            const bool in_bounds = tok < uhi;
-            const u64 safe_tok = in_bounds ? static_cast<u64>(tok) : static_cast<u64>(k_first);
-            const u8 *src_k = key + (safe_tok * SEISMIC_KEY_STRIDE_0 + kv_head * SEISMIC_KEY_STRIDE_1 + static_cast<u64>(ch) * 8u) * 2u;
-            const u8 *src_v = value + (safe_tok * SEISMIC_VALUE_STRIDE_0 + kv_head * SEISMIC_VALUE_STRIDE_1 + static_cast<u64>(ch) * 8u) * 2u;
-            const u32 off = tc_swizzle<CHUNKS>(r, ch);
-            seismic_cp_async_16_zfill(kt + off, src_k, in_bounds ? 16u : 0u);
-            seismic_cp_async_16_zfill(vt + off, src_v, in_bounds ? 16u : 0u);
+            uint4 v = p4[idx];
+            v.x = bf16x2_to_f16x2(v.x);
+            v.y = bf16x2_to_f16x2(v.y);
+            v.z = bf16x2_to_f16x2(v.z);
+            v.w = bf16x2_to_f16x2(v.w);
+            p4[idx] = v;
         }
-        seismic_cp_async_commit();
     };
 
-    auto compute_tile = [&](int s, long long k_first, long long lo_a, long long hi_a, long long lo_b, long long hi_b) {
+    float sc[N_TILES][4];
+
+    auto compute_qk_and_softmax = [&](int s, int k_first, int lo_a, int hi_a, int lo_b, int hi_b) {
         const u8 *kt = k_stage(s);
-        const u8 *vt = v_stage(s);
-        float sc[4][4];
 
         if constexpr (USE_ACC_F16) {
 #if __CUDA_ARCH__ >= 800
-            u32 sc_h2[4][2];
+            u32 sc_h2[N_TILES][2];
 #pragma unroll
-            for (int n = 0; n < 4; ++n)
+            for (int n = 0; n < N_TILES; ++n)
                 sc_h2[n][0] = sc_h2[n][1] = 0u;
 #pragma unroll
             for (int step = 0; step < K_STEPS; ++step) {
 #pragma unroll
-                for (int n = 0; n < 4; n += 2) {
+                for (int n = 0; n < N_TILES; n += 2) {
                     u32 b4[4];
                     const int kr = 8 * (n + (lane >> 4)) + (lane & 7);
                     const int kch = 2 * step + ((lane >> 3) & 1);
@@ -1162,7 +1173,7 @@ __device__ __forceinline__ void tc_prefill_impl(
                 }
             }
 #pragma unroll
-            for (int n = 0; n < 4; ++n) {
+            for (int n = 0; n < N_TILES; ++n) {
                 const float2 r0 = seismic_unpack_f16x2(sc_h2[n][0]);
                 const float2 r1 = seismic_unpack_f16x2(sc_h2[n][1]);
                 sc[n][0] = r0.x;
@@ -1173,13 +1184,13 @@ __device__ __forceinline__ void tc_prefill_impl(
 #endif
         } else {
 #pragma unroll
-            for (int n = 0; n < 4; ++n)
+            for (int n = 0; n < N_TILES; ++n)
                 sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
 
 #pragma unroll
             for (int step = 0; step < K_STEPS; ++step) {
 #pragma unroll
-                for (int n = 0; n < 4; n += 2) {
+                for (int n = 0; n < N_TILES; n += 2) {
                     u32 b4[4];
                     const int kr = 8 * (n + (lane >> 4)) + (lane & 7);
                     const int kch = 2 * step + ((lane >> 3) & 1);
@@ -1195,20 +1206,15 @@ __device__ __forceinline__ void tc_prefill_impl(
         // Bit-exact tile-level all_far check: when every valid key in this tile
         // has distance d >= rel_limit for every row of this warp, rel_bias is
         // identically 0.0f across the entire tile.
-        const bool need_rb_a = (rel_limit > 0LL) && valid_a && (k_first < hi_a) && (k_first + BN > lo_a)
-            && (((total_a - 1LL) - (ord_a + (min(k_first + static_cast<long long>(BN) - 1LL, hi_a - 1LL) - lo_a)))
-                < rel_limit);
-        const bool need_rb_b = (rel_limit > 0LL) && valid_b && (k_first < hi_b) && (k_first + BN > lo_b)
-            && (((total_b - 1LL) - (ord_b + (min(k_first + static_cast<long long>(BN) - 1LL, hi_b - 1LL) - lo_b)))
-                < rel_limit);
+        const bool need_rb_a = (rel_limit > 0) && valid_a && (k_first < hi_a) && (k_first + BN > lo_a)
+            && (((total_a - 1) - (ord_a + (min(k_first + BN - 1, hi_a - 1) - lo_a))) < rel_limit);
+        const bool need_rb_b = (rel_limit > 0) && valid_b && (k_first < hi_b) && (k_first + BN > lo_b)
+            && (((total_b - 1) - (ord_b + (min(k_first + BN - 1, hi_b - 1) - lo_b))) < rel_limit);
         const bool warp_need_rb = __any_sync(0xffffffffu, need_rb_a || need_rb_b);
 
-        // Apply scale (already folded into Q when USE_ACC_F16), relative-position
-        // bias (skipped warp-uniformly on all-far tiles), causal/span mask, and
-        // log2 conversion in a single compact pass to keep register pressure low.
         if constexpr (!USE_ACC_F16) {
 #pragma unroll
-            for (int n = 0; n < 4; ++n) {
+            for (int n = 0; n < N_TILES; ++n) {
                 sc[n][0] *= scale;
                 sc[n][1] *= scale;
                 sc[n][2] *= scale;
@@ -1216,54 +1222,43 @@ __device__ __forceinline__ void tc_prefill_impl(
             }
         }
         if (warp_need_rb) {
-            // Check warp-uniformly whether every active row in this warp shares
-            // contiguous distance positions `d(r, j) = (base_0 - k_first) + r - j`.
-            const long long base_a = (total_a - 1LL) - ord_a + lo_a - static_cast<long long>(g);
-            const long long base_b = (total_b - 1LL) - ord_b + lo_b - static_cast<long long>(g + 8);
+            const int base_a = (total_a - 1) - ord_a + lo_a - g;
+            const int base_b = (total_b - 1) - ord_b + lo_b - (g + 8);
             const unsigned act_a = __ballot_sync(0xffffffffu, need_rb_a);
             const unsigned act_b = __ballot_sync(0xffffffffu, need_rb_b);
             const int src_lane = (act_a != 0u) ? (__ffs(act_a) - 1) : (__ffs(act_b) - 1);
-            const long long base_0 = (act_a != 0u)
+            const int base_0 = (act_a != 0u)
                 ? __shfl_sync(0xffffffffu, base_a, src_lane)
                 : __shfl_sync(0xffffffffu, base_b, src_lane);
             const bool warp_contig_d = use_rel_dr16 && __all_sync(0xffffffffu,
                 (!need_rb_a || base_a == base_0) && (!need_rb_b || base_b == base_0));
 
             if (warp_contig_d) {
-                // Streaming Tensor-Core relative-position bias: 6 x m16n8k16 MMAs
-                // over the 47 distinct distances in this 16x32 warp tile, with
-                // zero extra SMEM and warp-shuffle shifted-diagonal gather.
-                const long long base_d = base_0 - k_first;
+                const long long base_d = static_cast<long long>(base_0 - k_first);
                 const int lane0 = (g << 2) | ((((15 - g) >> 1) + t) & 3);
                 const int lane1 = (g << 2) | ((((16 - g) >> 1) + t) & 3);
                 const int lane_even = (g & 1) ? lane0 : lane1;
                 const int v_a_base = (15 - g) + 2 * t;
                 const int v_b_base = (7 - g) + 2 * t;
-                tc_rel_bias_step<0, USE_ACC_F16>(sc, rq_frag, rel_proj, RE, base_d, g, t,
-                    lane0, lane_even, v_a_base, v_b_base, seismic_words_value);
-                tc_rel_bias_step<1, USE_ACC_F16>(sc, rq_frag, rel_proj, RE, base_d, g, t,
-                    lane0, lane_even, v_a_base, v_b_base, seismic_words_value);
-                tc_rel_bias_step<2, USE_ACC_F16>(sc, rq_frag, rel_proj, RE, base_d, g, t,
-                    lane0, lane_even, v_a_base, v_b_base, seismic_words_value);
-                tc_rel_bias_step<3, USE_ACC_F16>(sc, rq_frag, rel_proj, RE, base_d, g, t,
-                    lane0, lane_even, v_a_base, v_b_base, seismic_words_value);
-                tc_rel_bias_step<4, USE_ACC_F16>(sc, rq_frag, rel_proj, RE, base_d, g, t,
-                    lane0, lane_even, v_a_base, v_b_base, seismic_words_value);
-                tc_rel_bias_step<5, USE_ACC_F16>(sc, rq_frag, rel_proj, RE, base_d, g, t,
+                tc_rel_bias_steps<0, N_TILES + 2, N_TILES>(sc, rq_frag, rel_proj, RE, base_d, g, t,
                     lane0, lane_even, v_a_base, v_b_base, seismic_words_value);
             } else {
+                const u64 rb_base_a = valid_a ? (row_a * SEISMIC_REL_BIAS_STRIDE_0 + q_head * SEISMIC_REL_BIAS_STRIDE_1) : 0u;
+                const u64 rb_base_b = valid_b ? (row_b * SEISMIC_REL_BIAS_STRIDE_0 + q_head * SEISMIC_REL_BIAS_STRIDE_1) : 0u;
+                const u64 rq_base_a = valid_a ? (row_a * SEISMIC_REL_QUERY_STRIDE_0 + q_head * SEISMIC_REL_QUERY_STRIDE_1) : 0u;
+                const u64 rq_base_b = valid_b ? (row_b * SEISMIC_REL_QUERY_STRIDE_0 + q_head * SEISMIC_REL_QUERY_STRIDE_1) : 0u;
 #pragma unroll
-                for (int n = 0; n < 4; ++n) {
+                for (int n = 0; n < N_TILES; ++n) {
 #pragma unroll
                     for (int e = 0; e < 2; ++e) {
-                        const long long key_pos = k_first + 8 * n + 2 * t + e;
+                        const int key_pos = k_first + 8 * n + 2 * t + e;
                         if (need_rb_a && key_pos >= lo_a && key_pos < hi_a) {
-                            const long long d = (total_a - 1LL) - (ord_a + (key_pos - lo_a));
+                            const long long d = static_cast<long long>((total_a - 1) - (ord_a + (key_pos - lo_a)));
                             sc[n][e] += eval_rel_bias_cached(nullptr, false, rel_query, rel_proj, rel_bias,
                                 rb_base_a, rq_base_a, EXT, DR, RE, d, seismic_words_value);
                         }
                         if (need_rb_b && key_pos >= lo_b && key_pos < hi_b) {
-                            const long long d = (total_b - 1LL) - (ord_b + (key_pos - lo_b));
+                            const long long d = static_cast<long long>((total_b - 1) - (ord_b + (key_pos - lo_b)));
                             sc[n][2 + e] += eval_rel_bias_cached(nullptr, false, rel_query, rel_proj, rel_bias,
                                 rb_base_b, rq_base_b, EXT, DR, RE, d, seismic_words_value);
                         }
@@ -1272,10 +1267,10 @@ __device__ __forceinline__ void tc_prefill_impl(
             }
         }
 #pragma unroll
-        for (int n = 0; n < 4; ++n) {
+        for (int n = 0; n < N_TILES; ++n) {
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
-                const long long key_pos = k_first + 8 * n + 2 * t + e;
+                const int key_pos = k_first + 8 * n + 2 * t + e;
                 sc[n][e] = (valid_a && key_pos >= lo_a && key_pos < hi_a) ? (sc[n][e] * LOG2E) : NEG_INF;
                 sc[n][2 + e] = (valid_b && key_pos >= lo_b && key_pos < hi_b) ? (sc[n][2 + e] * LOG2E) : NEG_INF;
             }
@@ -1287,7 +1282,7 @@ __device__ __forceinline__ void tc_prefill_impl(
         for (int half = 0; half < 2; ++half) {
             float row_max = maximum[half];
 #pragma unroll
-            for (int n = 0; n < 4; ++n)
+            for (int n = 0; n < N_TILES; ++n)
                 row_max = fmaxf(row_max, fmaxf(sc[n][2 * half], sc[n][2 * half + 1]));
             row_max = fmaxf(row_max, seismic_shfl_xor_f32(row_max, 1));
             row_max = fmaxf(row_max, seismic_shfl_xor_f32(row_max, 2));
@@ -1297,13 +1292,12 @@ __device__ __forceinline__ void tc_prefill_impl(
             maximum[half] = row_max;
             float sum = 0.0f;
 #pragma unroll
-            for (int n = 0; n < 4; ++n) {
+            for (int n = 0; n < N_TILES; ++n) {
                 const float s0 = sc[n][2 * half];
                 const float s1 = sc[n][2 * half + 1];
-                const float p0 = (seen && s0 > -1e30f) ? seismic_ex2_approx(s0 - base) : 0.0f;
-                const float p1 = (seen && s1 > -1e30f) ? seismic_ex2_approx(s1 - base) : 0.0f;
-                sc[n][2 * half] = p0;
-                sc[n][2 * half + 1] = p1;
+                const float p0 = seismic_ex2_approx(s0 - base);
+                const float p1 = seismic_ex2_approx(s1 - base);
+                sc[n][half] = __uint_as_float(USE_ACC_F16 ? seismic_pack_f16x2(p0, p1) : MmaOps::pair(p0, p1));
                 sum += p0 + p1;
             }
             denominator[half] = __fmaf_rn(denominator[half], carry[half], sum);
@@ -1316,66 +1310,58 @@ __device__ __forceinline__ void tc_prefill_impl(
             o[n][2] *= carry[1];
             o[n][3] *= carry[1];
         }
+    };
 
-        // O += P @ V
+    auto compute_pv = [&]() {
+        const u8 *vt = v_stage();
         if constexpr (USE_ACC_F16) {
 #if __CUDA_ARCH__ >= 800
-            const u32 p0[4] = {
-                seismic_pack_f16x2(sc[0][0], sc[0][1]),
-                seismic_pack_f16x2(sc[0][2], sc[0][3]),
-                seismic_pack_f16x2(sc[1][0], sc[1][1]),
-                seismic_pack_f16x2(sc[1][2], sc[1][3]),
-            };
-            const u32 p1[4] = {
-                seismic_pack_f16x2(sc[2][0], sc[2][1]),
-                seismic_pack_f16x2(sc[2][2], sc[2][3]),
-                seismic_pack_f16x2(sc[3][0], sc[3][1]),
-                seismic_pack_f16x2(sc[3][2], sc[3][3]),
-            };
-            const int vr0 = (lane & 7) + 8 * ((lane >> 3) & 1);
-            const int vr1 = 16 + vr0;
+            constexpr int HALF_N = (OUT_N >= 8) ? 8 : OUT_N;
 #pragma unroll
-            for (int n = 0; n < OUT_N; n += 2) {
-                u32 pv0[2] = {0u, 0u};
-                u32 pv1[2] = {0u, 0u};
-                const int vch = n + (lane >> 4);
-                u32 b4[4];
-                seismic_ldmatrix_x4_trans(b4, vt + tc_swizzle<CHUNKS>(vr0, vch));
-                {
-                    const u32 b0[2] = {b4[0], b4[1]};
-                    const u32 b1[2] = {b4[2], b4[3]};
-                    seismic_mma_m16n8k16_f16_acc16(pv0, p0, b0);
-                    seismic_mma_m16n8k16_f16_acc16(pv1, p0, b1);
+            for (int n_base = 0; n_base < OUT_N; n_base += HALF_N) {
+                u32 pv[HALF_N][2];
+#pragma unroll
+                for (int ni = 0; ni < HALF_N; ++ni)
+                    pv[ni][0] = pv[ni][1] = 0u;
+#pragma unroll
+                for (int step = 0; step < K_PV_STEPS; ++step) {
+                    const u32 p[4] = {
+                        __float_as_uint(sc[2 * step][0]),
+                        __float_as_uint(sc[2 * step][1]),
+                        __float_as_uint(sc[2 * step + 1][0]),
+                        __float_as_uint(sc[2 * step + 1][1]),
+                    };
+                    const int vr = 16 * step + (lane & 7) + 8 * ((lane >> 3) & 1);
+#pragma unroll
+                    for (int ni = 0; ni < HALF_N; ni += 2) {
+                        const int vch = (n_base + ni) + (lane >> 4);
+                        u32 b4[4];
+                        seismic_ldmatrix_x4_trans(b4, vt + tc_swizzle<CHUNKS>(vr, vch));
+                        const u32 b0[2] = {b4[0], b4[1]};
+                        const u32 b1[2] = {b4[2], b4[3]};
+                        seismic_mma_m16n8k16_f16_acc16(pv[ni], p, b0);
+                        seismic_mma_m16n8k16_f16_acc16(pv[ni + 1], p, b1);
+                    }
                 }
-                seismic_ldmatrix_x4_trans(b4, vt + tc_swizzle<CHUNKS>(vr1, vch));
-                {
-                    const u32 b0[2] = {b4[0], b4[1]};
-                    const u32 b1[2] = {b4[2], b4[3]};
-                    seismic_mma_m16n8k16_f16_acc16(pv0, p1, b0);
-                    seismic_mma_m16n8k16_f16_acc16(pv1, p1, b1);
+#pragma unroll
+                for (int ni = 0; ni < HALF_N; ++ni) {
+                    const float2 d0 = seismic_unpack_f16x2(pv[ni][0]);
+                    const float2 d1 = seismic_unpack_f16x2(pv[ni][1]);
+                    o[n_base + ni][0] += d0.x;
+                    o[n_base + ni][1] += d0.y;
+                    o[n_base + ni][2] += d1.x;
+                    o[n_base + ni][3] += d1.y;
                 }
-                const float2 d0a = seismic_unpack_f16x2(pv0[0]);
-                const float2 d0b = seismic_unpack_f16x2(pv0[1]);
-                o[n][0] += d0a.x;
-                o[n][1] += d0a.y;
-                o[n][2] += d0b.x;
-                o[n][3] += d0b.y;
-                const float2 d1a = seismic_unpack_f16x2(pv1[0]);
-                const float2 d1b = seismic_unpack_f16x2(pv1[1]);
-                o[n + 1][0] += d1a.x;
-                o[n + 1][1] += d1a.y;
-                o[n + 1][2] += d1b.x;
-                o[n + 1][3] += d1b.y;
             }
 #endif
         } else {
 #pragma unroll
-            for (int step = 0; step < 2; ++step) {
+            for (int step = 0; step < K_PV_STEPS; ++step) {
                 const u32 p[4] = {
-                    MmaOps::pair(sc[2 * step][0], sc[2 * step][1]),
-                    MmaOps::pair(sc[2 * step][2], sc[2 * step][3]),
-                    MmaOps::pair(sc[2 * step + 1][0], sc[2 * step + 1][1]),
-                    MmaOps::pair(sc[2 * step + 1][2], sc[2 * step + 1][3]),
+                    __float_as_uint(sc[2 * step][0]),
+                    __float_as_uint(sc[2 * step][1]),
+                    __float_as_uint(sc[2 * step + 1][0]),
+                    __float_as_uint(sc[2 * step + 1][1]),
                 };
 #pragma unroll
                 for (int n = 0; n < OUT_N; n += 2) {
@@ -1393,8 +1379,7 @@ __device__ __forceinline__ void tc_prefill_impl(
     };
 
     // Iterate over history spans + fresh span (index R).
-    // Reuse shared_raw[0..16) for span union bounds before stage_tile writes it,
-    // keeping static shared memory at 0 bytes so 2x32KB CTAs fit in a 64KB SM.
+    // Reuse shared_raw[0..16) for span union bounds before stage_plane writes it.
     int *s_span_lo = reinterpret_cast<int *>(shared_raw);
     int *s_span_hi = s_span_lo + 2;
     for (u64 span = 0; span <= R; ++span) {
@@ -1431,77 +1416,66 @@ __device__ __forceinline__ void tc_prefill_impl(
             }
         }
         __syncthreads();
-        const long long ulo = static_cast<long long>(min(s_span_lo[0], s_span_lo[1]));
-        const long long uhi = static_cast<long long>(max(s_span_hi[0], s_span_hi[1]));
+        const int ulo = min(s_span_lo[0], s_span_lo[1]);
+        const int uhi = max(s_span_hi[0], s_span_hi[1]);
         __syncthreads();
 
-        long long lo_a = 0LL, hi_a = 0LL, lo_b = 0LL, hi_b = 0LL;
+        int lo_a = 0, hi_a = 0, lo_b = 0, hi_b = 0;
         if (valid_a) {
-            const long long lo = !is_fresh
+            const int lo = !is_fresh
                 ? visible[row_a * SEISMIC_VISIBLE_STRIDE_0 + span * SEISMIC_VISIBLE_STRIDE_1]
                 : fresh[row_a * SEISMIC_FRESH_STRIDE_0];
-            long long hi = !is_fresh
+            int hi = !is_fresh
                 ? visible[row_a * SEISMIC_VISIBLE_STRIDE_0 + span * SEISMIC_VISIBLE_STRIDE_1 + SEISMIC_VISIBLE_STRIDE_2]
                 : fresh[row_a * SEISMIC_FRESH_STRIDE_0 + SEISMIC_FRESH_STRIDE_1];
-            if (is_fresh && hi > static_cast<long long>(M)) hi = static_cast<long long>(M);
+            if (is_fresh && hi > static_cast<int>(M)) hi = static_cast<int>(M);
             if (hi > lo && lo >= 0) { lo_a = lo; hi_a = hi; }
         }
         if (valid_b) {
-            const long long lo = !is_fresh
+            const int lo = !is_fresh
                 ? visible[row_b * SEISMIC_VISIBLE_STRIDE_0 + span * SEISMIC_VISIBLE_STRIDE_1]
                 : fresh[row_b * SEISMIC_FRESH_STRIDE_0];
-            long long hi = !is_fresh
+            int hi = !is_fresh
                 ? visible[row_b * SEISMIC_VISIBLE_STRIDE_0 + span * SEISMIC_VISIBLE_STRIDE_1 + SEISMIC_VISIBLE_STRIDE_2]
                 : fresh[row_b * SEISMIC_FRESH_STRIDE_0 + SEISMIC_FRESH_STRIDE_1];
-            if (is_fresh && hi > static_cast<long long>(M)) hi = static_cast<long long>(M);
+            if (is_fresh && hi > static_cast<int>(M)) hi = static_cast<int>(M);
             if (hi > lo && lo >= 0) { lo_b = lo; hi_b = hi; }
         }
 
         if (uhi > ulo) {
-            const long long num_tiles = (uhi - ulo + BN - 1) / BN;
-            // Prologue: issue stage 0
-            if (!is_fresh)
-                stage_history_tile(0, ulo, uhi);
-            else
-                stage_fresh_tile(0, ulo, uhi);
+            const int num_tiles = (uhi - ulo + BN - 1) / BN;
+            stage_plane(k_stage(0), key, SEISMIC_KEY_STRIDE_0, SEISMIC_KEY_STRIDE_1,
+                history_key, hk_s0, hk_s1, is_fresh, ulo, uhi);
 
-            for (long long ti = 0; ti < num_tiles; ++ti) {
-                const int cur = static_cast<int>(ti & 1LL);
+            for (int ti = 0; ti < num_tiles; ++ti) {
+                const int cur = ti & 1;
                 const int nxt = cur ^ 1;
-                if (ti + 1 < num_tiles) {
-                    const long long next_first = ulo + (ti + 1) * BN;
-                    if (!is_fresh)
-                        stage_history_tile(nxt, next_first, uhi);
-                    else
-                        stage_fresh_tile(nxt, next_first, uhi);
-                    seismic_cp_async_wait<1>();
-                } else {
-                    seismic_cp_async_wait<0>();
-                }
+                const int k_first = ulo + ti * BN;
+                seismic_cp_async_wait<0>();
                 __syncthreads();
+                stage_plane(v_stage(), value, SEISMIC_VALUE_STRIDE_0, SEISMIC_VALUE_STRIDE_1,
+                    history_value, hv_s0, hv_s1, is_fresh, k_first, uhi);
+                if (ti + 1 < num_tiles) {
+                    stage_plane(k_stage(nxt), key, SEISMIC_KEY_STRIDE_0, SEISMIC_KEY_STRIDE_1,
+                        history_key, hk_s0, hk_s1, is_fresh, k_first + BN, uhi);
+                }
                 if constexpr (USE_ACC_F16 && ELEMENT_KIND(KERNEL_A) == ELEMENT_BF16) {
-                    // Convert staged BF16 K/V tile to F16 in-place (preserving swizzle) once for all 4 warps.
-                    uint4 *kt4 = reinterpret_cast<uint4 *>(k_stage(cur));
-                    uint4 *vt4 = reinterpret_cast<uint4 *>(v_stage(cur));
-                    for (int idx = tid; idx < BN * CHUNKS; idx += 128) {
-                        uint4 kv = kt4[idx];
-                        kv.x = bf16x2_to_f16x2(kv.x);
-                        kv.y = bf16x2_to_f16x2(kv.y);
-                        kv.z = bf16x2_to_f16x2(kv.z);
-                        kv.w = bf16x2_to_f16x2(kv.w);
-                        kt4[idx] = kv;
-                        uint4 vv = vt4[idx];
-                        vv.x = bf16x2_to_f16x2(vv.x);
-                        vv.y = bf16x2_to_f16x2(vv.y);
-                        vv.z = bf16x2_to_f16x2(vv.z);
-                        vv.w = bf16x2_to_f16x2(vv.w);
-                        vt4[idx] = vv;
-                    }
+                    convert_tile_bf16_to_f16(k_stage(cur));
                     __syncthreads();
                 }
-                compute_tile(cur, ulo + ti * BN, lo_a, hi_a, lo_b, hi_b);
+                compute_qk_and_softmax(cur, k_first, lo_a, hi_a, lo_b, hi_b);
+                if (ti + 1 < num_tiles)
+                    seismic_cp_async_wait<1>();
+                else
+                    seismic_cp_async_wait<0>();
                 __syncthreads();
+                if constexpr (USE_ACC_F16 && ELEMENT_KIND(KERNEL_A) == ELEMENT_BF16) {
+                    convert_tile_bf16_to_f16(v_stage());
+                    __syncthreads();
+                }
+                compute_pv();
             }
+            __syncthreads();
         }
         ord_a += (hi_a - lo_a);
         ord_b += (hi_b - lo_b);
@@ -2267,6 +2241,129 @@ extern "C" __launch_bounds__(32) __global__ void attention_rel_bias_merge(SEISMI
 #endif
 
 #ifdef SEISMIC_FORMING_ATTENTION_REL_BIAS_PREFILL_TC128
+namespace rel_bias_attn {
+__device__ __forceinline__ void prefill_f32_fallback_128(
+    const u8 *query, const u8 *gate, const u8 *key, const u8 *value,
+    const float *rel_bias, const u8 *rel_query, const u8 *rel_proj,
+    const float *sinks, const int *visible, const int *fresh,
+    const element::SlabOut<activation::Act> &history_key,
+    const element::SlabOut<activation::Act> &history_value,
+    const element::Out<activation::Act> &result_out,
+    u64 q_head, u64 kv_head, u64 tile_row0, u64 tile_end,
+    u64 M, u64 R, u64 EXT, u64 DR, u64 RE, u64 U, u64 SK,
+    float scale, int gate_function, int warp, int lane,
+    const seismic_words_t &seismic_words_value) {
+    const bool fast128 = (SEISMIC_HISTORY_KEY_STRIDE_2 == 1u && SEISMIC_HISTORY_VALUE_STRIDE_2 == 1u
+        && (SEISMIC_HISTORY_KEY_STRIDE_0 & 3u) == 0u && (SEISMIC_HISTORY_KEY_STRIDE_1 & 3u) == 0u
+        && (SEISMIC_HISTORY_VALUE_STRIDE_0 & 3u) == 0u && (SEISMIC_HISTORY_VALUE_STRIDE_1 & 3u) == 0u);
+    const u64 c_base = static_cast<u64>(lane) * 4u;
+    const u64 slab_rows = SEISMIC_PARAM_SLAB_ROWS;
+    for (u64 row = tile_row0 + static_cast<u64>(warp); row < tile_end; row += 4u) {
+        const long long total_keys = count_total_keys(visible, fresh, row, R, M, seismic_words_value);
+        float q_reg[4];
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const u64 q_base = row * SEISMIC_QUERY_STRIDE_0 + q_head * SEISMIC_QUERY_STRIDE_1;
+#pragma unroll
+        for (int r_i = 0; r_i < 4; ++r_i) {
+            const u64 c = fast128 ? (c_base + static_cast<u64>(r_i)) : (static_cast<u64>(lane) + static_cast<u64>(r_i) * 32u);
+            q_reg[r_i] = element::at<activation::Act>(query, q_base + c * SEISMIC_QUERY_STRIDE_2) * scale;
+        }
+        float maximum = -__int_as_float(0x7f800000);
+        float denominator = 0.0f;
+        const u64 rb_base = row * SEISMIC_REL_BIAS_STRIDE_0 + q_head * SEISMIC_REL_BIAS_STRIDE_1;
+        const u64 rq_base = row * SEISMIC_REL_QUERY_STRIDE_0 + q_head * SEISMIC_REL_QUERY_STRIDE_1;
+        long long ordinal = 0;
+        for (u64 span = 0; span <= R; ++span) {
+            const bool is_fresh = (span == R);
+            long long lo = !is_fresh
+                ? visible[row * SEISMIC_VISIBLE_STRIDE_0 + span * SEISMIC_VISIBLE_STRIDE_1]
+                : fresh[row * SEISMIC_FRESH_STRIDE_0];
+            long long hi = !is_fresh
+                ? visible[row * SEISMIC_VISIBLE_STRIDE_0 + span * SEISMIC_VISIBLE_STRIDE_1 + SEISMIC_VISIBLE_STRIDE_2]
+                : fresh[row * SEISMIC_FRESH_STRIDE_0 + SEISMIC_FRESH_STRIDE_1];
+            if (is_fresh && hi > static_cast<long long>(M)) hi = static_cast<long long>(M);
+            if (hi <= lo || lo < 0) continue;
+            for (long long tok = lo; tok < hi; ++tok) {
+                float dot = 0.0f;
+                float vv[4];
+                if (!is_fresh) {
+                    const u64 s_idx = static_cast<u64>(tok) / slab_rows;
+                    const u64 in_s = static_cast<u64>(tok) % slab_rows;
+                    const auto hk_s = history_key.view_region(s_idx);
+                    const auto hv_s = history_value.view_region(s_idx);
+                    const u64 hk_row = in_s * SEISMIC_HISTORY_KEY_STRIDE_0 + kv_head * SEISMIC_HISTORY_KEY_STRIDE_1;
+                    const u64 hv_row = in_s * SEISMIC_HISTORY_VALUE_STRIDE_0 + kv_head * SEISMIC_HISTORY_VALUE_STRIDE_1;
+                    if (fast128) {
+                        float kv[4];
+                        hk_s.template span<4>(hk_row + c_base, kv);
+                        hv_s.template span<4>(hv_row + c_base, vv);
+                        dot = seismic_fma_rn(q_reg[0], kv[0], dot);
+                        dot = seismic_fma_rn(q_reg[1], kv[1], dot);
+                        dot = seismic_fma_rn(q_reg[2], kv[2], dot);
+                        dot = seismic_fma_rn(q_reg[3], kv[3], dot);
+                    } else {
+#pragma unroll
+                        for (int r_i = 0; r_i < 4; ++r_i) {
+                            const u64 c = static_cast<u64>(lane) + static_cast<u64>(r_i) * 32u;
+                            dot = seismic_fma_rn(q_reg[r_i], hk_s.at(hk_row + c * SEISMIC_HISTORY_KEY_STRIDE_2), dot);
+                            vv[r_i] = hv_s.at(hv_row + c * SEISMIC_HISTORY_VALUE_STRIDE_2);
+                        }
+                    }
+                } else {
+                    const u64 k_base = static_cast<u64>(tok) * SEISMIC_KEY_STRIDE_0 + kv_head * SEISMIC_KEY_STRIDE_1;
+                    const u64 v_base = static_cast<u64>(tok) * SEISMIC_VALUE_STRIDE_0 + kv_head * SEISMIC_VALUE_STRIDE_1;
+#pragma unroll
+                    for (int r_i = 0; r_i < 4; ++r_i) {
+                        const u64 c = fast128 ? (c_base + static_cast<u64>(r_i)) : (static_cast<u64>(lane) + static_cast<u64>(r_i) * 32u);
+                        dot = seismic_fma_rn(q_reg[r_i], element::at<activation::Act>(key, k_base + c * SEISMIC_KEY_STRIDE_2), dot);
+                        vv[r_i] = element::at<activation::Act>(value, v_base + c * SEISMIC_VALUE_STRIDE_2);
+                    }
+                }
+                float score = warp_sum(dot);
+                const long long d = (total_keys - 1LL) - ordinal;
+                score += eval_rel_bias_cached(nullptr, false, rel_query, rel_proj, rel_bias,
+                    rb_base, rq_base, EXT, DR, RE, d, seismic_words_value);
+                const float next = fmaxf(maximum, score);
+                const float p = expf(score - next);
+                const float carry = expf(maximum - next);
+                denominator = seismic_fma_rn(denominator, carry, p);
+#pragma unroll
+                for (int r_i = 0; r_i < 4; ++r_i)
+                    acc[r_i] = seismic_fma_rn(p, vv[r_i], acc[r_i] * carry);
+                maximum = next;
+                ++ordinal;
+            }
+        }
+        float total = denominator;
+        if (SK > 0u) {
+            const float sink = sinks[(row % SK) * SEISMIC_SINKS_STRIDE_0 + q_head * SEISMIC_SINKS_STRIDE_1];
+            if (sink > maximum) {
+                const float rescale = maximum > -__int_as_float(0x7f800000) ? expf(maximum - sink) : 0.0f;
+                total = total * rescale + 1.0f;
+#pragma unroll
+                for (int r_i = 0; r_i < 4; ++r_i) acc[r_i] *= rescale;
+            } else if (maximum > -__int_as_float(0x7f800000)) {
+                total += expf(sink - maximum);
+            }
+        }
+        const float denom = fmaxf(total, 1e-30f);
+        const auto result = result_out.offset(
+            row * SEISMIC_RESULT_0_STRIDE_0 + q_head * SEISMIC_RESULT_0_STRIDE_1);
+        const u64 g_base = row * SEISMIC_GATE_STRIDE_0 + q_head * SEISMIC_GATE_STRIDE_1;
+#pragma unroll
+        for (int r_i = 0; r_i < 4; ++r_i) {
+            const u64 c = fast128 ? (c_base + static_cast<u64>(r_i)) : (static_cast<u64>(lane) + static_cast<u64>(r_i) * 32u);
+            float val = acc[r_i] / denom;
+            if (U > 0u) {
+                const float gv = element::at<activation::Act>(gate, g_base + (c % U) * SEISMIC_GATE_STRIDE_2);
+                val = gated_column(val, gv, gate_function);
+            }
+            result.put(c * SEISMIC_RESULT_0_STRIDE_2, val);
+        }
+    }
+}
+} // namespace rel_bias_attn
+
 template <unsigned ACC_F16>
 __launch_bounds__(128, 2) __global__ void attention_rel_bias_prefill_tc128(SEISMIC_KERNEL_PARAMS) {
     using rel_bias_attn::u64;
@@ -2305,144 +2402,140 @@ __launch_bounds__(128, 2) __global__ void attention_rel_bias_prefill_tc128(SEISM
     extern __shared__ __align__(16) u8 shared_raw[];
 
     const u64 num_tiles = (M + 63u) / 64u;
+#if ELEMENT_KIND(KERNEL_A) == ELEMENT_BF16 || ELEMENT_KIND(KERNEL_A) == ELEMENT_F16
+    const bool tc_aligned = rel_bias_attn::kv_unit_aligned(key, value, seismic_words_value)
+        && rel_bias_attn::query_unit_aligned(query, seismic_words_value);
+    if (tc_aligned) {
+        for (u64 tile = blockIdx.y; tile < num_tiles; tile += gridDim.y) {
+            const u64 rev_tile = num_tiles - 1u - tile;
+            const u64 tile_row0 = rev_tile * 64u;
+            const u64 tile_end = min(tile_row0 + 64u, M);
+            if ((q_head % G) == 0u) {
+                for (u64 row = tile_row0 + static_cast<u64>(warp); row < tile_end; row += 4u) {
+                    rel_bias_attn::append_kv_warp(key, value, destinations, history_key, history_value,
+                        row, kv_head, 128u, lane, seismic_words_value);
+                }
+            }
+            rel_bias_attn::tc_prefill_impl<128, ACC_F16>(
+                query, gate, key, value, rel_bias, rel_query, rel_proj, sinks,
+                visible, fresh, history_key, history_value, SEISMIC_RESULT_0_OUT, shared_raw,
+                q_head, kv_head, tile_row0, M, R, EXT, DR, RE, U, SK,
+                scale, gate_function, seismic_words_value);
+        }
+        return;
+    }
+#endif
     for (u64 tile = blockIdx.y; tile < num_tiles; tile += gridDim.y) {
-        const u64 tile_row0 = tile * 64u;
+        const u64 rev_tile = num_tiles - 1u - tile;
+        const u64 tile_row0 = rev_tile * 64u;
         const u64 tile_end = min(tile_row0 + 64u, M);
-
         if ((q_head % G) == 0u) {
             for (u64 row = tile_row0 + static_cast<u64>(warp); row < tile_end; row += 4u) {
                 rel_bias_attn::append_kv_warp(key, value, destinations, history_key, history_value,
                     row, kv_head, 128u, lane, seismic_words_value);
             }
         }
-
-#if ELEMENT_KIND(KERNEL_A) == ELEMENT_BF16 || ELEMENT_KIND(KERNEL_A) == ELEMENT_F16
-        const bool tc_aligned = rel_bias_attn::kv_unit_aligned(key, value, seismic_words_value)
-            && rel_bias_attn::query_unit_aligned(query, seismic_words_value);
-        if (tc_aligned) {
-            rel_bias_attn::tc_prefill_impl<128, ACC_F16>(
-                query, gate, key, value, rel_bias, rel_query, rel_proj, sinks,
-                visible, fresh, history_key, history_value, SEISMIC_RESULT_0_OUT, shared_raw,
-                q_head, kv_head, tile_row0, M, R, EXT, DR, RE, U, SK,
-                scale, gate_function, seismic_words_value);
-            continue;
-        }
-#endif
-
-        // Exact 4-warp F32 / strided fallback for W == 128 (zero local-memory arrays).
-        const bool fast128 = (SEISMIC_HISTORY_KEY_STRIDE_2 == 1u && SEISMIC_HISTORY_VALUE_STRIDE_2 == 1u
-            && (SEISMIC_HISTORY_KEY_STRIDE_0 & 3u) == 0u && (SEISMIC_HISTORY_KEY_STRIDE_1 & 3u) == 0u
-            && (SEISMIC_HISTORY_VALUE_STRIDE_0 & 3u) == 0u && (SEISMIC_HISTORY_VALUE_STRIDE_1 & 3u) == 0u);
-        const u64 c_base = static_cast<u64>(lane) * 4u;
-        const u64 slab_rows = SEISMIC_PARAM_SLAB_ROWS;
-        for (u64 row = tile_row0 + static_cast<u64>(warp); row < tile_end; row += 4u) {
-            const long long total_keys = rel_bias_attn::count_total_keys(visible, fresh, row, R, M, seismic_words_value);
-            float q_reg[4];
-            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            const u64 q_base = row * SEISMIC_QUERY_STRIDE_0 + q_head * SEISMIC_QUERY_STRIDE_1;
-#pragma unroll
-            for (int r_i = 0; r_i < 4; ++r_i) {
-                const u64 c = fast128 ? (c_base + static_cast<u64>(r_i)) : (static_cast<u64>(lane) + static_cast<u64>(r_i) * 32u);
-                q_reg[r_i] = element::at<activation::Act>(query, q_base + c * SEISMIC_QUERY_STRIDE_2) * scale;
-            }
-            float maximum = -__int_as_float(0x7f800000);
-            float denominator = 0.0f;
-            const u64 rb_base = row * SEISMIC_REL_BIAS_STRIDE_0 + q_head * SEISMIC_REL_BIAS_STRIDE_1;
-            const u64 rq_base = row * SEISMIC_REL_QUERY_STRIDE_0 + q_head * SEISMIC_REL_QUERY_STRIDE_1;
-            long long ordinal = 0;
-            for (u64 span = 0; span <= R; ++span) {
-                const bool is_fresh = (span == R);
-                long long lo = !is_fresh
-                    ? visible[row * SEISMIC_VISIBLE_STRIDE_0 + span * SEISMIC_VISIBLE_STRIDE_1]
-                    : fresh[row * SEISMIC_FRESH_STRIDE_0];
-                long long hi = !is_fresh
-                    ? visible[row * SEISMIC_VISIBLE_STRIDE_0 + span * SEISMIC_VISIBLE_STRIDE_1 + SEISMIC_VISIBLE_STRIDE_2]
-                    : fresh[row * SEISMIC_FRESH_STRIDE_0 + SEISMIC_FRESH_STRIDE_1];
-                if (is_fresh && hi > static_cast<long long>(M)) hi = static_cast<long long>(M);
-                if (hi <= lo || lo < 0) continue;
-                for (long long tok = lo; tok < hi; ++tok) {
-                    float dot = 0.0f;
-                    float vv[4];
-                    if (!is_fresh) {
-                        const u64 s_idx = static_cast<u64>(tok) / slab_rows;
-                        const u64 in_s = static_cast<u64>(tok) % slab_rows;
-                        const auto hk_s = history_key.view_region(s_idx);
-                        const auto hv_s = history_value.view_region(s_idx);
-                        const u64 hk_row = in_s * SEISMIC_HISTORY_KEY_STRIDE_0 + kv_head * SEISMIC_HISTORY_KEY_STRIDE_1;
-                        const u64 hv_row = in_s * SEISMIC_HISTORY_VALUE_STRIDE_0 + kv_head * SEISMIC_HISTORY_VALUE_STRIDE_1;
-                        if (fast128) {
-                            float kv[4];
-                            hk_s.template span<4>(hk_row + c_base, kv);
-                            hv_s.template span<4>(hv_row + c_base, vv);
-                            dot = seismic_fma_rn(q_reg[0], kv[0], dot);
-                            dot = seismic_fma_rn(q_reg[1], kv[1], dot);
-                            dot = seismic_fma_rn(q_reg[2], kv[2], dot);
-                            dot = seismic_fma_rn(q_reg[3], kv[3], dot);
-                        } else {
-#pragma unroll
-                            for (int r_i = 0; r_i < 4; ++r_i) {
-                                const u64 c = static_cast<u64>(lane) + static_cast<u64>(r_i) * 32u;
-                                dot = seismic_fma_rn(q_reg[r_i], hk_s.at(hk_row + c * SEISMIC_HISTORY_KEY_STRIDE_2), dot);
-                                vv[r_i] = hv_s.at(hv_row + c * SEISMIC_HISTORY_VALUE_STRIDE_2);
-                            }
-                        }
-                    } else {
-                        const u64 k_base = static_cast<u64>(tok) * SEISMIC_KEY_STRIDE_0 + kv_head * SEISMIC_KEY_STRIDE_1;
-                        const u64 v_base = static_cast<u64>(tok) * SEISMIC_VALUE_STRIDE_0 + kv_head * SEISMIC_VALUE_STRIDE_1;
-#pragma unroll
-                        for (int r_i = 0; r_i < 4; ++r_i) {
-                            const u64 c = fast128 ? (c_base + static_cast<u64>(r_i)) : (static_cast<u64>(lane) + static_cast<u64>(r_i) * 32u);
-                            dot = seismic_fma_rn(q_reg[r_i], element::at<activation::Act>(key, k_base + c * SEISMIC_KEY_STRIDE_2), dot);
-                            vv[r_i] = element::at<activation::Act>(value, v_base + c * SEISMIC_VALUE_STRIDE_2);
-                        }
-                    }
-                    float score = rel_bias_attn::warp_sum(dot);
-                    const long long d = (total_keys - 1LL) - ordinal;
-                    score += rel_bias_attn::eval_rel_bias_cached(nullptr, false, rel_query, rel_proj, rel_bias,
-                        rb_base, rq_base, EXT, DR, RE, d, seismic_words_value);
-                    const float next = fmaxf(maximum, score);
-                    const float p = expf(score - next);
-                    const float carry = expf(maximum - next);
-                    denominator = seismic_fma_rn(denominator, carry, p);
-#pragma unroll
-                    for (int r_i = 0; r_i < 4; ++r_i)
-                        acc[r_i] = seismic_fma_rn(p, vv[r_i], acc[r_i] * carry);
-                    maximum = next;
-                    ++ordinal;
-                }
-            }
-            float total = denominator;
-            if (SK > 0u) {
-                const float sink = sinks[(row % SK) * SEISMIC_SINKS_STRIDE_0 + q_head * SEISMIC_SINKS_STRIDE_1];
-                if (sink > maximum) {
-                    const float rescale = maximum > -__int_as_float(0x7f800000) ? expf(maximum - sink) : 0.0f;
-                    total = total * rescale + 1.0f;
-#pragma unroll
-                    for (int r_i = 0; r_i < 4; ++r_i) acc[r_i] *= rescale;
-                } else if (maximum > -__int_as_float(0x7f800000)) {
-                    total += expf(sink - maximum);
-                }
-            }
-            const float denom = fmaxf(total, 1e-30f);
-            const auto result = SEISMIC_RESULT_0_OUT.offset(
-                row * SEISMIC_RESULT_0_STRIDE_0 + q_head * SEISMIC_RESULT_0_STRIDE_1);
-            const u64 g_base = row * SEISMIC_GATE_STRIDE_0 + q_head * SEISMIC_GATE_STRIDE_1;
-#pragma unroll
-            for (int r_i = 0; r_i < 4; ++r_i) {
-                const u64 c = fast128 ? (c_base + static_cast<u64>(r_i)) : (static_cast<u64>(lane) + static_cast<u64>(r_i) * 32u);
-                float val = acc[r_i] / denom;
-                if (U > 0u) {
-                    const float gv = element::at<activation::Act>(gate, g_base + (c % U) * SEISMIC_GATE_STRIDE_2);
-                    val = rel_bias_attn::gated_column(val, gv, gate_function);
-                }
-                result.put(c * SEISMIC_RESULT_0_STRIDE_2, val);
-            }
-        }
+        rel_bias_attn::prefill_f32_fallback_128(
+            query, gate, key, value, rel_bias, rel_query, rel_proj, sinks,
+            visible, fresh, history_key, history_value, SEISMIC_RESULT_0_OUT,
+            q_head, kv_head, tile_row0, tile_end, M, R, EXT, DR, RE, U, SK,
+            scale, gate_function, warp, lane, seismic_words_value);
     }
 }
 #endif
 
 #ifdef SEISMIC_FORMING_ATTENTION_REL_BIAS_PREFILL
+namespace rel_bias_attn {
+__device__ __forceinline__ void prefill_f32_fallback_generic(
+    const u8 *query, const u8 *gate, const u8 *key, const u8 *value,
+    const float *rel_bias, const u8 *rel_query, const u8 *rel_proj,
+    const float *sinks, const int *visible, const int *fresh,
+    const element::SlabOut<activation::Act> &history_key,
+    const element::SlabOut<activation::Act> &history_value,
+    const element::Out<activation::Act> &result_out,
+    u64 q_head, u64 kv_head, u64 tile_row0, u64 tile_end,
+    u64 M, u64 W, u64 R, u64 EXT, u64 DR, u64 RE, u64 U, u64 SK,
+    float scale, int gate_function, int warp, int lane,
+    const seismic_words_t &seismic_words_value) {
+    const int regs = static_cast<int>((W + 31u) / 32u);
+    const bool fast128 = (W == 128u && SEISMIC_HISTORY_KEY_STRIDE_2 == 1u && SEISMIC_HISTORY_VALUE_STRIDE_2 == 1u);
+    const u64 c_base = static_cast<u64>(lane) * 4u;
+    const bool rq_cached = (DR > 0u && DR <= static_cast<u64>(MAX_RQ_REGS));
+    for (u64 row = tile_row0 + static_cast<u64>(warp); row < tile_end; row += 4u) {
+        const long long total_keys = count_total_keys(visible, fresh, row, R, M, seismic_words_value);
+        float q_reg[MAX_REGS];
+        float acc[MAX_REGS];
+        float rq_reg[MAX_RQ_REGS];
+        if (rq_cached)
+            load_rq_reg(rq_reg, rel_query, row, q_head, DR, seismic_words_value);
+        const u64 q_base = row * SEISMIC_QUERY_STRIDE_0 + q_head * SEISMIC_QUERY_STRIDE_1;
+        if (fast128) {
+            for (int r_i = 0; r_i < 4; ++r_i) {
+                const u64 c = c_base + static_cast<u64>(r_i);
+                q_reg[r_i] = element::at<activation::Act>(query, q_base + c * SEISMIC_QUERY_STRIDE_2) * scale;
+                acc[r_i] = 0.0f;
+            }
+        } else {
+            for (int r_i = 0; r_i < regs; ++r_i) {
+                const u64 c = static_cast<u64>(lane) + static_cast<u64>(r_i) * 32u;
+                q_reg[r_i] = c < W
+                    ? element::at<activation::Act>(query, q_base + c * SEISMIC_QUERY_STRIDE_2) * scale
+                    : 0.0f;
+                acc[r_i] = 0.0f;
+            }
+        }
+        float maximum = -__int_as_float(0x7f800000);
+        float denominator = 0.0f;
+        if (total_keys > 0) {
+            scan_range_warp(q_reg, acc, maximum, denominator,
+                rq_reg, rq_cached, key, value, rel_bias, rel_query, rel_proj,
+                visible, fresh, history_key, history_value,
+                row, q_head, kv_head, W, R, EXT, DR, RE, total_keys, 0LL, total_keys,
+                lane, seismic_words_value);
+        }
+        float total = denominator;
+        if (SK > 0u) {
+            const float sink = sinks[(row % SK) * SEISMIC_SINKS_STRIDE_0 + q_head * SEISMIC_SINKS_STRIDE_1];
+            if (sink > maximum) {
+                const float rescale = maximum > -__int_as_float(0x7f800000) ? expf(maximum - sink) : 0.0f;
+                total = total * rescale + 1.0f;
+                for (int r_i = 0; r_i < regs; ++r_i)
+                    acc[r_i] *= rescale;
+            } else if (maximum > -__int_as_float(0x7f800000)) {
+                total += expf(sink - maximum);
+            }
+        }
+        const float denom = fmaxf(total, 1e-30f);
+        const auto result = result_out.offset(
+            row * SEISMIC_RESULT_0_STRIDE_0 + q_head * SEISMIC_RESULT_0_STRIDE_1);
+        const u64 g_base = row * SEISMIC_GATE_STRIDE_0 + q_head * SEISMIC_GATE_STRIDE_1;
+        if (fast128) {
+            for (int r_i = 0; r_i < 4; ++r_i) {
+                const u64 c = c_base + static_cast<u64>(r_i);
+                float val = acc[r_i] / denom;
+                if (U > 0u) {
+                    const float gv = element::at<activation::Act>(gate, g_base + (c % U) * SEISMIC_GATE_STRIDE_2);
+                    val = gated_column(val, gv, gate_function);
+                }
+                result.put(c * SEISMIC_RESULT_0_STRIDE_2, val);
+            }
+        } else {
+            for (int r_i = 0; r_i < regs; ++r_i) {
+                const u64 c = static_cast<u64>(lane) + static_cast<u64>(r_i) * 32u;
+                if (c < W) {
+                    float val = acc[r_i] / denom;
+                    if (U > 0u) {
+                        const float gv = element::at<activation::Act>(gate, g_base + (c % U) * SEISMIC_GATE_STRIDE_2);
+                        val = gated_column(val, gv, gate_function);
+                    }
+                    result.put(c * SEISMIC_RESULT_0_STRIDE_2, val);
+                }
+            }
+        }
+    }
+}
+} // namespace rel_bias_attn
+
 template <unsigned ACC_F16>
 __launch_bounds__(128) __global__ void attention_rel_bias_prefill(SEISMIC_KERNEL_PARAMS) {
     using rel_bias_attn::u64;
@@ -2482,107 +2575,44 @@ __launch_bounds__(128) __global__ void attention_rel_bias_prefill(SEISMIC_KERNEL
     extern __shared__ __align__(16) u8 shared_raw[];
 
     const u64 num_tiles = (M + 63u) / 64u;
+#if ELEMENT_KIND(KERNEL_A) == ELEMENT_BF16 || ELEMENT_KIND(KERNEL_A) == ELEMENT_F16
+    const bool tc_aligned = rel_bias_attn::kv_unit_aligned(key, value, seismic_words_value)
+        && rel_bias_attn::query_unit_aligned(query, seismic_words_value);
+    if (tc_aligned && W == 64u) {
+        for (u64 tile = blockIdx.y; tile < num_tiles; tile += gridDim.y) {
+            const u64 rev_tile = num_tiles - 1u - tile;
+            const u64 tile_row0 = rev_tile * 64u;
+            const u64 tile_end = min(tile_row0 + 64u, M);
+            if ((q_head % G) == 0u) {
+                for (u64 row = tile_row0 + static_cast<u64>(warp); row < tile_end; row += 4u) {
+                    rel_bias_attn::append_kv_warp(key, value, destinations, history_key, history_value,
+                        row, kv_head, W, lane, seismic_words_value);
+                }
+            }
+            rel_bias_attn::tc_prefill_impl<64, ACC_F16>(
+                query, gate, key, value, rel_bias, rel_query, rel_proj, sinks,
+                visible, fresh, history_key, history_value, SEISMIC_RESULT_0_OUT, shared_raw,
+                q_head, kv_head, tile_row0, M, R, EXT, DR, RE, U, SK,
+                scale, gate_function, seismic_words_value);
+        }
+        return;
+    }
+#endif
     for (u64 tile = blockIdx.y; tile < num_tiles; tile += gridDim.y) {
-        const u64 tile_row0 = tile * 64u;
+        const u64 rev_tile = num_tiles - 1u - tile;
+        const u64 tile_row0 = rev_tile * 64u;
         const u64 tile_end = min(tile_row0 + 64u, M);
-
         if ((q_head % G) == 0u) {
             for (u64 row = tile_row0 + static_cast<u64>(warp); row < tile_end; row += 4u) {
                 rel_bias_attn::append_kv_warp(key, value, destinations, history_key, history_value,
                     row, kv_head, W, lane, seismic_words_value);
             }
         }
-
-#if ELEMENT_KIND(KERNEL_A) == ELEMENT_BF16 || ELEMENT_KIND(KERNEL_A) == ELEMENT_F16
-        const bool tc_aligned = rel_bias_attn::kv_unit_aligned(key, value, seismic_words_value)
-            && rel_bias_attn::query_unit_aligned(query, seismic_words_value);
-        if (tc_aligned && W == 64u) {
-            rel_bias_attn::tc_prefill_impl<64, ACC_F16>(
-                query, gate, key, value, rel_bias, rel_query, rel_proj, sinks,
-                visible, fresh, history_key, history_value, SEISMIC_RESULT_0_OUT, shared_raw,
-                q_head, kv_head, tile_row0, M, R, EXT, DR, RE, U, SK,
-                scale, gate_function, seismic_words_value);
-            continue;
-        }
-#endif
-
-        // Exact 4-warp F32 fallback (also handles non-TC widths or strided views).
-        const int regs = static_cast<int>((W + 31u) / 32u);
-        const bool fast128 = (W == 128u && SEISMIC_HISTORY_KEY_STRIDE_2 == 1u && SEISMIC_HISTORY_VALUE_STRIDE_2 == 1u);
-        const u64 c_base = static_cast<u64>(lane) * 4u;
-        const bool rq_cached = (DR > 0u && DR <= static_cast<u64>(rel_bias_attn::MAX_RQ_REGS));
-        for (u64 row = tile_row0 + static_cast<u64>(warp); row < tile_end; row += 4u) {
-            const long long total_keys = rel_bias_attn::count_total_keys(visible, fresh, row, R, M, seismic_words_value);
-            float q_reg[rel_bias_attn::MAX_REGS];
-            float acc[rel_bias_attn::MAX_REGS];
-            float rq_reg[rel_bias_attn::MAX_RQ_REGS];
-            if (rq_cached)
-                rel_bias_attn::load_rq_reg(rq_reg, rel_query, row, q_head, DR, seismic_words_value);
-            const u64 q_base = row * SEISMIC_QUERY_STRIDE_0 + q_head * SEISMIC_QUERY_STRIDE_1;
-            if (fast128) {
-                for (int r_i = 0; r_i < 4; ++r_i) {
-                    const u64 c = c_base + static_cast<u64>(r_i);
-                    q_reg[r_i] = element::at<activation::Act>(query, q_base + c * SEISMIC_QUERY_STRIDE_2) * scale;
-                    acc[r_i] = 0.0f;
-                }
-            } else {
-                for (int r_i = 0; r_i < regs; ++r_i) {
-                    const u64 c = static_cast<u64>(lane) + static_cast<u64>(r_i) * 32u;
-                    q_reg[r_i] = c < W
-                        ? element::at<activation::Act>(query, q_base + c * SEISMIC_QUERY_STRIDE_2) * scale
-                        : 0.0f;
-                    acc[r_i] = 0.0f;
-                }
-            }
-            float maximum = -__int_as_float(0x7f800000);
-            float denominator = 0.0f;
-            if (total_keys > 0) {
-                rel_bias_attn::scan_range_warp(q_reg, acc, maximum, denominator,
-                    rq_reg, rq_cached, key, value, rel_bias, rel_query, rel_proj,
-                    visible, fresh, history_key, history_value,
-                    row, q_head, kv_head, W, R, EXT, DR, RE, total_keys, 0LL, total_keys,
-                    lane, seismic_words_value);
-            }
-            float total = denominator;
-            if (SK > 0u) {
-                const float sink = sinks[(row % SK) * SEISMIC_SINKS_STRIDE_0 + q_head * SEISMIC_SINKS_STRIDE_1];
-                if (sink > maximum) {
-                    const float rescale = maximum > -__int_as_float(0x7f800000) ? expf(maximum - sink) : 0.0f;
-                    total = total * rescale + 1.0f;
-                    for (int r_i = 0; r_i < regs; ++r_i)
-                        acc[r_i] *= rescale;
-                } else if (maximum > -__int_as_float(0x7f800000)) {
-                    total += expf(sink - maximum);
-                }
-            }
-            const float denom = fmaxf(total, 1e-30f);
-            const auto result = SEISMIC_RESULT_0_OUT.offset(
-                row * SEISMIC_RESULT_0_STRIDE_0 + q_head * SEISMIC_RESULT_0_STRIDE_1);
-            const u64 g_base = row * SEISMIC_GATE_STRIDE_0 + q_head * SEISMIC_GATE_STRIDE_1;
-            if (fast128) {
-                for (int r_i = 0; r_i < 4; ++r_i) {
-                    const u64 c = c_base + static_cast<u64>(r_i);
-                    float val = acc[r_i] / denom;
-                    if (U > 0u) {
-                        const float gv = element::at<activation::Act>(gate, g_base + (c % U) * SEISMIC_GATE_STRIDE_2);
-                        val = rel_bias_attn::gated_column(val, gv, gate_function);
-                    }
-                    result.put(c * SEISMIC_RESULT_0_STRIDE_2, val);
-                }
-            } else {
-                for (int r_i = 0; r_i < regs; ++r_i) {
-                    const u64 c = static_cast<u64>(lane) + static_cast<u64>(r_i) * 32u;
-                    if (c < W) {
-                        float val = acc[r_i] / denom;
-                        if (U > 0u) {
-                            const float gv = element::at<activation::Act>(gate, g_base + (c % U) * SEISMIC_GATE_STRIDE_2);
-                            val = rel_bias_attn::gated_column(val, gv, gate_function);
-                        }
-                        result.put(c * SEISMIC_RESULT_0_STRIDE_2, val);
-                    }
-                }
-            }
-        }
+        rel_bias_attn::prefill_f32_fallback_generic(
+            query, gate, key, value, rel_bias, rel_query, rel_proj, sinks,
+            visible, fresh, history_key, history_value, SEISMIC_RESULT_0_OUT,
+            q_head, kv_head, tile_row0, tile_end, M, W, R, EXT, DR, RE, U, SK,
+            scale, gate_function, warp, lane, seismic_words_value);
     }
 }
 #endif

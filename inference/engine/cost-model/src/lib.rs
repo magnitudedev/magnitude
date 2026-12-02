@@ -53,14 +53,18 @@ pub use expert_lines::{
 pub use launch::{FrontRoutes, LaunchPrices, TargetCensus};
 pub use lines::{FileLine, ReadLine, RecordLine};
 pub use miss_model::MissModel;
-pub use regime::{diminishing_front_stall_saved, Form, LinkIdleBudget, Needed, NeededByForm, PathAdmission, PathTerm, ReadAdmission, Regime, VerifyOverhead, VerifyRoutes, VramWorkingSet, Waste};
+pub use regime::{
+    pipeline_front_stall_saved, Bytes, BytesPerSecond, Form, Needed, NeededByForm, PathAdmission,
+    PathQueueSnapshot, PathTerm, ReadAdmission, Regime, Seconds, SecondsPerByte, VerifyOverhead,
+    VerifyRoutes, VramWorkingSet, Waste,
+};
 pub use speculative::{
     expected_tokens, prior_expected_tokens, sigma_prior, DraftCensus, DraftMethod, DraftWidthCensus, SpeculativePrice, SpeculativeRate,
 };
 pub use step::{LayerLoad, LayerRun, Lead, ReadAhead, StepInputs, StepTime};
 pub use terms::{ContentionDomain, PathKind, ResourceTerms, Terms};
 pub use streamed::{step_inputs, DecodePrice, FormSeconds, HeldSlots, LayerReads, LiveDecode, StreamedLayer, StreamedLayers, StreamedPartition, StreamedStep};
-pub use wall_model::{DECODE_STAGE_SLOTS, TierServicePrices, WallModel};
+pub use wall_model::{CeLatency, DECODE_STAGE_SLOTS_MAX, TierServicePrices, WallModel, decode_stage_slots_for};
 
 #[cfg(test)]
 mod tests;

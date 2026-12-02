@@ -809,6 +809,7 @@ impl EntryTuning for RoutedDownProjectTuning {
 pub(crate) struct RoutedExpertTilesTuning {
     pub binding: GeneralRoutedBinding,
     pub scopes: Vec<WeightScope>,
+    pub chunk_div: u64,
 }
 
 pub(crate) struct RoutedExpertTilesCase {
@@ -823,6 +824,8 @@ pub(crate) struct RoutedExpertTilesCase {
     activation: i32,
     /// The gated experts' clamp as `routed_experts`' host port `[0, LB]`.
     glu_limit: Tensor,
+    /// Chunk divisor host port `[0, CD]`.
+    chunk_div: Tensor,
 }
 
 impl RoutedExpertTilesTuning {
@@ -858,6 +861,7 @@ impl RoutedExpertTilesTuning {
                     scales: ExpansionScales::at(inputs, scope, shape.experts_expansion.gated)?,
                     activation: shape.experts_expansion.activation,
                     glu_limit: inputs.i32s(&[0, crate::operators::glu_limit_word(shape.experts_expansion.limit)], &[])?,
+                    chunk_div: inputs.i32s(&[0, self.chunk_div.max(1)], &[])?,
                 })
             })
             .collect()
@@ -870,6 +874,7 @@ impl RoutedExpertTilesTuning {
             ("E", shape.experts),
             ("F", shape.intermediate),
             ("T", TILE_ROWS),
+            ("CD", self.chunk_div.max(1)),
         ];
         statics.extend(ExpansionScales::statics(
             inputs,
@@ -975,6 +980,7 @@ impl EntryTuning for RoutedGatedTilesTuning {
             gate_scale: &case.scales.gate,
             up_scale: &case.scales.up,
             glu_limit: &case.glu_limit,
+            chunk_div: &case.chunk_div,
         }
     }
 
@@ -1052,6 +1058,7 @@ impl EntryTuning for RoutedUpTilesTuning {
             records_down: &case.expert_down,
             up_scale: &case.scales.up,
             activation: case.activation,
+            chunk_div: &case.chunk_div,
         }
     }
 

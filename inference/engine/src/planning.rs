@@ -80,6 +80,52 @@ pub fn plan_resident(
     selected: &SelectedDevice,
 ) -> Result<ExecutionPlanDraft, ExecutionPlanningError> {
     let (selection, method, limits) = planner_inputs(manifest, selected.info.backend())?;
+    // Extending a separate draft past its native block (`extended_max_proposals`)
+    // to fill the next verify row class (`row_class = 8`) is free on unified
+    // memory (`HostTier::Unified`), where `shared_decode_stage` is zero bytes.
+    // On discrete tiered GPUs (`HostTier::Linked`), widening `decode_rows`
+    // expands `shared_decode_stage` (stealing resident VRAM slots) and exposes
+    // NVMe traffic on rejected lookahead tail positions, so keep the draft's
+    // native block width.
+    let is_linked = matches!(
+        platform::host_tier(&selected.reading.topology, &selected.info),
+        Some(magnitude_executor::HostTier::Linked)
+    );
+    let method = match method {
+        PlannedMethod::DFlash { proposals, widths } if is_linked => {
+            let native = manifest.definition.draft.as_ref().map_or(proposals, |draft| {
+                draft
+                    .max_proposals()
+                    .min(u64::from(magnitude_executor::MAX_DRAFT_PROPOSALS)) as u8
+            });
+            let capped = proposals.min(native);
+            let widths = match widths {
+                DraftWidths::Adaptive | DraftWidths::AdaptiveWidened { .. } => {
+                    DraftWidths::Adaptive
+                }
+                DraftWidths::Fixed(w) => DraftWidths::Fixed(w.min(capped)),
+            };
+            PlannedMethod::DFlash {
+                proposals: capped,
+                widths,
+            }
+        }
+        // On unified memory (`HostTier::Unified`) or fully-resident loads,
+        // widen linear target verify capacity up to `MAX_DRAFT_PROPOSALS` (15,
+        // `M = 16`) for zero-cost PLD leaf-grafting onto DSpark's `G = 5..7`
+        // neural spine without widening DSpark's neural block passes. Tight
+        // memory budgets automatically step down via `with_decode_rows_cap(8)`.
+        PlannedMethod::DFlash {
+            proposals,
+            widths: DraftWidths::Adaptive,
+        } if proposals < magnitude_executor::MAX_DRAFT_PROPOSALS => PlannedMethod::DFlash {
+            proposals,
+            widths: DraftWidths::AdaptiveWidened {
+                max_verify: magnitude_executor::MAX_DRAFT_PROPOSALS,
+            },
+        },
+        other => other,
+    };
     let resident = ExecutionPlanner::prepare(
         selected,
         &manifest.package,

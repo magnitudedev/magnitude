@@ -2794,6 +2794,18 @@ fn native_read(
             callee,
             bindings,
             args,
+        } if matches!(&callee.kind, ExprKind::Name(name) if name.name == "dense_kind") => {
+            match (bindings.is_empty(), args.as_slice()) {
+                (true, [arg]) => {
+                    Ok(N::Element(reads.parameter("dense_kind", arg)?, ElementQuery::DenseKind))
+                }
+                _ => Err("`dense_kind` takes one element parameter".to_owned()),
+            }
+        }
+        ExprKind::Call {
+            callee,
+            bindings,
+            args,
         } if matches!(&callee.kind, ExprKind::Name(name) if name.name == "unit_columns") => {
             match (bindings.is_empty(), args.as_slice()) {
                 (true, [arg]) => {
@@ -2899,7 +2911,7 @@ fn native_read(
             }
         }
         ExprKind::Call { .. } => Err(
-            "native expressions call only `ceil_div`, `min`, `max`, `operands`, `form`, `axis`, `row_bytes`, `packed`, `dense_bytes` and `unit_columns`"
+            "native expressions call only `ceil_div`, `min`, `max`, `operands`, `form`, `axis`, `row_bytes`, `packed`, `dense_bytes`, `dense_kind` and `unit_columns`"
                 .to_owned(),
         ),
         _ => Err("unsupported native expression".to_owned()),

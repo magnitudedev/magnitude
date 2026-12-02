@@ -183,6 +183,30 @@ def test_parse_new_delta_format_with_dma_residency_and_rates(tmp_path: Path):
     assert "tuning 5/20 fallbacks (25.0%), 3 refused" in lines[3]
 
 
+def test_parse_hardware_rates_uses_atomic_storage_full_probe_record():
+    log = "INFO streaming_costs: storage[full] probe: bytes=67108864 median_s=0.010000000"
+    rates = attribution.parse_hardware_rates([log])
+    assert rates["storage_full_gb_s"] == pytest.approx(67_108_864 / 0.010 / 1e9)
+
+
+def test_parse_hardware_rates_legacy_storage_v1_uses_32mib_and_v2_without_bytes_is_none():
+    v1_log = 'INFO measure: PointKey { configuration: {"storage": 1}, point: {"full": 1} }: Measured(Timing { median: 0.005 })'
+    v2_log = 'INFO measure: PointKey { configuration: {"storage": 2}, point: {"full": 1} }: Measured(Timing { median: 0.005 })'
+    assert attribution.parse_hardware_rates([v1_log])["storage_full_gb_s"] == pytest.approx(
+        33_554_432 / 0.005 / 1e9
+    )
+    assert attribution.parse_hardware_rates([v2_log])["storage_full_gb_s"] is None
+
+
+def test_parse_hardware_rates_never_cross_pairs_mixed_logs():
+    # Self-contained probe record in block 0 must not be cross-paired with a
+    # different legacy PointKey median in measure_log_text.
+    measure_log = 'INFO measure: PointKey { configuration: {"storage": 1}, point: {"full": 1} }: Measured(Timing { median: 0.002 })'
+    block_log = "INFO streaming_costs: storage[full] probe: bytes=134217728 median_s=0.010000000"
+    rates = attribution.parse_hardware_rates([block_log], measure_log_text=measure_log)
+    assert rates["storage_full_gb_s"] == pytest.approx(134_217_728 / 0.010 / 1e9)
+
+
 def test_parse_legacy_cumulative_logs_converts_to_deltas():
     log = "\n".join(
         [

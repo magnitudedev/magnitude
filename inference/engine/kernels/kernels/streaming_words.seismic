@@ -47,11 +47,19 @@
 # The device writes and reads the step word in order within its queue; the words that tell steps apart only within a
 # flight and that nothing waits on (routing records, hint and front rings,
 # lists) carry its low word.
+# Step active rows (STEP_ROWS): the count of active (non-padding) rows in the
+# step (1..=M), or 0 when every row of the launch class M is active. Rows at
+# or past active_rows are class-padding rows: `resolve` and
+# `routed_scratch_request` never resolve, assign, request, stage, or record
+# them, and `resolve` writes SOURCE_RECORD = -1 and SOURCE_SITE = -1 for every
+# padding choice so all downstream MoE GEMMs, site publishers, and host staging
+# kernels cleanly skip them.
 const STEP_LOW = 0
 const STEP_HIGH = 1
 const STEP_FRONT = 2
 const STEP_GUESSES = 3
-const STEP_WORDS = 4
+const STEP_ROWS = 4
+const STEP_WORDS = 5
 
 # A front row's field of STEP_GUESSES: its bits, and row `R`'s first bit.
 const STEP_GUESS_BITS = 2
@@ -161,9 +169,10 @@ const POLICY_LINK_CONTENDED_NS = 12
 const POLICY_CE_MIN_EXPERTS = 13
 const POLICY_WORDS = 14
 
-# Per-flight VRAM scratch capacity (in expert slots) for coalesced on-device
-# SM staging (`routed_stage_host`, 4 CTAs x 256 threads).
-const DECODE_STAGE_SLOTS = 16
+# Shared-memory ABI upper bound (in expert slots) for coalesced on-device
+# SM staging (`routed_stage_host`); runtime per-group VRAM scratch size is
+# derived dynamically and passed via `SEISMIC_DIM_E <= DECODE_STAGE_SLOTS`.
+const DECODE_STAGE_SLOTS = 64
 
 # Per-flight ready_ring slot (`ready_ring[DECODE_SOURCE_SLOTS, READY_RING_WORDS]`),
 # 128-byte aligned (32 i32 words per slot) so slots sit on disjoint cache lines.
@@ -177,6 +186,7 @@ const READY_RING_GATE_ADDR = 8
 const READY_RING_STAGE_BASE = 10
 const READY_RING_MASK_HITS = 11
 const READY_RING_READY_GEN = 12
+const READY_RING_FILE_GATE_ADDR = 14
 const READY_RING_WORDS = 32
 
 const READY_FLAG_FILE_PENDING = 1

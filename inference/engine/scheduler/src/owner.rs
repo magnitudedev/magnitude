@@ -1528,6 +1528,13 @@ pub trait MemoryHost {
     /// cache (`ExecutorDomain::prefix_owed`), settling the slabs after
     /// each: whether any was. A host without a prefix cache retains none.
     fn evict_owed_prefixes(&mut self) -> bool;
+    /// Evict the single retained prefix worth least (including spared
+    /// conversation checkpoints) and settle the freed state slabs: used when
+    /// `StateStore` row or recurrent-bank capacity (`ResourceKind::StateRows`
+    /// or `ResourceKind::RecurrentBanks`) is short.
+    fn evict_one_prefix(&mut self) -> bool {
+        false
+    }
     /// The retained prefix worth least: the prefill tokens it saves and its
     /// hits since it was retained, which value the prefixes' cache
     /// (`ExecutorDomain::value_cache`); none without one.
@@ -2734,36 +2741,51 @@ trait MemoryStep: MemoryHost + Sized {
                     Yielded::Released { .. } => None,
                     Yielded::Pending => Some(true),
                     Yielded::Nothing => {
-                        let lacks = capacity.lacks();
-                        let evictable = self.evictable();
-                        let allow = match preempting {
-                            true => Relief::CacheAndRequests(&evictable),
-                            false => Relief::CacheOnly,
-                        };
-                        match self.domain().plan_relief_excluding(capacity.resource, lacks, allow, &exhausted) {
-                            None => Some(false),
-                            Some(plan) => {
-                                let owed = self.domain().execute_relief(plan);
-                                let newly_exhausted = owed.exhausted.iter().fold(false, |any, &id| exhausted.insert(id) || any);
-                                if !owed.preempt.is_empty() {
-                                    self.preempt(&owed.preempt)?;
-                                }
-                                // Retry when physical memory was freed synchronously
-                                // (reclaimed cache or preempted requests) or by
-                                // `follow_yields`. If only logical/deferred cache
-                                // was drained from the ledger without freeing
-                                // physical memory, or a reclaimer reported
-                                // `AtFloor`, loop to plan relief from the
-                                // remaining cache tiers (e.g. `CacheKind::Bank`)
-                                // before giving up.
-                                match self.follow_yields(bindings)? {
-                                    Yielded::Released { .. } => None,
-                                    Yielded::Pending => Some(true),
-                                    Yielded::Nothing => match owed.reclaimed > 0 || !owed.preempt.is_empty() {
-                                        true => None,
-                                        false if owed.yielded > 0 || newly_exhausted => continue,
-                                        false => Some(false),
-                                    },
+                        if matches!(capacity.resource, ResourceKind::StateRows | ResourceKind::RecurrentBanks) {
+                            // `StateStore` row/bank capacity is not tracked by
+                            // the byte ledger (`plan_relief_excluding` returns
+                            // `None`). Evict retained prefixes (including spared
+                            // conversation checkpoints) directly so idle cached
+                            // prefixes never refuse a live request for rows or
+                            // recurrent banks.
+                            if self.evict_one_prefix() {
+                                self.advance_epoch();
+                                None
+                            } else {
+                                Some(false)
+                            }
+                        } else {
+                            let lacks = capacity.lacks();
+                            let evictable = self.evictable();
+                            let allow = match preempting {
+                                true => Relief::CacheAndRequests(&evictable),
+                                false => Relief::CacheOnly,
+                            };
+                            match self.domain().plan_relief_excluding(capacity.resource, lacks, allow, &exhausted) {
+                                None => Some(false),
+                                Some(plan) => {
+                                    let owed = self.domain().execute_relief(plan);
+                                    let newly_exhausted = owed.exhausted.iter().fold(false, |any, &id| exhausted.insert(id) || any);
+                                    if !owed.preempt.is_empty() {
+                                        self.preempt(&owed.preempt)?;
+                                    }
+                                    // Retry when physical memory was freed synchronously
+                                    // (reclaimed cache or preempted requests) or by
+                                    // `follow_yields`. If only logical/deferred cache
+                                    // was drained from the ledger without freeing
+                                    // physical memory, or a reclaimer reported
+                                    // `AtFloor`, loop to plan relief from the
+                                    // remaining cache tiers (e.g. `CacheKind::Bank`)
+                                    // before giving up.
+                                    match self.follow_yields(bindings)? {
+                                        Yielded::Released { .. } => None,
+                                        Yielded::Pending => Some(true),
+                                        Yielded::Nothing => match owed.reclaimed > 0 || !owed.preempt.is_empty() {
+                                            true => None,
+                                            false if owed.yielded > 0 || newly_exhausted => continue,
+                                            false => Some(false),
+                                        },
+                                    }
                                 }
                             }
                         }
@@ -4435,6 +4457,16 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
         evicted
     }
 
+    fn evict_one_prefix(&mut self) -> bool {
+        let held = self.held_entries(None);
+        if self.prefix_cache.evict_one(&held) {
+            self.domain.settle_state();
+            true
+        } else {
+            false
+        }
+    }
+
     fn prefix_value(&self) -> Option<(u64, u64)> {
         self.prefix_cache.least_value()
     }
@@ -5147,6 +5179,30 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             service.requests[&ids[1]].record.preemption_debt, 0,
             "ids[1] must not be partially evicted when full over-budget shortfall cannot be covered"
         );
+    }
+
+    #[test]
+    fn relieve_evicts_retained_prefix_on_state_rows_and_recurrent_banks_shortage() {
+        let (domain, bindings) = fixtures::fixture(None);
+        let mut owner = Owner::new(domain, bindings, limits(), Arc::new(NoWakes)).unwrap();
+        let Pipeline::Idle(bindings) = &mut owner.pipeline else { panic!("an idle owner") };
+        let service = &mut owner.service;
+
+        // Without any retained prefix, `StateRows` and `RecurrentBanks` return
+        // `pending == false` without retrying.
+        for resource in [
+            magnitude_executor::ResourceKind::StateRows,
+            magnitude_executor::ResourceKind::RecurrentBanks,
+        ] {
+            let cap = magnitude_executor::CapacityError::new(resource, 167_772_160, 159_055_872);
+            let result = service
+                .relieve::<()>(bindings, Err(DomainError::Capacity(cap)), true, |_, _| {
+                    panic!("must not retry {resource:?} when no retained prefix exists")
+                })
+                .unwrap();
+            assert!(!result.pending);
+            assert!(matches!(result.current, Err(DomainError::Capacity(err)) if err.resource == resource));
+        }
     }
 
     /// A drafting load whose drafter was released with nothing resident

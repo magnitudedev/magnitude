@@ -31,9 +31,11 @@ use magnitude_family_contracts::{
     RowProducer, SublayerIndex, TapPoint, ValueNorm, WeightKind, WeightRole, WeightScope,
 };
 use magnitude_kernels::{
-    attention_rel_bias, block_attn_res_mix, causal_short_conv, feature_copy, head_l2_clip,
+    attention_rel_bias, block_attn_res_mix, block_attn_res_mix_norm, causal_short_conv,
+    feature_copy, head_l2_clip,
     inkling_head_prep, message_gate_mix, message_gate_mix_norm, post_norm_residual, project_rows,
-    project_segments, readout_features_rows, rel_bias_project, rms_concat, stream_join, tap_rows,
+    project_segments, readout_features_rows, rel_bias_project, rms_concat, rms_concat_project,
+    stream_join, tap_rows,
     vision_norm,
 };
 use seismic::{
@@ -131,6 +133,105 @@ impl Drop for ReservedUnifiedFlight {
     }
 }
 
+/// Admitted visible-span bound for `BlockAttnRes` control upload sizing,
+/// shared by certification (`certify.rs`), preparation (`prepared.rs`), and
+/// bound runtime scratch (`bound.rs`).
+pub(crate) fn bar_admitted_max_spans(state: &crate::StateResourcePlan) -> u64 {
+    (state.target_state().span_limit().next_power_of_two() as u64).max(1)
+}
+
+/// Exact control-tensor upload region bytes (`seismic::upload_region_bytes`)
+/// allocated by [`BarStepScratch::allocate`] for one decode step slot.
+pub(crate) fn bar_step_ctrl_upload_bytes(
+    m: u64,
+    slots: u64,
+    spans: u64,
+    max_history_reads: usize,
+) -> Result<u64, String> {
+    let coords_shape = [m, 4];
+    let fresh_shape = [m, 2];
+    let dest_shape = [m];
+    let conv_seg_shape = [slots + 1, 2];
+    let conv_slot_shape = [slots];
+    let vis_shape = [m, spans, 2];
+    let reads = max_history_reads.max(1);
+    let mut layouts: Vec<(Element, &[u64])> = Vec::with_capacity(6 + 3 * reads);
+    layouts.push((Element::i32(), &coords_shape));
+    layouts.push((Element::i32(), &conv_seg_shape));
+    layouts.push((Element::i32(), &conv_slot_shape));
+    layouts.push((Element::i32(), &conv_slot_shape));
+    layouts.push((Element::i32(), &conv_slot_shape));
+    layouts.push((Element::i32(), &conv_slot_shape));
+    for _ in 0..reads {
+        layouts.push((Element::i32(), &vis_shape));
+        layouts.push((Element::i32(), &fresh_shape));
+        layouts.push((Element::i32(), &dest_shape));
+    }
+    seismic::upload_region_bytes(&layouts).map_err(|e| e.to_string())
+}
+
+/// Individual device-memory allocations (bytes) required by `BoundBlockAttnRes`
+/// for its runtime scratch (`shared_slots` + 2-slot `decode_ring`), allocated
+/// from `BoundBlockAttnRes::charges` (`binding_constant_bytes`) alongside
+/// `prefill_bufs`.
+///
+/// Shares the exact per-tensor extents of [`BarStepBuffers::extents`] and
+/// [`bar_step_ctrl_upload_bytes`] (used by [`BarStepScratch::allocate`]).
+pub(crate) fn block_attn_res_runtime_scratch_allocations(
+    max_rows: u64,
+    hidden: u64,
+    max_sources: u64,
+    max_bank: u64,
+    max_spans: u64,
+    max_history_reads: usize,
+) -> Result<Vec<u64>, String> {
+    let mut allocs = Vec::new();
+    let row_f32 = max_rows
+        .checked_mul(hidden)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| "BlockAttnRes runtime scratch row bytes overflow".to_owned())?;
+    let shared_slots = 20u64
+        .checked_mul(row_f32)
+        .ok_or_else(|| "BlockAttnRes runtime scratch shared slots overflow".to_owned())?;
+    if shared_slots > 0 {
+        allocs.push(shared_slots);
+    }
+
+    // 2-slot `decode_ring` for `m <= VERIFY_ROWS`: each slot owns one
+    // `BarStepBuffers` (separate `sources_buf`, `cp_msgs_buf` up to 4
+    // queries/bank-layer, `prelude_partial`, `ffn_in_buf`, `ffn_out_buf`),
+    // its `NativeGraphFamilySlot` workspace, and its control upload region
+    // (`bar_step_ctrl_upload_bytes`) sized to the admitted `max_spans` bound.
+    let decode_m = max_rows.min(magnitude_kernels::constants::VERIFY_ROWS);
+    let decode_row_f32 = decode_m
+        .checked_mul(hidden)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| "BlockAttnRes decode scratch row bytes overflow".to_owned())?;
+    let decode_bank = max_bank
+        .checked_mul(4)
+        .ok_or_else(|| "BlockAttnRes decode cp queries overflow".to_owned())?;
+    let decode_buf_exts = BarStepBuffers::extents(max_sources, decode_bank, decode_m, hidden);
+    let decode_buf_allocs = super::extents_allocations(decode_buf_exts.iter())?;
+    let decode_workspace_per_slot = 20u64
+        .checked_mul(decode_row_f32)
+        .ok_or_else(|| "BlockAttnRes decode workspace bytes overflow".to_owned())?;
+    let decode_ctrl_per_slot = if decode_m > 0 {
+        bar_step_ctrl_upload_bytes(decode_m, decode_m, max_spans.max(1), max_history_reads)?
+    } else {
+        0
+    };
+    for _ in 0..2 {
+        allocs.extend_from_slice(&decode_buf_allocs);
+        if decode_workspace_per_slot > 0 {
+            allocs.push(decode_workspace_per_slot);
+        }
+        if decode_ctrl_per_slot > 0 {
+            allocs.push(decode_ctrl_per_slot);
+        }
+    }
+    Ok(allocs)
+}
+
 /// Device-memory envelope (bytes) required by `BoundBlockAttnRes` for its
 /// runtime scratch (`shared_slots` + 2-slot `decode_ring`), allocated from
 /// `BoundBlockAttnRes::charges` (`binding_constant_bytes`) alongside
@@ -140,37 +241,22 @@ pub(crate) fn block_attn_res_runtime_scratch_bytes(
     hidden: u64,
     max_sources: u64,
     max_bank: u64,
-) -> u64 {
-    let row_f32 = max_rows.saturating_mul(hidden).saturating_mul(4);
-    let shared_slots = 20u64.saturating_mul(row_f32);
-
-    // 2-slot `decode_ring` for `m <= VERIFY_ROWS`: each slot owns one
-    // `BarStepBuffers` (using `cp_msgs_buf` up to 4 queries/bank-layer instead
-    // of `bank_buf` when looped), its `NativeGraphFamilySlot` workspace, and
-    // fixed-address `i32` control buffers.
-    let decode_m = max_rows.min(magnitude_kernels::constants::VERIFY_ROWS);
-    let decode_row_f32 = decode_m.saturating_mul(hidden).saturating_mul(4);
-    let decode_cp_and_prelude = if max_bank > 0 {
-        max_bank.saturating_mul(4).saturating_add(1)
-    } else {
-        0
-    };
-    let decode_bufs_per_slot = max_sources
-        .saturating_add(decode_cp_and_prelude)
-        .saturating_add(2)
-        .saturating_mul(decode_row_f32);
-    let decode_workspace_per_slot = 20u64.saturating_mul(decode_row_f32);
-    let decode_ctrl_per_slot = decode_m
-        .saturating_mul(30)
-        .saturating_add(2)
-        .saturating_mul(4);
-    let decode_ring = 2u64.saturating_mul(
-        decode_bufs_per_slot
-            .saturating_add(decode_workspace_per_slot)
-            .saturating_add(decode_ctrl_per_slot),
-    );
-
-    shared_slots.saturating_add(decode_ring)
+    max_spans: u64,
+    max_history_reads: usize,
+) -> Result<u64, String> {
+    block_attn_res_runtime_scratch_allocations(
+        max_rows,
+        hidden,
+        max_sources,
+        max_bank,
+        max_spans,
+        max_history_reads,
+    )?
+    .into_iter()
+    .try_fold(0u64, |acc, bytes| {
+        acc.checked_add(bytes)
+            .ok_or_else(|| "BlockAttnRes runtime scratch bytes overflow".to_owned())
+    })
 }
 
 /// Unique `(SplitLayer, SplitForm)` pairs across banked routed blocks of `geometry`,
@@ -204,6 +290,44 @@ pub(crate) fn bar_split_shapes(
     split_shapes
 }
 
+/// Individual device buffer extents (bytes) for the 1-place floor streamed
+/// grouped-prefill buffers (each `Crossing` and `Merged` tensor per distinct
+/// `(SplitLayer, SplitForm)` at `max_rows`), pre-allocated in
+/// `BoundBlockAttnRes::bind` and committed in `CommittedKind::Arena`.
+pub(crate) fn bar_floor_split_allocations(
+    split_shapes: &HashMap<
+        crate::operators::routed::split::SplitLayer<u64>,
+        crate::operators::routed::split::SplitForm,
+    >,
+    max_rows: u64,
+) -> Result<Vec<u64>, String> {
+    if max_rows == 0 || split_shapes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows_dim = Dim::from(max_rows);
+    let mut allocs = Vec::new();
+    for (split_layer, split_form) in split_shapes {
+        let split_layer_dim = constant(split_layer.clone());
+        let crossing_ext = Crossing::at(split_form, &split_layer_dim, &rows_dim);
+        for (elem, dims) in crossing_ext.iter() {
+            let shape: Vec<u64> = dims.iter().map(Dim::fixed).collect();
+            let b = super::extents_bytes(std::iter::once(&(*elem, shape)))?;
+            if b > 0 {
+                allocs.push(b);
+            }
+        }
+        let merged_ext = Merged::at(split_form, &split_layer_dim, &rows_dim)?;
+        for (elem, dims) in [&merged_ext.experts, &merged_ext.inverse, &merged_ext.table] {
+            let shape: Vec<u64> = dims.iter().map(Dim::fixed).collect();
+            let b = super::extents_bytes(std::iter::once(&(*elem, shape)))?;
+            if b > 0 {
+                allocs.push(b);
+            }
+        }
+    }
+    Ok(allocs)
+}
+
 /// Exact device bytes for the 1-place floor streamed grouped-prefill buffers
 /// (one `Crossing` + one `Merged` per distinct `(SplitLayer, SplitForm)` at
 /// `max_rows`), pre-allocated in `BoundBlockAttnRes::bind` and committed in
@@ -215,31 +339,345 @@ pub(crate) fn bar_floor_split_bytes(
     >,
     max_rows: u64,
 ) -> Result<u64, String> {
-    if max_rows == 0 || split_shapes.is_empty() {
+    bar_floor_split_allocations(split_shapes, max_rows)?
+        .into_iter()
+        .try_fold(0u64, |total, b| {
+            total
+                .checked_add(b)
+                .ok_or_else(|| "BlockAttnRes floor split bytes overflow".to_string())
+        })
+}
+
+/// Shared `GroupRows` layout for `BlockAttnRes` (used by both certification and
+/// preparation so `group_demand` agrees identically).
+pub(crate) fn bar_group_rows(
+    load: &crate::ModelLoadPlan,
+    geometry: &Decoder,
+    plan: &crate::planning::TargetProgramPlan,
+    max_rows: u64,
+) -> super::GroupRows {
+    let tap_count = plan.taps().map_or(0, |t| t.points.len() as u64);
+    let taps = (tap_count > 0).then(|| {
+        (
+            Element::dense(crate::planning::activation_dtype(geometry.activation_dtype)),
+            [max_rows, tap_count * geometry.hidden],
+        )
+    });
+    super::GroupRows {
+        taps,
+        per_layer: None,
+        tokens: None,
+        guesses: load.fronts_target().then_some([max_rows, 2]),
+        operand_carry: None,
+        picked: super::PickedBuffers::default(),
+        pass_experts_shared: false,
+        max_segments: 0,
+        region_rows: max_rows,
+    }
+}
+
+/// Single authoritative elastic device-byte demand for growing a `BlockAttnRes`
+/// prompt-group class from the 1-place floor (`binding_constant_bytes`) to
+/// `places` (used by both `certify.rs` and `PreparedTargetGraphs::group_demand`):
+/// - `places <= 1`: `0` (the 1-place floor `prefill_floor_grouped` +
+///   `prefill_floor_merged` is already charged once in `binding_constant_bytes`).
+/// - `places > 1`: `(places - 1) * bar_floor_split_bytes` for the extra
+///   `GroupClass`-owned `Crossing` + `Merged` buffers held by
+///   `BoundBlockAttnRes::hold_group`, plus 2 step-equivalents for lazy
+///   `BoundBarFamily` prefill + tail workspace slots and CUDA allocator slab +
+///   fused-weight headroom so admission reclaims enough slabs on tight-VRAM GPUs.
+pub(crate) fn bar_group_elastic_bytes(
+    max_sources: u64,
+    max_bank: u64,
+    max_rows: u64,
+    hidden: u64,
+    split_shapes: &HashMap<
+        crate::operators::routed::split::SplitLayer<u64>,
+        crate::operators::routed::split::SplitForm,
+    >,
+    places: usize,
+) -> Result<u64, String> {
+    if places <= 1 {
         return Ok(0);
     }
-    let rows_dim = Dim::from(max_rows);
-    let mut total = 0u64;
+    let exts = BarStepBuffers::extents(max_sources, max_bank, max_rows, hidden);
+    let slot_bytes = super::extents_bytes(exts.iter())?;
+    let split_bytes = bar_floor_split_bytes(split_shapes, max_rows)?
+        .checked_mul((places - 1) as u64)
+        .ok_or_else(|| "BlockAttnRes split bytes overflow".to_string())?;
+    slot_bytes
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(split_bytes))
+        .and_then(|v| v.checked_add(576 << 20))
+        .ok_or_else(|| "BlockAttnRes group bytes overflow".to_string())
+}
+
+/// Elastic `places - 1` streamed grouped-prefill `Crossing` + `Merged` buffers
+/// allocated in `BoundBlockAttnRes::hold_group` against the `GroupClass`
+/// `Charges` and released in `BoundBlockAttnRes::take_group`.
+pub(super) struct BarGroupSplitBuffers {
+    pub(super) grouped: HashMap<crate::operators::routed::split::SplitLayer<u64>, Vec<GroupedStepBuf>>,
+    pub(super) merged: HashMap<crate::operators::routed::split::SplitLayer<u64>, Vec<GroupedMergedBuf>>,
+}
+
+/// Allocate `count` sets of `Crossing` + `Merged` buffers at `rows` for every
+/// distinct `(SplitLayer, SplitForm)` in `split_shapes`, charged to `charges`.
+/// Single owner shared by `BoundBlockAttnRes::bind` (`count = 1`, load-time
+/// floor) and `BoundBlockAttnRes::hold_group` (`count = places - 1`, elastic
+/// `GroupClass`).
+pub(super) fn allocate_bar_split_buffers(
+    charges: &Charges,
+    split_shapes: &HashMap<
+        crate::operators::routed::split::SplitLayer<u64>,
+        crate::operators::routed::split::SplitForm,
+    >,
+    rows: u64,
+    count: usize,
+) -> Result<BarGroupSplitBuffers, crate::resources::AllocationError> {
+    let mut grouped = HashMap::new();
+    let mut merged = HashMap::new();
+    if rows == 0 || count == 0 || split_shapes.is_empty() {
+        return Ok(BarGroupSplitBuffers { grouped, merged });
+    }
+    let rows_dim = Dim::from(rows);
+    let table_vals: Vec<i32> = (0..=rows as i32).collect();
+    let table_bytes: Vec<u8> = table_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let exts_of = |dims: &[Dim]| -> Vec<u64> { dims.iter().map(Dim::fixed).collect() };
     for (split_layer, split_form) in split_shapes {
         let split_layer_dim = constant(split_layer.clone());
         let crossing_ext = Crossing::at(split_form, &split_layer_dim, &rows_dim);
-        for (elem, dims) in crossing_ext.iter() {
-            let shape: Vec<u64> = dims.iter().map(Dim::fixed).collect();
-            let b = super::extents_bytes(std::iter::once(&(*elem, shape)))?;
-            total = total
-                .checked_add(b)
-                .ok_or_else(|| "BlockAttnRes floor crossing bytes overflow".to_string())?;
+        let merged_ext = Merged::at(split_form, &split_layer_dim, &rows_dim).map_err(|detail| {
+            crate::resources::AllocationError::Plan(crate::error::InvariantError {
+                context: "BlockAttnRes split buffers",
+                detail,
+            })
+        })?;
+        let mut g_vec = Vec::with_capacity(count);
+        let mut m_vec = Vec::with_capacity(count);
+        for _ in 0..count {
+            let crossing_bufs = crossing_ext
+                .try_map(|(elem, dims)| Tensor::zeros(charges, *elem, &exts_of(dims)))
+                .map_err(crate::resources::AllocationError::Tensor)?;
+            g_vec.push(crossing_bufs);
+
+            let merged_experts =
+                Tensor::zeros(charges, merged_ext.experts.0, &exts_of(&merged_ext.experts.1))
+                    .map_err(crate::resources::AllocationError::Tensor)?;
+            let merged_inverse =
+                Tensor::zeros(charges, merged_ext.inverse.0, &exts_of(&merged_ext.inverse.1))
+                    .map_err(crate::resources::AllocationError::Tensor)?;
+            let merged_table = Tensor::from_host(
+                charges,
+                merged_ext.table.0,
+                &exts_of(&merged_ext.table.1),
+                &table_bytes,
+            )
+            .map_err(crate::resources::AllocationError::Tensor)?;
+            m_vec.push((merged_experts, merged_inverse, merged_table));
         }
-        let merged_ext = Merged::at(split_form, &split_layer_dim, &rows_dim)?;
-        for (elem, dims) in [&merged_ext.experts, &merged_ext.inverse, &merged_ext.table] {
-            let shape: Vec<u64> = dims.iter().map(Dim::fixed).collect();
-            let b = super::extents_bytes(std::iter::once(&(*elem, shape)))?;
-            total = total
-                .checked_add(b)
-                .ok_or_else(|| "BlockAttnRes floor merged bytes overflow".to_string())?;
+        grouped.insert(split_layer.clone(), g_vec);
+        merged.insert(split_layer.clone(), m_vec);
+    }
+    Ok(BarGroupSplitBuffers { grouped, merged })
+}
+
+/// Zero-allocation prefix view of a reserved `Crossing` buffer for `m <= prefill_rows`.
+fn slice_crossing_prefix(buf: &GroupedStepBuf, m: u64) -> Result<GroupedStepBuf, String> {
+    buf.try_map(|t| {
+        t.slice_leading(0, m)
+            .map_err(|e| format!("bar crossing prefix(m={m}): {e}"))
+    })
+}
+
+/// Zero-allocation prefix view of a reserved `Merged` buffer for `m <= prefill_rows`:
+/// `experts` sliced to `grouped_blocks(m)`, `inverse` to `m`, and `table` (holding
+/// `0..=prefill_rows`) to `m + 1` (holding `0..=m`).
+fn slice_merged_prefix(
+    buf: &GroupedMergedBuf,
+    routed: &magnitude_family_contracts::RoutedFfn,
+    decoder: &Decoder,
+    m: u64,
+) -> Result<GroupedMergedBuf, String> {
+    let merged_ext = Merged::of(routed, decoder, m)?;
+    let blocks_m = merged_ext.experts.1[0];
+    let experts = buf
+        .0
+        .slice_leading(0, blocks_m)
+        .map_err(|e| format!("bar merged_experts prefix(m={m}, blocks={blocks_m}): {e}"))?;
+    let inverse = buf
+        .1
+        .slice_leading(0, m)
+        .map_err(|e| format!("bar merged_inverse prefix(m={m}): {e}"))?;
+    let table = buf
+        .2
+        .slice_leading(0, m + 1)
+        .map_err(|e| format!("bar merged_table prefix(m={m}): {e}"))?;
+    Ok((experts, inverse, table))
+}
+
+/// Per-step split-buffer view passed by `queue_sealed_chain` into
+/// `acquire_chain_crossing_bufs` and `ensure_chain_merged_bufs`.
+pub(super) struct ChainStepSplit<'a, F> {
+    pub(super) m: u64,
+    pub(super) fid: usize,
+    pub(super) family: &'a F,
+    pub(super) grouped_pool:
+        &'a Mutex<HashMap<crate::operators::routed::split::SplitLayer<u64>, Vec<GroupedStepBuf>>>,
+    pub(super) merged_pool:
+        &'a Mutex<HashMap<crate::operators::routed::split::SplitLayer<u64>, Vec<GroupedMergedBuf>>>,
+}
+
+/// Acquire per-step `Crossing` buffers for a streamed grouped prefill chain on
+/// `split_layer`. For any `m <= bound_bar.prefill_rows` (both full chunks and
+/// short tails), borrows shape-correct prefix views of the 1-place floor
+/// (`prefill_floor_grouped`) and elastic `GroupClass` (`prefill_group_split`)
+/// buffers without allocating from `bound_bar.charges`.
+pub(super) fn acquire_chain_crossing_bufs<F>(
+    bound_bar: &BoundBlockAttnRes,
+    group_split: Option<&BarGroupSplitBuffers>,
+    charges: &Charges,
+    split_form: &crate::operators::routed::split::SplitForm,
+    split_layer: &crate::operators::routed::split::SplitLayer<u64>,
+    steps: &[ChainStepSplit<'_, F>],
+) -> Result<Vec<(GroupedStepBuf, bool)>, String> {
+    let split_layer_dim = constant(split_layer.clone());
+    let mut bufs = Vec::with_capacity(steps.len());
+    let mut floor_grouped_taken = false;
+    let mut group_grouped_idx = 0usize;
+    for step in steps {
+        let m = step.m;
+        let (crossing_bufs, crossing_owned) = if m <= bound_bar.prefill_rows
+            && !floor_grouped_taken
+            && bound_bar.prefill_floor_grouped.contains_key(split_layer)
+        {
+            floor_grouped_taken = true;
+            (
+                slice_crossing_prefix(&bound_bar.prefill_floor_grouped[split_layer], m)?,
+                false,
+            )
+        } else if let Some(b) = (m <= bound_bar.prefill_rows)
+            .then(|| {
+                group_split
+                    .and_then(|g| g.grouped.get(split_layer))
+                    .and_then(|v| v.get(group_grouped_idx))
+            })
+            .flatten()
+        {
+            group_grouped_idx += 1;
+            (slice_crossing_prefix(b, m)?, false)
+        } else {
+            let reused = step
+                .grouped_pool
+                .lock()
+                .expect("bar prefill_grouped_pool lock")
+                .get_mut(split_layer)
+                .and_then(Vec::pop);
+            let b = match reused {
+                Some(b) => b,
+                None => {
+                    let crossing_ext = Crossing::at(split_form, &split_layer_dim, &Dim::from(m));
+                    crossing_ext.try_map(|(elem, dims)| {
+                        let exts: Vec<u64> = dims.iter().map(Dim::fixed).collect();
+                        Tensor::zeros(charges, *elem, &exts)
+                            .map_err(|e| format!("bar crossing(m={m}, exts={exts:?}): {e}"))
+                    })?
+                }
+            };
+            (b, true)
+        };
+        bufs.push((crossing_bufs, crossing_owned));
+    }
+    Ok(bufs)
+}
+
+/// Ensure every `(fid, slot_in_set)` needed by `pass_ranges` has a `Merged`
+/// buffer in `merged_map`. For any `m <= bound_bar.prefill_rows` (both full
+/// chunks and short tails), borrows shape-correct prefix views of the 1-place
+/// floor (`prefill_floor_merged`) for `slot_in_set == 0` and elastic
+/// `GroupClass` (`prefill_group_split`) for `slot_in_set > 0`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ensure_chain_merged_bufs<F: Clone>(
+    bound_bar: &BoundBlockAttnRes,
+    group_split: Option<&BarGroupSplitBuffers>,
+    charges: &Charges,
+    routed: &magnitude_family_contracts::RoutedFfn,
+    decoder: &Decoder,
+    split_layer: &crate::operators::routed::split::SplitLayer<u64>,
+    pass_ranges: &[std::ops::Range<usize>],
+    steps: &[ChainStepSplit<'_, F>],
+    merged_map: &mut HashMap<(usize, usize), (F, GroupedMergedBuf, bool)>,
+) -> Result<(), String> {
+    for set in pass_ranges {
+        for (slot_in_set, s_idx) in set.clone().enumerate() {
+            let step = &steps[s_idx];
+            let m = step.m;
+            let key = (step.fid, slot_in_set);
+            if !merged_map.contains_key(&key) {
+                let (mbuf, merged_owned) = if slot_in_set == 0
+                    && m <= bound_bar.prefill_rows
+                    && bound_bar.prefill_floor_merged.contains_key(split_layer)
+                {
+                    (
+                        slice_merged_prefix(
+                            &bound_bar.prefill_floor_merged[split_layer],
+                            routed,
+                            decoder,
+                            m,
+                        )?,
+                        false,
+                    )
+                } else if let Some(b) = (slot_in_set > 0 && m <= bound_bar.prefill_rows)
+                    .then(|| {
+                        group_split
+                            .and_then(|g| g.merged.get(split_layer))
+                            .and_then(|v| v.get(slot_in_set - 1))
+                    })
+                    .flatten()
+                {
+                    (slice_merged_prefix(b, routed, decoder, m)?, false)
+                } else {
+                    let reused = step
+                        .merged_pool
+                        .lock()
+                        .expect("bar prefill_merged_pool lock")
+                        .get_mut(split_layer)
+                        .and_then(Vec::pop);
+                    let b = match reused {
+                        Some(b) => b,
+                        None => {
+                            let merged_ext = Merged::of(routed, decoder, m)?;
+                            let merged_experts = Tensor::zeros(
+                                charges,
+                                merged_ext.experts.0,
+                                &merged_ext.experts.1,
+                            )
+                            .map_err(|e| format!("bar merged_experts(m={m}): {e}"))?;
+                            let merged_inverse = Tensor::zeros(
+                                charges,
+                                merged_ext.inverse.0,
+                                &merged_ext.inverse.1,
+                            )
+                            .map_err(|e| format!("bar merged_inverse(m={m}): {e}"))?;
+                            let table_vals: Vec<i32> = (0..=m as i32).collect();
+                            let table_bytes: Vec<u8> =
+                                table_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                            let merged_table = Tensor::from_host(
+                                charges,
+                                Element::i32(),
+                                &merged_ext.table.1,
+                                &table_bytes,
+                            )
+                            .map_err(|e| format!("bar merged_table(m={m}): {e}"))?;
+                            (merged_experts, merged_inverse, merged_table)
+                        }
+                    };
+                    (b, true)
+                };
+                merged_map.insert(key, (step.family.clone(), mbuf, merged_owned));
+            }
         }
     }
-    Ok(total)
+    Ok(())
 }
 
 /// Static residual-bank slot schedule for one block, derived once from
@@ -571,27 +1009,7 @@ impl BarStepScratch {
         max_history_reads: usize,
     ) -> Result<Self, String> {
         let bufs = BarStepBuffers::allocate(charges, schedule, m, h)?;
-        let coords_shape = [m, 4];
-        let fresh_shape = [m, 2];
-        let dest_shape = [m];
-        let conv_seg_shape = [slots + 1, 2];
-        let conv_slot_shape = [slots];
-        let vis_shape = [m, spans, 2];
-        let reads = max_history_reads.max(1);
-        let mut layouts: Vec<(Element, &[u64])> = Vec::with_capacity(6 + 3 * reads);
-        layouts.push((Element::i32(), &coords_shape));
-        layouts.push((Element::i32(), &conv_seg_shape));
-        layouts.push((Element::i32(), &conv_slot_shape));
-        layouts.push((Element::i32(), &conv_slot_shape));
-        layouts.push((Element::i32(), &conv_slot_shape));
-        layouts.push((Element::i32(), &conv_slot_shape));
-        for _ in 0..reads {
-            layouts.push((Element::i32(), &vis_shape));
-            layouts.push((Element::i32(), &fresh_shape));
-            layouts.push((Element::i32(), &dest_shape));
-        }
-        let ctrl_upload_bytes =
-            seismic::upload_region_bytes(&layouts).map_err(|e| e.to_string())?;
+        let ctrl_upload_bytes = bar_step_ctrl_upload_bytes(m, slots, spans, max_history_reads)?;
         let slot = family
             .new_slot(charges, &[ctrl_upload_bytes])
             .map_err(|e| e.to_string())?;
@@ -1034,27 +1452,53 @@ fn enqueue_cross_pass_one(
 
     let dest_3d = dest.reshape(&[1, m, h]);
     let msg_3d = msg.reshape(&[1, m, h]);
-    let cat = graph
-        .enqueue(
-            &prepared.rms_concat,
-            rms_concat::WorkflowArgs {
-                a: (&dest_3d).into(),
-                b: (&msg_3d).into(),
-                epsilon: (prepared.plan.norm_epsilon as f32).into(),
-            },
-        )
-        .map_err(|e| format!("enqueue rms_concat: {e}"))?
-        .value;
-    let low = enqueue_project(
-        prepared,
-        graph,
-        sc,
-        m,
-        (&cat).into(),
-        prepared.activation,
-        down,
-        prepared.activation,
-    )?;
+    let low = if let Some(rcp) = prepared.rms_concat_project.as_ref().filter(|_| {
+        m > 16
+            && h % 64 == 0
+            && down.tensor.element() == prepared.activation
+            && down.scale.is_none()
+            && down.tensor.extents()[1] == 2 * h
+    }) {
+        let down_3d = down
+            .tensor
+            .reshape(&[1, down.tensor.extents()[0], down.tensor.extents()[1]])
+            .map_err(|e| e.to_string())?;
+        let down_port = sc.bind_tensor(graph, &down_3d)?;
+        graph
+            .enqueue(
+                rcp,
+                rms_concat_project::WorkflowArgs {
+                    a: (&dest_3d).into(),
+                    b: (&msg_3d).into(),
+                    weight: down_port.tensor().into(),
+                    epsilon: (prepared.plan.norm_epsilon as f32).into(),
+                },
+            )
+            .map_err(|e| format!("enqueue rms_concat_project: {e}"))?
+            .value
+    } else {
+        let cat = graph
+            .enqueue(
+                &prepared.rms_concat,
+                rms_concat::WorkflowArgs {
+                    a: (&dest_3d).into(),
+                    b: (&msg_3d).into(),
+                    epsilon: (prepared.plan.norm_epsilon as f32).into(),
+                },
+            )
+            .map_err(|e| format!("enqueue rms_concat: {e}"))?
+            .value;
+        enqueue_project(
+            prepared,
+            graph,
+            sc,
+            m,
+            (&cat).into(),
+            prepared.activation,
+            down,
+            prepared.activation,
+        )?
+    };
 
     let enqueue_gate = |graph: &mut NativeGraph,
                         sc: &mut StaticCollector<'_, '_>,
@@ -1353,19 +1797,6 @@ fn enqueue_cross_pass_split_qkv(
                     x_q.reshape(&[1, m, h])
                 };
                 let m3 = msg3.reshape(&[3, m, h]);
-                let cat_g3 = graph
-                    .enqueue(
-                        &prepared.rms_concat,
-                        rms_concat::WorkflowArgs {
-                            a: (&d_in).into(),
-                            b: (&m3).into(),
-                            epsilon: (prepared.plan.norm_epsilon as f32).into(),
-                        },
-                    )
-                    .map_err(|e| format!("enqueue Q=3 rms_concat: {e}"))?
-                    .value;
-
-                let empty_f32 = sc.bind_empty(graph, Element::f32(), &[0])?;
                 let down3_port = sc.bind_fused_weights(
                     graph,
                     &[
@@ -1376,18 +1807,49 @@ fn enqueue_cross_pass_split_qkv(
                     d0_elem,
                     &[3 * r, k_down],
                 )?;
-                let low3 = graph
-                    .enqueue(
-                        down_k,
-                        project_rows::WorkflowArgs {
-                            source: (&cat_g3).into(),
-                            weight: down3_port.tensor().into(),
-                            weight_scale: empty_f32.tensor().into(),
-                            weight_bound: empty_f32.tensor().into(),
-                        },
-                    )
-                    .map_err(|e| format!("enqueue G=3 W_down project_rows: {e}"))?
-                    .value;
+                let low3 = if let Some(rcp) = prepared.rms_concat_project.as_ref().filter(|_| {
+                    m > 16 && h % 64 == 0 && d0_elem == prepared.activation && k_down == 2 * h
+                }) {
+                    let down3_3d = down3_port.tensor().reshape(&[3, r, k_down]);
+                    graph
+                        .enqueue(
+                            rcp,
+                            rms_concat_project::WorkflowArgs {
+                                a: (&d_in).into(),
+                                b: (&m3).into(),
+                                weight: (&down3_3d).into(),
+                                epsilon: (prepared.plan.norm_epsilon as f32).into(),
+                            },
+                        )
+                        .map_err(|e| format!("enqueue Q=3 rms_concat_project: {e}"))?
+                        .value
+                } else {
+                    let cat_g3 = graph
+                        .enqueue(
+                            &prepared.rms_concat,
+                            rms_concat::WorkflowArgs {
+                                a: (&d_in).into(),
+                                b: (&m3).into(),
+                                epsilon: (prepared.plan.norm_epsilon as f32).into(),
+                            },
+                        )
+                        .map_err(|e| format!("enqueue Q=3 rms_concat: {e}"))?
+                        .value;
+
+                    let empty_f32 = sc.bind_empty(graph, Element::f32(), &[0])?;
+                    graph
+                        .enqueue(
+                            down_k,
+                            project_rows::WorkflowArgs {
+                                source: (&cat_g3).into(),
+                                weight: down3_port.tensor().into(),
+                                weight_scale: empty_f32.tensor().into(),
+                                weight_bound: empty_f32.tensor().into(),
+                            },
+                        )
+                        .map_err(|e| format!("enqueue G=3 W_down project_rows: {e}"))?
+                        .value
+                };
 
                 let gf3_port = sc.bind_fused_weights(
                     graph,
@@ -1447,6 +1909,7 @@ fn enqueue_cross_pass_split_qkv(
                         .value
                 } else {
                     let gf_k = gf_ranged_opt.unwrap().for_static_rows(m);
+                    let empty_f32 = sc.bind_empty(graph, Element::f32(), &[0])?;
                     let gf3 = graph
                         .enqueue(
                             gf_k,
@@ -2211,13 +2674,161 @@ fn enqueue_attn_mix_and_norm(
         .slice_leading(sched.attn_partial_in_slot, sched.attn_partial_in_slot + 1)
         .reshape(&[m, h]);
 
+    let bind_queries = |sc: &mut StaticCollector<'_, '_>,
+                        graph: &mut NativeGraph|
+     -> Result<Option<(NativePort, bool)>, String> {
+        match &attn_in.queries {
+            BlockAttentionQueries::Partial => Ok(None),
+            BlockAttentionQueries::Single(_) => {
+                let q_w = weights
+                    .get(&WeightRole {
+                        scope: attn_scope,
+                        kind: WeightKind::BlockAttentionQuery(BlockAttentionStream::Shared),
+                    })
+                    .ok_or("missing shared attn res query")?;
+                let q_2d = q_w.tensor.reshape(&[1, h]).map_err(|e| e.to_string())?;
+                Ok(Some((sc.bind_tensor(graph, &q_2d)?, false)))
+            }
+            BlockAttentionQueries::SplitQkv { .. } => {
+                let roles = [
+                    (
+                        WeightRole {
+                            scope: attn_scope,
+                            kind: WeightKind::BlockAttentionQuery(BlockAttentionStream::Query),
+                        },
+                        "missing Q attn res query",
+                    ),
+                    (
+                        WeightRole {
+                            scope: attn_scope,
+                            kind: WeightKind::BlockAttentionQuery(BlockAttentionStream::Key),
+                        },
+                        "missing K attn res query",
+                    ),
+                    (
+                        WeightRole {
+                            scope: attn_scope,
+                            kind: WeightKind::BlockAttentionQuery(BlockAttentionStream::Value),
+                        },
+                        "missing V attn res query",
+                    ),
+                ];
+                let mut parts = Vec::with_capacity(3);
+                for (role, err) in roles {
+                    parts.push((role, &weights.get(&role).ok_or(err)?.tensor));
+                }
+                Ok(Some((
+                    sc.bind_fused_weights(graph, &parts, Element::f32(), &[3, h])?,
+                    true,
+                )))
+            }
+        }
+    };
+
+    // Consumer fusion: when there is no cross-pass injection and `H <= 4096`
+    // (mixed values retained on-chip in registers across RMSNorm on all backends),
+    // fuse `block_attn_res_mix` + `InputNorm` directly into activation element `A`,
+    // eliminating the `[Q, M, H]` F32 round-trip and `readout_features_rows`.
+    if h <= 4096
+        && matches!(attn_in.cross_pass, CrossPassInput::None)
+        && !matches!(attn_in.queries, BlockAttentionQueries::Partial)
+    {
+        let fused_norm: Option<(NativePort, f32)> = match &attn_in.norm {
+            BlockAttentionNorm::Shared(norm) => {
+                let nw = weights
+                    .get(&WeightRole {
+                        scope: attn_scope,
+                        kind: WeightKind::InputNorm,
+                    })
+                    .ok_or("missing shared attn InputNorm")?;
+                if nw.tensor.element() == prepared.mix_norm_elem {
+                    let nw2 = nw.tensor.reshape(&[1, h]).map_err(|e| e.to_string())?;
+                    Some((sc.bind_tensor(graph, &nw2)?, norm.epsilon as f32))
+                } else {
+                    None
+                }
+            }
+            BlockAttentionNorm::SplitQkv { query, key, value }
+                if matches!(attn_in.queries, BlockAttentionQueries::SplitQkv { .. })
+                    && query.epsilon == key.epsilon
+                    && key.epsilon == value.epsilon =>
+            {
+                let roles = [
+                    (
+                        WeightRole {
+                            scope: attn_scope,
+                            kind: WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Query),
+                        },
+                        "missing split Q InputNorm",
+                    ),
+                    (
+                        WeightRole {
+                            scope: attn_scope,
+                            kind: WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Key),
+                        },
+                        "missing split K InputNorm",
+                    ),
+                    (
+                        WeightRole {
+                            scope: attn_scope,
+                            kind: WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Value),
+                        },
+                        "missing split V InputNorm",
+                    ),
+                ];
+                let mut parts = Vec::with_capacity(3);
+                for (role, err) in roles {
+                    parts.push((role, &weights.get(&role).ok_or(err)?.tensor));
+                }
+                let elem = parts[0].1.element();
+                if elem == prepared.mix_norm_elem
+                    && parts[1].1.element() == elem
+                    && parts[2].1.element() == elem
+                {
+                    let nw3_port = sc.bind_fused_weights(graph, &parts, elem, &[3, h])?;
+                    Some((nw3_port, query.epsilon as f32))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((nw_port, input_norm_eps)) = fused_norm {
+            let (q_port, split_streams) = bind_queries(sc, graph)?.expect("non-partial queries");
+            let normed = graph
+                .enqueue(
+                    &prepared.mix_norm,
+                    block_attn_res_mix_norm::WorkflowArgs {
+                        sources: (&attn_sources).into(),
+                        queries: q_port.tensor().into(),
+                        norm: nw_port.tensor().into(),
+                        mix_epsilon: norm_eps.into(),
+                        scale: scale_mix.into(),
+                        normalize_values: norm_values.into(),
+                        norm_epsilon: input_norm_eps.into(),
+                    },
+                )
+                .map_err(|e| format!("enqueue attn mix_norm: {e}"))?
+                .value;
+            return if split_streams {
+                let xq_norm = normed.slice_leading(0, 1).reshape(&[m, h]);
+                let xk_norm = normed.slice_leading(1, 2).reshape(&[m, h]);
+                let xv_norm = normed.slice_leading(2, 3).reshape(&[m, h]);
+                Ok((xq_norm, xk_norm, xv_norm, true, None))
+            } else {
+                let x_norm = normed.reshape(&[m, h]);
+                Ok((x_norm.clone(), x_norm.clone(), x_norm, false, None))
+            };
+        }
+    }
+
     let (mut x_q, mut x_k, mut x_v, split_streams): (
         WorkflowTensor,
         WorkflowTensor,
         WorkflowTensor,
         bool,
-    ) = match &attn_in.queries {
-        BlockAttentionQueries::Partial => {
+    ) = match bind_queries(sc, graph)? {
+        None => {
             let z = sc.bind_zeros(graph, Element::f32(), &[m, h])?;
             let empty_inj = sc.bind_empty(graph, Element::f32(), &[m, 0])?;
             let p = graph
@@ -2233,15 +2844,7 @@ fn enqueue_attn_mix_and_norm(
                 .value;
             (p.clone(), p.clone(), p, false)
         }
-        BlockAttentionQueries::Single(_) => {
-            let q_w = weights
-                .get(&WeightRole {
-                    scope: attn_scope,
-                    kind: WeightKind::BlockAttentionQuery(BlockAttentionStream::Shared),
-                })
-                .ok_or("missing shared attn res query")?;
-            let q_2d = q_w.tensor.reshape(&[1, h]).map_err(|e| e.to_string())?;
-            let q_port = sc.bind_tensor(graph, &q_2d)?;
+        Some((q_port, is_split)) => {
             let mixed = graph
                 .enqueue(
                     &prepared.mix,
@@ -2253,50 +2856,9 @@ fn enqueue_attn_mix_and_norm(
                         normalize_values: norm_values.into(),
                     },
                 )
-                .map_err(|e| format!("enqueue attn single mix: {e}"))?
+                .map_err(|e| format!("enqueue attn mix: {e}"))?
                 .value;
-            (mixed.clone(), mixed.clone(), mixed, false)
-        }
-        BlockAttentionQueries::SplitQkv { .. } => {
-            let qq_role = WeightRole {
-                scope: attn_scope,
-                kind: WeightKind::BlockAttentionQuery(BlockAttentionStream::Query),
-            };
-            let qk_role = WeightRole {
-                scope: attn_scope,
-                kind: WeightKind::BlockAttentionQuery(BlockAttentionStream::Key),
-            };
-            let qv_role = WeightRole {
-                scope: attn_scope,
-                kind: WeightKind::BlockAttentionQuery(BlockAttentionStream::Value),
-            };
-            let qq = weights.get(&qq_role).ok_or("missing Q attn res query")?;
-            let qk = weights.get(&qk_role).ok_or("missing K attn res query")?;
-            let qv = weights.get(&qv_role).ok_or("missing V attn res query")?;
-            let q3_port = sc.bind_fused_weights(
-                graph,
-                &[
-                    (qq_role, &qq.tensor),
-                    (qk_role, &qk.tensor),
-                    (qv_role, &qv.tensor),
-                ],
-                Element::f32(),
-                &[3, h],
-            )?;
-            let mixed3 = graph
-                .enqueue(
-                    &prepared.mix,
-                    block_attn_res_mix::WorkflowArgs {
-                        sources: (&attn_sources).into(),
-                        queries: q3_port.tensor().into(),
-                        epsilon: norm_eps.into(),
-                        scale: scale_mix.into(),
-                        normalize_values: norm_values.into(),
-                    },
-                )
-                .map_err(|e| format!("enqueue attn splitQKV mix: {e}"))?
-                .value;
-            (mixed3.clone(), mixed3.clone(), mixed3, true)
+            (mixed.clone(), mixed.clone(), mixed, is_split)
         }
     };
 
@@ -4708,23 +5270,9 @@ fn queue_routed_decode_step(
                 .bank
                 .prepare_unified_decode_flight(layer, br.sequence, m, unified.mask_hits_back)?;
             let guard = ReservedUnifiedFlight::new(br.bank.clone(), flight.gen);
-            bindings
-                .set(charges, &unified.front_sources, &flight.front_sources)
+            unified
+                .bind_flight(charges, &flight, &mut bindings)
                 .map_err(|e| e.to_string())?;
-            bindings
-                .set(charges, &unified.back_sources, &flight.back_sources)
-                .map_err(|e| e.to_string())?;
-            bindings
-                .set(charges, &unified.ready_slot, &flight.ready_slot)
-                .map_err(|e| e.to_string())?;
-            bindings
-                .set_timeline(unified.land_gate, &flight.land_gate, flight.gen)
-                .map_err(|e| e.to_string())?;
-            if let Some(completed_gen) = unified.completed_gen {
-                bindings
-                    .set_timeline(completed_gen, &flight.completed_gen, flight.gen)
-                    .map_err(|e| e.to_string())?;
-            }
             reserved_unified = Some(guard);
         }
         if let Some(inputs) = &stage.step_inputs {
@@ -5036,7 +5584,6 @@ pub(crate) fn queue_sealed_chain(
                     return Err("expected RoutedFfn".into());
                 };
                 let (split_form, split_layer) = split_shape(routed, decoder);
-                let split_layer_dim = constant(split_layer.clone());
 
                 let pass_ranges: Vec<std::ops::Range<usize>> = match passes {
                     Some(p) => p
@@ -5047,7 +5594,23 @@ pub(crate) fn queue_sealed_chain(
 
                 // Reuse per-step crossing buffers AND per-(family, slot_in_set)
                 // merged buffers across all layers with the same `split_layer`
-                // and across prefills via `BoundBarFamily`'s persistent pools.
+                // and across prefills via reserved floor + `GroupClass` prefix
+                // views (with `BoundBarFamily` pools only for `m > prefill_rows`).
+                let step_specs: Vec<ChainStepSplit<'_, Arc<BoundBarFamily>>> = prepped
+                    .iter()
+                    .map(|ps| ChainStepSplit {
+                        m: ps.m,
+                        fid: Arc::as_ptr(&ps.family) as usize,
+                        family: &ps.family,
+                        grouped_pool: &ps.family.prefill_grouped_pool,
+                        merged_pool: &ps.family.prefill_merged_pool,
+                    })
+                    .collect();
+                let group_split = bound_bar
+                    .prefill_group_split
+                    .lock()
+                    .expect("bar prefill_group_split lock")
+                    .clone();
                 if cached_grouped_bufs.as_ref().is_none_or(|(sl, _, _)| *sl != split_layer) {
                     if let Some((old_sl, old_vec, old_merged)) = cached_grouped_bufs.take() {
                         for (ps, (buf, owned)) in prepped.iter().zip(old_vec.into_iter()) {
@@ -5061,102 +5624,29 @@ pub(crate) fn queue_sealed_chain(
                             }
                         }
                     }
-                    let mut bufs = Vec::with_capacity(steps.len());
-                    let merged_map: HashMap<
-                        (usize, usize),
-                        (Arc<BoundBarFamily>, GroupedMergedBuf, bool),
-                    > = HashMap::new();
-                    let mut floor_grouped_taken = false;
-                    for ps in &prepped {
-                        let m = ps.m;
-                        let (crossing_bufs, crossing_owned) = if m == bound_bar.prefill_rows
-                            && !floor_grouped_taken
-                            && bound_bar.prefill_floor_grouped.contains_key(&split_layer)
-                        {
-                            floor_grouped_taken = true;
-                            (bound_bar.prefill_floor_grouped[&split_layer].clone(), false)
-                        } else {
-                            let reused = ps
-                                .family
-                                .prefill_grouped_pool
-                                .lock()
-                                .expect("bar prefill_grouped_pool lock")
-                                .get_mut(&split_layer)
-                                .and_then(Vec::pop);
-                            let b = match reused {
-                                Some(b) => b,
-                                None => {
-                                    let crossing_ext =
-                                        Crossing::at(&split_form, &split_layer_dim, &Dim::from(m));
-                                    crossing_ext.try_map(|(elem, dims)| {
-                                        let exts: Vec<u64> = dims.iter().map(Dim::fixed).collect();
-                                        Tensor::zeros(charges, *elem, &exts).map_err(|e| {
-                                            format!("bar crossing(m={m}, exts={exts:?}): {e}")
-                                        })
-                                    })?
-                                }
-                            };
-                            (b, true)
-                        };
-                        bufs.push((crossing_bufs, crossing_owned));
-                    }
-                    cached_grouped_bufs = Some((split_layer.clone(), bufs, merged_map));
+                    let bufs = acquire_chain_crossing_bufs(
+                        bound_bar,
+                        group_split.as_deref(),
+                        charges,
+                        &split_form,
+                        &split_layer,
+                        &step_specs,
+                    )?;
+                    cached_grouped_bufs = Some((split_layer.clone(), bufs, HashMap::new()));
                 }
-                // Ensure every `(fid, slot_in_set)` needed by this layer's
-                // `pass_ranges` has a distinct `GroupedMergedBuf` so all steps
-                // in one merge set accumulate windows `0..windows` without
-                // aliasing before `Back` runs, while subsequent merge sets
-                // reuse the same buffers.
                 {
                     let (_, _, merged_map) = cached_grouped_bufs.as_mut().unwrap();
-                    for set in &pass_ranges {
-                        for (slot_in_set, s_idx) in set.clone().enumerate() {
-                            let ps = &prepped[s_idx];
-                            let m = ps.m;
-                            let fid = Arc::as_ptr(&ps.family) as usize;
-                            let key = (fid, slot_in_set);
-                            if !merged_map.contains_key(&key) {
-                                let (mbuf, merged_owned) = if slot_in_set == 0
-                                    && m == bound_bar.prefill_rows
-                                    && bound_bar.prefill_floor_merged.contains_key(&split_layer)
-                                {
-                                    (bound_bar.prefill_floor_merged[&split_layer].clone(), false)
-                                } else {
-                                    let reused = ps
-                                        .family
-                                        .prefill_merged_pool
-                                        .lock()
-                                        .expect("bar prefill_merged_pool lock")
-                                        .get_mut(&split_layer)
-                                        .and_then(Vec::pop);
-                                    let b = match reused {
-                                        Some(b) => b,
-                                        None => {
-                                            let merged_ext = Merged::of(routed, decoder, m)?;
-                                            let merged_experts = Tensor::zeros(
-                                                charges,
-                                                merged_ext.experts.0,
-                                                &merged_ext.experts.1,
-                                            )
-                                            .map_err(|e| format!("bar merged_experts(m={m}): {e}"))?;
-                                            let merged_inverse = Tensor::zeros(
-                                                charges,
-                                                merged_ext.inverse.0,
-                                                &merged_ext.inverse.1,
-                                            )
-                                            .map_err(|e| format!("bar merged_inverse(m={m}): {e}"))?;
-                                            let table_vals: Vec<i32> = (0..=m as i32).collect();
-                                            let merged_table =
-                                                upload_i32(&merged_ext.table.1, &table_vals)?;
-                                            (merged_experts, merged_inverse, merged_table)
-                                        }
-                                    };
-                                    (b, true)
-                                };
-                                merged_map.insert(key, (ps.family.clone(), mbuf, merged_owned));
-                            }
-                        }
-                    }
+                    ensure_chain_merged_bufs(
+                        bound_bar,
+                        group_split.as_deref(),
+                        charges,
+                        routed,
+                        decoder,
+                        &split_layer,
+                        &pass_ranges,
+                        &step_specs,
+                        merged_map,
+                    )?;
                 }
                 let (_, per_step_bufs, shared_merged_bufs) = cached_grouped_bufs.as_ref().unwrap();
 

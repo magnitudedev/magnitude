@@ -189,6 +189,25 @@ impl BackendName {
         }
     }
 
+    /// Whether the backend supports asynchronous Copy-Engine tier DMA landing,
+    /// double-buffered VRAM raw staging, and protocol-ordered concurrent
+    /// `Fill`/`Compute` access on lent bank allocations.
+    pub const fn supports_async_tier_dma(self) -> bool {
+        match self {
+            BackendName::Cuda => true,
+            BackendName::Cpu | BackendName::Metal | BackendName::Vulkan => false,
+        }
+    }
+
+    /// Whether the backend supports chunked routed-experts prefill (`pass_chunk_div`)
+    /// to bound per-pass activation and staging VRAM on tight devices.
+    pub const fn supports_prefill_chunk_div(self) -> bool {
+        match self {
+            BackendName::Cuda => true,
+            BackendName::Cpu | BackendName::Metal | BackendName::Vulkan => false,
+        }
+    }
+
     /// Whether a sampled graph run stamps the device's time at its plan's
     /// marks (`NativeSpans`): CUDA with events and Vulkan with timestamps.
     /// Metal and the CPU have no span timing.

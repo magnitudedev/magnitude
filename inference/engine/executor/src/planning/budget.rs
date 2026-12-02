@@ -155,7 +155,11 @@ impl MemoryBudget {
                 .expect("invariant violated: executor has no device storage path")
         });
         let device_store = device_path.map_or(host_ram, |path| path.store());
-        let device_available = at.device.room().saturating_add(held);
+        let device_available = if at.device.is_unwired_unified_host() {
+            at.device.unwired_uma_settlement_room().saturating_add(held)
+        } else {
+            at.device.room().saturating_add(held)
+        };
         let device_capacity = match device_path.and_then(|path| path.grant()) {
             Some(grant) => at.device.capacity().min(grant.bytes.value).max(device_available),
             None => at.device.capacity(),
@@ -268,6 +272,14 @@ impl MemoryBudget {
         self.device.available
     }
 
+    /// Remaining spare bytes in the device allocation store beside
+    /// `committed_device_bytes`: uses `capacity` under [`Self::stable`]
+    /// (static catalog) and actual live available room under
+    /// [`Self::live_status`] / [`Self::live_ledger`] (live admission).
+    pub fn device_spare_budget(&self, committed_device_bytes: u64) -> u64 {
+        self.device.available.saturating_sub(committed_device_bytes)
+    }
+
     fn from_fit(
         topology: &DeviceTopology,
         executor: &Executor,
@@ -293,7 +305,7 @@ impl MemoryBudget {
                 })?
         };
         let wired_reserve = if unified_host && executor.backend() == seismic::BackendName::Metal {
-            crate::memory::supply::Ceiling::execution_reserve_for(device_placement.stable_bytes)
+            status.sample.host.reclaim_band.min(device_placement.stable_bytes)
         } else {
             0
         };
@@ -308,7 +320,7 @@ impl MemoryBudget {
                             seismic::WiredLimit::OsDefault => device_placement.stable_bytes,
                             seismic::WiredLimit::Set(bytes) => bytes.min(device_placement.stable_bytes),
                         };
-                        let reserve = crate::memory::supply::Ceiling::execution_reserve_for(limit);
+                        let reserve = status.sample.host.reclaim_band.min(limit);
                         live = live.min(limit.saturating_sub(wired.wire_count).saturating_sub(reserve));
                     }
                 }
@@ -511,7 +523,27 @@ impl MemoryBudget {
         let demands = charge
             .store_demands(draft.device().topology(), draft.device().executor())
             .map_err(PlanError::ResourcePlanning)?;
-        Ok(match demands {
+        Ok(self.fits_demands_capacity(demands))
+    }
+
+    /// Whether a whole-resident plan's structural demand (including serving-only
+    /// `idle_class_demand` for multi-place `places > 1` under actual store
+    /// contracts, maxed against qualification/loading peaks) fits every store's
+    /// structural `capacity`.
+    pub fn fits_resident_capacity(
+        &self,
+        draft: &ExecutionPlanDraft,
+        charge: &AssessmentMemoryCharge,
+        places: u64,
+    ) -> Result<bool, PlanError> {
+        let demands = charge
+            .resident_store_demands(draft.device().topology(), draft.device().executor(), places > 1)
+            .map_err(PlanError::ResourcePlanning)?;
+        Ok(self.fits_demands_capacity(demands))
+    }
+
+    fn fits_demands_capacity(&self, demands: StoreDemands) -> bool {
+        match demands {
             StoreDemands::Unified { device, host } => match self.unified_host_ram {
                 Some(ram) => {
                     device <= self.device.capacity
@@ -522,7 +554,7 @@ impl MemoryBudget {
             StoreDemands::Split { device, host } => {
                 device <= self.device.capacity && self.host.is_none_or(|h| host <= h.capacity)
             }
-        })
+        }
     }
 
     /// Fit of `draft` charged `charge` as a whole plan against this budget.
@@ -533,6 +565,21 @@ impl MemoryBudget {
     ) -> Result<WholeFit, PlanError> {
         let demands = charge
             .store_demands(draft.device().topology(), draft.device().executor())
+            .map_err(PlanError::ResourcePlanning)?;
+        Ok(self.fit_demands(demands))
+    }
+
+    /// Fit of a whole-resident plan against this budget using
+    /// [`AssessmentMemoryCharge::resident_store_demands`] (pricing
+    /// `max(qualification, loading, serving + idle)` per store for `places > 1`).
+    pub fn fit_whole_resident(
+        &self,
+        draft: &ExecutionPlanDraft,
+        charge: &AssessmentMemoryCharge,
+        places: u64,
+    ) -> Result<WholeFit, PlanError> {
+        let demands = charge
+            .resident_store_demands(draft.device().topology(), draft.device().executor(), places > 1)
             .map_err(PlanError::ResourcePlanning)?;
         Ok(self.fit_demands(demands))
     }
@@ -551,7 +598,7 @@ impl MemoryBudget {
         Ok(self.fit_demands(demands))
     }
 
-    fn fit_demands(&self, demands: StoreDemands) -> WholeFit {
+    pub(crate) fn fit_demands(&self, demands: StoreDemands) -> WholeFit {
         let device_avail = self.device.available;
         match demands {
             StoreDemands::Unified { device, host } => {

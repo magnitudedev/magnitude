@@ -132,8 +132,32 @@ STREAMING_FN u32 streaming_land_count(STREAMING_SYSTEM_WORDS landing, u64 stride
 // park before the call opened once the slot was answered, so the poll looks
 // once. Each look's count, and whether it is final, it publishes to HEARD
 // at `counters` for the threadgroups that wait beside it.
+// Cache newly landed entries `[from_entry, to_entry)` (caller enforces
+// `to_entry <= capacity`) from host-shared `landing` into the launch's
+// dedicated device-local `entries` scratch (`5 * e + 0..4`) so non-poller
+// threadgroups read `(from, to, leads)` from device L2 without hammering PCIe
+// and without touching the `sync` `counters` region past `LAND_ITEMS + L`.
+STREAMING_FN void streaming_land_cache_entries(STREAMING_SYSTEM_WORDS landing, u64 landing_stride,
+    STREAMING_ATOMIC_WORDS entries, u32 from_entry, u32 to_entry) {
+    for (u32 e = from_entry; e < to_entry; ++e) {
+        const u64 words = SEISMIC_CONST_LANDING_ENTRY(u64(e));
+        const int base = int(5u * e);
+        streaming_atomic_store(STREAMING_AT(entries, base + 0),
+            streaming_load(STREAMING_AT(landing, (words + SEISMIC_CONST_LANDING_FROM) * landing_stride)));
+        streaming_atomic_store(STREAMING_AT(entries, base + 1),
+            streaming_load(STREAMING_AT(landing, (words + SEISMIC_CONST_LANDING_TO) * landing_stride)));
+        streaming_atomic_store(STREAMING_AT(entries, base + 2),
+            streaming_load(STREAMING_AT(landing, (words + SEISMIC_CONST_LANDING_LEAD_GATE) * landing_stride)));
+        streaming_atomic_store(STREAMING_AT(entries, base + 3),
+            streaming_load(STREAMING_AT(landing, (words + SEISMIC_CONST_LANDING_LEAD_UP) * landing_stride)));
+        streaming_atomic_store(STREAMING_AT(entries, base + 4),
+            streaming_load(STREAMING_AT(landing, (words + SEISMIC_CONST_LANDING_LEAD_DOWN) * landing_stride)));
+    }
+}
+
 STREAMING_FN int streaming_land_poll(STREAMING_SYSTEM_WORDS landing, u64 landing_stride,
-    STREAMING_SYSTEM_WORDS slot, u64 slot_stride, u64 q, u32 entry, STREAMING_ATOMIC_WORDS counters) {
+    STREAMING_SYSTEM_WORDS slot, u64 slot_stride, u64 q, u32 entry, STREAMING_ATOMIC_WORDS counters,
+    STREAMING_ATOMIC_WORDS entries, u32 capacity) {
     const u64 failed = q | (u64(u32(SEISMIC_CONST_SLOT_FAILED)) << 32);
     const bool requested =
         streaming_load_u64_acquire(STREAMING_AT(slot, SEISMIC_CONST_SLOT_REQUEST * slot_stride)) == q;
@@ -141,6 +165,7 @@ STREAMING_FN int streaming_land_poll(STREAMING_SYSTEM_WORDS landing, u64 landing
     int pulse = 0;
     u32 still = 0u;
 #endif
+    u32 cached = u32(streaming_atomic_load(STREAMING_AT(counters, STREAMING_LAND_HEARD))) >> 1;
     int published = -1;
     for (u32 spins = 0u;; ++spins) {
         u32 count = streaming_land_count(landing, landing_stride, q);
@@ -157,6 +182,19 @@ STREAMING_FN int streaming_land_poll(STREAMING_SYSTEM_WORDS landing, u64 landing
                 ended = true;
 #endif
             }
+        }
+        // Enforce `count <= capacity` BEFORE caching and BEFORE publishing
+        // `HEARD` so no reader can ever index past `entries`.
+        if (count > capacity) {
+            streaming_store(STREAMING_AT(slot, SEISMIC_CONST_SLOT_VIOLATED * slot_stride),
+                int(u32(q) | u32(SEISMIC_CONST_VIOLATED_STAMP)));
+            streaming_system_fence();
+            count = capacity;
+            ended = true;
+        }
+        if (count > cached) {
+            streaming_land_cache_entries(landing, landing_stride, entries, cached, count);
+            cached = count;
         }
         // Published as it changes, so a still spin costs what the pulse's
         // patience was measured at; HEARD only grows, as a poller that took
@@ -187,36 +225,27 @@ STREAMING_FN int streaming_land_poll(STREAMING_SYSTEM_WORDS landing, u64 landing
 // `landing` (stride `landing_stride`), on the launch's slot at `slot`
 // (stride `slot_stride`), as the launch's one poller's
 // (`streaming_land_poll`): the count it heard once that holds the entry
-// (its words read after an acquire load of the head that holds it); -1
-// once what it heard is final and does not, or the head does not hold what
-// was heard (an invariant violation: the slot's SLOT_VIOLATED stored). A waiting threadgroup that
+// (its words cached in device-local `entries` before HEARD is published);
+// -1 once what it heard is final and does not. A waiting threadgroup that
 // finds the poll free takes it (LEAD at `counters`), polls, and frees it.
 STREAMING_FN int streaming_land_await(STREAMING_SYSTEM_WORDS landing, u64 landing_stride,
-    STREAMING_SYSTEM_WORDS slot, u64 slot_stride, u64 q, u32 entry, STREAMING_ATOMIC_WORDS counters) {
+    STREAMING_SYSTEM_WORDS slot, u64 slot_stride, u64 q, u32 entry, STREAMING_ATOMIC_WORDS counters,
+    STREAMING_ATOMIC_WORDS entries, u32 capacity) {
     const u64 failed = q | (u64(u32(SEISMIC_CONST_SLOT_FAILED)) << 32);
     for (u32 wait = 0u;; ++wait) {
         streaming_device_fence();
         const int heard = streaming_atomic_load(STREAMING_AT(counters, STREAMING_LAND_HEARD));
         const u32 count = u32(heard) >> 1;
         if (count > entry) {
-            // Order this relaxed read of HEARD before reading the host-written
-            // head and entry words it announces, then acquire the head itself.
             streaming_system_fence();
-            if (streaming_land_count(landing, landing_stride, q) > entry)
-                return int(count);
-            // A head that does not is no state the protocol reaches: the
-            // step is stored violated in a word of its own, which the host
-            // panics on, and the thread stops.
-            streaming_store(STREAMING_AT(slot, SEISMIC_CONST_SLOT_VIOLATED * slot_stride),
-                int(u32(q) | u32(SEISMIC_CONST_VIOLATED_STAMP)));
-            streaming_system_fence();
-            return -1;
+            return int(count);
         }
         if ((heard & 1) != 0)
             return -1;
         if (streaming_atomic_load(STREAMING_AT(counters, STREAMING_LAND_LEAD)) == 0
             && streaming_atomic_exchange(STREAMING_AT(counters, STREAMING_LAND_LEAD), 1) == 0) {
-            const int polled = streaming_land_poll(landing, landing_stride, slot, slot_stride, q, entry, counters);
+            const int polled =
+                streaming_land_poll(landing, landing_stride, slot, slot_stride, q, entry, counters, entries, capacity);
             streaming_device_fence();
             streaming_atomic_store(STREAMING_AT(counters, STREAMING_LAND_LEAD), 0);
             streaming_device_fence();
@@ -239,17 +268,30 @@ STREAMING_FN int streaming_land_await(STREAMING_SYSTEM_WORDS landing, u64 landin
                     }
                 }
             }
+            if (direct > capacity) {
+                streaming_store(STREAMING_AT(slot, SEISMIC_CONST_SLOT_VIOLATED * slot_stride),
+                    int(u32(q) | u32(SEISMIC_CONST_VIOLATED_STAMP)));
+                streaming_system_fence();
+                direct = capacity;
+                ended = true;
+            }
+            const u32 latest_count = u32(streaming_atomic_load(STREAMING_AT(counters, STREAMING_LAND_HEARD))) >> 1;
+            if (direct > latest_count)
+                streaming_land_cache_entries(landing, landing_stride, entries, latest_count, direct);
             const int direct_heard = int(2u * direct) + (ended ? 1 : 0);
             if (direct_heard > heard) {
                 streaming_system_fence();
                 streaming_atomic_max(STREAMING_AT(counters, STREAMING_LAND_HEARD), direct_heard);
                 streaming_device_fence();
             }
-            if (direct > entry)
+            if (direct > entry) {
+                streaming_device_fence();
                 return int(direct);
+            }
             if (ended)
                 return -1;
         }
+        streaming_spin_pause();
     }
 }
 
@@ -262,21 +304,16 @@ STREAMING_FN u32 streaming_land_item_of(u32 within, u32 gate, u32 up, u32 tensor
     return within - (tensor == STREAMING_LAND_GATE ? 0u : tensor == STREAMING_LAND_UP ? gate : gate + up);
 }
 
-// Entry `entry`'s from, to, and per-tensor byte lead offsets, read from its
-// landed words into the group's.
-STREAMING_FN void streaming_land_entry(STREAMING_SYSTEM_WORDS landing, u64 landing_stride, u32 entry,
-    STREAMING_GROUP_PARAM) {
-    const u64 words = SEISMIC_CONST_LANDING_ENTRY(u64(entry));
-    STREAMING_GROUP(STREAMING_LAND_FROM) =
-        streaming_load(STREAMING_AT(landing, (words + SEISMIC_CONST_LANDING_FROM) * landing_stride));
-    STREAMING_GROUP(STREAMING_LAND_TO) =
-        streaming_load(STREAMING_AT(landing, (words + SEISMIC_CONST_LANDING_TO) * landing_stride));
-    STREAMING_GROUP(STREAMING_LAND_LEAD_GATE) =
-        streaming_load(STREAMING_AT(landing, (words + SEISMIC_CONST_LANDING_LEAD_GATE) * landing_stride));
-    STREAMING_GROUP(STREAMING_LAND_LEAD_UP) =
-        streaming_load(STREAMING_AT(landing, (words + SEISMIC_CONST_LANDING_LEAD_UP) * landing_stride));
-    STREAMING_GROUP(STREAMING_LAND_LEAD_DOWN) =
-        streaming_load(STREAMING_AT(landing, (words + SEISMIC_CONST_LANDING_LEAD_DOWN) * landing_stride));
+// Entry `entry`'s from, to, and per-tensor byte lead offsets, read from the
+// poller's device-local cache in `entries` into the group's words (zero PCIe
+// reads on non-poller threadgroups).
+STREAMING_FN void streaming_land_entry_cached(STREAMING_ATOMIC_WORDS entries, u32 entry, STREAMING_GROUP_PARAM) {
+    const int base = int(5u * entry);
+    STREAMING_GROUP(STREAMING_LAND_FROM) = streaming_atomic_load(STREAMING_AT(entries, base + 0));
+    STREAMING_GROUP(STREAMING_LAND_TO) = streaming_atomic_load(STREAMING_AT(entries, base + 1));
+    STREAMING_GROUP(STREAMING_LAND_LEAD_GATE) = streaming_atomic_load(STREAMING_AT(entries, base + 2));
+    STREAMING_GROUP(STREAMING_LAND_LEAD_UP) = streaming_atomic_load(STREAMING_AT(entries, base + 3));
+    STREAMING_GROUP(STREAMING_LAND_LEAD_DOWN) = streaming_atomic_load(STREAMING_AT(entries, base + 4));
 }
 
 // The landing launch's loop, by every thread `tid` of threadgroup `group`
@@ -284,12 +321,13 @@ STREAMING_FN void streaming_land_entry(STREAMING_SYSTEM_WORDS landing, u64 landi
 // `landing` (stride `landing_stride`) of at most `capacity` entries,
 // awaited by the rule on the slot at `slot` (stride `slot_stride`), each
 // entry's items converted through the includer's hooks, the launch's
-// counters at `counters`. It returns once the threadgroup has stopped and
-// arrived. A launch that lands nothing (no record converts: where the host
-// tier places) does not call it: an entry of no items has no claims.
+// counters at `counters` and device-local entry cache at `entries`. It
+// returns once the threadgroup has stopped and arrived. A launch that lands
+// nothing (no record converts: where the host tier places) does not call it:
+// an entry of no items has no claims.
 STREAMING_FN void streaming_land(STREAMING_LAND_PARAM, STREAMING_SYSTEM_WORDS landing, u64 landing_stride,
-    STREAMING_SYSTEM_WORDS slot, u64 slot_stride, u64 q, STREAMING_ATOMIC_WORDS counters, u32 capacity, u32 groups,
-    STREAMING_GROUP_PARAM, u32 tid) {
+    STREAMING_SYSTEM_WORDS slot, u64 slot_stride, u64 q, STREAMING_ATOMIC_WORDS counters,
+    STREAMING_ATOMIC_WORDS entries, u32 capacity, u32 groups, STREAMING_GROUP_PARAM, u32 tid) {
     const u32 gate = streaming_land_items(STREAMING_LAND_ARG, STREAMING_LAND_GATE);
     const u32 up = streaming_land_items(STREAMING_LAND_ARG, STREAMING_LAND_UP);
     const u32 per_entry = gate + up + streaming_land_items(STREAMING_LAND_ARG, STREAMING_LAND_DOWN);
@@ -309,8 +347,8 @@ STREAMING_FN void streaming_land(STREAMING_LAND_PARAM, STREAMING_SYSTEM_WORDS la
             if (tid == 0u) {
                 const u32 entry = u32(STREAMING_GROUP(STREAMING_LAND_CLAIM)) / per_entry;
                 if (entry >= known) {
-                    const int count =
-                        streaming_land_await(landing, landing_stride, slot, slot_stride, q, entry, counters);
+                    const int count = streaming_land_await(
+                        landing, landing_stride, slot, slot_stride, q, entry, counters, entries, capacity);
                     if (count < 0)
                         STREAMING_GROUP(STREAMING_LAND_CLAIM) = -1;
                     else
@@ -318,7 +356,7 @@ STREAMING_FN void streaming_land(STREAMING_LAND_PARAM, STREAMING_SYSTEM_WORDS la
                 }
                 if (STREAMING_GROUP(STREAMING_LAND_CLAIM) >= 0 && int(entry) != read) {
                     read = int(entry);
-                    streaming_land_entry(landing, landing_stride, entry, streaming_group);
+                    streaming_land_entry_cached(entries, entry, streaming_group);
                 }
             }
             streaming_barrier();
@@ -341,16 +379,21 @@ STREAMING_FN void streaming_land(STREAMING_LAND_PARAM, STREAMING_SYSTEM_WORDS la
         // takes the next.
         streaming_barrier();
         // The next claim, taken now and loaded at once where its entry is
-        // known landed or the head shows it (one look, no wait).
+        // known landed or HEARD shows it (one device-local look, no PCIe).
         if (tid == 0u) {
             const int next = streaming_atomic_add(STREAMING_AT(counters, STREAMING_LAND_CLAIMS), 1);
             const u32 next_entry = u32(next) / per_entry;
-            if (next_entry >= known)
-                known = max(known, streaming_land_count(landing, landing_stride, q));
+            if (next_entry >= known) {
+                const u32 heard_count = u32(streaming_atomic_load(STREAMING_AT(counters, STREAMING_LAND_HEARD))) >> 1;
+                if (heard_count > known) {
+                    streaming_system_fence();
+                    known = heard_count;
+                }
+            }
             const bool landed = next_entry < known;
             if (landed && int(next_entry) != read) {
                 read = int(next_entry);
-                streaming_land_entry(landing, landing_stride, next_entry, streaming_group);
+                streaming_land_entry_cached(entries, next_entry, streaming_group);
             }
             STREAMING_GROUP(STREAMING_LAND_CLAIM) = next;
             STREAMING_GROUP(STREAMING_LAND_LANDED) = landed ? 1 : 0;
@@ -364,11 +407,12 @@ STREAMING_FN void streaming_land(STREAMING_LAND_PARAM, STREAMING_SYSTEM_WORDS la
                 STREAMING_GROUP(STREAMING_LAND_TO), next_lead, streaming_land_item_of(next, gate, up, next_tensor));
         }
         streaming_land_place(STREAMING_LAND_ARG, tensor, from, to, lead, item);
-        // The item's stores, every thread's, before thread 0's count of it;
-        // the entry's last item's count, before its DONE.
+        // The item's stores, every thread's, before thread 0's device-scope
+        // count of it; only the entry's last item flushes to system scope
+        // before storing host-visible DONE.
         streaming_publish_barrier();
         if (tid == 0u) {
-            streaming_system_fence();
+            streaming_device_fence();
             const int landed = streaming_atomic_add(STREAMING_AT(counters, STREAMING_LAND_ITEMS + int(entry)), 1);
             if (landed + 1 == int(per_entry)) {
                 streaming_system_fence();

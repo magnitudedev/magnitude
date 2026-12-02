@@ -71,13 +71,19 @@ __global__ void routed_expand_stage(SEISMIC_KERNEL_PARAMS) {
         const Epi epi{SEISMIC_RESULT_1_OUT, SEISMIC_RESULT_1_STRIDE_0};                                     \
         const auto gate = KERNEL_W2_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_GATE));                            \
         const auto up = KERNEL_W3_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_UP));                                \
-        if (SEISMIC_DIM_M == 1)                                                                             \
-            projection::gemv_segment_ready<Shape>(shared, projection::shared_row_after_dependency(pro, SEISMIC_DIM_H), \
-                                                  1u, SEISMIC_DIM_H / 64, group, SEISMIC_DIM_S, gate, up, epi); \
-        else                                                                                                \
+        if constexpr (Shape::NB == 1) {                                                                     \
+            if (SEISMIC_DIM_M == 1)                                                                         \
+                projection::gemv_segment_ready<Shape>(shared, projection::shared_row_after_dependency(pro, SEISMIC_DIM_H), \
+                                                      1u, SEISMIC_DIM_H / 64, group, SEISMIC_DIM_S, gate, up, epi); \
+            else                                                                                            \
+                projection::gemv_segment_ready<Shape>(shared, projection::after_dependency(pro),            \
+                                                      (unsigned)SEISMIC_DIM_M, SEISMIC_DIM_H / 64, group,   \
+                                                      SEISMIC_DIM_S, gate, up, epi);                        \
+        } else {                                                                                            \
             projection::gemv_segment_ready<Shape>(shared, projection::after_dependency(pro),                \
                                                   (unsigned)SEISMIC_DIM_M, SEISMIC_DIM_H / 64, group,       \
                                                   SEISMIC_DIM_S, gate, up, epi);                            \
+        }                                                                                                   \
     } while (0)
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPAND_CHOICE

@@ -101,7 +101,7 @@ mod resident_weights;
 mod resources;
 
 pub use completion::{Completed, Completion, CompletionWake};
-pub use experts::derived::{import_host_slots, import_slots};
+pub use experts::derived::{import_host_slots, import_slots, import_slots_with_demand};
 /// A process whose footprint a grant is credited by (`memory::ledger::Grant`).
 pub use seismic::ProcessId;
 pub use stored_table::{Prefetched, TableWaits};
@@ -147,11 +147,11 @@ pub use native::tuning_survey;
 pub use native::{
     AttestedPrograms, CatalogError, CatalogFailure, MIN_SAMPLE_SECONDS, NumericalProfile,
     PinnedChoice, PointShape, QualificationCase, QualificationReport, ROTATION_LAYERS, Receipt,
-    ResolvedNumericalProfile, SEARCH_SETTINGS, SEARCH_VERSION, STANDARD_TUNING_BUDGET,
-    SearchProgress, TRACE_SCHEMA, TUNING_CONTEXTS, TUNING_ROWS, TracedWork, TunedEntry,
-    TuningContext, TuningEvent, TuningLimits, TuningObserver, TuningOrigin, TuningRoom, RoomNow,
-    TuningSettings, TuningTrace, TuningWeightSource, UnpreparedUnits, UnreportedTuning,
-    ZeroTuningWeights, attention_points, row_points,
+    ReloadableComponents, ResolvedNumericalProfile, SEARCH_SETTINGS, SEARCH_VERSION,
+    STANDARD_TUNING_BUDGET, SearchProgress, TRACE_SCHEMA, TUNING_CONTEXTS, TUNING_ROWS,
+    TracedWork, TunedEntry, TuningContext, TuningEvent, TuningLimits, TuningObserver,
+    TuningOrigin, TuningRoom, RoomNow, TuningSettings, TuningTrace, TuningWeightSource,
+    UnpreparedUnits, UnreportedTuning, ZeroTuningWeights, attention_points, row_points,
 };
 pub use operation::{
     AheadVerdict, ChainEntry, CommittedClass, DraftForm, DraftShape, ExecutableKind, FeatureReader, FeatureRows, FeatureSpan, FrontKind, FrontRow, FrontRows, Guess, GuessKind, HeadFeatures,
@@ -176,6 +176,7 @@ pub use planning::{
     CONVERSATION_CHECKPOINTS, CPU_IMAGE_CELLS, CapabilityPlan, ComponentPlan, ComponentSelection,
     ConvolutionBinding, ConvolvedLayerBinding, CorrectorBinding, CorrectorLayerBinding,
     DenseBinding, DenseBranchBinding, DenseScales, DeviceProcessBytes, DraftBlockBinding,
+    bank_growth_device_claim_bytes, device_claim_bytes_for_allocations,
     DraftProgramPlan, DrafterProgramPlan, DraftWidths,
     BankForm, ChargedDraft, EmbeddingBinding, ExecutionPlan, ExecutionPlanDraft, ExecutionPlanner, FeaturesBinding, FloorForms, HeldForm, HeldBound, HeldCharge, Placed, Unplaced, WeightBound,
     FeedForwardProgramSlot, FlightDepth, GraphSlots, HeadBinding, HeadProgramPlan, HostProcessBytes,

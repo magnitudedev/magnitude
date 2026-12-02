@@ -703,11 +703,31 @@ pub struct DraftDefinition {
 }
 
 impl DraftDefinition {
-    /// The most tokens one block drafts.
+    /// The most tokens one native trained block drafts.
     pub fn max_proposals(&self) -> u64 {
         match self.layout {
             BlockLayout::MaskSlots => self.block_size - 1,
             BlockLayout::AnchorFirst => self.block_size,
+        }
+    }
+
+    /// Whether this draft's backbone and readout have no per-slot learned
+    /// weights, so a single block pass can append block-causal lookahead tail
+    /// mask rows past `block_size` without perturbing `0..block_size`.
+    pub fn supports_lookahead_tail(&self) -> bool {
+        matches!(self.method, DraftMethod::DFlash | DraftMethod::DSpark { .. })
+    }
+
+    /// The most tokens one block pass may draft, including any block-causal
+    /// lookahead tail filling the already-paid power-of-two target verify row
+    /// class (`(1 + native).next_power_of_two() - 1`) for slot-agnostic block
+    /// drafters (`DFlash`, `DSpark`).
+    pub fn extended_max_proposals(&self) -> u64 {
+        let native = self.max_proposals();
+        if self.supports_lookahead_tail() {
+            (native + 1).next_power_of_two() - 1
+        } else {
+            native
         }
     }
 
@@ -722,7 +742,11 @@ impl DraftDefinition {
             return self.block_size;
         }
         let rows = (self.proposal_row(proposals.max(1) - 1) + 1).max(2);
-        rows.min(self.block_size)
+        if self.supports_lookahead_tail() {
+            rows
+        } else {
+            rows.min(self.block_size)
+        }
     }
 
     /// The block row whose output drafts proposal `proposal` (the token at

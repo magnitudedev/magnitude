@@ -163,15 +163,16 @@ pub use fabric::{
 pub use fence::{FenceCapability, FenceError, HostTimeline, MultiProducerTimeline, TimelineObserver, TimelinePoint};
 pub use lease::{BufferLease, LeasePool, ReaderPin, ReaderRetirementTracker, SlotKey};
 pub use metrics::{
-    BusLedger, BusMetrics, BusReservation, FabricMetricsStore, FenceReservationId, LinkLedger,
-    LinkMetrics, TransferQuote,
+    ActiveDemandPhase, BusLedger, BusMetrics, BusReservation, FabricHorizon, FabricMetricsStore,
+    FenceReservationId, LinkHeadroom, LinkLedger, LinkMetrics, TransferQuote,
 };
 pub use plane::{
-    global_plane, BatchId, BlockingClearedHook, BlockingClearedHookGuard, ClaimedBatch, ClaimedOp, IntermediateSlotGuard,
-    IntermediateSlotReserve, IoPlane, OpState, OwnerTag, PhysicalOpId, PipelineHandle, SubmitError,
-    SubscriberId, TransferHandle, TransferOutcome, TransferRequest, TransformTask, BUS_HOST_DDR,
-    BUS_PCIE_ROOT, BUS_UNIFIED_FABRIC, DOMAIN_DEVICE_VRAM, DOMAIN_HOST_RAM, DOMAIN_STORAGE,
-    LINK_COPY_D2H, LINK_COPY_H2D, LINK_STORAGE_NVME,
+    global_plane, BatchId, BlockingClearedHook, BlockingClearedHookGuard, ClaimedBatch, ClaimedOp,
+    DemandClaimGuard, DemandPhaseGuard, IntermediateSlotGuard, IntermediateSlotReserve, IoPlane,
+    OpState, OwnerTag, PhysicalOpId, PipelineHandle, SubmitError, SubscriberId, TransferHandle,
+    TransferOutcome, TransferRequest, TransformTask, BUS_HOST_DDR, BUS_PCIE_ROOT,
+    BUS_UNIFIED_FABRIC, DOMAIN_DEVICE_VRAM, DOMAIN_HOST_RAM, DOMAIN_STORAGE, LINK_COPY_D2H,
+    LINK_COPY_H2D, LINK_STORAGE_NVME,
 };
 pub use schedule::{
     BatchCompatibility, ContentKey, GlobalUrgency, LocalDeadline, PlacementRequirement,

@@ -105,7 +105,7 @@ impl ResidentTable {
     /// serves (`DeviceTable::hold_places`).
     pub fn staging_bytes(&self) -> u64 {
         match self {
-            Self::Streamed(table) => table.staging.borrow().values().map(seismic::Tensor::storage_bytes).sum(),
+            Self::Streamed(table) => table.staging.borrow().values().map(|slot| slot.tensor.storage_bytes()).sum(),
             Self::Whole | Self::Stored(_) => 0,
         }
     }
@@ -209,7 +209,7 @@ pub struct DeviceTable {
     /// each bring the table's lanes can have in flight at the class held
     /// (`TableFlights::stagings`), each written again only once the
     /// conversion that last read it has completed.
-    staging: RefCell<seismic::FlightRing<seismic::Tensor, seismic::NativeTensorBatchCompletion>>,
+    staging: RefCell<seismic::FlightRing<StagingSlot, seismic::NativeTensorBatchCompletion>>,
     /// The rows one staging holds, as `stored`.
     staging_rows: u64,
     stored: seismic::Element,
@@ -466,11 +466,19 @@ impl crate::settle::Owed for DeviceTable {
     }
 }
 
+/// One staging tensor in [`DeviceTable`]'s flight ring, tagged with whether it
+/// belongs to the permanent floor (`ArenaClaim`) or an elastic prompt-group
+/// class (`GroupClass` / `CacheKind::GraphSlots`).
+struct StagingSlot {
+    tensor: seismic::Tensor,
+    floor: bool,
+}
+
 /// Additional stagings allocated by [`DeviceTable::prepare_places`] and
 /// installed infallibly by [`DeviceTable::install_places`].
 pub struct PreparedStagings {
     target: usize,
-    grown: Vec<seismic::Tensor>,
+    grown: Vec<StagingSlot>,
 }
 
 impl DeviceTable {
@@ -588,7 +596,10 @@ impl DeviceTable {
             reads: Mutex::new(Some(reads)),
             filler: Some(filler),
         };
-        table.hold_places(charges, 1).map_err(|error| failed(&error))?;
+        let prepared = table
+            .prepare_places_with_floor(charges, 1, true)
+            .map_err(|error| failed(&error))?;
+        table.install_places(prepared);
         Ok(table)
     }
 
@@ -599,24 +610,55 @@ impl DeviceTable {
         charges: &seismic::Charges,
         places: usize,
     ) -> Result<PreparedStagings, seismic::TensorError> {
+        self.prepare_places_with_floor(charges, places, false)
+    }
+
+    fn prepare_places_with_floor(
+        &self,
+        charges: &seismic::Charges,
+        places: usize,
+        floor: bool,
+    ) -> Result<PreparedStagings, seismic::TensorError> {
         let target = self.flights.stagings(places);
         let need = target.saturating_sub(self.staging.borrow().len());
         let mut grown = Vec::with_capacity(need);
         for _ in 0..need {
-            grown.push(staging(charges, &self.slots, self.stored, self.staging_rows)?);
+            let tensor = staging(charges, &self.slots, self.stored, self.staging_rows)?;
+            grown.push(StagingSlot { tensor, floor });
         }
         Ok(PreparedStagings { target, grown })
     }
 
-    /// Install stagings prepared by [`Self::prepare_places`]. Infallible.
-    pub fn install_places(&self, prepared: PreparedStagings) {
-        let mut grown = prepared.grown.into_iter();
+    /// Single floor-aware detach/retire owner for both downward `install_places`
+    /// and `take_places`/`release_places`: detaches non-floor (`GroupClass`)
+    /// stagings first so permanent floor stagings (`ArenaClaim`) are never
+    /// dropped in their place even after ring rotation, returning completed
+    /// detached tensors without dropping them so callers can free pinned host
+    /// backing off the scheduler thread.
+    fn shrink_places(&self, target: usize) -> Vec<seismic::Tensor> {
         self.staging
             .borrow_mut()
-            .resize(prepared.target, || -> Result<seismic::Tensor, std::convert::Infallible> {
-                Ok(grown.next().expect("prepared stagings cover target"))
-            })
-            .expect("installing prepared stagings is infallible");
+            .shrink_take_where(target, |slot| !slot.floor)
+            .into_iter()
+            .map(|slot| slot.tensor)
+            .collect()
+    }
+
+    /// Install stagings prepared by [`Self::prepare_places`]. Infallible.
+    /// Downward installs shrink through [`Self::shrink_places`] so permanent
+    /// floor stagings (`ArenaClaim`) are preserved ahead of class stagings
+    /// (`GroupClass`) even after ring rotation.
+    pub fn install_places(&self, prepared: PreparedStagings) {
+        if prepared.target < self.staging.borrow().len() {
+            drop(self.shrink_places(prepared.target));
+            return;
+        }
+        let mut ring = self.staging.borrow_mut();
+        let mut grown = prepared.grown.into_iter();
+        ring.resize(prepared.target, || -> Result<StagingSlot, std::convert::Infallible> {
+            Ok(grown.next().expect("prepared stagings cover target"))
+        })
+        .expect("installing prepared stagings is infallible");
     }
 
     /// Hold the stagings a class of `places` places has in flight
@@ -629,15 +671,18 @@ impl DeviceTable {
         Ok(())
     }
 
-    /// The floor's stagings alone held again, a class's released: the
-    /// floor's are held from the table's start, so none is made.
+    /// Detach the non-floor stagings beyond the floor's without dropping them
+    /// so the caller can free pinned host backing off the scheduler thread,
+    /// preserving permanent floor stagings (`ArenaClaim`) even after rotation.
+    pub fn take_places(&self) -> Vec<seismic::Tensor> {
+        self.shrink_places(self.flights.stagings(1))
+    }
+
+    /// The floor's stagings alone held again, a class's released: releases
+    /// non-floor (`GroupClass`) stagings first so permanent floor stagings
+    /// (`ArenaClaim`) are never dropped in their place even after ring rotation.
     pub fn release_places(&self) {
-        self.staging
-            .borrow_mut()
-            .resize(self.flights.stagings(1), || -> Result<seismic::Tensor, String> {
-                panic!("invariant violated: a table's floor stagings made as its class is released")
-            })
-            .expect("a release makes no staging");
+        drop(self.take_places());
     }
 
     /// The bytes of the stagings a class of `places` places holds
@@ -905,7 +950,7 @@ impl DeviceTable {
         );
         let mut ring = self.staging.borrow_mut();
         let mut entry = ring.next().map_err(|error| format!("device table: {error}"))?;
-        if let Some(converted) = self.bring(tiles, taken, served, entry.value())? {
+        if let Some(converted) = self.bring(tiles, taken, served, &mut entry.value().tensor)? {
             entry.submitted(converted);
         }
         Ok(())
@@ -1460,5 +1505,175 @@ mod tests {
         );
         assert_eq!(table.staging.borrow().len(), floor_len, "failed growth leaves the floor ring untouched");
         assert_eq!(tally.held(), 0, "partially allocated stagings are dropped on failure");
+    }
+
+    #[test]
+    fn hold_places_and_release_preserve_floor_after_rotation_and_intermediate_shrink() {
+        if let Some(requested) = seismic::testing::requested_backend() {
+            if requested != BackendName::Cpu {
+                seismic::testing::record_selected_none(requested);
+                return;
+            }
+        }
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let device = crate::test_support::open_backend(&catalog, BackendName::Cpu).unwrap();
+        let floor_tally = Arc::new(seismic::memory::Tally::unbounded(seismic::StoreIdentity::HostRam));
+        let floor_charges = device.charges_in(seismic::Contract::DeviceOnly, floor_tally.clone());
+        let table = DeviceTable::new(
+            &floor_charges,
+            Element::f32(),
+            Element::f32(),
+            8,
+            &[3],
+            4,
+            2,
+            4,
+            crate::planning::TableFlights { flights: crate::FlightDepth::SERIAL, lanes: 1, fronts: false },
+            DirectoryForm::Dense,
+            Box::new(Rows),
+            None,
+        )
+        .unwrap();
+        let table = Rc::new(table);
+        let resident = ResidentTable::streamed(table.clone());
+        let floor_len = table.staging.borrow().len();
+        let floor_held_initial = floor_tally.held();
+
+        // Grow to places=4 under a separate class tally.
+        let class_tally = Arc::new(seismic::memory::Tally::unbounded(seismic::StoreIdentity::HostRam));
+        let class_charges = device.charges_in(seismic::Contract::DeviceOnly, class_tally.clone());
+        table.hold_places(&class_charges, 4).unwrap();
+        let places4_len = table.staging.borrow().len();
+        assert!(places4_len > floor_len);
+        let class_full = class_tally.held();
+        assert!(class_full > 0, "class stagings must charge class tally");
+
+        // Rotate the ring so floor stagings sit at the front and class stagings
+        // at the back (the order naive `FlightRing::resize` would drop!).
+        for row in [0i32, 2, 4, 6, 0, 2] {
+            let _ = resident.indices(&[row]).unwrap();
+        }
+
+        // Shrink to an intermediate class (`places=2`) through `install_places`.
+        table.hold_places(&class_charges, 2).unwrap();
+        let places2_len = table.staging.borrow().len();
+        assert!(places2_len >= floor_len && places2_len < places4_len);
+        assert_eq!(
+            floor_tally.held(),
+            floor_held_initial,
+            "intermediate shrink must never drop floor stagings"
+        );
+        assert_eq!(
+            table.staging.borrow().values().filter(|s| s.floor).count(),
+            floor_len,
+            "all floor stagings must survive intermediate shrink"
+        );
+        assert!(
+            class_tally.held() <= class_full,
+            "intermediate shrink must not grow class charge"
+        );
+        if places2_len > floor_len {
+            assert!(class_tally.held() > 0, "remaining class stagings keep class tally live");
+        }
+
+        // Shrink back to floor (`release_places`): all class charge drops to 0,
+        // all floor stagings remain intact.
+        table.release_places();
+        assert_eq!(table.staging.borrow().len(), floor_len);
+        assert!(table.staging.borrow().values().all(|s| s.floor));
+        assert_eq!(floor_tally.held(), floor_held_initial);
+        assert_eq!(class_tally.held(), 0);
+    }
+
+    /// Exercises `8 -> smaller (4) -> 1 (via take_places) -> 8` after ring
+    /// rotation, verifying both floor identity preservation and clear
+    /// separation between detaching class stagings from the ring and
+    /// releasing their ledger bytes when the off-thread drop runs.
+    #[test]
+    fn take_places_preserves_floor_and_separates_off_thread_drop_across_8_4_1_8() {
+        if let Some(requested) = seismic::testing::requested_backend() {
+            if requested != BackendName::Cpu {
+                seismic::testing::record_selected_none(requested);
+                return;
+            }
+        }
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let device = crate::test_support::open_backend(&catalog, BackendName::Cpu).unwrap();
+        let floor_tally = Arc::new(seismic::memory::Tally::unbounded(seismic::StoreIdentity::HostRam));
+        let floor_charges = device.charges_in(seismic::Contract::DeviceOnly, floor_tally.clone());
+        let table = DeviceTable::new(
+            &floor_charges,
+            Element::f32(),
+            Element::f32(),
+            16,
+            &[3],
+            4,
+            2,
+            4,
+            crate::planning::TableFlights { flights: crate::FlightDepth::SERIAL, lanes: 1, fronts: false },
+            DirectoryForm::Dense,
+            Box::new(Rows),
+            None,
+        )
+        .unwrap();
+        let table = Rc::new(table);
+        let resident = ResidentTable::streamed(table.clone());
+        let floor_len = table.staging.borrow().len();
+        let floor_held_initial = floor_tally.held();
+
+        let class_tally = Arc::new(seismic::memory::Tally::unbounded(seismic::StoreIdentity::HostRam));
+        let class_charges = device.charges_in(seismic::Contract::DeviceOnly, class_tally.clone());
+
+        // 1 -> 8
+        table.hold_places(&class_charges, 8).unwrap();
+        let places8_len = table.staging.borrow().len();
+        assert!(places8_len > floor_len);
+        let class_8_held = class_tally.held();
+        assert!(class_8_held > 0);
+
+        // Rotate so floor stagings sit at the front of the ring.
+        for row in [0i32, 2, 4, 6, 8, 10, 0, 2] {
+            let _ = resident.indices(&[row]).unwrap();
+        }
+
+        // 8 -> 4 (smaller install): floor preserved intact.
+        table.hold_places(&class_charges, 4).unwrap();
+        let places4_len = table.staging.borrow().len();
+        assert!(places4_len > floor_len && places4_len < places8_len);
+        assert_eq!(floor_tally.held(), floor_held_initial);
+        assert_eq!(table.staging.borrow().values().filter(|s| s.floor).count(), floor_len);
+        let class_4_held = class_tally.held();
+        assert!(class_4_held > 0 && class_4_held <= class_8_held);
+
+        // Rotate again before detaching to floor (`4 -> 1` via `take_places`).
+        for row in [0i32, 2, 4, 6] {
+            let _ = resident.indices(&[row]).unwrap();
+        }
+        let detached = table.take_places();
+        assert_eq!(detached.len(), places4_len - floor_len);
+        assert_eq!(table.staging.borrow().len(), floor_len);
+        assert!(table.staging.borrow().values().all(|s| s.floor));
+        assert_eq!(floor_tally.held(), floor_held_initial, "floor must never be detached");
+        // Off-thread drop separation: ring is already at floor, yet ledger bytes
+        // stay charged to `class_tally` until the async release worker drops `detached`.
+        assert_eq!(
+            class_tally.held(),
+            class_4_held,
+            "ledger bytes must stay held until detached tensors actually drop"
+        );
+        drop(detached);
+        assert_eq!(
+            class_tally.held(),
+            0,
+            "dropping detached class stagings returns all class ledger bytes"
+        );
+        assert_eq!(floor_tally.held(), floor_held_initial);
+
+        // 1 -> 8 (regrow cleanly after off-thread drop).
+        table.hold_places(&class_charges, 8).unwrap();
+        assert_eq!(table.staging.borrow().len(), places8_len);
+        assert_eq!(table.staging.borrow().values().filter(|s| s.floor).count(), floor_len);
+        assert_eq!(floor_tally.held(), floor_held_initial);
+        assert_eq!(class_tally.held(), class_8_held);
     }
 }

@@ -93,6 +93,47 @@ impl CellTable {
         }
     }
 
+    /// Pool-Adjacent-Violators (PAV) monotone non-increasing isotonic regression
+    /// over rank cells `0..E` in O(E) time. Conserves total `seen` and `used`
+    /// within each pooled block while eliminating finite-sample rank inversions
+    /// where a colder rank cell has a higher empirical hit rate than a hotter
+    /// one.
+    fn build_isotonic_prefix(cells: &[(f64, f64)], prefix: &mut [Prefix]) {
+        let mut stack: Vec<(usize, usize, f64, f64)> = Vec::with_capacity(cells.len());
+        for (i, &(seen, used)) in cells.iter().enumerate() {
+            if seen <= 0.0 {
+                continue;
+            }
+            stack.push((i, i + 1, seen, used));
+            while stack.len() >= 2 {
+                let n = stack.len();
+                let (prev_start, _, prev_seen, prev_used) = stack[n - 2];
+                let (_, cur_end, cur_seen, cur_used) = stack[n - 1];
+                if prev_used * cur_seen < cur_used * prev_seen {
+                    stack[n - 2] = (prev_start, cur_end, prev_seen + cur_seen, prev_used + cur_used);
+                    stack.pop();
+                } else {
+                    break;
+                }
+            }
+        }
+        let mut acc = Prefix::default();
+        prefix[0] = acc;
+        let mut blk = 0usize;
+        for (i, &(seen, _)) in cells.iter().enumerate() {
+            while blk < stack.len() && stack[blk].1 <= i {
+                blk += 1;
+            }
+            if seen > 0.0 {
+                let (_, _, b_seen, b_used) = stack[blk];
+                let rate = b_used / b_seen;
+                acc.seen += seen;
+                acc.used += seen * rate;
+            }
+            prefix[i + 1] = acc;
+        }
+    }
+
     /// Rebuild `prefix_now` (at `epoch`) and `prefix_next` (for any later epoch
     /// with no new counts) in O(E).
     fn rebuild_prefix(&mut self, epoch: u64) {
@@ -113,6 +154,33 @@ impl CellTable {
             self.prefix_now[i + 1] = now;
             self.prefix_next[i + 1] = next;
         }
+    }
+
+    /// Rebuild `prefix_now` and `prefix_next` in O(E) with monotone
+    /// non-increasing PAV smoothing across rank cells `0..E`. Used by the
+    /// long-term history tables (`history` and `far`) so finite-sample noise
+    /// never inverts hotter history ranks below colder ones during eviction.
+    fn rebuild_isotonic_prefix(&mut self, epoch: u64) {
+        assert!(epoch >= self.epoch, "calibration table at epoch {} rolled to {epoch}", self.epoch);
+        self.epoch = epoch;
+        let len = self.cells.len();
+        let mut raw_now = Vec::with_capacity(len);
+        let mut raw_next = Vec::with_capacity(len);
+        for cell in &mut self.cells {
+            if let Some((prev, curr)) = cell.read(epoch) {
+                raw_now.push((
+                    f64::from(prev.seen) + f64::from(curr.seen),
+                    f64::from(prev.used) + f64::from(curr.used),
+                ));
+                let rolled = if !curr.is_empty() { curr } else { prev };
+                raw_next.push((f64::from(rolled.seen), f64::from(rolled.used)));
+            } else {
+                raw_now.push((0.0, 0.0));
+                raw_next.push((0.0, 0.0));
+            }
+        }
+        Self::build_isotonic_prefix(&raw_now, &mut self.prefix_now);
+        Self::build_isotonic_prefix(&raw_next, &mut self.prefix_next);
     }
 
     /// Pooled `(seen, used)` over cells `[lo, hi)` at `epoch`, in O(1).
@@ -164,6 +232,8 @@ struct RingSlot {
     /// on live calibration only; empty on shadow calibration.
     front_rows: Vec<Vec<SampleEntry>>,
     history: Vec<SampleEntry>,
+    /// Optional `Tier::HOST` (`V + H`) history sample; empty on UMA / single-tier.
+    history_host: Vec<SampleEntry>,
     picked: Vec<bool>,
 }
 
@@ -179,6 +249,7 @@ impl RingSlot {
             route: vec![SampleEntry::default(); experts],
             front_rows: Vec::new(),
             history: vec![SampleEntry::default(); experts],
+            history_host: Vec::new(),
             picked: vec![false; experts],
         }
     }
@@ -194,6 +265,7 @@ impl RingSlot {
             + self.front_rows.iter().map(|r| r.capacity() * size_of::<SampleEntry>()).sum::<usize>();
         (self.route.capacity() * size_of::<SampleEntry>()
             + self.history.capacity() * size_of::<SampleEntry>()
+            + self.history_host.capacity() * size_of::<SampleEntry>()
             + self.picked.capacity() * size_of::<bool>()
             + front_bytes) as u64
     }
@@ -282,6 +354,9 @@ pub(super) struct Calibration {
     /// History-order table counted at lead `max_depths + 1`, rolling on the
     /// group's tier-0 epoch; lazily allocated on first count.
     history: Option<Box<CellTable>>,
+    /// `Tier::HOST` (`V + H`) history-order table; lazily allocated only on
+    /// 3-tier discrete GPUs (`history.has_host_tier()`).
+    history_host: Option<Box<CellTable>>,
     /// Instrument table for §8 A1, counted at lead `⌈τ_0 / ā⌉`; lazily
     /// allocated on first count on live calibration only.
     far: Option<Box<CellTable>>,
@@ -299,7 +374,11 @@ pub(super) struct Calibration {
     /// Decode step count when `prompt_sample` was last logged (decoupled from
     /// `prompt_base` so `history_prob` blends each new request's prompt union
     /// smoothly over `⌈E / k⌉` decode steps after prefill).
-    prompt_logged_at: Option<u64>,
+    /// `decode_count` when `prompt_sample` was last logged (to detect multi-chunk
+    /// prefill of the same request and `has_stale_decode_pool`), paired with
+    /// `history.decode_steps(layer)` at that moment so `history_prior` blends out
+    /// `prompt_sample` over `⌈E / k⌉` actual decode tokens rather than verify steps.
+    prompt_logged_at: Option<(u64, u64)>,
     prompt_sample: Vec<SampleEntry>,
     /// Cumulative row-weighted per-expert prompt priors summed across all
     /// prefill chunks of the current request (`prompt_logged_at == Some(decode_count)`),
@@ -323,6 +402,8 @@ pub(super) struct Calibration {
     latest_chose: Vec<Vec<bool>>,
     /// Cached history sample for §8 A1 diagnostics (`history` and `far`).
     latest_history: Vec<SampleEntry>,
+    /// Cached `Tier::HOST` (`V + H`) history sample; empty on UMA / single-tier.
+    latest_history_host: Vec<SampleEntry>,
     /// Reusable O(E) scratch buffers (zero allocations per step).
     scratch_order: Vec<usize>,
     scratch_keys: Vec<f32>,
@@ -380,6 +461,7 @@ impl Calibration {
             route: std::array::from_fn(|_| std::array::from_fn(|_| None)),
             fell: std::array::from_fn(|_| None),
             history: None,
+            history_host: None,
             far: None,
             ring: Vec::new(),
             decode_count: 0,
@@ -397,6 +479,7 @@ impl Calibration {
             latest_rows: vec![vec![SampleEntry::default(); experts]],
             latest_chose: vec![vec![false; experts]],
             latest_history: vec![cold_entry; experts],
+            latest_history_host: Vec::new(),
             scratch_order: (0..experts).collect(),
             scratch_keys: vec![0.0; experts],
             scratch_picked: vec![false; experts],
@@ -471,6 +554,7 @@ impl Calibration {
         let mut route_dirty = [[false; DEPTHS]; FORMS];
         let mut fell_dirty = [false; DEPTHS];
         let mut history_dirty = false;
+        let mut history_host_dirty = false;
 
         for slot in &self.ring {
             if !slot.occupied {
@@ -502,6 +586,19 @@ impl Calibration {
                     epoch,
                 );
                 history_dirty = true;
+                if !slot.history_host.is_empty() {
+                    let host_table = self
+                        .history_host
+                        .get_or_insert_with(|| Box::new(CellTable::new(experts, initial_epoch)));
+                    count_sample(
+                        host_table,
+                        &slot.history_host,
+                        &self.scratch_picked,
+                        &mut self.scratch_class,
+                        epoch,
+                    );
+                    history_host_dirty = true;
+                }
             }
         }
 
@@ -557,7 +654,7 @@ impl Calibration {
                         .far
                         .get_or_insert_with(|| Box::new(CellTable::new(experts, initial_epoch)));
                     count_sample(far, &self.far_sample, &self.scratch_picked, &mut self.scratch_class, epoch);
-                    far.rebuild_prefix(epoch);
+                    far.rebuild_isotonic_prefix(epoch);
                     self.far_target = None;
                 }
             }
@@ -579,7 +676,13 @@ impl Calibration {
             }
         }
         if history_dirty {
-            self.history.as_mut().expect("dirty history table exists").rebuild_prefix(epoch);
+            self.history.as_mut().expect("dirty history table exists").rebuild_isotonic_prefix(epoch);
+        }
+        if history_host_dirty {
+            self.history_host
+                .as_mut()
+                .expect("dirty host history table exists")
+                .rebuild_isotonic_prefix(epoch);
         }
 
         // 3. Update last_read.
@@ -588,17 +691,37 @@ impl Calibration {
         }
 
         // 4. Build history sample (and capture into far slot if idle).
-        let prompt = self.prompt_logged_at.map(|logged_at| (self.prompt_sample.as_slice(), logged_at));
-        build_history_sample(
+        let decode_tokens = history.decode_steps(layer);
+        let prompt = self
+            .prompt_logged_at
+            .map(|(_, logged_tokens)| (self.prompt_sample.as_slice(), logged_tokens));
+        build_history_sample_for(
             self.experts,
             self.active,
-            self.decode_count,
+            decode_tokens,
             history,
             layer,
+            super::horizon::Tier::COMPUTE,
             prompt,
             &mut self.scratch_order,
             &mut self.latest_history,
         );
+        if history.has_host_tier() {
+            if self.latest_history_host.len() != self.experts {
+                self.latest_history_host.resize(self.experts, SampleEntry::default());
+            }
+            build_history_sample_for(
+                self.experts,
+                self.active,
+                decode_tokens,
+                history,
+                layer,
+                super::horizon::Tier::HOST,
+                prompt,
+                &mut self.scratch_order,
+                &mut self.latest_history_host,
+            );
+        }
         if self.is_live && self.far_target.is_none() {
             if let Some(lead) = tau_steps {
                 if lead >= 1 {
@@ -697,6 +820,14 @@ impl Calibration {
         slot.fell_recorded = false;
         slot.route.copy_from_slice(&self.latest_rows[0]);
         slot.history.copy_from_slice(&self.latest_history);
+        if !self.latest_history_host.is_empty() {
+            if slot.history_host.len() != self.experts {
+                slot.history_host.resize(self.experts, SampleEntry::default());
+            }
+            slot.history_host.copy_from_slice(&self.latest_history_host);
+        } else {
+            slot.history_host.clear();
+        }
         slot.picked.copy_from_slice(&self.scratch_picked);
         if self.is_live && front_depth > 1 {
             // Rows 1..front_depth may become row `f - 1` if row `f` falls.
@@ -718,13 +849,13 @@ impl Calibration {
     pub(super) fn log_prompt(&mut self, step: Step, union: &Rows, history: &History, layer: usize) {
         assert_eq!(union.experts, self.experts, "prompt union experts {} != layer experts {}", union.experts, self.experts);
         self.set_active(union.choices);
-        if self.prompt_logged_at != Some(self.decode_count) {
+        if self.prompt_logged_at.map(|(dc, _)| dc) != Some(self.decode_count) {
             self.prompt_accum.fill(0.0);
             self.prompt_rows = 0.0;
             self.latest_chose[0].fill(false);
         }
         extract_rows_keys(union, None, None, &mut self.scratch_keys, Some(self.scratch_picked.as_mut_slice()));
-        let chunk_rows = union.depths.len().max(1) as f64;
+        let chunk_rows = union.contributing_rows();
         self.prompt_rows += chunk_rows;
         let denom = self.prompt_rows;
         for e in 0..self.experts {
@@ -741,19 +872,37 @@ impl Calibration {
             &mut self.scratch_order,
             &mut self.prompt_sample,
         );
+        let decode_tokens = history.decode_steps(layer);
         self.prompt_base = Some(self.decode_count);
-        self.prompt_logged_at = Some(self.decode_count);
+        self.prompt_logged_at = Some((self.decode_count, decode_tokens));
         self.latest_rows[0].copy_from_slice(&self.prompt_sample);
-        build_history_sample(
+        build_history_sample_for(
             self.experts,
             self.active,
-            self.decode_count,
+            decode_tokens,
             history,
             layer,
-            Some((self.prompt_sample.as_slice(), self.decode_count)),
+            super::horizon::Tier::COMPUTE,
+            Some((self.prompt_sample.as_slice(), decode_tokens)),
             &mut self.scratch_order,
             &mut self.latest_history,
         );
+        if history.has_host_tier() {
+            if self.latest_history_host.len() != self.experts {
+                self.latest_history_host.resize(self.experts, SampleEntry::default());
+            }
+            build_history_sample_for(
+                self.experts,
+                self.active,
+                decode_tokens,
+                history,
+                layer,
+                super::horizon::Tier::HOST,
+                Some((self.prompt_sample.as_slice(), decode_tokens)),
+                &mut self.scratch_order,
+                &mut self.latest_history_host,
+            );
+        }
         self.latest_meta = Some(LatestMeta { step, form: Form::Prompt, front_depth: 0 });
     }
 
@@ -845,17 +994,32 @@ impl Calibration {
     /// Calibrated route probability for `expert` at `lead ∈ 1..=DEPTHS` from
     /// `row` (`0..=latest_front_depth()`) of the latest logged step, in O(1).
     pub(super) fn route_prob(&self, form: Form, lead: usize, row: usize, expert: usize, epoch: u64) -> f64 {
+        self.route_prob_for(form, lead, row, expert, epoch, super::horizon::Tier::COMPUTE)
+    }
+
+    /// Calibrated route probability for `expert` at `lead ∈ 1..=DEPTHS` from
+    /// `row` (`0..=latest_front_depth()`), using `tier`'s history probability
+    /// past `route_horizon(form)` and as `Form::Verify`'s prior.
+    pub(super) fn route_prob_for(
+        &self,
+        form: Form,
+        lead: usize,
+        row: usize,
+        expert: usize,
+        epoch: u64,
+        tier: super::horizon::Tier,
+    ) -> f64 {
         assert!((1..=DEPTHS).contains(&lead), "route lead {lead} out of range 1..={DEPTHS}");
         assert!(expert < self.experts, "expert {expert} out of range 0..{}", self.experts);
         if lead > self.route_horizon(form) {
-            return self.history_prob(expert, epoch);
+            return self.history_prob_for(expert, epoch, tier);
         }
         match self.latest_meta {
             Some(meta) => {
                 assert!(row <= meta.front_depth, "row {row} exceeds latest front_depth {}", meta.front_depth);
                 let entry = self.latest_rows[row][expert];
                 let prior = match form {
-                    Form::Verify => self.history_prob(expert, epoch),
+                    Form::Verify => self.history_prob_for(expert, epoch, tier),
                     Form::Front | Form::Prompt => f64::from(entry.prior),
                 };
                 Self::table_prob(
@@ -866,7 +1030,7 @@ impl Calibration {
                     epoch,
                 )
             }
-            None => self.history_prob(expert, epoch),
+            None => self.history_prob_for(expert, epoch, tier),
         }
     }
 
@@ -913,6 +1077,24 @@ impl Calibration {
             f64::from(entry.prior),
             epoch,
         )
+    }
+
+    /// Tier-aware calibrated history probability `p_∞` for `expert`: uses
+    /// `Tier::HOST`'s `V + H` Mattson half-life table when available on 3-tier
+    /// discrete GPUs, else `Tier::COMPUTE`'s table.
+    pub(super) fn history_prob_for(&self, expert: usize, epoch: u64, tier: super::horizon::Tier) -> f64 {
+        assert!(expert < self.experts, "expert {expert} out of range 0..{}", self.experts);
+        if tier == super::horizon::Tier::HOST && !self.latest_history_host.is_empty() {
+            let entry = self.latest_history_host[expert];
+            return Self::table_prob(
+                &self.history_host,
+                usize::from(entry.lo),
+                usize::from(entry.hi),
+                f64::from(entry.prior),
+                epoch,
+            );
+        }
+        self.history_prob(expert, epoch)
     }
 
     /// Calibrated prompt-table probabilities at leads `1..=DEPTHS` for each
@@ -974,7 +1156,12 @@ impl Calibration {
     /// decode (decode steps have run since the last prompt was logged), rather
     /// than the current request's prefill.
     pub(super) fn has_stale_decode_pool(&self) -> bool {
-        self.decode_count > 0 && self.prompt_logged_at != Some(self.decode_count)
+        self.decode_count > 0 && self.prompt_logged_at.map(|(dc, _)| dc) != Some(self.decode_count)
+    }
+
+    #[inline]
+    pub(super) fn decode_count(&self) -> u64 {
+        self.decode_count
     }
 
     #[inline]
@@ -1122,6 +1309,9 @@ impl Calibration {
         if let Some(history) = &self.history {
             total += size_of::<CellTable>() as u64 + history.bytes();
         }
+        if let Some(history_host) = &self.history_host {
+            total += size_of::<CellTable>() as u64 + history_host.bytes();
+        }
         if let Some(far) = &self.far {
             total += size_of::<CellTable>() as u64 + far.bytes();
         }
@@ -1146,6 +1336,7 @@ impl Calibration {
             total += (row.capacity() * size_of::<bool>()) as u64;
         }
         total += (self.latest_history.capacity() * size_of::<SampleEntry>()) as u64;
+        total += (self.latest_history_host.capacity() * size_of::<SampleEntry>()) as u64;
         total += (self.scratch_order.capacity() * size_of::<usize>()) as u64;
         total += (self.scratch_keys.capacity() * size_of::<f32>()) as u64;
         total += (self.scratch_picked.capacity() * size_of::<bool>()) as u64;
@@ -1391,9 +1582,11 @@ fn build_route_sample(
 /// - Steady state (`decode_count - logged_at >= ⌈E / k⌉`, or no prompt logged):
 ///   `history.rate(layer, expert)` directly from the live measured half-life.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn history_prior(
     history: &History,
     layer: usize,
+    tier: super::horizon::Tier,
     decode_count: u64,
     prompt_sample: Option<(&[SampleEntry], u64)>,
     expert: usize,
@@ -1401,7 +1594,7 @@ fn history_prior(
     experts: usize,
 ) -> f64 {
     let uniform = active as f64 / experts as f64;
-    let rate = history.rate(layer, expert).unwrap_or(uniform);
+    let rate = history.rate_for(layer, expert, tier).unwrap_or(uniform);
     if let Some((prompt, logged_at)) = prompt_sample {
         let min_steps = experts.div_ceil(active) as u64;
         let steps_since_prompt = decode_count.saturating_sub(logged_at);
@@ -1425,36 +1618,37 @@ fn history_prior(
 }
 
 /// Build a history-order sample descending by `(history_prior, history_rank)`
-/// with exact tie classes `[lo, hi)` for §8 A1 diagnostics.
+/// for `tier` with exact tie classes `[lo, hi)`.
 #[allow(clippy::too_many_arguments)]
-fn build_history_sample(
+fn build_history_sample_for(
     experts: usize,
     active: usize,
     decode_count: u64,
     history: &History,
     layer: usize,
+    tier: super::horizon::Tier,
     prompt_sample: Option<(&[SampleEntry], u64)>,
     order: &mut [usize],
     out: &mut [SampleEntry],
 ) {
-    let prior_of = |e: usize| history_prior(history, layer, decode_count, prompt_sample, e, active, experts) as f32;
+    let prior_of = |e: usize| history_prior(history, layer, tier, decode_count, prompt_sample, e, active, experts) as f32;
     for (i, slot) in order.iter_mut().enumerate() {
         *slot = i;
     }
     order.sort_unstable_by(|&a, &b| {
         prior_of(b)
             .total_cmp(&prior_of(a))
-            .then_with(|| history.rank(layer, b).cmp(&history.rank(layer, a)))
+            .then_with(|| history.rank_for(layer, b, tier).cmp(&history.rank_for(layer, a, tier)))
     });
     let mut lo = 0;
     while lo < experts {
         let rep = order[lo];
         let rep_prior = prior_of(rep).to_bits();
-        let rep_rank = history.rank(layer, rep);
+        let rep_rank = history.rank_for(layer, rep, tier);
         let mut hi = lo + 1;
         while hi < experts {
             let e = order[hi];
-            if prior_of(e).to_bits() == rep_prior && history.rank(layer, e) == rep_rank {
+            if prior_of(e).to_bits() == rep_prior && history.rank_for(layer, e, tier) == rep_rank {
                 hi += 1;
             } else {
                 break;
@@ -1780,6 +1974,33 @@ mod tests {
     }
 
     #[test]
+    fn multi_chunk_log_prompt_weights_union_by_contributing_rows() {
+        let experts = 8;
+        let choices = 2;
+        let mut cal = Calibration::new(experts, choices, 0);
+        let history = History::new(&[experts]);
+
+        // Large 512-token chunk routing expert 0 (512 * 2 = 1024 selections)
+        // followed by tiny 4-token tail chunk routing expert 1 (4 * 2 = 8 selections).
+        // `Rows::union` sets `depths = vec![0]`, so weighting by `depths.len()`
+        // would falsely weight them 1:1; weighting by `contributing_rows` weights 512:4.
+        let large_chunk = Rows::union(experts, choices, &[(0, 1024)]);
+        let small_chunk = Rows::union(experts, choices, &[(1, 8)]);
+        assert_eq!(large_chunk.contributing_rows(), 512.0);
+        assert_eq!(small_chunk.contributing_rows(), 4.0);
+
+        cal.log_prompt(1, &large_chunk, &history, 0);
+        cal.log_prompt(2, &small_chunk, &history, 0);
+        assert_eq!(cal.prompt_rows, 516.0);
+        assert!(
+            cal.history_prob(0, 0) > cal.history_prob(1, 0),
+            "512-token chunk expert 0 ({}) must strongly outrank 4-token tail chunk expert 1 ({})",
+            cal.history_prob(0, 0),
+            cal.history_prob(1, 0),
+        );
+    }
+
+    #[test]
     fn disjoint_request_discounts_stale_prior_history_during_prompt_warmup() {
         let experts = 8;
         let active = 2;
@@ -1803,5 +2024,62 @@ mod tests {
             p_req2_prompt > p_req1_stale * 2.0,
             "req 2 prompt expert 4 ({p_req2_prompt}) must strongly outrank stale req 1 expert 0 ({p_req1_stale}) during warmup"
         );
+    }
+
+    #[test]
+    fn verify_multi_row_prompt_blend_counts_decode_tokens_not_verify_steps() {
+        // E = 24, K = 2 -> min_steps = ⌈24 / 2⌉ = 12 decode tokens.
+        // Under M = 6 verify decode, 2 verify steps = 12 decode tokens must
+        // complete the prompt blend (not 12 verify steps = 72 decode tokens!).
+        let experts = 24;
+        let active = 2;
+        let mut cal = Calibration::new(experts, active, 0);
+        let mut history = History::new(&[experts]);
+        cal.log_prompt(1, &Rows::union(experts, active, &[(0, 10)]), &history, 0);
+
+        // 2 verify steps × 6 rows each = 12 decode tokens routing tail experts [22, 23].
+        for step in 2..=3u64 {
+            for _ in 0..6 {
+                history.read_decode(0, step, &[22, 23], 8);
+            }
+            cal.log_decode(step, Form::Verify, None, &[22, 23], 0, None, &history, 0);
+        }
+        // Prompt expert 0 and unseen expert 5 must now have identical history_prob
+        // because 12 decode tokens >= min_steps = 12 ended the prompt blend.
+        approx(cal.history_prob(0, 0), cal.history_prob(5, 0), 1e-12);
+    }
+
+    #[test]
+    fn cell_table_pav_enforces_monotone_non_increasing_rates_and_conserves_mass() {
+        let mut table = CellTable::new(4, 0);
+        // Raw rates: rank 0 = 0.2, rank 1 = 0.6 (inversion!), rank 2 = 0.0 (unseen), rank 3 = 0.1.
+        for _ in 0..10 {
+            table.count_class(0, 1, 0.2, 0);
+            table.count_class(1, 2, 0.6, 0);
+            table.count_class(3, 4, 0.1, 0);
+        }
+        table.rebuild_isotonic_prefix(0);
+        // Ranks 0 and 1 pool to 0.4; rank 2 stays unseen (0, 0); rank 3 stays 0.1.
+        let (s0, u0) = table.pooled(0, 1, 0);
+        let (s1, u1) = table.pooled(1, 2, 0);
+        let (s2, u2) = table.pooled(2, 3, 0);
+        let (s3, u3) = table.pooled(3, 4, 0);
+        approx(s0, 10.0, 1e-6);
+        approx(u0 / s0, 0.4, 1e-6);
+        approx(s1, 10.0, 1e-6);
+        approx(u1 / s1, 0.4, 1e-6);
+        approx(s2, 0.0, 1e-12);
+        approx(u2, 0.0, 1e-12);
+        approx(s3, 10.0, 1e-6);
+        approx(u3 / s3, 0.1, 1e-6);
+        // Total mass is conserved: 2.0 + 6.0 + 1.0 = 9.0.
+        let (s_all, u_all) = table.pooled(0, 4, 0);
+        approx(s_all, 30.0, 1e-6);
+        approx(u_all, 9.0, 1e-5);
+        // Probabilities at equal prior are monotonically non-increasing across observed ranks.
+        let p0 = table.prob(0, 1, 0.25, 0);
+        let p1 = table.prob(1, 2, 0.25, 0);
+        let p3 = table.prob(3, 4, 0.25, 0);
+        assert!(p0 >= p1 - 1e-12 && p1 >= p3 - 1e-12, "expected monotone p0={p0} >= p1={p1} >= p3={p3}");
     }
 }

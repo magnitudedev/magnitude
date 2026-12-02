@@ -50,16 +50,64 @@ const VRAM_DOMAIN: seismic_io::DomainId = DOMAIN_DEVICE_VRAM;
 /// completion ends the wait.
 const BOUND: Duration = Duration::from_millis(50);
 
-/// Wait timeout used by `Copies::watch` when any running batch was issued with
-/// `copy_synced` (which intentionally skips `cuLaunchHostFunc` wakeups so
-/// compute waits via `cuStreamWaitEvent`). Keeps `running` draining promptly.
-const SYNCED_BOUND: Duration = Duration::from_millis(1);
+/// Derive per-issuer-turn `(max_bytes, max_service_s)` batch caps directly
+/// from `IoPlane`'s probed `LinkCurve` (`due_depth_bytes`, `peak_bps`,
+/// `tau_hol_s`), eliminating duplicate hardcoded batch limits.
+fn issuer_batch_caps_from_curve(curve: Option<seismic_io::LinkCurve>) -> (u64, f64) {
+    match curve {
+        Some(c) => {
+            let max_bytes = c.due_depth_bytes.max(1);
+            let burst_s = if c.peak_bps.is_finite() && c.peak_bps > 0.0 {
+                max_bytes as f64 / c.peak_bps
+            } else {
+                0.0
+            };
+            let max_service_s = burst_s.max(c.tau_hol_s(c.latency_s)).max(1e-6);
+            (max_bytes, max_service_s)
+        }
+        None => (u64::MAX, f64::INFINITY),
+    }
+}
 
-/// Maximum batch bytes drained per issuer turn on `IoPlane::claim_next_batch`.
-const MAX_ISSUER_BATCH_BYTES: u64 = 64 * 1024 * 1024;
+/// Derive the wait bound for `copy_synced` batches (which omit host callbacks
+/// so compute waits via hardware events) from the link's measured `tau_hol_s`
+/// (`2 * latency_s`, clamped within `[1 µs, BOUND]`).
+fn synced_wait_bound_from_curve(curve: Option<seismic_io::LinkCurve>) -> Duration {
+    match curve {
+        Some(c) => {
+            let secs = c.tau_hol_s(c.latency_s);
+            if secs.is_finite() && secs > 0.0 {
+                Duration::from_secs_f64(secs.clamp(1e-6, BOUND.as_secs_f64()))
+            } else {
+                BOUND
+            }
+        }
+        None => BOUND,
+    }
+}
 
-/// Maximum batch service-time budget per issuer turn (seconds).
-const MAX_ISSUER_BATCH_SERVICE_S: f64 = 1.0;
+#[cfg(test)]
+mod curve_cap_tests {
+    use super::*;
+
+    #[test]
+    fn issuer_caps_and_synced_wait_derive_from_link_curve() {
+        let gen5 = seismic_io::LinkCurve {
+            latency_s: 5.0e-6,
+            peak_bps: 50.0e9,
+            knee_bytes: 4 << 20,
+            due_depth_bytes: 32 << 20,
+            max_in_flight_ops: 8,
+            alignment_bytes: 256,
+            uncertainty_rel: 0.02,
+        };
+        let (max_bytes, max_service_s) = issuer_batch_caps_from_curve(Some(gen5));
+        assert_eq!(max_bytes, 32 << 20);
+        assert!((max_service_s - (32u64 << 20) as f64 / 50.0e9).abs() < 1e-12);
+        let synced = synced_wait_bound_from_curve(Some(gen5));
+        assert_eq!(synced, Duration::from_micros(10));
+    }
+}
 
 /// One run of a batch (`seismic::TransferRun`): `bytes` from `source` at
 /// `source_offset` to `destination` at `destination_offset`, held by the
@@ -136,13 +184,21 @@ impl TransferPriority {
 }
 
 /// Metadata attached to EVERY prefill scratch-fill batch (`PrefillFill`).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(in crate::experts) struct PrefillBatch {
     pub layer: usize,
     pub sequence: u64,
     pub window: u64,
     pub generation: ScratchGenId,
     pub publish_sync: bool,
+    /// Optional upstream `NativeQueue::Fill` fence (`routed_round`) that this
+    /// transfer batch must wait on via `Transfer::copy_after` (e.g. before
+    /// copying GPU-converted `ScratchRing -> Bank` seeds).
+    pub wait_after: Option<TransferSync>,
+    /// Optional additional `NativeQueue::Fill` fence to publish alongside this
+    /// batch's own `TransferSync` when `publish_sync` is true and `wait_after`
+    /// was not already chained onto the transfer stream.
+    pub extra_sync: Option<TransferSync>,
 }
 
 /// RAII guard for one synchronous `Blocking` decode demand DMA batch issued
@@ -351,23 +407,44 @@ impl Copies {
     ///
     /// 1. Atomically claims `Submitting` credits on `IoPlane` (debits
     ///    `CopyEngineH2D` + `HostDdr` + `PcieRoot`, preempting speculative work).
-    /// 2. Releases all locks before invoking `Transfer::copy_synced(items)`.
+    /// 2. Releases all locks before invoking `transfer.copy_synced(items)` on
+    ///    the caller's dedicated high-priority demand `Transfer` stream (never
+    ///    contending with background `LinkMover` `Promote`/`Stage` copies).
     /// 3. Transitions `Submitting -> Issued` (returning [`DemandFlightGuard`]),
     ///    `Submitting -> Retired` on `RefusedBeforeIssue`, or
     ///    `Submitting -> Quarantined` on ambiguous/partial failure.
     pub fn issue_decode_demand(
         &self,
+        transfer: &Transfer,
         items: &[TransferItem<'_>],
         bytes: u64,
     ) -> Result<(u64, TransferSync, DemandFlightGuard), TransferError> {
+        self.issue_decode_demand_with(bytes, |_issued_prefix| transfer.copy_synced(items))
+    }
+
+    /// Claim `LINK_H2D` admission BEFORE running `submit` (so multi-step raw
+    /// H2D + GPU repack + tail copy batches execute under one fabric
+    /// reservation). `submit` sets `*issued_prefix = true` as soon as any
+    /// device work has been queued; if `submit` subsequently fails while
+    /// `*issued_prefix` is true, the batch is quarantined and returned as
+    /// `TransferError::Execution` (`refused_before_issue() == false`).
+    pub fn issue_decode_demand_with<F>(
+        &self,
+        bytes: u64,
+        submit: F,
+    ) -> Result<(u64, TransferSync, DemandFlightGuard), TransferError>
+    where
+        F: FnOnce(&mut bool) -> Result<(u64, TransferSync), TransferError>,
+    {
         let (handle, batch_id) = self
             .inner
             .plane
             .claim_direct_blocking(LINK_H2D, bytes.max(1), true)
             .expect("LINK_H2D exists in copy fabric");
 
-        // Zero locks held across the hardware driver call.
-        let result = self.inner.transfer.copy_synced(items);
+        // Zero locks held across the hardware driver calls.
+        let mut issued_prefix = false;
+        let result = submit(&mut issued_prefix);
         match result {
             Ok((value, sync)) => {
                 self.inner
@@ -390,16 +467,22 @@ impl Copies {
                 Ok((value, sync, guard))
             }
             Err(error) => {
-                if error.refused_before_issue() {
+                if !issued_prefix && error.refused_before_issue() {
                     self.inner
                         .plane
                         .refuse_before_issue(batch_id, error.to_string());
+                    Err(error)
                 } else {
-                    self.inner
-                        .plane
-                        .quarantine_batch(batch_id, error.to_string());
+                    let msg = error.to_string();
+                    self.inner.plane.quarantine_batch(batch_id, msg.clone());
+                    if error.refused_before_issue() {
+                        Err(TransferError::Execution(
+                            seismic::ExecutionError::SubmissionFailed(msg),
+                        ))
+                    } else {
+                        Err(error)
+                    }
                 }
-                Err(error)
             }
         }
     }
@@ -478,6 +561,18 @@ impl Copies {
             }
         }
         Ok(self.post(TransferPriority::PrefillFill, items, None, Some(prefill)))
+    }
+
+    /// Post an async D2H `ScratchRing -> HostTier` warming batch on `LINK_D2H`
+    /// at `TransferPriority::WriteBack` (never blocks `PrefillFill` H2D).
+    pub fn post_prefill_write_back(&self, items: Vec<BatchItem>) -> Result<u64, String> {
+        {
+            let state = self.state();
+            if let Some(fault) = &state.fault {
+                return Err(fault.clone());
+            }
+        }
+        Ok(self.post(TransferPriority::WriteBack, items, None, None))
     }
 
     pub fn post_within<T>(
@@ -683,7 +778,7 @@ impl Copies {
         drop(cancelled);
         for (items, stage_transfer, prefill) in remaining {
             if let Some(transport) = &self.inner.transport {
-                if let Some(prefill) = prefill {
+                if let Some(prefill) = &prefill {
                     transport.poison_prefill_generation(
                         prefill.generation,
                         prefill.sequence,
@@ -725,11 +820,13 @@ impl Copies {
             [LINK_D2H, LINK_H2D]
         };
         for link in order {
+            let (max_bytes, max_service_s) =
+                issuer_batch_caps_from_curve(self.inner.plane.link_curve(link));
             if let Some(claimed) = self.inner.plane.claim_next_batch_for_owner(
                 link,
                 self.inner.owner,
-                MAX_ISSUER_BATCH_BYTES,
-                MAX_ISSUER_BATCH_SERVICE_S,
+                max_bytes,
+                max_service_s,
             ) {
                 let op_id = claimed.ops[0].op_id;
                 let payload = state
@@ -764,7 +861,8 @@ impl Copies {
                     // Queued speculative work yielded to a coupled link on
                     // `IoPlane` (e.g. Blocking NVMe or another `Copies` on
                     // `global_plane()`), which does not hold our `Events`.
-                    events.wait_at_most(seen, SYNCED_BOUND);
+                    let wait = synced_wait_bound_from_curve(self.inner.plane.link_curve(LINK_H2D));
+                    events.wait_at_most(seen, wait);
                 } else {
                     events.wait(seen);
                 }
@@ -780,7 +878,7 @@ impl Copies {
 
             // If an earlier partial batch for this prefill generation was
             // refused, refuse before touching the hardware transfer stream.
-            if let Some(prefill) = prefill {
+            if let Some(prefill) = &prefill {
                 let poisoned = {
                     let state = self.state();
                     state.poisoned_generations.get(&prefill.generation).cloned()
@@ -822,10 +920,18 @@ impl Copies {
                     },
                 })
                 .collect::<Vec<_>>();
-            let need_sync = stage_transfer.is_some() || prefill.is_some_and(|p| p.publish_sync);
+            let wait_after = prefill.as_ref().and_then(|p| p.wait_after.as_ref());
+            let need_sync = stage_transfer.is_some()
+                || prefill.as_ref().is_some_and(|p| p.publish_sync)
+                || wait_after.is_some();
 
             // ZERO locks held across the driver call.
-            let issued = if need_sync {
+            let issued = if let Some(fence) = wait_after {
+                self.inner
+                    .transfer
+                    .copy_after(&items, &[fence])
+                    .map(|(value, sync)| (value, Some(sync)))
+            } else if need_sync {
                 self.inner
                     .transfer
                     .copy_synced(&items)
@@ -849,12 +955,16 @@ impl Copies {
                     if let (Some(transport), Some(prefill), Some(sync)) =
                         (&self.inner.transport, prefill.filter(|p| p.publish_sync), sync)
                     {
+                        let mut syncs = vec![sync];
+                        if let Some(extra) = prefill.extra_sync {
+                            syncs.push(extra);
+                        }
                         transport.publish_prefill_sync(
                             prefill.layer,
                             prefill.sequence,
                             prefill.window,
                             prefill.generation,
-                            Some(sync),
+                            syncs,
                         );
                     }
                     let mut state = self.state();
@@ -883,7 +993,7 @@ impl Copies {
                         transport.fault_transfer(id, msg.clone());
                         transport.drain_deferred_syncs();
                     }
-                    if let Some(prefill) = prefill {
+                    if let Some(prefill) = &prefill {
                         if let Some(transport) = &self.inner.transport {
                             transport.poison_prefill_generation(
                                 prefill.generation,
@@ -896,7 +1006,7 @@ impl Copies {
                     if !error.refused_before_issue() {
                         state.quarantined_items.push(batch);
                     }
-                    if let Some(prefill) = prefill {
+                    if let Some(prefill) = &prefill {
                         state
                             .poisoned_generations
                             .entry(prefill.generation)
@@ -934,7 +1044,11 @@ impl Copies {
                 events.wait(seen);
                 continue;
             };
-            let timeout = if synced { SYNCED_BOUND } else { BOUND };
+            let timeout = if synced {
+                synced_wait_bound_from_curve(self.inner.plane.link_curve(LINK_H2D))
+            } else {
+                BOUND
+            };
             match self.inner.transfer.wait(value, timeout) {
                 Ok(false) => continue,
                 Ok(true) => {
@@ -1107,7 +1221,9 @@ mod tests {
             destination_offset: 0,
             bytes: 8,
         })];
-        let (_, sync, guard) = copies.issue_decode_demand(&items, 8).expect("demand DMA");
+        let (_, sync, guard) = copies
+            .issue_decode_demand(copies.transfer(), &items, 8)
+            .expect("demand DMA");
         assert!(sync.is_reached().unwrap());
         assert_eq!(
             copies.plane().link_ledger(LINK_H2D).unwrap().total_in_flight_bytes(),
@@ -1185,7 +1301,9 @@ mod tests {
             destination_offset: 0,
             bytes: 8,
         })];
-        let (_, _, guard) = copies.issue_decode_demand(&items, 8).expect("demand DMA");
+        let (_, _, guard) = copies
+            .issue_decode_demand(copies.transfer(), &items, 8)
+            .expect("demand DMA");
         guard.quarantine("simulated partial issue failure");
 
         let ledger = copies.plane().link_ledger(LINK_H2D).unwrap();
@@ -1435,11 +1553,11 @@ mod tests {
         let producer_transport = Arc::clone(&transport);
         let producer = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(15));
-            producer_transport.publish_prefill_sync(2, 10, 0, ScratchGenId(1), None);
+            producer_transport.publish_prefill_sync(2, 10, 0, ScratchGenId(1), Vec::new());
         });
         let got = transport.take_prefill_sync(2, 10, 0).expect("delayed prefill sync");
         assert_eq!(got.generation, ScratchGenId(1));
-        assert!(got.sync.is_none());
+        assert!(got.syncs.is_empty());
         producer.join().unwrap();
 
         let key_unbegun = ExpertKey { group: 0, layer: 1, expert: 3 };
@@ -1468,5 +1586,42 @@ mod tests {
         joined2.lease.release();
         assert!(transport.can_reuse_slot(slot_live));
         assert!(transport.try_release_hint_slot(slot_live));
+    }
+
+    #[test]
+    fn issue_decode_demand_with_quarantines_after_partial_prefix_refusal() {
+        let (_device, copies) = cpu_copies();
+        // Case 1: refusal before any prefix is issued stays `refused_before_issue()`.
+        let err_before = match copies.issue_decode_demand_with(4096, |issued_prefix| {
+            assert!(!*issued_prefix);
+            Err(seismic::TransferError::RefusedBeforeIssue(
+                seismic::ExecutionError::SubmissionFailed("no work issued".into()),
+            ))
+        }) {
+            Err(e) => e,
+            Ok(_) => panic!("must fail before issue"),
+        };
+        assert!(err_before.refused_before_issue());
+        assert_eq!(
+            copies.inner.plane.link_ledger(LINK_H2D).unwrap().total_in_flight_bytes(),
+            0
+        );
+
+        // Case 2: once `issued_prefix` is true, even a `RefusedBeforeIssue` from
+        // the trailing dispatch is promoted to `Execution` (`!refused_before_issue()`)
+        // and quarantined so caller never releases slots/holds while the prefix runs.
+        let err_after = match copies.issue_decode_demand_with(4096, |issued_prefix| {
+            *issued_prefix = true;
+            Err(seismic::TransferError::RefusedBeforeIssue(
+                seismic::ExecutionError::SubmissionFailed("tail refused after raw H2D".into()),
+            ))
+        }) {
+            Err(e) => e,
+            Ok(_) => panic!("must fail after partial prefix"),
+        };
+        assert!(
+            !err_after.refused_before_issue(),
+            "partial-prefix failure must never be reported as refused_before_issue"
+        );
     }
 }

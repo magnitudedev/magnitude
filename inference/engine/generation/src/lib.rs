@@ -13,18 +13,21 @@ mod mtp;
 mod plain;
 mod round;
 mod shaping;
+mod suffix;
 pub use acceptance::accept_prefix;
 pub use controls::{EndOfGeneration, ReasoningBudget};
 pub use decode_pass_plan::{
     AcceptanceProfile, BatchPlanCandidate, BranchPrediction, ComputePricing, DecodePassPlan,
     DecodePassScorer, DraftBudgetPlan, DrafterSpec, FrontCreditModel, HorizonLimits,
     PassCommitment, PassCostModel, PassId, PassOutcome, PassOutcomeTracker, PassPricing,
-    PredictionJudgment, PredictionRole, RowMissPricing, SealedBatch, seal_batch_plans,
+    PassShape, PredictionJudgment, PredictionRole, RowMissPricing, SealedBatch, TargetTimingKey,
+    seal_batch_plans,
 };
 pub use dflash::DFlash;
 pub use draft_budget::{DraftBudget, DraftPolicy};
 pub use draft_control::{
-    DraftController, DraftLoad, DraftOutlook, RoundChoice, TimedLaunch, share_rows,
+    DraftController, DraftDecision, DraftLoad, DraftOutlook, DraftRegimeId, RoundChoice,
+    TargetRegimeId, TimedLaunch, share_rows,
 };
 pub use draft_transition::{
     CATCH_UP_ROWS, DraftHeadCall, DraftHistory, DraftRoundState, DraftTargetTransition,
@@ -738,10 +741,11 @@ impl Generation {
             self.options.method == MethodChoice::Plain,
         );
         // A verify pass's acceptable rows are the chain's guesses, as deep
-        // as its launch grants; a drafted proposal is the method's.
+        // as its launch grants; a drafted proposal is bounded by the method's
+        // maximum linear verification width (including any zero-cost PLD graft).
         let limit = match self.two_row {
             Some(_) => limit,
-            None => limit.min(self.options.method.proposals()),
+            None => limit.min(self.method_factory.max_verify_proposals()),
         };
         Ok(RoundPlan::Propose { limit })
     }

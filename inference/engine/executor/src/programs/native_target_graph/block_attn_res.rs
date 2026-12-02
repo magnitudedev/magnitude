@@ -40,10 +40,11 @@ use magnitude_family_contracts::{
     SublayerIndex, TapPoint, WeightKind, WeightRole, WeightScope,
 };
 use magnitude_kernels::{
-    attention_rel_bias, block_attn_res_mix, causal_short_conv, embedding_rows, feature_copy,
-    head_l2_clip, inkling_head_prep, message_gate_mix, message_gate_mix_norm, post_norm_residual,
-    project_rows, project_segments, readout_features_rows, rel_bias_project, rms_concat,
-    stream_join, tap_rows, vision_norm,
+    attention_rel_bias, block_attn_res_mix, block_attn_res_mix_norm, causal_short_conv,
+    embedding_rows, feature_copy, head_l2_clip, inkling_head_prep, message_gate_mix,
+    message_gate_mix_norm, post_norm_residual, project_rows, project_segments,
+    readout_features_rows, rel_bias_project, rms_concat, rms_concat_project, stream_join,
+    tap_rows, vision_norm,
 };
 #[cfg(test)]
 use seismic::NativeGraphFamilySlot;
@@ -213,7 +214,10 @@ pub(crate) struct PreparedBlockAttnRes {
     pub(super) schedule: super::block_attn_res_graph::BarSchedule,
     pub(crate) tap_points: Vec<TapPoint>,
     pub(super) mix: NativeKernel<block_attn_res_mix::Entry>,
+    pub(super) mix_norm: NativeKernel<block_attn_res_mix_norm::Entry>,
+    pub(super) mix_norm_elem: Element,
     pub(super) rms_concat: NativeKernel<rms_concat::Entry>,
+    pub(super) rms_concat_project: Option<NativeKernel<rms_concat_project::Entry>>,
     pub(super) message_gate_mix: HashMap<Element, NativeKernel<message_gate_mix::Entry>>,
     pub(super) message_gate_mix_norm:
         HashMap<(Element, Element), NativeKernel<message_gate_mix_norm::Entry>>,
@@ -266,6 +270,12 @@ pub(crate) struct BoundBlockAttnRes {
     pub(super) prefill_floor_merged: HashMap<
         crate::operators::routed::split::SplitLayer<u64>,
         super::block_attn_res_graph::GroupedMergedBuf,
+    >,
+    /// Elastic `places - 1` streamed grouped-prefill `Crossing` + `Merged`
+    /// buffers at `prefill_rows`, allocated in `hold_group` against the
+    /// `GroupClass` `Charges` and released in `take_group`.
+    pub(super) prefill_group_split: std::sync::Mutex<
+        Option<Arc<super::block_attn_res_graph::BarGroupSplitBuffers>>,
     >,
     pub(super) families: std::sync::Mutex<
         HashMap<
@@ -1203,12 +1213,32 @@ impl PreparedBlockAttnRes {
         })?;
 
         let mix = prepare_kernel(device, block_attn_res_mix::native_entry(), &[])?;
+        let mix_norm = prepare_kernel(
+            device,
+            block_attn_res_mix_norm::native_entry_with(block_attn_res_mix_norm::Elements {
+                NW: out_norm_elem,
+                A: activation,
+            }),
+            &[],
+        )?;
         let rms_concat = prepare_kernel(
             device,
             rms_concat::native_entry_with(rms_concat::Elements { A: activation }),
             &[],
         )?;
         let fuse_controller_gates = device.backend() == seismic::BackendName::Cuda;
+        let rms_concat_project = if fuse_controller_gates && activation == Element::bf16() {
+            Some(prepare_kernel(
+                device,
+                rms_concat_project::native_entry_with(rms_concat_project::Elements {
+                    A: activation,
+                    W: activation,
+                }),
+                &[],
+            )?)
+        } else {
+            None
+        };
         let mut message_gate_mix_map = HashMap::new();
         let mut message_gate_mix_norm_map = HashMap::new();
         let mut ensure_message_gate_mix = |w_elem: Element| -> Result<(), String> {
@@ -1683,7 +1713,10 @@ impl PreparedBlockAttnRes {
             schedule,
             tap_points,
             mix,
+            mix_norm,
+            mix_norm_elem: out_norm_elem,
             rms_concat,
+            rms_concat_project,
             message_gate_mix: message_gate_mix_map,
             message_gate_mix_norm: message_gate_mix_norm_map,
             conv_aa,
@@ -2006,49 +2039,23 @@ impl BoundBlockAttnRes {
                 prepared.hidden,
             )?);
         }
-        let mut prefill_floor_grouped = HashMap::new();
-        let mut prefill_floor_merged = HashMap::new();
-        if prefill_rows > 0 && !prepared.split_shapes.is_empty() {
-            use crate::operators::routed::split::{Crossing, Merged};
-            let rows_dim = Dim::from(prefill_rows);
-            for (split_layer, split_form) in &prepared.split_shapes {
-                let split_layer_dim = constant(split_layer.clone());
-                let crossing_ext = Crossing::at(split_form, &split_layer_dim, &rows_dim);
-                let crossing_bufs = crossing_ext.try_map(|(elem, dims)| {
-                    let exts: Vec<u64> = dims.iter().map(Dim::fixed).collect();
-                    Tensor::zeros(charges, *elem, &exts)
-                        .map_err(|e| format!("bar floor crossing(m={prefill_rows}, exts={exts:?}): {e}"))
-                })?;
-                prefill_floor_grouped.insert(split_layer.clone(), crossing_bufs);
-
-                let merged_ext = Merged::at(split_form, &split_layer_dim, &rows_dim)?;
-                let exts_of = |dims: &[Dim]| -> Vec<u64> { dims.iter().map(Dim::fixed).collect() };
-                let merged_experts = Tensor::zeros(
-                    charges,
-                    merged_ext.experts.0,
-                    &exts_of(&merged_ext.experts.1),
-                )
-                .map_err(|e| format!("bar floor merged_experts(m={prefill_rows}): {e}"))?;
-                let merged_inverse = Tensor::zeros(
-                    charges,
-                    merged_ext.inverse.0,
-                    &exts_of(&merged_ext.inverse.1),
-                )
-                .map_err(|e| format!("bar floor merged_inverse(m={prefill_rows}): {e}"))?;
-                let table_vals: Vec<i32> = (0..=prefill_rows as i32).collect();
-                let table_bytes: Vec<u8> =
-                    table_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                let merged_table = Tensor::from_host(
-                    charges,
-                    merged_ext.table.0,
-                    &exts_of(&merged_ext.table.1),
-                    &table_bytes,
-                )
-                .map_err(|e| format!("bar floor merged_table(m={prefill_rows}): {e}"))?;
-                prefill_floor_merged
-                    .insert(split_layer.clone(), (merged_experts, merged_inverse, merged_table));
-            }
-        }
+        let floor_split = super::block_attn_res_graph::allocate_bar_split_buffers(
+            charges,
+            &prepared.split_shapes,
+            prefill_rows,
+            1,
+        )
+        .map_err(|e| format!("bar floor split buffers(m={prefill_rows}): {e}"))?;
+        let prefill_floor_grouped: HashMap<_, _> = floor_split
+            .grouped
+            .into_iter()
+            .filter_map(|(k, mut v)| v.pop().map(|b| (k, b)))
+            .collect();
+        let prefill_floor_merged: HashMap<_, _> = floor_split
+            .merged
+            .into_iter()
+            .filter_map(|(k, mut v)| v.pop().map(|b| (k, b)))
+            .collect();
         Ok(Self {
             prepared,
             weights,
@@ -2058,10 +2065,53 @@ impl BoundBlockAttnRes {
             prefill_bufs,
             prefill_floor_grouped,
             prefill_floor_merged,
+            prefill_group_split: std::sync::Mutex::new(None),
             families: std::sync::Mutex::new(HashMap::new()),
             fused_proj_cache: std::sync::Mutex::new(HashMap::new()),
             charges: clone_charges(charges),
         })
+    }
+
+    /// Hold the elastic `places - 1` streamed grouped-prefill `Crossing` +
+    /// `Merged` buffers at `prefill_rows`, charged to the prompt group's
+    /// `GroupClass` `charges`. A failure leaves any previously held buffers
+    /// untouched.
+    pub(super) fn hold_group(
+        &self,
+        charges: &Charges,
+        places: std::num::NonZeroUsize,
+    ) -> Result<(), crate::resources::AllocationError> {
+        let next = if places.get() > 1
+            && self.prefill_rows > 0
+            && !self.prepared.split_shapes.is_empty()
+        {
+            Some(Arc::new(
+                super::block_attn_res_graph::allocate_bar_split_buffers(
+                    charges,
+                    &self.prepared.split_shapes,
+                    self.prefill_rows,
+                    places.get() - 1,
+                )?,
+            ))
+        } else {
+            None
+        };
+        *self
+            .prefill_group_split
+            .lock()
+            .expect("bar prefill_group_split lock") = next;
+        Ok(())
+    }
+
+    /// Detach the held elastic group split buffers so the caller can drop them
+    /// asynchronously on `Releases`.
+    pub(super) fn take_group(
+        &self,
+    ) -> Option<Arc<super::block_attn_res_graph::BarGroupSplitBuffers>> {
+        self.prefill_group_split
+            .lock()
+            .expect("bar prefill_group_split lock")
+            .take()
     }
 
     pub(super) fn constant_tensors(&self) -> impl Iterator<Item = &Tensor> {
@@ -2095,6 +2145,7 @@ impl BoundBlockAttnRes {
             prefill_bufs: Vec::new(),
             prefill_floor_grouped: HashMap::new(),
             prefill_floor_merged: HashMap::new(),
+            prefill_group_split: std::sync::Mutex::new(None),
             families: std::sync::Mutex::new(HashMap::new()),
             fused_proj_cache: std::sync::Mutex::new(HashMap::new()),
             charges: Charges::tally(device),
@@ -3797,6 +3848,422 @@ mod tests {
         assert!(
             err.contains("missing attested project_rows"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn streamed_block_attn_res_certified_and_prepared_group_demand_and_backing() {
+        use crate::operators::routed::split::{Crossing, Merged};
+        use crate::planning::fixtures::streamed_experts_manifest;
+        use crate::planning::{ModelLoadPlan, PassLaunches, ResourceLimits};
+        use crate::programs::native_target_graph::block_attn_res_graph::{
+            bar_floor_split_bytes, bar_split_shapes,
+        };
+        use crate::programs::native_target_graph::certify::checked_target_family;
+        use crate::programs::native_target_graph::{PreparedTargetGraphs, extents_bytes};
+        use magnitude_family_contracts::{
+            ArtifactIdentity, FamilyId, InputSemantics, ModelDefinition, PackageIdentity,
+        };
+        use seismic::{BackendName, Dim};
+        use std::num::NonZeroUsize;
+
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let device_backend = if crate::test_support::available(&catalog, BackendName::Cuda) {
+            BackendName::Cuda
+        } else {
+            BackendName::Cpu
+        };
+        let device = crate::test_support::open_backend(&catalog, device_backend)
+            .expect("available backend opens");
+        let plan_backend = BackendName::Cuda;
+        let (decoder, host_w) = make_synthetic_inkling2_sized(false, true);
+        let weights = upload_weights(&device, &decoder, &host_w);
+        let meta = |role: WeightRole| -> Result<WeightMeta, String> {
+            weights
+                .get(&role)
+                .map(|t| {
+                    let (n, k) = match t.extents() {
+                        [rows, cols] => (*rows, *cols),
+                        [_, rows, cols] => (*rows, *cols),
+                        [len] => (*len, 1),
+                        _ => (0, 0),
+                    };
+                    WeightMeta {
+                        element: t.element(),
+                        n,
+                        k,
+                        scale_extent: 0,
+                        bound_extent: 0,
+                    }
+                })
+                .ok_or_else(|| format!("missing weight {role:?}"))
+        };
+        let definition = ModelDefinition {
+            family: FamilyId("inkling2-fixture".into()),
+            artifact_identity: PackageIdentity {
+                target: ArtifactIdentity([9; 32]),
+                projector: None,
+            },
+            inputs: InputSemantics { coordinate_axes: 1 },
+            decoder: decoder.clone(),
+            head: None,
+            draft: None,
+            vision: None,
+        };
+        let mut manifest = streamed_experts_manifest(&definition);
+        if let Some(EntryNorm::Rms { norm, .. }) = &decoder.entry.norm {
+            let offset = manifest
+                .target
+                .tensors
+                .last()
+                .map_or(0, |t| t.offset + t.nbytes);
+            let nbytes = norm.weight.shape.iter().product::<u64>() * 2;
+            let mut desc = manifest.target.tensors[0].clone();
+            desc.name = norm.weight.name.clone();
+            desc.shape = norm.weight.shape.clone();
+            desc.offset = offset;
+            desc.nbytes = nbytes;
+            manifest.target.tensors.push(desc);
+        }
+        let limits = ResourceLimits {
+            max_launch_rows: 64,
+            max_prefill_rows: 64,
+            max_launch_slots: 64,
+            max_selected_rows: 64,
+            max_drafting_slots: 64,
+            exported_logits_rows: 0,
+            max_images_per_request: 1,
+            max_image_cells: 0,
+            lookahead: false,
+            chain_capacity: NonZeroUsize::MIN,
+            conversations: NonZeroUsize::MIN,
+        };
+        let selection = crate::ComponentSelection {
+            head: false,
+            vision: false,
+        };
+        let resident = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            selection,
+            crate::resident_layout(crate::ExecutionPath::Native, plan_backend),
+            crate::PlannedMethod::Plain,
+            limits,
+        )
+        .expect("resident load plan");
+        let host = crate::planning::HostTier::Unified(crate::planning::Parking::InKernels);
+        let substrate = crate::planning::bank_substrate(
+            plan_backend,
+            seismic::NativeAllocations::EXACT,
+            Some(host),
+            plan_backend.fills_beside_compute(),
+            false,
+            &definition,
+        )
+        .expect("bank substrate");
+        let load = resident
+            .with_expert_bank_at_floor(&definition, substrate)
+            .expect("streamed load plan");
+        let codec = magnitude_state::KvCodec::Dense;
+        let state = crate::ResourcePlanner::state_plan(
+            &definition,
+            &load,
+            crate::PlannedMethod::Plain,
+            codec,
+            limits,
+            crate::ResourceCapacity {
+                domain_bytes: 1 << 30,
+                tensor_operations: crate::TensorOperations::Absent,
+                allocations: seismic::NativeAllocations::EXACT,
+            },
+        )
+        .expect("state plan");
+        let plan = load.program_plan(&definition, codec).expect("program plan");
+        let pass = PassLaunches::new(NonZeroUsize::new(4).unwrap());
+        let pass1 = PassLaunches::new(NonZeroUsize::MIN);
+
+        // 1. Certified vs Prepared group_demand must agree at places == 1 and places == 4,
+        //    with the 1-place floor charged once (0 elastic at places == 1) and
+        //    (places - 1) * (Crossing + Merged) included in both at places == 4.
+        let certified = checked_target_family(
+            plan_backend,
+            &load,
+            &decoder,
+            &state,
+            plan.target(),
+            limits,
+            pass,
+        )
+        .expect("checked_target_family");
+
+        let split_shapes = bar_split_shapes(&load, &decoder);
+        assert!(
+            !split_shapes.is_empty(),
+            "streamed fixture must produce non-empty split_shapes"
+        );
+        let max_rows = limits.max_launch_rows as u64;
+        let mut prepared_bar = PreparedBlockAttnRes::prepare_with(
+            &device,
+            crate::programs::graph::PrefillSubmission::Graphed,
+            limits,
+            &decoder,
+            &meta,
+            BTreeMap::new(),
+            vec![],
+            None,
+            None,
+            None,
+        )
+        .expect("prepare bar");
+        prepared_bar.split_shapes = split_shapes.clone();
+        let prepared_bar = Arc::new(prepared_bar);
+        let prepared_graphs = PreparedTargetGraphs::for_bar_group_demand_test(
+            &device,
+            &load,
+            &decoder,
+            plan.target(),
+            max_rows,
+            pass,
+            Arc::clone(&prepared_bar),
+        )
+        .expect("prepared target graphs");
+
+        let cert_p1 = *certified.group_demand.at(pass1);
+        let prep_p1 = prepared_graphs.group_demand(1).expect("prepared p=1");
+        assert_eq!(cert_p1, crate::memory::ClaimDemand::default());
+        assert_eq!(prep_p1, cert_p1);
+
+        let cert_p4 = *certified.group_demand.at(pass);
+        let prep_p4 = prepared_graphs.group_demand(4).expect("prepared p=4");
+        assert_eq!(
+            cert_p4, prep_p4,
+            "certified and prepared group_demand must agree at places=4"
+        );
+
+        let floor_split = bar_floor_split_bytes(&split_shapes, max_rows).expect("floor split");
+        let mut crossing_only = 0u64;
+        let mut merged_only = 0u64;
+        let rows_dim = Dim::from(max_rows);
+        for (sl, sf) in &split_shapes {
+            let sl_dim = crate::programs::graph::facts::constant(sl.clone());
+            for (elem, dims) in Crossing::at(sf, &sl_dim, &rows_dim).iter() {
+                let shape: Vec<u64> = dims.iter().map(Dim::fixed).collect();
+                crossing_only += extents_bytes(std::iter::once(&(*elem, shape))).unwrap();
+            }
+            let merged_ext = Merged::at(sf, &sl_dim, &rows_dim).unwrap();
+            for (elem, dims) in [&merged_ext.experts, &merged_ext.inverse, &merged_ext.table] {
+                let shape: Vec<u64> = dims.iter().map(Dim::fixed).collect();
+                merged_only += extents_bytes(std::iter::once(&(*elem, shape))).unwrap();
+            }
+        }
+        assert!(merged_only > 0);
+        assert_eq!(floor_split, crossing_only + merged_only);
+        assert!(
+            cert_p4.device >= 3 * floor_split,
+            "places=4 elastic demand {} must cover 3 * (crossing+merged) {}",
+            cert_p4.device,
+            3 * floor_split
+        );
+
+        // 2. Verify GroupClass allocation ownership AND partial-chunk prefix
+        //    borrowing on the actual queue split-buffer path:
+        //    - floor (1 place) allocated on `bound_bar.charges`
+        //    - hold_group(4) allocates 3 full sets on `GroupClass` `Charges`
+        //    - a 4-place full-plus-short chain ([64, 64, 64, 17]) borrows
+        //      shape-correct prefix views for the m=17 tail with ZERO extra
+        //      allocations on `bound_bar.charges` or `GroupClass` `Charges`,
+        //      and take_group + drop releases all GroupClass backing back to 0.
+        let mut bound = BoundBlockAttnRes::from_weights(&device, prepared_bar, HashMap::new());
+        bound.prefill_rows = max_rows;
+        let bound_tallies: std::sync::Mutex<Vec<Arc<seismic::memory::Tally>>> =
+            std::sync::Mutex::new(Vec::new());
+        bound.charges = device.charges(|store| {
+            let t = Arc::new(seismic::memory::Tally::unbounded(store.clone()));
+            bound_tallies.lock().unwrap().push(t.clone());
+            t
+        });
+        let bound_held_bytes = || -> u64 {
+            bound_tallies.lock().unwrap().iter().map(|t| t.held()).sum()
+        };
+        let floor_bufs = super::super::block_attn_res_graph::allocate_bar_split_buffers(
+            &bound.charges,
+            &split_shapes,
+            max_rows,
+            1,
+        )
+        .expect("allocate 1-place floor split buffers");
+        bound.prefill_floor_grouped = floor_bufs
+            .grouped
+            .into_iter()
+            .filter_map(|(k, mut v)| v.pop().map(|b| (k, b)))
+            .collect();
+        bound.prefill_floor_merged = floor_bufs
+            .merged
+            .into_iter()
+            .filter_map(|(k, mut v)| v.pop().map(|b| (k, b)))
+            .collect();
+        let bound_after_floor = bound_held_bytes();
+        assert!(bound_after_floor >= floor_split);
+
+        let tallies: std::sync::Mutex<Vec<Arc<seismic::memory::Tally>>> =
+            std::sync::Mutex::new(Vec::new());
+        let group_charges = device.charges(|store| {
+            let t = Arc::new(seismic::memory::Tally::unbounded(store.clone()));
+            tallies.lock().unwrap().push(t.clone());
+            t
+        });
+        let held_bytes = || -> u64 {
+            tallies.lock().unwrap().iter().map(|t| t.held()).sum()
+        };
+
+        bound
+            .hold_group(&group_charges, NonZeroUsize::new(4).unwrap())
+            .expect("hold_group(4)");
+        let allocated = held_bytes();
+        assert!(
+            allocated >= 3 * floor_split,
+            "hold_group(4) must charge >= 3 * floor_split ({}) to GroupClass charges, got {allocated}",
+            3 * floor_split
+        );
+        assert!(
+            allocated <= cert_p4.device,
+            "group reservation ({}) must cover GroupClass backing actually allocated ({allocated})",
+            cert_p4.device
+        );
+        {
+            let held_guard = bound.prefill_group_split.lock().unwrap();
+            let held = held_guard.as_ref().expect("prefill_group_split populated");
+            for sl in split_shapes.keys() {
+                assert_eq!(held.grouped[sl].len(), 3);
+                assert_eq!(held.merged[sl].len(), 3);
+            }
+        }
+
+        // Exercise a 4-place full-plus-short chain ([64, 64, 64, 17]) on the
+        // actual queue split-buffer acquisition path (both 1 merge set 0..4 and
+        // 2 merge sets [0..2, 2..4]).
+        let routed = decoder
+            .blocks
+            .iter()
+            .find_map(|b| match &b.sublayers.get(1)?.op {
+                Operator::RoutedFfn(r) => Some(r.as_ref()),
+                _ => None,
+            })
+            .expect("fixture has RoutedFfn");
+        let (sl, sf) = split_shapes.iter().next().expect("non-empty split_shapes");
+        let tail_m = 17u64;
+        let full_grouped_pool = std::sync::Mutex::new(HashMap::new());
+        let full_merged_pool = std::sync::Mutex::new(HashMap::new());
+        let tail_grouped_pool = std::sync::Mutex::new(HashMap::new());
+        let tail_merged_pool = std::sync::Mutex::new(HashMap::new());
+        let full_tag = 1usize;
+        let tail_tag = 2usize;
+        let step_specs = [
+            super::super::block_attn_res_graph::ChainStepSplit {
+                m: max_rows,
+                fid: full_tag,
+                family: &full_tag,
+                grouped_pool: &full_grouped_pool,
+                merged_pool: &full_merged_pool,
+            },
+            super::super::block_attn_res_graph::ChainStepSplit {
+                m: max_rows,
+                fid: full_tag,
+                family: &full_tag,
+                grouped_pool: &full_grouped_pool,
+                merged_pool: &full_merged_pool,
+            },
+            super::super::block_attn_res_graph::ChainStepSplit {
+                m: max_rows,
+                fid: full_tag,
+                family: &full_tag,
+                grouped_pool: &full_grouped_pool,
+                merged_pool: &full_merged_pool,
+            },
+            super::super::block_attn_res_graph::ChainStepSplit {
+                m: tail_m,
+                fid: tail_tag,
+                family: &tail_tag,
+                grouped_pool: &tail_grouped_pool,
+                merged_pool: &tail_merged_pool,
+            },
+        ];
+        {
+            let group_split = bound.prefill_group_split.lock().unwrap().clone();
+            let crossings = super::super::block_attn_res_graph::acquire_chain_crossing_bufs(
+                &bound,
+                group_split.as_deref(),
+                &bound.charges,
+                sf,
+                sl,
+                &step_specs,
+            )
+            .expect("acquire_chain_crossing_bufs([64, 64, 64, 17])");
+            assert_eq!(crossings.len(), 4);
+            for (idx, (_, owned)) in crossings.iter().enumerate() {
+                assert!(
+                    !*owned,
+                    "step {idx} crossing must borrow reserved floor/GroupClass buffer, not allocate lazily"
+                );
+            }
+            let tail_crossing = &crossings[3].0;
+            assert_eq!(tail_crossing.routes.extents(), &[tail_m, sl.selected]);
+            assert_eq!(tail_crossing.weights.extents(), &[tail_m, sl.selected]);
+            assert_eq!(tail_crossing.normalized.extents(), &[tail_m, sl.width]);
+
+            for pass_ranges in [vec![0..4], vec![0..2, 2..4]] {
+                let mut merged_map = HashMap::new();
+                super::super::block_attn_res_graph::ensure_chain_merged_bufs(
+                    &bound,
+                    group_split.as_deref(),
+                    &bound.charges,
+                    routed,
+                    &decoder,
+                    sl,
+                    &pass_ranges,
+                    &step_specs,
+                    &mut merged_map,
+                )
+                .expect("ensure_chain_merged_bufs([64, 64, 64, 17])");
+                for (&(fid, slot), (_, _, owned)) in &merged_map {
+                    assert!(
+                        !*owned,
+                        "merged ({fid}, {slot}) must borrow reserved floor/GroupClass buffer"
+                    );
+                }
+                let tail_slot = pass_ranges.last().unwrap().len() - 1;
+                let (_, (tail_experts, tail_inverse, tail_table), _) =
+                    &merged_map[&(tail_tag, tail_slot)];
+                let expected_tail = Merged::of(routed, &decoder, tail_m).unwrap();
+                assert_eq!(tail_experts.extents(), expected_tail.experts.1.as_slice());
+                assert_eq!(tail_inverse.extents(), expected_tail.inverse.1.as_slice());
+                assert_eq!(tail_table.extents(), expected_tail.table.1.as_slice());
+                let raw_table = tail_table.read_to_host().expect("read tail_table");
+                let table_vals: Vec<i32> = raw_table
+                    .chunks_exact(4)
+                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let expected_vals: Vec<i32> = (0..=tail_m as i32).collect();
+                assert_eq!(table_vals, expected_vals);
+            }
+        }
+        assert_eq!(
+            bound_held_bytes(),
+            bound_after_floor,
+            "full-plus-short chain must allocate 0 bytes from bound_bar.charges"
+        );
+        assert_eq!(
+            held_bytes(),
+            allocated,
+            "full-plus-short chain must allocate 0 extra bytes from GroupClass charges"
+        );
+
+        let drop_it = bound.take_group().expect("take_group returns held buffers");
+        drop(drop_it);
+        assert_eq!(
+            held_bytes(),
+            0,
+            "take_group + drop must release all GroupClass split backing"
         );
     }
 }

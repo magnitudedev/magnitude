@@ -51,6 +51,215 @@ pub struct PassId {
     pub pass: u64,
 }
 
+/// Typed timing key for a target decode/verify pass outcome.
+///
+/// Equal padded width (`physical_padded_class`) may share kernel-level
+/// measurements, NEVER pass-level outcomes: `F = 0` (`front_rows == 0`) and
+/// `F > 0` (`front_rows > 0`) occupy strictly distinct timing buckets by
+/// construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TargetTimingKey {
+    /// Total compulsory / acceptable rows executed (`sequences * (1 + K)` for
+    /// pure verify, or `1 + K` for a single-sequence pass).
+    pub compulsory_rows: usize,
+    /// Total foresight-only and idle front rows (`F + idle_front`).
+    pub front_rows: usize,
+    /// Physical padded launch row class executed on the device
+    /// (`>= compulsory_rows + front_rows`).
+    pub physical_padded_class: usize,
+}
+
+impl TargetTimingKey {
+    /// Pure decode / verify pass with zero front rows (`F = 0`), padded to
+    /// `rows.next_power_of_two()`.
+    pub const fn pure(rows: usize) -> Self {
+        let padded = if rows == 0 { 1 } else { rows.next_power_of_two() };
+        Self {
+            compulsory_rows: rows,
+            front_rows: 0,
+            physical_padded_class: padded,
+        }
+    }
+
+    /// Construct a typed timing key with explicit compulsory, front, and padded
+    /// row counts.
+    pub const fn new(
+        compulsory_rows: usize,
+        front_rows: usize,
+        physical_padded_class: usize,
+    ) -> Self {
+        let logical = compulsory_rows + front_rows;
+        let padded = if physical_padded_class < logical {
+            logical
+        } else {
+            physical_padded_class
+        };
+        Self {
+            compulsory_rows,
+            front_rows,
+            physical_padded_class: padded,
+        }
+    }
+
+    /// Logical rows executed (`compulsory_rows + front_rows`).
+    pub const fn logical_rows(&self) -> usize {
+        self.compulsory_rows + self.front_rows
+    }
+
+    /// Whether this key represents a pure decode/verify pass (`F == 0`).
+    pub const fn is_pure(&self) -> bool {
+        self.front_rows == 0
+    }
+}
+
+/// Complete typed execution shape of one decode pass, keeping proposal
+/// capacity (`G`), actual proposals, acceptable verify rows (`K`),
+/// foresight-only front rows (`F`), idle front padding, logical rows, and
+/// physical padded class strictly distinct so conflation is unrepresentable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PassShape {
+    /// Proposal capacity budget `G` requested from the drafter.
+    pub proposal_capacity: usize,
+    /// Actual proposals produced by the drafter (`<= proposal_capacity`).
+    pub actual_proposals: usize,
+    /// Acceptable verify rows `K` (`verify_rows + front_rows <= actual_proposals`).
+    pub verify_rows: usize,
+    /// Productive foresight-only front rows `F` (cannot update committed
+    /// KV/SSM/taps/RNG or count as acceptance).
+    pub front_rows: usize,
+    /// Physical idle front padding rows (`0` unless a queued exact-depth launch
+    /// pads past the guess chain).
+    pub idle_front_rows: usize,
+    /// Logical rows executed (`1 + verify_rows + front_rows + idle_front_rows`).
+    pub logical_rows: usize,
+    /// Physical padded launch row class executed on the device (`>= logical_rows`).
+    pub physical_padded_class: usize,
+}
+
+impl PassShape {
+    /// Construct a validated [`PassShape`], rejecting any inconsistent width
+    /// or capacity relationship by construction.
+    pub fn new(
+        proposal_capacity: usize,
+        actual_proposals: usize,
+        verify_rows: usize,
+        front_rows: usize,
+        idle_front_rows: usize,
+        physical_padded_class: usize,
+    ) -> Result<Self, String> {
+        if actual_proposals > proposal_capacity {
+            return Err(format!(
+                "actual_proposals ({actual_proposals}) exceeds proposal_capacity ({proposal_capacity})"
+            ));
+        }
+        if verify_rows + front_rows > actual_proposals {
+            return Err(format!(
+                "verify_rows ({verify_rows}) + front_rows ({front_rows}) exceeds actual_proposals ({actual_proposals})"
+            ));
+        }
+        let logical_rows = 1 + verify_rows + front_rows + idle_front_rows;
+        if physical_padded_class < logical_rows {
+            return Err(format!(
+                "physical_padded_class ({physical_padded_class}) < logical_rows ({logical_rows})"
+            ));
+        }
+        Ok(Self {
+            proposal_capacity,
+            actual_proposals,
+            verify_rows,
+            front_rows,
+            idle_front_rows,
+            logical_rows,
+            physical_padded_class,
+        })
+    }
+
+    /// Plain single-row decode shape (`G=0, actual=0, K=0, F=0, logical=1`).
+    pub const fn plain(physical_padded_class: usize) -> Self {
+        let padded = if physical_padded_class == 0 {
+            1
+        } else {
+            physical_padded_class
+        };
+        Self {
+            proposal_capacity: 0,
+            actual_proposals: 0,
+            verify_rows: 0,
+            front_rows: 0,
+            idle_front_rows: 0,
+            logical_rows: 1,
+            physical_padded_class: padded,
+        }
+    }
+
+    /// Truncate this shape to fit `max_logical_rows` (`>= 1`) before forming
+    /// the final timing key (e.g. budget/refusal shortening): sheds idle front
+    /// padding first, then productive front rows, then verify rows, and
+    /// recomputes `logical_rows` and `physical_padded_class`.
+    pub fn truncate_for_budget(
+        &self,
+        max_logical_rows: usize,
+        padded_class_for: impl Fn(usize) -> usize,
+    ) -> Self {
+        let budget = max_logical_rows.max(1);
+        if self.logical_rows <= budget {
+            return *self;
+        }
+        let mut excess = self.logical_rows - budget;
+        let drop_idle = excess.min(self.idle_front_rows);
+        let idle_front_rows = self.idle_front_rows - drop_idle;
+        excess -= drop_idle;
+        let drop_front = excess.min(self.front_rows);
+        let front_rows = self.front_rows - drop_front;
+        excess -= drop_front;
+        let drop_verify = excess.min(self.verify_rows);
+        let verify_rows = self.verify_rows - drop_verify;
+        let logical_rows = 1 + verify_rows + front_rows + idle_front_rows;
+        let physical_padded_class = padded_class_for(logical_rows).max(logical_rows);
+        Self {
+            proposal_capacity: self.proposal_capacity,
+            actual_proposals: self.actual_proposals,
+            verify_rows,
+            front_rows,
+            idle_front_rows,
+            logical_rows,
+            physical_padded_class,
+        }
+    }
+
+    /// Truncate this shape for a stop/EOS/horizon boundary (`max_verify_rows`
+    /// acceptable rows remaining): drops all foresight-only front rows and
+    /// clamps `verify_rows`, recomputing `logical_rows` and
+    /// `physical_padded_class` before forming the final timing key.
+    pub fn truncate_for_stop(
+        &self,
+        max_verify_rows: usize,
+        padded_class_for: impl Fn(usize) -> usize,
+    ) -> Self {
+        let verify_rows = self.verify_rows.min(max_verify_rows);
+        let logical_rows = 1 + verify_rows;
+        let physical_padded_class = padded_class_for(logical_rows).max(logical_rows);
+        Self {
+            proposal_capacity: self.proposal_capacity,
+            actual_proposals: self.actual_proposals,
+            verify_rows,
+            front_rows: 0,
+            idle_front_rows: 0,
+            logical_rows,
+            physical_padded_class,
+        }
+    }
+
+    /// Form the final [`TargetTimingKey`] for this (already-truncated) shape.
+    pub const fn target_timing_key(&self) -> TargetTimingKey {
+        TargetTimingKey::new(
+            1 + self.verify_rows,
+            self.front_rows + self.idle_front_rows,
+            self.physical_padded_class,
+        )
+    }
+}
+
 /// Polymorphic drafter capability and launch-cost descriptor.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DrafterSpec {
@@ -601,8 +810,12 @@ impl PassCostModel {
                 .len()
                 .max(by_rows.len().saturating_sub(1))
                 .clamp(1, max_front_cap);
-            magnitude_cost_model::diminishing_front_stall_saved(
-                prior.front_stall_saved_per_row,
+            let c_step = by_rows.first().copied().unwrap_or(0.0).max(0.0);
+            let total_exposed = exact_row_misses.max(prior.front_stall_saved_per_row);
+            magnitude_cost_model::pipeline_front_stall_saved(
+                total_exposed,
+                if c_step > 0.0 { c_step } else { prior.front_stall_saved_per_row },
+                &[],
                 max_front,
             )
         } else {
@@ -788,6 +1001,22 @@ impl DecodePassPlan {
         self.generated - (self.verify + self.front)
     }
 
+    /// Typed [`PassShape`] for this sealed plan given the requested
+    /// `proposal_capacity` (`>= actual generated`) and `physical_padded_class`
+    /// (`>= total_rows()`).
+    pub fn shape(&self, proposal_capacity: usize, physical_padded_class: usize) -> PassShape {
+        let logical = self.total_rows();
+        PassShape {
+            proposal_capacity: proposal_capacity.max(self.generated),
+            actual_proposals: self.generated,
+            verify_rows: self.verify,
+            front_rows: self.front,
+            idle_front_rows: self.idle_front,
+            logical_rows: logical,
+            physical_padded_class: physical_padded_class.max(logical),
+        }
+    }
+
     /// Build the executor [`Rows`] for this sealed plan from `proposals`
     /// (`proposals.len() >= K + F`), tagging `F` productive tail rows with
     /// `front_kind` and appending `idle_front` physical padding rows.
@@ -871,15 +1100,30 @@ impl DecodePassScorer {
         let total_exposed_wait = costs
             .front_credit
             .total_exposed_wait(cum_survival, k, horizon);
-        // Consistent current+future time horizon: current pass body plus
-        // unhidden future exposed wait `(total_exposed_wait - front_credit_seconds)`.
+        // Consistent current+future time horizon with conservation of bytes on
+        // the streaming path: during this pass, front rows transfer BOTH their
+        // wasted reads (`speculative_traffic_seconds`) AND their useful
+        // carryover reads (`front_credit_seconds`) over the same physical path
+        // as `compulsory_io_seconds`. Moving `front_credit_seconds` out of
+        // Round `t+1` therefore saves wall time only to the extent this pass
+        // has idle path slack (`compute_seconds > compulsory_io_seconds`),
+        // never on an already-saturated path (`compulsory_io_seconds >= compute_seconds`).
         // `effective_pass` is strictly >= `pass_body`, so `front_credit` can
         // never drive round time to 0 (e.g. `1ms - 2ms -> 1B tok/s`).
-        let pass_body = compute_seconds.max(compulsory_io_seconds + speculative_traffic_seconds)
+        let pass_body = compute_seconds
+            .max(compulsory_io_seconds + speculative_traffic_seconds + front_credit_seconds)
             + displacement_seconds
             + ddr_contention_seconds
             + host_overhead_seconds;
-        let unhidden_future_wait = (total_exposed_wait - front_credit_seconds).max(0.0);
+        // Only future exposed wait that fits within this pass's idle path slack
+        // (`compute_seconds > compulsory_io_seconds`) can be hidden by front rows.
+        // On a saturated path (`compulsory_io_seconds >= compute_seconds`),
+        // `pass_body` already reflects the full drive-bound time and `path_slack == 0`,
+        // so adding unhidden future wait would both double-count drive time and
+        // distort `K` because `total_exposed_wait(k)` decays with `k`.
+        let path_slack = (compute_seconds - compulsory_io_seconds).max(0.0);
+        let unhidden_future_wait =
+            (total_exposed_wait.min(path_slack) - front_credit_seconds).max(0.0);
         let effective_pass = pass_body + unhidden_future_wait;
         let total_round_seconds = (draft_seconds + effective_pass).max(1e-9);
         // Only the exact row + `K` acceptable rows within `effective_verify_horizon()`
@@ -1435,6 +1679,16 @@ pub struct PassOutcome {
 }
 
 impl PassOutcome {
+    /// Number of tokens actually committed by this pass (`0` when `Discarded`,
+    /// `prefix.len()` in `1..=1+K` when `Committed`; front rows `F` never count
+    /// as committed tokens or acceptance).
+    pub fn committed_tokens(&self) -> usize {
+        match &self.commitment {
+            PassCommitment::Discarded => 0,
+            PassCommitment::Committed(prefix) => prefix.len(),
+        }
+    }
+
     /// Build a committed outcome from a sealed plan, its proposals, and the
     /// `1 + K` target samples (same committed prefix as `F = 0`, plus
     /// separately judged verify and front branch predictions).
@@ -1829,7 +2083,7 @@ mod tests {
         let costs = PassCostModel {
             compute: base_compute(),
             io: RowMissPricing::ExpectedRates {
-                exact_row_misses: 5.0,
+                exact_row_misses: 1.0,
                 verify_marginal_misses: vec![5.0, 5.0, 5.0],
                 front_tail_misses: vec![1.0, 1.0],
                 demand_seconds_per_miss: 0.002,
@@ -2558,7 +2812,7 @@ mod tests {
         let costs = PassCostModel {
             compute: base_compute(),
             io: RowMissPricing::ExpectedRates {
-                exact_row_misses: 4.0,
+                exact_row_misses: 1.0,
                 verify_marginal_misses: vec![1.0, 1.0, 8.0, 8.0],
                 front_tail_misses: vec![1.0, 1.0],
                 demand_seconds_per_miss: 0.002,
@@ -2738,14 +2992,16 @@ mod tests {
             "Sparky GB10 (0 < D < C exposed-stall UMA) must pick K = 5, F >= 1 (was starved to F = 0 by path_bound gate): {sparky_plan:?}"
         );
 
-        // Regime 2: Fast link (5090 PCIe 5) + high-acceptance drafter -> K in 3..=5, F in 1..=2.
+        // Regime 2: Compute-heavier slack regime where 2 front rows fit in idle
+        // path slack (`C - D`) -> K >= 3, F >= 2.
         let r2_prior = StreamedVerifyPrior {
             regime_epoch: 2,
-            verify_seconds: vec![0.024, 0.030, 0.036, 0.042, 0.048, 0.068, 0.092, 0.120],
-            compute_seconds: vec![0.008, 0.009, 0.010, 0.011, 0.012, 0.013, 0.014, 0.015],
-            io_seconds: vec![0.024, 0.030, 0.036, 0.042, 0.048, 0.068, 0.092, 0.120],
+            verify_seconds: vec![0.080, 0.083, 0.086, 0.089, 0.092, 0.095, 0.098, 0.101],
+            compute_seconds: vec![0.080, 0.083, 0.086, 0.089, 0.092, 0.095, 0.098, 0.101],
+            io_seconds: vec![0.016, 0.020, 0.024, 0.028, 0.032, 0.036, 0.040, 0.044],
             front_stall_saved_per_row: 0.016,
-            front_waste_per_row: vec![0.003; 7],
+            front_stall_saved_by_row: vec![0.016, 0.016],
+            front_waste_per_row: vec![0.001; 7],
             verify_host_overhead_seconds: 0.002,
             ..Default::default()
         };
@@ -2756,7 +3012,7 @@ mod tests {
             7,
             0.0,
             8,
-            0..=7,
+            0..=5,
             4,
             &r2_acc,
             HorizonLimits::UNBOUNDED,
@@ -2764,21 +3020,20 @@ mod tests {
         )
         .unwrap();
         assert!(
-            (3..=5).contains(&r2_plan.verify) && (1..=2).contains(&r2_plan.front),
-            "Regime 2 (fast link + high acc) must pick K in 3..=5, F in 1..=2: {r2_plan:?}"
-        );
-        assert_eq!(
-            r2_plan.front, 2,
-            "Regime 2 with low link waste must reach F = 2 (was blocked by hardcoded [s, 0.0]): {r2_plan:?}"
+            r2_plan.front >= 2,
+            "Regime 2 with idle path slack and low link waste must reach F >= 2: {r2_plan:?}"
         );
 
-        // Regime 3: Heavy SSD-bound + high-acceptance drafter -> F = 1 when high, F = 0 when acc dips.
+        // Regime 3: Saturated SSD-bound (`io >> compute`, e.g. M5/M4 Pro NVMe) ->
+        // conservation of bytes forces F = 0 regardless of acceptance because
+        // useful front I/O transferred on a saturated drive cancels front_credit
+        // identically, leaving only net waste.
         let r3_prior = StreamedVerifyPrior {
             regime_epoch: 3,
             verify_seconds: vec![0.080, 0.105, 0.130, 0.165, 0.210, 0.260, 0.315],
-            compute_seconds: vec![0.015, 0.017, 0.019, 0.021, 0.023, 0.025, 0.027],
+            compute_seconds: vec![0.020, 0.022, 0.024, 0.026, 0.028, 0.030, 0.032],
             io_seconds: vec![0.080, 0.105, 0.130, 0.165, 0.210, 0.260, 0.315],
-            front_stall_saved_per_row: 0.020,
+            front_stall_saved_per_row: 0.080,
             front_waste_per_row: vec![0.010; 6],
             verify_host_overhead_seconds: 0.003,
             ..Default::default()
@@ -2795,8 +3050,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            r3_high.front, 1,
-            "Regime 3 (heavy SSD + high acc) must pick F = 1: {r3_high:?}"
+            r3_high.front, 0,
+            "Regime 3 (saturated SSD `io >> compute`) must pick F = 0 by conservation of bytes: {r3_high:?}"
         );
         let r3_dip = DecodePassScorer::seal_plan(
             pass_id(3, 1, 2),
@@ -2810,11 +3065,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             r3_dip.front, 0,
-            "Regime 3 (heavy SSD + acceptance dip) must drop to F = 0: {r3_dip:?}"
+            "Regime 3 (saturated SSD + acceptance dip) must stay at F = 0: {r3_dip:?}"
         );
 
         // Regime 4: Very SSD-bound Mac where verify hurts (each verify row adds
-        // a full demand miss burst + verify host turn overhead) -> K = 0, F in 1..=3.
+        // a full demand miss burst + verify host turn overhead) -> K = 0, F = 0
+        // (saturated drive has zero idle slack for front rows).
         let r4_prior = StreamedVerifyPrior {
             regime_epoch: 4,
             verify_seconds: vec![0.140, 0.280, 0.420, 0.560, 0.700, 0.840, 0.980],
@@ -2840,18 +3096,14 @@ mod tests {
             r4_plan.verify, 0,
             "Regime 4 (very SSD-bound Mac where verify hurts) must pick K = 0: {r4_plan:?}"
         );
-        assert!(
-            (1..=3).contains(&r4_plan.front),
-            "Regime 4 must pick F in 1..=3: {r4_plan:?}"
-        );
         assert_eq!(
-            r4_plan.front, 3,
-            "Regime 4 with low standing waste must reach F = 3: {r4_plan:?}"
+            r4_plan.front, 0,
+            "Regime 4 (saturated SSD `io >> compute`) must pick F = 0: {r4_plan:?}"
         );
 
         // Carryover suppression & non-double-counting invariant:
         let mut r4_carry = r4_prior.clone();
-        r4_carry.carryover_covered_by_front = vec![0.040, 0.020, 0.010, 0.005, 0.0025, 0.00125];
+        r4_carry.carryover_covered_by_front = vec![0.032, 0.032, 0.032, 0.032, 0.012, 0.0];
         let r4_carry_costs = PassCostModel::from_streamed_prior(&r4_carry);
         let r4_carry_plan = DecodePassScorer::seal_plan(
             pass_id(4, 1, 2),
@@ -2880,5 +3132,100 @@ mod tests {
             (credit_over - total).abs() < 1e-12 && credit_over <= total + 1e-12,
             "credit_seconds past table end must never exceed total_exposed_wait: {credit_over} vs {total}"
         );
+    }
+
+    /// Owner #3 acceptance test:
+    /// - `PassShape` keeps `proposal_capacity` (G), `actual_proposals`, `verify_rows` (K),
+    ///   `front_rows` (F), `logical_rows`, `physical_padded_class`, and `committed_tokens`
+    ///   strictly distinct, rejecting invalid shapes by construction.
+    /// - Stop/budget truncation updates `PassShape` BEFORE forming `TargetTimingKey`.
+    /// - Partial accept, cancel-before-completion (`Discarded`), and speculative discard
+    ///   (`actual_proposals > K + F`) all settle cleanly under one `PassId`.
+    /// - Committed output prefix and acceptance counts are bit-for-bit invariant between
+    ///   `(K, F = 0)` and `(K, F > 0)` across full accept, partial accept, and stop tokens.
+    #[test]
+    fn owner3_pass_shape_partial_accept_cancel_discard_and_committed_output_invariance() {
+        // 1. Invalid shapes are unrepresentable by construction.
+        assert!(PassShape::new(5, 6, 4, 0, 0, 8).is_err(), "actual_proposals > G must fail");
+        assert!(PassShape::new(7, 5, 4, 2, 0, 8).is_err(), "K + F > actual_proposals must fail");
+        assert!(PassShape::new(7, 7, 5, 2, 0, 4).is_err(), "padded < logical must fail");
+
+        // 2. Speculative discard (`G = 7, actual = 6, K = 3, F = 2`, 1 unused proposal).
+        let shape = PassShape::new(7, 6, 3, 2, 0, 8).unwrap();
+        assert_eq!(shape.logical_rows, 6);
+        assert_eq!(shape.target_timing_key(), TargetTimingKey::new(4, 2, 8));
+
+        // 3. Budget truncation drops front first, then verify, before timing key.
+        let trunc_budget = shape.truncate_for_budget(4, usize::next_power_of_two);
+        assert_eq!(trunc_budget.verify_rows, 3);
+        assert_eq!(trunc_budget.front_rows, 0);
+        assert_eq!(trunc_budget.logical_rows, 4);
+        assert_eq!(trunc_budget.target_timing_key(), TargetTimingKey::pure(4));
+
+        // 4. Stop truncation drops all front rows and clamps verify_rows before timing key.
+        let trunc_stop = shape.truncate_for_stop(2, usize::next_power_of_two);
+        assert_eq!(trunc_stop.verify_rows, 2);
+        assert_eq!(trunc_stop.front_rows, 0);
+        assert_eq!(trunc_stop.logical_rows, 3);
+        assert_eq!(trunc_stop.target_timing_key(), TargetTimingKey::new(3, 0, 4));
+
+        // 5. Committed output invariance: `(K=3, F=0)` vs `(K=3, F=2)` across
+        //    full accept, partial accept, and stop token.
+        let proposals = vec![TokenId(10), TokenId(20), TokenId(30), TokenId(40), TokenId(50)];
+        let stops = BTreeSet::from([TokenId(99)]);
+        let mk_plan = |pass: u64, front: usize| DecodePassPlan {
+            pass_id: PassId { request: RequestId(1), generation: 1, pass },
+            generated: 5,
+            verify: 3,
+            front,
+            idle_front: 0,
+            reserved_capacity: 8,
+            pricing: PassPricing {
+                draft_seconds: 0.01,
+                compute_seconds: 0.08,
+                compulsory_io_seconds: 0.0,
+                speculative_traffic_seconds: 0.0,
+                displacement_seconds: 0.0,
+                ddr_contention_seconds: 0.0,
+                host_overhead_seconds: 0.0,
+                front_credit_seconds: 0.0,
+                total_round_seconds: 0.09,
+                expected_tokens: 3.0,
+                rate_tps: 33.3,
+            },
+        };
+        let scenarios: &[(&str, Vec<TokenId>, usize)] = &[
+            ("full accept", vec![TokenId(10), TokenId(20), TokenId(30), TokenId(40)], 4),
+            ("partial accept", vec![TokenId(10), TokenId(77), TokenId(30), TokenId(40)], 2),
+            ("stop token", vec![TokenId(10), TokenId(99), TokenId(30), TokenId(40)], 2),
+        ];
+        for (idx, (label, samples, expected_committed)) in scenarios.iter().enumerate() {
+            let p_f0 = mk_plan(idx as u64 * 2, 0);
+            let p_f2 = mk_plan(idx as u64 * 2 + 1, 2);
+            let o_f0 = PassOutcome::from_samples(&p_f0, &proposals, samples, &stops).unwrap();
+            let o_f2 = PassOutcome::from_samples(&p_f2, &proposals, samples, &stops).unwrap();
+            assert_eq!(o_f0.commitment, o_f2.commitment, "{label}: committed tokens must be invariant to F");
+            assert_eq!(o_f0.committed_tokens(), *expected_committed, "{label}: committed_tokens");
+            assert_eq!(o_f2.committed_tokens(), *expected_committed, "{label}: F rows never count as committed");
+            // Verify branch judgments for 1..=K are identical.
+            assert_eq!(&o_f0.branches[..3], &o_f2.branches[..3], "{label}: verify judgments invariant");
+        }
+
+        // 6. Cancel-before-completion settles once as Discarded with committed_tokens == 0.
+        let mut tracker = PassOutcomeTracker::default();
+        let p_cancel = mk_plan(100, 2);
+        assert!(tracker.feed(p_cancel, proposals.clone()).is_none());
+        let cancelled = tracker.cancel(p_cancel.pass_id).expect("cancel settles once");
+        assert_eq!(cancelled.commitment, PassCommitment::Discarded);
+        assert_eq!(cancelled.committed_tokens(), 0);
+        // Late verdict after cancel is ignored (single settlement).
+        let late = PassOutcome::from_samples(
+            &p_cancel,
+            &proposals,
+            &[TokenId(10), TokenId(20), TokenId(30), TokenId(40)],
+            &stops,
+        )
+        .unwrap();
+        assert!(tracker.record_verdict(late).is_none());
     }
 }

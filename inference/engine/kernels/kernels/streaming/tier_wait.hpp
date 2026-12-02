@@ -21,21 +21,31 @@
 
 // Thread `tid` of `threads`' wait and its choices' sources: `file` the
 // layer's file table (strides `file0`, `file1`), `sources0`..`sources2` the
-// route's sources' strides; `step` the step pair.
+// route's sources' strides; `step` the step pair; `streaming_group` one word
+// of group memory used to broadcast thread 0's `streaming_await_slot` outcome
+// so only thread 0 polls host-shared memory.
 STREAMING_FN void streaming_tier_wait(STREAMING_DEVICE_READ step, u64 step0, STREAMING_SYSTEM_WORDS file, u64 file0,
-    u64 file1, STREAMING_DEVICE_WORDS sources, u64 sources0, u64 sources1, u64 sources2, u32 tid,
-    u32 threads STREAMING_WORDS_PARAM) {
+    u64 file1, STREAMING_DEVICE_WORDS sources, u64 sources0, u64 sources1, u64 sources2, STREAMING_GROUP_PARAM,
+    u32 tid, u32 threads STREAMING_WORDS_PARAM) {
     const u64 q = streaming_step(step, step0);
     STREAMING_SYSTEM_WORDS slot = STREAMING_AT(file, streaming_modulo(q, u64(SEISMIC_DIM_FLIGHT)) * file0);
-    if (streaming_load_u64_acquire(STREAMING_AT(slot, SEISMIC_CONST_SLOT_REQUEST * file1)) != q) {
-        if (tid == 0) {
+    if (tid == 0) {
+        if (streaming_load_u64_acquire(STREAMING_AT(slot, SEISMIC_CONST_SLOT_REQUEST * file1)) != q) {
             streaming_store(STREAMING_AT(slot, SEISMIC_CONST_SLOT_VIOLATED * file1),
                 int(u32(q) | u32(SEISMIC_CONST_VIOLATED_STAMP)));
             streaming_system_fence();
+            STREAMING_GROUP(0) = -1;
+        } else {
+            STREAMING_GROUP(0) = streaming_await_slot(slot, file1, q) ? 1 : 0;
         }
-        return;
     }
-    const bool answered = streaming_await_slot(slot, file1, q);
+    streaming_barrier();
+    const int wait_state = STREAMING_GROUP(0);
+    if (wait_state < 0)
+        return;
+    const bool answered = wait_state != 0;
+    if (answered)
+        streaming_acquire_fence();
     const u32 K = u32(SEISMIC_DIM_K);
     const u32 count = u32(streaming_load(STREAMING_AT(slot, SEISMIC_CONST_FILE_COUNT * file1)));
     for (u32 choice = tid; choice < count; choice += threads) {

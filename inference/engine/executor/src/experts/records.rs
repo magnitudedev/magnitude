@@ -83,22 +83,13 @@ pub(super) enum Record {
     /// Lent to the prompt group whose first step is `from`: its scratch
     /// slots, which no step reads through the map.
     Lent { from: Step },
-    /// Idle slot reserved for the dedicated even/odd DMA staging ring
-    /// (`stage_rings`). Never `Record::Free` or `Record::Held`, so `free()`,
-    /// `evictable()`, `seed()`, `promote()`, `fill()`, and `shrink()` cannot
-    /// name it by construction.
-    StageIdle,
     /// Taken by an on-demand decode DMA landing (`DecodeFront -> DMA -> DecodeBack`)
-    /// from the unified group pool (`Record::Free -> DemandLanding`) or, on
-    /// tiny-VRAM groups where `Free` is temporarily empty, borrowed from an
-    /// unpinned `Record::StageIdle` slot (`borrowed_stage: true`, returned to
-    /// `Record::StageIdle` on completion and never promoted).
+    /// from the unified [`BankPool`](super::pool::BankPool) (`Free -> TailStage`).
     /// While in flight or pinned by joined consumers, excluded from `free()`,
     /// `evictable()`, `seed()`, `promote()`, `fill()`, and `shrink()` by
-    /// construction. On completion, transitions O(1) to `Record::Held(staged)`
-    /// (zero-recopy promotion, only when `!borrowed_stage`) or back to
-    /// `Record::Free` / `Record::StageIdle`.
-    DemandLanding { staged: Option<Staged>, borrowed_stage: bool },
+    /// construction. On completion, transitions O(1) zero-copy to
+    /// `Record::Held(staged)` or back to `Record::Free`.
+    DemandLanding { staged: Option<Staged> },
     /// Taken by an opportunistic DMA staging copy of `staged` for `target_step`
     /// in parity half `parity` (`0` = even steps, `1` = odd steps). `tier` and
     /// `batch` are `Some` while the DMA batch is in flight and `None` once
@@ -250,12 +241,14 @@ pub(super) struct BankRecords {
     /// without a device (an offline replay) or where the host places, whose
     /// landings write the one store's.
     tier: Option<(Vec<StampedMap>, (usize, usize))>,
-    /// Per group, the dedicated even/odd double-buffered DMA staging ring
-    /// (`lent..lent + stage_slots`), completely disjoint from prompt scratch
-    /// (`0..lent`) and protected from promotions, seeds, and shrinks so
-    /// `LinkMover` stages Host-RAM misses even when `lent == 0` or on
-    /// non-lender groups. Empty (`0..0`) on unified memory or whole banks.
-    stage_rings: Vec<std::ops::Range<usize>>,
+    /// Per-group opportunistic staging concurrency cap (zero static VRAM
+    /// carving: staging dynamically claims `Record::Free` slots from the
+    /// unified [`BankPool`](super::pool::BankPool) and returns them to
+    /// `Record::Free` on retirement).
+    stage_limit: Vec<usize>,
+    /// Single-owner unified [`BankPool`](super::pool::BankPool) tracking
+    /// per-slot `(slot_id, generation, role, leases, quarantine, whole_home)`.
+    pool: super::pool::BankPool,
     /// Active prompt group's scratch lease on `0..lent`, recording the exact
     /// bank record indices this group actually acquired into `Record::Lent`.
     /// While `None` (decode), `0..lent` are usable for permanent decode
@@ -289,32 +282,20 @@ impl BankRecords {
         layers: &[(usize, usize)],
         tier: Option<(Vec<StampedMap>, (usize, usize), Vec<usize>)>,
     ) -> Self {
-        let (tier, stage_rings) = match tier {
+        let (tier, stage_limit) = match tier {
             Some((maps, (lender, lent), stage_slots)) => {
                 assert_eq!(maps.len(), layers.len(), "each layer has its map");
-                assert_eq!(stage_slots.len(), records.len(), "each group has its staging ring count");
+                assert_eq!(stage_slots.len(), records.len(), "each group has its staging concurrency cap");
                 assert!(lent <= records[lender], "a group lends {lent} of its {} records", records[lender]);
-                let mut rings = Vec::with_capacity(records.len());
-                for (group, &count) in records.iter().enumerate() {
-                    let start = if group == lender { lent } else { 0 };
-                    let slots = stage_slots[group];
-                    assert!(slots % 2 == 0, "group {group} staging ring count {slots} must be even");
-                    assert!(
-                        start + slots <= count,
-                        "group {group} lent ({start}) + staging ({slots}) exceeds its {count} records"
-                    );
-                    rings.push(start..start + slots);
+                for (group, &slots) in stage_slots.iter().enumerate() {
+                    assert!(slots % 2 == 0, "group {group} staging cap {slots} must be even");
                 }
-                (Some((maps, (lender, lent))), rings)
+                (Some((maps, (lender, lent))), stage_slots)
             }
-            None => (None, vec![0..0; records.len()]),
+            None => (None, vec![0; records.len()]),
         };
-        let mut groups: Vec<Records> = records.iter().map(|&count| Records::new(count)).collect();
-        for (group, range) in stage_rings.iter().enumerate() {
-            for record in range.clone() {
-                groups[group].set(record, Record::StageIdle);
-            }
-        }
+        let groups: Vec<Records> = records.iter().map(|&count| Records::new(count)).collect();
+        let pool = super::pool::BankPool::with_uniform_counts(records, 0);
         Self {
             groups,
             layers: layers.iter().map(|&(group, experts)| (group, vec![None; experts])).collect(),
@@ -329,7 +310,8 @@ impl BankRecords {
             pending: Vec::new(),
             changed: false,
             tier,
-            stage_rings,
+            stage_limit,
+            pool,
             active_lease: None,
             holdings: 0,
             last_visits: (0..layers.len()).collect(),
@@ -452,16 +434,21 @@ impl BankRecords {
         self.lent().is_some_and(|(lender, records)| lender == group && record < records)
     }
 
-    /// Whether record `record` of group `group` lies in its dedicated DMA
-    /// staging ring (`lent..lent + stage_slots`).
-    pub fn is_stage_slot(&self, group: usize, record: usize) -> bool {
-        self.stage_rings.get(group).is_some_and(|range| range.contains(&record))
+    /// Read-only access to the single-owner [`BankPool`](super::pool::BankPool).
+    pub(crate) fn pool(&self) -> &super::pool::BankPool {
+        &self.pool
     }
 
-    /// The number of slots in each parity half (`even` or `odd`) of group
-    /// `group`'s dedicated DMA staging ring (`0` when disabled).
+    /// Monotonic generation of `(group, record)` in [`BankPool`](super::pool::BankPool).
+    pub(crate) fn slot_generation(&self, group: usize, record: usize) -> u64 {
+        self.pool.generation(super::pool::SlotId { group, slot: record })
+    }
+
+    /// The per-parity-half concurrency cap for opportunistic staging in
+    /// `group` (`0` when disabled). Zero static VRAM is carved out for staging:
+    /// slots are claimed dynamically from unified `Record::Free` slots.
     pub fn stage_ring_half(&self, group: usize) -> usize {
-        self.stage_rings.get(group).map_or(0, |range| range.len() / 2)
+        self.stage_limit.get(group).copied().unwrap_or(0) / 2
     }
 
     /// The record step `step`'s pass reads `layer`'s `expert` in, as the
@@ -498,6 +485,23 @@ impl BankRecords {
         }
     }
 
+    fn record_to_pool_role(content: Record, failed_generation: u64) -> super::pool::SlotRole {
+        use super::pool::SlotRole;
+        match content {
+            Record::Free => SlotRole::Free,
+            Record::Held(_) => SlotRole::Held { whole_home: false },
+            Record::Promoting(_, _) => SlotRole::Promoting,
+            Record::Releasing { .. } => SlotRole::Releasing,
+            Record::Filling(_, _) => SlotRole::Filling,
+            Record::Lent { .. } => SlotRole::PromptWindow,
+            Record::DemandLanding { .. } => SlotRole::TailStage,
+            Record::Staging { .. } => SlotRole::Stage,
+            Record::Pending { .. } => SlotRole::Pending,
+            Record::Absent => SlotRole::Absent,
+            Record::Quarantined => SlotRole::Quarantined { failed_generation, owner_scope: 0 },
+        }
+    }
+
     fn set(&mut self, group: usize, record: usize, content: Record) {
         // Free, releasing, or neither: what a promotion and the reserve see.
         let kind = |content: Record| match content {
@@ -508,6 +512,12 @@ impl BankRecords {
         let old = self.groups[group].contents[record];
         self.changed |= kind(old) != kind(content);
         self.groups[group].set(record, content);
+        let id = super::pool::SlotId { group, slot: record };
+        let gen = self.pool.generation(id);
+        let role = Self::record_to_pool_role(content, gen);
+        if !self.pool.meta(id).is_quarantined() {
+            self.pool.transition(id, role);
+        }
     }
 
     /// Whether a record was freed, or one a promotion could use taken,
@@ -532,8 +542,7 @@ impl BankRecords {
     /// [`Self::usable`], also excluding `0..lent` when `lending` is true
     /// (a prompt group has begun under `Steps`'s lock even before `lease()`).
     pub fn usable_when(&self, group: usize, record: usize, lending: bool) -> bool {
-        (!(self.active_lease.is_some() || lending) || !self.lends(group, record))
-            && !self.is_stage_slot(group, record)
+        !(self.active_lease.is_some() || lending) || !self.lends(group, record)
     }
 
     /// Group `group`'s records a promotion may take now or once released:
@@ -561,7 +570,7 @@ impl BankRecords {
             .iter()
             .enumerate()
             .filter(|&(record, content)| {
-                matches!(content, Record::DemandLanding { borrowed_stage: false, .. })
+                matches!(content, Record::DemandLanding { .. })
                     && self.usable_when(group, record, lending)
             })
             .count()
@@ -587,20 +596,18 @@ impl BankRecords {
         assert!(self.usable(group, record), "reclaim_held_for_demand of unusable record {record}");
         assert_eq!(exit.back(), None, "reclaim_held_for_demand requires zero D2H write-back");
         let victim = self.unhold(group, record, until, exit);
-        self.set(group, record, Record::DemandLanding { staged, borrowed_stage: false });
+        self.set(group, record, Record::DemandLanding { staged });
         victim
     }
 
-    /// Decode's capacity in group `group`: the records the bank holds
-    /// storage for, less the dedicated DMA staging ring and (only while a
-    /// prompt group holds its lease) the lent scratch records. During decode
-    /// (`!self.leasing`), `0..lent` are reclaimed for permanent decode
-    /// residency and demand-landing slots share the unified pool.
+    /// Decode's capacity in group `group`: all records the bank holds storage
+    /// for, less (only while a prompt group holds its lease) the lent scratch
+    /// records. Zero static VRAM is carved out for staging: `Held`, `Stage`,
+    /// `TailStage` (`DemandLanding`), and `PromptWindow` share one unified
+    /// [`BankPool`](super::pool::BankPool).
     pub fn capacity(&self, group: usize) -> usize {
         let lent = if self.active_lease.is_some() { self.seeded_from(group) } else { 0 };
-        self.groups[group].present
-            - lent
-            - self.stage_rings[group].len()
+        self.groups[group].present - lent
     }
 
     /// Whether `staged` is currently being placed by a promotion or seed.
@@ -609,12 +616,8 @@ impl BankRecords {
     }
 
     /// Claim a `Record::Free` usable slot in `group` for an on-demand decode
-    /// DMA landing (`Record::Free -> Record::DemandLanding { staged, borrowed_stage: false }`),
+    /// DMA landing (`Free -> TailStage` / `Record::DemandLanding { staged }`),
     /// filtered by `can_reuse` (no active consumer leases or fault quarantine).
-    /// If `Free` is empty (e.g. tiny-VRAM groups where `cap / 2 < W_max`),
-    /// borrows an unpinned `Record::StageIdle` slot from `stage_rings[group]`
-    /// (`borrowed_stage: true`, returned to `Record::StageIdle` on completion
-    /// and never promoted) so decode DMA stays overflow-free without SM zero-copy.
     pub fn claim_demand_landing(
         &mut self,
         group: usize,
@@ -622,36 +625,17 @@ impl BankRecords {
         lending: bool,
         mut can_reuse: impl FnMut(usize) -> bool,
     ) -> Option<usize> {
-        let free_slot = self
+        let record = self
             .free(group)
-            .find(|&record| self.usable_when(group, record, lending) && can_reuse(record));
-        if let Some(record) = free_slot {
-            self.set(group, record, Record::DemandLanding { staged, borrowed_stage: false });
-            return Some(record);
-        }
-        let range = self.stage_rings.get(group)?.clone();
-        let record = range.into_iter().find(|&record| {
-            self.groups[group].contents[record] == Record::StageIdle && can_reuse(record)
-        })?;
-        self.set(group, record, Record::DemandLanding { staged, borrowed_stage: true });
+            .find(|&record| self.usable_when(group, record, lending) && can_reuse(record))?;
+        self.set(group, record, Record::DemandLanding { staged });
         Some(record)
-    }
-
-    /// Whether `record` of `group` is a `Record::DemandLanding` borrowed from
-    /// `stage_rings[group]` (`borrowed_stage: true`, must return to `StageIdle`
-    /// and never be promoted to `Record::Held`).
-    pub fn is_borrowed_stage_demand(&self, group: usize, record: usize) -> bool {
-        matches!(
-            self.groups[group].contents.get(record),
-            Some(Record::DemandLanding { borrowed_stage: true, .. })
-        )
     }
 
     /// O(1) zero-recopy promotion of a completed `Record::DemandLanding` slot
     /// directly to `Record::Held(staged)` and mapped via `StampedMap::map_covering`
     /// from `from(staged.0)`. Returns `false` (and leaves the slot for release)
-    /// if `staged` is already held or being placed elsewhere. Panics if the
-    /// slot was borrowed from `stage_rings` (`borrowed_stage: true`).
+    /// if `staged` is already held or being placed elsewhere.
     pub fn promote_demand_landing(
         &mut self,
         group: usize,
@@ -660,8 +644,8 @@ impl BankRecords {
         from: impl Fn(usize) -> super::watcher::MapFrom,
     ) -> bool {
         assert!(
-            matches!(self.groups[group].contents[record], Record::DemandLanding { borrowed_stage: false, .. }),
-            "record {record} of group {group} is not a promotable DemandLanding ({:?})",
+            matches!(self.groups[group].contents[record], Record::DemandLanding { .. }),
+            "record {record} of group {group} is not a DemandLanding ({:?})",
             self.groups[group].contents[record]
         );
         assert_eq!(self.layers[staged.0].0, group, "demand landing layer {} belongs to group {}, not {group}", staged.0, self.layers[staged.0].0);
@@ -673,19 +657,17 @@ impl BankRecords {
         true
     }
 
-    /// Return a `Record::DemandLanding` slot directly to `Record::Free` (or
-    /// `Record::StageIdle` when borrowed from `stage_rings`) once no consumer
-    /// pins it.
+    /// Return a `Record::DemandLanding` slot directly to `Record::Free` once
+    /// no consumer pins it.
     pub fn release_demand_landing(&mut self, group: usize, record: usize) {
-        let Record::DemandLanding { borrowed_stage, .. } = self.groups[group].contents[record] else {
+        let Record::DemandLanding { .. } = self.groups[group].contents[record] else {
             panic!(
                 "record {record} of group {group} is not a DemandLanding ({:?})",
                 self.groups[group].contents[record]
             );
         };
         self.draining_demand.retain(|&taken| taken != (group, record));
-        let next = if borrowed_stage { Record::StageIdle } else { Record::Free };
-        self.set(group, record, next);
+        self.set(group, record, Record::Free);
     }
 
     /// Record an unpromoted `Record::DemandLanding` slot whose joined consumers
@@ -714,9 +696,8 @@ impl BankRecords {
             .partition(|&(group, record)| can_reuse(group, record));
         self.draining_demand = kept;
         for &(group, record) in &drained {
-            if let Record::DemandLanding { borrowed_stage, .. } = self.groups[group].contents[record] {
-                let next = if borrowed_stage { Record::StageIdle } else { Record::Free };
-                self.set(group, record, next);
+            if matches!(self.groups[group].contents[record], Record::DemandLanding { .. }) {
+                self.set(group, record, Record::Free);
             }
         }
         !drained.is_empty()
@@ -1025,28 +1006,55 @@ impl BankRecords {
         self.free_stage_slot_with(group, target_step, |_| true)
     }
 
-    /// [`Self::free_stage_slot`], skipping any `Record::StageIdle` slot that
-    /// `can_reuse(slot)` rejects (e.g. still pinned or quarantined in
-    /// `ExpertTransport`).
+    /// Find a free (`Record::Free`) usable slot in `group` for opportunistic
+    /// staging of `target_step`, respecting the group's per-parity concurrency
+    /// cap (`stage_limit / 2`) and `can_reuse(slot)` — zero static VRAM carving.
     pub fn free_stage_slot_with(
         &self,
         group: usize,
         target_step: Step,
         mut can_reuse: impl FnMut(usize) -> bool,
     ) -> Option<usize> {
-        let range = self.stage_rings.get(group)?;
-        let half = range.len() / 2;
+        let half = self.stage_ring_half(group);
         if half == 0 {
             return None;
         }
-        let parity = (target_step & 1) as usize;
-        let base = range.start + parity * half;
-        let slice = &self.groups[group].contents[base..base + half];
-        slice
+        let parity = (target_step & 1) as u8;
+        let active_in_parity = self
+            .staging
             .iter()
-            .enumerate()
-            .find(|&(offset, &content)| content == Record::StageIdle && can_reuse(base + offset))
-            .map(|(offset, _)| base + offset)
+            .filter(|&&(g, rec)| {
+                g == group
+                    && matches!(
+                        self.groups[g].contents[rec],
+                        Record::Staging { parity: p, .. } if p == parity
+                    )
+            })
+            .count();
+        if active_in_parity >= half {
+            return None;
+        }
+        self.free(group)
+            .find(|&record| !self.lends(group, record) && self.usable(group, record) && can_reuse(record))
+            .or_else(|| self.free(group).find(|&record| self.usable(group, record) && can_reuse(record)))
+    }
+
+    /// Claim an unpinned, usable `Record::Free` slot from `group` for
+    /// opportunistic staging (`LinkMover` pre-staging over idle PCIe without
+    /// expanding any static staging ring or stealing permanent `Record::Held`
+    /// VRAM).
+    pub fn free_stage_slot_or_free_with(
+        &self,
+        group: usize,
+        target_step: Step,
+        lending: bool,
+        mut can_reuse: impl FnMut(usize) -> bool,
+    ) -> Option<usize> {
+        if let Some(slot) = self.free_stage_slot_with(group, target_step, &mut can_reuse) {
+            return Some(slot);
+        }
+        self.free(group)
+            .find(|&record| self.usable_when(group, record, lending) && can_reuse(record))
     }
 
     /// Number of active (in-flight or landed) staging slots currently held in
@@ -1064,9 +1072,9 @@ impl BankRecords {
             .count()
     }
 
-    /// Transition `StageIdle -> Staging` for an opportunistic DMA staging copy
-    /// of `staged` into `slot` of `group` for `target_step` in parity half
-    /// `parity`.
+    /// Transition `Free -> Staging` (`SlotRole::Stage`) for an opportunistic
+    /// DMA staging copy of `staged` into `slot` of `group` for `target_step`
+    /// in parity half `parity`.
     #[allow(clippy::too_many_arguments)]
     pub fn stage(
         &mut self,
@@ -1078,8 +1086,7 @@ impl BankRecords {
         batch: u64,
         parity: u8,
     ) {
-        assert!(self.is_stage_slot(group, slot), "staging slot {slot} of group {group} must be in its dedicated staging ring");
-        assert_eq!(self.groups[group].contents[slot], Record::StageIdle, "staging takes an idle staging-ring slot");
+        assert_eq!(self.groups[group].contents[slot], Record::Free, "staging takes a free pool slot");
         self.set(
             group,
             slot,
@@ -1101,21 +1108,21 @@ impl BankRecords {
     }
 
     /// Cancel or fail an in-flight `Record::Staging` copy, returning the slot
-    /// immediately to `Record::StageIdle`.
+    /// immediately to `Record::Free`.
     pub fn unstage(&mut self, group: usize, slot: usize) -> (Staged, Option<HostRecord>) {
         let Record::Staging { staged, tier, .. } = self.groups[group].contents[slot] else {
             panic!("record {slot} of group {group} is not staging");
         };
         self.staging.retain(|&taken| taken != (group, slot));
-        self.set(group, slot, Record::StageIdle);
+        self.set(group, slot, Record::Free);
         (staged, tier)
     }
 
     /// Drain landed `Record::Staging` slots whose `(target_step, layer)` has
     /// been served (`steps.step_served(target_step, layer, progress)` — i.e.,
     /// `target_step` has passed `layer`, ended, or fallen below `frontier`),
-    /// returning them to `Record::StageIdle` immediately so later layers of the
-    /// same step can reuse the staging ring.
+    /// returning them to `Record::StageIdle` (or `Record::Free` when borrowed)
+    /// immediately so later layers of the same step can reuse them.
     /// Never frees a slot whose DMA batch is still in flight (`batch.is_some()`),
     /// nor a slot staged for a future step that has not yet begun.
     pub fn drain_staging(&mut self, progress: Point, steps: &super::watcher::Steps) -> bool {
@@ -1139,7 +1146,38 @@ impl BankRecords {
         });
         self.staging = kept;
         for &(group, record) in &drained {
-            self.set(group, record, Record::StageIdle);
+            self.set(group, record, Record::Free);
+        }
+        !drained.is_empty()
+    }
+
+    /// Drain landed (`batch.is_none() && tier.is_none()`) `Record::Staging`
+    /// slots lying inside the prompt scratch lent range `0..lent`, gated by
+    /// `can_release(group, slot)` (which detaches `ExpertTransport` hint
+    /// ownership and confirms zero pending DMA, zero consumers, zero hit pins,
+    /// and no quarantine). Returns them to `Record::Free` so the next prompt's
+    /// `lease_with` can acquire `0..lent` without deadlocking on speculative
+    /// hints staged for a future decode step that cannot run until prefill
+    /// completes.
+    pub fn drain_lent_staging_with(
+        &mut self,
+        mut can_release: impl FnMut(usize, usize) -> bool,
+    ) -> bool {
+        let Some((lent_group, records)) = self.lent() else {
+            return false;
+        };
+        let (drained, kept) = std::mem::take(&mut self.staging).into_iter().partition::<Vec<_>, _>(|&(group, record)| {
+            if group != lent_group || record >= records {
+                return false;
+            }
+            let Record::Staging { batch, tier, .. } = self.groups[group].contents[record] else {
+                panic!("record {record} of group {group} is listed staging");
+            };
+            batch.is_none() && tier.is_none() && can_release(group, record)
+        });
+        self.staging = kept;
+        for &(group, record) in &drained {
+            self.set(group, record, Record::Free);
         }
         !drained.is_empty()
     }
@@ -1399,14 +1437,23 @@ impl BankRecords {
                     assert!(self.placing.remove(&staged), "queued promotion of {staged:?} was not placing");
                     self.promoting.retain(|&taken| taken != (group, record));
                 }
+                // Landed speculative staging slot (`batch: None, tier: None`)
+                // targeting a future decode step has no in-flight DMA, no host
+                // pin, and no Held map entry: reclaim it immediately into
+                // `Record::Lent` so a subsequent prompt's `lease()` never
+                // deadlocks waiting for a future decode step that cannot run
+                // until prefill finishes.
+                Record::Staging { batch: None, tier: None, .. } => {
+                    self.staging.retain(|&taken| taken != (group, record));
+                }
                 // Granted already, its write-back still reads it, an
-                // already-issued promotion copy is completing, an
-                // opportunistic staging/demand-landing slot is draining, or a
-                // newly grown slab's device repoint is pending past the frontier.
+                // already-issued promotion or staging copy is still in flight,
+                // a demand-landing slot is draining, or a newly grown slab's
+                // device repoint is pending past the frontier.
                 Record::Lent { .. }
                 | Record::Releasing { .. }
                 | Record::Promoting(_, Moving::Copying { .. })
-                | Record::Staging { .. }
+                | Record::Staging { batch: Some(_), .. }
                 | Record::DemandLanding { .. }
                 | Record::Pending { .. } => continue,
                 other => panic!("lent record {record} leased from {other:?}"),
@@ -1478,7 +1525,6 @@ impl BankRecords {
         let mut evicted = Vec::new();
         for (&record, exit) in records.iter().zip(exits) {
             assert!(!self.lends(group, record), "a shrink evicts lent record {record} of group {group}");
-            assert!(!self.is_stage_slot(group, record), "a shrink evicts staging ring record {record} of group {group}");
             match self.groups[group].contents[record] {
                 Record::Free => assert!(exit.is_none(), "a free record has no exit"),
                 Record::Pending { .. } => {
@@ -1488,6 +1534,10 @@ impl BankRecords {
                 Record::Releasing { back: None, .. } => {
                     assert!(exit.is_none(), "a releasing record's expert left already");
                     self.releasing.retain(|&taken| taken != (group, record));
+                }
+                Record::Staging { batch: None, tier: None, .. } => {
+                    assert!(exit.is_none(), "a landed borrowed staging record has no exit");
+                    self.staging.retain(|&taken| taken != (group, record));
                 }
                 Record::Held(staged) => evicted.extend(self.vacate(group, record, until(staged), exit)),
                 other => panic!("a shrink evicts record {record} of group {group}, holding {other:?}"),
@@ -1502,7 +1552,15 @@ impl BankRecords {
     /// `drain_pending(frontier)` observes `frontier >= ready_at`.
     pub fn grow(&mut self, group: usize, records: impl IntoIterator<Item = usize>, ready_at: Step) {
         let content = if ready_at == 0 { Record::Free } else { Record::Pending { ready_at } };
+        let pool_role = if ready_at == 0 {
+            super::pool::SlotRole::Free
+        } else {
+            super::pool::SlotRole::Pending
+        };
         let added = self.groups[group].grow(records, content);
+        for &record in &added {
+            self.pool.grow_slot(super::pool::SlotId { group, slot: record }, pool_role);
+        }
         if ready_at == 0 {
             self.changed |= !added.is_empty();
         } else {
@@ -1875,8 +1933,8 @@ mod tests {
         steps.begin_through(3);
         assert!(!bank.moving());
         assert_eq!(bank.stage_ring_half(0), 1);
-        assert_eq!(bank.capacity(0), 2, "staging ring slots are excluded from permanent decode capacity");
-        assert_eq!(bank.evictable(0).map(|(r, _)| r).collect::<Vec<_>>(), [2, 3], "staging ring is never evictable");
+        assert_eq!(bank.capacity(0), 4, "unified BankPool carves zero static staging slots from decode capacity");
+        assert_eq!(bank.evictable(0).map(|(r, _)| r).collect::<Vec<_>>(), [0, 1, 2, 3], "all unified Free slots start evictable");
 
         // Step 2 (even), layer 0: takes slot 0 even though lent == 0.
         assert_eq!(bank.free_stage_slot(0, 2), Some(0));
@@ -1971,5 +2029,21 @@ mod tests {
             let exact = (0..experts).filter(|&e| bank.held(0, e).is_some()).count();
             assert_eq!(bank.held_count(0), exact);
         }
+    }
+
+    #[test]
+    fn lease_reclaims_landed_staging_slot_in_lent_range_without_deadlock() {
+        let (mut bank, _) = bank_with_staging(8, 4, 4);
+        // Simulate opportunistic staging of a future decode step (target_step = 99)
+        // landing into record 0 (inside the lender group's 0..4 lent range).
+        bank.stage(0, 0, (0, 7), 99, HostRecord(1), 42, 1);
+        let _ = bank.staged_landed(0, 0);
+        // Request 2 prefill calls lease() while target_step 99 has not run:
+        // landed staging slot 0 must be reclaimed immediately so leased() == true.
+        let left = bank.lease(ScratchGroup::at(10, 2), Vec::new());
+        assert!(left.is_empty());
+        assert!(bank.leased(), "lease() must reclaim landed Record::Staging slots in 0..lent");
+        bank.unlend();
+        assert!(!bank.leased());
     }
 }

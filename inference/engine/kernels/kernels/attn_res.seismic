@@ -79,6 +79,86 @@ native block_attn_res_mix for cpu from "cpu/block_attn_res_mix.rs":
         threads_per_threadgroup (1, 1, 1)
         shared_bytes (S * 8)
 
+# Fused depth-wise softmax attention over S F32 residual sources `[S, M, H]`
+# followed by per-stream RMSNorm into `[Q, M, H] A` (`NG == 1` shares one norm
+# weight across all `Q` streams; `NG == Q` uses per-stream weights):
+#   mixed[q, m, h] = sum_s coeff[q, s] * sources[s, m, h]
+#   inv_out[q, m]  = rsqrt(mean_h(mixed[q, m, h]^2) + norm_epsilon)
+#   out[q, m, h]   = A((mixed[q, m, h] * inv_out[q, m]) * norm[q % NG, h])
+# Eliminates writing and re-reading the F32 `[Q, M, H]` intermediate between
+# `block_attn_res_mix` and `readout_features_rows`.
+fn block_attn_res_mix_norm[S, M, H, Q, NG](sources: &tensor[S, M, H] f32,
+    queries: &tensor[Q, H] f32, norm: &tensor[NG, H] NW, mix_epsilon: f32,
+    scale: f32, normalize_values: i32, norm_epsilon: f32) -> tensor[Q, M, H] A
+    where S >= 1 and S <= 64 and Q >= 1 and (NG == 1 or NG == Q) and H >= 1 and H <= 4096:
+    let mut result = tensor[Q, M, H] A
+    parallel for q in 0..Q:
+        parallel for row in 0..M:
+            let mut inv = tensor[S] f32
+            let mut logits = tensor[S] f32
+            let mut maximum = -inf
+            for s in 0..S:
+                let mut sq = f32(0.0)
+                let mut dot = f32(0.0)
+                for h in 0..H:
+                    let v = sources[s, row, h]
+                    sq = fma(v, v, sq)
+                    dot = fma(queries[q, h], v, dot)
+                let r = rsqrt(sq / f32(H) + mix_epsilon)
+                inv[s] = r
+                let l = dot * r * scale
+                logits[s] = l
+                maximum = max(maximum, l)
+            let mut total = f32(0.0)
+            let mut weights = tensor[S] f32
+            for s in 0..S:
+                let e = exp(logits[s] - maximum)
+                weights[s] = e
+                total = total + e
+            let mut coeff = tensor[S] f32
+            for s in 0..S:
+                let w = weights[s] / total
+                if normalize_values != 0:
+                    coeff[s] = w * inv[s]
+                else:
+                    coeff[s] = w
+            let mut mixed = tensor[H] f32
+            let mut sq_out = f32(0.0)
+            for h in 0..H:
+                let mut acc = f32(0.0)
+                for s in 0..S:
+                    acc = fma(coeff[s], sources[s, row, h], acc)
+                mixed[h] = acc
+                sq_out = fma(acc, acc, sq_out)
+            let inv_out = rsqrt(sq_out / f32(H) + norm_epsilon)
+            for h in 0..H:
+                result[q, row, h] = (mixed[h] * inv_out) * f32(norm[q % NG, h])
+    return result
+
+native block_attn_res_mix_norm for metal from "metal/block_attn_res_mix_norm.metal":
+    launch block_attn_res_mix_norm:
+        threadgroups (M, Q, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (S * 17 * 4)
+
+native block_attn_res_mix_norm for cuda from "cuda/block_attn_res_mix_norm.cu":
+    launch block_attn_res_mix_norm:
+        threadgroups (M, ceil_div(Q, 4), 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (min(S * (8 + min(Q, 4) * 9) * 4 + min(Q, 4) * 8 * 4 + 16 + S * H * 4, device.shared_bytes_per_group))
+
+native block_attn_res_mix_norm for vulkan from "vulkan/block_attn_res_mix_norm.comp":
+    launch block_attn_res_mix_norm:
+        threadgroups (M, Q, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes ((64 * 2 + 32) * 4)
+
+native block_attn_res_mix_norm for cpu from "cpu/block_attn_res_mix_norm.rs":
+    launch block_attn_res_mix_norm:
+        threadgroups (M * Q, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes ((S * 2 + H * 2) * 4)
+
 # Unweighted RMSNorm and concatenation of two F32 streams `[QA, M, H]` and
 # `[Q, M, H]` into `[M, Q * 2 * H] A` (`QA == 1` broadcasts `a[0]` across all
 # `Q` streams): `out[m, q * 2*H + 0..H] = RMS(a[qa, m], eps)` and
@@ -125,6 +205,71 @@ native rms_concat for cpu from "cpu/rms_concat.rs":
         threadgroups (M, 1, 1)
         threads_per_threadgroup (1, 1, 1)
 
+# Fused unweighted RMSNorm + concatenation of two F32 streams `[QA, M, H]` and
+# `[Q, M, H]` projected through `[Q, R, K2] W` (`K2 == 2 * H`) into `[M, Q * R] A`
+# (`QA == 1` broadcasts `a[0]` across all `Q` streams):
+#   out[m, q * R + r] = sum_h A(a[q % QA, m, h] * inv_a) * f32(weight[q, r, h])
+#                     + sum_h A(b[q, m, h] * inv_b)      * f32(weight[q, r, H + h])
+# Eliminates materializing `[M, Q * 2 * H]` between `rms_concat` and `W_down`.
+fn rms_concat_project[QA, Q, M, H, R, K2](
+    a: &tensor[QA, M, H] f32, b: &tensor[Q, M, H] f32,
+    weight: &tensor[Q, R, K2] W, epsilon: f32) -> tensor[M, Q * R] A
+    where Q >= 1 and (QA == 1 or QA == Q) and H >= 1 and R >= 1 and K2 == 2 * H:
+    let mut result = tensor[M, Q * R] A
+    parallel for q in 0..Q:
+        parallel for row in 0..M:
+            let mut sq_a = f32(0.0)
+            let mut sq_b = f32(0.0)
+            for h in 0..H:
+                let va = a[q % QA, row, h]
+                let vb = b[q, row, h]
+                sq_a = fma(va, va, sq_a)
+                sq_b = fma(vb, vb, sq_b)
+            let inv_a = rsqrt(sq_a / f32(H) + epsilon)
+            let inv_b = rsqrt(sq_b / f32(H) + epsilon)
+            let mut na = tensor[H] A
+            let mut nb = tensor[H] A
+            for h in 0..H:
+                na[h] = a[q % QA, row, h] * inv_a
+                nb[h] = b[q, row, h] * inv_b
+            for r in 0..R:
+                let mut acc = f32(0.0)
+                for h in 0..H:
+                    acc = fma(f32(na[h]), f32(weight[q, r, h]), acc)
+                    acc = fma(f32(nb[h]), f32(weight[q, r, H + h]), acc)
+                result[row, q * R + r] = acc
+    return result
+
+native rms_concat_project for metal from "metal/rms_concat_project.metal":
+    where dense_bytes(A) > 0 and dense_bytes(W) > 0
+    launch rms_concat_project:
+        threadgroups (M, Q, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native rms_concat_project for cuda from "cuda/rms_concat_project.cu":
+    where dense_bytes(A) > 0 and dense_bytes(W) > 0
+    launch rms_concat_project when dense_kind(A) == 2 and dense_kind(W) == 2:
+        threadgroups (ceil_div(R, 64), min(ceil_div(M, 32), 65535), (Q - 1) * min(1, QA - 1) + 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (12288)
+    launch rms_concat_project when dense_kind(A) != 2 or dense_kind(W) != 2:
+        threadgroups (ceil_div(R, 64), min(ceil_div(M, 32), 65535), (Q - 1) * min(1, QA - 1) + 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native rms_concat_project for vulkan from "vulkan/rms_concat_project.comp":
+    where dense_bytes(A) > 0 and dense_bytes(W) > 0
+    launch rms_concat_project:
+        threadgroups (M, Q, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (128)
+
+native rms_concat_project for cpu from "cpu/rms_concat_project.rs":
+    where dense_bytes(A) > 0 and dense_bytes(W) > 0
+    launch rms_concat_project:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes (H * 16)
+
 # Cross-pass MessageController elementwise gate:
 #   out = (1 - tanh(forget)) * dest + tanh(gain) * msg
 # using stable `tanh(x) = 2 / (1 + exp(-2x)) - 1`, all in F32.
@@ -169,10 +314,13 @@ native message_gate_mix for cuda from "cuda/message_gate_mix.cu":
     launch message_gate_mix when K == 0:
         threadgroups (ceil_div(M * H, 256), 1, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch message_gate_mix_fused when K > 0:
-        threadgroups (ceil_div(H, 64), min(ceil_div(M, 32), 65535), 1)
-        threads_per_threadgroup (256, 1, 1)
-        shared_bytes (24576)
+    launch message_gate_mix_fused when K > 0 and dense_bytes(A) == 2 and dense_kind(A) == dense_kind(W) and K % 16 == 0:
+        threadgroups (ceil_div(H, 64), min(ceil_div(M, 64), 65535), 1)
+        threads_per_threadgroup (512, 1, 1)
+        shared_bytes (49152)
+    launch message_gate_mix_fused when K > 0 and (dense_bytes(A) != 2 or dense_kind(A) != dense_kind(W) or K % 16 != 0):
+        threadgroups (ceil_div(H, 64), min(ceil_div(M, 64), 65535), 1)
+        threads_per_threadgroup (512, 1, 1)
 
 native message_gate_mix for vulkan from "vulkan/message_gate_mix.comp":
     where dense_bytes(A) > 0 and dense_bytes(W) > 0
@@ -264,10 +412,14 @@ native message_gate_mix_norm for cuda from "cuda/message_gate_mix_norm.cu":
     launch message_gate_mix_norm when K == 0:
         threadgroups (M, Q, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch message_gate_mix_norm_fused when K > 0:
-        threadgroups (Q, min(ceil_div(M, 8), 65535), 1)
-        threads_per_threadgroup (256, 1, 1)
-        shared_bytes (20480)
+    launch message_gate_mix_norm_fused when K > 0 and dense_bytes(A) == 2 and dense_kind(A) == dense_kind(W) and K % 16 == 0 and H <= 2560:
+        threadgroups (Q, min(ceil_div(M, 16), 65535), 1)
+        threads_per_threadgroup (512, 1, 1)
+        shared_bytes (95232)
+    launch message_gate_mix_norm_fused when K > 0 and (dense_bytes(A) != 2 or dense_kind(A) != dense_kind(W) or K % 16 != 0 or H > 2560):
+        threadgroups (Q, min(ceil_div(M, 16), 65535), 1)
+        threads_per_threadgroup (512, 1, 1)
+        shared_bytes (256)
 
 native message_gate_mix_norm for vulkan from "vulkan/message_gate_mix_norm.comp":
     where dense_bytes(A) > 0 and dense_bytes(W) > 0 and dense_bytes(NW) > 0

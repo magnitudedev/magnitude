@@ -740,6 +740,47 @@ impl AttestedPrograms {
             .collect()
     }
 
+    /// Each streamed layer's attested `routed_round` kernel, used for
+    /// non-spinning GPU-side prefill conversion on discrete CUDA (`Placer::Tier`).
+    pub(crate) fn expert_bank_rounds(
+        &self,
+        plan: &crate::ExpertBankPlan,
+    ) -> Result<Vec<seismic::NativeKernel<magnitude_kernels::routed_round::Entry>>, String> {
+        plan.layers()
+            .iter()
+            .map(|layer| {
+                let (scope, index) = (layer.scope, layer.sublayer());
+                match scope {
+                    WeightScope::DraftSublayer(_) => match &self.drafter {
+                        Some(AttestedDrafter::Draft(draft)) => draft
+                            .blocks
+                            .get(index.block as usize)
+                            .and_then(|block| block.bank.as_ref())
+                            .map(|bank| bank.round.clone())
+                            .ok_or_else(|| format!("{scope:?} has no bank entries")),
+                        _ => Err(format!("{scope:?} has no draft program")),
+                    },
+                    WeightScope::HeadSublayer(_) => match &self.drafter {
+                        Some(AttestedDrafter::Head(head)) => head
+                            .blocks
+                            .get(index.block as usize)
+                            .and_then(|block| block.bank.as_ref())
+                            .map(|bank| bank.round.clone())
+                            .ok_or_else(|| format!("{scope:?} has no bank entries")),
+                        _ => Err(format!("{scope:?} has no head program")),
+                    },
+                    _ => self
+                        .target
+                        .blocks
+                        .get(index.block as usize)
+                        .and_then(|block| block.bank.as_ref())
+                        .map(|bank| bank.round.clone())
+                        .ok_or_else(|| format!("{scope:?} has no bank entries")),
+                }
+            })
+            .collect()
+    }
+
     /// The target's graphs, prepared for `pass`: the pass the load's plan
     /// holds, which its in-process figure is priced at.
     pub fn prepare_target_graphs(
@@ -2046,22 +2087,21 @@ impl AttestedPrograms {
 
     /// Release import-only kernels (`import_dense`, `repack_weight`,
     /// `packing_bound`) no longer needed after target weight import completes.
-    /// Retains the exact slots required to import or re-import any enabled
-    /// evictable optional component (`head` or `vision`), since either may be
-    /// unloaded under memory pressure and reloaded on a later request.
+    /// Retains the exact import slots required by any component declared in
+    /// `reloadable` (e.g. an evictable drafter or vision encoder) so future
+    /// unload/reload cycles cannot lose their prepared import programs.
     pub fn release_target_imports(
         &self,
         load: &crate::ModelLoadPlan,
-        keep_head: bool,
-        keep_vision: bool,
+        reloadable: ReloadableComponents,
     ) {
         let mut imports = self.imports.borrow_mut();
-        if !keep_head && !keep_vision {
+        if !reloadable.any() {
             *imports = Vec::new();
             return;
         }
-        let head_weights = if keep_head { load.head().unwrap_or(&[]) } else { &[] };
-        let vision_weights = if keep_vision { load.vision().unwrap_or(&[]) } else { &[] };
+        let head_weights = if reloadable.drafter { load.head().unwrap_or(&[]) } else { &[] };
+        let vision_weights = if reloadable.vision { load.vision().unwrap_or(&[]) } else { &[] };
         let needed: std::collections::HashSet<ImportProgramSlot> = head_weights
             .iter()
             .chain(vision_weights.iter())
@@ -2136,6 +2176,30 @@ impl AttestedPrograms {
     /// because no record was stored for them.
     pub fn unprepared(&self) -> usize {
         self.unprepared
+    }
+}
+
+/// Optional model components whose weights may be evicted and reloaded over
+/// the lifetime of a load (`CacheKind::Drafter` / `CacheKind::Vision`).
+///
+/// Passing this typed value to [`AttestedPrograms::release_target_imports`]
+/// retains import program slots for any declared reloadable component via
+/// [`ImportProgramSlot::required_for`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReloadableComponents {
+    /// Draft head or standalone drafter component (`CacheKind::Drafter`).
+    pub drafter: bool,
+    /// Vision projector component (`CacheKind::Vision`).
+    pub vision: bool,
+}
+
+impl ReloadableComponents {
+    /// No reloadable components: all import program slots may be released.
+    pub const NONE: Self = Self { drafter: false, vision: false };
+
+    /// Whether any reloadable component requires retaining its import slots.
+    pub const fn any(self) -> bool {
+        self.drafter || self.vision
     }
 }
 

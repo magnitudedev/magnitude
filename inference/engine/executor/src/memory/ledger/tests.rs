@@ -2,7 +2,6 @@
 //! representation for. No OS: readings are handed in.
 
 use super::*;
-use crate::memory::supply::Ceiling;
 use seismic::memory::Wiring::Pageable;
 use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
@@ -1769,10 +1768,10 @@ fn a_loads_claims_find_the_room_its_search_priced() {
 #[test]
 fn the_m4_pros_recorded_sample_prices_the_wired_grant() {
     const STORE: u64 = 51_539_607_552;
-    let reserve = Ceiling::execution_reserve_for(seismic::fixtures::M4_PRO_WORKING_SET);
+    let recorded = seismic::host_samples::m4_pro();
+    let reserve = recorded.reclaim_band;
     let grant = 36_858_904_576 - reserve;
     let scope = Ledgers::new();
-    let recorded = seismic::host_samples::m4_pro();
     assert_eq!(recorded.total, STORE);
     let sample = Sample::scripted(scope.changes(), recorded);
     let (ledgers, reading) = DeviceLedgers::unified_in(&scope, shape()).read_granted(&sample, DeviceGrant::Wired { working_set: seismic::fixtures::M4_PRO_WORKING_SET, left: None });
@@ -1827,8 +1826,8 @@ fn planning_room_capacity_is_structural_not_momentary_free() {
     assert_eq!(budget.available(), FREE_20G, "momentary free room at load is 20 GiB");
     assert_eq!(
         budget.capacity(),
-        WORKING_SET_48G - Ceiling::execution_reserve_for(WORKING_SET_48G),
-        "structural capacity is 48 GiB working set less Metal execution reserve, not momentary 20 GiB free"
+        WORKING_SET_48G - sample_data.reclaim_band,
+        "structural capacity is 48 GiB working set less OS reclaim_band reserve, not momentary 20 GiB free"
     );
 
     // Unified Linux CUDA (128 GiB host, 120 GiB CUDA limit) with 30 GiB free at load.
@@ -1847,7 +1846,17 @@ fn planning_room_capacity_is_structural_not_momentary_free() {
     let (l_ledgers, l_reading) = DeviceLedgers::unified_in(&l_scope, shape())
         .read_granted(&l_sample, DeviceGrant::HostLimit { limit: 120 * GB, dedicated: 0 });
     let l_budget = MemoryBudget::live_ledger(&gb10, cuda, &l_reading, &l_ledgers, 0);
-    assert_eq!(l_budget.available(), 30 * GB, "momentary free room at load is 30 GiB");
+    let expected_uma_room = l_ledgers.device().estimate().unwired_uma_settlement_room();
+    assert_eq!(
+        l_budget.available(),
+        expected_uma_room,
+        "momentary settlement room at load matches unwired_uma_settlement_room"
+    );
+    assert!(
+        l_budget.available() <= 30 * GB && l_budget.available() >= 28 * GB,
+        "momentary settlement room ({}) deducts unwired UMA compaction reserve from 30 GiB free",
+        l_budget.available()
+    );
     assert_eq!(l_budget.capacity(), 120 * GB, "structural capacity is 120 GiB CUDA limit");
 
     // Discrete GPU (24 GiB VRAM) with 10 GiB free at load.
@@ -2016,7 +2025,7 @@ fn a_settled_idle_sleep_opens_a_fresh_baseline_at_the_next_reading() {
         wired: Some(seismic::WiredFigures { limit: seismic::WiredLimit::Set(22 * GB), wire_count: 4 * GB, at: wake }),
         ..host_sample(48 * GB, 20 * GB)
     };
-    let reserve = Ceiling::execution_reserve_for(22 * GB);
+    let reserve = woken_sample.reclaim_band;
     let woken = ledger.read_after(ledger.sampled(wake), Reading::unified(&woken_sample, u64::MAX), true);
     assert_eq!(woken.guarantee(), 0, "an unmonitored sleep is not one step's supply rise");
     assert_eq!(woken.budget(), 18 * GB - reserve, "wired ceiling takes the new wired baseline less execution reserve");
@@ -2778,6 +2787,416 @@ fn graph_slots_yield_to_bank_only_when_bank_value_exceeds_rebuild_value() {
     drop(backing);
 }
 
+/// When `CacheKind::Bank` has been reclaimed to 0 bytes (at floor), its
+/// prospective marginal value (`Ledger::set_bank_marginal_value`) still lets
+/// lower-value `CacheKind::GraphSlots` yield to bank regrowth while preserving
+/// higher-value `GraphSlots`.
+#[test]
+fn graph_slots_yield_to_bank_at_floor_via_marginal_value() {
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    read(&ledger, &mut clock, 64 * GB, 64 * GB, None);
+    let _weights = commit(&ledger, 60 * GB);
+    let graph_slots = ledger.cached(CacheKind::GraphSlots, 4 * GB).expect("graph slots fit");
+    read(&ledger, &mut clock, 64 * GB, 0, None);
+
+    graph_slots.value(Value::per_byte(0.40, NonZeroU64::new(4 * GB).unwrap()));
+    assert!(!ledger.estimate().graph_slots_yield_to_bank(), "unvalued empty bank does not evict valued GraphSlots");
+
+    // Marginal value below GraphSlots rebuild value: GraphSlots stay warm.
+    ledger.set_bank_marginal_value(Some(Value::per_byte(0.10, NonZeroU64::new(4 * GB).unwrap())));
+    assert!(!ledger.estimate().graph_slots_yield_to_bank(), "lower-value bank does not evict GraphSlots");
+    assert_eq!(ledger.estimate().import_room(), 0);
+
+    // Marginal value above GraphSlots rebuild value: GraphSlots yield to bank regrowth.
+    ledger.set_bank_marginal_value(Some(Value::per_byte(2.00, NonZeroU64::new(4 * GB).unwrap())));
+    assert!(ledger.estimate().graph_slots_yield_to_bank(), "higher-value marginal bank evicts idle GraphSlots");
+    assert_eq!(ledger.estimate().import_room(), 4 * GB);
+    let backing = ledger
+        .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::Records, 2 * GB))
+        .expect("Records backing reclaims lower-value GraphSlots from floor");
+    assert_eq!(graph_slots.bytes(), 2 * GB);
+    drop(backing);
+}
+
+/// When the bank holds hot slots with high AVERAGE value but its next growth
+/// step has low MARGINAL value, `GraphSlots` must be compared against the
+/// marginal value — never evicted for tail bank slots worth less than its
+/// rebuild cost.
+#[test]
+fn graph_slots_compare_against_marginal_bank_value_over_average_held_value() {
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    read(&ledger, &mut clock, 64 * GB, 64 * GB, None);
+    let _weights = commit(&ledger, 39 * GB);
+    let bank = ledger.cached(CacheKind::Bank, 20 * GB).expect("bank fits");
+    let graph_slots = ledger.cached(CacheKind::GraphSlots, 4 * GB).expect("graph slots fit");
+    let prefix = ledger.cached(CacheKind::Prefix, GB).expect("prefix fits");
+    read(&ledger, &mut clock, 64 * GB, 0, None);
+
+    // High average value over held hot slots (5.0 s/GB), low marginal value for
+    // the next tail growth step (0.05 s/GB), GraphSlots rebuild = 1.0 s/GB.
+    bank.value(Value::per_byte(100.0, NonZeroU64::new(20 * GB).unwrap()));
+    graph_slots.value(Value::per_byte(4.0, NonZeroU64::new(4 * GB).unwrap()));
+    prefix.value(Value::per_byte(0.20, NonZeroU64::new(GB).unwrap()));
+    ledger.set_bank_marginal_values(
+        Some(Value::per_byte(0.20, NonZeroU64::new(4 * GB).unwrap())),
+        Some(Value::NONE),
+    );
+
+    let est = ledger.estimate();
+    assert!(
+        !est.graph_slots_yield_to_bank(),
+        "low marginal bank value must not evict higher-value GraphSlots despite high average bank value"
+    );
+    assert_eq!(est.import_room(), 20 * GB, "GraphSlots and Prefix stay warm out of bank growth room");
+
+    // Distinct per-victim pricing: warm GraphSlots (4 GB, 1.0 s/GB) + smaller
+    // Prefix (1 GB, 0.2 s/GB) that cannot fund an additional slot (`Value::NONE`)
+    // must be evaluated independently; then unavailable observations (`Value::NONE`)
+    // must clear any stale prior marginal price.
+    ledger.set_bank_marginal_values(
+        Some(Value::per_byte(8.0, NonZeroU64::new(4 * GB).unwrap())), // GraphSlots yields (2.0 > 1.0 s/GB)
+        Some(Value::NONE),                                             // Prefix cannot fund a slot -> stays warm
+    );
+    let est = ledger.estimate();
+    assert!(est.graph_slots_yield_to_bank(), "GraphSlots yields when its own marginal bank value exceeds rebuild");
+    assert!(!est.prefix_yields_to_bank(), "small Prefix that funds no slot stays warm despite GraphSlots yielding");
+
+    // Unavailable observations clear prior marginal prices to Value::NONE so
+    // stale high values from an earlier request never evict either cache.
+    ledger.set_bank_marginal_values(Some(Value::NONE), Some(Value::NONE));
+    let est = ledger.estimate();
+    assert!(!est.graph_slots_yield_to_bank(), "cleared marginal price keeps GraphSlots warm");
+    assert!(!est.prefix_yields_to_bank(), "cleared marginal price keeps Prefix warm");
+}
+
+/// Discriminator tests for `Estimate::bank_growth_room`:
+/// 1. Partial prefix release across a slot boundary: free room + partial prefix
+///    bytes crosses the next slot boundary only when the combined admissible
+///    growth room reaches a slot increment.
+/// 2. Unwired UMA sample with nominal `free()` bytes (from swap-backed
+///    `cold_reclaimable`) but exhausted `immediate_supply` (zero admissible
+///    optional growth): `bank_growth_room` returns 0 even with a victim cache,
+///    so marginal bank pricing never authorizes evicting `GraphSlots` or `Prefix`.
+#[test]
+fn bank_growth_room_partial_prefix_boundary_and_unwired_uma_zero_growth() {
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    read(&ledger, &mut clock, 64 * GB, 64 * GB, None);
+    let _weights = commit(&ledger, 40 * GB);
+    let _bank = ledger.cached(CacheKind::Bank, 20 * GB).expect("bank fits");
+    let _prefix = ledger.cached(CacheKind::Prefix, 2 * GB).expect("prefix fits");
+    // 64 GB total - 40 GB weights - 20 GB bank - 2 GB prefix = 2 GB free room.
+    read(&ledger, &mut clock, 64 * GB, 2 * GB, None);
+
+    let est = ledger.estimate();
+    let base_room = est.bank_growth_room(0, false, 0);
+    assert_eq!(base_room, 2 * GB, "base admissible room matches free room");
+    // With a 3 GB slot granule: 2 GB base buys 0 slots; releasing 512 MB of
+    // prefix (2.5 GB < 3 GB) still buys 0 slots; releasing 1 GB of prefix
+    // (3.0 GB >= 3 GB) crosses the slot boundary and buys 1 slot.
+    let half_gb = GB / 2;
+    assert_eq!(est.bank_growth_room(half_gb, false, 0), 2 * GB + half_gb);
+    assert_eq!(est.bank_growth_room(GB, false, 0), 3 * GB);
+
+    // 1-byte shortfall against a 16 MiB deferred Prefix victim must charge the
+    // full 16 MiB physical entry unit, never 1 byte, so a 0.10 s bank gain
+    // cannot evict a 2.0 s / 16 MiB retained prefix.
+    const MIB: u64 = 1 << 20;
+    let entry_unit = 16 * MIB;
+    let surrendered = est
+        .min_prefix_release(base_room + 1, 2 * GB, entry_unit, 0)
+        .expect("16 MiB release covers 1-byte shortfall");
+    assert_eq!(surrendered, entry_unit);
+    let prefix_val = Value::per_byte(2.0, NonZeroU64::new(entry_unit).unwrap());
+    let bank_marginal_val = Value::per_byte(0.10, NonZeroU64::new(surrendered).unwrap());
+    _prefix.value(prefix_val);
+    ledger.set_bank_marginal_values(Some(Value::NONE), Some(bank_marginal_val));
+    assert!(
+        !ledger.estimate().prefix_yields_to_bank(),
+        "1-byte shortfall priced at full 16 MiB physical prefix unit keeps 2.0s prefix warm"
+    );
+
+    // Deficit below reserve: 3 MiB below reserve + 4 MiB slot growth with 1 MiB
+    // prefix units — 6 units (6 MiB) yield only 3 MiB growth (< 4 MiB, None),
+    // while 7 units (7 MiB) reach 4 MiB and must charge all 7 MiB, never 4 MiB.
+    let (_def_scope, def, _def_pool) = host();
+    let mut def_clock = Clock::new();
+    let d1 = def_clock.next();
+    let def_init = seismic::HostSample {
+        at: d1,
+        counted: seismic::Counted { at: d1, lag: Duration::ZERO },
+        supply: seismic::Supply {
+            free_beyond_target: i64::try_from(64 * GB).unwrap(),
+            clean_cache: 0,
+            cold_reclaimable: 0,
+        },
+        reclaim_band: 0,
+        wired: None,
+        ..host_sample(64 * GB, 0)
+    };
+    def.read(
+        def.sampled(d1),
+        Reading::unified(&def_init, 64 * GB).with_cache_reserve(2 * GB),
+    );
+    let _def_weights = commit(&def, 51 * GB - 4 * MIB);
+    let _def_bank = def.cached(CacheKind::Bank, 10 * GB).expect("def bank fits");
+    let _def_prefix = def.cached(CacheKind::Prefix, 7 * MIB).expect("def prefix fits");
+    // Allocated = 61 GB + 3 MiB; free_beyond_target = 3 GB - 3 MiB (others == 0,
+    // peak_guarantee == 0). Reserve = cache_reserve (2 GB) + pool unit (1 GB) = 3 GB,
+    // so immediate_supply is exactly 3 MiB below reserve (`base_room == 0`).
+    let d2 = def_clock.next();
+    let def_live = seismic::HostSample {
+        at: d2,
+        counted: seismic::Counted { at: d2, lag: Duration::ZERO },
+        supply: seismic::Supply {
+            free_beyond_target: i64::try_from(3 * GB - 3 * MIB).unwrap(),
+            clean_cache: 0,
+            cold_reclaimable: 0,
+        },
+        reclaim_band: 0,
+        wired: None,
+        ..host_sample(64 * GB, 0)
+    };
+    def.read(
+        def.sampled(d2),
+        Reading::unified(&def_live, 64 * GB).with_cache_reserve(2 * GB),
+    );
+    let d3 = d2 + Duration::from_secs(5);
+    let def_steady = seismic::HostSample {
+        at: d3,
+        counted: seismic::Counted { at: d3, lag: Duration::ZERO },
+        ..def_live
+    };
+    def.read(
+        def.sampled(d3),
+        Reading::unified(&def_steady, 64 * GB).with_cache_reserve(2 * GB),
+    );
+    let def_est = def.estimate();
+    assert_eq!(def_est.bank_growth_room(0, false, 0), 0);
+    assert_eq!(def_est.bank_growth_room(6 * MIB, false, 0), 3 * MIB);
+    assert_eq!(def_est.bank_growth_room(7 * MIB, false, 0), 4 * MIB);
+    assert_eq!(
+        def_est.min_prefix_release(4 * MIB, 6 * MIB, MIB, 0),
+        None,
+        "6 x 1 MiB prefix units at 3 MiB below reserve yield only 3 MiB (< 4 MiB)"
+    );
+    assert_eq!(
+        def_est.min_prefix_release(4 * MIB, 7 * MIB, MIB, 0),
+        Some(7 * MIB),
+        "7 x 1 MiB prefix units at 3 MiB below reserve fund 4 MiB growth and must charge all 7 MiB"
+    );
+
+    // Unwired UMA store: nominal free supply exists via `cold_reclaimable`
+    // (8 GB), while `immediate_supply` is 0 and `cache_reserve` is 2 GB.
+    let (_uma_scope, uma, _uma_pool) = host();
+    let mut uma_clock = Clock::new();
+    let base = host_sample(64 * GB, 0);
+    let sample = seismic::HostSample {
+        supply: seismic::Supply {
+            free_beyond_target: 0,
+            clean_cache: 0,
+            cold_reclaimable: 8 * GB,
+        },
+        reclaim_band: 2 * GB,
+        wired: None,
+        ..base
+    };
+    uma.read(
+        uma.sampled(uma_clock.next()),
+        Reading::unified(&sample, 64 * GB).with_cache_reserve(2 * GB),
+    );
+    let uma_est = uma.estimate();
+    assert!(uma_est.is_unwired_unified_host(), "configured as unwired unified host");
+    assert!(uma_est.free() > 0, "nominal free() is non-zero via cold_reclaimable");
+    assert_eq!(
+        uma_est.bank_growth_room(0, false, 0),
+        0,
+        "unwired UMA with zero immediate supply has zero base admissible bank growth"
+    );
+    assert_eq!(
+        uma_est.bank_growth_room(2 * GB, false, 0),
+        0,
+        "unwired UMA with zero immediate supply + 2 GB compaction reserve still has zero growth even with 2 GB victim"
+    );
+
+    // Unwired UMA with positive immediate supply + retained prefill GraphSlots
+    // (2 GB) + Prefix (1 GB) and prefill_reserve = 2 GB:
+    // - No-victim headroom matches `derived::derive` (credits retained GraphSlots:
+    //   unallocated_prefill = 2 GB - 2 GB = 0).
+    // - Prefix-only release (`evicts_graph_slots = false`) keeps GraphSlots
+    //   credited and adds 1 GB of admissible bank growth.
+    // - GraphSlots release (`evicts_graph_slots = true`) reserves the full
+    //   2 GB prefill_reserve so it yields 0 net gain over base_room.
+    let (_uma2_scope, uma2, _uma2_pool) = host();
+    let mut uma2_clock = Clock::new();
+    let t1 = uma2_clock.next();
+    let init_sample = seismic::HostSample {
+        at: t1,
+        counted: seismic::Counted { at: t1, lag: Duration::ZERO },
+        supply: seismic::Supply {
+            free_beyond_target: i64::try_from(64 * GB).unwrap(),
+            clean_cache: 0,
+            cold_reclaimable: 0,
+        },
+        reclaim_band: 0,
+        wired: None,
+        ..host_sample(64 * GB, 0)
+    };
+    uma2.read(
+        uma2.sampled(t1),
+        Reading::unified(&init_sample, 64 * GB).with_cache_reserve(2 * GB),
+    );
+    let _uma_weights = commit(&uma2, 40 * GB);
+    let _uma_bank = uma2.cached(CacheKind::Bank, 10 * GB).expect("uma bank fits");
+    let _uma_gs = uma2.cached(CacheKind::GraphSlots, 2 * GB).expect("uma graph slots fit");
+    let _uma_prefix = uma2.cached(CacheKind::Prefix, GB).expect("uma prefix fits");
+    _uma_gs.value(Value::per_byte(4.0, NonZeroU64::new(2 * GB).unwrap()));
+    _uma_prefix.value(Value::per_byte(1.0, NonZeroU64::new(GB).unwrap()));
+    // 64 GB total - 40 GB physically taken (`commit`) = 24 GB immediate supply
+    // (cached Bank/GraphSlots/Prefix are logical in `uma2.cached()`).
+    let t2 = uma2_clock.next();
+    let live_sample = seismic::HostSample {
+        at: t2,
+        counted: seismic::Counted { at: t2, lag: Duration::ZERO },
+        supply: seismic::Supply {
+            free_beyond_target: i64::try_from(24 * GB).unwrap(),
+            clean_cache: 0,
+            cold_reclaimable: 0,
+        },
+        reclaim_band: 0,
+        wired: None,
+        ..host_sample(64 * GB, 0)
+    };
+    uma2.read(
+        uma2.sampled(t2),
+        Reading::unified(&live_sample, 64 * GB).with_cache_reserve(2 * GB),
+    );
+    // Advance past the growth-step harm window so `grows == true`.
+    let t3 = t2 + Duration::from_secs(5);
+    let steady_sample = seismic::HostSample {
+        at: t3,
+        counted: seismic::Counted { at: t3, lag: Duration::ZERO },
+        ..live_sample
+    };
+    uma2.read(
+        uma2.sampled(t3),
+        Reading::unified(&steady_sample, 64 * GB).with_cache_reserve(2 * GB),
+    );
+    uma2.set_bank_marginal_values(Some(Value::NONE), Some(Value::NONE));
+    let u2 = uma2.estimate();
+    assert!(u2.is_unwired_unified_host());
+    assert!(!u2.graph_slots_yield_to_bank());
+    assert!(!u2.prefix_yields_to_bank());
+    let prefill_reserve = 2 * GB;
+    let u2_base = u2.bank_growth_room(0, false, prefill_reserve);
+    assert!(u2_base > 0, "unwired UMA with abundant immediate supply has positive growth room");
+    let uma_grow_base = u2.unwired_uma_grow_room(prefill_reserve, 0).saturating_sub(10 * GB);
+    assert_eq!(
+        u2_base, uma_grow_base,
+        "no-victim bank_growth_room matches unwired_uma_grow_room when GraphSlots cover prefill_reserve"
+    );
+    assert_eq!(
+        u2.bank_growth_room(GB, false, prefill_reserve),
+        u2_base + GB,
+        "Prefix-only release on unwired UMA credits retained GraphSlots and adds 1 GB"
+    );
+    assert_eq!(
+        u2.bank_growth_room(2 * GB, true, prefill_reserve),
+        u2_base,
+        "GraphSlots release on unwired UMA reserves full prefill_reserve (zero net gain)"
+    );
+    // When retained GraphSlots (2 GB) exceed prefill_reserve (1 GB), evicting
+    // GraphSlots yields only the excess above prefill_reserve (1 GB).
+    assert_eq!(
+        u2.bank_growth_room(2 * GB, true, GB),
+        u2.bank_growth_room(0, false, GB) + GB,
+        "GraphSlots release above prefill_reserve yields only the excess bytes"
+    );
+
+    // Even if `graph_slots_yield_to_bank` is currently true from a prior
+    // valuation, the no-victim counterfactual (`evicts_graph_slots = false`)
+    // still credits retained GraphSlots, matching `u2_base`.
+    uma2.set_bank_marginal_values(
+        Some(Value::per_byte(100.0, NonZeroU64::new(GB).unwrap())),
+        Some(Value::NONE),
+    );
+    let u2_yielding = uma2.estimate();
+    assert!(u2_yielding.graph_slots_yield_to_bank());
+    assert_eq!(
+        u2_yielding.bank_growth_room(0, false, prefill_reserve),
+        u2_base,
+        "base counterfactual credits retained GraphSlots even when graph_slots_yield_to_bank is set"
+    );
+    uma2.set_bank_marginal_values(Some(Value::NONE), Some(Value::NONE));
+
+    // Competing unbacked commitment (3 GB RequestSlot claimed but not yet
+    // allocated): both `unwired_uma_grow_room` and `bank_growth_room` deduct
+    // the exact same 3 GB.
+    let _competing = uma2
+        .change(|keeping| uma2.claim(&keeping.claims(), Need::RequestSlot { bytes: 3 * GB }))
+        .expect("competing unbacked claim fits");
+    let u2_comp = uma2.estimate();
+    let uma_grow_comp = u2_comp.unwired_uma_grow_room(prefill_reserve, 0).saturating_sub(10 * GB);
+    assert_eq!(
+        uma_grow_comp,
+        uma_grow_base.saturating_sub(3 * GB),
+        "unwired_uma_grow_room deducts competing unbacked commitment"
+    );
+    assert_eq!(
+        u2_comp.bank_growth_room(0, false, prefill_reserve),
+        uma_grow_comp,
+        "bank_growth_room matches unwired_uma_grow_room under competing unbacked commitments"
+    );
+    assert_eq!(
+        u2_comp.bank_growth_room(GB, false, prefill_reserve),
+        uma_grow_comp + GB,
+        "Prefix release adds 1 GB above competing-commitment-reduced room"
+    );
+    assert_eq!(
+        u2_comp.bank_growth_room(2 * GB, true, prefill_reserve),
+        uma_grow_comp,
+        "GraphSlots release still yields 0 net gain under competing unbacked commitments"
+    );
+
+    // `PressureLevel::Critical` vetoes optional bank growth in both
+    // `unwired_uma_grow_room` and `bank_growth_room` even with abundant
+    // immediate supply and victim caches.
+    let t4 = t3 + Duration::from_secs(1);
+    let crit_sample = seismic::HostSample {
+        at: t4,
+        counted: seismic::Counted { at: t4, lag: Duration::ZERO },
+        pressure: Some(seismic::PressureLevel::Critical),
+        ..steady_sample
+    };
+    uma2.read(
+        uma2.sampled(t4),
+        Reading::unified(&crit_sample, 64 * GB).with_cache_reserve(2 * GB),
+    );
+    let u2_crit = uma2.estimate();
+    assert_eq!(
+        u2_crit.unwired_uma_grow_room(prefill_reserve, 0).saturating_sub(10 * GB),
+        0,
+        "Critical pressure vetoes unwired_uma_grow_room"
+    );
+    assert_eq!(
+        u2_crit.bank_growth_room(0, false, prefill_reserve),
+        0,
+        "Critical pressure vetoes base bank_growth_room"
+    );
+    assert_eq!(
+        u2_crit.bank_growth_room(GB, false, prefill_reserve),
+        0,
+        "Critical pressure vetoes Prefix-victim bank_growth_room"
+    );
+    assert_eq!(
+        u2_crit.bank_growth_room(2 * GB, true, prefill_reserve),
+        0,
+        "Critical pressure vetoes GraphSlots-victim bank_growth_room"
+    );
+}
+
 #[test]
 fn prefix_yields_to_bank_only_when_bank_value_exceeds_prefix_value() {
     let (_scope, ledger, _pool) = host();
@@ -2822,7 +3241,7 @@ fn prefix_yields_to_bank_only_when_bank_value_exceeds_prefix_value() {
 fn live_iogpu_wire_count_does_not_attribute_own_growth_to_others_while_counted_lags() {
     const LAG_1S: Duration = Duration::from_secs(1);
     const WORKING_SET: u64 = 36 * GB;
-    let reserve = Ceiling::execution_reserve_for(WORKING_SET);
+    let reserve = 0u64;
     const OTHERS_WIRED: u64 = 142 << 20;
     const GROWTH: u64 = 750 << 20;
 
@@ -2877,7 +3296,7 @@ fn live_iogpu_wire_count_does_not_attribute_own_growth_to_others_while_counted_l
 fn metal_wired_ceiling_reserves_command_buffer_headroom_for_elastic_bank() {
     const TOTAL_16G: u64 = 16 * GB;
     const WORKING_SET: u64 = 11_453_251_584; // 16 GB M1 recommendedMaxWorkingSetSize
-    let reserve_16g = Ceiling::execution_reserve_for(WORKING_SET); // ~954.4 MB (> 512 MiB floor)
+    let reserve_16g = 0u64;
     const BLOCK_512M: u64 = 512 << 20;
     const COMMITTED: u64 = 6 * GB;
 
@@ -2955,7 +3374,7 @@ fn metal_wired_ceiling_reserves_command_buffer_headroom_for_elastic_bank() {
     const TOTAL_32G: u64 = 32 * GB;
     const WORKING_SET_M2PRO: u64 = 26_800_603_136;
     const OTHERS_WIRED_M2PRO: u64 = 515_842_180;
-    let reserve_m2pro = Ceiling::execution_reserve_for(WORKING_SET_M2PRO);
+    let reserve_m2pro = 0u64;
     const COMMITTED_M2PRO: u64 = 7 * GB;
     let scope32 = Ledgers::new();
     let ledger32 = scope32.ledger(seismic::StoreIdentity::HostRam, shape());
@@ -2986,8 +3405,8 @@ fn metal_wired_ceiling_reserves_command_buffer_headroom_for_elastic_bank() {
     assert_eq!(est32.budget(), wired_grant);
     assert_eq!(est32.target(), wired_grant - BLOCK_512M - COMMITTED_M2PRO);
     assert!(
-        COMMITTED_M2PRO + est32.target() <= WORKING_SET_M2PRO - (1_500_000_000),
-        "32 GiB Metal 4 target must leave >1.5 GB below recommendedMaxWorkingSetSize"
+        COMMITTED_M2PRO + est32.target() <= WORKING_SET_M2PRO - (OTHERS_WIRED_M2PRO + BLOCK_512M),
+        "32 GiB Metal 4 target must leave others_wired + one records block below recommendedMaxWorkingSetSize"
     );
 }
 
@@ -3000,7 +3419,7 @@ fn metal_wired_ceiling_reserves_command_buffer_headroom_for_elastic_bank() {
 fn metal_working_set_left_reconciles_uncharged_metal_allocations() {
     const TOTAL_16G: u64 = 16 * GB;
     const WORKING_SET: u64 = 11_453_251_584;
-    let reserve = Ceiling::execution_reserve_for(WORKING_SET);
+    let reserve = 0u64;
     const COMMITTED: u64 = 8 * GB;
     const UNCHARGED_METAL: u64 = 400 << 20;
 
@@ -3053,6 +3472,73 @@ fn metal_working_set_left_reconciles_uncharged_metal_allocations() {
     );
 }
 
+/// A transient `MTLDevice.currentAllocatedSize` lag (e.g. ~3 GiB of retired
+/// prompt-group Metal buffers still counted in `currentAllocatedSize` briefly
+/// after async detach/drop) must bound `wired_grant` only while the lag is live
+/// and recover full `budget()` and `grow_room()` on the next settled reading
+/// instead of latching monotonically for the rest of the process.
+#[test]
+fn metal_transient_async_drop_lag_does_not_permanently_pin_wired_grant() {
+    const TOTAL_48G: u64 = 48 * GB;
+    const WORKING_SET: u64 = 44 * GB;
+    const COMMITTED: u64 = 38 * GB;
+    const STEADY_OVERHEAD: u64 = 300 << 20;
+    const TRANSIENT_DROP_LAG: u64 = 3 * GB;
+
+    let scope = Ledgers::new();
+    let ledger = scope.ledger(seismic::StoreIdentity::HostRam, shape());
+    let mut clock = Clock::new();
+    let sample_with = |at: Instant, own_wired: u64, free: u64| seismic::HostSample {
+        at,
+        counted: seismic::Counted { at, lag: Duration::ZERO },
+        wired: Some(seismic::WiredFigures {
+            limit: seismic::WiredLimit::OsDefault,
+            wire_count: own_wired,
+            at,
+        }),
+        ..host_sample(TOTAL_48G, free)
+    };
+
+    let t0 = clock.next();
+    ledger.read(
+        ledger.sampled(t0),
+        Reading::unified_with_left(&sample_with(t0, 0, 44 * GB), WORKING_SET, Some(WORKING_SET)),
+    );
+    let base = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, COMMITTED))
+        .expect("committed fits");
+    ledger
+        .change(|_| base.entry().take(&base.entry().change(), COMMITTED, seismic::memory::Wiring::Wired))
+        .expect("committed wired");
+
+    // Transient spike: Metal still counts 3 GiB of just-dropped prompt buffers.
+    let spiked_left = WORKING_SET - COMMITTED - TRANSIENT_DROP_LAG;
+    let t1 = clock.next();
+    let est_spiked = ledger.read(
+        ledger.sampled(t1),
+        Reading::unified_with_left(&sample_with(t1, COMMITTED, 6 * GB), WORKING_SET, Some(spiked_left)),
+    );
+    assert_eq!(est_spiked.budget(), WORKING_SET - TRANSIENT_DROP_LAG);
+
+    // Next settled reading: Metal reclaimed the dropped buffers; only steady overhead remains.
+    let settled_left = WORKING_SET - COMMITTED - STEADY_OVERHEAD;
+    let t2 = clock.next();
+    let est_recovered = ledger.read(
+        ledger.sampled(t2),
+        Reading::unified_with_left(&sample_with(t2, COMMITTED, 6 * GB), WORKING_SET, Some(settled_left)),
+    );
+    assert_eq!(
+        est_recovered.budget(),
+        WORKING_SET - STEADY_OVERHEAD,
+        "wired_grant must recover full headroom once transient Metal drop lag clears"
+    );
+    assert_eq!(
+        est_recovered.grow_room(),
+        WORKING_SET - STEADY_OVERHEAD - COMMITTED,
+        "elastic bank grow_room must recover after transient Metal drop lag clears"
+    );
+}
+
 /// Reproduces F-050 on discrete CUDA/Vulkan GPUs (A10G 23 GiB / RTX 4090 /
 /// RTX A4000 16 GiB): `Reading::with_cache_reserve` reserves
 /// `discrete_device_cache_reserve(capacity)` strictly from elastic bank cache
@@ -3063,15 +3549,18 @@ fn metal_working_set_left_reconciles_uncharged_metal_allocations() {
 /// admission.
 #[test]
 fn discrete_device_cache_reserve_bounds_elastic_bank_without_reducing_resident_admission() {
-    use crate::memory::supply::discrete_device_cache_reserve;
+    use crate::memory::supply::{cuda_primary_ctx_reserve, discrete_device_cache_reserve};
 
     const MIB: u64 = 1 << 20;
     const VRAM: u64 = 23 * GB; // A10G 23 GiB
-    const RESERVE: u64 = 512 * MIB;
+    const RESERVE: u64 = 260 * MIB;
     const COMMITTED: u64 = 10 * GB;
     const EXTERNAL_CTX: u64 = 260 * MIB;
 
-    assert_eq!(discrete_device_cache_reserve(VRAM), RESERVE);
+    assert_eq!(cuda_primary_ctx_reserve(Some(VRAM), VRAM - RESERVE, VRAM), RESERVE);
+    assert_eq!(cuda_primary_ctx_reserve(Some(12 * GB), 12 * GB - 280 * MIB, 12 * GB), 280 * MIB);
+    assert_eq!(cuda_primary_ctx_reserve(None, 32 * GB - 410 * MIB, 32 * GB), 410 * MIB);
+    assert_eq!(discrete_device_cache_reserve(VRAM), 512 * MIB);
     assert_eq!(discrete_device_cache_reserve(16 * GB), 512 * MIB);
     assert_eq!(discrete_device_cache_reserve(12 * GB), 384 * MIB);
     assert_eq!(discrete_device_cache_reserve(8 * GB), 384 * MIB);
@@ -3239,7 +3728,7 @@ fn in_flight_relief_defers_backed_reclaimer_and_idle_reclaims_synchronously() {
 fn metal_execution_reserve_bank_cushion_and_wired_jitter_stability() {
     const TOTAL_32G: u64 = 32 * GB;
     const WORKING_SET: u64 = 26_800_603_136; // M2 Pro 32 GB
-    let reserve = Ceiling::execution_reserve_for(WORKING_SET); // capped at 2 GiB
+    let reserve = 0u64;
     const BLOCK_UNIT: u64 = 256 << 20; // 256 MiB records pool block
     const COMMITTED: u64 = 10 * GB;
     const OTHERS_WIRED: u64 = 512 << 20;

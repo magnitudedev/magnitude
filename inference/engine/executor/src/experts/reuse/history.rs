@@ -17,6 +17,7 @@
 //! frequency skew is preserved during cold start and warmup), letting skewed
 //! layers expose high `p_∞` while flat or bursty layers select short decay.
 
+use super::super::horizon::Tier;
 use super::super::watcher::Step;
 use std::mem::size_of;
 
@@ -107,63 +108,66 @@ thread_local! {
     static HISTORY_HEAP_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Decode history measured at one half-life: per-layer scores, equivalent step
-/// across all decode steps, and per-layer indexed min-heaps of the live
-/// `slots`-sized cache with decayed misses (`O(K log slots)` per step,
-/// independent of total expert count `E`, zero per-step allocations).
-struct Measure {
-    half_life: f64,
-    miss_decay: f64,
-    layers: Vec<Vec<Logged>>,
-    steps_score: Vec<Score>,
-    logged: u64,
-    /// Per-layer min-heap of resident expert IDs ordered by ascending
-    /// [`HistoryRank`] (root = coldest victim), pre-allocated to `n` experts.
+/// Per-tier indexed min-heap Mattson stack for one half-life: tracks the live
+/// `slots`-sized resident set and exponentially decayed misses per layer in
+/// `O(K log slots)` per decode step with zero per-step allocations.
+struct TierStack {
     heaps: Vec<Vec<usize>>,
-    /// Per-layer inverse index `pos[layer][expert] -> heap index` (or
-    /// [`NOT_IN_HEAP`] when absent), giving `O(1)` hit/miss and key-update
-    /// lookup.
     pos: Vec<Vec<u32>>,
+    /// Insertion `token_step` of an expert currently in `heaps[layer]` that
+    /// entered via a miss and has not yet earned its incremental first-reuse
+    /// credit (`None` for baseline already-resident hits, so promoting
+    /// unrelated one-shot misses never gets credited for baseline resident
+    /// hits). Storing the insertion step attributes a delayed first-reuse hit
+    /// at `now` with `0.5^((now - insert_step) / MISS_HALF_LIFE_STEPS)`,
+    /// matching the exact decayed weight of its own insertion miss in `misses`.
+    promoted: Vec<Vec<Option<u64>>>,
+    /// Displacement `token_step` of a baseline resident expert (`promoted ==
+    /// None`) evicted by an entering miss; a subsequent miss on it charges a
+    /// cohort-aligned debit `0.5^((now - disp_step) / MISS_HALF_LIFE_STEPS)`
+    /// against incremental promotion savings.
+    displaced: Vec<Vec<Option<u64>>>,
     misses: Vec<f64>,
-    /// Pre-allocated scratch buffers (fixed capacity `max_experts`, zero per-call allocs).
-    scratch_entering: Vec<usize>,
-    scratch_reinsert: Vec<usize>,
+    promoted_hits: Vec<f64>,
+    displaced_hits: Vec<f64>,
+    live_slots: Vec<usize>,
 }
 
-impl Measure {
-    fn new(half_life: f64, experts: &[usize]) -> Self {
-        let max_experts = experts.iter().copied().max().unwrap_or(0);
-        let miss_decay = 0.5_f64.powf(1.0 / MISS_HALF_LIFE_STEPS);
+impl TierStack {
+    fn new(experts: &[usize]) -> Self {
         Self {
-            half_life,
-            miss_decay,
-            layers: experts.iter().map(|&n| vec![Logged::NONE; n]).collect(),
-            steps_score: vec![Score::NEVER; experts.len()],
-            logged: 0,
             heaps: experts.iter().map(|&n| Vec::with_capacity(n)).collect(),
             pos: experts.iter().map(|&n| vec![NOT_IN_HEAP; n]).collect(),
+            promoted: experts.iter().map(|&n| vec![None; n]).collect(),
+            displaced: experts.iter().map(|&n| vec![None; n]).collect(),
             misses: vec![0.0; experts.len()],
-            scratch_entering: Vec::with_capacity(max_experts),
-            scratch_reinsert: Vec::with_capacity(max_experts),
+            promoted_hits: vec![0.0; experts.len()],
+            displaced_hits: vec![0.0; experts.len()],
+            live_slots: vec![0; experts.len()],
         }
     }
 
     #[inline]
-    fn rank(&self, layer: usize, expert: usize) -> HistoryRank {
-        let Logged { score, last, order } = self.layers[layer][expert];
+    fn cohort_weight(now: u64, cohort_step: u64) -> f64 {
+        0.5_f64.powf(now.saturating_sub(cohort_step) as f64 / MISS_HALF_LIFE_STEPS)
+    }
+
+    #[inline]
+    fn rank(layers: &[Vec<Logged>], layer: usize, expert: usize) -> HistoryRank {
+        let Logged { score, last, order } = layers[layer][expert];
         HistoryRank { score, last, order }
     }
 
     #[inline]
-    fn sift_up(&mut self, layer: usize, mut idx: usize) {
+    fn sift_up(&mut self, layers: &[Vec<Logged>], layer: usize, mut idx: usize) {
         let expert = self.heaps[layer][idx];
-        let rank = self.rank(layer, expert);
+        let rank = Self::rank(layers, layer, expert);
         while idx > 0 {
             #[cfg(test)]
             HISTORY_HEAP_STEPS.with(|c| c.set(c.get() + 1));
             let parent = (idx - 1) / 2;
             let p_expert = self.heaps[layer][parent];
-            if rank < self.rank(layer, p_expert) {
+            if rank < Self::rank(layers, layer, p_expert) {
                 self.heaps[layer][idx] = p_expert;
                 self.pos[layer][p_expert] = idx as u32;
                 idx = parent;
@@ -176,10 +180,10 @@ impl Measure {
     }
 
     #[inline]
-    fn sift_down(&mut self, layer: usize, mut idx: usize) {
+    fn sift_down(&mut self, layers: &[Vec<Logged>], layer: usize, mut idx: usize) {
         let len = self.heaps[layer].len();
         let expert = self.heaps[layer][idx];
-        let rank = self.rank(layer, expert);
+        let rank = Self::rank(layers, layer, expert);
         loop {
             let left = 2 * idx + 1;
             if left >= len {
@@ -189,11 +193,11 @@ impl Measure {
             HISTORY_HEAP_STEPS.with(|c| c.set(c.get() + 1));
             let mut smallest = left;
             let mut smallest_expert = self.heaps[layer][left];
-            let mut smallest_rank = self.rank(layer, smallest_expert);
+            let mut smallest_rank = Self::rank(layers, layer, smallest_expert);
             let right = left + 1;
             if right < len {
                 let r_expert = self.heaps[layer][right];
-                let r_rank = self.rank(layer, r_expert);
+                let r_rank = Self::rank(layers, layer, r_expert);
                 if r_rank < smallest_rank {
                     smallest = right;
                     smallest_expert = r_expert;
@@ -213,26 +217,27 @@ impl Measure {
     }
 
     #[inline]
-    fn heap_push(&mut self, layer: usize, expert: usize) {
+    fn heap_push(&mut self, layers: &[Vec<Logged>], layer: usize, expert: usize) {
         let idx = self.heaps[layer].len();
         self.heaps[layer].push(expert);
         self.pos[layer][expert] = idx as u32;
-        self.sift_up(layer, idx);
+        self.sift_up(layers, layer, idx);
     }
 
     #[inline]
-    fn heap_pop_min(&mut self, layer: usize) {
+    fn heap_pop_min(&mut self, layers: &[Vec<Logged>], layer: usize) -> usize {
         let popped = self.heaps[layer].swap_remove(0);
         self.pos[layer][popped] = NOT_IN_HEAP;
         if !self.heaps[layer].is_empty() {
             let moved = self.heaps[layer][0];
             self.pos[layer][moved] = 0;
-            self.sift_down(layer, 0);
+            self.sift_down(layers, layer, 0);
         }
+        popped
     }
 
     #[inline]
-    fn heap_remove(&mut self, layer: usize, expert: usize) {
+    fn heap_remove(&mut self, layers: &[Vec<Logged>], layer: usize, expert: usize) {
         let idx = self.pos[layer][expert] as usize;
         let removed = self.heaps[layer].swap_remove(idx);
         debug_assert_eq!(removed, expert);
@@ -240,12 +245,144 @@ impl Measure {
         if idx < self.heaps[layer].len() {
             let moved = self.heaps[layer][idx];
             self.pos[layer][moved] = idx as u32;
-            if idx > 0 && self.rank(layer, moved) < self.rank(layer, self.heaps[layer][(idx - 1) / 2]) {
-                self.sift_up(layer, idx);
+            if idx > 0 && Self::rank(layers, layer, moved) < Self::rank(layers, layer, self.heaps[layer][(idx - 1) / 2]) {
+                self.sift_up(layers, layer, idx);
             } else {
-                self.sift_down(layer, idx);
+                self.sift_down(layers, layer, idx);
             }
         }
+    }
+
+    fn prepare_step(
+        &mut self,
+        layers: &[Vec<Logged>],
+        layer: usize,
+        token_step: u64,
+        experts: &[usize],
+        slots: usize,
+        miss_decay: f64,
+        reinsert: &mut Vec<usize>,
+    ) {
+        self.live_slots[layer] = slots;
+        while self.heaps[layer].len() > slots {
+            let popped = self.heap_pop_min(layers, layer);
+            self.promoted[layer][popped] = None;
+            self.displaced[layer][popped] = None;
+        }
+        let mut misses = 0u64;
+        let mut promoted_hits = 0.0f64;
+        let mut displaced_hits = 0.0f64;
+        for &expert in experts {
+            if self.pos[layer][expert] == NOT_IN_HEAP {
+                misses += 1;
+                if let Some(disp_step) = self.displaced[layer][expert].take() {
+                    displaced_hits += Self::cohort_weight(token_step, disp_step);
+                }
+            } else if let Some(ins_step) = self.promoted[layer][expert].take() {
+                promoted_hits += Self::cohort_weight(token_step, ins_step);
+            }
+        }
+        self.misses[layer] = self.misses[layer] * miss_decay + misses as f64;
+        self.promoted_hits[layer] = self.promoted_hits[layer] * miss_decay + promoted_hits;
+        self.displaced_hits[layer] = self.displaced_hits[layer] * miss_decay + displaced_hits;
+        reinsert.clear();
+        for &expert in experts {
+            if self.pos[layer][expert] != NOT_IN_HEAP {
+                self.heap_remove(layers, layer, expert);
+                reinsert.push(expert);
+            }
+        }
+    }
+
+    fn finish_step(
+        &mut self,
+        layers: &[Vec<Logged>],
+        layer: usize,
+        token_step: u64,
+        slots: usize,
+        reinsert: &[usize],
+        entering: &[usize],
+    ) {
+        if slots == 0 {
+            return;
+        }
+        for &expert in reinsert {
+            self.heap_push(layers, layer, expert);
+        }
+        for &expert in entering {
+            if self.pos[layer][expert] == NOT_IN_HEAP {
+                if self.heaps[layer].len() >= slots {
+                    let evicted = self.heap_pop_min(layers, layer);
+                    if self.promoted[layer][evicted].is_none() {
+                        // Displaced a baseline resident expert that had already hit.
+                        self.displaced[layer][evicted] = Some(token_step);
+                    }
+                    self.promoted[layer][evicted] = None;
+                }
+                self.heap_push(layers, layer, expert);
+                self.promoted[layer][expert] = Some(token_step);
+                self.displaced[layer][expert] = None;
+            }
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        let heaps: usize = self.heaps.iter().map(|h| h.capacity() * size_of::<usize>()).sum();
+        let pos: usize = self.pos.iter().map(|p| p.capacity() * size_of::<u32>()).sum();
+        let cohorts: usize = self
+            .promoted
+            .iter()
+            .chain(self.displaced.iter())
+            .map(|v| v.capacity() * size_of::<Option<u64>>())
+            .sum();
+        let scalars = (self.misses.capacity()
+            + self.promoted_hits.capacity()
+            + self.displaced_hits.capacity())
+            * size_of::<f64>()
+            + self.live_slots.capacity() * size_of::<usize>();
+        (size_of::<Self>() + heaps + pos + cohorts + scalars) as u64
+    }
+}
+
+/// Decode history measured at one half-life: per-layer scores, equivalent step
+/// across all decode steps, and per-tier indexed min-heaps (`compute` at `V`,
+/// optional `host` at `V + H` on 3-tier discrete GPUs).
+struct Measure {
+    half_life: f64,
+    miss_decay: f64,
+    expert_counts: Vec<usize>,
+    layers: Vec<Vec<Logged>>,
+    steps_score: Vec<Score>,
+    logged: u64,
+    compute: TierStack,
+    host: Option<TierStack>,
+    scratch_entering: Vec<usize>,
+    scratch_reinsert: Vec<usize>,
+    scratch_host_reinsert: Vec<usize>,
+}
+
+impl Measure {
+    fn new(half_life: f64, experts: &[usize]) -> Self {
+        let max_experts = experts.iter().copied().max().unwrap_or(0);
+        let miss_decay = 0.5_f64.powf(1.0 / MISS_HALF_LIFE_STEPS);
+        Self {
+            half_life,
+            miss_decay,
+            expert_counts: experts.to_vec(),
+            layers: experts.iter().map(|&n| vec![Logged::NONE; n]).collect(),
+            steps_score: vec![Score::NEVER; experts.len()],
+            logged: 0,
+            compute: TierStack::new(experts),
+            host: None,
+            scratch_entering: Vec::with_capacity(max_experts),
+            scratch_reinsert: Vec::with_capacity(max_experts),
+            scratch_host_reinsert: Vec::with_capacity(max_experts),
+        }
+    }
+
+    #[inline]
+    fn rank(&self, layer: usize, expert: usize) -> HistoryRank {
+        TierStack::rank(&self.layers, layer, expert)
     }
 
     fn fill_entering(&mut self, layer: usize, experts: &[usize]) {
@@ -258,28 +395,42 @@ impl Measure {
         });
     }
 
+    #[cfg(test)]
     fn read_decode(&mut self, layer: usize, token_step: u64, step: Step, experts: &[usize], slots: usize) {
-        // Trim heap if live slot share shrank since the previous step.
-        while self.heaps[layer].len() > slots {
-            self.heap_pop_min(layer);
-        }
+        self.read_decode_tiered(layer, token_step, step, experts, slots, slots);
+    }
 
-        let mut misses = 0u64;
-        for &expert in experts {
-            if self.pos[layer][expert] == NOT_IN_HEAP {
-                misses += 1;
-            }
-        }
-        self.misses[layer] = self.misses[layer] * self.miss_decay + misses as f64;
-
-        // Remove already-resident experts before mutating their ranks so every
-        // heap operation sees a valid min-heap invariant.
-        self.scratch_reinsert.clear();
-        for &expert in experts {
-            if self.pos[layer][expert] != NOT_IN_HEAP {
-                self.heap_remove(layer, expert);
-                self.scratch_reinsert.push(expert);
-            }
+    fn read_decode_tiered(
+        &mut self,
+        layer: usize,
+        token_step: u64,
+        step: Step,
+        experts: &[usize],
+        compute_slots: usize,
+        host_slots: usize,
+    ) {
+        self.compute.prepare_step(
+            &self.layers,
+            layer,
+            token_step,
+            experts,
+            compute_slots,
+            self.miss_decay,
+            &mut self.scratch_reinsert,
+        );
+        let track_host = host_slots > compute_slots || self.host.is_some();
+        if track_host {
+            let counts = &self.expert_counts;
+            let host = self.host.get_or_insert_with(|| TierStack::new(counts));
+            host.prepare_step(
+                &self.layers,
+                layer,
+                token_step,
+                experts,
+                host_slots,
+                self.miss_decay,
+                &mut self.scratch_host_reinsert,
+            );
         }
 
         self.fill_entering(layer, experts);
@@ -313,21 +464,24 @@ impl Measure {
             }
         }
 
-        if slots > 0 {
-            for i in 0..self.scratch_reinsert.len() {
-                let expert = self.scratch_reinsert[i];
-                self.heap_push(layer, expert);
-            }
-            self.fill_entering(layer, experts);
-            for i in 0..self.scratch_entering.len() {
-                let expert = self.scratch_entering[i];
-                if self.pos[layer][expert] == NOT_IN_HEAP {
-                    if self.heaps[layer].len() >= slots {
-                        self.heap_pop_min(layer);
-                    }
-                    self.heap_push(layer, expert);
-                }
-            }
+        self.fill_entering(layer, experts);
+        self.compute.finish_step(
+            &self.layers,
+            layer,
+            token_step,
+            compute_slots,
+            &self.scratch_reinsert,
+            &self.scratch_entering,
+        );
+        if let Some(host) = self.host.as_mut() {
+            host.finish_step(
+                &self.layers,
+                layer,
+                token_step,
+                host_slots,
+                &self.scratch_host_reinsert,
+                &self.scratch_entering,
+            );
         }
     }
 
@@ -361,24 +515,25 @@ impl Measure {
     fn bytes(&self) -> u64 {
         let layers: usize = self.layers.iter().map(|l| l.capacity() * size_of::<Logged>()).sum();
         let steps = self.steps_score.capacity() * size_of::<Score>();
-        let heaps: usize = self.heaps.iter().map(|h| h.capacity() * size_of::<usize>()).sum();
-        let pos: usize = self.pos.iter().map(|p| p.capacity() * size_of::<u32>()).sum();
-        let misses = self.misses.capacity() * size_of::<f64>();
-        let scratch = (self.scratch_entering.capacity() + self.scratch_reinsert.capacity()) * size_of::<usize>();
-        (size_of::<Self>() + layers + steps + heaps + pos + misses + scratch) as u64
+        let counts = self.expert_counts.capacity() * size_of::<usize>();
+        let scratch = (self.scratch_entering.capacity()
+            + self.scratch_reinsert.capacity()
+            + self.scratch_host_reinsert.capacity())
+            * size_of::<usize>();
+        let host_bytes = self.host.as_ref().map_or(0, TierStack::bytes);
+        (size_of::<Self>() + layers + steps + counts + scratch) as u64 + self.compute.bytes() + host_bytes
     }
 }
 
 /// Per-layer live half-life selector across [`HALF_LIVES`]: the single owner of
-/// what decode history predicts.
+/// what decode history predicts at both `Tier::COMPUTE` (`V`) and `Tier::HOST` (`V + H`).
 pub(super) struct History {
     measures: Vec<Measure>,
-    /// Per-layer decode token-step count and harmonic normalizer `H(n) = Σ_{d=1..n} 1/d`
-    /// for `h = 0` recency rates.
     decode_steps: Vec<u64>,
     harmonic: Vec<f64>,
-    /// Per-layer winning half-life index in `0..HALF_LIVES.len()`.
     live: Vec<usize>,
+    live_host: Vec<usize>,
+    has_host_tier: bool,
 }
 
 impl History {
@@ -389,6 +544,8 @@ impl History {
             decode_steps: vec![0; experts.len()],
             harmonic: vec![0.0; experts.len()],
             live: vec![HALF_LIVES.len() - 1; experts.len()],
+            live_host: vec![HALF_LIVES.len() - 1; experts.len()],
+            has_host_tier: false,
         }
     }
 
@@ -397,59 +554,123 @@ impl History {
         &self.measures[self.live[layer]]
     }
 
-    /// Log one decode token's routed `experts` at `layer` and `step` against
-    /// `layer`'s live pooled slot share `slots`: updates all half-life stacks
-    /// for `layer` and selects `layer`'s half-life with fewest decayed misses
-    /// (breaking ties toward longer half-lives so frequency skew is preserved
-    /// during cold start and warmup).
+    #[inline]
+    fn live_measure_for(&self, layer: usize, tier: Tier) -> &Measure {
+        match tier {
+            Tier::HOST if self.has_host_tier => &self.measures[self.live_host[layer]],
+            _ => &self.measures[self.live[layer]],
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_host_tier(&self) -> bool {
+        self.has_host_tier
+    }
+
     pub(super) fn read_decode(&mut self, layer: usize, step: Step, experts: &[usize], slots: usize) {
+        self.read_decode_tiered(layer, step, experts, slots, slots);
+    }
+
+    pub(super) fn read_decode_tiered(
+        &mut self,
+        layer: usize,
+        step: Step,
+        experts: &[usize],
+        compute_slots: usize,
+        host_slots: usize,
+    ) {
         self.decode_steps[layer] += 1;
         let token_step = self.decode_steps[layer];
         self.harmonic[layer] += 1.0 / token_step as f64;
+        if host_slots > compute_slots {
+            self.has_host_tier = true;
+        }
         for measure in &mut self.measures {
-            measure.read_decode(layer, token_step, step, experts, slots);
+            measure.read_decode_tiered(layer, token_step, step, experts, compute_slots, host_slots);
         }
         self.live[layer] = (0..HALF_LIVES.len())
             .min_by(|&a, &b| {
-                self.measures[a].misses[layer]
-                    .total_cmp(&self.measures[b].misses[layer])
+                self.measures[a].compute.misses[layer]
+                    .total_cmp(&self.measures[b].compute.misses[layer])
                     .then_with(|| b.cmp(&a))
             })
             .expect("HALF_LIVES is non-empty");
+        if self.has_host_tier {
+            self.live_host[layer] = (0..HALF_LIVES.len())
+                .min_by(|&a, &b| {
+                    let ma = self.measures[a].host.as_ref().map_or(self.measures[a].compute.misses[layer], |h| h.misses[layer]);
+                    let mb = self.measures[b].host.as_ref().map_or(self.measures[b].compute.misses[layer], |h| h.misses[layer]);
+                    ma.total_cmp(&mb).then_with(|| b.cmp(&a))
+                })
+                .expect("HALF_LIVES is non-empty");
+        } else {
+            self.live_host[layer] = self.live[layer];
+        }
     }
 
-    /// Normalized decayed decode rate `p_∞ ∈ [0, 1]` for `(layer, expert)`
-    /// under `layer`'s live half-life, or `None` before the first decode step
-    /// at `layer`.
     #[inline]
     pub(super) fn rate(&self, layer: usize, expert: usize) -> Option<f64> {
         self.live_measure(layer).rate(layer, expert, self.harmonic[layer])
     }
 
-    /// History tie-break rank for `(layer, expert)` under `layer`'s live
-    /// half-life.
+    #[inline]
+    pub(super) fn rate_for(&self, layer: usize, expert: usize, tier: Tier) -> Option<f64> {
+        self.live_measure_for(layer, tier).rate(layer, expert, self.harmonic[layer])
+    }
+
     #[inline]
     pub(super) fn rank(&self, layer: usize, expert: usize) -> HistoryRank {
         self.live_measure(layer).rank(layer, expert)
     }
 
-    /// `layer`'s live half-life, in steps.
+    #[inline]
+    pub(super) fn rank_for(&self, layer: usize, expert: usize, tier: Tier) -> HistoryRank {
+        self.live_measure_for(layer, tier).rank(layer, expert)
+    }
+
     #[cfg(test)]
     pub(super) fn half_life(&self, layer: usize) -> f64 {
         self.live_measure(layer).half_life
     }
 
-    /// Number of accepted decode token steps logged at `layer`.
     #[cfg(test)]
+    pub(super) fn half_life_for(&self, layer: usize, tier: Tier) -> f64 {
+        self.live_measure_for(layer, tier).half_life
+    }
+
+    #[inline]
     pub(super) fn decode_steps(&self, layer: usize) -> u64 {
         self.decode_steps[layer]
     }
 
-    /// Fixed memory charge in bytes (constant in run length).
+    /// Observed incremental counterfactual VRAM reuse
+    /// `max(0, promoted_hits - displaced_hits) / misses` at `layer`'s winning
+    /// half-life Mattson stack (`compute` tier at live VRAM `slots`).
+    ///
+    /// Credits only first-reuse hits on experts that entered via a miss
+    /// (excluding baseline already-resident hits), subtracts misses on
+    /// baseline resident experts displaced by promoted misses, and returns
+    /// `0.0` immediately whenever `live_slots[layer] == 0`.
+    #[inline]
+    pub(super) fn compute_saved_reads(&self, layer: usize) -> f64 {
+        let stack = &self.live_measure(layer).compute;
+        if stack.live_slots[layer] == 0 {
+            return 0.0;
+        }
+        let misses = stack.misses[layer];
+        let net_hits = (stack.promoted_hits[layer] - stack.displaced_hits[layer]).max(0.0);
+        if misses > 0.0 && net_hits > 0.0 {
+            (net_hits / misses).min(1.0)
+        } else {
+            0.0
+        }
+    }
+
     pub(super) fn bytes(&self) -> u64 {
         let measures: u64 = self.measures.iter().map(Measure::bytes).sum();
         let meta = size_of::<Self>()
             + self.live.capacity() * size_of::<usize>()
+            + self.live_host.capacity() * size_of::<usize>()
             + self.decode_steps.capacity() * size_of::<u64>()
             + self.harmonic.capacity() * size_of::<f64>();
         measures + meta as u64
@@ -530,7 +751,7 @@ mod tests {
         assert!(history.half_life(0) > 0., "a half-life kept the hot expert");
         let recency = &history.measures[0];
         let live = history.live_measure(0);
-        assert!(live.misses[0] < recency.misses[0], "{} of {}", live.misses[0], recency.misses[0]);
+        assert!(live.compute.misses[0] < recency.compute.misses[0], "{} of {}", live.compute.misses[0], recency.compute.misses[0]);
         assert!(history.rate(0, 0).unwrap() > history.rate(0, 60).unwrap());
     }
 
@@ -684,6 +905,101 @@ mod tests {
         assert!(
             steps_16x <= steps_1x.saturating_mul(2),
             "expected O(K log slots) independent of E: 1x(E=64)={steps_1x}, 16x(E=1024)={steps_16x}"
+        );
+    }
+
+    #[test]
+    fn tier_aware_history_selects_distinct_half_lives_for_vram_and_host_tier() {
+        let mut history = History::new(&[128]);
+        let mut step = 1u64;
+        // Phase 1 (200 steps): expert 0 is a permanent hot core every 2nd step,
+        // while experts 1..20 are used heavily in Request 1.
+        for _ in 0..200 {
+            let r1 = 1 + ((step as usize) % 20);
+            let mut chosen = if step % 2 == 0 { vec![0, r1] } else { vec![r1] };
+            chosen.sort_unstable();
+            history.read_decode_tiered(0, step, &chosen, 2, 16);
+            step += 1;
+        }
+        // Phase 2: expert 0 stays hot every 2nd step (fitting in V=2), while
+        // the working set shifts in bursts of 12 experts repeated 3x each
+        // (fitting in V+H=16 ONLY under short recency, whereas h=inf clings to
+        // stale Phase-1 experts 1..20!).
+        for burst in 0..6usize {
+            let base = 21 + (burst * 12) % 90;
+            for t in 0..36usize {
+                let b_exp = base + (t % 12);
+                let mut chosen = if step % 2 == 0 { vec![0, b_exp] } else { vec![b_exp] };
+                chosen.sort_unstable();
+                history.read_decode_tiered(0, step, &chosen, 2, 16);
+                step += 1;
+            }
+        }
+        assert!(history.has_host_tier());
+        let h_compute = history.half_life_for(0, Tier::COMPUTE);
+        let h_host = history.half_life_for(0, Tier::HOST);
+        assert!(
+            h_host <= 8.0,
+            "HostTier (V+H=16) should select a short recency half-life, got h_host={h_host}, h_compute={h_compute}"
+        );
+        let recent_p2 = history.rate_for(0, 21 + (5 * 12) % 90, Tier::HOST).unwrap();
+        let stale_p1 = history.rate_for(0, 1, Tier::HOST).unwrap();
+        assert!(
+            recent_p2 > stale_p1,
+            "Tier::HOST must rank recent Phase-2 expert ({recent_p2}) above stale Phase-1 expert ({stale_p1})"
+        );
+
+        let mut uma = History::new(&[16]);
+        uma.read_decode(0, 1, &[0, 1], 4);
+        assert!(!uma.has_host_tier());
+        assert!(uma.measures.iter().all(|m| m.host.is_none()));
+    }
+
+    #[test]
+    fn delayed_first_reuse_is_attributed_to_insertion_cohort_and_bounded_by_one() {
+        // 2 slots: A, A, B, then 1024 hits on A, then delayed first reuse of B.
+        // Both original misses decay by >8 half-lives (< 0.008), so attributing
+        // B's delayed first reuse to its insertion cohort keeps saved_reads at
+        // ~1.0 instead of spiking > 128.
+        let mut h2 = History::new(&[4]);
+        let mut step = 0u64;
+        let mut feed2 = |e: usize| {
+            step += 1;
+            h2.read_decode(0, step, &[e], 2);
+        };
+        feed2(0); // A (miss)
+        feed2(0); // A (first reuse)
+        feed2(1); // B (miss)
+        for _ in 0..1024 {
+            feed2(0); // 1024 baseline hits on A
+        }
+        feed2(1); // delayed first reuse of B
+        let s2 = h2.compute_saved_reads(0);
+        assert!(
+            (0.99..=1.0).contains(&s2),
+            "2-slot A,A,B,1024xA,B must yield cohort-aligned saved_reads in [0.99, 1.0], got {s2}"
+        );
+
+        // 3 slots: A, A, B, C (C never reused), then 1024 hits on A, then B.
+        // Only 2 of 3 promoted misses are ever reused -> ~2/3, never > 1.0.
+        let mut h3 = History::new(&[4]);
+        step = 0;
+        let mut feed3 = |e: usize| {
+            step += 1;
+            h3.read_decode(0, step, &[e], 3);
+        };
+        feed3(0); // A (miss)
+        feed3(0); // A (first reuse)
+        feed3(1); // B (miss)
+        feed3(2); // C (miss, never reused)
+        for _ in 0..1024 {
+            feed3(0);
+        }
+        feed3(1); // delayed first reuse of B
+        let s3 = h3.compute_saved_reads(0);
+        assert!(
+            (0.65..=0.68).contains(&s3),
+            "3-slot A,A,B,C,1024xA,B must yield cohort-aligned saved_reads near 2/3, got {s3}"
         );
     }
 }

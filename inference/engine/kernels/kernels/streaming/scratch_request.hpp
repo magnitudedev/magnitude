@@ -12,7 +12,10 @@
 STREAMING_FN void streaming_scratch_request(STREAMING_DEVICE_READ routes, STREAMING_DEVICE_READ step,
     STREAMING_SYSTEM_WORDS flags, STREAMING_SYSTEM_WORDS scratch, STREAMING_GROUP_PARAM, u32 tid,
     u32 threads STREAMING_WORDS_PARAM) {
-    const u32 experts = u32(SEISMIC_DIM_E), K = u32(SEISMIC_DIM_K), choices = u32(SEISMIC_DIM_M) * K;
+    const u32 experts = u32(SEISMIC_DIM_E), K = u32(SEISMIC_DIM_K), class_rows = u32(SEISMIC_DIM_M);
+    const int raw_rows = streaming_device_load(STREAMING_AT(step, SEISMIC_CONST_STEP_ROWS * SEISMIC_STEP_STRIDE_0));
+    const u32 active_rows = (raw_rows > 0 && u32(raw_rows) < class_rows) ? u32(raw_rows) : class_rows;
+    const u32 choices = active_rows * K;
     for (u32 e = tid; e < experts; e += threads)
         STREAMING_GROUP(e) = 0;
     streaming_barrier();

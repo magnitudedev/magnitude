@@ -416,7 +416,12 @@ impl AllocatedResources {
     /// is let go with the slots' memory, in one change with their free.
     /// None begins while one runs ([`Self::releasing_slots`]); with no slot
     /// idle, `cache` is let go as a change of its own.
-    pub(crate) fn release_idle_slots(&mut self, cache: Vec<crate::memory::ledger::Cached>, wake: crate::CompletionWake) -> bool {
+    pub(crate) fn release_idle_slots(
+        &mut self,
+        cache: Vec<crate::memory::ledger::Cached>,
+        retired: Option<Box<dyn FnOnce() + Send>>,
+        wake: crate::CompletionWake,
+    ) -> bool {
         assert!(self.releasing.is_none(), "a graph slot release begins only once the one before it finished");
         let mut idle = IdleSlots::default();
         for pool in [
@@ -435,20 +440,43 @@ impl AllocatedResources {
             vision.release_idle(&mut idle);
         }
         let slots = idle.len();
-        if slots == 0 {
+        let has_retired = retired.is_some();
+        if slots == 0 && !has_retired {
             // A claim took the cache of slots no longer idle: what it lent
             // is let go, one change on the owner's thread.
             self.ledgers.changes().clone().change(|_| drop(cache));
             return false;
         }
         let began = std::time::Instant::now();
-        // The slots' free and the release of their claims and cache, a held
-        // class's slots holding none of their own, are one change.
+        // The detached prompt group buffers / elastic prefill arena, the idle
+        // slots' free, and the release of their claims and cache are one
+        // change on the existing `Releases` worker so retiring bytes stay
+        // charged per store until actually reusable and decode proceeds without
+        // blocking on `cuMemFreeHost`.
         let changes = self.ledgers.changes().clone();
         let done = self.releases.run(wake, move || {
+            let worker_began = std::time::Instant::now();
+            let queue_delay_micros = began.elapsed().as_micros() as u64;
             changes.back(|_| {
+                let group_drop_began = std::time::Instant::now();
+                if let Some(release_group) = retired {
+                    release_group();
+                }
+                let group_drop_micros = group_drop_began.elapsed().as_micros() as u64;
+                let slots_drop_began = std::time::Instant::now();
                 let released = idle.release();
+                let slots_drop_micros = slots_drop_began.elapsed().as_micros() as u64;
                 drop(cache);
+                tracing::info!(
+                    slots,
+                    has_retired,
+                    released,
+                    queue_delay_micros,
+                    group_drop_micros,
+                    slots_drop_micros,
+                    worker_micros = worker_began.elapsed().as_micros() as u64,
+                    "release worker dropped retired group buffers and idle graph slots"
+                );
                 released
             })
         });
@@ -468,6 +496,50 @@ impl AllocatedResources {
         let (bytes, released) = self.releasing.as_ref()?.done.lock().expect("graph slot release outcome").take()?;
         let SlotsReleasing { slots, began, .. } = self.releasing.take().expect("a release in hand");
         Some(SlotsReleased { slots, bytes, began, released })
+    }
+
+    /// Synchronously drain any in-flight async slot release and immediately
+    /// free every pool's idle slots and `retired` group buffers on the owner's
+    /// thread so their device VRAM is physically available before the next
+    /// allocation (e.g. restoring a parked drafter at the prefill→decode
+    /// handoff). Must be called outside any active `Changes::change`.
+    pub(crate) fn release_idle_slots_now(
+        &mut self,
+        cache: Vec<crate::memory::ledger::Cached>,
+        retired: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        while self.releasing.is_some() {
+            if self.released_slots().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut idle = IdleSlots::default();
+        for pool in [
+            Some(&mut self.target_graph),
+            Some(&mut self.target_readout_graph),
+            Some(&mut self.target_readout_chunk_graph),
+            self.head_graph.as_mut(),
+            Some(&mut self.state_graph),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            pool.release_idle(&mut idle);
+        }
+        if let Some(vision) = self.vision_graph.as_mut() {
+            vision.release_idle(&mut idle);
+        }
+        if idle.len() == 0 && retired.is_none() && cache.is_empty() {
+            return;
+        }
+        self.ledgers.changes().clone().change(|_| {
+            if let Some(release_group) = retired {
+                release_group();
+            }
+            let _ = idle.release();
+            drop(cache);
+        });
     }
 
     /// The load's release thread (`Releases`), which the expert bank

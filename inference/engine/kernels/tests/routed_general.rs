@@ -2504,7 +2504,7 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
             assert_eq!(read_i32(&native_inverse), inverse, "{label} inverse");
             assert_eq!(read_i32(&native_table)[..live], table[..live], "{label} blocks");
             let normalized = tensor(device, DType::BF16, &[m, h], &case.normalized);
-            let grouped_statics = [[("H", h), ("F", f)].as_slice(), &block.scale_statics()].concat();
+            let grouped_statics = [[("H", h), ("F", f), ("CD", 1)].as_slice(), &block.scale_statics()].concat();
             let gated_statics = [grouped_statics.as_slice(), &[("LB", shape.limit_word())]].concat();
             let gated_entry = grouped_entry(
                 routed_experts::native_entry_with(routed_experts::Elements {
@@ -2524,6 +2524,7 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
                 grouped_statics,
             );
             let glu_limit = i32_tensor(device, &[0, shape.limit_word()], &[]);
+            let chunk_div = i32_tensor(device, &[0, 1], &[]);
             // Every mapping in the default form, then each other form at the
             // first mapping: a form's launches are its own, and its other
             // GEMM's the default's, which every mapping runs.
@@ -2580,6 +2581,7 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
                                 gate_scale: &experts.gate_scale,
                                 up_scale: &experts.up_scale,
                                 glu_limit: &glu_limit,
+                                chunk_div: &chunk_div,
                             },
                             routed_experts::OutputArgs { value: output },
                         )
@@ -2605,6 +2607,7 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
                                 records_down: records[2].unwrap_or(&experts.down),
                                 up_scale: &experts.up_scale,
                                 activation: shape.activation,
+                                chunk_div: &chunk_div,
                             },
                             routed_experts_up::OutputArgs { value: output },
                         )
@@ -2828,6 +2831,66 @@ fn glu_clamps_adversarial_sums_as_the_reference() {
                     &expected,
                 );
             }
+        }
+    }
+}
+
+/// Guard `routed_scatter` at `H = 128, K = 48` (fewer threads per CTA than cached
+/// choices, requiring strided SMEM cache initialization) and with `A = F32`
+/// (ensuring packed 16-bit unpack helpers remain gated behind `if constexpr`).
+#[test]
+fn native_scatter_small_h_and_f32_parity() {
+    let devices = devices();
+    for (act_dtype, k_dim) in [(DType::BF16, 48usize), (DType::F32, 8usize)] {
+        let (m, h, t, b) = (3usize, 128usize, 32usize, 6usize);
+        let total = b * t;
+        let expert_output = stored(act_dtype, &pattern(total * h, 17, 1.5));
+        let base = pattern(m * h, 29, 0.75);
+        let weights = pattern(m * k_dim, 41, 0.5);
+        let inverse = (0..m * k_dim)
+            .map(|i| ((i * 7 + 3) % total) as i32)
+            .collect::<Vec<_>>();
+        let mut expected = vec![0.0f32; m * h];
+        for row in 0..m {
+            for col in 0..h {
+                let mut acc = 0.0f32;
+                for k in 0..k_dim {
+                    let pos = inverse[row * k_dim + k] as usize;
+                    acc = weights[row * k_dim + k].mul_add(expert_output[pos * h + col], acc);
+                }
+                expected[row * h + col] = base[row * h + col] + acc;
+            }
+        }
+        for device in &devices {
+            if act_dtype == DType::F32 && device.backend() == seismic::BackendName::Metal {
+                continue;
+            }
+            let charges = seismic::Charges::tally(device);
+            let output = declared::prepared(
+                device,
+                &routed_scatter::native_entry_with(routed_scatter::Elements {
+                    A: element(act_dtype),
+                    R: seismic::Element::f32(),
+                }),
+                &seismic::NativeSpecialization::new(),
+            )
+            .unwrap()
+            .call(&charges, routed_scatter::Args {
+                base: &tensor(device, DType::F32, &[m, h], &base),
+                expert_output: &tensor(device, act_dtype, &[b, t, h], &expert_output),
+                inverse: &i32_tensor(device, &[m, k_dim], &inverse),
+                weights: &tensor(device, DType::F32, &[m, k_dim], &weights),
+            })
+            .unwrap()
+            .value;
+            let actual = read_f32(&output);
+            assert_near(
+                &format!("{:?} scatter A={act_dtype:?} H={h} K={k_dim}", device.backend()),
+                &actual,
+                &expected,
+                1e-5,
+                1e-6,
+            );
         }
     }
 }

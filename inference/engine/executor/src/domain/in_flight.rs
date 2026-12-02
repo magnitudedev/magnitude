@@ -45,11 +45,20 @@ struct OpenVerifyTurn {
 pub(super) struct VerifyTurns {
     open: Option<OpenVerifyTurn>,
     latest: crate::experts::RegimeWindow<Turns>,
+    /// Most recent positive mean verify turn duration (`fixed + head`),
+    /// preserved across target bank `regime_epoch` / `bank_epoch` transitions
+    /// because resident drafter turn duration does not depend on target bank
+    /// slots (`DraftWindow` must not silently vanish after elastic bank growth).
+    last_mean_turn: Option<f64>,
 }
 
 impl Default for VerifyTurns {
     fn default() -> Self {
-        Self { open: None, latest: crate::experts::RegimeWindow::new(crate::experts::RegimeEpoch::ZERO, 0) }
+        Self {
+            open: None,
+            latest: crate::experts::RegimeWindow::new(crate::experts::RegimeEpoch::ZERO, 0),
+            last_mean_turn: None,
+        }
     }
 }
 
@@ -137,6 +146,9 @@ impl VerifyTurns {
                 tally.fixed_seconds += total;
             }
             tally.turns += 1;
+            if let Some(mean) = self.snapshot_mean_turn(regime, epoch) {
+                self.last_mean_turn = Some(mean);
+            }
         }
     }
 
@@ -166,17 +178,22 @@ impl VerifyTurns {
         Some(magnitude_cost_model::VerifyOverhead { fixed, per_step })
     }
 
-    /// Mean total verify turn duration (`fixed + head`) over the regime-scoped
-    /// bank-wide epoch window at `(regime, epoch)`; none before a turn is timed
-    /// in `regime`. Used to report the GPU idle window (`draft_window`) to the
-    /// expert bank.
-    pub(super) fn mean_turn(&self, regime: u64, epoch: u64) -> Option<f64> {
-        let (first, second) = self.latest.snapshot(crate::experts::RegimeEpoch::new(regime), epoch)?;
+    fn snapshot_mean_turn(&self, regime: crate::experts::RegimeEpoch, epoch: u64) -> Option<f64> {
+        let (first, second) = self.latest.snapshot(regime, epoch)?;
         let total = first.fixed_seconds
             + first.head_seconds
             + second.map_or(0.0, |t| t.fixed_seconds + t.head_seconds);
         let turns = first.turns + second.map_or(0, |t| t.turns);
         (turns > 0).then(|| (total / turns as f64).max(0.))
+    }
+
+    /// Mean total verify turn duration (`fixed + head`) over the regime-scoped
+    /// bank-wide epoch window at `(regime, epoch)`, falling back to the most
+    /// recent positive mean across target bank resizes so `DraftWindow` stays
+    /// active after elastic bank growth.
+    pub(super) fn mean_turn(&self, regime: u64, epoch: u64) -> Option<f64> {
+        self.snapshot_mean_turn(crate::experts::RegimeEpoch::new(regime), epoch)
+            .or(self.last_mean_turn)
     }
 }
 
@@ -609,5 +626,23 @@ mod tests {
         let refined = turns.overhead(0, 0).expect("refined overhead");
         assert!((refined.fixed - 0.0025).abs() < 1e-9, "fixed={}", refined.fixed);
         assert!((refined.per_step - 0.015).abs() < 1e-9, "per_step={}", refined.per_step);
+    }
+
+    #[test]
+    fn verify_turns_mean_turn_survives_bank_and_regime_epoch_growth() {
+        let mut turns = VerifyTurns::default();
+        let req = RequestId(1);
+        let t0 = Instant::now();
+
+        turns.begin(t0, Some((1, 0)), vec![req]);
+        turns.head_finished(&[req], 7, Duration::from_millis(16));
+        turns.launched(&[req], t0 + Duration::from_millis(18), Some((1, 0)));
+        assert!((turns.mean_turn(1, 0).unwrap() - 0.018).abs() < 1e-9);
+
+        // Elastic bank growth advances `bank_epoch` past the 2-epoch window AND
+        // advances `regime_epoch`: `DraftWindow` must still receive the resident
+        // drafter's ~18 ms turn duration instead of silently dropping to `None`.
+        assert!((turns.mean_turn(1, 5).unwrap() - 0.018).abs() < 1e-9);
+        assert!((turns.mean_turn(2, 5).unwrap() - 0.018).abs() < 1e-9);
     }
 }

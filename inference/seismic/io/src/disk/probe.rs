@@ -506,8 +506,31 @@ impl Shape {
         });
         let due_line = line(due_read);
         let full = full_rate(&due_line);
+        let due = full.window.max(knee).max(request.as_ref().map_or(0, |request| request.urgent.whole()));
+        // Derive bulk-prefill (`Standing::Streamed`) byte depth directly from
+        // the volume's measured curve and bulk `stream_read` piece size: bulk
+        // transfers cut pieces at `stream_read >= 4 MiB` (up to 32x larger than
+        // decode's `due_read`), so scaling by the volume's measured piece
+        // concurrency (`<= 32` concurrent pieces, capped at `4 * WIDEST_WINDOW`)
+        // keeps fast NVMe drives saturated without inflating early-plateauing
+        // drives (`due < WIDEST_WINDOW / 2`) or touching decode's `due`/`knee`.
+        let stream_read = ahead_read.max(4 * 1024 * 1024);
+        let widest_read = *reads.last().expect("a probed read size");
+        let stream_line = line(widest_read);
+        let stream_knee = range_knee(&stream_line);
+        let target_pieces = stream_knee
+            .div_ceil(widest_read.max(LEAST_READ))
+            .max((due / due_read.max(LEAST_READ)).min(32))
+            .clamp(1, 32);
+        let bulk_depth = if due < WIDEST_WINDOW / 2 {
+            due
+        } else {
+            stream_read.saturating_mul(target_pieces)
+        };
+        let stream_due = due.max(bulk_depth).min(WIDEST_WINDOW.saturating_mul(4));
         Self {
-            due: full.window.max(knee).max(request.as_ref().map_or(0, |request| request.urgent.whole())),
+            due,
+            stream_due,
             knee,
             ahead_read,
             due_read,
@@ -660,7 +683,7 @@ fn lone(key: Volume, file: &Arc<SourceFile>, urgent: &Urgent, reads: &[u64]) -> 
     let volumes = reads
         .iter()
         .map(|&read| {
-            let volume = VolumeReads { id: key, shape: Shape { due: WIDEST_WINDOW, knee: WIDEST_WINDOW, ahead_read: read, due_read: read, cores: 0. } };
+            let volume = VolumeReads { id: key, shape: Shape { due: WIDEST_WINDOW, stream_due: WIDEST_WINDOW, knee: WIDEST_WINDOW, ahead_read: read, due_read: read, cores: 0. } };
             let need = scheduler::need(&volume);
             (volume, need)
         })
@@ -758,7 +781,7 @@ fn ranges_rate(key: Volume, file: &Arc<SourceFile>, urgent: &Urgent, depth: u64)
     let parts = &urgent.parts;
     let widest = *parts.iter().max().expect("a request has a range");
     let window = depth * urgent.span();
-    let volume = VolumeReads { id: key, shape: Shape { due: window, knee: window, ahead_read: urgent.whole_range(), due_read: urgent.whole_range(), cores: 0. } };
+    let volume = VolumeReads { id: key, shape: Shape { due: window, stream_due: window, knee: window, ahead_read: urgent.whole_range(), due_read: urgent.whole_range(), cores: 0. } };
     // The pool's workers for its ranges are the probe's, while it runs.
     let need = scheduler::need(&volume);
     let outstanding = Arc::default();
@@ -940,6 +963,7 @@ mod tests {
         const MIB: u64 = 1024 * 1024;
         let poisoned = super::Shape {
             due: 64 * MIB,
+            stream_due: 64 * MIB,
             knee: 6124 * KIB,
             due_read: 8 * MIB,
             ahead_read: 8 * MIB,
@@ -947,5 +971,59 @@ mod tests {
         };
         assert_eq!(poisoned.queue_depth(), 64 + 6 + 1);
         assert!(poisoned.queue_depth() > 10);
+    }
+
+    /// `Shape::stream_due` derives bulk-prefill depth directly from `Volume`'s
+    /// curve and `stream_read` piece size: scales to `4 * WIDEST_WINDOW` for
+    /// 8 MiB bulk pieces on fast NVMe (even when 256 KiB decode `due` saturates
+    /// at 64 MiB), `2 * WIDEST_WINDOW` for 4 MiB bulk pieces, and stays at
+    /// `due` on early-plateauing drives (`due < 32 MiB`) without inflating
+    /// decode `due` or `knee`.
+    #[test]
+    fn stream_due_scales_from_volume_curve_without_inflating_decode_due() {
+        const KIB: u64 = 1024;
+        const MIB: u64 = 1024 * 1024;
+        // 1. Fast Gen5 NVMe with 8 MiB experts (`ahead_read = 8 MiB`, `due_read = 256 KiB`,
+        //    `due = 64 MiB`) even when the widest line plateaus at 16 MiB.
+        let urgent = Urgent { parts: vec![3 * MIB; 3], records: 8 };
+        let gen5_points = vec![
+            super::Point { read: 256 * KIB, window: 8 * MIB, rate: 8.0e9, spread: 0.1e9, cores: 0.4 },
+            super::Point { read: 256 * KIB, window: 64 * MIB, rate: 12.9e9, spread: 0.1e9, cores: 0.6 },
+            super::Point { read: 4 * MIB, window: 16 * MIB, rate: 12.8e9, spread: 0.1e9, cores: 0.5 },
+            super::Point { read: 4 * MIB, window: 64 * MIB, rate: 12.9e9, spread: 0.1e9, cores: 0.5 },
+        ];
+        let lone = vec![
+            super::Lone { read: 256 * KIB, seconds: 0.8e-3, error: 0.05e-3 },
+            super::Lone { read: 4 * MIB, seconds: 1.4e-3, error: 0.05e-3 },
+        ];
+        let ranges = vec![
+            Curve::range_point(&urgent, 2, 10.0e9, 0.1e9, 0.4),
+            Curve::range_point(&urgent, 4, 12.8e9, 0.1e9, 0.5),
+        ];
+        let s5 = super::Shape::of(&gen5_points, Some(super::Request { urgent: &urgent, lone: &lone, ranges: &ranges }));
+        assert_eq!(s5.due, 64 * MIB);
+        assert_eq!(s5.stream_read(), 4 * MIB);
+        assert_eq!(s5.stream_due, 128 * MIB);
+
+        // 2. 8 MiB `ahead_read` on fast NVMe (`due = 64 MiB`) scales to `256 MiB` (`4 * WIDEST_WINDOW`).
+        let urgent_8m = Urgent { parts: vec![6 * MIB; 3], records: 8 };
+        let ranges_8m = vec![
+            Curve::range_point(&urgent_8m, 2, 10.0e9, 0.1e9, 0.4),
+            Curve::range_point(&urgent_8m, 4, 12.8e9, 0.1e9, 0.5),
+        ];
+        let s5_8m = super::Shape::of(&gen5_points, Some(super::Request { urgent: &urgent_8m, lone: &lone, ranges: &ranges_8m }));
+        assert_eq!(s5_8m.due, 64 * MIB);
+        assert_eq!(s5_8m.stream_read(), 8 * MIB);
+        assert_eq!(s5_8m.stream_due, 256 * MIB);
+
+        // 3. Slow early-plateauing drive (`due = 16 MiB < 32 MiB`): no inflation past `due`.
+        let slow = vec![
+            super::Point { read: 2 * MIB, window: 4 * MIB, rate: 1.0e9, spread: 0.05e9, cores: 0.2 },
+            super::Point { read: 2 * MIB, window: 8 * MIB, rate: 1.5e9, spread: 0.05e9, cores: 0.2 },
+            super::Point { read: 2 * MIB, window: 16 * MIB, rate: 1.5e9, spread: 0.05e9, cores: 0.2 },
+        ];
+        let s_slow = super::Shape::of(&slow, None);
+        assert_eq!(s_slow.due, 16 * MIB);
+        assert_eq!(s_slow.stream_due, s_slow.due);
     }
 }

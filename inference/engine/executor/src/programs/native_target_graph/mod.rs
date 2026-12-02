@@ -305,7 +305,7 @@ impl GroupExtents {
         self
     }
 
-    /// The group's own buffers.
+    /// The group's own device-only buffers (`Tensor::zeros` / `Tensor::from_host`).
     fn owned(&self) -> impl Iterator<Item = &Extents> {
         let split = self.split.iter().flat_map(|split| split.crossing.iter().chain([&split.merged.inverse]));
         let operand_carry = self
@@ -320,15 +320,24 @@ impl GroupExtents {
             .chain(&self.tokens)
             .chain(&self.guesses)
             .chain(split)
-            .chain(&self.prompt_routes)
             .chain(operand_carry)
             .chain(picks)
             .chain(pool)
     }
 
-    /// Bytes of the group's own buffers.
+    /// Bytes of the group's own device-only buffers.
     fn bytes(&self) -> Result<u64, String> {
         extents_bytes(self.owned())
+    }
+
+    fn allocations(&self) -> Result<Vec<u64>, String> {
+        extents_allocations(self.owned())
+    }
+
+    /// Bytes of the group's host-visible shared buffers (`prompt_routes`,
+    /// allocated via `Tensor::shared`, landing in `Contract::Shared`).
+    fn shared_bytes(&self) -> Result<u64, String> {
+        extents_bytes(&self.prompt_routes)
     }
 
     /// Bytes of the pass's merged experts and row table.
@@ -338,6 +347,16 @@ impl GroupExtents {
                 .iter()
                 .flat_map(|split| [&split.merged.experts, &split.merged.table]),
         )
+    }
+
+    /// Bytes of the pass's merged experts buffer alone (`merged.experts`).
+    fn pass_experts_bytes(&self) -> Result<u64, String> {
+        extents_bytes(self.split.iter().map(|split| &split.merged.experts))
+    }
+
+    /// Bytes of the pass's row table alone (`merged.table`).
+    fn pass_table_bytes(&self) -> Result<u64, String> {
+        extents_bytes(self.split.iter().map(|split| &split.merged.table))
     }
 }
 
@@ -386,6 +405,11 @@ struct GroupRows {
     /// The rows of one chain region of the launch-row buffers: the largest
     /// row class.
     region_rows: u64,
+    /// Whether `merged.experts` is placed in host-mapped shared memory
+    /// (`Contract::Shared`, `Tensor::shared`) rather than device memory:
+    /// the single authoritative placement shared by sizing (`group_demand`)
+    /// and runtime allocation (`GroupBuffers::new`).
+    pub(super) pass_experts_shared: bool,
 }
 
 impl GroupRows {
@@ -411,6 +435,7 @@ impl GroupRows {
             picked: PickedBuffers::of(geometry, state, plan, picked)?,
             max_segments,
             region_rows: largest_rows,
+            pass_experts_shared: load.pass_experts_shared(),
         })
     }
 
@@ -430,14 +455,45 @@ impl GroupRows {
             .with_picked(&self.picked, self.max_segments, rows)
     }
 
-    /// The bytes a group of `places` places' own buffers hold beside the
-    /// floor's (`BoundTargetGraphs::hold_group`): none of one place, which
-    /// the floor serves.
-    fn group_bytes(&self, served: &[BlockServed], places: usize) -> Result<u64, String> {
-        match places {
-            1 => Ok(0),
-            _ => self.extents(served, places).bytes(),
+    /// The floor buffers held permanently at load time (for decode, which
+    /// never runs split prefill stages): excludes all split crossing, prompt
+    /// route, and merged pass buffers, which are allocated elastically in
+    /// [`BoundTargetGraphs::hold_group`] and released on transition to decode.
+    fn floor_extents(&self) -> GroupExtents {
+        self.extents(&[], 1)
+    }
+
+    /// Per-contract demand a group of `places` places' own buffers and merged
+    /// pass buffers hold beside the decode floor's (`BoundTargetGraphs::hold_group`):
+    /// none for 1 place when no block splits; otherwise the full elastic
+    /// `GroupBuffers` (`device` for `Tensor::zeros`/`from_host`, `shared` for
+    /// `prompt_routes` `Tensor::shared`) including `merged.experts` and `merged.table`.
+    fn group_demand(&self, served: &[BlockServed], places: usize) -> Result<crate::memory::ClaimDemand, String> {
+        if places == 1 && SplitLayers::of(served).is_none() {
+            return Ok(crate::memory::ClaimDemand::default());
         }
+        let extents = self.extents(served, places);
+        let (pass_device, pass_shared) = if self.pass_experts_shared {
+            (extents.pass_table_bytes()?, extents.pass_experts_bytes()?)
+        } else {
+            (extents.pass_bytes()?, 0)
+        };
+        let device = extents
+            .bytes()?
+            .checked_add(pass_device)
+            .ok_or_else(|| "group buffer bytes overflow".to_owned())?;
+        let shared = extents
+            .shared_bytes()?
+            .checked_add(pass_shared)
+            .ok_or_else(|| "group buffer shared bytes overflow".to_owned())?;
+        Ok(crate::memory::ClaimDemand { device, shared, ..Default::default() })
+    }
+
+    #[cfg(test)]
+    fn group_bytes(&self, served: &[BlockServed], places: usize) -> Result<u64, String> {
+        self.group_demand(served, places)?
+            .checked_bytes()
+            .ok_or_else(|| "group buffer bytes overflow".to_owned())
     }
 }
 
@@ -465,9 +521,19 @@ impl SplitLayers {
     }
 }
 
-fn extents_bytes<'a>(extents: impl IntoIterator<Item = &'a Extents>) -> Result<u64, String> {
-    extents.into_iter().try_fold(0u64, |total, (element, extents)| {
+fn extents_allocations<'a>(extents: impl IntoIterator<Item = &'a Extents>) -> Result<Vec<u64>, String> {
+    let mut allocs = Vec::new();
+    for (element, extents) in extents {
         let bytes = element.canonical_byte_len(extents).map_err(|error| error.to_string())?;
+        if bytes > 0 {
+            allocs.push(bytes);
+        }
+    }
+    Ok(allocs)
+}
+
+fn extents_bytes<'a>(extents: impl IntoIterator<Item = &'a Extents>) -> Result<u64, String> {
+    extents_allocations(extents)?.into_iter().try_fold(0u64, |total, bytes| {
         total.checked_add(bytes).ok_or_else(|| "group buffer bytes overflow".to_owned())
     })
 }
@@ -506,6 +572,7 @@ mod group_extents_tests {
             picked: PickedBuffers::default(),
             max_segments: 0,
             region_rows: 64,
+            pass_experts_shared: false,
         };
         // Floor (1 place) is charged in binding_constant_bytes; group_bytes(1) is 0.
         assert_eq!(rows.extents(&[], 1).bytes().unwrap(), 2 * pair_bytes);
@@ -532,6 +599,7 @@ mod group_extents_tests {
                 picked,
                 max_segments: 16,
                 region_rows: 1024,
+                pass_experts_shared: false,
             }
         };
 
@@ -591,6 +659,7 @@ mod group_extents_tests {
             picked,
             max_segments: 4,
             region_rows: 16,
+            pass_experts_shared: false,
         };
         let picks_total: u64 = rows.picked.picks_slots.iter().map(|&top| 16 * top * 4).sum();
         let pool_total: u64 = rows.picked.pool_slots.iter().map(|&b| 16 * (b + 4) * 2 * 4).sum();

@@ -36,6 +36,7 @@ __device__ void routed_round_block(SEISMIC_KERNEL_PARAMS) {
                            SEISMIC_DIM_GV > 0, seismic_words_value, shared, {}, {}, 0};
     streaming_land(land, reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_BUFFER_LANDING)), SEISMIC_LANDING_STRIDE_0, slot,
                    SEISMIC_SCRATCH_STRIDE_1, q, reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_COUNTERS)),
+                   reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_ENTRIES)),
                    (u32)SEISMIC_DIM_L, gridDim.x * gridDim.y * gridDim.z, shared.words.group, threadIdx.x);
 }
 #endif

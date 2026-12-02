@@ -241,6 +241,16 @@ pub(crate) fn glu_limit(
     GluLimitBinding::new(table, limit).port
 }
 
+/// A grouped expert pass's host port `chunk_div` for `div`: no values, at
+/// extents `[0, CD]` (`div.max(1)`), viewed from `table`, any i32 tensor of
+/// the call.
+pub(crate) fn chunk_div(
+    table: &seismic::WorkflowTensor,
+    div: u64,
+) -> seismic::WorkflowTensorView {
+    table.slice_leading(0, 0).reshape(&[0, div.max(1)])
+}
+
 /// How a sublayer's consumer entry forms its input row (`form_input`):
 /// the sum of `parts` partial rows, normalized by the sublayer's input norm
 /// when `normalized`.

@@ -160,7 +160,7 @@ impl Stores {
         let mut per_pool = vec![0u64; self.pools.len()];
         for group in 0..self.groups.len() {
             per_pool[self.group_pool[group]] +=
-                (self.group(group).backed_count() as u64) - self.lent[group];
+                self.present(group) - self.lent[group];
         }
         self.pools
             .iter()
@@ -208,27 +208,30 @@ impl Stores {
         store.add_slabs(need, seismic::SlabFill::Unwritten)
     }
 
-    /// Back `count` dedicated tail decode-stage scratch slots starting at
-    /// `start_slot` (`plan.records(group)`), charged to the pool/load ledger
-    /// and excluded from `present()` / `claim_to()`.
-    pub(in crate::experts) fn claim_tail_stage(
+    /// Alias `count` tail decode-stage scratch slots starting at `start_slot`
+    /// (`plan.records(group)`) onto the shared global backing tensor `backing`
+    /// (stride `slot_stride_bytes >= group_granule`), outside the group's pool
+    /// granule tracker and excluded from `present()` / `claim_to()`.
+    pub(in crate::experts) fn alias_tail_stage(
         &self,
         group: usize,
         start_slot: u64,
         count: u64,
+        backing: &Tensor,
+        slot_stride_bytes: u64,
     ) -> Result<Vec<usize>, TensorError> {
         if count == 0 {
             return Ok(Vec::new());
         }
-        seismic::memory::assert_blocking_allocation_allowed("Stores::claim_tail_stage");
+        seismic::memory::assert_blocking_allocation_allowed("Stores::alias_tail_stage");
         let store = self.group(group);
         let start = usize::try_from(start_slot)
             .map_err(|_| TensorError::SlabLayout("stage_base exceeds host domain".into()))?;
         let count_usize = usize::try_from(count)
             .map_err(|_| TensorError::SlabLayout("stage count exceeds host domain".into()))?;
-        let claimed = store.add_slabs_from(start, count_usize, seismic::SlabFill::Unwritten)?;
-        self.reserved_tail[group].fetch_add(claimed.len() as u64, Ordering::AcqRel);
-        Ok(claimed)
+        let aliased = store.alias_buffer_from(start, count_usize, backing, slot_stride_bytes)?;
+        self.reserved_tail[group].fetch_add(aliased.len() as u64, Ordering::AcqRel);
+        Ok(aliased)
     }
 
     /// Free `claimed` of group `group`, which nothing read: a refusal
@@ -340,6 +343,18 @@ impl Stores {
     /// `Slots::slabs` leaf lock (never held across allocation or submission).
     pub(in crate::experts) fn view(&self, group: usize, region: usize, record: usize) -> Option<Tensor> {
         self.group(group).slab_region(record, region).expect("a record and region lie in their group's store")
+    }
+
+    /// Single-record slab view of `record` in group `group`'s region `region`,
+    /// bound through the region's existing slab address table (zero allocation).
+    pub(in crate::experts) fn slab_record_view(&self, group: usize, region: usize, record: usize) -> Result<Tensor, String> {
+        let logical = self
+            .group(group)
+            .logical_region(region)
+            .map_err(|e| e.to_string())?;
+        logical
+            .slice_leading(record as u64, record as u64 + 1)
+            .map_err(|e| e.to_string())
     }
 
     /// Record byte sizes of every routed-tensor region in `group`.
@@ -875,7 +890,7 @@ impl ExpertBank {
         (slots, to): (&Arc<AtomicU64>, u64),
         tier: BankTier,
         joining: Joining,
-        host_ledger: Option<Ledger>,
+        tier_ledger: Option<Ledger>,
         thread: &StorageThread,
         wake: CompletionWake,
     ) -> Growing {
@@ -886,6 +901,7 @@ impl ExpertBank {
         let counts = self.counts.clone();
         let changes = self.cache.changes().clone();
         let device = self.device.clone();
+        let prefill_idle_class_bytes = self.plan.prefill_idle_class_bytes;
         let done = thread.run(wake, move || {
             let slot = || shared.backing_slot(&stopping);
             // For `BankTier::Host`, check live pinned HostRam headroom through
@@ -901,7 +917,7 @@ impl ExpertBank {
                     return true;
                 }
                 let sample = seismic::host_sample();
-                let estimate = host_ledger
+                let estimate = tier_ledger
                     .as_ref()
                     .expect("invariant violated: host tier growth without HostRam ledger")
                     .estimate();
@@ -924,9 +940,56 @@ impl ExpertBank {
                 }
                 fits
             };
+            // For `BankTier::Bank` on unwired unified GPU host stores (e.g.
+            // Linux CUDA/Vulkan UMA), `cuMemAlloc` / `DEVICE_LOCAL` slabs draw
+            // unswappable physical pages from the shared host RAM pool. Check
+            // live `immediate_supply` headroom before each new OS block while
+            // preserving the OS compaction reserve, one `unit` cushion,
+            // `guarantee`, and any unallocated `prefill_idle_class_bytes`
+            // working set (`prefill_idle_class_bytes - cache_of(GraphSlots)`)
+            // so pre-warmup or idle bank growth cannot consume the RAM that
+            // opening the settled `pass=P` prompt group requires.
+            let uma_bank_guard = |at: u64| {
+                let Some(ledger) = tier_ledger.as_ref() else {
+                    return true;
+                };
+                let estimate = ledger.estimate();
+                if !estimate.is_unwired_unified_host() {
+                    return true;
+                }
+                let delta = counts.resident_charge(at).saturating_sub(stores.charged());
+                if delta == 0 {
+                    return true;
+                }
+                let self_reserved_unbacked = counts
+                    .resident_charge(to)
+                    .saturating_sub(stores.charged().max(counts.resident_charge(from)));
+                let sample = seismic::host_sample();
+                let headroom = estimate.live_uma_bank_headroom(
+                    &sample,
+                    prefill_idle_class_bytes,
+                    0,
+                    self_reserved_unbacked,
+                );
+                let fits = headroom >= delta;
+                if !fits {
+                    tracing::warn!(
+                        "unwired UMA bank growth stopped before slot {at} of {to}: live UMA headroom \
+                         ({headroom} bytes; free_beyond_target={} bytes, clean_cache={} bytes, \
+                         pressure={:?}, cache_reserve={} bytes, planned_prefill={prefill_idle_class_bytes} bytes, \
+                         guarantee={} bytes) cannot back {delta} more bytes",
+                        sample.supply.free_beyond_target,
+                        sample.supply.clean_cache,
+                        sample.pressure,
+                        estimate.cache_reserve(),
+                        estimate.guarantee(),
+                    );
+                }
+                fits
+            };
             let guard: Option<&dyn Fn(u64) -> bool> = match tier {
                 BankTier::Host => Some(&host_guard),
-                BankTier::Bank => None,
+                BankTier::Bank => Some(&uma_bank_guard),
             };
             grow_by_slots_gated(
                 &stores,
@@ -1133,7 +1196,7 @@ impl ExpertBank {
     /// thread, each slot joining the bank as soon as every group holds it
     /// ([`Self::growing`]): the device's records where it places, the one
     /// store's landed records where the host does.
-    pub(super) fn grow(&self, to: u64, wake: CompletionWake) -> Result<BankStep, DomainError> {
+    pub(super) fn grow(&self, to: u64, bank_ledger: Ledger, wake: CompletionWake) -> Result<BankStep, DomainError> {
         let mut commitment = self.commitment();
         if let Resize::Broken(reason) = &commitment.resize {
             return Err(DomainError::invariant(reason.clone()));
@@ -1145,7 +1208,7 @@ impl ExpertBank {
             Placer::Tier => Joining::Bank,
             Placer::Bank => Joining::Landed,
         };
-        let growing = self.growing(&self.stores, (&commitment.slots, to), BankTier::Bank, joining, None, &self.resize_thread, wake);
+        let growing = self.growing(&self.stores, (&commitment.slots, to), BankTier::Bank, joining, Some(bank_ledger), &self.resize_thread, wake);
         commitment.resize = Resize::Growing { growing, backing: false };
         Ok(BankStep::Begun(BankTier::Bank))
     }
@@ -1558,10 +1621,25 @@ impl ExpertBank {
             let evicting = self.evicting(tier);
             let charged = stores.charged();
             let candidates = self.candidates(tier, (shallowest, deepest)).map_err(|error| ReclaimError::Invariant(error.to_string()))?;
-            let evicted = self.watcher.shared().shrink(evicting, candidates, None).map_err(ReclaimError::Invariant)?;
-
-            let Some(Evicted { slots, records, .. }) = evicted else {
-                break;
+            let Evicted { slots, records, .. } = match self
+                .watcher
+                .shared()
+                .shrink_outcome(evicting, candidates, None)
+                .map_err(ReclaimError::Invariant)?
+            {
+                crate::experts::watcher::ShrinkOutcome::Evicted(evicted) => evicted,
+                crate::experts::watcher::ShrinkOutcome::WritingBack => {
+                    // `Directory::evict` queued write-backs for `Record::Held`
+                    // victims lacking a HostTier copy. When HostTier has only
+                    // a small reserve of `Host::Ready` slots, a multi-record
+                    // eviction drains in batches of `Host::Ready` victims per
+                    // pass, converting each written-back victim to `Record::Free`
+                    // (strict monotonic progress) until all victims are ready
+                    // to evict.
+                    self.watcher.shared().wait_traffic_quiet().map_err(ReclaimError::Invariant)?;
+                    continue;
+                }
+                crate::experts::watcher::ShrinkOutcome::Unavailable => break,
             };
 
             let to = slots as u64;

@@ -140,6 +140,17 @@ pub(super) fn lock_deferred(residency: &Yielding<Residency>) -> Held<'_> {
     Held::new(residency.hold(POISONED), false)
 }
 
+/// Non-blocking [`lock_deferred`]: acquires `Residency` only if uncontended so
+/// `DecodeReactor` can fall back immediately to lock-free flight-owned tail
+/// decode-stage slots instead of blocking behind background watcher work.
+pub(super) fn try_lock_deferred(residency: &Yielding<Residency>) -> Option<Held<'_>> {
+    match residency.try_hold() {
+        Ok(guard) => Some(Held::new(guard, false)),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+        Err(std::sync::TryLockError::Poisoned(_)) => panic!("{POISONED}"),
+    }
+}
+
 /// [`lock`], `counted` run once the holder is counted waiting
 /// ([`Yielding::hold_counted`]): from then the keeper gives way to it at
 /// its next job's end, so what `counted` does (the request service's look,
@@ -465,7 +476,7 @@ impl Residency {
                         }
                         let link_landed = self.ledger.has_link_landed(step, layer, chosen.expert);
                         if classify_link_stage_hit(chosen, link_landed, link_only) {
-                            engagement.record_staged_hit(layer_bytes, false);
+                            engagement.record_link_staged_hit(layer_bytes);
                         }
                     }
                 }
@@ -521,6 +532,25 @@ impl Residency {
                     residency,
                 ) {
                     tracing::info!("expert engagement (request {}): {line}", request.0);
+                    tracing::info!("expert landings (request {}): {}", request.0, self.shared.landings.line());
+                    let (issued, adopted, evicted, unused, evicted_reread, evicted_reread_bytes) =
+                        self.scratch.take_proactive_summary();
+                    tracing::info!(
+                        "expert proactive prefill (request {}): issued={} adopted={} evicted={} unused={} evicted_reread={} evicted_reread_bytes={}",
+                        request.0,
+                        issued,
+                        adopted,
+                        evicted,
+                        unused,
+                        evicted_reread,
+                        evicted_reread_bytes,
+                    );
+                }
+                if let Some(line) = self.shared.telemetry.engagement().take_dma_phases_line() {
+                    tracing::info!("expert dma phases (request {}): {line}", request.0);
+                }
+                if let Some(line) = self.shared.telemetry.engagement().take_decode_timeline_line() {
+                    tracing::info!("expert decode timeline (request {}): {line}", request.0);
                 }
                 if let Some(line) = self.shared.telemetry.take_route_stats_summary(residency) {
                     tracing::info!("route stats (request {}): {line}", request.0);
@@ -581,6 +611,11 @@ impl Residency {
     /// Unified Path 0 (`LinkMover`): write-backs, `NameLedger`-driven
     /// opportunistic DMA staging, and `Reuse`-ranked permanent promotions.
     fn promote(&mut self, turn: &mut Turn, copier: Option<&Copier>, decoded: Option<&MissCurve>) -> bool {
+        if seismic_io::global_plane().has_demand_claim(crate::experts::copies::LINK_H2D)
+            && !self.shared.resizing.is_pending()
+        {
+            return true;
+        }
         let held = self.traffic_held();
         let drive_in_flight = self.prefetch.in_flight();
         let progressed = copier.is_some_and(|copier| {
@@ -607,6 +642,11 @@ impl Residency {
 
     /// Drive Path 1 (`Prefetch`), cover reads, and prompt-group hastening.
     fn hasten(&mut self, turn: &mut Turn, _: Option<&Copier>, _: Option<&MissCurve>) -> bool {
+        if seismic_io::global_plane().has_demand_claim(crate::experts::copies::LINK_H2D)
+            && !self.shared.resizing.is_pending()
+        {
+            return true;
+        }
         let held = self.traffic_held();
         let paused = held || self.asked.is_some() || self.shared.resizing.is_pending();
         if paused {
@@ -640,7 +680,8 @@ impl Residency {
         self.shared.publish_cover(self.prefetch.covering(&self.core));
         let held = self.traffic_held();
         let copying = copier.is_some_and(|copier| !copier.copies.idle());
-        let quiet = held && !copying && !self.prefetch.outstanding();
+        let backs_pending = !self.core.directory.backs_queued().is_empty() || !self.core.directory.backing().is_empty();
+        let quiet = held && !copying && !backs_pending && !self.prefetch.outstanding();
         if self.shared.traffic_quiet.swap(quiet, std::sync::atomic::Ordering::AcqRel) != quiet {
             self.shared.events().notify();
         }
@@ -1131,7 +1172,12 @@ impl Residency {
                 // A write-back holds the link its record's transfer out of
                 // the device, on the transfer queue's line that way.
                 let link = copy.back.transfer_seconds(lines.host.record_bytes as f64);
-                let price = terms.map(|(terms, drive)| crate::experts::directory::WriteBack { terms, drive, link });
+                let price = terms.map(|(terms, drive, demand_stall)| crate::experts::directory::WriteBack {
+                    terms,
+                    drive,
+                    link,
+                    demand_stall,
+                });
                 self.core.directory.price_write_backs(stack, price);
             }
         }
@@ -1160,6 +1206,12 @@ impl Residency {
             self.core.directory.set_group_splitting(group, active);
         }
         let mut initial_log = None;
+        let saved_reads_per_layer: Vec<f64> = {
+            let reuse = self.core.directory.reuse_now();
+            (0..self.core.layers.len())
+                .map(|index| reuse.compute_saved_reads(self.core.stack(index)))
+                .collect()
+        };
         let words = self
             .core
             .layers
@@ -1174,7 +1226,12 @@ impl Residency {
                     (Some(_), Some(cpu)) => SiteLines::Measured(cpu),
                 };
                 let mut policy_words = ExpertLines::policy(&crate::assessment::POLICY_LAYOUT, site, adjusted.as_ref());
-                let ce_min = self.shared.transport.tier_ce_min_experts(index) as i32;
+                let saved_reads = if layer_decode_dma {
+                    saved_reads_per_layer[index]
+                } else {
+                    0.0
+                };
+                let ce_min = self.shared.transport.tier_ce_min_experts_with_saved_reads(index, saved_reads) as i32;
                 policy_words.push((magnitude_kernels::constants::POLICY_CE_MIN_EXPERTS as usize, ce_min));
                 if index == 0 && !self.logged_initial_lines && adjusted.is_some() {
                     let word = |of: usize| policy_words.iter().find_map(|&(word, value)| (word == of).then_some(value));
@@ -1331,12 +1388,17 @@ fn decode_dma_lines(mut lines: ExpertLines, copy: Option<&crate::assessment::Tie
     if uses_dma_link {
         if let Ok(ns) = magnitude_cost_model::Nanoseconds::try_from(landed_ns.round() as u32) {
             dma_priced.gpu.link.weights = ns;
-            if let Ok(dma) = magnitude_cost_model::Nanoseconds::try_from(dma_ns.round() as u32) {
-                dma_priced.gpu.baseline_dma = Some(match dma_priced.gpu.baseline_dma {
-                    Some(prev) => prev.min(dma),
-                    None => dma,
-                });
-            }
+        }
+    }
+    if (uses_dma_link || copy.concurrent_host_byte_seconds.is_some())
+        && dma_ns.is_finite()
+        && dma_ns > 0.0
+    {
+        if let Ok(dma) = magnitude_cost_model::Nanoseconds::try_from(dma_ns.round() as u32) {
+            dma_priced.gpu.baseline_dma = Some(match dma_priced.gpu.baseline_dma {
+                Some(prev) => prev.min(dma),
+                None => dma,
+            });
         }
     }
     if let Some(contended_dma_ns) = contended_dma_ns {
@@ -1492,6 +1554,24 @@ mod tests {
             in_place_adjusted.effective_cpu(),
             None,
             "Gen5 bus contention must also suppress CPU-site on non-splitting (draft) layers"
+        );
+
+        // Even when runtime `passed()` inflates `resident.weights` so `dma_ns + resident >= zc_ns`
+        // (`uses_dma_link == false`), hardware PCIe `baseline_dma` must still be recorded when
+        // `concurrent_host_byte_seconds` is measured so Gen5 CPU-site stays suppressed.
+        let inflated_resident = ExpertLines {
+            gpu: GpuLines {
+                link: PassLine { weights: ns(500_000), row: ns(1_000) },
+                resident: PassLine { weights: ns(450_000), row: ns(1_000) },
+                baseline_dma: Some(ns(400_000)),
+                ..gen5_lines.gpu
+            },
+            ..gen5_lines
+        };
+        assert_eq!(
+            decode_dma_lines(inflated_resident, Some(&gen5_copy), true).effective_cpu(),
+            None,
+            "inflated resident.weights making uses_dma_link=false must never re-enable Gen5 CPU-site"
         );
     }
 

@@ -848,6 +848,11 @@ pub mod device {
         pub fn graph_replays(&self) -> crate::native::GraphReplays {
             self.native.graph_replays()
         }
+        /// Cumulative host wall time (seconds) spent recording/instantiating
+        /// graphs on this device.
+        pub fn graph_record_seconds(&self) -> f64 {
+            self.native.graph_record_seconds()
+        }
         /// What the graphs the device keeps may be made of: what every
         /// live graph slot's runs may record.
         pub fn graph_budget(&self) -> seismic_compiler::graph_cost::GraphCensus {
@@ -2273,6 +2278,36 @@ pub mod tensor {
             Ok(self.records.get_or_init(|| Arc::new(records)).clone())
         }
 
+        /// Form the record table for a record port without charging new memory:
+        /// succeeds when the view already caches a table or is a 1-row-per-slab
+        /// [`TensorBacking::Slabs`] view (whose table is its own allocation);
+        /// returns `Ok(None)` when a plain view would need `Charges` to allocate
+        /// a table.
+        pub(crate) fn forming_records_without_charges(&self) -> Result<Option<Arc<Records>>, TensorError> {
+            if let Some(records) = self.records.get() {
+                return Ok(Some(records.clone()));
+            }
+            let record = seismic_lang::registry::record_bytes(self.representation, &self.extents)
+                .ok_or(TensorError::Region(RegionError::Unrecorded { offset: self.byte_offset }))?
+                .get();
+            match &self.backing {
+                TensorBacking::Slabs { view, .. } if view.rows_per_slab == 1 => {
+                    let records = Records {
+                        table: self.allocation.clone(),
+                        table_offset: self.byte_offset,
+                        count: self.extents[0],
+                        record,
+                        storage: None,
+                    };
+                    Ok(Some(self.records.get_or_init(|| Arc::new(records)).clone()))
+                }
+                TensorBacking::Slabs { .. } => Err(TensorError::SlabLayout(
+                    "a record port binds a slab view of one row a slab".into(),
+                )),
+                TensorBacking::Plain { .. } | TensorBacking::Upload { .. } => Ok(None),
+            }
+        }
+
         /// The table a record port binds this unslabbed view's
         /// `record`-byte records through, and the byte of its first entry
         /// ([`Self::forming_records`]), formed through `charges` where none
@@ -2394,6 +2429,14 @@ pub mod tensor {
             let tensor = Self::words(charges, representation, extents)?;
             tensor.allocation().order_by_protocol();
             Ok(tensor)
+        }
+
+        /// Order this fresh tensor's allocation across native device queues by
+        /// the caller's explicit protocol (`Allocation::order_by_protocol`)
+        /// rather than automatic per-allocation cross-queue fences. Must be
+        /// called before any device or host access uses the allocation.
+        pub fn order_by_protocol(&self) {
+            self.allocation().order_by_protocol();
         }
 
         /// A zero-filled tensor in storage the host only writes in place
@@ -3935,6 +3978,9 @@ pub mod kernel {
         pub fn push_tensor(&mut self, tensor: Arc<TensorInner>) {
             self.tensors.push(tensor);
         }
+        pub(crate) fn tensors(&self) -> &[Arc<TensorInner>] {
+            &self.tensors
+        }
         pub(crate) fn into_tensors(self) -> Vec<Arc<TensorInner>> {
             self.tensors
         }
@@ -4322,6 +4368,17 @@ pub mod kernel {
         outputs: EncodedOutputs,
     ) -> Result<DecodedResults, CallError> {
         kernel.inner.call_into(charges, args, outputs)
+    }
+
+    pub fn enqueue_native_many_into_transfer(
+        kernel: &Arc<NativePreparedAny>,
+        transfer: &crate::native::transfer::TransferInner,
+        wait_fences: &[&crate::native::transfer::TransferSync],
+        items: Vec<(EncodedArgs, EncodedOutputs)>,
+    ) -> Result<Option<(u64, crate::native::transfer::TransferSync)>, crate::native::transfer::TransferError> {
+        kernel
+            .inner
+            .enqueue_many_into_transfer(transfer, wait_fences, items)
     }
 
     /// Tensor-result calls from different native entries in one ordered

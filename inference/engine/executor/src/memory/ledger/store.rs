@@ -1299,10 +1299,12 @@ pub(crate) fn device_grant(
                 DeviceGrant::HostBudget { capacity, left, dedicated }
             }
             seismic::GrantKind::DeviceUnopened => {
-                let capacity = topology.store(first.store()).expect("a path's store is of its revision").capacity().value;
+                let store_id = first.store();
+                let capacity = topology.store(store_id).expect("a path's store is of its revision").capacity().value;
                 let free = sample.grant.map_or_else(grant_from_status, |grant| grant.left);
                 let cache_reserve = match executor.backend() {
-                    seismic::BackendName::Cuda | seismic::BackendName::Vulkan => {
+                    seismic::BackendName::Cuda => record_cuda_unopened_free(store_id, free),
+                    seismic::BackendName::Vulkan => {
                         crate::memory::supply::discrete_device_cache_reserve(capacity)
                     }
                     _ => 0,
@@ -1310,14 +1312,16 @@ pub(crate) fn device_grant(
                 DeviceGrant::Own { capacity, free, cache_reserve }
             }
             seismic::GrantKind::DeviceOpened => {
-                let store_capacity = topology.store(first.store()).expect("a path's store is of its revision").capacity().value;
+                let store_id = first.store();
+                let store_capacity = topology.store(store_id).expect("a path's store is of its revision").capacity().value;
                 let capacity = match grant.bytes.by {
                     seismic::ReportedBy::DxgiLocalBudget => store_capacity.min(grant.bytes.value),
                     _ => store_capacity,
                 };
                 let free = grant_from_status().min(capacity);
                 let cache_reserve = match executor.backend() {
-                    seismic::BackendName::Cuda | seismic::BackendName::Vulkan => {
+                    seismic::BackendName::Cuda => measure_cuda_opened_reserve(store_id, free, capacity),
+                    seismic::BackendName::Vulkan => {
                         crate::memory::supply::discrete_device_cache_reserve(capacity)
                     }
                     _ => 0,
@@ -1326,6 +1330,36 @@ pub(crate) fn device_grant(
             }
         },
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct CudaCtxTrack {
+    unopened_free: Option<u64>,
+    measured_reserve: Option<u64>,
+}
+
+fn cuda_ctx_tracker() -> &'static std::sync::Mutex<std::collections::HashMap<seismic::StoreId, CudaCtxTrack>> {
+    static TRACKER: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<seismic::StoreId, CudaCtxTrack>>,
+    > = std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn record_cuda_unopened_free(store: seismic::StoreId, free: u64) -> u64 {
+    let mut map = cuda_ctx_tracker().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(store).or_default();
+    if entry.measured_reserve.is_none() {
+        entry.unopened_free = Some(free);
+    }
+    entry.measured_reserve.unwrap_or(0)
+}
+
+fn measure_cuda_opened_reserve(store: seismic::StoreId, free_after: u64, capacity: u64) -> u64 {
+    let mut map = cuda_ctx_tracker().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(store).or_default();
+    *entry.measured_reserve.get_or_insert_with(|| {
+        crate::memory::supply::cuda_primary_ctx_reserve(entry.unopened_free, free_after, capacity)
+    })
 }
 
 /// Whether `device`'s own memory and host RAM are one store: unified memory,

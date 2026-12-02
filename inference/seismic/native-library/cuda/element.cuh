@@ -89,15 +89,32 @@ template <class E> __device__ __forceinline__ void put(u8 *base, u64 index, floa
     reinterpret_cast<typename E::storage *>(base)[index] = E::store(value);
 }
 
-// Elements index and index + 1: one vector store when index is even.
+// Elements index and index + 1: one vector store when the effective byte
+// address is aligned to two elements.
 template <class E> __device__ __forceinline__ void put2(u8 *base, u64 index, float first, float second) {
-    if (index % 2 != 0) {
+    typename E::storage *address = reinterpret_cast<typename E::storage *>(base) + index;
+    constexpr u64 vec_bytes = static_cast<u64>(E::bytes) * 2u;
+    if ((reinterpret_cast<u64>(address) & (vec_bytes - 1u)) != 0) {
         put<E>(base, index, first);
         put<E>(base, index + 1, second);
     } else if constexpr (E::bytes == 4) {
-        reinterpret_cast<float2 *>(base)[index / 2] = make_float2(first, second);
+        *reinterpret_cast<float2 *>(address) = make_float2(first, second);
     } else {
-        reinterpret_cast<u32 *>(base)[index / 2] = E::pack2(first, second);
+        *reinterpret_cast<u32 *>(address) = E::pack2(first, second);
+    }
+}
+
+// Maximum of (bitcast_u32(f32(v)) & 0x7fffffff) across two packed 16-bit elements.
+template <class E> __device__ __forceinline__ u32 abs_f32_pair_max_bits(u32 packed2) {
+    if constexpr (Same<E, Bf16>::value) {
+        const u32 b0 = (packed2 & 0x7fffu) << 16u;
+        const u32 b1 = ((packed2 >> 16u) & 0x7fffu) << 16u;
+        return b0 > b1 ? b0 : b1;
+    } else {
+        const float2 p = E::unpack2(packed2);
+        const u32 b0 = __float_as_uint(p.x) & 0x7fffffffu;
+        const u32 b1 = __float_as_uint(p.y) & 0x7fffffffu;
+        return b0 > b1 ? b0 : b1;
     }
 }
 

@@ -80,6 +80,15 @@ pub(crate) struct ConsumerLease {
     active: bool,
 }
 
+/// Cycle-free consumer pin token detached from a [`ConsumerLease`] so
+/// [`DeferredD2h`] inside `ExpertTransport::registry` can retain a source
+/// slot pin without holding `Arc<ExpertTransport>`.
+#[derive(Clone, Copy, Debug)]
+struct ConsumerPin {
+    transfer_id: TransferId,
+    consumer_id: u64,
+}
+
 impl ConsumerLease {
     /// Detach this consumer's demand due to cancellation without recycling
     /// pending DMA or disturbing other consumers on the same transfer.
@@ -106,6 +115,20 @@ impl ConsumerLease {
     /// creating an `Arc<ExpertTransport>` reference cycle.
     fn disarm(mut self) {
         self.active = false;
+    }
+
+    /// Convert this lease into a cycle-free [`ConsumerPin`] without releasing
+    /// the underlying pin in `Registry`.
+    fn into_pin(mut self) -> Option<ConsumerPin> {
+        if self.active {
+            self.active = false;
+            Some(ConsumerPin {
+                transfer_id: self.transfer_id,
+                consumer_id: self.consumer_id,
+            })
+        } else {
+            None
+        }
     }
 }
 
@@ -190,13 +213,33 @@ pub(crate) enum DemandBatchState {
     Retired,
 }
 
-/// Number of independent per-flight source-table slots (`front_sources` +
-/// `back_sources`) owned by [`DecodeDmaState`]. Generation-scoped leasing
-/// ensures a new flight never overwrites a slot while an earlier flight's
-/// `DecodeHits` or `DecodeBack` is still reading it. Sized to 8 so the async
-/// `DecodeReactor` pipeline can keep multiple layers pre-queued on the GPU
-/// Compute stream without stalling the host submitter.
-pub(crate) const DECODE_SOURCE_SLOTS: usize = 8;
+/// Hard CUDA driver safety ceiling on concurrent host-gated (`WAIT_VALUE_32`)
+/// decode flights in the `DecodeReactor` ring.
+///
+/// Each host-gated `WAIT_VALUE_32` flight enqueues a `cuLaunchHostFunc`
+/// callback on `stream.wakes()` (`release_host_gated_behind`) to release its
+/// `HostGatedFlightGuard`. Exceeding the CUDA driver's internal pending
+/// `cuLaunchHostFunc` queue depth (~16-32 per stream) causes `cuLaunchHostFunc`
+/// on the submitter thread to block while holding the CUDA driver context lock,
+/// deadlocking AB-BA against `DecodeReactor`'s `cuEventCreate` on the Copy
+/// stream. Capping the ring to 8 slots (2x the 4-layer GPU-CPU flush cadence)
+/// guarantees back-pressure in `DecodeReactor::prepare_flight` before the
+/// driver callback queue can ever fill.
+pub(crate) const MAX_HOST_GATED_DECODE_SLOTS: usize = 8;
+
+/// Compute the number of independent per-flight source-table slots
+/// (`front_sources` + `back_sources` + `ready_slot`) owned by [`DecodeDmaState`]
+/// from the model's streamed routed layer count and maximum concurrent in-flight
+/// decode flights, bounded by `[1, MAX_HOST_GATED_DECODE_SLOTS]`.
+///
+/// Generation-scoped leasing ensures a new flight never overwrites a slot while
+/// an earlier flight's `DecodeHits` or `DecodeBack` is still reading it.
+pub(crate) fn decode_source_slots_for(streamed_layers: usize, max_in_flight_flights: usize) -> usize {
+    streamed_layers
+        .max(1)
+        .saturating_mul(max_in_flight_flights.max(1))
+        .clamp(1, MAX_HOST_GATED_DECODE_SLOTS)
+}
 
 /// One flight's pair of pinned host-mapped source tables:
 /// - `front_sources`: write-once by `DecodeFront`, read-only by `DecodeHits` and host.
@@ -207,6 +250,17 @@ pub(in crate::experts) struct DecodeSourceSlot {
     pub front_sources_words: Words,
     pub back_sources: Tensor,
     pub back_sources_words: Words,
+    /// Optional device-VRAM mirror of `back_sources` (`Some` on CUDA) so
+    /// `DecodeBack` (`routed_gate_up_part`, `routed_down_project`,
+    /// `routed_down_sited`) reads `back_sources` from GPU L2/VRAM instead of
+    /// issuing ~150k uncached 4-byte PCIe reads per layer against host RAM.
+    pub back_sources_dev: Option<Tensor>,
+    /// Second-stage source table for Phase-B NVMe misses (Two-Stage Chunked
+    /// `DecodeBack`): disjoint from `back_sources` (Phase-A HostTier misses)
+    /// so `DecodeBack_Host` overlaps 100% with Phase-B NVMe + PCIe H2D.
+    pub file_sources: Tensor,
+    pub file_sources_words: Words,
+    pub file_sources_dev: Option<Tensor>,
     pub ready_slot: Tensor,
     pub ready_slot_words: Words,
 }
@@ -449,6 +503,10 @@ enum DemandBatchPayload {
         transfer_ids: Vec<TransferId>,
         owner_leases: Vec<ConsumerLease>,
         backing: Vec<Tensor>,
+        /// Set when a full-duplex D2H `copy_after` for this batch failed after
+        /// possible issue (`!refused_before_issue()`), so source `owner_leases`
+        /// stay quarantined across `abort()` and `retire_completed()`.
+        d2h_uncertain: bool,
     },
     /// Joined existing transfer(s): holds only reader pins (`ConsumerLease`).
     Joined {
@@ -484,6 +542,8 @@ pub(crate) struct IssuedDemandBatch {
     joined_syncs: Vec<TransferSync>,
     latest_dma_sync: Option<TransferSync>,
     io_flights: Vec<super::copies::DemandFlightGuard>,
+    raw_holds: Vec<Arc<super::landing::RawH2dHold>>,
+    pending_d2h: Vec<PendingD2hWarm>,
     batches: Vec<DemandBatch>,
     _flight: Option<DemandFlightGuard>,
 }
@@ -502,6 +562,8 @@ impl IssuedDemandBatch {
             joined_syncs: Vec::new(),
             latest_dma_sync: None,
             io_flights: Vec::new(),
+            raw_holds: Vec::new(),
+            pending_d2h: Vec::new(),
             batches: Vec::new(),
             _flight: Some(flight),
         }
@@ -532,6 +594,8 @@ impl IssuedDemandBatch {
             joined_syncs: Vec::new(),
             latest_dma_sync: None,
             io_flights: Vec::new(),
+            raw_holds: Vec::new(),
+            pending_d2h: Vec::new(),
             batches: Vec::new(),
             _flight: Some(flight),
         }
@@ -582,9 +646,33 @@ impl IssuedDemandBatch {
                 transfer_ids,
                 owner_leases,
                 backing,
+                d2h_uncertain: false,
             },
         });
         idx
+    }
+
+    pub(crate) fn mark_d2h_uncertain(&mut self, idx: usize) {
+        if let DemandBatchPayload::OwnWrite { d2h_uncertain, .. } = &mut self.batches[idx].payload {
+            *d2h_uncertain = true;
+        }
+    }
+
+    /// Take cycle-free source slot pins for batch `idx` when handing an
+    /// unfinished D2H submission to `DeferredD2h`. Intentionally preserves
+    /// `slots` so `abort()` / `retire_completed()` still hand those slots to
+    /// `Directory`'s pin-aware `defer_demand_release` / `drain_demand_landings`
+    /// path instead of stranding `Record::DemandLanding`.
+    fn take_batch_source_pins(&mut self, idx: usize) -> Vec<ConsumerPin> {
+        if let Some(batch) = self.batches.get_mut(idx) {
+            if let DemandBatchPayload::OwnWrite { owner_leases, .. } = &mut batch.payload {
+                return owner_leases
+                    .drain(..)
+                    .filter_map(ConsumerLease::into_pin)
+                    .collect();
+            }
+        }
+        Vec::new()
     }
 
     /// Transition an `Unissued` own-write batch to `PartiallyIssued` right
@@ -720,6 +808,35 @@ impl IssuedDemandBatch {
             None => true,
         };
 
+        // Reconcile per-submission D2H warm transfers BEFORE releasing any
+        // batch's `owner_leases` or returning its `slots` to `abort_slots`:
+        // - If `prefix_proven` and a submission's D2H fence completes within the
+        //   wait window, finish its destination tickets and let its batch below
+        //   release its own source leases and return its slots.
+        // - Otherwise (timeout, error, or `!prefix_proven`), transfer ONLY that
+        //   submission's source pins + tail-slot flight pin into its own
+        //   `DeferredD2h` entry (so completing fence A never releases fence B's
+        //   source slots, and zero `Arc<ExpertTransport>` cycle is formed).
+        let mut unfinished_d2h: Vec<DeferredD2h> = Vec::new();
+        for warm in std::mem::take(&mut self.pending_d2h) {
+            if prefix_proven && matches!(warm.sync.wait(std::time::Duration::from_secs(5)), Ok(true)) {
+                for ticket in warm.tickets {
+                    ticket.finish(false);
+                }
+            } else {
+                let source_pins = self.take_batch_source_pins(warm.batch_idx);
+                unfinished_d2h.push(DeferredD2h {
+                    sync: warm.sync,
+                    _backing: warm._backing,
+                    tickets: warm.tickets,
+                    source_pins,
+                });
+            }
+        }
+        if !unfinished_d2h.is_empty() {
+            self.transport.defer_d2h(unfinished_d2h);
+        }
+
         let mut slots_to_abort: Vec<(usize, usize)> = Vec::new();
         let mut any_quarantined = false;
 
@@ -732,6 +849,7 @@ impl IssuedDemandBatch {
                         transfer_ids,
                         owner_leases,
                         backing,
+                        ..
                     } = &mut batch.payload
                     {
                         self.transport.cancel_unissued_dma(transfer_ids, owner_leases);
@@ -746,9 +864,11 @@ impl IssuedDemandBatch {
                         transfer_ids,
                         owner_leases,
                         backing,
+                        d2h_uncertain,
+                        ..
                     } = &mut batch.payload
                     {
-                        if prefix_proven {
+                        if prefix_proven && !*d2h_uncertain {
                             for id in transfer_ids.drain(..) {
                                 self.transport.complete_dma(id);
                             }
@@ -758,7 +878,11 @@ impl IssuedDemandBatch {
                             slots_to_abort.extend(slots.drain(..).map(|s| (s.group, s.slot)));
                             backing.clear();
                         } else {
-                            let msg = format!("{reason}; prior H2D wait did not confirm completion");
+                            let msg = if *d2h_uncertain {
+                                format!("{reason}; uncertain D2H warm copy retains source slots")
+                            } else {
+                                format!("{reason}; prior H2D wait did not confirm completion")
+                            };
                             self.transport.quarantine_uncertain_own(
                                 transfer_ids,
                                 owner_leases,
@@ -777,6 +901,7 @@ impl IssuedDemandBatch {
                         transfer_ids,
                         owner_leases,
                         backing,
+                        ..
                     } = &mut batch.payload
                     {
                         self.transport.quarantine_uncertain_own(
@@ -826,6 +951,7 @@ impl IssuedDemandBatch {
             if let Some(sync) = self.latest_dma_sync.take() {
                 syncs.push(sync);
             }
+            self.transport.quarantine_raw_holds(std::mem::take(&mut self.raw_holds));
             self.transport.defer_syncs(syncs);
         } else {
             for guard in self.io_flights.drain(..) {
@@ -833,6 +959,7 @@ impl IssuedDemandBatch {
             }
             self.joined_syncs.clear();
             let _ = self.latest_dma_sync.take();
+            self.raw_holds.clear();
         }
         self._flight.take();
         self.transport.drain_deferred_syncs();
@@ -854,6 +981,17 @@ impl IssuedDemandBatch {
             self._flight.take();
             return;
         }
+        let mut d2h_deferred: Vec<DeferredD2h> = Vec::new();
+        for warm in std::mem::take(&mut self.pending_d2h) {
+            let source_pins = self.take_batch_source_pins(warm.batch_idx);
+            d2h_deferred.push(DeferredD2h {
+                sync: warm.sync,
+                _backing: warm._backing,
+                tickets: warm.tickets,
+                source_pins,
+            });
+        }
+        self.transport.defer_d2h(d2h_deferred);
         for batch in &mut self.batches {
             if batch.state == DemandBatchState::Retired {
                 continue;
@@ -864,6 +1002,7 @@ impl IssuedDemandBatch {
                     transfer_ids,
                     owner_leases,
                     backing,
+                    ..
                 } => {
                     self.transport.quarantine_uncertain_own(
                         transfer_ids,
@@ -901,6 +1040,7 @@ impl IssuedDemandBatch {
         if let Some(sync) = self.latest_dma_sync.take() {
             syncs.push(sync);
         }
+        self.transport.quarantine_raw_holds(std::mem::take(&mut self.raw_holds));
         self.transport.defer_syncs(syncs);
         self._flight.take();
     }
@@ -911,6 +1051,31 @@ impl IssuedDemandBatch {
     /// and returns `(layer, sequence, demand_slots)` for O(1) promotion or
     /// release in `Directory`.
     pub(crate) fn retire_completed(mut self) -> (usize, u64, Vec<DemandSlot>) {
+        // Finish each full-duplex D2H HostTier warm submission before releasing
+        // its owning batch's `owner_leases`. Any submission whose sync is not
+        // proven complete within the wait window moves ONLY its own batch's
+        // cycle-free `source_pins` + tail-slot flight pin into its own
+        // `DeferredD2h` entry (so completing fence A never releases fence B's
+        // source slots).
+        let mut deferred_d2h: Vec<DeferredD2h> = Vec::new();
+        for warm in std::mem::take(&mut self.pending_d2h) {
+            if matches!(warm.sync.wait(std::time::Duration::from_secs(5)), Ok(true)) {
+                for ticket in warm.tickets {
+                    ticket.finish(true);
+                }
+            } else {
+                let source_pins = self.take_batch_source_pins(warm.batch_idx);
+                deferred_d2h.push(DeferredD2h {
+                    sync: warm.sync,
+                    _backing: warm._backing,
+                    tickets: warm.tickets,
+                    source_pins,
+                });
+            }
+        }
+        if !deferred_d2h.is_empty() {
+            self.transport.defer_d2h(deferred_d2h);
+        }
         let mut demand_slots = Vec::new();
         for batch in &mut self.batches {
             if batch.state == DemandBatchState::Retired {
@@ -922,15 +1087,27 @@ impl IssuedDemandBatch {
                     transfer_ids,
                     owner_leases,
                     backing,
+                    d2h_uncertain,
+                    ..
                 } => {
-                    for id in transfer_ids.drain(..) {
-                        self.transport.complete_dma(id);
+                    if *d2h_uncertain {
+                        self.transport.quarantine_uncertain_own(
+                            transfer_ids,
+                            owner_leases,
+                            backing,
+                            "uncertain D2H warm copy retains source slots on retire",
+                        );
+                        slots.clear();
+                    } else {
+                        for id in transfer_ids.drain(..) {
+                            self.transport.complete_dma(id);
+                        }
+                        for lease in owner_leases.drain(..) {
+                            lease.release();
+                        }
+                        demand_slots.append(slots);
+                        backing.clear();
                     }
-                    for lease in owner_leases.drain(..) {
-                        lease.release();
-                    }
-                    demand_slots.append(slots);
-                    backing.clear();
                 }
                 DemandBatchPayload::Joined { reader_leases } => {
                     for lease in reader_leases.drain(..) {
@@ -958,6 +1135,7 @@ impl IssuedDemandBatch {
     /// extra descriptor allocations and zero per-expert synchronization.
     pub(crate) fn into_landing(mut self, census: DecodeLayerCensus) -> DecodeLanding {
         let mut syncs = std::mem::take(&mut self.joined_syncs);
+        let joined_sync_count = syncs.len();
         if let Some(sync) = self.latest_dma_sync.take() {
             syncs.push(sync);
         }
@@ -965,7 +1143,9 @@ impl IssuedDemandBatch {
             layer: self.layer,
             sequence: self.sequence,
             syncs,
+            joined_sync_count,
             census,
+            phases_ns: [0; 4],
             batch: self,
         }
     }
@@ -992,11 +1172,25 @@ pub(crate) struct DecodeLanding {
     pub layer: usize,
     pub sequence: u64,
     pub syncs: Vec<TransferSync>,
+    joined_sync_count: usize,
     pub census: DecodeLayerCensus,
+    pub(crate) phases_ns: [u64; 4],
     batch: IssuedDemandBatch,
 }
 
 impl DecodeLanding {
+    /// Whether this landing issued at least one fresh demand H2D copy on the
+    /// dedicated decode demand transfer stream.
+    pub(crate) fn has_own_dma(&self) -> bool {
+        self.syncs.len() > self.joined_sync_count
+    }
+
+    /// Cross-stream sync fences for joined in-flight transfers (e.g. background
+    /// `LinkMover` `Promote`/`Stage` copies on another copy stream) that must
+    /// complete before `land_gate` opens for this layer.
+    pub(crate) fn joined_syncs(&self) -> &[TransferSync] {
+        &self.syncs[..self.joined_sync_count]
+    }
     /// Borrow the flight's generation-leased [`DecodeSourceLease`] (used to
     /// bind `DecodeBack` to the exact `back_sources` slot populated by
     /// `land_decode_misses`).
@@ -1131,12 +1325,85 @@ impl DecodeLayerCensus {
     }
 }
 
+/// Compiled per-region GPU repack specification for direct raw-GGUF H2D +
+/// `repack_weight` on the CUDA demand transfer stream (`Placer::Tier`).
+pub(in crate::experts) struct GpuRepackRegion {
+    pub source: seismic::Element,
+    pub matrix: [u64; 2],
+    pub stored_bytes: u64,
+    /// Pre-cached `logical_region(r)` for zero-allocation `slice_leading(slot, slot+1)`.
+    pub dst_logical: Tensor,
+    /// Pre-cached tail stage views `stage_base + 0..stage_slots` for batched H2D.
+    pub stage_views: Vec<Tensor>,
+    /// Pre-cached `carried_records` views over `stage_views` for batched `repack_weight`.
+    pub stage_raw_views: Vec<Tensor>,
+    /// `None` when `source == resident` (identity layout: raw H2D copies
+    /// directly into the destination VRAM bank slot with zero repack kernel).
+    pub kernel: Option<seismic::NativeKernel<magnitude_kernels::repack_weight::Entry>>,
+}
+
+/// Fence for an in-flight D2H HostTier warm submission.
+enum D2hSync {
+    Transfer(TransferSync),
+    #[cfg(test)]
+    TestGate(Arc<std::sync::atomic::AtomicBool>),
+}
+
+impl D2hSync {
+    fn wait(&self, timeout: std::time::Duration) -> Result<bool, seismic::FenceError> {
+        match self {
+            Self::Transfer(sync) => sync.wait(timeout),
+            #[cfg(test)]
+            Self::TestGate(flag) => Ok(flag.load(Ordering::Acquire)),
+        }
+    }
+
+    fn is_reached(&self) -> Result<bool, seismic::FenceError> {
+        match self {
+            Self::Transfer(sync) => sync.is_reached(),
+            #[cfg(test)]
+            Self::TestGate(flag) => Ok(flag.load(Ordering::Acquire)),
+        }
+    }
+}
+
+/// Pending full-duplex D2H HostTier warm batch enqueued after GPU
+/// `repack_weight` lands into VRAM: `retire_completed` / `abort` waits on
+/// `sync` before releasing `owner_leases` (pinning `dst_slot`) and then maps
+/// `HostTier` via each [`super::landing::D2hWarmTicket`].
+struct PendingD2hWarm {
+    batch_idx: usize,
+    sync: D2hSync,
+    _backing: Vec<Tensor>,
+    tickets: Vec<super::landing::D2hWarmTicket>,
+}
+
+/// Unfinished D2H warm transfer quarantined with its fence, backing tensors,
+/// destination `HostTier` write tickets, and cycle-free source VRAM
+/// [`ConsumerPin`]s kept together until `sync.is_reached() == Ok(true)`.
+/// Holds NO `Arc<ExpertTransport>` so a permanently pending/error fence can
+/// never leak the transport on teardown.
+struct DeferredD2h {
+    sync: D2hSync,
+    _backing: Vec<Tensor>,
+    tickets: Vec<super::landing::D2hWarmTicket>,
+    source_pins: Vec<ConsumerPin>,
+}
+
+/// Per-group compiled GPU repack kernels attached to [`DecodeDmaState`].
+pub(in crate::experts) struct GpuRepackPlan {
+    pub groups: Vec<Option<Vec<GpuRepackRegion>>>,
+    /// Dedicated CUDA transfer stream for full-duplex D2H (`dst_slot -> HostTier`)
+    /// warming ordered after GPU `repack_weight` via `copy_after`.
+    pub d2h_transfer: Transfer,
+}
+
 /// One ring slot of incremental Phase B landings for a layer, matching the
 /// layer's `ExchangeTable` flight ring (`sequence % slots`).
 #[derive(Clone, Default)]
 struct FileReadySlot {
     sequence: u64,
-    ready: Vec<(usize, i32)>,
+    ready: Vec<(usize, i32, Option<super::landing::RawFileEntry>)>,
 }
 
 /// On-demand decode DMA resources owned by [`ExpertTransport`].
@@ -1153,9 +1420,17 @@ pub(in crate::experts) struct DecodeDmaState {
     /// Per-group tail VRAM scratch base (`plan.records(group)`) written into
     /// `ready_ring[slot][READY_RING_STAGE_BASE]` for `routed_stage_host`.
     pub stage_bases: Vec<u64>,
+    /// Per-layer runtime tail VRAM scratch slot count (`plan.decode_stage_slots(group)`)
+    /// matching `SEISMIC_DIM_E` bound to `routed_stage_host`.
+    stage_slots_per_layer: Vec<u32>,
+    /// Optional compiled GPU `repack_weight` plan for direct raw-GGUF H2D +
+    /// GPU repack on discrete CUDA (`Placer::Tier`), bypassing host CPU
+    /// `RowConversion` on the `file_gate` critical path.
+    pub gpu_repack: Option<GpuRepackPlan>,
     pool: Mutex<DecodeSourcePool>,
     pool_freed: std::sync::Condvar,
     pub selected: usize,
+    layer_selected: Vec<usize>,
     /// Map from `visit_layer` (`0..V`) to `physical_stack` (`0..P`) so
     /// `ExpertKey` in the shared transfer registry is always keyed by physical
     /// stack, matching `LinkMover` and `Directory`.
@@ -1172,10 +1447,14 @@ pub(in crate::experts) struct DecodeDmaState {
     /// by `Answer::publish` as each absent expert finishes NVMe read + host
     /// conversion, drained incrementally by Phase B of `land_decode_misses`.
     file_ready: Vec<Mutex<Vec<FileReadySlot>>>,
-    /// Shared watcher event channel woken when `Answer::publish` / `decode::fail`
-    /// answers a file choice or slot and notified immediately when
-    /// `land_decode_misses` sees a pending file request.
+    /// Shared watcher event channel notified when `land_decode_misses` sees a
+    /// pending file request or finishes signalling `land_gate`.
     pub events: Arc<super::events::Events>,
+    /// Dedicated event channel woken solely by `publish_decode_file_ready` /
+    /// `notify_decode_file_ready` / `end_serving` for Phase B of
+    /// `land_decode_misses`, isolating `DecodeReactor` wakeups from
+    /// `Requests::serve` and `Residency::keep` on `shared.events()`.
+    pub file_ready_events: Arc<super::events::Events>,
 }
 
 impl DecodeDmaState {
@@ -1186,12 +1465,14 @@ impl DecodeDmaState {
         bank_stores: Arc<Stores>,
         slots: Vec<DecodeSourceSlot>,
         stage_bases: Vec<u64>,
-        selected: usize,
+        stage_slots_per_layer: Vec<u32>,
+        layer_selected: &[usize],
         draft_layers: &[bool],
         files: Vec<super::ExchangeTable>,
         events: Arc<super::events::Events>,
     ) -> Self {
         assert!(!slots.is_empty(), "DecodeDmaState requires at least one DecodeSourceSlot");
+        let selected = layer_selected.iter().copied().max().unwrap_or(1);
         let pool = Mutex::new(DecodeSourcePool::new(slots.len()));
         let file_ready = files
             .iter()
@@ -1201,10 +1482,20 @@ impl DecodeDmaState {
             })
             .collect();
         let local_copies = super::copies::Copies::new(transfer.clone(), Arc::clone(&events));
-        let tier_prices = Mutex::new(vec![
-            magnitude_cost_model::TierServicePrices::default();
-            draft_layers.len()
-        ]);
+        let tier_prices = Mutex::new(
+            (0..draft_layers.len())
+                .map(|layer| {
+                    let stage_slots = stage_slots_per_layer
+                        .get(layer)
+                        .copied()
+                        .unwrap_or(magnitude_cost_model::DECODE_STAGE_SLOTS_MAX);
+                    magnitude_cost_model::TierServicePrices {
+                        stage_slots,
+                        ..magnitude_cost_model::TierServicePrices::default()
+                    }
+                })
+                .collect(),
+        );
         Self {
             transfer,
             shared_copies: std::sync::OnceLock::new(),
@@ -1213,16 +1504,33 @@ impl DecodeDmaState {
             bank_stores,
             slots,
             stage_bases,
+            stage_slots_per_layer,
+            gpu_repack: None,
             pool,
             pool_freed: std::sync::Condvar::new(),
             selected,
+            layer_selected: layer_selected.to_vec(),
             stack_of: (0..draft_layers.len()).collect(),
             draft_layers: draft_layers.to_vec(),
             tier_prices,
             files,
             file_ready,
             events,
+            file_ready_events: Arc::new(super::events::Events::default()),
         }
+    }
+
+    /// Per-layer top-K selected expert count (differs between target and
+    /// banked draft layers, e.g. DS4 K=6 vs DSpark K=3).
+    pub(in crate::experts) fn layer_selected(&self, layer: usize) -> usize {
+        self.layer_selected.get(layer).copied().unwrap_or(self.selected)
+    }
+
+    /// Attach compiled GPU `repack_weight` kernels for direct raw-GGUF H2D +
+    /// GPU repack on discrete CUDA (`Placer::Tier`).
+    pub(in crate::experts) fn with_gpu_repack(mut self, plan: GpuRepackPlan) -> Self {
+        self.gpu_repack = Some(plan);
+        self
     }
 
     /// Set the `visit_layer -> physical_stack` map for looped architectures
@@ -1243,7 +1551,11 @@ impl DecodeDmaState {
         let _ = self.shared_copies.set(copies);
     }
 
-    fn drain_file_ready(&self, layer: usize, sequence: u64) -> Vec<(usize, i32)> {
+    fn drain_file_ready(
+        &self,
+        layer: usize,
+        sequence: u64,
+    ) -> Vec<(usize, i32, Option<super::landing::RawFileEntry>)> {
         let Some(layer_slots) = self.file_ready.get(layer) else {
             return Vec::new();
         };
@@ -1324,6 +1636,16 @@ struct Registry {
     /// GPU-spinning `routed_land` kernel and deadlock if `self.registry` or
     /// `Residency` is held).
     deferred_syncs: Vec<TransferSync>,
+    /// Unfinished D2H warm transfers whose fence, destination tickets, and
+    /// source VRAM owner leases are retained together until proven complete.
+    deferred_d2h: Vec<DeferredD2h>,
+    /// Raw H2D staging holds retained for quarantined batches whose GPU repack
+    /// prefix completion is unproven.
+    quarantined_raw_holds: Vec<Arc<super::landing::RawH2dHold>>,
+    /// Destination `HostTier` write tickets retained when `d2h_transfer.copy_after`
+    /// fails after possible issue (`!refused_before_issue()`), kept pinned until
+    /// device teardown so no host tier record is reused while D2H may still write it.
+    quarantined_d2h_tickets: Vec<super::landing::D2hWarmTicket>,
 }
 
 impl Registry {
@@ -1447,10 +1769,12 @@ pub(crate) struct PassKey {
 }
 
 /// Atomically published readiness descriptor for `(layer, sequence, window)`:
-/// the immutable generation token and optional transfer fence (`TransferSync`).
+/// the immutable generation token and zero or more transfer/fill fences
+/// (`TransferSync`, e.g. `Copies` `PrefillFill` and/or `NativeQueue::Fill`
+/// `routed_round`).
 pub(crate) struct PrefillReady {
     pub generation: ScratchGenId,
-    pub sync: Option<TransferSync>,
+    pub syncs: Vec<TransferSync>,
 }
 
 /// Lifecycle event for GPU readers of a generation-scoped prefill reservation,
@@ -1583,6 +1907,8 @@ impl ExpertTransport {
         copy: &crate::assessment::TierCopyCosts,
         lines: &[magnitude_cost_model::ExpertLines],
         launch: Option<&magnitude_cost_model::LaunchPrices>,
+        _vram_slots: u64,
+        _top_k: u64,
     ) {
         let Some(dma) = &self.decode else {
             return;
@@ -1593,12 +1919,21 @@ impl ExpertTransport {
             let Some(layer_lines) = lines.get(layer) else {
                 continue;
             };
+            let stage_slots = dma
+                .stage_slots_per_layer
+                .get(layer)
+                .copied()
+                .unwrap_or(magnitude_cost_model::DECODE_STAGE_SLOTS_MAX);
+            // Without observed per-layer promotion survival/reuse evidence,
+            // `promotion_saved_reads` stays 0.0 so `ce_min_experts()` prices
+            // strictly from measured immediate burst cost.
             let p = magnitude_cost_model::TierServicePrices::from_lines(
                 &copy.transfer,
-                copy.routed_zerocopy_byte_seconds,
+                copy.sm_stage_byte_seconds(),
+                None,
                 layer_lines,
                 launch,
-                magnitude_cost_model::DECODE_STAGE_SLOTS,
+                stage_slots,
             );
             *slot = p;
             if layer == 0 {
@@ -1607,8 +1942,8 @@ impl ExpertTransport {
         }
         if let Some(p) = first {
             tracing::info!(
-                "derived TierServicePrices (layer 0): ce_rt_us={:.1}, sm_stage_ns_kb={:.2}, ce_dma_ns_kb={:.2}, ce_min_experts={}",
-                p.t_ce_round_trip_s * 1e6,
+                "derived TierServicePrices (layer 0): ce_rt={:?}, sm_stage_ns_kb={:.2}, ce_dma_ns_kb={:.2}, ce_min_experts={}",
+                p.ce_round_trip,
                 p.inv_b_sm_stage_s_per_byte * 1024.0 * 1e9,
                 p.inv_b_ce_dma_s_per_byte * 1024.0 * 1e9,
                 p.ce_min_experts(),
@@ -1617,8 +1952,10 @@ impl ExpertTransport {
     }
 
     /// Per-layer `N_ce_min` crossover threshold (`POLICY_CE_MIN_EXPERTS`) for
-    /// the device-side 3-way classifier (`routed_stage_host`).
-    pub(crate) fn tier_ce_min_experts(&self, layer: usize) -> u32 {
+    /// the device-side 3-way classifier (`routed_stage_host`), crediting
+    /// observed avoided future SM-staged reads (`saved_reads`) per CE-promoted
+    /// landing.
+    pub(crate) fn tier_ce_min_experts_with_saved_reads(&self, layer: usize, saved_reads: f64) -> u32 {
         let default = magnitude_cost_model::TierServicePrices::default().ce_min_experts();
         let Some(dma) = &self.decode else {
             return default;
@@ -1627,7 +1964,86 @@ impl ExpertTransport {
             .lock()
             .expect("tier service prices")
             .get(layer)
-            .map_or(default, |p| p.ce_min_experts())
+            .map_or(default, |p| p.with_promotion_saved_reads(saved_reads).ce_min_experts())
+    }
+
+    /// Per-layer `N_ce_min` crossover threshold (`POLICY_CE_MIN_EXPERTS`) at
+    /// zero observed promotion reuse (immediate burst cost only).
+    #[allow(dead_code)]
+    pub(crate) fn tier_ce_min_experts(&self, layer: usize) -> u32 {
+        self.tier_ce_min_experts_with_saved_reads(layer, 0.0)
+    }
+
+    /// Test-only constructor wiring a minimal `DecodeDmaState` with pre-populated
+    /// `TierServicePrices` so watcher `publish_lines()` policy-refresh tests can
+    /// exercise the production `POLICY_CE_MIN_EXPERTS` path on CPU.
+    #[cfg(test)]
+    pub(in crate::experts) fn with_test_decode_prices(
+        device: &seismic::Device,
+        prices: Vec<magnitude_cost_model::TierServicePrices>,
+    ) -> Arc<Self> {
+        let charges = seismic::Charges::tally(device);
+        let mk = |n: u64| {
+            let t = seismic::Tensor::words(&charges, seismic::Element::i32(), &[n]).expect("words");
+            let w = crate::experts::Words::new(t.clone(), n, 0).expect("words");
+            (t, w)
+        };
+        let words_count = magnitude_kernels::constants::SOURCE_ROWS * 4;
+        let (front_sources, front_sources_words) = mk(words_count);
+        let (back_sources, back_sources_words) = mk(words_count);
+        let (file_sources, file_sources_words) = mk(words_count);
+        let (ready_slot, ready_slot_words) = mk(magnitude_kernels::constants::READY_RING_WORDS);
+        let slot = DecodeSourceSlot {
+            front_sources,
+            front_sources_words,
+            back_sources,
+            back_sources_words,
+            back_sources_dev: None,
+            file_sources,
+            file_sources_words,
+            file_sources_dev: None,
+            ready_slot,
+            ready_slot_words,
+        };
+        let n_layers = prices.len().max(1);
+        let file_desc = magnitude_kernels::SlotTable::file(4, 2);
+        let files = (0..n_layers)
+            .map(|_| {
+                let t = seismic::Tensor::words(&charges, seismic::Element::i32(), &[file_desc.words()]).expect("file");
+                crate::experts::ExchangeTable::new(
+                    t,
+                    file_desc,
+                    &crate::experts::exchange::Pulse::of(seismic::BackendName::Cpu),
+                )
+                .expect("file")
+            })
+            .collect();
+        let transfer = seismic::Transfer::new(device).expect("transfer");
+        let regions = [seismic::SlabRegion { element: seismic::Element::bool(), row_shape: vec![64] }];
+        let layout = seismic::SlabLayout::for_regions(1, 4, &regions).expect("slab layout");
+        let granule = layout.slab_bytes.next_multiple_of(layout.slab_alignment);
+        let pool_charges = seismic::PoolCharges::one(&charges);
+        let pool = seismic::Pool::open(&pool_charges, seismic::Contract::Shared, granule, granule).expect("pool");
+        let slab = seismic::SlabTensor::in_pool(&charges, &pool, 1, 4, &regions).expect("slab");
+        let empty_stores = Arc::new(Stores::new(
+            vec![(pool, seismic::BlockSize { bytes: granule, held: granule, absent: granule })],
+            vec![0],
+            vec![(slab, 0, vec![64])],
+        ));
+        let dma = DecodeDmaState::new(
+            transfer,
+            empty_stores.clone(),
+            empty_stores,
+            vec![slot],
+            vec![4],
+            vec![32; n_layers],
+            &vec![2; n_layers],
+            &vec![false; n_layers],
+            files,
+            Arc::new(crate::experts::events::Events::default()),
+        );
+        *dma.tier_prices.lock().expect("tier service prices") = prices;
+        Self::new(Some(dma))
     }
 
     /// Whether unified zero-switch 3-tier decode DMA is active on this transport.
@@ -1659,9 +2075,40 @@ impl ExpertTransport {
             .ok_or_else(|| format!("decode_ready_slot_words: slot {slot} out of bounds"))
     }
 
-    /// Bound `(front_sources, back_sources, ready_slot)` tensor views for ring
-    /// slot `slot` over `rows` rows.
-    pub(crate) fn decode_slot_views(&self, slot: usize, rows: u64) -> Result<(Tensor, Tensor, Tensor), String> {
+    /// Count unique host-RAM miss records (`src <= -2`) in `front_sources` for
+    /// diagnostic self-gated SM-staging accounting.
+    pub(crate) fn count_unique_host_ram_front(&self, slot: usize, layer: usize, rows: u64) -> u64 {
+        let Some(dma) = &self.decode else {
+            return 0;
+        };
+        let Some(s) = dma.slots.get(slot) else {
+            return 0;
+        };
+        let count = (rows as usize) * dma.layer_selected(layer);
+        let mut seen = [0i32; 64];
+        let mut n = 0usize;
+        for idx in 0..count {
+            let w = s.front_sources_words.load(idx);
+            if w <= -2 && !seen[..n].contains(&w) {
+                if n < seen.len() {
+                    seen[n] = w;
+                }
+                n += 1;
+            }
+        }
+        n as u64
+    }
+
+    /// Bound `(front_sources, back_sources, file_sources, ready_slot)` tensor
+    /// views for ring slot `slot` over `rows` rows of `layer` (sized to
+    /// `layer`'s own `K` so banked draft layers with smaller `K` match their
+    /// graph port extents).
+    pub(crate) fn decode_slot_views(
+        &self,
+        layer: usize,
+        slot: usize,
+        rows: u64,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor), String> {
         let dma = self
             .decode
             .as_ref()
@@ -1671,19 +2118,39 @@ impl ExpertTransport {
             .get(slot)
             .ok_or_else(|| format!("decode_slot_views: slot {slot} out of bounds"))?;
         let source_rows = magnitude_kernels::constants::SOURCE_ROWS;
-        let k = dma.selected as u64;
+        let k = dma.layer_selected(layer) as u64;
         let len = source_rows * rows * k;
         let front = s
             .front_sources
             .slice_leading(0, len)
             .and_then(|leading| leading.reshape(&[source_rows, rows, k]))
             .map_err(|error| format!("decode front_sources view failed: {error}"))?;
-        let back = s
-            .back_sources
+        let back_tensor = s.back_sources_dev.as_ref().unwrap_or(&s.back_sources);
+        let back = back_tensor
             .slice_leading(0, len)
             .and_then(|leading| leading.reshape(&[source_rows, rows, k]))
             .map_err(|error| format!("decode back_sources view failed: {error}"))?;
-        Ok((front, back, s.ready_slot.clone()))
+        let file_tensor = s.file_sources_dev.as_ref().unwrap_or(&s.file_sources);
+        let file = file_tensor
+            .slice_leading(0, len)
+            .and_then(|leading| leading.reshape(&[source_rows, rows, k]))
+            .map_err(|error| format!("decode file_sources view failed: {error}"))?;
+        Ok((front, back, file, s.ready_slot.clone()))
+    }
+
+    /// Whether direct raw-GGUF H2D + GPU `repack_weight` is active for
+    /// non-draft decode layer `layer` in `group`.
+    pub(crate) fn has_gpu_repack(&self, layer: usize, group: usize) -> bool {
+        let Some(dma) = &self.decode else {
+            return false;
+        };
+        if dma.draft_layers.get(layer).copied().unwrap_or(false) {
+            return false;
+        }
+        dma.gpu_repack
+            .as_ref()
+            .and_then(|plan| plan.groups.get(group))
+            .is_some_and(Option::is_some)
     }
 
     /// Record newly landed Phase B choices for `(layer, sequence)` so
@@ -1708,17 +2175,69 @@ impl ExpertTransport {
         let Some(layer_slots) = dma.file_ready.get(layer) else {
             return false;
         };
-        let mut slots = layer_slots.lock().expect("decode file_ready");
-        let slot_idx = (sequence as usize) % slots.len();
-        let slot = &mut slots[slot_idx];
-        if slot.sequence < sequence {
-            slot.sequence = sequence;
-            slot.ready.clear();
+        {
+            let mut slots = layer_slots.lock().expect("decode file_ready");
+            let slot_idx = (sequence as usize) % slots.len();
+            let slot = &mut slots[slot_idx];
+            if slot.sequence < sequence {
+                slot.sequence = sequence;
+                slot.ready.clear();
+            }
+            if slot.sequence == sequence {
+                slot.ready
+                    .extend(choices.iter().map(|&choice| (choice, source, None)));
+            }
         }
-        if slot.sequence == sequence {
-            slot.ready.extend(choices.iter().map(|&choice| (choice, source)));
-        }
+        dma.file_ready_events.notify();
         true
+    }
+
+    /// Record newly read raw Phase B choices for `(layer, sequence)` so
+    /// `land_decode_misses` can upload raw stored bytes and run GPU
+    /// `repack_weight` on the transfer stream immediately upon NVMe read
+    /// completion without waiting for host CPU `RowConversion`.
+    pub(crate) fn publish_decode_file_ready_raw(
+        &self,
+        layer: usize,
+        sequence: u64,
+        choices: &[usize],
+        source: i32,
+        raw: super::landing::RawFileEntry,
+    ) -> bool {
+        let Some(dma) = &self.decode else {
+            return false;
+        };
+        if dma.draft_layers.get(layer).copied().unwrap_or(false) {
+            return false;
+        }
+        let Some(layer_slots) = dma.file_ready.get(layer) else {
+            return false;
+        };
+        {
+            let mut slots = layer_slots.lock().expect("decode file_ready");
+            let slot_idx = (sequence as usize) % slots.len();
+            let slot = &mut slots[slot_idx];
+            if slot.sequence < sequence {
+                slot.sequence = sequence;
+                slot.ready.clear();
+            }
+            if slot.sequence == sequence {
+                for (idx, &choice) in choices.iter().enumerate() {
+                    let entry = if idx == 0 { Some(raw.clone()) } else { None };
+                    slot.ready.push((choice, source, entry));
+                }
+            }
+        }
+        dma.file_ready_events.notify();
+        true
+    }
+
+    /// Wake Phase B of `land_decode_misses` directly (used by `decode::fail`
+    /// and fatal teardown without disturbing `shared.events()`).
+    pub(crate) fn notify_decode_file_ready(&self) {
+        if let Some(dma) = &self.decode {
+            dma.file_ready_events.notify();
+        }
     }
 
     /// Whether any on-demand decode DMA flight (`land_decode_misses`) is
@@ -1756,10 +2275,16 @@ impl ExpertTransport {
         })
     }
 
+    /// Number of allocated decode source-table ring slots (`0` when decode DMA
+    /// is inactive).
+    pub(crate) fn decode_source_slot_count(&self) -> usize {
+        self.decode.as_ref().map_or(0, |dma| dma.slots.len())
+    }
+
     /// Acquire a free [`DecodeSourceLease`], waiting on `pool_freed` while
     /// earlier flights in the async `DecodeReactor` pipeline still hold all
-    /// `DECODE_SOURCE_SLOTS` slots. Fails immediately if serving has ended or
-    /// every slot is permanently quarantined.
+    /// source slots. Fails immediately if serving has ended or every slot is
+    /// permanently quarantined.
     pub(crate) fn acquire_decode_source_slot_blocking(
         self: &Arc<Self>,
     ) -> Result<DecodeSourceLease, String> {
@@ -1792,35 +2317,39 @@ impl ExpertTransport {
                 tracing::warn!(
                     elapsed_s = started.elapsed().as_secs_f64(),
                     "acquire_decode_source_slot_blocking stalled >5s (all {} slots leased)",
-                    DECODE_SOURCE_SLOTS,
+                    dma.slots.len(),
                 );
             }
             let (guard, _) = dma
                 .pool_freed
-                .wait_timeout(pool, std::time::Duration::from_millis(5))
+                .wait_timeout(pool, std::time::Duration::from_secs(5))
                 .expect("decode source pool");
             pool = guard;
         }
     }
 
     /// Signal the decode layer's `Timeline<Gate>` to `value`: on CUDA with
-    /// active H2D DMA (`has_dma == true`), emits `cuStreamWriteValue32`
-    /// directly on the Copy stream behind all previously queued copies (zero
-    /// host wait on DMA); when zero DMA was issued, raises `gate` directly
+    /// active H2D DMA (`has_own_dma || !joined_syncs.is_empty()`), orders the
+    /// dedicated demand Copy stream after any cross-stream `joined_syncs`
+    /// (`cuStreamWaitEvent`) and emits `cuStreamWriteValue32` directly on the
+    /// demand Copy stream behind all previously queued demand copies (zero
+    /// host wait on DMA); when zero DMA is pending, raises `gate` directly
     /// from the host.
     pub(crate) fn signal_decode_gate(
         &self,
         gate: &seismic::Timeline<seismic::timeline::Gate>,
         value: u64,
-        has_dma: bool,
+        has_own_dma: bool,
+        joined_syncs: &[TransferSync],
     ) -> Result<(), String> {
-        if has_dma {
+        if has_own_dma || !joined_syncs.is_empty() {
             let dma = self
                 .decode
                 .as_ref()
                 .ok_or("signal_decode_gate called without M7 decode DMA active")?;
+            let wait_refs: Vec<&TransferSync> = joined_syncs.iter().collect();
             dma.transfer
-                .signal_gate(gate, value)
+                .signal_gate_after(gate, value, &wait_refs)
                 .map_err(|err| format!("decode gate signal on transfer queue failed: {err}"))
         } else {
             gate.signal(value)
@@ -1961,6 +2490,16 @@ impl ExpertTransport {
             .expect("decode dma active")
             .slots[slot]
             .back_sources_words
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn file_sources_words(&self, slot: usize) -> Words {
+        self.decode
+            .as_ref()
+            .expect("decode DMA active")
+            .slots[slot]
+            .file_sources_words
             .clone()
     }
 
@@ -2203,6 +2742,41 @@ impl ExpertTransport {
         reg.deferred_syncs.append(&mut syncs);
     }
 
+    fn defer_d2h(&self, mut items: Vec<DeferredD2h>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.deferred_d2h.append(&mut items);
+    }
+
+    fn quarantine_raw_holds(&self, mut holds: Vec<Arc<super::landing::RawH2dHold>>) {
+        if holds.is_empty() {
+            return;
+        }
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.quarantined_raw_holds.append(&mut holds);
+    }
+
+    fn quarantine_d2h_uncertain(
+        &self,
+        mut backing: Vec<Tensor>,
+        mut tickets: Vec<super::landing::D2hWarmTicket>,
+    ) {
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.quarantined_backing.append(&mut backing);
+        reg.quarantined_d2h_tickets.append(&mut tickets);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deferred_d2h_len(&self) -> usize {
+        self.registry
+            .lock()
+            .expect("transport registry")
+            .deferred_d2h
+            .len()
+    }
+
     /// Wait on the decode transfer stream for `value` (used when explicitly
     /// aborting a `BeforeBack` `DecodeLanding` outside all residency locks).
     pub(crate) fn wait_decode_dma(&self, value: u64, timeout: std::time::Duration) -> Result<bool, String> {
@@ -2225,11 +2799,30 @@ impl ExpertTransport {
     /// both `self.registry` and `Residency` / `NoBlockingAllocationGuard`.
     pub(crate) fn drain_deferred_syncs(&self) {
         seismic::memory::assert_blocking_allocation_allowed("ExpertTransport::drain_deferred_syncs");
-        let syncs = {
+        let (syncs, completed_d2h) = {
             let mut reg = self.registry.lock().expect("transport registry");
-            std::mem::take(&mut reg.deferred_syncs)
+            let syncs = std::mem::take(&mut reg.deferred_syncs);
+            let mut still_pending = Vec::new();
+            let mut done = Vec::new();
+            for item in reg.deferred_d2h.drain(..) {
+                if matches!(item.sync.is_reached(), Ok(true)) {
+                    done.push(item);
+                } else {
+                    still_pending.push(item);
+                }
+            }
+            reg.deferred_d2h = still_pending;
+            (syncs, done)
         };
         drop(syncs);
+        for item in completed_d2h {
+            for ticket in item.tickets {
+                ticket.finish(false);
+            }
+            for pin in item.source_pins {
+                self.detach_consumer(pin.transfer_id, pin.consumer_id);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -2285,6 +2878,7 @@ impl ExpertTransport {
     /// quarantined.
     pub(crate) fn try_release_hint_slot(&self, dest: DestSlot) -> bool {
         let mut reg = self.registry.lock().expect("transport registry");
+        let hit_pinned = reg.hit_pins.get(&dest).is_some_and(|pins| !pins.is_empty());
         if reg.quarantined.contains(&dest) {
             if let Some(&id) = reg.by_dest.get(&dest) {
                 if let Some(entry) = reg.entries.get_mut(&id) {
@@ -2294,15 +2888,15 @@ impl ExpertTransport {
             return false;
         }
         let Some(&id) = reg.by_dest.get(&dest) else {
-            return true;
+            return !hit_pinned;
         };
         let Some(entry) = reg.entries.get_mut(&id) else {
-            return true;
+            return !hit_pinned;
         };
         entry.hint_owner_active = false;
         if entry.can_retire() {
             reg.remove_entry(id);
-            true
+            !hit_pinned
         } else {
             false
         }
@@ -2409,6 +3003,45 @@ impl ExpertTransport {
         tier_record: usize,
     ) -> Option<JoinedTransfer> {
         let mut reg = self.registry.lock().expect("transport registry");
+        let joined = Self::join_by_tier_record_locked(self, &mut reg, group, layer, tier_record)?;
+        self.demand_joins.fetch_add(1, Ordering::Relaxed);
+        Some(joined)
+    }
+
+    /// Batched [`Self::join_by_tier_record`] across all `tier_records` for
+    /// `(group, layer)` in a single `self.registry` lock acquisition.
+    /// Returns `(joined_pairs, remaining_to_claim)`.
+    fn join_by_tier_records(
+        self: &Arc<Self>,
+        group: usize,
+        layer: usize,
+        tier_records: &[usize],
+    ) -> (Vec<(usize, JoinedTransfer)>, Vec<u32>) {
+        let mut joined = Vec::new();
+        let mut to_claim = Vec::with_capacity(tier_records.len());
+        let mut reg = self.registry.lock().expect("transport registry");
+        for &tier_record in tier_records {
+            if let Some(hit) = Self::join_by_tier_record_locked(self, &mut reg, group, layer, tier_record) {
+                joined.push((tier_record, hit));
+            } else {
+                to_claim.push(tier_record as u32);
+            }
+        }
+        drop(reg);
+        if !joined.is_empty() {
+            self.demand_joins
+                .fetch_add(joined.len() as u64, Ordering::Relaxed);
+        }
+        (joined, to_claim)
+    }
+
+    fn join_by_tier_record_locked(
+        self: &Arc<Self>,
+        reg: &mut Registry,
+        group: usize,
+        layer: usize,
+        tier_record: usize,
+    ) -> Option<JoinedTransfer> {
         let generation = reg.source_generation(group, tier_record);
         let id = reg
             .by_tier
@@ -2433,7 +3066,6 @@ impl ExpertTransport {
             TransferState::Landed => None,
             TransferState::Queued | TransferState::Faulted => unreachable!(),
         };
-        self.demand_joins.fetch_add(1, Ordering::Relaxed);
         Some(JoinedTransfer {
             dest,
             sync,
@@ -2449,6 +3081,7 @@ impl ExpertTransport {
     /// Reserve an unpinned, unquarantined unified `DemandLanding` slot for a
     /// fresh demand copy under its true `(group, layer, expert)` identity,
     /// returning `(TransferId, ConsumerLease)`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::experts) fn begin_demand_transfer(
         self: &Arc<Self>,
         group: usize,
@@ -2458,6 +3091,56 @@ impl ExpertTransport {
         dest: DestSlot,
     ) -> (TransferId, ConsumerLease) {
         let mut reg = self.registry.lock().expect("transport registry");
+        let res = Self::begin_demand_transfer_locked(self, &mut reg, group, layer, expert, tier_record, dest);
+        drop(reg);
+        self.transfers_issued.fetch_add(1, Ordering::Relaxed);
+        res
+    }
+
+    /// Batched [`Self::begin_demand_transfer`] for all freshly claimed demand
+    /// slots in one layer in a single `self.registry` lock acquisition.
+    fn begin_demand_transfers(
+        self: &Arc<Self>,
+        group: usize,
+        layer: usize,
+        fresh_landed: &[(usize, usize, Option<(usize, usize)>)],
+    ) -> (Vec<TransferId>, Vec<DemandSlot>, Vec<ConsumerLease>) {
+        let mut batch_ids = Vec::with_capacity(fresh_landed.len());
+        let mut batch_slots = Vec::with_capacity(fresh_landed.len());
+        let mut batch_leases = Vec::with_capacity(fresh_landed.len());
+        let mut reg = self.registry.lock().expect("transport registry");
+        for &(tier_record, slot, staged) in fresh_landed {
+            let (target_layer, target_expert) = staged.unwrap_or((layer, tier_record));
+            let (id, lease) = Self::begin_demand_transfer_locked(
+                self,
+                &mut reg,
+                group,
+                target_layer,
+                target_expert,
+                tier_record,
+                DestSlot { group, slot },
+            );
+            batch_ids.push(id);
+            batch_slots.push(DemandSlot { group, slot, staged });
+            batch_leases.push(lease);
+        }
+        drop(reg);
+        if !fresh_landed.is_empty() {
+            self.transfers_issued
+                .fetch_add(fresh_landed.len() as u64, Ordering::Relaxed);
+        }
+        (batch_ids, batch_slots, batch_leases)
+    }
+
+    fn begin_demand_transfer_locked(
+        self: &Arc<Self>,
+        reg: &mut Registry,
+        group: usize,
+        layer: usize,
+        expert: usize,
+        tier_record: usize,
+        dest: DestSlot,
+    ) -> (TransferId, ConsumerLease) {
         let generation = reg.source_generation(group, tier_record);
         let id = reg.alloc_transfer_id();
         let consumer_id = reg.alloc_consumer_id();
@@ -2479,7 +3162,6 @@ impl ExpertTransport {
             .entry((group, tier_record))
             .or_default()
             .push(id);
-        self.transfers_issued.fetch_add(1, Ordering::Relaxed);
         (
             id,
             ConsumerLease {
@@ -2543,6 +3225,7 @@ impl ExpertTransport {
             ));
         }
         let slot_idx = source_lease.slot;
+        let mut claim_slots = claim_slots;
         self.land_decode_misses_slot(
             group,
             layer,
@@ -2553,11 +3236,13 @@ impl ExpertTransport {
             Some(source_lease),
             hits_submitted,
             false,
-            claim_slots,
+            |g, tier_records, replenish, _nonblocking| claim_slots(g, tier_records, replenish),
             abort_slots,
             wake_site,
+            || {},
             is_serving_ended,
             record_dma,
+            |_, _| Ok(()),
         )
     }
 
@@ -2573,11 +3258,13 @@ impl ExpertTransport {
         source_lease: Option<DecodeSourceLease>,
         hits_submitted: bool,
         preserve_back_sources: bool,
-        mut claim_slots: impl FnMut(usize, &[u32], Option<usize>) -> Vec<super::directory::DemandSlotClaim>,
+        mut claim_slots: impl FnMut(usize, &[u32], Option<usize>, bool) -> Vec<super::directory::DemandSlotClaim>,
         mut abort_slots: impl FnMut(&[(usize, usize)]),
         wake_site: impl FnOnce(),
+        mut on_file_wait_enter: impl FnMut(),
         is_serving_ended: impl Fn() -> bool,
         record_dma: impl FnOnce(bool, u64, u64, u64),
+        mut on_phase_a_ready: impl FnMut(bool, &[TransferSync]) -> Result<(), String>,
     ) -> Result<DecodeLanding, String> {
         let dma = self
             .decode
@@ -2586,6 +3273,7 @@ impl ExpertTransport {
         let stack = dma.stack_of[layer];
         let front = &dma.slots[slot_idx].front_sources_words;
         let back = &dma.slots[slot_idx].back_sources_words;
+        let file_src = &dma.slots[slot_idx].file_sources_words;
         let file = dma.files.get(layer);
         let file_pending = file.is_some_and(|f| f.requested(sequence, 0));
         if file_pending {
@@ -2609,8 +3297,27 @@ impl ExpertTransport {
                 batch
             }
         };
+        let stage_base = dma.stage_bases.get(group).copied().unwrap_or(0) as usize;
+        let stage_slots = dma.stage_slots_per_layer.get(layer).copied().unwrap_or(0) as usize;
+        let has_gpu_repack = dma
+            .gpu_repack
+            .as_ref()
+            .and_then(|plan| plan.groups.get(group).and_then(Option::as_ref))
+            .is_some();
+        // Reserve up to 4 tail stage slots (`stage_base + 0..raw_stage_cap`)
+        // for batched GPU `repack_weight` raw staging when `file_pending &&
+        // has_gpu_repack`, leaving the remaining tail stage slots (`4..16`)
+        // available for `allow_nonblocking` and flight-owned overflow staging
+        // so `a_claim_ms` and `overflow` stay at zero.
+        let raw_stage_cap: usize = if file_pending && has_gpu_repack && stage_slots > 0 {
+            stage_slots.min(4)
+        } else {
+            0
+        };
+        let mut next_tail_slot: usize = raw_stage_cap;
         let mut pinned_hits: Vec<usize> = Vec::new();
-        let count = (rows as usize) * dma.selected;
+        let layer_selected = dma.layer_selected(layer);
+        let count = (rows as usize) * layer_selected;
         let site_base = (magnitude_kernels::constants::SOURCE_SITE as usize) * count;
         let mut dma_sources = Vec::with_capacity(count);
         let mut unique_a: Vec<(usize, usize)> = Vec::new(); // (tier_record, hit_count)
@@ -2629,11 +3336,18 @@ impl ExpertTransport {
                 // (masked to `-1` if `split_hits`), SM-staged experts
                 // (`stage_base + s`), and `SOURCE_SITE`. Only entries still
                 // `<= -2` require residual Phase A CE DMA.
-                back.load(idx)
+                let w = back.load(idx);
+                if stage_slots > 0 && w >= 0 {
+                    let s = w as usize;
+                    if s >= stage_base && s < stage_base + stage_slots {
+                        next_tail_slot = next_tail_slot.max(s - stage_base + 1);
+                    }
+                }
+                w
             } else {
                 let back_word = if split_hits && word >= 0 { -1 } else { word };
                 back.store(idx, back_word);
-                back.store(site_base + idx, site_word);
+                back.store(site_base + idx, if split_hits && site_word == -2 { -1 } else { site_word });
                 word
             };
             dma_sources.push(effective_word);
@@ -2663,7 +3377,56 @@ impl ExpertTransport {
         let region_bytes = dma.bank_stores.region_bytes(group);
         let expert_bytes: u64 = region_bytes.iter().copied().sum();
         let cpu_sited = unique_cpu_sites.len() as u64;
+        let upload_back_sources_dev = |tx: &mut IssuedDemandBatch| -> Result<(), String> {
+            let Some(dev) = &dma.slots[slot_idx].back_sources_dev else {
+                return Ok(());
+            };
+            let bytes = (magnitude_kernels::constants::SOURCE_ROWS as u64) * (count as u64) * 4;
+            if bytes == 0 {
+                return Ok(());
+            }
+            let item = [TransferItem::Run(TransferRun {
+                source: &dma.slots[slot_idx].back_sources,
+                source_offset: 0,
+                destination: dev,
+                destination_offset: 0,
+                bytes,
+            })];
+            let (_value, sync) = dma
+                .transfer
+                .copy_synced(&item)
+                .map_err(|err| format!("back_sources_dev upload failed: {err}"))?;
+            tx.latest_dma_sync = Some(sync);
+            Ok(())
+        };
+        let upload_file_sources_dev = |tx: &mut IssuedDemandBatch| -> Result<(), String> {
+            let Some(dev) = &dma.slots[slot_idx].file_sources_dev else {
+                return Ok(());
+            };
+            let bytes = (magnitude_kernels::constants::SOURCE_ROWS as u64) * (count as u64) * 4;
+            if bytes == 0 {
+                return Ok(());
+            }
+            let item = [TransferItem::Run(TransferRun {
+                source: &dma.slots[slot_idx].file_sources,
+                source_offset: 0,
+                destination: dev,
+                destination_offset: 0,
+                bytes,
+            })];
+            let (_value, sync) = dma
+                .transfer
+                .copy_synced(&item)
+                .map_err(|err| format!("file_sources_dev upload failed: {err}"))?;
+            tx.latest_dma_sync = Some(sync);
+            Ok(())
+        };
+
         if unique_a.is_empty() && !file_pending {
+            upload_back_sources_dev(&mut tx)?;
+            if split_hits {
+                on_phase_a_ready(tx.latest_dma_sync.is_some(), &tx.joined_syncs)?;
+            }
             let census = DecodeLayerCensus {
                 rows,
                 gpu_host_misses: 0,
@@ -2684,61 +3447,122 @@ impl ExpertTransport {
         let mut joined_experts: u64 = 0;
         let mut fresh_claimed: usize = 0;
         let mut replenish_called = false;
+        let mut a_claim_ns: u64 = 0;
+        let mut a_copy_ns: u64 = 0;
+        let mut b_wait_ns: u64 = 0;
+        let mut b_issue_ns: u64 = 0;
 
         // Shared helper: join existing transfers, then batch-claim unified
         // `Record::Free` slots in a single `residency::lock_deferred` hold via
         // `claim_slots`, then issue one batched `copy_synced` on `dma.transfer`
-        // outside all residency locks.
+        // outside all residency locks. When `raw_map` carries direct NVMe
+        // pinned-staging payloads (`Placer::Tier` GPU repack), uploads raw
+        // stored bytes into `stage_base` and enqueues `repack_weight` directly
+        // on `dma.transfer` before sealing with `issue_decode_demand`.
         let mut issue_batch =
             |tx: &mut IssuedDemandBatch,
              mut unique: Vec<(usize, usize)>,
+             mut raw_map: HashMap<usize, super::landing::RawFileEntry>,
              replenish_target: Option<usize>,
-             resolved: &mut Vec<(usize, usize)>|
+             resolved: &mut Vec<(usize, usize)>,
+             claim_ns_out: &mut u64,
+             copy_ns_out: &mut u64|
              -> Result<(), String> {
                 if unique.is_empty() {
                     return Ok(());
                 }
                 // Prioritize highest row-reference count in case free slots are scarce.
                 unique.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-                let mut to_claim: Vec<u32> = Vec::with_capacity(unique.len());
-                for (tier_record, _hits) in unique {
-                    if resolved.iter().any(|&(tr, _)| tr == tier_record) {
-                        continue;
-                    }
-                    if let Some(joined) = self.join_by_tier_record(group, stack, tier_record) {
-                        resolved.push((tier_record, joined.dest.slot));
-                        tx.record_joined(joined.lease, joined.sync);
-                        joined_experts += 1;
-                        continue;
-                    }
-                    to_claim.push(tier_record as u32);
+                let unresolved: Vec<usize> = unique
+                    .into_iter()
+                    .map(|(tr, _)| tr)
+                    .filter(|&tr| !resolved.iter().any(|&(r, _)| r == tr))
+                    .collect();
+                let (joined_batch, to_claim) =
+                    self.join_by_tier_records(group, stack, &unresolved);
+                for (tier_record, joined) in joined_batch {
+                    resolved.push((tier_record, joined.dest.slot));
+                    tx.record_joined(joined.lease, joined.sync);
+                    joined_experts += 1;
                 }
                 if to_claim.is_empty() {
                     return Ok(());
                 }
                 let want = replenish_target.map(|t| {
-                    t.max(dma.selected)
+                    t.max(layer_selected)
                         .max(fresh_claimed + overflow_experts as usize + to_claim.len())
                 });
                 if want.is_some() {
                     replenish_called = true;
                 }
-                let claims = claim_slots(group, &to_claim, want);
+                let claim_t0 = std::time::Instant::now();
+                let allow_nonblocking = to_claim.len() <= stage_slots.saturating_sub(next_tail_slot);
+                let claims = claim_slots(group, &to_claim, want, allow_nonblocking);
+                *claim_ns_out = claim_ns_out.saturating_add(claim_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
                 let mut backing: Vec<Tensor> =
                     Vec::with_capacity(to_claim.len() * region_bytes.len() * 2);
                 let mut run_bytes: Vec<u64> =
                     Vec::with_capacity(to_claim.len() * region_bytes.len());
-                // `(tier_record, slot, staged)`
+                // `(tier_record, slot, staged)` for Directory-managed resident slots.
                 let mut fresh_landed: Vec<(usize, usize, Option<(usize, usize)>)> =
                     Vec::with_capacity(to_claim.len());
+                // `(tier_record, tail_slot)` for flight-owned tail VRAM scratch slots
+                // (`stage_base + next_tail_slot`) used when Directory has zero free
+                // slots (tight-VRAM GPUs where `V = 0..8`), eliminating slow SM
+                // zero-copy PCIe overflow without touching Directory residency.
+                let mut fresh_tail_landed: Vec<(usize, usize)> = Vec::new();
+                // `(slot, raw_entry, resident_leased)` for direct GPU repack on
+                // `dma.transfer`. Only `resident_leased == true` (Directory-owned
+                // `Allocated` slots backed by `ConsumerLease` / `ConsumerPin`)
+                // are eligible for async D2H HostTier warming; flight-only
+                // overflow tail scratch slots skip D2H warming by construction
+                // so subsequent demands can reuse tail scratch immediately.
+                let mut raw_landed: Vec<(usize, super::landing::RawFileEntry, bool)> = Vec::new();
                 let mut aborted: Vec<(usize, usize)> = Vec::new();
-                for (tier_record_u32, claim) in to_claim.into_iter().zip(claims) {
+                let repack_group = dma
+                    .gpu_repack
+                    .as_ref()
+                    .and_then(|plan| plan.groups.get(group).and_then(Option::as_ref));
+                let stage_base_slot = dma.stage_bases.get(group).copied().unwrap_or(0) as usize;
+                let mut claim_iter = to_claim.into_iter().zip(claims);
+                while let Some((tier_record_u32, claim)) = claim_iter.next() {
                     let tier_record = tier_record_u32 as usize;
                     match claim {
                         super::directory::DemandSlotClaim::AlreadyHeld { slot, .. } => {
                             resolved.push((tier_record, slot));
                         }
                         super::directory::DemandSlotClaim::Allocated { staged, slot } => {
+                            if let (Some(repack_regions), Some(raw)) =
+                                (repack_group, raw_map.remove(&tier_record))
+                            {
+                                if raw.regions.len() == repack_regions.len()
+                                    && (0..repack_regions.len()).all(|r| {
+                                        dma.bank_stores.view(group, r, slot).is_some()
+                                            && (repack_regions[r].kernel.is_none()
+                                                || dma.bank_stores.view(group, r, stage_base_slot).is_some())
+                                    })
+                                {
+                                    raw_landed.push((slot, raw, true));
+                                    fresh_landed.push((tier_record, slot, staged));
+                                    fresh_claimed += 1;
+                                    continue;
+                                }
+                                // Fallback: wait for HostTier conversion if views unavailable.
+                                let mut raw = raw;
+                                if !raw.wait_host_ready(&dma.events) {
+                                    collect_claimed_rollback_slots(
+                                        group,
+                                        &mut aborted,
+                                        &fresh_landed,
+                                        Some(slot),
+                                        claim_iter.map(|(_, c)| c),
+                                    );
+                                    if !aborted.is_empty() {
+                                        abort_slots(&aborted);
+                                    }
+                                    return Err("host landing failed before decode H2D copy".into());
+                                }
+                            }
                             let mut complete = true;
                             let before_backing = backing.len();
                             let before_runs = run_bytes.len();
@@ -2767,35 +3591,118 @@ impl ExpertTransport {
                             }
                         }
                         super::directory::DemandSlotClaim::Overflow { .. } => {
-                            overflow_experts += 1;
+                            if next_tail_slot < stage_slots {
+                                let tail_slot = stage_base + next_tail_slot;
+                                if let (Some(repack_regions), Some(raw)) =
+                                    (repack_group, raw_map.remove(&tier_record))
+                                {
+                                    if raw.regions.len() == repack_regions.len()
+                                        && (0..repack_regions.len()).all(|r| {
+                                            dma.bank_stores.view(group, r, tail_slot).is_some()
+                                                && (repack_regions[r].kernel.is_none()
+                                                    || !repack_regions[r].stage_views.is_empty())
+                                        })
+                                    {
+                                        next_tail_slot += 1;
+                                        raw_landed.push((tail_slot, raw, false));
+                                        fresh_tail_landed.push((tier_record, tail_slot));
+                                        fresh_claimed += 1;
+                                        continue;
+                                    }
+                                    let mut raw = raw;
+                                    if !raw.wait_host_ready(&dma.events) {
+                                        collect_claimed_rollback_slots(
+                                            group,
+                                            &mut aborted,
+                                            &fresh_landed,
+                                            None,
+                                            claim_iter.map(|(_, c)| c),
+                                        );
+                                        if !aborted.is_empty() {
+                                            abort_slots(&aborted);
+                                        }
+                                        return Err("host landing failed before tail decode H2D copy".into());
+                                    }
+                                }
+                                let mut complete = true;
+                                let before_backing = backing.len();
+                                let before_runs = run_bytes.len();
+                                for (region, &bytes) in region_bytes.iter().enumerate() {
+                                    if bytes == 0 {
+                                        continue;
+                                    }
+                                    let (Some(src), Some(dst)) = (
+                                        dma.host_stores.view(group, region, tier_record),
+                                        dma.bank_stores.view(group, region, tail_slot),
+                                    ) else {
+                                        complete = false;
+                                        break;
+                                    };
+                                    backing.push(src);
+                                    backing.push(dst);
+                                    run_bytes.push(bytes);
+                                }
+                                if complete {
+                                    next_tail_slot += 1;
+                                    fresh_tail_landed.push((tier_record, tail_slot));
+                                    fresh_claimed += 1;
+                                } else {
+                                    backing.truncate(before_backing);
+                                    run_bytes.truncate(before_runs);
+                                    overflow_experts += 1;
+                                }
+                            } else {
+                                if let Some(mut raw) = raw_map.remove(&tier_record) {
+                                    // True VRAM overflow (all tail slots exhausted): ensure
+                                    // HostTier record is whole before SM zero-copy reads it.
+                                    if !raw.wait_host_ready(&dma.events) {
+                                        collect_claimed_rollback_slots(
+                                            group,
+                                            &mut aborted,
+                                            &fresh_landed,
+                                            None,
+                                            claim_iter.map(|(_, c)| c),
+                                        );
+                                        if !aborted.is_empty() {
+                                            abort_slots(&aborted);
+                                        }
+                                        return Err("host landing failed before SM zero-copy consumption".into());
+                                    }
+                                }
+                                overflow_experts += 1;
+                            }
                         }
                     }
                 }
                 if !aborted.is_empty() {
                     abort_slots(&aborted);
                 }
-                if fresh_landed.is_empty() {
+                if fresh_landed.is_empty() && fresh_tail_landed.is_empty() {
                     return Ok(());
                 }
-                let batch_bytes: u64 = run_bytes.iter().copied().sum();
-                let mut batch_ids = Vec::with_capacity(fresh_landed.len());
-                let mut batch_slots = Vec::with_capacity(fresh_landed.len());
-                let mut batch_leases = Vec::with_capacity(fresh_landed.len());
-                for &(tier_record, slot, staged) in &fresh_landed {
-                    let (target_layer, target_expert) = staged.unwrap_or((stack, tier_record));
-                    let (id, lease) = self.begin_demand_transfer(
-                        group,
-                        target_layer,
-                        target_expert,
-                        tier_record,
-                        DestSlot { group, slot },
-                    );
-                    batch_ids.push(id);
-                    batch_slots.push(DemandSlot { group, slot, staged });
-                    batch_leases.push(lease);
+                let raw_bytes_total: u64 = raw_landed
+                    .iter()
+                    .flat_map(|(_, raw, _)| raw.regions.iter().map(|r| r.bytes))
+                    .sum();
+                let batch_bytes: u64 = run_bytes.iter().copied().sum::<u64>() + raw_bytes_total;
+                let (batch_ids, batch_slots, batch_leases) =
+                    self.begin_demand_transfers(group, stack, &fresh_landed);
+                // Retain raw staging tensors and `RawH2dHold` guards inside
+                // `tx` until `DecodeBack` retires.
+                for (slot, raw, _) in &raw_landed {
+                    for (r, reg) in raw.regions.iter().enumerate() {
+                        backing.push(reg.tensor.clone());
+                        if let Some(dst) = dma.bank_stores.view(group, r, *slot) {
+                            backing.push(dst);
+                        }
+                    }
+                    if let Some(hold) = &raw.hold {
+                        tx.raw_holds.push(Arc::clone(hold));
+                    }
                 }
                 let batch_idx = tx.claim_own_batch(batch_slots, batch_ids, batch_leases, backing);
                 tx.begin_issue(batch_idx);
+        let copy_t0 = std::time::Instant::now();
         let result = {
             let tensors = tx.own_backing(batch_idx);
             let items: Vec<TransferItem<'_>> = run_bytes
@@ -2811,18 +3718,253 @@ impl ExpertTransport {
                     })
                 })
                 .collect();
-            dma.copies().issue_decode_demand(&items, batch_bytes)
+            dma.copies().issue_decode_demand_with(batch_bytes, |issued_prefix| {
+                // Issue batched raw GGUF H2D + batched GPU `repack_weight`
+                // INSIDE the claimed `LINK_H2D` reservation so copy fabric
+                // admission precedes the first raw enqueue and any failure
+                // after a queued prefix quarantines the batch (never
+                // `refused_before_issue`).
+                if let (false, Some(repack_regions)) = (raw_landed.is_empty(), repack_group) {
+                    let chunk_cap = repack_regions
+                        .iter()
+                        .map(|r| r.stage_views.len())
+                        .min()
+                        .unwrap_or(1)
+                        .min(raw_stage_cap.max(1))
+                        .max(1);
+                    let mut direct_dsts: Vec<Tensor> = Vec::new();
+                    let mut dst_3ds: Vec<Tensor> = Vec::new();
+                    for chunk in raw_landed.chunks(chunk_cap) {
+                        direct_dsts.clear();
+                        let mut direct_indices: Vec<(usize, usize, usize)> = Vec::new();
+                        let mut raw_runs: Vec<TransferItem<'_>> =
+                            Vec::with_capacity(chunk.len() * repack_regions.len());
+                        for (ci, (slot, raw, _)) in chunk.iter().enumerate() {
+                            for (r, (reg_src, spec)) in
+                                raw.regions.iter().zip(repack_regions.iter()).enumerate()
+                            {
+                                if reg_src.bytes == 0 {
+                                    continue;
+                                }
+                                if spec.kernel.is_some() {
+                                    raw_runs.push(TransferItem::Run(TransferRun {
+                                        source: &reg_src.tensor,
+                                        source_offset: reg_src.lead,
+                                        destination: &spec.stage_views[ci],
+                                        destination_offset: 0,
+                                        bytes: reg_src.bytes,
+                                    }));
+                                } else {
+                                    let Some(dst_view) = dma.bank_stores.view(group, r, *slot) else {
+                                        let err = seismic::ExecutionError::SubmissionFailed(format!(
+                                            "missing dst bank view for group={group} region={r} slot={slot}"
+                                        ));
+                                        return Err(if *issued_prefix {
+                                            seismic::TransferError::Execution(err)
+                                        } else {
+                                            seismic::TransferError::RefusedBeforeIssue(err)
+                                        });
+                                    };
+                                    let idx = direct_dsts.len();
+                                    direct_dsts.push(dst_view);
+                                    direct_indices.push((ci, r, idx));
+                                }
+                            }
+                        }
+                        for &(ci, r, dst_idx) in &direct_indices {
+                            let reg_src = &chunk[ci].1.regions[r];
+                            raw_runs.push(TransferItem::Run(TransferRun {
+                                source: &reg_src.tensor,
+                                source_offset: reg_src.lead,
+                                destination: &direct_dsts[dst_idx],
+                                destination_offset: 0,
+                                bytes: reg_src.bytes,
+                            }));
+                        }
+                        let raw_sync = if !raw_runs.is_empty() {
+                            match dma.transfer.copy_synced(&raw_runs) {
+                                Ok((_, sync)) => {
+                                    *issued_prefix = true;
+                                    Some(sync)
+                                }
+                                Err(err) => {
+                                    if !err.refused_before_issue() {
+                                        *issued_prefix = true;
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let wait_refs: Vec<&TransferSync> = raw_sync.iter().collect();
+                        for (r, spec) in repack_regions.iter().enumerate() {
+                            let Some(kernel) = &spec.kernel else {
+                                continue;
+                            };
+                            dst_3ds.clear();
+                            let mut active_cis: Vec<usize> = Vec::with_capacity(chunk.len());
+                            for (ci, (slot, raw, _)) in chunk.iter().enumerate() {
+                                if raw.regions[r].bytes == 0 {
+                                    continue;
+                                }
+                                match spec.dst_logical.slice_leading(*slot as u64, *slot as u64 + 1) {
+                                    Ok(v) => {
+                                        dst_3ds.push(v);
+                                        active_cis.push(ci);
+                                    }
+                                    Err(err) => {
+                                        let exec_err = seismic::ExecutionError::SubmissionFailed(format!(
+                                            "dst slice_leading for gpu repack failed: {err}"
+                                        ));
+                                        return Err(if *issued_prefix {
+                                            seismic::TransferError::Execution(exec_err)
+                                        } else {
+                                            seismic::TransferError::RefusedBeforeIssue(exec_err)
+                                        });
+                                    }
+                                }
+                            }
+                            if dst_3ds.is_empty() {
+                                continue;
+                            }
+                            let batch_args =
+                                active_cis.iter().zip(dst_3ds.iter_mut()).map(|(&ci, dst_3d)| {
+                                    (
+                                        magnitude_kernels::repack_weight::Args {
+                                            source: &spec.stage_raw_views[ci],
+                                        },
+                                        magnitude_kernels::repack_weight::OutputArgs { value: dst_3d },
+                                    )
+                                });
+                            match kernel.enqueue_many_into_transfer(
+                                &dma.transfer,
+                                &wait_refs,
+                                batch_args,
+                            ) {
+                                Ok(_) => {
+                                    *issued_prefix = true;
+                                }
+                                Err(err) => {
+                                    if !err.refused_before_issue() {
+                                        *issued_prefix = true;
+                                    }
+                                    return Err(if *issued_prefix && err.refused_before_issue() {
+                                        seismic::TransferError::Execution(
+                                            seismic::ExecutionError::SubmissionFailed(err.to_string()),
+                                        )
+                                    } else {
+                                        err
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                dma.transfer.copy_synced(&items)
+            })
         };
+        *copy_ns_out = copy_ns_out.saturating_add(copy_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
         match result {
             Ok((value, sync, guard)) => {
-                // Wake `LinkMover` immediately so `Stage(L+1)` queues
-                // onto the transfer stream right after `DMA(L)` and
-                // overlaps with `DecodeBack(L) + DecodeFront(L+1)`.
-                dma.events.notify();
                 tx.record_io_flight(guard);
-                tx.mark_submitted(batch_idx, value, Some(sync));
+                tx.mark_submitted(batch_idx, value, Some(sync.clone()));
+                // Full-duplex async D2H HostTier warming on dedicated CUDA D2H
+                // stream: ordered strictly after GPU `repack_weight` via
+                // `copy_after(&[&sync])`, zero wait on `file_gate` / `DecodeBack`,
+                // zero serialization with next layer's H2D on `dma.transfer`.
+                if let (false, Some(repack)) = (raw_landed.is_empty(), &dma.gpu_repack) {
+                    let mut d2h_pairs: Vec<(Tensor, Tensor, u64)> =
+                        Vec::with_capacity(raw_landed.len() * region_bytes.len());
+                    let mut d2h_tickets: Vec<super::landing::D2hWarmTicket> =
+                        Vec::with_capacity(raw_landed.len());
+                    for (slot, raw, resident_leased) in &raw_landed {
+                        if !is_d2h_warm_eligible(*resident_leased) {
+                            continue;
+                        }
+                        let Some(hold) = &raw.hold else {
+                            continue;
+                        };
+                        let Some(ticket) = hold.take_d2h_ticket() else {
+                            continue;
+                        };
+                        let start_len = d2h_pairs.len();
+                        let mut ok_views = true;
+                        for (r, &bytes) in region_bytes.iter().enumerate() {
+                            if bytes == 0 {
+                                continue;
+                            }
+                            match (
+                                dma.bank_stores.view(group, r, *slot),
+                                dma.host_stores.view(group, r, raw.tier_record),
+                            ) {
+                                (Some(src), Some(dst)) => d2h_pairs.push((src, dst, bytes)),
+                                _ => {
+                                    ok_views = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok_views {
+                            d2h_tickets.push(ticket);
+                        } else {
+                            d2h_pairs.truncate(start_len);
+                            drop(ticket);
+                        }
+                    }
+                    if !d2h_pairs.is_empty() {
+                        let d2h_items: Vec<TransferItem<'_>> = d2h_pairs
+                            .iter()
+                            .map(|(src, dst, bytes)| {
+                                TransferItem::Run(TransferRun {
+                                    source: src,
+                                    source_offset: 0,
+                                    destination: dst,
+                                    destination_offset: 0,
+                                    bytes: *bytes,
+                                })
+                            })
+                            .collect();
+                        match repack.d2h_transfer.copy_after(&d2h_items, &[&sync]) {
+                            Ok((_, d2h_sync)) => {
+                                let d2h_backing: Vec<Tensor> = d2h_pairs
+                                    .into_iter()
+                                    .flat_map(|(s, d, _)| [s, d])
+                                    .collect();
+                                tx.pending_d2h.push(PendingD2hWarm {
+                                    batch_idx,
+                                    sync: D2hSync::Transfer(d2h_sync),
+                                    _backing: d2h_backing,
+                                    tickets: d2h_tickets,
+                                });
+                            }
+                            Err(err) => {
+                                if err.refused_before_issue() {
+                                    // Strictly pre-issue: zero D2H copies were queued,
+                                    // so releasing destination tickets is safe.
+                                    drop(d2h_tickets);
+                                } else {
+                                    // Possibly issued on the D2H stream: retain both
+                                    // endpoint backing tensors, destination tickets,
+                                    // AND source slot leases in quarantine until
+                                    // teardown so neither source nor HostTier slots
+                                    // are reused while an uncertain D2H may still run.
+                                    let d2h_backing: Vec<Tensor> = d2h_pairs
+                                        .into_iter()
+                                        .flat_map(|(s, d, _)| [s, d])
+                                        .collect();
+                                    tx.mark_d2h_uncertain(batch_idx);
+                                    self.quarantine_d2h_uncertain(d2h_backing, d2h_tickets);
+                                }
+                            }
+                        }
+                    }
+                }
                         for &(tier_record, slot, _) in &fresh_landed {
                             resolved.push((tier_record, slot));
+                        }
+                        for &(tier_record, tail_slot) in &fresh_tail_landed {
+                            resolved.push((tier_record, tail_slot));
                         }
                         bytes_landed += batch_bytes;
                         Ok(())
@@ -2850,7 +3992,15 @@ impl ExpertTransport {
         // waiting on any NVMe file answer. When no file answer is pending,
         // replenish `Free` headroom in the same single `Residency` lock.
         let total_unique_a = unique_a.len();
-        issue_batch(&mut tx, unique_a, (!file_pending).then_some(total_unique_a), &mut resolved)?;
+        issue_batch(
+            &mut tx,
+            unique_a,
+            HashMap::new(),
+            (!file_pending).then_some(total_unique_a),
+            &mut resolved,
+            &mut a_claim_ns,
+            &mut a_copy_ns,
+        )?;
         for (idx, &word) in dma_sources.iter().enumerate() {
             if word <= -2 {
                 let tier_record = (-2i64 - i64::from(word)) as usize;
@@ -2859,54 +4009,78 @@ impl ExpertTransport {
                 }
             }
         }
+        // Two-Stage Chunked `DecodeBack` (`split_hits == true`): publish Phase A
+        // `back_sources_dev` and open `host_gate` IMMEDIATELY BEFORE waiting on
+        // Phase B NVMe `FILE_ANSWER`, so `DecodeBack_Host` runs on SMs 100%
+        // overlapped with Phase B NVMe + PCIe H2D.
+        if split_hits {
+            upload_back_sources_dev(&mut tx)?;
+            on_phase_a_ready(tx.latest_dma_sync.is_some(), &tx.joined_syncs)?;
+        }
 
         // Phase B: overlap host-side `FILE_ANSWER` wait with Phase A PCIe DMA
-        // and stream newly-landed NVMe misses incrementally over PCIe as each
-        // expert finishes NVMe read + host conversion, instead of stalling all
-        // Phase B H2D copies behind the slowest straggler in the layer.
+        // (and with GPU `DecodeBack_Host` when `split_hits == true`) and stream
+        // newly-landed NVMe misses incrementally over PCIe as each expert
+        // finishes NVMe read + host conversion (or directly via raw GGUF H2D +
+        // GPU `repack_weight` on `Placer::Tier`).
         if file_pending {
+            let phase_b_target = if split_hits {
+                for idx in 0..count {
+                    file_src.store(idx, -1);
+                    file_src.store(site_base + idx, -1);
+                }
+                file_src
+            } else {
+                back
+            };
             let file = file.expect("file_pending implies layer has a file table");
             let mut handled_choices = vec![false; count];
             let mut seen_b_tiers: Vec<usize> = Vec::new();
             {
                 let mut apply_entries = |tx: &mut IssuedDemandBatch,
-                                         entries: &[(usize, i32)],
+                                         entries: Vec<(usize, i32, Option<super::landing::RawFileEntry>)>,
                                          replenish: bool,
                                          handled_choices: &mut [bool],
-                                         resolved: &mut Vec<(usize, usize)>|
+                                         resolved: &mut Vec<(usize, usize)>,
+                                         b_issue_ns: &mut u64|
                  -> Result<(), String> {
+                    let issue_t0 = std::time::Instant::now();
                     let mut batch_choices: Vec<(usize, usize)> = Vec::new(); // (choice, tier_record)
                     let mut unique_batch: Vec<(usize, usize)> = Vec::new(); // (tier_record, hit_count)
+                    let mut raw_map: HashMap<usize, super::landing::RawFileEntry> = HashMap::new();
                     let mut new_hits: Vec<usize> = Vec::new();
-                    for &(choice, source) in entries {
+                    for (choice, source, raw_entry) in entries {
                         if choice >= count || handled_choices[choice] {
                             continue;
                         }
                         handled_choices[choice] = true;
                         if source == -1 {
-                            back.store(choice, -1);
-                            back.store(site_base + choice, -1);
+                            phase_b_target.store(choice, -1);
+                            phase_b_target.store(site_base + choice, -1);
                         } else if source >= 0 {
                             let slot = source as usize;
                             if !pinned_hits.contains(&slot) {
                                 pinned_hits.push(slot);
                                 new_hits.push(slot);
                             }
-                            back.store(choice, source);
+                            phase_b_target.store(choice, source);
                             if front.load(site_base + choice) == -2 {
-                                back.store(site_base + choice, -1);
+                                phase_b_target.store(site_base + choice, -1);
                             }
                         } else {
                             let tier_record = (-2i64 - i64::from(source)) as usize;
+                            if let Some(raw) = raw_entry {
+                                raw_map.entry(tier_record).or_insert(raw);
+                            }
                             if front.load(site_base + choice) == -2 {
                                 // `routed_site_request` already ran in `DecodeFront`
                                 // and skipped `-2`; route this newly-landed expert to
                                 // GPU DMA in Phase B instead.
-                                back.store(site_base + choice, -1);
+                                phase_b_target.store(site_base + choice, -1);
                             }
                             // Store fallback `-2 - tier_record` first so overflow still
                             // resolves via SM zero-copy in `DecodeBack`.
-                            back.store(choice, source);
+                            phase_b_target.store(choice, source);
                             batch_choices.push((choice, tier_record));
                             if !seen_b_tiers.contains(&tier_record) {
                                 seen_b_tiers.push(tier_record);
@@ -2926,31 +4100,44 @@ impl ExpertTransport {
                     if !unique_batch.is_empty() {
                         let replenish_target =
                             replenish.then_some(total_unique_a + seen_b_tiers.len());
-                        issue_batch(tx, unique_batch, replenish_target, resolved)?;
+                        let mut dummy_claim = 0u64;
+                        let mut dummy_copy = 0u64;
+                        issue_batch(
+                            tx,
+                            unique_batch,
+                            raw_map,
+                            replenish_target,
+                            resolved,
+                            &mut dummy_claim,
+                            &mut dummy_copy,
+                        )?;
                         for &(choice, tier_record) in &batch_choices {
                             if let Some(&(_, slot)) =
                                 resolved.iter().find(|&&(tr, _)| tr == tier_record)
                             {
-                                back.store(choice, slot as i32);
+                                phase_b_target.store(choice, slot as i32);
                             }
                         }
                     }
+                    *b_issue_ns = b_issue_ns.saturating_add(issue_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
                     Ok(())
                 };
 
                 let phase_b_started = std::time::Instant::now();
                 let mut phase_b_warned = false;
                 loop {
-                    let seen = dma.events.seen();
+                    let seen = dma.file_ready_events.seen();
                     let finished = file.answered(sequence, 0) || is_serving_ended() || self.is_ended();
                     let ready = dma.drain_file_ready(layer, sequence);
-                    if !ready.is_empty() {
+                    let was_empty = ready.is_empty();
+                    if !was_empty {
                         apply_entries(
                             &mut tx,
-                            &ready,
+                            ready,
                             finished,
                             &mut handled_choices,
                             &mut resolved,
+                            &mut b_issue_ns,
                         )?;
                     }
                     if finished {
@@ -2965,8 +4152,24 @@ impl ExpertTransport {
                             "land_decode_misses Phase B stalled >5s waiting for FILE_ANSWER"
                         );
                     }
-                    if ready.is_empty() {
-                        dma.events.wait_at_most(seen, std::time::Duration::from_millis(5));
+                    if was_empty {
+                        let file_total = usize::try_from(
+                            file.load(sequence, 0, magnitude_kernels::constants::FILE_COUNT),
+                        )
+                        .unwrap_or(0);
+                        let remaining_unique = file_total.saturating_sub(handled_choices.len()).max(1);
+                        let pending_file_bytes = (remaining_unique as u64).saturating_mul(expert_bytes);
+                        let _file_wait_guard = seismic_io::global_plane().enter_demand_phase(
+                            seismic_io::LINK_STORAGE_NVME,
+                            sequence,
+                            layer,
+                            pending_file_bytes,
+                            Some(super::copies::LINK_H2D),
+                        );
+                        on_file_wait_enter();
+                        let wait_t0 = std::time::Instant::now();
+                        dma.file_ready_events.wait_at_most(seen, std::time::Duration::from_millis(5));
+                        b_wait_ns = b_wait_ns.saturating_add(wait_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
                     }
                 }
 
@@ -2985,7 +4188,7 @@ impl ExpertTransport {
                 .unwrap_or(0)
                 .min(count);
                 if answered {
-                    let mut remaining: Vec<(usize, i32)> = Vec::new();
+                    let mut remaining: Vec<(usize, i32, Option<super::landing::RawFileEntry>)> = Vec::new();
                     for choice in 0..file_count {
                         if handled_choices[choice] {
                             continue;
@@ -2998,10 +4201,17 @@ impl ExpertTransport {
                         }
                         let source =
                             file.load(sequence, 0, entry + magnitude_kernels::constants::FILE_RECORD);
-                        remaining.push((choice, source));
+                        remaining.push((choice, source, None));
                     }
                     if !remaining.is_empty() {
-                        apply_entries(&mut tx, &remaining, true, &mut handled_choices, &mut resolved)?;
+                        apply_entries(
+                            &mut tx,
+                            remaining,
+                            true,
+                            &mut handled_choices,
+                            &mut resolved,
+                            &mut b_issue_ns,
+                        )?;
                     }
                 } else {
                     for choice in 0..file_count {
@@ -3011,8 +4221,8 @@ impl ExpertTransport {
                         if expert < 0 {
                             continue;
                         }
-                        back.store(choice, -1);
-                        back.store(site_base + choice, -1);
+                        phase_b_target.store(choice, -1);
+                        phase_b_target.store(site_base + choice, -1);
                     }
                 }
             }
@@ -3024,8 +4234,16 @@ impl ExpertTransport {
         }
 
         if !replenish_called && (overflow_experts > 0 || !resolved.is_empty()) {
-            let layer_demand = (fresh_claimed + overflow_experts as usize).max(dma.selected);
-            let _ = claim_slots(group, &[], Some(layer_demand));
+            let layer_demand = (fresh_claimed + overflow_experts as usize).max(layer_selected);
+            let _ = claim_slots(group, &[], Some(layer_demand), stage_slots > 0);
+        }
+
+        if split_hits {
+            if file_pending {
+                upload_file_sources_dev(&mut tx)?;
+            }
+        } else {
+            upload_back_sources_dev(&mut tx)?;
         }
 
         let census = DecodeLayerCensus {
@@ -3038,14 +4256,17 @@ impl ExpertTransport {
             expert_bytes,
         };
 
+        let mut landing = tx.into_landing(census);
+        landing.phases_ns = [a_claim_ns, a_copy_ns, b_wait_ns, b_issue_ns];
+
         if resolved.is_empty() {
             record_dma(overflow_experts == 0, 0, 0, overflow_experts);
-            return Ok(tx.into_landing(census));
+            return Ok(landing);
         }
 
         record_dma(false, resolved.len() as u64, bytes_landed, overflow_experts);
 
-        Ok(tx.into_landing(census))
+        Ok(landing)
     }
 
     // -----------------------------------------------------------------------
@@ -3086,8 +4307,12 @@ impl ExpertTransport {
         self.prefill_ready.notify_all();
         if let Some(dma) = &self.decode {
             dma.pool_freed.notify_all();
+            dma.file_ready_events.notify();
         }
     }
+}
+
+impl ExpertTransport {
 
     /// Called by `Copies::issue` when any partial or final batch of
     /// `generation` is refused: poisons `generation`, fails `sequence` and any
@@ -3129,7 +4354,7 @@ impl ExpertTransport {
         sequence: u64,
         window: u64,
         generation: ScratchGenId,
-        sync: Option<TransferSync>,
+        syncs: Vec<TransferSync>,
     ) {
         let mut prefill = self.prefill.lock().expect("transport prefill rendezvous");
         if let Some(reason) = prefill.poisoned_generations.get(&generation).cloned() {
@@ -3137,7 +4362,7 @@ impl ExpertTransport {
             self.prefill_ready.notify_all();
             return;
         }
-        prefill.syncs.insert((layer, sequence, window), PrefillReady { generation, sync });
+        prefill.syncs.insert((layer, sequence, window), PrefillReady { generation, syncs });
         self.prefill_ready.notify_all();
     }
 
@@ -3156,7 +4381,7 @@ impl ExpertTransport {
                 if let Some(reason) = prefill.poisoned_generations.get(&ready.generation) {
                     return Err(reason.clone());
                 }
-                if ready.sync.is_some() {
+                if !ready.syncs.is_empty() {
                     self.prefill_dma_batches.fetch_add(1, Ordering::Relaxed);
                 } else {
                     self.prefill_dma_skipped.fetch_add(1, Ordering::Relaxed);
@@ -3443,6 +4668,41 @@ impl ExpertTransport {
             .map_err(|error| format!("prefill host-tier DMA submit failed: {error}"))?;
         self.prefill_dma_batches.fetch_add(1, Ordering::Relaxed);
         Ok(Some(completion))
+    }
+}
+
+/// Only Directory-owned resident `Allocated` slots backed by `ConsumerLease` /
+/// `ConsumerPin` are eligible for async D2H HostTier warming; flight-only
+/// overflow tail scratch slots skip D2H warming by construction so subsequent
+/// demands can reuse tail scratch without racing pending D2H copies.
+#[inline]
+const fn is_d2h_warm_eligible(resident_leased: bool) -> bool {
+    resident_leased
+}
+
+/// Collect all Directory-claimed `Allocated` slots that must be rolled back
+/// when a mid-loop host landing failure aborts `land_decode_misses`:
+/// - `current_slot` (if the failing item itself was `Allocated`),
+/// - all previously accepted `fresh_landed` slots, and
+/// - every unvisited `DemandSlotClaim::Allocated` remaining in the claim
+///   iterator suffix (excluding `AlreadyHeld` and `Overflow`).
+fn collect_claimed_rollback_slots(
+    group: usize,
+    aborted: &mut Vec<(usize, usize)>,
+    fresh_landed: &[(usize, usize, Option<(usize, usize)>)],
+    current_slot: Option<usize>,
+    remaining: impl Iterator<Item = super::directory::DemandSlotClaim>,
+) {
+    if let Some(slot) = current_slot {
+        aborted.push((group, slot));
+    }
+    for &(_, s, _) in fresh_landed {
+        aborted.push((group, s));
+    }
+    for claim in remaining {
+        if let super::directory::DemandSlotClaim::Allocated { slot, .. } = claim {
+            aborted.push((group, slot));
+        }
     }
 }
 
@@ -3764,7 +5024,7 @@ mod tests {
             stores
         };
         let host_stores = make_stores(8);
-        let bank_stores = make_stores(8);
+        let bank_stores = make_stores(12);
         let charges = Charges::tally(&device);
         let k = 4usize;
         let rows = 1u64;
@@ -3775,6 +5035,8 @@ mod tests {
             let front_sources_words = Words::new(front_sources.clone(), words_count, 0).expect("front_sources_words");
             let back_sources = Tensor::words(&charges, Element::i32(), &[words_count]).expect("back_sources");
             let back_sources_words = Words::new(back_sources.clone(), words_count, 0).expect("back_sources_words");
+            let file_sources = Tensor::words(&charges, Element::i32(), &[words_count]).expect("file_sources");
+            let file_sources_words = Words::new(file_sources.clone(), words_count, 0).expect("file_sources_words");
             let ready_count = constants::READY_RING_WORDS;
             let ready_slot = Tensor::words(&charges, Element::i32(), &[ready_count]).expect("ready_slot");
             let ready_slot_words = Words::new(ready_slot.clone(), ready_count, 0).expect("ready_slot_words");
@@ -3783,11 +5045,15 @@ mod tests {
                 front_sources_words,
                 back_sources,
                 back_sources_words,
+                back_sources_dev: None,
+                file_sources,
+                file_sources_words,
+                file_sources_dev: None,
                 ready_slot,
                 ready_slot_words,
             }
         };
-        let source_slots: Vec<DecodeSourceSlot> = (0..DECODE_SOURCE_SLOTS).map(|_| make_slot()).collect();
+        let source_slots: Vec<DecodeSourceSlot> = (0..decode_source_slots_for(4, 2)).map(|_| make_slot()).collect();
 
         let file_table_desc = magnitude_kernels::SlotTable::file(4, k as u64);
         let file_tensor = Tensor::words(&charges, Element::i32(), &[file_table_desc.words()]).expect("file");
@@ -3802,7 +5068,8 @@ mod tests {
             bank_stores,
             source_slots,
             vec![8],
-            k,
+            vec![4],
+            &[k],
             &[false],
             vec![file.clone()],
             events.clone(),
@@ -3890,19 +5157,24 @@ mod tests {
             .expect("land_decode_misses");
         watcher.join().expect("watcher thread");
 
-        // All 3 misses (Phase A choice 0 + Phase B choices 1 & 2) landed into
-        // distinct unified slots in 2..6 in `back_sources`, while `front_sources`
-        // remained untouched (race-free for `DecodeHits`) and choice 3's VRAM
-        // hit was masked to `-1` in `back_sources` and pinned in `Registry`.
+        // Two-Stage Chunked `DecodeBack` (`split_hits = true`):
+        // - Phase A (choice 0) landed in `back_sources` (with Phase B & VRAM hit = -1),
+        // - Phase B (choices 1 & 2) landed in `file_sources` (with Phase A & VRAM hit = -1),
+        // - `front_sources` remained untouched (race-free for `DecodeHits`).
+        let file_words = transport.file_sources_words(slot1);
         assert!(!recorded.0, "must not be fast-path skip");
         assert_eq!(recorded.1, 3, "expected 3 landed experts (1 Phase A + 2 Phase B)");
         assert_eq!(recorded.3, 0, "expected 0 overflow experts");
         let s0 = back_words.load(0);
-        let s1 = back_words.load(1);
-        let s2 = back_words.load(2);
-        assert!((2..6).contains(&s0), "choice 0 slot {s0} must be in 2..6");
-        assert!((2..6).contains(&s1), "choice 1 slot {s1} must be in 2..6");
-        assert!((2..6).contains(&s2), "choice 2 slot {s2} must be in 2..6");
+        let s1 = file_words.load(1);
+        let s2 = file_words.load(2);
+        assert!((2..6).contains(&s0), "Phase A choice 0 slot {s0} must be in 2..6 in back_sources");
+        assert_eq!(back_words.load(1), -1, "Phase B choice 1 must stay -1 in back_sources");
+        assert_eq!(back_words.load(2), -1, "Phase B choice 2 must stay -1 in back_sources");
+        assert_eq!(file_words.load(0), -1, "Phase A choice 0 must stay -1 in file_sources");
+        assert!((2..6).contains(&s1), "Phase B choice 1 slot {s1} must be in 2..6 in file_sources");
+        assert!((2..6).contains(&s2), "Phase B choice 2 slot {s2} must be in 2..6 in file_sources");
+        assert_eq!(file_words.load(3), -1, "VRAM hit masked to -1 in file_sources");
         assert_ne!(s0, s1);
         assert_ne!(s0, s2);
         assert_ne!(s1, s2);
@@ -3960,6 +5232,67 @@ mod tests {
         assert_eq!(back2.load(site_base + 0), -1);
         assert_eq!(back2.load(1), 0, "VRAM hit preserved when split_hits=false");
         failed.release(&transport);
+
+        // Case 3: Tight-VRAM (`V = 0`, `claim_slots` returns `Overflow`) reuses
+        // unused flight-owned tail VRAM scratch slots (`stage_base..stage_base+stage_slots`)
+        // past any slot already claimed by `routed_stage_host`, achieving ZERO
+        // DMA overflow without touching `Directory` residency.
+        let lease3 = transport.acquire_decode_source_slot().expect("lease3");
+        let slot3 = lease3.slot();
+        let front3 = transport.front_sources_words(slot3);
+        let back3 = transport.back_sources_words(slot3);
+        let seq3 = 3u64;
+        // Simulate `routed_stage_host` having staged choice 0 into tail slot 8,
+        // while choices 1 & 2 remain residual host misses (`-2 - tier_record`).
+        front3.store(0, -3);
+        front3.store(1, -4);
+        front3.store(2, -5);
+        front3.store(3, 0);
+        back3.store(0, 8);
+        back3.store(1, -4);
+        back3.store(2, -5);
+        back3.store(3, -1);
+        for i in 0..k {
+            front3.store(site_base + i, -1);
+            back3.store(site_base + i, -1);
+        }
+        let mut recorded3 = (false, 0u64, 0u64, 99u64);
+        let mut saw_nonblocking = false;
+        let tail_landing = transport
+            .land_decode_misses_slot(
+                0,
+                0,
+                seq3,
+                rows,
+                true,
+                slot3,
+                Some(lease3),
+                true,
+                true,
+                |_, trs, _, nonblocking| {
+                    saw_nonblocking |= nonblocking;
+                    vec![
+                        crate::experts::directory::DemandSlotClaim::Overflow { staged: None };
+                        trs.len()
+                    ]
+                },
+                |_| {},
+                || {},
+                || {},
+                || false,
+                |f, e, b, o| recorded3 = (f, e, b, o),
+                |_, _| Ok(()),
+            )
+            .expect("tail scratch fallback ok");
+        assert!(saw_nonblocking, "when tail scratch covers batch, claim_slots must allow non-blocking try_lock");
+        assert_eq!(recorded3.3, 0, "tail scratch must eliminate DMA overflow");
+        assert_eq!(recorded3.1, 2, "both residual misses landed via tail scratch DMA");
+        assert_eq!(back3.load(0), 8, "routed_stage_host tail slot 8 preserved");
+        assert!((9..12).contains(&back3.load(1)), "choice 1 landed in unused tail slot 9..12");
+        assert!((9..12).contains(&back3.load(2)), "choice 2 landed in unused tail slot 9..12");
+        assert_ne!(back3.load(1), back3.load(2));
+        let (_, _, dir_slots) = tail_landing.release_transport(&transport);
+        assert!(dir_slots.is_empty(), "tail scratch slots must never be passed to Directory");
     }
 
     /// Prove incremental Phase B H2D dispatch:
@@ -4017,7 +5350,7 @@ mod tests {
             stores
         };
         let host_stores = make_stores(8);
-        let bank_stores = make_stores(8);
+        let bank_stores = make_stores(12);
         let charges = Charges::tally(&device);
         let k = 4usize;
         let rows = 1u64;
@@ -4028,6 +5361,8 @@ mod tests {
             let front_sources_words = Words::new(front_sources.clone(), words_count, 0).expect("front_sources_words");
             let back_sources = Tensor::words(&charges, Element::i32(), &[words_count]).expect("back_sources");
             let back_sources_words = Words::new(back_sources.clone(), words_count, 0).expect("back_sources_words");
+            let file_sources = Tensor::words(&charges, Element::i32(), &[words_count]).expect("file_sources");
+            let file_sources_words = Words::new(file_sources.clone(), words_count, 0).expect("file_sources_words");
             let ready_count = constants::READY_RING_WORDS;
             let ready_slot = Tensor::words(&charges, Element::i32(), &[ready_count]).expect("ready_slot");
             let ready_slot_words = Words::new(ready_slot.clone(), ready_count, 0).expect("ready_slot_words");
@@ -4036,11 +5371,15 @@ mod tests {
                 front_sources_words,
                 back_sources,
                 back_sources_words,
+                back_sources_dev: None,
+                file_sources,
+                file_sources_words,
+                file_sources_dev: None,
                 ready_slot,
                 ready_slot_words,
             }
         };
-        let source_slots: Vec<DecodeSourceSlot> = (0..DECODE_SOURCE_SLOTS).map(|_| make_slot()).collect();
+        let source_slots: Vec<DecodeSourceSlot> = (0..decode_source_slots_for(4, 2)).map(|_| make_slot()).collect();
 
         let file_table_desc = magnitude_kernels::SlotTable::file(4, k as u64);
         let file_tensor = Tensor::words(&charges, Element::i32(), &[file_table_desc.words()]).expect("file");
@@ -4055,7 +5394,8 @@ mod tests {
             bank_stores,
             source_slots,
             vec![8],
-            k,
+            vec![4],
+            &[k],
             &[false],
             vec![file.clone()],
             events.clone(),
@@ -4711,6 +6051,8 @@ mod tests {
             let front_sources_words = Words::new(front_sources.clone(), words_count, 0).expect("front_sources_words");
             let back_sources = Tensor::words(&charges, Element::i32(), &[words_count]).expect("back_sources");
             let back_sources_words = Words::new(back_sources.clone(), words_count, 0).expect("back_sources_words");
+            let file_sources = Tensor::words(&charges, Element::i32(), &[words_count]).expect("file_sources");
+            let file_sources_words = Words::new(file_sources.clone(), words_count, 0).expect("file_sources_words");
             let ready_count = constants::READY_RING_WORDS;
             let ready_slot = Tensor::words(&charges, Element::i32(), &[ready_count]).expect("ready_slot");
             let ready_slot_words = Words::new(ready_slot.clone(), ready_count, 0).expect("ready_slot_words");
@@ -4719,11 +6061,15 @@ mod tests {
                 front_sources_words,
                 back_sources,
                 back_sources_words,
+                back_sources_dev: None,
+                file_sources,
+                file_sources_words,
+                file_sources_dev: None,
                 ready_slot,
                 ready_slot_words,
             }
         };
-        let source_slots: Vec<DecodeSourceSlot> = (0..DECODE_SOURCE_SLOTS).map(|_| make_slot()).collect();
+        let source_slots: Vec<DecodeSourceSlot> = (0..decode_source_slots_for(4, 2)).map(|_| make_slot()).collect();
         let file_table_desc = magnitude_kernels::SlotTable::file(4, max_rows * (k as u64));
         let file_tensor = Tensor::words(&charges, Element::i32(), &[file_table_desc.words()]).expect("file");
         let file = ExchangeTable::new(file_tensor, file_table_desc, &Pulse::of(seismic::BackendName::Cpu))
@@ -4736,7 +6082,8 @@ mod tests {
             bank_stores,
             source_slots,
             vec![8],
-            k,
+            vec![4],
+            &[k],
             &[false],
             vec![file.clone()],
             events.clone(),
@@ -4841,12 +6188,12 @@ mod tests {
 
         // Lease the remaining slots to verify exhaustion refuses overwrite.
         let mut extra = Vec::new();
-        for _ in 2..DECODE_SOURCE_SLOTS {
+        for _ in 2..decode_source_slots_for(4, 2) {
             extra.push(transport.acquire_decode_source_slot().expect("extra slot"));
         }
         assert!(
             transport.acquire_decode_source_slot().is_err(),
-            "exhausting all DECODE_SOURCE_SLOTS must fail rather than overwrite an in-use slot"
+            "exhausting all decode source slots must fail rather than overwrite an in-use slot"
         );
 
         // Retire Flight 1 (Hits + Back done) while Flight 2 is still in flight.
@@ -5168,7 +6515,8 @@ mod tests {
                 None,
                 true,
                 true,
-                |_g, tiers, _| {
+                |_g, tiers, _, nonblocking| {
+                    assert!(nonblocking, "single-miss batch with 2 tail slots must allow non-blocking try_lock");
                     claimed_tiers.extend_from_slice(tiers);
                     tiers
                         .iter()
@@ -5177,8 +6525,10 @@ mod tests {
                 },
                 |_| {},
                 || woke_site = true,
+                || {},
                 || false,
                 |_, _, _, _| {},
+                |_, _| Ok(()),
             )
             .expect("unified land_decode_misses_slot");
 
@@ -5190,7 +6540,329 @@ mod tests {
         assert_eq!(back.load(3), -1, "CPU-sited choice preserved");
         assert!(!transport.can_reuse_slot(DestSlot { group: 0, slot: 1 }), "VRAM hit slot 1 pinned");
 
+        // Verify unified `IoPlane` Phase-B NVMe wait suspends the H2D demand
+        // claim and publishes `(step, layer, pending_bytes)` on `LINK_STORAGE_NVME`,
+        // then restores both atomically on drop without underflow.
+        let plane = seismic_io::global_plane();
+        let h2d = crate::experts::copies::LINK_H2D;
+        let nvme = seismic_io::LINK_STORAGE_NVME;
+        assert!(!plane.has_demand_claim(h2d));
+        assert_eq!(plane.active_demand_phase(nvme), None);
+        {
+            let _claim = plane.enter_demand_claim(h2d);
+            assert!(plane.has_demand_claim(h2d));
+            {
+                let _phase = plane.enter_demand_phase(nvme, 7, 3, 16 * 1024 * 1024, Some(h2d));
+                assert!(!plane.has_demand_claim(h2d), "Phase-B NVMe wait must release H2D claim");
+                let active = plane.active_demand_phase(nvme).expect("active NVMe demand phase");
+                assert_eq!((active.step, active.layer, active.pending_bytes), (7, 3, 16 * 1024 * 1024));
+            }
+            assert!(plane.has_demand_claim(h2d), "H2D demand claim restored after NVMe wait");
+            assert_eq!(plane.active_demand_phase(nvme), None);
+        }
+        assert!(!plane.has_demand_claim(h2d));
+        // Without an outer `enter_demand_claim`, `enter_demand_phase` must not underflow.
+        {
+            let _phase = plane.enter_demand_phase(nvme, 9, 1, 8 * 1024 * 1024, Some(h2d));
+            assert!(!plane.has_demand_claim(h2d));
+            let active = plane.active_demand_phase(nvme).expect("active NVMe demand phase");
+            assert_eq!((active.step, active.layer, active.pending_bytes), (9, 1, 8 * 1024 * 1024));
+        }
+        assert!(!plane.has_demand_claim(h2d));
+        assert_eq!(plane.active_demand_phase(nvme), None);
+
         landing.release(&transport);
         assert!(transport.can_reuse_slot(DestSlot { group: 0, slot: 1 }));
+    }
+
+    /// Failed host landing (`RawFileEntry::wait_host_ready() == false`) must
+    /// signal failure so decode H2D/SM-zero-copy aborts and unwinds slots
+    /// rather than reading un-landed host memory.
+    #[test]
+    fn failed_raw_file_entry_wait_host_ready_returns_false_for_unwind() {
+        let events = Arc::new(crate::experts::events::Events::default());
+        let ended = super::super::landing::Ended::new(&events);
+        ended.set(false);
+        let mut entry = super::super::landing::RawFileEntry {
+            tier_record: 7,
+            regions: Vec::new(),
+            hold: None,
+            urgency: super::super::compute::Urgency::waited(),
+            ended,
+        };
+        assert!(
+            !entry.wait_host_ready(&events),
+            "failed host landing must return false so caller unwinds claimed slots"
+        );
+    }
+
+    /// Deferred D2H warm transfers quarantined in `deferred_d2h` MUST keep
+    /// source `ConsumerLease`s pinned (preventing slot reuse) until
+    /// `drain_deferred_syncs` observes `sync.is_reached() == Ok(true)`.
+    #[test]
+    fn deferred_d2h_retains_source_lease_and_fence_together_until_complete() {
+        let device = crate::test_support::open_backend(
+            &seismic::Devices::discover(&[]).expect("discover devices"),
+            seismic::BackendName::Cpu,
+        )
+        .expect("CPU device");
+        let charges = Charges::tally(&device);
+        let transfer = Transfer::new(&device).expect("CPU transfer");
+        let src = Tensor::shared(&charges, Element::i32(), &[4]).expect("src");
+        let dst = Tensor::shared(&charges, Element::i32(), &[4]).expect("dst");
+        let (_, sync) = transfer
+            .copy_synced(&[TransferItem::Run(TransferRun {
+                source: &src,
+                source_offset: 0,
+                destination: &dst,
+                destination_offset: 0,
+                bytes: 16,
+            })])
+            .expect("copy_synced");
+
+        let transport = ExpertTransport::new_registry_only();
+        let slot = DestSlot { group: 0, slot: 3 };
+        let (ids, _slots, leases) = transport.begin_demand_transfers(0, 0, &[(1, 3, None)]);
+        assert_eq!(ids.len(), 1);
+        assert!(!transport.can_reuse_slot(slot));
+        for id in ids {
+            transport.complete_dma(id);
+        }
+        // Source lease alone still pins `slot` until released.
+        assert!(!transport.can_reuse_slot(slot));
+
+        let pins: Vec<ConsumerPin> = leases.into_iter().filter_map(ConsumerLease::into_pin).collect();
+        transport.defer_d2h(vec![DeferredD2h {
+            sync: D2hSync::Transfer(sync),
+            _backing: Vec::new(),
+            tickets: Vec::new(),
+            source_pins: pins,
+        }]);
+        assert_eq!(transport.deferred_d2h_len(), 1);
+        assert_eq!(
+            Arc::strong_count(&transport),
+            1,
+            "DeferredD2h must NOT hold Arc<ExpertTransport> (zero self-reference cycle)"
+        );
+        assert!(
+            !transport.can_reuse_slot(slot),
+            "source slot must stay pinned while DeferredD2h is held"
+        );
+
+        // Once sync is proven complete, `drain_deferred_syncs` retires the entry
+        // and releases `source_pins` together.
+        transport.drain_deferred_syncs();
+        assert_eq!(transport.deferred_d2h_len(), 0);
+        assert!(
+            transport.can_reuse_slot(slot),
+            "source slot becomes reusable only after DeferredD2h completes and drains"
+        );
+    }
+
+    #[test]
+    fn per_submission_d2h_fence_isolates_source_leases_on_partial_completion_and_abort() {
+        use std::sync::atomic::AtomicBool;
+
+        let transport = ExpertTransport::new_registry_only();
+        let slot_a = DestSlot { group: 0, slot: 1 };
+        let slot_b = DestSlot { group: 0, slot: 2 };
+
+        let (ids_a, slots_a, leases_a) = transport.begin_demand_transfers(0, 0, &[(10, 1, None)]);
+        let (ids_b, slots_b, leases_b) = transport.begin_demand_transfers(0, 0, &[(20, 2, None)]);
+
+        let mut tx = IssuedDemandBatch::new(Arc::clone(&transport), 0, 1);
+        let batch_a = tx.claim_own_batch(slots_a, ids_a, leases_a, Vec::new());
+        tx.begin_issue(batch_a);
+        tx.mark_submitted(batch_a, 1, None);
+
+        let batch_b = tx.claim_own_batch(slots_b, ids_b, leases_b, Vec::new());
+        tx.begin_issue(batch_b);
+        tx.mark_submitted(batch_b, 2, None);
+
+        // Fence A is already complete; Fence B is still blocked in flight.
+        let gate_a = Arc::new(AtomicBool::new(true));
+        let gate_b = Arc::new(AtomicBool::new(false));
+        tx.pending_d2h.push(PendingD2hWarm {
+            batch_idx: batch_a,
+            sync: D2hSync::TestGate(Arc::clone(&gate_a)),
+            _backing: Vec::new(),
+            tickets: Vec::new(),
+        });
+        tx.pending_d2h.push(PendingD2hWarm {
+            batch_idx: batch_b,
+            sync: D2hSync::TestGate(Arc::clone(&gate_b)),
+            _backing: Vec::new(),
+            tickets: Vec::new(),
+        });
+
+        let mut aborted_slots = Vec::new();
+        tx.abort("test partial D2H abort", |_| Ok(true), &mut |slots| {
+            aborted_slots.extend_from_slice(slots);
+        });
+        drop(tx);
+
+        // Zero self-Arc reference cycle even while Fence B is deferred.
+        assert_eq!(Arc::strong_count(&transport), 1);
+        assert_eq!(transport.deferred_d2h_len(), 1);
+        // Both slots are handed to the pin-aware abort callback so Directory
+        // frees A immediately and registers B in `draining_demand`.
+        assert_eq!(aborted_slots, vec![(0, 1), (0, 2)]);
+        assert!(transport.can_reuse_slot(slot_a), "completed fence A must release slot A");
+        // Fence B still blocked -> slot B stays pinned in Registry!
+        assert!(
+            !transport.can_reuse_slot(slot_b),
+            "blocked fence B must keep slot B pinned"
+        );
+
+        // Completing Fence B and draining releases slot B.
+        gate_b.store(true, Ordering::Release);
+        transport.drain_deferred_syncs();
+        assert_eq!(transport.deferred_d2h_len(), 0);
+        assert!(
+            transport.can_reuse_slot(slot_b),
+            "slot B becomes reusable once fence B completes and drains"
+        );
+    }
+
+    #[test]
+    fn deferred_d2h_slot_drains_back_to_directory_and_reclaims_at_full_capacity() {
+        use crate::experts::records::{BankRecords, Record};
+        use std::sync::atomic::AtomicBool;
+
+        // Capacity = 1 slot so any stranded `DemandLanding` blocks re-claim.
+        let transport = ExpertTransport::new_registry_only();
+        let mut bank = BankRecords::new(&[1], &[(0, 4)], None);
+        let slot0 = bank
+            .claim_demand_landing(0, Some((0, 0)), false, |s| {
+                transport.can_reuse_slot(DestSlot { group: 0, slot: s })
+            })
+            .expect("initial claim succeeds at capacity 1");
+        assert_eq!(slot0, 0);
+        assert!(matches!(bank.records(0)[0], Record::DemandLanding { .. }));
+
+        let (ids, slots, leases) = transport.begin_demand_transfers(0, 0, &[(0, slot0, Some((0, 0)))]);
+        let mut tx = IssuedDemandBatch::new(Arc::clone(&transport), 0, 1);
+        let batch_idx = tx.claim_own_batch(slots, ids, leases, Vec::new());
+        tx.begin_issue(batch_idx);
+        tx.mark_submitted(batch_idx, 1, None);
+
+        let d2h_done = Arc::new(AtomicBool::new(false));
+        tx.pending_d2h.push(PendingD2hWarm {
+            batch_idx,
+            sync: D2hSync::TestGate(Arc::clone(&d2h_done)),
+            _backing: Vec::new(),
+            tickets: Vec::new(),
+        });
+
+        // Abort routes through the exact pin-aware Directory release path.
+        tx.abort("step aborted while D2H pending", |_| Ok(true), &mut |slots| {
+            transport.with_slot_reuse(|can_reuse| {
+                for &(g, s) in slots {
+                    if can_reuse(DestSlot { group: g, slot: s }) {
+                        bank.release_demand_landing(g, s);
+                    } else {
+                        bank.defer_demand_release(g, s);
+                    }
+                }
+            });
+        });
+        drop(tx);
+
+        // While D2H is still pending, slot 0 stays DemandLanding and cannot be
+        // reclaimed by a different record at full capacity.
+        assert!(matches!(bank.records(0)[0], Record::DemandLanding { .. }));
+        assert!(!bank.drain_demand_landings(|g, s| transport.can_reuse_slot(DestSlot { group: g, slot: s })));
+        assert!(
+            bank.claim_demand_landing(0, Some((0, 1)), false, |s| {
+                transport.can_reuse_slot(DestSlot { group: 0, slot: s })
+            })
+            .is_none(),
+            "capacity-1 bank must refuse new claim while deferred D2H still pins slot 0"
+        );
+
+        // Once D2H completes, draining releases the pin and transitions
+        // Directory's `draining_demand` slot back to `Record::Free`, allowing
+        // immediate re-claim for a different record!
+        d2h_done.store(true, Ordering::Release);
+        transport.drain_deferred_syncs();
+        assert!(
+            bank.drain_demand_landings(|g, s| transport.can_reuse_slot(DestSlot { group: g, slot: s })),
+            "Directory must drain deferred DemandLanding back to Free once D2H completes"
+        );
+        assert!(matches!(bank.records(0)[0], Record::Free));
+        let reclaimed = bank
+            .claim_demand_landing(0, Some((0, 1)), false, |s| {
+                transport.can_reuse_slot(DestSlot { group: 0, slot: s })
+            })
+            .expect("different record must reclaim slot 0 at full capacity after D2H completes");
+        assert_eq!(reclaimed, 0);
+    }
+
+    #[test]
+    fn overflow_tail_skips_d2h_warm_so_second_demand_can_reuse_tail_while_resident_d2h_pending() {
+        use std::sync::atomic::AtomicBool;
+
+        let transport = ExpertTransport::new_registry_only();
+        let stage_base = 8usize;
+        let tail_slot_0 = stage_base;
+        let resident_slot = 0usize;
+
+        // Flight 1 lands both a Directory-owned resident slot (eligible for D2H
+        // warm) and a flight-only overflow tail scratch slot (ineligible).
+        let flight1_raw_landed = [(resident_slot, true), (tail_slot_0, false)];
+        let d2h_warmed_slots: Vec<usize> = flight1_raw_landed
+            .iter()
+            .filter_map(|&(slot, resident_leased)| is_d2h_warm_eligible(resident_leased).then_some(slot))
+            .collect();
+        assert_eq!(
+            d2h_warmed_slots,
+            vec![resident_slot],
+            "flight-only overflow tail scratch must be excluded from D2H warm by construction"
+        );
+
+        // Resident slot's D2H stays pending across Flight 1 abort.
+        let (ids1, slots1, leases1) = transport.begin_demand_transfers(0, 0, &[(10, resident_slot, None)]);
+        let mut tx1 = IssuedDemandBatch::new(Arc::clone(&transport), 0, 1);
+        let b1 = tx1.claim_own_batch(slots1, ids1, leases1, Vec::new());
+        tx1.begin_issue(b1);
+        tx1.mark_submitted(b1, 1, None);
+        let d2h_done = Arc::new(AtomicBool::new(false));
+        tx1.pending_d2h.push(PendingD2hWarm {
+            batch_idx: b1,
+            sync: D2hSync::TestGate(Arc::clone(&d2h_done)),
+            _backing: Vec::new(),
+            tickets: Vec::new(),
+        });
+        tx1.abort("flight 1 abort with pending resident D2H", |_| Ok(true), &mut |_| {});
+        drop(tx1);
+
+        // While Flight 1's resident D2H is still pending, Flight 2 requests the
+        // exact same overflow tail slot (`stage_base + 0`): zero D2H copy reads
+        // `tail_slot_0`, while `resident_slot` remains pinned in Registry.
+        assert!(!transport.can_reuse_slot(DestSlot { group: 0, slot: resident_slot }));
+        assert!(
+            transport.can_reuse_slot(DestSlot { group: 0, slot: tail_slot_0 }),
+            "same overflow tail slot requested a second time has zero pending D2H reader"
+        );
+
+        d2h_done.store(true, Ordering::Release);
+        transport.drain_deferred_syncs();
+        assert!(transport.can_reuse_slot(DestSlot { group: 0, slot: resident_slot }));
+    }
+
+    #[test]
+    fn collect_claimed_rollback_slots_unwinds_visited_and_unvisited_allocated_suffix() {
+        use super::super::directory::DemandSlotClaim;
+
+        let fresh_landed = vec![(100usize, 2usize, None), (101, 4, None)];
+        let remaining = vec![
+            DemandSlotClaim::AlreadyHeld { staged: (0, 2), slot: 7 },
+            DemandSlotClaim::Allocated { slot: 9, staged: None },
+            DemandSlotClaim::Overflow { staged: None },
+            DemandSlotClaim::Allocated { slot: 11, staged: Some((0, 1)) },
+        ];
+        let mut aborted = Vec::new();
+        collect_claimed_rollback_slots(1, &mut aborted, &fresh_landed, Some(5), remaining.into_iter());
+        assert_eq!(aborted, vec![(1, 5), (1, 2), (1, 4), (1, 9), (1, 11)]);
     }
 }

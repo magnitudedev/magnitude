@@ -423,6 +423,78 @@ pub(super) fn lending_windowed_passes(
     window_slots: usize,
     pass_launches: usize,
 ) -> Harness {
+    lending_windowed_passes_with_stacks(
+        name,
+        stored,
+        records,
+        layers,
+        layers,
+        staging_records,
+        conveying,
+        tier,
+        placer,
+        promotes,
+        bank_lent,
+        whole,
+        window_slots,
+        pass_launches,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lending_windowed_passes_with_stacks(
+    name: &str,
+    stored: usize,
+    records: u64,
+    layers: usize,
+    stacks: usize,
+    staging_records: u32,
+    conveying: Conveying,
+    tier: u32,
+    placer: Placer,
+    promotes: bool,
+    bank_lent: usize,
+    whole: bool,
+    window_slots: usize,
+    pass_launches: usize,
+) -> Harness {
+    lending_windowed_passes_with_stacks_and_transport(
+        name,
+        stored,
+        records,
+        layers,
+        stacks,
+        staging_records,
+        conveying,
+        tier,
+        placer,
+        promotes,
+        bank_lent,
+        whole,
+        window_slots,
+        pass_launches,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lending_windowed_passes_with_stacks_and_transport(
+    name: &str,
+    stored: usize,
+    records: u64,
+    layers: usize,
+    stacks: usize,
+    staging_records: u32,
+    conveying: Conveying,
+    tier: u32,
+    placer: Placer,
+    promotes: bool,
+    bank_lent: usize,
+    whole: bool,
+    window_slots: usize,
+    pass_launches: usize,
+    transport_override: Option<Arc<crate::experts::transport::ExpertTransport>>,
+) -> Harness {
     let layer_window = EXPERTS.min(window_slots);
     let window_count = EXPERTS.div_ceil(window_slots) as u64;
     let window_rounds = (window_slots as u64).div_ceil(ROUND_RECORDS);
@@ -453,11 +525,11 @@ pub(super) fn lending_windowed_passes(
     // layers after it, a ring row a lead (`ExpertBankPlan::ahead`).
     // Each layer's map's one writer: the bank's records beside a host tier,
     // the one store's landing map where the host places.
-    let mut maps = (0..layers).map(|_| StampedMap::new(words(EXPERTS as u64 * constants::MAP_WORDS, 0))).collect::<Vec<_>>();
+    let mut maps = (0..stacks).map(|_| StampedMap::new(words(EXPERTS as u64 * constants::MAP_WORDS, 0))).collect::<Vec<_>>();
     let all = (0..layers)
         .map(|index| {
             (
-                maps[index].view().clone(),
+                maps[index % stacks].view().clone(),
                 cpu_slots(WORDS.file(), &steps),
                 cpu_slots(WORDS.scratch(), &steps),
                 (),
@@ -480,7 +552,7 @@ pub(super) fn lending_windowed_passes(
     let tier = tier + lent as u32;
     // The slots the test sizes: the bank's records (its scratch lies apart,
     // the fixture's scratch tier).
-    let slots = records as usize / layers;
+    let slots = records as usize / stacks;
     // Its commits span the records seeds lie in: where the host places, the
     // one store's.
     let bank_records = match placer { Placer::Tier => records, Placer::Bank => u64::from(tier).max(records) };
@@ -489,18 +561,18 @@ pub(super) fn lending_windowed_passes(
     // every layer or its records if more (the most a tier grows to), in the
     // bank's resident form, which here is the stored one; each layer's tier
     // map, none kept; and each tensor's bank records.
-    let extent = u64::from(tier).max(EXPERTS as u64 * layers as u64);
+    let extent = u64::from(tier).max(EXPERTS as u64 * stacks as u64);
     let shared_rows = |records: u64| Tensor::shared(&charges, Element::i32(), &[records, RECORD / 4]).unwrap();
     let host = HostWords {
         tier: (0..3).map(|_| shared_rows(extent)).collect(),
-        maps: (0..layers).map(|_| words(EXPERTS as u64, -1)).collect(),
+        maps: (0..stacks).map(|_| words(EXPERTS as u64, -1)).collect(),
         bank: Arc::new(BankRows((0..3).map(|_| shared_rows(records)).collect())),
     };
     // Beside a host tier, what promotions copy with: the device's transfers
     // (the CPU's, complete as queued), from each tensor's tier records into
     // its bank records, wired to the same `ExpertTransport` so `Copies::watch`
     // transitions registered hints to `Landed` before `LinkMover::settle`.
-    let transport = crate::experts::transport::ExpertTransport::new_registry_only();
+    let transport = transport_override.unwrap_or_else(crate::experts::transport::ExpertTransport::new_registry_only);
     let copies = crate::experts::copies::Copies::with_transport(
         seismic::Transfer::new(&device).unwrap(),
         steps.events().clone(),
@@ -554,6 +626,7 @@ pub(super) fn lending_windowed_passes(
             .map(|pool| LentPool { record: bytes, offset: 0, conveyor: pool.bytes() })
             .collect(),
         scratch: Vec::new(),
+        seeded_from: None,
     };
     // Each tensor's experts as the device's pass reads them, by window slot:
     // the scratch slots the harness's tier copy plays into.
@@ -609,8 +682,8 @@ pub(super) fn lending_windowed_passes(
             .enumerate()
             .map(|(index, layer)| Layer {
                 group: 0,
-                stack: index,
-                next_visit: None,
+                stack: index % stacks,
+                next_visit: (index + stacks < layers).then_some(index + stacks),
                 draft: false,
                 experts: EXPERTS,
                 layer_window,
@@ -687,6 +760,7 @@ pub(super) fn lending_windowed_passes(
         // Its bound is its own reads' line, as a plan priced on no figures.
         line: None,
         transport,
+        prefill_converter: None,
         trip: Box::new(move |report: String| *tripped.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report)),
     }, Box::new(|| crate::experts::exchange::Bounds {
         // Synthetic 48-byte fixture reads complete in nanoseconds from page
@@ -704,8 +778,8 @@ pub(super) fn lending_windowed_passes(
     watcher.shared().price_copy(&crate::assessment::TierCopyCosts { blocks: 1, whole_seconds: 1e-3, stall_share: 0., transfer, back: transfer, concurrent_host_byte_seconds: None, concurrent_dma_byte_seconds: None, routed_zerocopy_byte_seconds: None });
     {
         let mut state = residency::lock(&watcher.state);
-        for layer in 0..state.core.layers.len() {
-            state.core.directory.price_copies(layer, Some(0.));
+        for stack in 0..stacks {
+            state.core.directory.price_copies(stack, Some(0.));
         }
     }
     Harness {
