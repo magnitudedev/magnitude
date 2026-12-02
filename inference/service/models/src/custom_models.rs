@@ -7344,6 +7344,7 @@ mod tests {
 
     /// A location that could not be read (a permission it lacked, say) is scanned as soon as it
     /// can be, without a restart.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_location_that_becomes_readable_is_scanned_without_a_restart() {
         use std::os::unix::fs::PermissionsExt as _;

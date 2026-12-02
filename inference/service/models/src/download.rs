@@ -3601,8 +3601,6 @@ mod tests {
         tokio::fs::write(&found, &contents)
             .await
             .expect("found file");
-        let snapshot_entry = directory.path().join("found.gguf");
-        std::os::unix::fs::symlink(&found, &snapshot_entry).expect("snapshot entry");
         let blobs = directory
             .path()
             .join("hub")
