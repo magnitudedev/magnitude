@@ -1,5 +1,7 @@
 //! Owned tentative state, movable through an in-flight program submission.
 
+#![allow(clippy::result_large_err)]
+
 use super::{
     append_ranges, install_commit, ranges_from, BankHandle, Claims, Codec, ComponentDescriptor,
     ComponentRole, Error, HistoryDomainId, HistoryValue, KvCodec, LayerRef, LayoutError,
@@ -754,7 +756,7 @@ impl OwnedStateAdvance {
     /// committed rows commit, its front rows' rows inherited. An advance
     /// with acceptable rows has none: what it commits is decided only when
     /// it is reconciled.
-    fn predecessor(&self) -> Result<Predecessor<'_>, Error> {
+    pub(super) fn predecessor(&self) -> Result<Predecessor<'_>, Error> {
         if self.acceptable != self.committed {
             return Err(Error::from("a successor follows an advance whose commit is decided by its reconciliation"));
         }
@@ -797,7 +799,7 @@ struct DomainPredecessor {
 /// the successor's first rows take over their rows (`front`), each written
 /// anew at the same position, so the successor grows in place as the next
 /// pass would once the predecessor commits and its front rows' rows free.
-struct Predecessor<'a> {
+pub(super) struct Predecessor<'a> {
     store: &'a Rc<StateStore>,
     /// The position after the predecessor's committed rows.
     end: usize,
@@ -977,7 +979,7 @@ impl<'a> Predecessor<'a> {
 /// before any row is reserved, as provisioning admits a step's
 /// ([`StateStore::admit`]), so each successor takes exactly the pages its
 /// step takes provisioned alone once its predecessors commit.
-fn follow(
+pub(super) fn follow(
     mut slots: Vec<(Predecessor<'_>, usize, usize, Option<BankHandle>)>,
 ) -> Result<Vec<OwnedSuccessorAdvance>, Error> {
     let mut counts = Vec::with_capacity(slots.len());
@@ -1162,7 +1164,7 @@ impl OwnedSuccessorAdvance {
         follow_one(self.predecessor(), count, 0, None)
     }
 
-    fn predecessor(&self) -> Predecessor<'_> {
+    pub(super) fn predecessor(&self) -> Predecessor<'_> {
         Predecessor::of(
             &self.store,
             self.position,
@@ -1288,7 +1290,7 @@ impl OwnedSuccessorAdvance {
 /// joins an accepted state of its own, and the chain commits whole
 /// ([`OwnedChainAdvance`]).
 pub struct OwnedChainedAdvance {
-    advance: OwnedSuccessorAdvance,
+    pub(super) advance: OwnedSuccessorAdvance,
     /// The bank it reads, which the chunk after it writes.
     reads: BankHandle,
 }
@@ -1572,7 +1574,7 @@ impl TentativeAdvance {
 
     /// What a successor follows. A chained chunk's published state is
     /// overwritten while its chain runs: only its chain follows it.
-    fn predecessor(&self) -> Result<Predecessor<'_>, Error> {
+    pub(super) fn predecessor(&self) -> Result<Predecessor<'_>, Error> {
         match self {
             Self::Accepted(advance) => advance.predecessor(),
             Self::Successor(advance) => Ok(advance.predecessor()),
@@ -2034,7 +2036,7 @@ mod tests {
         };
 
         let mut chain = OwnedChainAdvance::begin(first).ok().unwrap();
-        let (third, _) = chain.join(third).err().expect("a chunk out of order");
+        let (third, _) = chain.join(third).expect_err("a chunk out of order");
         chain.join(second).ok().unwrap();
         chain.join(third).ok().unwrap();
         chain.join(fourth).ok().unwrap();
