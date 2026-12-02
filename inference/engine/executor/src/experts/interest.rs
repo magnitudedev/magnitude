@@ -3517,12 +3517,13 @@ mod tests {
         experts.push((0, 7));
         let scheduled = ledger.schedule(experts, reading, |_| Flat { even: 0.3 });
         let order = scheduled.iter().map(|scheduled| (scheduled.layer, scheduled.expert)).collect::<Vec<_>>();
-        // Layer-EDF ordering within step 6 puts Layer 0 `(0, 1)` ahead of Layer 1 `(1, 6)` and `(1, 4)`.
-        assert_eq!(order, [(0, 7), (0, 5), (1, 2), (0, 1), (1, 6), (1, 4), (0, 3), (0, 8)]);
+        // On `PathKind::Drive`, ordering within step 6 puts higher-probability `(1, 6)` (0.9)
+        // ahead of lower-probability `(0, 1)` (0.6) and `(1, 4)` (0.6).
+        assert_eq!(order, [(0, 7), (0, 5), (1, 2), (1, 6), (0, 1), (1, 4), (0, 3), (0, 8)]);
         assert_eq!((scheduled[0].act, scheduled[1].act), (Act::Cancel, Act::Reprice(Class::Due)));
         assert!(matches!(scheduled[2].act, Act::Reprice(Class::Expected { step: 8, .. })));
         assert!(matches!(scheduled[7].act, Act::Issue(Class::Expected { step: 9, p }) if p > 0.85), "the likeliest, wanted last, is read last");
-        let front = scheduled[4];
+        let front = scheduled[3];
         assert!(matches!(front.act, Act::Issue(Class::Expected { step: 6, p }) if (p - 0.9).abs() < 1e-12), "{:?}", front.act);
         assert_eq!(front.leading.map(|interest| interest.source), Some(AHEAD), "the front row's name leads its read");
     }

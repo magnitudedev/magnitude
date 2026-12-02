@@ -273,11 +273,12 @@ mod tests {
                 tensor(vec![m, k], routes),
                 tensor(vec![constants::POLICY_WORDS as usize], policy),
                 Arg::Scalar(seismic_lang::reference_math::ReferenceScalar::I32(0)),
+                Arg::Scalar(seismic_lang::reference_math::ReferenceScalar::I32(m as i32)),
                 tensor(vec![constants::SOURCE_ROWS as usize, m, k], &sources),
             ];
             let outcome = interpreter.run(&arguments).unwrap();
             assert!(!matches!(outcome.termination(), SourceTermination::Failed(_)), "assign failed");
-            let input = outcome.inputs().find(|input| input.ordinal() == 3).unwrap();
+            let input = outcome.inputs().find(|input| input.ordinal() == 4).unwrap();
             let sources = input.tensor();
             (0..sources.element_count()).map(|at| sources.read(at).unwrap() as i32).collect()
         }

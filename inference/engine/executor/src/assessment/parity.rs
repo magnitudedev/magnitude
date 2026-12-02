@@ -846,6 +846,7 @@ fn device_dependent_contracts_build_assessment_graphs_without_device_dependent_e
                 "max_group_threads" => self.max_group_threads,
                 "subgroup_width" => self.subgroup_width,
                 "tensor_ops" => 1,
+                "fp4_mma" => 0,
                 other => panic!("unexpected device property {other:?}"),
             }
         }
