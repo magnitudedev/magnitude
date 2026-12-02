@@ -400,7 +400,11 @@ def _format_draft_waterfall(
 
     phase_stats: dict[str, dict[str, float]] = {}
     for phase in ("plain", "draft", "verify"):
-        vals = [r["attribution"][phase] for r in rows if "attribution" in r and phase in r["attribution"]]
+        vals = [
+            r["attribution"][phase]
+            for r in rows
+            if isinstance(r.get("attribution"), dict) and isinstance(r["attribution"].get(phase), dict)
+        ]
         if vals:
             wall = statistics.median(v["wall_ms"] for v in vals)
             dev = statistics.median(v["device_ms"] for v in vals)
