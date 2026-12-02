@@ -80,17 +80,20 @@ test "$(code -H 'Host: magnitude:10100' -H "Authorization: Bearer $key" "$origin
 log "Key and Host checks passed"
 
 docker exec "$name" magnitude models pull "$model" || fail "models pull $model failed"
+canonical=''
 for ((i = 0; ; i++)); do
-  curl --silent --fail --max-time 30 -H "Authorization: Bearer $key" "$origin/inference/v1/models" | grep -q "\"$model\"" && break
+  canonical=$(curl --silent --fail --max-time 30 -H "Authorization: Bearer $key" "$origin/inference/v1/models" \
+    | grep -oE '"id":"hf:LiquidAI/LFM3-1\.7B-GGUF/[^"]+"' | head -n 1 | sed 's/^"id":"//;s/"$//' || true)
+  test -n "$canonical" && break
   test "$i" -lt 360 || fail "$model was not installed within 30 minutes"
   if ((i % 12 == 0)); then docker exec "$name" magnitude models show "$model" 2>&1 | head -n 5 | sed 's/^/  /' || true; fi
   sleep 5
 done
-log "Downloaded $model"
+log "Downloaded $model ($canonical)"
 
 response=$(curl --silent --show-error --fail --max-time 900 \
   -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
-  -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word ready.\"}],\"max_tokens\":4,\"reasoning_effort\":\"none\"}" \
+  -d "{\"model\":\"$canonical\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word ready.\"}],\"max_tokens\":4,\"reasoning_effort\":\"none\"}" \
   "$origin/inference/v1/chat/completions") || fail 'chat completion failed'
 grep -Eq '"completion_tokens":[1-9]' <<<"$response" || fail "chat completion produced no tokens: $response"
 log "Chat completion answered"
