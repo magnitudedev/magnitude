@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, reason = "a test starts threads of its own")]
+
 use magnitude_templates::{
     build_info, Event, Relaxation, RelaxationReason, RelaxationSubject, Request, SpecialTokens,
     Template, TerminalCause, ToolChoice,
