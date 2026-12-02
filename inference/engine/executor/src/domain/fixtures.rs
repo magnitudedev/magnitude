@@ -621,6 +621,20 @@ pub fn reservation_rows<F: ProgramFamily>(domain: &ExecutorDomain<F>, request: R
     domain.resident(request).map(|resident| resident.claim.rows())
 }
 
+/// Switch `domain`'s ledger scope to strict production ownership checking
+/// (`Changes::strict`) and attach a claimed boundary `FeatureRef` to `request`,
+/// matching `ExecutorDomain::allocate_boundary` for MTP/DFlash models so
+/// `domain.resume_state(request)` carries an `OwnedTensor` with live ledger
+/// claims.
+pub fn strict_claimed_boundary(domain: &mut ExecutorDomain<TestFamily>, request: RequestId) {
+    domain.resources.ledgers().changes().strict();
+    let boundary = domain.allocate_boundary().expect("boundary allocation fits");
+    domain
+        .resident_mut(request)
+        .expect("request is resident")
+        .boundary = Some(boundary);
+}
+
 /// `make`, an allocation a load makes as it starts, under its claim of
 /// `demand` on `ledgers` as `kind` (the load's own, or the arena's): every
 /// allocation it makes through the charges it is given charged to the

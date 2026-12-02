@@ -1349,8 +1349,6 @@ fn trace_flights_enabled() -> bool {
 
 /// Everything the owner holds except its pipeline.
 struct Service<F: ProgramFamily> {
-    /// Boxed as it is made (`ExecutorDomain::with_family`).
-    domain: Box<ExecutorDomain<F>>,
     scheduler: Scheduler,
     /// Requests outside the pipeline.
     requests: BTreeMap<RequestId, Request>,
@@ -1367,6 +1365,12 @@ struct Service<F: ProgramFamily> {
     reread: Reread,
     wakes: Arc<dyn Wakes>,
     pre_submit: Option<PreSubmitTrace>,
+    /// Boxed as it is made (`ExecutorDomain::with_family`). Declared last so
+    /// `requests` and `prefix_cache` (which may hold `OwnedTensor`-backed
+    /// `FeatureRef`s and `StateCheckpoint`s) drop while the domain's ledger
+    /// owner is still registered on this thread and `StateStore` drops inside
+    /// the domain's teardown change.
+    domain: Box<ExecutorDomain<F>>,
 }
 
 /// One bank tier's resize state: its running resize (if any) and the reading
@@ -1548,8 +1552,10 @@ pub trait MemoryHost {
 }
 
 pub struct Owner<F: ProgramFamily = NativeFamily> {
-    service: Service<F>,
+    /// Declared before `service` so `StateBindings` and any in-flight flight
+    /// or member drop before `service.domain` releases its ledger owner.
     pipeline: Pipeline<F>,
+    service: Service<F>,
 }
 
 impl<F: ProgramFamily> Owner<F> {
@@ -5570,6 +5576,45 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             Poll::Ready(None)
         ));
         assert!(matches!(service.select(bindings), Ok(Selected::Empty)), "no reconciliation retry");
+    }
+
+    /// Dropping an `Owner` whose `prefix_cache` holds the sole reference to an
+    /// `OwnedTensor`-backed boundary `FeatureRef` (allocated with live ledger
+    /// claims) must drop `prefix_cache` while `service.domain` still owns its
+    /// ledger scope on this thread; otherwise `OwnedTensor::drop` ->
+    /// `ledger::free` -> `Changes::change` panics with `an owner's change begun
+    /// off its owner's thread`.
+    #[test]
+    fn dropping_owner_with_cached_boundary_feature_under_strict_ledger_does_not_panic() {
+        let (domain, bindings) = fixtures::fixture(None);
+        let vocabulary = fixtures::tiny_definition().decoder.vocabulary as usize;
+        let capacity = PrefixCacheCapacity { max_entries: 4, workload_state_bytes: u64::MAX };
+        let mut owner = Owner::with_prefix_cache_capacity(domain, bindings, limits(), capacity, Arc::new(NoWakes)).unwrap();
+        let generation = fresh(vocabulary);
+        let sharing = fresh(vocabulary);
+        let (id, _receiver) = owner
+            .admit(
+                generation,
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Retain { cache_points: Vec::new(), user_branch: None, partition: None },
+                4,
+                0,
+            )
+            .unwrap();
+        let Pipeline::Idle(bindings) = &mut owner.pipeline else { panic!("an idle owner") };
+        let service = &mut owner.service;
+        assert_eq!(residency(service, bindings, id), Some(true));
+        fixtures::strict_claimed_boundary(&mut service.domain, id);
+        let state = service.domain.resume_state(id).expect("resume state with claimed boundary");
+        service
+            .prefix_cache
+            .retain(PrefixPath::of(&sharing), 1, CachePoint::Branch, state, MethodCheckpoint::Plain)
+            .expect("prefix retained");
+        // Close the request so `prefix_cache` holds the sole `Rc<OwnedTensor>`
+        // for the claimed boundary `FeatureRef`.
+        service.domain.close(id).expect("request closed");
+        service.requests.remove(&id);
+        drop(owner);
     }
 
     /// When a waiter's real prefix producer exits while an unrelated prompt

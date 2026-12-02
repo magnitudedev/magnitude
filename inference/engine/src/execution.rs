@@ -32,13 +32,16 @@ use std::time::Instant;
 
 /// A constructed executor domain with the facts readiness reports.
 pub(crate) struct NativeDomain {
-    pub domain: Box<ExecutorDomain>,
-    /// The domain's one right to change its stores' bindings.
+    /// The domain's one right to change its stores' bindings. Declared before
+    /// `domain` so store handles drop while `domain`'s ledger owner is alive.
     pub bindings: StateBindings,
     pub plan: ResourcePlan,
     pub device: ExecutorSelector,
     /// What prices the load again.
     pub pricing: LoadPricing,
+    /// Dropped last so its ledger owner and teardown change cover every other
+    /// field's drop.
+    pub domain: Box<ExecutorDomain>,
 }
 
 fn internal(reason: impl Into<String>) -> LoadError {

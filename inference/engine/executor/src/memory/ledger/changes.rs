@@ -186,8 +186,8 @@ impl Changes {
 
     /// From now, a record outside a change panics in this test's scope, as
     /// in the process's.
-    #[cfg(test)]
-    pub(crate) fn strict(&self) {
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn strict(&self) {
         self.alone.store(false, Ordering::Relaxed);
     }
 
