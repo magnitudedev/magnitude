@@ -102,7 +102,7 @@ pub(crate) fn render_contract(
     let schema_info = build_schema_info(module, entry, &natives)?;
 
     if !natives.is_empty() {
-        out.push_str("  #[allow(unused_variables, unused_parens, unreachable_code, clippy::all)]\n");
+        out.push_str("  #[allow(unused_variables, unused_parens, unreachable_code, clippy::all, clippy::large_stack_frames)]\n");
         out.push_str("  mod __contract {\n");
         render_all_helpers(out, entry, &natives, &schema_info, "pub(super)", false);
         out.push_str("  }\n");
@@ -125,7 +125,7 @@ pub(crate) fn render_contract_helpers_only(
         return Ok(());
     }
     let schema_info = build_schema_info(module, entry, &natives)?;
-    out.push_str("  #[allow(unused_variables, unused_parens, unreachable_code, clippy::all)]\n");
+    out.push_str("  #[allow(unused_variables, unused_parens, unreachable_code, clippy::all, clippy::large_stack_frames)]\n");
     out.push_str("  pub mod __contract {\n");
     render_all_helpers(out, entry, &natives, &schema_info, "pub", true);
     out.push_str("  }\n");
@@ -175,7 +175,7 @@ fn render_contract_impl(
     prefix: &str,
     cfg_gate: bool,
 ) {
-    out.push_str("  #[allow(unused_variables, unused_parens, unreachable_code, clippy::all)]\n");
+    out.push_str("  #[allow(unused_variables, unused_parens, unreachable_code, clippy::all, clippy::large_stack_frames)]\n");
     out.push_str("  impl seismic::EntryContract for Entry {\n");
 
     render_contract_admit(out, natives, prefix, cfg_gate);
