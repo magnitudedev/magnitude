@@ -113,16 +113,17 @@ function ChatView({
         (error) => error._tag === "ChatNotFound"
       ))
   const messages = chat ? chatMessages(chat) : []
-  const { result: modelResult, local, models, preferred, localFor, nameOf, contextFor, contextLimitFor } = useChatModels()
+  const { result: modelResult, local, models, preferred, resolveModelId, localFor, nameOf, contextFor, contextLimitFor } = useChatModels()
   const savedResult = useAtomValue(client.Chat.ListChatModelDefaults({})).result
   const saved = Result.isSuccess(savedResult) ? savedResult.value : {}
   const transcript = chatRequestSettings(chat?.messages ?? [])
-  const modelId =
+  const rawModelId =
     Option.getOrUndefined(draft.settings.model ?? transcript.model) ?? preferred
+  const modelId = rawModelId ? resolveModelId(rawModelId) : undefined
   const model = models.find((m) => m.id === modelId)
   // Each model's settings live in Settings → Chat; a chat chooses its model and thinking level, keeping the level
   // its latest response used until it chooses another.
-  const continued = Option.isSome(transcript.model) && transcript.model.value === modelId
+  const continued = Option.isSome(transcript.model) && resolveModelId(transcript.model.value) === modelId
   const settings: ChatRequestSettings = {
     ...(model ? chatStartingSettings(model, saved) : transcript),
     ...(continued ? { reasoningEffort: transcript.reasoningEffort } : {}),

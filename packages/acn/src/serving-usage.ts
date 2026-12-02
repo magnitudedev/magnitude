@@ -1,8 +1,9 @@
 import { FileSystem, Path } from "@effect/platform"
 import { Database } from "bun:sqlite"
-import { Context, DateTime, Effect, Layer, Option, Schema } from "effect"
-import { decodeRate, ServingModelId, ServingUsageRequest, ServingUsageSnapshot } from "@magnitudedev/acn-protocol"
+import { Context, DateTime, Effect, Layer, Option, Schema, Stream } from "effect"
+import { canonicalLocalModelId, decodeRate, type LocalModel, type ModelId, ServingModelId, ServingUsageRequest, ServingUsageSnapshot } from "@magnitudedev/acn-protocol"
 import { GlobalStorage } from "@magnitudedev/storage"
+import { LocalModels } from "./local-models"
 
 const Count = Schema.Number.pipe(Schema.int(), Schema.nonNegative())
 export const ServingUsageRecord = Schema.Struct({
@@ -31,10 +32,20 @@ export const ServingUsageLive = Layer.scoped(ServingUsage, Effect.gen(function* 
   const storage = yield* GlobalStorage
   const fs = yield* FileSystem.FileSystem
   const path = yield* Path.Path
+  const localModels = yield* Effect.serviceOption(LocalModels)
   let database: Database | undefined
   let recordingFailures = 0
   const lock = yield* Effect.makeSemaphore(1)
   yield* Effect.addFinalizer(() => Effect.sync(() => database?.close()))
+  const canonicalize = (model: ServingModelId, models: readonly LocalModel[]): ServingModelId =>
+    ServingModelId.make(canonicalLocalModelId(models, model as unknown as ModelId))
+  const currentModels = Option.match(localModels, {
+    onNone: () => Effect.succeed([] as readonly LocalModel[]),
+    onSome: (service) => service.state.pipe(
+      Effect.map(({ models }) => models),
+      Effect.catchAll(() => Effect.succeed([] as readonly LocalModel[])),
+    ),
+  })
   const open = Effect.gen(function* () {
     if (database) return database
     yield* fs.makeDirectory(storage.root, { recursive: true }).pipe(Effect.mapError(() => new ServingUsageFailed({ message: "Usage storage is unavailable." })))
@@ -56,21 +67,43 @@ export const ServingUsageLive = Layer.scoped(ServingUsage, Effect.gen(function* 
       } catch (error) { db.close(); throw error }
     })
   })
+  if (Option.isSome(localModels)) {
+    const migrate = (models: readonly LocalModel[]) => lock.withPermits(1)(Effect.gen(function* () {
+      if (models.length === 0) return
+      const db = yield* open
+      yield* operation(() => {
+        const rows = db.query("SELECT DISTINCT model FROM usage").all() as ReadonlyArray<{ readonly model: string }>
+        for (const { model } of rows) {
+          const canonical = canonicalLocalModelId(models, model as ModelId)
+          if (canonical !== model) {
+            db.query("UPDATE usage SET model = ? WHERE model = ?").run(canonical, model)
+          }
+        }
+      })
+    })).pipe(Effect.catchAll(() => Effect.void))
+    yield* localModels.value.states.pipe(
+      Stream.runForEach(({ models }) => migrate(models)),
+      Effect.forkScoped,
+    )
+  }
   const record = (value: ServingUsageRecord) => lock.withPermits(1)(Effect.gen(function* () {
     const db = yield* open
-    const record = yield* Schema.decodeUnknown(ServingUsageRecord)(value).pipe(Effect.mapError(() => new ServingUsageFailed({ message: "Invalid usage evidence." })))
+    const parsed = yield* Schema.decodeUnknown(ServingUsageRecord)(value).pipe(Effect.mapError(() => new ServingUsageFailed({ message: "Invalid usage evidence." })))
+    const models = yield* currentModels
+    const model = canonicalize(parsed.model, models)
     yield* operation(() => db.query("INSERT OR IGNORE INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
-      record.id, record.model, record.completedAt, record.input, record.cached, record.output,
-      record.generationMs, record.firstTokenMs, Number(record.complete),
+      parsed.id, model, parsed.completedAt, parsed.input, parsed.cached, parsed.output,
+      parsed.generationMs, parsed.firstTokenMs, Number(parsed.complete),
     ))
   })).pipe(Effect.catchAll(error => Effect.sync(() => { recordingFailures++ }).pipe(Effect.zipRight(Effect.logError(error.message)))))
   const read = (request: ServingUsageRequest) => lock.withPermits(1)(Effect.gen(function* () {
     const db = yield* open
+    const knownModels = yield* currentModels
     return yield* operation(() => {
       const zone = DateTime.setZoneNamed(DateTime.unsafeNow(), request.timeZone)
       if (Option.isNone(zone)) throw new Error("Invalid time zone")
       const since = request.period === "Today" ? DateTime.toEpochMillis(DateTime.startOf(zone.value, "day")) : 0
-      const model = Option.getOrNull(request.model)
+      const model = Option.getOrNull(Option.map(request.model, (id) => canonicalize(id, knownModels)))
       const totals = db.query(`SELECT COUNT(*) AS requests,
         COALESCE(SUM(complete = 0), 0) AS incompleteRequests,
         COALESCE(SUM(input), 0) AS inputTokens, COALESCE(SUM(cached), 0) AS cachedInputTokens,

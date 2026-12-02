@@ -1,8 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest"
-import { Effect, Layer, Option } from "effect"
+import { Effect, Layer, Option, Stream } from "effect"
 import { BunFileSystem, BunPath } from "@effect/platform-bun"
 import { GlobalStorage, makeGlobalStorage } from "@magnitudedev/storage"
 import { ServingModelId, type ServingUsageRequest } from "@magnitudedev/acn-protocol"
+import { LocalModels } from "./local-models"
 import { ServingUsage, ServingUsageLive, ServingUsageRecord } from "./serving-usage"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -109,4 +110,63 @@ it("handles fractional-offset midnight and the repeated hour at fall DST", async
   vi.restoreAllMocks()
   expect(values[0]).toMatchObject({ dailyActivity: expect.arrayContaining([{ date: "2026-11-01", totalTokens: 480 }]) })
   expect(values[1]).toMatchObject({ dailyActivity: expect.arrayContaining([{ date: "2026-11-01", totalTokens: 360 }, { date: "2026-11-02", totalTokens: 120 }]) })
+})
+
+it("migrates historical legacy aliases and canonicalizes new records so usage models never duplicate", async () => {
+  const directory = root()
+  const canonicalLfm = ServingModelId.make("hf:LiquidAI/LFM3-1.7B-GGUF/LFM3-1.7B-QAD-Q4_0.gguf")
+  const legacyLfm = ServingModelId.make("lfm3-1.7b:gguf:q4-qat")
+  const canonicalRetired = ServingModelId.make("hf:unsloth/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-UD-Q8_K_XL.gguf")
+  const legacyRetired = ServingModelId.make("qwen3.5-0.8b:gguf:q8")
+
+  // Simulate pre-upgrade historical rows recorded under legacy IDs (before LocalModels knows aliases).
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    const store = yield* ServingUsage
+    yield* store.record(record("hist-lfm", { model: legacyLfm }))
+    yield* store.record(record("hist-retired", { model: legacyRetired }))
+  }).pipe(Effect.provide(layer(directory)))))
+
+  const localState = {
+    models: [
+      { _tag: "Catalog", modelId: canonicalLfm, catalogData: { aliases: [legacyLfm] } },
+      { _tag: "Custom", modelId: canonicalRetired, aliases: [legacyRetired] },
+    ],
+  }
+  const localLayer = Layer.succeed(LocalModels, {
+    state: Effect.succeed(localState),
+    changes: Stream.empty,
+    states: Stream.make(localState),
+    refresh: Effect.void,
+  } as never)
+  const upgradedLayer = ServingUsageLive.pipe(
+    Layer.provide(Layer.mergeAll(
+      BunFileSystem.layer,
+      BunPath.layer,
+      Layer.succeed(GlobalStorage, makeGlobalStorage({ root: directory })),
+      localLayer,
+    )),
+  )
+
+  const [all, byCanonical, byLegacy] = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    yield* Effect.sleep("40 millis")
+    const store = yield* ServingUsage
+    yield* store.record(record("post-canonical", { model: canonicalLfm }))
+    yield* store.record(record("post-legacy-api", { model: legacyLfm }))
+    return [
+      yield* store.read(query),
+      yield* store.read({ ...query, model: Option.some(canonicalLfm) }),
+      yield* store.read({ ...query, model: Option.some(legacyLfm) }),
+    ]
+  }).pipe(Effect.provide(upgradedLayer))))
+
+  expect(all).toMatchObject({
+    _tag: "Available",
+    requests: 4,
+    models: [
+      { id: canonicalLfm, requests: 3 },
+      { id: canonicalRetired, requests: 1 },
+    ],
+  })
+  expect(byCanonical).toMatchObject({ _tag: "Available", requests: 3 })
+  expect(byLegacy).toMatchObject({ _tag: "Available", requests: 3 })
 })

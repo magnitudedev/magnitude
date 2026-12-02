@@ -1,6 +1,6 @@
 import { Option } from "effect"
 import { Result, useAtomValue } from "@effect-atom/atom-react"
-import type { InferenceModel, LocalModelsState } from "@magnitudedev/sdk"
+import { canonicalLocalModelId, findLocalModelById, type InferenceModel, type LocalModelsState, type ProviderModelId } from "@magnitudedev/sdk"
 import {
   activeLocalModel,
   formatLocalModelDisplayName,
@@ -53,8 +53,11 @@ export function useChatModels() {
     ? result.value.data.filter((model) =>
         model.architecture.input_modalities.includes("text") && model.architecture.output_modalities.includes("text"))
     : []
+  const resolveModelId = (id: string): string => Result.isSuccess(local)
+    ? canonicalLocalModelId(local.value.models, id as ProviderModelId)
+    : id
   const localFor = (id: string) => Result.isSuccess(local)
-    ? local.value.models.find((model) => Option.contains(localModelProviderModelId(model), id))
+    ? Option.getOrUndefined(findLocalModelById(local.value.models, id as ProviderModelId))
     : undefined
   const nameOf = (model: InferenceModel) => {
     const found = localFor(model.id)
@@ -74,5 +77,5 @@ export function useChatModels() {
   }
   const active = Result.isSuccess(local) ? Option.flatMap(activeLocalModel(local.value), ({ model }) => localModelProviderModelId(model)) : Option.none<string>()
   const preferred = Option.getOrUndefined(Option.filter(active, (id) => models.some((model) => model.id === id))) ?? models[0]?.id
-  return { result, local, models, preferred, localFor, nameOf, contextFor, contextLimitFor }
+  return { result, local, models, preferred, resolveModelId, localFor, nameOf, contextFor, contextLimitFor }
 }

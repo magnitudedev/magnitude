@@ -1034,6 +1034,33 @@ describe("drafter changes", () => {
     const result = await run((commands) => commands.setModelDrafter(CustomFormModelIdSchema.make("hf:a/b/c.gguf"), { _tag: "None" }).pipe(Effect.either))
     expect(result._tag === "Left" && result.left._tag).toBe("LocalModelMutationFailed")
   })
+
+  it("refuses recommended models by canonical hf ID or legacy alias with catalog_model_drafter_fixed", async () => {
+    const recommended = HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf")
+    const legacy = CatalogFormModelIdSchema.make("qwen3.6-35b-a3b:gguf:q4")
+    const { run } = harness({
+      catalog: [{ id: recommended, source: { aliases: Option.some([legacy]) } }] as unknown as readonly CatalogModelSource[],
+    })
+    const results = await run((commands) => Effect.all([
+      commands.setModelDrafter(recommended, { _tag: "None" }).pipe(Effect.flip),
+      commands.setModelDrafter(legacy, { _tag: "None" }).pipe(Effect.flip),
+    ]))
+    expect(results[0]).toMatchObject({ _tag: "LocalModelMutationFailed", code: "catalog_model_drafter_fixed" })
+    expect(results[1]).toMatchObject({ _tag: "LocalModelMutationFailed", code: "catalog_model_drafter_fixed" })
+  })
+
+  it("resolves a retired catalog model's legacy alias when changing its drafter", async () => {
+    const retiredLegacy = CatalogFormModelIdSchema.make("qwen3.5-9b:gguf:q4")
+    const { run } = harness({
+      customModels: [nativeCustomModel({ modelId: addedId, aliases: [retiredLegacy] })],
+    })
+    const drafters = await run((commands, models) =>
+      commands.setModelDrafter(retiredLegacy, { _tag: "None" }).pipe(
+        Effect.zipRight(models.get),
+        Effect.map(({ drafters }) => drafters),
+      ))
+    expect(drafters[addedId]).toEqual({ _tag: "None" })
+  })
 })
 
 describe("removal by origin", () => {
@@ -1218,6 +1245,18 @@ describe("stored IDs following the models they name", () => {
     const config = await run((_, models) => renamedTo(models, (current) => current.hidden.includes(external)))
     expect(config.hidden).toEqual([external])
     expect(config.drafters).toEqual({})
+  })
+
+  it("renames a legacy catalog ID in hidden to its canonical hf catalog ID via catalog sources", async () => {
+    const canonical = HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf")
+    const legacy = CatalogFormModelIdSchema.make("qwen3.5-4b:gguf:q4")
+    const { run } = harness({
+      config: customModelsConfig({ hidden: [legacy] }),
+      catalog: [{ id: canonical, source: { aliases: Option.some([legacy]) } }] as unknown as readonly CatalogModelSource[],
+      localModelsChange: true,
+    })
+    const config = await run((_, models) => renamedTo(models, (current) => current.hidden.includes(canonical)))
+    expect(config.hidden).toEqual([canonical])
   })
 
   it("keeps IDs that name no listed model as they are", async () => {

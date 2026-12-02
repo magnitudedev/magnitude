@@ -274,7 +274,7 @@ const AddHuggingFaceModel = Rpc.make("AddHuggingFaceModel", {
 
 /** Adds, changes, or turns off a custom model's drafter; downloads only the drafter when needed. */
 const SetModelDrafter = Rpc.make("SetModelDrafter", {
-  payload: Schema.Struct({ modelId: CustomFormModelIdSchema, drafter: DrafterChoiceSchema }),
+  payload: Schema.Struct({ modelId: ModelIdSchema, drafter: DrafterChoiceSchema }),
   success: Schema.Struct({ drafter: optional(DrafterCandidateSchema), drafterDownloadStarted: Schema.Boolean }),
   error: CustomModelMutationError,
 }).pipe(atMostOnce)

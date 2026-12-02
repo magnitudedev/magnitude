@@ -164,8 +164,6 @@ describe("inference argument validation", () => {
     [() => searchHuggingFace("qwen", { limit: "51" }), "Limit must be an integer from 1 to 50"],
     [() => searchHuggingFace("qwen", { limit: "0" }), "Limit must be an integer from 1 to 50"],
     [() => showModel("/models/qwen.gguf"), "Expected a model ID, a Hugging Face link, or owner/repo[:QUANT]: /models/qwen.gguf"],
-    [() => setModelDrafter("test:gguf:q4", "auto"),
-      "test:gguf:q4 is a recommended model. Recommended models keep the drafter Magnitude ships with them; it changes only when you update with `magnitude models pull test:gguf:q4`."],
     [() => setModelDrafter("garbage", "auto"), "Invalid model ID: garbage"],
     [() => hideModel("nope"), "Invalid model ID: nope"],
     [() => unhideModel("nope"), "Invalid model ID: nope"],

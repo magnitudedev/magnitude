@@ -170,7 +170,7 @@ export interface CustomModelCommandsApi {
     readonly force: boolean
   }) => Effect.Effect<AddedModel, CustomModelMutationError>
   readonly setModelDrafter: (
-    modelId: CustomFormModelId,
+    modelId: ModelId,
     drafter: DrafterChoice,
   ) => Effect.Effect<ChosenDrafter, CustomModelMutationError>
   readonly hide: (modelId: ModelId) => Effect.Effect<void, LocalModelMutationFailed>
@@ -710,7 +710,8 @@ export const CustomModelCommandsLive: Layer.Layer<
 
   const rowFor = (modelId: ModelId) => localModels.state.pipe(Effect.map((state) => Option.fromNullable(
     [...state.models, ...state.hidden].find((model): model is CustomLocalModel =>
-      model._tag === "Custom" && sameModelId(model.modelId, modelId)),
+      model._tag === "Custom"
+      && (sameModelId(model.modelId, modelId) || model.aliases.some((alias) => sameModelId(alias, modelId)))),
   )))
 
   /** A recommended model's ID for one of its aliases (legacy `<base>:<variant>` or external `local:` copy). */
@@ -955,9 +956,19 @@ export const CustomModelCommandsLive: Layer.Layer<
       }
     }).pipe(Effect.catchAll(toMutation)),
 
-    setModelDrafter: (modelId, drafter) => Effect.gen(function* () {
-      const row = yield* rowFor(modelId)
-      if (Option.isNone(row)) return yield* notFound(modelId)
+    setModelDrafter: (requested, drafter) => Effect.gen(function* () {
+      const catalogAlias = yield* catalogModelForAlias(requested)
+      const canonicalCatalog = Option.getOrElse(catalogAlias, () => requested)
+      if (Option.isSome(catalogAlias) || (yield* isKnownCatalogModel(requested))) {
+        return yield* new LocalModelMutationFailed({
+          code: "catalog_model_drafter_fixed",
+          message: `${canonicalCatalog} is a recommended model. Recommended models keep the drafter Magnitude ships with them; it changes only when you update with \`magnitude models pull ${canonicalCatalog}\`.`,
+          retryable: false,
+        })
+      }
+      const row = yield* rowFor(requested)
+      if (Option.isNone(row)) return yield* notFound(requested)
+      const modelId = row.value.modelId
       const chosen = yield* chooseDrafter({ _tag: "Model", modelId }, drafter)
       const recommended = Option.map(row.value.recommendedDrafter, ({ reference }) => reference)
       yield* customModels.modify((config) => Effect.succeed([undefined,
@@ -1119,13 +1130,21 @@ export const CustomModelCommandsLive: Layer.Layer<
   // external aliases become canonical IDs, and older `local:` labels become the current one.
   yield* localModels.changes.pipe(
     Stream.runForEach(() => Effect.gen(function* () {
-      const { models, hidden } = yield* localModels.state
-      const catalogIds = new Set<string>(models.filter((model) => model._tag === "Catalog").map(({ modelId }) => modelId))
+      const [{ models, hidden }, { catalogModels }] = yield* Effect.all([localModels.state, sources.state])
+      const catalogIds = new Set<string>(catalogModels.map(({ id }) => id))
+      const catalogAliasMap = new Map<string, ModelId>()
+      for (const entry of catalogModels) {
+        for (const alias of Option.getOrElse(entry.source.aliases, () => [])) {
+          catalogAliasMap.set(alias, entry.id)
+        }
+      }
+      const canonical = (modelId: ModelId): ModelId =>
+        catalogAliasMap.get(modelId) ?? canonicalLocalModelId([...models, ...hidden], modelId)
       yield* customModels.modify((config) => Effect.succeed([undefined,
         withCanonicalReferences(
           config,
-          (modelId) => canonicalLocalModelId([...models, ...hidden], modelId),
-          (modelId) => catalogIds.has(modelId),
+          canonical,
+          (modelId) => catalogIds.has(modelId) || models.some((model) => model._tag === "Catalog" && model.modelId === modelId),
         )] as const))
     }).pipe(
       Effect.catchAll((error) => Effect.logWarning(`Unable to rename stored model references: ${error.message}`)),

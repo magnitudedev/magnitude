@@ -1,11 +1,9 @@
 import {
   AutomaticModelLocationKindSchema,
-  CustomFormModelIdSchema,
   ModelIdSchema,
   ModelLocationSchema,
   Models,
   type AutomaticModelLocationKind,
-  type CustomFormModelId,
   type ModelId,
   type ModelLocation,
   type ModelLocationKind,
@@ -17,7 +15,6 @@ import { resolveDrafterChoice } from "./hugging-face-runtime"
 import { withClient, type CliModelsClient } from "./inference-client"
 import {
   absolutePath,
-  decodeCustomModelId,
   decodeModelId,
   ModelCommandError,
   parseDrafterArgument,
@@ -36,7 +33,7 @@ export const catalogDrafterRefusal = (modelId: string): string =>
   `${modelId} is a recommended model. Recommended models keep the drafter Magnitude ships with them; it changes only when you update with \`magnitude models pull ${modelId}\`.`
 
 export const SetDrafterResultSchema = Schema.extend(
-  Schema.Struct({ modelId: CustomFormModelIdSchema }),
+  Schema.Struct({ modelId: ModelIdSchema }),
   Models.setModelDrafter.successSchema,
 )
 export type SetDrafterResult = typeof SetDrafterResultSchema.Type
@@ -53,7 +50,7 @@ export const renderSetDrafter = (result: SetDrafterResult, requested: DrafterArg
   ].join("\n")),
 })
 
-export const setDrafter = (client: CliModelsClient, modelId: CustomFormModelId, argument: DrafterArgument) =>
+export const setDrafter = (client: CliModelsClient, modelId: ModelId, argument: DrafterArgument) =>
   Effect.gen(function* () {
     const drafter = yield* resolveDrafterChoice(client, { _tag: "Model", modelId }, argument)
     const result = yield* client.models.setModelDrafter({ modelId, drafter })
@@ -62,7 +59,7 @@ export const setDrafter = (client: CliModelsClient, modelId: CustomFormModelId, 
 
 export const setModelDrafter = (modelInput: string, drafterInput: string, options: JsonOption = {}) => commandEffect({
   effect: Effect.gen(function* () {
-    const modelId = yield* decodeCustomModelId(modelInput.trim(), catalogDrafterRefusal)
+    const modelId = yield* decodeModelId(modelInput.trim())
     const argument = yield* parseDrafterArgument(drafterInput)
     const result = yield* withClient((client) => setDrafter(client, modelId, argument))
     return { result, requested: argument._tag }

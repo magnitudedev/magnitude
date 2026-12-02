@@ -1,9 +1,12 @@
 import { FileSystem } from "@effect/platform"
-import { Context, Effect, Layer, Option, Schema } from "effect"
+import { Context, Effect, Layer, Option, Schema, Stream } from "effect"
 import {
+  canonicalLocalModelId,
   Chat,
   ChatModelDefaults,
   ChatModelDefaultsFailed,
+  type LocalModel,
+  type ModelId,
   type SavedChatModelDefaults,
   type ServingModelId,
 } from "@magnitudedev/acn-protocol"
@@ -15,6 +18,7 @@ import {
   readStructuredFile,
 } from "@magnitudedev/storage"
 import { AcnChanges } from "../changes"
+import { LocalModels } from "../local-models"
 import { AcnHost } from "../server-settings"
 
 export interface ChatModelDefaultsStoreApi {
@@ -41,13 +45,36 @@ export const readableModelDefaults = (entries: Readonly<Record<string, unknown>>
     )
   )
 
+/**
+ * Moves any saved chat-model default whose key is an alias (such as a legacy `<base>:<variant>` ID)
+ * to the model's canonical ID, keeping an existing canonical entry if both are already present.
+ */
+export const canonicalizeModelDefaults = (
+  entries: Readonly<Record<string, unknown>>,
+  models: readonly LocalModel[],
+): { readonly entries: Readonly<Record<string, unknown>>; readonly changed: boolean } => {
+  let changed = false
+  const next: Record<string, unknown> = {}
+  for (const [model, value] of Object.entries(entries)) {
+    const canonical = canonicalLocalModelId(models, model as ModelId)
+    if (canonical !== model) {
+      changed = true
+      if (!(canonical in entries) && !(canonical in next)) next[canonical] = value
+    } else {
+      next[model] = value
+    }
+  }
+  return { entries: changed ? next : entries, changed }
+}
+
 /** Saved model defaults live in config.json beside the other server settings. */
-export const ChatModelDefaultsStoreLive = Layer.effect(
+export const ChatModelDefaultsStoreLive = Layer.scoped(
   ChatModelDefaultsStore,
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
     const host = yield* AcnHost
     const changes = yield* AcnChanges
+    const localModels = yield* Effect.serviceOption(LocalModels)
     const storage = makeGlobalStorage({ root: host.dataDir })
     const config = yield* makeConfigStorage().pipe(Effect.provideService(GlobalStorage, storage))
     const unwritable = () => new ChatModelDefaultsFailed({ reason: "unwritable" })
@@ -61,6 +88,24 @@ export const ChatModelDefaultsStoreLive = Layer.effect(
           Effect.mapError(unwritable),
           Effect.zipRight(changes.publish({ operation: Chat.listModelDefaults._tag }))
         )
+
+    if (Option.isSome(localModels)) {
+      const migrate = (models: readonly LocalModel[]) =>
+        readStructuredFile(storage.paths.configFile, MagnitudeConfigSchema.pick("chatModelDefaults")).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.flatMap((result) => {
+            if (result._tag !== "Present" || Option.isNone(result.value.chatModelDefaults)) return Effect.void
+            const { changed } = canonicalizeModelDefaults(result.value.chatModelDefaults.value, models)
+            if (!changed) return Effect.void
+            return update((saved) => canonicalizeModelDefaults(saved, models).entries)
+          }),
+          Effect.catchAll(() => Effect.void),
+        )
+      yield* localModels.value.states.pipe(
+        Stream.runForEach(({ models }) => migrate(models)),
+        Effect.forkScoped,
+      )
+    }
 
     return ChatModelDefaultsStore.of({
       list: readStructuredFile(storage.paths.configFile, MagnitudeConfigSchema.pick("chatModelDefaults")).pipe(

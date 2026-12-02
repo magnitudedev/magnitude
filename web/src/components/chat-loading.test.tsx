@@ -8,8 +8,8 @@ import {
   type AgentClient,
   type ApplicationSession,
 } from "@magnitudedev/client-common"
-import { makeSetupModel } from "@magnitudedev/client-common/fixtures/model"
-import { InferenceModelsResponseSchema, type LocalModelsState } from "@magnitudedev/sdk"
+import { makeSetupModel, providerModelId } from "@magnitudedev/client-common/fixtures/model"
+import { CatalogFormModelIdSchema, ChatAssistantMessage, InferenceModelsResponseSchema, SessionId, type ChatUpdate, type LocalModelsState } from "@magnitudedev/sdk"
 import { SessionProvider } from "../session"
 import type { ServiceObservation } from "../service-view"
 import { ChatPage } from "./chat"
@@ -88,11 +88,15 @@ describe("ChatPage startup loading state", () => {
     servable = Result.initial(),
     defaults = Result.initial(),
     local = Result.initial(),
+    chatId = null,
+    watched = Result.initial(),
   }: {
     observation: ServiceObservation
     servable?: Result.Result<{ readonly data: readonly (typeof inferenceModel)[] }, unknown>
     defaults?: Result.Result<Record<string, never>, unknown>
     local?: Result.Result<LocalModelsState, unknown>
+    chatId?: SessionId | null
+    watched?: Result.Result<ChatUpdate, unknown>
   }) => {
     const localModelsService = { state: Atom.make(local) }
     const client = {
@@ -101,6 +105,7 @@ describe("ChatPage startup loading state", () => {
         ListServableModels: () => Atom.make({ result: servable }),
       },
       Chat: {
+        WatchChat: () => Atom.make({ result: watched }),
         ListChatModelDefaults: () => Atom.make({ result: defaults }),
         StartChat: Atom.make(Result.initial()),
         SendChatMessage: Atom.make(Result.initial()),
@@ -115,7 +120,7 @@ describe("ChatPage startup loading state", () => {
       },
     } as unknown as ApplicationSession
     return renderToStaticMarkup(
-      <RegistryProvider initialValues={[[selectedChat, null]]}>
+      <RegistryProvider initialValues={[[selectedChat, chatId]]}>
         <AgentClientProvider tag={client}>
           <SessionProvider session={session}>
             <ChatPage observation={observation} />
@@ -165,5 +170,43 @@ describe("ChatPage startup loading state", () => {
     expect(html).toContain("New chat")
     expect(html).toContain("Qwen Test")
     expect(html).not.toContain('data-slot="skeleton"')
+  })
+
+  it("resolves a legacy catalog alias stored in an older chat transcript to the canonical served hf model", () => {
+    const legacyAlias = CatalogFormModelIdSchema.make("setup-model:gguf:q4")
+    const base = makeSetupModel(true)
+    const aliasedLocal: LocalModelsState = {
+      ...localState(true),
+      models: [{ ...base, catalogData: { ...base.catalogData, aliases: [legacyAlias] } }],
+    }
+    const servedHf = { ...inferenceModel, id: providerModelId, name: "Setup Model" } as unknown as typeof inferenceModel
+    const assistant = Schema.decodeUnknownSync(ChatAssistantMessage)({
+      type: "assistant",
+      id: "resp-1",
+      model: legacyAlias,
+      settings: { systemPrompt: "", stop: [] },
+      started: 100,
+      content: [{ type: "text", text: "Hello from the past", time: { started: 100, ended: 200 } }],
+      end: { time: 200, outcome: { type: "finished", finishReason: "stop" } },
+    })
+    const chatId = SessionId.make("legacy-chat")
+    const watched: ChatUpdate = {
+      _tag: "open",
+      summary: { id: chatId, title: "Old chat", time: { created: 100, updated: 200 }, running: false },
+      messages: [assistant],
+      live: Option.none(),
+    } as unknown as ChatUpdate
+    const html = renderChat({
+      observation: { service: Result.success({ _tag: "Ready" }), tray: Option.none(), canRetry: true },
+      servable: Result.success({ data: [servedHf] }),
+      defaults: Result.success({}),
+      local: Result.success(aliasedLocal),
+      chatId,
+      watched: Result.success(watched),
+    })
+    expect(html).toContain("Setup Model")
+    expect(html).toContain("Hello from the past")
+    expect(html).not.toContain("setup-model:gguf:q4")
+    expect(html).not.toContain("unavailable")
   })
 })
