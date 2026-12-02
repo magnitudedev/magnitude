@@ -226,8 +226,25 @@ type PlatformWatcher = notify::PollWatcher;
 #[cfg(not(windows))]
 type PlatformWatcher = notify::RecommendedWatcher;
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const WINDOWS_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// `PollWatcher` configuration for Windows.
+///
+/// Disables symlink/junction traversal (`follow_symlinks(false)`): missing roots watch their
+/// nearest existing ancestor non-recursively (e.g. `%LOCALAPPDATA%` when `%LOCALAPPDATA%\llama.cpp`
+/// does not exist yet), and `notify::Config::default()` sets `follow_symlinks: true`, causing
+/// `walkdir` to follow Windows' built-in self-referential junctions (such as
+/// `AppData\Local\Application Data -> AppData\Local`) and log a `Loop` warning on every poll.
+/// Configured root paths are already canonicalized by `WatchScope::from_target`, and symlink
+/// entries inside watched directories (such as Hugging Face cache snapshots) are still observed
+/// via their own link metadata without following directory cycles.
+#[cfg(any(windows, test))]
+fn windows_poll_config() -> notify::Config {
+    notify::Config::default()
+        .with_poll_interval(WINDOWS_POLL_INTERVAL)
+        .with_follow_symlinks(false)
+}
 
 /// A set of watches that calls `on_change` with the configured paths a burst of events concerned,
 /// once the burst has settled. Dropping it stops watching and reports a burst still settling.
@@ -274,10 +291,7 @@ impl RootWatcher {
             }
         };
         #[cfg(windows)]
-        let watcher_result = notify::PollWatcher::new(
-            event_handler,
-            notify::Config::default().with_poll_interval(WINDOWS_POLL_INTERVAL),
-        );
+        let watcher_result = notify::PollWatcher::new(event_handler, windows_poll_config());
         #[cfg(not(windows))]
         let watcher_result = notify::recommended_watcher(event_handler);
         let mut watcher = watcher_result
@@ -466,5 +480,68 @@ mod tests {
         assert!(!should_warn_watch_error(&prior, &path, denied));
         assert!(should_warn_watch_error(&prior, &path, "Not a directory"));
         assert!(should_warn_watch_error(&empty, &path, denied));
+    }
+
+    #[test]
+    fn windows_poll_config_disables_symlink_following_to_avoid_junction_loops() {
+        let config = windows_poll_config();
+        assert_eq!(config.poll_interval(), Some(WINDOWS_POLL_INTERVAL));
+        assert!(!config.follow_symlinks());
+
+        #[cfg(unix)]
+        {
+            let temporary = tempfile::tempdir().unwrap();
+            let ancestor = temporary.path().join("Local");
+            std::fs::create_dir_all(&ancestor).unwrap();
+            // Mirror Windows' built-in `AppData\Local\Application Data -> AppData\Local` junction.
+            std::os::unix::fs::symlink(&ancestor, ancestor.join("Application Data")).unwrap();
+
+            for mode in [RecursiveMode::NonRecursive, RecursiveMode::Recursive] {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let mut watcher = notify::PollWatcher::new(
+                    move |event| {
+                        let _ = sender.send(event);
+                    },
+                    config.with_manual_polling(),
+                )
+                .unwrap();
+                watcher.watch(&ancestor, mode).unwrap();
+                watcher.poll().unwrap();
+
+                let marker = ancestor.join(format!("llama.cpp-{mode:?}"));
+                std::fs::create_dir(&marker).unwrap();
+                watcher.poll().unwrap();
+
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut observed_marker = false;
+                while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+                    match receiver.recv_timeout(remaining) {
+                        Ok(Ok(event)) => {
+                            if event.paths.iter().any(|path| path == &marker) {
+                                observed_marker = true;
+                                break;
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            panic!(
+                                "poll watcher must not emit symlink loop errors in {mode:?} mode: {error:?}"
+                            );
+                        }
+                        Err(_) => break,
+                    }
+                }
+                drop(watcher);
+                for event in receiver.try_iter() {
+                    assert!(
+                        event.is_ok(),
+                        "poll watcher must not emit symlink loop errors in {mode:?} mode: {event:?}"
+                    );
+                }
+                assert!(
+                    observed_marker,
+                    "poll watcher must still observe new child entries in {mode:?} mode"
+                );
+            }
+        }
     }
 }
