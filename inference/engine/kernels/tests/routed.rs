@@ -4007,6 +4007,7 @@ fn metal_routed_experts_tile_m_128_nvfp4_matches_tile_m_32() {
                         up_scale: &no_scale,
                         activation: 0,
                         glu_limit: &no_limit(&device),
+                        chunk_div: &no_chunk_div(&device),
                     })
                     .unwrap()
                     .value,
@@ -4030,6 +4031,7 @@ fn metal_routed_experts_tile_m_128_nvfp4_matches_tile_m_32() {
                         records_down: &down,
                         up_scale: &no_scale,
                         activation: 2,
+                        chunk_div: &no_chunk_div(&device),
                     })
                     .unwrap()
                     .value,
