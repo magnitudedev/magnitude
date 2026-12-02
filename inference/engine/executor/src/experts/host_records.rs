@@ -2493,11 +2493,6 @@ impl HostRecords {
         may_evict: bool,
         mut copy: Option<&mut dyn FnMut(u32, u32) -> bool>,
     ) -> (bool, Vec<Staged>) {
-        if self.leased_records(target_records) {
-            return (true, Vec::new());
-        }
-        let mut unmapped = Vec::new();
-        let mut kept_in_lent = Vec::new();
         let records: Vec<u32> = match target_records {
             Some(subset) => subset.iter().copied().filter(|&r| r < self.lent).collect(),
             None => {
@@ -2510,7 +2505,12 @@ impl HostRecords {
                 (0..cap).collect()
             }
         };
-        for record in records {
+        if records.iter().all(|&r| self.is_claimed(r)) {
+            return (true, Vec::new());
+        }
+        let mut unmapped = Vec::new();
+        let mut kept_in_lent = Vec::new();
+        for &record in &records {
             match self.records[record as usize] {
                 Host::Claimed => {}
                 Host::Ready => self.set(record, Host::Claimed),
@@ -2597,7 +2597,7 @@ impl HostRecords {
                 self.set(record, Host::Claimed);
             }
         }
-        (self.leased_records(target_records), unmapped)
+        (records.iter().all(|&r| self.is_claimed(r)), unmapped)
     }
 
     /// Whether the prompt group holds every permanently lent record
@@ -3510,8 +3510,10 @@ mod tests {
         /// it.
         fn claim_record_of_lent_free(&mut self) -> bool {
             self.lent = 1;
+            self.seeded_from = 1;
             let claimed = self.lease(ScratchGroup::at(5, 1), |_, _| 0u64, false, None);
             self.lent = 0;
+            self.seeded_from = 0;
             claimed
         }
     }
@@ -3945,6 +3947,7 @@ mod tests {
             assert_eq!(tier.land((0, r as usize)), r);
         }
         tier.lent = 12;
+        tier.seeded_from = 12;
         // Only 2 lent records (`0` and `5`) are needed for the prompt group.
         let subset = [0u32, 5u32];
         assert!(tier.lease_records(scratch_group, Some(&subset), |_, _| 0u64, false, None).0);
