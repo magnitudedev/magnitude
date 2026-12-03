@@ -13,7 +13,7 @@ import { Button } from "./ui/button"
 import { ErrorNotice } from "./error-notice"
 import { ModelLogo } from "./model-logo"
 import { SkeletonLine } from "./page-skeletons"
-import { MemoryFigures } from "./memory-breakdown"
+import { MemoryFigures, type ActivePlacementSummary } from "./memory-breakdown"
 import { serviceIndicator } from "./service-indicator"
 
 const loadLabels: Record<ModelLoadStage, string> = {
@@ -63,6 +63,41 @@ export function SettingsStatus({ observation }: { observation: ServiceObservatio
     : Option.isSome(resident) || residency === undefined ? resident : null
   const pendingLabel = unavailable || Result.isFailure(models) ? "Unavailable" : loading ? "Available once loaded"
     : residency?._tag === "Stopping" ? "Releasing memory" : "Waiting for service"
+  const placement: ActivePlacementSummary | null = useMemo(() => {
+    if (residency?._tag !== "Ready" || !Result.isSuccess(hardware)) return null
+    const hw = hardware.value
+    const discreteGpus = hw.memoryDomains.filter(domain => domain.kind === "PhysicalDevice")
+    if (discreteGpus.length < 2) return null
+    const mesh = residency.mesh
+    const activeGpuCount = residency.devices?.length ?? mesh?.gpuCount ?? 1
+    const splitPercents = mesh?.splitPercents ?? []
+    const domainShares: Record<string, number> = {}
+    if (activeGpuCount > 1 && splitPercents.length > 1) {
+      const equal = splitPercents.every(p => p === splitPercents[0])
+      if (!equal) {
+        const activeDeviceIds = mesh?.devices ?? residency.devices?.map(d => d.deviceId) ?? []
+        activeDeviceIds.forEach((deviceId, index) => {
+          const share = splitPercents[index]
+          if (share === undefined) return
+          const acc = hw.accelerators.find(a => a.executors.some(e => e.deviceId === deviceId))
+          const exec = acc?.executors.find(e => e.deviceId === deviceId)
+          const vramDomain = exec?.memoryDomainIds.find(id =>
+            hw.memoryDomains.some(d => d.memoryDomainId === id && d.kind === "PhysicalDevice"),
+          )
+          if (vramDomain) domainShares[vramDomain] = share
+        })
+      }
+    }
+    const interconnect = mesh?.interconnect ?? hw.interconnect ?? null
+    return {
+      activeGpuCount,
+      totalGpuCount: discreteGpus.length,
+      ...(splitPercents.length > 0 ? { splitPercents } : {}),
+      ...(Object.keys(domainShares).length > 0 ? { domainShares } : {}),
+      interconnect,
+      ...(mesh?.singleGpuReason ? { singleGpuReason: mesh.singleGpuReason } : {}),
+    }
+  }, [residency, hardware])
   return <section aria-label="Status" className="mt-7">
     <h2 className="mb-2 px-1 text-xs font-medium uppercase tracking-wide text-slate-500">Status</h2>
     <div className="settings-status-card" aria-busy={reading}>
@@ -82,7 +117,7 @@ export function SettingsStatus({ observation }: { observation: ServiceObservatio
           {(service?._tag === "Unreachable" || service?._tag === "Reconnecting") && <Button size="sm" variant="outline" disabled={reconnecting.waiting} onClick={() => reconnect()}>Reconnect</Button>}
         </div>
       </div>
-      <MemoryFigures allocation={allocation} hardware={Result.value(hardware)} reading={reading} pendingLabel={pendingLabel} />
+      <MemoryFigures allocation={allocation} hardware={Result.value(hardware)} reading={reading} pendingLabel={pendingLabel} {...(placement ? { placement } : {})} />
       <div className="empty:hidden space-y-2 px-4 pb-3">
         {service && "message" in service && <ErrorNotice title={service._tag === "CleanupFailed" ? "Couldn’t confirm the service has stopped" : "The service couldn’t start"} description={service._tag === "CleanupFailed" ? "Some background work may still be running. Quit Magnitude to retry cleanup." : service.message} />}
         {Result.isFailure(observation.service) && <ErrorNotice title="Couldn’t read service status" description="Magnitude can’t confirm the service’s current state." />}

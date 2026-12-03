@@ -51,6 +51,9 @@
 .settings-memory-item > strong { color: var(--status-soft); font-weight: 500; font-variant-numeric: tabular-nums; }
 .settings-memory-key { width: 5px; height: 5px; border-radius: 1px; flex-shrink: 0; }
 .settings-memory-streaming { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 16px; margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--status-rule); font-size: 11px; line-height: 17px; color: var(--status-quiet); }
+.settings-memory-placement { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 16px; margin-bottom: 10px; padding-bottom: 9px; border-bottom: 1px solid var(--status-rule); font-size: 11px; line-height: 17px; color: var(--status-quiet); }
+.settings-memory-placement strong { font-weight: 500; color: var(--status-ink); }
+.settings-memory-placement-reason { color: var(--status-quiet); }
 .settings-memory-streaming-share { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 5px; color: var(--status-soft); }
 .settings-memory-streaming-share > strong { font-size: 12px; font-weight: 600; color: var(--status-ink); font-variant-numeric: tabular-nums; }
 .settings-memory-streaming-range { color: var(--status-quiet); font-variant-numeric: tabular-nums; }

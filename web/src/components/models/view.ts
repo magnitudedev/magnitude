@@ -12,6 +12,14 @@ export interface PlacementTier {
 
 export type PlacementPhrase = FitPlacementPhrase
 
+/** Per-GPU weight/memory allocation share for a multi-GPU placement. */
+export interface GpuSplitSlice {
+  readonly label: string
+  readonly name: string
+  readonly bytes: number
+  readonly percent: number
+}
+
 /** One quant of a model as this machine would run it. */
 export interface QuantView {
   readonly key: string
@@ -32,11 +40,25 @@ export interface QuantView {
   readonly servedContext: number | null
   readonly quality: string | null
   readonly missingDiskBytes: number
+  /** Active GPU count when the model spans multiple GPUs (`>= 2`). */
+  readonly gpuCount?: number
+  /** Per-GPU split breakdown shown in the PlacementBar tooltip when sharded. */
+  readonly gpuSplits?: readonly GpuSplitSlice[]
+  /** Plain-English reason when the solver keeps a model on 1 GPU on a multi-GPU machine. */
+  readonly singleGpuReason?: string | null
 }
 
+export type GpuInterconnect = "nvlink" | "pcie_p2p" | "pcie"
+
 export interface MachineGpu {
+  readonly id?: string
   readonly name: string
   readonly memoryBytes: number
+  /** Whether this GPU is currently enabled/participating (defaults to true for multi-GPU auto). */
+  readonly active?: boolean
+  readonly backend?: string
+  /** Optional reason if this GPU cannot join multi-GPU execution (e.g. Vulkan-only iGPU). */
+  readonly unavailableReason?: string | null
 }
 
 export interface MachineView {
@@ -46,6 +68,10 @@ export interface MachineView {
   readonly unifiedMemoryBytes: number | null
   readonly gpus: readonly MachineGpu[]
   readonly servingGpu: number
+  /** Whether Magnitude automatically chooses GPUs or uses a custom subset. */
+  readonly gpuMode?: "automatic" | "custom"
+  /** Pairwise interconnect between active GPUs, when 2+ GPUs are present. */
+  readonly interconnect?: GpuInterconnect | null
   readonly ramBytes: number
   readonly freeDiskBytes: number | null
 }

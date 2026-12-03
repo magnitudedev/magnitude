@@ -35,7 +35,7 @@ import {
   resolveModelId,
   withClient,
 } from "./inference-client"
-import { describeLocalHardware, formatContext } from "./inference-format"
+import { describeLocalHardware, formatContext, formatInterconnect } from "./inference-format"
 import { inspectionJson, readInspection, renderInspection, type InspectionView } from "./hugging-face-runtime"
 import { ExploreModelJsonSchema, LocalInferenceHardwareJsonSchema, LocalModelJsonSchema } from "./json-schemas"
 import {
@@ -355,12 +355,33 @@ const currentModel = (models: readonly LocalModel[]) => models.find((model) => {
   return state === "Requested" || state === "Loading" || state === "Ready" || state === "Stopping"
 })
 
+const currentModelPlacementLine = (model: LocalModel, hardware: LocalInferenceHardware): string | null => {
+  const residency = residencyState(model)
+  if (residency?._tag !== "Ready") return null
+  const discreteCount = hardware.memoryDomains.filter((d) => d.kind === "PhysicalDevice").length
+  if (discreteCount < 2) return null
+  const mesh = residency.mesh
+  const activeCount = residency.devices?.length ?? mesh?.gpuCount ?? 1
+  if (activeCount > 1) {
+    const parts = [`Across ${activeCount} GPUs`]
+    if (mesh && mesh.splitPercents.length === activeCount) {
+      parts.push(`${mesh.splitPercents.map((p) => `${p}%`).join(" / ")} split`)
+    }
+    const link = formatInterconnect(mesh?.interconnect ?? hardware.interconnect)
+    if (link !== null) parts.push(link)
+    return `  Placement: ${parts.join(" · ")}`
+  }
+  const suffix = mesh?.singleGpuReason ? ` (${mesh.singleGpuReason})` : ""
+  return `  Placement: GPU 1 of ${discreteCount}${suffix}`
+}
+
 export const renderHardware = ({ hardware, models }: HardwareView): string => {
   const presentation = describeLocalHardware(hardware)
   const current = currentModel(models)
   const allocation = current === undefined ? Option.none() : localModelAllocation(current)
   const plan = current === undefined ? Option.none() : activePlan(current)
   const memory = deriveHardwareMemoryView(hardware, allocation)
+  const placementLine = current === undefined ? null : currentModelPlacementLine(current, hardware)
   const sections = [
     presentation.system.name,
     `  ${presentation.system.details.join("\n  ")}`,
@@ -393,6 +414,7 @@ export const renderHardware = ({ hardware, models }: HardwareView): string => {
     "Current model",
     ...(current === undefined ? ["  None"] : [
       `  ${formatLocalModelDisplayName(current)} - ${residencyLabel(current)}`,
+      ...(placementLine !== null ? [placementLine] : []),
       ...Option.match(residencyFailureReason(current), { onNone: () => [], onSome: (reason) => [`  Reason: ${reason}`] }),
       ...Option.match(allocation, {
         onSome: (value) => [`  Context ${formatContext(value.contextWindowTokens)}`],
@@ -425,4 +447,152 @@ export const showHardware = (options: JsonOption = {}) => commandEffect({
   })).pipe(Effect.map(({ hardware, catalog }) => ({ hardware, models: catalogProducts(catalog) }))),
   render: renderHardware,
   json: asJson(options, hardwareJson),
+})
+
+export interface GpuEntryView {
+  readonly index: number
+  readonly name: string
+  readonly vramBytes: number | null
+  readonly backend: string
+  readonly active: boolean
+  readonly deviceId: string
+}
+
+export interface GpusView {
+  readonly mode: "automatic" | "custom"
+  readonly interconnect: string | null
+  readonly gpus: readonly GpuEntryView[]
+}
+
+export const gpusViewFromHardware = (hardware: LocalInferenceHardware): GpusView => {
+  const roles = deriveHardwareRoles(hardware)
+  const activeIds = new Set(
+    hardware.activeDeviceIds && hardware.activeDeviceIds.length > 0
+      ? hardware.activeDeviceIds
+      : [hardware.activeDeviceId],
+  )
+  const discrete = roles.devices.filter(({ dedicatedMemoryBytes }) => Option.isSome(dedicatedMemoryBytes))
+  const list = discrete.length > 0 ? discrete : roles.devices
+  const gpus: GpuEntryView[] = list.map((device, index) => {
+    const activeExec = device.accelerator.executors.find((e) => activeIds.has(e.deviceId))
+    const primaryExec = activeExec ?? device.accelerator.executors[0]
+    return {
+      index: index + 1,
+      name: device.accelerator.name.trim() || "GPU",
+      vramBytes: Option.getOrNull(device.dedicatedMemoryBytes),
+      backend: primaryExec ? formatLocalInferenceBackend(primaryExec.backend) : "Unknown",
+      active: activeExec !== undefined,
+      deviceId: primaryExec?.deviceId ?? "",
+    }
+  })
+  return {
+    mode: hardware.deviceSelectionMode ?? "automatic",
+    interconnect: formatInterconnect(hardware.interconnect),
+    gpus,
+  }
+}
+
+export const renderGpus = (view: GpusView): string => {
+  if (view.gpus.length === 0) {
+    return "No GPUs detected on this computer.\n"
+  }
+  const activeCount = view.gpus.filter((g) => g.active).length
+  const headerParts = [
+    `Mode: ${view.mode}`,
+    `${activeCount} of ${view.gpus.length} active`,
+    ...(activeCount > 1 && view.interconnect !== null ? [`Interconnect: ${view.interconnect}`] : []),
+  ]
+  return ensureTrailingNewline([
+    headerParts.join(" · "),
+    "",
+    renderTable(view.gpus, [
+      { heading: "GPU", value: (gpu) => String(gpu.index) },
+      { heading: "NAME", value: (gpu) => gpu.name },
+      { heading: "MEMORY", value: (gpu) => gpu.vramBytes === null ? "Unified" : formatMemoryCapacity(gpu.vramBytes) },
+      { heading: "BACKEND", value: (gpu) => gpu.backend },
+      { heading: "STATUS", value: (gpu) => gpu.active ? "Active" : "Inactive" },
+    ]).trimEnd(),
+  ].join("\n"))
+}
+
+export const GpusJsonSchema = Schema.Struct({
+  mode: Schema.Literal("automatic", "custom"),
+  interconnect: Schema.NullOr(Schema.String),
+  gpus: Schema.Array(Schema.Struct({
+    index: Schema.Int,
+    name: Schema.String,
+    vramBytes: Schema.NullOr(Schema.Int),
+    backend: Schema.String,
+    active: Schema.Boolean,
+  })),
+})
+
+export const gpusJson = jsonDocument(GpusJsonSchema, (view: GpusView) => ({
+  mode: view.mode,
+  interconnect: view.interconnect,
+  gpus: view.gpus.map(({ index, name, vramBytes, backend, active }) => ({
+    index,
+    name,
+    vramBytes,
+    backend,
+    active,
+  })),
+}))
+
+export const listGpus = (options: JsonOption = {}) => commandEffect({
+  effect: withClient((client) => readHardware(client)).pipe(Effect.map(gpusViewFromHardware)),
+  render: renderGpus,
+  json: asJson(options, gpusJson),
+})
+
+export const setGpus = (targets: readonly string[], options: JsonOption = {}) => commandEffect({
+  effect: withClient((client) => Effect.gen(function* () {
+    const tokens = targets
+      .flatMap((token) => token.split(","))
+      .map((token) => token.trim())
+      .filter((token) => token.length > 0)
+    if (tokens.length === 0) {
+      return yield* new ModelCommandError({ message: "Specify 'auto' or one or more GPU numbers (for example: magnitude gpus set 1 2)." })
+    }
+    const configuration = client.configuration
+    if (!configuration) {
+      return yield* new ModelCommandError({ message: "GPU device configuration is not available on this connection." })
+    }
+    const isAuto = tokens.length === 1 && (tokens[0]!.toLowerCase() === "auto" || tokens[0]!.toLowerCase() === "automatic")
+    if (isAuto) {
+      yield* configuration.setGpuDevices({ mode: "automatic", deviceIds: [] }).pipe(
+        Effect.mapError((error) => new ModelCommandError({
+          message: error instanceof Error ? error.message : String(error),
+        })),
+      )
+    } else {
+      const hardware = yield* readHardware(client)
+      const current = gpusViewFromHardware(hardware)
+      const deviceIds: string[] = []
+      for (const token of tokens) {
+        const numeric = Number(token)
+        const byIndex = Number.isInteger(numeric) && numeric >= 1 && numeric <= current.gpus.length
+          ? current.gpus[numeric - 1]
+          : undefined
+        const match = byIndex ?? current.gpus.find((gpu) => gpu.deviceId === token)
+        if (!match || !match.deviceId) {
+          return yield* new ModelCommandError({
+            message: `Unknown GPU '${token}'. Run 'magnitude gpus list' to see available GPUs (1-${current.gpus.length}).`,
+          })
+        }
+        if (!deviceIds.includes(match.deviceId)) {
+          deviceIds.push(match.deviceId)
+        }
+      }
+      yield* configuration.setGpuDevices({ mode: "custom", deviceIds }).pipe(
+        Effect.mapError((error) => new ModelCommandError({
+          message: error instanceof Error ? error.message : String(error),
+        })),
+      )
+    }
+    const updated = yield* readHardware(client)
+    return gpusViewFromHardware(updated)
+  })),
+  render: renderGpus,
+  json: asJson(options, gpusJson),
 })

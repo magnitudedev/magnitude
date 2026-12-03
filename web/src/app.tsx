@@ -71,6 +71,7 @@ import { HostNotices } from "./components/host-notices"
 import { ModelsScreen } from "./components/models/models-screen"
 import { NoModelsYet } from "./components/models/no-models"
 import { MachineCard, MachineStrip } from "./components/models/parts"
+import { useMachineGpuPicker } from "./components/models/gpu-picker"
 import { machineView } from "./components/models/machine"
 import { Explore, exploreFirst } from "./components/models/explore"
 import { WhatRuns } from "./components/models/explore-view"
@@ -93,7 +94,10 @@ const moveModelsCommand = (platform: string, from: string, to: string) => platfo
 /** The computer Magnitude runs on: its photo, name, memory and free disk. */
 function ThisMachine() {
   const hardware = useLocalInferenceHardware()
-  return Result.isSuccess(hardware) ? <MachineCard machine={machineView(hardware.value)} /> : <MachineCardSkeleton />
+  const gpuPicker = useMachineGpuPicker(Result.isSuccess(hardware) ? hardware.value : null)
+  return Result.isSuccess(hardware)
+    ? <MachineCard machine={machineView(hardware.value)} {...(gpuPicker ? { gpuPicker } : {})} />
+    : <MachineCardSkeleton />
 }
 
 /**

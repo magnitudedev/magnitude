@@ -53,6 +53,7 @@ import {
   addModelFolder,
   cancelDownload,
   familiesJson,
+  gpusViewFromHardware,
   hardwareJson,
   hideModel,
   inspectionJson,
@@ -65,6 +66,7 @@ import {
   removeModel,
   removeModelFolder,
   renderFamilies,
+  renderGpus,
   renderHardware,
   renderInspection,
   renderPreparation,
@@ -179,8 +181,10 @@ describe("inference argument validation", () => {
 describe("inference command surface", () => {
   it("puts finding, downloading, and running models under models", () => {
     const root = program()
-    expect(root.commands.map((command) => command.name())).toEqual(["hardware", "models"])
-    const models = root.commands[1]!
+    expect(root.commands.map((command) => command.name())).toEqual(["hardware", "gpus", "models"])
+    const gpus = root.commands[1]!
+    expect(gpus.commands.map((command) => command.name())).toEqual(["list", "set"])
+    const models = root.commands[2]!
     expect(models.commands.map((command) => command.name())).toEqual([
       "list", "recommend", "search", "show", "pull", "cancel", "load", "stop", "rm", "drafter", "hide", "unhide", "folders", "families",
     ])
@@ -190,7 +194,7 @@ describe("inference command surface", () => {
 
   it("accepts --json on every inference command", () => {
     const leaves = leafCommands(program())
-    expect(leaves.length).toBe(19)
+    expect(leaves.length).toBe(21)
     for (const command of leaves) {
       expect(command.options.map(({ long }) => long), command.name()).toContain("--json")
     }
@@ -206,6 +210,8 @@ describe("inference command surface", () => {
     ]))
     expect(shape).toEqual({
       "magnitude hardware": { arguments: [], options: [] },
+      "gpus list": { arguments: [], options: [] },
+      "gpus set": { arguments: ["<selection>"], options: [] },
       "models list": { arguments: [], options: ["--all"] },
       "models recommend": { arguments: [], options: ["--country", "--limit"] },
       "models search": { arguments: ["<query>"], options: ["--limit", "--more"] },
@@ -1391,5 +1397,46 @@ describe("hardware output", () => {
     expect(inconsistentGpu).not.toContain("Weights")
     expect(inconsistentGpu).not.toContain("Context")
     expect(inconsistentGpu).not.toContain("Overhead")
+  })
+
+  it("renders multi-GPU pool summary, interconnect, and GPU selection table", () => {
+    const base = makeHardware({ productName: Option.some("Linux workstation") })
+    const vram0 = LocalInferenceMemoryDomainIdSchema.make("cuda-0")
+    const vram1 = LocalInferenceMemoryDomainIdSchema.make("cuda-1")
+    const system = LocalInferenceMemoryDomainIdSchema.make("system")
+    const dualGpu = {
+      ...base,
+      accelerators: [
+        {
+          acceleratorId: LocalInferenceAcceleratorIdSchema.make("gpu0"),
+          name: "NVIDIA GeForce RTX 5090",
+          executors: [{ deviceId: LocalInferenceDeviceIdSchema.make("cuda:0"), backend: "cuda" as const, memoryDomainIds: [vram0] }],
+        },
+        {
+          acceleratorId: LocalInferenceAcceleratorIdSchema.make("gpu1"),
+          name: "NVIDIA GeForce RTX 5090",
+          executors: [{ deviceId: LocalInferenceDeviceIdSchema.make("cuda:1"), backend: "cuda" as const, memoryDomainIds: [vram1] }],
+        },
+      ],
+      activeDeviceId: LocalInferenceDeviceIdSchema.make("cuda:0"),
+      activeDeviceIds: [LocalInferenceDeviceIdSchema.make("cuda:0"), LocalInferenceDeviceIdSchema.make("cuda:1")],
+      deviceSelectionMode: "automatic" as const,
+      interconnect: "nvlink" as const,
+      memoryDomains: [
+        { memoryDomainId: system, kind: "System" as const, totalBytes: 128 * GiB, availableBytes: Option.some(96 * GiB) },
+        { memoryDomainId: vram0, kind: "PhysicalDevice" as const, totalBytes: 32 * GiB, availableBytes: Option.some(30 * GiB) },
+        { memoryDomainId: vram1, kind: "PhysicalDevice" as const, totalBytes: 32 * GiB, availableBytes: Option.some(30 * GiB) },
+      ],
+    }
+    const presentation = describeLocalHardware(dualGpu)
+    expect(presentation.system.details).toContain("2 of 2 GPUs active (automatic) · NVLink")
+    expect(presentation.accelerators).toEqual([
+      { name: "NVIDIA GeForce RTX 5090", details: "32 GB VRAM · CUDA acceleration · in use" },
+      { name: "NVIDIA GeForce RTX 5090", details: "32 GB VRAM · CUDA acceleration · in use" },
+    ])
+    const table = renderGpus(gpusViewFromHardware(dualGpu))
+    expect(table).toContain("Mode: automatic · 2 of 2 active · Interconnect: NVLink")
+    expect(table).toContain("NVIDIA GeForce RTX 5090")
+    expect(table).toContain("Active")
   })
 })

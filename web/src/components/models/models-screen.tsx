@@ -9,7 +9,7 @@ import { ActionTooltip, TooltipProvider } from "../ui/tooltip"
 import { ErrorNotice } from "../error-notice"
 import { ModelsSkeleton } from "./skeletons"
 import { cn } from "@/lib/utils"
-import { fitLabel } from "./parts"
+import { Badge, fitLabel } from "./parts"
 import { ownedModel, transferLabel, unrunnableFile } from "./data"
 import { Hidden, Unrunnable, YourModels, type OwnedModel, type UnrunnableFile } from "./your-models"
 import { DrafterDialog } from "./drafter-picker"
@@ -59,7 +59,14 @@ export function modelRowAction(
   switch (residency?._tag) {
     case "Requested": return <span className="flex items-center gap-2"><Status busy>Loading…</Status>{stop}</span>
     case "Loading": return <span className="flex items-center gap-2"><Status busy>Loading {Math.round(residency.fraction * 100)}%</Status>{stop}</span>
-    case "Ready": return <span className="flex items-center gap-2"><Status tone="running">Running</Status>{stop}</span>
+    case "Ready": {
+      const gpuCount = residency.devices?.length ?? residency.mesh?.gpuCount ?? 1
+      return <span className="flex items-center gap-2">
+        <Status tone="running">Running</Status>
+        {gpuCount > 1 && <Badge>{gpuCount} GPUs</Badge>}
+        {stop}
+      </span>
+    }
     case "Stopping": return <Status busy>Stopping…</Status>
   }
   if (state._tag === "InstallFailed" || state._tag === "UpdateFailed") {
