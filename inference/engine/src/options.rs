@@ -667,8 +667,23 @@ pub struct ReadyInfo {
     pub service: ServiceLimits,
     pub resources: ResourcePlanSummary,
     pub path: ExecutionPath,
-    /// The device the worker resolved and opened.
+    /// The device the worker resolved and opened (rank 0 for multi-device loads).
     pub device: seismic::ExecutorSelector,
+    /// All active execution devices in rank order (`[device]` for single-device loads,
+    /// every participating GPU for sharded multi-GPU loads).
+    #[serde(default)]
+    pub active_devices: Vec<seismic::ExecutorSelector>,
+    /// Per-rank weight share percentages (summing to 100) for sharded multi-GPU loads;
+    /// empty for single-device loads.
+    #[serde(default)]
+    pub split_percents: Vec<u8>,
+    /// Physical interconnect used across active devices when `active_devices.len() > 1`.
+    #[serde(default)]
+    pub interconnect: Option<seismic::InterconnectKind>,
+    /// When multiple GPUs were available to the load but the placement solver kept it on
+    /// one GPU, a short user-facing explanation.
+    #[serde(default)]
+    pub single_gpu_reason: Option<String>,
     /// The backend of the opened device the native path executes on.
     pub backend: seismic::BackendName,
     /// The memory heap's standing when readiness was published.

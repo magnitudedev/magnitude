@@ -455,33 +455,28 @@ pub struct MeshExecutionPlan<C: HeldCharge> {
     pub primary_draft: Option<ChargedDraft<C>>,
 }
 
-/// Select all participating devices for `manifest.device_selection` (`P >= 1`).
-pub fn select_mesh_devices(
+/// Select all participating devices for `selection` (`P >= 1`).
+pub fn select_mesh_devices_for(
     catalog: &Devices,
-    manifest: &ExecutionManifest,
+    path: magnitude_executor::ExecutionPath,
+    selection: &crate::options::DeviceSelection,
+    fallback_request: platform::DeviceRequest,
+    release: &platform::ReleaseRate,
+    kernel_cache: Option<&std::path::Path>,
 ) -> Result<Vec<SelectedDevice>, PlatformError> {
     use crate::options::DeviceSelection;
-    match &manifest.device_selection {
-        DeviceSelection::Single(request) => Ok(vec![platform::select_recorded(
-            catalog,
-            manifest.path,
-            *request,
-            &manifest.release,
-            manifest.kernel_cache.as_deref(),
-        )?]),
+    let select_one = |request: platform::DeviceRequest| {
+        platform::select_recorded(catalog, path, request, release, kernel_cache)
+    };
+    match selection {
+        DeviceSelection::Single(request) => Ok(vec![select_one(*request)?]),
         DeviceSelection::Mesh(selectors) => {
             if selectors.is_empty() {
-                return Ok(vec![select_load_device(catalog, manifest)?]);
+                return Ok(vec![select_one(fallback_request)?]);
             }
             let mut out = Vec::with_capacity(selectors.len());
             for &selector in selectors {
-                out.push(platform::select_recorded(
-                    catalog,
-                    manifest.path,
-                    platform::DeviceRequest::Selector(selector),
-                    &manifest.release,
-                    manifest.kernel_cache.as_deref(),
-                )?);
+                out.push(select_one(platform::DeviceRequest::Selector(selector))?);
             }
             Ok(out)
         }
@@ -489,7 +484,7 @@ pub fn select_mesh_devices(
             let topology = catalog.topology();
             let chosen_backend = match backend {
                 Some(b) => *b,
-                None => select_load_device(catalog, manifest)?.info.backend(),
+                None => select_one(fallback_request)?.info.backend(),
             };
             let selectors: Vec<seismic::ExecutorSelector> = topology
                 .executors()
@@ -506,20 +501,153 @@ pub fn select_mesh_devices(
                 .map(|ex| ex.selector())
                 .collect();
             if selectors.len() <= 1 {
-                return Ok(vec![select_load_device(catalog, manifest)?]);
+                return Ok(vec![select_one(fallback_request)?]);
             }
             let mut out = Vec::with_capacity(selectors.len());
             for selector in selectors {
-                out.push(platform::select_recorded(
-                    catalog,
-                    manifest.path,
-                    platform::DeviceRequest::Selector(selector),
-                    &manifest.release,
-                    manifest.kernel_cache.as_deref(),
-                )?);
+                out.push(select_one(platform::DeviceRequest::Selector(selector))?);
             }
             Ok(out)
         }
+    }
+}
+
+/// Select all participating devices for `manifest.device_selection` (`P >= 1`).
+pub fn select_mesh_devices(
+    catalog: &Devices,
+    manifest: &ExecutionManifest,
+) -> Result<Vec<SelectedDevice>, PlatformError> {
+    select_mesh_devices_for(
+        catalog,
+        manifest.path,
+        &manifest.device_selection,
+        manifest.device,
+        &manifest.release,
+        manifest.kernel_cache.as_deref(),
+    )
+}
+
+/// Discover the strongest GPU-to-GPU interconnect reported by `topology` among `selected`.
+pub fn topology_interconnect(
+    topology: &seismic::DeviceTopology,
+    selected: &[SelectedDevice],
+) -> Option<seismic::InterconnectKind> {
+    if selected.len() < 2 {
+        return None;
+    }
+    let selected_ids: Vec<seismic::ExecutorId> = selected.iter().map(|s| s.info.id()).collect();
+    let mut best: Option<seismic::InterconnectKind> = None;
+    for path in topology.transfer_paths() {
+        if selected_ids.contains(&path.by()) {
+            if let Some(kind) = path.interconnect() {
+                best = Some(match (best, kind) {
+                    (Some(seismic::InterconnectKind::NvLink), _)
+                    | (_, seismic::InterconnectKind::NvLink) => seismic::InterconnectKind::NvLink,
+                    (Some(seismic::InterconnectKind::PcieP2p), _)
+                    | (_, seismic::InterconnectKind::PcieP2p) => seismic::InterconnectKind::PcieP2p,
+                    _ => seismic::InterconnectKind::HostStaged,
+                });
+            }
+        }
+    }
+    best.or(Some(seismic::InterconnectKind::HostStaged))
+}
+
+/// Build read-only topology-derived link curves (opening no device) for preview and assessment.
+pub fn topology_group_links(
+    topology: &seismic::DeviceTopology,
+    selected: &[SelectedDevice],
+) -> std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve> {
+    let mut out = std::collections::BTreeMap::new();
+    if selected.len() < 2 {
+        return out;
+    }
+    let kind = topology_interconnect(topology, selected)
+        .unwrap_or(seismic::InterconnectKind::HostStaged);
+    let curve = match kind {
+        seismic::InterconnectKind::NvLink => magnitude_cost_model::LinkCurve::single_regime(
+            magnitude_cost_model::InterconnectKind::NvLink,
+            4e-6,
+            200e9,
+            8e-6,
+        ),
+        seismic::InterconnectKind::PcieP2p => magnitude_cost_model::LinkCurve::single_regime(
+            magnitude_cost_model::InterconnectKind::PcieP2p,
+            8e-6,
+            24e9,
+            12e-6,
+        ),
+        seismic::InterconnectKind::HostStaged => magnitude_cost_model::LinkCurve::single_regime(
+            magnitude_cost_model::InterconnectKind::HostStaged,
+            12e-6,
+            14e9,
+            18e-6,
+        ),
+    };
+    out.insert((0..selected.len()).collect(), curve);
+    out
+}
+
+/// Integer weight-share percentages (summing to 100) for a multi-device [`PlacementPlan`].
+/// Returns an empty vector for single-device placements.
+pub fn split_percents(placement: &magnitude_cost_model::PlacementPlan) -> Vec<u8> {
+    let weights = &placement.device_weight_bytes;
+    if weights.len() <= 1 {
+        return Vec::new();
+    }
+    let total: u128 = weights.iter().map(|&b| u128::from(b)).sum();
+    if total == 0 {
+        let base = (100usize / weights.len()) as u8;
+        let rem = 100usize % weights.len();
+        return (0..weights.len())
+            .map(|i| base + u8::from(i < rem))
+            .collect();
+    }
+    let mut floors: Vec<u8> = Vec::with_capacity(weights.len());
+    let mut remainders: Vec<(usize, u128)> = Vec::with_capacity(weights.len());
+    let mut sum: u16 = 0;
+    for (idx, &bytes) in weights.iter().enumerate() {
+        let scaled = u128::from(bytes) * 100;
+        let floor = (scaled / total) as u8;
+        let rem = scaled % total;
+        floors.push(floor);
+        remainders.push((idx, rem));
+        sum += u16::from(floor);
+    }
+    remainders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut leftover = 100u16.saturating_sub(sum) as usize;
+    for (idx, _) in remainders {
+        if leftover == 0 {
+            break;
+        }
+        floors[idx] = floors[idx].saturating_add(1);
+        leftover -= 1;
+    }
+    floors
+}
+
+/// Short explanation when multiple GPUs were available to the load, yet the placement
+/// solver kept it on a single GPU.
+pub fn single_gpu_fallback_reason(
+    candidate_count: usize,
+    placement: &magnitude_cost_model::PlacementPlan,
+    interconnect: Option<seismic::InterconnectKind>,
+) -> Option<String> {
+    if candidate_count < 2 || !placement.is_single_device() {
+        return None;
+    }
+    let link_name = match interconnect {
+        Some(seismic::InterconnectKind::NvLink) => "NVLink",
+        Some(seismic::InterconnectKind::PcieP2p) => "PCIe P2P",
+        Some(seismic::InterconnectKind::HostStaged) | None => "PCIe",
+    };
+    let gpu_num = placement.rank0_device() + 1;
+    if placement.break_even.single_gpu_fits {
+        Some(format!(
+            "Fits on GPU {gpu_num}. Splitting over {link_name} would be slower."
+        ))
+    } else {
+        Some(format!("Running on GPU {gpu_num}."))
     }
 }
 
@@ -554,12 +682,10 @@ pub fn weight_bytes_per_elem_from_package(
 }
 
 /// Derive a cost-model [`magnitude_cost_model::ModelGeometry`] from
-/// `manifest.definition` and `manifest.package`, pricing weight footprints from
-/// the actual resident tensor byte sizes in `package` rather than a hardcoded
-/// quantization constant.
-pub fn model_geometry_from_manifest(
+/// `definition` and an effective `weight_bytes_per_elem`.
+pub fn model_geometry_from_definition(
     definition: &magnitude_family_contracts::ModelDefinition,
-    package: &magnitude_artifacts::PackageManifest,
+    weight_bytes_per_elem: f64,
 ) -> magnitude_cost_model::ModelGeometry {
     let decoder = &definition.decoder;
     let hidden = decoder.hidden;
@@ -585,7 +711,6 @@ pub fn model_geometry_from_manifest(
             _ => None,
         })
         .unwrap_or(hidden.saturating_mul(4));
-    let weight_bytes_per_elem = weight_bytes_per_elem_from_package(package).unwrap_or(2.0);
     let mut geom = magnitude_cost_model::ModelGeometry::dense(
         hidden,
         ffn_intermediate,
@@ -601,38 +726,40 @@ pub fn model_geometry_from_manifest(
     geom
 }
 
-/// Derive a [`magnitude_cost_model::DeviceCapability`] for `dev` from its
-/// stored [`ExecutorCosts`] measurements when available
-/// ([`magnitude_cost_model::RateSource::Measured`]), or proportionally from its
-/// discovered hardware properties (`units`, backend, kind) when no measurement
-/// record has been stored yet ([`magnitude_cost_model::RateSource::Estimated`]).
-pub fn device_capability_for(
-    manifest: &ExecutionManifest,
+/// Derive a cost-model [`magnitude_cost_model::ModelGeometry`] from
+/// `manifest.definition` and `manifest.package`, pricing weight footprints from
+/// the actual resident tensor byte sizes in `package` rather than a hardcoded
+/// quantization constant.
+pub fn model_geometry_from_manifest(
+    definition: &magnitude_family_contracts::ModelDefinition,
+    package: &magnitude_artifacts::PackageManifest,
+) -> magnitude_cost_model::ModelGeometry {
+    let weight_bytes_per_elem = weight_bytes_per_elem_from_package(package).unwrap_or(2.0);
+    model_geometry_from_definition(definition, weight_bytes_per_elem)
+}
+
+/// Derive a [`magnitude_cost_model::DeviceCapability`] for `dev` from optional
+/// measured [`ExecutorCosts`] or proportional discovered hardware properties.
+pub fn device_capability_for_device(
     dev: &SelectedDevice,
     vram_available_bytes: u64,
+    measured_costs: Option<&magnitude_executor::assessment::ExecutorCosts>,
 ) -> magnitude_cost_model::DeviceCapability {
-    if let Some(kernels) = manifest.kernel_cache.as_deref() {
-        if let Measurements::Measured { costs, .. } = crate::assessment::stored_measurements(
-            &dev.reading.topology,
-            &dev.info,
-            kernels,
-            manifest.store(),
-        ) {
-            let bw = costs.first.activation.bytes_per_second.value;
-            let flops = costs.matrix_flops(seismic::Element::bf16());
-            let launch = costs.step_round_trip_seconds.value.max(costs.launch());
-            if bw.is_finite() && bw > 0.0 && flops.is_finite() && flops > 0.0 {
-                return magnitude_cost_model::DeviceCapability::measured(
-                    bw,
-                    flops,
-                    vram_available_bytes,
-                    if launch.is_finite() && launch > 0.0 {
-                        launch
-                    } else {
-                        10e-6
-                    },
-                );
-            }
+    if let Some(costs) = measured_costs {
+        let bw = costs.first.activation.bytes_per_second.value;
+        let flops = costs.matrix_flops(seismic::Element::bf16());
+        let launch = costs.step_round_trip_seconds.value.max(costs.launch());
+        if bw.is_finite() && bw > 0.0 && flops.is_finite() && flops > 0.0 {
+            return magnitude_cost_model::DeviceCapability::measured(
+                bw,
+                flops,
+                vram_available_bytes,
+                if launch.is_finite() && launch > 0.0 {
+                    launch
+                } else {
+                    10e-6
+                },
+            );
         }
     }
 
@@ -668,6 +795,30 @@ pub fn device_capability_for(
         vram_available_bytes,
         launch_overhead_seconds,
     )
+}
+
+/// Derive a [`magnitude_cost_model::DeviceCapability`] for `dev` from its
+/// stored [`ExecutorCosts`] measurements when available
+/// ([`magnitude_cost_model::RateSource::Measured`]), or proportionally from its
+/// discovered hardware properties (`units`, backend, kind) when no measurement
+/// record has been stored yet ([`magnitude_cost_model::RateSource::Estimated`]).
+pub fn device_capability_for(
+    manifest: &ExecutionManifest,
+    dev: &SelectedDevice,
+    vram_available_bytes: u64,
+) -> magnitude_cost_model::DeviceCapability {
+    let measured = manifest.kernel_cache.as_deref().and_then(|kernels| {
+        match crate::assessment::stored_measurements(
+            &dev.reading.topology,
+            &dev.info,
+            kernels,
+            manifest.store(),
+        ) {
+            Measurements::Measured { costs, .. } => Some(costs),
+            _ => None,
+        }
+    });
+    device_capability_for_device(dev, vram_available_bytes, measured.as_deref())
 }
 
 /// Derive the requested total KV/state VRAM budget in bytes AND the single-owner

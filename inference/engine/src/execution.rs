@@ -107,6 +107,14 @@ pub struct MeshLoadedDomain {
     pub measured_group_links:
         std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>,
     pub device: seismic::ExecutorSelector,
+    /// Ordered participating execution devices (`[device]` when `P == 1`,
+    /// all active ranks when `P >= 2`).
+    pub active_devices: Vec<seismic::ExecutorSelector>,
+    /// Number of candidate devices considered by the placement solver.
+    pub candidate_count: usize,
+    /// Physical interconnect class between the active devices, when `P >= 2`
+    /// or when multi-GPU candidates were compared against single-GPU.
+    pub interconnect: Option<seismic::InterconnectKind>,
     pub backend: seismic::BackendName,
     pub(crate) pricing: Option<LoadPricing>,
 }
@@ -184,23 +192,8 @@ pub fn discover_and_measure_group_links(
         return Ok(out);
     }
 
-    // Discover peer interconnect class from topology transfer paths (if reported).
-    let topology = catalog.topology();
-    let selected_ids: Vec<seismic::ExecutorId> = selected.iter().map(|s| s.info.id()).collect();
-    let mut interconnect = seismic::InterconnectKind::HostStaged;
-    for path in topology.transfer_paths() {
-        if selected_ids.contains(&path.by()) {
-            if let Some(kind) = path.interconnect() {
-                interconnect = match (interconnect, kind) {
-                    (seismic::InterconnectKind::NvLink, _)
-                    | (_, seismic::InterconnectKind::NvLink) => seismic::InterconnectKind::NvLink,
-                    (seismic::InterconnectKind::PcieP2p, _)
-                    | (_, seismic::InterconnectKind::PcieP2p) => seismic::InterconnectKind::PcieP2p,
-                    _ => seismic::InterconnectKind::HostStaged,
-                };
-            }
-        }
-    }
+    let interconnect = crate::planning::topology_interconnect(&catalog.topology(), selected)
+        .unwrap_or(seismic::InterconnectKind::HostStaged);
 
     let mut participants = Vec::with_capacity(selected.len());
     for (idx, (sel, dev)) in selected.iter().zip(opened_devices).enumerate() {
@@ -712,6 +705,10 @@ pub fn load_mesh_domain(
     let selected = crate::planning::select_mesh_devices(&catalog, manifest)
         .map_err(platform_error)?;
 
+    let candidate_count = selected.len();
+    let topology_interconnect =
+        crate::planning::topology_interconnect(&catalog.topology(), &selected);
+
     // Derive requested KV/state VRAM budget from manifest.service + kv_codec + definition.
     let (target_kv_budget_bytes, planned_history_rows) =
         crate::planning::requested_kv_plan(manifest, &selected[0])
@@ -749,6 +746,23 @@ pub fn load_mesh_domain(
         .shards
         .verify_prefill_decode_coverage(manifest.service.prefill_tokens() as u64, 1)
         .map_err(internal)?;
+
+    let measured_interconnect = measured_group_links
+        .values()
+        .next()
+        .map(|curve| match curve.interconnect {
+            magnitude_cost_model::InterconnectKind::NvLink => seismic::InterconnectKind::NvLink,
+            magnitude_cost_model::InterconnectKind::PcieP2p => seismic::InterconnectKind::PcieP2p,
+            magnitude_cost_model::InterconnectKind::HostStaged => {
+                seismic::InterconnectKind::HostStaged
+            }
+        })
+        .or(topology_interconnect);
+    let active_devices: Vec<seismic::ExecutorSelector> = mesh_plan
+        .devices
+        .iter()
+        .map(|dev| dev.info.selector())
+        .collect();
 
     if mesh_plan.devices.len() == 1 {
         // Drop any preopened multi-GPU candidate handles before single-device build.
@@ -788,6 +802,9 @@ pub fn load_mesh_domain(
             admitted_history_rows,
             measured_group_links,
             device: device_selector,
+            active_devices: vec![device_selector],
+            candidate_count,
+            interconnect: measured_interconnect,
             backend,
             pricing: Some(pricing),
         })));
@@ -837,6 +854,9 @@ pub fn load_mesh_domain(
         admitted_history_rows,
         measured_group_links,
         device: device_selector,
+        active_devices,
+        candidate_count,
+        interconnect: measured_interconnect,
         backend,
         pricing: None,
     })))

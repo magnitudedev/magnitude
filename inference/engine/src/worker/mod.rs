@@ -315,6 +315,11 @@ struct ExecutionReady {
     service: magnitude_scheduler::ServiceLimits,
     resources: ResourcePlanSummary,
     device: seismic::ExecutorSelector,
+    active_devices: Vec<seismic::ExecutorSelector>,
+    split_percents: Vec<u8>,
+    interconnect: Option<seismic::InterconnectKind>,
+    single_gpu_reason: Option<String>,
+    sharded: bool,
     backend: seismic::BackendName,
     census: AllocationCensus,
 }
@@ -378,11 +383,21 @@ fn load_mesh_worker(
                 stores: owner.store_allocations(),
                 serving: owner.serving_census().map_err(internal)?,
             };
+            let single_gpu_reason = crate::planning::single_gpu_fallback_reason(
+                loaded.candidate_count,
+                &loaded.placement,
+                loaded.interconnect,
+            );
             let ready = ExecutionReady {
                 model,
                 service,
                 resources,
                 device: loaded.device,
+                active_devices: loaded.active_devices,
+                split_percents: Vec::new(),
+                interconnect: loaded.interconnect,
+                single_gpu_reason,
+                sharded: false,
                 backend,
                 census,
             };
@@ -435,11 +450,17 @@ fn load_mesh_worker(
                     experts: None,
                 },
             };
+            let split_percents = crate::planning::split_percents(&loaded.placement);
             let ready = ExecutionReady {
                 model,
                 service: service.clone(),
                 resources,
                 device: loaded.device,
+                active_devices: loaded.active_devices,
+                split_percents,
+                interconnect: loaded.interconnect,
+                single_gpu_reason: None,
+                sharded: true,
                 backend: loaded.backend,
                 census,
             };
@@ -568,6 +589,11 @@ fn load(
             service,
             resources,
             device: built.device,
+            active_devices: vec![built.device],
+            split_percents: Vec::new(),
+            interconnect: None,
+            single_gpu_reason: None,
+            sharded: false,
             backend,
             census,
         };
@@ -628,15 +654,22 @@ fn load(
             return Err(internal(error.to_string()))
         }
     };
+    let modalities = InputModalities {
+        image: chat.modalities.image && !execution_ready.sharded,
+    };
     let ready = ReadyInfo {
         package: manifest_identity,
         template_fingerprint: chat.template_fingerprint,
-        modalities: chat.modalities,
+        modalities,
         model: execution_ready.model,
         service: execution_ready.service,
         resources: execution_ready.resources,
         path: ready_path,
         device: execution_ready.device,
+        active_devices: execution_ready.active_devices,
+        split_percents: execution_ready.split_percents,
+        interconnect: execution_ready.interconnect,
+        single_gpu_reason: execution_ready.single_gpu_reason,
         backend: execution_ready.backend,
         census: execution_ready.census,
     };

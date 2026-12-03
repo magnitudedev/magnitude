@@ -105,7 +105,11 @@ pub struct AssessmentStructure {
     pub topology: Arc<DeviceTopology>,
     pub status: Status,
     pub device: DeviceRequest,
+    pub device_selection: crate::options::DeviceSelection,
     pub selected: SelectedDevice,
+    /// All active devices in rank order (`[selected]` for single-device, all
+    /// participating GPUs for multi-device assessment).
+    pub devices: Vec<SelectedDevice>,
     pub release: ReleaseRate,
     pub policy: ModelPolicy,
     pub service: ServiceLimits,
@@ -129,14 +133,48 @@ impl AssessmentStructure {
         policy: ModelPolicy,
         service: ServiceLimits,
     ) -> Result<Self, ModelAssessmentError> {
-        let selected = platform::select_recorded(catalog, ExecutionPath::Native, device, &release, kernels)
-            .map_err(ModelAssessmentError::Platform)?;
+        Self::discover_selection(
+            catalog,
+            crate::options::DeviceSelection::Single(device),
+            kernels,
+            release,
+            policy,
+            service,
+        )
+    }
+
+    /// Discover an assessment structure for a single- or multi-device [`crate::options::DeviceSelection`].
+    pub fn discover_selection(
+        catalog: &Devices,
+        device_selection: crate::options::DeviceSelection,
+        kernels: Option<&Path>,
+        release: ReleaseRate,
+        policy: ModelPolicy,
+        service: ServiceLimits,
+    ) -> Result<Self, ModelAssessmentError> {
+        let fallback_request = match &device_selection {
+            crate::options::DeviceSelection::Single(req) => *req,
+            _ => DeviceRequest::Automatic,
+        };
+        let devices = crate::planning::select_mesh_devices_for(
+            catalog,
+            ExecutionPath::Native,
+            &device_selection,
+            fallback_request,
+            &release,
+            kernels,
+        )
+        .map_err(ModelAssessmentError::Platform)?;
+        let selected = devices[0].clone();
+        let device = DeviceRequest::Selector(selected.info.selector());
         let topology = catalog.topology();
         Ok(Self {
             status: catalog.status(&topology, selected.info.id()),
             topology,
             device,
+            device_selection,
             selected,
+            devices,
             release,
             policy,
             service,
@@ -153,19 +191,28 @@ impl AssessmentStructure {
     pub fn stored(self: &Arc<Self>, kernels: &Path, storage: &Path) -> AssessmentSetup {
         let structure = match platform::graph_pricing(&self.topology, &self.selected.info, Some(kernels)) {
             Ok(pricing) if pricing == self.selected.graph_cost => Arc::clone(self),
-            Ok(pricing) => Arc::new(Self {
-                topology: Arc::clone(&self.topology),
-                status: self.status.clone(),
-                device: self.device,
-                selected: SelectedDevice {
+            Ok(pricing) => {
+                let updated_selected = SelectedDevice {
                     graph_cost: pricing,
                     ..self.selected.clone()
-                },
-                release: self.release,
-                policy: self.policy.clone(),
-                service: self.service.clone(),
-                served_context: self.served_context,
-            }),
+                };
+                let mut updated_devices = self.devices.clone();
+                if let Some(first) = updated_devices.first_mut() {
+                    *first = updated_selected.clone();
+                }
+                Arc::new(Self {
+                    topology: Arc::clone(&self.topology),
+                    status: self.status.clone(),
+                    device: self.device,
+                    device_selection: self.device_selection.clone(),
+                    selected: updated_selected,
+                    devices: updated_devices,
+                    release: self.release,
+                    policy: self.policy.clone(),
+                    service: self.service.clone(),
+                    served_context: self.served_context,
+                })
+            }
             Err(error) => {
                 return AssessmentSetup {
                     structure: Arc::clone(self),
@@ -344,6 +391,24 @@ pub enum ProjectorVerdict {
     Rejected(UnsupportedModel),
 }
 
+/// Multi-GPU placement summary derived by the placement solver when the
+/// assessment environment offers `P >= 2` active GPUs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeshAssessmentSummary {
+    /// Active GPU count chosen by the placement solver (`1` when single-GPU wins).
+    pub gpu_count: usize,
+    /// Ordered selectors of the active GPUs chosen by the solver.
+    pub devices: Vec<seismic::ExecutorSelector>,
+    /// Per-GPU weight share percentages summing to 100 when `gpu_count > 1`; empty when `gpu_count <= 1`.
+    pub split_percents: Vec<u8>,
+    /// Per-GPU resident weight bytes when `gpu_count > 1`; empty when `gpu_count <= 1`.
+    pub gpu_split_bytes: Vec<u64>,
+    /// Physical interconnect across the candidate GPUs.
+    pub interconnect: Option<seismic::InterconnectKind>,
+    /// Short explanation when multiple GPUs were available yet single-GPU won.
+    pub single_gpu_reason: Option<String>,
+}
+
 /// Host-side model facts established from headers, with the drafter's
 /// verdict as `D`: a prepared model's drafter ([`PreparedDrafter`]) until
 /// its assessment is finished.
@@ -360,6 +425,8 @@ pub struct ModelFacts<D = DrafterVerdict> {
     pub fingerprint: Option<ModelFingerprint>,
     pub projector: ProjectorVerdict,
     pub drafter: D,
+    /// Present when assessed on a multi-GPU environment (`structure.devices.len() >= 2`).
+    pub mesh: Option<MeshAssessmentSummary>,
 }
 
 impl<D> ModelFacts<D> {
@@ -372,7 +439,14 @@ impl<D> ModelFacts<D> {
             fingerprint: self.fingerprint.clone(),
             projector: self.projector.clone(),
             drafter,
+            mesh: self.mesh.clone(),
         }
+    }
+
+    /// These facts with a multi-GPU [`MeshAssessmentSummary`].
+    fn with_mesh(mut self, mesh: Option<MeshAssessmentSummary>) -> Self {
+        self.mesh = mesh;
+        self
     }
 }
 
@@ -643,6 +717,26 @@ pub fn finish_model_assessment(
     let (tier, fit) = match served {
         Ok((tier, fit)) => (tier, fit),
         Err((tier, shortfall)) => {
+            if structure.devices.len() >= 2 {
+                if let Some((mesh_fit, mesh_residency, mesh_summary)) = assess_mesh_pooled_fit(
+                    execution,
+                    tiers,
+                    structure,
+                    &setup.measurements,
+                    performance_depths,
+                    sequences,
+                ) {
+                    let drafter = facts.drafter.verdict(execution, mesh_fit.fit_context_tokens, pricing)?;
+                    let facts = facts.with_drafter(drafter).with_mesh(Some(mesh_summary));
+                    return Ok(ModelAssessment::Assessed {
+                        facts,
+                        execution: ModelExecution::Fits {
+                            fit: mesh_fit,
+                            residency: mesh_residency,
+                        },
+                    });
+                }
+            }
             let facts = facts.with_drafter(facts.drafter.verdict(execution, tier, pricing)?);
             return Ok(ModelAssessment::Assessed {
                 facts,
@@ -692,7 +786,7 @@ pub fn finish_model_assessment(
             },
         })
     };
-    let (drafter, residency) = if matches!(facts.drafter, PreparedDrafter::Bound { .. })
+    let (drafter, mut residency) = if matches!(facts.drafter, PreparedDrafter::Bound { .. })
         && u64::from(tier) != definition.decoder.context_limit
     {
         let (residency, drafter) = pool::join(compute_residency, || {
@@ -704,11 +798,298 @@ pub fn finish_model_assessment(
         let residency = compute_residency().map_err(ModelAssessmentError::Assessment)?;
         (drafter, residency)
     };
-    let facts = facts.with_drafter(drafter);
+    let mesh = if structure.devices.len() >= 2 {
+        let (summary, speedup) =
+            evaluate_mesh_summary_for_fit(execution, &fit, structure, &setup.measurements);
+        if let Some(factor) = speedup {
+            scale_residency_speed(&mut residency, factor);
+        }
+        summary
+    } else {
+        None
+    };
+    let facts = facts.with_drafter(drafter).with_mesh(mesh);
     Ok(ModelAssessment::Assessed {
         facts,
         execution: ModelExecution::Fits { fit, residency },
     })
+}
+
+fn scale_performance_speed(perf: &mut Performance, factor: f64) {
+    if !factor.is_finite() || factor <= 0.0 {
+        return;
+    }
+    if let Performance::Estimated(samples) = perf {
+        for sample in samples {
+            sample.tokens_per_second *= factor;
+        }
+    }
+}
+
+fn scale_residency_speed(residency: &mut ModelResidency, factor: f64) {
+    match residency {
+        ModelResidency::Resident { performance } => scale_performance_speed(performance, factor),
+        ModelResidency::Streamed {
+            performance,
+            floor_performance,
+            ..
+        } => {
+            scale_performance_speed(performance, factor);
+            scale_performance_speed(floor_performance, factor);
+        }
+    }
+}
+
+fn mesh_device_capabilities(
+    structure: &AssessmentStructure,
+    measurements: &Measurements,
+) -> Option<(
+    magnitude_executor::MeshBudget,
+    Vec<magnitude_cost_model::DeviceCapability>,
+    std::collections::BTreeMap<Vec<usize>, magnitude_cost_model::LinkCurve>,
+    Option<seismic::InterconnectKind>,
+)> {
+    let per_rank: Vec<magnitude_executor::MemoryBudget> = structure
+        .devices
+        .iter()
+        .map(magnitude_executor::MemoryBudget::of_selected_stable)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let budget = magnitude_executor::MeshBudget::from_budgets(per_rank).ok()?;
+    let measured_costs = match measurements {
+        Measurements::Measured { costs, .. } => Some(costs.as_ref()),
+        _ => None,
+    };
+    let caps: Vec<magnitude_cost_model::DeviceCapability> = structure
+        .devices
+        .iter()
+        .zip(&budget.devices)
+        .enumerate()
+        .map(|(idx, (dev, store))| {
+            crate::planning::device_capability_for_device(
+                dev,
+                store.available,
+                if idx == 0 { measured_costs } else { None },
+            )
+        })
+        .collect();
+    let interconnect =
+        crate::planning::topology_interconnect(&structure.topology, &structure.devices);
+    let links = crate::planning::topology_group_links(&structure.topology, &structure.devices);
+    Some((budget, caps, links, interconnect))
+}
+
+fn estimate_weight_bytes_per_elem(
+    definition: &ModelDefinition,
+    total_weight_bytes: u64,
+) -> f64 {
+    let geom_fp16 = crate::planning::model_geometry_from_definition(definition, 1.0);
+    let approx_elems = geom_fp16.total_weight_bytes().max(1) as f64;
+    let ratio = (total_weight_bytes as f64) / approx_elems;
+    if ratio.is_finite() && ratio > 0.1 && ratio <= 4.0 {
+        ratio
+    } else {
+        0.5625
+    }
+}
+
+fn build_mesh_summary(
+    structure: &AssessmentStructure,
+    placement: &magnitude_cost_model::PlacementPlan,
+    interconnect: Option<seismic::InterconnectKind>,
+) -> MeshAssessmentSummary {
+    let devices: Vec<seismic::ExecutorSelector> = placement
+        .active_devices
+        .iter()
+        .map(|&idx| structure.devices[idx].info.selector())
+        .collect();
+    let split_percents = crate::planning::split_percents(placement);
+    let gpu_split_bytes = if placement.is_single_device() {
+        Vec::new()
+    } else {
+        placement.device_weight_bytes.clone()
+    };
+    let single_gpu_reason = crate::planning::single_gpu_fallback_reason(
+        structure.devices.len(),
+        placement,
+        interconnect,
+    );
+    MeshAssessmentSummary {
+        gpu_count: devices.len(),
+        devices,
+        split_percents,
+        gpu_split_bytes,
+        interconnect,
+        single_gpu_reason,
+    }
+}
+
+fn evaluate_mesh_summary_for_fit(
+    execution: &PreparedExecutionAssessment,
+    fit: &ExecutionFit,
+    structure: &AssessmentStructure,
+    measurements: &Measurements,
+) -> (Option<MeshAssessmentSummary>, Option<f64>) {
+    let Some((_, caps, links, interconnect)) = mesh_device_capabilities(structure, measurements)
+    else {
+        return (None, None);
+    };
+    let total_weights = fit.breakdown.weights_bytes.max(fit.placement.device_bytes);
+    let bpe = estimate_weight_bytes_per_elem(execution.definition(), total_weights);
+    let model = crate::planning::model_geometry_from_definition(execution.definition(), bpe);
+    let input = magnitude_cost_model::PlacementInput {
+        devices: caps,
+        group_links: links,
+        model,
+        target_kv_budget_bytes: fit.breakdown.context_bytes,
+        workload: magnitude_cost_model::WorkloadPrior::default(),
+    };
+    let Ok(placement) = magnitude_cost_model::solve_placement(&input) else {
+        return (None, None);
+    };
+    let summary = build_mesh_summary(structure, &placement, interconnect);
+    let speedup = if !placement.is_single_device()
+        && placement.break_even.prefer_multi_gpu_decode
+        && placement.break_even.multi_gpu_decode_seconds > 0.0
+        && placement.break_even.single_gpu_decode_seconds > 0.0
+    {
+        Some(
+            (placement.break_even.single_gpu_decode_seconds
+                / placement.break_even.multi_gpu_decode_seconds)
+                .clamp(1.0, structure.devices.len() as f64),
+        )
+    } else {
+        None
+    };
+    (Some(summary), speedup)
+}
+
+fn assess_mesh_pooled_fit(
+    execution: &PreparedExecutionAssessment,
+    tiers: &[u32],
+    structure: &AssessmentStructure,
+    measurements: &Measurements,
+    performance_depths: &[u32],
+    sequences: u32,
+) -> Option<(ExecutionFit, ModelResidency, MeshAssessmentSummary)> {
+    let (budget, caps, links, interconnect) = mesh_device_capabilities(structure, measurements)?;
+    let primary = execution.primary();
+    let total_weights = primary
+        .draft
+        .load()
+        .weight_placement()
+        .ok()
+        .map(|wp| wp.held.saturating_add(wp.host).saturating_add(wp.streamed).saturating_add(wp.tables))
+        .unwrap_or(0);
+    if total_weights == 0 {
+        return None;
+    }
+    let bpe = estimate_weight_bytes_per_elem(execution.definition(), total_weights);
+    let model = crate::planning::model_geometry_from_definition(execution.definition(), bpe);
+    let pricing = structure.selected.graph_cost;
+
+    for &tier in tiers {
+        let charge = primary
+            .structure
+            .charge_at_context_with_pricing(u64::from(tier), &primary.draft, pricing)
+            .ok()?;
+        let kv_bytes = charge.state_bytes;
+        let overhead_bytes = charge
+            .serving_bytes
+            .saturating_sub(total_weights)
+            .saturating_sub(kv_bytes);
+        let input = magnitude_cost_model::PlacementInput {
+            devices: caps.clone(),
+            group_links: links.clone(),
+            model: model.clone(),
+            target_kv_budget_bytes: kv_bytes,
+            workload: magnitude_cost_model::WorkloadPrior::default(),
+        };
+        let Ok(placement) = magnitude_cost_model::solve_placement(&input) else {
+            continue;
+        };
+        if placement.is_single_device() {
+            continue;
+        }
+        let mut domains = Vec::with_capacity(placement.active_devices.len());
+        let mut all_fit = true;
+        let mut sum_weights = 0u64;
+        let mut sum_kv = 0u64;
+        for (rank, &dev_idx) in placement.active_devices.iter().enumerate() {
+            let w = placement.device_weight_bytes.get(rank).copied().unwrap_or(0);
+            let kv = placement.device_kv_bytes.get(rank).copied().unwrap_or(0);
+            let ov = placement
+                .device_overlap_bytes
+                .get(rank)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(overhead_bytes / (placement.active_devices.len() as u64).max(1));
+            let req = w.saturating_add(kv).saturating_add(ov);
+            let cap = budget.devices[dev_idx].available;
+            if req > cap {
+                all_fit = false;
+                break;
+            }
+            sum_weights = sum_weights.saturating_add(w);
+            sum_kv = sum_kv.saturating_add(kv);
+            let dev = &structure.devices[dev_idx];
+            let store = dev
+                .info
+                .paths(seismic::Contract::DeviceOnly)
+                .first()
+                .and_then(|&path_id| structure.topology.access_path(path_id))
+                .map(|path| path.store())
+                .unwrap_or_else(|| structure.topology.host_ram().id());
+            domains.push(magnitude_executor::assessment::DomainFit {
+                role: magnitude_executor::platform::DomainRole::Allocation,
+                domain: store,
+                capacity_bytes: cap,
+                required_bytes: req,
+                remaining_bytes: (cap as i64).saturating_sub(req as i64),
+            });
+        }
+        if !all_fit {
+            continue;
+        }
+        let fit = ExecutionFit {
+            fit_context_tokens: tier,
+            domains,
+            breakdown: magnitude_executor::assessment::MemoryBreakdown {
+                weights_bytes: sum_weights.max(total_weights),
+                context_bytes: sum_kv.max(kv_bytes),
+                overhead_bytes,
+            },
+            placement: magnitude_executor::assessment::ModelPlacement {
+                device_bytes: total_weights,
+                host_bytes: 0,
+                disk_bytes: 0,
+                lookup_disk_bytes: 0,
+            },
+            bank: None,
+        };
+        let request = AssessmentRequest {
+            context_limit: tier,
+            performance_depths: performance_depths.to_vec(),
+            release: structure.release,
+            sequences,
+        };
+        let mut perf = resident_performance(measurements, execution, &request).ok()?;
+        if placement.break_even.multi_gpu_decode_seconds > 0.0
+            && placement.break_even.single_gpu_decode_seconds > 0.0
+        {
+            let factor = (placement.break_even.single_gpu_decode_seconds
+                / placement.break_even.multi_gpu_decode_seconds)
+                .clamp(0.5, structure.devices.len() as f64);
+            scale_performance_speed(&mut perf, factor);
+        }
+        let summary = build_mesh_summary(structure, &placement, interconnect);
+        return Some((
+            fit,
+            ModelResidency::Resident { performance: perf },
+            summary,
+        ));
+    }
+    None
 }
 
 /// The largest of `count` served tiers, largest first, at which `assess`
@@ -1269,6 +1650,7 @@ fn prepare_model_assessment_with(
             fingerprint,
             projector,
             drafter,
+            mesh: None,
         }),
         execution,
         tiers: match structure.served_context {
