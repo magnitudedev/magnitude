@@ -334,7 +334,8 @@ pub struct Lone {
 
 /// A volume's curve as probed or adopted, and how each request reads it
 /// ("A volume's curve"): each read size's line, with the bytes of the file
-/// it was probed through; and what each request last adopted.
+/// it was probed through (cached across probes of the same volume so a read
+/// size is not probed twice); and what each request last adopted.
 #[derive(Default)]
 pub(crate) struct VolumeLines {
     lines: BTreeMap<u64, (u64, Vec<Point>)>,
@@ -351,32 +352,34 @@ enum Adopted {
 }
 
 impl VolumeLines {
-    /// How `urgent` reads the volume: by the curve it last adopted; else by
-    /// the lines other requests hold, its due pieces at the size read ahead;
-    /// else at [`Shape::PENDING`].
+    /// How `urgent` reads the volume: by the curve or earlier choice it last
+    /// adopted; else at [`Shape::pending_for`] for `urgent`. Lines adopted by
+    /// other requests (such as a 128 KiB bulk `loads` curve or another model's
+    /// decode curve) are never reused as a fallback shape for an unprobed
+    /// request.
     pub(crate) fn shape(&self, urgent: Option<&Urgent>) -> Shape {
         match self.requests.get(&urgent.cloned()) {
             Some(Adopted::Earlier(earlier)) => earlier.shape(),
             Some(Adopted::Curve(curve)) => {
                 Shape::of(&curve.points, urgent.map(|urgent| Request { urgent, lone: &curve.lone, ranges: &curve.ranges }))
             }
-            None => {
-                let points = self.lines.values().flat_map(|(_, points)| points.iter().copied()).collect::<Vec<_>>();
-                if points.is_empty() { Shape::pending_for(urgent) } else { Shape::of(&points, None) }
-            }
+            None => Shape::pending_for(urgent),
         }
     }
 
     /// Hold `curve`, probed for `urgent` through a file of `size` bytes:
-    /// each of its lines replaces the volume's of that read size, and the
-    /// request reads by the curve.
+    /// `urgent` reads by the curve, and its read-size lines are cached for
+    /// subsequent probes of the same volume ([`Self::probe_lines`]) when
+    /// probed through a file at least as large.
     pub(crate) fn adopt(&mut self, urgent: Option<&Urgent>, curve: &Curve, size: u64) {
         let mut lines = BTreeMap::<u64, Vec<Point>>::new();
         for point in &curve.points {
             lines.entry(point.read).or_default().push(*point);
         }
         for (read, points) in lines {
-            self.lines.insert(read, (size, points));
+            if self.lines.get(&read).is_none_or(|(probed, _)| *probed <= size) {
+                self.lines.insert(read, (size, points));
+            }
         }
         self.requests.insert(urgent.cloned(), Adopted::Curve(curve.clone()));
     }

@@ -2087,23 +2087,31 @@ fn expert_requests(
     Ok(tier.chain(sites).chain(converts).collect())
 }
 
+/// Order `sources`'s volume requests for `urgent`: every decode request
+/// (`Some(urgent)`, where that shard can hold a probed range) ahead of bulk
+/// `loads` (`None`) so a measurement job calibrates decode first and reuses
+/// its 128 KiB line for `loads` in the same pass.
+fn order_volumes(
+    sources: Vec<Arc<magnitude_artifacts::FileSource>>,
+    urgent: Option<seismic_io::Urgent>,
+) -> Vec<(Arc<magnitude_artifacts::FileSource>, Option<seismic_io::Urgent>)> {
+    let widest = urgent.as_ref().and_then(|urgent| urgent.parts.iter().copied().max()).unwrap_or(0);
+    let decode = sources.iter().filter_map(|source| {
+        urgent.clone().filter(|_| source.size() >= widest).map(|urgent| (source.clone(), Some(urgent)))
+    });
+    let loads = sources.iter().map(|source| (source.clone(), None));
+    decode.chain(loads).collect()
+}
+
 /// The volumes a load of `artifact` reads for: the largest shard on each
-/// storage volume, for a reader no step waits on and (where that shard can
-/// hold a probed range) for `bank`'s urgent request.
+/// storage volume, for `bank`'s urgent request (where that shard can hold a
+/// probed range) ahead of a reader no step waits on.
 fn volumes(
     artifact: &magnitude_artifacts::gguf::GgufArtifact,
     bank: Option<&magnitude_executor::ExpertBankPlan>,
 ) -> Result<Vec<(Arc<magnitude_artifacts::FileSource>, Option<seismic_io::Urgent>)>, String> {
     let urgent = bank.map(magnitude_executor::ExpertBankPlan::urgent).transpose()?;
-    let widest = urgent.as_ref().and_then(|urgent| urgent.parts.iter().copied().max()).unwrap_or(0);
-    Ok(artifact
-        .volume_sources()
-        .into_iter()
-        .flat_map(|source| {
-            let urgent = urgent.clone().filter(|_| source.size() >= widest);
-            std::iter::once(None).chain(urgent.map(Some)).map(move |urgent| (source.clone(), urgent))
-        })
-        .collect())
+    Ok(order_volumes(artifact.volume_sources(), urgent))
 }
 
 /// The request of `source`'s volume for `urgent`.
@@ -2161,8 +2169,8 @@ fn stored_cpu_site(
     Ok(stored)
 }
 
-/// Read `artifact`'s volumes as the job's records say, for a reader no step
-/// waits on and for `bank`'s urgent request; request what they lack.
+/// Read `artifact`'s volumes as the job's records say, for `bank`'s urgent
+/// request ahead of a reader no step waits on; request what they lack.
 fn adopt_volumes(
     root: &std::path::Path,
     device: &seismic::Device,
@@ -3751,5 +3759,50 @@ mod tests {
             with_vision < without_vision,
             "1 byte of unclaimed vision_weights must reduce admitted slots below {without_vision}, got {with_vision}"
         );
+    }
+
+    /// Volume probe requests place every streamed decode request (`Some(urgent)`)
+    /// ahead of bulk `loads` (`None`) and skip decode on shards smaller than the
+    /// widest range, so the measurement job calibrates decode first and reuses
+    /// its 128 KiB line for `loads` in the same pass.
+    #[test]
+    fn order_volumes_prioritizes_decode_before_loads_and_filters_small_shards() {
+        use magnitude_executor::assessment::{PointRequest, PointRequests};
+        let dir = tempfile::tempdir().unwrap();
+        let big_path = dir.path().join("big.gguf");
+        let small_path = dir.path().join("small.gguf");
+        std::fs::write(&big_path, vec![0u8; 4096]).unwrap();
+        std::fs::write(&small_path, vec![0u8; 1024]).unwrap();
+        let big = Arc::new(magnitude_artifacts::FileSource::open(&big_path).unwrap());
+        let small = Arc::new(magnitude_artifacts::FileSource::open(&small_path).unwrap());
+        let urgent = seismic_io::Urgent { parts: vec![2048, 2048], records: 4 };
+
+        let ordered = order_volumes(vec![big.clone(), small.clone()], Some(urgent.clone()));
+        assert_eq!(ordered.len(), 3, "big gets decode+loads; small only gets loads");
+        assert_eq!(ordered[0].0.path(), big.path());
+        assert_eq!(ordered[0].1.as_ref(), Some(&urgent));
+        assert_eq!(ordered[1].0.path(), big.path());
+        assert_eq!(ordered[1].1, None);
+        assert_eq!(ordered[2].0.path(), small.path());
+        assert_eq!(ordered[2].1, None);
+
+        // Touching the ordered requests puts decode ahead of loads in `PointRequests::outstanding`.
+        let root = tempfile::tempdir().unwrap();
+        let topology = Devices::discover(&[]).unwrap().topology();
+        let executor = topology.executors().iter().find(|executor| executor.backend() == BackendName::Cpu).unwrap().clone();
+        let identity = topology.executor_identity(executor.id()).unwrap();
+        let requests: Vec<PointRequest> = ordered
+            .iter()
+            .map(|(source, urgent)| volume_request(source, urgent.as_ref()))
+            .collect();
+        touch(root.path(), &identity, &requests);
+        let records = seismic::measure::HeldStore::default();
+        let costs = magnitude_executor::assessment::StoredCosts::outstanding_of(
+            &magnitude_executor::assessment::ExecutorCosts::stored(&topology, &executor, &records),
+        );
+        let outstanding = PointRequests::new(root.path())
+            .outstanding(&topology, &executor, root.path(), &records, costs)
+            .unwrap();
+        assert_eq!(outstanding.loads, requests);
     }
 }

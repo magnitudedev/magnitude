@@ -1012,6 +1012,91 @@ fn a_requests_shape_is_its_own_curves() {
     assert_eq!(alone, Shape::of(&loads.points, None));
 }
 
+/// An unprobed request always uses `Shape::pending_for(urgent)` and never
+/// borrows curves adopted by other requests on the same volume:
+/// - adopted 128 KiB `loads` must not poison unprobed `decode` into 128 KiB
+///   reads, a narrow knee, or `loads`'s `cores` (Issue #333);
+/// - adopted small `decode` must not poison unprobed large `decode` out of its
+///   `pending_for` piece size (up to 4 MiB) and `4 * expert_bytes` knee;
+/// - adopted `decode` must not poison unprobed `loads` out of `Shape::PENDING`;
+/// - each adopted request itself still uses its own adopted curve.
+#[test]
+fn unprobed_requests_ignore_other_requests_adopted_curves() {
+    const MIB: u64 = 1024 * 1024;
+    let loads_curve = Curve {
+        points: vec![
+            Point { read: LEAST_READ, window: LEAST_READ, rate: 0.9e9, spread: 0.02e9, cores: 0.3 },
+            Point { read: LEAST_READ, window: 2 * LEAST_READ, rate: 4.5e9, spread: 0.05e9, cores: 0.55 },
+            Point { read: LEAST_READ, window: 32 * MIB, rate: 4.55e9, spread: 0.05e9, cores: 0.55 },
+        ],
+        lone: Vec::new(),
+        ranges: Vec::new(),
+    };
+    let small_decode = Urgent { parts: vec![589_824, 589_824, 720_896], records: 8 };
+    let large_decode = Urgent { parts: vec![6 * MIB; 3], records: 8 };
+
+    // 1. Adopted loads (128 KiB, 256 KiB knee, 0.55 cores) + unprobed decode -> pending_for(decode).
+    let mut volume = VolumeLines::default();
+    volume.adopt(None, &loads_curve, 1 << 34);
+    let loads_shape = volume.shape(None);
+    assert_eq!(loads_shape.due_read, LEAST_READ);
+    assert_eq!(loads_shape.ahead_read, LEAST_READ);
+    assert_eq!(loads_shape.knee, 2 * LEAST_READ);
+    assert_eq!(loads_shape.cores, 0.55);
+
+    let unprobed_small = volume.shape(Some(&small_decode));
+    assert_eq!(unprobed_small, Shape::pending_for(Some(&small_decode)));
+    assert_eq!(unprobed_small.due_read, MIB);
+    assert_eq!(unprobed_small.ahead_read, MIB);
+    assert_eq!(unprobed_small.knee, WIDEST_WINDOW);
+    assert_eq!(unprobed_small.cores, 0.);
+
+    let unprobed_large = volume.shape(Some(&large_decode));
+    assert_eq!(unprobed_large, Shape::pending_for(Some(&large_decode)));
+    assert_eq!(unprobed_large.due_read, 4 * MIB);
+    assert_eq!(unprobed_large.ahead_read, 4 * MIB);
+    assert_eq!(unprobed_large.knee, 72 * MIB);
+    assert_eq!(unprobed_large.cores, 0.);
+
+    // 2. Adopted small decode + unprobed large decode + unprobed loads.
+    let small_curve = Curve {
+        points: recorded(&[
+            (LEAST_READ, &[(1, 1.1), (2, 2.0), (4, 3.0), (8, 4.0), (16, 4.4), (32, 4.6)]),
+            (8 * LEAST_READ, &[(1, 2.1), (2, 3.6), (4, 5.05), (8, 5.1)]),
+        ]),
+        lone: vec![Lone { read: 8 * LEAST_READ, seconds: 3.1e-3, error: 0.05e-3 }],
+        ranges: range_line(&small_decode, &[(1, 1.9), (2, 3.2), (4, 3.9), (8, 3.95), (16, 3.9)]),
+    };
+    let mut decode_only = VolumeLines::default();
+    decode_only.adopt(Some(&small_decode), &small_curve, 1 << 34);
+    assert_eq!(
+        decode_only.shape(Some(&small_decode)),
+        Shape::of(&small_curve.points, Some(Request { urgent: &small_decode, lone: &small_curve.lone, ranges: &small_curve.ranges })),
+        "adopted decode request uses its own curve"
+    );
+    assert_eq!(
+        decode_only.shape(Some(&large_decode)),
+        Shape::pending_for(Some(&large_decode)),
+        "unprobed large decode keeps its own pending_for shape"
+    );
+    assert_eq!(
+        decode_only.shape(None),
+        Shape::PENDING,
+        "unprobed loads keeps Shape::PENDING"
+    );
+
+    // 3. Public volume API: adopting loads must not affect link_shape or read_cores
+    //    for an unprobed decode request on the same volume.
+    let _volume = temporary_volume();
+    let path = temporary("loads-isolated", &[5u8; 4096]);
+    let source = OpenFile::open(&path).unwrap();
+    adopt_volume(&source, None, &loads_curve).unwrap();
+    let unique_decode = Urgent { parts: vec![614_400, 614_400, 737_280], records: 8 };
+    assert_eq!(link_shape(&source, Some(&unique_decode)).unwrap(), Shape::pending_for(Some(&unique_decode)));
+    assert_eq!(read_cores([&source], &unique_decode).unwrap(), 0.);
+    std::fs::remove_file(path).unwrap();
+}
+
 /// A request's probe reads its range line through the engine at each of
 /// its depths, and its link reads ahead to that line's knee, whole ranges.
 #[cfg(unix)]

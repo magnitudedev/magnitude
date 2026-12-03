@@ -177,8 +177,9 @@ fn volume_lines(file: &File) -> Result<(Volume, Arc<Mutex<VolumeLines>>), Error>
     Ok((key, VOLUMES.get_or_init(Default::default).lock().expect("volumes").entry(key).or_default().clone()))
 }
 
-/// Read `source`'s volume by `curve`, probed for `urgent`, from now on:
-/// for `urgent`, and for every request that adopted nothing.
+/// Read `source`'s volume for `urgent` by `curve` from now on.
+/// Unprobed requests on the same volume are unaffected and continue to read
+/// at the unprobed pending [`Shape`] until their own curve is adopted.
 /// Each volume owns its own `VolumeLines` curve and shape without mutating
 /// process-wide `LINK_STORAGE_NVME` defaults for other volumes.
 pub fn adopt_volume(source: &impl AsRef<OpenFile>, urgent: Option<&Urgent>, curve: &Curve) -> Result<(), Error> {
