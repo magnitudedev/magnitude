@@ -20,7 +20,9 @@
 //! - Linux: `O_DIRECT`, whose offsets, lengths and buffers are aligned to
 //!   [`ALIGNMENT`].
 //! - macOS: `F_NOCACHE`.
-//! - Windows: `FILE_FLAG_NO_BUFFERING`, aligned as `O_DIRECT`.
+//! - Windows: `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`, aligned as
+//!   `O_DIRECT`, with overlapped `ReadFile` so concurrent workers never
+//!   serialize on `FO_SYNCHRONOUS_IO`.
 //!
 //! A filesystem that refuses direct I/O, when the file is opened or at its
 //! first direct read (`EINVAL` or `EOPNOTSUPP` on Linux,

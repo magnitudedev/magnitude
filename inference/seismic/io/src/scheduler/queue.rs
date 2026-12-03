@@ -706,7 +706,7 @@ mod work_bound_tests {
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn dynamic_dispatch_coalescing_scales_with_queued_demand() {
-        use crate::disk::{Shape, SourceFile, Through, VolumeReads};
+        use crate::disk::{cached, Shape, SourceFile, VolumeReads};
         use std::sync::atomic::AtomicUsize;
 
         const MIB: u64 = 1024 * 1024;
@@ -722,10 +722,11 @@ mod work_bound_tests {
         };
         let volume = VolumeReads { id: Volume(777), shape };
         let exe = std::env::current_exe().expect("current_exe");
+        let opened = std::fs::File::open(&exe).expect("open current_exe");
         let file = Arc::new(SourceFile {
             path: Arc::from(exe.as_path()),
             size: 64 * MIB,
-            through: Through::Cache(std::fs::File::open(&exe).expect("open current_exe")),
+            through: cached(&opened).expect("cached handle"),
         });
         let mut backing = vec![0u8; tensor_bytes];
         let sink = NonNull::new(backing.as_mut_ptr()).expect("non-null");

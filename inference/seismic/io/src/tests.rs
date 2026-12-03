@@ -1887,3 +1887,48 @@ fn dropping_queued_handle_runs_on_end_callback_outside_queue_lock() {
     drop(reader);
     std::fs::remove_file(path).unwrap();
 }
+
+/// Concurrent multi-thread reads through both uncached and cached `Reader`s
+/// (sharing one `SourceFile` handle) return exact bytes across interior
+/// blocks, unaligned spans, and an unaligned EOF tail.
+#[test]
+fn concurrent_multi_thread_reads_and_unaligned_eof_tail() {
+    let align = ALIGNMENT as usize;
+    let blocks = 32usize;
+    let tail = 137usize;
+    let total = blocks * align + tail;
+    let payload: Vec<u8> = (0..total)
+        .map(|i| ((i.wrapping_mul(37) ^ (i >> 6)) & 0xff) as u8)
+        .collect();
+    let path = temporary("concurrent-eof", &payload);
+
+    for policy in [CachePolicy::Uncached, CachePolicy::Cached] {
+        let reader = Arc::new(Reader::open(&path, policy).unwrap());
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for tid in 0..16usize {
+                let reader = Arc::clone(&reader);
+                let payload = &payload;
+                workers.push(scope.spawn(move || {
+                    for round in 0..8usize {
+                        let start = ((tid * 7 + round * 5) % (blocks - 1)) * align + (round * 19) % 251;
+                        let len = (align + 333).min(payload.len() - start);
+                        let mut out = vec![0u8; len];
+                        reader.read_at([(start as u64, &mut out[..])], Want::now()).unwrap();
+                        assert_eq!(&out[..], &payload[start..start + len]);
+                    }
+                    // Also read the unaligned EOF tail concurrently from every thread.
+                    let tail_start = blocks * align - 29;
+                    let mut eof_out = vec![0u8; 29 + tail];
+                    reader.read_at([(tail_start as u64, &mut eof_out[..])], Want::now()).unwrap();
+                    assert_eq!(&eof_out[..], &payload[tail_start..]);
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+    }
+
+    std::fs::remove_file(path).unwrap();
+}
