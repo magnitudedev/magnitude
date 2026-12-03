@@ -154,4 +154,28 @@ describe("hardware roles", () => {
     expect(roles.devices.map(({ role }) => role)).toEqual([{ _tag: "InUse", backend: "metal" }])
     expect(deriveHardwareMemoryView(hardware(), Option.none()).domains[0]?.label).toBe("Unified memory")
   })
+  it("marks every GPU in activeDeviceIds as InUse when pooling multiple GPUs", () => {
+    const dualGpu = Schema.decodeUnknownSync(LocalInferenceHardwareSchema)({
+      platform: "Linux", architecture: "X64", productName: "Linux workstation", processor: "AMD Ryzen Threadripper 7970X",
+      identity: { _tag: "Unavailable", formFactor: "Desktop" }, chipCores: 32, logicalCpus: 64, cpuPoolCores: 32, totalSystemMemoryBytes: 128 * GiB,
+      accelerators: [
+        { acceleratorId: "gpu0", name: "NVIDIA GeForce RTX 5090", executors: [{ deviceId: "cuda:0", backend: "cuda", memoryDomainIds: ["vram0"] }] },
+        { acceleratorId: "gpu1", name: "NVIDIA GeForce RTX 5090", executors: [{ deviceId: "cuda:1", backend: "cuda", memoryDomainIds: ["vram1"] }] },
+      ],
+      activeDeviceId: "cuda:0",
+      activeDeviceIds: ["cuda:0", "cuda:1"],
+      deviceSelectionMode: "automatic",
+      interconnect: "pcie",
+      memoryDomains: [
+        { memoryDomainId: "system", kind: "System", totalBytes: 128 * GiB, availableBytes: 96 * GiB },
+        { memoryDomainId: "vram0", kind: "PhysicalDevice", totalBytes: 32 * GiB, availableBytes: 30 * GiB },
+        { memoryDomainId: "vram1", kind: "PhysicalDevice", totalBytes: 32 * GiB, availableBytes: 30 * GiB },
+      ],
+    })
+    const roles = deriveHardwareRoles(dualGpu)
+    expect(roles.devices.map(({ accelerator, role }) => [accelerator.acceleratorId, role])).toEqual([
+      ["gpu0", { _tag: "InUse", backend: "cuda" }],
+      ["gpu1", { _tag: "InUse", backend: "cuda" }],
+    ])
+  })
 })

@@ -74,6 +74,23 @@ export const ServerMachine = Schema.Struct({
 })
 export type ServerMachine = typeof ServerMachine.Type
 
+/** Active GPU selection mode on the inference host. */
+export const GpuDeviceMode = Schema.Literal("automatic", "custom")
+export type GpuDeviceMode = typeof GpuDeviceMode.Type
+
+/** Active GPU device selection on the inference host. */
+export const GpuDevicesSettings = Schema.Struct({
+  mode: GpuDeviceMode,
+  deviceIds: Schema.Array(Schema.String),
+})
+export type GpuDevicesSettings = typeof GpuDevicesSettings.Type
+
+export const GpuDevicesChange = Schema.Struct({
+  mode: GpuDeviceMode,
+  deviceIds: Schema.optionalWith(Schema.Array(Schema.String), { default: () => [] }),
+})
+export type GpuDevicesChange = typeof GpuDevicesChange.Type
+
 export class ServerSettingsFailed extends Schema.TaggedError<ServerSettingsFailed>()("ServerSettingsFailed", {
   message: Schema.String,
 }) {}

@@ -213,19 +213,21 @@ export const streamingResidencySummary = (status: ModelStreamingStatus): Streami
       }
     },
     onSome: (host) => {
-      const gpuBytes = status.tiers
-        .filter((tier) => tier.memoryDomainId !== host.memoryDomainId)
-        .reduce((sum, tier) => sum + tier.bytes, 0)
+      const gpuTiers = status.tiers.filter((tier) => tier.memoryDomainId !== host.memoryDomainId)
+      const gpuBytes = gpuTiers.reduce((sum, tier) => sum + tier.bytes, 0)
       const hostTierBytes = status.tiers
         .filter((tier) => tier.memoryDomainId === host.memoryDomainId)
         .reduce((sum, tier) => sum + tier.bytes, 0)
       const ramBytes = Math.max(hostTierBytes, host.bytes)
+      const gpuTierCount = gpuTiers.length
       return {
-        primary: `${share(status.slots)} GPU`,
+        primary: gpuTierCount > 1 ? `${share(status.slots)} across ${gpuTierCount} GPUs` : `${share(status.slots)} GPU`,
         range,
         secondary: `${share(host.slots)} RAM`,
         breakdown: [
-          `${formatMemoryCapacity(gpuBytes)} GPU`,
+          gpuTierCount > 1
+            ? `${formatMemoryCapacity(gpuBytes)} across ${gpuTierCount} GPUs`
+            : `${formatMemoryCapacity(gpuBytes)} GPU`,
           `${formatMemoryCapacity(ramBytes)} RAM`,
           ...(status.diskBytes > 0 ? [`${formatStorageSize(status.diskBytes)} on disk`] : []),
         ].join(" · "),

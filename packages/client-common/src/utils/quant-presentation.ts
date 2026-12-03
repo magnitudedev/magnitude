@@ -32,7 +32,14 @@ export const formatQuantLabel = (name: string, repository: Option.Option<string>
   name,
 ].join(" ")
 
-export type FitPlacementPhrase = "Fits in GPU" | "GPU and RAM" | "Fits in memory" | "Fits in RAM" | "Streams from RAM" | "Streams from SSD"
+export type FitPlacementPhrase =
+  | "Fits in GPU"
+  | `Fits across ${number} GPUs`
+  | "GPU and RAM"
+  | "Fits in memory"
+  | "Fits in RAM"
+  | "Streams from RAM"
+  | "Streams from SSD"
 
 /**
  * How a fitting quant runs on this machine, from where its weights are held: every weight in a discrete GPU, in unified
@@ -42,6 +49,9 @@ export type FitPlacementPhrase = "Fits in GPU" | "GPU and RAM" | "Fits in memory
 export const fitPlacementPhrase = (assessment: LocalModelFitsAssessment, memory: ServingMemory): FitPlacementPhrase => {
   if (assessment.residency._tag === "Streamed") {
     return assessment.placement.diskBytes > 0 && assessment.residency.bank.coldExperts._tag === "Disk" ? "Streams from SSD" : "Streams from RAM"
+  }
+  if (memory === "Device" && assessment.placement.mesh !== undefined && assessment.placement.mesh.gpuCount > 1) {
+    return `Fits across ${assessment.placement.mesh.gpuCount} GPUs`
   }
   return memory === "Device" ? "Fits in GPU" : memory === "Unified" ? "Fits in memory" : "Fits in RAM"
 }

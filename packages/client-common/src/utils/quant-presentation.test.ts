@@ -1,6 +1,6 @@
 import { Option } from "effect"
 import { describe, expect, it } from "vitest"
-import type { LocalModelFitsAssessment } from "@magnitudedev/sdk"
+import { LocalInferenceDeviceIdSchema, type LocalModelFitsAssessment } from "@magnitudedev/sdk"
 import { AssessmentEnvironmentIdSchema, ModelAssessmentIdSchema } from "@magnitudedev/sdk"
 import { fitPlacementPhrase, formatQuantLabel, ladderBitWidths, quantBitWidth } from "./quant-presentation"
 
@@ -52,5 +52,22 @@ describe("quant presentation", () => {
     expect(fitPlacementPhrase(resident(10 * GB, 0), "Device")).toBe("Fits in GPU")
     expect(fitPlacementPhrase(resident(10 * GB, 0), "Unified")).toBe("Fits in memory")
     expect(fitPlacementPhrase(resident(10 * GB, 0), "System")).toBe("Fits in RAM")
+  })
+
+  it("says when a model fits across multiple GPUs", () => {
+    const multiGpu = {
+      ...resident(40 * GB, 0),
+      placement: {
+        ...resident(40 * GB, 0).placement,
+        mesh: {
+          gpuCount: 2,
+          devices: [LocalInferenceDeviceIdSchema.make("cuda:0"), LocalInferenceDeviceIdSchema.make("cuda:1")],
+          splitPercents: [50, 50],
+          gpuSplitBytes: [20 * GB, 20 * GB],
+          interconnect: "pcie" as const,
+        },
+      },
+    }
+    expect(fitPlacementPhrase(multiGpu, "Device")).toBe("Fits across 2 GPUs")
   })
 })
