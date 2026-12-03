@@ -1,5 +1,17 @@
 # @magnitudedev/cli
 
+## 0.3.15
+
+### Patch Changes
+
+- [`4515105`](https://github.com/magnitudedev/magnitude/commit/45151053acbffab2fde6fc70480602dbdd449e49) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows WDDM CUDA hangs and fallback throughput on streamed MoE models (including Inkling 2 Mini + DFlash2) by extending host-gated flight guards and stream flushes to in-kernel spinning parks, pooling blocking sync events, eliminating per-step `host_guesses` allocations in `BlockAttnRes`, and preserving CPU-site offload when decode DMA is disabled on WDDM. Also harden Windows startup stability by fixing a concurrent `filter_statement` AST data race and MSVC `<cctype>`/`strftime` hazards in `libtemplates`, and using `notify::PollWatcher` on Windows to avoid `ReadDirectoryChangesW` teardown races.
+
+- [`4f8fc0c`](https://github.com/magnitudedev/magnitude/commit/4f8fc0cfe423939a2b0273ea03d5898a73f359e9) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Improve residency, GPU backend, and shutdown stability: preempt mid-load model switches with bounded shutdown and clean drop ordering, fix CUDA `MemoryGate` lost-wakeup and re-entrant host-gated flight deadlocks, and bound prefill submission chunks to prevent GPU watchdog timeouts. Also fix Vulkan workgroup-uniform loops, `slab_source_none` guards, and Mesa RADV NIR compile blowups; add a shared-memory barrier after `streaming_land`; eliminate execution-time `BarStepBuffers` allocations in `BlockAttnRes`; preserve ledger `reserved_floor` and architectural `.scale` tensors; park evicted idle drafter heads to host RAM on discrete GPUs; keep vision encoders evictable during text-only requests; and prevent Windows `PollWatcher` symlink junction loops.
+
+- [`4f8fc0c`](https://github.com/magnitudedev/magnitude/commit/4f8fc0cfe423939a2b0273ea03d5898a73f359e9) Thanks [@anerli](https://github.com/anerli)! - Major streamed MoE and GPU/CPU kernel performance overhaul: introduce a unified `BankPool` and horizon-valued serving heap, 1-PassSet `chunk_div` prefill, GPU cold-expert conversion with batched GPU `repack_weight` on discrete CUDA decode misses, overlap-priced copy-engine DMA staging and UMA conveyor, and PLD/PAV streamed draft-width pricing. Also accelerate CUDA routed/MXFP8/NVFP4/SM120/message-gate/attention/indexer prefill kernels, fuse `block_attn_res_mix_norm` and `rms_concat_project` across backends, add a vectorized x86-64 weight repacker, offload pool drops asynchronously, preserve hot decode/draft graphs across prefill handoffs, park drafter weights during wide prefill, and unify unwired-UMA memory accounting on the `HostRam` ledger.
+
+- [`4f8fc0c`](https://github.com/magnitudedev/magnitude/commit/4f8fc0cfe423939a2b0273ea03d5898a73f359e9) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Unify catalog and custom models into a single `LocalModel` model registry keyed by canonical `hf:` IDs with a read-only Explore overlay, enabling editing and swapping drafters on recommended models and automatically migrating legacy `<base>:<variant>` IDs across `config.json`, `serving-usage.sqlite`, and transcripts. Also unify Explore group slug resolution across `models show` and `models pull`, prevent `withheld` from coexisting with an active built-in drafter, deduplicate the `models show` Drafter row, resolve release bundle headers when assessing explicit drafters, and report active download outcomes on sync.
+
 ## 0.3.14
 
 ### Patch Changes
