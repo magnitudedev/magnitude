@@ -2284,6 +2284,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "seismic",
+ "seismic-collectives",
  "seismic-io",
  "seismic-threads",
  "serde",
@@ -2336,6 +2337,7 @@ dependencies = [
  "magnitude-source-identity",
  "magnitude-state",
  "seismic",
+ "seismic-collectives",
  "seismic-io",
  "seismic-lang",
  "seismic-native-library",
@@ -4229,6 +4231,7 @@ name = "seismic"
 version = "0.1.0"
 dependencies = [
  "magnitude-ggml",
+ "seismic-collectives",
  "seismic-compiler",
  "seismic-discovery",
  "seismic-lang",
@@ -4263,6 +4266,19 @@ dependencies = [
  "seismic-native-library",
  "seismic-std",
  "seismic-threads",
+]
+
+[[package]]
+name = "seismic-collectives"
+version = "0.1.0"
+dependencies = [
+ "seismic-cuda",
+ "seismic-lang",
+ "seismic-measure",
+ "seismic-topology",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

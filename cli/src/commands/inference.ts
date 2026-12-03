@@ -11,6 +11,17 @@ export const registerInferenceCommands = (program: Command): void => {
     .option("--json", JSON_HELP)
     .action((options) => loadRuntime().then(({ execute, showHardware }) => execute(showHardware(options))))
 
+  const gpus = program.command("gpus").description("Inspect and choose which GPUs local inference uses")
+  gpus.command("list")
+    .description("List detected GPUs, their memory, and whether each is active")
+    .option("--json", JSON_HELP)
+    .action((options) => loadRuntime().then(({ execute, listGpus }) => execute(listGpus(options))))
+  gpus.command("set")
+    .description("Switch between automatic multi-GPU pooling and specific GPUs")
+    .argument("<selection...>", "'auto' or one or more GPU numbers from `magnitude gpus list` (e.g. 1 2)")
+    .option("--json", JSON_HELP)
+    .action((selection, options) => loadRuntime().then(({ execute, setGpus }) => execute(setGpus(selection, options))))
+
   const models = program.command("models").description("Find, download, and run local models on this computer")
   models.command("list")
     .description("List the models on this computer with their quant, speed, context, source, and status")

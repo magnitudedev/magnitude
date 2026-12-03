@@ -26,6 +26,7 @@ pub use seismic_lang::checked::{
 };
 pub use seismic_lang::precision::{Finite, Limit, PrecisionPolicy, SpecialPolicy, Tolerance};
 pub use seismic_native_cpu::repack::ScaledCodeRows;
+pub use seismic_runtime::DirectExternalOp;
 /// Numerical comparison helpers used by validation frontends, and the one
 /// selector of the backends a test runs on.
 pub mod testing {
@@ -433,6 +434,8 @@ pub use seismic_runtime::native::{LaunchProgram, ProgramStatistic, StatisticValu
 /// sustained clock, the statistics and the records of measured points. The
 /// runtime's measurable work is [`KernelPoint`] and [`GraphPoint`].
 pub use seismic_measure as measure;
+/// Native multi-device collectives and link curve measurement (`seismic-collectives`).
+pub use seismic_collectives as collectives;
 pub use seismic_runtime::devices::{OpenError, ResolveError};
 pub use seismic_runtime::native::{
     GraphPending, GraphPoint, GraphTiming, KernelPoint, NativeSpans, Point, PointPending,
@@ -440,10 +443,10 @@ pub use seismic_runtime::native::{
 pub use seismic_topology::{
     mirrors_upload_to_device, AccessPath, AccessPathId, AllocationLimit, Availability, CacheSize,
     Contract, DeviceMemory, DeviceTopology, Diagnostic, DiagnosticSource, Executor, ExecutorId,
-    ExecutorKind, ExecutorSelector, Grant, GrantKind, Host, HostReads, Identity, Kind, KindId,
-    KindMemory, Limits, NativeKind, PhysicalDevice, PhysicalDeviceId, PhysicalIdentity, Reach,
-    Reported, ReportedBy, Revision, Store, StoreId, StoreIdentity, StoreKind, TransferPath,
-    TransferPathId, VolumeId,
+    ExecutorKind, ExecutorSelector, Grant, GrantKind, Host, HostReads, Identity, InterconnectKind,
+    Kind, KindId, KindMemory, Limits, NativeKind, PhysicalDevice, PhysicalDeviceId,
+    PhysicalIdentity, Reach, Reported, ReportedBy, Revision, Store, StoreId, StoreIdentity,
+    StoreKind, TransferPath, TransferPathId, VolumeId,
 };
 mod measurer;
 pub use measurer::{KernelIdentity, Measurer, PointKey, PointSubject};
@@ -742,6 +745,23 @@ impl Device {
     pub fn graph_replays(&self) -> GraphReplays {
         self.inner.graph_replays()
     }
+    /// `(replayed, direct_fallback)` counts for whole-step `DirectGraph`
+    /// submissions on this device.
+    pub fn whole_step_graph_counts(&self) -> (u64, u64) {
+        self.inner.whole_step_graph_counts()
+    }
+    /// Reserve budget in this device's graph ledger for `graphs` whole-step
+    /// graphs of `launches_per_graph` launches each (including embedded
+    /// external ops).
+    pub fn hold_whole_step_graph(
+        &self,
+        launches_per_graph: u64,
+        graphs: u64,
+    ) -> Result<WholeStepGraphHold, ExecutionError> {
+        self.inner
+            .hold_whole_step_graph(launches_per_graph, graphs)
+            .map(|h| WholeStepGraphHold(Arc::new(h)))
+    }
     /// Cumulative host wall time (seconds) spent recording/instantiating
     /// graphs on this device.
     pub fn graph_record_seconds(&self) -> f64 {
@@ -910,6 +930,15 @@ impl Device {
     /// (CPU, Metal) rather than being held by a driver beside it.
     pub fn allocations_in_process_footprint(&self) -> bool {
         self.inner.allocations_in_process_footprint()
+    }
+    /// Raw CUDA driver `CUstream` handle for this device's compute stream, or
+    /// `None` on non-CUDA backends.
+    pub fn cuda_compute_stream_raw(&self) -> Option<*mut std::ffi::c_void> {
+        self.inner.cuda_compute_stream_raw()
+    }
+    /// CUDA device ordinal for this device, or `None` on non-CUDA backends.
+    pub fn cuda_ordinal(&self) -> Option<u32> {
+        self.inner.cuda_ordinal()
     }
     /// The store device storage is placed on first.
     pub fn device_store(&self) -> StoreId {
@@ -1287,6 +1316,12 @@ impl Element {
     /// logical extents, including per-row packets and packet alignment.
     pub fn canonical_byte_len(self, extents: &[u64]) -> Result<u64, TensorError> {
         seismic_runtime::api::tensor::TensorInner::canonical_byte_len(self.id(), extents)
+    }
+    /// Whether a canonical tensor of this element and `extents` admits
+    /// `Tensor::slice_leading(start, end)`, evaluated through the runtime's
+    /// single-owner layout rule without allocating storage.
+    pub fn can_slice_leading(self, extents: &[u64], start: u64, end: u64) -> bool {
+        seismic_runtime::api::tensor::TensorInner::can_leading_slice(self.id(), extents, start, end)
     }
     /// Whether this is a source under a companion grid of scales, which a
     /// file keeps apart from its codes (`ExternalPacketLayout::planes`).
@@ -1971,11 +2006,6 @@ impl Tensor {
         self.inner.record_placement()
     }
 
-    #[cfg(test)]
-    pub(crate) fn device_address(&self) -> u64 {
-        self.inner.device_address()
-    }
-
     /// Allocate without initializing storage. A pure-output kernel can use
     /// this to avoid a host zero-fill before writing the result.
     ///
@@ -2292,6 +2322,16 @@ impl Tensor {
             inner: Arc::new(inner),
         })
     }
+    /// A plain (non-slab) view over a contiguous range `[start, end)` within a
+    /// single backing slab, even when the range spans an entire slab (suitable
+    /// for `Device::submit_fill_copies` and direct host reads/writes).
+    pub fn physical_slab_slice(&self, start: u64, end: u64) -> Result<Tensor, TensorError> {
+        self.inner
+            .physical_slab_slice(start, end)
+            .map(|inner| Tensor {
+                inner: Arc::new(inner),
+            })
+    }
     /// A canonical-layout view with different logical extents and identical
     /// physical byte coverage.
     pub fn reshape(&self, extents: &[u64]) -> Result<Tensor, TensorError> {
@@ -2304,6 +2344,11 @@ impl Tensor {
     }
     pub fn storage_bytes(&self) -> u64 {
         self.inner.storage_bytes()
+    }
+    /// Raw device virtual address for this tensor's backing allocation (for
+    /// native cross-device collectives).
+    pub fn device_address(&self) -> u64 {
+        self.inner.device_address()
     }
     /// What this tensor's allocation is charged, the record tables its
     /// storage holds included.
@@ -5147,6 +5192,18 @@ impl ReadyNativeGraphRun<'_> {
     }
 }
 
+/// Ledger reservation for whole-step `DirectGraph`s on a [`Device`]; released
+/// automatically when this hold and all [`CompiledWholeStep`] / in-flight
+/// completions authorized by it drop.
+pub struct WholeStepGraphHold(Arc<seismic_runtime::native::GraphHold>);
+
+impl WholeStepGraphHold {
+    /// The private graph census reserved by this hold.
+    pub fn census(&self) -> GraphCensus {
+        self.0.census()
+    }
+}
+
 /// Graph runs queued for one submission (one Metal command buffer, one
 /// CUDA graph launch), executed in queue order as if submitted one by one.
 pub struct NativeGraphSequence {
@@ -5174,6 +5231,36 @@ impl NativeGraphSequence {
     pub fn wait_gate(&mut self, gate: &Timeline<timeline::Gate>, value: u64) -> Result<(), CallError> {
         self.inner.wait_gate(&gate.host, value)
     }
+    /// Insert an external CUDA operation (`BatchMemOp` or raw `Kernel`) at the
+    /// current point in the sequence (before run 0, between any two runs, or
+    /// after the last run).
+    ///
+    /// # Safety
+    /// Every address, kernel handle, parameter layout, and backing allocation
+    /// referenced by `op` must be valid for this sequence's CUDA device and
+    /// outlive GPU completion (including permanent quarantine on drain/fence
+    /// failure).
+    pub unsafe fn push_cuda_external_op(&mut self, op: seismic_runtime::DirectExternalOp) {
+        unsafe { self.inner.push_cuda_external_op(op) };
+    }
+    /// Inject a direct-fallback enqueue failure right after issuing `after_ops`
+    /// CUDA external ops to verify non-blocking partial-enqueue quarantine.
+    pub fn fail_direct_after_external_ops(&mut self, after_ops: usize) {
+        self.inner.fail_direct_after_external_ops(after_ops);
+    }
+    /// Compile this whole-step CUDA sequence into an immutable, zero-rebuild
+    /// [`CompiledWholeStep`] replay descriptor authorized strictly by `hold`'s
+    /// private ledger census. Returns `Ok(Err(self))` if `hold` is `None`,
+    /// not eligible, or the sequence exceeds `hold`'s private census.
+    pub fn compile_whole_step(
+        self,
+        hold: Option<&WholeStepGraphHold>,
+    ) -> Result<Result<CompiledWholeStep, Self>, CallError> {
+        match self.inner.compile_whole_step(hold.map(|h| &h.0))? {
+            Ok(inner) => Ok(Ok(CompiledWholeStep { inner })),
+            Err(inner) => Ok(Err(Self { inner })),
+        }
+    }
     /// Submit every queued run without waiting; the completion reports all
     /// of them.
     pub fn submit(self) -> Result<NativeGraphCompletion, CallError> {
@@ -5188,6 +5275,27 @@ impl NativeGraphSequence {
         self.inner
             .submit_signaled()
             .map(|(inner, sync)| (NativeGraphCompletion { inner }, TransferSync { inner: sync }))
+    }
+}
+
+/// Immutable, pre-validated whole-step CUDA `DirectGraph` replay descriptor
+/// launching in one `cuGraphLaunch` without per-step sequence reconstruction.
+pub struct CompiledWholeStep {
+    inner: seismic_runtime::native::graph::CompiledWholeStep,
+}
+
+impl CompiledWholeStep {
+    /// Inject a post-launch event-record failure on the next [`Self::launch`]
+    /// call (for testing non-blocking `Unfenced` quarantine).
+    pub fn fail_next_event_record(&self) {
+        self.inner.fail_next_event_record();
+    }
+
+    /// Launch this compiled whole-step graph on the compute stream.
+    pub fn launch(&self) -> Result<NativeGraphCompletion, CallError> {
+        self.inner
+            .launch()
+            .map(|inner| NativeGraphCompletion { inner })
     }
 }
 

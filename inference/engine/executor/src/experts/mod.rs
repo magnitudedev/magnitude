@@ -56,7 +56,10 @@ pub(crate) fn decode_dma_enabled(backend: seismic::BackendName) -> bool {
 }
 
 mod bank;
-pub(crate) use bank::UnifiedDecodeFlight;
+pub use bank::{MeshBankStats, MeshRateSource, MissedExpertTrace};
+pub(crate) use bank::{
+    MeshBankCounters, MeshReactorPeer, OmittedPickRegistry, UnifiedDecodeFlight,
+};
 mod compute;
 mod conveyor;
 mod copies;
@@ -72,6 +75,11 @@ mod landing;
 #[cfg(test)]
 pub(crate) use landing::LandingList;
 mod map;
+pub mod mesh_bank;
+pub mod mesh_dispatch;
+pub mod mesh_watcher;
+#[cfg(test)]
+mod mesh_tests;
 pub(crate) mod pool;
 mod records;
 mod reuse;

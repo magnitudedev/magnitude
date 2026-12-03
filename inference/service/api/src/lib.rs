@@ -33,14 +33,15 @@ use magnitude_service_contracts::models::{
     ModelCandidate, ModelCandidates, ModelCapabilities, ModelDownload, ModelDownloadId,
     ModelDownloads, ModelDownloadsResponse, ModelId, ModelInstance, ModelInstanceId,
     ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan,
-    ParsedModelId, StartModelDownloadRequest, StartModelDownloadResponse,
+    ModelMeshPlacement, ParsedModelId, StartModelDownloadRequest, StartModelDownloadResponse,
 };
 use magnitude_service_contracts::{
-    ExecutionBackend, HardwareProvider, HardwareSnapshot, HuggingFaceCredential,
+    DeviceSelectionMode, ExecutionBackend, HardwareDeviceController, HardwareDeviceSelection,
+    HardwareInterconnect, HardwareProvider, HardwareSnapshot, HuggingFaceCredential,
     HuggingFaceModelCatalog, HuggingFaceModelSearchRequest, HuggingFaceModelSearchResults,
     HuggingFaceRepositoryCheck, HuggingFaceRepositoryCheckRequest, HuggingFaceRepositoryRequest,
     HuggingFaceRepositorySnapshot, InventoryError, ModelStoreController, ModelStoreLocation,
-    SetModelStoreRequest,
+    SetHardwareDevicesRequest, SetModelStoreRequest,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::openapi::extensions::Extensions;
@@ -87,6 +88,7 @@ pub struct AppState {
     model_downloads: Option<Arc<dyn ModelDownloads>>,
     model_candidates: Option<Arc<dyn ModelCandidates>>,
     hardware: Option<Arc<dyn HardwareProvider>>,
+    hardware_devices: Option<Arc<dyn HardwareDeviceController>>,
     model_store: Option<Arc<dyn ModelStoreController>>,
     hugging_face_catalog: Option<Arc<dyn HuggingFaceModelCatalog>>,
     model_controller: Option<Arc<dyn ModelInstanceController>>,
@@ -214,6 +216,7 @@ impl AppState {
             model_downloads: None,
             model_candidates: None,
             hardware: None,
+            hardware_devices: None,
             model_store: None,
             hugging_face_catalog: None,
             model_controller: None,
@@ -253,6 +256,14 @@ impl AppState {
         self
     }
 
+    pub fn with_hardware_devices(
+        mut self,
+        hardware_devices: Arc<dyn HardwareDeviceController>,
+    ) -> Self {
+        self.hardware_devices = Some(hardware_devices);
+        self
+    }
+
     pub fn with_model_store(mut self, model_store: Arc<dyn ModelStoreController>) -> Self {
         self.model_store = Some(model_store);
         self
@@ -288,6 +299,10 @@ impl AppState {
 pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
     let mut protected = Router::new()
         .route("/api/v1/hardware", get(hardware))
+        .route(
+            "/api/v1/hardware/devices",
+            get(get_hardware_devices).put(set_hardware_devices),
+        )
         .route(
             "/api/v1/model-store",
             get(get_model_store).put(set_model_store),
@@ -870,6 +885,50 @@ async fn hardware(State(state): State<AppState>) -> Result<Json<HardwareSnapshot
         .ok_or_else(|| ApiError::server("hardware discovery is not configured"))?;
     provider
         .snapshot()
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(get, path = "/api/v1/hardware/devices", operation_id = "getHardwareDevices", tag = "system", responses(
+    (status = 200, description = "Active GPU selection on the inference host", body = HardwareDeviceSelection),
+    (status = 500, description = "GPU device control unavailable", body = ErrorResponse)
+))]
+#[tracing::instrument(name = "icn.hardware.devices.get", skip_all, err(Debug))]
+async fn get_hardware_devices(
+    State(state): State<AppState>,
+) -> Result<Json<HardwareDeviceSelection>, ApiError> {
+    let controller = state
+        .hardware_devices
+        .as_ref()
+        .ok_or_else(|| ApiError::server("GPU device selection is not configured"))?;
+    controller
+        .current()
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(put, path = "/api/v1/hardware/devices", operation_id = "setHardwareDevices", tag = "system",
+    request_body = SetHardwareDevicesRequest,
+    responses(
+        (status = 200, description = "Updated active GPU selection without restarting", body = HardwareDeviceSelection),
+        (status = 400, description = "Invalid GPU selection", body = ErrorResponse),
+        (status = 409, description = "Cannot switch GPU selection right now", body = ErrorResponse),
+        (status = 500, description = "Failed to switch GPU selection", body = ErrorResponse)
+    )
+)]
+#[tracing::instrument(name = "icn.hardware.devices.set", skip_all, err(Debug))]
+async fn set_hardware_devices(
+    State(state): State<AppState>,
+    Json(request): Json<SetHardwareDevicesRequest>,
+) -> Result<Json<HardwareDeviceSelection>, ApiError> {
+    let controller = state
+        .hardware_devices
+        .as_ref()
+        .ok_or_else(|| ApiError::server("GPU device selection is not configured"))?;
+    controller
+        .set_devices(request)
         .await
         .map(Json)
         .map_err(ApiError::from_inventory)
@@ -1685,6 +1744,8 @@ mod document {
         paths(
             health,
             hardware,
+            get_hardware_devices,
+            set_hardware_devices,
             get_model_store,
             set_model_store,
             get_explore,
@@ -1812,6 +1873,11 @@ mod document {
             IcnInstallationDeclaration,
             ExecutionBackend,
             ModelLoadDevice,
+            ModelMeshPlacement,
+            HardwareInterconnect,
+            DeviceSelectionMode,
+            HardwareDeviceSelection,
+            SetHardwareDevicesRequest,
             ModelStoreLocation,
             SetModelStoreRequest
         ))

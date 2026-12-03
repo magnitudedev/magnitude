@@ -1284,3 +1284,126 @@ fn vulkan_unified_grant_caps_at_heap_budget_total() {
         .sum();
     assert_eq!(granted_total, expected_total);
 }
+
+/// Pairwise GPU-to-GPU transfer paths carry `Some(InterconnectKind)` derived
+/// from `CudaPeerReport`, while host↔device and volume→host paths carry `None`.
+#[test]
+fn pairwise_gpu_transfer_paths_carry_interconnect_kind() {
+    use crate::{CudaPeerReport, InterconnectKind};
+
+    let uuid0 = rtx3090_uuid();
+    let mut uuid1 = uuid0;
+    uuid1[15] ^= 0x01;
+    let mut uuid2 = uuid0;
+    uuid2[15] ^= 0x02;
+
+    let mut gpu0 = rtx3090_cuda(uuid0);
+    let mut gpu1 = rtx3090_cuda(uuid1);
+    let mut gpu2 = rtx3090_cuda(uuid2);
+
+    // 0 <-> 1: NVLink (P2P + native atomics)
+    // 0 <-> 2: PCIe P2P (P2P, no native atomics)
+    // 1 <-> 2: HostStaged (no P2P)
+    gpu0.peers = vec![
+        CudaPeerReport {
+            peer_uuid: uuid1,
+            can_access_peer: true,
+            native_atomic_supported: true,
+            performance_rank: Some(0),
+            cuda_array_access_supported: true,
+        },
+        CudaPeerReport {
+            peer_uuid: uuid2,
+            can_access_peer: true,
+            native_atomic_supported: false,
+            performance_rank: Some(1),
+            cuda_array_access_supported: true,
+        },
+    ];
+    gpu1.peers = vec![
+        CudaPeerReport {
+            peer_uuid: uuid0,
+            can_access_peer: true,
+            native_atomic_supported: true,
+            performance_rank: Some(0),
+            cuda_array_access_supported: true,
+        },
+        CudaPeerReport {
+            peer_uuid: uuid2,
+            can_access_peer: false,
+            native_atomic_supported: false,
+            performance_rank: None,
+            cuda_array_access_supported: false,
+        },
+    ];
+    gpu2.peers = vec![
+        CudaPeerReport {
+            peer_uuid: uuid0,
+            can_access_peer: true,
+            native_atomic_supported: false,
+            performance_rank: Some(1),
+            cuda_array_access_supported: true,
+        },
+        CudaPeerReport {
+            peer_uuid: uuid1,
+            can_access_peer: false,
+            native_atomic_supported: false,
+            performance_rank: None,
+            cuda_array_access_supported: false,
+        },
+    ];
+
+    let mut reports = rtx3090_host();
+    reports.cuda.push(gpu0);
+    reports.cuda.push(gpu1);
+    reports.cuda.push(gpu2);
+
+    let topo = topology(&reports);
+    assert_consistent(&topo);
+
+    let store_of = |uuid: [u8; 16]| {
+        let exec = executor(&topo, BackendName::Cuda, &PhysicalIdentity::Uuid(uuid));
+        let store = topo
+            .stores()
+            .iter()
+            .find(|s| matches!(s.kind(), StoreKind::DeviceMemory(p) if *p == exec.physical()))
+            .expect("discrete GPU device-memory store");
+        (exec.id(), store.id())
+    };
+    let (e0, s0) = store_of(uuid0);
+    let (e1, s1) = store_of(uuid1);
+    let (e2, s2) = store_of(uuid2);
+
+    let find_interconnect = |from, to, by| {
+        topo.transfer_paths()
+            .iter()
+            .find(|p| p.from() == from && p.to() == to && p.by() == by)
+            .expect("expected transfer path")
+            .interconnect()
+    };
+
+    assert_eq!(find_interconnect(s0, s1, e0), Some(InterconnectKind::NvLink));
+    assert_eq!(find_interconnect(s1, s0, e1), Some(InterconnectKind::NvLink));
+    assert_eq!(find_interconnect(s0, s2, e0), Some(InterconnectKind::PcieP2p));
+    assert_eq!(find_interconnect(s2, s0, e2), Some(InterconnectKind::PcieP2p));
+    assert_eq!(find_interconnect(s1, s2, e1), Some(InterconnectKind::HostStaged));
+    assert_eq!(find_interconnect(s2, s1, e2), Some(InterconnectKind::HostStaged));
+
+    // All HostRam <-> DeviceMemory and Volume -> HostRam paths have interconnect == None.
+    let host_ram = topo.host_ram().id();
+    for path in topo.transfer_paths() {
+        let involves_host = path.from() == host_ram || path.to() == host_ram;
+        if involves_host {
+            assert_eq!(path.interconnect(), None);
+        } else {
+            assert!(path.interconnect().is_some());
+        }
+    }
+
+    // Single GPU has zero GPU-to-GPU transfer paths.
+    let single = topology(&rtx3090());
+    assert!(single
+        .transfer_paths()
+        .iter()
+        .all(|p| p.interconnect().is_none()));
+}

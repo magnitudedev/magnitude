@@ -29,6 +29,8 @@ export interface OwnedModel {
   readonly assessmentFailure: string | null
   readonly failure: { readonly label: string; readonly summary: string; readonly detail: string | null; readonly severity: "error" | "warning" | "info" } | null
   readonly downloadFailure: string | null
+  /** Optional multi-GPU execution summary shown in expanded Details (e.g. "2 GPUs · 50% / 50% · PCIe"). */
+  readonly activeDevices?: string | null
 }
 
 export interface UnrunnableFile {
@@ -141,6 +143,7 @@ function QuantLine({ model }: { model: OwnedModel }) {
 /** What opening a model shows: how it runs here, then where it came from and what goes with it. */
 function Details({ model, onDrafter }: { model: OwnedModel; onDrafter: () => void }) {
   const rows: readonly (readonly [string, ReactNode])[] = [
+    ...(model.activeDevices ? [["GPUs", <span className="text-slate-700 dark:text-slate-300">{model.activeDevices}</span>] as const] : []),
     ["Source", model.quant.repository ? <span className="inline-flex min-w-0 items-center gap-1 text-slate-700 dark:text-slate-300"><HuggingFaceLogo className="size-3.5" /><RepositoryLink repository={model.quant.repository} /></span> : <span className="text-slate-500">Not matched to a Hugging Face repo</span>],
     ...(model.location ? [["Location", <span className="truncate font-mono text-[11px] text-slate-600 dark:text-slate-400">{model.location}</span>] as const] : []),
     ["Drafter", <span className="flex items-center gap-2">

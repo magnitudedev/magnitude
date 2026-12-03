@@ -302,6 +302,19 @@ export const getHardware = HttpApiEndpoint.get("getHardware", "/api/v1/hardware"
     { status: 500 },
   )
 
+export const getHardwareDevices = HttpApiEndpoint.get("getHardwareDevices", "/api/v1/hardware/devices")
+  .addSuccess(
+    S.suspend(
+      (): S.Schema<Schemas.HardwareDeviceSelection, Schemas.HardwareDeviceSelectionEncoded> =>
+        Schemas.HardwareDeviceSelection,
+    ),
+    { status: 200 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 500 },
+  )
+
 export const getLocalModelsConfiguration = HttpApiEndpoint.get(
   "getLocalModelsConfiguration",
   "/api/v1/local-models/configuration",
@@ -655,6 +668,33 @@ export const searchHuggingFaceModels = HttpApiEndpoint.post(
     { status: 500 },
   )
 
+export const setHardwareDevices = HttpApiEndpoint.put("setHardwareDevices", "/api/v1/hardware/devices")
+  .setPayload(
+    S.suspend(
+      (): S.Schema<Schemas.SetHardwareDevicesRequest, Schemas.SetHardwareDevicesRequestEncoded> =>
+        Schemas.SetHardwareDevicesRequest,
+    ),
+  )
+  .addSuccess(
+    S.suspend(
+      (): S.Schema<Schemas.HardwareDeviceSelection, Schemas.HardwareDeviceSelectionEncoded> =>
+        Schemas.HardwareDeviceSelection,
+    ),
+    { status: 200 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 400 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 409 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 500 },
+  )
+
 export const setModelStore = HttpApiEndpoint.put("setModelStore", "/api/v1/model-store")
   .setPayload(
     S.suspend(
@@ -771,8 +811,10 @@ export const ModelsGroup = HttpApiGroup.make("models")
 
 export const SystemGroup = HttpApiGroup.make("system")
   .add(getHardware)
+  .add(getHardwareDevices)
   .add(getModelStore)
   .add(health)
+  .add(setHardwareDevices)
   .add(setModelStore)
 
 export const IcnApi = HttpApi.make("IcnApi")

@@ -1,10 +1,21 @@
+import { Effect } from "effect";
 import { Configuration as Rpcs } from "@magnitudedev/sdk";
 import { Group, QueryClient } from "@magnitudedev/effect-query";
 import { mutation, query } from "./bind";
+import { Models } from "./models";
 
 const GetModelStorage = query(Rpcs.getModelStorage, (client) => client.configuration.getModelStorage);
 const SetModelStorage = mutation(Rpcs.setModelStorage, (client) => client.configuration.setModelStorage, {
   synchronize: () => QueryClient.invalidate(GetModelStorage.match({})),
+});
+const GetGpuDevices = query(Rpcs.getGpuDevices, (client) => client.configuration.getGpuDevices);
+const SetGpuDevices = mutation(Rpcs.setGpuDevices, (client) => client.configuration.setGpuDevices, {
+  synchronize: () => Effect.all([
+    QueryClient.invalidate(GetGpuDevices.match({})),
+    QueryClient.invalidate(Models.GetLocalEnvironment.match()),
+    QueryClient.invalidate(Models.GetCatalog.match()),
+    QueryClient.invalidate(Models.GetRecommendations.match()),
+  ], { discard: true }),
 });
 const BrowseDirectories = query(Rpcs.browseDirectories, (client) => client.configuration.browseDirectories);
 const GetNetworkAccess = query(Rpcs.getNetworkAccess, (client) => client.configuration.getNetworkAccess);
@@ -23,6 +34,8 @@ const CompleteOnboarding = mutation(Rpcs.completeOnboarding, (client) => client.
 export const Configuration = Group.make({
   GetModelStorage,
   SetModelStorage,
+  GetGpuDevices,
+  SetGpuDevices,
   BrowseDirectories,
   GetNetworkAccess,
   SetNetworkAccess,

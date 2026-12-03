@@ -7,7 +7,8 @@ import type { DiscoveredModel } from "./onboarding"
 import type { OfferedModel } from "./expanding-model"
 import type { RunnableFamily } from "./explore-view"
 import type { OwnedModel, UnrunnableFile } from "./your-models"
-import type { PlacementPhrase, PlacementTier, QuantView } from "./view"
+import type { GpuSplitSlice, PlacementPhrase, PlacementTier, QuantView } from "./view"
+import { interconnectLabel } from "./parts"
 
 export const methodName: Record<SpeculativeMethod["_tag"], string> = { Mtp: "MTP", DFlash: "DFlash", DFlash2: "DFlash 2", DSpark: "DSpark", LiLiCorr: "LiLiCorr" }
 
@@ -47,9 +48,42 @@ const speedOf = (assessment: Extract<LocalModelAssessment, { _tag: "Fits" }>): n
   return performance.samples.reduce((best, sample) => Math.abs(sample.contextTokens - target) < Math.abs(best.contextTokens - target) ? sample : best).estimatedTokensPerSecond
 }
 
+const meshSplitsOf = (assessment: Extract<LocalModelAssessment, { _tag: "Fits" }>): readonly GpuSplitSlice[] => {
+  const mesh = assessment.placement.mesh
+  if (!mesh || mesh.gpuCount <= 1) return []
+  const totalBytes = assessment.placement.deviceBytes
+  return Array.from({ length: mesh.gpuCount }, (_, index) => {
+    const percent = mesh.splitPercents[index] ?? Math.round(100 / mesh.gpuCount)
+    const bytes = mesh.gpuSplitBytes[index] ?? Math.round((totalBytes * percent) / 100)
+    return {
+      label: `GPU ${index + 1}`,
+      name: `GPU ${index + 1}`,
+      bytes,
+      percent,
+    }
+  })
+}
+
+const activeDevicesLabel = (model: LocalModel): string | null => {
+  const residency = Option.getOrUndefined(localModelResidency(model))
+  if (residency?._tag !== "Ready") return null
+  const mesh = residency.mesh
+  const count = residency.devices?.length ?? mesh?.gpuCount ?? 1
+  if (count <= 1) return null
+  const parts: string[] = [`${count} GPUs`]
+  if (mesh && mesh.splitPercents.length === count) {
+    parts.push(`${mesh.splitPercents.map(p => `${p}%`).join(" / ")} split`)
+  }
+  const link = interconnectLabel(mesh?.interconnect)
+  if (link) parts.push(link)
+  return parts.join(" · ")
+}
+
 /** One quant as this machine would run it, from its assessment. */
 export const quantView = (quant: { readonly key: string; readonly name: string; readonly repository: string | null; readonly sizeBytes: number; readonly downloadBytes: number; readonly drafterBytes?: number; readonly drafterTarget?: DrafterTarget }, assessment: LocalModelAssessment | null, memory: ServingMemory, measuring = false): QuantView => {
   const fits = assessment?._tag === "Fits" ? assessment : null
+  const mesh = fits?.placement.mesh
+  const gpuSplits = fits ? meshSplitsOf(fits) : []
   return {
     key: quant.key,
     bits: Option.getOrElse(quantBitWidth(quant.name), () => 0),
@@ -65,6 +99,8 @@ export const quantView = (quant: { readonly key: string; readonly name: string; 
     speed: fits ? speedOf(fits) : null,
     phrase: fits ? phraseOf(fits, memory) : null,
     placement: fits ? tiersOf(fits, memory) : [],
+    ...(mesh && mesh.gpuCount > 1 ? { gpuCount: mesh.gpuCount, gpuSplits } : {}),
+    ...(mesh?.singleGpuReason ? { singleGpuReason: mesh.singleGpuReason } : {}),
     servedContext: fits?.served.contextLength ?? null,
     quality: null,
     missingDiskBytes: 0,
@@ -192,6 +228,7 @@ export const ownedModel = (
     assessmentFailure: model.servingState._tag === "Failed" ? (model.servingState.failure.message || "Couldn’t check how this model runs") : null,
     failure: failureOf(model, commandStatus),
     downloadFailure: model.acquisitionState._tag === "InstallFailed" || model.acquisitionState._tag === "UpdateFailed" ? modelDownloadFailureMessage(model.acquisitionState.failure) : null,
+    activeDevices: activeDevicesLabel(model),
   }
 }
 

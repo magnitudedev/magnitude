@@ -674,6 +674,10 @@ impl AttestedPrograms {
         self.target_graphs.as_deref()
     }
 
+    pub(crate) fn attested_target(&self) -> &AttestedTarget {
+        &self.target
+    }
+
     /// Each streamed layer's CPU site as its qualification left it
     /// ([`Self::expert_bank_sites`], and the refusals it kept): the layers
     /// the plan charges a site's words and buffers for, and those whose

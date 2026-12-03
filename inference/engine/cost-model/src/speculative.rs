@@ -23,8 +23,24 @@ use crate::census::Census;
 use crate::compute::launch_terms;
 use crate::launch::TargetCensus;
 use crate::lines::ReadLine;
+use crate::placement::PlacementPlan;
 use crate::streamed::{FormSeconds, HeldSlots, StreamedLayers};
 use seismic_measure::pricing::{Figures, PriceError, Pricing};
+
+/// Multi-device placement rule for speculative token drafters (`MTP` / `DFlash`).
+///
+/// Drafters are tiny relative to the target model, so cross-GPU AllReduces
+/// would dominate their step time. They always execute on rank 0 (the single
+/// fastest active GPU) with `0` AllReduces, while target verification `V(v + 1)`
+/// executes on the active multi-device [`PlacementPlan`] with exposed multi-GPU
+/// submission overhead folded into `h(g, v)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrafterPlacement {
+    /// Device index of rank 0 (single fastest active GPU).
+    pub device_index: usize,
+    /// AllReduces executed per drafter step (always `0`).
+    pub allreduces_per_step: u64,
+}
 
 /// Structural class of a speculative drafter, governing both its execution
 /// shape and its uncalibrated conditional stand-rate prior [`sigma_prior`].
@@ -198,6 +214,77 @@ impl SpeculativePrice {
                 let verify_rows = sequences * (u64::from(v) + 1);
                 let v_seconds = target_seconds(verify_rows, false)?;
                 let round_seconds = d_g + v_seconds;
+                let tok_s = prior_expected_tokens(draft.method, usize::from(v)) / round_seconds;
+                if tok_s > best_tok_s {
+                    best_tok_s = tok_s;
+                    best_pair = Some((g, v));
+                }
+            }
+        }
+
+        Ok(SpeculativeRate {
+            tokens_per_second: best_tok_s,
+            plain_tokens_per_second: plain_tok_s,
+            best_pair,
+        })
+    }
+
+    /// Placement rule for any speculative token drafter (`MTP` / `DFlash`):
+    /// always pinned to rank 0 (the single fastest GPU in `plan`) with `0`
+    /// AllReduces per step.
+    pub fn drafter_placement(plan: &PlacementPlan) -> DrafterPlacement {
+        DrafterPlacement {
+            device_index: plan.rank0_device(),
+            allreduces_per_step: 0,
+        }
+    }
+
+    /// Extra multi-GPU submission overhead folded into `h(g, v)` for a
+    /// speculative verify round on `plan` (`0.0` for `P == 1`).
+    pub fn multi_device_round_overhead(plan: &PlacementPlan) -> f64 {
+        plan.verify_exposed_submit_overhead_seconds()
+    }
+
+    /// Multi-device speculative round pricer:
+    /// - Drafter `D(g)` prices on rank 0 (`rank0_figures`, 0 AllReduces,
+    ///   0 multi-GPU submit overhead).
+    /// - Target verify `V(v + 1)` prices on `plan`'s active devices via
+    ///   `target_seconds(rows, false)`, folding
+    ///   [`Self::multi_device_round_overhead`] into `h(g, v)`.
+    /// - Plain decode `V_plain(1)` pays `plan.decode_exposed_submit_overhead_seconds()`.
+    ///
+    /// On `P = 1`, both overheads are `0.0`, producing exact parity with
+    /// [`Self::price_with`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn price_multi_device(
+        draft: &DraftCensus,
+        rank0_figures: &Figures,
+        plan: &PlacementPlan,
+        sequences: u64,
+        depth: u32,
+        plain_lookahead: bool,
+        mut target_seconds: impl FnMut(u64, bool) -> Result<f64, PriceError>,
+    ) -> Result<SpeculativeRate, PriceError> {
+        let plain_seconds =
+            target_seconds(sequences, plain_lookahead)? + plan.decode_exposed_submit_overhead_seconds();
+        let plain_tok_s = 1.0 / plain_seconds;
+        let mut best_tok_s = plain_tok_s;
+        let mut best_pair = None;
+        let verify_submit_overhead = Self::multi_device_round_overhead(plan);
+
+        for width in &draft.widths {
+            let g = width.proposals;
+            if g == 0 {
+                continue;
+            }
+            let d_g = Self::draft_launch(width, rank0_figures, sequences, depth)?;
+            for v in 1..=g {
+                if !((usize::from(v) + 1).is_power_of_two() || v == g) {
+                    continue;
+                }
+                let verify_rows = sequences * (u64::from(v) + 1);
+                let v_seconds = target_seconds(verify_rows, false)?;
+                let round_seconds = d_g + v_seconds + verify_submit_overhead;
                 let tok_s = prior_expected_tokens(draft.method, usize::from(v)) / round_seconds;
                 if tok_s > best_tok_s {
                     best_tok_s = tok_s;
@@ -434,6 +521,120 @@ mod tests {
         // Verify unpipelined round trip > pipelined lookahead step.
         let v1_unpipelined = prices.verify_seconds(1, 1, 1024).unwrap().resident;
         assert!(v1_unpipelined > plain);
+    }
+
+    /// Drafters (`MTP` / `DFlash`) always pin to rank 0 (single fastest GPU,
+    /// `0` AllReduces), while target verify `V(v + 1)` prices on the active
+    /// `PlacementPlan` with exposed multi-GPU submit overhead folded into
+    /// `h(g, v)` (`0.0` for `P = 1`, exact parity with `price_with`).
+    #[test]
+    fn drafter_pins_to_rank0_and_multi_device_overhead_folds_into_verify() {
+        use crate::placement::{
+            solve_placement, DeviceCapability, LinkCurve, ModelGeometry, PlacementInput,
+            WorkloadPrior,
+        };
+        use crate::terms::InterconnectKind;
+
+        let figures = test_figures();
+        let target = single_weight_census(9_000_000_000, 18_000_000_000);
+        let draft_w = single_weight_census(900_000_000, 1_800_000_000);
+        let draft = DraftCensus {
+            method: DraftMethod::Block,
+            widths: vec![DraftWidthCensus {
+                proposals: 7,
+                rows_per_sequence: 8,
+                census: draft_w,
+            }],
+            max_proposals: 7,
+            banked: false,
+        };
+
+        let gpu_3090 = DeviceCapability::measured(936e9, 142e12, 24 * 1024 * 1024 * 1024, 10e-6);
+        let gpu_5090 = DeviceCapability::measured(1792e9, 419e12, 32 * 1024 * 1024 * 1024, 10e-6);
+        let link = LinkCurve::single_regime(InterconnectKind::HostStaged, 10e-6, 25e9, 40e-6);
+        let model = ModelGeometry::dense(5120, 16384, 8, 40, 64, 151936, 0.5625, 256);
+
+        // P = 1 parity check.
+        let plan_1 = solve_placement(&PlacementInput::single_device(
+            gpu_5090.clone(),
+            model.clone(),
+            2 * 1024 * 1024 * 1024,
+            WorkloadPrior::default(),
+        ))
+        .expect("single-GPU placement should be feasible");
+        assert!(plan_1.is_single_device());
+        assert_eq!(
+            SpeculativePrice::drafter_placement(&plan_1),
+            DrafterPlacement {
+                device_index: 0,
+                allreduces_per_step: 0,
+            }
+        );
+        assert_eq!(SpeculativePrice::multi_device_round_overhead(&plan_1), 0.0);
+
+        let pricing = Pricing {
+            figures: &figures,
+            lookahead: true,
+        };
+        let single_rate = SpeculativePrice::resident(&target, &draft, &pricing, 1, 1024).unwrap();
+        let p1_rate = SpeculativePrice::price_multi_device(
+            &draft,
+            &figures,
+            &plan_1,
+            1,
+            1024,
+            true,
+            |rows, lookahead| {
+                let p = Pricing {
+                    figures: &figures,
+                    lookahead,
+                };
+                Ok(launch_terms(&target, &p, 1, rows, 1024)?.total())
+            },
+        )
+        .unwrap();
+        assert_eq!(p1_rate, single_rate);
+
+        // P = 2 asymmetric (3090 at index 0, 5090 at index 1): drafter MUST pin to
+        // rank 0 (index 1, the 5090) with 0 AllReduces, and multi-GPU submit overhead
+        // (40 us) folds into verify round time.
+        let plan_2 = solve_placement(&PlacementInput::two_device(
+            [gpu_3090, gpu_5090],
+            link,
+            model,
+            2 * 1024 * 1024 * 1024,
+            WorkloadPrior::default(),
+        ))
+        .expect("two-GPU placement should be feasible");
+        assert_eq!(plan_2.active_devices, vec![1, 0]);
+        assert_eq!(
+            SpeculativePrice::drafter_placement(&plan_2),
+            DrafterPlacement {
+                device_index: 1,
+                allreduces_per_step: 0,
+            }
+        );
+        assert!((SpeculativePrice::multi_device_round_overhead(&plan_2) - 40e-6).abs() < 1e-12);
+
+        let p2_rate = SpeculativePrice::price_multi_device(
+            &draft,
+            &figures,
+            &plan_2,
+            1,
+            1024,
+            true,
+            |rows, lookahead| {
+                let p = Pricing {
+                    figures: &figures,
+                    lookahead,
+                };
+                Ok(launch_terms(&target, &p, 1, rows, 1024)?.total())
+            },
+        )
+        .unwrap();
+        // Adding 40 us exposed submit overhead strictly lowers tok/s vs P=1 on identical target_seconds.
+        assert!(p2_rate.tokens_per_second < single_rate.tokens_per_second);
+        assert!(p2_rate.plain_tokens_per_second < single_rate.plain_tokens_per_second);
     }
 
     fn unified_expert_line(record_bytes: u64) -> crate::expert_lines::ExpertLines {

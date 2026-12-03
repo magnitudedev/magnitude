@@ -530,6 +530,31 @@ impl ModelPolicy {
     }
 }
 
+/// Unified single- or multi-device selection carried on [`ExecutionManifest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceSelection {
+    /// Single-device execution (`P == 1`) via [`DeviceRequest`].
+    Single(DeviceRequest),
+    /// Explicit ordered list of devices (`P >= 1`) forming a unified mesh.
+    Mesh(Vec<seismic::ExecutorSelector>),
+    /// Automatic multi-device selection across all usable GPUs of `backend`
+    /// (or the first usable backend when `None`).
+    AutoMesh {
+        backend: Option<seismic::BackendName>,
+    },
+}
+
+impl DeviceSelection {
+    /// True iff this selection explicitly targets a single device (`P == 1`).
+    pub fn is_single(&self) -> bool {
+        match self {
+            Self::Single(_) => true,
+            Self::Mesh(selectors) => selectors.len() <= 1,
+            Self::AutoMesh { .. } => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExecutionManifest {
     pub package: PackageManifest,
@@ -538,6 +563,9 @@ pub struct ExecutionManifest {
     pub service: ServiceLimits,
     pub path: ExecutionPath,
     pub device: DeviceRequest,
+    /// Multi-device or single-device selection (`DeviceSelection::Single(device)`
+    /// for `P == 1`).
+    pub device_selection: DeviceSelection,
     /// The kernel cache directory the host names; `None` caches nothing.
     pub kernel_cache: Option<PathBuf>,
     /// The model store of the opened target (`Package::store`): where the
@@ -639,8 +667,23 @@ pub struct ReadyInfo {
     pub service: ServiceLimits,
     pub resources: ResourcePlanSummary,
     pub path: ExecutionPath,
-    /// The device the worker resolved and opened.
+    /// The device the worker resolved and opened (rank 0 for multi-device loads).
     pub device: seismic::ExecutorSelector,
+    /// All active execution devices in rank order (`[device]` for single-device loads,
+    /// every participating GPU for sharded multi-GPU loads).
+    #[serde(default)]
+    pub active_devices: Vec<seismic::ExecutorSelector>,
+    /// Per-rank weight share percentages (summing to 100) for sharded multi-GPU loads;
+    /// empty for single-device loads.
+    #[serde(default)]
+    pub split_percents: Vec<u8>,
+    /// Physical interconnect used across active devices when `active_devices.len() > 1`.
+    #[serde(default)]
+    pub interconnect: Option<seismic::InterconnectKind>,
+    /// When multiple GPUs were available to the load but the placement solver kept it on
+    /// one GPU, a short user-facing explanation.
+    #[serde(default)]
+    pub single_gpu_reason: Option<String>,
     /// The backend of the opened device the native path executes on.
     pub backend: seismic::BackendName,
     /// The memory heap's standing when readiness was published.
@@ -701,6 +744,7 @@ impl ExecutionManifest {
             service,
             path,
             device,
+            device_selection: DeviceSelection::Single(device),
             kernel_cache,
             model_store,
             release,
@@ -713,6 +757,26 @@ impl ExecutionManifest {
     /// Return a copy of this manifest stamped with the decided [`PlanForm`].
     pub fn with_plan_form(mut self, form: magnitude_executor::PlanForm) -> Self {
         self.plan_form = Some(form);
+        self
+    }
+
+    /// Return a copy of this manifest configured with `selection` (`P >= 1`).
+    pub fn with_device_selection(mut self, selection: DeviceSelection) -> Self {
+        match &selection {
+            DeviceSelection::Single(req) => self.device = *req,
+            DeviceSelection::Mesh(selectors) => {
+                if let Some(&first) = selectors.first() {
+                    self.device = DeviceRequest::Selector(first);
+                }
+            }
+            DeviceSelection::AutoMesh { backend } => {
+                self.device = match backend {
+                    Some(b) => DeviceRequest::Backend(*b),
+                    None => DeviceRequest::Automatic,
+                };
+            }
+        }
+        self.device_selection = selection;
         self
     }
 }

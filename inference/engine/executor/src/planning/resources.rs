@@ -2333,6 +2333,47 @@ impl ResourcePlanner {
         }
         .validate()
     }
+
+    /// Minimal [`ResourcePlan`] for a single rank of a sharded multi-GPU load
+    /// whose per-sublayer graphs are managed directly by `ShardedMeshExecutor`.
+    pub fn plan_sharded(state: StateResourcePlan) -> Result<ResourcePlan, String> {
+        let target_weights: u64 = state.load.weights().map(|w| w.resident_bytes).sum();
+        let empty = NativeGraphCharge {
+            workspace_bytes: 0,
+            sync_bytes: 0,
+            output_bytes: 0,
+            upload_regions: Vec::new(),
+            mirrors_upload: false,
+            activations: 0,
+            output_slots: 0,
+            committed_bytes: 0,
+            graphs: seismic::LaunchGraphs::default(),
+        };
+        let bytes = ResourceBytes {
+            target_weights,
+            head_weights: 0,
+            vision_weights: 0,
+            history: state.history_bytes,
+            recurrent_banks: state.recurrent_banks_bytes,
+            prepared_programs: crate::AttestedPrograms::DEVICE_BYTES,
+            scratch: 0,
+        };
+        Ok(ResourcePlan {
+            domain_capacity_bytes: state.capacity_bytes.domain_bytes,
+            capacity: state.capacity,
+            target_state: state.target_state,
+            head_state: state.head_state,
+            retained_entry_bytes: state.retained_entry_bytes,
+            request_slot_bytes: state.request_slot_bytes,
+            bytes,
+            target_graph: empty.clone(),
+            target_readout_graph: empty.clone(),
+            target_readout_chunk_graph: empty.clone(),
+            head_graph: None,
+            vision_graph: None,
+            state_graph: empty,
+        })
+    }
 }
 
 /// The row reservations of a store's history domains.

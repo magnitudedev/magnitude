@@ -31,10 +31,12 @@ use magnitude_service_contracts::models::{
     ModelInstancesSnapshot, ModelLoadPlan, StartModelDownloadRequest, StartModelDownloadResponse,
 };
 use magnitude_service_contracts::{
-    HardwareProvider, HardwareSnapshot, HuggingFaceCredential, HuggingFaceModelCatalog,
+    DeviceSelectionMode, HardwareDeviceController, HardwareDeviceSelection, HardwareProvider,
+    HardwareSnapshot, HuggingFaceCredential, HuggingFaceModelCatalog,
     HuggingFaceModelSearchRequest, HuggingFaceModelSearchResults, HuggingFaceRepositoryCheck,
     HuggingFaceRepositoryCheckRequest, HuggingFaceRepositoryRequest, HuggingFaceRepositorySnapshot,
-    InventoryError, ModelStoreController, ModelStoreLocation, SetModelStoreRequest,
+    InventoryError, ModelStoreController, ModelStoreLocation, SetHardwareDevicesRequest,
+    SetModelStoreRequest,
 };
 use magnitude_service_models::lineage::CatalogLineage;
 use magnitude_service_models::{
@@ -77,6 +79,8 @@ pub struct StoreRuntime {
     candidates: Arc<ManagedModelCandidates>,
     instances: Arc<ModelInstances>,
     hardware: Arc<HardwareInventory>,
+    serving_device: ServingDevice,
+    catalog: Arc<seismic::Devices>,
     hugging_face: Arc<HuggingFaceDiscovery>,
     serving: Arc<ServiceModels>,
     measurement_shutdown_tx: Arc<watch::Sender<bool>>,
@@ -115,6 +119,7 @@ impl StoreRuntime {
         config: &StoreRuntimeConfig,
         served: ServedStore,
         hub_token: Option<String>,
+        device_preference: Option<SetHardwareDevicesRequest>,
     ) -> anyhow::Result<Self> {
         let ServedStore {
             store: inventory,
@@ -133,9 +138,13 @@ impl StoreRuntime {
             let catalog = Arc::clone(&catalog);
             let (kernels, storage) = (kernels.clone(), storage.clone());
             magnitude_service_utils::blocking::run(move || {
-                let serving_device = ServingDevice::select(&catalog)?;
-                let structure =
-                    Arc::new(assessment_structure(&catalog, serving_device, Some(kernels.as_path()))?);
+                let serving_device =
+                    ServingDevice::select_with(&catalog, device_preference.as_ref())?;
+                let structure = Arc::new(assessment_structure(
+                    &catalog,
+                    &serving_device,
+                    Some(kernels.as_path()),
+                )?);
                 let stored = structure.stored(&kernels, &storage);
                 anyhow::Ok((serving_device, structure, stored))
             })
@@ -186,7 +195,7 @@ impl StoreRuntime {
                 inventory.clone(),
                 kernels,
                 release,
-                serving_device,
+                serving_device.clone(),
                 config.bounds,
             )),
             assessor: Some(assessor.clone()),
@@ -242,7 +251,7 @@ impl StoreRuntime {
             HardwareInventory::new(
                 Arc::clone(catalog.inventory()),
                 volumes,
-                serving_device,
+                serving_device.clone(),
                 Arc::clone(&instances) as _,
             )
             .map_err(anyhow::Error::msg)?,
@@ -256,6 +265,8 @@ impl StoreRuntime {
             candidates,
             instances,
             hardware,
+            serving_device,
+            catalog,
             hugging_face,
             serving,
             measurement_shutdown_tx,
@@ -301,9 +312,10 @@ impl SwappableRuntime {
         config: StoreRuntimeConfig,
         initial_root: PathBuf,
         initial_local_models: LocalModelsConfiguration,
+        initial_devices: Option<SetHardwareDevicesRequest>,
     ) -> anyhow::Result<Self> {
         let served = StoreRuntime::open_store(&config, initial_root, initial_local_models).await?;
-        let runtime = StoreRuntime::start(&config, served, None).await?;
+        let runtime = StoreRuntime::start(&config, served, None, initial_devices).await?;
         let (generation_tx, _) = watch::channel(0u64);
         Ok(Self(Arc::new(SwappableRuntimeInner {
             config,
@@ -508,6 +520,7 @@ impl ModelStoreController for SwappableRuntime {
 
             let local_models = old.model_services.local.configuration().await?;
             let hub_token = old.inventory.hub_token();
+            let device_preference = Some(old.serving_device.as_preference());
 
             // Open and validate the new store BEFORE shutting down the old runtime so any failure
             // leaves the running service untouched.
@@ -527,14 +540,15 @@ impl ModelStoreController for SwappableRuntime {
             );
             old.shutdown().await;
 
-            let next = StoreRuntime::start(&runtime.0.config, served, hub_token)
-                .await
-                .map_err(|error| {
-                    InventoryError::Internal(format!(
-                        "Failed to start inference runtime on {}: {error}",
-                        resolved.display()
-                    ))
-                })?;
+            let next =
+                StoreRuntime::start(&runtime.0.config, served, hub_token, device_preference)
+                    .await
+                    .map_err(|error| {
+                        InventoryError::Internal(format!(
+                            "Failed to start inference runtime on {}: {error}",
+                            resolved.display()
+                        ))
+                    })?;
             let active_root = next.inventory.root().to_string_lossy().into_owned();
             *runtime
                 .0
@@ -548,6 +562,113 @@ impl ModelStoreController for SwappableRuntime {
                 .saturating_add(1);
             runtime.0.generation_tx.send_replace(next_generation);
             Ok(ModelStoreLocation { root: active_root })
+        })
+    }
+}
+
+impl HardwareDeviceController for SwappableRuntime {
+    fn current(&self) -> BoxFuture<'_, Result<HardwareDeviceSelection, InventoryError>> {
+        let selection = self.active().serving_device.as_contract();
+        Box::pin(async move { Ok(selection) })
+    }
+
+    fn set_devices(
+        &self,
+        request: SetHardwareDevicesRequest,
+    ) -> BoxFuture<'_, Result<HardwareDeviceSelection, InventoryError>> {
+        let runtime = self.clone();
+        Box::pin(async move {
+            let _guard = runtime.0.swap_gate.lock().await;
+            let old = runtime.active();
+
+            // Validate custom selection before stopping or swapping anything.
+            if request.mode == DeviceSelectionMode::Custom {
+                if request.device_ids.is_empty() {
+                    return Err(InventoryError::InvalidRequest(
+                        "Select at least one GPU when using custom GPU selection.".to_owned(),
+                    ));
+                }
+                let topology = old.catalog.topology();
+                for id in &request.device_ids {
+                    let found = topology.executors().iter().find(|ex| {
+                        ex.selector().to_string() == id.as_str()
+                            && magnitude_executor::platform::unusable_reason(ex).is_none()
+                    });
+                    if found.is_none() {
+                        return Err(InventoryError::InvalidRequest(format!(
+                            "GPU device '{}' is not available on this machine.",
+                            id.as_str()
+                        )));
+                    }
+                }
+            }
+
+            let candidate = {
+                let catalog = Arc::clone(&old.catalog);
+                let req = request.clone();
+                magnitude_service_utils::blocking::run(move || {
+                    ServingDevice::select_with(&catalog, Some(&req))
+                })
+                .await
+                .map_err(|error| InventoryError::InvalidRequest(error.to_string()))?
+            };
+
+            if candidate.as_contract() == old.serving_device.as_contract() {
+                return Ok(old.serving_device.as_contract());
+            }
+
+            // Stop any active model instances cleanly so their VRAM is freed before re-initializing.
+            let instances_snapshot = old.instances.instances().await?;
+            for instance in &instances_snapshot.instances {
+                if matches!(
+                    instance.lifecycle,
+                    ModelInstanceLifecycle::Loading { .. }
+                        | ModelInstanceLifecycle::Ready { .. }
+                ) {
+                    let _ = old.instances.stop_instance(instance.id.clone()).await;
+                }
+            }
+
+            let root = old.inventory.root().to_path_buf();
+            let local_models = old.model_services.local.configuration().await?;
+            let hub_token = old.inventory.hub_token();
+
+            let served = StoreRuntime::open_store(&runtime.0.config, root.clone(), local_models)
+                .await
+                .map_err(|error| {
+                    InventoryError::Io(format!(
+                        "Could not reopen model storage at {}: {error}",
+                        root.display()
+                    ))
+                })?;
+
+            tracing::info!(
+                mode = ?request.mode,
+                devices = ?candidate.as_contract().device_ids,
+                "switching active GPU selection live"
+            );
+            old.shutdown().await;
+
+            let next = StoreRuntime::start(&runtime.0.config, served, hub_token, Some(request))
+                .await
+                .map_err(|error| {
+                    InventoryError::Internal(format!(
+                        "Failed to restart inference runtime with new GPU selection: {error}"
+                    ))
+                })?;
+            let active_selection = next.serving_device.as_contract();
+            *runtime
+                .0
+                .current
+                .write()
+                .expect("swappable runtime lock poisoned") = Arc::new(next);
+            let next_generation = runtime
+                .0
+                .generation_counter
+                .fetch_add(1, Ordering::AcqRel)
+                .saturating_add(1);
+            runtime.0.generation_tx.send_replace(next_generation);
+            Ok(active_selection)
         })
     }
 }

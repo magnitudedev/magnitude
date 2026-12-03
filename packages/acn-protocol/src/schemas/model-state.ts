@@ -69,6 +69,19 @@ export type LocalInferenceDeviceId = typeof LocalInferenceDeviceIdSchema.Type
 export const LocalInferenceBackendSchema = Schema.Literal("cpu", "metal", "cuda", "vulkan")
 export type LocalInferenceBackend = typeof LocalInferenceBackendSchema.Type
 
+export const GpuInterconnectSchema = Schema.Literal("nvlink", "pcie_p2p", "pcie")
+export type GpuInterconnect = typeof GpuInterconnectSchema.Type
+
+export const ModelMeshPlacementSchema = Schema.Struct({
+  gpuCount: PositiveSafeInteger,
+  devices: Schema.optionalWith(Schema.Array(LocalInferenceDeviceIdSchema), { default: () => [] }),
+  splitPercents: Schema.optionalWith(Schema.Array(Schema.Number.pipe(Schema.int(), Schema.between(0, 100))), { default: () => [] }),
+  gpuSplitBytes: Schema.optionalWith(Schema.Array(NonNegativeSafeInteger), { default: () => [] }),
+  interconnect: Schema.optional(GpuInterconnectSchema),
+  singleGpuReason: Schema.optional(NonEmptyString),
+})
+export type ModelMeshPlacement = typeof ModelMeshPlacementSchema.Type
+
 export const PercentageSchema = Schema.Number.pipe(Schema.int(), Schema.between(0, 100))
 export type Percentage = typeof PercentageSchema.Type
 
@@ -130,6 +143,7 @@ export const ModelLoadPlanSchema = Schema.Struct({
   /** Startup peak claim in the selected device's allocation domain; excludes context growth. */
   requiredMemoryBytes: NonNegativeSafeInteger,
   device: ModelLoadDeviceSchema,
+  devices: Schema.optional(Schema.Array(ModelLoadDeviceSchema)),
 })
 export type ModelLoadPlan = typeof ModelLoadPlanSchema.Type
 
@@ -616,8 +630,10 @@ export const ModelResidencySchema = Schema.Union(
   }),
   Schema.TaggedStruct("Ready", {
     allocation: ModelInstanceAllocationSchema,
-    /** The device the worker opened: the one this instance runs on. */
+    /** The primary device the worker opened (rank 0 for multi-GPU). */
     device: ModelLoadDeviceSchema,
+    devices: Schema.optional(Schema.Array(ModelLoadDeviceSchema)),
+    mesh: Schema.optional(ModelMeshPlacementSchema),
   }),
   Schema.TaggedStruct("Stopping", {
     reason: ModelReleaseReasonSchema,
@@ -901,6 +917,7 @@ export const LocalModelPlacementSchema = Schema.Struct({
   hostBytes: NonNegativeSafeInteger,
   diskBytes: NonNegativeSafeInteger,
   lookupDiskBytes: NonNegativeSafeInteger,
+  mesh: Schema.optional(ModelMeshPlacementSchema),
 })
 export type LocalModelPlacement = typeof LocalModelPlacementSchema.Type
 
@@ -1831,8 +1848,14 @@ export const LocalInferenceHardwareSchema = Schema.Struct({
   cpuPoolCores: PositiveSafeInteger,
   totalSystemMemoryBytes: NonNegativeSafeInteger,
   accelerators: Schema.Array(LocalInferenceAcceleratorSchema),
-  /** The active device: the one a resident model runs on, and otherwise the service's serving device. */
+  /** The primary active device: the one a resident model runs on, and otherwise the service's serving device. */
   activeDeviceId: LocalInferenceDeviceIdSchema,
+  /** All active serving devices in rank order (plural when pooling multiple GPUs). */
+  activeDeviceIds: Schema.optional(Schema.Array(LocalInferenceDeviceIdSchema)),
+  /** Whether the service automatically pools compatible GPUs or uses a custom subset. */
+  deviceSelectionMode: Schema.optional(Schema.Literal("automatic", "custom")),
+  /** Strongest GPU-to-GPU interconnect across active GPUs when multiple GPUs are selected. */
+  interconnect: Schema.optional(GpuInterconnectSchema),
   memoryDomains: Schema.Array(LocalInferenceMemoryDomainSchema),
   modelStorage: Schema.optionalWith(LocalInferenceModelStorageSchema, { as: "Option", exact: true }),
   gpuUnusedReason: Schema.optional(NonEmptyString),

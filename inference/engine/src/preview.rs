@@ -15,8 +15,13 @@ use serde::{Deserialize, Serialize};
 pub struct LoadPreview {
     /// The served context ceiling.
     pub context_tokens: u64,
-    /// The executor a load would open, by its cross-process identity.
+    /// The primary executor a load would open (rank 0 for multi-device loads),
+    /// by its cross-process identity.
     pub device: ExecutorSelector,
+    /// All active executors a load would open, in rank order (`[device]` for
+    /// single-device loads, every participating GPU for sharded loads).
+    #[serde(default)]
+    pub devices: Vec<ExecutorSelector>,
     pub backend: BackendName,
     /// The load's startup peak claim, across the stores of the executor's
     /// placement: resident weights, initial state, prepared resources and
@@ -49,6 +54,88 @@ impl ExecutionManifest {
     /// shares its host artifacts elsewhere can still preview.
     pub fn preview(&self, catalog: &Devices) -> Result<LoadPreview, PreviewError> {
         let manifest = self;
+        if !manifest.device_selection.is_single() {
+            let candidates = crate::planning::select_mesh_devices(catalog, manifest)
+                .map_err(|error| PreviewError::from(classify_platform(error)))?;
+            if candidates.len() >= 2 {
+                let (target_kv_budget_bytes, _) =
+                    crate::planning::requested_kv_plan(manifest, &candidates[0])
+                        .map_err(|error| internal(error.to_string()))?;
+                let group_links =
+                    crate::planning::topology_group_links(&catalog.topology(), &candidates);
+                let mesh_plan = crate::planning::plan_mesh_execution::<
+                    magnitude_executor::AssessmentMemoryCharge,
+                >(manifest, candidates, group_links, target_kv_budget_bytes)
+                .map_err(|error| match error {
+                    ExecutionPlanningError::Plan(error) => {
+                        PreviewError::from(PlanOutcome::Internal(error.to_string()))
+                    }
+                    error => PreviewError::from(PlanOutcome::Internal(error.to_string())),
+                })?;
+                if !mesh_plan.placement.is_single_device() {
+                    let mut total_required: u64 = 0;
+                    for (rank, dev) in mesh_plan.devices.iter().enumerate() {
+                        let rank_req = mesh_plan
+                            .placement
+                            .device_weight_bytes
+                            .get(rank)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_add(
+                                mesh_plan
+                                    .placement
+                                    .device_kv_bytes
+                                    .get(rank)
+                                    .copied()
+                                    .unwrap_or(0),
+                            )
+                            .saturating_add(
+                                mesh_plan
+                                    .placement
+                                    .device_overlap_bytes
+                                    .get(rank)
+                                    .copied()
+                                    .unwrap_or(0),
+                            );
+                        let avail = mesh_plan
+                            .budget
+                            .devices
+                            .get(mesh_plan.placement.active_devices[rank])
+                            .map(|d| d.available)
+                            .unwrap_or(0);
+                        if rank_req > avail {
+                            let store = crate::error::device_allocation_store(
+                                &catalog.topology(),
+                                &dev.info,
+                            );
+                            return Err(PreviewError::InsufficientMemory {
+                                store,
+                                memory: crate::error::InsufficientMemory {
+                                    required: rank_req,
+                                    available: avail,
+                                },
+                            });
+                        }
+                        total_required = total_required.saturating_add(rank_req);
+                    }
+                    let devices: Vec<ExecutorSelector> = mesh_plan
+                        .devices
+                        .iter()
+                        .map(|dev| dev.info.selector())
+                        .collect();
+                    let device = devices[0];
+                    let backend = mesh_plan.devices[0].info.backend();
+                    return Ok(LoadPreview {
+                        context_tokens: manifest.definition.decoder.context_limit,
+                        device,
+                        devices,
+                        backend,
+                        required_bytes: total_required,
+                        form: PlanForm::Whole,
+                    });
+                }
+            }
+        }
         let selected = crate::planning::select_load_device(catalog, manifest)
             .map_err(|error| PreviewError::from(classify_platform(error)))?;
         let backend = selected.info.backend();
@@ -75,9 +162,11 @@ impl ExecutionManifest {
             .charge()
             .startup_required_bytes(&selected.reading.topology, &selected.info)
             .map_err(internal)?;
+        let device = selected.info.selector();
         Ok(LoadPreview {
             context_tokens: manifest.definition.decoder.context_limit,
-            device: selected.info.selector(),
+            device,
+            devices: vec![device],
             backend,
             required_bytes,
             form,

@@ -294,6 +294,21 @@ struct LeadingSlice {
     strides: Vec<u64>,
 }
 
+/// Whether a canonical tensor of `representation` and `extents` admits
+/// `ViewOperation::LeadingSlice { start, end }` (the exact same layout rule
+/// enforced by `Tensor::slice_leading`, without allocating storage).
+pub fn can_leading_slice(
+    representation: RepresentationId,
+    extents: &[u64],
+    start: u64,
+    end: u64,
+) -> bool {
+    let Ok(layout) = canonical(representation, extents) else {
+        return false;
+    };
+    leading_slice(representation, extents, &layout.strides, start, end).is_ok()
+}
+
 fn leading_slice(
     representation: RepresentationId,
     extents: &[u64],

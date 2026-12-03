@@ -593,11 +593,28 @@ impl HostCompute {
     /// second serving executor in one process is an invariant violation. An
     /// executor that measures (`site::measure`) places nothing.
     pub(crate) fn serving(layers: Vec<SiteLayer>, threads: &ComputeThreads) -> Result<Self, String> {
-        let placed = match &*threads.runtime {
-            [] => None,
-            runtime => Some(
-                seismic::place_process(runtime).map_err(|error| format!("the process's threads off the workers' cores: {error}"))?,
-            ),
+        Self::serving_with_placement(layers, threads, true)
+    }
+
+    /// Like [`Self::serving`], skipping [`seismic::place_process`] when
+    /// `place` is `false` (used by ranks `1..P` in a multi-GPU process where
+    /// rank 0 already holds the process-wide CPU placement).
+    pub(crate) fn serving_with_placement(
+        layers: Vec<SiteLayer>,
+        threads: &ComputeThreads,
+        place: bool,
+    ) -> Result<Self, String> {
+        let placed = if place {
+            match &*threads.runtime {
+                [] => None,
+                runtime => Some(
+                    seismic::place_process(runtime).map_err(|error| {
+                        format!("the process's threads off the workers' cores: {error}")
+                    })?,
+                ),
+            }
+        } else {
+            None
         };
         let mut compute = Self::start(layers, threads)?;
         compute.placed = placed;

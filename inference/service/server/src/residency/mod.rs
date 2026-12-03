@@ -146,8 +146,12 @@ fn verify_worker_retirement(worker: &dyn ResidencyWorker) -> Result<(), ModelOpe
 pub struct PreparedResidency<R> {
     pub package_ids: Vec<ModelPackageId>,
     pub allocation: ModelInstanceAllocation,
-    /// The device the worker opened.
+    /// The primary device the worker opened.
     pub device: ModelLoadDevice,
+    /// All active devices the worker opened, in rank order.
+    pub devices: Vec<ModelLoadDevice>,
+    /// Multi-GPU placement summary when applicable.
+    pub mesh: Option<magnitude_service_contracts::models::ModelMeshPlacement>,
     pub worker: Arc<dyn ResidencyWorker>,
     pub resident: R,
 }
@@ -1406,6 +1410,8 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                     lifecycle: ModelInstanceLifecycle::Ready {
                         allocation: prepared.allocation,
                         device: prepared.device,
+                        devices: prepared.devices,
+                        mesh: prepared.mesh,
                     },
                 };
                 let mut ready = ReadyResidency {
@@ -2115,6 +2121,8 @@ mod tests {
                             package_ids: vec![ModelPackageId(model_id.to_string())],
                             allocation: allocation(1),
                             device: test_device(),
+                            devices: vec![test_device()],
+                            mesh: None,
                             worker,
                             resident: model_id.to_string(),
                         }),
@@ -2353,6 +2361,8 @@ mod tests {
             Some(&ModelInstanceLifecycle::Ready {
                 allocation: observed,
                 device: test_device(),
+                devices: vec![test_device()],
+                mesh: None,
             })
         );
 

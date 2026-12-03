@@ -94,6 +94,12 @@ export class IcnBinaryResolutionConfig extends Schema.Class<IcnBinaryResolutionC
   ),
 }) {}
 
+export const IcnDevicePreferenceSchema = Schema.Struct({
+  mode: Schema.Literal("automatic", "custom"),
+  deviceIds: Schema.Array(Schema.String),
+});
+export type IcnDevicePreference = typeof IcnDevicePreferenceSchema.Type;
+
 export class IcnStorageConfig extends Schema.Class<IcnStorageConfig>(
   "IcnStorageConfig"
 )({
@@ -101,6 +107,8 @@ export class IcnStorageConfig extends Schema.Class<IcnStorageConfig>(
   cacheRoot: Schema.optionalWith(NonEmpty, { as: "Option", exact: true }),
   localModelsConfigurationFile: NonEmpty,
   localModels: LocalModelsConfiguration,
+  devicesConfigurationFile: Schema.optional(NonEmpty),
+  devices: Schema.optional(IcnDevicePreferenceSchema),
 }) {}
 
 export class IcnLifecycleConfig extends Schema.Class<IcnLifecycleConfig>(
@@ -378,6 +386,9 @@ export const renderIcnArguments = (
   }),
   "--local-models-config",
   config.storage.localModelsConfigurationFile,
+  ...(config.storage.devicesConfigurationFile !== undefined && config.storage.devices !== undefined
+    ? ["--devices-config", config.storage.devicesConfigurationFile]
+    : []),
 ];
 
 /** ICN's first scan reads this snapshot, so it must exist before the child starts. */
@@ -386,6 +397,10 @@ export const writeLocalModelsConfiguration = (storage: IcnStorageConfig) =>
     const encoded = yield* Schema.encode(Schema.parseJson(LocalModelsConfiguration))(storage.localModels);
     // A temporary name of this writer's own, then a rename: two writers at once never tear it.
     yield* writeFileAtomic(storage.localModelsConfigurationFile, encoded);
+    if (storage.devicesConfigurationFile !== undefined && storage.devices !== undefined) {
+      const devicesJson = yield* Schema.encode(Schema.parseJson(IcnDevicePreferenceSchema))(storage.devices);
+      yield* writeFileAtomic(storage.devicesConfigurationFile, devicesJson);
+    }
   });
 
 /**

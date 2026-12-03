@@ -5,7 +5,7 @@ import { Button } from "../ui/button"
 import { HuggingFaceLogo, type ModelLab } from "../model-logo"
 import { Dialog, DialogContent, DialogTitle } from "../ui/dialog"
 import { cn } from "@/lib/utils"
-import { cardClass, LabMark, MachineCard } from "./parts"
+import { cardClass, LabMark, MachineCard, type MachineGpuPickerProps } from "./parts"
 import { MachineCardSkeleton, OfferedModelsSkeleton } from "./skeletons"
 import type { OfferedModel } from "./expanding-model"
 import { RecommendedForYourMachine, useRecommendedSelection } from "./recommended-for-your-machine"
@@ -73,8 +73,8 @@ export function OnboardingStarting() {
 }
 
 /** First run, in a modal over the app: what's already here, and one recommended model to download. */
-export function Onboarding({ machine, preparation, discovered, unrunnable, recommendations, roomNote, usOnly, setUsOnly, owned, storage, onDownload, onUse, onFinish }: {
-  machine: MachineView | null; preparation: readonly PreparationStep[] | null; discovered: readonly DiscoveredModel[]; unrunnable: readonly UnrunnableFile[]
+export function Onboarding({ machine, gpuPicker, preparation, discovered, unrunnable, recommendations, roomNote, usOnly, setUsOnly, owned, storage, onDownload, onUse, onFinish }: {
+  machine: MachineView | null; gpuPicker?: MachineGpuPickerProps; preparation: readonly PreparationStep[] | null; discovered: readonly DiscoveredModel[]; unrunnable: readonly UnrunnableFile[]
   recommendations: readonly Recommendation[]; roomNote: string | null; usOnly: boolean; setUsOnly: (value: boolean) => void; owned: ReadonlySet<string>
   storage?: ReactNode
   onDownload: (model: OfferedModel, quant: QuantView) => void; onUse: (quant: QuantView) => void; onFinish: () => void
@@ -91,7 +91,7 @@ export function Onboarding({ machine, preparation, discovered, unrunnable, recom
       <Button variant="ghost" size="sm" onClick={onFinish}>Skip</Button>
     </div>
     <div ref={body} tabIndex={-1} className="min-h-0 flex-1 overflow-y-auto bg-slate-50 px-6 pb-6 pt-5 outline-none dark:bg-slate-900/40">
-      <div>{machine ? <MachineCard machine={machine} /> : <MachineCardSkeleton />}</div>
+      <div>{machine ? <MachineCard machine={machine} gpuPicker={gpuPicker} /> : <MachineCardSkeleton />}</div>
       {roomNote && <p className="mt-3 flex items-center gap-2 px-1 text-sm text-slate-600 dark:text-slate-400"><InfoIcon className="size-4 shrink-0" />{roomNote}</p>}
       {preparation && <PreparationProgress steps={preparation} />}
 

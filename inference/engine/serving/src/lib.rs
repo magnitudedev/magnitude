@@ -14,6 +14,7 @@
 
 pub mod anthropic;
 pub mod chat;
+pub mod dp;
 pub mod engine;
 pub mod error;
 mod media;
@@ -34,6 +35,10 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::routing::{get, post};
 
+pub use dp::{
+    DispatchError, DispatchMode, DispatchRequest, PrefixAffinity, PrefixAffinityKey,
+    ReplicaDispatcher, ReplicaLease, ReplicaSpec, ReplicaStats, ReplicaTopology,
+};
 pub use error::{ApiError, ApiErrorBody, ErrorResponse, ModelUnavailable, ServingError};
 pub use media::MAX_HTTP_BODY_BYTES;
 pub use source::{

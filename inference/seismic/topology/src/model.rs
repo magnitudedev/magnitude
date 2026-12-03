@@ -656,6 +656,20 @@ impl AccessPath {
     }
 }
 
+/// The physical fabric carrying a GPU-to-GPU transfer path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum InterconnectKind {
+    /// Direct high-speed GPU-to-GPU fabric (NVLink / NVSwitch), isolated from
+    /// PCIe and host RAM contention domains.
+    NvLink,
+    /// Direct peer-to-peer DMA over PCIe (`cuDeviceCanAccessPeer == 1` without
+    /// NVLink-class native peer atomics), sharing PCIe link bandwidth.
+    PcieP2p,
+    /// Staged through pinned/mapped host memory (`HostRam`), sharing both PCIe
+    /// link bandwidth and host RAM bandwidth.
+    HostStaged,
+}
+
 /// Bytes moved from one store to another by an executor's copy mechanism.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransferPath {
@@ -663,6 +677,7 @@ pub struct TransferPath {
     from: StoreId,
     to: StoreId,
     by: ExecutorId,
+    interconnect: Option<InterconnectKind>,
 }
 
 impl TransferPath {
@@ -681,6 +696,11 @@ impl TransferPath {
     /// The executor whose copy mechanism moves them.
     pub fn by(&self) -> ExecutorId {
         self.by
+    }
+    /// The GPU-to-GPU interconnect fabric for peer transfers; `None` for
+    /// `HostRam <-> DeviceMemory` and `Volume -> HostRam` paths.
+    pub fn interconnect(&self) -> Option<InterconnectKind> {
+        self.interconnect
     }
 }
 
@@ -1066,14 +1086,24 @@ impl Builder {
         }
     }
 
-    pub(crate) fn transfer(&mut self, from: StoreId, to: StoreId, by: ExecutorId) {
+    pub(crate) fn transfer(
+        &mut self,
+        from: StoreId,
+        to: StoreId,
+        by: ExecutorId,
+        interconnect: Option<InterconnectKind>,
+    ) {
         let id = TransferPathId {
             revision: self.topology.revision,
             index: index(self.topology.transfer.len()),
         };
-        self.topology
-            .transfer
-            .push(TransferPath { id, from, to, by });
+        self.topology.transfer.push(TransferPath {
+            id,
+            from,
+            to,
+            by,
+            interconnect,
+        });
     }
 
     pub(crate) fn diagnostic(&mut self, diagnostic: Diagnostic) {

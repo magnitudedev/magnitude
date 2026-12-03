@@ -15,6 +15,15 @@ export interface LocalHardwarePresentation {
 
 const count = (value: number, noun: string) => `${value} ${noun}${value === 1 ? "" : "s"}`
 
+export const formatInterconnect = (interconnect: LocalInferenceHardware["interconnect"]): string | null => {
+  switch (interconnect) {
+    case "nvlink": return "NVLink"
+    case "pcie_p2p": return "PCIe P2P"
+    case "pcie": return "PCIe"
+    default: return null
+  }
+}
+
 export const describeLocalHardware = (
   hardware: LocalInferenceHardware,
 ): LocalHardwarePresentation => {
@@ -22,18 +31,29 @@ export const describeLocalHardware = (
   // With unified memory, the device in use is the system memory line's GPU.
   const [first] = roles.devices
   const unifiedGpu = roles.unifiedMemory && first?.role._tag === "InUse" ? first.role : undefined
+  const discreteDevices = roles.devices.slice(unifiedGpu === undefined ? 0 : 1)
+  const activeDiscrete = discreteDevices.filter(({ role }) => role._tag === "InUse")
+  const dedicatedDiscrete = discreteDevices.filter(({ dedicatedMemoryBytes }) => Option.isSome(dedicatedMemoryBytes))
+  const interconnect = formatInterconnect(hardware.interconnect)
+  const poolLine = activeDiscrete.length > 1 || dedicatedDiscrete.length > 1 || hardware.deviceSelectionMode === "custom"
+    ? [
+        `${activeDiscrete.length} of ${discreteDevices.length} GPUs active (${hardware.deviceSelectionMode ?? "automatic"})`,
+        ...(activeDiscrete.length > 1 && interconnect !== null ? [interconnect] : []),
+      ].join(" · ")
+    : null
   return {
     system: {
       name: roles.machineName,
       details: [
         `${hardware.platform === "MacOS" ? "macOS" : hardware.platform} · ${hardware.architecture === "Arm64" ? "ARM64" : "x86-64"} · CPU inference on ${count(hardware.cpuPoolCores, "core")}, ${count(hardware.logicalCpus, "logical CPU")}`,
         `${formatMemoryCapacity(hardware.totalSystemMemoryBytes)} ${roles.unifiedMemory ? "unified" : "system"} memory${unifiedGpu === undefined ? "" : ` · ${formatLocalInferenceBackend(unifiedGpu.backend)} GPU acceleration · in use`}`,
+        ...(poolLine !== null ? [poolLine] : []),
         ...(hardware.gpuUnusedReason !== undefined && !roles.devices.some(({ role }) => role._tag === "InUse")
           ? [`GPU unavailable: ${hardware.gpuUnusedReason}`]
           : []),
       ],
     },
-    accelerators: roles.devices.slice(unifiedGpu === undefined ? 0 : 1).map(({ accelerator, role, dedicatedMemoryBytes, placesOnHost }) => ({
+    accelerators: discreteDevices.map(({ accelerator, role, dedicatedMemoryBytes, placesOnHost }) => ({
       name: accelerator.name.trim() || "GPU",
       details: [
         Option.match(dedicatedMemoryBytes, {

@@ -157,7 +157,26 @@ const resolveLocalModelsSnapshot = Effect.gen(function* () {
   return localModelsConfiguration(config, locations);
 });
 
-const makeProcess = (dataDir: string, modelStore: string, localModels: LocalModelsConfiguration, container: boolean) =>
+const resolveDevicePreference = Effect.gen(function* () {
+  const storage = yield* MagnitudeStorage;
+  return yield* storage.config.load().pipe(
+    Effect.map((loaded) => loaded.devices),
+    Effect.tapError((error) =>
+      Effect.logWarning("Could not read GPU device selection from config.json; using automatic").pipe(
+        Effect.annotateLogs({ cause: error.message }),
+      ),
+    ),
+    Effect.orElseSucceed(() => Option.none()),
+  );
+});
+
+const makeProcess = (
+  dataDir: string,
+  modelStore: string,
+  localModels: LocalModelsConfiguration,
+  devices: Option.Option<{ readonly mode: "automatic" | "custom"; readonly deviceIds: readonly string[] }>,
+  container: boolean,
+) =>
   makeIcnProcess(
     new IcnLifecycleConfig({
       binary: new IcnBinaryResolutionConfig({
@@ -181,6 +200,12 @@ const makeProcess = (dataDir: string, modelStore: string, localModels: LocalMode
         cacheRoot: Option.some(join(dataDir, "cache")),
         localModelsConfigurationFile: join(dataDir, "cache", "local-models-configuration.json"),
         localModels,
+        ...(Option.isSome(devices)
+          ? {
+              devicesConfigurationFile: join(dataDir, "cache", "devices-configuration.json"),
+              devices: devices.value,
+            }
+          : {}),
       }),
       host: "127.0.0.1",
       startupTimeout: Duration.seconds(150),
@@ -308,9 +333,14 @@ export const makeAcnIcn = (dataDir: string = defaultDataDir()) => {
     })
   );
   const process = Layer.unwrapEffect(
-    Effect.all([resolveModelStore(dataDir), resolveLocalModelsSnapshot, isContainerInstallation()]).pipe(
-      Effect.map(([modelStore, localModels, container]) =>
-        makeProcess(dataDir, modelStore, localModels, container).pipe(Layer.provide(preparation)))
+    Effect.all([
+      resolveModelStore(dataDir),
+      resolveLocalModelsSnapshot,
+      resolveDevicePreference,
+      isContainerInstallation(),
+    ]).pipe(
+      Effect.map(([modelStore, localModels, devices, container]) =>
+        makeProcess(dataDir, modelStore, localModels, devices, container).pipe(Layer.provide(preparation)))
     )
   );
   const supervisedProcess = Layer.provideMerge(makeSupervision(), process);

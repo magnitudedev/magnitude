@@ -48,6 +48,7 @@
 
 pub mod api;
 pub use backends::unmeasured_graph_cost;
+pub use seismic_cuda::DirectExternalOp;
 /// What the process's large-page host backing came to (the host pages of
 /// host ranges whose granules are whole large pages, backed in them or not),
 /// and the time their backing took by phase.

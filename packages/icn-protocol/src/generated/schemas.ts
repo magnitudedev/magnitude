@@ -800,6 +800,10 @@ export const DefaultGenerationSettings = S.Struct({
 export type DefaultGenerationSettings = S.Schema.Type<typeof DefaultGenerationSettings>
 export type DefaultGenerationSettingsEncoded = S.Schema.Encoded<typeof DefaultGenerationSettings>
 
+export const DeviceSelectionMode = S.Union(S.Literal("automatic"), S.Literal("custom"))
+export type DeviceSelectionMode = S.Schema.Type<typeof DeviceSelectionMode>
+export type DeviceSelectionModeEncoded = S.Schema.Encoded<typeof DeviceSelectionMode>
+
 export const DownloadFailure = S.Union(
   S.extend(S.TaggedStruct("Interrupted", {}), S.Record({ key: S.String, value: JsonValue })),
   S.extend(
@@ -1249,6 +1253,13 @@ export const HardwareDeviceMemory = S.Struct({
 export type HardwareDeviceMemory = S.Schema.Type<typeof HardwareDeviceMemory>
 export type HardwareDeviceMemoryEncoded = S.Schema.Encoded<typeof HardwareDeviceMemory>
 
+export const HardwareDeviceSelection = S.Struct({
+  deviceIds: S.Array(S.suspend((): S.Schema<HardwareDeviceId, HardwareDeviceIdEncoded> => HardwareDeviceId)),
+  mode: S.suspend((): S.Schema<DeviceSelectionMode, DeviceSelectionModeEncoded> => DeviceSelectionMode),
+})
+export type HardwareDeviceSelection = S.Schema.Type<typeof HardwareDeviceSelection>
+export type HardwareDeviceSelectionEncoded = S.Schema.Encoded<typeof HardwareDeviceSelection>
+
 export const HardwareDiagnosticSource = S.Union(
   S.extend(
     S.Struct({
@@ -1335,6 +1346,10 @@ export const HardwareHostRam = S.Struct({
 export type HardwareHostRam = S.Schema.Type<typeof HardwareHostRam>
 export type HardwareHostRamEncoded = S.Schema.Encoded<typeof HardwareHostRam>
 
+export const HardwareInterconnect = S.Union(S.Literal("nv_link"), S.Literal("pcie_p2p"), S.Literal("pcie"))
+export type HardwareInterconnect = S.Schema.Type<typeof HardwareInterconnect>
+export type HardwareInterconnectEncoded = S.Schema.Encoded<typeof HardwareInterconnect>
+
 export const HardwareMachineIdentity = S.Struct({
   family: S.optionalWith(S.Union(S.String, S.Null), { exact: true, as: "Option" }),
   manufacturer: S.String,
@@ -1405,8 +1420,16 @@ export const HardwareSnapshot = S.Struct({
   device_memory: S.Array(
     S.suspend((): S.Schema<HardwareDeviceMemory, HardwareDeviceMemoryEncoded> => HardwareDeviceMemory),
   ),
+  device_selection_mode: S.optionalWith(
+    S.suspend((): S.Schema<DeviceSelectionMode, DeviceSelectionModeEncoded> => DeviceSelectionMode),
+    { exact: true, as: "Option" },
+  ),
   form_factor: S.suspend((): S.Schema<HardwareFormFactor, HardwareFormFactorEncoded> => HardwareFormFactor),
   host_ram: S.suspend((): S.Schema<HardwareHostRam, HardwareHostRamEncoded> => HardwareHostRam),
+  interconnect: S.optionalWith(
+    S.suspend((): S.Schema<HardwareInterconnect, HardwareInterconnectEncoded> => HardwareInterconnect),
+    { exact: true, as: "Option" },
+  ),
   logical_cpus: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
   machine_identity: S.optionalWith(
     S.Union(
@@ -1421,6 +1444,10 @@ export const HardwareSnapshot = S.Struct({
   ),
   platform: S.String,
   selected_executor: S.suspend((): S.Schema<HardwareDeviceId, HardwareDeviceIdEncoded> => HardwareDeviceId),
+  selected_executors: S.optionalWith(
+    S.Array(S.suspend((): S.Schema<HardwareDeviceId, HardwareDeviceIdEncoded> => HardwareDeviceId)),
+    { exact: true, as: "Option" },
+  ),
   system_product_name: S.optionalWith(S.Union(S.String, S.Null), { exact: true, as: "Option" }),
   topology_fingerprint: S.String,
   transfer_paths: S.Array(
@@ -1443,6 +1470,10 @@ export type HardwareStoreEncoded = S.Schema.Encoded<typeof HardwareStore>
 export const HardwareTransferPath = S.Struct({
   executor: S.suspend((): S.Schema<HardwareDeviceId, HardwareDeviceIdEncoded> => HardwareDeviceId),
   from: S.suspend((): S.Schema<MemoryDomainId, MemoryDomainIdEncoded> => MemoryDomainId),
+  interconnect: S.optionalWith(
+    S.suspend((): S.Schema<HardwareInterconnect, HardwareInterconnectEncoded> => HardwareInterconnect),
+    { exact: true, as: "Option" },
+  ),
   to: S.suspend((): S.Schema<MemoryDomainId, MemoryDomainIdEncoded> => MemoryDomainId),
 })
 export type HardwareTransferPath = S.Schema.Type<typeof HardwareTransferPath>
@@ -2510,6 +2541,14 @@ export const ModelInstanceLifecycle = S.Union(
         (): S.Schema<ModelInstanceAllocation, ModelInstanceAllocationEncoded> => ModelInstanceAllocation,
       ),
       device: S.suspend((): S.Schema<ModelLoadDevice, ModelLoadDeviceEncoded> => ModelLoadDevice),
+      devices: S.optionalWith(
+        S.Array(S.suspend((): S.Schema<ModelLoadDevice, ModelLoadDeviceEncoded> => ModelLoadDevice)),
+        { exact: true, as: "Option" },
+      ),
+      mesh: S.optionalWith(
+        S.suspend((): S.Schema<ModelMeshPlacement, ModelMeshPlacementEncoded> => ModelMeshPlacement),
+        { exact: true, as: "Option" },
+      ),
     }),
     S.Record({ key: S.String, value: JsonValue }),
   ),
@@ -2606,6 +2645,10 @@ export type ModelLoadDeviceEncoded = S.Schema.Encoded<typeof ModelLoadDevice>
 export const ModelLoadPlan = S.Struct({
   contextWindowTokens: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
   device: S.suspend((): S.Schema<ModelLoadDevice, ModelLoadDeviceEncoded> => ModelLoadDevice),
+  devices: S.optionalWith(
+    S.Array(S.suspend((): S.Schema<ModelLoadDevice, ModelLoadDeviceEncoded> => ModelLoadDevice)),
+    { exact: true, as: "Option" },
+  ),
   requiredMemoryBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
 })
 export type ModelLoadPlan = S.Schema.Type<typeof ModelLoadPlan>
@@ -2622,6 +2665,29 @@ export const ModelLoadStage = S.Union(
 )
 export type ModelLoadStage = S.Schema.Type<typeof ModelLoadStage>
 export type ModelLoadStageEncoded = S.Schema.Encoded<typeof ModelLoadStage>
+
+export const ModelMeshPlacement = S.Struct({
+  devices: S.optionalWith(
+    S.Array(S.suspend((): S.Schema<HardwareDeviceId, HardwareDeviceIdEncoded> => HardwareDeviceId)),
+    { exact: true, as: "Option" },
+  ),
+  gpuCount: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+  gpuSplitBytes: S.optionalWith(S.Array(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0))), {
+    exact: true,
+    as: "Option",
+  }),
+  interconnect: S.optionalWith(
+    S.suspend((): S.Schema<HardwareInterconnect, HardwareInterconnectEncoded> => HardwareInterconnect),
+    { exact: true, as: "Option" },
+  ),
+  singleGpuReason: S.optionalWith(S.String, { exact: true, as: "Option" }),
+  splitPercents: S.optionalWith(S.Array(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0))), {
+    exact: true,
+    as: "Option",
+  }),
+})
+export type ModelMeshPlacement = S.Schema.Type<typeof ModelMeshPlacement>
+export type ModelMeshPlacementEncoded = S.Schema.Encoded<typeof ModelMeshPlacement>
 
 export const ModelMetadata = S.Struct({
   architecture: S.String,
@@ -2750,6 +2816,10 @@ export const ModelPlacement = S.Struct({
   diskBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
   hostBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
   lookupDiskBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+  mesh: S.optionalWith(
+    S.suspend((): S.Schema<ModelMeshPlacement, ModelMeshPlacementEncoded> => ModelMeshPlacement),
+    { exact: true, as: "Option" },
+  ),
 })
 export type ModelPlacement = S.Schema.Type<typeof ModelPlacement>
 export type ModelPlacementEncoded = S.Schema.Encoded<typeof ModelPlacement>
@@ -3612,6 +3682,16 @@ export const ServingProfile = S.Struct({
 })
 export type ServingProfile = S.Schema.Type<typeof ServingProfile>
 export type ServingProfileEncoded = S.Schema.Encoded<typeof ServingProfile>
+
+export const SetHardwareDevicesRequest = S.Struct({
+  deviceIds: S.optionalWith(
+    S.Array(S.suspend((): S.Schema<HardwareDeviceId, HardwareDeviceIdEncoded> => HardwareDeviceId)),
+    { exact: true, as: "Option" },
+  ),
+  mode: S.suspend((): S.Schema<DeviceSelectionMode, DeviceSelectionModeEncoded> => DeviceSelectionMode),
+})
+export type SetHardwareDevicesRequest = S.Schema.Type<typeof SetHardwareDevicesRequest>
+export type SetHardwareDevicesRequestEncoded = S.Schema.Encoded<typeof SetHardwareDevicesRequest>
 
 export const SetModelStoreRequest = S.Struct({
   root: S.String,

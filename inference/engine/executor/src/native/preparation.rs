@@ -1391,13 +1391,14 @@ impl<'a> Preparation<'a> {
                     weight,
                     activation: b.activation,
                     epsilon: self.epsilon,
-                    rows: None,
+                    rows: Some(self.vocabulary),
                 })?;
                 let selected = self.projection(SelectedRowsTuning {
                     norm: b.norm,
                     weight,
                     activation: b.activation,
                     epsilon: self.epsilon,
+                    rows: Some(self.vocabulary),
                 })?;
                 head.zip(selected)
                     .map(|(head, selected)| ReadoutHeadKernels::Packed { head, selected })

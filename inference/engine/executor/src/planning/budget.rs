@@ -727,3 +727,175 @@ impl MemoryBudget {
             .map(|deficit| (required, available, deficit)))
     }
 }
+
+/// Multi-device memory budget across `P >= 1` device allocation stores plus
+/// optional shared host RAM / unified host RAM budgets.
+///
+/// For `P == 1`, [`MeshBudget::single`] carries the exact same `StoreBudget`s
+/// as [`MemoryBudget`] with zero semantic divergence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeshBudget {
+    /// Per-rank device allocation store budgets (`len >= 1`).
+    pub devices: Vec<StoreBudget>,
+    /// Shared host RAM staging store on split (discrete GPU) topologies;
+    /// `None` on unified memory.
+    pub host: Option<StoreBudget>,
+    /// Physical host RAM budget on unified Metal where `devices[0]` is bounded
+    /// by the wired GPU working-set ceiling.
+    pub unified_host_ram: Option<StoreBudget>,
+    /// Live immediate-supply wired headroom on unified Metal (`P == 1` only).
+    wired_immediate_available: Option<u64>,
+}
+
+impl MeshBudget {
+    /// Construct the `P == 1` degenerate mesh budget from a single-device
+    /// [`MemoryBudget`].
+    pub fn single(budget: MemoryBudget) -> Self {
+        Self {
+            devices: vec![budget.device],
+            host: budget.host,
+            unified_host_ram: budget.unified_host_ram,
+            wired_immediate_available: budget.wired_immediate_available,
+        }
+    }
+
+    /// Construct a `P >= 1` mesh budget from per-rank [`MemoryBudget`]s.
+    ///
+    /// Discrete ranks share one physical host RAM store; its effective
+    /// available headroom is the minimum across discrete ranks.
+    pub fn from_budgets(budgets: Vec<MemoryBudget>) -> Result<Self, PlanError> {
+        if budgets.is_empty() {
+            return Err(PlanError::ResourcePlanning(
+                "mesh budget requires at least one device".into(),
+            ));
+        }
+        let devices = budgets.iter().map(|b| b.device).collect();
+        let host = budgets.iter().filter_map(|b| b.host).reduce(|a, b| StoreBudget {
+            store: a.store.or(b.store),
+            role: a.role,
+            capacity: a.capacity.min(b.capacity),
+            available: a.available.min(b.available),
+        });
+        let unified_host_ram = if budgets.len() == 1 {
+            budgets[0].unified_host_ram
+        } else {
+            None
+        };
+        let wired_immediate_available = if budgets.len() == 1 {
+            budgets[0].wired_immediate_available
+        } else {
+            None
+        };
+        Ok(Self {
+            devices,
+            host,
+            unified_host_ram,
+            wired_immediate_available,
+        })
+    }
+
+    /// Synthetic mesh budget with fixed per-rank device capacities (and
+    /// optional shared host RAM), for unit tests.
+    pub fn fixed(devices: Vec<u64>, host: Option<u64>) -> Result<Self, PlanError> {
+        if devices.is_empty() {
+            return Err(PlanError::ResourcePlanning(
+                "mesh budget requires at least one device".into(),
+            ));
+        }
+        Ok(Self {
+            devices: devices
+                .into_iter()
+                .map(|bytes| StoreBudget {
+                    store: None,
+                    role: DomainRole::Allocation,
+                    capacity: bytes,
+                    available: bytes,
+                })
+                .collect(),
+            host: host.map(|bytes| StoreBudget {
+                store: None,
+                role: DomainRole::Staging,
+                capacity: bytes,
+                available: bytes,
+            }),
+            unified_host_ram: None,
+            wired_immediate_available: None,
+        })
+    }
+
+    /// Number of devices (`P >= 1`).
+    pub fn rank_count(&self) -> usize {
+        self.devices.len()
+    }
+
+    /// True iff `P == 1`.
+    pub fn is_single(&self) -> bool {
+        self.devices.len() == 1
+    }
+
+    /// Rank 0's [`MemoryBudget`].
+    pub fn primary(&self) -> MemoryBudget {
+        self.rank_budget(0)
+            .expect("invariant violated: MeshBudget is non-empty")
+    }
+
+    /// Per-rank [`MemoryBudget`] for `rank`, sharing the mesh's host budget.
+    pub fn rank_budget(&self, rank: usize) -> Option<MemoryBudget> {
+        let device = *self.devices.get(rank)?;
+        Some(MemoryBudget {
+            device,
+            host: self.host,
+            unified_host_ram: (self.devices.len() == 1)
+                .then_some(self.unified_host_ram)
+                .flatten(),
+            wired_immediate_available: (self.devices.len() == 1)
+                .then_some(self.wired_immediate_available)
+                .flatten(),
+        })
+    }
+
+    /// Combined structural device capacity across all ranks.
+    pub fn total_device_capacity(&self) -> u64 {
+        self.devices
+            .iter()
+            .fold(0u64, |acc, d| acc.saturating_add(d.capacity))
+    }
+
+    /// Combined available device headroom across all ranks.
+    pub fn total_device_available(&self) -> u64 {
+        self.devices
+            .iter()
+            .fold(0u64, |acc, d| acc.saturating_add(d.available))
+    }
+
+    /// Check whether per-rank device demands and shared host demand fit every
+    /// rank's available budget simultaneously.
+    pub fn fits_per_rank(
+        &self,
+        per_rank_device_bytes: &[u64],
+        shared_host_bytes: u64,
+    ) -> Result<bool, PlanError> {
+        if per_rank_device_bytes.len() != self.devices.len() {
+            return Err(PlanError::ResourcePlanning(format!(
+                "mesh budget rank count mismatch: expected {}, got {}",
+                self.devices.len(),
+                per_rank_device_bytes.len()
+            )));
+        }
+        for (budget, &needed) in self.devices.iter().zip(per_rank_device_bytes) {
+            if needed > budget.available {
+                return Ok(false);
+            }
+        }
+        if let Some(host) = self.host {
+            if shared_host_bytes > host.available {
+                return Ok(false);
+            }
+        } else if let Some(ram) = self.unified_host_ram {
+            if per_rank_device_bytes[0].saturating_add(shared_host_bytes) > ram.available {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}

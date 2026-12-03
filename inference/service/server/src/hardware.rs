@@ -25,7 +25,7 @@ use seismic::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::assessment::environment::ServingDevice;
+use crate::assessment::environment::{ServingDevice, hardware_interconnect};
 use crate::build_identity;
 use crate::model_store::ServedVolumes;
 use crate::memory_domains::{store_domain_id, store_identity_id};
@@ -84,7 +84,7 @@ impl HardwareInventory {
     fn snapshot_with(
         inventory: &Inventory,
         volumes: &ServedVolumes,
-        serving: ServingDevice,
+        serving: &ServingDevice,
         resident: Option<&MemoryObservation>,
     ) -> Result<HardwareSnapshot, InventoryError> {
         let topology = inventory.topology();
@@ -150,7 +150,7 @@ impl HardwareProvider for HardwareInventory {
     fn snapshot(&self) -> BoxFuture<'_, Result<HardwareSnapshot, InventoryError>> {
         let inventory = Arc::clone(&self.inventory);
         let volumes = Arc::clone(&self.volumes);
-        let serving = self.serving;
+        let serving = self.serving.clone();
         Box::pin(async move {
             let resident = match self.resident.observe().await {
                 Ok(resident) => resident,
@@ -163,7 +163,7 @@ impl HardwareProvider for HardwareInventory {
                 }
             };
             magnitude_service_utils::blocking::run(move || {
-                Self::snapshot_with(&inventory, &volumes, serving, resident.as_ref())
+                Self::snapshot_with(&inventory, &volumes, &serving, resident.as_ref())
             })
             .await
         })
@@ -182,7 +182,7 @@ fn snapshot(
     topology: &DeviceTopology,
     status: &Status,
     served: &ServedVolumes,
-    serving: ServingDevice,
+    serving: &ServingDevice,
 ) -> Result<HardwareSnapshot, InventoryError> {
     let fit = Fit::new(topology, status).with_volumes(&served.reserves);
     let path_index = |id| {
@@ -326,6 +326,7 @@ fn snapshot(
             from: store_domain_id(topology, path.from()),
             to: store_domain_id(topology, path.to()),
             executor: executor_id(path.by()),
+            interconnect: path.interconnect().map(hardware_interconnect),
         })
         .collect();
     let backend_diagnostics = topology
@@ -387,6 +388,13 @@ fn snapshot(
         topology_fingerprint: format!("{:x}", Sha256::digest(topology.normalized().as_bytes())),
         physical_devices,
         selected_executor: HardwareDeviceId::new(serving.selector().to_string()),
+        selected_executors: serving
+            .active_selectors()
+            .iter()
+            .map(|sel| HardwareDeviceId::new(sel.to_string()))
+            .collect(),
+        device_selection_mode: serving.mode(),
+        interconnect: serving.interconnect(),
         host_ram,
         device_memory,
         volumes,
@@ -457,7 +465,7 @@ mod tests {
         let observed = HardwareInventory::snapshot_with(
             &inventory,
             &served,
-            ServingDevice::of(seismic::ExecutorSelector::HostCpu),
+            &ServingDevice::of(seismic::ExecutorSelector::HostCpu),
             None,
         )
         .unwrap();
@@ -477,7 +485,7 @@ mod tests {
         let observed = HardwareInventory::snapshot_with(
             &inventory,
             &ServedVolumes::new(Arc::new(VolumeReserves::new(None))),
-            serving,
+            &serving,
             None,
         )
         .unwrap();

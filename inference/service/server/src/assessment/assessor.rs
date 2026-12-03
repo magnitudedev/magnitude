@@ -663,6 +663,18 @@ pub(crate) fn model_assessment(
     }
     let projector = projector_verdict(facts.projector);
     let drafter = drafter_verdict(facts.drafter);
+    let mesh = facts.mesh.map(|m| magnitude_service_contracts::models::ModelMeshPlacement {
+        gpu_count: u32::try_from(m.gpu_count).unwrap_or(1),
+        devices: m
+            .devices
+            .into_iter()
+            .map(|sel| magnitude_service_contracts::HardwareDeviceId::new(sel.to_string()))
+            .collect(),
+        split_percents: m.split_percents,
+        gpu_split_bytes: m.gpu_split_bytes,
+        interconnect: m.interconnect.map(crate::assessment::environment::hardware_interconnect),
+        single_gpu_reason: m.single_gpu_reason,
+    });
     let assessment_id = assessment_id(bundle_key, &requested, &environment.id);
     let profile = requested.profile;
     let assessment = match execution {
@@ -693,6 +705,7 @@ pub(crate) fn model_assessment(
                 host_bytes: placement.host_bytes,
                 disk_bytes: placement.disk_bytes,
                 lookup_disk_bytes: placement.lookup_disk_bytes,
+                mesh,
             },
             residency: model_residency(residency, &performance_depths(fit_context_tokens))?,
             projector,

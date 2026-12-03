@@ -6,8 +6,11 @@ import { homedir, networkInterfaces } from "node:os"
 import { dirname, isAbsolute, join, normalize, parse } from "node:path"
 import {
   Configuration,
+  Models,
   ServerSettingsFailed,
   type DirectoryListing,
+  type GpuDevicesChange,
+  type GpuDevicesSettings,
   type ModelStorageSettings,
   type NetworkAccessChange,
   type NetworkAccessSettings,
@@ -47,6 +50,8 @@ export class AcnHost extends Context.Tag("AcnHost")<AcnHost, AcnHostApi>() {}
 export interface ServerSettingsApi {
   readonly modelStorage: Effect.Effect<ModelStorageSettings, ServerSettingsFailed>
   readonly setModelStorage: (path: Option.Option<string>) => Effect.Effect<void, ServerSettingsFailed>
+  readonly gpuDevices: Effect.Effect<GpuDevicesSettings, ServerSettingsFailed>
+  readonly setGpuDevices: (change: GpuDevicesChange) => Effect.Effect<GpuDevicesSettings, ServerSettingsFailed>
   readonly browseDirectories: (path: Option.Option<string>) => Effect.Effect<DirectoryListing, ServerSettingsFailed>
   readonly networkAccess: Effect.Effect<NetworkAccessSettings, ServerSettingsFailed>
   readonly setNetworkAccess: (change: NetworkAccessChange) => Effect.Effect<void, ServerSettingsFailed>
@@ -171,6 +176,61 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
         }
       }))
       yield* poke(Configuration.getModelStorage._tag)
+    }),
+    gpuDevices: Effect.gen(function* () {
+      if (Option.isSome(icnClient)) {
+        const current = yield* icnClient.value.system.getHardwareDevices({}).pipe(
+          Effect.mapError((error) => new ServerSettingsFailed({
+            message: icnErrorMessage(error, "Magnitude couldn't read the active GPU selection."),
+          })),
+        )
+        return { mode: current.mode, deviceIds: current.deviceIds }
+      }
+      const saved = yield* readStructuredFile(storage.paths.configFile, MagnitudeConfigSchema.pick("devices")).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.map((result) => result._tag === "Present" ? result.value.devices : Option.none()),
+        Effect.mapError(() => new ServerSettingsFailed({ message: "The saved GPU selection could not be read." })),
+      )
+      return Option.match(saved, {
+        onNone: (): GpuDevicesSettings => ({ mode: "automatic", deviceIds: [] }),
+        onSome: (value): GpuDevicesSettings => ({ mode: value.mode, deviceIds: [...value.deviceIds] }),
+      })
+    }),
+    setGpuDevices: (change) => Effect.gen(function* () {
+      const normalizedIds = change.mode === "automatic"
+        ? []
+        : [...new Set(change.deviceIds.map((id) => id.trim()).filter((id) => id.length > 0))]
+      if (change.mode === "custom" && normalizedIds.length === 0) {
+        return yield* new ServerSettingsFailed({ message: "Select at least one GPU when using custom GPU selection." })
+      }
+      const applied = yield* writes.withPermits(1)(Effect.gen(function* () {
+        let result: GpuDevicesSettings = { mode: change.mode, deviceIds: normalizedIds }
+        if (Option.isSome(icnClient)) {
+          const updated = yield* icnClient.value.system.setHardwareDevices({
+            payload: { mode: change.mode, deviceIds: Option.some(normalizedIds) },
+          }).pipe(
+            Effect.mapError((error) => new ServerSettingsFailed({
+              message: icnErrorMessage(error, "Magnitude couldn't update GPU selection."),
+            })),
+          )
+          result = { mode: updated.mode, deviceIds: updated.deviceIds }
+        }
+        yield* config.update((current) => ({
+          ...current,
+          devices: Option.some({
+            mode: result.mode,
+            deviceIds: result.mode === "automatic" ? [] : [...result.deviceIds],
+          }),
+        })).pipe(
+          Effect.mapError(() => new ServerSettingsFailed({
+            message: "GPU selection could not be saved. Check access to the Magnitude configuration and try again.",
+          })),
+        )
+        return result
+      }))
+      yield* poke(Configuration.getGpuDevices._tag)
+      yield* poke(Models.getLocalEnvironment._tag)
+      return applied
     }),
     browseDirectories: (path) => Effect.gen(function* () {
       const target = normalize(Option.getOrElse(path, () => homedir()))

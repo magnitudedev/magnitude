@@ -835,6 +835,94 @@
         }
       }
     },
+    "/api/v1/hardware/devices": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "getHardwareDevices",
+        "responses": {
+          "200": {
+            "description": "Active GPU selection on the inference host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HardwareDeviceSelection"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "GPU device control unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "setHardwareDevices",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetHardwareDevicesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated active GPU selection without restarting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HardwareDeviceSelection"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid GPU selection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Cannot switch GPU selection right now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to switch GPU selection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/instances": {
       "get": {
         "tags": [
@@ -4019,6 +4107,14 @@
         },
         "additionalProperties": false
       },
+      "DeviceSelectionMode": {
+        "type": "string",
+        "description": "How the inference service chooses which GPUs to serve models on.",
+        "enum": [
+          "automatic",
+          "custom"
+        ]
+      },
       "DownloadFailure": {
         "oneOf": [
           {
@@ -5147,6 +5243,26 @@
         },
         "additionalProperties": false
       },
+      "HardwareDeviceSelection": {
+        "type": "object",
+        "description": "Current active device selection on the inference host.",
+        "required": [
+          "mode",
+          "deviceIds"
+        ],
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/DeviceSelectionMode"
+          },
+          "deviceIds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HardwareDeviceId"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
       "HardwareDiagnosticSource": {
         "oneOf": [
           {
@@ -5351,6 +5467,15 @@
         },
         "additionalProperties": false
       },
+      "HardwareInterconnect": {
+        "type": "string",
+        "description": "Physical GPU-to-GPU interconnect fabric.",
+        "enum": [
+          "nv_link",
+          "pcie_p2p",
+          "pcie"
+        ]
+      },
       "HardwareMachineIdentity": {
         "type": "object",
         "description": "The machine's maker and model, as its firmware names them; a snapshot has none where its\nfirmware does not name both.",
@@ -5537,7 +5662,22 @@
           },
           "selected_executor": {
             "$ref": "#/components/schemas/HardwareDeviceId",
-            "description": "The serving device: the executor the service selected once over its topology, which it\nassesses every model on and loads every model on. The service does not run without one."
+            "description": "The primary serving device (rank 0 for multi-GPU selection)."
+          },
+          "selected_executors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HardwareDeviceId"
+            },
+            "description": "All active serving devices in rank order (`[selected_executor]` for single-device,\nall participating GPUs for multi-GPU selection)."
+          },
+          "device_selection_mode": {
+            "$ref": "#/components/schemas/DeviceSelectionMode",
+            "description": "Whether the service automatically pools compatible GPUs or uses a custom subset."
+          },
+          "interconnect": {
+            "$ref": "#/components/schemas/HardwareInterconnect",
+            "description": "Strongest GPU-to-GPU interconnect across the active GPUs when multiple GPUs are selected."
           },
           "host_ram": {
             "$ref": "#/components/schemas/HardwareHostRam",
@@ -5619,6 +5759,9 @@
           },
           "executor": {
             "$ref": "#/components/schemas/HardwareDeviceId"
+          },
+          "interconnect": {
+            "$ref": "#/components/schemas/HardwareInterconnect"
           }
         },
         "additionalProperties": false
@@ -8351,7 +8494,18 @@
               },
               "device": {
                 "$ref": "#/components/schemas/ModelLoadDevice",
-                "description": "The device the worker opened and serves on."
+                "description": "The primary device the worker opened and serves on (rank 0 for multi-GPU)."
+              },
+              "devices": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ModelLoadDevice"
+                },
+                "description": "All active devices the worker opened and serves on, in rank order."
+              },
+              "mesh": {
+                "$ref": "#/components/schemas/ModelMeshPlacement",
+                "description": "Multi-GPU placement summary when assessed or loaded on a multi-GPU host."
               },
               "_tag": {
                 "type": "string",
@@ -8630,6 +8784,12 @@
           },
           "device": {
             "$ref": "#/components/schemas/ModelLoadDevice"
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelLoadDevice"
+            }
           }
         },
         "additionalProperties": false
@@ -8646,6 +8806,49 @@
           "loading_weights",
           "finalizing"
         ]
+      },
+      "ModelMeshPlacement": {
+        "type": "object",
+        "description": "Where a fitting model's weights are held as it runs, as its files store them, so the four sum\nto its weights: `device_bytes` in the serving device's memory (GPU memory, or unified memory on\nApple silicon); `host_bytes` in host RAM beside a discrete device; `disk_bytes` the routed\nexperts neither holds, streamed from the model file as steps miss them; `lookup_disk_bytes` the\nrows of tables read by row (an embedding) that host RAM has no room to cache beside the model,\nwhich each token looks up a few rows of on disk. What it holds beside its weights is its memory\nbreakdown's.\nMulti-GPU placement details for an assessed or loaded model.",
+        "required": [
+          "gpuCount"
+        ],
+        "properties": {
+          "gpuCount": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HardwareDeviceId"
+            }
+          },
+          "splitPercents": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          "gpuSplitBytes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          "interconnect": {
+            "$ref": "#/components/schemas/HardwareInterconnect"
+          },
+          "singleGpuReason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "ModelMetadata": {
         "type": "object",
@@ -8957,7 +9160,6 @@
       },
       "ModelPlacement": {
         "type": "object",
-        "description": "Where a fitting model's weights are held as it runs, as its files store them, so the four sum\nto its weights: `device_bytes` in the serving device's memory (GPU memory, or unified memory on\nApple silicon); `host_bytes` in host RAM beside a discrete device; `disk_bytes` the routed\nexperts neither holds, streamed from the model file as steps miss them; `lookup_disk_bytes` the\nrows of tables read by row (an embedding) that host RAM has no room to cache beside the model,\nwhich each token looks up a few rows of on disk. What it holds beside its weights is its memory\nbreakdown's.",
         "required": [
           "deviceBytes",
           "hostBytes",
@@ -8984,6 +9186,9 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "mesh": {
+            "$ref": "#/components/schemas/ModelMeshPlacement"
           }
         },
         "additionalProperties": false
@@ -10906,6 +11111,25 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "SetHardwareDevicesRequest": {
+        "type": "object",
+        "description": "Request to update the inference host's active GPU selection without restarting.",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/DeviceSelectionMode"
+          },
+          "deviceIds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HardwareDeviceId"
+            }
           }
         },
         "additionalProperties": false
