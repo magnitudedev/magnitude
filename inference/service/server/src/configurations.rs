@@ -145,20 +145,22 @@ impl ResolvedConfigurations {
         package_ids: Vec<ModelPackageId>,
         context_tokens: u32,
     ) -> Result<Arc<ResolvedConfiguration>, InventoryError> {
+        let device_selection = self.serving.device_selection();
         let configuration = engine_configuration(
             paths,
             self.kernel_directory.clone(),
             self.release,
-            self.serving,
+            &self.serving,
             self.bounds,
             context_tokens,
         );
         let resolved = magnitude_service_utils::blocking::run(move || configuration.resolve())
             .await
             .map_err(resolve_failure)?;
+        let manifest = resolved.manifest.with_device_selection(device_selection);
         Ok(Arc::new(ResolvedConfiguration {
             host: resolved.host,
-            manifest: resolved.manifest,
+            manifest,
             package_ids,
         }))
     }
@@ -186,7 +188,7 @@ fn engine_configuration(
     package: ModelPackagePaths,
     kernel_directory: PathBuf,
     release: ReleaseRate,
-    serving: ServingDevice,
+    serving: &ServingDevice,
     bounds: LoadBounds,
     served: u32,
 ) -> EngineConfiguration {
@@ -399,7 +401,7 @@ mod tests {
             material(ModelMethod::DSpark),
             kernels.clone(),
             ReleaseRate::of_machine(None),
-            serving,
+            &serving,
             LoadBounds::default(),
             0,
         )
@@ -422,7 +424,7 @@ mod tests {
                 material(method),
                 kernels.clone(),
                 ReleaseRate::of_machine(None),
-                serving,
+                &serving,
                 LoadBounds::default(),
                 0,
             )
@@ -451,7 +453,7 @@ mod tests {
             },
             std::env::temp_dir(),
             ReleaseRate::of_machine(None),
-            serving,
+            &serving,
             LoadBounds::default(),
             0,
         );

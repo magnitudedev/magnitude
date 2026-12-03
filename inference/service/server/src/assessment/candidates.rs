@@ -5713,6 +5713,7 @@ mod tests {
                     host_bytes: 0,
                     disk_bytes: 0,
                     lookup_disk_bytes: 0,
+                    mesh: None,
                 },
                 residency: magnitude_service_contracts::models::ModelResidency::Resident {
                     performance: magnitude_service_contracts::models::ModelPerformance::Pending,

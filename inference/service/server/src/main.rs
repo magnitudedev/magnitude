@@ -69,6 +69,10 @@ enum Command {
         /// effect before the first scan; the owner replaces it at runtime.
         #[arg(long)]
         local_models_config: Option<PathBuf>,
+        /// JSON GPU device selection (automatic or custom device IDs) in effect at startup;
+        /// the owner replaces it at runtime via `PUT /api/v1/hardware/devices`.
+        #[arg(long)]
+        devices_config: Option<PathBuf>,
         /// Verified release or prepared development installation.
         #[arg(long)]
         installation: PathBuf,
@@ -148,6 +152,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
             model_store,
             cache_root,
             local_models_config,
+            devices_config,
             installation,
             weight_cap,
             context_tokens,
@@ -173,6 +178,19 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 Some(path) => read_local_models_configuration(&path)?,
                 None => LocalModelsConfiguration::default(),
             };
+            let initial_devices = match devices_config {
+                Some(path) => {
+                    let raw = std::fs::read_to_string(&path).with_context(|| {
+                        format!("failed to read devices configuration at {}", path.display())
+                    })?;
+                    let parsed: magnitude_service_contracts::SetHardwareDevicesRequest =
+                        serde_json::from_str(&raw).with_context(|| {
+                            format!("failed to parse devices configuration at {}", path.display())
+                        })?;
+                    Some(parsed)
+                }
+                None => None,
+            };
             let runtime = SwappableRuntime::start(
                 StoreRuntimeConfig {
                     cache_root,
@@ -183,6 +201,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 },
                 inventory_root,
                 initial_local_models,
+                initial_devices,
             )
             .await?;
             let native_build = build_identity::native_build();
@@ -204,6 +223,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 )
                 .with_model_assessments(Arc::new(runtime.clone()))
                 .with_hardware(Arc::new(runtime.clone()))
+                .with_hardware_devices(Arc::new(runtime.clone()))
                 .with_model_store(Arc::new(runtime.clone()))
                 .with_model_controller(Arc::new(runtime.clone()));
             if let Some(auth_token) = auth_token {

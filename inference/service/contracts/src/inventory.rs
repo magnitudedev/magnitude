@@ -7,16 +7,18 @@ use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
 pub use schema::{
-    ContentIdentity, DownloadFailure, DownloadStage, ExecutionBackend, HardwareAccessPath,
-    HardwareBackendDiagnostic, HardwareDeviceId, HardwareDeviceKind, HardwareDeviceMemory,
-    HardwareDiagnosticSource, HardwareExecutor, HardwareExecutorAvailability, HardwareFormFactor,
-    HardwareGrant, HardwareHostRam, HardwareMachineIdentity, HardwarePhysicalDevice, HardwarePhysicalDeviceId, HardwareReportedBy,
-    HardwareSnapshot, HardwareStore, HardwareTransferPath, HardwareVolume, HardwareVolumeRole,
-    HuggingFaceAccess, HuggingFaceBaseRelation, HuggingFaceCredential, HuggingFaceModelBase,
+    ContentIdentity, DeviceSelectionMode, DownloadFailure, DownloadStage, ExecutionBackend,
+    HardwareAccessPath, HardwareBackendDiagnostic, HardwareDeviceId, HardwareDeviceKind,
+    HardwareDeviceMemory, HardwareDeviceSelection, HardwareDiagnosticSource, HardwareExecutor,
+    HardwareExecutorAvailability, HardwareFormFactor, HardwareGrant, HardwareHostRam,
+    HardwareInterconnect, HardwareMachineIdentity, HardwarePhysicalDevice,
+    HardwarePhysicalDeviceId, HardwareReportedBy, HardwareSnapshot,
+    HardwareStore, HardwareTransferPath, HardwareVolume, HardwareVolumeRole, HuggingFaceAccess,
+    HuggingFaceBaseRelation, HuggingFaceCredential, HuggingFaceModelBase,
     HuggingFaceModelSearchRequest, HuggingFaceModelSearchResult, HuggingFaceModelSearchResults,
     HuggingFaceRecommendedVersion, HuggingFaceRepositoryCheck, HuggingFaceRepositoryCheckRequest,
     HuggingFaceRepositoryFile, HuggingFaceRepositoryRequest, HuggingFaceRepositorySnapshot,
-    MemoryDomainId,
+    MemoryDomainId, SetHardwareDevicesRequest,
 };
 
 /// The inventory contract types, in a module of their own for the lint their
@@ -250,6 +252,45 @@ mod schema {
         pub remaining_bytes: Option<u64>,
     }
 
+    /// Physical GPU-to-GPU interconnect fabric.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum HardwareInterconnect {
+        NvLink,
+        PcieP2p,
+        Pcie,
+    }
+
+    /// How the inference service chooses which GPUs to serve models on.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum DeviceSelectionMode {
+        #[default]
+        Automatic,
+        Custom,
+    }
+
+    /// Current active device selection on the inference host.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HardwareDeviceSelection {
+        pub mode: DeviceSelectionMode,
+        pub device_ids: Vec<HardwareDeviceId>,
+    }
+
+    /// Request to update the inference host's active GPU selection without restarting.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct SetHardwareDevicesRequest {
+        pub mode: DeviceSelectionMode,
+        #[serde(default)]
+        pub device_ids: Vec<HardwareDeviceId>,
+    }
+
     /// Bytes moved between two stores by an executor's copy mechanism.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,6 +299,9 @@ mod schema {
         pub from: MemoryDomainId,
         pub to: MemoryDomainId,
         pub executor: HardwareDeviceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub interconnect: Option<HardwareInterconnect>,
     }
 
     /// The machine's maker and model, as its firmware names them; a snapshot has none where its
@@ -316,9 +360,19 @@ mod schema {
         pub backend_diagnostics: Vec<HardwareBackendDiagnostic>,
         pub topology_fingerprint: String,
         pub physical_devices: Vec<HardwarePhysicalDevice>,
-        /// The serving device: the executor the service selected once over its topology, which it
-        /// assesses every model on and loads every model on. The service does not run without one.
+        /// The primary serving device (rank 0 for multi-GPU selection).
         pub selected_executor: HardwareDeviceId,
+        /// All active serving devices in rank order (`[selected_executor]` for single-device,
+        /// all participating GPUs for multi-GPU selection).
+        #[serde(default)]
+        pub selected_executors: Vec<HardwareDeviceId>,
+        /// Whether the service automatically pools compatible GPUs or uses a custom subset.
+        #[serde(default)]
+        pub device_selection_mode: DeviceSelectionMode,
+        /// Strongest GPU-to-GPU interconnect across the active GPUs when multiple GPUs are selected.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub interconnect: Option<HardwareInterconnect>,
         /// Memory the OS manages; every machine has it.
         pub host_ram: HardwareHostRam,
         pub device_memory: Vec<HardwareDeviceMemory>,
@@ -1100,6 +1154,15 @@ pub trait ModelInventory: Send + Sync + 'static {
 
 pub trait HardwareProvider: Send + Sync + 'static {
     fn snapshot(&self) -> BoxFuture<'_, Result<HardwareSnapshot, InventoryError>>;
+}
+
+/// Manages the active GPU selection of a running inference service.
+pub trait HardwareDeviceController: Send + Sync + 'static {
+    fn current(&self) -> BoxFuture<'_, Result<HardwareDeviceSelection, InventoryError>>;
+    fn set_devices(
+        &self,
+        request: SetHardwareDevicesRequest,
+    ) -> BoxFuture<'_, Result<HardwareDeviceSelection, InventoryError>>;
 }
 
 /// Active Magnitude-owned model store root directory on the inference host.
