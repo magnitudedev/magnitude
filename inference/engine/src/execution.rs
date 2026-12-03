@@ -2734,15 +2734,17 @@ fn domain_refused(error: magnitude_executor::DomainError, ledgers: &DeviceLedger
 fn import_refused(error: &magnitude_executor::ResidencyError, device: &seismic::Device, ledgers: &DeviceLedgers) -> LoadError {
     use magnitude_executor::{ResidencyError, WeightImportError};
     match error {
-        ResidencyError::Import(WeightImportError::Refused { contract, required, available }) => {
+        ResidencyError::Import(WeightImportError::Refused { contract, required, available, reason }) => {
             let (contract, required, available) = (*contract, *required, *available);
             // The ledger's own figures at the refusal: what Seismic's bound
             // lacked of the allocation, against what the ledger holds.
             let ledger = ledgers.of_contract(device, contract);
             let estimate = ledger.estimate();
             tracing::warn!(
+                ?contract,
                 required,
                 available,
+                reason = %reason,
                 committed = estimate.committed(),
                 cache = estimate.cache(),
                 allocated = estimate.allocated(),
@@ -3273,6 +3275,7 @@ mod tests {
             contract: seismic::Contract::DeviceOnly,
             required: 929_955_840,
             available: 60_887_171,
+            reason: "allocation requires 929955840 bytes; 60887171 bytes available".into(),
         });
         match import_refused(&short, &device, &ledgers) {
             LoadError::InsufficientMemory { store, memory, .. } => {

@@ -213,6 +213,15 @@ pub enum RefusalReading {
     DeviceFree { free: u64, total: u64 },
     /// Vulkan's `VK_EXT_memory_budget` over the device's own heaps.
     HeapBudget { budget: u64, usage: u64 },
+    /// Vulkan's non-device-local submission-headroom guard on `heap`:
+    /// `usage` (the greater of kernel `heapUsage` and tracked blocks) plus
+    /// `reserve` leaves less than `required` of `budget`.
+    HeapReserve {
+        heap: u32,
+        budget: u64,
+        usage: u64,
+        reserve: u64,
+    },
     /// Host memory the driver takes for itself or pins for the device,
     /// which it reports no figure of.
     Host,
@@ -231,6 +240,9 @@ impl RefusalReading {
             Self::WorkingSet { recommended, allocated } => recommended.saturating_sub(allocated),
             Self::DeviceFree { free, .. } => free,
             Self::HeapBudget { budget, usage } => budget.saturating_sub(usage),
+            Self::HeapReserve { budget, usage, reserve, .. } => {
+                budget.saturating_sub(reserve).saturating_sub(usage)
+            }
             Self::Host | Self::MemoryObjects { .. } | Self::Unread => 0,
         }
     }
@@ -270,6 +282,10 @@ impl fmt::Display for RefusalReading {
             }
             Self::DeviceFree { free, total } => write!(f, "the device has {free} of its {total} bytes free"),
             Self::HeapBudget { budget, usage } => write!(f, "its heaps use {usage} of a {budget}-byte budget"),
+            Self::HeapReserve { heap, budget, usage, reserve } => write!(
+                f,
+                "shared heap {heap} uses {usage} of its {budget}-byte budget with {reserve} bytes reserved for submission"
+            ),
             Self::Host => f.write_str("the driver's host memory was exhausted"),
             Self::MemoryObjects { limit, held } => write!(
                 f,
@@ -523,5 +539,20 @@ mod tests {
             available: 32,
         };
         assert_eq!(ledger_under.capacity_refusal(), Some((64, 32)));
+
+        let reserve_tight = ExecutionError::DeviceRefused {
+            required: 14_131_200,
+            reading: RefusalReading::HeapReserve {
+                heap: 0,
+                budget: 1_000_000_000,
+                usage: 950_000_000,
+                reserve: 45_000_000,
+            },
+        };
+        assert_eq!(reserve_tight.capacity_refusal(), Some((14_131_200, 5_000_000)));
+        assert!(
+            reserve_tight.to_string().contains("shared heap 0"),
+            "{reserve_tight}"
+        );
     }
 }

@@ -84,19 +84,20 @@ impl VulkanOpened {
         })
     }
 
-    /// One block of a granule pool, one memory object of `kind` and the
-    /// buffer bound to it, lying along the kind's path
-    /// (`driver::Opened::allocate_block`).
+    /// One block of a granule pool, one memory object on the first kind of
+    /// `kinds` with room and the buffer bound to it, lying along the landed
+    /// kind's path (`driver::Opened::allocate_block`).
     pub(crate) fn allocate_block(
         &self,
-        kind: u32,
+        kinds: &[u32],
         bytes: u64,
         entry: &Arc<dyn crate::memory::Entry>,
         access: Arc<driver::AccessGroup>,
         fill: seismic_memory::SlabFill,
     ) -> Result<Arc<Allocation>, ExecutionError> {
         self.allocation_limits().admit_bytes(bytes)?;
-        let buffer = self.service.allocate_block(kind, bytes, entry, fill)?;
+        let buffer = self.service.allocate_block_kinds(kinds, bytes, entry, fill)?;
+        let kind = buffer.kind();
         Ok(Allocation::new_in(
             driver::fresh_allocation_identity(),
             bytes,

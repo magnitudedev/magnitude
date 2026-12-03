@@ -13,7 +13,8 @@
 //! the unsafe generated entry contract.
 
 pub use seismic_compiler::errors::{
-    CheckedBundleError, ExecutionError, InvocationError, PreparationError, TargetError,
+    CheckedBundleError, ExecutionError, InvocationError, PreparationError, RefusalReading,
+    TargetError,
 };
 pub use seismic_compiler::feedback::{
     EvaluationMethod, FeedbackOptions, FeedbackReport, InvocationRange, InvocationScope,

@@ -3095,7 +3095,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let ledgers = self.resources.ledgers();
         let device = self.domain.device();
         match error {
-            ResidencyError::Import(WeightImportError::Refused { contract, required, available }) => {
+            ResidencyError::Import(WeightImportError::Refused { contract, required, available, .. }) => {
                 let store = ledgers.of_contract(device, *contract).store();
                 DomainError::Capacity(CapacityError::new(
                     match store == ledgers.device().store() {

@@ -331,6 +331,7 @@ mod tests {
                 contract: seismic::Contract::DeviceOnly,
                 required: 891_289_600,
                 available: 96_496_640,
+                reason: "ledger refused".into(),
             }),
             expected
         );
@@ -338,6 +339,47 @@ mod tests {
             BuildError::from(WeightImportError::Invalid("corrupt".into())),
             BuildError::Failed(_)
         ));
+
+        let reserve = seismic::TensorError::Execution(seismic::ExecutionError::DeviceRefused {
+            required: 14_131_200,
+            reading: seismic::RefusalReading::HeapReserve {
+                heap: 0,
+                budget: 1_000_000_000,
+                usage: 950_000_000,
+                reserve: 45_000_000,
+            },
+        });
+        match WeightImportError::allocating(seismic::Contract::Upload, &reserve) {
+            WeightImportError::Refused {
+                contract: seismic::Contract::Upload,
+                required: 14_131_200,
+                available: 5_000_000,
+                reason,
+            } => {
+                assert!(reason.contains("shared heap 0"), "unexpected reason: {reason}");
+                assert!(reason.contains("reserved for submission"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected WeightImportError::Refused with HeapReserve reason, got {other:?}"),
+        }
+
+        let objects = seismic::TensorError::Execution(seismic::ExecutionError::DeviceRefused {
+            required: 1_413_120,
+            reading: seismic::RefusalReading::MemoryObjects {
+                limit: 4096,
+                held: 4096,
+            },
+        });
+        match WeightImportError::allocating(seismic::Contract::Upload, &objects) {
+            WeightImportError::Refused {
+                contract: seismic::Contract::Upload,
+                required: 1_413_120,
+                available: 0,
+                reason,
+            } => {
+                assert!(reason.contains("4096 of the device's 4096 memory objects"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected WeightImportError::Refused with MemoryObjects reason, got {other:?}"),
+        }
     }
 
     #[test]
