@@ -6,7 +6,7 @@
 
 use crate::Error;
 use magnitude_artifacts::gguf::Directory;
-use magnitude_family_common::{ProjectorMetadata, projector_type};
+use magnitude_family_common::{ProjectorMetadata, Tensors, projector_type};
 use magnitude_family_contracts::{
     checked_product, ActivationDType, CellReduction, MergerStage, RmsNorm,
     VisionActivation, VisionAttention, VisionAttentionScale, VisionAttentionSpan,
@@ -29,6 +29,122 @@ const PATCH_FRAMES: [&str; 2] = ["v.patch_embd.weight", "v.patch_embd.weight.1"]
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::invalid(message)
+}
+
+fn rms(weight: WeightDescriptor, epsilon: f64) -> VisionNorm {
+    VisionNorm::Rms {
+        weight: Some(weight),
+        epsilon,
+    }
+}
+
+fn linear(weight: WeightDescriptor) -> VisionLinear {
+    VisionLinear {
+        weight,
+        bias: None,
+        clamp: None,
+    }
+}
+
+struct BlockGeometry {
+    hidden: u64,
+    intermediate: u64,
+    heads: u64,
+    kv_heads: u64,
+    width: u64,
+    gated_rows: u64,
+    kv_rows: u64,
+    epsilon: f64,
+}
+
+fn describe_block(
+    directory: &Directory,
+    tensors: &mut Tensors<'_>,
+    index: u64,
+    geom: &BlockGeometry,
+) -> Result<VisionBlock, Error> {
+    let p = format!("v.blk.{index}.");
+    let mut weight = |name: &str, shape: &[u64]| tensors.bind(&format!("{p}{name}"), shape);
+    // A block convolves where it stores a convolution and attends
+    // otherwise; the tensor inventory is the only source of the pattern.
+    let operator = if directory
+        .tensor(&format!("{p}conv2d_in_proj.weight"))
+        .is_some()
+    {
+        // `in_proj` stores the B, C and X projections as consecutive row
+        // blocks of the tower width.
+        let fused = weight("conv2d_in_proj.weight", &[geom.gated_rows, geom.hidden])?;
+        let chunk = |block: u64| -> Result<VisionLinear, Error> {
+            Ok(linear(
+                fused
+                    .slice_rows(block * geom.hidden, geom.hidden)
+                    .map_err(|error| invalid(error.to_string()))?,
+            ))
+        };
+        let kernel = directory
+            .tensor(&format!("{p}conv2d_spatial.weight"))
+            .and_then(|tensor| tensor.shape.last().copied())
+            .ok_or_else(|| invalid("missing projector convolution kernel"))?;
+        VisionOperator::GatedConvolution(VisionGatedConvolution {
+            input_gate: chunk(0)?,
+            output_gate: chunk(1)?,
+            value: chunk(2)?,
+            kernel: weight(
+                "conv2d_spatial.weight",
+                &[geom.hidden, 1, kernel, kernel],
+            )?,
+            output: linear(weight(
+                "conv2d_out_proj.weight",
+                &[geom.hidden, geom.hidden],
+            )?),
+        })
+    } else {
+        VisionOperator::Attention(VisionAttention {
+            heads: geom.heads,
+            kv_heads: geom.kv_heads,
+            width: geom.width,
+            query: linear(weight("attn_q.weight", &[geom.hidden, geom.hidden])?),
+            key: linear(weight("attn_k.weight", &[geom.kv_rows, geom.hidden])?),
+            value: linear(weight("attn_v.weight", &[geom.kv_rows, geom.hidden])?),
+            query_norm: Some(RmsNorm {
+                weight: weight("attn_q_norm.weight", &[geom.width])?,
+                epsilon: geom.epsilon,
+            }),
+            key_norm: Some(RmsNorm {
+                weight: weight("attn_k_norm.weight", &[geom.width])?,
+                epsilon: geom.epsilon,
+            }),
+            value_norm: None,
+            rotary_base: Some(ROTARY_BASE),
+            scale: VisionAttentionScale::InverseSqrtWidth,
+            span: VisionAttentionSpan::Full,
+            output: linear(weight("attn_out.weight", &[geom.hidden, geom.hidden])?),
+        })
+    };
+    Ok(VisionBlock {
+        operator_norm: rms(weight("ln1.weight", &[geom.hidden])?, geom.epsilon),
+        operator,
+        operator_post_norm: None,
+        feedforward_norm: rms(weight("ln2.weight", &[geom.hidden])?, geom.epsilon),
+        feedforward: VisionFeedForward {
+            up: VisionUp::Gated {
+                limit: None,
+                gate: linear(weight(
+                    "ffn_gate.weight",
+                    &[geom.intermediate, geom.hidden],
+                )?),
+                up: linear(weight("ffn_up.weight", &[geom.intermediate, geom.hidden])?),
+            },
+            activation: VisionActivation::Silu,
+            down: linear(weight(
+                "ffn_down.weight",
+                &[geom.hidden, geom.intermediate],
+            )?),
+        },
+        feedforward_post_norm: None,
+        ls1: None,
+        ls2: None,
+    })
 }
 
 /// Interpret an LFM3-VL projector inventory for a target of `target_width`
@@ -72,101 +188,28 @@ pub fn describe_projector(
         checked_product(dimensions).map_err(|error| invalid(error.to_string()))
     };
 
-    let mut tensor = |name: &str, shape: &[u64]| tensors.bind(name, shape);
-    let rms = |weight: WeightDescriptor| VisionNorm::Rms {
-        weight: Some(weight),
-        epsilon,
-    };
-    let linear = |weight: WeightDescriptor| VisionLinear {
-        weight,
-        bias: None,
-        clamp: None,
-    };
     let frames = PATCH_FRAMES
         .into_iter()
-        .map(|name| tensor(name, &[hidden, 3, patch, patch]))
+        .map(|name| tensors.bind(name, &[hidden, 3, patch, patch]))
         .collect::<Result<Vec<_>, _>>()?;
-    let stem_norm = rms(tensor("v.embedding_norm.weight", &[hidden])?);
-    let gated_rows = product(&[3, hidden])?;
+    let stem_norm = rms(tensors.bind("v.embedding_norm.weight", &[hidden])?, epsilon);
+    let block_geom = BlockGeometry {
+        hidden,
+        intermediate,
+        heads,
+        kv_heads,
+        width,
+        gated_rows: product(&[3, hidden])?,
+        kv_rows: product(&[kv_heads, width])?,
+        epsilon,
+    };
     let mut blocks = Vec::with_capacity(depth as usize);
     for index in 0..depth {
-        let p = format!("v.blk.{index}.");
-        let mut weight = |name: &str, shape: &[u64]| tensor(&format!("{p}{name}"), shape);
-        // A block convolves where it stores a convolution and attends
-        // otherwise; the tensor inventory is the only source of the pattern.
-        let operator = if directory
-            .tensor(&format!("{p}conv2d_in_proj.weight"))
-            .is_some()
-        {
-            // `in_proj` stores the B, C and X projections as consecutive row
-            // blocks of the tower width.
-            let fused = weight("conv2d_in_proj.weight", &[gated_rows, hidden])?;
-            let chunk = |block: u64| -> Result<VisionLinear, Error> {
-                Ok(VisionLinear {
-                    weight: fused
-                        .slice_rows(block * hidden, hidden)
-                        .map_err(|error| invalid(error.to_string()))?,
-                    bias: None,
-                    clamp: None,
-                })
-            };
-            let kernel = directory
-                .tensor(&format!("{p}conv2d_spatial.weight"))
-                .and_then(|tensor| tensor.shape.last().copied())
-                .ok_or_else(|| invalid("missing projector convolution kernel"))?;
-            VisionOperator::GatedConvolution(VisionGatedConvolution {
-                input_gate: chunk(0)?,
-                output_gate: chunk(1)?,
-                value: chunk(2)?,
-                kernel: weight("conv2d_spatial.weight", &[hidden, 1, kernel, kernel])?,
-                output: linear(weight("conv2d_out_proj.weight", &[hidden, hidden])?),
-            })
-        } else {
-            let kv_rows = product(&[kv_heads, width])?;
-            VisionOperator::Attention(VisionAttention {
-                heads,
-                kv_heads,
-                width,
-                query: linear(weight("attn_q.weight", &[hidden, hidden])?),
-                key: linear(weight("attn_k.weight", &[kv_rows, hidden])?),
-                value: linear(weight("attn_v.weight", &[kv_rows, hidden])?),
-                query_norm: Some(RmsNorm {
-                    weight: weight("attn_q_norm.weight", &[width])?,
-                    epsilon,
-                }),
-                key_norm: Some(RmsNorm {
-                    weight: weight("attn_k_norm.weight", &[width])?,
-                    epsilon,
-                }),
-                value_norm: None,
-                rotary_base: Some(ROTARY_BASE),
-                scale: VisionAttentionScale::InverseSqrtWidth,
-                span: VisionAttentionSpan::Full,
-                output: linear(weight("attn_out.weight", &[hidden, hidden])?),
-            })
-        };
-        blocks.push(VisionBlock {
-            operator_norm: rms(weight("ln1.weight", &[hidden])?),
-            operator,
-            operator_post_norm: None,
-            feedforward_norm: rms(weight("ln2.weight", &[hidden])?),
-            feedforward: VisionFeedForward {
-                up: VisionUp::Gated {
-                    limit: None,
-                    gate: linear(weight("ffn_gate.weight", &[intermediate, hidden])?),
-                    up: linear(weight("ffn_up.weight", &[intermediate, hidden])?),
-                },
-                activation: VisionActivation::Silu,
-                down: linear(weight("ffn_down.weight", &[hidden, intermediate])?),
-            },
-            feedforward_post_norm: None,
-            ls1: None,
-            ls2: None,
-        });
+        blocks.push(describe_block(directory, &mut tensors, index, &block_geom)?);
     }
     let merger_norm = VisionNorm::Layer {
-        weight: tensor("mm.input_norm.weight", &[hidden])?,
-        bias: tensor("mm.input_norm.bias", &[hidden])?,
+        weight: tensors.bind("mm.input_norm.weight", &[hidden])?,
+        bias: tensors.bind("mm.input_norm.bias", &[hidden])?,
         epsilon: MERGER_NORM_EPSILON,
     };
     let merger_hidden = product(&[hidden, merge, merge])?;
@@ -178,8 +221,8 @@ pub fn describe_projector(
         MergerStage {
             norm: None,
             linear: VisionLinear {
-                weight: tensor("mm.0.weight", &[projector_hidden, merger_hidden])?,
-                bias: Some(tensor("mm.0.bias", &[projector_hidden])?),
+                weight: tensors.bind("mm.0.weight", &[projector_hidden, merger_hidden])?,
+                bias: Some(tensors.bind("mm.0.bias", &[projector_hidden])?),
                 clamp: None,
             },
             activation: Some(VisionActivation::GeluErf),
@@ -187,8 +230,8 @@ pub fn describe_projector(
         MergerStage {
             norm: None,
             linear: VisionLinear {
-                weight: tensor("mm.2.weight", &[output_hidden, projector_hidden])?,
-                bias: Some(tensor("mm.2.bias", &[output_hidden])?),
+                weight: tensors.bind("mm.2.weight", &[output_hidden, projector_hidden])?,
+                bias: Some(tensors.bind("mm.2.bias", &[output_hidden])?),
                 clamp: None,
             },
             activation: None,
