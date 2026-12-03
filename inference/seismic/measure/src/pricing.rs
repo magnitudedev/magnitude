@@ -351,11 +351,17 @@ impl Rates {
         flops.iter().fold(0.0, |seconds, flops| seconds + scale * flops.flops as f64 / self.matrix_flops(flops.format))
     }
 
-    /// The seconds of `rows` rows of `flops` each in a decode form: no
-    /// faster than the matrix throughput, nor than the decode row line
-    /// where it was measured ([`DecodeLine`]).
+    /// The seconds of `rows` rows of `flops` each in a decode form: at a
+    /// single row (`rows <= 1`), single-row GEMV is priced by its own format's
+    /// weight rate and matrix throughput alone (never by the multi-row
+    /// [`DecodeLine`] fitted at 4 and 8 rows); at multiple rows (`rows > 1`),
+    /// no faster than the matrix throughput nor than the decode row line
+    /// where it was measured.
     pub fn decode_compute(&self, flops: &[Flops], rows: f64) -> f64 {
         let matrix = self.compute(flops, rows);
+        if rows <= 1.0 {
+            return matrix;
+        }
         self.decode.map_or(matrix, |line| {
             let one = flops.iter().map(|flops| flops.flops as f64).sum::<f64>();
             matrix.max(one * (line.fixed + line.row * rows))
@@ -363,12 +369,18 @@ impl Rates {
     }
 
     /// The seconds of routed expert `slab_flops` in a decode form reading
-    /// `experts` distinct slabs and computing `picks` row-slab picks: each
-    /// active slab runs a GEMV of `picks / experts` rows on average, so its
-    /// decode-line time is `one * (experts * line.fixed + picks * line.row)`,
-    /// no faster than the matrix throughput `compute(slab_flops, picks)`.
+    /// `experts` distinct slabs and computing `picks` row-slab picks: when
+    /// each active slab runs at most one row (`picks <= experts`), single-row
+    /// routed GEMV is priced by its own format's weight rate and matrix
+    /// throughput alone; when slabs average more than one row
+    /// (`picks > experts`), its decode-line time is
+    /// `one * (experts * line.fixed + picks * line.row)`, no faster than the
+    /// matrix throughput `compute(slab_flops, picks)`.
     pub fn decode_expert_compute(&self, slab_flops: &[Flops], experts: f64, picks: f64) -> f64 {
         let matrix = self.compute(slab_flops, picks);
+        if picks <= experts {
+            return matrix;
+        }
         self.decode.map_or(matrix, |line| {
             let one = slab_flops.iter().map(|flops| flops.flops as f64).sum::<f64>();
             matrix.max(one * (experts * line.fixed + picks * line.row))

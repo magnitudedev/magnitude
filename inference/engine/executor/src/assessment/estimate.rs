@@ -276,13 +276,12 @@ mod tests {
     #[test]
     fn a_decode_of_one_row_is_bandwidth_bound() {
         let costs = crate::assessment::fixtures::costs();
-        let decode = costs.decode_line.expect("the fixture populates decode_line");
         let demand = call(projection());
         let step = step(&demand, &costs, true, 1, 1_000).unwrap();
         let call = only(step.clone());
         assert!(!call.compute_bound());
         assert_eq!(call.bytes, 4e9 / 300e9);
-        assert_eq!(call.compute, 8e9 * (decode.fixed + decode.row));
+        assert_eq!(call.compute, 8e9 / 20e12);
         assert_eq!(
             step.total(),
             1.2 * (4e9 / 300e9 + call.launches as f64 * 5e-6) + 50e-6
