@@ -28,8 +28,9 @@ pub struct PlannedDevice {
     backend: BackendName,
     name: String,
     tensor_operations: bool,
-    /// Its largest single allocation, as discovery reports it: what an
-    /// expert bank's lent allocations are bounded by.
+    /// Its largest single allocation, as discovery reports it: every single
+    /// device/upload allocation (workspace arena, prefill arena, weight tensor,
+    /// state slab, graph slot buffer, and bank lent/pool allocation) must fit.
     max_allocation_bytes: u64,
     /// How its host tier is held, where it has one
     /// (`SelectedDevice::host_tier`).
@@ -50,6 +51,11 @@ impl PlannedDevice {
     /// (`seismic::Limits::allocations`): what its pools' blocks are.
     pub fn allocations(&self) -> seismic::NativeAllocations {
         self.executor.limits().allocations()
+    }
+
+    /// Maximum single device allocation size reported by the executor.
+    pub fn max_allocation_bytes(&self) -> u64 {
+        self.max_allocation_bytes
     }
 
     pub fn selector(&self) -> ExecutorSelector {
@@ -108,6 +114,16 @@ impl PlannedDevice {
     pub fn status(&self) -> &seismic::Status {
         &self.reading.status
     }
+}
+
+/// Strictly smaller drafting-slot row classes below `max_drafting_slots`,
+/// largest first (down to 1), derived from `magnitude_batching::row_classes`
+/// so every step shrinks the drafter's maximum batched readout class.
+fn drafting_slots_ladder(max_drafting_slots: usize) -> Vec<usize> {
+    let mut classes = magnitude_batching::row_classes(max_drafting_slots);
+    classes.retain(|&slots| slots < max_drafting_slots);
+    classes.reverse();
+    classes
 }
 
 /// The most launches a prompt group chains for `context_limit` under `limits`:
@@ -602,6 +618,28 @@ impl ExecutionPlanDraft {
             Ok(ceiling) => ceiling,
             Err(NoBank::Unstreamed(reason)) => {
                 let mut outcome = self.place_whole_resident(definition, bound, held, budget, confirm, &mut figures, &reason)?;
+                if matches!(outcome, Err(NoBank::Short { .. }))
+                    && self.policy.method.drafts()
+                    && self.policy.limits.max_drafting_slots > 1
+                {
+                    for slots in drafting_slots_ladder(self.policy.limits.max_drafting_slots) {
+                        let stepped = self.with_drafting_slots_cap(slots);
+                        match stepped.place_whole_resident(definition, bound, held, budget, confirm, &mut figures, &reason)? {
+                            Ok(found) => {
+                                outcome = Ok(found);
+                                break;
+                            }
+                            Err(short @ NoBank::Short { deficit_bytes, .. }) => {
+                                if let Err(NoBank::Short { deficit_bytes: least, .. }) = &outcome {
+                                    if deficit_bytes < *least {
+                                        outcome = Err(short);
+                                    }
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
                 if matches!(outcome, Err(NoBank::Short { .. })) && self.bank_decode_rows() > 8 {
                     let stepped = self.with_decode_rows_cap(8);
                     match stepped.place_whole_resident(definition, bound, held, budget, confirm, &mut figures, &reason)? {
@@ -1024,6 +1062,33 @@ impl ExecutionPlanDraft {
         confirm: &mut impl FnMut(&Self, &AssessmentMemoryCharge) -> Result<Result<T, NonZeroU64>, E>,
     ) -> Result<Result<(Self, C, T), NoBank>, E> {
         let mut settled = self.settle_with_ladder(ceiling, bound, definition, prices, held, budget, confirm)?;
+        if matches!(settled, Err(NoBank::Short { .. }))
+            && self.policy.method.drafts()
+            && self.policy.limits.max_drafting_slots > 1
+        {
+            for slots in drafting_slots_ladder(self.policy.limits.max_drafting_slots) {
+                let stepped = self.with_drafting_slots_cap(slots);
+                let stepped_ceiling = BankCeiling {
+                    whole: ceiling.whole.with_drafting_slots_cap(slots),
+                    ceiling: ceiling.ceiling,
+                    places: ceiling.places,
+                };
+                match stepped.settle_with_ladder(&stepped_ceiling, bound, definition, prices, held, budget, confirm)? {
+                    Ok(found) => {
+                        settled = Ok(found);
+                        break;
+                    }
+                    Err(short @ NoBank::Short { deficit_bytes, .. }) => {
+                        if let Err(NoBank::Short { deficit_bytes: least, .. }) = &settled {
+                            if deficit_bytes < *least {
+                                settled = Err(short);
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
         if matches!(settled, Err(NoBank::Short { .. })) && ceiling.whole.bank().decode_rows() > 8 {
             let stepped = self.with_decode_rows_cap(8);
             if let Ok(mut c8) = stepped.bank_ceiling_at(8, definition, bound, Some(prices))? {
@@ -1081,6 +1146,22 @@ impl ExecutionPlanDraft {
             decode_slots
         };
         rows.clamp(1, magnitude_kernels::constants::VERIFY_ROWS)
+    }
+
+    /// Clone this draft with `max_drafting_slots` capped to `max_drafting_slots`
+    /// (`1..=self.policy.limits.max_drafting_slots`), preserving full proposal
+    /// width while shrinking the drafter's batched readout workspace arena
+    /// (`slots * proposals * vocab`) on tight `max_allocation_bytes` devices.
+    fn with_drafting_slots_cap(&self, max_drafting_slots: usize) -> Self {
+        let mut policy = self.policy.clone();
+        policy.limits.max_drafting_slots = policy
+            .limits
+            .max_drafting_slots
+            .min(max_drafting_slots.max(1));
+        Self {
+            policy,
+            ..self.clone()
+        }
     }
 
     /// Clone this draft with its policy capped so no decode or verify launch
@@ -1618,7 +1699,9 @@ impl ExecutionPlanDraft {
                 .store_demands(candidate.device.topology(), candidate.device.executor())
                 .map_err(PlanError::ResourcePlanning)?;
             let mandatory_bytes = demands.allocation_bytes();
-            if mandatory_bytes > fits_within {
+            if mandatory_bytes > fits_within
+                || charge.largest_single_allocation_bytes > budget.max_allocation_bytes
+            {
                 continue;
             }
             let free = budget.room(&candidate, &charge)?;
@@ -1748,6 +1831,14 @@ impl ExecutionPlanDraft {
         let floor_charge = structure.charge(definition, &mandatory).map_err(charge_error)?;
         if let Some(short) = mandatory.host_short(&floor_charge, budget)? {
             return Ok(Err(short));
+        }
+        if let Some(deficit_bytes) = budget.single_allocation_shortfall(&floor_charge) {
+            return Ok(Err(NoBank::Short {
+                resource: crate::ResourceKind::DeviceMemory,
+                deficit_bytes,
+                required: floor_charge.largest_single_allocation_bytes,
+                available: budget.max_allocation_bytes,
+            }));
         }
         let prices = super::prices::measured(match prices {
             Priced::Measured(prices) => prices.of_bank(whole, definition)?,
@@ -2048,6 +2139,14 @@ impl ExecutionPlanDraft {
         // whatever the device holds.
         if let Some(short) = mandatory.host_short(&floor_charge, budget)? {
             return Ok(Err(short));
+        }
+        if let Some(deficit_bytes) = budget.single_allocation_shortfall(&floor_charge) {
+            return Ok(Err(NoBank::Short {
+                resource: crate::ResourceKind::DeviceMemory,
+                deficit_bytes,
+                required: floor_charge.largest_single_allocation_bytes,
+                available: budget.max_allocation_bytes,
+            }));
         }
         let mandatory_bytes = floor_charge
             .store_demands(mandatory.device.topology(), mandatory.device.executor())
@@ -2436,6 +2535,21 @@ impl ExecutionPlanDraft {
             return Err(PlanError::Topology(
                 "resource plan has no resident target weights",
             ));
+        }
+        let largest_allocation = resources
+            .largest_single_allocation()
+            .map_err(PlanError::ResourcePlanning)?
+            .max(
+                self.load
+                    .largest_single_device_allocation()
+                    .map_err(PlanError::ResourcePlanning)?,
+            );
+        if largest_allocation > self.device.max_allocation_bytes {
+            return Err(PlanError::Resource(crate::CapacityError::new(
+                crate::ResourceKind::DeviceMemory,
+                largest_allocation,
+                self.device.max_allocation_bytes,
+            )));
         }
         Ok(ExecutionPlan {
             device: self.device,
@@ -7875,5 +7989,273 @@ mod tests {
                 "expected NoBank::Bound with needed=98, got {err:?}"
             );
         }
+    }
+
+    /// Issue #355 regression: a Qwen3.5-4B-shaped model (`V = 248_320`, `D = 2560`)
+    /// with DFlash (`proposals = 15`, `max_drafting_slots = 32`) on a Vulkan
+    /// device capped at `max_allocation_bytes = 2 GiB` (`strix_halo_windows`)
+    /// previously reserved `2,386,329,856` B for the shared workspace arena due
+    /// to dead `SPLIT = 4` partials scratch in `readout_project_rows` and then
+    /// crashed at `ResourceAllocator::allocate` because planning never enforced
+    /// `max_allocation_bytes` on arenas/allocations.
+    ///
+    /// Verifies:
+    /// 1. At 2 GiB `max_allocation_bytes`, the Qwen3.5-4B + DFlash workspace
+    ///    arena stays well below 2 GiB (~479 MiB, zero dead partials) and
+    ///    `placed` succeeds as Resident with full `max_drafting_slots = 32` and
+    ///    `proposals = 15`.
+    /// 2. Under a tighter `max_allocation_bytes` (e.g. 256 MiB), `MemoryBudget::fit`
+    ///    rejects the unstepped 32-slot charge with `DoesNotFit`, and `placed`
+    ///    cleanly steps `max_drafting_slots` down (preserving full `proposals = 15`)
+    ///    so every single allocation fits `<= max_allocation_bytes`.
+    /// 3. Under an impossibly tight `max_allocation_bytes`, `placed` rejects
+    ///    cleanly with `PlanError::Resource(CapacityError)` and `admit` enforces
+    ///    the same structural invariant against any `ResourcePlan`.
+    #[test]
+    fn issue_355_qwen35_4b_dflash_max_allocation_fit_stepdown_and_admit() {
+        use crate::planning::fixtures::{LIMITS, fixture_definition_of, fixture_manifest};
+        use magnitude_artifacts::gguf::{Encoding, TensorDescriptor};
+        use magnitude_artifacts::{ArtifactIdentity, ComponentFile, ComponentManifest};
+        use magnitude_family_contracts::{
+            BlockAttention, BlockLayout, DraftDefinition, DraftEmbedding, DraftFusion, DraftMask,
+            DraftMethod, ResidualForm, RmsNorm, TapPoint, TokenId, WeightDescriptor,
+        };
+
+        const VOCAB: u64 = 248_320;
+        const HIDDEN: u64 = 2560;
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        let mut definition = fixture_definition_of(HIDDEN);
+        definition.decoder.vocabulary = VOCAB;
+        definition.decoder.context_limit = 4096;
+        definition.decoder.entry.embedding.shape = vec![VOCAB, HIDDEN];
+        definition.decoder.exit.output.shape = vec![VOCAB, HIDDEN];
+        let norm = |name: &str| RmsNorm {
+            weight: WeightDescriptor::stored(name, &[HIDDEN]),
+            epsilon: 1e-6,
+        };
+        definition.draft = Some(DraftDefinition {
+            method: DraftMethod::DFlash,
+            convolutions: None,
+            taps: vec![TapPoint::Exit],
+            fusion: DraftFusion::Linear {
+                projection: WeightDescriptor::stored("draft_fusion", &[HIDDEN, HIDDEN]),
+                norm: norm("draft_fusion_norm"),
+            },
+            context_projections: None,
+            embedding: DraftEmbedding::Target,
+            output: Some(WeightDescriptor::stored("draft_output", &[VOCAB, HIDDEN])),
+            embedding_scale: 1.0,
+            residual: ResidualForm::Single,
+            blocks: definition.decoder.blocks.clone(),
+            block_attention: vec![BlockAttention::Bidirectional],
+            output_norm: norm("draft_output_norm"),
+            logit_softcap: Some(0.1),
+            block_size: 16, // 15 DFlash proposals
+            mask: DraftMask::Token(TokenId(0)),
+            layout: BlockLayout::MaskSlots,
+        });
+        definition.validate().unwrap();
+
+        let make_component = |path: &str, id: u8, weights: Vec<WeightDescriptor>| {
+            let mut offset = 0u64;
+            let tensors = weights
+                .into_iter()
+                .map(|w| {
+                    // Use Q4_0 for vocab projections (~350 MiB, realistic for Q4_K/Q2_G64)
+                    // so single weight tensors stay well below 2 GiB.
+                    let (encoding, nbytes) = if w.shape.first() == Some(&VOCAB) {
+                        (Encoding::Q4_0, w.shape.iter().product::<u64>() / 32 * 18)
+                    } else {
+                        (Encoding::F16, w.shape.iter().product::<u64>() * 2)
+                    };
+                    let t = TensorDescriptor {
+                        name: w.name,
+                        shape: w.shape,
+                        encoding,
+                        offset,
+                        nbytes,
+                    };
+                    offset += nbytes;
+                    t
+                })
+                .collect();
+            ComponentManifest {
+                files: vec![ComponentFile { path: path.into(), size: offset }],
+                identity: ArtifactIdentity([id; 32]),
+                tensors,
+            }
+        };
+
+        let target_weights = fixture_manifest(&definition)
+            .target
+            .tensors
+            .into_iter()
+            .map(|t| WeightDescriptor::stored(t.name, &t.shape[..]))
+            .collect();
+        let draft_ref = definition.draft.as_ref().unwrap();
+        let draft_weights = crate::operators::draft::fusion_weights(draft_ref)
+            .into_iter()
+            .chain(crate::operators::draft::draft_weights(draft_ref).unwrap())
+            .map(|(_, d)| d.clone())
+            .collect();
+        let manifest = PackageManifest {
+            identity: definition.artifact_identity.clone(),
+            target: make_component("target.gguf", 7, target_weights),
+            projector: None,
+            draft: Some(make_component("draft.gguf", 9, draft_weights)),
+        };
+
+        // Windows AMD Vulkan topology with 2 GiB max_allocation_bytes (exact Issue #355 ceiling).
+        let (topology, _, device) = recorded(
+            seismic::fixtures::recorded::strix_halo_windows(),
+            BackendName::Vulkan,
+            0,
+            seismic::GraphCost::None,
+        );
+        assert_eq!(device.info.limits().max_allocation.bytes(), 2 * GIB);
+
+        let mut limits = LIMITS;
+        limits.max_drafting_slots = 32;
+        limits.max_launch_slots = 32;
+        limits.max_selected_rows = 32;
+
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: true, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::DFlash {
+                proposals: 15,
+                widths: crate::planning::DraftWidths::Adaptive,
+            },
+            KvCodec::Dense,
+            limits,
+        )
+        .unwrap();
+
+        // 1. At 2 GiB max_allocation_bytes, dead SPLIT=4 partials (~1.78 GiB)
+        //    are eliminated: largest single allocation is ~479 MiB (<= 600 MiB)
+        //    and `placed` admits full 32 drafting slots with 15 proposals.
+        let unstepped_charge = draft.memory_charge(&definition).unwrap();
+        assert!(
+            unstepped_charge.largest_single_allocation_bytes <= 600 * MIB,
+            "Qwen3.5-4B + DFlash largest single allocation should be ~479 MiB (not 2.22 GiB), got {} B",
+            unstepped_charge.largest_single_allocation_bytes
+        );
+        assert!(
+            unstepped_charge.largest_single_allocation_bytes <= device.info.limits().max_allocation.bytes(),
+            "Qwen3.5-4B + DFlash must fit 2 GiB Vulkan max_allocation_bytes"
+        );
+
+        let stable = MemoryBudget::of_stable(draft.device()).unwrap();
+        assert_eq!(stable.max_allocation_bytes, 2 * GIB);
+        let placed = match draft
+            .clone()
+            .placed::<AssessmentMemoryCharge>(&definition, None, &synthetic(), &stable)
+            .unwrap()
+        {
+            Placed::Whole(whole) => whole,
+            Placed::Short(_) => panic!("dense Qwen3.5-4B + DFlash must be Placed::Whole"),
+        };
+        assert_eq!(placed.draft().policy().limits().max_drafting_slots, 32);
+        assert_eq!(placed.draft().policy().method().draft_rows(), 15);
+
+        // 2. Under a tighter max_allocation_bytes (384 MiB, smaller than the
+        //    32-slot ~479 MiB logits workspace but larger than the 16-slot
+        //    ~240 MiB workspace and weight tensors):
+        //    - `MemoryBudget::fit` rejects the unstepped 32-slot charge even
+        //      though total 16 GiB VRAM easily holds the model.
+        //    - `placed` automatically steps `max_drafting_slots` down while
+        //      preserving full `proposals = 15`.
+        let tight_cap = 384 * MIB;
+        assert!(
+            unstepped_charge.largest_single_allocation_bytes > tight_cap,
+            "unstepped 32-slot arena ({}) must exceed tight_cap ({tight_cap}) to test step-down",
+            unstepped_charge.largest_single_allocation_bytes
+        );
+        let tight_budget = MemoryBudget::fixed(16 * GIB, None).with_max_allocation_bytes(tight_cap);
+        let unstepped_fit = tight_budget
+            .fit(&topology, &device.info, &unstepped_charge)
+            .unwrap();
+        assert!(
+            matches!(
+                unstepped_fit.verdict,
+                crate::AssessmentFitVerdict::DoesNotFit { deficit_bytes, .. }
+                    if deficit_bytes.get() == unstepped_charge.largest_single_allocation_bytes - tight_cap
+            ),
+            "MemoryBudget::fit must reject single allocations > max_allocation_bytes, got {unstepped_fit:?}"
+        );
+
+        let stepped = match draft
+            .clone()
+            .placed::<AssessmentMemoryCharge>(&definition, None, &synthetic(), &tight_budget)
+            .unwrap()
+        {
+            Placed::Whole(whole) => whole,
+            Placed::Short(_) => panic!("stepped dense draft must be Placed::Whole"),
+        };
+        assert!(
+            stepped.draft().policy().limits().max_drafting_slots < 32,
+            "expected max_drafting_slots step-down below 32, got {}",
+            stepped.draft().policy().limits().max_drafting_slots
+        );
+        assert_eq!(
+            stepped.draft().policy().method().draft_rows(),
+            15,
+            "stepping max_drafting_slots must preserve full 15 DFlash proposals"
+        );
+        assert!(
+            stepped.charge().largest_single_allocation_bytes <= tight_cap,
+            "stepped largest single allocation ({}) must fit tight_cap ({tight_cap})",
+            stepped.charge().largest_single_allocation_bytes
+        );
+
+        // 3. Under an impossibly tight max_allocation_bytes (16 MiB, below even
+        //    a single weight tensor / minimum workspace), `placed` cleanly
+        //    rejects with PlanError::Resource reporting available == 16 MiB.
+        let impossible_cap = 16 * MIB;
+        let impossible_budget =
+            MemoryBudget::fixed(16 * GIB, None).with_max_allocation_bytes(impossible_cap);
+        let err = match draft
+            .clone()
+            .placed::<AssessmentMemoryCharge>(&definition, None, &synthetic(), &impossible_budget)
+        {
+            Err(PlanError::Resource(err)) => err,
+            Err(other) => panic!("expected PlanError::Resource for impossible max_allocation_bytes, got {other:?}"),
+            Ok(_) => panic!("impossible max_allocation_bytes must not be admitted"),
+        };
+        assert_eq!(err.resource, crate::ResourceKind::DeviceMemory);
+        assert_eq!(err.available, impossible_cap);
+        assert!(err.required > impossible_cap);
+
+        // 4. `ExecutionPlanDraft::admit` enforces `max_allocation_bytes` as a
+        //    hard structural gate: a ResourcePlan whose workspace arena exceeds
+        //    `device.max_allocation_bytes` is rejected before ResourceAllocator.
+        let mut small_cap_draft = placed.into_draft();
+        small_cap_draft.device.max_allocation_bytes = impossible_cap;
+        let state_plan = crate::ResourcePlanner::state_plan(
+            &definition,
+            small_cap_draft.load(),
+            small_cap_draft.policy().method(),
+            small_cap_draft.policy().codec(),
+            small_cap_draft.policy().limits(),
+            crate::ResourceCapacity {
+                domain_bytes: 16 * GIB,
+                tensor_operations: crate::TensorOperations::Absent,
+                allocations: seismic::NativeAllocations::EXACT,
+            },
+        )
+        .unwrap();
+        let oversized_resources = crate::ResourcePlan::for_test_arena(state_plan, 32 * MIB);
+        let admit_err = match small_cap_draft.admit(oversized_resources) {
+            Err(PlanError::Resource(err)) => err,
+            other => panic!("admit must reject ResourcePlan exceeding max_allocation_bytes, got {other:?}"),
+        };
+        assert_eq!(admit_err.resource, crate::ResourceKind::DeviceMemory);
+        assert_eq!(admit_err.available, impossible_cap);
+        assert!(admit_err.required >= 32 * MIB);
     }
 }

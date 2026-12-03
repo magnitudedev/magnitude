@@ -678,6 +678,10 @@ pub struct StructuralCharge {
     prepared_context: u64,
     /// `(workload_state_bytes, startup_state_bytes)` at `prepared_context`.
     prepared_state_bytes: (u64, u64),
+    /// Largest single device allocation in the prepared state plan at
+    /// `prepared_context` (monotone in context, so it bounds every smaller
+    /// served tier).
+    prepared_state_largest_allocation: u64,
     /// Precomputed context-invariant state layout for sizing state at any
     /// served tier without cloning `ModelDefinition` or re-deriving
     /// `ModelStateLayout`.
@@ -689,12 +693,13 @@ pub struct StructuralCharge {
     head_upload_peak_bytes: u64,
     target_upload_peak_bytes: u64,
     /// Bank `(slots, host_slots)` for which `prepared_weight_demand`,
-    /// `prepared_qualification_peak_bytes`, and `prepared_deferred_bank_bytes`
-    /// were derived.
+    /// `prepared_qualification_peak_bytes`, `prepared_deferred_bank_bytes`,
+    /// and `prepared_load_largest_allocation` were derived.
     prepared_bank_slots: Option<(u64, u64)>,
     prepared_weight_demand: ClaimDemand,
     prepared_qualification_peak_bytes: u64,
     prepared_deferred_bank_bytes: u64,
+    prepared_load_largest_allocation: u64,
     /// Precomputed O(layers) slot-scaling model for banked plans so `assess_execution_fit`
     /// can evaluate any bank slot count without cloning `ExecutionPlanDraft` / `ModelLoadPlan`
     /// or re-scanning all weights.
@@ -785,6 +790,9 @@ struct BankSlotModel {
     /// `DeviceProcessBytes::derive` can be re-evaluated at any fitted `(slots,
     /// places, paths)` and live spare budget without cloning `ModelLoadPlan`.
     non_bank_device_allocations: Vec<(usize, u64)>,
+    /// Largest single non-bank device allocation (resident weight or upload
+    /// staging window), invariant with bank `(slots, places, paths)`.
+    non_bank_largest_allocation: u64,
     qual_peak: crate::native::QualificationPeakModel,
 }
 
@@ -810,6 +818,14 @@ impl BankSlotModel {
             .ok_or_else(|| "bank storage base underflows".to_owned())?;
 
         let non_bank_device_allocations = load.non_bank_device_allocations()?;
+        let non_bank_largest_allocation = non_bank_device_allocations
+            .iter()
+            .map(|&(_, bytes)| bytes)
+            .max()
+            .unwrap_or(0)
+            .max(load.target_upload_peak_bytes())
+            .max(load.head_upload_peak_bytes())
+            .max(load.vision_upload_peak_bytes());
         let qual_peak = AttestedPrograms::qualification_peak_model(load)?;
         let mut bank_template = bank.clone();
         bank_template.ceiling = bank_template.max_slots();
@@ -819,6 +835,7 @@ impl BankSlotModel {
             base_weight_demand,
             bank_storage_base,
             non_bank_device_allocations,
+            non_bank_largest_allocation,
             qual_peak,
         })
     }
@@ -906,6 +923,15 @@ impl BankSlotModel {
             allocations.push((0, bytes));
         }
         Ok(allocations)
+    }
+
+    fn largest_single_device_allocation(
+        &self,
+        bank: &crate::planning::ExpertBankPlan,
+    ) -> Result<u64, String> {
+        Ok(bank
+            .largest_single_allocation()?
+            .max(self.non_bank_largest_allocation))
     }
 
     fn charge_terms(
@@ -1234,6 +1260,7 @@ impl StructuralCharge {
             budget: self.budget,
             prepared_context: self.prepared_context,
             prepared_state_bytes: self.prepared_state_bytes,
+            prepared_state_largest_allocation: self.prepared_state_largest_allocation,
             state_sizer: std::sync::Arc::clone(&self.state_sizer),
             host_table_bytes: self.host_table_bytes,
             component_upload_bytes: self.component_upload_bytes,
@@ -1243,6 +1270,7 @@ impl StructuralCharge {
             prepared_weight_demand: self.prepared_weight_demand,
             prepared_qualification_peak_bytes: self.prepared_qualification_peak_bytes,
             prepared_deferred_bank_bytes: self.prepared_deferred_bank_bytes,
+            prepared_load_largest_allocation: self.prepared_load_largest_allocation,
             bank_slot_model: self.bank_slot_model.clone(),
             base_weight_placement: self.base_weight_placement,
             target_cache: Some(cache),
@@ -1288,6 +1316,9 @@ impl StructuralCharge {
             state.capacity().workload_state_bytes,
             state.startup_state_bytes().map_err(AssessmentError::Memory)?,
         );
+        let prepared_state_largest_allocation = state
+            .largest_single_allocation()
+            .map_err(AssessmentError::Memory)?;
         let (graph, target_cache, more) = graph(&state).map_err(AssessmentError::Graph)?;
         let state_sizer = std::sync::Arc::new(StateSizer::from_state(state, draft.policy().method()));
         let host_table_bytes = load.host_table_bytes().map_err(AssessmentError::Memory)?;
@@ -1297,6 +1328,9 @@ impl StructuralCharge {
             .and_then(|demands| {
                 ClaimDemand::checked_sum(demands).ok_or_else(|| "weight demand overflows".to_owned())
             })
+            .map_err(AssessmentError::Memory)?;
+        let prepared_load_largest_allocation = load
+            .largest_single_device_allocation()
             .map_err(AssessmentError::Memory)?;
         let (host_process, device_process) = Self::derive_process_bytes(
             definition,
@@ -1333,6 +1367,7 @@ impl StructuralCharge {
                 budget: budget.copied(),
                 prepared_context: definition.decoder.context_limit,
                 prepared_state_bytes,
+                prepared_state_largest_allocation,
                 state_sizer,
                 host_table_bytes,
                 component_upload_bytes: header.component_upload_bytes,
@@ -1342,6 +1377,7 @@ impl StructuralCharge {
                 prepared_weight_demand,
                 prepared_qualification_peak_bytes: header.qualification_peak_bytes,
                 prepared_deferred_bank_bytes,
+                prepared_load_largest_allocation,
                 bank_slot_model,
                 base_weight_placement,
                 target_cache,
@@ -1372,6 +1408,7 @@ impl StructuralCharge {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compose_charge(
         &self,
         state_bytes: (u64, u64),
@@ -1380,6 +1417,7 @@ impl StructuralCharge {
         deferred_bank_bytes: u64,
         graph_cost: seismic::GraphCost,
         device_process: DeviceProcessBytes,
+        load_largest_allocation: u64,
     ) -> Result<AssessmentMemoryCharge, AssessmentError> {
         let header = AssessmentHeaderBounds {
             qualification_peak_bytes,
@@ -1398,6 +1436,12 @@ impl StructuralCharge {
         let weight_bytes = weight_demand
             .checked_bytes()
             .ok_or_else(|| AssessmentError::Memory("weight demand overflows".to_owned()))?;
+        let held_pass = self.graph.target.group_demand.most();
+        let largest_single_allocation = self
+            .graph
+            .largest_single_allocation(held_pass)
+            .max(self.prepared_state_largest_allocation)
+            .max(load_largest_allocation);
         AssessmentMemoryCharge::compose(
             weight_bytes,
             weight_demand,
@@ -1406,12 +1450,14 @@ impl StructuralCharge {
             state_bytes.1,
             self.host_table_bytes,
             deferred_bank_bytes,
-            self.graph.target.group_demand.most(),
+            held_pass,
         )
         .map(|charge| {
-            charge.with_binding_constant_allocations(
-                self.graph.binding_constant_allocations.clone(),
-            )
+            charge
+                .with_binding_constant_allocations(
+                    self.graph.binding_constant_allocations.clone(),
+                )
+                .with_largest_single_allocation(largest_single_allocation)
         })
         .map_err(AssessmentError::Memory)
     }
@@ -1456,45 +1502,60 @@ impl StructuralCharge {
         pricing: crate::platform::GraphPricing,
     ) -> Result<AssessmentMemoryCharge, AssessmentError> {
         let load = draft.load();
-        let (weight_demand, qualification_peak_bytes, deferred_bank_bytes, device_process) =
-            if bank_slots_key(load) == self.prepared_bank_slots
-                && state_bytes.1 == self.prepared_state_bytes.1
-            {
-                (
-                    self.prepared_weight_demand,
-                    self.prepared_qualification_peak_bytes,
-                    self.prepared_deferred_bank_bytes,
-                    self.device_process,
-                )
-            } else {
-                let weight_demand = load
-                    .weight_demands()
-                    .and_then(|demands| {
-                        ClaimDemand::checked_sum(demands)
-                            .ok_or_else(|| "weight demand overflows".to_owned())
-                    })
-                    .map_err(AssessmentError::Memory)?;
-                let qualification_peak_bytes = AttestedPrograms::qualification_peak_bytes(load)
-                    .map_err(AssessmentError::Memory)?;
-                let deferred_bank_bytes = crate::planning::deferred_bank_bytes(load)
-                    .map_err(AssessmentError::Memory)?;
-                let effective_budget = self
-                    .budget
-                    .or_else(|| crate::planning::MemoryBudget::of_stable(draft.device()).ok());
-                let allocations = load
-                    .device_allocations()
-                    .map_err(AssessmentError::Memory)?;
-                let device_process = Self::derive_device_process(
-                    draft.device().backend(),
-                    self.host_process.kernels,
-                    &self.graph,
-                    allocations,
-                    weight_demand,
-                    state_bytes.1,
-                    effective_budget.as_ref(),
-                )?;
-                (weight_demand, qualification_peak_bytes, deferred_bank_bytes, device_process)
-            };
+        let (
+            weight_demand,
+            qualification_peak_bytes,
+            deferred_bank_bytes,
+            device_process,
+            load_largest_allocation,
+        ) = if bank_slots_key(load) == self.prepared_bank_slots
+            && state_bytes.1 == self.prepared_state_bytes.1
+        {
+            (
+                self.prepared_weight_demand,
+                self.prepared_qualification_peak_bytes,
+                self.prepared_deferred_bank_bytes,
+                self.device_process,
+                self.prepared_load_largest_allocation,
+            )
+        } else {
+            let weight_demand = load
+                .weight_demands()
+                .and_then(|demands| {
+                    ClaimDemand::checked_sum(demands)
+                        .ok_or_else(|| "weight demand overflows".to_owned())
+                })
+                .map_err(AssessmentError::Memory)?;
+            let qualification_peak_bytes = AttestedPrograms::qualification_peak_bytes(load)
+                .map_err(AssessmentError::Memory)?;
+            let deferred_bank_bytes = crate::planning::deferred_bank_bytes(load)
+                .map_err(AssessmentError::Memory)?;
+            let effective_budget = self
+                .budget
+                .or_else(|| crate::planning::MemoryBudget::of_stable(draft.device()).ok());
+            let allocations = load
+                .device_allocations()
+                .map_err(AssessmentError::Memory)?;
+            let device_process = Self::derive_device_process(
+                draft.device().backend(),
+                self.host_process.kernels,
+                &self.graph,
+                allocations,
+                weight_demand,
+                state_bytes.1,
+                effective_budget.as_ref(),
+            )?;
+            let load_largest_allocation = load
+                .largest_single_device_allocation()
+                .map_err(AssessmentError::Memory)?;
+            (
+                weight_demand,
+                qualification_peak_bytes,
+                deferred_bank_bytes,
+                device_process,
+                load_largest_allocation,
+            )
+        };
         let idle_class_demand = self
             .graph
             .idle_class_demand(
@@ -1515,6 +1576,7 @@ impl StructuralCharge {
             deferred_bank_bytes,
             pricing.cost(),
             device_process,
+            load_largest_allocation,
         )
         .map(|charge| charge.with_idle_class_demand(idle_class_demand))
     }
@@ -1553,6 +1615,9 @@ impl StructuralCharge {
             state_bytes.1,
             Some(budget),
         )?;
+        let load_largest_allocation = model
+            .largest_single_device_allocation(&sized_bank)
+            .map_err(AssessmentError::Memory)?;
         self.compose_charge(
             state_bytes,
             weight_demand,
@@ -1560,6 +1625,7 @@ impl StructuralCharge {
             deferred_bank_bytes,
             pricing.cost(),
             device_process,
+            load_largest_allocation,
         )
     }
 }

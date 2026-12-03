@@ -381,12 +381,14 @@ fn checked_block_attn_res_family(
         };
         block_map.push(idx);
     }
+    let prefill_arena = crate::planning::ByPass::of(pass, |_| Ok::<_, GraphError>(0u64))?;
     Ok(CheckedTargetFamily {
         resources,
         sealed: PlannedSealedGraphs::default(),
         upload_regions: vec![upload_bytes.max(1)],
         graphs: LaunchGraphs::default(),
         group_demand,
+        prefill_arena,
         census: TargetFamilySizingCensus {
             entry_calls,
             block_shapes,
@@ -505,6 +507,10 @@ pub(crate) struct CheckedTargetFamily {
     /// granted when a group opens: at the places each pass size merges, up to
     /// the plan's chain places.
     pub group_demand: crate::planning::ByPass<crate::memory::ClaimDemand>,
+    /// Elastic prefill workspace arena bytes (`prefill_arena_bytes`) allocated
+    /// as a single `NativeExecutionArena` when a prompt group of `pass` places
+    /// opens (`BoundTargetGraphs::prefill_arena`).
+    pub prefill_arena: crate::planning::ByPass<u64>,
     /// Accumulated launch census and deduplicated kernel set recorded by
     /// `SizingDraft` during assessment (empty when certified via `NativeGraphLayout`).
     pub census: TargetFamilySizingCensus,
@@ -529,6 +535,7 @@ impl CheckedTargetFamily {
             upload_regions: self.upload_regions.clone(),
             graphs: self.graphs.clone(),
             group_demand: self.group_demand.clone(),
+            prefill_arena: self.prefill_arena.clone(),
             census: self.census.clone(),
             cache: Arc::clone(&self.cache),
         }
@@ -1385,15 +1392,18 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             std::num::NonZeroUsize::new(core.passes.launches()).expect("a pass covers a launch"),
         );
         let floor_workspace = core.resources.storage.workspace;
-        let group_demand = crate::planning::ByPass::of(held_pass, |pass| {
-            let buffers = core.group.group_demand(&core.served, pass.get())?;
-            let arena = prefill_arena_bytes(
+        let prefill_arena = crate::planning::ByPass::of(held_pass, |pass| {
+            Ok::<_, GraphError>(prefill_arena_bytes(
                 floor_workspace,
                 core.prefill_floor_workspace,
                 core.passes,
                 &core.pass_workspaces,
                 pass.get(),
-            );
+            ))
+        })?;
+        let group_demand = crate::planning::ByPass::of(held_pass, |pass| {
+            let buffers = core.group.group_demand(&core.served, pass.get())?;
+            let arena = *prefill_arena.at(pass);
             buffers
                 .checked_plus(crate::memory::ClaimDemand { device: arena, ..Default::default() })
                 .ok_or_else(|| "group bytes overflow".to_owned())
@@ -1500,6 +1510,7 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             upload_regions: core.upload_regions,
             graphs: core.graphs,
             group_demand,
+            prefill_arena,
             census,
             cache,
         })

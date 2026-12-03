@@ -1861,6 +1861,7 @@ fn fixture_charge(allocation_bytes: u64, staging_bytes: u64) -> AssessmentMemory
         binding_constant_allocations: Vec::new(),
         idle_class_demand: ClaimDemand::default(),
         held_pass: crate::PassLaunches::FLOOR,
+        largest_single_allocation_bytes: 0,
     }
 }
 
