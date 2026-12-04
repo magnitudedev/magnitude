@@ -1610,3 +1610,60 @@ fn cpu_gated_delta_chunk_rows_default_respects_worker_parallelism() {
     .expect("CPU gated_delta_chunk NV=32 defaults resolve");
     assert_eq!(param_value(&high_head, "ROWS"), 128);
 }
+
+#[test]
+fn vulkan_ordered_gemm_admitted_on_16kib_matrix_target() {
+    let bf16 = seismic::Element::bf16();
+    let vulkan_16k_matrix = OverrideDevice {
+        backend: BackendName::Vulkan,
+        overrides: &[
+            ("units", 28),
+            ("shared_bytes_per_group", 16384),
+            ("max_group_threads", 1024),
+            ("matrix", 1),
+        ],
+    };
+
+    // Ordered dense launch (`routed_route`, ORDERED_ALL == 1) pins 64x128 tile
+    // params but runs `ordered_gemm` (9,216 B shared memory), so a 16 KiB
+    // matrix target must admit it instead of rejecting on GEMM_REGION (27,648 B).
+    let ordered = magnitude_kernels::routed_route::Entry::contract_default_params(
+        BackendName::Vulkan,
+        Some(&vulkan_16k_matrix),
+        &[("A", bf16), ("NW", bf16), ("RW", bf16), ("SRW", bf16)],
+        &[
+            ("M", 512),
+            ("H", 2048),
+            ("PT", 1),
+            ("NM", 2048),
+            ("E", 256),
+            ("K", 8),
+            ("ES", 0),
+        ],
+    )
+    .expect("16 KiB matrix Vulkan target must admit ordered GEMM (routed_route)");
+    assert!(param_value(&ordered, "SIMDGROUPS") >= 2);
+
+    // Unordered dense launch (`project_rows`, ORDERED_ANY == 0) on a 64 KiB
+    // matrix target promotes to 128x128 / 64x32 wide-K (36,864 B <= 65,536 B).
+    let vulkan_64k_matrix = OverrideDevice {
+        backend: BackendName::Vulkan,
+        overrides: &[
+            ("units", 28),
+            ("shared_bytes_per_group", 65536),
+            ("max_group_threads", 1024),
+            ("matrix", 1),
+        ],
+    };
+    let wide = magnitude_kernels::project_rows::Entry::contract_default_params(
+        BackendName::Vulkan,
+        Some(&vulkan_64k_matrix),
+        &[("A", bf16), ("W", bf16), ("Y", bf16)],
+        &[("M", 512), ("G", 1), ("K", 2048), ("N", 2048), ("WS", 0), ("WB", 0)],
+    )
+    .expect("64 KiB matrix Vulkan target promotes dense GEMM to 128x128 / 64x32");
+    assert_eq!(param_value(&wide, "TILE_M"), 128);
+    assert_eq!(param_value(&wide, "TILE_N"), 128);
+    assert_eq!(param_value(&wide, "SUB_M"), 64);
+    assert_eq!(param_value(&wide, "SUB_N"), 32);
+}

@@ -8192,3 +8192,229 @@ fn metal_gemv_batch_f32_and_mixed_bf16_weights_do_not_narrow_overflow() {
         }
     }
 }
+
+
+/// Vulkan GEMM zero-scan BF16 staging (`PROJECTION_GEMM_WIDE_K` = 64) must
+/// match the host F64 reference across:
+/// - finite BF16 activations above FP16 max (`>= 65504.0`) with opposing terms
+///   cancelling to a small final output (triggers the power-of-two rescale
+///   fallback; any F16 overflow would produce `NaN` or `±Inf`),
+/// - mixed tiles where a single row overflows while sibling rows stay normal,
+/// - large sub-threshold activations (`32640.0 < 32768.0`, fast unscaled path),
+/// - odd `K` (`96`, `K % 64 == 32`, partial second packet zero-fill).
+#[test]
+fn vulkan_gemm_bf16_overflow_cancellation_and_odd_k_match_reference() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Vulkan)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let rows = 64usize;
+    let n = 128usize;
+
+    for (label, k, split, mode) in [
+        ("overflow_cancel_k128", 128usize, 1u64, 0u8),
+        ("overflow_cancel_k128_split2", 128usize, 2u64, 0u8),
+        ("mixed_single_row_overflow_k128", 128usize, 1u64, 1u8),
+        ("sub_threshold_fast_path_k128", 128usize, 1u64, 2u8),
+        ("overflow_cancel_odd_k96", 96usize, 1u64, 0u8),
+        ("nan_adjacent_to_large_finite_k128", 128usize, 1u64, 3u8),
+    ] {
+        // Use BF16 weights with equal weights on the cancellation pairs so the
+        // opposing huge BF16 terms cancel to exact 0, leaving the small signal.
+        let mut wt_vals = vec![0.0f32; n * k];
+        for r in 0..n {
+            let sign = if r % 2 == 0 { 1.0 } else { -1.0 };
+            let base = 0.25 + (r % 7) as f32 * 0.125;
+            wt_vals[r * k] = base;
+            wt_vals[r * k + 1] = base;
+            wt_vals[r * k + 2] = 0.5 * sign;
+            wt_vals[r * k + 3] = 0.5 * sign;
+            wt_vals[r * k + 32] = 0.25 * sign;
+            wt_vals[r * k + k - 1] = 0.125 * sign;
+        }
+        let wt_tensor = act_tensor(&device, Act::Bf16, &[n, k], &wt_vals);
+
+        let mut src_vals = vec![0.0f32; rows * k];
+        for m in 0..rows {
+            let small = ((m as f32) - 31.5) * 0.25;
+            match mode {
+                0 => {
+                    // Above FP16 max (65504): +131072 and -131072 cancel
+                    // identically; +65536 and -65536 also cancel identically.
+                    src_vals[m * k] = 131072.0;
+                    src_vals[m * k + 1] = -131072.0;
+                    src_vals[m * k + 2] = 65536.0;
+                    src_vals[m * k + 3] = -65536.0;
+                    src_vals[m * k + 32] = small;
+                    src_vals[m * k + k - 1] = 2.0;
+                }
+                1 => {
+                    // Only row 37 overflows; all other 63 rows stay small.
+                    if m == 37 {
+                        src_vals[m * k] = 262144.0;
+                        src_vals[m * k + 1] = -262144.0;
+                    } else {
+                        src_vals[m * k] = 1.5;
+                        src_vals[m * k + 1] = -0.5;
+                    }
+                    src_vals[m * k + 32] = small;
+                    src_vals[m * k + k - 1] = 1.0;
+                }
+                2 => {
+                    // Below 32768.0: stays on the fast unscaled path.
+                    src_vals[m * k] = 32640.0;
+                    src_vals[m * k + 1] = -32640.0;
+                    src_vals[m * k + 32] = small;
+                    src_vals[m * k + k - 1] = 1.5;
+                }
+                _ => {
+                    // Row 5 carries a NaN in an earlier column adjacent to a
+                    // large finite lane, while row 6 has finite >65504
+                    // cancellation in the same tile: sticky bit tracking must
+                    // preserve the NaN on row 5 without masking rescaling on
+                    // row 6.
+                    if m == 5 {
+                        src_vals[m * k] = f32::NAN;
+                        src_vals[m * k + 1] = 1.0;
+                        src_vals[m * k + 2] = 65536.0;
+                        src_vals[m * k + 3] = -65536.0;
+                    } else if m == 6 {
+                        src_vals[m * k] = 131072.0;
+                        src_vals[m * k + 1] = -131072.0;
+                    } else {
+                        src_vals[m * k] = 1.0;
+                        src_vals[m * k + 1] = -0.5;
+                    }
+                    src_vals[m * k + 32] = small;
+                    src_vals[m * k + k - 1] = 1.0;
+                }
+            }
+        }
+        // Round host reference inputs through BF16 just as device sees them.
+        let src_bf16: Vec<f32> = src_vals
+            .iter()
+            .map(|&v| if v.is_nan() { v } else { bf16_round(v) })
+            .collect();
+        let wt_bf16: Vec<f32> = wt_vals.iter().map(|&v| bf16_round(v)).collect();
+
+        let entry = project_rows::native_entry_with(project_rows::Elements {
+            A: Act::Bf16.element(),
+            W: Element::bf16(),
+            Y: Element::f32(),
+        });
+        let spec = NativeSpecialization::new()
+            .with_static("N", n as u64)
+            .with_static("K", k as u64)
+            .with_static("G", 1)
+            .with_static("WS", 0)
+            .with_static("WB", 0)
+            .with_param("SPLIT", split);
+        let kernel = declared::prepared(&device, &entry, &spec)
+            .unwrap_or_else(|e| panic!("{label}: prepare failed: {e:?}"));
+        let got = read_f32(
+            &kernel
+                .call(&charges, project_rows::Args {
+                    source: &act_tensor(&device, Act::Bf16, &[rows, k], &src_vals),
+                    weight: &wt_tensor,
+                    weight_scale: &no_scale(&device),
+                    weight_bound: &absent_bound(&device),
+                })
+                .unwrap_or_else(|e| panic!("{label}: call failed: {e:?}"))
+                .value,
+        );
+        for m in 0..rows {
+            for r in 0..n {
+                let mut exact = 0.0f64;
+                let mut abs_dot = 0.0f64;
+                let mut has_nan = false;
+                for c in 0..k {
+                    if src_bf16[m * k + c].is_nan() {
+                        has_nan = true;
+                        continue;
+                    }
+                    let prod = f64::from(src_bf16[m * k + c]) * f64::from(wt_bf16[r * k + c]);
+                    exact += prod;
+                    abs_dot += prod.abs();
+                }
+                let actual = got[m * n + r];
+                if has_nan {
+                    assert!(
+                        actual.is_nan(),
+                        "{label}: expected NaN at ({m}, {r}), got {actual}"
+                    );
+                    continue;
+                }
+                assert!(
+                    actual.is_finite(),
+                    "{label}: non-finite output at ({m}, {r}): got {actual}, expected {exact}"
+                );
+                // F32 accumulation of opposing huge terms has hardware rounding
+                // proportional to `abs_dot * 2^-24` (RDNA3 WMMA); normal rows
+                // stay within 1e-4 while wrong scaling or F16 overflow fails by
+                // orders of magnitude (or produces NaN).
+                let tol = 1e-4 + 1e-7 * abs_dot;
+                let err = (f64::from(actual) - exact).abs();
+                assert!(
+                    err <= tol,
+                    "{label}: mismatch at ({m}, {r}): got {actual}, expected {exact} (err {err}, tol {tol})"
+                );
+            }
+        }
+    }
+
+    // Discriminating SPLIT=2 witness: whole-row pre-scan vs part-local scan.
+    // A[0] = 2^40 (W[0] = 0) and A[64] = 1.0 (W[64] = 1.0), all else zero.
+    // With whole-row scaling (e = 26), part 1 stages A[64] * 2^-26 =
+    // half(2^-26) = 0.0 (even without FTZ), matching SPLIT=1; part-local
+    // scaling on part 1 would use e = 0 and return 1.0.
+    {
+        let k = 128usize;
+        let mut wt_vals = vec![0.0f32; n * k];
+        for r in 0..n {
+            wt_vals[r * k + 64] = 1.0;
+        }
+        let wt_tensor = act_tensor(&device, Act::Bf16, &[n, k], &wt_vals);
+        let mut src_vals = vec![0.0f32; rows * k];
+        for m in 0..rows {
+            src_vals[m * k] = 1099511627776.0; // 2^40
+            src_vals[m * k + 64] = 1.0;
+        }
+        let src_tensor = act_tensor(&device, Act::Bf16, &[rows, k], &src_vals);
+        let entry = project_rows::native_entry_with(project_rows::Elements {
+            A: Act::Bf16.element(),
+            W: Element::bf16(),
+            Y: Element::f32(),
+        });
+        let run_split = |split: u64| -> Vec<f32> {
+            let spec = NativeSpecialization::new()
+                .with_static("N", n as u64)
+                .with_static("K", k as u64)
+                .with_static("G", 1)
+                .with_static("WS", 0)
+                .with_static("WB", 0)
+                .with_param("SPLIT", split);
+            let kernel = declared::prepared(&device, &entry, &spec)
+                .unwrap_or_else(|e| panic!("split{split}: prepare failed: {e:?}"));
+            read_f32(
+                &kernel
+                    .call(&charges, project_rows::Args {
+                        source: &src_tensor,
+                        weight: &wt_tensor,
+                        weight_scale: &no_scale(&device),
+                        weight_bound: &absent_bound(&device),
+                    })
+                    .unwrap_or_else(|e| panic!("split{split}: call failed: {e:?}"))
+                    .value,
+            )
+        };
+        let split1 = run_split(1);
+        let split2 = run_split(2);
+        for (i, (&s1, &s2)) in split1.iter().zip(&split2).enumerate() {
+            assert_eq!(s1, 0.0, "split1[{i}] = {s1}, expected 0.0 under whole-row e=26 scaling");
+            assert_eq!(s2, 0.0, "split2[{i}] = {s2}, expected 0.0 (matching split1) under whole-row e=26 scaling");
+        }
+    }
+}

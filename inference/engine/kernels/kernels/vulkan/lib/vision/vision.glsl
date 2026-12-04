@@ -262,15 +262,14 @@ void vision_gemm(const int wk, projection_prologue in_, vision_epilogue out_, pr
     const uint first = tn_index * VISION_TILE_N;
     projection_gemm_accumulate(wk, wk, false, in_, w, w, first, rows, tm_index * VISION_TILE_M, m_rows, k, 0u,
         (k + PROJECTION_GEMM_K - 1u) / PROJECTION_GEMM_K, m_rows);
-    [[unroll]] for (uint q = 0u; q < PROJECTION_GEMM_PAIRS; ++q) {
-        const vec2 c = projection_gemm_pair(q);
-        const uint m = tm_index * VISION_TILE_M + projection_gemm_pair_row(q);
-        const uint n = first + projection_gemm_pair_column(q);
+    PROJECTION_GEMM_EACH_PAIR(c, pr, pc, {
+        const uint m = tm_index * VISION_TILE_M + pr;
+        const uint n = first + pc;
         if (m < m_rows && n + 1u < rows)
             vision_put2(out_, m, n, c.x, c.y);
         else if (m < m_rows && n < rows)
             vision_put(out_, m, n, c.x);
-    }
+    });
 }
 
 // Dense weight rows of a row-major matrix of `rows` (its slot's,

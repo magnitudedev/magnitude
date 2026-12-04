@@ -736,7 +736,7 @@ projection routed for vulkan:
     let GATHERED_SUMMED_SHARED = 256 + 32 * most(W, operands(W)) + min(8 * ceil_div(most(W, WIDTH), 32), 288) * 72 for summed
     let ROW_TILES = STACKED * B * ceil_div(T, TILE_M) + (1 - STACKED) * ceil_div(M, TILE_M) for grouped
     let GEMM_THREADS = TILE_M * TILE_N * 32 / (SUB_M * SUB_N) for grouped
-    let GEMM_REGION = (TILE_M + TILE_N) * 80 for grouped
+    let GEMM_REGION = (TILE_M + TILE_N) * (80 + 64 * device.matrix) for grouped
     let TABLE_SUM = sum(W, form(W, TABLE)) for grouped
     let TABLE_REGION = min(1, TABLE_SUM) * (8 * ceil_div(TABLE_SUM, 8) + 4) for grouped
     let GEMM_HELD = GEMM_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(GEMM_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1))) for grouped
@@ -746,13 +746,17 @@ projection routed for vulkan:
         arithmetic LANES in [16, 32] default 16 for choice,
         arithmetic LANES in [8, 16, 32] default least where LANES == 32 or most(W, WIDTH) / (32 * LANES) <= 4 reference 32 for summed,
         TILE_M in [32, 64, 128] default 32 for grouped, TILE_N in [128, 64] default 128 for grouped,
-        SUB_M in [32, 64] default 32 for grouped, SUB_N in [32, 64] default 32 for grouped)
+        SUB_N in [32, 64] default 32 for grouped,
+        SUB_M in [16, 32, 64] default least where SUB_M >= 32 or (device.matrix == 1 and TILE_M * TILE_N * 32 / (SUB_M * SUB_N) <= min(512, device.max_group_threads) and TILE_M * TILE_N * 1024 / (SUB_M * SUB_N) <= GEMM_REGION) for grouped)
     where SIMDGROUPS * 32 <= device.max_group_threads for choice | summed
     where SUB_M <= TILE_M and SUB_N <= TILE_N for grouped
+    where SUB_M >= 32 or device.matrix == 1 for grouped
     # Every workgroup holds whole 64-lane hardware subgroups (Vulkan contract)
     # and fits the device group limit.
     where TILE_M * TILE_N >= 2 * SUB_M * SUB_N for grouped
     where TILE_M * TILE_N * 32 / (SUB_M * SUB_N) <= device.max_group_threads for grouped
+    where TILE_M * TILE_N * 1024 / (SUB_M * SUB_N) <= GEMM_REGION for grouped
+    where GEMM_REGION <= device.shared_bytes_per_group for grouped
     where each(W, form(W, DECODED) == 1)
     where each(W, operands(W) <= 1)
     scratch worklist bytes (16 + M * K * (16 + 2 * VERIFY_ROWS * 4)) when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0 for choice
@@ -765,6 +769,7 @@ projection routed for vulkan:
     scratch expand_grid bytes (12) when STACKED == 1 for grouped
     scratch quantize_grid bytes (12) when STACKED == 1 for grouped
     scratch down_grid bytes (12) when STACKED == 1 for grouped
+    scratch spans bytes (B * 8) when STACKED == 1 for grouped
     launch choice for choice when (GATHERED == 0 or M <= 1 or M > VERIFY_ROWS or PER_ROW == 1) and (SHARED == 0 or M <= 1):
         threadgroups (CHOICE_GROUPS, M * K + SHARED, 1)
         threads_per_threadgroup (32 * SIMDGROUPS, 1, 1)
@@ -836,7 +841,8 @@ projection routed for vulkan:
         shared_bytes (GATHERED_SUMMED_SHARED)
     launch grids for grouped when STACKED == 1:
         threadgroups (1, 1, 1)
-        threads_per_threadgroup (1, 1, 1)
+        threads_per_threadgroup (64, 1, 1)
+        shared_bytes (4096)
     launch stage for grouped when STACKED == 1 and any(W, FIRST == 1 and ((operands(W) == 1 or operands(W) == 2) or operands(W) == 3)):
         staging
         threadgroups (M, 1, 1)
@@ -1264,6 +1270,7 @@ fn routed_group[M, E, K, B, T](first: &tensor[1] i32, rows: &tensor[1] i32, rout
 # words (E <= 1024: 4 KiB). Prefill chunks of 512 rows (K <= 16) are one.
 const GROUP_CHOICES = 8192
 const CUDA_GROUP_CHOICES = 1024
+const VULKAN_GROUP_CHOICES = 1024
 
 # Metal and CUDA: when M * K <= GROUP_CHOICES, `routed_group_place` runs alone
 # (single launch, no `partials` scratch) and sums each expert's total directly
@@ -1299,21 +1306,23 @@ native routed_group for cuda from "cuda/routed_group.cu":
         threads_per_threadgroup (256, 1, 1)
         shared_bytes (max(E * 16, 2 * 1024 * 4 + 32 * 32 * 2) + E * 12 + 128)
 
-# Vulkan: the same two launches, without atomics; each workgroup walks its
-# chunk's choices in global memory, PARTS slices per expert.
+# Vulkan: one 256-thread (8-subgroup) workgroup per chunk of
+# VULKAN_GROUP_CHOICES choices. `routed_group_count` histograms each chunk in
+# shared memory; `routed_group_place` scans per-expert tile offsets and places
+# choices deterministically with a 2-barrier per-subgroup histogram for E <= 256
+# (batched shared-memory scatter for E > 256).
 native routed_group for vulkan from "vulkan/routed_group.comp":
     static (E, K)
-    params (PARTS in [1, 2, 4] default greatest where E * PARTS <= device.max_group_threads and E * PARTS * 4 + E * 8 <= device.shared_bytes_per_group)
-    where E * PARTS <= device.max_group_threads
-    scratch partials bytes (ceil_div(M * K, GROUP_CHOICES) * E * 4)
+    where 256 <= device.max_group_threads and max((3 * E + 256) * 4, (9 * min(E, 256) + 256) * 4) <= device.shared_bytes_per_group
+    scratch partials bytes (ceil_div(M * K, VULKAN_GROUP_CHOICES) * E * 4)
     launch routed_group_count:
-        threadgroups (ceil_div(M * K, GROUP_CHOICES), 1, 1)
-        threads_per_threadgroup (E * PARTS, 1, 1)
-        shared_bytes (E * PARTS * 4)
+        threadgroups (ceil_div(M * K, VULKAN_GROUP_CHOICES), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (E * 4)
     launch routed_group_place:
-        threadgroups (ceil_div(M * K, GROUP_CHOICES), 1, 1)
-        threads_per_threadgroup (E * PARTS, 1, 1)
-        shared_bytes (E * PARTS * 4 + E * 4 * 2)
+        threadgroups (ceil_div(M * K, VULKAN_GROUP_CHOICES), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (max((3 * E + 256) * 4, (9 * min(E, 256) + 256) * 4))
 
 # CPU: one work item counts, places the tiles and walks the grouped choices
 # in flat order.
@@ -1424,7 +1433,7 @@ native routed_experts for vulkan from "vulkan/routed_experts.comp":
     static (H, F, GS, US, LB)
     records (expert_gate, expert_up, expert_down, records_gate, records_up, records_down)
     project routed grouped (expert_gate, expert_up) down (expert_down)
-    restate TILE_M in [32, 64] default 32
+    restate TILE_M in [32, 64, 128] default 64
 
 # CPU: the grouped window of the normalized rows is the projection's operand,
 # formed once by the operator's `form` launch; work item (x, b) owns ROWS
@@ -2138,7 +2147,7 @@ native routed_experts_up for vulkan from "vulkan/routed_experts_up.comp":
     static (H, F, US)
     records (expert_up, expert_down, records_up, records_down)
     project routed grouped (expert_up) down (expert_down)
-    restate TILE_M in [32, 64] default 32
+    restate TILE_M in [32, 64, 128] default 64
 
 native routed_experts_up for cpu from "cpu/routed_experts_up.rs":
     records (expert_up, expert_down, records_up, records_down)

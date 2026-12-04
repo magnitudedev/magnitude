@@ -715,7 +715,7 @@ projection dense for vulkan:
     let GEMV_FIT = min(GEMV_STAGING, GEMV_PACKET * (GEMV_ROOM / GEMV_PACKET))
     let GEMV_FITS = min(1, TABLE_SUM) * min(1, GEMV_FIT / min(GEMV_STAGING, 8 * LANES * GEMV_PACKET))
     let GEMV_HELD = GEMV_FITS * (8 * ceil_div(GEMV_HEAD + GEMV_FIT, 8) + TABLE_REGION) + (1 - GEMV_FITS) * GEMV_REGION
-    let GEMM_REGION = (TILE_M + TILE_N) * 80
+    let GEMM_REGION = (TILE_M + TILE_N) * (80 + 64 * device.matrix)
     let GEMM_HELD = GEMM_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(GEMM_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1)))
     let ORDERED_GEMV_REGION = 256 + VERIFY_ROWS * 1024
     let ORDERED_GEMV_HELD = ORDERED_GEMV_REGION + TABLE_REGION * (1 - min(1, 16 * ceil_div(ORDERED_GEMV_REGION + TABLE_REGION, 16) / (device.shared_bytes_per_group + 1)))
@@ -731,7 +731,10 @@ projection dense for vulkan:
     let SPLITS = SPLIT for single
     params (SIMDGROUPS in [16, 8, 4, 2, 32] default greatest where SIMDGROUPS == 2 or (SIMDGROUPS <= (16 - 8 * ORDERED_ANY) and SIMDGROUPS * 32 <= device.max_group_threads and (GATHERED == 1 or P * G * (1 - GATHERED) * tiles(W, ORDERED * ceil_div(N, 4 * SIMDGROUPS) + (1 - ORDERED) * ceil_div(N, SIMDGROUPS * (2 - ORDERED_ANY * (1 - ORDERED_ALL)))) >= 2 * device.units)),
         ROWS in [1, 2, 4] default 1, arithmetic LANES in [16, 32] default (16 + 16 * ORDERED_ANY * (1 - ORDERED_ALL)),
-        TILE_M in [128, 64, 32] default 64, TILE_N in [128, 64] default 128, SUB_M in [32, 64] default 32, SUB_N in [32, 64] default 32,
+        TILE_M in [128, 64, 32] default greatest where TILE_M == 64 or (device.matrix == 1 and TILE_M == 128 and ORDERED_ANY == 0 and (128 + 128) * 144 <= device.shared_bytes_per_group),
+        TILE_N in [128, 64] default 128,
+        SUB_M in [32, 16, 64] default greatest where SUB_M == 32 or (device.matrix == 1 and SUB_M == 64 and ORDERED_ANY == 0 and (128 + 128) * 144 <= device.shared_bytes_per_group),
+        SUB_N in [32, 64] default 32,
         form STAGE in [0, 1] default 0, form DECODE in [0, 1] default 0,
         arithmetic SPLIT in [1, 2, 4] default 1 for single)
     where dense_bytes(A) == 2
@@ -747,11 +750,14 @@ projection dense for vulkan:
     where (SPLIT == 1 or (ORDERED_ANY == 0 and (GATHERED == 1 or G * (1 - GATHERED) * tiles(W, ceil_div(N, 128)) < 2 * device.units))) for single
     where (ORDERED_ALL == 0 or (ROWS == 1 and LANES == 16))
     where SUB_M <= TILE_M and SUB_N <= TILE_N
+    where SUB_M >= 32 or device.matrix == 1
     where SIMDGROUPS * 32 <= device.max_group_threads
     # Every workgroup holds whole 64-lane hardware subgroups (Vulkan contract)
     # and fits the device group limit.
     where TILE_M * TILE_N >= 2 * SUB_M * SUB_N
     where TILE_M * TILE_N * 32 / (SUB_M * SUB_N) <= device.max_group_threads
+    where TILE_M * TILE_N * 1024 / (SUB_M * SUB_N) <= GEMM_REGION
+    where (ORDERED_ANY == 1 or GEMM_REGION <= device.shared_bytes_per_group)
     where (G == 1 or OPERANDS == 0)
     where each(W, form(W, DECODED) == 1)
     where each(W, operands(W) <= 1)

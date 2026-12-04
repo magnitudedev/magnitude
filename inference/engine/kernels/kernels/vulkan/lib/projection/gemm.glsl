@@ -3,27 +3,30 @@
 // This file is independent of any entry ABI.
 //
 // A TM x TN output tile per workgroup of (TM / WM) x (TN / WN) subgroups, each
-// owning a WM x WN sub-tile (WM, WN in {32, 64}), stepping K by 32. The shared
-// region holds the A tile (TM rows) and the B tile (TN weight rows) as f16
-// with rows padded to 40 elements. While a step multiplies, every invocation
-// already holds the next step's activation values and raw weight packets in
-// registers, loaded before the multiply; it stores them after the step's
-// barrier. Neither the tile nor the sub-tile shape changes a result: every
-// output is the same ascending-K chain (16-deep matrix steps, or single FMAs on
-// the plain path).
+// owning a WM x WN sub-tile (WM, WN in {16, 32, 64}), stepping K by 32 (or 64
+// when `PROJECTION_GEMM_WIDE_K` is defined on matrix devices with TM + TN <=
+// 256). The shared region holds the A tile (TM rows) and the B tile (TN weight
+// rows) as f16 with rows padded to K + 8 elements (40 or 72). While a step
+// multiplies, every invocation already holds the next step's activation values
+// and raw weight packets in registers, loaded before the multiply; it stores
+// them after the step's barrier. Neither the tile nor the sub-tile shape
+// changes a result: every output is the same ascending-K chain (16-deep matrix
+// steps, or single FMAs on the plain path).
 //
 // Tiles past the last row (`m_rows`) are cheap: their activation rows are not
 // read, and each subgroup multiplies only its 16-row fragment rows that hold a
 // row before `live_rows`.
 //
 // Range: bf16 activations can exceed f16's range (a SiLU * up product reaches
-// 1e5). With a bf16 activation every tile first scans its rows for their
-// largest magnitude and stages each row scaled by an exact power of two
-// 2^-e (e >= 0, only when the row needs it) so it stays below 2^15; the
-// outputs are scaled back by 2^e. Scaling by powers of two is exact for every
-// value within f16's normal range. The per-row maximum bits and exponent sit
-// in the pad words of the row's A tile slot (halves 32..39), which the K loop
-// never writes.
+// 1e5). Each tile first runs the unscaled K loop while tracking the tile's
+// maximum activation magnitude. Whenever every value stays below 2^15
+// (`32768.0`, matching `staging_f16_exponent`), the unscaled result is already
+// bit-identical to scaled staging and skips the global-memory row scan. If any
+// element reaches 2^15 (or is non-finite), the tile falls back to scanning its
+// rows and staging each row scaled by 2^-e (e >= 0) so it stays below 2^15,
+// then rescales the outputs by 2^e. The per-row scale and inverse scale sit in
+// the pad words of the row's A tile slot (words K/2 and K/2 + 1), which the K
+// loop never writes.
 //
 // A GEMM launch declares TM * TN * 32 / (WM * WN) invocations and (TM + TN) *
 // 80 shared bytes; TM in {32, 64, 128}, TN in {64, 128}, WM <= TM, WN <= TN.
@@ -57,23 +60,37 @@
     || !defined(PROJECTION_GEMM_WN)
 #error "gemm.glsl needs the GEMM shape, PROJECTION_GEMM_TM, _TN, _WM and _WN"
 #endif
+#if !SEISMIC_HAS_MATRIX && PROJECTION_GEMM_WM < 32
+#error "plain GEMM requires PROJECTION_GEMM_WM >= 32"
+#endif
 
+#if SEISMIC_HAS_MATRIX && defined(PROJECTION_GEMM_WIDE_K) && (PROJECTION_GEMM_TM + PROJECTION_GEMM_TN) <= 256
+#define PROJECTION_GEMM_K 64u
+#define PROJECTION_GEMM_LDA 72u
+#define PROJECTION_GEMM_PKTS 2u
+#else
 #define PROJECTION_GEMM_K 32u
 #define PROJECTION_GEMM_LDA 40u
+#define PROJECTION_GEMM_PKTS 1u
+#endif
 // The shape as unsigned constants.
 #define PROJECTION_TM uint(PROJECTION_GEMM_TM)
 #define PROJECTION_TN uint(PROJECTION_GEMM_TN)
 #define PROJECTION_WM uint(PROJECTION_GEMM_WM)
 #define PROJECTION_WN uint(PROJECTION_GEMM_WN)
-// Invocations of a GEMM workgroup. The staging spreads its items over them by
-// `SEISMIC_THREAD`, never by the local invocation index: the matrix path's
-// cooperative-matrix operations take what it stages (the prelude's rule).
+// Invocations and subgroups of a GEMM workgroup. The staging spreads its items
+// over them by `SEISMIC_THREAD`, never by the local invocation index: the
+// matrix path's cooperative-matrix operations take what it stages (the
+// prelude's rule).
 #define PROJECTION_GEMM_THREADS (PROJECTION_TM * PROJECTION_TN * 32u / (PROJECTION_WM * PROJECTION_WN))
+#define PROJECTION_GEMM_SUBGROUPS (PROJECTION_GEMM_THREADS / 32u)
 // Staged items per invocation and step: activation items (8 columns of one
-// tile row) and weight items (half-packets of one tensor's tile rows, TN of
-// them unpaired, TN / 2 of each tensor paired).
-#define PROJECTION_GEMM_A_ITEMS ((4u * PROJECTION_TM + PROJECTION_GEMM_THREADS - 1u) / PROJECTION_GEMM_THREADS)
-#define PROJECTION_GEMM_B_ITEMS ((2u * PROJECTION_TN + PROJECTION_GEMM_THREADS - 1u) / PROJECTION_GEMM_THREADS)
+// tile row) and whole weight packets (PROJECTION_GEMM_PKTS 32-element packets
+// per tile row: TN * PKTS unpaired, or (TN / 2) * PKTS gate + (TN / 2) * PKTS
+// up paired = TN * PKTS total).
+#define PROJECTION_GEMM_A_STRIDE (PROJECTION_GEMM_K / 8u)
+#define PROJECTION_GEMM_A_ITEMS ((PROJECTION_GEMM_A_STRIDE * PROJECTION_TM + PROJECTION_GEMM_THREADS - 1u) / PROJECTION_GEMM_THREADS)
+#define PROJECTION_GEMM_B_ITEMS ((PROJECTION_GEMM_PKTS * PROJECTION_TN + PROJECTION_GEMM_THREADS - 1u) / PROJECTION_GEMM_THREADS)
 // Matrix fragments (16 x 16) of the sub-tile, or plain 32 x 32 blocks, and the
 // lane's output rows that carry a scale.
 #if SEISMIC_HAS_MATRIX
@@ -83,15 +100,16 @@
 #define PROJECTION_GEMM_ACCUMULATORS (32u * (PROJECTION_WM / 32u) * (PROJECTION_WN / 32u))
 #define PROJECTION_GEMM_SCALES (PROJECTION_WM / 8u)
 #endif
-// u32 offsets, within a row's A slot, of its maximum bits and scale exponent.
-#define PROJECTION_GEMM_ROW_MAXIMUM 16u
-#define PROJECTION_GEMM_ROW_EXPONENT 17u
+// u32 offsets, within a row's A slot, of its power-of-two rescale (2^e) and
+// inverse staging scale (2^-e).
+#define PROJECTION_GEMM_ROW_SCALE (PROJECTION_GEMM_K / 2u)
+#define PROJECTION_GEMM_ROW_INV_SCALE (PROJECTION_GEMM_K / 2u + 1u)
 
 // The accumulators of the subgroup's WM x WN sub-tile: (WM / 16) x (WN / 16)
 // fragments (fragment (i, j) at i * (WN / 16) + j), or per 32 x 32 block
 // (bi, bj) (block bi * (WN / 32) + bj) a 4 x 8 register tile per lane (rows 4
 // (lane / 4) .., columns 8 (lane % 4) .. of the block), and the scale 2^e of
-// each of the lane's output rows (see `projection_gemm_pair`).
+// each of the lane's output rows.
 #if SEISMIC_HAS_MATRIX
 MATRIX_FRAGMENT_C projection_gemm_c[PROJECTION_GEMM_ACCUMULATORS];
 #else
@@ -99,67 +117,74 @@ float projection_gemm_c[PROJECTION_GEMM_ACCUMULATORS];
 #endif
 float projection_gemm_scale[PROJECTION_GEMM_SCALES];
 // One step's staged registers: activation item j as f16 words, and weight
-// item j, the half-packet (16 codes) item % 2 of the tensor's tile-local row
-// item / 2, of the weight and of a paired tile's second weight.
+// packet item j (one full 32-element packet per tile row; paired tiles split
+// [0, TN/2) for gate and [TN/2, TN) for up so no thread loads a packet twice
+// and no second packet array is needed).
 uvec4 projection_gemm_a[PROJECTION_GEMM_A_ITEMS];
 packets_packet projection_gemm_w[PROJECTION_GEMM_B_ITEMS];
 bool projection_gemm_w_valid[PROJECTION_GEMM_B_ITEMS];
-packets_packet projection_gemm_u[PROJECTION_GEMM_B_ITEMS];
-bool projection_gemm_u_valid[PROJECTION_GEMM_B_ITEMS];
 
 // The u32 index of word `word` of tile row `row`'s A slot.
 uint projection_gemm_row_word(uint row, uint word) { return row * (PROJECTION_GEMM_LDA / 2u) + word; }
 
-// The row scan of a bf16 activation: every tile row's exponent e = max(0,
-// exponent(max |x|) - 14), stored in its A slot. Every invocation takes part;
-// the caller has freed the region.
+// The row scan of a bf16 activation: every tile row's exact power-of-two
+// scale 2^e and inverse scale 2^-e (e = max(0, exponent(max |x|) - 14)),
+// stored in its A slot. Each subgroup owns whole rows in uniform control flow
+// so `subgroupMax` never mixes lanes from different rows and zero LDS atomics
+// are issued.
 void projection_gemm_scan_rows(projection_prologue in_, uint m0, uint m_rows) {
-    for (uint row = SEISMIC_THREAD; row < PROJECTION_TM; row += PROJECTION_GEMM_THREADS)
-        seismic_shared_u32[projection_gemm_row_word(row, PROJECTION_GEMM_ROW_MAXIMUM)] = 0u;
-    barrier();
     const uint pieces = (in_.columns + 7u) / 8u;
-    for (uint item = SEISMIC_THREAD; item < PROJECTION_TM * pieces; item += PROJECTION_GEMM_THREADS) {
-        const uint row = item / pieces;
-        if (m0 + row >= m_rows)
-            continue;
-        vec4 even, odd;
-        projection_load8(in_, m0 + row, 8u * (item % pieces), 0.0, even, odd);
-        const vec4 largest = max(abs(even), abs(odd));
-        const float value = max(max(largest.x, largest.y), max(largest.z, largest.w));
-        atomicMax(seismic_shared_u32[projection_gemm_row_word(row, PROJECTION_GEMM_ROW_MAXIMUM)], floatBitsToUint(value));
+    for (uint row = SEISMIC_SUBGROUP; row < PROJECTION_TM; row += PROJECTION_GEMM_SUBGROUPS) {
+        float local_max = 0.0;
+        if (m0 + row < m_rows) {
+            for (uint p = SEISMIC_LANE; p < pieces; p += 32u) {
+                vec4 even, odd;
+                projection_load8(in_, m0 + row, 8u * p, 0.0, even, odd);
+                const vec4 largest = max(abs(even), abs(odd));
+                local_max = max(local_max, max(max(largest.x, largest.y), max(largest.z, largest.w)));
+            }
+        }
+        const float row_max = seismic_subgroup_max(local_max);
+        if (SEISMIC_LANE == 0u) {
+            const int e = staging_f16_exponent(row_max);
+            seismic_shared_u32[projection_gemm_row_word(row, PROJECTION_GEMM_ROW_SCALE)] = floatBitsToUint(ldexp(1.0, e));
+            seismic_shared_u32[projection_gemm_row_word(row, PROJECTION_GEMM_ROW_INV_SCALE)] = floatBitsToUint(ldexp(1.0, -e));
+        }
     }
     barrier();
-    for (uint row = SEISMIC_THREAD; row < PROJECTION_TM; row += PROJECTION_GEMM_THREADS) {
-        const float largest = uintBitsToFloat(seismic_shared_u32[projection_gemm_row_word(row, PROJECTION_GEMM_ROW_MAXIMUM)]);
-        seismic_shared_u32[projection_gemm_row_word(row, PROJECTION_GEMM_ROW_EXPONENT)] = uint(staging_f16_exponent(largest));
-    }
-    barrier();
 }
 
-// The staging exponent of tile row `row` (0 without a scan).
-int projection_gemm_row_exponent(projection_prologue in_, uint row) {
-    return in_.act == ELEMENT_BF16 ? int(seismic_shared_u32[projection_gemm_row_word(row, PROJECTION_GEMM_ROW_EXPONENT)]) : 0;
+// The rescale 2^e and inverse staging scale 2^-e of tile row `row`.
+float projection_gemm_row_scale(uint row) {
+    return uintBitsToFloat(seismic_shared_u32[projection_gemm_row_word(row, PROJECTION_GEMM_ROW_SCALE)]);
 }
 
-// The weight items of a tensor of `count` tile rows.
-uint projection_gemm_b_items(const uint count) {
-    return (2u * count + PROJECTION_GEMM_THREADS - 1u) / PROJECTION_GEMM_THREADS;
+float projection_gemm_row_inv_scale(uint row) {
+    return uintBitsToFloat(seismic_shared_u32[projection_gemm_row_word(row, PROJECTION_GEMM_ROW_INV_SCALE)]);
 }
 
-// Stage one step's activation registers: item j is columns 8 (item % 4) .. of
-// tile row item / 4, as f16 words (scaled by the row's 2^-e).
-void projection_gemm_load_a(projection_prologue in_, uint m0, uint m_rows, uint k0) {
+// Stage one step's activation registers: item j is columns 8 (item % A_STRIDE)
+// .. of tile row item / A_STRIDE, as f16 words. On the fast unscaled path
+// (`!scaled`), tracks the sticky unsigned max of sign-cleared F32 bits in
+// `tile_max_bits` (`0x47000000u == 32768.0`, and every Inf/NaN is
+// `>= 0x7f800000u`) so BF16 tiles that stay below `32768.0` never run
+// `projection_gemm_scan_rows` while NaNs can never be masked by `FMax`.
+void projection_gemm_load_a(projection_prologue in_, uint m0, uint m_rows, uint k0, const bool scaled,
+    inout uint tile_max_bits) {
     [[unroll]] for (uint j = 0u; j < PROJECTION_GEMM_A_ITEMS; ++j) {
         const uint item = SEISMIC_THREAD + j * PROJECTION_GEMM_THREADS;
-        const uint row = item / 4u, column = k0 + 8u * (item % 4u);
+        const uint row = item / PROJECTION_GEMM_A_STRIDE, column = k0 + 8u * (item % PROJECTION_GEMM_A_STRIDE);
         projection_gemm_a[j] = uvec4(0u);
         if (row < PROJECTION_TM && m0 + row < m_rows && column < in_.columns) {
             vec4 even, odd;
             projection_load8(in_, m0 + row, column, 0.0, even, odd);
-            if (in_.act == ELEMENT_BF16) {
-                const int exponent = projection_gemm_row_exponent(in_, row);
-                even = ldexp(even, ivec4(-exponent));
-                odd = ldexp(odd, ivec4(-exponent));
+            if (scaled) {
+                const float inv = projection_gemm_row_inv_scale(row);
+                even *= inv;
+                odd *= inv;
+            } else if (in_.act == ELEMENT_BF16) {
+                const uvec4 ab = max(floatBitsToUint(even) & 0x7fffffffu, floatBitsToUint(odd) & 0x7fffffffu);
+                tile_max_bits = max(tile_max_bits, max(max(ab.x, ab.y), max(ab.z, ab.w)));
             }
             projection_gemm_a[j] = element_pack8(ELEMENT_F16, even, odd);
         }
@@ -169,56 +194,59 @@ void projection_gemm_load_a(projection_prologue in_, uint m0, uint m_rows, uint 
 void projection_gemm_store_a() {
     [[unroll]] for (uint j = 0u; j < PROJECTION_GEMM_A_ITEMS; ++j) {
         const uint item = SEISMIC_THREAD + j * PROJECTION_GEMM_THREADS;
-        const uint row = item / 4u;
+        const uint row = item / PROJECTION_GEMM_A_STRIDE;
         if (row < PROJECTION_TM)
-            seismic_shared_uvec4[row * (PROJECTION_GEMM_LDA / 8u) + item % 4u] = projection_gemm_a[j];
+            seismic_shared_uvec4[row * (PROJECTION_GEMM_LDA / 8u) + item % PROJECTION_GEMM_A_STRIDE] = projection_gemm_a[j];
     }
 }
 
-// Load one step's packets of a tensor of `count` tile rows from `first`, into
-// the weight's registers or (`partner`) the second weight's.
-void projection_gemm_load_b_of(const int kind, const bool partner, projection_weights w, uint first,
-    const uint count, uint rows, uint k0, uint k) {
-    [[unroll]] for (uint j = 0u; j < projection_gemm_b_items(count); ++j) {
+// Load one step's whole 32-element packets for tile items [item_begin, item_end)
+// into `projection_gemm_w` (`PROJECTION_GEMM_PKTS` packets per tile row). Each
+// packet is loaded by exactly one thread.
+void projection_gemm_load_b_of(const int kind, projection_weights w, uint first, const uint item_begin,
+    const uint item_end, uint rows, uint k0, uint k) {
+    const uint p0 = k0 / 32u;
+    [[unroll]] for (uint j = 0u; j < PROJECTION_GEMM_B_ITEMS; ++j) {
         const uint item = SEISMIC_THREAD + j * PROJECTION_GEMM_THREADS;
-        const uint local = item / 2u;
-        const uint p = k0 / 32u;
-        const bool valid = local < count && 32u * p < k;
-        if (partner)
-            projection_gemm_u_valid[j] = valid;
-        else
+        if (item >= item_begin && item < item_end) {
+            const uint local = item - item_begin;
+            const uint block16 = local / (16u * PROJECTION_GEMM_PKTS);
+            const uint in_block = local % (16u * PROJECTION_GEMM_PKTS);
+            const uint pkt_local = in_block / 16u;
+            const uint row_local = block16 * 16u + (in_block % 16u);
+            const uint p = p0 + pkt_local;
+            const bool valid = 32u * p < k;
             projection_gemm_w_valid[j] = valid;
-        if (valid) {
-            const packets_packet packet = projection_packet(kind, w, min(first + local, rows - 1u), p);
-            if (partner)
-                projection_gemm_u[j] = packet;
-            else
-                projection_gemm_w[j] = packet;
+            if (valid)
+                projection_gemm_w[j] = projection_packet(kind, w, min(first + row_local, rows - 1u), p);
         }
     }
 }
 
-// Decode the staged packets (their values, `packets_values`, rounded to
-// f16). Local row r of this tensor becomes B row tile_row0 + r * spacing (a
-// paired tile interleaves gate and up rows); B starts at uvec4 `b_word`.
-void projection_gemm_store_b_of(const int kind, const bool partner, const uint count, uint tile_row0,
+// Decode the staged whole packets for tile items [item_begin, item_end) into
+// B rows `tile_row0 + row_local * spacing` at packet offset `pkt_local * 4`
+// (all 32 weights = 4 uvec4s decoded once per packet).
+void projection_gemm_store_b_of(const int kind, const uint item_begin, const uint item_end, uint tile_row0,
     uint spacing, uint b_word) {
-    [[unroll]] for (uint j = 0u; j < projection_gemm_b_items(count); ++j) {
+    [[unroll]] for (uint j = 0u; j < PROJECTION_GEMM_B_ITEMS; ++j) {
         const uint item = SEISMIC_THREAD + j * PROJECTION_GEMM_THREADS;
-        const uint local = item / 2u, within = item % 2u;
-        if (local >= count)
+        if (item < item_begin || item >= item_end)
             continue;
-        const uint at = b_word + (tile_row0 + local * spacing) * (PROJECTION_GEMM_LDA / 8u) + 2u * within;
-        if (partner ? projection_gemm_u_valid[j] : projection_gemm_w_valid[j]) {
-            [[unroll]] for (uint s = 0u; s < 2u; ++s) {
+        const uint local = item - item_begin;
+        const uint block16 = local / (16u * PROJECTION_GEMM_PKTS);
+        const uint in_block = local % (16u * PROJECTION_GEMM_PKTS);
+        const uint pkt_local = in_block / 16u;
+        const uint row_local = block16 * 16u + (in_block % 16u);
+        const uint at = b_word + (tile_row0 + row_local * spacing) * (PROJECTION_GEMM_LDA / 8u) + pkt_local * 4u;
+        if (projection_gemm_w_valid[j]) {
+            [[unroll]] for (uint s = 0u; s < 4u; ++s) {
                 vec4 even, odd;
-                packets_values(kind, partner ? projection_gemm_u[j] : projection_gemm_w[j], 2u * within + s, even,
-                    odd);
+                packets_values(kind, projection_gemm_w[j], s, even, odd);
                 seismic_shared_uvec4[at + s] = element_pack8(ELEMENT_F16, even, odd);
             }
         } else {
-            seismic_shared_uvec4[at] = uvec4(0u);
-            seismic_shared_uvec4[at + 1u] = uvec4(0u);
+            [[unroll]] for (uint s = 0u; s < 4u; ++s)
+                seismic_shared_uvec4[at + s] = uvec4(0u);
         }
     }
 }
@@ -228,18 +256,18 @@ void projection_gemm_store_b_of(const int kind, const bool partner, const uint c
 // slots bind, each a constant-kind staging.
 #define PROJECTION_GEMM_LOAD_B(KIND) \
     else if (kind == KIND) { \
-        projection_gemm_load_b_of(KIND, partner, w, first, count, rows, k0, k); \
+        projection_gemm_load_b_of(KIND, w, first, item_begin, item_end, rows, k0, k); \
     }
 #define PROJECTION_GEMM_STORE_B(KIND) \
     else if (kind == KIND) { \
-        projection_gemm_store_b_of(KIND, partner, count, tile_row0, spacing, b_word); \
+        projection_gemm_store_b_of(KIND, item_begin, item_end, tile_row0, spacing, b_word); \
     }
 
-void projection_gemm_load_b(int kind, const bool partner, projection_weights w, uint first, const uint count,
+void projection_gemm_load_b(int kind, projection_weights w, uint first, const uint item_begin, const uint item_end,
     uint rows, uint k0, uint k) {
 #if defined(KERNEL_W0)
     if (kind == PACKETS_W0) {
-        projection_gemm_load_b_of(PACKETS_W0, partner, w, first, count, rows, k0, k);
+        projection_gemm_load_b_of(PACKETS_W0, w, first, item_begin, item_end, rows, k0, k);
     }
 #if defined(KERNEL_W1) && PACKETS_W1 != PACKETS_W0
     PROJECTION_GEMM_LOAD_B(PACKETS_W1)
@@ -265,11 +293,11 @@ void projection_gemm_load_b(int kind, const bool partner, projection_weights w, 
 #endif
 }
 
-void projection_gemm_store_b(int kind, const bool partner, const uint count, uint tile_row0, uint spacing,
+void projection_gemm_store_b(int kind, const uint item_begin, const uint item_end, uint tile_row0, uint spacing,
     uint b_word) {
 #if defined(KERNEL_W0)
     if (kind == PACKETS_W0) {
-        projection_gemm_store_b_of(PACKETS_W0, partner, count, tile_row0, spacing, b_word);
+        projection_gemm_store_b_of(PACKETS_W0, item_begin, item_end, tile_row0, spacing, b_word);
     }
 #if defined(KERNEL_W1) && PACKETS_W1 != PACKETS_W0
     PROJECTION_GEMM_STORE_B(PACKETS_W1)
@@ -301,6 +329,8 @@ uint projection_gemm_column0() { return (SEISMIC_SUBGROUP % (PROJECTION_TN / PRO
 
 // The multiply of one staged step: `live` fragment rows (0 .. WM / 16) of 16.
 void projection_gemm_multiply(uint live) {
+    if (live == 0u)
+        return;
     const uint row0 = projection_gemm_row0(), column0 = projection_gemm_column0();
     const uint b0 = PROJECTION_TM * PROJECTION_GEMM_LDA;   // B tile, in f16 elements
 #if SEISMIC_HAS_MATRIX
@@ -351,14 +381,100 @@ void projection_gemm_multiply(uint live) {
 #endif
 }
 
+// Inner K-loop over steps [step_begin, step_end), either unscaled (`!scaled`,
+// tracking sticky `tile_max_bits` for BF16 overflow/NaN detection) or
+// power-of-two scaled (`scaled`, after `projection_gemm_scan_rows`).
+void projection_gemm_k_loop(const int wk, const int uk, const bool paired, projection_prologue in_,
+    projection_weights w, projection_weights u, uint first, uint rows, uint m0, uint m_rows, uint k, uint step_begin,
+    uint step_end, uint live, const bool scaled, inout uint tile_max_bits) {
+    const uint total_items = PROJECTION_GEMM_PKTS * PROJECTION_TN;
+    const uint count_items = paired ? total_items / 2u : total_items;
+    const uint spacing = paired ? 2u : 1u;
+    const uint b_word = PROJECTION_TM * (PROJECTION_GEMM_LDA / 8u);
+    [[unroll]] for (uint i = 0u; i < PROJECTION_GEMM_ACCUMULATORS; ++i) {
+#if SEISMIC_HAS_MATRIX
+        projection_gemm_c[i] = matrix_zero();
+#else
+        projection_gemm_c[i] = 0.0;
+#endif
+    }
+#if SEISMIC_HAS_MATRIX
+    uint k0 = step_begin * PROJECTION_GEMM_K;
+    projection_gemm_load_a(in_, m0, m_rows, k0, scaled, tile_max_bits);
+    projection_gemm_load_b(wk, w, first, 0u, count_items, rows, k0, k);
+    if (paired)
+        projection_gemm_load_b(uk, u, first, count_items, total_items, rows, k0, k);
+    // A previous tile's epilogue may still read the region.
+    barrier();
+    projection_gemm_store_a();
+    projection_gemm_store_b(wk, 0u, count_items, 0u, spacing, b_word);
+    if (paired)
+        projection_gemm_store_b(uk, count_items, total_items, 1u, spacing, b_word);
+    barrier();
+    for (uint t = step_begin; t < step_end; ++t) {
+        const bool more = t + 1u < step_end;
+        const uint k1 = (t + 1u) * PROJECTION_GEMM_K;
+        if (more) {
+            projection_gemm_load_a(in_, m0, m_rows, k1, scaled, tile_max_bits);
+            projection_gemm_load_b(wk, w, first, 0u, count_items, rows, k1, k);
+            if (paired)
+                projection_gemm_load_b(uk, u, first, count_items, total_items, rows, k1, k);
+        }
+        projection_gemm_multiply(live);
+        barrier();
+        if (more) {
+            projection_gemm_store_a();
+            projection_gemm_store_b(wk, 0u, count_items, 0u, spacing, b_word);
+            if (paired)
+                projection_gemm_store_b(uk, count_items, total_items, 1u, spacing, b_word);
+        }
+        barrier();
+    }
+#else
+    // Without cooperative-matrix fragments, `projection_gemm_c` already holds
+    // 32+ scalar accumulators per invocation; stage each step directly before
+    // multiplying so `projection_gemm_a/w` are never live across the multiply.
+    for (uint t = step_begin; t < step_end; ++t) {
+        const uint kt = t * PROJECTION_GEMM_K;
+        projection_gemm_load_a(in_, m0, m_rows, kt, scaled, tile_max_bits);
+        projection_gemm_load_b(wk, w, first, 0u, count_items, rows, kt, k);
+        if (paired)
+            projection_gemm_load_b(uk, u, first, count_items, total_items, rows, kt, k);
+        // A previous tile's epilogue or step's multiply may still read the region.
+        barrier();
+        projection_gemm_store_a();
+        projection_gemm_store_b(wk, 0u, count_items, 0u, spacing, b_word);
+        if (paired)
+            projection_gemm_store_b(uk, count_items, total_items, 1u, spacing, b_word);
+        barrier();
+        projection_gemm_multiply(live);
+    }
+#endif
+}
+
+// Load each lane's power-of-two row rescaling factor from the A-tile pad words
+// before the epilogue reuses the shared region.
+void projection_gemm_load_row_scales() {
+    const uint row0 = projection_gemm_row0(), lane = SEISMIC_LANE;
+    [[unroll]] for (uint i = 0u; i < PROJECTION_GEMM_SCALES; ++i) {
+#if SEISMIC_HAS_MATRIX
+        const uint row = row0 + 16u * i + lane / 2u;
+#else
+        const uint row = row0 + 32u * (i / 4u) + 4u * (lane / 4u) + i % 4u;
+#endif
+        projection_gemm_scale[i] = projection_gemm_row_scale(row);
+    }
+    barrier();
+}
+
 // The K loop over one TM x TN tile, steps [step_begin, step_end): `uk` and
 // `u` are the second weights of a paired tile (rows interleaved with w's).
+// When the call covers all K columns (`whole_k`), BF16 uses the zero-scan fast
+// path; split-K partials (`!whole_k`) run the whole-row pre-scan directly so
+// every part of a row shares the exact same exponent `e`.
 void projection_gemm_accumulate(const int wk, const int uk, const bool paired, projection_prologue in_,
     projection_weights w, projection_weights u, uint first, uint rows, uint m0, uint m_rows, uint k, uint step_begin,
     uint step_end, uint live_rows) {
-    const uint count = paired ? PROJECTION_TN / 2u : PROJECTION_TN;
-    const uint spacing = paired ? 2u : 1u;
-    const uint b_word = PROJECTION_TM * (PROJECTION_GEMM_LDA / 8u);
     [[unroll]] for (uint i = 0u; i < PROJECTION_GEMM_ACCUMULATORS; ++i) {
 #if SEISMIC_HAS_MATRIX
         projection_gemm_c[i] = matrix_zero();
@@ -373,151 +489,99 @@ void projection_gemm_accumulate(const int wk, const int uk, const bool paired, p
     const uint live = row_first >= live_limit ? 0u : min(PROJECTION_WM / 16u, (live_limit - row_first + 15u) / 16u);
     if (step_begin >= step_end)
         return;
+    const bool whole_k = step_begin == 0u && step_end * PROJECTION_GEMM_K >= k;
+    if (in_.act == ELEMENT_BF16 && !whole_k) {
+        projection_gemm_scan_rows(in_, m0, live_limit);
+        uint ignored = 0u;
+        projection_gemm_k_loop(wk, uk, paired, in_, w, u, first, rows, m0, live_limit, k, step_begin, step_end, live,
+            true, ignored);
+        projection_gemm_load_row_scales();
+        return;
+    }
+    // Fast unscaled pass (`whole_k`): avoids re-reading A from global memory in
+    // `projection_gemm_scan_rows` whenever every BF16 activation in the tile
+    // stays below `32768.0` (`0x47000000u`, the `staging_f16_exponent`
+    // threshold where e == 0). On an overflow/non-finite tile, falls back to
+    // `projection_gemm_scan_rows` + power-of-two rescaling so results stay
+    // bit-exact across the full BF16 range.
+    uint tile_max_bits = 0u;
+    projection_gemm_k_loop(wk, uk, paired, in_, w, u, first, rows, m0, live_limit, k, step_begin, step_end, live, false,
+        tile_max_bits);
     if (in_.act == ELEMENT_BF16) {
-        // A previous tile's epilogue may still read the region.
+#if !SEISMIC_HAS_MATRIX
         barrier();
-        projection_gemm_scan_rows(in_, m0, m_rows);
-    }
-#if SEISMIC_HAS_MATRIX
-    uint k0 = step_begin * PROJECTION_GEMM_K;
-    projection_gemm_load_a(in_, m0, m_rows, k0);
-    projection_gemm_load_b(wk, false, w, first, count, rows, k0, k);
-    if (paired)
-        projection_gemm_load_b(uk, true, u, first, count, rows, k0, k);
-    // A previous tile's epilogue may still read the region.
-    barrier();
-    projection_gemm_store_a();
-    projection_gemm_store_b(wk, false, count, 0u, spacing, b_word);
-    if (paired)
-        projection_gemm_store_b(uk, true, count, 1u, spacing, b_word);
-    barrier();
-    for (uint t = step_begin; t < step_end; ++t) {
-        const bool more = t + 1u < step_end;
-        const uint k1 = (t + 1u) * PROJECTION_GEMM_K;
-        if (more) {
-            projection_gemm_load_a(in_, m0, m_rows, k1);
-            projection_gemm_load_b(wk, false, w, first, count, rows, k1, k);
-            if (paired)
-                projection_gemm_load_b(uk, true, u, first, count, rows, k1, k);
-        }
-        projection_gemm_multiply(live);
-        barrier();
-        if (more) {
-            projection_gemm_store_a();
-            projection_gemm_store_b(wk, false, count, 0u, spacing, b_word);
-            if (paired)
-                projection_gemm_store_b(uk, true, count, 1u, spacing, b_word);
-        }
-        barrier();
-    }
-#else
-    // Without cooperative-matrix fragments, `projection_gemm_c` already holds
-    // 32+ scalar accumulators per invocation; stage each step directly before
-    // multiplying so `projection_gemm_a/w/u` are never live across the multiply.
-    for (uint t = step_begin; t < step_end; ++t) {
-        const uint kt = t * PROJECTION_GEMM_K;
-        projection_gemm_load_a(in_, m0, m_rows, kt);
-        projection_gemm_load_b(wk, false, w, first, count, rows, kt, k);
-        if (paired)
-            projection_gemm_load_b(uk, true, u, first, count, rows, kt, k);
-        // A previous tile's epilogue or step's multiply may still read the region.
-        barrier();
-        projection_gemm_store_a();
-        projection_gemm_store_b(wk, false, count, 0u, spacing, b_word);
-        if (paired)
-            projection_gemm_store_b(uk, true, count, 1u, spacing, b_word);
-        barrier();
-        projection_gemm_multiply(live);
-    }
 #endif
-    if (in_.act == ELEMENT_BF16) {
-        // The scales of the lane's output rows, read before the pairs reuse
-        // the region.
-        const uint row0 = projection_gemm_row0(), lane = SEISMIC_LANE;
-        [[unroll]] for (uint i = 0u; i < PROJECTION_GEMM_SCALES; ++i) {
-#if SEISMIC_HAS_MATRIX
-            const uint row = row0 + 16u * i + lane / 2u;
-#else
-            const uint row = row0 + 32u * (i / 4u) + 4u * (lane / 4u) + i % 4u;
-#endif
-            projection_gemm_scale[i] = ldexp(1.0, projection_gemm_row_exponent(in_, row));
-        }
+        if (SEISMIC_THREAD == 0u)
+            seismic_shared_u32[0] = 0u;
         barrier();
+        if (seismic_uniform_any(tile_max_bits >= 0x47000000u) && SEISMIC_LANE == 0u)
+            atomicOr(seismic_shared_u32[0], 1u);
+        barrier();
+        const bool need_rescale = seismic_shared_u32[0] != 0u;
+        barrier();
+        if (need_rescale) {
+            projection_gemm_scan_rows(in_, m0, live_limit);
+            uint ignored = 0u;
+            projection_gemm_k_loop(wk, uk, paired, in_, w, u, first, rows, m0, live_limit, k, step_begin, step_end, live,
+                true, ignored);
+            projection_gemm_load_row_scales();
+        }
     }
 }
 
 // Hand every lane its sub-tile outputs in pairs of adjacent columns (c,
-// c + 1), c even, so paired tiles see (gate, up): per lane
-// PROJECTION_GEMM_PAIRS pairs; pair q sits at tile row
-// `projection_gemm_pair_row` and column `projection_gemm_pair_column`. The
-// matrix path publishes each 16 x 16 fragment through the subgroup's 1 KiB
-// of the (now free) tile region (pairs 4 f .. 4 f + 3 are fragment f); the
-// plain path already holds a 4 x 8 register tile per block (pairs 16 b ..
-// 16 b + 15 are block b).
-#define PROJECTION_GEMM_PAIRS (PROJECTION_WM * PROJECTION_WN / 64u)
-
-uint projection_gemm_pair_row(uint q) {
-    const uint lane = SEISMIC_LANE;
+// c + 1), c even, so paired tiles see (gate, up). The matrix path publishes
+// each 16 x 16 fragment directly by its `[[unroll]]` constant index `_pg_f`
+// into the subgroup's 1 KiB of the (now free) tile region — keeping every
+// `coopMatStore` directly constant-indexed without a 16-way switch inside an
+// unrolled loop (which explodes RADV `nir_opt_copy_prop_vars` compile time).
+// The plain path reads its 4 x 8 register tile directly.
 #if SEISMIC_HAS_MATRIX
-    // Fragment q / 4 = (i, j); within it, pair 4 lane + q % 4 of 128 (8
-    // pairs per row).
-    return projection_gemm_row0() + 16u * ((q / 4u) / (PROJECTION_WN / 16u)) + (4u * lane + q % 4u) / 8u;
-#else
-    return projection_gemm_row0() + 32u * ((q / 16u) / (PROJECTION_WN / 32u)) + 4u * (lane / 4u) + (q % 16u) / 4u;
-#endif
-}
-
-uint projection_gemm_pair_column(uint q) {
-    const uint lane = SEISMIC_LANE;
-#if SEISMIC_HAS_MATRIX
-    return projection_gemm_column0() + 16u * ((q / 4u) % (PROJECTION_WN / 16u)) + 2u * ((4u * lane + q % 4u) % 8u);
-#else
-    return projection_gemm_column0() + 32u * ((q / 16u) % (PROJECTION_WN / 32u)) + 8u * (lane % 4u) + 2u * (q % 4u);
-#endif
-}
-
-// The lane's pair q of the accumulators, scaled back by its row's 2^e. The
-// matrix path must call it for q = 0 .. PROJECTION_GEMM_PAIRS - 1 in order
-// from every lane of the subgroup, after a barrier that frees the tile region.
-vec2 projection_gemm_pair(uint q) {
-#if SEISMIC_HAS_MATRIX
-    const uint scratch = 256u * SEISMIC_SUBGROUP;   // floats
-    const uint pair = 4u * SEISMIC_LANE + q % 4u;
-    if (q % 4u == 0u) {
-        subgroupBarrier();
-        // Each fragment by a constant index: indexed by q / 4 at run time
-        // (the callers' pair loops hold barriers, which the NVIDIA
-        // proprietary compiler leaves rolled), the accumulators, and every
-        // multiply-add on them, sat in local memory (GB10: 224-240 B, 1.7x the
-        // time). A case past the last fragment is never taken.
-        switch (q / 4u) {
-#define PROJECTION_GEMM_STORE_FRAGMENT(f) \
-        case f: \
-            coopMatStore(projection_gemm_c[min(f, PROJECTION_GEMM_ACCUMULATORS - 1u)], seismic_shared_f32, scratch, 16u, \
+#define PROJECTION_GEMM_EACH_PAIR(C_VAR, ROW_VAR, COL_VAR, BODY) \
+    do { \
+        const uint _pg_scratch = 256u * SEISMIC_SUBGROUP; \
+        const uint _pg_row0 = projection_gemm_row0(); \
+        const uint _pg_col0 = projection_gemm_column0(); \
+        const uint _pg_fn = PROJECTION_WN / 16u; \
+        [[unroll]] for (uint _pg_f = 0u; _pg_f < PROJECTION_GEMM_ACCUMULATORS; ++_pg_f) { \
+            subgroupBarrier(); \
+            coopMatStore(projection_gemm_c[_pg_f], seismic_shared_f32, _pg_scratch, 16u, \
                 gl_CooperativeMatrixLayoutRowMajor); \
-            break;
-        PROJECTION_GEMM_STORE_FRAGMENT(0u) PROJECTION_GEMM_STORE_FRAGMENT(1u) PROJECTION_GEMM_STORE_FRAGMENT(2u)
-        PROJECTION_GEMM_STORE_FRAGMENT(3u) PROJECTION_GEMM_STORE_FRAGMENT(4u) PROJECTION_GEMM_STORE_FRAGMENT(5u)
-        PROJECTION_GEMM_STORE_FRAGMENT(6u) PROJECTION_GEMM_STORE_FRAGMENT(7u) PROJECTION_GEMM_STORE_FRAGMENT(8u)
-        PROJECTION_GEMM_STORE_FRAGMENT(9u) PROJECTION_GEMM_STORE_FRAGMENT(10u) PROJECTION_GEMM_STORE_FRAGMENT(11u)
-        PROJECTION_GEMM_STORE_FRAGMENT(12u) PROJECTION_GEMM_STORE_FRAGMENT(13u) PROJECTION_GEMM_STORE_FRAGMENT(14u)
-        PROJECTION_GEMM_STORE_FRAGMENT(15u)
-#undef PROJECTION_GEMM_STORE_FRAGMENT
-        }
-        subgroupMemoryBarrierShared();
-        subgroupBarrier();
-    }
-    return projection_gemm_scale[(q / 4u) / (PROJECTION_WN / 16u)]
-        * vec2(seismic_shared_f32[scratch + 2u * pair], seismic_shared_f32[scratch + 2u * pair + 1u]);
+            subgroupMemoryBarrierShared(); \
+            subgroupBarrier(); \
+            const float _pg_scale = projection_gemm_scale[_pg_f / _pg_fn]; \
+            const uint _pg_fi = _pg_f / _pg_fn; \
+            const uint _pg_fj = _pg_f % _pg_fn; \
+            [[unroll]] for (uint _pg_p = 0u; _pg_p < 4u; ++_pg_p) { \
+                const uint _pg_pair = 4u * SEISMIC_LANE + _pg_p; \
+                const vec2 C_VAR = _pg_scale \
+                    * vec2(seismic_shared_f32[_pg_scratch + 2u * _pg_pair], \
+                           seismic_shared_f32[_pg_scratch + 2u * _pg_pair + 1u]); \
+                const uint ROW_VAR = _pg_row0 + 16u * _pg_fi + _pg_pair / 8u; \
+                const uint COL_VAR = _pg_col0 + 16u * _pg_fj + 2u * (_pg_pair % 8u); \
+                BODY \
+            } \
+        } \
+    } while (false)
 #else
-    // Pair q's two accumulators are 2 q and 2 q + 1, written over `q` itself
-    // (the packet decoder's coefficient order).
-    const uint block = q / 16u, within = q % 16u;
-    const uint at = 2u * q;
-    return projection_gemm_scale[4u * (block / (PROJECTION_WN / 32u)) + within / 4u]
-        * vec2(projection_gemm_c[at], projection_gemm_c[at + 1u]);
+#define PROJECTION_GEMM_PAIRS (PROJECTION_WM * PROJECTION_WN / 64u)
+#define PROJECTION_GEMM_EACH_PAIR(C_VAR, ROW_VAR, COL_VAR, BODY) \
+    do { \
+        const uint _pg_lane = SEISMIC_LANE; \
+        const uint _pg_row0 = projection_gemm_row0(); \
+        const uint _pg_col0 = projection_gemm_column0(); \
+        const uint _pg_bn = PROJECTION_WN / 32u; \
+        [[unroll]] for (uint _pg_q = 0u; _pg_q < PROJECTION_GEMM_PAIRS; ++_pg_q) { \
+            const uint _pg_block = _pg_q / 16u, _pg_within = _pg_q % 16u; \
+            const uint _pg_at = 2u * _pg_q; \
+            const vec2 C_VAR = projection_gemm_scale[4u * (_pg_block / _pg_bn) + _pg_within / 4u] \
+                * vec2(projection_gemm_c[_pg_at], projection_gemm_c[_pg_at + 1u]); \
+            const uint ROW_VAR = _pg_row0 + 32u * (_pg_block / _pg_bn) + 4u * (_pg_lane / 4u) + _pg_within / 4u; \
+            const uint COL_VAR = _pg_col0 + 32u * (_pg_block % _pg_bn) + 8u * (_pg_lane % 4u) + 2u * (_pg_within % 4u); \
+            BODY \
+        } \
+    } while (false)
 #endif
-}
 
 // One GEMM tile of a plain (unpaired) projection: output rows tm_index * TM
 // .., weight rows tn_index * TN .. of `w`. Rows at or past `live_rows` are
@@ -526,17 +590,19 @@ vec2 projection_gemm_pair(uint q) {
 void projection_gemm(const int wk, projection_prologue in_, projection_epilogue out_, projection_weights w,
     uint m_rows, uint rows, uint k, uint tm_index, uint tn_index, uint live_rows) {
     const uint first = tn_index * PROJECTION_TN;
-    projection_gemm_accumulate(wk, wk, false, in_, w, w, first, rows, tm_index * PROJECTION_TM, m_rows, k, 0u,
+    const uint m0 = tm_index * PROJECTION_TM;
+    projection_gemm_accumulate(wk, wk, false, in_, w, w, first, rows, m0, m_rows, k, 0u,
         (k + PROJECTION_GEMM_K - 1u) / PROJECTION_GEMM_K, live_rows);
-    [[unroll]] for (uint q = 0u; q < PROJECTION_GEMM_PAIRS; ++q) {
-        const vec2 c = projection_gemm_pair(q);
-        const uint m = tm_index * PROJECTION_TM + projection_gemm_pair_row(q);
-        const uint n = first + projection_gemm_pair_column(q);
+    if (m0 + projection_gemm_row0() >= m_rows)
+        return;
+    PROJECTION_GEMM_EACH_PAIR(c, pr, pc, {
+        const uint m = m0 + pr;
+        const uint n = first + pc;
         if (m < m_rows && n < rows)
             projection_put(out_, m, n, c.x);
         if (m < m_rows && n + 1u < rows)
             projection_put(out_, m, n + 1u, c.y);
-    }
+    });
 }
 
 // Split-K. Part `part` of `split` runs the K steps [part * steps / split,
@@ -549,15 +615,14 @@ void projection_gemm_part(const int wk, projection_prologue in_, uint64_t partia
     projection_gemm_accumulate(wk, wk, false, in_, w, w, first, rows, tm_index * PROJECTION_TM, m_rows, k,
         part * steps / split, (part + 1u) * steps / split, m_rows);
     const uint64_t own = partials + uint64_t(part) * m_rows * rows * 4ul;
-    [[unroll]] for (uint q = 0u; q < PROJECTION_GEMM_PAIRS; ++q) {
-        const vec2 c = projection_gemm_pair(q);
-        const uint m = tm_index * PROJECTION_TM + projection_gemm_pair_row(q);
-        const uint n = first + projection_gemm_pair_column(q);
+    PROJECTION_GEMM_EACH_PAIR(c, pr, pc, {
+        const uint m = tm_index * PROJECTION_TM + pr;
+        const uint n = first + pc;
         if (m < m_rows && n < rows)
             element_f32_put(own + (uint64_t(m) * rows + n) * 4ul, c.x);
         if (m < m_rows && n + 1u < rows)
             element_f32_put(own + (uint64_t(m) * rows + n + 1u) * 4ul, c.y);
-    }
+    });
 }
 
 // The split-K finalize: output (m, n) sums its parts in order and applies the
@@ -579,13 +644,15 @@ void projection_gemm_paired(const int gk, const int uk, projection_prologue in_,
     projection_weights gate, projection_weights up, uint m_rows, uint rows, uint k, uint tm_index, uint tn_index,
     uint live_rows) {
     const uint first = tn_index * (PROJECTION_TN / 2u);
-    projection_gemm_accumulate(gk, uk, true, in_, gate, up, first, rows, tm_index * PROJECTION_TM, m_rows, k, 0u,
+    const uint m0 = tm_index * PROJECTION_TM;
+    projection_gemm_accumulate(gk, uk, true, in_, gate, up, first, rows, m0, m_rows, k, 0u,
         (k + PROJECTION_GEMM_K - 1u) / PROJECTION_GEMM_K, live_rows);
-    [[unroll]] for (uint q = 0u; q < PROJECTION_GEMM_PAIRS; ++q) {
-        const vec2 c = projection_gemm_pair(q);
-        const uint m = tm_index * PROJECTION_TM + projection_gemm_pair_row(q);
-        const uint n = first + projection_gemm_pair_column(q) / 2u;
+    if (m0 + projection_gemm_row0() >= m_rows)
+        return;
+    PROJECTION_GEMM_EACH_PAIR(c, pr, pc, {
+        const uint m = m0 + pr;
+        const uint n = first + pc / 2u;
         if (m < m_rows && n < rows)
             projection_put_pair(out_, m, n, c.x, c.y);
-    }
+    });
 }

@@ -492,13 +492,10 @@ fn group_specialization(
     specialize(&[("E", experts), ("K", choices)], &params)
 }
 
-/// The group's parts parameter on `device`: Vulkan tunes it; Metal and CUDA
-/// derive their parts from E.
-fn group_parts(device: &seismic::Device) -> Vec<Option<u64>> {
-    match device.backend() {
-        seismic::BackendName::Vulkan => vec![Some(1), Some(2), Some(4)],
-        _ => vec![None],
-    }
+/// The group's parts parameter on `device`: all GPU backends derive their
+/// workgroup geometry without a tuning parameter.
+fn group_parts(_device: &seismic::Device) -> Vec<Option<u64>> {
+    vec![None]
 }
 
 /// The group's specialization with the device's default parts.
@@ -507,11 +504,7 @@ fn default_group_specialization(
     experts: u64,
     choices: u64,
 ) -> seismic::NativeSpecialization {
-    let parts = match device.backend() {
-        seismic::BackendName::Vulkan => Some(4),
-        _ => None,
-    };
-    group_specialization(device, experts, choices, parts)
+    group_specialization(device, experts, choices, None)
 }
 
 /// The route's hidden-axis splits on the device's backend (CUDA splits its
@@ -1140,6 +1133,102 @@ fn native_group_matches_portable_tables_on(device: &seismic::Device) {
                 );
             }
         }
+    }
+}
+
+/// Vulkan `routed_group` ignores route IDs outside `[0, E)` (`-1`, `E`, `E + 5`)
+/// in both the `E <= 256` per-subgroup histogram path and the `E > 256` batched
+/// scatter fallback, contributing no counts/placements and leaving poisoned
+/// `inverse` entries untouched — matching the portable interpreter bit-for-bit.
+#[test]
+fn vulkan_group_ignores_out_of_range_routes_and_preserves_inverse() {
+    let Some(device) = seismic_native_tests::every_device()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Vulkan)
+    else {
+        return;
+    };
+    let module = crate::common::kernels();
+    let charges = seismic::Charges::tally(&device);
+    let poison = -77i32;
+    for (rows, experts, tile) in [(64usize, 16usize, 8usize), (18usize, 260usize, 8usize)] {
+        const K: usize = 4;
+        let mut routes = Vec::with_capacity(rows * K);
+        for i in 0..rows * K {
+            let v = match i % 7 {
+                0 => -1,
+                1 => experts as i32,
+                2 => (experts + 5) as i32,
+                _ => ((i * 13 + 3) % experts) as i32,
+            };
+            routes.push(v);
+        }
+        let blocks = group_blocks((rows * K) as u64, experts as u64, tile as u64) as usize;
+        let outcome = interpret(
+            &module,
+            "routed_group",
+            &[],
+            vec![
+                ints(&[1], &[0]),
+                ints(&[1], &[rows as i32]),
+                ints(&[rows, K], &routes),
+                ints(&[experts], &vec![0; experts]),
+                ints(&[blocks, tile], &vec![0; blocks * tile]),
+                ints(&[rows, K], &vec![poison; rows * K]),
+                ints(&[blocks], &vec![0; blocks]),
+                ints(&[1], &[0]),
+            ],
+        );
+        let [exp_counts, exp_order, exp_inverse, exp_blocks, exp_used]: [Vec<i32>; 5] =
+            [3, 4, 5, 6, 7].map(|ord| input(&outcome, ord).into_iter().map(|v| v as i32).collect());
+
+        let fill = |shape: &[u64], val: i32| {
+            i32_tensor(&device, shape, &vec![val; shape.iter().product::<u64>() as usize])
+        };
+        let (mut counts, mut order) = (fill(&[experts as u64], -9), fill(&[blocks as u64, tile as u64], -9));
+        let (mut inverse, mut table, mut used) = (
+            fill(&[rows as u64, K as u64], poison),
+            fill(&[blocks as u64], -9),
+            fill(&[1], -9),
+        );
+        declared::prepared(
+            &device,
+            &routed_group::native_entry(),
+            &default_group_specialization(&device, experts as u64, K as u64),
+        )
+        .unwrap()
+        .call(&charges, routed_group::Args {
+            first: &first_row(&device),
+            rows: &i32_tensor(&device, &[1], &[rows as i32]),
+            routes: &i32_tensor(&device, &[rows as u64, K as u64], &routes),
+            counts: &mut counts,
+            order: &mut order,
+            inverse: &mut inverse,
+            blocks: &mut table,
+            used: &mut used,
+        })
+        .unwrap();
+        let (act_counts, act_order, act_inverse, act_blocks, act_used) = (
+            read_i32(&counts),
+            read_i32(&order),
+            read_i32(&inverse),
+            read_i32(&table),
+            read_i32(&used),
+        );
+        let used_n = exp_used[0] as usize;
+        assert_eq!(act_used, exp_used, "used mismatch for E={experts}");
+        assert_eq!(act_counts, exp_counts, "counts mismatch for E={experts}");
+        assert_eq!(
+            &act_order[..used_n * tile],
+            &exp_order[..used_n * tile],
+            "order mismatch for E={experts}"
+        );
+        assert_eq!(
+            &act_blocks[..used_n],
+            &exp_blocks[..used_n],
+            "blocks mismatch for E={experts}"
+        );
+        assert_eq!(act_inverse, exp_inverse, "inverse (incl. poisoned invalid routes) mismatch for E={experts}");
     }
 }
 
@@ -16389,3 +16478,727 @@ fn cuda_routed_nvfp4_operand1_quantize_contract_parity() {
         }
     }
 }
+
+
+/// Vulkan `routed_experts` and `routed_experts_up` at `T = 96, TILE_M = 128`
+/// (`TILE_M > T` but `floor(TILE_M / T) == 1`): the writer does not coalesce
+/// blocks or populate `spans`, so the reader must agree (`routed_expert_coalesced`)
+/// and ignore poisoned scratch bytes left by an earlier call in the same
+/// `NativeTensorBatch`.
+#[test]
+fn vulkan_routed_experts_t96_tm128_poisoned_scratch_matches_uncoalesced() {
+    let Some(device) = seismic_native_tests::every_device()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Vulkan)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let block = PackedBlock::new(&device, Experts::Q2);
+    let (h, e, k, f) = (
+        PackedBlock::HIDDEN as u64,
+        PackedBlock::EXPERTS as u64,
+        PackedBlock::CHOICES as u64,
+        block.routed.features as u64,
+    );
+    let [gate_scale, up_scale] = block.routed.expansion_scales(&device);
+    let fill = |shape: &[u64]| i32_tensor(&device, shape, &vec![-9; shape.iter().product::<u64>() as usize]);
+
+    // Helper to group `rows` tokens into tiles of size `tile`.
+    let group_rows = |rows: usize, tile: u64, seed: u32| {
+        let routing = PackedBlock::routing(rows, seed);
+        let m = rows as u64;
+        let blocks = group_blocks(m * k, e, tile);
+        let (mut counts, mut order, mut inverse, mut table, mut used) =
+            (fill(&[e]), fill(&[blocks, tile]), fill(&[m, k]), fill(&[blocks]), fill(&[1]));
+        let grouped = i32_tensor(&device, &[1], &[m as i32]);
+        routed_group::native_for_device(&device, &default_group_specialization(&device, e, k))
+            .unwrap()
+            .call(&charges, routed_group::Args {
+                first: &first_row(&device),
+                rows: &grouped,
+                routes: &i32_tensor(&device, &[m, k], &routing.routes),
+                counts: &mut counts,
+                order: &mut order,
+                inverse: &mut inverse,
+                blocks: &mut table,
+                used: &mut used,
+            })
+            .unwrap();
+        let normalized = bf16_tensor(&device, &[m, h], &routing.normalized);
+        (blocks, grouped, normalized, order, table, used)
+    };
+
+    // Earlier call (`T = 32, TILE_M = 64`) has a strictly larger `product` scratch
+    // than the `T = 96` target's `product + spans`, poisoning the shared
+    // `NativeTensorBatch` scratch arena with non-zero values across `spans`.
+    let (p_blocks, p_grouped, p_norm, p_order, p_table, p_used) = group_rows(256, 32, 311);
+    let (t_blocks, t_grouped, t_norm, t_order, t_table, t_used) = group_rows(48, 96, 317);
+    let t_used_val = read_i32(&t_used)[0] as usize;
+    let t_order_host = read_i32(&t_order);
+
+    let gated_spec_of = |tile: u64, tm: u64, sub_m: u64| {
+        specialize(
+            &[[("H", h), ("F", f), ("T", tile), ("LB", 0), ("CD", 1)].as_slice(), &block.routed.expansion_statics()].concat(),
+            &[("TILE_M", tm), ("TILE_N", 128), ("SUB_M", sub_m), ("SUB_N", 32)],
+        )
+    };
+    let up_spec_of = |tile: u64, tm: u64, sub_m: u64| {
+        specialize(
+            &[[("H", h), ("F", f), ("T", tile), ("CD", 1)].as_slice(), &block.routed.expansion_statics()].concat(),
+            &[("TILE_M", tm), ("TILE_N", 128), ("SUB_M", sub_m), ("SUB_N", 32)],
+        )
+    };
+    let gated_entry = routed_experts::native_entry_with(routed_experts::Elements {
+        A: seismic::Element::bf16(),
+        EGW: block.expert_gate.element(),
+        EUW: block.expert_up.element(),
+        EDW: block.expert_down.element(),
+    });
+    let up_entry = routed_experts_up::native_entry_with(routed_experts_up::Elements {
+        A: seismic::Element::bf16(),
+        EUW: block.expert_up.element(),
+        EDW: block.expert_down.element(),
+    });
+
+    // 1. Gated `routed_experts`: poisoned `T=96, TILE_M=128` vs uncoalesced `T=96, TILE_M=64`.
+    let gated_poison = declared::prepared(&device, &gated_entry, &gated_spec_of(32, 64, 32)).unwrap();
+    let gated_tm128 = declared::prepared(&device, &gated_entry, &gated_spec_of(96, 128, 64)).unwrap();
+    let gated_tm64 = declared::prepared(&device, &gated_entry, &gated_spec_of(96, 64, 32)).unwrap();
+    let mut gated_p_out = seismic::Tensor::zeros(&charges, seismic::Element::bf16(), &[p_blocks, 32, h]).unwrap();
+    let mut gated_actual = seismic::Tensor::zeros(&charges, seismic::Element::bf16(), &[t_blocks, 96, h]).unwrap();
+    let mut batch = seismic::NativeTensorBatch::new(&charges);
+    batch
+        .push(
+            &gated_poison,
+            routed_experts::Args {
+                first: &first_row(&device),
+                rows: &p_grouped,
+                normalized: &p_norm,
+                order: &p_order,
+                blocks: &p_table,
+                used: &p_used,
+                expert_gate: &block.expert_gate,
+                expert_up: &block.expert_up,
+                expert_down: &block.expert_down,
+                map: &absent_map(&device),
+                step: &absent_step(&device),
+                records_gate: &block.expert_gate,
+                records_up: &block.expert_up,
+                records_down: &block.expert_down,
+                gate_scale: &gate_scale,
+                up_scale: &up_scale,
+                activation: 0,
+                glu_limit: &no_limit(&device),
+                chunk_div: &no_chunk_div(&device),
+            },
+            routed_experts::OutputArgs { value: &mut gated_p_out },
+        )
+        .unwrap();
+    batch
+        .push(
+            &gated_tm128,
+            routed_experts::Args {
+                first: &first_row(&device),
+                rows: &t_grouped,
+                normalized: &t_norm,
+                order: &t_order,
+                blocks: &t_table,
+                used: &t_used,
+                expert_gate: &block.expert_gate,
+                expert_up: &block.expert_up,
+                expert_down: &block.expert_down,
+                map: &absent_map(&device),
+                step: &absent_step(&device),
+                records_gate: &block.expert_gate,
+                records_up: &block.expert_up,
+                records_down: &block.expert_down,
+                gate_scale: &gate_scale,
+                up_scale: &up_scale,
+                activation: 0,
+                glu_limit: &no_limit(&device),
+                chunk_div: &no_chunk_div(&device),
+            },
+            routed_experts::OutputArgs { value: &mut gated_actual },
+        )
+        .unwrap();
+    batch.submit().unwrap().wait().unwrap();
+    let gated_ref = gated_tm64
+        .call(&charges, routed_experts::Args {
+            first: &first_row(&device),
+            rows: &t_grouped,
+            normalized: &t_norm,
+            order: &t_order,
+            blocks: &t_table,
+            used: &t_used,
+            expert_gate: &block.expert_gate,
+            expert_up: &block.expert_up,
+            expert_down: &block.expert_down,
+            map: &absent_map(&device),
+            step: &absent_step(&device),
+            records_gate: &block.expert_gate,
+            records_up: &block.expert_up,
+            records_down: &block.expert_down,
+            gate_scale: &gate_scale,
+            up_scale: &up_scale,
+            activation: 0,
+            glu_limit: &no_limit(&device),
+            chunk_div: &no_chunk_div(&device),
+        })
+        .unwrap()
+        .value;
+    let (ga, gr) = (read_bf16(&gated_actual), read_bf16(&gated_ref));
+    for b in 0..t_used_val {
+        for r in 0..96usize {
+            if t_order_host[b * 96 + r] < 0 {
+                continue;
+            }
+            let row_off = (b * 96 + r) * h as usize;
+            assert_eq!(
+                &ga[row_off..row_off + h as usize],
+                &gr[row_off..row_off + h as usize],
+                "routed_experts T=96, TILE_M=128 mismatch at block {b} row {r}"
+            );
+        }
+    }
+
+    // 2. Ungated `routed_experts_up`: poisoned `T=96, TILE_M=128` vs uncoalesced `T=96, TILE_M=64`.
+    let up_poison = declared::prepared(&device, &up_entry, &up_spec_of(32, 64, 32)).unwrap();
+    let up_tm128 = declared::prepared(&device, &up_entry, &up_spec_of(96, 128, 64)).unwrap();
+    let up_tm64 = declared::prepared(&device, &up_entry, &up_spec_of(96, 64, 32)).unwrap();
+    let mut up_p_out = seismic::Tensor::zeros(&charges, seismic::Element::bf16(), &[p_blocks, 32, h]).unwrap();
+    let mut up_actual = seismic::Tensor::zeros(&charges, seismic::Element::bf16(), &[t_blocks, 96, h]).unwrap();
+    let mut batch = seismic::NativeTensorBatch::new(&charges);
+    batch
+        .push(
+            &up_poison,
+            routed_experts_up::Args {
+                first: &first_row(&device),
+                rows: &p_grouped,
+                normalized: &p_norm,
+                order: &p_order,
+                blocks: &p_table,
+                used: &p_used,
+                expert_up: &block.expert_up,
+                expert_down: &block.expert_down,
+                map: &absent_map(&device),
+                step: &absent_step(&device),
+                records_up: &block.expert_up,
+                records_down: &block.expert_down,
+                up_scale: &up_scale,
+                activation: 2,
+                chunk_div: &no_chunk_div(&device),
+            },
+            routed_experts_up::OutputArgs { value: &mut up_p_out },
+        )
+        .unwrap();
+    batch
+        .push(
+            &up_tm128,
+            routed_experts_up::Args {
+                first: &first_row(&device),
+                rows: &t_grouped,
+                normalized: &t_norm,
+                order: &t_order,
+                blocks: &t_table,
+                used: &t_used,
+                expert_up: &block.expert_up,
+                expert_down: &block.expert_down,
+                map: &absent_map(&device),
+                step: &absent_step(&device),
+                records_up: &block.expert_up,
+                records_down: &block.expert_down,
+                up_scale: &up_scale,
+                activation: 2,
+                chunk_div: &no_chunk_div(&device),
+            },
+            routed_experts_up::OutputArgs { value: &mut up_actual },
+        )
+        .unwrap();
+    batch.submit().unwrap().wait().unwrap();
+    let up_ref = up_tm64
+        .call(&charges, routed_experts_up::Args {
+            first: &first_row(&device),
+            rows: &t_grouped,
+            normalized: &t_norm,
+            order: &t_order,
+            blocks: &t_table,
+            used: &t_used,
+            expert_up: &block.expert_up,
+            expert_down: &block.expert_down,
+            map: &absent_map(&device),
+            step: &absent_step(&device),
+            records_up: &block.expert_up,
+            records_down: &block.expert_down,
+            up_scale: &up_scale,
+            activation: 2,
+            chunk_div: &no_chunk_div(&device),
+        })
+        .unwrap()
+        .value;
+    let (ua, ur) = (read_bf16(&up_actual), read_bf16(&up_ref));
+    for b in 0..t_used_val {
+        for r in 0..96usize {
+            if t_order_host[b * 96 + r] < 0 {
+                continue;
+            }
+            let row_off = (b * 96 + r) * h as usize;
+            assert_eq!(
+                &ua[row_off..row_off + h as usize],
+                &ur[row_off..row_off + h as usize],
+                "routed_experts_up T=96, TILE_M=128 mismatch at block {b} row {r}"
+            );
+        }
+    }
+}
+
+/// Vulkan `routed_experts` and `routed_experts_up`:
+/// 1. Keeps grouped GEMM defaults within `<= 512` threads while still admitting
+///    legal `<= device.max_group_threads` overrides (e.g. 1024-thread
+///    `(TILE_M=128, TILE_N=128, SUB_M=16, SUB_N=32)` when supported).
+/// 2. Filters out skipped (`slot == -1`) experts in `routed_expert_grids` across
+///    coalesced (`T=32, TILE_M=64`), uncoalesced (`T=32, TILE_M=32`), and
+///    multi-subtile (`T=96, TILE_M=32`, 3 subtiles per block) paths — including
+///    an all-skipped `span_count == 0` pass — matching the resident reference
+///    bit-for-bit on active blocks while leaving skipped blocks untouched.
+#[test]
+fn vulkan_routed_experts_filters_skipped_experts_and_subtiles() {
+    let Some(device) = seismic_native_tests::every_device()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Vulkan)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let block = PackedBlock::new(&device, Experts::Q2);
+    let (h, e, k, f) = (
+        PackedBlock::HIDDEN as u64,
+        PackedBlock::EXPERTS as u64,
+        PackedBlock::CHOICES as u64,
+        block.routed.features as u64,
+    );
+    let [gate_scale, up_scale] = block.routed.expansion_scales(&device);
+    let gated_entry = routed_experts::native_entry_with(routed_experts::Elements {
+        A: seismic::Element::bf16(),
+        EGW: block.expert_gate.element(),
+        EUW: block.expert_up.element(),
+        EDW: block.expert_down.element(),
+    });
+    let up_entry = routed_experts_up::native_entry_with(routed_experts_up::Elements {
+        A: seismic::Element::bf16(),
+        EUW: block.expert_up.element(),
+        EDW: block.expert_down.element(),
+    });
+
+    // 1. Default stays <= 512 threads (including at TILE_M=128, TILE_N=128, SUB_N=32
+    //    where SUB_M must default to 32 rather than 16), while a legal <= max_group_threads
+    //    override (1024-thread (128, 128, 16, 32) when device capabilities admit it) is
+    //    unconditionally admitted.
+    use seismic::device::DeviceValues;
+    let gated_statics =
+        [[("H", h), ("F", f), ("LB", 0)].as_slice(), &block.routed.expansion_statics()].concat();
+    let imp = gated_entry.offered(&device).unwrap().expect("Vulkan routed_experts offered");
+    let props = device.properties();
+    let gemm_128_region = (128 + 128) * (80 + 64 * props.value("matrix"));
+    if props.value("shared_bytes_per_group") >= gemm_128_region && props.value("max_group_threads") >= 512 {
+        let def_128 = declared::declared_at(
+            &device,
+            &gated_entry,
+            &specialize(&gated_statics, &[("TILE_M", 128), ("TILE_N", 128), ("SUB_N", 32)]),
+        )
+        .unwrap();
+        assert_eq!(
+            def_128.param("SUB_M"),
+            Some(32),
+            "TILE_M=128, TILE_N=128, SUB_N=32 must default SUB_M=32 (<= 512 threads)"
+        );
+    }
+    let gated_1024 = specialize(
+        &gated_statics,
+        &[("TILE_M", 128), ("TILE_N", 128), ("SUB_M", 16), ("SUB_N", 32)],
+    );
+    if props.value("matrix") == 1
+        && props.value("max_group_threads") >= 1024
+        && props.value("shared_bytes_per_group") >= gemm_128_region
+    {
+        assert!(
+            imp.prepared(gated_1024.clone()).is_ok(),
+            "device supporting 1024 threads and {gemm_128_region} shared bytes must admit (128, 128, 16, 32)"
+        );
+        let _ = declared::prepared(&device, &gated_entry, &gated_1024)
+            .expect("admitted 1024-thread override must prepare cleanly");
+    }
+
+    // 2. Group 192 rows so active and skipped experts both have multi-block and partial spans.
+    let rows = 192usize;
+    let m = rows as u64;
+    let tile = 32u64;
+    let routing = PackedBlock::routing(rows, 509);
+    let blocks = group_blocks(m * k, e, tile);
+    let fill = |shape: &[u64]| i32_tensor(&device, shape, &vec![-9; shape.iter().product::<u64>() as usize]);
+    let (mut counts, mut order, mut inverse, mut table, mut used) =
+        (fill(&[e]), fill(&[blocks, tile]), fill(&[m, k]), fill(&[blocks]), fill(&[1]));
+    let grouped = i32_tensor(&device, &[1], &[m as i32]);
+    routed_group::native_for_device(&device, &default_group_specialization(&device, e, k))
+        .unwrap()
+        .call(&charges, routed_group::Args {
+            first: &first_row(&device),
+            rows: &grouped,
+            routes: &i32_tensor(&device, &[m, k], &routing.routes),
+            counts: &mut counts,
+            order: &mut order,
+            inverse: &mut inverse,
+            blocks: &mut table,
+            used: &mut used,
+        })
+        .unwrap();
+    let normalized = bf16_tensor(&device, &[m, h], &routing.normalized);
+    let used_val = read_i32(&used)[0] as usize;
+    let table_host = read_i32(&table);
+    let order_host = read_i32(&order);
+
+    let step = streaming_step(&device);
+    let words = constants::MAP_WORDS as usize;
+    let (from, until, record) = (
+        constants::MAP_FROM as usize,
+        constants::MAP_UNTIL as usize,
+        constants::MAP_RECORD as usize,
+    );
+    let make_map = |keep_even: bool, all_skip: bool| {
+        let data: Vec<i32> = (0..e)
+            .flat_map(|ex| {
+                let mut w = vec![0i32; words];
+                let end = u64::MAX;
+                w[from..from + 2].copy_from_slice(&[1, 0]);
+                w[until..until + 2].copy_from_slice(&[end as u32 as i32, (end >> 32) as u32 as i32]);
+                w[record] = if all_skip || ((ex % 2 == 0) != keep_even) {
+                    -1
+                } else {
+                    -2 - ex as i32
+                };
+                w
+            })
+            .collect();
+        shared_i32(&device, &[e, words as u64], &data)
+    };
+    let even_map = make_map(true, false);
+    let empty_map = make_map(true, true);
+
+    let gated_spec_of = |tm: u64| {
+        specialize(
+            &[[("H", h), ("F", f), ("T", tile), ("LB", 0), ("CD", 1)].as_slice(), &block.routed.expansion_statics()].concat(),
+            &[("TILE_M", tm), ("TILE_N", 128), ("SUB_M", 32), ("SUB_N", 32)],
+        )
+    };
+    let up_spec_of = |tm: u64| {
+        specialize(
+            &[[("H", h), ("F", f), ("T", tile), ("CD", 1)].as_slice(), &block.routed.expansion_statics()].concat(),
+            &[("TILE_M", tm), ("TILE_N", 128), ("SUB_M", 32), ("SUB_N", 32)],
+        )
+    };
+
+    let gated_ref_k = declared::prepared(&device, &gated_entry, &gated_spec_of(64)).unwrap();
+    let gated_ref = read_bf16(
+        &gated_ref_k
+            .call(&charges, routed_experts::Args {
+                first: &first_row(&device),
+                rows: &grouped,
+                normalized: &normalized,
+                order: &order,
+                blocks: &table,
+                used: &used,
+                expert_gate: &block.expert_gate,
+                expert_up: &block.expert_up,
+                expert_down: &block.expert_down,
+                map: &absent_map(&device),
+                step: &absent_step(&device),
+                records_gate: &block.expert_gate,
+                records_up: &block.expert_up,
+                records_down: &block.expert_down,
+                gate_scale: &gate_scale,
+                up_scale: &up_scale,
+                activation: 0,
+                glu_limit: &no_limit(&device),
+                chunk_div: &no_chunk_div(&device),
+            })
+            .unwrap()
+            .value,
+    );
+    let up_ref_k = declared::prepared(&device, &up_entry, &up_spec_of(64)).unwrap();
+    let up_ref = read_bf16(
+        &up_ref_k
+            .call(&charges, routed_experts_up::Args {
+                first: &first_row(&device),
+                rows: &grouped,
+                normalized: &normalized,
+                order: &order,
+                blocks: &table,
+                used: &used,
+                expert_up: &block.expert_up,
+                expert_down: &block.expert_down,
+                map: &absent_map(&device),
+                step: &absent_step(&device),
+                records_up: &block.expert_up,
+                records_down: &block.expert_down,
+                up_scale: &up_scale,
+                activation: 2,
+                chunk_div: &no_chunk_div(&device),
+            })
+            .unwrap()
+            .value,
+    );
+
+    let poison = vec![3.25f32; (blocks * tile * h) as usize];
+    for tm in [32u64, 64] {
+        let gk = declared::prepared(&device, &gated_entry, &gated_spec_of(tm)).unwrap();
+        let uk = declared::prepared(&device, &up_entry, &up_spec_of(tm)).unwrap();
+
+        // Active even experts + skipped odd experts.
+        let mut g_out = bf16_tensor(&device, &[blocks, tile, h], &poison);
+        let mut u_out = bf16_tensor(&device, &[blocks, tile, h], &poison);
+        let mut batch = seismic::NativeTensorBatch::new(&charges);
+        batch
+            .push(
+                &gk,
+                routed_experts::Args {
+                    first: &first_row(&device),
+                    rows: &grouped,
+                    normalized: &normalized,
+                    order: &order,
+                    blocks: &table,
+                    used: &used,
+                    expert_gate: &block.expert_gate,
+                    expert_up: &block.expert_up,
+                    expert_down: &block.expert_down,
+                    map: &even_map,
+                    step: &step,
+                    records_gate: &block.expert_gate,
+                    records_up: &block.expert_up,
+                    records_down: &block.expert_down,
+                    gate_scale: &gate_scale,
+                    up_scale: &up_scale,
+                    activation: 0,
+                    glu_limit: &no_limit(&device),
+                    chunk_div: &no_chunk_div(&device),
+                },
+                routed_experts::OutputArgs { value: &mut g_out },
+            )
+            .unwrap();
+        batch
+            .push(
+                &uk,
+                routed_experts_up::Args {
+                    first: &first_row(&device),
+                    rows: &grouped,
+                    normalized: &normalized,
+                    order: &order,
+                    blocks: &table,
+                    used: &used,
+                    expert_up: &block.expert_up,
+                    expert_down: &block.expert_down,
+                    map: &even_map,
+                    step: &step,
+                    records_up: &block.expert_up,
+                    records_down: &block.expert_down,
+                    up_scale: &up_scale,
+                    activation: 2,
+                    chunk_div: &no_chunk_div(&device),
+                },
+                routed_experts_up::OutputArgs { value: &mut u_out },
+            )
+            .unwrap();
+        batch.submit().unwrap().wait().unwrap();
+        let (ga, ua) = (read_bf16(&g_out), read_bf16(&u_out));
+        for b in 0..used_val {
+            let ex = table_host[b];
+            for r in 0..tile as usize {
+                let row_off = (b * tile as usize + r) * h as usize;
+                if ex % 2 != 0 {
+                    assert!(
+                        ga[row_off..row_off + h as usize].iter().all(|&v| v == 3.25),
+                        "routed_experts TM={tm} touched skipped block {b} (expert {ex})"
+                    );
+                    assert!(
+                        ua[row_off..row_off + h as usize].iter().all(|&v| v == 3.25),
+                        "routed_experts_up TM={tm} touched skipped block {b} (expert {ex})"
+                    );
+                } else if order_host[b * tile as usize + r] >= 0 {
+                    assert_eq!(
+                        &ga[row_off..row_off + h as usize],
+                        &gated_ref[row_off..row_off + h as usize],
+                        "routed_experts TM={tm} active mismatch at block {b} row {r}"
+                    );
+                    assert_eq!(
+                        &ua[row_off..row_off + h as usize],
+                        &up_ref[row_off..row_off + h as usize],
+                        "routed_experts_up TM={tm} active mismatch at block {b} row {r}"
+                    );
+                }
+            }
+        }
+
+        // All-skipped pass (`span_count == 0` indirect dispatch).
+        let mut g_empty = bf16_tensor(&device, &[blocks, tile, h], &poison);
+        let mut batch = seismic::NativeTensorBatch::new(&charges);
+        batch
+            .push(
+                &gk,
+                routed_experts::Args {
+                    first: &first_row(&device),
+                    rows: &grouped,
+                    normalized: &normalized,
+                    order: &order,
+                    blocks: &table,
+                    used: &used,
+                    expert_gate: &block.expert_gate,
+                    expert_up: &block.expert_up,
+                    expert_down: &block.expert_down,
+                    map: &empty_map,
+                    step: &step,
+                    records_gate: &block.expert_gate,
+                    records_up: &block.expert_up,
+                    records_down: &block.expert_down,
+                    gate_scale: &gate_scale,
+                    up_scale: &up_scale,
+                    activation: 0,
+                    glu_limit: &no_limit(&device),
+                    chunk_div: &no_chunk_div(&device),
+                },
+                routed_experts::OutputArgs { value: &mut g_empty },
+            )
+            .unwrap();
+        batch.submit().unwrap().wait().unwrap();
+        assert!(
+            read_bf16(&g_empty).iter().all(|&v| v == 3.25),
+            "routed_experts TM={tm} all-skipped pass must leave output untouched"
+        );
+    }
+
+    // 3. Mapped multi-subtile (`T = 96, TILE_M = 32` -> 3 subtiles per block) with
+    //    skipped odd experts and distinctive rows populating all 3 subtiles (0..32,
+    //    32..64, 64..96) of active even experts.
+    let sub_tile = 96u64;
+    let sub_rows = 256usize;
+    let sub_m = sub_rows as u64;
+    let sub_routing = PackedBlock::routing(sub_rows, 521);
+    let sub_blocks = group_blocks(sub_m * k, e, sub_tile);
+    let (mut scounts, mut sorder, mut sinverse, mut stable, mut sused) = (
+        fill(&[e]),
+        fill(&[sub_blocks, sub_tile]),
+        fill(&[sub_m, k]),
+        fill(&[sub_blocks]),
+        fill(&[1]),
+    );
+    let sgrouped = i32_tensor(&device, &[1], &[sub_m as i32]);
+    routed_group::native_for_device(&device, &default_group_specialization(&device, e, k))
+        .unwrap()
+        .call(&charges, routed_group::Args {
+            first: &first_row(&device),
+            rows: &sgrouped,
+            routes: &i32_tensor(&device, &[sub_m, k], &sub_routing.routes),
+            counts: &mut scounts,
+            order: &mut sorder,
+            inverse: &mut sinverse,
+            blocks: &mut stable,
+            used: &mut sused,
+        })
+        .unwrap();
+    let snormalized = bf16_tensor(&device, &[sub_m, h], &sub_routing.normalized);
+    let sused_val = read_i32(&sused)[0] as usize;
+    let stable_host = read_i32(&stable);
+    let sorder_host = read_i32(&sorder);
+    let has_three_subtiles = (0..sused_val).any(|b| {
+        stable_host[b] % 2 == 0
+            && sorder_host[b * sub_tile as usize] >= 0
+            && sorder_host[b * sub_tile as usize + 32] >= 0
+            && sorder_host[b * sub_tile as usize + 64] >= 0
+    });
+    assert!(has_three_subtiles, "T=96 witness must populate all 3 subtiles of an active block");
+
+    let gated_t96_tm32 = declared::prepared(
+        &device,
+        &gated_entry,
+        &specialize(
+            &[[("H", h), ("F", f), ("T", sub_tile), ("LB", 0), ("CD", 1)].as_slice(), &block.routed.expansion_statics()].concat(),
+            &[("TILE_M", 32), ("TILE_N", 128), ("SUB_M", 32), ("SUB_N", 32)],
+        ),
+    )
+    .unwrap();
+    let sub_ref = read_bf16(
+        &gated_t96_tm32
+            .call(&charges, routed_experts::Args {
+                first: &first_row(&device),
+                rows: &sgrouped,
+                normalized: &snormalized,
+                order: &sorder,
+                blocks: &stable,
+                used: &sused,
+                expert_gate: &block.expert_gate,
+                expert_up: &block.expert_up,
+                expert_down: &block.expert_down,
+                map: &absent_map(&device),
+                step: &absent_step(&device),
+                records_gate: &block.expert_gate,
+                records_up: &block.expert_up,
+                records_down: &block.expert_down,
+                gate_scale: &gate_scale,
+                up_scale: &up_scale,
+                activation: 0,
+                glu_limit: &no_limit(&device),
+                chunk_div: &no_chunk_div(&device),
+            })
+            .unwrap()
+            .value,
+    );
+    let sub_poison = vec![3.25f32; (sub_blocks * sub_tile * h) as usize];
+    let mut sub_out = bf16_tensor(&device, &[sub_blocks, sub_tile, h], &sub_poison);
+    let mut batch = seismic::NativeTensorBatch::new(&charges);
+    batch
+        .push(
+            &gated_t96_tm32,
+            routed_experts::Args {
+                first: &first_row(&device),
+                rows: &sgrouped,
+                normalized: &snormalized,
+                order: &sorder,
+                blocks: &stable,
+                used: &sused,
+                expert_gate: &block.expert_gate,
+                expert_up: &block.expert_up,
+                expert_down: &block.expert_down,
+                map: &even_map,
+                step: &step,
+                records_gate: &block.expert_gate,
+                records_up: &block.expert_up,
+                records_down: &block.expert_down,
+                gate_scale: &gate_scale,
+                up_scale: &up_scale,
+                activation: 0,
+                glu_limit: &no_limit(&device),
+                chunk_div: &no_chunk_div(&device),
+            },
+            routed_experts::OutputArgs { value: &mut sub_out },
+        )
+        .unwrap();
+    batch.submit().unwrap().wait().unwrap();
+    let sub_actual = read_bf16(&sub_out);
+    for b in 0..sused_val {
+        let ex = stable_host[b];
+        for r in 0..sub_tile as usize {
+            let row_off = (b * sub_tile as usize + r) * h as usize;
+            if ex % 2 != 0 {
+                assert!(
+                    sub_actual[row_off..row_off + h as usize].iter().all(|&v| v == 3.25),
+                    "T=96, TM=32 touched skipped block {b} (expert {ex}) row {r}"
+                );
+            } else if sorder_host[b * sub_tile as usize + r] >= 0 {
+                assert_eq!(
+                    &sub_actual[row_off..row_off + h as usize],
+                    &sub_ref[row_off..row_off + h as usize],
+                    "T=96, TM=32 active mismatch at block {b} row {r}"
+                );
+            }
+        }
+    }
+}
+

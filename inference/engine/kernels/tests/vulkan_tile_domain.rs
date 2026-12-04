@@ -70,3 +70,81 @@ fn every_vulkan_user_of_the_projection_gemm_excludes_its_spilling_sub_tile() {
     }
     assert!(users > 0, "no implementation uses the template");
 }
+
+#[test]
+fn vulkan_routed_experts_default_sub_m_respects_128_thread_matrix_device() {
+    use magnitude_kernels::routed_experts;
+    use seismic::{BackendName, Element, EntryContract};
+    use seismic_lang::registry::Layout;
+
+    struct OverrideDevice {
+        overrides: &'static [(&'static str, u64)],
+    }
+
+    impl seismic::device::DeviceValues for OverrideDevice {
+        fn value(&self, name: &str) -> u64 {
+            self.overrides
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| *v)
+                .unwrap_or_else(|| seismic::device::BackendFloor(BackendName::Vulkan).value(name))
+        }
+
+        fn measured(&self, name: &str) -> Option<u64> {
+            seismic::device::BackendFloor(BackendName::Vulkan).measured(name)
+        }
+    }
+
+    let bf16 = Element::bf16();
+    let iq2xs = Element::stored("iq2xs", Layout::Rows16).unwrap();
+    let iq3xxs = Element::stored("iq3xxs", Layout::Rows16).unwrap();
+    let elements = [
+        ("A", bf16),
+        ("EGW", iq2xs),
+        ("EUW", iq2xs),
+        ("EDW", iq3xxs),
+    ];
+    let dims = [
+        ("H", 2048u64),
+        ("F", 512),
+        ("E", 256),
+        ("GS", 0),
+        ("US", 0),
+        ("X", 0),
+        ("QS", 0),
+        ("R", 1),
+        ("LB", 0),
+        ("M", 1024),
+        ("B", 256),
+        ("T", 32),
+    ];
+
+    for (label, overrides, expected_sub_m) in [
+        ("128-thread matrix device", &[("matrix", 1u64), ("max_group_threads", 128u64)][..], 32u64),
+        ("256-thread matrix device", &[("matrix", 1u64), ("max_group_threads", 256u64)][..], 16u64),
+        ("1024-thread non-matrix device", &[("matrix", 0u64), ("max_group_threads", 1024u64)][..], 32u64),
+    ] {
+        let dev = OverrideDevice { overrides };
+        let params = routed_experts::Entry::contract_default_params(
+            BackendName::Vulkan,
+            Some(&dev),
+            &elements,
+            &dims,
+        )
+        .unwrap_or_else(|e| panic!("{label}: default params failed: {e}"));
+        let sub_m = params
+            .iter()
+            .find(|(k, _)| *k == "SUB_M")
+            .map(|(_, v)| *v)
+            .expect("SUB_M present");
+        assert_eq!(sub_m, expected_sub_m, "{label}: unexpected default SUB_M ({params:?})");
+        routed_experts::Entry::contract_admit(
+            BackendName::Vulkan,
+            Some(&dev),
+            &elements,
+            &dims,
+            &params,
+        )
+        .unwrap_or_else(|e| panic!("{label}: default params failed contract_admit ({params:?}): {e}"));
+    }
+}
