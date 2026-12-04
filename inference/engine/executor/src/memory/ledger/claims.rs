@@ -464,6 +464,14 @@ impl Cached {
         self.ledger().state().entry(self.id()).releasing
     }
 
+    /// Total live and deferred-releasing backing tracked for this entry under
+    /// one atomic ledger snapshot.
+    pub fn total_bytes(&self) -> u64 {
+        let mut state = self.ledger().state();
+        let entry = state.entry(self.id());
+        entry.bytes.saturating_add(entry.releasing)
+    }
+
     /// What claims of the process took of it in process since its holder
     /// last asked, read once: pooled cache's granules stay its holder's
     /// until it frees them, and those claims allocate the bytes only then,

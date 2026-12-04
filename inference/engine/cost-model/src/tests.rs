@@ -411,6 +411,57 @@ fn bank_prices_step_accounts_for_host_tier_and_prompt_uses_group_stage() {
     close(tiered_prompt - whole_prompt, expected_stage);
 }
 
+/// `BankPrices::resident_routed_prompt_seconds` prices the unwindowed resident
+/// form (`windows = 1`, `launches = 1`, zero misses) rather than inheriting
+/// `windows > 1` from a windowed streamed bank.
+#[test]
+fn resident_routed_prompt_seconds_ignores_streamed_bank_windows() {
+    let read = ReadLine::new(4e-4, 1. / 2e9).unwrap();
+    let lines = ExpertLines::reference(ExpertLines::REFERENCE_RECORD);
+    let experts = vec![32u64, 32];
+    let layers = StreamedLayers::new(experts.clone(), 4, std::sync::Arc::from([lines, lines]));
+    let pass_spec = || {
+        let mut rates = figures().rates;
+        rates.launch = 1e-5;
+        ExpertPass::new(
+            rates,
+            vec![
+                (RoutedKind(0), vec![Bytes { format: Q4K, bytes: ExpertLines::REFERENCE_RECORD }], vec![Flops { format: Q4K, flops: 2 * ExpertLines::REFERENCE_RECORD }]),
+                (RoutedKind(0), vec![Bytes { format: Q4K, bytes: ExpertLines::REFERENCE_RECORD }], vec![Flops { format: Q4K, flops: 2 * ExpertLines::REFERENCE_RECORD }]),
+            ],
+            HostReads::Read,
+        )
+    };
+    let pass = pass_spec();
+    let routed = PassLayers::of(&pass, experts, 4);
+    let compute = FormSeconds { resident: 0.010, streamed: 0.012 };
+    let rates = WorkloadRates::prior(0.012, 100., 512., 0.1);
+    let windowed = BankPrices::new(layers, pass, routed, 4, read, compute, rates, 256, 512, 8);
+
+    // Independently compute unwindowed resident routed seconds for 2 launches
+    // of 256 rows across 2 layers (E=32, k=4, windows=1, zero misses).
+    let ref_pass = pass_spec();
+    let union = seismic_measure::pricing::expert_union(32, 4, 256);
+    let padded = crate::bank::routed_padded_choices(union, (256 * 4) as f64);
+    let independent_resident = 2.0 * 2.0 * ref_pass.kind_seconds(RoutedKind(0), union, padded);
+
+    let unwindowed = BankPrices::new(
+        StreamedLayers::new(vec![32u64, 32], 4, std::sync::Arc::from([lines, lines])),
+        pass_spec(),
+        PassLayers::of(&pass_spec(), vec![32u64, 32], 4),
+        1,
+        read,
+        compute,
+        rates,
+        256,
+        512,
+        8,
+    );
+    let resident_routed = windowed.resident_routed_prompt_seconds();
+    close(resident_routed, independent_resident);
+    close(resident_routed, unwindowed.resident_routed_prompt_seconds());
+}
+
 /// `StreamedLayers::path_records` scales `ahead` staging records with
 /// `decode_rows` so multi-row verify bursts do not starve cross-layer hints,
 /// while preserving `reserve` from the single-row release wait when it already

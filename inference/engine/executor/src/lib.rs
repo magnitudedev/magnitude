@@ -184,7 +184,7 @@ pub use planning::{
     LowRankQueryBinding, PickedBinding,
     PooledBinding, MAX_DRAFT_PROPOSALS, MAX_IMAGE_CELLS, MarkovBinding,
     MixerProgramSlot, ModelLoadPlan, NGramBinding, NGramGateForm, NGramTaps, NoBank, MemoryBudget, PlanForm, StoreBudget, WholeFit, NativeGraphCharge, ParallelBinding,
-    PassLaunches, PlanForms, PlanPrices, PlanSteps, PerLayerBinding, PerLayerEntryBinding, PlannedDevice, PlannedMethod, ProgramPlan,
+    PassLaunches, PlanForms, PlanPrices, PlanSteps, PerLayerBinding, PerLayerEntryBinding, PlannedDevice, PlannedMethod, ProgramPlan, StreamedPrefillCosts,
     ReadoutBinding, ReadoutClassChoice, ReadoutHead, RecurrentBinding, RecurrentForm, ResolvedPolicy,
     ResourceBytes, ResourceCapacity, ResourceLimits, StepAllowances, EVALUATION_PREFILL_ROWS, PrefillAllowance, ResourcePlan, ResourcePlanner, RoutedBinding,
     AbsorbedQueryBinding, AbsorbedQueryShape, GroupedOutputBinding, GroupedOutputShape, ScalableWeight, SealedGraphHostBytes,

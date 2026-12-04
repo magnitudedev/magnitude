@@ -430,6 +430,14 @@ impl BankPrices {
         )
     }
 
+    /// A whole-context prompt's resident routed seconds in the unwindowed
+    /// resident form (`windows = 1`, `launches = 1` of `region_rows`, zero
+    /// storage misses): the routed component inside
+    /// [`WorkloadRates::prefill_tokens_per_s`].
+    pub fn resident_routed_prompt_seconds(&self) -> f64 {
+        routed_prompt_seconds(&self.pass, &self.routed, 1, self.region_rows, self.prompt_rows, 1, &|_| 0.0)
+    }
+
     /// The prior's rates.
     pub fn rates(&self) -> WorkloadRates {
         self.rates

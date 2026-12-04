@@ -19,6 +19,19 @@ pub type PlanForms = dyn Fn(u32, u32) -> Result<FormSeconds, AssessmentError>;
 /// streamed form's).
 pub type PlanSteps = dyn Fn(&ModelDefinition, &ExecutionPlanDraft) -> Result<Box<PlanForms>, AssessmentError>;
 
+/// Measured decode-step and whole-context prefill seconds for a banked
+/// execution plan, priced through [`BankPrices`] (disjoint non-routed
+/// prefill compute + streamed routed pass compute and miss transfers across
+/// device, host, and file tiers).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamedPrefillCosts {
+    pub decode_step_s: f64,
+    pub prefill_prompt_s: f64,
+    pub non_routed_prompt_s: f64,
+    pub routed_prompt_s: f64,
+    pub held_pass: u64,
+}
+
 /// The prices of a plan's holdings: the executor's costs, the machine's
 /// streamed figures, and its decode step in each form.
 pub struct PlanPrices {
@@ -256,6 +269,72 @@ impl PlanPrices {
         ))
     }
 
+    /// Measured decode-step and whole-context prefill seconds for `banked`
+    /// priced through [`Self::of_bank`] at its actual settled pass length
+    /// `held_pass` (`charge.held_pass`). Prefill decomposes into disjoint
+    /// non-routed resident compute plus streamed routed pass compute and miss
+    /// transfers (removing the resident routed component from `prior.rates` so
+    /// routed compute is not double-counted). Returns `Pending` or
+    /// `Unavailable` whenever the underlying bank/compute prices are missing.
+    pub fn streamed_prefill_costs(
+        &self,
+        banked: &ExecutionPlanDraft,
+        definition: &ModelDefinition,
+        held_pass: u64,
+    ) -> Result<Priced<StreamedPrefillCosts>, PlanError> {
+        let bank = banked.load().expert_bank().ok_or_else(|| {
+            PlanError::ResourcePlanning("streamed_prefill_costs requires an expert bank".into())
+        })?;
+        if held_pass == 0 {
+            return Ok(Priced::Unavailable("held pass length is zero".into()));
+        }
+        let bank_prices = match self.of_bank(banked, definition)? {
+            Priced::Measured(prices) => prices,
+            Priced::Pending(reason) => return Ok(Priced::Pending(reason)),
+            Priced::Unavailable(reason) => return Ok(Priced::Unavailable(reason)),
+        };
+        let held = bank.held_slots(bank.slots, bank.host_slots);
+        let decode_step_s = bank_prices.step_seconds(&held);
+        let routed_prompt_s = bank_prices.prompt_seconds(held_pass, &held);
+        let prefill_tps = bank_prices.rates().prefill_tokens_per_s;
+        let resident_total_prompt_s = if prefill_tps.is_finite() && prefill_tps > 0.0 {
+            definition.decoder.context_limit as f64 / prefill_tps
+        } else {
+            return Ok(Priced::Unavailable(
+                "resident prefill rate is unavailable".into(),
+            ));
+        };
+        // `prior.rates` prices the whole unwindowed resident form at one launch
+        // of `region_rows` per pass; subtract its unwindowed resident routed
+        // component (`windows = 1`, `launches = 1`, zero misses) so routed
+        // compute is replaced by `routed_prompt_s` without double-counting or
+        // inheriting the streamed bank's `windows`. Any negative or non-finite
+        // residual is inconsistent and reported as `Unavailable` (never masked
+        // to 0.0) so callers retain the baseline.
+        let resident_routed_prompt_s = bank_prices.resident_routed_prompt_seconds();
+        let non_routed_prompt_s = resident_total_prompt_s - resident_routed_prompt_s;
+        if !decode_step_s.is_finite()
+            || decode_step_s <= 0.0
+            || !routed_prompt_s.is_finite()
+            || routed_prompt_s < 0.0
+            || !resident_routed_prompt_s.is_finite()
+            || resident_routed_prompt_s < 0.0
+            || !non_routed_prompt_s.is_finite()
+            || non_routed_prompt_s < 0.0
+        {
+            return Ok(Priced::Unavailable(format!(
+                "inconsistent streamed prefill cost decomposition: decode={decode_step_s}, resident_total={resident_total_prompt_s}, resident_routed={resident_routed_prompt_s}, streamed_routed={routed_prompt_s}"
+            )));
+        }
+        Ok(Priced::Measured(StreamedPrefillCosts {
+            decode_step_s,
+            prefill_prompt_s: non_routed_prompt_s + routed_prompt_s,
+            non_routed_prompt_s,
+            routed_prompt_s,
+            held_pass,
+        }))
+    }
+
     /// Measured per-layer miss cost in seconds per byte (`1 / B_miss,l`) for
     /// ordering the 1D marginal-value VRAM residency schedule:
     /// - On unified memory (`Placer::Bank`), every layer misses along the same
@@ -355,4 +434,6 @@ pub(crate) fn measured<T>(priced: Priced<T>) -> Result<T, PlanError> {
         Priced::Unavailable(reason) => Err(PlanError::Unavailable(reason)),
     }
 }
+
+
 

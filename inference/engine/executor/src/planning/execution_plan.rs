@@ -1889,20 +1889,22 @@ impl ExecutionPlanDraft {
         let mut most: Option<magnitude_cost_model::HeldSlots> = None;
         let mut chosen: Option<ChosenPassCandidate> = None;
         for pass in super::pass_ladder(*places) {
-            // Try the fastest configuration first: recorded prefill graphs,
-            // unchunked `routed_experts`, and device-resident `merged.experts`
-            // (`(false, 1, false)`). Only when headroom cannot hold that
-            // configuration for a multi-launch pass do we elide prefill-only
-            // device graph executables (`direct_prefill_once = true`), step
-            // `pass_chunk_div` (`2`, `4`) on CUDA, and finally (only if
-            // `Store::Device` does not fit) place `merged.experts` in
-            // host-mapped shared memory (`pass_experts_shared = true`) on split
-            // discrete devices with spare host RAM.
+            // On backends whose graphs cannot update in flight (CUDA), always
+            // submit multi-launch prefill plans directly (`direct_prefill_once
+            // = true`) rather than recording per-slot device graph executables:
+            // prefill kernels (M >= 65) run orders of magnitude longer than a
+            // direct launch, while recording/updating/evicting multi-pass
+            // prefill graphs triggers repeated `device.drain()` and
+            // `cuGraphInstantiate` stalls and wastes graph-pool VRAM.
+            // Only when headroom cannot hold unchunked device-resident
+            // `merged.experts` (`(true, 1, false)`) do we step `pass_chunk_div`
+            // (`2`, `4`) on CUDA and finally fall back to host-mapped shared
+            // memory (`pass_experts_shared = true`) on split discrete devices
+            // with spare host RAM.
             let candidates: &[(bool, u64, bool)] = if pass == PassLaunches::FLOOR {
                 &[(false, 1, false)]
             } else if backend.supports_prefill_chunk_div() && linked_host {
                 &[
-                    (false, 1, false),
                     (true, 1, false),
                     (true, 2, false),
                     (true, 4, false),
@@ -1911,9 +1913,9 @@ impl ExecutionPlanDraft {
                     (true, 4, true),
                 ]
             } else if backend.supports_prefill_chunk_div() {
-                &[(false, 1, false), (true, 1, false), (true, 2, false), (true, 4, false)]
+                &[(true, 1, false), (true, 2, false), (true, 4, false)]
             } else if !backend.graphs_update_in_flight() {
-                &[(false, 1, false), (true, 1, false)]
+                &[(true, 1, false)]
             } else {
                 &[(false, 1, false)]
             };
@@ -7030,8 +7032,9 @@ mod tests {
             "direct_prefill_once must reduce startup recorded_graph_bytes"
         );
 
-        // 1) Ample headroom: settle_bank keeps recorded graphs (`direct_prefill_once=false`,
-        // `pass_chunk_div=1`, `pass_experts_shared=false`) rather than eliding unnecessarily.
+        // 1) Ample headroom (`m8 + idle_8 + 256 MiB`) on discrete CUDA
+        // (`HostTier::Linked`) reaches `pass >= 8` with `direct_prefill_once=true`,
+        // `pass_chunk_div=1`, and `Store::Device` (`pass_experts_shared=false`).
         let ample_budget = super::MemoryBudget::fixed(
             m8.saturating_add(idle_8).saturating_add(256 << 20),
             Some(32_u64 << 30),
@@ -7043,10 +7046,42 @@ mod tests {
             .unwrap()
             .unwrap();
         let ample_bank = ample_planned.draft().load().expert_bank().unwrap();
-        assert!(ample_bank.pass >= pass8);
-        assert!(!ample_bank.direct_prefill_once, "ample headroom must not elide prefill graphs");
+        assert!(
+            ample_bank.pass >= pass8,
+            "ample_budget must reach pass>=8, got pass={:?} slots={} direct={} cd={} shared={}",
+            ample_bank.pass,
+            ample_bank.slots,
+            ample_bank.direct_prefill_once,
+            ample_bank.pass_chunk_div,
+            ample_bank.pass_experts_shared,
+        );
+        assert!(ample_bank.direct_prefill_once, "CUDA multi-launch prefill must use direct_prefill_once even with ample headroom");
         assert_eq!(ample_bank.pass_chunk_div, 1, "ample headroom must not chunk routed_experts");
         assert!(!ample_bank.pass_experts_shared, "ample headroom must retain Store::Device");
+
+        // 1b) With sufficient retained decode room (full 12 GiB card budget),
+        // settle_bank reaches `pass >= 8` with `direct_prefill_once=true`,
+        // `pass_chunk_div=1`, and `Store::Device`.
+        let full_card_budget = super::MemoryBudget::fixed(12_u64 << 30, Some(32_u64 << 30));
+        let (full_card_planned, ()) = draft
+            .with_held_experts(&definition, bound, &synthetic(), &full_card_budget, |_, _| {
+                Ok::<_, PlanError>(Ok(()))
+            })
+            .unwrap()
+            .unwrap();
+        let full_card_bank = full_card_planned.draft().load().expert_bank().unwrap();
+        assert!(
+            full_card_bank.pass >= pass8,
+            "full 12 GiB budget with retained decode room must reach pass>=8, got pass={:?} slots={} direct={} cd={} shared={}",
+            full_card_bank.pass,
+            full_card_bank.slots,
+            full_card_bank.direct_prefill_once,
+            full_card_bank.pass_chunk_div,
+            full_card_bank.pass_experts_shared,
+        );
+        assert!(full_card_bank.direct_prefill_once);
+        assert_eq!(full_card_bank.pass_chunk_div, 1);
+        assert!(!full_card_bank.pass_experts_shared);
 
         // 2) Moderate headroom between `idle_8_cd4` and `idle_8_direct`:
         // settle_bank reaches at least `pass = 8` (and may reach `pass = 10`
@@ -8454,6 +8489,7 @@ mod tests {
         assert_eq!(admit_err.resource, crate::ResourceKind::DeviceMemory);
         assert_eq!(admit_err.available, impossible_cap);
         assert!(admit_err.required >= 32 * MIB);
+    }
 
     /// When `prune_boundary_sited_layers` refuses boundary-parked CPU sites on
     /// a non-`parks_in_kernels` tiered Vulkan bank (shrinking `mandatory_bytes`

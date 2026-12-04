@@ -1774,31 +1774,63 @@ pub(super) struct IdleClass {
     /// Measured wall-clock seconds to allocate and warm this group class from
     /// cold (`claim_group_class`), used to value `CacheKind::GraphSlots` on the
     /// ledger in the same seconds-per-byte units as `CacheKind::Bank`.
-    rebuild_seconds: f64,
+    /// `None` until measured at runtime.
+    rebuild_seconds: Option<f64>,
 }
 
 impl IdleClass {
     pub(super) fn record_rebuild(&mut self, seconds: f64, incremental: bool) {
         if seconds.is_finite() && seconds >= 0.0 {
             if incremental {
-                self.rebuild_seconds += seconds;
+                self.rebuild_seconds = Some(self.rebuild_seconds.unwrap_or(0.0) + seconds);
             } else {
-                self.rebuild_seconds = seconds;
+                self.rebuild_seconds = Some(seconds);
             }
         }
     }
 
-    pub(super) fn rebuild_seconds(&self) -> f64 {
+    pub(super) fn measured_rebuild_seconds(&self) -> Option<f64> {
         self.rebuild_seconds
+    }
+
+    pub(super) fn rebuild_seconds(&self) -> f64 {
+        self.rebuild_seconds.unwrap_or(0.0)
     }
 
     pub(super) fn bytes(&self) -> u64 {
         self.cached.iter().map(crate::memory::ledger::Cached::bytes).sum()
     }
 
+    pub(super) fn bytes_in(&self, store: &seismic::StoreIdentity) -> u64 {
+        self.cached
+            .iter()
+            .filter(|cached| cached.store() == *store)
+            .map(crate::memory::ledger::Cached::bytes)
+            .sum()
+    }
+
+    /// Total device backing in `store` (`bytes + releasing`) owned by this
+    /// idle class and detached when its prompt group retires, preserved even
+    /// after ledger eviction moves part or all of `bytes` into `releasing`.
+    pub(super) fn detached_bytes_in(&self, store: &seismic::StoreIdentity) -> u64 {
+        self.cached
+            .iter()
+            .filter(|cached| cached.store() == *store)
+            .map(crate::memory::ledger::Cached::total_bytes)
+            .sum()
+    }
+
     pub(super) fn value(&self, value: crate::memory::ledger::Value) {
         for cached in &self.cached {
             cached.value(value);
+        }
+    }
+
+    pub(super) fn value_in(&self, store: &seismic::StoreIdentity, value: crate::memory::ledger::Value) {
+        for cached in &self.cached {
+            if cached.store() == *store {
+                cached.value(value);
+            }
         }
     }
     /// Idle `claims`, a class's committed in place, as cache, recording
@@ -1833,7 +1865,7 @@ impl IdleClass {
     /// (`AllocatedResources::release_idle_slots`).
     pub(super) fn release(&mut self) -> Vec<crate::memory::ledger::Cached> {
         self.places = None;
-        self.rebuild_seconds = 0.0;
+        self.rebuild_seconds = None;
         std::mem::take(&mut self.cached)
     }
 
