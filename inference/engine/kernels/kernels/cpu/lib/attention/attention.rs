@@ -544,33 +544,15 @@ pub fn sink_weight(sink: f32, maximum: f32) -> f32 {
     }
 }
 
-/// Cody-Waite reduction of `exp`: n ln 2 split into a short C1 (exact in
-/// n C1) and its remainder C2.
-const LN2_HIGH: f32 = 0.693_359_375;
-const LN2_LOW: f32 = -2.121_944_4e-4;
-/// `exp`'s polynomial in the reduced argument r: e^r = 1 + r + r^2 p(r).
-const EXP_POLYNOMIAL: [f32; 6] = [1.987_569_1e-4, 1.398_199_9e-3, 8.333_452e-3, 4.166_579_6e-2, 0.166_666_65, 0.5];
+use seismic::cpu::math::{EXP_POLYNOMIAL, LN2_HIGH, LN2_LOW};
 
 /// e^x of the attention softmax (its weights, carries, partition merge and
 /// sink weights), within two ulps, the same bits on every tier and
-/// platform: [`F8::exp`] lane by lane, operation for operation (a
-/// platform's `expf` is neither vectorizable nor the same everywhere). x
-/// is clamped to [-104, 89], past which e^x is 0 or infinite in F32: x = n
-/// ln 2 + r, n = floor(x log2 e + 1/2), |r| <= ln 2 / 2, and 2^n applies as
-/// two powers of two, so every intermediate is normal. NaN stays NaN.
+/// platform: [`F8::exp`] lane by lane, operation for operation (delegating to
+/// [`seismic::cpu::math::fast_exp`]).
 #[inline(always)]
 pub fn exp(x: f32) -> f32 {
-    let clamped = x.max(-104.0).min(89.0);
-    let n = (clamped * std::f32::consts::LOG2_E + 0.5).floor();
-    let r = n.mul_add(-LN2_LOW, n.mul_add(-LN2_HIGH, clamped));
-    let [p0, p1, p2, p3, p4, p5] = EXP_POLYNOMIAL;
-    let p = p0.mul_add(r, p1).mul_add(r, p2).mul_add(r, p3).mul_add(r, p4).mul_add(r, p5);
-    let y = p.mul_add(r * r, r) + 1.0;
-    let (n, bias) = (n as i32, 127);
-    let low = f32::from_bits((((n >> 1) + bias) as u32) << 23);
-    let high = f32::from_bits((((n - (n >> 1)) + bias) as u32) << 23);
-    let y = y * low * high;
-    if x.is_nan() { x } else { y }
+    math::fast_exp(x)
 }
 
 /// One query head's output stored to `A`: `accumulator / max(denominator,

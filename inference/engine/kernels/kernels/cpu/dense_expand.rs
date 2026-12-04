@@ -5,7 +5,7 @@
 // it projects against every normalized row and combines as the portable body
 // publishes: the `glu` of gate and up, `act` by the `activation` code.
 
-use lib::core::functions;
+use lib::core::{activation, functions};
 use lib::projection::projection;
 
 #[inline(always)]
@@ -31,6 +31,7 @@ fn dense_expand_rows<L: Isa, E: Elements>(
     let quantized = (cx.param_int8() == 1).then(|| unsafe {
         projection::quantized(cx.scratch_quantized(), 0, o, h, projection::tiled(o, &[&cx.arg_gate_weight(), &cx.arg_up_weight()]))
     });
+    let mut buf = [0.0f32; projection::MAX_ROWS];
     projection::project_pair_staged_arithmetic(
         (&gate_weight, rows.start),
         (&up_weight, rows.start),
@@ -38,12 +39,11 @@ fn dense_expand_rows<L: Isa, E: Elements>(
         normalized,
         quantized,
         |row, gate, up| {
+            let out_slice = &mut buf[..rows.len()];
+            functions::glu_slice::<E::A>(function, limit, (gate_scale, up_scale), gate, up, out_slice);
             // SAFETY: each work item writes its own columns of every row.
-            let mut out = unsafe { result.span_mut([row, rows.start], rows.len()) };
-            let pairs = out.iter_mut().zip(gate).zip(up).map(|((target, gate), up)| (target, *gate, *up));
-            functions::glu_row::<E::A, _>(function, limit, (gate_scale, up_scale), pairs, |mut target, value| {
-                target.set(value)
-            });
+            let out = unsafe { result.span_mut([row, rows.start], rows.len()) };
+            activation::store::<E::A>(out_slice, out);
         },
     );
 }

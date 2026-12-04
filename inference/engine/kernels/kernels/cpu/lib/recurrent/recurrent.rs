@@ -228,6 +228,433 @@ fn update_and_dot(values: &mut [f32], key: &[f32], query: &[f32], residual: f32)
     combine(lanes)
 }
 
+/// Single-pass fused scale, dot, update, and output dot of one state row
+/// `src` -> `dst` (`w <= 256` floats), keeping the entire row in L1/registers
+/// instead of two full read+write passes over `state` plus `delta` copies.
+/// Preserves the exact rounding and lane-reduction order of `scale_and_dot`
+/// followed by `update_and_dot`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn fused_row_step(
+    src: &[f32],
+    out_row: &mut [f32; 256],
+    key: &[f32],
+    query: &[f32],
+    value: f32,
+    beta: f32,
+    decay: &[f32],
+    decays: usize,
+) -> f32 {
+    use seismic::cpu::reduce::{combine, LANES};
+    let w = src.len();
+    let full = w / LANES * LANES;
+    let mut lanes = [0.0f32; LANES];
+    if decays == 1 {
+        let factor = decay[0];
+        for ((s, k), sb) in src[..full]
+            .chunks_exact(LANES)
+            .zip(key[..full].chunks_exact(LANES))
+            .zip(out_row[..full].chunks_exact_mut(LANES))
+        {
+            for lane in 0..LANES {
+                let scaled = s[lane] * factor;
+                sb[lane] = scaled;
+                lanes[lane] = scaled.mul_add(k[lane], lanes[lane]);
+            }
+        }
+        for (lane, ((s, k), sb)) in src[full..]
+            .iter()
+            .zip(&key[full..])
+            .zip(&mut out_row[full..w])
+            .enumerate()
+        {
+            let scaled = *s * factor;
+            *sb = scaled;
+            lanes[lane] = scaled.mul_add(*k, lanes[lane]);
+        }
+    } else {
+        for (((s, k), d), sb) in src[..full]
+            .chunks_exact(LANES)
+            .zip(key[..full].chunks_exact(LANES))
+            .zip(decay[..full].chunks_exact(LANES))
+            .zip(out_row[..full].chunks_exact_mut(LANES))
+        {
+            for lane in 0..LANES {
+                let scaled = s[lane] * d[lane];
+                sb[lane] = scaled;
+                lanes[lane] = scaled.mul_add(k[lane], lanes[lane]);
+            }
+        }
+        for (lane, (((s, k), d), sb)) in src[full..]
+            .iter()
+            .zip(&key[full..])
+            .zip(&decay[full..])
+            .zip(&mut out_row[full..w])
+            .enumerate()
+        {
+            let scaled = *s * *d;
+            *sb = scaled;
+            lanes[lane] = scaled.mul_add(*k, lanes[lane]);
+        }
+    }
+    let remembered = combine(lanes);
+    let residual = (value - remembered) * beta;
+    let mut out_lanes = [0.0f32; LANES];
+    for ((sb, k), q) in out_row[..full]
+        .chunks_exact_mut(LANES)
+        .zip(key[..full].chunks_exact(LANES))
+        .zip(query[..full].chunks_exact(LANES))
+    {
+        for lane in 0..LANES {
+            let updated = residual.mul_add(k[lane], sb[lane]);
+            sb[lane] = updated;
+            out_lanes[lane] = updated.mul_add(q[lane], out_lanes[lane]);
+        }
+    }
+    for (lane, ((sb, k), q)) in out_row[full..w]
+        .iter_mut()
+        .zip(&key[full..])
+        .zip(&query[full..])
+        .enumerate()
+    {
+        let updated = residual.mul_add(*k, *sb);
+        *sb = updated;
+        out_lanes[lane] = updated.mul_add(*q, out_lanes[lane]);
+    }
+    combine(out_lanes)
+}
+
+/// Canonical step-by-step recurrence over a chunk on transposed state
+/// `s_t[w][nr_pad]` (100% contiguous across `nr_pad`), used as the exact
+/// exceptional fallback when WY cumulative decays would underflow into IEEE
+/// subnormals or lose factors on F32 narrowing (eliminating x86 denormal
+/// microcode assists while preserving exact step-by-step gradual underflow).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn advance_chunk_sequential_transposed<A: Dense>(
+    r: &Recurrence<'_, A>,
+    head: usize,
+    rows: &Range<usize>,
+    chunk_lo: usize,
+    c_len: usize,
+    w: usize,
+    nr: usize,
+    nr_pad: usize,
+    q_buf: &[f32],
+    k_buf: &[f32],
+    v_buf: &[f32],
+    beta_buf: &[f32],
+    decay_buf: &[f32],
+    s_t: &mut [f32],
+) {
+    let mut rem = [0.0f32; 128];
+    let mut res = [0.0f32; 128];
+    let mut out = [0.0f32; 128];
+    for t in 0..c_len {
+        let q = &q_buf[t * w..(t + 1) * w];
+        let k = &k_buf[t * w..(t + 1) * w];
+        let v = &v_buf[t * nr_pad..(t + 1) * nr_pad];
+        let beta = beta_buf[t];
+        let decay = decay_buf[t];
+        rem[..nr_pad].fill(0.0);
+        for d in 0..w {
+            let kd = k[d];
+            let s_row = &mut s_t[d * nr_pad..(d + 1) * nr_pad];
+            for (r_acc, s) in rem[..nr_pad].iter_mut().zip(s_row.iter_mut()) {
+                let scaled = *s * decay;
+                *s = scaled;
+                *r_acc = scaled.mul_add(kd, *r_acc);
+            }
+        }
+        for r_idx in 0..nr_pad {
+            res[r_idx] = (v[r_idx] - rem[r_idx]) * beta;
+        }
+        out[..nr_pad].fill(0.0);
+        for d in 0..w {
+            let kd = k[d];
+            let qd = q[d];
+            let s_row = &mut s_t[d * nr_pad..(d + 1) * nr_pad];
+            for ((o, s), &rv) in out[..nr_pad].iter_mut().zip(s_row.iter_mut()).zip(&res[..nr_pad]) {
+                let updated = rv.mul_add(kd, *s);
+                *s = updated;
+                *o = updated.mul_add(qd, *o);
+            }
+        }
+        // SAFETY: each work item writes its own state rows of its head.
+        let mixed = unsafe { r.raw_mut(chunk_lo + t, head, rows) };
+        for r_idx in 0..nr {
+            mixed[r_idx] = activation::publish::<A>(out[r_idx]);
+        }
+    }
+}
+
+/// Chunkwise WY advance for Gated DeltaNet (`decays == 1`, `w <= 256`,
+/// `rows.len() <= 128`): advances transposed state `s_t[w][nr_pad]`
+/// (`s_t[d * nr_pad + r]`) across `lo..hi` in 32-token chunks using compact
+/// strides (`w`, `nr_pad`), strictly causal AVX-512 `sgemm_lower_nn` for
+/// triangular Steps 5 & 7, and exact F32 `sgemm_nn` / `sgemm_nt`, with zero
+/// heap allocation. Falls back to [`advance_chunk_sequential_transposed`] on
+/// any chunk whose `f64` cumulative decays or WY factors would underflow into
+/// IEEE subnormals or `+0` in F32.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn advance_wy_transposed<A: Dense, P: Prologue>(
+    r: &Recurrence<'_, A>,
+    head: usize,
+    rows: &Range<usize>,
+    lo: usize,
+    hi: usize,
+    s_t: &mut [f32],
+    nr_pad: usize,
+    prologue: &mut P,
+) {
+    use seismic::cpu::gemm::{sgemm_lower_nn, sgemm_nn, sgemm_nt, sgemm_tn};
+
+    const CHUNK: usize = 32;
+    const MAX_W: usize = 256;
+    const MAX_NR: usize = 128;
+    let w = r.width;
+    let nr = rows.len();
+    debug_assert!(w <= MAX_W && nr <= MAX_NR);
+    debug_assert_eq!(nr_pad, (nr + 15) & !15);
+    debug_assert!(s_t.len() >= w * nr_pad);
+
+    let mut q_buf = [0.0f32; CHUNK * MAX_W];
+    let mut k_buf = [0.0f32; CHUNK * MAX_W];
+    let mut v_buf = [0.0f32; CHUNK * MAX_NR];
+    let mut beta_buf = [0.0f32; CHUNK];
+    let mut decay_buf = [0.0f32; CHUNK];
+
+    let mut decay_mat = [[0.0f64; CHUNK]; CHUNK];
+    let mut decay_from_start = [0.0f64; CHUNK];
+    let mut a_mat = [0.0f32; CHUNK * CHUNK];
+    let mut a_mat_f64 = [[0.0f64; CHUNK]; CHUNK];
+    let mut t_mat = [[0.0f64; CHUNK]; CHUNK];
+    let mut t_b = [0.0f32; CHUNK * CHUNK];
+    let mut t_bg = [0.0f32; CHUNK * CHUNK];
+    let mut qk_g = [0.0f32; CHUNK * CHUNK];
+
+    let mut w_k = [0.0f32; CHUNK * MAX_W];
+    let mut u_corr = [0.0f32; CHUNK * MAX_NR];
+    let mut o_buf = [0.0f32; CHUNK * MAX_NR];
+
+    #[inline(always)]
+    fn loses_f32_normal(v: f64) -> bool {
+        let a = v.abs();
+        !v.is_finite() || (a > 0.0 && (a < f32::MIN_POSITIVE as f64 || a > f32::MAX as f64))
+    }
+
+    let mut chunk_lo = lo;
+    while chunk_lo < hi {
+        let orig_c_len = (hi - chunk_lo).min(CHUNK);
+
+        // 1. Gather chunk inputs with compact strides (`w`, `nr_pad`) so L1D
+        //    footprint scales with `w` (e.g. 128 -> 16 KB/buf instead of 32 KB).
+        //    Also record each row's key magnitude envelope `[k_min_nz, k_max]`
+        //    so pre-scaled contractions in Step 5 (`t_bg * k`) and Step 8
+        //    (`decay_mat[last][i] * k[i]`) are checked in `f64` before F32 narrowing.
+        let mut k_min_nz = [f64::INFINITY; CHUNK];
+        let mut k_max = [0.0f64; CHUNK];
+        for t in 0..orig_c_len {
+            let inp = prologue.row(chunk_lo + t);
+            q_buf[t * w..(t + 1) * w].copy_from_slice(&inp.query[..w]);
+            k_buf[t * w..(t + 1) * w].copy_from_slice(&inp.key[..w]);
+            let mut row_min = f64::INFINITY;
+            let mut row_max = 0.0f64;
+            for &kv in &inp.key[..w] {
+                if !kv.is_finite() {
+                    row_max = f64::INFINITY;
+                } else {
+                    let a = (kv as f64).abs();
+                    if a > 0.0 {
+                        if a < row_min {
+                            row_min = a;
+                        }
+                        if a > row_max {
+                            row_max = a;
+                        }
+                    }
+                }
+            }
+            k_min_nz[t] = row_min;
+            k_max[t] = row_max;
+            let v_dst = &mut v_buf[t * nr_pad..(t + 1) * nr_pad];
+            v_dst[..nr].copy_from_slice(&inp.value[..nr]);
+            v_dst[nr..nr_pad].fill(0.0);
+            beta_buf[t] = inp.beta;
+            decay_buf[t] = inp.decay[0];
+        }
+
+        // 2. Exact pairwise decay factors in `f64`: find the earliest row `t_ex`
+        //    where any cumulative decay leaves normal F32 range (subnormal, `+0`
+        //    from nonzero factors, overflow, or non-finite). Truncating WY to
+        //    `0..t_ex` preserves strict causal bit-identity of prefix rows even
+        //    if a future row is non-finite, and runs the suffix `t_ex..orig_c_len`
+        //    once with the canonical sequential recurrence.
+        let d0 = decay_buf[0] as f64;
+        let mut t_ex = orig_c_len;
+        if loses_f32_normal(d0) {
+            t_ex = 0;
+        } else {
+            'decay_scan: for i in 0..orig_c_len {
+                decay_mat[i][i] = 1.0;
+                let d_i = decay_buf[i] as f64;
+                if loses_f32_normal(d_i) {
+                    t_ex = i;
+                    break 'decay_scan;
+                }
+                for j in 0..i {
+                    let prod = decay_mat[i - 1][j] * d_i;
+                    decay_mat[i][j] = prod;
+                    if loses_f32_normal(prod) {
+                        t_ex = i;
+                        break 'decay_scan;
+                    }
+                }
+                let ds = d0 * decay_mat[i][0];
+                decay_from_start[i] = ds;
+                if loses_f32_normal(ds) {
+                    t_ex = i;
+                    break 'decay_scan;
+                }
+            }
+        }
+
+        // 3 & 4. Form `qk_g`, `a_mat`, `t_b`, `t_bg` in `f64` BEFORE narrowing
+        //        to F32 so products like `beta * decay = 2^-160` cannot flush
+        //        to `+0` in F32 and bypass the sequential fallback.
+        let mut wy_len = t_ex;
+        if wy_len > 0 {
+            sgemm_nt(wy_len, wy_len, w, 1.0, &q_buf, w, &k_buf, w, 0.0, &mut qk_g, CHUNK);
+            sgemm_nt(wy_len, wy_len, w, 1.0, &k_buf, w, &k_buf, w, 0.0, &mut a_mat, CHUNK);
+            let mut t_sub = wy_len;
+            'wy_scan: for i in 0..wy_len {
+                if !k_max[i].is_finite() {
+                    t_sub = i;
+                    break 'wy_scan;
+                }
+                let bi = beta_buf[i] as f64;
+                for j in 0..=i {
+                    let d_ij = decay_mat[i][j];
+                    let qk_f64 = qk_g[i * CHUNK + j] as f64 * d_ij;
+                    if loses_f32_normal(qk_f64)
+                        || (k_min_nz[j].is_finite()
+                            && (loses_f32_normal(d_ij * k_min_nz[j])
+                                || loses_f32_normal(d_ij * k_max[j])))
+                    {
+                        t_sub = i;
+                        break 'wy_scan;
+                    }
+                    qk_g[i * CHUNK + j] = qk_f64 as f32;
+                    if j < i {
+                        let bd_f64 = bi * d_ij;
+                        let av_f64 = a_mat[i * CHUNK + j] as f64 * bd_f64;
+                        if loses_f32_normal(bd_f64) || loses_f32_normal(av_f64) {
+                            t_sub = i;
+                            break 'wy_scan;
+                        }
+                        a_mat_f64[i][j] = av_f64;
+                    }
+                }
+                qk_g[i * CHUNK + i + 1..i * CHUNK + wy_len].fill(0.0);
+            }
+
+            let mut t_inv = t_sub;
+            'inv_scan: for i in 0..t_sub {
+                t_mat[i][..i].fill(0.0);
+                t_mat[i][i] = 1.0;
+                for l in 0..i {
+                    let neg_a = -a_mat_f64[i][l];
+                    for j in 0..=l {
+                        t_mat[i][j] = neg_a.mul_add(t_mat[l][j], t_mat[i][j]);
+                    }
+                }
+                for j in 0..=i {
+                    let tb_f64 = t_mat[i][j] * beta_buf[j] as f64;
+                    let tbg_f64 = tb_f64 * decay_from_start[j];
+                    if loses_f32_normal(tb_f64)
+                        || loses_f32_normal(tbg_f64)
+                        || (k_min_nz[j].is_finite()
+                            && (loses_f32_normal(tbg_f64 * k_min_nz[j])
+                                || loses_f32_normal(tbg_f64 * k_max[j])))
+                    {
+                        t_inv = i;
+                        break 'inv_scan;
+                    }
+                    t_b[i * CHUNK + j] = tb_f64 as f32;
+                    t_bg[i * CHUNK + j] = tbg_f64 as f32;
+                }
+                t_b[i * CHUNK + i + 1..i * CHUNK + t_sub].fill(0.0);
+                t_bg[i * CHUNK + i + 1..i * CHUNK + t_sub].fill(0.0);
+            }
+            wy_len = t_inv;
+        }
+
+        if wy_len > 0 {
+            // 5. Form W_k[i][d] = sum_{j<=i} t_bg[i][j] * k[j][d] and
+            //    U_v[i][r] = sum_{j<=i} t_b[i][j] * v[j][r] via strictly causal
+            //    AVX-512 `sgemm_lower_nn` (never reads future rows `j > i`).
+            sgemm_lower_nn(wy_len, w, 1.0, &t_bg, CHUNK, &k_buf, w, 0.0, &mut w_k, w);
+            sgemm_lower_nn(wy_len, nr_pad, 1.0, &t_b, CHUNK, &v_buf, nr_pad, 0.0, &mut u_corr, nr_pad);
+
+            // 6. Inter-chunk GEMMs against transposed `s_t[w][nr_pad]`:
+            //    u_corr -= W_k @ S, o_buf = diag(decay_from_start) * (Q @ S).
+            sgemm_nn(wy_len, nr_pad, w, -1.0, &w_k, w, s_t, nr_pad, 1.0, &mut u_corr, nr_pad);
+            sgemm_nn(wy_len, nr_pad, w, 1.0, &q_buf, w, s_t, nr_pad, 0.0, &mut o_buf, nr_pad);
+            for i in 0..wy_len {
+                let g_i = decay_from_start[i] as f32;
+                for v in &mut o_buf[i * nr_pad..(i + 1) * nr_pad] {
+                    *v *= g_i;
+                }
+            }
+
+            // 7. Intra-chunk output strictly over causal j <= i:
+            //    o_buf[i][r] += sum_{j<=i} QK_g[i][j] * u_corr[j][r], then publish.
+            sgemm_lower_nn(wy_len, nr_pad, 1.0, &qk_g, CHUNK, &u_corr, nr_pad, 1.0, &mut o_buf, nr_pad);
+            for i in 0..wy_len {
+                // SAFETY: each work item writes its own state rows of its head.
+                let mixed = unsafe { r.raw_mut(chunk_lo + i, head, rows) };
+                let src = &o_buf[i * nr_pad..i * nr_pad + nr];
+                for r_idx in 0..nr {
+                    mixed[r_idx] = activation::publish::<A>(src[r_idx]);
+                }
+            }
+
+            // 8. State update for prefix `0..wy_len`: S = decay_end * S + K_decayed^T @ u_corr.
+            //    Mutates only `k_buf[0..wy_len * w]`, leaving suffix `k_buf[wy_len * w..]` intact.
+            let decay_end = decay_from_start[wy_len - 1] as f32;
+            for i in 0..wy_len {
+                let d_i = decay_mat[wy_len - 1][i] as f32;
+                for v in &mut k_buf[i * w..(i + 1) * w] {
+                    *v *= d_i;
+                }
+            }
+            sgemm_tn(w, nr_pad, wy_len, 1.0, &k_buf, w, &u_corr, nr_pad, decay_end, s_t, nr_pad);
+        }
+
+        if wy_len < orig_c_len {
+            advance_chunk_sequential_transposed(
+                r,
+                head,
+                rows,
+                chunk_lo + wy_len,
+                orig_c_len - wy_len,
+                w,
+                nr,
+                nr_pad,
+                &q_buf[wy_len * w..],
+                &k_buf[wy_len * w..],
+                &v_buf[wy_len * nr_pad..],
+                &beta_buf[wy_len..],
+                &decay_buf[wy_len..],
+                s_t,
+            );
+        }
+
+        chunk_lo += orig_c_len;
+    }
+}
+
 /// A tape entry's update of a state row: value * factor + innovation * key
 /// for each column, the factors as in `scale_and_dot`.
 #[inline(always)]
@@ -339,8 +766,24 @@ impl<'a, A: Dense> Recurrence<'a, A> {
     #[inline(always)]
     pub fn convolve(&self, slot: &Slot, local: usize, channels: Range<usize>, out: &mut [f32]) {
         let out = &mut out[..channels.len()];
-        let current = &self.raw_row(slot, local as isize).storage()[channels.clone()];
         let last = self.taps - 1;
+        if self.taps == 4 {
+            let r0 = &self.raw_row(slot, local as isize - 3).storage()[channels.clone()];
+            let r1 = &self.raw_row(slot, local as isize - 2).storage()[channels.clone()];
+            let r2 = &self.raw_row(slot, local as isize - 1).storage()[channels.clone()];
+            let r3 = &self.raw_row(slot, local as isize).storage()[channels.clone()];
+            let base = channels.start;
+            for (i, target) in out.iter_mut().enumerate() {
+                let c = base + i;
+                let acc = self.convolution.get([c, 3]) * A::widen(r3[i]);
+                let acc = self.convolution.get([c, 0]).mul_add(A::widen(r0[i]), acc);
+                let acc = self.convolution.get([c, 1]).mul_add(A::widen(r1[i]), acc);
+                *target = self.convolution.get([c, 2]).mul_add(A::widen(r2[i]), acc);
+            }
+            math::silu_inplace(out);
+            return;
+        }
+        let current = &self.raw_row(slot, local as isize).storage()[channels.clone()];
         for ((target, channel), value) in out.iter_mut().zip(channels.clone()).zip(current) {
             *target = self.convolution.get([channel, last]) * A::widen(*value);
         }
@@ -350,9 +793,7 @@ impl<'a, A: Dense> Recurrence<'a, A> {
                 *target = self.convolution.get([channel, tap]).mul_add(A::widen(*value), *target);
             }
         }
-        for value in out.iter_mut() {
-            *value = activation::silu(*value);
-        }
+        math::silu_inplace(out);
     }
 
     /// L2-normalizes a convolved q (`query`) or k head row.
@@ -421,6 +862,29 @@ impl<'a, A: Dense> Recurrence<'a, A> {
             target.store(&state[index * w..(index + 1) * w]);
         }
     }
+
+    /// Stores transposed state `s_t[w][nr_pad]` (`nr_pad >= rows.len()`)
+    /// directly to the successor bank without an intermediate full-tile buffer.
+    #[inline(always)]
+    fn publish_state_transposed(
+        &self,
+        slot: &Slot,
+        head: usize,
+        rows: &Range<usize>,
+        s_t: &[f32],
+        nr_pad: usize,
+    ) {
+        let w = self.width;
+        let mut row_buf = [0.0f32; 256];
+        for (index, row) in rows.clone().enumerate() {
+            for d in 0..w {
+                row_buf[d] = s_t[d * nr_pad + index];
+            }
+            // SAFETY: each work item publishes its own state rows of the head.
+            let mut target = unsafe { self.delta.row_mut([slot.target, head, row, 0]) };
+            target.store(&row_buf[..w]);
+        }
+    }
 }
 
 /// A delta rule over the gated-delta operands: its gates and its output
@@ -432,6 +896,10 @@ impl<'a, A: Dense> Recurrence<'a, A> {
 pub trait Rule<'a> {
     /// The activation element A.
     type Act: Dense;
+
+    /// Whether the rule's chunk scan declares 16-row padded WY scratch
+    /// (`gated_delta_chunk_scan` = `true`; `kimi_delta_chunk_scan` = `false`).
+    const PADDED_STATE: bool = false;
 
     /// The operands every rule reads.
     fn recurrence(&self) -> &Recurrence<'a, Self::Act>;
@@ -501,6 +969,10 @@ pub trait Rule<'a> {
         // SAFETY: the advance launch wrote every raw row a slot covers before
         // this launch; this one only reads them.
         let raw = (row < r.covered_end()).then(|| unsafe { r.mixed.slice::<f32>(4 * row * nv * w, nv * w) });
+        let use_simd_silu = gate_function == functions::SILU
+            && (Self::Act::NAME == seismic::cpu::Bf16::NAME || Self::Act::NAME == seismic::cpu::F32::NAME);
+        let mut gate_buf = [0.0f32; 256];
+        let mut out_buf = [0.0f32; 256];
         for head in 0..nv {
             match raw {
                 Some(raw) => values.copy_from_slice(&raw[head * w..(head + 1) * w]),
@@ -510,13 +982,28 @@ pub trait Rule<'a> {
             let gates = self.gate_input(row, head);
             // SAFETY: each work item writes its own row.
             let mut out = unsafe { gated.span_mut([row, head, 0], w) };
-            for (((target, value), weight), gate) in out.iter_mut().zip(values.iter()).zip(norm).zip(gates) {
-                let normalized = activation::publish::<Self::Act>(value * inverse * weight);
-                let activated = activation::publish::<Self::Act>(functions::output_gate(
-                    gate_function,
-                    <Self::Act as Dense>::widen(*gate),
-                ));
-                target.set(normalized * activated);
+            if use_simd_silu && w <= gate_buf.len() {
+                for (v, &weight) in values.iter_mut().zip(norm) {
+                    *v = *v * inverse * weight;
+                }
+                for (dst, &g) in gate_buf[..w].iter_mut().zip(gates) {
+                    *dst = <Self::Act as Dense>::widen(g);
+                }
+                if Self::Act::NAME == seismic::cpu::Bf16::NAME {
+                    math::silu_mul_bf16_slice(1.0, 1.0, &gate_buf[..w], values, &mut out_buf[..w]);
+                } else {
+                    math::silu_mul_slice(1.0, 1.0, &gate_buf[..w], values, &mut out_buf[..w]);
+                }
+                activation::store::<Self::Act>(&out_buf[..w], out);
+            } else {
+                for (((target, value), weight), gate) in out.iter_mut().zip(values.iter()).zip(norm).zip(gates) {
+                    let normalized = activation::publish::<Self::Act>(value * inverse * weight);
+                    let activated = activation::publish::<Self::Act>(functions::output_gate(
+                        gate_function,
+                        <Self::Act as Dense>::widen(*gate),
+                    ));
+                    target.set(normalized * activated);
+                }
             }
         }
     }
@@ -559,9 +1046,10 @@ pub trait Rule<'a> {
     }
 
     /// The chunk entry's `scan` launch (`*_chunk_scan`): `step`'s work items
-    /// over the rows the `inputs` launch staged (`Staged`), so every slot
-    /// gets the step's bits (the CPU needs no WY form: the row-sequential
-    /// rule is its cheapest schedule).
+    /// over the rows the `inputs` launch staged (`Staged`). Gated DeltaNet
+    /// (`decays == 1`) advances long prefill slots in 32-token SIMD-vectorized
+    /// WY chunks (`advance_wy`), while short/taped slots and Kimi Delta
+    /// Attention advance row-sequentially with the step's bits.
     #[inline(always)]
     fn chunk_scan(&self, group: [u64; 3], block_rows: u64, inputs: Scratch<'a>, shared: &mut [u8])
     where
@@ -580,7 +1068,11 @@ pub trait Rule<'a> {
         // SAFETY: the inputs launch wrote the rows of every slot before this
         // launch; this one only reads them.
         let staged = unsafe { inputs.slice::<f32>(0, r.rows * self.staged_width()) };
-        let state = seismic::cpu::tensor::floats(shared, rows.len() * r.width);
+        // Drive padded scratch strictly from the rule's declared layout
+        // (`PADDED_STATE`), never from `decays() == 1` (Kimi at `W == 1` also
+        // has `decays == 1` but unpadded `min(ROWS, W) * W * 4` scratch).
+        let state_rows_alloc = if Self::PADDED_STATE { (rows.len() + 15) & !15 } else { rows.len() };
+        let state = seismic::cpu::tensor::floats(shared, state_rows_alloc * r.width);
         let mut prologue = Staged::new(self, staged, head, rows.clone());
         self.advance(&slot, head, rows, state, &mut prologue);
     }
@@ -617,27 +1109,113 @@ pub trait Rule<'a> {
         let r = self.recurrence();
         let (w, decays) = (r.width, self.decays());
         let key_head = r.key_head(head);
-        let state = &mut state[..rows.len() * w];
-        for (index, row) in rows.clone().enumerate() {
-            state[index * w..(index + 1) * w].copy_from_slice(r.delta.row([slot.source, head, row, 0]));
-        }
-        for entry in 0..slot.taped {
-            let tape = r.tape.row([slot.source, entry, 0]);
-            let decay = &tape[r.tape_decay(head, decays)..][..decays];
-            let key = &tape[r.tape_key(key_head)..][..w];
+        let publish = slot.publish();
+        let recorded = r.recorded(slot);
+
+        // Zero-copy fused single-row decode fast path: stream directly from
+        // `delta[source]` through one in-register pass to `delta[target]`
+        // without copying `state` through `shared` or doing two state passes.
+        if slot.taped == 0
+            && slot.hi == slot.lo + 1
+            && publish == slot.hi
+            && recorded == 0
+            && w <= 256
+        {
+            let inputs = prologue.row(slot.lo);
+            // SAFETY: each work item writes its own state rows of its head.
+            let mixed = unsafe { r.raw_mut(slot.lo, head, &rows) };
+            let mut out_row = [0.0f32; 256];
             for (index, row) in rows.clone().enumerate() {
-                let innovation = tape[head * w + row];
-                replay_columns(&mut state[index * w..(index + 1) * w], key, innovation, decay, decays);
+                let src = r.delta.row([slot.source, head, row, 0]);
+                let output = fused_row_step(
+                    src,
+                    &mut out_row,
+                    inputs.key,
+                    inputs.query,
+                    inputs.value[index],
+                    inputs.beta,
+                    inputs.decay,
+                    decays,
+                );
+                // SAFETY: each work item publishes its own state rows of the head.
+                let mut target = unsafe { r.delta.row_mut([slot.target, head, row, 0]) };
+                target.store(&out_row[..w]);
+                mixed[index] = activation::publish::<Self::Act>(output);
+            }
+            return;
+        }
+
+        let nr = rows.len();
+        let nr_pad = (nr + 15) & !15;
+        let mut seq_start = slot.lo;
+        // Chunkwise WY prefill fast path for Gated DeltaNet (`decays == 1`):
+        // strictly above `SEQUENTIAL_ROWS` (16) published rows so short slots
+        // (`<= 16`, e.g. MTP verify) preserve `gated_delta_step`'s exact bits.
+        // Loads `r.delta[slot.source]` directly transposed into the caller's
+        // padded `state` tile (`s_t[w][nr_pad]`), replays any taped entries in
+        // place, runs `advance_wy_transposed`, and publishes directly with zero
+        // heap allocation across both untaped and taped/ragged paths.
+        if decays == 1
+            && publish > slot.lo + 16
+            && w <= 256
+            && nr <= 128
+            && state.len() >= nr_pad * w
+        {
+            let s_t = &mut state[..nr_pad * w];
+            for (index, row) in rows.clone().enumerate() {
+                let src = r.delta.row([slot.source, head, row, 0]);
+                for d in 0..w {
+                    s_t[d * nr_pad + index] = src[d];
+                }
+            }
+            if nr < nr_pad {
+                for d in 0..w {
+                    s_t[d * nr_pad + nr..(d + 1) * nr_pad].fill(0.0);
+                }
+            }
+            for entry in 0..slot.taped {
+                let tape = r.tape.row([slot.source, entry, 0]);
+                let d0 = tape[r.tape_decay(head, 1)];
+                let key = &tape[r.tape_key(key_head)..][..w];
+                for d in 0..w {
+                    let kd = key[d];
+                    let dst = &mut s_t[d * nr_pad..d * nr_pad + nr];
+                    for (index, row) in rows.clone().enumerate() {
+                        dst[index] = dst[index].mul_add(d0, tape[head * w + row] * kd);
+                    }
+                }
+            }
+            advance_wy_transposed(r, head, &rows, slot.lo, publish, s_t, nr_pad, prologue);
+            r.publish_state_transposed(slot, head, &rows, s_t, nr_pad);
+            if publish < slot.hi {
+                for (index, row) in rows.clone().enumerate() {
+                    state[index * w..(index + 1) * w]
+                        .copy_from_slice(r.delta.row([slot.target, head, row, 0]));
+                }
+            }
+            seq_start = publish;
+        } else {
+            let state = &mut state[..nr * w];
+            for (index, row) in rows.clone().enumerate() {
+                state[index * w..(index + 1) * w].copy_from_slice(r.delta.row([slot.source, head, row, 0]));
+            }
+            for entry in 0..slot.taped {
+                let tape = r.tape.row([slot.source, entry, 0]);
+                let decay = &tape[r.tape_decay(head, decays)..][..decays];
+                let key = &tape[r.tape_key(key_head)..][..w];
+                for (index, row) in rows.clone().enumerate() {
+                    let innovation = tape[head * w + row];
+                    replay_columns(&mut state[index * w..(index + 1) * w], key, innovation, decay, decays);
+                }
+            }
+            if publish == slot.lo {
+                r.publish_state(slot, head, &rows, state);
             }
         }
-        let publish = slot.publish();
-        if publish == slot.lo {
-            r.publish_state(slot, head, &rows, state);
-        }
-        let recorded = r.recorded(slot);
+
         let records = rows.start == 0;
         let records_key = records && r.records_key(head);
-        for row in slot.lo..slot.hi {
+        for row in seq_start..slot.hi {
             let inputs = prologue.row(row);
             let entry = (row >= publish && row - publish < recorded).then(|| row - publish);
             if let Some(entry) = entry {
@@ -679,6 +1257,7 @@ pub trait Rule<'a> {
 /// projection row, z its columns from CH.
 impl<'a, A: Dense> Rule<'a> for Recurrence<'a, A> {
     type Act = A;
+    const PADDED_STATE: bool = true;
 
     #[inline(always)]
     fn recurrence(&self) -> &Recurrence<'a, A> {

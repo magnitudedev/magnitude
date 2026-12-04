@@ -1560,3 +1560,53 @@ fn cuda_routed_gather_ksplit_defaults() {
     .expect("CUDA routed_gate_up small defaults resolve");
     assert_eq!(param_value(&small_5090, "GATHER_KSPLIT"), 4);
 }
+
+#[test]
+fn cpu_gated_delta_chunk_rows_default_respects_worker_parallelism() {
+    let f32_el = Element::f32();
+    let cpu_16 = OverrideDevice {
+        backend: BackendName::Cpu,
+        overrides: &[("units", 16)],
+    };
+    let elements = &[("A", f32_el), ("RN", f32_el)];
+
+    // Low-head (NV=8, B=1 on 16 workers): stays at ROWS=64 to keep 16 groups
+    // (full worker utilization and 32 KiB per-group scratch).
+    let low_head = magnitude_kernels::gated_delta_chunk::Entry::contract_default_params(
+        BackendName::Cpu,
+        Some(&cpu_16),
+        elements,
+        &[
+            ("M", 512),
+            ("B", 1),
+            ("S", 4),
+            ("NK", 4),
+            ("NV", 8),
+            ("W", 128),
+            ("C", 4),
+            ("T", 0),
+        ],
+    )
+    .expect("CPU gated_delta_chunk NV=8 defaults resolve");
+    assert_eq!(param_value(&low_head, "ROWS"), 64);
+
+    // High-head (NV=32, B=1 on 16 workers): promotes to ROWS=128 since 32 heads
+    // already saturate all 16 workers and halve redundant per-chunk WY setup.
+    let high_head = magnitude_kernels::gated_delta_chunk::Entry::contract_default_params(
+        BackendName::Cpu,
+        Some(&cpu_16),
+        elements,
+        &[
+            ("M", 512),
+            ("B", 1),
+            ("S", 4),
+            ("NK", 16),
+            ("NV", 32),
+            ("W", 128),
+            ("C", 4),
+            ("T", 0),
+        ],
+    )
+    .expect("CPU gated_delta_chunk NV=32 defaults resolve");
+    assert_eq!(param_value(&high_head, "ROWS"), 128);
+}

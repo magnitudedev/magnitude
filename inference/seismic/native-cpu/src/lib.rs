@@ -31,6 +31,7 @@
 pub mod abi;
 pub(crate) mod components;
 pub mod element;
+pub mod gemm;
 pub mod isa;
 pub mod math;
 pub mod quant;
