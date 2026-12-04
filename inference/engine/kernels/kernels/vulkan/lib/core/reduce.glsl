@@ -126,11 +126,13 @@ bool reduce_lanes_locate(uint length, uint key, inout uint carried, out uint fou
 // The sum of `value` over the workgroup's invocations before this one, in
 // (subgroup, lane) order, and in `total` the sum over all of them. `partials`
 // is an offset in words into `seismic_shared_u32` with room for one word per
-// subgroup; the leading barrier lets consecutive calls share it. Every
-// invocation of the workgroup must call it.
+// subgroup; the leading barrier lets consecutive calls share it and
+// reconverges invocations before the subgroup scan so callers after a
+// lane-varying loop stay valid without VK_KHR_shader_maximal_reconvergence.
+// Every invocation of the workgroup must call it.
 uint reduce_group_exclusive_add(uint value, const uint partials, out uint total) {
-    const uint before = reduce_lanes_exclusive_add(value);
     barrier();
+    const uint before = reduce_lanes_exclusive_add(value);
     if (SEISMIC_LANE == 31u)
         seismic_shared_u32[partials + SEISMIC_SUBGROUP] = before + value;
     barrier();
