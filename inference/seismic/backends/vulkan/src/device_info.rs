@@ -428,6 +428,10 @@ pub struct DeviceInfo {
     /// a formed pipeline reports its executables' statistics (registers,
     /// spills, memory and others, as the driver names them).
     pub pipeline_statistics: bool,
+    /// `VK_EXT_memory_priority` with `memoryPriority`: `vkAllocateMemory`
+    /// accepts `VkMemoryPriorityAllocateInfoEXT` to order VRAM residency
+    /// under pressure (hot state > committed weights > elastic caches).
+    pub memory_priority: bool,
     /// Whether the cooperative-matrix path is formed ([`matrix_path`], the
     /// temporary performance rule).
     pub matrix_path: bool,
@@ -809,6 +813,7 @@ pub(crate) fn describe(
     let mut uniform_control_flow = vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default();
     let mut maximal_reconvergence = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
     let mut executables = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
+    let mut memory_priority = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
     let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
     let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
     let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -836,6 +841,9 @@ pub(crate) fn describe(
     }
     if has(ash::khr::pipeline_executable_properties::NAME) {
         features = features.push_next(&mut executables);
+    }
+    if has(ash::ext::memory_priority::NAME) {
+        features = features.push_next(&mut memory_priority);
     }
     unsafe { raw.get_physical_device_features2(physical, &mut features) };
     let core = features.features;
@@ -928,6 +936,7 @@ pub(crate) fn describe(
         queue_count: queue_family.map_or(0, |family| families[family].queue_count),
         side_family,
         pipeline_statistics: executables.pipeline_executable_info == vk::TRUE,
+        memory_priority: memory_priority.memory_priority == vk::TRUE,
         matrix_path: matrix_path(base.vendor_id, mixed_dot),
         luid: (v11.device_luid_valid == vk::TRUE).then_some(v11.device_luid),
         pci: has_pci_bus_info.then_some(PciLocation {

@@ -108,6 +108,9 @@ pub(super) struct Read {
     /// compaction floor); 0 on plain host stores and wired-ceiling Metal.
     /// Never subtracted from `budget()` or resident admission `room()`.
     cache_reserve: u64,
+    /// When true (discrete Vulkan), elastic bank growth evaluates projected
+    /// occupancy (`in_use + proposed_growth`) against the 75% TTM spill point.
+    pressure_cache_reserve: bool,
     /// The store's pool block unit at the reading (`State::unit`).
     unit: u64,
     /// What the process had allocated as the sample shows it (including any
@@ -503,6 +506,13 @@ impl Estimate {
                 .saturating_sub(self.read.cache_reserve)
                 .saturating_sub(self.read.unit);
                 budget.min(immediate_budget)
+            }
+            _ if self.read.pressure_cache_reserve => {
+                crate::memory::supply::discrete_device_safe_occupancy(
+                    self.read.total,
+                    self.read.others,
+                    self.budget(),
+                )
             }
             _ => self.budget().saturating_sub(self.read.cache_reserve),
         }
@@ -1210,6 +1220,7 @@ impl State {
         let immediate_supply = reading.immediate_supply();
         let pinned_reserve = reading.pinned_reserve(unit);
         let cache_reserve = reading.cache_reserve();
+        let pressure_cache_reserve = reading.pressure_cache_reserve();
         let (cap, grows) = (self.boundary.cap(), !paged || self.boundary.admits_growth());
         let active_shrink = self.releasing > 0;
         let now = at.at();
@@ -1243,6 +1254,7 @@ impl State {
             immediate_supply,
             pinned_reserve,
             cache_reserve,
+            pressure_cache_reserve,
             unit,
             visible: visible_allocated,
             nonresident,

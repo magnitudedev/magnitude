@@ -1834,6 +1834,7 @@ impl ExecutionPlanDraft {
             Priced::Measured(p) => p.park_restore_seconds(bytes),
             _ => 0.0,
         };
+        let raw_prices = prices;
         let mut whole_with_rates = bank_ceiling.whole.clone();
         whole_with_rates.bank_mut().prefill_stage = stage_rates;
         let bank_ceiling = BankCeiling {
@@ -2024,12 +2025,34 @@ impl ExecutionPlanDraft {
             pass_chunk_div,
             pass_experts_shared,
             mandatory_bytes: mut priced,
-            serving_room: chosen_serving_room,
+            serving_room: mut chosen_serving_room,
             parks_drafter: parks_drafter_for_prefill,
             idle_class: chosen_idle_class,
             idle_host: chosen_idle_host,
             ..
         } = chosen.expect("invariant violated: the ladder holds the smallest pass");
+        // Single-owner mandatory allocation pricing for post-selection mutations
+        // (`elide_shortlist`, `prune_boundary_sited_layers`) so `priced` stays
+        // exact against `settle_bank_at`'s certification invariant.
+        let price_mandatory = |candidate: &Self, floor_slots: u64, elide: bool| -> Result<u64, PlanError> {
+            let mandatory = candidate.resized_with(
+                floor_slots,
+                *ceiling,
+                pass,
+                direct_prefill_once,
+                pass_chunk_div,
+                pass_experts_shared,
+                elide,
+                definition,
+            )?;
+            let charge = crate::assessment::StructuralCharge::of_for_budget(definition, &mandatory, budget)
+                .and_then(|s| s.charge(definition, &mandatory))
+                .map_err(charge_error)?;
+            charge
+                .store_demands(mandatory.device.topology(), mandatory.device.executor())
+                .map_err(PlanError::ResourcePlanning)
+                .map(|demands| demands.allocation_bytes())
+        };
         // Physics-priced `DraftOutput` shortlist admission on streamed banks:
         // when the expert bank is streamed (`bank_slots < max_slots`), compare
         // the marginal decode-step miss time saved by returning `DraftOutput`'s
@@ -2070,23 +2093,7 @@ impl ExecutionPlanDraft {
                         let shortlist_saving =
                             target_output_bytes.saturating_sub(shortlist_bytes) as f64 / dram_bps / tokens_per_readout;
                         if residency_penalty > shortlist_saving {
-                            let elided_mandatory = whole.resized_with(
-                                points[0],
-                                *ceiling,
-                                pass,
-                                direct_prefill_once,
-                                pass_chunk_div,
-                                pass_experts_shared,
-                                true,
-                                definition,
-                            )?;
-                            let elided_charge = crate::assessment::StructuralCharge::of_for_budget(definition, &elided_mandatory, budget)
-                                .and_then(|s| s.charge(definition, &elided_mandatory))
-                                .map_err(charge_error)?;
-                            let elided_bytes = elided_charge
-                                .store_demands(elided_mandatory.device.topology(), elided_mandatory.device.executor())
-                                .map_err(PlanError::ResourcePlanning)?
-                                .allocation_bytes();
+                            let elided_bytes = price_mandatory(whole, points[0], true)?;
                             if elided_bytes <= fits_within {
                                 tracing::info!(
                                     shortlist_bytes,
@@ -2097,6 +2104,8 @@ impl ExecutionPlanDraft {
                                     "eliding DraftOutput shortlist: displaced streamed bank residency outweighs readout speedup"
                                 );
                                 elide_shortlist = true;
+                                chosen_serving_room =
+                                    chosen_serving_room.saturating_add(priced.saturating_sub(elided_bytes));
                                 priced = elided_bytes;
                             }
                         }
@@ -2104,8 +2113,27 @@ impl ExecutionPlanDraft {
                 }
             }
         }
+        let mut settle_ceiling = BankCeiling {
+            whole: bank_ceiling.whole.clone(),
+            ceiling: bank_ceiling.ceiling,
+            places: bank_ceiling.places,
+        };
+        if let Priced::Measured(p) = raw_prices {
+            let settled_slots = slots_within(chosen_serving_room, (points[0], *ceiling), &reserved)?;
+            if p.prune_boundary_sited_layers(settle_ceiling.whole.bank_mut(), settled_slots) > 0 {
+                let pruned_bank = settle_ceiling.whole.bank();
+                let pruned_reserved = |slots| pruned_bank.resident_charge(slots).map_err(PlanError::ResourcePlanning);
+                let pruned_points = rising(pruned_bank.floor(), *ceiling, &pruned_reserved)?;
+                let pruned_bytes = price_mandatory(&settle_ceiling.whole, pruned_points[0], elide_shortlist)?;
+                if pruned_bytes <= fits_within {
+                    priced = pruned_bytes;
+                } else {
+                    settle_ceiling.whole = bank_ceiling.whole.clone();
+                }
+            }
+        }
         let settled = Self::settle_bank_at(
-            bank_ceiling,
+            &settle_ceiling,
             pass,
             direct_prefill_once,
             pass_chunk_div,
@@ -8426,6 +8454,77 @@ mod tests {
         assert_eq!(admit_err.resource, crate::ResourceKind::DeviceMemory);
         assert_eq!(admit_err.available, impossible_cap);
         assert!(admit_err.required >= 32 * MIB);
+
+    /// When `prune_boundary_sited_layers` refuses boundary-parked CPU sites on
+    /// a non-`parks_in_kernels` tiered Vulkan bank (shrinking `mandatory_bytes`
+    /// by eliminating CPU site staging/work buffers), `settle_bank` must
+    /// re-derive `priced` before `settle_bank_at` so certification succeeds
+    /// without panicking on `mandatory_bytes != priced`.
+    #[test]
+    fn vulkan_boundary_site_pruning_reprices_mandatory_bytes_before_settle_bank_at() {
+        use crate::planning::fixtures::{LIMITS, RoutedShape, routed_fixture_definition};
+
+        let most = seismic::fixtures::rtx3090_most_granted(BackendName::Vulkan);
+        let (_, _, device) = rtx3090_granted(BackendName::Vulkan, 64 << 30, seismic::GraphCost::None, most);
+        let definition = routed_fixture_definition(RoutedShape {
+            layers: 8,
+            experts: 64,
+            selected: 8,
+            hidden: 1024,
+            intermediate: 512,
+        });
+        let manifest = crate::planning::fixtures::fixture_manifest(&definition);
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap();
+
+        // High step round-trip tax (`5 ms` -> `10 ms` boundary tax) with a
+        // measured Vulkan CPU site guarantees `prune_boundary_sited_layers`
+        // prunes every boundary-parked CPU site.
+        let prices = Priced::Measured(
+            crate::assessment::synthetic::plan_prices().with_vulkan_boundary_site_costs(5e-3),
+        );
+
+        let capacity = super::MemoryBudget::of_stable(draft.device()).unwrap().capacity();
+        let bound = HeldBound::of(None, capacity);
+        let ceiling = draft.bank_ceiling(&definition, bound, Some(&prices)).unwrap().unwrap();
+        let whole_bytes = ceiling.whole.allocation_bytes(&definition).unwrap();
+        let floor_slots = ceiling.whole.bank().floor();
+        let floor_bytes = ceiling
+            .whole
+            .resized(floor_slots, ceiling.ceiling, PassLaunches::FLOOR)
+            .unwrap()
+            .allocation_bytes(&definition)
+            .unwrap();
+        let tight_budget = super::MemoryBudget::fixed(
+            floor_bytes + (whole_bytes - floor_bytes) / 2,
+            Some(32 << 30),
+        );
+
+        let (settled, ()) = draft
+            .with_held_experts(&definition, bound, &prices, &tight_budget, |_, _| Ok::<_, PlanError>(Ok(())))
+            .unwrap()
+            .unwrap();
+        let bank = settled.draft().load().expert_bank().expect("streamed Vulkan bank");
+        assert!(bank.slots < bank.max_slots(), "tight budget must settle a streamed bank");
+        match &bank.sites {
+            super::super::bank::BankSites::Admitted(sites) => {
+                assert_eq!(sites.len(), 8);
+                assert!(
+                    sites.iter().all(|site| matches!(site, super::super::LayerSite::Refused(_))),
+                    "all boundary-parked CPU sites must be pruned, got {sites:?}"
+                );
+            }
+            other => panic!("expected pruned BankSites::Admitted, got {other:?}"),
+        }
     }
 
     /// End-to-end discrete PCIe regression test matching RTX 3050 6 GB

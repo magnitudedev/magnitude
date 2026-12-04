@@ -212,6 +212,7 @@ struct PendingPrefillDma {
     place: usize,
     sequence: u64,
     window: u64,
+    front_epoch: std::num::NonZeroU64,
 }
 
 /// RAII guard for a generation-scoped prefill `Pass` reader reservation.
@@ -284,7 +285,14 @@ struct StepSubmitter<'p> {
     sequence: NativeGraphSequence,
     queued: usize,
     schedule: SubmissionChunks,
-    completions: Vec<NativeGraphCompletion>,
+    completions: Vec<(u64, NativeGraphCompletion)>,
+    /// Monotonic counter assigned to each non-empty `Compute` submission
+    /// flushed via `flush()`, so `enqueue_prefill_dma` can wait on the exact
+    /// `Front(L)` submission that wrote a set's `routed_scratch_request`
+    /// words instead of draining unrelated later compute (`Pass`/`Combine`).
+    flush_epoch: u64,
+    /// Highest `flush_epoch` already observed complete on the `Compute` queue.
+    waited_epoch: u64,
     /// Set if an intermediate `flush_and_wait` failed after popping its
     /// completion from `self.completions`, so `refuse()` never treats the
     /// device as drained when a waited submission faulted.
@@ -375,6 +383,8 @@ impl<'p> StepSubmitter<'p> {
                 SubmissionChunks::new()
             },
             completions: Vec::new(),
+            flush_epoch: 0,
+            waited_epoch: 0,
             wait_failed: false,
             decode_reactor_banks: Vec::new(),
             pending_unified: Vec::new(),
@@ -440,7 +450,7 @@ impl<'p> StepSubmitter<'p> {
     fn into_steps(self, runs: Chain<((ValidatedTargetLaunch, Banked), QueuedRuns)>) -> Chain<(ValidatedTargetLaunch, DeviceStep)> {
         // Each launch takes its command sequences, from where the
         // launch before it ended.
-        let mut completions = self.completions.into_iter();
+        let mut completions = self.completions.into_iter().map(|(_, completion)| completion);
         let mut taken = 0;
         let mut steps = runs.map(|((launch, banked), runs)| {
             let step = DeviceStep {
@@ -479,7 +489,13 @@ impl<'p> StepSubmitter<'p> {
         // it matter only for draining the device. Runs still queued
         // are dropped unsubmitted, and their stored-table steps
         // read nothing.
-        let remaining_drained = wait_all(std::mem::take(&mut self.completions)).is_ok();
+        let remaining_drained = wait_all(
+            std::mem::take(&mut self.completions)
+                .into_iter()
+                .map(|(_, completion)| completion)
+                .collect(),
+        )
+        .is_ok();
         let drained = !self.wait_failed && remaining_drained && !error.is_device_lost();
         self.abandon_unsubmitted(drained, &error);
         // The device is past the chain's runs: each step is refused,
@@ -573,7 +589,42 @@ impl<'p> StepSubmitter<'p> {
         let mut sequence = self.device.native_sequence(NativeQueue::Fill);
         let outputs = ready.queue(&mut sequence).map_err(device_call)?;
         register(&outputs);
-        self.completions.push(sequence.submit().map_err(device_call)?);
+        self.completions.push((0, sequence.submit().map_err(device_call)?));
+        Ok(())
+    }
+
+    /// Compute submission epoch of the graph most recently queued into
+    /// `self.sequence`: `self.flush_epoch` if `queue()` just flushed it, or
+    /// `self.flush_epoch + 1` if it is still buffered for the next `flush()`.
+    fn last_queued_epoch(&self) -> std::num::NonZeroU64 {
+        let epoch = if self.queued == 0 {
+            self.flush_epoch
+        } else {
+            self.flush_epoch + 1
+        };
+        std::num::NonZeroU64::new(epoch)
+            .expect("last_queued_epoch called before any Compute graph was queued")
+    }
+
+    /// Wait until the `Compute` submission at `epoch` (and, by FIFO queue
+    /// order, every earlier `Compute` submission) has completed on the GPU,
+    /// without draining later submissions already in flight.
+    fn wait_through_epoch(&mut self, epoch: std::num::NonZeroU64) -> Result<(), SubmitError> {
+        let epoch = epoch.get();
+        if self.waited_epoch >= epoch {
+            return Ok(());
+        }
+        if self.flush_epoch < epoch {
+            self.flush()?;
+        }
+        let pos = self
+            .completions
+            .iter()
+            .position(|(e, _)| *e == epoch)
+            .expect("front compute submission epoch must be tracked in completions");
+        let (_, completion) = self.completions.remove(pos);
+        self.wait_completion(Some(completion))?;
+        self.waited_epoch = self.waited_epoch.max(epoch);
         Ok(())
     }
 
@@ -618,10 +669,17 @@ impl<'p> StepSubmitter<'p> {
                 // On boundary-parked backends (Vulkan), `OnceStage::Fill` is
                 // skipped under `tier_copy_dma`, so no park boundary orders
                 // `Front`'s host-visible `routed_scratch_request` writes.
-                // Wait for the flushed `Front` submission to complete before
-                // exposing `layer` through `max_sequence` to `Requests::serve`.
-                let front_done = self.completions.pop();
-                self.wait_completion(front_done)?;
+                // Wait only on the `Front` submission epoch that wrote this
+                // set's requests — never draining unrelated later `Pass` /
+                // `Combine` / next-layer `Front` submissions already running
+                // on the GPU — before exposing `layer` through `max_sequence`
+                // to `Requests::serve`.
+                let need_epoch = matching
+                    .iter()
+                    .map(|p| p.front_epoch)
+                    .max()
+                    .expect("matching is non-empty");
+                self.wait_through_epoch(need_epoch)?;
                 bank.parks().mark_prefill_front_visible(layer, max_sequence);
             }
         }
@@ -711,7 +769,8 @@ impl<'p> StepSubmitter<'p> {
                 self.wait_completion(Some(completion))?;
                 unreachable!("a completion with an issue failure must return Err from wait()");
             }
-            self.completions.push(completion);
+            self.flush_epoch += 1;
+            self.completions.push((self.flush_epoch, completion));
             self.finish_flush();
         } else {
             (self.queued_reads, self.queued_landed) = (0, 0);
@@ -1299,6 +1358,9 @@ struct TargetRun<'l> {
     /// The scratch-served streamed block whose front the run queued and
     /// whose fill is not yet queued (`run_sets`).
     unfilled: Option<(usize, u64)>,
+    /// Compute submission epoch of the most recent `Front` queued for a
+    /// `tier_copy_dma` streamed block (`StepSubmitter::last_queued_epoch`).
+    front_epoch: Option<std::num::NonZeroU64>,
     residual: Option<Tensor>,
     /// The carry the next block reads (`ResidualCarry`).
     hidden: ResidualCarry<Tensor>,
@@ -2868,9 +2930,11 @@ impl NativeTargetProgram {
                                 && bank.parks().kept()
                                 && bank.parks().prefill_front_visible(layer) < max_sequence
                             {
-                                let front_done = submitter.completions.pop();
+                                let epoch = std::num::NonZeroU64::new(submitter.flush_epoch).expect(
+                                    "FlushFront requires a flushed Compute submission before marking Front visible",
+                                );
                                 submitter
-                                    .wait_completion(front_done)
+                                    .wait_through_epoch(epoch)
                                     .map_err(|e| e.to_string())?;
                                 bank.parks().mark_prefill_front_visible(layer, max_sequence);
                             }
@@ -2948,6 +3012,7 @@ impl NativeTargetProgram {
                 output: 0,
                 back: None,
                 unfilled: None,
+                front_epoch: None,
                 residual: None,
                 hidden: ResidualCarry {
                     rows: exit_hidden,
@@ -3183,6 +3248,7 @@ impl NativeTargetProgram {
             output: entry_at,
             back: None,
             unfilled: None,
+            front_epoch: None,
             residual: None,
             hidden: ResidualCarry::rows(hidden),
             carried: None,
@@ -3398,6 +3464,7 @@ impl NativeTargetProgram {
                     self.run_block(run, index, rotation, submitter)?;
                     if filled(index) && run.back.as_ref().is_some_and(|&(at, _)| at == index) {
                         run.unfilled = Some((index, 0));
+                        run.front_epoch = Some(submitter.last_queued_epoch());
                         if passed && first(place) {
                             self.run_fill(run, index, 0, false, submitter)?;
                         }
@@ -3443,6 +3510,9 @@ impl NativeTargetProgram {
                     place: run.region.place,
                     sequence: bank.sequence,
                     window,
+                    front_epoch: run
+                        .front_epoch
+                        .expect("tier_copy_dma fill requires a queued Front compute epoch"),
                 });
                 return Ok(());
             }

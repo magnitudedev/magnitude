@@ -1439,6 +1439,93 @@ fn vulkan_tier_copy_dma_requires_side_queue_and_tiered_host_and_keeps_decode_dma
         !crate::experts::decode_dma_enabled(seismic::BackendName::Vulkan),
         "M7 decode DMA must stay gated off on Vulkan"
     );
+
+    // Boundary-parked Vulkan disables decode_dma only when the backed host
+    // tier guarantees full expert coverage even across allowed runtime shrink
+    // to `floor()` (no mandatory 3-tier SSD file CE waves) AND even at maximum
+    // promotion reuse (`2 * sm_pull <= h2d`, e.g. V710 26.69 vs 3.38 GB/s)
+    // CE DMA can never beat SM pull. Near-parity links (`sm <= h2d < 2 * sm`),
+    // uncapped RAM-limited partial host (`host_cap = None, host_slots = 0`),
+    // host tiers that only cover current `slots` but not `floor()` after
+    // runtime shrink, and 3-tier SSD-capped banks all keep decode_dma enabled.
+    let mut vk_slow_sdma = with_side_linked.expert_bank().unwrap().clone();
+    vk_slow_sdma.prefill_stage = Some(crate::planning::PrefillStageRates {
+        h2d: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 3.38e9).unwrap(),
+        sm_pull: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 26.69e9).unwrap(),
+        vram: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 336.6e9).unwrap(),
+        stall_share: None,
+    });
+    let required_at_floor = vk_slow_sdma.host_saturation_at(vk_slow_sdma.floor());
+    assert!(required_at_floor > 0, "partial bank must require host slots at floor");
+
+    // (a) Uncapped partial host (`host_cap = None, host_slots = 0`) still
+    // needs file misses and must keep decode_dma enabled.
+    let mut vk_uncapped_partial_host = vk_slow_sdma.clone();
+    vk_uncapped_partial_host.host_cap = None;
+    vk_uncapped_partial_host.host_slots = 0;
+    assert!(
+        vk_uncapped_partial_host.decode_dma(seismic::BackendName::Vulkan),
+        "uncapped partial host (host_cap=None, host_slots=0) must keep decode_dma enabled"
+    );
+
+    // (b) Host slots covering only current `slots` (strictly less than
+    // `host_saturation_at(floor())`) must keep decode_dma enabled for runtime
+    // shrink down to `floor()`.
+    let mut vk_shrink_exposed = vk_slow_sdma.clone();
+    vk_shrink_exposed.host_cap = None;
+    vk_shrink_exposed.host_slots = required_at_floor - 1;
+    assert!(
+        vk_shrink_exposed.decode_dma(seismic::BackendName::Vulkan),
+        "host_slots below host_saturation_at(floor()) must keep decode_dma enabled for runtime shrink"
+    );
+
+    // Full host coverage through `floor()` with `2 * sm_pull <= h2d` disables
+    // boundary-parked Vulkan decode_dma while keeping CUDA enabled.
+    vk_slow_sdma.host_slots = required_at_floor;
+    assert!(
+        !vk_slow_sdma.decode_dma(seismic::BackendName::Vulkan),
+        "boundary-parked Vulkan must skip decode_dma when 2 * sm_pull <= h2d and host covers all through floor"
+    );
+    assert!(
+        vk_slow_sdma.decode_dma(seismic::BackendName::Cuda),
+        "CUDA parks in kernels and keeps decode_dma enabled regardless of sm_pull vs h2d"
+    );
+
+    // 3-tier host cap (mandatory SSD file CE waves) keeps decode_dma enabled
+    // even when 2 * sm_pull <= h2d.
+    let mut vk_three_tier = vk_slow_sdma.clone();
+    vk_three_tier.host_cap = Some(0);
+    assert!(
+        vk_three_tier.decode_dma(seismic::BackendName::Vulkan),
+        "3-tier Vulkan bank with SSD file misses must keep decode_dma enabled"
+    );
+
+    // Near-parity link (`h2d = 20 GB/s`, `sm_pull = 26.69 GB/s` -> `sm < h2d`
+    // raw, but `2 * sm_pull > h2d` under promotion reuse) keeps decode_dma
+    // enabled so promotion reuse can still cross over.
+    let mut vk_near_parity = with_side_linked.expert_bank().unwrap().clone();
+    vk_near_parity.prefill_stage = Some(crate::planning::PrefillStageRates {
+        h2d: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 20.0e9).unwrap(),
+        sm_pull: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 26.69e9).unwrap(),
+        vram: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 336.6e9).unwrap(),
+        stall_share: None,
+    });
+    assert!(
+        vk_near_parity.decode_dma(seismic::BackendName::Vulkan),
+        "Vulkan near-parity link where promotion reuse can pay off (2 * sm > h2d) must keep decode_dma enabled"
+    );
+
+    let mut vk_fast_sdma = with_side_linked.expert_bank().unwrap().clone();
+    vk_fast_sdma.prefill_stage = Some(crate::planning::PrefillStageRates {
+        h2d: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 53.0e9).unwrap(),
+        sm_pull: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 26.69e9).unwrap(),
+        vram: magnitude_cost_model::ReadLine::new(0.0, 1.0 / 336.6e9).unwrap(),
+        stall_share: None,
+    });
+    assert!(
+        vk_fast_sdma.decode_dma(seismic::BackendName::Vulkan),
+        "discrete Vulkan must keep decode_dma enabled when h2d beats sm_pull"
+    );
 }
 
 /// The conveyor lies in the bottom records of the group of the most

@@ -9,7 +9,7 @@
 //! tables buffer's.
 
 use crate::device::{
-    barrier, call, cmd_update_buffer, memory_call, Device, Handed, Recording, Retired,
+    barrier, call, cmd_update_buffer, memory_call, Device, Handed, QuerySlice, Recording, Retired,
     RetiredCommand, ARGUMENT_CHUNK_BYTES,
 };
 use crate::formation::DirectModule;
@@ -613,13 +613,13 @@ pub trait Timing: sealed::Sealed + Sized {
     /// What its submission keeps of them.
     type Stamps;
 
-    /// Its query pool, returned if the batch is dropped uncommitted.
+    /// Its query slice, returned if the batch is dropped uncommitted.
     #[doc(hidden)]
-    fn queries(&self) -> Option<(vk::QueryPool, u32)>;
+    fn queries(&self) -> Option<QuerySlice>;
 
-    /// Its query pool, returned when the submission is dropped.
+    /// Its query slice, returned when the submission is dropped.
     #[doc(hidden)]
-    fn stamps_queries(stamps: &Self::Stamps) -> Option<(vk::QueryPool, u32)>;
+    fn stamps_queries(stamps: &Self::Stamps) -> Option<QuerySlice>;
 
     /// Reset its queries, before the leading barrier.
     #[doc(hidden)]
@@ -655,6 +655,9 @@ pub trait Replayable: Timing {}
 pub trait HasTimestamps: Timing {
     #[doc(hidden)]
     fn pool(stamps: &Self::Stamps) -> vk::QueryPool;
+
+    #[doc(hidden)]
+    fn first_query(stamps: &Self::Stamps) -> u32;
 
     #[doc(hidden)]
     fn end_query(stamps: &Self::Stamps) -> u32;
@@ -706,30 +709,44 @@ impl Drop for Stamps {
     }
 }
 
-/// Query pool and write cursor shared by [`Measured`] and [`Timed`] batches.
+/// Query slice and write cursor shared by [`Measured`] and [`Timed`] batches.
 struct TimestampQueries {
-    queries: (vk::QueryPool, u32),
-    /// Queries written so far (the first is the batch start).
+    slice: QuerySlice,
+    /// Queries written so far relative to `slice.first` (0 is the batch start).
     written: u32,
 }
 
 impl TimestampQueries {
+    fn open_measured(device: &Device, recording: &mut Recording) -> Result<Self, ExecutionError> {
+        Ok(Self {
+            slice: device.measured_queries(recording)?,
+            written: 0,
+        })
+    }
+
     fn open(device: &Device, recording: &mut Recording, count: u32) -> Result<Self, ExecutionError> {
         Ok(Self {
-            queries: device.queries(recording, count)?,
+            slice: device.queries(recording, count)?,
             written: 0,
         })
     }
 
     fn reset(&self, raw: &ash::Device, command: vk::CommandBuffer) {
-        unsafe { raw.cmd_reset_query_pool(command, self.queries.0, 0, self.queries.1) };
+        unsafe { raw.cmd_reset_query_pool(command, self.slice.pool(), self.slice.first(), self.slice.count()) };
     }
 
     fn stamp(&mut self, raw: &ash::Device, command: vk::CommandBuffer) -> u32 {
-        let query = self.written;
-        unsafe { raw.cmd_write_timestamp2(command, vk::PipelineStageFlags2::ALL_COMMANDS, self.queries.0, query) };
+        let relative = self.written;
+        unsafe {
+            raw.cmd_write_timestamp2(
+                command,
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                self.slice.pool(),
+                self.slice.first() + relative,
+            )
+        };
         self.written += 1;
-        query
+        relative
     }
 }
 
@@ -751,17 +768,17 @@ pub struct Timed {
 /// A batch that writes no timestamp and resets no query.
 pub struct Unmeasured;
 
-/// What a [`Measured`] submission reads: its query pool and end query (the
-/// start is query 0).
+/// What a [`Measured`] submission reads: its query slice and end query
+/// relative to `slice.first` (the start is 0).
 pub struct MeasuredStamps {
-    queries: (vk::QueryPool, u32),
+    slice: QuerySlice,
     end: u32,
 }
 
-/// What a [`Timed`] submission reads: its query pool, end query (the start is
-/// query 0), and per-launch marks.
+/// What a [`Timed`] submission reads: its query slice, end query relative to
+/// `slice.first` (the start is 0), and per-launch marks.
 pub struct TimedStamps {
-    queries: (vk::QueryPool, u32),
+    slice: QuerySlice,
     end: u32,
     marks: Vec<Option<u32>>,
 }
@@ -775,7 +792,11 @@ impl Replayable for Unmeasured {}
 
 impl HasTimestamps for Measured {
     fn pool(stamps: &MeasuredStamps) -> vk::QueryPool {
-        stamps.queries.0
+        stamps.slice.pool()
+    }
+
+    fn first_query(stamps: &MeasuredStamps) -> u32 {
+        stamps.slice.first()
     }
 
     fn end_query(stamps: &MeasuredStamps) -> u32 {
@@ -785,7 +806,11 @@ impl HasTimestamps for Measured {
 
 impl HasTimestamps for Timed {
     fn pool(stamps: &TimedStamps) -> vk::QueryPool {
-        stamps.queries.0
+        stamps.slice.pool()
+    }
+
+    fn first_query(stamps: &TimedStamps) -> u32 {
+        stamps.slice.first()
     }
 
     fn end_query(stamps: &TimedStamps) -> u32 {
@@ -796,7 +821,7 @@ impl HasTimestamps for Timed {
 impl Measured {
     fn open(device: &Device, recording: &mut Recording) -> Result<Self, ExecutionError> {
         Ok(Self {
-            queries: TimestampQueries::open(device, recording, 2)?,
+            queries: TimestampQueries::open_measured(device, recording)?,
         })
     }
 }
@@ -817,12 +842,12 @@ impl Timed {
 impl Timing for Measured {
     type Stamps = MeasuredStamps;
 
-    fn queries(&self) -> Option<(vk::QueryPool, u32)> {
-        Some(self.queries.queries)
+    fn queries(&self) -> Option<QuerySlice> {
+        Some(self.queries.slice)
     }
 
-    fn stamps_queries(stamps: &MeasuredStamps) -> Option<(vk::QueryPool, u32)> {
-        Some(stamps.queries)
+    fn stamps_queries(stamps: &MeasuredStamps) -> Option<QuerySlice> {
+        Some(stamps.slice)
     }
 
     fn reset(&self, raw: &ash::Device, command: vk::CommandBuffer) {
@@ -835,7 +860,7 @@ impl Timing for Measured {
 
     fn end(&mut self, raw: &ash::Device, command: vk::CommandBuffer) -> MeasuredStamps {
         MeasuredStamps {
-            queries: self.queries.queries,
+            slice: self.queries.slice,
             end: self.queries.stamp(raw, command),
         }
     }
@@ -850,12 +875,12 @@ impl Timing for Measured {
 impl Timing for Timed {
     type Stamps = TimedStamps;
 
-    fn queries(&self) -> Option<(vk::QueryPool, u32)> {
-        Some(self.queries.queries)
+    fn queries(&self) -> Option<QuerySlice> {
+        Some(self.queries.slice)
     }
 
-    fn stamps_queries(stamps: &TimedStamps) -> Option<(vk::QueryPool, u32)> {
-        Some(stamps.queries)
+    fn stamps_queries(stamps: &TimedStamps) -> Option<QuerySlice> {
+        Some(stamps.slice)
     }
 
     fn reset(&self, raw: &ash::Device, command: vk::CommandBuffer) {
@@ -868,7 +893,7 @@ impl Timing for Timed {
 
     fn end(&mut self, raw: &ash::Device, command: vk::CommandBuffer) -> TimedStamps {
         TimedStamps {
-            queries: self.queries.queries,
+            slice: self.queries.slice,
             end: self.queries.stamp(raw, command),
             marks: std::mem::take(&mut self.marks),
         }
@@ -891,11 +916,11 @@ impl Timing for Timed {
 impl Timing for Unmeasured {
     type Stamps = ();
 
-    fn queries(&self) -> Option<(vk::QueryPool, u32)> {
+    fn queries(&self) -> Option<QuerySlice> {
         None
     }
 
-    fn stamps_queries(_: &()) -> Option<(vk::QueryPool, u32)> {
+    fn stamps_queries(_: &()) -> Option<QuerySlice> {
         None
     }
 
@@ -1615,12 +1640,13 @@ impl<T: HasTimestamps> DirectSubmission<T> {
     fn timestamps(&self, count: u32) -> Result<Vec<u64>, ExecutionError> {
         self.finish()?;
         let pool = T::pool(&self.stamps);
+        let first = T::first_query(&self.stamps);
         let mut values = vec![0u64; count as usize];
         call(
             unsafe {
                 self.device.inner.device.get_query_pool_results(
                     pool,
-                    0,
+                    first,
                     &mut values,
                     vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
                 )

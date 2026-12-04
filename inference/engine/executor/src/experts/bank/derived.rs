@@ -159,6 +159,10 @@ fn import_slots_in_estimate<E>(
 /// optional bank slots never spend `cache_reserve`, `unit`, `guarantee`,
 /// competing unbacked claims, unclaimed non-bank load bytes (such as vision
 /// weights or unclaimed head upload peak), or `prefill_idle_class_bytes`.
+/// On discrete and wired stores, bounds `import_room()` by
+/// `remaining_non_bank_load` without reserving `prefill_idle_class_bytes`,
+/// since elastic bank slots yield synchronously at prefill admission and
+/// regrow into released `IdleClass` memory during decode.
 pub fn import_slots_with_demand<E>(
     at_load: &crate::memory::ledger::LoadEstimate,
     ledgers: &DeviceLedgers,

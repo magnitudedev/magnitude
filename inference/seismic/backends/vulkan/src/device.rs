@@ -92,13 +92,28 @@ fn classify_vk_error(
     }
 }
 
-/// Structural retention cap for submission free lists (`free_commands`,
-/// `free_queries`, `free_chunks`): one ready resource for the next submission
-/// plus one per active in-flight submission (`recording.retired.len()`).
-/// Steady-state pipelines stay warm without allocator churn, while burst
-/// overflow is released back to Vulkan as flights drain.
+/// Queries allocated per shared timestamp query pool slab for 2-query
+/// [`crate::direct::Measured`] batches (512 concurrent submissions per slab,
+/// ~8 KiB GPU memory), eliminating per-submission `vkCreateQueryPool` /
+/// `vkDestroyQueryPool` driver BO churn.
+pub(crate) const TIMESTAMP_SLAB_QUERIES: u32 = 1024;
+
+/// Minimum pooled primary command buffers retained across queue drains so
+/// bursty multi-submission steps never churn `vkAllocateCommandBuffers` /
+/// `vkFreeCommandBuffers`.
+const MIN_FREE_COMMANDS: usize = 64;
+
+/// Structural retention cap for submission free lists (`free_queries`,
+/// `free_chunks`): one ready resource for the next submission plus one per
+/// active in-flight submission (`recording.retired.len()`).
 fn free_cap(in_flight: usize) -> usize {
     in_flight.saturating_add(1)
+}
+
+/// Retention cap for pooled primary command buffers: [`free_cap`] with a
+/// [`MIN_FREE_COMMANDS`] steady-state floor.
+fn free_command_cap(in_flight: usize) -> usize {
+    free_cap(in_flight).max(MIN_FREE_COMMANDS)
 }
 
 /// Drain excess entries beyond `cap` from the tail so steady-state low-index
@@ -211,12 +226,45 @@ mod m14_vulkan_staging_tests {
     }
 }
 
+/// A slice of a timestamp `vk::QueryPool`: either a 2-query slot sub-allocated
+/// from a shared device slab (returned to `Recording::free_measured_slices` on
+/// retirement) or a dedicated variable-length pool for [`crate::direct::Timed`]
+/// batches.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum QuerySlice {
+    Slab { pool: vk::QueryPool, first: u32 },
+    Dedicated { pool: vk::QueryPool, count: u32 },
+}
+
+impl QuerySlice {
+    pub(crate) const fn pool(self) -> vk::QueryPool {
+        match self {
+            Self::Slab { pool, .. } | Self::Dedicated { pool, .. } => pool,
+        }
+    }
+
+    pub(crate) const fn first(self) -> u32 {
+        match self {
+            Self::Slab { first, .. } => first,
+            Self::Dedicated { .. } => 0,
+        }
+    }
+
+    pub(crate) const fn count(self) -> u32 {
+        match self {
+            Self::Slab { .. } => 2,
+            Self::Dedicated { count, .. } => count,
+        }
+    }
+}
+
 /// Resources of one submission (or of a dropped graph), reusable once the
 /// timeline reaches `value`.
 pub(crate) struct Retired {
     pub(crate) value: u64,
     pub(crate) command: Option<RetiredCommand>,
-    pub(crate) queries: Option<(vk::QueryPool, u32)>,
+    pub(crate) queries: Option<QuerySlice>,
     pub(crate) arguments: Vec<Range>,
     /// Owners of device-signalled semaphores waited on by this submission
     /// (e.g. `Arc<TransferQueue>`), kept alive until `value` completes so the
@@ -232,21 +280,140 @@ pub(crate) enum RetiredCommand {
     Secondary(vk::CommandBuffer),
 }
 
+/// Maximum 2-query slots per slab (`TIMESTAMP_SLAB_QUERIES / 2 = 512`),
+/// tracked in an inline `[u64; 8]` free bitmap (1 = free, 0 = live).
+const MAX_SLAB_SLOTS: usize = (TIMESTAMP_SLAB_QUERIES / 2) as usize;
+const SLAB_BITMAP_WORDS: usize = MAX_SLAB_SLOTS / 64;
+
+/// One shared timestamp query pool slab and its inline free-slot bitmap.
+/// A slab is fully idle iff `live == 0`.
+struct TimestampSlab<P> {
+    pool: P,
+    /// Bit `slot` is `1` when 2-query slot `slot` is free, `0` when live.
+    free: [u64; SLAB_BITMAP_WORDS],
+    live: u16,
+}
+
+/// Bounded sub-allocator of 2-query timestamp slices over shared slab pools:
+/// allocates from low-index slabs first in O(1) via `trailing_zeros()`,
+/// rejects unknown pools and duplicate releases as invariant violations,
+/// retains one warm slab across queue drains, and reclaims any fully idle
+/// (`live == 0`) overflow slabs on retirement.
+struct TimestampSlabs<P> {
+    slabs: Vec<TimestampSlab<P>>,
+    queries_per_slab: u32,
+}
+
+impl<P: Copy + Eq> TimestampSlabs<P> {
+    fn new(queries_per_slab: u32) -> Self {
+        assert!(
+            queries_per_slab >= 2
+                && queries_per_slab % 2 == 0
+                && (queries_per_slab / 2) as usize <= MAX_SLAB_SLOTS,
+            "queries_per_slab ({queries_per_slab}) must be an even count in 2..={TIMESTAMP_SLAB_QUERIES}"
+        );
+        Self { slabs: Vec::new(), queries_per_slab }
+    }
+
+    fn slots_per_slab(&self) -> usize {
+        (self.queries_per_slab / 2) as usize
+    }
+
+    fn alloc<E>(&mut self, create: impl FnOnce(u32) -> Result<P, E>) -> Result<(P, u32), E> {
+        let slots = self.slots_per_slab();
+        for slab in &mut self.slabs {
+            if usize::from(slab.live) == slots {
+                continue;
+            }
+            for (word_idx, word) in slab.free.iter_mut().enumerate() {
+                if *word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    *word &= !(1u64 << bit);
+                    slab.live += 1;
+                    return Ok((slab.pool, ((word_idx * 64 + bit) * 2) as u32));
+                }
+            }
+            unreachable!("timestamp slab with live < slots must have a free bit");
+        }
+        let pool = create(self.queries_per_slab)?;
+        let mut free = [0u64; SLAB_BITMAP_WORDS];
+        for (word_idx, word) in free.iter_mut().enumerate() {
+            let valid = slots.saturating_sub(word_idx * 64).min(64);
+            *word = match valid {
+                0 => 0,
+                64 => u64::MAX,
+                n => (1u64 << n) - 1,
+            };
+        }
+        // Slot 0 is allocated immediately.
+        free[0] &= !1u64;
+        self.slabs.push(TimestampSlab { pool, free, live: 1 });
+        Ok((pool, 0))
+    }
+
+    fn release(&mut self, pool: P, first: u32) {
+        assert!(first % 2 == 0, "timestamp slab offset ({first}) must be even");
+        let slot = (first / 2) as usize;
+        assert!(
+            slot < self.slots_per_slab(),
+            "timestamp slab slot ({slot}) out of bounds ({})",
+            self.slots_per_slab()
+        );
+        let slab = self
+            .slabs
+            .iter_mut()
+            .find(|slab| slab.pool == pool)
+            .expect("timestamp slab release for unknown query pool");
+        let mask = 1u64 << (slot % 64);
+        let word = &mut slab.free[slot / 64];
+        assert!(
+            (*word & mask) == 0,
+            "timestamp slab slice (offset {first}) released twice"
+        );
+        *word |= mask;
+        slab.live = slab
+            .live
+            .checked_sub(1)
+            .expect("timestamp slab live count underflow");
+    }
+
+    fn reclaim_overflow(&mut self, mut destroy: impl FnMut(P)) {
+        let mut idx = self.slabs.len();
+        while self.slabs.len() > 1 && idx > 0 {
+            idx -= 1;
+            if self.slabs[idx].live == 0 {
+                let slab = self.slabs.remove(idx);
+                destroy(slab.pool);
+            }
+        }
+    }
+
+    fn drain_all(&mut self, mut destroy: impl FnMut(P)) {
+        for slab in self.slabs.drain(..) {
+            destroy(slab.pool);
+        }
+    }
+}
+
 /// Submission-side state recorded under one lock: command buffers, query
 /// pools and retired submissions awaiting completion.
 pub(crate) struct Recording {
     pub(crate) pool: vk::CommandPool,
     free_commands: Vec<vk::CommandBuffer>,
+    /// Dedicated variable-size query pools for `Timed` batches.
     free_queries: Vec<(vk::QueryPool, u32)>,
+    /// Shared slab query pools (`TIMESTAMP_SLAB_QUERIES` each), retaining one
+    /// warm slab and reclaiming fully idle overflow slabs on retirement.
+    timestamp_slabs: TimestampSlabs<vk::QueryPool>,
     retired: Vec<(Retired, Weak<Opened>)>,
 }
 
 impl Recording {
-    /// Return an unused primary command buffer, freeing excess beyond the
-    /// active in-flight retention cap (`free_cap`).
+    /// Return an unused primary command buffer, freeing excess beyond
+    /// [`free_command_cap`].
     pub(crate) fn free_command(&mut self, device: &ash::Device, command: vk::CommandBuffer) {
         self.free_commands.push(command);
-        let excess = trim_to_cap(&mut self.free_commands, free_cap(self.retired.len()));
+        let excess = trim_to_cap(&mut self.free_commands, free_command_cap(self.retired.len()));
         if !excess.is_empty() {
             unsafe { device.free_command_buffers(self.pool, &excess) };
         }
@@ -1531,18 +1698,42 @@ impl Device {
         .map(|commands| commands[0])
     }
 
-    /// A timestamp query pool of at least `queries` queries.
+    /// A 2-query timestamp slice sub-allocated from a shared slab query pool
+    /// (`TIMESTAMP_SLAB_QUERIES` queries per slab), avoiding per-submission
+    /// `vkCreateQueryPool` / `vkDestroyQueryPool` driver BO churn.
+    pub(crate) fn measured_queries(
+        &self,
+        recording: &mut Recording,
+    ) -> Result<QuerySlice, ExecutionError> {
+        let (pool, first) = recording.timestamp_slabs.alloc(|query_count| {
+            let info = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(query_count);
+            memory_call(
+                unsafe { self.inner.device.create_query_pool(&info, None) },
+                "vkCreateQueryPool",
+                0,
+                &self.inner.memory,
+                ExecutionError::SubmissionFailed,
+            )
+        })?;
+        Ok(QuerySlice::Slab { pool, first })
+    }
+
+    /// A dedicated timestamp query pool of at least `queries` queries (for
+    /// variable-length `Timed` batches).
     pub(crate) fn queries(
         &self,
         recording: &mut Recording,
         queries: u32,
-    ) -> Result<(vk::QueryPool, u32), ExecutionError> {
+    ) -> Result<QuerySlice, ExecutionError> {
         if let Some(index) = recording
             .free_queries
             .iter()
             .position(|(_, capacity)| *capacity >= queries)
         {
-            return Ok(recording.free_queries.swap_remove(index));
+            let (pool, count) = recording.free_queries.swap_remove(index);
+            return Ok(QuerySlice::Dedicated { pool, count });
         }
         let info = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
@@ -1554,7 +1745,7 @@ impl Device {
             &self.inner.memory,
             ExecutionError::SubmissionFailed,
         )
-        .map(|pool| (pool, queries))
+        .map(|pool| QuerySlice::Dedicated { pool, count: queries })
     }
 
     /// An argument chunk in upload storage.
@@ -1809,6 +2000,9 @@ impl Inner {
         if info.pipeline_statistics {
             extensions.push(ash::khr::pipeline_executable_properties::NAME);
         }
+        if info.memory_priority {
+            extensions.push(ash::ext::memory_priority::NAME);
+        }
         let extension_names = extensions
             .iter()
             .map(|name| name.as_ptr())
@@ -1881,6 +2075,11 @@ impl Inner {
             vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default().pipeline_executable_info(true);
         if info.pipeline_statistics {
             features = features.push_next(&mut executables);
+        }
+        let mut memory_priority =
+            vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default().memory_priority(true);
+        if info.memory_priority {
+            features = features.push_next(&mut memory_priority);
         }
         let priorities = [1.0f32; 2];
         // The second queue, of the first's family or of a family of its own.
@@ -1957,6 +2156,7 @@ impl Inner {
                 pool: vk::CommandPool::null(),
                 free_commands: Vec::new(),
                 free_queries: Vec::new(),
+                timestamp_slabs: TimestampSlabs::new(TIMESTAMP_SLAB_QUERIES),
                 retired: Vec::new(),
             }),
             graphs: std::sync::atomic::AtomicU64::new(0),
@@ -2018,7 +2218,15 @@ impl Inner {
                     },
                     None => {}
                 }
-                recording.free_queries.extend(retired.queries);
+                match retired.queries {
+                    Some(QuerySlice::Slab { pool, first }) => {
+                        recording.timestamp_slabs.release(pool, first);
+                    }
+                    Some(QuerySlice::Dedicated { pool, count }) => {
+                        recording.free_queries.push((pool, count));
+                    }
+                    None => {}
+                }
                 match owner.upgrade() {
                     Some(opened) => {
                         if !retired.arguments.is_empty() {
@@ -2043,7 +2251,7 @@ impl Inner {
             }
         }
         let cap = free_cap(recording.retired.len());
-        let excess_commands = trim_to_cap(&mut recording.free_commands, cap);
+        let excess_commands = trim_to_cap(&mut recording.free_commands, free_command_cap(recording.retired.len()));
         if !excess_commands.is_empty() {
             unsafe {
                 self.device
@@ -2053,6 +2261,9 @@ impl Inner {
         for (pool, _) in trim_to_cap(&mut recording.free_queries, cap) {
             unsafe { self.device.destroy_query_pool(pool, None) };
         }
+        recording.timestamp_slabs.reclaim_overflow(|pool| unsafe {
+            self.device.destroy_query_pool(pool, None);
+        });
         for opened in touched_opens {
             let excess_chunks = {
                 let mut free = opened
@@ -2288,7 +2499,9 @@ impl Drop for Inner {
                 .get_mut()
                 .expect("recording lock is never poisoned");
             for (retired, _) in recording.retired.drain(..) {
-                recording.free_queries.extend(retired.queries);
+                if let Some(QuerySlice::Dedicated { pool, count }) = retired.queries {
+                    recording.free_queries.push((pool, count));
+                }
                 for chunk in retired.arguments {
                     self.memory.release(device, &chunk);
                 }
@@ -2296,6 +2509,9 @@ impl Drop for Inner {
             for (pool, _) in recording.free_queries.drain(..) {
                 device.destroy_query_pool(pool, None);
             }
+            recording.timestamp_slabs.drain_all(|pool| {
+                device.destroy_query_pool(pool, None);
+            });
             device.destroy_command_pool(recording.pool, None);
             if let Some(side) = self.side.as_mut() {
                 let side = side.get_mut().expect("side queue lock is never poisoned");
@@ -2497,6 +2713,9 @@ mod reconcile_tests {
     fn free_cap_and_trim_to_cap_retain_steady_state_prefix_and_evict_overflow_tail() {
         assert_eq!(free_cap(0), 1);
         assert_eq!(free_cap(3), 4);
+        assert_eq!(free_command_cap(0), MIN_FREE_COMMANDS);
+        assert_eq!(free_command_cap(MIN_FREE_COMMANDS + 5), MIN_FREE_COMMANDS + 6);
+        assert_eq!(TIMESTAMP_SLAB_QUERIES % 2, 0);
 
         let mut pool = vec![10, 20, 30, 40, 50];
         let evicted = trim_to_cap(&mut pool, free_cap(1));
@@ -2506,6 +2725,79 @@ mod reconcile_tests {
         let none = trim_to_cap(&mut pool, free_cap(2));
         assert!(none.is_empty());
         assert_eq!(pool, vec![10, 20]);
+    }
+
+    #[test]
+    fn timestamp_slabs_rollover_held_late_read_and_reclaim_overflow() {
+        let mut slabs = TimestampSlabs::<u64>::new(4); // 2 slices per slab
+        let mut next_pool = 100u64;
+        let mut created = Vec::new();
+        let alloc = |slabs: &mut TimestampSlabs<u64>, next: &mut u64, created: &mut Vec<u64>| {
+            slabs
+                .alloc::<()>(|count| {
+                    assert_eq!(count, 4);
+                    let id = *next;
+                    *next += 1;
+                    created.push(id);
+                    Ok(id)
+                })
+                .unwrap()
+        };
+
+        // Allocate 5 slices -> rolls over across 3 slabs (100, 101, 102).
+        let s0 = alloc(&mut slabs, &mut next_pool, &mut created);
+        let s1 = alloc(&mut slabs, &mut next_pool, &mut created);
+        let s2 = alloc(&mut slabs, &mut next_pool, &mut created);
+        let s3 = alloc(&mut slabs, &mut next_pool, &mut created);
+        let s4 = alloc(&mut slabs, &mut next_pool, &mut created);
+        assert_eq!(created, vec![100, 101, 102]);
+        assert_eq!(s0, (100, 0));
+        assert_eq!(s1, (100, 2));
+        assert_eq!(s2, (101, 0));
+        assert_eq!(s3, (101, 2));
+        assert_eq!(s4, (102, 0));
+
+        // Hold s0 for a late host read while releasing every other slice.
+        slabs.release(s1.0, s1.1);
+        slabs.release(s2.0, s2.1);
+        slabs.release(s3.0, s3.1);
+        slabs.release(s4.0, s4.1);
+
+        // Overflow slabs 101 and 102 are fully idle and reclaimed; slab 100
+        // remains alive while s0 is still held.
+        let mut destroyed = Vec::new();
+        slabs.reclaim_overflow(|pool| destroyed.push(pool));
+        assert_eq!(destroyed, vec![102, 101]);
+        assert_eq!(slabs.slabs.len(), 1);
+        assert_eq!(slabs.slabs[0].pool, 100);
+
+        // Once the late read drops and retires s0, slab 100 is retained as the
+        // single warm slab (zero extra destroys, reused on the next alloc).
+        slabs.release(s0.0, s0.1);
+        slabs.reclaim_overflow(|pool| destroyed.push(pool));
+        assert_eq!(destroyed, vec![102, 101]);
+        assert_eq!(slabs.slabs.len(), 1);
+
+        let reused = alloc(&mut slabs, &mut next_pool, &mut created);
+        assert_eq!(reused.0, 100);
+        assert_eq!(created, vec![100, 101, 102]);
+    }
+
+    #[test]
+    #[should_panic(expected = "released twice")]
+    fn timestamp_slabs_rejects_duplicate_release() {
+        let mut slabs = TimestampSlabs::<u64>::new(4);
+        let (pool, first) = slabs.alloc::<()>(|_| Ok(1)).unwrap();
+        slabs.release(pool, first);
+        slabs.release(pool, first);
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown query pool")]
+    fn timestamp_slabs_rejects_unknown_pool_release() {
+        let mut slabs = TimestampSlabs::<u64>::new(4);
+        let _ = slabs.alloc::<()>(|_| Ok(1)).unwrap();
+        slabs.release(999, 0);
     }
 
     #[test]

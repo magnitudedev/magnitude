@@ -550,14 +550,14 @@ impl DeviceLedgers {
                     host: None,
                 }
             }
-            (false, DeviceGrant::Own { capacity, free, cache_reserve }) => {
+            (false, DeviceGrant::Own { capacity, free, cache_reserve, pressure_cache_reserve }) => {
                 let host = self.host.read_after(at, Reading::host(sample.host()), after_idle);
                 let lag = own_lag(&self.device.store.identity, sample.host());
-                let device = self.device.read_after(
-                    at,
-                    Reading::device(capacity, free, lag).with_cache_reserve(cache_reserve),
-                    after_idle,
-                );
+                let mut reading = Reading::device(capacity, free, lag).with_cache_reserve(cache_reserve);
+                if pressure_cache_reserve {
+                    reading = reading.with_pressure_cache_reserve();
+                }
+                let device = self.device.read_after(at, reading, after_idle);
                 DeviceReading { device, host: Some(host) }
             }
             #[cfg(test)]
@@ -584,6 +584,16 @@ impl DeviceLedgers {
     pub fn unified_in(scope: &Ledgers, shape: Arc<LoadShape>) -> UnreadLedgers {
         let host = scope.view(seismic::StoreIdentity::HostRam, shape);
         UnreadLedgers(Self { device: host.clone(), host, reached_host: None })
+    }
+
+    /// The ledgers of a discrete device's own memory and host RAM in `scope`,
+    /// for a load of `shape`: a test's, read with [`DeviceGrant::Own`] without
+    /// opening a hardware device.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn discrete_in(scope: &Ledgers, shape: Arc<LoadShape>) -> UnreadLedgers {
+        let device = scope.view(seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([0; 16])), shape.clone());
+        let host = scope.view(seismic::StoreIdentity::HostRam, shape);
+        UnreadLedgers(Self { device, host, reached_host: None })
     }
 
     /// The changes of the scope these ledgers are in, which a sample paired
@@ -966,7 +976,7 @@ pub enum DeviceGrant {
     /// leaves, read in step with what the ledger counts, plus an elastic-cache
     /// reserve kept free for external contexts (e.g. CUDA primary context
     /// creation) without reducing `budget()` or resident admission.
-    Own { capacity: u64, free: u64, cache_reserve: u64 },
+    Own { capacity: u64, free: u64, cache_reserve: u64, pressure_cache_reserve: bool },
 }
 
 /// Each store's estimate as one reading of a device's stores left it
@@ -1372,6 +1382,15 @@ pub(crate) fn device_grant(
         }
         (total, dedicated)
     };
+    let granted_capacity = |store_id, grant: &seismic::Grant| {
+        let store_capacity = topology.store(store_id).expect("a path's store is of its revision").capacity().value;
+        match grant.bytes.by {
+            seismic::ReportedBy::DxgiLocalBudget | seismic::ReportedBy::VulkanHeapBudget => {
+                store_capacity.min(grant.bytes.value)
+            }
+            _ => store_capacity,
+        }
+    };
     match first.grant() {
         None => DeviceGrant::Host,
         Some(grant) => match grant.kind {
@@ -1401,33 +1420,31 @@ pub(crate) fn device_grant(
             }
             seismic::GrantKind::DeviceUnopened => {
                 let store_id = first.store();
-                let capacity = topology.store(store_id).expect("a path's store is of its revision").capacity().value;
-                let free = sample.grant.map_or_else(grant_from_status, |grant| grant.left);
-                let cache_reserve = match executor.backend() {
-                    seismic::BackendName::Cuda => record_cuda_unopened_free(store_id, free),
+                let capacity = granted_capacity(store_id, &grant);
+                let free = sample.grant.map_or_else(grant_from_status, |grant| grant.left).min(capacity);
+                let used = capacity.saturating_sub(free);
+                let (cache_reserve, pressure_cache_reserve) = match executor.backend() {
+                    seismic::BackendName::Cuda => (record_cuda_unopened_free(store_id, free), false),
                     seismic::BackendName::Vulkan => {
-                        crate::memory::supply::discrete_device_cache_reserve(capacity)
+                        (crate::memory::supply::discrete_device_cache_reserve(capacity, used), true)
                     }
-                    _ => 0,
+                    _ => (0, false),
                 };
-                DeviceGrant::Own { capacity, free, cache_reserve }
+                DeviceGrant::Own { capacity, free, cache_reserve, pressure_cache_reserve }
             }
             seismic::GrantKind::DeviceOpened => {
                 let store_id = first.store();
-                let store_capacity = topology.store(store_id).expect("a path's store is of its revision").capacity().value;
-                let capacity = match grant.bytes.by {
-                    seismic::ReportedBy::DxgiLocalBudget => store_capacity.min(grant.bytes.value),
-                    _ => store_capacity,
-                };
+                let capacity = granted_capacity(store_id, &grant);
                 let free = grant_from_status().min(capacity);
-                let cache_reserve = match executor.backend() {
-                    seismic::BackendName::Cuda => measure_cuda_opened_reserve(store_id, free, capacity),
+                let used = capacity.saturating_sub(free);
+                let (cache_reserve, pressure_cache_reserve) = match executor.backend() {
+                    seismic::BackendName::Cuda => (measure_cuda_opened_reserve(store_id, free, capacity), false),
                     seismic::BackendName::Vulkan => {
-                        crate::memory::supply::discrete_device_cache_reserve(capacity)
+                        (crate::memory::supply::discrete_device_cache_reserve(capacity, used), true)
                     }
-                    _ => 0,
+                    _ => (0, false),
                 };
-                DeviceGrant::Own { capacity, free, cache_reserve }
+                DeviceGrant::Own { capacity, free, cache_reserve, pressure_cache_reserve }
             }
         },
     }
@@ -1671,5 +1688,39 @@ mod tests {
             }
         }
         assert!(own.contains(&(seismic::BackendName::Metal, GrantKind::DeviceUnopened)), "{own:?}");
+    }
+
+    #[test]
+    fn vulkan_discrete_device_grant_applies_monotone_cache_reserve() {
+        let topology = recorded::rtx3090();
+        let vulkan = topology
+            .executors()
+            .iter()
+            .find(|exec| exec.backend() == BackendName::Vulkan && !executor_shares_host(&topology, exec))
+            .expect("RTX 3090 discrete Vulkan executor");
+        let device_path = vulkan.paths(Contract::DeviceOnly)[0];
+        let first = topology.access_path(device_path).expect("device path");
+        let store_id = first.store();
+        let store_cap = topology.store(store_id).expect("device store").capacity().value;
+        let capacity = match first.grant().expect("discrete Vulkan grant").bytes {
+            seismic::Reported { value, by: seismic::ReportedBy::VulkanHeapBudget | seismic::ReportedBy::DxgiLocalBudget } => {
+                store_cap.min(value)
+            }
+            _ => store_cap,
+        };
+
+        let scope = Ledgers::new();
+        let host = windows_host_sample(32 * seismic::fixtures::GB, 16 * seismic::fixtures::GB);
+        let mut sample = Sample::scripted(scope.changes(), host);
+        let low_free = capacity - capacity / 4;
+        sample.grant = Some(seismic::memory::Grant { left: low_free });
+        let DeviceGrant::Own { cache_reserve, pressure_cache_reserve, .. } = device_grant(&topology, vulkan, &sample) else {
+            panic!("expected Own grant for discrete Vulkan");
+        };
+        assert!(pressure_cache_reserve, "discrete Vulkan grant must enable projected-occupancy reserve");
+        assert_eq!(
+            cache_reserve,
+            crate::memory::supply::discrete_device_cache_reserve(capacity, capacity - low_free),
+        );
     }
 }

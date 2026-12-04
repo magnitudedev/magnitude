@@ -403,13 +403,23 @@ impl ScratchRing {
             .is_some_and(|gen| !gen.quarantined && !gen.retired && (gen.producer_open || gen.readers_open))
     }
 
-    /// True ONLY when `generation` is a live (non-quarantined, non-retired)
-    /// generation with zero in-flight `Copies` batches. Never treats a missing
-    /// or retired generation as ready for publication.
-    fn copies_empty(&self, generation: ScratchGenId) -> bool {
-        self.generations
-            .get(&generation)
-            .is_some_and(|gen| !gen.quarantined && !gen.retired && gen.in_flight_copies.is_empty())
+    /// True ONLY when `generation` is live (non-quarantined, non-retired) and
+    /// none of `tickets` remain in flight in `in_flight_copies`.
+    ///
+    /// Used when a step finishes with `items.is_empty()`: steps that never
+    /// posted an unpublished (`publish_sync == false`) partial batch pass `&[]`
+    /// and publish immediately without stalling on an earlier step's already-
+    /// published `TransferSync` (which `enqueue_prefill_dma` waits on via GPU
+    /// semaphore), while steps with earlier unpublished partial batches still
+    /// wait for those exact tickets to settle.
+    fn copies_settled(&self, generation: ScratchGenId, tickets: &[u64]) -> bool {
+        self.generations.get(&generation).is_some_and(|gen| {
+            !gen.quarantined
+                && !gen.retired
+                && tickets
+                    .iter()
+                    .all(|ticket| !gen.in_flight_copies.iter().any(|(in_flight, _)| in_flight == ticket))
+        })
     }
 
     /// Mark that the producer has finished posting all places/batches for
@@ -1366,6 +1376,11 @@ struct Opened {
     /// Latest `NativeQueue::Fill` `TransferSync` produced by GPU `routed_round`
     /// batches for this `(layer, sequence, window)` pass.
     gpu_fill_sync: Option<seismic::TransferSync>,
+    /// `Copies` tickets posted by THIS `(layer, sequence, window)` with
+    /// `publish_sync == false` (partial streaming batches whose `TransferSync`
+    /// was not published to `ExpertTransport`). Cleared when a subsequent
+    /// `publish_sync == true` batch on the same FIFO queue supersedes them.
+    unpublished_copies: Vec<u64>,
 }
 
 /// A request's rounds ([`RequestStage::Rounds`]): its cold experts read from the
@@ -3514,7 +3529,7 @@ impl Scratch {
         if window == 0 {
             self.mark_at(shared, layer, Mark::Arrived(sequence), arrived);
         }
-        Opened { routed, hits, cold, pass_key: None, ring_slots: None, gpu_fill_sync: None }
+        Opened { routed, hits, cold, pass_key: None, ring_slots: None, gpu_fill_sync: None, unpublished_copies: Vec::new() }
     }
 
     /// Serve a prefill scratch request on `tier_copy_dma` (Pillars A + B):
@@ -3947,14 +3962,17 @@ impl Scratch {
                 core.directory.unhold_tier(core.stack(l), rec);
             }
             if all_posted {
-                // If earlier partial `Copies` H2D batches (e.g. Request-2
-                // `HostTier` hits) are still in flight for this generation,
-                // wait for them to finish before publishing `PrefillReady`
-                // without a `Copies` `TransferSync` fence so `Pass(L)` can
-                // never race against in-flight `HostTier -> ScratchRing` DMA.
-                if !self.ring.copies_empty(pass_key.generation) {
+                // If earlier partial `Copies` H2D batches of THIS step were
+                // posted with `publish_sync == false`, wait for those exact
+                // tickets to finish before publishing `PrefillReady` without a
+                // `Copies` `TransferSync` fence. Earlier steps in the same pass
+                // set already published their own `TransferSync` (which
+                // `enqueue_prefill_dma` waits on via GPU semaphore), so a
+                // zero-copy sibling never stalls on their in-flight DMA.
+                if !self.ring.copies_settled(pass_key.generation, &opened.unpublished_copies) {
                     return AsyncServe::Waiting(progressed);
                 }
+                opened.unpublished_copies.clear();
                 self.ring.mark_published(pass_key.generation);
                 let syncs = opened.gpu_fill_sync.take().into_iter().collect();
                 shared
@@ -3993,7 +4011,10 @@ impl Scratch {
                     // `Copies` finishes reading/writing its scratch slots.
                     self.ring.record_copy_batch(pass_key.generation, ticket, held_records);
                     if all_posted {
+                        opened.unpublished_copies.clear();
                         self.ring.mark_published(pass_key.generation);
+                    } else {
+                        opened.unpublished_copies.push(ticket);
                     }
                 }
                 Err(error) => {
@@ -5111,33 +5132,39 @@ mod tests {
         assert!(ring.has_live_layer(0));
     }
 
-    /// Regression test (`mgyvnk`):
-    /// - `copies_empty` must return `false` for missing, quarantined, and
-    ///   retired generations, and `true` ONLY for a live matching generation
-    ///   with zero in-flight `Copies` batches.
+    /// Regression test (`mgyvnk`, `mfhrn6`):
+    /// - `copies_settled` must return `false` for missing, quarantined, and
+    ///   retired generations, `false` when any requested ticket is still in
+    ///   flight, and `true` for a live generation when only unrelated tickets
+    ///   (or none) are in flight.
     /// - `finish_gpu_convert` must keep a live generation pinned while GPU
     ///   converts are pending, retire once drained, and ignore stale retired
     ///   generation IDs without affecting a newer live generation's lease.
     #[test]
-    fn scratch_ring_copies_empty_requires_live_generation_and_gpu_convert_lease_safety() {
+    fn scratch_ring_copies_settled_requires_live_generation_and_gpu_convert_lease_safety() {
         let mut ring = ScratchRing::default();
         let form = [1usize; 2];
 
-        // Missing generation is NEVER considered ready/empty.
-        assert!(!ring.copies_empty(crate::experts::transport::ScratchGenId(999)));
+        // Missing generation is NEVER considered settled.
+        assert!(!ring.copies_settled(crate::experts::transport::ScratchGenId(999), &[]));
 
         let gen1 = ring.begin_or_get_generation(1, 0, 0, 0);
         let _slots = ring.alloc(gen1, &form, 4, 2);
-        assert!(ring.copies_empty(gen1.generation));
+        assert!(ring.copies_settled(gen1.generation, &[]));
 
-        // Active Copies batch blocks copies_empty; completing it restores true.
+        // Active Copies batch blocks only callers holding its ticket (`11`);
+        // a sibling step with no unpublished partial copies (`&[]`) or an
+        // unrelated ticket (`&[99]`) does not stall on ticket 11.
         ring.record_copy_batch(gen1.generation, 11, vec![(0, HostRecord(1))]);
-        assert!(!ring.copies_empty(gen1.generation));
+        assert!(ring.copies_settled(gen1.generation, &[]));
+        assert!(ring.copies_settled(gen1.generation, &[99]));
+        assert!(!ring.copies_settled(gen1.generation, &[11]));
         let (released, err, progressed) = ring.settle_copies(|t| Ok(t == 11));
         assert_eq!(released, vec![(0, HostRecord(1))]);
         assert!(err.is_none());
         assert!(progressed);
-        assert!(ring.copies_empty(gen1.generation));
+        assert!(ring.copies_settled(gen1.generation, &[]));
+        assert!(ring.copies_settled(gen1.generation, &[11]));
 
         // In-flight GPU convert pins gen1 even after producer + reader close.
         ring.record_gpu_convert(gen1.generation);
@@ -5146,20 +5173,29 @@ mod tests {
         assert!(ring.has_live_layer(0));
         assert!(ring.finish_gpu_convert(gen1.generation), "draining last GPU convert retires gen1");
         assert!(!ring.has_live_layer(0));
-        assert!(!ring.copies_empty(gen1.generation), "retired generation must not report copies_empty");
+        assert!(
+            !ring.copies_settled(gen1.generation, &[]),
+            "retired generation must not report copies_settled"
+        );
 
-        // Allocate a new live gen2 with its own GPU convert lease; a late
-        // completion for retired gen1 must NOT touch gen2's lease.
+        // Allocate a new live gen2 with its own GPU convert lease and an
+        // unrelated in-flight copy ticket; a late completion for retired gen1
+        // must NOT touch gen2's lease.
         let gen2 = ring.begin_or_get_generation(2, 0, 0, 0);
         let _slots2 = ring.alloc(gen2, &form, 4, 2);
         ring.record_gpu_convert(gen2.generation);
+        ring.record_copy_batch(gen2.generation, 22, vec![(0, HostRecord(2))]);
         assert!(!ring.finish_gpu_convert(gen1.generation), "stale gen1 completion is a no-op");
         assert!(ring.is_live(gen2.generation));
-        assert!(ring.copies_empty(gen2.generation));
+        assert!(ring.copies_settled(gen2.generation, &[]));
+        assert!(ring.copies_settled(gen2.generation, &[99]));
+        assert!(!ring.copies_settled(gen2.generation, &[22]));
 
-        // Quarantined gen2 must NOT report copies_empty.
+        // Quarantined gen2 must NOT report copies_settled even for `&[]` or
+        // an unrelated ticket.
         ring.quarantine(gen2.generation);
-        assert!(!ring.copies_empty(gen2.generation));
+        assert!(!ring.copies_settled(gen2.generation, &[]));
+        assert!(!ring.copies_settled(gen2.generation, &[99]));
     }
 
     /// Regression test (`mgyvnk`): a duplicate `finish_gpu_convert` on a live

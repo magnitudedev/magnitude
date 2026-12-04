@@ -682,11 +682,43 @@ impl ExpertBankPlan {
     /// `BatchMemOp(WAIT_VALUE_32)`-parked `compute_stream` CUDA graph. Single
     /// owner shared by graph sealing, tail-stage backing, `DecodeDmaState`, and
     /// `DecodeReactor`.
+    ///
+    /// On boundary-parked backends (`!parks_in_kernels()`, i.e. Vulkan),
+    /// unified decode forces two `vkQueueSubmit2` cuts per layer (`land_gate`
+    /// and `completed_gen`). When the host tier covers every expert (no
+    /// mandatory 3-tier SSD file CE waves) AND measured copy-engine H2D cannot
+    /// beat direct SM pull even at maximum promotion reuse (`saved_reads = 1.0`
+    /// in `wall_model.rs`, i.e. `2.0 * sm_pull <= h2d` in s/byte), CE DMA
+    /// routes zero host-RAM misses (`TierServicePrices::ce_min_experts() > stage_slots`
+    /// for all reuse rates), so `RunStage::Whole` direct SM-pull is a strict
+    /// upgrade (zero submission cuts, zero VRAM-scratch double copy).
     pub fn decode_dma(&self, backend: seismic::BackendName) -> bool {
-        !self.wddm
-            && crate::experts::decode_dma_enabled(backend)
-            && self.placer() == Placer::Tier
-            && !self.resident
+        if self.wddm
+            || !crate::experts::decode_dma_enabled(backend)
+            || self.placer() != Placer::Tier
+            || self.resident
+        {
+            return false;
+        }
+        if !backend.parks_in_kernels() {
+            let required_host = self.host_saturation_at(self.floor());
+            let host_covers_all = self.host_slots >= required_host
+                && self.host_cap.is_none_or(|cap| cap >= required_host);
+            if host_covers_all {
+                if let Some(rates) = self.prefill_stage {
+                    let ce_s_per_b = rates.h2d.seconds_per_byte();
+                    let sm_s_per_b = rates.sm_pull.seconds_per_byte();
+                    if ce_s_per_b.is_finite()
+                        && sm_s_per_b.is_finite()
+                        && sm_s_per_b > 0.0
+                        && 2.0 * sm_s_per_b <= ce_s_per_b
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     pub fn backend(&self) -> seismic::BackendName {

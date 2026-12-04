@@ -146,6 +146,15 @@ impl seismic::memory::Entry for Record {
         }
         Some(entry.bytes.saturating_sub(entry.allocated))
     }
+
+    fn residency_priority(&self) -> f32 {
+        let mut state = self.ledger.state();
+        match state.entry(self.id).holding {
+            Holding::Pool(PoolClass::State) => 1.0,
+            Holding::Committed(_) => 0.75,
+            Holding::Cache(_) | Holding::Pool(PoolClass::Records) => 0.1,
+        }
+    }
 }
 
 impl State {
