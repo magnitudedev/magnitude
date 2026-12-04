@@ -306,6 +306,16 @@ impl ModelDomainResolver {
         self.custom_serving_configuration(model_id)
     }
 
+    /// The configured drafter choice for `model_id` (`DrafterChoice::Auto` when unconfigured).
+    pub fn drafter_choice(&self, model_id: &ModelId) -> Result<DrafterChoice, InventoryError> {
+        let configuration = self.inventory.local_models_configuration()?;
+        Ok(configuration
+            .drafters
+            .iter()
+            .find(|attachment| attachment.model_id == *model_id)
+            .map_or(DrafterChoice::Auto, |attachment| attachment.drafter.clone()))
+    }
+
     /// The configuration to assess for `subject`: the local model's serving configuration if
     /// installed, else the Explore model's desired configuration (with its separate drafter
     /// stripped if withheld).

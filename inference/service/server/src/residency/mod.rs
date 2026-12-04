@@ -96,8 +96,43 @@ impl<R> AcquisitionWaiter<R> {
 pub struct ResolvedResidencyTarget {
     pub model_id: ModelId,
     pub configuration: ModelServingConfiguration,
-    /// The serving configuration fingerprint: instance equality.
+    /// The serving configuration fingerprint: exact bundle identity and serving profile.
     pub configuration_key: String,
+    /// When the model's drafter is selected automatically (`DrafterChoice::Auto`), the
+    /// fingerprint of its target package and serving profile alone (excluding the auto-selected
+    /// drafter). Two targets with the same `model_id` and matching `stable_auto_key` are
+    /// compatible so background `Auto` drafter admission flips never tear down an in-flight
+    /// or ready instance; explicit user drafter choices (`None` / `Reference`), target package
+    /// changes, and context profile changes leave this `None` or change it and still trigger
+    /// immediate replacement.
+    pub stable_auto_key: Option<String>,
+}
+
+impl ResolvedResidencyTarget {
+    /// Whether `self` and `other` represent compatible serving targets for the same instance.
+    pub fn matches(&self, other: &Self) -> bool {
+        target_matches(
+            &self.model_id,
+            &self.configuration_key,
+            self.stable_auto_key.as_deref(),
+            other,
+        )
+    }
+}
+
+fn target_matches(
+    model_id: &ModelId,
+    configuration_key: &str,
+    stable_auto_key: Option<&str>,
+    other: &ResolvedResidencyTarget,
+) -> bool {
+    if *model_id != other.model_id {
+        return false;
+    }
+    if configuration_key == other.configuration_key {
+        return true;
+    }
+    stable_auto_key.is_some() && stable_auto_key == other.stable_auto_key.as_deref()
 }
 
 /// The process that holds a resident model.
@@ -157,6 +192,7 @@ struct LoadingResidency<R> {
     instance: ModelInstance,
     configuration: ModelServingConfiguration,
     configuration_key: String,
+    stable_auto_key: Option<String>,
     operation: tokio::task::JoinHandle<()>,
     gate: LoadGate,
     worker: Option<Arc<dyn ResidencyWorker>>,
@@ -164,11 +200,34 @@ struct LoadingResidency<R> {
     waiters: Vec<AcquisitionWaiter<R>>,
 }
 
+impl<R> LoadingResidency<R> {
+    fn matches(&self, target: &ResolvedResidencyTarget) -> bool {
+        target_matches(
+            &self.instance.model_id,
+            &self.configuration_key,
+            self.stable_auto_key.as_deref(),
+            target,
+        )
+    }
+}
+
 struct ReadyResidency<R> {
     instance: ModelInstance,
     configuration_key: String,
+    stable_auto_key: Option<String>,
     resources: ResidentResources<R>,
     idle_deadline: Option<tokio::time::Instant>,
+}
+
+impl<R> ReadyResidency<R> {
+    fn matches(&self, target: &ResolvedResidencyTarget) -> bool {
+        target_matches(
+            &self.instance.model_id,
+            &self.configuration_key,
+            self.stable_auto_key.as_deref(),
+            target,
+        )
+    }
 }
 
 impl<R> ReadyResidency<R> {
@@ -280,6 +339,14 @@ pub enum ResidencyNotification {
     ReleaseRequested {
         instance_id: ModelInstanceId,
         reason: ModelReleaseReason,
+    },
+    /// The loading instance refreshed its automatic-drafter configuration after standing
+    /// measurements settled, before spawning its load worker.
+    LoadConfigurationUpdated {
+        instance_id: ModelInstanceId,
+        configuration: Box<ModelServingConfiguration>,
+        configuration_key: String,
+        stable_auto_key: Option<String>,
     },
     /// The resident instance's latest memory standing.
     AllocationObserved {
@@ -845,6 +912,20 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                 details,
                 planned_allocation,
             } => self.load_progress(instance_id, stage, fraction, details, planned_allocation),
+            ResidencyNotification::LoadConfigurationUpdated {
+                instance_id,
+                configuration,
+                configuration_key,
+                stable_auto_key,
+            } => {
+                if let ResidencyState::Loading(loading) = &mut self.state
+                    && loading.instance.id == instance_id
+                {
+                    loading.configuration = *configuration;
+                    loading.configuration_key = configuration_key;
+                    loading.stable_auto_key = stable_auto_key;
+                }
+            }
             ResidencyNotification::AllocationObserved {
                 instance_id,
                 allocation,
@@ -919,10 +1000,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         let had_queue = !self.queue.is_empty();
         self.supersede_queued_warm(&waiter.target);
         match &mut self.state {
-            ResidencyState::Loading(loading)
-                if loading.instance.model_id == waiter.target.model_id
-                    && loading.configuration_key == waiter.target.configuration_key =>
-            {
+            ResidencyState::Loading(loading) if loading.matches(&waiter.target) => {
                 loading.warm |= waiter.is_warm();
                 Self::notify_progress(
                     &waiter,
@@ -932,9 +1010,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                 loading.waiters.push(waiter);
             }
             ResidencyState::Ready(ready)
-                if self.queue.is_empty()
-                    && ready.instance.model_id == waiter.target.model_id
-                    && ready.configuration_key == waiter.target.configuration_key =>
+                if self.queue.is_empty() && ready.matches(&waiter.target) =>
             {
                 self.grant_ready(waiter);
                 if had_queue {
@@ -1003,7 +1079,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
     fn supersede_queued_warm(&mut self, incoming: &ResolvedResidencyTarget) {
         let mut retained = std::collections::VecDeque::with_capacity(self.queue.len());
         while let Some(waiter) = self.queue.pop_front() {
-            if waiter.is_warm() && waiter.target != *incoming {
+            if waiter.is_warm() && !waiter.target.matches(incoming) {
                 let _ = waiter.reply.send(Err(stopped_instance_preparation_error(
                     &ModelReleaseReason::Replacement,
                 )));
@@ -1028,9 +1104,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                 }
                 break;
             };
-            if next.target.model_id != ready.instance.model_id
-                || next.target.configuration_key != ready.configuration_key
-            {
+            if !ready.matches(&next.target) {
                 if ready.resources.leases.is_empty() {
                     self.begin_ready_release(ModelReleaseReason::Replacement, Vec::new());
                 }
@@ -1123,6 +1197,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             instance,
             configuration: first.target.configuration.clone(),
             configuration_key: first.target.configuration_key.clone(),
+            stable_auto_key: first.target.stable_auto_key.clone(),
             operation,
             gate,
             worker: None,
@@ -1136,6 +1211,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                 model_id: loading.instance.model_id.clone(),
                 configuration: loading.configuration.clone(),
                 configuration_key: loading.configuration_key.clone(),
+                stable_auto_key: loading.stable_auto_key.clone(),
             },
             _ => unreachable!(),
         };
@@ -1144,7 +1220,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             if waiter.reply.is_closed() {
                 continue;
             }
-            if waiter.target == target {
+            if target.matches(&waiter.target) {
                 if let ResidencyState::Loading(loading) = &mut self.state {
                     loading.warm |= waiter.is_warm();
                     Self::notify_progress(&waiter, &loading.instance.lifecycle, loading.details.as_ref());
@@ -1411,6 +1487,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                 let mut ready = ReadyResidency {
                     instance,
                     configuration_key: loading.configuration_key,
+                    stable_auto_key: loading.stable_auto_key,
                     resources: ResidentResources {
                         package_ids: prepared.package_ids,
                         worker: prepared.worker,
@@ -2374,6 +2451,18 @@ mod tests {
                 .expect("valid test model ID"),
             configuration: test_configuration(model_id),
             configuration_key: configuration_key.to_owned(),
+            stable_auto_key: None,
+        }
+    }
+
+    fn test_auto_target(
+        model_id: &str,
+        configuration_key: &str,
+        stable_auto_key: &str,
+    ) -> ResolvedResidencyTarget {
+        ResolvedResidencyTarget {
+            stable_auto_key: Some(stable_auto_key.to_owned()),
+            ..test_target_with_key(model_id, configuration_key)
         }
     }
 
@@ -3498,6 +3587,188 @@ mod tests {
                     )
             }));
         }
+        actor.abort();
+    }
+
+    #[tokio::test]
+    async fn auto_drafter_flip_while_ready_keeps_instance_while_explicit_or_profile_changes_replace() {
+        let (client, mut loads, _, actor) = test_residency(true);
+        // Load model-a under DrafterChoice::Auto (initially drafted).
+        let ResidencyGrant::Ready(initial) = client
+            .acquire(
+                test_auto_target("model-a", "auto-drafted", "target-v1-ctx32k"),
+                ResidencyAcquisition::Warm,
+            )
+            .await
+            .expect("initial auto load succeeds")
+        else {
+            panic!("expected ready instance");
+        };
+        let (first_id, _) = loads.recv().await.expect("first load started");
+        assert_eq!(first_id, initial.id);
+
+        // Background Refining -> Settled flips Auto drafter verdict to standalone without changing
+        // target package, profile, or user DrafterChoice: inference keeps reusing the Ready instance.
+        let ResidencyGrant::Lease(lease) = client
+            .acquire(
+                test_auto_target("model-a", "auto-standalone", "target-v1-ctx32k"),
+                ResidencyAcquisition::Inference { progress: None },
+            )
+            .await
+            .expect("inference reuses ready instance across background auto flip")
+        else {
+            panic!("expected lease");
+        };
+        assert_eq!(lease.instance_id(), &first_id);
+        assert!(loads.try_recv().is_err(), "background auto flip must not trigger Replacement");
+        drop(lease);
+        tokio::task::yield_now().await;
+
+        // Explicit user DrafterChoice change (stable_auto_key = None) triggers Replacement immediately.
+        let ResidencyGrant::Lease(explicit_lease) = client
+            .acquire(
+                test_target_with_key("model-a", "auto-standalone"),
+                ResidencyAcquisition::Inference { progress: None },
+            )
+            .await
+            .expect("explicit drafter choice replaces ready instance")
+        else {
+            panic!("expected lease");
+        };
+        let (second_id, _) = loads.recv().await.expect("replacement load started");
+        assert_ne!(second_id, first_id);
+        assert_eq!(explicit_lease.instance_id(), &second_id);
+        drop(explicit_lease);
+        tokio::task::yield_now().await;
+
+        // Reload as Auto, then verify a context/profile change (different stable_auto_key) replaces.
+        let ResidencyGrant::Ready(auto_ready) = client
+            .acquire(
+                test_auto_target("model-a", "auto-drafted", "target-v1-ctx32k"),
+                ResidencyAcquisition::Warm,
+            )
+            .await
+            .expect("switch back to auto replaces explicit standalone")
+        else {
+            panic!("expected ready instance");
+        };
+        let (third_id, _) = loads.recv().await.expect("third load started");
+        assert_eq!(third_id, auto_ready.id);
+
+        let ResidencyGrant::Lease(profile_lease) = client
+            .acquire(
+                test_auto_target("model-a", "auto-drafted-ctx64k", "target-v1-ctx64k"),
+                ResidencyAcquisition::Inference { progress: None },
+            )
+            .await
+            .expect("profile change triggers Replacement")
+        else {
+            panic!("expected lease");
+        };
+        let (fourth_id, _) = loads.recv().await.expect("fourth load started");
+        assert_ne!(fourth_id, third_id);
+        assert_eq!(profile_lease.instance_id(), &fourth_id);
+        drop(profile_lease);
+        client.stop(fourth_id).await.expect("cleanup stop");
+        actor.abort();
+    }
+
+    #[tokio::test]
+    async fn load_configuration_updated_after_pending_settle_avoids_replacement_and_respects_explicit_choice() {
+        let (client, mut loads, _, actor) = test_residency(false);
+        let warm = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(
+                        test_auto_target("model-a", "pending-drafted", "target-v1-ctx32k"),
+                        ResidencyAcquisition::Warm,
+                    )
+                    .await
+            }
+        });
+        let (instance_id, _) = loads.recv().await.expect("cold load started");
+
+        // Mid-load standing measurements settle: Auto flips from pending-drafted to measured-plain.
+        client
+            .notifier()
+            .send(ResidencyNotification::LoadConfigurationUpdated {
+                instance_id: instance_id.clone(),
+                configuration: Box::new(test_configuration("model-a")),
+                configuration_key: "measured-plain".to_owned(),
+                stable_auto_key: Some("target-v1-ctx32k".to_owned()),
+            });
+
+        // Finish loading the refreshed standalone configuration.
+        let worker = Arc::new(TestResidencyWorker {
+            interrupted: AtomicU64::new(0),
+            shutdown: AtomicU64::new(0),
+            retired: std::sync::atomic::AtomicBool::new(false),
+            fail_retirement: std::sync::atomic::AtomicBool::new(false),
+        });
+        client.load_completion().finish(
+            instance_id.clone(),
+            Ok(PreparedResidency {
+                package_ids: vec![ModelPackageId("pkg-model-a".to_owned())],
+                allocation: allocation(1),
+                device: test_device(),
+                worker,
+                resident: "model-a".to_owned(),
+            }),
+        );
+        let ResidencyGrant::Ready(ready) = warm.await.unwrap().expect("warm load ready") else {
+            panic!("expected ready instance");
+        };
+        assert_eq!(ready.id, instance_id);
+
+        // First inference request with measured-plain reuses instance_id with zero Replacement.
+        let ResidencyGrant::Lease(lease) = client
+            .acquire(
+                test_auto_target("model-a", "measured-plain", "target-v1-ctx32k"),
+                ResidencyAcquisition::Inference { progress: None },
+            )
+            .await
+            .expect("first inference reuses settled instance")
+        else {
+            panic!("expected lease");
+        };
+        assert_eq!(lease.instance_id(), &instance_id);
+        assert!(loads.try_recv().is_err());
+        drop(lease);
+        tokio::task::yield_now().await;
+
+        // Explicit DrafterChoice::None also matching measured-plain reuses without reloading.
+        let ResidencyGrant::Lease(plain_lease) = client
+            .acquire(
+                test_target_with_key("model-a", "measured-plain"),
+                ResidencyAcquisition::Inference { progress: None },
+            )
+            .await
+            .expect("explicit none matching loaded plain bundle reuses")
+        else {
+            panic!("expected lease");
+        };
+        assert_eq!(plain_lease.instance_id(), &instance_id);
+        assert!(loads.try_recv().is_err());
+        drop(plain_lease);
+        tokio::task::yield_now().await;
+
+        // Explicit DrafterChoice::Reference requesting a drafter replaces the plain instance.
+        let explicit = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(
+                        test_target_with_key("model-a", "explicit-drafted"),
+                        ResidencyAcquisition::Inference { progress: None },
+                    )
+                    .await
+            }
+        });
+        let (replacement_id, _) = loads.recv().await.expect("explicit drafter triggers Replacement");
+        assert_ne!(replacement_id, instance_id);
+        client.stop(replacement_id).await.expect("cleanup stop");
+        let _ = explicit.await;
         actor.abort();
     }
 

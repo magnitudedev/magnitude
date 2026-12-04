@@ -322,23 +322,21 @@ enum Reach {
     Hub,
 }
 
+struct RecordedEnrichment {
+    target_id: String,
+    revision: u64,
+    environment_id: AssessmentEnvironmentId,
+    measured: bool,
+    reach: Reach,
+    result: CustomModelEnrichmentResult,
+}
+
 /// Computed lineage hints and automatic drafters, keyed by model (carrying its exact target
 /// package, the local-model inputs revision, the assessment environment it was computed in, and
 /// what it read), and the bytes of every drafter reference whose header has been read, keyed by
 /// reference.
 struct CandidateEnrichment {
-    results: std::sync::RwLock<
-        BTreeMap<
-            ModelId,
-            (
-                String,
-                u64,
-                AssessmentEnvironmentId,
-                Reach,
-                CustomModelEnrichmentResult,
-            ),
-        >,
-    >,
+    results: std::sync::RwLock<BTreeMap<ModelId, RecordedEnrichment>>,
     drafter_contents: std::sync::RwLock<super::BoundedMap<String, DrafterContent>>,
     explore_drafter_withheld: std::sync::RwLock<
         BTreeMap<ModelId, (AssessmentEnvironmentId, Option<DrafterWithheldReason>)>,
@@ -367,7 +365,7 @@ impl CandidateEnrichment {
             .read()
             .expect("candidate enrichment results lock poisoned")
             .get(model_id)
-            .is_some_and(|(target, _, _, reach, _)| target == target_id && *reach == Reach::Hub)
+            .is_some_and(|entry| entry.target_id == target_id && entry.reach == Reach::Hub)
     }
 
     /// Whether any result of `reach` is known for the model, for whichever target.
@@ -376,13 +374,49 @@ impl CandidateEnrichment {
             .read()
             .expect("candidate enrichment results lock poisoned")
             .get(model_id)
-            .is_some_and(|(_, _, _, known_reach, _)| *known_reach == reach)
+            .is_some_and(|entry| entry.reach == reach)
     }
 
-    /// Whether `key` needs no computing with `reach` at `(revision, environment_id)`: its result of
-    /// that reach was computed from the inputs at `revision` in `environment_id`, or, for a local
-    /// result, the model already has a Hub-reaching one, which keeps answering until the Hub pass
-    /// recomputes it.
+    /// Whether `model_id` already has a measured enrichment recorded in `environment_id`.
+    fn computed_in(&self, model_id: &ModelId, environment_id: &AssessmentEnvironmentId) -> bool {
+        self.results
+            .read()
+            .expect("candidate enrichment results lock poisoned")
+            .get(model_id)
+            .is_some_and(|entry| entry.environment_id == *environment_id && entry.measured)
+    }
+
+    /// Whether `key` needs no computing with `reach` at `(revision, environment_id, measured)`:
+    /// its result of that reach was computed from the inputs at `revision` in `environment_id`,
+    /// a lagging unmeasured pass never re-computes over an already-measured result for the same
+    /// `(target_id, revision)`, or, for a local result, the model already has a Hub-reaching one,
+    /// which keeps answering until the Hub pass recomputes it.
+    fn is_current_in(
+        &self,
+        key: &(ModelId, String),
+        revision: u64,
+        environment_id: &AssessmentEnvironmentId,
+        measured: bool,
+        reach: Reach,
+    ) -> bool {
+        let results = self
+            .results
+            .read()
+            .expect("candidate enrichment results lock poisoned");
+        results.get(&key.0).is_some_and(|entry| {
+            (entry.measured
+                && !measured
+                && entry.target_id == key.1
+                && entry.revision == revision)
+                || (reach == Reach::Local && entry.reach == Reach::Hub)
+                || (entry.target_id == key.1
+                    && entry.revision == revision
+                    && entry.environment_id == *environment_id
+                    && entry.reach == reach)
+        })
+    }
+
+    #[cfg(test)]
     fn is_current(
         &self,
         key: &(ModelId, String),
@@ -390,24 +424,53 @@ impl CandidateEnrichment {
         environment_id: &AssessmentEnvironmentId,
         reach: Reach,
     ) -> bool {
-        let results = self
-            .results
-            .read()
-            .expect("candidate enrichment results lock poisoned");
-        results.get(&key.0).is_some_and(
-            |(target, computed_at, computed_env, known_reach, _)| {
-                (reach == Reach::Local && *known_reach == Reach::Hub)
-                    || (target == &key.1
-                        && *computed_at == revision
-                        && computed_env == environment_id
-                        && *known_reach == reach)
-            },
-        )
+        self.is_current_in(key, revision, environment_id, true, reach)
     }
 
-    /// Record a result computed at `(revision, environment_id)` with `reach`; whether it changed
-    /// what the projection sees. A local result never replaces a Hub-reaching one: the Hub only
-    /// adds to what the files here say.
+    /// Record a result computed at `(revision, environment_id, measured)` with `reach`; whether
+    /// it changed what the projection sees. A local result never replaces a Hub-reaching one,
+    /// and a lagging unmeasured result never regresses an already-measured result for the same
+    /// `(target_id, revision)`.
+    fn record_in(
+        &self,
+        key: (ModelId, String),
+        revision: u64,
+        environment_id: AssessmentEnvironmentId,
+        measured: bool,
+        reach: Reach,
+        result: CustomModelEnrichmentResult,
+    ) -> bool {
+        let mut results = self
+            .results
+            .write()
+            .expect("candidate enrichment results lock poisoned");
+        if let Some(previous) = results.get(&key.0) {
+            if previous.measured
+                && !measured
+                && previous.target_id == key.1
+                && previous.revision == revision
+            {
+                return false;
+            }
+            if reach == Reach::Local && previous.reach == Reach::Hub {
+                return false;
+            }
+        }
+        let previous = results.insert(
+            key.0,
+            RecordedEnrichment {
+                target_id: key.1,
+                revision,
+                environment_id,
+                measured,
+                reach,
+                result: result.clone(),
+            },
+        );
+        previous.map(|entry| entry.result).unwrap_or_default() != result
+    }
+
+    #[cfg(test)]
     fn record(
         &self,
         key: (ModelId, String),
@@ -416,25 +479,47 @@ impl CandidateEnrichment {
         reach: Reach,
         result: CustomModelEnrichmentResult,
     ) -> bool {
+        self.record_in(key, revision, environment_id, true, reach, result)
+    }
+
+    /// Record a synchronous measured-environment refresh for a cold load before its worker
+    /// spawns. Replaces any stale unmeasured (or older-environment) entry — even one previously
+    /// computed by the Hub pass — while leaving the reach as [`Reach::Local`] so the background
+    /// Hub pass still refreshes remote metadata in `environment_id`.
+    fn record_measured_refresh(
+        &self,
+        key: (ModelId, String),
+        revision: u64,
+        environment_id: AssessmentEnvironmentId,
+        mut result: CustomModelEnrichmentResult,
+    ) -> bool {
         let mut results = self
             .results
             .write()
             .expect("candidate enrichment results lock poisoned");
-        if reach == Reach::Local
-            && results
-                .get(&key.0)
-                .is_some_and(|(_, _, _, previous_reach, _)| *previous_reach == Reach::Hub)
-        {
-            return false;
+        if let Some(previous) = results.get(&key.0) {
+            if previous.environment_id == environment_id && previous.measured {
+                return false;
+            }
+            if result.license.is_none() {
+                result.license = previous.result.license.clone();
+            }
+            if result.variant_of.is_none() {
+                result.variant_of = previous.result.variant_of.clone();
+            }
         }
         let previous = results.insert(
             key.0,
-            (key.1, revision, environment_id, reach, result.clone()),
+            RecordedEnrichment {
+                target_id: key.1,
+                revision,
+                environment_id,
+                measured: true,
+                reach: Reach::Local,
+                result: result.clone(),
+            },
         );
-        previous
-            .map(|(_, _, _, _, previous)| previous)
-            .unwrap_or_default()
-            != result
+        previous.map(|entry| entry.result).unwrap_or_default() != result
     }
 
     /// Drop cached enrichment results for models no longer present in the local listing.
@@ -510,7 +595,7 @@ impl CustomModelEnrichment for CandidateEnrichment {
             .read()
             .expect("candidate enrichment results lock poisoned")
             .get(model.model_id)
-            .map(|(_, _, _, _, result)| result.clone())
+            .map(|entry| entry.result.clone())
             .unwrap_or_default()
     }
 
@@ -966,6 +1051,60 @@ impl ManagedModelCandidates {
         }
     }
 
+    /// Ensure `model_id`'s local automatic-drafter enrichment has been evaluated in `environment`.
+    /// Returns `Ok(false)` immediately when a measured result for `model_id` is already recorded
+    /// for `environment.id`; otherwise evaluates local headers in `environment`, records the
+    /// measured decision, notifies the resolver if changed, and returns `Ok(true)`.
+    pub async fn settle_model_enrichment(
+        &self,
+        model_id: &ModelId,
+        environment: &Arc<AssessmentEnvironment>,
+    ) -> Result<bool, InventoryError> {
+        if matches!(
+            environment.setup.measurements,
+            magnitude_engine::assessment::Measurements::Pending(_)
+        ) {
+            return Ok(false);
+        }
+        let Some(resolver) = self.resolver.get() else {
+            return Ok(false);
+        };
+        if self.enrichment.computed_in(model_id, &environment.id) {
+            return Ok(false);
+        }
+        let revision = resolver.custom_model_inputs_revision()?;
+        let configuration = self.assessor.configuration_for(&ModelAssessmentSubject {
+            model_id: model_id.clone(),
+        })?;
+        let key = (
+            model_id.clone(),
+            bundle_target(&configuration.bundle).id.0.clone(),
+        );
+        let result = self
+            .enrich_model_in(environment, model_id, Reach::Local)
+            .await?;
+        if self
+            .enrichment
+            .record_measured_refresh(key, revision, environment.id.clone(), result)
+        {
+            resolver.custom_model_enrichment_changed();
+        }
+        Ok(true)
+    }
+}
+
+impl crate::residency::controller::AutoDrafterSettler for ManagedModelCandidates {
+    fn settle_auto_drafter<'a>(
+        &'a self,
+        model_id: &'a ModelId,
+        environment: &'a Arc<AssessmentEnvironment>,
+    ) -> BoxFuture<'a, Result<bool, InventoryError>> {
+        Box::pin(async move { self.settle_model_enrichment(model_id, environment).await })
+    }
+}
+
+impl ManagedModelCandidates {
+
     /// The enrichment pass of `reach` (see `start_enrichment`). Re-evaluates whenever local inputs
     /// change or the assessor adopts a new environment (such as when hardware measurements finish).
     async fn enrich_custom_models(&self, resolver: &ModelDomainResolver, reach: Reach) {
@@ -977,6 +1116,10 @@ impl ManagedModelCandidates {
         loop {
             let environment = Arc::clone(&environments.borrow_and_update());
             let env_id = environment.id.clone();
+            let measured = !matches!(
+                environment.setup.measurements,
+                magnitude_engine::assessment::Measurements::Pending(_)
+            );
             let Ok(revision) = resolver.custom_model_inputs_revision() else {
                 return;
             };
@@ -1056,7 +1199,7 @@ impl ManagedModelCandidates {
                 {
                     break;
                 }
-                if enrichment.is_current(&key, revision, &env_id, reach)
+                if enrichment.is_current_in(&key, revision, &env_id, measured, reach)
                     || failed.get(&key).is_some_and(|(failed_at, failed_env, at)| {
                         *failed_at == revision
                             && *failed_env == env_id
@@ -1068,7 +1211,7 @@ impl ManagedModelCandidates {
                 match self.enrich_model_in(&environment, &key.0, reach).await {
                     Ok(result) => {
                         failed.remove(&key);
-                        if enrichment.record(key, revision, env_id.clone(), reach, result) {
+                        if enrichment.record_in(key, revision, env_id.clone(), measured, reach, result) {
                             resolver.custom_model_enrichment_changed();
                         }
                     }
@@ -6626,6 +6769,99 @@ mod tests {
                 .expect("candidate enrichment results lock poisoned")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn measured_enrichment_refresh_supersedes_pending_hub_and_rejects_stale_pending_regression() {
+        let model_id: ModelId = "hf:test/enrichment-model/enrichment-model-q4.gguf"
+            .parse()
+            .expect("model ID");
+        let env_pending = AssessmentEnvironmentId("env-pending".to_owned());
+        let env_measured = AssessmentEnvironmentId("env-measured".to_owned());
+        let enrichment = CandidateEnrichment::default();
+        let pending_result = CustomModelEnrichmentResult {
+            license: Some("apache-2.0".to_owned()),
+            drafter_withheld_reason: None,
+            ..CustomModelEnrichmentResult::default()
+        };
+        let measured_result = CustomModelEnrichmentResult {
+            license: None,
+            drafter_withheld_reason: Some(DrafterWithheldReason::NotFasterOnThisMachine),
+            ..CustomModelEnrichmentResult::default()
+        };
+
+        // Startup Hub pass records an unmeasured (Pending) result.
+        assert!(enrichment.record_in(
+            (model_id.clone(), "target-a".to_owned()),
+            1,
+            env_pending.clone(),
+            false,
+            Reach::Hub,
+            pending_result.clone(),
+        ));
+        assert!(!enrichment.computed_in(&model_id, &env_measured));
+
+        // Synchronous measured refresh supersedes the stale Pending Hub entry and preserves
+        // prior remote metadata (license) while publishing NotFasterOnThisMachine immediately.
+        assert!(enrichment.record_measured_refresh(
+            (model_id.clone(), "target-a".to_owned()),
+            1,
+            env_measured.clone(),
+            measured_result,
+        ));
+        assert!(enrichment.computed_in(&model_id, &env_measured));
+        let stored = enrichment
+            .results
+            .read()
+            .expect("candidate enrichment results lock poisoned")
+            .get(&model_id)
+            .expect("stored")
+            .result
+            .clone();
+        assert_eq!(
+            stored.drafter_withheld_reason,
+            Some(DrafterWithheldReason::NotFasterOnThisMachine)
+        );
+        assert_eq!(stored.license.as_deref(), Some("apache-2.0"));
+
+        // A lagging background Pending pass must NOT overwrite the measured result.
+        assert!(enrichment.is_current_in(
+            &(model_id.clone(), "target-a".to_owned()),
+            1,
+            &env_pending,
+            false,
+            Reach::Hub,
+        ));
+        assert!(!enrichment.record_in(
+            (model_id.clone(), "target-a".to_owned()),
+            1,
+            env_pending,
+            false,
+            Reach::Hub,
+            pending_result,
+        ));
+        let still_measured = enrichment
+            .results
+            .read()
+            .expect("candidate enrichment results lock poisoned")
+            .get(&model_id)
+            .expect("stored")
+            .result
+            .clone();
+        assert_eq!(
+            still_measured.drafter_withheld_reason,
+            Some(DrafterWithheldReason::NotFasterOnThisMachine)
+        );
+
+        // Background Hub pass in env_measured still sees itself as not yet Hub-current and
+        // can upgrade reach to Hub once assessor.adopt lands.
+        assert!(!enrichment.is_current_in(
+            &(model_id.clone(), "target-a".to_owned()),
+            1,
+            &env_measured,
+            true,
+            Reach::Hub,
+        ));
     }
 
     /// Regression test (GitHub #269): when both target and catalog reference
