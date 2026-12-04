@@ -143,8 +143,10 @@ impl<'a> QualificationView<'a> {
                 continue;
             };
             let intermediate = &dense.intermediate;
-            if qualified.insert((binding, *intermediate)) {
-                qualify_dense(charges, kernels, binding, *intermediate, &fixture)?;
+            let label = format!("{binding:?}");
+            let rows = self.feed_forward_rows(block, &label)?;
+            if qualified.insert((binding, *intermediate, rows)) {
+                qualify_dense(charges, kernels, binding, *intermediate, rows, &fixture)?;
             }
         }
 
@@ -539,11 +541,22 @@ fn qualify_dense(
     kernels: &DenseKernels,
     binding: crate::DenseBinding,
     intermediate: u64,
+    rows: SublayerRows,
     fixture: &TargetFixture,
 ) -> Result<(), CatalogFailure> {
     let label = format!("{binding:?}");
     let (hidden, f) = (fixture.hidden, intermediate);
-    let norm = semantic_zeros(charges, binding.norm, &[hidden], "target_dense", &label)?;
+    let input = rows.input(charges, 1, hidden, "target_dense", &label)?;
+    let norm = rows.norm(charges, binding.norm, hidden, "target_dense", &label)?;
+    let residual_values = vec![1.0_f32; rows.residual_width(hidden) as usize];
+    let residual = semantic_f32(
+        charges,
+        &[1, rows.residual_width(hidden)],
+        &residual_values,
+        "target_dense",
+        &label,
+    )?;
+    let inject = rows.inject(charges, 1, "dense_output", &label)?;
     let gate = semantic_zeros(charges, binding.gate, &[f, hidden], "target_dense", &label)?;
     let up = semantic_zeros(charges, binding.up, &[f, hidden], "target_dense", &label)?;
     let down = semantic_zeros(charges, binding.down, &[hidden, f], "target_dense", &label)?;
@@ -553,7 +566,7 @@ fn qualify_dense(
         .expand
         .first()
         .call(charges, dense_expand::Args {
-            residual: &fixture.hidden_residual,
+            residual: &input,
             norm: &norm,
             gate_weight: &gate,
             up_weight: &up,
@@ -573,7 +586,8 @@ fn qualify_dense(
             let output = output.first();
             output
                 .call(charges, dense_output::Args {
-                    residual: &fixture.hidden_residual,
+                    residual: &residual,
+                    inject: &inject,
                     product: &product,
                     down_weight: &down,
                     out_rows: &fixture.out_rows,
@@ -602,7 +616,7 @@ fn qualify_dense(
             ));
         }
     };
-    require_f32_values(&result, &fixture.hidden_values, "dense_output", &label)
+    require_f32_values(&result, &residual_values, "dense_output", &label)
 }
 
 /// What a recurrent layer's entries read: the model's recurrent geometry
@@ -1493,9 +1507,11 @@ pub(super) fn qualify_general_routed(
                     }
                 };
                 let output = output.for_rows(&at);
+                let inject = zeros(Element::f32(), &[rows, 0])?;
                 output
                     .call(charges, dense_output::Args {
                         residual: &residual,
+                        inject: &inject,
                         product: &product,
                         down_weight: &zeros(down, &[h, s])?,
                         out_rows: &out_rows,
@@ -1699,9 +1715,11 @@ pub(super) fn qualify_general_routed(
         let result = match (&kernels.latent, binding.latent) {
             (Some((_, up_kernel)), Some((_, up))) => {
                 let up_kernel = up_kernel.for_rows(&at);
+                let inject = zeros(Element::f32(), &[rows, 0])?;
                 up_kernel
                     .call(charges, dense_output::Args {
                         residual: &base,
+                        inject: &inject,
                         product: &routed,
                         down_weight: &zeros(up, &[h, x])?,
                         out_rows: &out_rows,

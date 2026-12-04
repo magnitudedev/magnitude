@@ -3198,6 +3198,8 @@ impl BoundRnnDraft {
                     }),
                     &[
                         ("H", h),
+                        ("PT", 1),
+                        ("NM", h),
                         ("F", f_dim),
                         ("GS", wg.scale_extent()),
                         ("US", wu.scale_extent()),
@@ -3240,17 +3242,21 @@ impl BoundRnnDraft {
                     }),
                     &[
                         ("H", h),
+                        ("SN", 1),
+                        ("IN", 0),
                         ("F", f_dim),
                         ("DS", wd.scale_extent()),
                         ("DB", wd.bound_extent()),
                     ],
                 )
                 .map_err(device_err)?;
+                let inject = x.slice_leading(0, 0).reshape(&[1, 0]);
                 x = graph
                     .enqueue(
                         &out_k,
                         dense_output::WorkflowArgs {
                             residual: (&x).into(),
+                            inject: (&inject).into(),
                             product: (&prod).into(),
                             down_weight: wd_p.tensor().into(),
                             out_rows: out_rows_p.tensor().into(),

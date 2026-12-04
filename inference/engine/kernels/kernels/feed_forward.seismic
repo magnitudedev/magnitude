@@ -31,14 +31,14 @@
 # holds no values, and its extent LB is static on every GPU backend, which
 # compiles the clamp in only where LB > 0; the CPU reads LB at run time.
 
-fn dense_expand[M, O, H, F, GS, US, GB, UB, LB](residual: &tensor[M, H] f32, norm: &tensor[H] NW,
+fn dense_expand[M, O, H, PT, NM, F, GS, US, GB, UB, LB](residual: &tensor[M, PT * H] f32, norm: &tensor[NM] NW,
     gate_weight: &tensor[F, H] GW, up_weight: &tensor[F, H] UW,
     out_rows: &tensor[O] i32, eps: f32, activation: i32,
     gate_scale: &tensor[GS] f32, up_scale: &tensor[US] f32, gate_bound: &tensor[GB] f32,
-    up_bound: &tensor[UB] f32, glu_limit: &host tensor[0, LB] i32) -> tensor[O, F] A where LB >= 0 and GS >= 0 and US >= 0 and GS <= 1 and US <= 1 and GB >= 0 and UB >= 0 and (GB == 0 or H % GB == 0) and (UB == 0 or H % UB == 0) and operands(GW) == operands(UW):
-    let mut selected = tensor[O, H] f32
+    up_bound: &tensor[UB] f32, glu_limit: &host tensor[0, LB] i32) -> tensor[O, F] A where NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and LB >= 0 and GS >= 0 and US >= 0 and GS <= 1 and US <= 1 and GB >= 0 and UB >= 0 and (GB == 0 or H % GB == 0) and (UB == 0 or H % UB == 0) and operands(GW) == operands(UW):
+    let mut selected = tensor[O, PT * H] f32
     parallel for row in 0..O:
-        parallel for col in 0..H:
+        parallel for col in 0..PT * H:
             selected[row, col] = residual[out_rows[row], col]
     let mut normalized = tensor[O, H] A
     let mut gate_sum = tensor[O, F] f32
@@ -46,7 +46,7 @@ fn dense_expand[M, O, H, F, GS, US, GB, UB, LB](residual: &tensor[M, H] f32, nor
     let mut gate = tensor[O, F] A
     let mut up = tensor[O, F] A
     let mut product = tensor[O, F] A
-    rms_norm(selected, norm, normalized, eps)
+    form_input(selected, norm, normalized, eps)
     linear(normalized, gate_weight, gate_sum)
     linear(normalized, up_weight, up_sum)
     scale_rows(gate_sum, gate_scale, gate)
@@ -58,7 +58,7 @@ fn dense_expand[M, O, H, F, GS, US, GB, UB, LB](residual: &tensor[M, H] f32, nor
     return product
 
 native dense_expand for metal from "metal/dense_expand.metal":
-    static (H, F, GS, US, GB, UB, LB)
+    static (H, PT, NM, F, GS, US, GB, UB, LB)
     where GS <= 1 and US <= 1
     scratch normalized bytes ((O + TALL * (ceil_div(O, 64) * 64 - O)) * H * 2) when O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM
     project dense paired (gate_weight, up_weight)
@@ -75,12 +75,12 @@ native dense_expand for metal from "metal/dense_expand.metal":
 # normalized rows, which the GEMV forms in-workgroup and the stage launch
 # into scratch past 8 rows.
 native dense_expand for vulkan from "vulkan/dense_expand.comp":
-    static (H, F, GS, US, LB)
+    static (H, PT, NM, F, GS, US, LB)
     where GS <= 1 and US <= 1
     project dense paired (gate_weight, up_weight) rows rms
 
 native dense_expand for cuda from "cuda/dense_expand.cu":
-    static (H, F, GS, US, LB)
+    static (H, PT, NM, F, GS, US, LB)
     where GS <= 1 and US <= 1
     project dense paired (gate_weight, up_weight) rows rms
 
@@ -99,22 +99,24 @@ native dense_expand for cpu from "cpu/dense_expand.rs":
         threads_per_threadgroup (1, 1, 1)
 
 
-fn dense_output[M, O, H, F, DS, DB](residual: &tensor[M, H] f32,
+fn dense_output[M, O, H, SN, IN, F, DS, DB](residual: &tensor[M, SN * H] f32, inject: &tensor[O, IN] f32,
     product: &tensor[O, F] A, down_weight: &tensor[H, F] DW,
     out_rows: &tensor[O] i32, down_scale: &tensor[DS] f32,
-    down_bound: &tensor[DB] f32) -> tensor[O, H] f32 where DS >= 0 and DS <= 1 and DB >= 0 and (DB == 0 or F % DB == 0):
+    down_bound: &tensor[DB] f32) -> tensor[O, SN * H] f32 where IN >= 0 and ((IN == 0 and SN == 1) or (IN == SN and SN >= 1) or (IN == SN + SN * SN and SN >= 1)) and DS >= 0 and DS <= 1 and DB >= 0 and (DB == 0 or F % DB == 0):
     let mut down_sum = tensor[O, H] f32
     let mut projected = tensor[O, H] A
-    let mut result = tensor[O, H] f32
+    let mut selected = tensor[O, SN * H] f32
+    let mut result = tensor[O, SN * H] f32
     linear(product, down_weight, down_sum)
     scale_rows(down_sum, down_scale, projected)
     parallel for row in 0..O:
-        parallel for col in 0..H:
-            result[row, col] = residual[out_rows[row], col] + f32(projected[row, col])
+        parallel for col in 0..SN * H:
+            selected[row, col] = residual[out_rows[row], col]
+    scatter(selected, projected, inject, result)
     return result
 
 native dense_output for metal from "metal/dense_output.metal":
-    static (H, F, DS, DB)
+    static (H, SN, IN, F, DS, DB)
     where DS <= 1
     project dense single (down_weight)
     scratch staged bytes (O * F * 2) when (O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM) and ((operands(DW) == 1 or operands(DW) == 2) or operands(DW) == 3)
@@ -126,12 +128,12 @@ native dense_output for metal from "metal/dense_output.metal":
 # Vulkan: the `dense` projection (single) over the product rows read in
 # place, its GEMM splitting K SPLIT ways.
 native dense_output for vulkan from "vulkan/dense_output.comp":
-    static (H, F, DS)
+    static (H, SN, IN, F, DS)
     where DS <= 1
     project dense single (down_weight)
 
 native dense_output for cuda from "cuda/dense_output.cu":
-    static (H, F, DS)
+    static (H, SN, IN, F, DS)
     where DS <= 1
     project dense single (down_weight)
 

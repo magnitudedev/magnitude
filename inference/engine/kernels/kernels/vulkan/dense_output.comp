@@ -54,9 +54,10 @@ projection_prologue projected_rows(uint g) {
 }
 
 projection_epilogue projected_output(uint g) {
-    return projection_scaled(projection_residual(DENSE_ACT, SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0,
+    return projection_scaled(projection_output(DENSE_ACT, SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0,
         SEISMIC_RESULT_0_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL), SEISMIC_RESIDUAL_STRIDE_0,
-        SEISMIC_RESIDUAL_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_OUT_ROWS)),
+        SEISMIC_RESIDUAL_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_OUT_ROWS), SEISMIC_PTR(SEISMIC_BUFFER_INJECT),
+        SEISMIC_INJECT_STRIDE_0, uint(SEISMIC_DIM_IN), uint(SEISMIC_DIM_SN), uint(SEISMIC_DIM_H)),
         projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_DOWN_SCALE), SEISMIC_DIM_DS, 0ul, 0ul), 1.0);
 }
 

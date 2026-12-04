@@ -87,7 +87,9 @@ impl<'a> QualificationView<'a> {
                         magnitude_family_contracts::WeightKind::DenseGate,
                         "dense_expand",
                     )?[0];
-                    let norm = semantic_zeros(charges, binding.norm, &[hidden], "head", &label)?;
+                    let input = form.input(charges, 1, hidden, "head", &label)?;
+                    let norm = form.norm(charges, binding.norm, hidden, "head", &label)?;
+                    let inject = form.inject(charges, 1, "dense_output", &label)?;
                     let gate = semantic_zeros(
                         charges,
                         binding.gate,
@@ -113,7 +115,7 @@ impl<'a> QualificationView<'a> {
                         .expand
                         .first()
                         .call(charges, dense_expand::Args {
-                            residual: &attended,
+                            residual: &input,
                             norm: &norm,
                             gate_weight: &gate,
                             up_weight: &up,
@@ -163,6 +165,7 @@ impl<'a> QualificationView<'a> {
                     output
                         .call(charges, dense_output::Args {
                             residual: &attended,
+                            inject: &inject,
                             product: &product,
                             down_weight: &down,
                             out_rows: &out_rows,

@@ -987,6 +987,7 @@ impl FakeCase {
 
 struct FakeArgs {
     residual: Tensor,
+    inject: Tensor,
     product: Tensor,
     down: Tensor,
     out_rows: Tensor,
@@ -1005,7 +1006,14 @@ impl EntryTuning for FakeCase {
         self.bindings.clone()
     }
     fn statics(&self, _inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
-        Ok(vec![("H", 8), ("F", 16), ("DS", 0), ("DB", 0)])
+        Ok(vec![
+            ("H", 8),
+            ("SN", 1),
+            ("IN", 0),
+            ("F", 16),
+            ("DS", 0),
+            ("DB", 0),
+        ])
     }
     fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
         UnitWork::Dense {
@@ -1027,6 +1035,7 @@ impl EntryTuning for FakeCase {
             .map(|layer| {
                 Ok(FakeArgs {
                     residual: inputs.activation(Element::f32(), &[point.rows, 8], layer as u64)?,
+                    inject: inputs.activation(Element::f32(), &[point.rows, 0], 0)?,
                     product: inputs.scratch(Element::bf16(), &[point.rows, 16])?,
                     down: inputs.scratch(Element::bf16(), &[8, 16])?,
                     out_rows: inputs.every_row(point.rows)?,
@@ -1038,6 +1047,7 @@ impl EntryTuning for FakeCase {
     fn args<'a>(case: &'a mut FakeArgs) -> dense_output::Args<'a> {
         dense_output::Args {
             residual: &case.residual,
+            inject: &case.inject,
             product: &case.product,
             down_weight: &case.down,
             out_rows: &case.out_rows,

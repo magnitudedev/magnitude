@@ -190,8 +190,15 @@ impl EntryTuning for DenseExpandTuning {
         if projection_shape(inputs, &self.scopes, self.up_kind)? != (features, hidden) {
             return Err("dense gate and up shapes differ".into());
         }
+        let (parts, norm_extent) = if self.gate_kind == WeightKind::DenseGate {
+            inputs.input_form(&self.scopes, hidden)?
+        } else {
+            (1, hidden)
+        };
         let mut statics = vec![
             ("H", hidden),
+            ("PT", parts),
+            ("NM", norm_extent),
             ("F", features),
             ("GS", scale_extent(inputs, &self.scopes, self.gate_kind)?),
             ("US", scale_extent(inputs, &self.scopes, self.up_kind)?),
@@ -218,20 +225,30 @@ impl EntryTuning for DenseExpandTuning {
         inputs: &mut TuningInputs<'_, '_>,
         point: &PointShape,
     ) -> Result<Vec<Self::Case>, seismic::BuildError> {
+        let (parts, norm_extent) = if self.gate_kind == WeightKind::DenseGate {
+            inputs.input_form(&self.scopes, self.hidden)?
+        } else {
+            (1, self.hidden)
+        };
         TuningInputs::rotation_scopes(&self.scopes, point)
             .into_iter()
             .enumerate()
             .map(|(index, scope)| {
                 let gate = inputs.weight(scope, self.gate_kind)?;
                 let hidden = gate.extents()[1];
+                let norm = if norm_extent > 0 {
+                    inputs.weight(scope, WeightKind::InputNorm)?
+                } else {
+                    inputs.activation(self.norm, &[0], 0)?
+                };
                 Ok(DenseExpandCase {
                     residual: inputs.activation(
                         Element::f32(),
-                        &[point.rows, hidden],
+                        &[point.rows, parts * hidden],
                         index as u64 + 1,
                     )?,
                     out_rows: inputs.every_row(point.rows)?,
-                    norm: inputs.weight(scope, WeightKind::InputNorm)?,
+                    norm,
                     up: inputs.weight(scope, self.up_kind)?,
                     gate_scale: inputs.unit_scale(inputs.scale_extent(scope, self.gate_kind)?)?,
                     up_scale: inputs.unit_scale(inputs.scale_extent(scope, self.up_kind)?)?,
@@ -393,6 +410,7 @@ pub(crate) struct DenseOutputTuning {
 
 pub(crate) struct DenseOutputCase {
     residual: Tensor,
+    inject: Tensor,
     product: Tensor,
     down: Tensor,
     out_rows: Tensor,
@@ -427,8 +445,15 @@ impl EntryTuning for DenseOutputTuning {
 
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         let (hidden, features) = projection_shape(inputs, &self.scopes, self.down_kind)?;
+        let (streams, inject) = if self.down_kind == WeightKind::DenseDown {
+            inputs.join(&self.scopes)?
+        } else {
+            (1, 0)
+        };
         let mut statics = vec![
             ("H", hidden),
+            ("SN", streams),
+            ("IN", inject),
             ("F", features),
             ("DS", scale_extent(inputs, &self.scopes, self.down_kind)?),
         ];
@@ -453,6 +478,11 @@ impl EntryTuning for DenseOutputTuning {
         inputs: &mut TuningInputs<'_, '_>,
         point: &PointShape,
     ) -> Result<Vec<Self::Case>, seismic::BuildError> {
+        let (streams, inject_width) = if self.down_kind == WeightKind::DenseDown {
+            inputs.join(&self.scopes)?
+        } else {
+            (1, 0)
+        };
         TuningInputs::rotation_scopes(&self.scopes, point)
             .into_iter()
             .enumerate()
@@ -462,8 +492,13 @@ impl EntryTuning for DenseOutputTuning {
                 Ok(DenseOutputCase {
                     residual: inputs.activation(
                         Element::f32(),
-                        &[point.rows, hidden],
+                        &[point.rows, streams * hidden],
                         2 * index as u64 + 1,
+                    )?,
+                    inject: inputs.activation(
+                        Element::f32(),
+                        &[point.rows, inject_width],
+                        2 * index as u64 + 3,
                     )?,
                     product: inputs.activation(
                         self.activation,
@@ -482,6 +517,7 @@ impl EntryTuning for DenseOutputTuning {
     fn args<'a>(case: &'a mut Self::Case) -> dense_output::Args<'a> {
         dense_output::Args {
             residual: &case.residual,
+            inject: &case.inject,
             product: &case.product,
             down_weight: &case.down,
             out_rows: &case.out_rows,

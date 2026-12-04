@@ -18,6 +18,7 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
 
 #define PROJECTION_ARGUMENTS                                                            \
     device const float *residual [[buffer(SEISMIC_BUFFER_RESIDUAL)]],                   \
+    device const float *inject [[buffer(SEISMIC_BUFFER_INJECT)]],                       \
     device const uchar *product [[buffer(SEISMIC_BUFFER_PRODUCT)]],                     \
     device uchar *staged [[buffer(SEISMIC_BUFFER_SCRATCH_STAGED)]],                     \
     device const uchar *down_weight [[buffer(SEISMIC_BUFFER_DOWN_WEIGHT)]],             \
@@ -40,6 +41,9 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     device const float *down_bound [[buffer(SEISMIC_BUFFER_DOWN_BOUND)]],               \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
 
+typedef projection::OutputOf<activation_element, projection::SelectedRows, SEISMIC_DIM_SN,
+    SEISMIC_DIM_IN != 0, (SEISMIC_DIM_IN > SEISMIC_DIM_SN)> output_join;
+
 // `raw` is the product rows; `in` the rows every form past the GEMV reads.
 #define PROJECTION_OPERANDS(group)                                                      \
     const uint m = uint(SEISMIC_DIM_O), n = uint(SEISMIC_DIM_H), k = uint(SEISMIC_DIM_F); \
@@ -49,9 +53,9 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
         ? projection::Plain<activation_element, projection::AllRows>{staged, SEISMIC_DIM_F, 1, uint(SEISMIC_DIM_F), {}} \
         : raw;                                                                          \
     const auto out = projection::scaling<(SEISMIC_DIM_DS != 0)>::wrap(                  \
-        projection::Residual<activation_element, projection::SelectedRows>{element::Out<element::F32>(result_cells), \
+        output_join::make(element::Out<element::F32>(result_cells),                     \
             SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, residual, SEISMIC_RESIDUAL_STRIDE_0, \
-            SEISMIC_RESIDUAL_STRIDE_1, {out_rows}},                                     \
+            SEISMIC_RESIDUAL_STRIDE_1, {out_rows}, inject, SEISMIC_INJECT_STRIDE_0, n), \
         projection::scale_factor(down_scale, SEISMIC_DIM_DS, 0, 0), 1.0f);              \
     projection::Weights<packets::W0> w{{down_weight, KERNEL_W0_LAYOUT(SEISMIC_DIM_F), uint(SEISMIC_DIM_F)}}
 

@@ -1790,10 +1790,16 @@ fn head_feed_forward<'a, G: GraphDraft + 'a>(
             HeadFeedForward::Dense(expansion),
             HeadFeedForwardNumbers::Dense(dense_numbers),
         ) => {
-            // A head's feed-forward adds to its residual: it has no
-            // post-norm tail.
+            // A head's feed-forward adds to or scatters into its residual: it
+            // has no post-norm tail.
             let TailEntries::Residual(output) = entries.output else {
                 return Err("draft head feed-forward has a post-norm tail".into());
+            };
+            let join = Join {
+                values: site.and_then(|site| site.inject.clone()),
+                streams: Dim::from(context.stream_count),
+                width: Dim::from(numbers.streams.as_ref().map_or(0, |streams| streams.streams)),
+                class: (pass == 0).then_some("head_entry_rows"),
             };
             crate::operators::dense_ffn::graph::dense(
                 graph,
@@ -1804,8 +1810,12 @@ fn head_feed_forward<'a, G: GraphDraft + 'a>(
                 feed_forward_scope,
                 weights,
                 constants,
+                SublayerInput {
+                    rows: site.map_or(attended, |site| &site.partials),
+                    form,
+                },
                 attended,
-                attended,
+                &join,
                 rows,
                 (pass == 0).then_some("head_entry_rows"),
                 epsilon,
