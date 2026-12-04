@@ -174,6 +174,11 @@ JSON-schema replies start directly after the closed block with zero `<think>` ru
 `specialized_handler::qwen3_coder` declares `enable_thinking` in `handler_context_variables` so
 pruned and unpruned reasoning discovery agree.
 
+Patch 0041 ports Qwen4's chat format from upstream llama.cpp PR #33626 to `qwen3-coder.cpp`:
+`<|im_start|>tool\n` is recognized as a tool-turn delimiter, and assistant continuations detect
+Qwen4's compact `<think>...</think>` layout (no newlines around the tags) by probing
+`enable_thinking = false` only when `inputs.has_continuation()` is set.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.
