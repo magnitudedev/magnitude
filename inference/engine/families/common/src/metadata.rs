@@ -351,14 +351,19 @@ impl<'a> Metadata<'a> {
         }
     }
 
-    /// An array of nonnegative integers.
-    pub fn counts(&self, key: &str) -> Result<Vec<u64>, HeaderError> {
-        let value = self.array(
+    /// An optional array of nonnegative integers.
+    pub fn optional_counts(&self, key: &str) -> Result<Option<Vec<u64>>, HeaderError> {
+        self.array(
             key,
             "an array of nonnegative integers",
             None,
             Element::unsigned,
-        )?;
+        )
+    }
+
+    /// An array of nonnegative integers.
+    pub fn counts(&self, key: &str) -> Result<Vec<u64>, HeaderError> {
+        let value = self.optional_counts(key)?;
         self.required(key, value)
     }
 

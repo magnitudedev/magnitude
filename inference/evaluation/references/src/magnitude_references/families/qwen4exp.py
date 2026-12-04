@@ -77,9 +77,9 @@ def dilated_causal_conv(u: torch.Tensor, kernel: torch.Tensor, dilation: int) ->
 
 
 class Qwen4ExpReference(Qwen35Reference):
-    """`qwen4exp`: routed Qwen3.5 with hyper-connections, selected attention and an n-gram input."""
+    """`qwen4exp`: dense or routed Qwen3.5/4 with hyper-connections, selected attention and optional n-gram input."""
 
-    ARCHITECTURES = {"qwen4exp": True}
+    ARCHITECTURES = {"qwen4exp": None}
 
     @staticmethod
     def output_gate(z: torch.Tensor) -> torch.Tensor:
@@ -94,16 +94,15 @@ class Qwen4ExpReference(Qwen35Reference):
         self.indexer_width = key("attention.indexer.key_length")
         self.selected_tokens = key("attention.indexer.top_k")
         self.block_sizes = list(key("attention.compress_ratios"))
-        self.ngram_layers = list(key("ple.layers"))
-        self.ngram_size = key("ple.ngram_size")
-        self.heads_per_ngram = key("ple.heads_per_ngram")
-        self.ngram_kernel = key("ple.conv_kernel")
-        self.reset = key("ple.eos_token_id")
-        self.multipliers = [int(m) for m in key("ple.layer_multipliers")]
-        self.head_sizes = [int(s) for s in key("ple.head_vocab_sizes")]
-        self.head_offsets = [int(o) for o in key("ple.head_offsets")]
-        if len(self.ngram_layers) != 1:
-            raise ValueError(f"one n-gram layer expected, the header names {self.ngram_layers}")
+        self.ngram_layers = list(key("ple.layers", []))
+        if self.ngram_layers:
+            self.ngram_size = key("ple.ngram_size")
+            self.heads_per_ngram = key("ple.heads_per_ngram")
+            self.ngram_kernel = key("ple.conv_kernel")
+            self.reset = key("ple.eos_token_id")
+            self.multipliers = [int(m) for m in key("ple.layer_multipliers")]
+            self.head_sizes = [int(s) for s in key("ple.head_vocab_sizes")]
+            self.head_offsets = [int(o) for o in key("ple.head_offsets")]
 
     # hyper-connections ---------------------------------------------------------------------------
 
@@ -117,12 +116,19 @@ class Qwen4ExpReference(Qwen35Reference):
         w = self.weights
         normed = self.stream_norm(streams, f"{prefix}_norm.weight")
         flat = normed.flatten(-2)
-        gate = sigmoid(linear(silu(linear(flat, w(f"{prefix}_down.weight")) / self.streams),
-                                    w(f"{prefix}_up.weight"))).view_as(normed)
+        merged = f"{prefix}_down_inject.weight"
+        if inject and w.has(merged):
+            both = w(merged)
+            down_w, inject_w = both[:self.rank], both[self.rank:]
+        else:
+            down_w = w(f"{prefix}_down.weight")
+            inject_w = w(f"{prefix}_inject.weight") if inject else None
+        gate = sigmoid(linear(silu(linear(flat, down_w) / self.streams),
+                              w(f"{prefix}_up.weight"))).view_as(normed)
         mixed = (gate * normed).mean(-2)
         if not inject:
             return mixed, None
-        return mixed, 2 * sigmoid(linear(flat, w(f"{prefix}_inject.weight")) / self.streams)
+        return mixed, 2 * sigmoid(linear(flat, inject_w) / self.streams)
 
     @staticmethod
     def scatter(streams: torch.Tensor, out: torch.Tensor, coefficients: torch.Tensor) -> torch.Tensor:

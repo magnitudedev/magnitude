@@ -526,10 +526,9 @@ def qwen4exp(case: "Case") -> Synthetic:
     k_heads, v_heads, k_width, v_width, conv = a["k_heads"], a["v_heads"], a["k_width"], a["v_width"], a["conv"]
     streams, rank, interval, block = a["streams"], a["rank"], a["interval"], a["block"]
     wide = streams * hidden
-    ngram_size, per_order, width = a["ngram_size"], a["heads_per_ngram"], a["ngram_width"]
-    ngram_heads = (ngram_size - 1) * per_order
-    multipliers, sizes, offsets = ngram_constants(case.vocab, ngram_size, ngram_heads, a["ngram_base"], 1234)
-    rows = sizes[-1] + offsets[-1] + a["ngram_padding"]
+    routed = "experts" in a
+    merged = a.get("merged", False)
+    has_ple = "ngram_layer" in a
     attention_layers = [(layer + 1) % interval == 0 for layer in range(layers)]
     keys = [("block_count", layers), ("context_length", 4096), ("embedding_length", hidden),
             ("attention.head_count", heads), ("attention.head_count_kv", kv), ("rope.dimension_sections", [2, 1, 1, 0]),
@@ -537,37 +536,54 @@ def qwen4exp(case: "Case") -> Synthetic:
             ("attention.value_length", dim), ("ssm.conv_kernel", conv), ("ssm.state_size", k_width),
             ("ssm.group_count", k_heads), ("ssm.time_step_rank", v_heads), ("ssm.inner_size", v_heads * v_width),
             ("full_attention_interval", interval), ("rope.dimension_count", dim // 4),
-            ("expert_count", a["experts"]), ("expert_used_count", a["experts_used"]),
-            ("expert_feed_forward_length", a["expert_ffn"]), ("expert_shared_feed_forward_length", a["shared_ffn"]),
             ("hyper_connection.count", streams), ("hyper_connection.low_rank", rank),
             ("attention.indexer.head_count", a["indexer_heads"]), ("attention.indexer.key_length", a["indexer_width"]),
             ("attention.indexer.top_k", a["selected_tokens"]),
-            ("attention.compress_ratios", [block if attention else 0 for attention in attention_layers]),
+            ("attention.compress_ratios", [block if attention else 0 for attention in attention_layers])]
+    if routed:
+        keys.extend([
+            ("expert_count", a["experts"]), ("expert_used_count", a["experts_used"]),
+            ("expert_feed_forward_length", a["expert_ffn"]), ("expert_shared_feed_forward_length", a["shared_ffn"]),
+        ])
+    else:
+        s.metadata[f"{s.architecture}.feed_forward_length"] = Value(V.UINT32, a["ffn"])
+    if has_ple:
+        ngram_size, per_order, width = a["ngram_size"], a["heads_per_ngram"], a["ngram_width"]
+        ngram_heads = (ngram_size - 1) * per_order
+        multipliers, sizes, offsets = ngram_constants(case.vocab, ngram_size, ngram_heads, a["ngram_base"], 1234)
+        rows = sizes[-1] + offsets[-1] + a["ngram_padding"]
+        keys.extend([
             ("ple.layers", [a["ngram_layer"]]), ("ple.ngram_size", ngram_size), ("ple.heads_per_ngram", per_order),
             ("ple.conv_kernel", a["ngram_kernel"]), ("ple.eos_token_id", a["reset"]),
             ("embedding_length_per_layer_input", width), ("ple.layer_multipliers", multipliers),
-            ("ple.head_offsets", offsets), ("ple.head_vocab_sizes", sizes), ("ple.image_token_id", case.vocab - 1)]
+            ("ple.head_offsets", offsets), ("ple.head_vocab_sizes", sizes), ("ple.image_token_id", case.vocab - 1),
+        ])
     for key, value in keys:
         s.key(key, value)
     s.tensor("token_embd.weight", s.normal(case.vocab, hidden))
-    s.matrix("output.weight", case.vocab, hidden, gain=3.0)
+    if not a.get("tied", False):
+        s.matrix("output.weight", case.vocab, hidden, gain=3.0)
 
     def site(prefix: str, inject: bool) -> None:
         s.norm(prefix + "_norm.weight", wide)
-        s.matrix(prefix + "_down.weight", rank, wide, gain=2.0)
         s.matrix(prefix + "_up.weight", wide, rank, gain=2.0)
-        if inject:
-            s.matrix(prefix + "_inject.weight", streams, wide, gain=2.0, kind=Q.F32)
+        if inject and merged:
+            down = s.normal(rank, wide, scale=2.0 / math.sqrt(wide))
+            inj = s.normal(streams, wide, scale=2.0 / math.sqrt(wide))
+            s.tensor(prefix + "_down_inject.weight", np.concatenate([down, inj], axis=0))
+        else:
+            s.matrix(prefix + "_down.weight", rank, wide, gain=2.0)
+            if inject:
+                s.matrix(prefix + "_inject.weight", streams, wide, gain=2.0, kind=Q.F32)
 
     site("output_hc", False)
     channels = 2 * k_heads * k_width + v_heads * v_width
-    e, f, shared = a["experts"], a["expert_ffn"], a["shared_ffn"]
     iw, ih = a["indexer_width"], a["indexer_heads"]
     for layer in range(layers):
         p = f"blk.{layer}."
         site(p + "hc_attn", True)
         site(p + "hc_ffn", True)
-        if layer == a["ngram_layer"]:
+        if has_ple and layer == a["ngram_layer"]:
             s.tensor("per_layer_token_embd.weight", s.normal(rows, width))
             s.matrix(p + "ple_key.weight", wide, ngram_heads * width)
             s.matrix(p + "ple_value.weight", hidden, ngram_heads * width)
@@ -589,22 +605,35 @@ def qwen4exp(case: "Case") -> Synthetic:
             s.norm(p + "indexer.q_norm.weight", iw)
             s.norm(p + "indexer.k_norm.weight", iw)
         else:
-            s.matrix(p + "attn_qkv.weight", channels, hidden)
-            s.matrix(p + "attn_gate.weight", v_heads * v_width, hidden)
-            s.matrix(p + "ssm_beta.weight", v_heads, hidden)
-            s.matrix(p + "ssm_alpha.weight", v_heads, hidden)
+            if merged:
+                qkv = s.normal(channels, hidden, scale=1.0 / math.sqrt(hidden))
+                gate = s.normal(v_heads * v_width, hidden, scale=1.0 / math.sqrt(hidden))
+                s.tensor(p + "attn_qkv_gate.weight", np.concatenate([qkv, gate], axis=0))
+                beta = s.normal(v_heads, hidden, scale=1.0 / math.sqrt(hidden))
+                alpha = s.normal(v_heads, hidden, scale=1.0 / math.sqrt(hidden))
+                s.tensor(p + "ssm_beta_alpha.weight", np.concatenate([beta, alpha], axis=0))
+            else:
+                s.matrix(p + "attn_qkv.weight", channels, hidden)
+                s.matrix(p + "attn_gate.weight", v_heads * v_width, hidden)
+                s.matrix(p + "ssm_beta.weight", v_heads, hidden)
+                s.matrix(p + "ssm_alpha.weight", v_heads, hidden)
             s.tensor(p + "ssm_conv1d.weight", s.normal(channels, conv, scale=0.5), Q.F32)
             s.tensor(p + "ssm_a", -s.rng.uniform(0.5, 4.0, v_heads).astype(np.float32), Q.F32)
             s.tensor(p + "ssm_dt.bias", s.normal(v_heads, scale=0.5), Q.F32)
             s.norm(p + "ssm_norm.weight", v_width)
             s.matrix(p + "ssm_out.weight", hidden, v_heads * v_width)
-        s.tensor(p + "ffn_gate_inp.weight", s.normal(e, hidden, scale=1 / math.sqrt(hidden)), Q.F32)
-        s.experts(p + "ffn_gate_exps.weight", e, f, hidden)
-        s.experts(p + "ffn_up_exps.weight", e, f, hidden)
-        s.experts(p + "ffn_down_exps.weight", e, hidden, f)
-        swiglu(s, p, hidden, shared, "_shexp")
-        s.tensor(p + "ffn_gate_inp_shexp.weight", s.normal(hidden, scale=1 / math.sqrt(hidden)), Q.F32)
-    s.check_keys()
+        if routed:
+            e, f, shared = a["experts"], a["expert_ffn"], a["shared_ffn"]
+            s.tensor(p + "ffn_gate_inp.weight", s.normal(e, hidden, scale=1 / math.sqrt(hidden)), Q.F32)
+            s.experts(p + "ffn_gate_exps.weight", e, f, hidden)
+            s.experts(p + "ffn_up_exps.weight", e, f, hidden)
+            s.experts(p + "ffn_down_exps.weight", e, hidden, f)
+            swiglu(s, p, hidden, shared, "_shexp")
+            s.tensor(p + "ffn_gate_inp_shexp.weight", s.normal(hidden, scale=1 / math.sqrt(hidden)), Q.F32)
+        else:
+            swiglu(s, p, hidden, a["ffn"])
+    if routed and has_ple:
+        s.check_keys()
     return s
 
 
@@ -689,6 +718,14 @@ CASES = [
           "selected attention past 2 blocks of 4 (rows 11 on), ties to the lower block",
           "n-gram input at block 1 (orders 2 and 3, two heads each, resets mid-sequence, dilated conv)",
           "no released-code check (mlx_vlm alone, no transformers model)")),
+    Case("qwen4-dense", qwen4exp, {"hidden": 64, "heads": 4, "kv_heads": 1, "head_dim": 32, "layers": 4,
+                                   "interval": 4, "k_heads": 2, "v_heads": 4, "k_width": 16, "v_width": 16,
+                                   "conv": 4, "ffn": 128, "streams": 4, "rank": 8, "indexer_heads": 8,
+                                   "indexer_width": 16, "selected_tokens": 8, "block": 4, "merged": True,
+                                   "check_length": 48},
+         ("dense SwiGLU FFN over four low-rank hyper-connection streams", "no PLE n-gram table",
+          "merged shared-input GGUF tensors (hc_*_down_inject, attn_qkv_gate, ssm_beta_alpha)",
+          "QSA selected attention past 2 blocks of 4")),
 ]
 
 
