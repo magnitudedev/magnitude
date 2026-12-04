@@ -1276,7 +1276,16 @@ export const LocalModelSchema = Schema.Struct({
   acquisitionState: LocalModelAcquisitionStateSchema,
   servingState: LocalModelServingStateSchema,
   storageBytes: NonNegativeSafeInteger,
-})
+}).pipe(Schema.filter((model) => {
+  if (!model.drafterWithheld) return true
+  if (Option.isSome(model.drafter)) {
+    return "a model with a withheld drafter cannot also have an attached drafter"
+  }
+  if (model.servingState._tag === "Assessed" && Option.isSome(model.servingState.speculativeMethod)) {
+    return "a model with a withheld drafter cannot report a speculative method"
+  }
+  return true
+}))
 export type LocalModel = typeof LocalModelSchema.Type
 
 /**

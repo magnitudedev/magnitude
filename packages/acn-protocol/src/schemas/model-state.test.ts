@@ -268,6 +268,79 @@ describe("LocalModelSchema invariants", () => {
     expect(() => Schema.decodeUnknownSync(LocalModelServingStateSchema)(assessed)).not.toThrow()
   })
 
+  it("forbids drafterWithheld alongside an attached drafter or assessed speculativeMethod", () => {
+    const decode = Schema.decodeUnknownSync(LocalModelSchema)
+    const assessedServingState = {
+      _tag: "Assessed",
+      metadata: {
+        format: "gguf", architecture: "qwen35moe", quantization: "q4_k_m", quantizationName: "Q4_K_M",
+        storageBytes: 4_200_000_000,
+      },
+      capabilities: {
+        vision: false, tools: true, structuredOutput: true,
+        reasoning: { supported: false, efforts: [] },
+      },
+      assessment: {
+        _tag: "Fits",
+        assessmentId: "assessment",
+        environmentId: "environment",
+        profile: { contextLength: 32_768 },
+        served: { contextLength: 32_768 },
+        memory: {
+          domains: [], totalRequiredBytes: 0, requiredSystemMemoryBytes: 0,
+          breakdown: { weightsBytes: 0, contextBytes: 0, overheadBytes: 0 },
+        },
+        placement: { deviceBytes: 0, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
+        residency: {
+          _tag: "Resident",
+          performance: {
+            _tag: "Estimated",
+            samples: [{ contextTokens: 32_768, estimatedTokensPerSecond: 20 }],
+          },
+        },
+      },
+    } as const
+    const attachedDrafter = {
+      reference: { _tag: "Embedded" },
+      name: "MTP heads",
+      label: "Built into this model",
+      sizeBytes: 0,
+      verdict: { _tag: "Bound", method: { _tag: "Mtp" }, memoryBytes: 0 },
+      availability: { _tag: "Present" },
+      updateAvailable: false,
+    } as const
+
+    expect(() => decode({
+      ...exploreModel,
+      drafterWithheld: true,
+      drafter: attachedDrafter,
+    })).toThrow(/attached drafter/)
+
+    expect(() => decode({
+      ...exploreModel,
+      drafterWithheld: true,
+      servingState: { ...assessedServingState, speculativeMethod: { _tag: "DFlash2" } },
+    })).toThrow(/speculative method/)
+
+    expect(() => decode({
+      ...exploreModel,
+      drafterWithheld: true,
+      servingState: assessedServingState,
+    })).not.toThrow()
+
+    expect(() => decode({
+      ...foundModel,
+      drafterWithheld: true,
+    })).not.toThrow()
+
+    expect(() => decode({
+      ...foundModel,
+      drafterWithheld: false,
+      drafter: attachedDrafter,
+      servingState: { ...assessedServingState, speculativeMethod: { _tag: "Mtp" } },
+    })).not.toThrow()
+  })
+
   it("takes a streamed performance only for a streamed fit", () => {
     const fit = (residency: unknown) => ({
       _tag: "Fits",

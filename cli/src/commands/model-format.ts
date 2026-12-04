@@ -6,7 +6,6 @@ import {
   formatStorageSize,
   formatModelLoadPercentage,
   formatModelLoadStage,
-  formatSpeculativeMethod,
   isMeasuredModelLoadStage,
   MODEL_STOPPED_FOR_MEMORY_MESSAGE,
   describeModelLoadFailure,
@@ -16,6 +15,7 @@ import {
   localModelMemoryParts,
   localModelServingProfile,
   localModelServingState,
+  localModelSpeculativeMethodLabel,
   localModelUnservedContext,
   type ServingMemory,
 } from "@magnitudedev/client-common"
@@ -111,12 +111,8 @@ export const memoryBreakdownFields = (model: LocalModel): readonly (readonly [st
   })]]
 }
 
-export const accelerationLabel = (model: LocalModel): string => {
-  const serving = Option.getOrUndefined(localModelServingState(model))
-  return serving?._tag === "Assessed"
-    ? Option.match(serving.speculativeMethod, { onNone: () => "None", onSome: formatSpeculativeMethod })
-    : "None"
-}
+export const accelerationLabel = (model: LocalModel): string =>
+  Option.getOrElse(localModelSpeculativeMethodLabel(model), () => "None")
 
 export const capabilityLabels = (model: LocalModel): string[] => {
   const serving = Option.getOrUndefined(localModelServingState(model))

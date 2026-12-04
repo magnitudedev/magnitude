@@ -934,8 +934,13 @@ describe("models list and show", () => {
   })
 
   it("renders exactly one Drafter row on installed models when withheld or drafting with MTP", () => {
+    const baseServing = makeAddedModel().servingState as Extract<LocalModel["servingState"], { _tag: "Assessed" }>
     const withheld = renderModelDetail({
-      model: makeAddedModel({ drafter: Option.none(), drafterWithheld: true }),
+      model: makeAddedModel({
+        drafter: Option.none(),
+        drafterWithheld: true,
+        servingState: { ...baseServing, speculativeMethod: Option.none() },
+      }),
       models: [],
       hardware: makeHardware(),
       drafters: { _tag: "NotApplicable" },
@@ -956,7 +961,8 @@ describe("models list and show", () => {
           availability: { _tag: "Present" },
           updateAvailable: false,
         }),
-        drafterWithheld: true,
+        drafterWithheld: false,
+        servingState: { ...baseServing, speculativeMethod: Option.some({ _tag: "Mtp" }) },
       }),
       models: [],
       hardware: makeHardware(),
@@ -967,6 +973,69 @@ describe("models list and show", () => {
     expect(mtpDrafterLines).toHaveLength(1)
     expect(mtpDrafterLines[0]).toContain("MTP heads")
     expect(withMtp).not.toContain("Off - this model fits this computer only without it")
+  })
+
+  it("renders Acceleration None and target-only Size when an uninstalled Explore model withholds its drafter", () => {
+    const base = makeCatalogModel()
+    const baseServing = base.servingState as Extract<LocalModel["servingState"], { _tag: "Assessed" }>
+    const baseExplore = Option.getOrThrow(base.explore)
+    const targetBytes = 4_200_000_000
+    const withheldExplore = makeCatalogModel({
+      storageBytes: targetBytes,
+      drafter: Option.none(),
+      drafterWithheld: true,
+      explore: Option.some({
+        ...baseExplore,
+        quant: { ...baseExplore.quant, downloadBytes: targetBytes },
+        drafter: Option.some({
+          ...Option.getOrThrow(baseExplore.drafter),
+          method: { _tag: "DFlash2" },
+          sizeBytes: 790_000_000,
+        }),
+      }),
+      servingState: {
+        ...baseServing,
+        metadata: { ...baseServing.metadata, storageBytes: targetBytes },
+        speculativeMethod: Option.none(),
+      },
+    })
+
+    const detail = renderModelDetail({
+      model: withheldExplore,
+      models: [withheldExplore],
+      hardware: makeHardware(),
+      drafters: { _tag: "NotApplicable" },
+      hidden: false,
+    })
+    expect(detail).toMatch(/^\s*Size\s+4\.2 GB$/m)
+    expect(detail).toMatch(/^\s*Drafter\s+Off - this model fits this computer only without it$/m)
+    expect(detail).toMatch(/^\s*Acceleration\s+None$/m)
+    expect(detail).not.toContain("DFlash2")
+    expect(encode(modelDetailJson, {
+      model: withheldExplore,
+      models: [withheldExplore],
+      hardware: makeHardware(),
+      drafters: { _tag: "NotApplicable" },
+      hidden: false,
+    })).toMatchObject({
+      model: {
+        drafterWithheld: true,
+        storageBytes: targetBytes,
+        servingState: { _tag: "Assessed" },
+      },
+    })
+
+    const rec = renderRecommendations({
+      catalog: catalogState([withheldExplore]),
+      models: [withheldExplore],
+      hardware: makeHardware(),
+      developerCountry: Option.none(),
+      recommended: [withheldExplore].map(recommendedModel),
+      unmeasured: 0,
+    })
+    expect(rec).toContain("4.2 GB")
+    expect(rec).toContain("Acceleration None")
+    expect(rec).not.toContain("DFlash2")
   })
 
   it("marks an added model that can't run", () => {
