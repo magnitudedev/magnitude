@@ -594,7 +594,7 @@ struct OrderedRms {
         device const float *row_ptr = x + ulong(rows.at(actual_row)) * stride0;
         r0 = float4(0.0f);
         r1 = float4(0.0f);
-        if (c + 8u <= columns) {
+        if (stride1 == 1ul && c + 8u <= columns) {
             if ((ulong(row_ptr) & 15ul) == 0ul) {
                 device const float4 *src4 = reinterpret_cast<device const float4 *>(row_ptr + c);
                 r0 = src4[0];
@@ -605,15 +605,15 @@ struct OrderedRms {
             }
         } else if (c < columns) {
             r0 = float4(
-                (c + 0u < columns) ? row_ptr[c + 0u] : 0.0f,
-                (c + 1u < columns) ? row_ptr[c + 1u] : 0.0f,
-                (c + 2u < columns) ? row_ptr[c + 2u] : 0.0f,
-                (c + 3u < columns) ? row_ptr[c + 3u] : 0.0f);
+                (c + 0u < columns) ? row_ptr[ulong(c + 0u) * stride1] : 0.0f,
+                (c + 1u < columns) ? row_ptr[ulong(c + 1u) * stride1] : 0.0f,
+                (c + 2u < columns) ? row_ptr[ulong(c + 2u) * stride1] : 0.0f,
+                (c + 3u < columns) ? row_ptr[ulong(c + 3u) * stride1] : 0.0f);
             r1 = float4(
-                (c + 4u < columns) ? row_ptr[c + 4u] : 0.0f,
-                (c + 5u < columns) ? row_ptr[c + 5u] : 0.0f,
-                (c + 6u < columns) ? row_ptr[c + 6u] : 0.0f,
-                (c + 7u < columns) ? row_ptr[c + 7u] : 0.0f);
+                (c + 4u < columns) ? row_ptr[ulong(c + 4u) * stride1] : 0.0f,
+                (c + 5u < columns) ? row_ptr[ulong(c + 5u) * stride1] : 0.0f,
+                (c + 6u < columns) ? row_ptr[ulong(c + 6u) * stride1] : 0.0f,
+                (c + 7u < columns) ? row_ptr[ulong(c + 7u) * stride1] : 0.0f);
         }
     }
     void ordered_inverses(uint m_rows, threadgroup float *inverses, uint sg, uint lane, uint simdgroups,
@@ -845,6 +845,15 @@ inline bool ordered_stage_single_gemv_words(thread const In &, uint, threadgroup
     return false;
 }
 
+template <typename In>
+struct IsOrderedRms {
+    static constant constexpr bool value = false;
+};
+template <typename A, typename N, typename Rows>
+struct IsOrderedRms<OrderedRms<A, N, Rows>> {
+    static constant constexpr bool value = true;
+};
+
 // Fused single-read prologue for `ordered_gemv` (`m == 1, k <= 4096`, capped by
 // `ORDERED_GEMV_SHARED = 8192` bytes = 4096 packed bf16/f16 elements):
 // stages `x` into `shared` in lane-strided `uint4` packets (`[block * 8 + u]`).
@@ -854,7 +863,7 @@ inline bool ordered_stage_single_gemv_raw(thread const OrderedRms<A, N, Rows> &i
     thread float &inv_out, uint sg, uint lane) {
     if constexpr (SIMDGROUPS < 8u)
         return false;
-    if (k != in.columns || k == 0u || k > 4096u || (k > 512u && (k & 63u) != 0u) || in.stride1 != 1ul)
+    if (k != in.columns || k == 0u || k > 4096u || (k > 512u && (k & 63u) != 0u))
         return false;
     const uint tid = sg * 32u + lane;
     float4 r0[2], r1[2];
@@ -897,6 +906,7 @@ inline bool ordered_stage_single_gemv_raw(thread const OrderedRms<A, N, Rows> &i
                         if (pub_stride1 == 1ul && (pub_stride0 & 7ul) == 0ul && c + 8u <= k) {
                             pub_out.put8(ulong(c), even, odd);
                         } else {
+                            PROJECTION_UNROLL
                             for (uint j = 0; j < 8; ++j) {
                                 if (c + j < k) {
                                     const float val = (j & 1u) != 0u ? odd[j >> 1u] : even[j >> 1u];

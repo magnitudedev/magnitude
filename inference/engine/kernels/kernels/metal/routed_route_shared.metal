@@ -38,6 +38,7 @@ constant constexpr int SHARED_RECIPE = projection::OperandRecipe<
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
 
 #define PROJECTION_ORDERED_PUBLISH 1
+#define PROJECTION_STATIC_K SEISMIC_DIM_H
 #define PROJECTION_ORDERED_PUB_OUT element::Out<Act>(normalized_cells)
 #define PROJECTION_ORDERED_PUB_S0 SEISMIC_RESULT_0_STRIDE_0
 #define PROJECTION_ORDERED_PUB_S1 SEISMIC_RESULT_0_STRIDE_1
