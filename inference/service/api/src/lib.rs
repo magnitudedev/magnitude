@@ -3318,7 +3318,8 @@ mod tests {
                 "projector": "mmproj-F16.gguf"
             }],
             "hidden": [local_model_id()],
-            "drafters": [{ "modelId": local_model_id(), "drafter": { "_tag": "None" } }]
+            "drafters": [{ "modelId": local_model_id(), "drafter": { "_tag": "None" } }],
+            "contexts": [{ "modelId": local_model_id(), "context": { "_tag": "Fixed", "tokens": 24576 } }]
         });
         let (status, body) = send(
             test_app(state.clone()),

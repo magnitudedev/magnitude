@@ -123,16 +123,19 @@ const rungNotesLabel = (rung: ContextRungPreview, autoRung: Option.Option<number
 }
 
 export const renderContextRungs = (view: ContextRungsView): string => {
+  const firstFit = view.rungs.find((rung) => rung.fits)?.tokens
   const currentLabel = view.current._tag === "Auto"
     ? Option.match(view.autoRung, {
-        onNone: () => "Automatic (needs smaller context)",
+        onNone: () => firstFit !== undefined ? "Automatic (needs smaller context)" : "Automatic (doesn't fit)",
         onSome: (tokens) => `Automatic (${formatContext(tokens)})`,
       })
     : `${formatContext(view.current.tokens)} (custom)`
   const activeTokens = view.current._tag === "Fixed"
     ? Option.some(view.current.tokens)
     : view.autoRung
-  const exampleRung = view.rungs.find((rung) => rung.fits)?.tokens
+  const footer = firstFit !== undefined
+    ? ["", `Change: magnitude models context ${view.modelId} <auto | ${formatContext(firstFit).toLowerCase()} | ...>`]
+    : []
   return ensureTrailingNewline([
     `Context options for ${view.modelId}`,
     `Current: ${currentLabel} · Native max: ${formatContext(view.nativeLimit)}`,
@@ -153,8 +156,7 @@ export const renderContextRungs = (view: ContextRungsView): string => {
       { heading: "SPEED", value: rungSpeedLabel },
       { heading: "NOTES", value: (rung) => rungNotesLabel(rung, view.autoRung) },
     ]).trimEnd(),
-    "",
-    `Change: magnitude models context ${view.modelId} <auto${exampleRung !== undefined ? ` | ${formatContext(exampleRung).toLowerCase()}` : ""}>`,
+    ...footer,
   ].join("\n"))
 }
 
