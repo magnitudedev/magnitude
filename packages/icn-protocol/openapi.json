@@ -4184,7 +4184,7 @@
       },
       "DrafterCandidate": {
         "type": "object",
-        "description": "One drafter a model may use. `automatic` says whether automatic choice may take it: the engine\nbinds it, the user didn't enter it, and with it the model still fits when it fits without one.\nThe first automatic candidate, in order, is the preselected drafter.",
+        "description": "One drafter a model may use. `automatic` says whether automatic choice may take it: the engine\nbinds it, the user didn't enter it, with it the model still fits when it fits without one, and\nwhen measured decode speeds are available it meaningfully speeds up decoding on this machine.\n`withheld_reason` names why an eligible bound candidate was not marked `automatic`.\nThe first automatic candidate, in order, is the preselected drafter.",
         "required": [
           "category",
           "reference",
@@ -4222,6 +4222,9 @@
           },
           "automatic": {
             "type": "boolean"
+          },
+          "withheldReason": {
+            "$ref": "#/components/schemas/DrafterWithheldReason"
           },
           "onThisComputer": {
             "type": "boolean"
@@ -4519,6 +4522,14 @@
           }
         ],
         "description": "Whether the engine binds a model's drafter. `None` means no drafter was configured."
+      },
+      "DrafterWithheldReason": {
+        "type": "string",
+        "description": "Why a model's automatic drafter was withheld on this machine.",
+        "enum": [
+          "DoesNotFit",
+          "NotFasterOnThisMachine"
+        ]
       },
       "EnsureModelInstanceRequest": {
         "type": "object",
@@ -6689,6 +6700,9 @@
           "drafterWithheld": {
             "type": "boolean"
           },
+          "drafterWithheldReason": {
+            "$ref": "#/components/schemas/DrafterWithheldReason"
+          },
           "recommendedDrafter": {
             "$ref": "#/components/schemas/DrafterCandidate"
           },
@@ -7566,6 +7580,9 @@
               },
               "drafterWithheld": {
                 "type": "boolean"
+              },
+              "drafterWithheldReason": {
+                "$ref": "#/components/schemas/DrafterWithheldReason"
               },
               "profiles": {
                 "type": "array",

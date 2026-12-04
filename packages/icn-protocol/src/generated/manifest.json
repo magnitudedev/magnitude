@@ -1,7 +1,7 @@
 {
   "generator": "@magnitudedev/openapi-effect",
   "generatorVersion": "0.0.1",
-  "protocolHash": "32e749430f36980128866f7406b078844b3f0bb69ad67ee63528728160dfd76e",
+  "protocolHash": "a8e689c4626f2c13b47d080b6509928101bd6980ae624cf9a5c2acddd307ba8b",
   "configHash": "35eaa09ad05c284228c67845b4e6f4db4aa545ca4a74ee0d812d04c6af53ee75",
   "files": [
     "api.ts",

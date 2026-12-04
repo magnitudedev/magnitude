@@ -861,6 +861,10 @@ export const DrafterCandidate = S.Struct({
   reference: S.suspend((): S.Schema<DrafterReference, DrafterReferenceEncoded> => DrafterReference),
   sizeBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
   verdict: S.suspend((): S.Schema<DrafterVerdict, DrafterVerdictEncoded> => DrafterVerdict),
+  withheldReason: S.optionalWith(
+    S.suspend((): S.Schema<DrafterWithheldReason, DrafterWithheldReasonEncoded> => DrafterWithheldReason),
+    { exact: true, as: "Option" },
+  ),
 })
 export type DrafterCandidate = S.Schema.Type<typeof DrafterCandidate>
 export type DrafterCandidateEncoded = S.Schema.Encoded<typeof DrafterCandidate>
@@ -973,6 +977,10 @@ export const DrafterVerdict = S.Union(
 )
 export type DrafterVerdict = S.Schema.Type<typeof DrafterVerdict>
 export type DrafterVerdictEncoded = S.Schema.Encoded<typeof DrafterVerdict>
+
+export const DrafterWithheldReason = S.Union(S.Literal("DoesNotFit"), S.Literal("NotFasterOnThisMachine"))
+export type DrafterWithheldReason = S.Schema.Type<typeof DrafterWithheldReason>
+export type DrafterWithheldReasonEncoded = S.Schema.Encoded<typeof DrafterWithheldReason>
 
 export const EnsureModelInstanceRequest = S.Struct({
   modelId: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
@@ -1862,6 +1870,10 @@ export const LocalModel = S.Struct({
   ),
   drafterPending: S.Boolean,
   drafterWithheld: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
+  drafterWithheldReason: S.optionalWith(
+    S.suspend((): S.Schema<DrafterWithheldReason, DrafterWithheldReasonEncoded> => DrafterWithheldReason),
+    { exact: true, as: "Option" },
+  ),
   files: S.Array(S.suspend((): S.Schema<LocalModelFile, LocalModelFileEncoded> => LocalModelFile)),
   legacyAliases: S.optionalWith(S.Array(S.String), { exact: true, as: "Option" }),
   license: S.optionalWith(S.String, { exact: true, as: "Option" }),
@@ -2196,6 +2208,10 @@ export const ModelAssessmentEntryState = S.Union(
     S.TaggedStruct("Assessed", {
       capabilities: S.suspend((): S.Schema<ModelCapabilities, ModelCapabilitiesEncoded> => ModelCapabilities),
       drafterWithheld: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
+      drafterWithheldReason: S.optionalWith(
+        S.suspend((): S.Schema<DrafterWithheldReason, DrafterWithheldReasonEncoded> => DrafterWithheldReason),
+        { exact: true, as: "Option" },
+      ),
       fingerprint: S.optionalWith(
         S.suspend((): S.Schema<ModelFingerprint, ModelFingerprintEncoded> => ModelFingerprint),
         { exact: true, as: "Option" },

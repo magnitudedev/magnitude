@@ -143,6 +143,7 @@ type CoordinatedLocalModelAssessment =
       readonly capabilities: ModelCapabilities
       readonly drafter: DrafterVerdict | undefined
       readonly drafterWithheld: boolean
+      readonly drafterWithheldReason?: "DoesNotFit" | "NotFasterOnThisMachine" | undefined
     }
   | { readonly _tag: "Dropped" }
 
@@ -253,6 +254,9 @@ export const coordinatedAssessment = (
         capabilities: capabilities.value,
         drafter: assessment._tag === "Unsupported" ? undefined : productDrafterVerdict(assessment.drafter),
         drafterWithheld: Option.getOrElse(entry.state.drafterWithheld, () => false),
+        drafterWithheldReason: entry.state.drafterWithheldReason !== undefined
+          ? Option.getOrUndefined(entry.state.drafterWithheldReason)
+          : undefined,
       }
 }
 
@@ -485,6 +489,12 @@ export const projectPresentLocalModel = (inputs: LocalModelInputs): Option.Optio
   const drafterWithheld = Option.isNone(drafter)
     && (Option.getOrElse(entry.source.drafterWithheld, () => false)
       || (visible?._tag === "Assessed" && visible.drafterWithheld))
+  const drafterWithheldReason = drafterWithheld
+    ? ((entry.source.drafterWithheldReason !== undefined
+        ? Option.getOrUndefined(entry.source.drafterWithheldReason)
+        : undefined)
+      ?? (visible?._tag === "Assessed" ? visible.drafterWithheldReason : undefined))
+    : undefined
   const servingState: LocalModelServingState = assessment?._tag === "Dropped"
     ? { _tag: "Failed", profile: Option.some(entry.source.profile), failure: unavailableAssessment }
     : localModelServingState(entry.source.profile, ready, unavailable, visible, drafterWithheld)
@@ -532,6 +542,7 @@ export const projectPresentLocalModel = (inputs: LocalModelInputs): Option.Optio
     drafter,
     drafterPending: entry.source.drafterPending,
     drafterWithheld,
+    ...(drafterWithheldReason !== undefined ? { drafterWithheldReason } : {}),
     drafterChoice: inputs.drafterChoice,
     recommendedDrafter: Option.flatMap(entry.source.recommendedDrafter, (candidate) =>
       productDrafterCandidate(candidate, allExplore)),
@@ -554,6 +565,9 @@ const projectUninstalledExploreModel = (
   if (assessment?._tag === "Dropped") return Option.none()
   const exploreData = projectExploreData(entry)
   const drafterWithheld = assessment?._tag === "Assessed" ? assessment.drafterWithheld : false
+  const drafterWithheldReason = drafterWithheld && assessment?._tag === "Assessed"
+    ? assessment.drafterWithheldReason
+    : undefined
   const storageBytes = exploreStorageBytes(entry, drafterWithheld)
   const desired = drafterWithheld
     ? { ...entry.source.desired, metadata: { ...entry.source.desired.metadata, storageBytes } }
@@ -599,6 +613,7 @@ const projectUninstalledExploreModel = (
     drafter: Option.none(),
     drafterPending: false,
     drafterWithheld,
+    ...(drafterWithheldReason !== undefined ? { drafterWithheldReason } : {}),
     drafterChoice,
     recommendedDrafter: Option.none(),
     missingProjectorBytes: Option.none(),

@@ -1251,6 +1251,9 @@ export type AttachedDrafter = typeof AttachedDrafterSchema.Type
 export const LocalModelPartSchema = Schema.Literal("Projector", "Drafter", "Update")
 export type LocalModelPart = typeof LocalModelPartSchema.Type
 
+export const DrafterWithheldReasonSchema = Schema.Literal("DoesNotFit", "NotFasterOnThisMachine")
+export type DrafterWithheldReason = typeof DrafterWithheldReasonSchema.Type
+
 /**
  * The single unified local model entity across Explore recommendations, added Hugging Face models,
  * and discovered external models (HF cache, Ollama, LM Studio, llama.cpp, folders).
@@ -1258,7 +1261,8 @@ export type LocalModelPart = typeof LocalModelPartSchema.Type
  * - `explore`: present when the model is a curated Explore recommendation (read-only overlay).
  * - `origin`: `Some(Added | Found)` when present or declared locally; `None` when not yet installed.
  * - `legacyAliases`: historical `<base>:<variant>` IDs that resolve to this model at ingress.
- * - `drafterWithheld`: true when the model's automatic drafter was omitted so it fits this machine.
+ * - `drafterWithheld`: true when the model's automatic drafter was omitted on this machine.
+ * - `drafterWithheldReason`: explicit reason why the automatic drafter was omitted.
  * - `missingProjectorBytes`: present when an external VLM copy lacks its curated vision projector.
  */
 export const LocalModelSchema = Schema.Struct({
@@ -1270,6 +1274,7 @@ export const LocalModelSchema = Schema.Struct({
   drafter: Schema.optionalWith(AttachedDrafterSchema, { as: "Option", exact: true }),
   drafterPending: Schema.Boolean,
   drafterWithheld: Schema.Boolean,
+  drafterWithheldReason: Schema.optional(DrafterWithheldReasonSchema),
   drafterChoice: DrafterChoiceSchema,
   recommendedDrafter: Schema.optionalWith(DrafterCandidateSchema, { as: "Option", exact: true }),
   missingProjectorBytes: Schema.optionalWith(NonNegativeSafeInteger, { as: "Option", exact: true }),
@@ -1277,6 +1282,9 @@ export const LocalModelSchema = Schema.Struct({
   servingState: LocalModelServingStateSchema,
   storageBytes: NonNegativeSafeInteger,
 }).pipe(Schema.filter((model) => {
+  if (model.drafterWithheldReason !== undefined && !model.drafterWithheld) {
+    return "drafterWithheldReason requires drafterWithheld to be true"
+  }
   if (!model.drafterWithheld) return true
   if (Option.isSome(model.drafter)) {
     return "a model with a withheld drafter cannot also have an attached drafter"
