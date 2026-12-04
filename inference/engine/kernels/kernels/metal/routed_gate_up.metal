@@ -8,7 +8,8 @@
 
 #define KERNEL_A SEISMIC_ELEMENT_A
 #if defined(SEISMIC_FORMING_ROUTED_GATE_UP_RESIDENT) || defined(SEISMIC_FORMING_ROUTED_GATE_UP_GATHERED_ONE_RESIDENT) \
-    || defined(SEISMIC_FORMING_ROUTED_GATE_UP_GATHERED_RESIDENT)
+    || defined(SEISMIC_FORMING_ROUTED_GATE_UP_GATHERED_RESIDENT)                                                       \
+    || defined(SEISMIC_FORMING_ROUTED_GATE_UP_GATHERED_MATRIX_RESIDENT)
 // A resident layer's: nothing lands in its records while it runs, so plain
 // loads read them.
 #define PACKETS_CONFIG_PLAIN_RECORDS
@@ -67,6 +68,7 @@ kernel void routed_gate_up_gather(
     device routed::Worklist *worklist [[buffer(SEISMIC_BUFFER_SCRATCH_WORKLIST)]],
     device int *gather_grid [[buffer(SEISMIC_BUFFER_SCRATCH_GATHER_GRID)]],
     device int *gather_one_grid [[buffer(SEISMIC_BUFFER_SCRATCH_GATHER_ONE_GRID)]],
+    device int *gather_matrix_grid [[buffer(SEISMIC_BUFFER_SCRATCH_GATHER_MATRIX_GRID)]],
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
     uint lane [[thread_index_in_simdgroup]]) {
     ROUTED_GATE_UP_GATHER_BODY
@@ -90,19 +92,36 @@ kernel void routed_gate_up_gathered_one_resident(
 }
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_GATE_UP_GATHERED
-template <uint ROWS, uint LANES, uint MATRIX>
+template <uint ROWS, uint LANES>
 kernel void routed_gate_up_gathered(
     ROUTED_GATE_UP_PORTS,
     device const routed::Worklist *worklist [[buffer(SEISMIC_BUFFER_SCRATCH_WORKLIST)]]) {
-    ROUTED_GATE_UP_GATHERED_BODY
+    ROUTED_GATE_UP_GATHERED_BODY(false)
 }
 #endif
 #ifdef SEISMIC_FORMING_ROUTED_GATE_UP_GATHERED_RESIDENT
 // A resident layer's (XS 0), its records read with plain loads.
-template <uint ROWS, uint LANES, uint MATRIX>
+template <uint ROWS, uint LANES>
 kernel void routed_gate_up_gathered_resident(
     ROUTED_GATE_UP_PORTS,
     device const routed::Worklist *worklist [[buffer(SEISMIC_BUFFER_SCRATCH_WORKLIST)]]) {
-    ROUTED_GATE_UP_GATHERED_BODY
+    ROUTED_GATE_UP_GATHERED_BODY(false)
+}
+#endif
+#ifdef SEISMIC_FORMING_ROUTED_GATE_UP_GATHERED_MATRIX
+template <uint ROWS, uint LANES, uint MATRIX>
+kernel void routed_gate_up_gathered_matrix(
+    ROUTED_GATE_UP_PORTS,
+    device const routed::Worklist *worklist [[buffer(SEISMIC_BUFFER_SCRATCH_WORKLIST)]]) {
+    ROUTED_GATE_UP_GATHERED_BODY(true)
+}
+#endif
+#ifdef SEISMIC_FORMING_ROUTED_GATE_UP_GATHERED_MATRIX_RESIDENT
+// A resident layer's (XS 0), its records read with plain loads.
+template <uint ROWS, uint LANES, uint MATRIX>
+kernel void routed_gate_up_gathered_matrix_resident(
+    ROUTED_GATE_UP_PORTS,
+    device const routed::Worklist *worklist [[buffer(SEISMIC_BUFFER_SCRATCH_WORKLIST)]]) {
+    ROUTED_GATE_UP_GATHERED_BODY(true)
 }
 #endif

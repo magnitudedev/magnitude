@@ -1643,6 +1643,31 @@ struct HalfPacket<Packet<detail::Planes<4, 0>, C, detail::Direct<S, GROUP, false
     }
 };
 
+// Whether every reconstructed weight of packet decoder `W` is bit-for-bit
+// exact in `bfloat` (8 significand bits, full F32 exponent range):
+//   - Dense BF16 (`Dense<element::Bf16>`).
+//   - Unbiased MXFP4 (`SEISMIC_CODEBOOK_MXFP4`, <= 2 sig bits) with UE4M3
+//     (<= 4 sig bits, product <= 6 sig bits) or E8M0 (1 sig bit, min nonzero
+//     2^-128 exact in bfloat subnormals) direct scales.
+template <typename W>
+struct bf16_exact {
+    static constant constexpr bool value = false;
+};
+template <>
+struct bf16_exact<Dense<element::Bf16>> {
+    static constant constexpr bool value = true;
+};
+template <typename P, uint GROUP, uint STORAGE, int EXPONENT, typename F>
+struct bf16_exact<Packet<P, detail::Table<SEISMIC_CODEBOOK_MXFP4>,
+    detail::Direct<detail::UE4M3Scale, GROUP, false, STORAGE, EXPONENT>, F>> {
+    static constant constexpr bool value = (EXPONENT >= -116 && EXPONENT <= 116);
+};
+template <typename P, uint GROUP, uint STORAGE, int EXPONENT, typename F>
+struct bf16_exact<Packet<P, detail::Table<SEISMIC_CODEBOOK_MXFP4>,
+    detail::Direct<detail::E8M0Scale, GROUP, false, STORAGE, EXPONENT>, F>> {
+    static constant constexpr bool value = (EXPONENT == 0);
+};
+
 // Branchless FP16 E2M1 + UE4M3 group-16 decode for NVFP4 (`nvfp4g16`,
 // `nvfp4g16a4`, `nvfp4_e2m1_block16`): every finite E2M1 * UE4M3 product has
 // at most 6 significand bits and magnitude in [2^-10, 2688], so FP16 is

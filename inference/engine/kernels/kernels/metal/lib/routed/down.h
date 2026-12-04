@@ -79,7 +79,7 @@ inline void down_project_gathered(device const uchar *product, device const Work
     constexpr uint TILE = down_tile<ROWS, LANES>();
     const uint sg_first = group_first + sg * TILE;
     constexpr int RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
-    const uint idx = ONE ? u : (worklist->capacity - 1u - u);
+    const uint idx = ONE ? worklist_one_slot(u) : worklist_group_slot<MATRIX>(worklist->capacity, u);
     project_gathered_expert<packets::W0, ROWS, LANES, K, uint(SEISMIC_DIM_F), H, RECIPE, ONE, MATRIX>(
         product, SEISMIC_PRODUCT_STRIDE_0, SEISMIC_PRODUCT_STRIDE_1, SEISMIC_PRODUCT_STRIDE_2, worklist->entries[idx],
         expert_down, tier_down, KERNEL_W0_LAYOUT(SEISMIC_DIM_F), sg_first, tile, tid, sg, lane, tg, shared,

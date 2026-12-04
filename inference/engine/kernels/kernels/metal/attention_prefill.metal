@@ -163,18 +163,23 @@ kernel void attention_prefill_shared(
 #if SEISMIC_STATIC_KS != 0
     if (int(uint(SEISMIC_PARAM_GATE_FUNCTION)) == -1)
         return;
-    attention::decode_shared<SEISMIC_TUNE_KEYS, SEISMIC_DIM_KS, 1, true, SEISMIC_DIM_RO != 0>(
+    constexpr uint GROUP_HEADS = SEISMIC_TUNE_HEADS < SEISMIC_DIM_G ? SEISMIC_TUNE_HEADS : SEISMIC_DIM_G;
+    constexpr uint HEAD_GROUPS = (SEISMIC_DIM_G + GROUP_HEADS - 1) / GROUP_HEADS;
+    const uint kv_head = group.x / HEAD_GROUPS;
+    const uint head_base = (group.x % HEAD_GROUPS) * GROUP_HEADS;
+    attention::decode_shared<SEISMIC_TUNE_KEYS, SEISMIC_DIM_KS, 1, true, SEISMIC_DIM_RO != 0, GROUP_HEADS>(
         attention::dense_planes{history_key, attention::values_plane(history_key, history_value),
             ulong(SEISMIC_PARAM_SLAB_ROWS)}.reads(),
         query, key, value, query_norm, key_norm, value_norm, rotary_components, rotary_frequencies,
         rotary_amplitudes, coordinates, visible, fresh, nullptr, nullptr, shared, SEISMIC_DIM_R,
         as_type<float>(uint(SEISMIC_PARAM_EPSILON)), as_type<float>(uint(SEISMIC_PARAM_SCALE)) * ATTENTION_LOG2E,
-        group.x, 0, 1u, group.y, thread_index, simd, lane,
+        kv_head, 0, 1u, group.y, thread_index, simd, lane,
         attention::decode_picks{selected_rows, selected, ulong(SEISMIC_PARAM_SELECTED_SLAB_ROWS)},
         attention::key_rounding(SEISMIC_DIM_KR != 0, uint(SEISMIC_PARAM_KEY_BLOCK), uint(SEISMIC_PARAM_KEY_ELEMENT),
             uint(SEISMIC_PARAM_KEY_SCALE), uint(SEISMIC_PARAM_KEY_AMAX_FLOOR)),
         attention::shared_result{query, gate, sinks, element::Out<activation::Act>(result_cells),
-            SEISMIC_PARAM_GATE_FUNCTION != 0});
+            SEISMIC_PARAM_GATE_FUNCTION != 0},
+        head_base);
 #endif
 }
 

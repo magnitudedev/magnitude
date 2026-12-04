@@ -2530,10 +2530,47 @@ inline void gemm_tall_paired(thread const In &in, thread const Out &out, thread 
 // per core).
 
 constant constexpr uint gemv_batch_shared_bytes = 15488;
-template <uint NB>
+template <uint NB, typename T = float>
 constexpr uint gemv_batch_chunk() {
-    return (gemv_batch_shared_bytes / (32u * NB) - 4u) / 32u * 32u;
+    constexpr uint pad = (sizeof(T) == 2u) ? 8u : 4u;
+    return (gemv_batch_shared_bytes / (8u * NB * uint(sizeof(T))) - pad) / 32u * 32u;
 }
+
+// Narrow 16-bit operand admission shared by `gemv_batch_body` (Metal 3.1+
+// `simdgroup_matrix<bfloat/half, 8, 8>`) and `gemv_batch_tensor` (Metal 4
+// `matmul2d`): every admitted weight reconstructs bit-exactly into the 16-bit
+// matrix operand (`float(T(w)) == w`), so `Form::F32` holds by construction:
+//   - Dense F16 weights (both when paired) use `half` under `half` activations.
+//   - Dense BF16 weights and unbiased MXFP4 (`SEISMIC_CODEBOOK_MXFP4`, <= 2
+//     significant bits) with UE4M3 (<= 4 sig bits, product <= 6 sig bits) or
+//     E8M0 (1 sig bit, min nonzero 2^-128 exact in bfloat subnormals) direct
+//     scales use `bfloat` (8 sig bits, full F32 exponent range) under `bfloat`
+//     activations.
+//   - All F16/F32/hierarchical-scaled quantized packets (whose `scale * code`
+//     exceeds BF16's 7-bit mantissa), dense F32, progressive views, and mixed
+//     F16/BF16 combinations stay on exact F32 `simdgroup_float8x8`.
+template <typename W>
+struct gemv_batch_is_f16 {
+    static constant constexpr bool value = false;
+};
+template <>
+struct gemv_batch_is_f16<packets::Dense<element::F16>> {
+    static constant constexpr bool value = true;
+};
+
+template <typename E, typename W, typename U, bool PAIRED>
+struct gemv_batch_operand {
+    static constant constexpr bool all_f16 =
+        metal::is_same<E, half>::value
+        && gemv_batch_is_f16<W>::value
+        && (!PAIRED || gemv_batch_is_f16<U>::value);
+    static constant constexpr bool use_bfloat =
+        metal::is_same<E, bfloat>::value
+        && packets::bf16_exact<W>::value
+        && (!PAIRED || packets::bf16_exact<U>::value);
+    typedef typename metal::conditional<use_bfloat, bfloat,
+        typename metal::conditional<all_f16, half, float>::type>::type type;
+};
 
 // Weight rows of one batched GEMV threadgroup.
 template <uint SG, uint R>
@@ -2609,11 +2646,11 @@ constexpr uint gemv_batch_column(uint c) {
 // Accumulate one 32-column packet of this lane's weight rows into `acc` (and
 // `acc2` when PAIRED), streaming each 8x8 activation tile `x` from threadgroup
 // staging one (step, bb) at a time so NB=2 never spills `x[4][NB]` to stack.
-template <typename W, typename U, bool PAIRED, uint R, uint NB>
+template <typename T, typename W, typename U, bool PAIRED, uint R, uint NB>
 inline void gemv_batch_step(thread simdgroup_float8x8 (&acc)[R][NB],
     thread simdgroup_float8x8 (&acc2)[PAIRED ? R : 1][PAIRED ? NB : 1],
     thread const typename W::packet (&a)[R], thread const typename U::packet (&b)[PAIRED ? R : 1],
-    threadgroup const float *packet_staged, uint pitch, uint pair_index) {
+    threadgroup const T *packet_staged, uint pitch, uint pair_index) {
     float4 a_even[R], a_odd[R];
     float4 b_even[PAIRED ? R : 1], b_odd[PAIRED ? R : 1];
     if constexpr (gemv_batch_quarters<W>::value) {
@@ -2624,23 +2661,23 @@ inline void gemv_batch_step(thread simdgroup_float8x8 (&acc)[R][NB],
                 U::values(b[r], pair_index, b_even[r], b_odd[r]);
         }
     }
-    simdgroup_float8x8 x[NB];
+    simdgroup_matrix<T, 8, 8> x[NB];
     for (uint bb = 0; bb < NB; ++bb)
         simdgroup_load(x[bb], packet_staged + 8u * bb * pitch, pitch, ulong2(0, 0), true);
     for (uint step = 0; step < 4; ++step) {
-        simdgroup_float8x8 wa[R];
-        simdgroup_float8x8 wb[PAIRED ? R : 1];
+        simdgroup_matrix<T, 8, 8> wa[R];
+        simdgroup_matrix<T, 8, 8> wb[PAIRED ? R : 1];
         for (uint r = 0; r < R; ++r) {
-            reinterpret_cast<thread float2 &>(wa[r].thread_elements())
-                = gemv_batch_quarters<W>::value ? float2(a_even[r][step], a_odd[r][step])
-                                                : W::pair_values(a[r], step, pair_index);
+            const float2 pv = gemv_batch_quarters<W>::value ? float2(a_even[r][step], a_odd[r][step])
+                                                            : W::pair_values(a[r], step, pair_index);
+            reinterpret_cast<thread vec<T, 2> &>(wa[r].thread_elements()) = vec<T, 2>(T(pv.x), T(pv.y));
             if constexpr (PAIRED) {
-                reinterpret_cast<thread float2 &>(wb[r].thread_elements())
-                    = gemv_batch_quarters<U>::value ? float2(b_even[r][step], b_odd[r][step])
-                                                    : U::pair_values(b[r], step, pair_index);
+                const float2 pv2 = gemv_batch_quarters<U>::value ? float2(b_even[r][step], b_odd[r][step])
+                                                                 : U::pair_values(b[r], step, pair_index);
+                reinterpret_cast<thread vec<T, 2> &>(wb[r].thread_elements()) = vec<T, 2>(T(pv2.x), T(pv2.y));
             }
         }
-        simdgroup_float8x8 x_next[NB];
+        simdgroup_matrix<T, 8, 8> x_next[NB];
         if (step + 1u < 4u) {
             for (uint bb = 0; bb < NB; ++bb)
                 simdgroup_load(x_next[bb], packet_staged + 8u * bb * pitch + 8u * (step + 1u), pitch,
@@ -2725,12 +2762,13 @@ template <typename W, typename U, bool PAIRED, uint R, uint NB, bool COLUMNS = f
 inline void gemv_batch_body(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     thread const Weights<U> &u, uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared,
     uint simdgroups, uint sg, uint lane, uint first_packet = 0, uint in_col0 = 0) {
-    constexpr uint chunk = gemv_batch_chunk<NB>();
-    constexpr uint pitch = chunk + 4u;
+    typedef typename gemv_batch_operand<typename In::activation::native, W, U, PAIRED>::type T;
+    constexpr uint chunk = gemv_batch_chunk<NB, T>();
+    constexpr uint pitch = chunk + ((sizeof(T) == 2u) ? 8u : 4u);
     constexpr bool QUARTERS = gemv_batch_quarters<W>::value;
     static_assert(!PAIRED || gemv_batch_quarters<U>::value == QUARTERS,
         "a paired batched GEMV stages one column order for both tensors");
-    threadgroup float *staged = reinterpret_cast<threadgroup float *>(shared);
+    threadgroup T *staged = reinterpret_cast<threadgroup T *>(shared);
     ushort2 at = fragment_coordinate(lane);
     uint pair_index = at.x / 2u;
     gemv_batch_rows map{tile * simdgroups * R * 8u, sg * R,
@@ -2779,14 +2817,14 @@ inline void gemv_batch_body(thread const In &in, thread const Out &out, thread c
                 in.load8(m, in_col0 + c0 + 8u * g, 0.0f, even, odd);
             if (QUARTERS) {
                 // Step g % 4's pair j is packet columns 8 (g % 4) + 2j, + 1.
-                threadgroup float *packet = staged + m * pitch + 32u * (g / 4u);
+                threadgroup T *packet = staged + m * pitch + 32u * (g / 4u);
                 for (uint j = 0; j < 4u; ++j)
-                    *reinterpret_cast<threadgroup float2 *>(packet + gemv_batch_column<true>(8u * (g % 4u) + 2u * j))
-                        = float2(even[j], odd[j]);
+                    *reinterpret_cast<threadgroup vec<T, 2> *>(packet + gemv_batch_column<true>(8u * (g % 4u) + 2u * j))
+                        = vec<T, 2>(T(even[j]), T(odd[j]));
             } else {
-                threadgroup float4 *dst = reinterpret_cast<threadgroup float4 *>(staged + m * pitch + 8u * g);
-                dst[0] = float4(even.x, odd.x, even.y, odd.y);
-                dst[1] = float4(even.z, odd.z, even.w, odd.w);
+                threadgroup vec<T, 4> *dst = reinterpret_cast<threadgroup vec<T, 4> *>(staged + m * pitch + 8u * g);
+                dst[0] = vec<T, 4>(T(even.x), T(odd.x), T(even.y), T(odd.y));
+                dst[1] = vec<T, 4>(T(even.z), T(odd.z), T(even.w), T(odd.w));
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2800,7 +2838,7 @@ inline void gemv_batch_body(thread const In &in, thread const Out &out, thread c
                         b_next[r] = gemv_batch_load(u, b_at[r], first_packet + c0 / 32u + local + 1u, b_run[r]);
                 }
             }
-            gemv_batch_step<W, U, PAIRED, R, NB>(acc, acc2, a, b, staged + 32u * local, pitch, pair_index);
+            gemv_batch_step<T, W, U, PAIRED, R, NB>(acc, acc2, a, b, staged + 32u * local, pitch, pair_index);
             for (uint r = 0; r < R; ++r) {
                 a[r] = a_next[r];
                 if constexpr (PAIRED)
@@ -2812,47 +2850,17 @@ inline void gemv_batch_body(thread const In &in, thread const Out &out, thread c
 }
 
 #if SEISMIC_HAS_TENSOR_OPS
-// Admission and B-tile element type for `gemv_batch_tensor` (zero range
-// narrowing and zero mantissa truncation past 4-bit codes by construction):
-//   - Only `R == 1` (single 8-row block per simdgroup, the default
-//     `BATCH_ROWS = 1`), keeping `cooperative_tensor` accumulators as plain
-//     locals (Metal 4 forbids arrays of `cooperative_tensor`).
-//   - Dense F16 weights (both when paired) stage directly into `half`.
-//   - Dense BF16 weights and <= 4-bit quantized packets (`sizeof(P::words) <= 16`,
-//     so decoded codes fit BF16's 7-bit mantissa without precision loss) stage
-//     into `bfloat` (full F32 exponent range) under `bfloat` activations.
-//   - Dense F32, >= 5-bit quantized packets (Q5/Q6/Q8/FP8), progressive views,
-//     and mixed F16/BF16 combinations stay on F32 `gemv_batch_body`.
-template <typename W>
-struct gemv_batch_tensor_is_f16 {
-    static constant constexpr bool value = false;
-};
-template <>
-struct gemv_batch_tensor_is_f16<packets::Dense<element::F16>> {
-    static constant constexpr bool value = true;
-};
-
-template <typename W>
-struct gemv_batch_tensor_bf16_ok {
-    static constant constexpr bool value = false;
-};
-template <>
-struct gemv_batch_tensor_bf16_ok<packets::Dense<element::Bf16>> {
-    static constant constexpr bool value = true;
-};
-template <typename P, typename C, typename K, typename F>
-struct gemv_batch_tensor_bf16_ok<packets::Packet<P, C, K, F>> {
-    static constant constexpr bool value = (sizeof(typename P::words) <= 16u);
-};
-
+// Admission and B-tile element type for `gemv_batch_tensor` (`R == 1` so
+// `cooperative_tensor` accumulators stay plain locals, reusing
+// `gemv_batch_is_f16` and `packets::bf16_exact`).
 template <typename E, typename W, typename U, bool PAIRED, uint R>
 struct gemv_batch_tensor_traits {
     static constant constexpr bool all_f16 =
-        gemv_batch_tensor_is_f16<W>::value && (!PAIRED || gemv_batch_tensor_is_f16<U>::value);
+        gemv_batch_is_f16<W>::value && (!PAIRED || gemv_batch_is_f16<U>::value);
     static constant constexpr bool use_bfloat =
         metal::is_same<E, bfloat>::value
-        && gemv_batch_tensor_bf16_ok<W>::value
-        && (!PAIRED || gemv_batch_tensor_bf16_ok<U>::value);
+        && packets::bf16_exact<W>::value
+        && (!PAIRED || packets::bf16_exact<U>::value);
     static constant constexpr bool admitted = (R == 1u) && (all_f16 || use_bfloat);
     typedef typename metal::conditional<use_bfloat, bfloat, half>::type B;
 };

@@ -4756,8 +4756,9 @@ inline void decode_matrix(History history, device const Scalar *query, device co
 constexpr uint shared_columns() {
     return ATTENTION_W > 128 ? ATTENTION_W / 128 : 1;
 }
+template <uint GROUP_HEADS = ATTENTION_QUERY_GROUP>
 constexpr uint shared_simdgroups() {
-    return (ATTENTION_QUERY_GROUP + 7) / 8 * shared_columns();
+    return (GROUP_HEADS + 7) / 8 * shared_columns();
 }
 
 // Where a single-partition shared-tile row publishes its finished output
@@ -4775,7 +4776,8 @@ struct shared_result {
 // `shared_result`.
 struct no_shared_result {};
 
-template <uint KEYS, uint PICKS, uint SPAN, bool DIRECT = false, bool ROTATED = false>
+template <uint KEYS, uint PICKS, uint SPAN, bool DIRECT = false, bool ROTATED = false,
+    uint GROUP_HEADS = ATTENTION_QUERY_GROUP>
 inline void decode_shared(dense_history history, device const Scalar *query, device const Scalar *key,
     device const Scalar *value, device const float *query_norm, device const float *key_norm,
     device const float *value_norm, device const int *rotary_components, device const float *rotary_frequencies,
@@ -4783,19 +4785,20 @@ inline void decode_shared(dense_history history, device const Scalar *query, dev
     device const int *fresh, device float *partials, device float *statistics, threadgroup uchar *shared,
     ulong R, float epsilon, float scale, uint kv_head, uint partition, uint eff_parts, ulong row,
     uint thread_index, uint simd, uint lane, decode_picks picks, rounding::Rounding key_rounding,
-    typename metal::conditional<DIRECT, shared_result, no_shared_result>::type direct = {}) {
+    typename metal::conditional<DIRECT, shared_result, no_shared_result>::type direct = {},
+    uint head_base = 0u) {
     typedef dense_history::KeyOperand KeyOperand;
     constexpr uint W = ATTENTION_W;
     constexpr uint E = ATTENTION_E;
     constexpr uint KV = SEISMIC_DIM_KV;
     constexpr uint G = ATTENTION_QUERY_GROUP;
-    constexpr uint RB = (G + 7) / 8;
+    constexpr uint RB = (GROUP_HEADS + 7) / 8;
     constexpr uint ROWS = RB * 8;
     constexpr uint COLS = shared_columns();
     constexpr uint WC = W / COLS;
     constexpr uint DB = WC / 8;
     constexpr uint KB = KEYS / 8;
-    constexpr uint SIMDGROUPS = shared_simdgroups();
+    constexpr uint SIMDGROUPS = shared_simdgroups<GROUP_HEADS>();
     constexpr uint THREADS = SIMDGROUPS * 32;
     constexpr uint PITCH = W + 8;
     // A tile row's 16-byte pieces, and each thread's share of a tile's.
@@ -4816,6 +4819,7 @@ inline void decode_shared(dense_history history, device const Scalar *query, dev
     const uint block = simd / COLS;
     const uint slice = simd % COLS;
     const uint col0 = slice * WC;
+    const uint head_limit = metal::min(head_base + GROUP_HEADS, G);
 
     // The row's key sequence: its visible keys, then its picks.
     const uint total = form_total(visible, fresh, row, R, lane);
@@ -4844,9 +4848,9 @@ inline void decode_shared(dense_history history, device const Scalar *query, dev
         threadgroup KeyOperand *staged = keys;
         for (uint chunk = 0; chunk < ROWS; chunk += CHUNK) {
             for (uint g = simd; g < CHUNK && chunk + g < ROWS; g += SIMDGROUPS) {
-                const uint head = chunk + g;
+                const uint head = head_base + chunk + g;
                 float x[E];
-                if (head < G) {
+                if (head < head_limit) {
                     head_rotary<ATTENTION_QUERY_NORM>(
                         query + (row * KV * G + kv_head * G + head) * ATTENTION_QUERY_STRIDE, query_norm, table,
                         epsilon, lane, x);
@@ -5057,7 +5061,7 @@ inline void decode_shared(dense_history history, device const Scalar *query, dev
         current = following;
     }
 
-    const uint head = block * 8 + fm;
+    const uint head = head_base + block * 8 + fm;
     if constexpr (DIRECT) {
         // The row's one partition is its whole key sequence: each row block
         // in turn stores its finished rows (divided by `divisor`, with the
@@ -5066,7 +5070,7 @@ inline void decode_shared(dense_history history, device const Scalar *query, dev
         // gated, as `decode_output` publishes a merged row.
         threadgroup float *finished = reinterpret_cast<threadgroup float *>(shared);
         for (uint b = 0; b < RB; ++b) {
-            if (block == b && head < G) {
+            if (block == b && head < head_limit) {
                 const float d = divisor(direct.sinks, kv_head * G + head, maximum, denominator);
                 ATTENTION_UNROLL
                 for (uint o = 0; o < DB; ++o) {
@@ -5077,9 +5081,9 @@ inline void decode_shared(dense_history history, device const Scalar *query, dev
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint e = thread_index; e < 8 * W; e += THREADS) {
-                const uint h = b * 8 + e / W;
+                const uint h = head_base + b * 8 + e / W;
                 const uint column = e % W;
-                if (h >= G)
+                if (h >= head_limit)
                     continue;
                 float attended = finished[e];
                 if (ROTATED && head_layout::rotated(column))
@@ -5094,9 +5098,9 @@ inline void decode_shared(dense_history history, device const Scalar *query, dev
         }
         return;
     }
-    // The block's rows below G publish their partition result: each lane its
+    // The block's rows below head_limit publish their partition result: each lane its
     // two columns of each fragment, the first slice the statistics.
-    if (head < G) {
+    if (head < head_limit) {
         const ulong slot = (row * KV + kv_head) * G * eff_parts + head * eff_parts + partition;
         ATTENTION_UNROLL
         for (uint d = 0; d < DB; ++d) {

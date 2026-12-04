@@ -1191,9 +1191,13 @@ fn canonical_default_gaps_are_closed() {
     assert_eq!(param_value(&metal_mla, "MATRIX"), 2);
     assert_eq!(param_value(&metal_mla, "PARTS"), 16);
 
-    // 5. Routed decode GATHERED defaults to 1 across CUDA and Metal, and Metal
-    //    summed keeps LANES=8 whenever SUMMED_STAGE <= 32 (falling back to 16
-    //    only when LANES=8 with ROWS=2 exceeds the 8-packet register budget).
+    // 5. Routed decode GATHERED defaults to 1 across CUDA and for Metal weights
+    //    past 3-bit packed (> 12 B / 32 codes or unpacked, preserving the
+    //    gathered/matrix path where weight reuse wins), while Metal <= 3-bit
+    //    routed weights default to GATHERED=0 (with ROWS=2 on choice) while
+    //    keeping GATHERED in [0, 1] tunable. Metal summed keeps LANES=8
+    //    whenever SUMMED_STAGE <= 32 (falling back to 16 only when LANES=8
+    //    with ROWS=2 exceeds the 8-packet register budget).
     let cuda_gate_up = magnitude_kernels::routed_gate_up::Entry::contract_default_params(
         BackendName::Cuda,
         Some(&cuda_dev),
@@ -1437,7 +1441,7 @@ fn canonical_default_gaps_are_closed() {
         ],
     )
     .expect("Metal M2 routed_gate_up defaults resolve");
-    assert_eq!(param_value(&metal_gate_up_m2, "GATHERED"), 0);
+    assert_eq!(param_value(&metal_gate_up_m2, "GATHERED"), 1);
     assert_eq!(param_value(&metal_gate_up_m2, "ROWS"), 1);
 
     let metal_output_m2 = magnitude_kernels::routed_output::Entry::contract_default_params(
@@ -1462,6 +1466,133 @@ fn canonical_default_gaps_are_closed() {
     assert_eq!(param_value(&metal_output_m2, "GATHERED"), 1);
     assert_eq!(param_value(&metal_output_m2, "LANES"), 8);
     assert_eq!(param_value(&metal_output_m2, "ROWS"), 2);
+}
+
+#[test]
+fn metal_routed_decode_narrow_vs_gathered_defaults() {
+    let bf16 = Element::bf16();
+    let q2g64 = Element::named("q2g64@rows32").expect("q2g64@rows32 element");
+    let iq4g32s = Element::named("iq4g32s@rows32").expect("iq4g32s@rows32 element");
+    let nvfp4 = Element::named("nvfp4g16@rows32").expect("nvfp4g16@rows32 element");
+    let mxfp8 = Element::named("mxfp8g32@rows32").expect("mxfp8g32@rows32 element");
+    let metal_m5 = OverrideDevice {
+        backend: BackendName::Metal,
+        overrides: &[
+            ("units", 20),
+            ("shared_bytes_per_group", 32768),
+            ("tensor_ops", 1),
+        ],
+    };
+    let metal_m4 = OverrideDevice {
+        backend: BackendName::Metal,
+        overrides: &[
+            ("units", 16),
+            ("shared_bytes_per_group", 32768),
+            ("tensor_ops", 0),
+        ],
+    };
+
+    for dev in [&metal_m5, &metal_m4] {
+        let gate_up_q2 = magnitude_kernels::routed_gate_up::Entry::contract_default_params(
+            BackendName::Metal,
+            Some(dev),
+            &[("A", bf16), ("EGW", q2g64), ("EUW", q2g64)],
+            &[
+                ("M", 4),
+                ("H", 2560),
+                ("E", 512),
+                ("K", 10),
+                ("F", 640),
+                ("GS", 0),
+                ("US", 0),
+                ("XS", 0),
+                ("TR", 0),
+                ("LB", 0),
+            ],
+        )
+        .expect("Metal q2g64 routed_gate_up defaults resolve");
+        assert_eq!(param_value(&gate_up_q2, "GATHERED"), 0);
+        assert_eq!(param_value(&gate_up_q2, "MATRIX"), 0);
+        assert_eq!(param_value(&gate_up_q2, "ROWS"), 2);
+
+        // Mixed routed/shared formats (q2g64 routed EDW + iq4g32s shared SDW):
+        // routed EDW determines GATHERED=0 without being masked by SDW.
+        let output_q2_mixed_shared = magnitude_kernels::routed_output::Entry::contract_default_params(
+            BackendName::Metal,
+            Some(dev),
+            &[("A", bf16), ("EDW", q2g64), ("SDW", iq4g32s), ("NW", bf16)],
+            &[
+                ("M", 4),
+                ("H", 2560),
+                ("SN", 1),
+                ("IN", 0),
+                ("E", 512),
+                ("K", 10),
+                ("F", 640),
+                ("S", 640),
+                ("XS", 0),
+                ("TR", 0),
+                ("NO", 0),
+            ],
+        )
+        .expect("Metal q2g64/iq4g32s routed_output defaults resolve");
+        assert_eq!(param_value(&output_q2_mixed_shared, "GATHERED"), 0);
+        assert_eq!(param_value(&output_q2_mixed_shared, "MATRIX"), 0);
+        assert_eq!(param_value(&output_q2_mixed_shared, "LANES"), 8);
+        assert_eq!(param_value(&output_q2_mixed_shared, "ROWS"), 2);
+
+        for (label, w, expected_summed_matrix) in [
+            ("nvfp4g16@rows32", nvfp4, 0),
+            ("mxfp8g32@rows32", mxfp8, 1),
+            ("bf16", bf16, 0),
+        ] {
+            let gate_up_wide = magnitude_kernels::routed_gate_up::Entry::contract_default_params(
+                BackendName::Metal,
+                Some(dev),
+                &[("A", bf16), ("EGW", w), ("EUW", w)],
+                &[
+                    ("M", 4),
+                    ("H", 2304),
+                    ("E", 128),
+                    ("K", 8),
+                    ("F", 1152),
+                    ("GS", 0),
+                    ("US", 0),
+                    ("XS", 0),
+                    ("TR", 0),
+                    ("LB", 0),
+                ],
+            )
+            .unwrap_or_else(|e| panic!("Metal {label} routed_gate_up defaults resolve: {e:?}"));
+            assert_eq!(param_value(&gate_up_wide, "GATHERED"), 1, "{label} choice GATHERED");
+            assert_eq!(param_value(&gate_up_wide, "MATRIX"), 1, "{label} choice MATRIX");
+            assert_eq!(param_value(&gate_up_wide, "ROWS"), 1, "{label} choice ROWS");
+
+            let down_wide = magnitude_kernels::routed_down::Entry::contract_default_params(
+                BackendName::Metal,
+                Some(dev),
+                &[("A", bf16), ("EDW", w), ("R", bf16)],
+                &[
+                    ("M", 4),
+                    ("H", 2304),
+                    ("E", 128),
+                    ("K", 8),
+                    ("F", 1152),
+                    ("XS", 0),
+                    ("TR", 0),
+                ],
+            )
+            .unwrap_or_else(|e| panic!("Metal {label} routed_down defaults resolve: {e:?}"));
+            assert_eq!(param_value(&down_wide, "GATHERED"), 1, "{label} summed GATHERED");
+            assert_eq!(
+                param_value(&down_wide, "MATRIX"),
+                expected_summed_matrix,
+                "{label} summed MATRIX"
+            );
+            assert_eq!(param_value(&down_wide, "LANES"), 8, "{label} summed LANES");
+            assert_eq!(param_value(&down_wide, "ROWS"), 2, "{label} summed ROWS");
+        }
+    }
 }
 
 #[test]
