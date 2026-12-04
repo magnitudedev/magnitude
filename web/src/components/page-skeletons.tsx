@@ -1,12 +1,13 @@
 import type { ReactNode } from "react"
 import { CircleNotchIcon } from "@phosphor-icons/react"
 import { Skeleton } from "./ui/skeleton"
+import { cn } from "@/lib/utils"
 import { pageLayout } from "./page-layout"
 
-export function LoadingRegion({ label, children, className, innerClassName }: { label: string; children: ReactNode; className?: string; innerClassName?: string }) {
+export function LoadingRegion({ label, children, className, innerClassName, pulse = false }: { label: string; children: ReactNode; className?: string; innerClassName?: string; pulse?: boolean }) {
   return <div aria-busy="true" aria-label={label} className={className} data-loading-region="">
     <span role="status" className="sr-only">{label}</span>
-    <div aria-hidden="true" className={innerClassName}>{children}</div>
+    <div aria-hidden="true" data-skeleton-pulse={pulse ? "" : undefined} className={cn(pulse && "motion-safe:animate-pulse", innerClassName)}>{children}</div>
   </div>
 }
 

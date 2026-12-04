@@ -1,6 +1,6 @@
 import "./styles/tailwind.css"
 import { createRoot } from "react-dom/client"
-import { useMemo } from "react"
+import { useMemo, type ReactNode } from "react"
 import { RegistryProvider, Result, useAtomValue } from "@effect-atom/atom-react"
 import { Deferred, Effect, Either, Exit, Layer, Option, Runtime, Scope } from "effect"
 import { FetchHttpClient } from "@effect/platform"
@@ -17,6 +17,7 @@ import { App, AppShell } from "./app"
 import { ChatSkeleton } from "./components/chat/skeletons"
 import { OnboardingStarting } from "./components/models/onboarding"
 import { onboardingCompletedHere } from "./components/models/onboarding-record"
+import { ErrorBoundary } from "./components/error-boundary"
 import { ErrorNotice } from "./components/error-notice"
 import { RemoteAccessProvider, SignIn } from "./remote-access"
 
@@ -53,12 +54,23 @@ function SessionGate({ platform }: { platform: string | undefined }) {
 /** Renders the app into `#root` for one host; this is the entry's single Effect boundary. */
 export const renderApplication = <E,>(entry: ApplicationEntry<E>) => {
   const root = createRoot(document.getElementById("root")!)
+  const renderWithBoundary = (content: ReactNode) => root.render(
+    <ErrorBoundary
+      className="p-6"
+      title="Magnitude ran into an unexpected error"
+      description="Reload this window to continue."
+      actionLabel="Reload"
+      onReset={() => window.location.reload()}
+    >
+      {content}
+    </ErrorBoundary>,
+  )
   const platform = Option.getOrUndefined(Option.map(entry.host.window, window => window.platform))
   if (platform !== undefined) document.documentElement.dataset.desktopPlatform = platform
   const boot = Effect.gen(function* () {
     const appearance = yield* entry.host.appearance.read.pipe(Effect.either)
     initializeAppearance(Either.isRight(appearance) ? appearance.right : "system")
-    root.render(<BootShell platform={platform} />)
+    renderWithBoundary(<BootShell platform={platform} />)
     const origin = yield* entry.origin
     // A browser on another device signs in before it connects. If the service can't be reached yet,
     // the app shows that, and asks for the key once the service answers again.
@@ -66,7 +78,7 @@ export const renderApplication = <E,>(entry: ApplicationEntry<E>) => {
     if (Option.isSome(status) && status.value._tag === "SignInRequired") {
       const signedIn = yield* Deferred.make<void>()
       const runtime = yield* Effect.runtime<never>()
-      root.render(<SignIn origin={origin} keyConfigured={status.value.keyConfigured} onSignedIn={() => { Runtime.runFork(runtime)(Deferred.succeed(signedIn, undefined)) }} />)
+      renderWithBoundary(<SignIn origin={origin} keyConfigured={status.value.keyConfigured} onSignedIn={() => { Runtime.runFork(runtime)(Deferred.succeed(signedIn, undefined)) }} />)
       yield* Deferred.await(signedIn)
     }
     const remote = Option.isSome(status) && status.value._tag !== "Local"
@@ -77,7 +89,7 @@ export const renderApplication = <E,>(entry: ApplicationEntry<E>) => {
     const connection = yield* makeFirstPartyConnection(applicationClientLayer({ origin, host: entry.host, reconnect: entry.reconnect }).pipe(Layer.provide(FetchHttpClient.layer))).pipe(Effect.provideService(Scope.Scope, scope))
     const client = createAgentClient(connection.client, { host: entry.host, navigation: entry.navigation })
     const readError = Either.isLeft(appearance) ? "The saved appearance could not be read. Using System appearance." : null
-    root.render(<RegistryProvider initialValues={[[appearanceReadError, readError]]}><AgentClientProvider tag={client}><ServiceConnectionProvider connection={connection.client.connection}><RemoteAccessProvider access={{ origin, canSignIn: entry.canSignIn, remote }}><SessionGate platform={platform} /></RemoteAccessProvider></ServiceConnectionProvider></AgentClientProvider></RegistryProvider>)
+    renderWithBoundary(<RegistryProvider initialValues={[[appearanceReadError, readError]]}><AgentClientProvider tag={client}><ServiceConnectionProvider connection={connection.client.connection}><RemoteAccessProvider access={{ origin, canSignIn: entry.canSignIn, remote }}><SessionGate platform={platform} /></RemoteAccessProvider></ServiceConnectionProvider></AgentClientProvider></RegistryProvider>)
   })
   Effect.runPromise(boot).catch(error => {
     console.error(error)

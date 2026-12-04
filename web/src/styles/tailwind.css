@@ -369,6 +369,11 @@
   }
 }
 
+[data-skeleton-pulse] [data-skeleton-pulse],
+[data-skeleton-pulse] [data-slot="skeleton"] {
+  animation: none;
+}
+
 .chat-scroll { scrollbar-gutter: stable; }
 .chat-composer:focus-within { border-color: color-mix(in srgb, var(--magnitude-slate-300) 70%, var(--magnitude-slate-500)); }
 [data-theme=dark] .chat-composer:focus-within { border-color: color-mix(in srgb, var(--magnitude-slate-700) 70%, var(--magnitude-slate-500)); }
