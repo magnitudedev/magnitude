@@ -30,7 +30,7 @@ use magnitude_engine::worker::{
 use magnitude_engine::worker::protocol::{LoadProgress, MemoryObservation, RoomAnswer};
 use magnitude_service_contracts::models::{
     ContextChoice, InstalledModelPackages as _, LoadedPackages, MemoryShortage, ModelAssessment,
-    ModelAssessmentDomainSnapshot, ModelAssessmentEntryState, ModelAssessmentSubject,
+    ModelAssessmentDomainSnapshot, ModelAssessmentEntryState,
     ModelAssessments, ModelAssessmentsSnapshot, ModelId, ModelInstance, ModelInstanceId,
     ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan,
     ModelLoadStage, ModelOptimizationProgress, ModelOptimizer, ModelPackageId,

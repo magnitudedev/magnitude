@@ -426,11 +426,10 @@ export const makeHarnessConnectionService = (options: HarnessConnectionOptions =
     if (manifest.connections.length === 0) return []
     const models = uniqueModels(yield* resolveModels)
     const windows = new Map(models.map((model) => [model.id, model.contextWindow]))
-    const resized = (entry: ManifestEntry) => entry.models.some((written) => {
-      const served = windows.get(written.id)
-      return served !== undefined && served !== written.contextWindow
-    })
-    const stale = yield* Effect.filter(manifest.connections, (entry) => resized(entry)
+    const modelsChanged = (entry: ManifestEntry) =>
+      entry.models.length !== models.length
+      || entry.models.some((written) => windows.get(written.id) !== written.contextWindow)
+    const stale = yield* Effect.filter(manifest.connections, (entry) => modelsChanged(entry)
       ? Effect.succeed(true)
       : registry.get(entry.harness).selectedModel.pipe(
         Effect.flatMap(Option.match({
