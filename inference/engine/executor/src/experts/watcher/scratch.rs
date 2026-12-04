@@ -923,12 +923,19 @@ impl Lease<'_> {
     }
 
     /// Whether `record` of `group` is held by this lease: only `self.lender`'s
-    /// host records are leased, either already claimed in `directory` or named
-    /// by this lease.
+    /// host records are leased, either already claimed in `directory` (which
+    /// tracks active ownership of both core `[0, seeded_from)` and bulk-extension
+    /// `[seeded_from, lent)` records) or named within the core lent range
+    /// `0..seeded_from`.
     fn holds(&self, group: usize, record: u32, directory: &Directory) -> bool {
-        group == self.lender
-            && (directory.lent_claimed(group, HostRecord(record))
-                || self.names(record, directory.host_lent(group)))
+        if group != self.lender {
+            return false;
+        }
+        if directory.lent_claimed(group, HostRecord(record)) {
+            return true;
+        }
+        let seeded_from = directory.host_seeded_from(group);
+        record < seeded_from && self.names(record, seeded_from)
     }
 }
 
@@ -4753,6 +4760,30 @@ mod tests {
         assert!(!full.holds(1, 0, &directory));
         assert!(!full.holds(1, 2, &directory));
         assert!(!full.holds(1, 11, &directory));
+
+        // With a bulk extension `[seeded_from = 8, lent = 12)`, extension records
+        // are held iff `directory.lent_claimed` is true — even when named by a
+        // partial subset or full lease.
+        directory.set_host_seeded_from(0, 8);
+        let ext_subset = [2u32, 9u32, 10u32];
+        let ext_partial = Lease { lender: 0, records: Some(&ext_subset) };
+        // Before claiming extension records 9 and 10, neither partial nor full holds them.
+        assert!(!ext_partial.holds(0, 9, &directory));
+        assert!(!ext_partial.holds(0, 10, &directory));
+        assert!(!full.holds(0, 9, &directory));
+        assert!(!full.holds(0, 10, &directory));
+        // Group-start `may_evict = true` (even without a `copy` closure) claims extension records.
+        directory.lease_records(0, ScratchGroup::at(1, 2), Some(&ext_subset), true, None, |_, _| true);
+        assert!(directory.lent_claimed(0, HostRecord(9)));
+        assert!(directory.lent_claimed(0, HostRecord(10)));
+        assert!(ext_partial.holds(0, 9, &directory));
+        assert!(full.holds(0, 9, &directory));
+        // Releasing extension record 9 drops it from `holds` immediately.
+        directory.release_extension_records(0, &[9]);
+        assert!(!directory.lent_claimed(0, HostRecord(9)));
+        assert!(!ext_partial.holds(0, 9, &directory));
+        assert!(!full.holds(0, 9, &directory));
+        assert!(ext_partial.holds(0, 10, &directory));
     }
 
     /// `ScratchRing` wraps around `0..capacity` without aliasing any in-flight
