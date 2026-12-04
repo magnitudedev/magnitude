@@ -17,11 +17,22 @@ import {
 import { parseDocument } from "yaml"
 import type { HarnessConnectionSpec } from "../contract"
 
-export const hermesProviderConfig = (baseUrl = OPENAI_BASE_URL) => ({
+export const hermesProviderConfig = (
+  models: HarnessConnectionSpec["models"] = [],
+  baseUrl = OPENAI_BASE_URL,
+) => ({
   name: "Magnitude",
   base_url: baseUrl,
   api_key: LOCAL_TOKEN,
   transport: "chat_completions",
+  ...(models.length > 0
+    ? {
+        models: Object.fromEntries(models.map((model) => [
+          model.id,
+          { context_length: model.contextWindow },
+        ])),
+      }
+    : {}),
 })
 
 export const hermesReasoningOverrides = (models: HarnessConnectionSpec["models"]) => Object.fromEntries(
@@ -50,7 +61,7 @@ export const makeHermesConnector = (paths: HarnessConnectionPaths, baseUrl = OPE
     ))
     const existing = parseDocument(source.trim() === "" ? "{}\n" : source).toJS()
     const changes: Array<readonly [ReadonlyArray<string>, unknown]> = [[
-      ["providers", "magnitude"], hermesProviderConfig(baseUrl),
+      ["providers", "magnitude"], hermesProviderConfig(spec.models, baseUrl),
     ]]
     const restore = Option.map(spec.model, () => ({
       model: qualifiedModelSelection(

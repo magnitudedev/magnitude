@@ -64,7 +64,7 @@ export const inspectHarnessConnection = (
       valid = includesFields(owned(valueAt(document, ["provider", "magnitude"])), openCodeProviderConfig(models, endpoints.openai))
       break
     }
-    case "hermes": valid = yield* provider(paths.hermes, ["providers", "magnitude"], hermesProviderConfig(endpoints.openai), "yaml"); break
+    case "hermes": valid = yield* provider(paths.hermes, ["providers", "magnitude"], hermesProviderConfig(models, endpoints.openai), "yaml"); break
     case "openclaw": valid = yield* provider(paths.openclaw, ["models", "providers", "magnitude"], openClawProviderConfig(models, endpoints.openai), "json5"); break
     case "oh-my-pi": valid = yield* provider(paths.ompModels, ["providers", "magnitude"], ohMyPiProviderConfig(models, endpoints.openai), "yaml"); break
     case "claude-code": {

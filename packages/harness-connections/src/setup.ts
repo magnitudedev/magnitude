@@ -99,7 +99,7 @@ const plan = (target: HarnessSetupTarget): SetupPlan => {
       name: "Hermes",
       files: [{ path: platform === "win32" ? "%LOCALAPPDATA%\\hermes\\config.yaml" : at(".hermes/config.yaml"), format: "yaml", purpose: "the Magnitude provider, default model, and reasoning setting",
         content: {
-          providers: { magnitude: { ...hermesProviderConfig(endpoints.openai), api_key: apiKey } },
+          providers: { magnitude: { ...hermesProviderConfig(models, endpoints.openai), api_key: apiKey } },
           model: { provider: "custom:magnitude", default: model.id },
           agent: { reasoning_overrides: hermesReasoningOverrides(models) },
         } }],

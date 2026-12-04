@@ -1,24 +1,34 @@
-import { FileSystem } from "@effect/platform"
+import { CommandExecutor, FileSystem, Path } from "@effect/platform"
 import { BunContext } from "@effect/platform-bun"
 import { Effect, Option } from "effect"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { ProviderModelIdSchema } from "@magnitudedev/sdk"
 import { describe, expect, it } from "vitest"
 import { makeClaudeCodeConnector } from "./claude-code"
 import { harnessConnectionPaths, type HarnessConnectionPaths } from "../paths"
 import type { HarnessModel } from "../contract"
 
 const model = (id: string, contextWindow: number): HarnessModel => ({
-  id,
+  id: ProviderModelIdSchema.make(id),
   name: id,
+  description: "",
   contextWindow,
   maxOutputTokens: Math.min(contextWindow, 32_768),
-  inputModalities: ["text"],
-  reasoning: { supported: false, efforts: [], defaultEffort: Option.none() },
+  capabilities: {
+    vision: false,
+    tools: true,
+    structuredOutput: true,
+    reasoning: { supported: false, efforts: [] },
+  },
 })
 
-const runWithTempPaths = async <A>(fn: (paths: HarnessConnectionPaths) => Effect.Effect<A, unknown, FileSystem.FileSystem>) => {
+const installation = { executable: "/usr/bin/claude" }
+
+const runWithTempPaths = async <A>(
+  fn: (paths: HarnessConnectionPaths) => Effect.Effect<A, unknown, FileSystem.FileSystem | Path.Path | CommandExecutor.CommandExecutor>,
+): Promise<A> => {
   const home = await mkdtemp(join(tmpdir(), "mag-claude-ctx-"))
   try {
     const paths = harnessConnectionPaths(home, {}, "linux")
@@ -37,7 +47,7 @@ describe("Claude Code declared context window", () => {
         model("hf:a/b/main-q4.gguf", 65_536),
         model("hf:a/b/large-q4.gguf", 131_072),
       ]
-      yield* connector.connect({ models, model: Option.none(), previousModels: [] })
+      yield* connector.connect({ models, model: Option.none(), installation, previousModels: [] })
       const fs = yield* FileSystem.FileSystem
       return JSON.parse(yield* fs.readFileString(paths.claude)) as { env?: Record<string, string> }
     }))
@@ -47,11 +57,12 @@ describe("Claude Code declared context window", () => {
   it("uses the exact < 32K context when that model is explicitly selected", async () => {
     const settings = await runWithTempPaths((paths) => Effect.gen(function* () {
       const connector = makeClaudeCodeConnector(paths)
+      const tightId = ProviderModelIdSchema.make("hf:a/b/tight-q8.gguf")
       const models = [
         model("hf:a/b/tight-q8.gguf", 24_576),
         model("hf:a/b/main-q4.gguf", 65_536),
       ]
-      yield* connector.connect({ models, model: Option.some("hf:a/b/tight-q8.gguf"), previousModels: [] })
+      yield* connector.connect({ models, model: Option.some(tightId), installation, previousModels: [] })
       const fs = yield* FileSystem.FileSystem
       return JSON.parse(yield* fs.readFileString(paths.claude)) as { env?: Record<string, string> }
     }))
@@ -65,7 +76,7 @@ describe("Claude Code declared context window", () => {
         model("hf:a/b/tight-a.gguf", 16_384),
         model("hf:a/b/tight-b.gguf", 24_576),
       ]
-      yield* connector.connect({ models, model: Option.none(), previousModels: [] })
+      yield* connector.connect({ models, model: Option.none(), installation, previousModels: [] })
       const fs = yield* FileSystem.FileSystem
       return JSON.parse(yield* fs.readFileString(paths.claude)) as { env?: Record<string, string> }
     }))
