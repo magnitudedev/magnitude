@@ -1,5 +1,13 @@
 # @magnitudedev/cli
 
+## 0.3.17
+
+### Patch Changes
+
+- [`3c786e4`](https://github.com/magnitudedev/magnitude/commit/3c786e4a512c873051a5d3d813bb5454e574bea2) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Attribute host-memory allocation and admission refusals (`RefusalReading::Host` and host `claim_units` shortfalls) on discrete GPUs to `ResourceKind::HostStaging` instead of `ResourceKind::DeviceMemory`, and route `claim_group_class` synchronous reclaim to the refusing store so host pinned-memory refusals reclaim host-tier expert blocks instead of repeatedly draining GPU VRAM expert slots ([#194](https://github.com/magnitudedev/magnitude/issues/194)).
+
+- [`bfe9528`](https://github.com/magnitudedev/magnitude/commit/bfe9528b589261b20b4edbd099d36ccf21670e40) Thanks [@anerli](https://github.com/anerli)! - Fix Metal `MTLCompilerService` crash on Apple M5 / macOS 27 when loading MoE models with a shared expert (Qwen3.5, Qwen3.6, Qwen4, DeepSeek, GLM, Kimi, Nemotron, resident and streamed), and avoid a register-spill hazard in `gemv_prestaged_one` at `SIMDGROUPS=16, ROWS=4` on M5 Pro.
+
 ## 0.3.16
 
 ### Patch Changes
