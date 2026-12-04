@@ -754,6 +754,14 @@ impl NativeGraphCharge {
 }
 
 impl NativeGraphCharge {
+    /// Largest single device/upload allocation owned by one activation or
+    /// output slot of this graph family (excluding the shared workspace arena):
+    /// sync buffer, output slot buffer, or any individual upload region.
+    pub fn largest_slot_allocation(&self) -> u64 {
+        let upload = self.upload_regions.iter().copied().max().unwrap_or(0);
+        self.sync_bytes.max(self.output_bytes).max(upload)
+    }
+
     /// Return a copy of this charge evaluated under `mirrors_upload` from the
     /// single runtime footprint authority.
     pub(crate) fn with_mirrors_upload(&self, mirrors_upload: bool) -> Result<Self, String> {
@@ -1347,6 +1355,29 @@ impl StateStorePlan {
         }
     }
 
+    /// Largest single device allocation this state store makes: history pool
+    /// block/granule, recurrent pool block/granule, zero seed, or any slab
+    /// address table.
+    pub fn largest_single_allocation(&self) -> Result<u64, String> {
+        let mut largest = self
+            .granule
+            .max(self.block.bytes)
+            .max(self.block.absent)
+            .max(self.recurrent_granule.unwrap_or(0))
+            .max(
+                self.recurrent_block
+                    .map_or(0, |block| block.bytes.max(block.absent)),
+            )
+            .max(self.zero_seed_bytes);
+        for domain in &self.domains {
+            largest = largest.max(domain.slab_layout()?.address_table_bytes);
+        }
+        if let Some(layout) = self.bank_slab_layout()? {
+            largest = largest.max(layout.address_table_bytes);
+        }
+        Ok(largest)
+    }
+
     /// Total absent-granule bytes committed when opening the state pool(s).
     pub fn absent_bytes(&self) -> u64 {
         self.block.absent + self.recurrent_block.map_or(0, |b| b.absent)
@@ -1486,6 +1517,24 @@ impl ResourcePlan {
         arena_bytes(&self.graph_charges())
     }
 
+    /// Largest single device/upload allocation required by this resource plan's
+    /// workspace arenas (shared startup arena and standalone vision arena),
+    /// graph slots/regions, and state stores.
+    pub fn largest_single_allocation(&self) -> Result<u64, String> {
+        let mut largest = self.arena_bytes();
+        if let Some(vision) = &self.vision_graph {
+            largest = largest.max(vision.workspace_bytes);
+        }
+        for charge in self.graph_charges() {
+            largest = largest.max(charge.largest_slot_allocation());
+        }
+        largest = largest.max(self.target_state.largest_single_allocation()?);
+        if let Some(head_state) = &self.head_state {
+            largest = largest.max(head_state.largest_single_allocation()?);
+        }
+        Ok(largest)
+    }
+
     /// Per-contract claim demand for every startup graph scratch allocation
     /// (`self.bytes().scratch`), separating pinned `Contract::Upload` regions
     /// (`upload`) from `Contract::DeviceOnly` storage (`device`, including
@@ -1605,6 +1654,14 @@ impl ResourcePlan {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test_arena(state: StateResourcePlan, arena_bytes: u64) -> Self {
+        let mut plan = Self::with_vision_weights_for_test(state, 0);
+        plan.target_graph.workspace_bytes = arena_bytes;
+        plan.bytes.scratch = arena_bytes;
+        plan
+    }
+
     pub fn allocate_target_state(&self, charges: &seismic::Charges, pools: impl Into<magnitude_state::StatePools>) -> Result<StoreBindings, String> {
         self.target_state.allocate(charges, pools)
     }
@@ -1634,6 +1691,18 @@ pub struct StateResourcePlan {
 impl StateResourcePlan {
     pub fn limits(&self) -> ResourceLimits {
         self.limits
+    }
+
+    /// Largest single device allocation across target and optional head state stores.
+    pub fn largest_single_allocation(&self) -> Result<u64, String> {
+        let target = self.target_state.largest_single_allocation()?;
+        let head = self
+            .head_state
+            .as_ref()
+            .map(StateStorePlan::largest_single_allocation)
+            .transpose()?
+            .unwrap_or(0);
+        Ok(target.max(head))
     }
 
     /// Whether the planned device forms Metal tensor operations

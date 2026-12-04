@@ -1937,7 +1937,7 @@ impl StorageCosts {
         Ok(PointKey {
             subject: seismic::PointSubject::volume(topology, volume),
             kernels: Vec::new(),
-            configuration: named(&[("storage", 2)]),
+            configuration: named(&[("storage", 3)]),
             point: named(&[(point, 1)]),
         })
     }

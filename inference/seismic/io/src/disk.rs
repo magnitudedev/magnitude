@@ -32,12 +32,14 @@ pub(crate) use platform::{refuses_direct, refuses_direct_sink};
 pub(crate) use probe::LEAST_READ;
 pub(crate) use volume::VolumeReads;
 
+#[cfg(all(test, not(target_os = "linux")))]
+pub(crate) use platform::cached;
 #[cfg(all(test, unix))]
 pub(crate) use platform::drop_pages;
 #[cfg(test)]
 pub(crate) use probe::{full_rate, grid, Request, VolumeLines, WIDEST_WINDOW};
 
-use platform::{evict, open_cached, uncached};
+use platform::{cached as open_through_cache, open_cached, uncached};
 
 /// The alignment of a direct read's offset, length and buffer: the Apple
 /// Silicon VM page size (16 KiB) on macOS `aarch64`, where `F_NOCACHE`
@@ -179,7 +181,7 @@ impl Reader {
         let file = source.file();
         let through = match policy {
             CachePolicy::Uncached => uncached(file, source.path())?,
-            CachePolicy::Cached => Through::Cache(file.try_clone()?),
+            CachePolicy::Cached => open_through_cache(file)?,
         };
         let path: Arc<Path> = source.path().into();
         let volume = VolumeReads::of(file, urgent)?;
@@ -234,7 +236,7 @@ impl Reader {
             Through::Direct { file, .. } | Through::Cache(file) => file,
             Through::Dropped(file) => file,
         };
-        evict(file, self.file.size)
+        file.evict(self.file.size)
     }
 
     /// Read each of `reads`' buffers from its offset, as one request for

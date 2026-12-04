@@ -1,10 +1,9 @@
 #[cfg(doc)]
 use crate::scheduler::Flight;
-use super::platform::{drop_pages, refuses_direct, refuses_direct_sink, reopen};
+use super::platform::{refuses_direct, refuses_direct_sink, IoFile};
 use super::ALIGNMENT;
 use crate::scheduler::{Buffers, Piece};
 use crate::{Buffer, Error};
-use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -52,19 +51,19 @@ pub(crate) enum Through {
     /// direct I/O at a read, reads of `fallback` (`file` reopened through
     /// the cache) through the cache, each read's pages dropped: every later
     /// read uses it.
-    Direct { file: File, fallback: OnceLock<File> },
+    Direct { file: IoFile, fallback: OnceLock<IoFile> },
     /// Uncached where the file could not be opened again past the cache:
     /// its filesystem refused direct I/O when the file was opened, or (on
     /// macOS, which opens a file again only by name) nothing names it any
     /// more. Reads through the cache, each read's pages dropped.
-    Dropped(File),
+    Dropped(IoFile),
     /// Cached: reads of the file through the cache, keeping their pages.
-    Cache(File),
+    Cache(IoFile),
 }
 
 impl Through {
     /// Direct reads of `file`, until its filesystem refuses one.
-    pub(crate) fn direct(file: File) -> Self {
+    pub(crate) fn direct(file: IoFile) -> Self {
         Self::Direct {
             file,
             fallback: OnceLock::new(),
@@ -73,7 +72,7 @@ impl Through {
 
     /// The file an uncached reader reads through the cache, dropping each
     /// read's pages, once its filesystem refused direct I/O.
-    fn dropping(&self) -> Option<&File> {
+    fn dropping(&self) -> Option<&IoFile> {
         match self {
             Self::Direct { fallback, .. } => fallback.get(),
             Self::Dropped(file) => Some(file),
@@ -183,13 +182,13 @@ impl SourceFile {
     /// Transition a `Through::Direct` file to cached fallback with page
     /// eviction after the filesystem refused direct I/O. Returns the cached
     /// fallback descriptor (shared across concurrent readers via `OnceLock`).
-    pub(crate) fn activate_direct_fallback(&self, error: &io::Error) -> Result<&File, Error> {
+    pub(crate) fn activate_direct_fallback(&self, error: &io::Error) -> Result<&IoFile, Error> {
         match &self.through {
             Through::Direct { file, fallback } => {
                 if let Some(cached) = fallback.get() {
                     return Ok(cached);
                 }
-                let reopened = reopen(file, false)?;
+                let reopened = file.reopen_cached()?;
                 let mut initialized = false;
                 let cached = fallback.get_or_init(|| {
                     initialized = true;
@@ -213,7 +212,6 @@ impl SourceFile {
     /// as long as `self` (owned inside `Arc<SourceFile>`) is kept alive.
     #[cfg(target_os = "linux")]
     pub(crate) fn fd_and_mode(&self) -> (std::os::fd::RawFd, bool, bool) {
-        use std::os::fd::AsRawFd;
         match &self.through {
             Through::Cache(file) => (file.as_raw_fd(), false, false),
             Through::Dropped(file) => (file.as_raw_fd(), false, true),
@@ -240,7 +238,7 @@ impl SourceFile {
             Through::Dropped(file) => file,
             Through::Cache(_) => return Ok(()),
         };
-        drop_pages(file, start, clamped_end)?;
+        file.drop_pages(start, clamped_end)?;
         Ok(())
     }
 
@@ -251,7 +249,7 @@ impl SourceFile {
         &self,
         start: u64,
         span: usize,
-        mut read: impl FnMut(&File, bool) -> Result<(), Error>,
+        mut read: impl FnMut(&IoFile, bool) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let cached = match &self.through {
             Through::Cache(file) => return read(file, false),
@@ -265,7 +263,7 @@ impl SourceFile {
             },
         };
         read(cached, false)?;
-        drop_pages(cached, start, (start + span as u64).min(self.size))?;
+        cached.drop_pages(start, (start + span as u64).min(self.size))?;
         Ok(())
     }
 
@@ -287,7 +285,7 @@ impl SourceFile {
     #[cfg(unix)]
     fn read_block_vectored_from(
         &self,
-        file: &File,
+        file: &IoFile,
         start: u64,
         span: usize,
         parts: &[crate::scheduler::Part],
@@ -312,7 +310,7 @@ impl SourceFile {
     /// file's end. Only an aligned `direct` request's failure can be the
     /// filesystem's refusal of direct I/O (`refuses_direct`): one a short
     /// read left misaligned fails as an I/O error.
-    fn read_block_from(&self, file: &File, start: u64, into: &mut [u8], direct: bool) -> Result<(), Error> {
+    fn read_block_from(&self, file: &IoFile, start: u64, into: &mut [u8], direct: bool) -> Result<(), Error> {
         let end = start + into.len() as u64;
         let wanted = (end.min(self.size) - start) as usize;
         match read_positioned(file, start, into, wanted) {
@@ -333,21 +331,11 @@ impl SourceFile {
 /// read asking for the rest of `into`: the bytes read, or the error that
 /// stopped it with the bytes read before. Every positional read of the
 /// process loops here.
-pub(crate) fn read_positioned(file: &File, start: u64, into: &mut [u8], wanted: usize) -> Result<usize, (io::Error, usize)> {
+pub(crate) fn read_positioned(file: &IoFile, start: u64, into: &mut [u8], wanted: usize) -> Result<usize, (io::Error, usize)> {
     let mut done = 0usize;
     while done < wanted {
         let out = &mut into[done..];
-        #[cfg(unix)]
-        let result = {
-            use std::os::unix::fs::FileExt;
-            file.read_at(out, start + done as u64)
-        };
-        #[cfg(windows)]
-        let result = {
-            use std::os::windows::fs::FileExt;
-            file.seek_read(out, start + done as u64)
-        };
-        match result {
+        match file.read_at(out, start + done as u64) {
             Ok(0) => break,
             Ok(count) => done += count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -387,12 +375,11 @@ pub(crate) fn build_iovecs(parts: &[crate::scheduler::Part]) -> ([libc::iovec; I
 /// bytes land or EOF, handling `EINTR` and partial reads.
 #[cfg(unix)]
 fn read_positioned_vectored(
-    file: &File,
+    file: &IoFile,
     start: u64,
     iovecs: &mut [libc::iovec],
     wanted: usize,
 ) -> Result<usize, (io::Error, usize)> {
-    use std::os::fd::AsRawFd;
     let mut done = 0usize;
     let mut idx = 0usize;
     while done < wanted {

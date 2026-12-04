@@ -36,6 +36,14 @@ pub(crate) fn memory_call<T>(
     fallback: fn(String) -> ExecutionError,
 ) -> Result<T, ExecutionError> {
     result.map_err(|error| {
+        tracing::debug!(
+            call = what,
+            vk_result = ?error,
+            required,
+            objects = memory.objects(),
+            object_limit = memory.object_limit(),
+            "Vulkan memory call returned error",
+        );
         classify_vk_error(
             error,
             what,
@@ -1172,7 +1180,20 @@ impl Device {
     /// or holds parked; on a device without one, on the first queue behind
     /// its submissions.
     pub fn allocate_block(&self, kind: u32, bytes: u64, entry: &Arc<dyn Entry>, fill: seismic_memory::SlabFill) -> Result<Buffer, ExecutionError> {
-        let range = self.inner.memory.block(&self.inner.device, kind, bytes, entry)?;
+        self.allocate_block_kinds(&[kind], bytes, entry, fill)
+    }
+
+    /// A pool block (`seismic_memory::pool`) landing on the first kind of
+    /// `kinds` with room, skipping passable heaps that lack headroom without
+    /// hammering `vkAllocateMemory`.
+    pub fn allocate_block_kinds(
+        &self,
+        kinds: &[u32],
+        bytes: u64,
+        entry: &Arc<dyn Entry>,
+        fill: seismic_memory::SlabFill,
+    ) -> Result<Buffer, ExecutionError> {
+        let range = self.inner.memory.block_kinds(&self.inner.device, kinds, bytes, entry)?;
         // Freed by its drop where zeroing fails.
         let buffer = Buffer::new(self.inner.clone(), range, None);
         if fill == seismic_memory::SlabFill::Zeroed {

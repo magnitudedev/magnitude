@@ -734,6 +734,13 @@ pub struct AssessmentMemoryCharge {
     /// class claims as it opens (`ExecutorDomain::open_group`), part of no
     /// figure the load commits.
     pub held_pass: super::PassLaunches,
+    /// Largest single device/upload allocation required by this planned load
+    /// (shared startup workspace arena, elastic prefill arena at `held_pass`,
+    /// standalone vision workspace arena, per-family sync/output/upload slot
+    /// buffers, bound constants, resident weights, upload staging peaks, state
+    /// slabs/blocks/tables, and expert-bank lent/unpooled/pool allocations).
+    /// Must fit within `device.limits().max_allocation.bytes()`.
+    pub largest_single_allocation_bytes: u64,
 }
 
 /// Per-store memory demand decomposed from [`AssessmentMemoryCharge`] and the
@@ -869,6 +876,9 @@ pub struct TargetGraphBounds {
     /// Per-contract demand its own buffers and elastic prefill workspace arena
     /// of a prompt group hold beyond the floor's (`CheckedTargetFamily::group_demand`).
     pub group_demand: super::ByPass<ClaimDemand>,
+    /// Elastic prefill workspace arena bytes allocated as a single
+    /// `NativeExecutionArena` when a prompt group of `pass` places opens.
+    pub prefill_arena: super::ByPass<u64>,
     /// Accumulated launch census and deduplicated kernel set recorded by
     /// `SizingDraft` during assessment.
     pub(crate) census: crate::programs::graph::sizing::TargetFamilySizingCensus,
@@ -885,6 +895,7 @@ impl TargetGraphBounds {
             binding_constant_bytes: family.resources.binding_constant_bytes,
             binding_constant_allocations: family.resources.binding_constant_allocations,
             group_demand: family.group_demand,
+            prefill_arena: family.prefill_arena,
             census: family.census,
         })
     }
@@ -967,6 +978,49 @@ pub struct AssessmentGraphResourceBounds {
 }
 
 impl AssessmentGraphResourceBounds {
+    /// The device's shared startup workspace arena: the largest workspace of
+    /// the startup families (matching `ResourcePlan::arena_bytes`).
+    pub fn arena_bytes(&self) -> u64 {
+        let charges: Vec<&NativeGraphCharge> = [
+            Some(&self.target.charge),
+            Some(&self.readout),
+            self.head.as_ref(),
+            self.vision.as_ref(),
+            Some(&self.state),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        super::resources::arena_bytes(&charges)
+    }
+
+    /// Largest single device/upload allocation required by this graph family
+    /// set at `pass`: shared startup workspace arena, elastic target prefill
+    /// workspace arena at `pass`, standalone vision workspace arena, per-family
+    /// slot sync/output/upload regions, and bound constant buffers.
+    pub fn largest_single_allocation(&self, pass: super::PassLaunches) -> u64 {
+        let mut largest = self
+            .arena_bytes()
+            .max(*self.target.prefill_arena.at(pass))
+            .max(self.vision.as_ref().map_or(0, |v| v.workspace_bytes));
+        for charge in [
+            Some(&self.target.charge),
+            Some(&self.readout),
+            self.head.as_ref(),
+            self.vision.as_ref(),
+            Some(&self.state),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            largest = largest.max(charge.largest_slot_allocation());
+        }
+        for &(_, bytes) in &self.binding_constant_allocations {
+            largest = largest.max(bytes);
+        }
+        largest
+    }
+
     /// Startup upload region bytes across every family's startup activations
     /// (one copy per non-zero region, matching `total_bytes`).
     pub fn startup_upload_bytes(&self) -> Result<u64, String> {
@@ -2220,6 +2274,7 @@ impl AssessmentMemoryCharge {
             binding_constant_allocations: Vec::new(),
             idle_class_demand: ClaimDemand::default(),
             held_pass,
+            largest_single_allocation_bytes: 0,
         })
     }
 
@@ -2233,6 +2288,11 @@ impl AssessmentMemoryCharge {
 
     pub(crate) fn with_idle_class_demand(mut self, idle_class_demand: ClaimDemand) -> Self {
         self.idle_class_demand = idle_class_demand;
+        self
+    }
+
+    pub fn with_largest_single_allocation(mut self, bytes: u64) -> Self {
+        self.largest_single_allocation_bytes = bytes;
         self
     }
 
@@ -2271,6 +2331,8 @@ impl AssessmentMemoryCharge {
             allocations,
             Some(budget.device_spare_budget(committed)),
         )?;
+        let load_largest = load.largest_single_device_allocation()?;
+        let largest_single = self.largest_single_allocation_bytes.max(load_largest);
         Self::compose(
             weight_demand.checked_bytes().ok_or("weight demand overflows")?,
             weight_demand,
@@ -2289,6 +2351,7 @@ impl AssessmentMemoryCharge {
             charge
                 .with_binding_constant_allocations(self.binding_constant_allocations)
                 .with_idle_class_demand(self.idle_class_demand)
+                .with_largest_single_allocation(largest_single)
         })
     }
 
@@ -2319,6 +2382,7 @@ impl AssessmentMemoryCharge {
             charge
                 .with_binding_constant_allocations(self.binding_constant_allocations)
                 .with_idle_class_demand(self.idle_class_demand)
+                .with_largest_single_allocation(self.largest_single_allocation_bytes)
         })
     }
 

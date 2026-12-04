@@ -90,6 +90,10 @@ pub struct MemoryBudget {
     /// compressed/swapped pages (`cold_reclaimable`) when it can stream cleanly
     /// within immediate supply. `None` on static budgets and non-wired stores.
     wired_immediate_available: Option<u64>,
+    /// Maximum size of a single device allocation (`executor.limits().max_allocation`).
+    /// Every single allocation (workspace arena, prefill arena, weight tensor,
+    /// state slab, graph slot buffer, upload staging) must fit within this ceiling.
+    pub max_allocation_bytes: u64,
 }
 
 impl MemoryBudget {
@@ -195,7 +199,14 @@ impl MemoryBudget {
         });
         let wired_immediate_available = (unified_host && at.device.wired_limit().is_some())
             .then(|| at.device.pinned_room().saturating_add(held).min(device_available));
-        Self { device, host, unified_host_ram, wired_immediate_available }
+        let max_allocation_bytes = executor.limits().max_allocation.bytes();
+        Self {
+            device,
+            host,
+            unified_host_ram,
+            wired_immediate_available,
+            max_allocation_bytes,
+        }
     }
 
     /// Synthetic budget with fixed device (and optional host) bytes, for unit
@@ -216,7 +227,14 @@ impl MemoryBudget {
             }),
             unified_host_ram: None,
             wired_immediate_available: None,
+            max_allocation_bytes: device,
         }
+    }
+
+    /// Override the single-allocation ceiling for unit tests.
+    pub fn with_max_allocation_bytes(mut self, bytes: u64) -> Self {
+        self.max_allocation_bytes = bytes;
+        self
     }
 
     /// Attach a physical host RAM budget for unified Metal tests where the
@@ -378,7 +396,14 @@ impl MemoryBudget {
                     .min(device_available)
             }),
         };
-        Ok(Self { device, host, unified_host_ram, wired_immediate_available })
+        let max_allocation_bytes = executor.limits().max_allocation.bytes();
+        Ok(Self {
+            device,
+            host,
+            unified_host_ram,
+            wired_immediate_available,
+            max_allocation_bytes,
+        })
     }
 
     /// Budget for deciding whether a streamable MoE should lock all experts
@@ -464,7 +489,7 @@ impl MemoryBudget {
                 domains
             }
         };
-        let verdict = domains
+        let mut verdict = domains
             .iter()
             .filter_map(|domain| {
                 Some((
@@ -479,6 +504,21 @@ impl MemoryBudget {
                     deficit_bytes,
                 }
             });
+        if let Some(alloc_deficit) = self.single_allocation_shortfall(charge) {
+            let device_store = domains[0].domain;
+            let replace = match verdict {
+                AssessmentFitVerdict::Fits => true,
+                AssessmentFitVerdict::DoesNotFit { deficit_bytes, .. } => {
+                    alloc_deficit > deficit_bytes
+                }
+            };
+            if replace {
+                verdict = AssessmentFitVerdict::DoesNotFit {
+                    limiting: device_store,
+                    deficit_bytes: alloc_deficit,
+                };
+            }
+        }
         Ok(AssessmentFit { verdict, domains })
     }
 
@@ -513,13 +553,47 @@ impl MemoryBudget {
             || self.unified_host_ram.is_some_and(|h| h.available < h.capacity)
     }
 
+    /// Shortfall in bytes when a single device allocation in `charge` exceeds
+    /// `self.max_allocation_bytes`, or `None` when every single allocation fits.
+    pub(crate) fn single_allocation_shortfall(
+        &self,
+        charge: &AssessmentMemoryCharge,
+    ) -> Option<NonZeroU64> {
+        NonZeroU64::new(
+            charge
+                .largest_single_allocation_bytes
+                .saturating_sub(self.max_allocation_bytes),
+        )
+    }
+
+    fn with_single_allocation_cap(
+        &self,
+        mut fit: WholeFit,
+        charge: &AssessmentMemoryCharge,
+    ) -> WholeFit {
+        let Some(alloc_short) = self.single_allocation_shortfall(charge) else {
+            return fit;
+        };
+        if fit.short.is_none_or(|existing| alloc_short > existing) {
+            fit.short = Some(alloc_short);
+            fit.limiting = Some(DomainRole::Allocation);
+            fit.limiting_required = charge.largest_single_allocation_bytes;
+            fit.limiting_available = self.max_allocation_bytes;
+        }
+        fit
+    }
+
     /// Whether `charge`'s full served-context workload fits every store's
-    /// structural `capacity`, independently of momentary live headroom.
+    /// structural `capacity` and the device's `max_allocation_bytes` ceiling,
+    /// independently of momentary live headroom.
     pub fn fits_capacity(
         &self,
         draft: &ExecutionPlanDraft,
         charge: &AssessmentMemoryCharge,
     ) -> Result<bool, PlanError> {
+        if charge.largest_single_allocation_bytes > self.max_allocation_bytes {
+            return Ok(false);
+        }
         let demands = charge
             .store_demands(draft.device().topology(), draft.device().executor())
             .map_err(PlanError::ResourcePlanning)?;
@@ -529,13 +603,16 @@ impl MemoryBudget {
     /// Whether a whole-resident plan's structural demand (including serving-only
     /// `idle_class_demand` for multi-place `places > 1` under actual store
     /// contracts, maxed against qualification/loading peaks) fits every store's
-    /// structural `capacity`.
+    /// structural `capacity` and the device's `max_allocation_bytes` ceiling.
     pub fn fits_resident_capacity(
         &self,
         draft: &ExecutionPlanDraft,
         charge: &AssessmentMemoryCharge,
         places: u64,
     ) -> Result<bool, PlanError> {
+        if charge.largest_single_allocation_bytes > self.max_allocation_bytes {
+            return Ok(false);
+        }
         let demands = charge
             .resident_store_demands(draft.device().topology(), draft.device().executor(), places > 1)
             .map_err(PlanError::ResourcePlanning)?;
@@ -566,7 +643,7 @@ impl MemoryBudget {
         let demands = charge
             .store_demands(draft.device().topology(), draft.device().executor())
             .map_err(PlanError::ResourcePlanning)?;
-        Ok(self.fit_demands(demands))
+        Ok(self.with_single_allocation_cap(self.fit_demands(demands), charge))
     }
 
     /// Fit of a whole-resident plan against this budget using
@@ -581,7 +658,7 @@ impl MemoryBudget {
         let demands = charge
             .resident_store_demands(draft.device().topology(), draft.device().executor(), places > 1)
             .map_err(PlanError::ResourcePlanning)?;
-        Ok(self.fit_demands(demands))
+        Ok(self.with_single_allocation_cap(self.fit_demands(demands), charge))
     }
 
     /// Fit of `draft`'s actual startup peak (`AssessmentMemoryCharge::startup_store_demands`,
@@ -595,7 +672,7 @@ impl MemoryBudget {
         let demands = charge
             .startup_store_demands(draft.device().topology(), draft.device().executor())
             .map_err(PlanError::ResourcePlanning)?;
-        Ok(self.fit_demands(demands))
+        Ok(self.with_single_allocation_cap(self.fit_demands(demands), charge))
     }
 
     pub(crate) fn fit_demands(&self, demands: StoreDemands) -> WholeFit {

@@ -2012,10 +2012,12 @@ impl ManagedModelCandidates {
     /// A version's verdict is the one adding it gives the installed model: its target and
     /// projector with the drafter preselected for it (see `enumerate_drafters`). An unsupported
     /// version keeps its own verdict, and so does one whose drafters can't be worked out.
-    /// The versions' verdicts with the recommended version's composed with its preselected drafter,
-    /// as it installs; every other version keeps its plain verdict, and its drafters and composed
-    /// verdict come from the per-version drafter candidates when it is selected. Composing every
-    /// version would assess each with every drafter candidate.
+    ///
+    /// Resolves the preselected drafter once from the recommended version and composes it across
+    /// every fitting version sharing the same model fingerprint so all quants in a repository
+    /// compare like-for-like (drafter-boosted speeds side by side instead of only the recommended
+    /// quant carrying the drafter). Versions whose composed assessment fails or no longer fits
+    /// retain their plain verdict.
     async fn compose_recommended(
         &self,
         source: &CandidateSource,
@@ -2034,68 +2036,105 @@ impl ManagedModelCandidates {
             .into_iter()
             .map(|assessment| ComposedVersion { assessment, drafter: None })
             .collect::<Vec<_>>();
-        if let Some(index) = recommended {
-            progress.checking_drafters(index);
-            let plain = composed[index].assessment.take();
-            composed[index] = self
-                .with_preselected_drafter(
-                    version_candidate(source, targets[index], projector),
-                    plain,
-                    progress,
-                )
-                .await;
+        let Some(seed_index) = recommended else {
+            return composed;
+        };
+        let seed_fingerprint = composed[seed_index]
+            .assessment
+            .as_ref()
+            .and_then(|assessment| assessment.fingerprint.clone());
+        let seed_unsupported = composed[seed_index]
+            .assessment
+            .as_ref()
+            .is_none_or(|assessment| matches!(assessment.profile, ModelAssessment::Unsupported { .. }));
+        if seed_unsupported {
+            return composed;
+        }
+        progress.checking_drafters(seed_index);
+        let seed_candidate = version_candidate(source, targets[seed_index], projector.clone());
+        let resolved = match self.resolve_preselected_drafter(&seed_candidate, progress).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                tracing::warn!(%error, "the preselected drafter of a candidate version is unavailable");
+                return composed;
+            }
+        };
+        let Some((chosen, drafter_material, engine)) = resolved else {
+            return composed;
+        };
+        let eligible = composed
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let assessment = entry.assessment.as_ref()?;
+                if !matches!(assessment.profile, ModelAssessment::Fits { .. }) {
+                    return None;
+                }
+                if index != seed_index
+                    && (seed_fingerprint.is_none() || assessment.fingerprint != seed_fingerprint)
+                {
+                    return None;
+                }
+                Some(index)
+            })
+            .collect::<Vec<_>>();
+        let drafter_ref = drafter_material.as_ref();
+        let results = futures_util::stream::iter(eligible.into_iter().map(|index| {
+            let candidate = version_candidate(source, targets[index], projector.clone());
+            async move {
+                let target = match self.candidate_target(&candidate).await {
+                    Ok(target) => target,
+                    Err(error) => {
+                        tracing::warn!(%error, index, "failed to load candidate target for drafter composition");
+                        return (index, None);
+                    }
+                };
+                match self.assess(&target.material, drafter_ref, engine).await {
+                    Ok(assessed) if matches!(assessed.profile, ModelAssessment::Fits { .. }) => {
+                        (index, Some(assessed))
+                    }
+                    Ok(_) => (index, None),
+                    Err(error) => {
+                        tracing::warn!(%error, index, "composed drafter assessment failed for candidate version");
+                        (index, None)
+                    }
+                }
+            }
+        }))
+        .buffer_unordered(assessment_concurrency())
+        .collect::<Vec<_>>()
+        .await;
+        for (index, assessed) in results {
+            if let Some(assessed) = assessed {
+                composed[index] = ComposedVersion {
+                    assessment: Some(assessed),
+                    drafter: Some(chosen.clone()),
+                };
+            }
         }
         composed
     }
 
-    async fn with_preselected_drafter(
-        &self,
-        candidate: ModelCandidate,
-        plain: Option<CachedModelAssessment>,
-        progress: &InspectionProgress,
-    ) -> ComposedVersion {
-        let Some(plain) = plain else {
-            return ComposedVersion { assessment: None, drafter: None };
-        };
-        if matches!(plain.profile, ModelAssessment::Unsupported { .. }) {
-            return ComposedVersion { assessment: Some(plain), drafter: None };
-        }
-        match self.preselected_assessment(&candidate, progress).await {
-            Ok((Some(assessed), drafter)) => ComposedVersion { assessment: Some(assessed), drafter },
-            Ok((None, drafter)) => ComposedVersion { assessment: Some(plain), drafter },
-            Err(error) => {
-                tracing::warn!(%error, "the preselected drafter of a candidate version is unavailable");
-                ComposedVersion { assessment: Some(plain), drafter: None }
-            }
-        }
-    }
-
-    /// The assessment of a candidate with its preselected drafter, assessed exactly as its drafter
-    /// candidate was (so it is a cache hit): served plain when none is preselected, as the
-    /// installed model is, with its built-in heads when those are preselected, or `None` when the
-    /// preselected candidate names no method (its plain verdict stands).
-    async fn preselected_assessment(
+    /// Resolve the preselected drafter for `candidate`, returning its metadata, resolved
+    /// `DrafterMaterial` (or `None` for embedded MTP heads), and the engine `ModelMethod` to
+    /// assess with. Returns `Ok(None)` when no drafter is preselected or the preselected drafter
+    /// has no known method (the plain verdict stands).
+    async fn resolve_preselected_drafter(
         &self,
         candidate: &ModelCandidate,
         progress: &InspectionProgress,
-    ) -> Result<(Option<CachedModelAssessment>, Option<DrafterCandidate>), InventoryError> {
+    ) -> Result<Option<(DrafterCandidate, Option<DrafterMaterial>, ModelMethod)>, InventoryError> {
         let target = self.candidate_target(candidate).await?;
         let drafters = self.drafter_list(&target, None, true, progress).await?;
         let Some(chosen) = recommended(drafters.candidates) else {
-            return Ok((
-                Some(self.assess(&target.material, None, ModelMethod::Plain).await?),
-                None,
-            ));
+            return Ok(None);
         };
         let Some(method) = chosen.method.clone() else {
-            return Ok((None, Some(chosen)));
+            return Ok(None);
         };
         let engine = match &chosen.reference {
             DrafterReference::Embedded => {
-                return Ok((
-                    Some(self.assess(&target.material, None, ModelMethod::Auto).await?),
-                    Some(chosen),
-                ));
+                return Ok(Some((chosen, None, ModelMethod::Auto)));
             }
             DrafterReference::HuggingFace { .. } if chosen.category == DrafterCategory::CuratedDrafter => {
                 engine_method(&method)
@@ -2110,10 +2149,7 @@ impl ManagedModelCandidates {
                 method,
             })
             .await?;
-        Ok((
-            Some(self.assess(&target.material, drafter.as_ref(), engine).await?),
-            Some(chosen),
-        ))
+        Ok(Some((chosen, drafter, engine)))
     }
 
     /// A local folder's GGUFs, found and classified off the async runtime: reading headers is

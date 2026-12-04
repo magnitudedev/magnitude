@@ -168,10 +168,14 @@ fn a_granule_frees_only_after_its_flight() {
 fn block_sizing_rounds_the_least_allocation_to_granules() {
     let granule = 2u64 << 20;
     let at = |least, granularity| block_bytes(BlockSizing { granule, allocations: NativeAllocations { least, granularity } });
-    let exact = |granules: u64| BlockSize { bytes: granules * granule, held: granules * granule, absent: granule };
-    assert_eq!(at(21_474_837, 1).unwrap(), exact(11), "the fewest granules holding the least allocation");
-    assert_eq!(at(1, 1).unwrap(), exact(1));
-    assert_eq!(at(0, 1).unwrap(), exact(1));
+    let exact = |granules: u64, absent: u64| BlockSize { bytes: granules * granule, held: granules * granule, absent };
+    assert_eq!(
+        at(21_474_837, 1).unwrap(),
+        exact(11, 21_474_837),
+        "the fewest granules holding the least allocation, with absent floored at least"
+    );
+    assert_eq!(at(1, 1).unwrap(), exact(1, granule));
+    assert_eq!(at(0, 1).unwrap(), exact(1, granule));
     assert_eq!(block_bytes(BlockSizing { granule: 0, allocations: NativeAllocations::EXACT }), Err(SizingError::NoGranule));
     // A Qwen expert record under CUDA's 2 MiB granularity: 32 records fill
     // 27 granularity units exactly.
@@ -192,6 +196,17 @@ fn block_sizing_rounds_the_least_allocation_to_granules() {
     let qwen_state = 65_625_472u64;
     let block = block_bytes(BlockSizing { granule: qwen_state, allocations: cuda }).unwrap();
     assert_eq!(block, BlockSize { bytes: 2 * qwen_state, held: 63 * (2 << 20), absent: 32 * (2 << 20) });
+    // When least > granule and granularity > 1, absent is at least `least`
+    // and rounded up to `granularity`, matching what the backend allocates.
+    let rounded = block_bytes(BlockSizing {
+        granule: 1_413_120,
+        allocations: NativeAllocations { least: 12_695_313, granularity: 4096 },
+    })
+    .unwrap();
+    assert_eq!(rounded.absent, 12_695_313u64.next_multiple_of(4096));
+    assert!(rounded.bytes >= 12_695_313);
+    assert_eq!(rounded.bytes % 1_413_120, 0);
+    assert_eq!(rounded.held, rounded.bytes.next_multiple_of(4096));
 }
 
 /// Emptying a block for outside demand copies its live granules into free
@@ -736,7 +751,7 @@ fn block_bytes_small_granule_coprime_to_large_granularity() {
                 u128::from(waste) * u128::from(b.bytes / granule) < u128::from(b.held - b.bytes) * u128::from(g)
             });
             if better {
-                best = Some(BlockSize { bytes, held, absent: granule.next_multiple_of(granularity) });
+                best = Some(BlockSize { bytes, held, absent: granule.max(least).next_multiple_of(granularity) });
             }
             if waste == 0 {
                 break;
