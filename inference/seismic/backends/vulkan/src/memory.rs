@@ -447,12 +447,15 @@ pub(crate) struct Memory {
     /// application's allocations count: the driver's internal memory is
     /// outside it by definition.
     object_limit: u64,
-    /// The least bytes of every memory object: the device's heaps together
-    /// over `object_limit`, rounded up. Every block holds at least this
-    /// ([`create_block`]), so while the blocks hold no more than the heaps
-    /// they are never more than the limit, whoever allocates them and in whatever sizes. Beyond
-    /// the heaps, the driver's refusal reads the count
-    /// (`RefusalReading::MemoryObjects`).
+    /// The hardware/API minimum bytes of every memory object: `heaps / object_limit`,
+    /// rounded up. Enforced unconditionally in [`create_block`] so
+    /// `maxMemoryAllocationCount` is respected by construction.
+    hard_least_object: u64,
+    /// The preferred minimum bytes of every memory object (`hard_least_object`
+    /// raised to the soft `TARGET_MEMORY_OBJECTS` packing target when drivers
+    /// advertise `u32::MAX`). Enforced best-effort above `hard_least_object`
+    /// so tight committed stores never refuse an already-admitted allocation
+    /// solely for soft packing slack.
     least_object: u64,
     /// Block transitions begun and ended: a block's creation from before
     /// its allocation until it is counted, its freeing from its uncount
@@ -649,6 +652,7 @@ impl Memory {
         });
         let _ = new_pool(layout, &[staging_kind], Charged::Staging, staging_memory_type_bits)?;
         let (heaps, object_limit) = (heap_bytes(layout)?, info.limits.max_memory_allocations);
+        let hard_least_object = heaps.div_ceil(object_limit);
         let least_object = least_object(info)?;
         let block_cap = info.limits.max_allocation_bytes.min(BLOCK_CAP_BYTES);
         if least_object > block_cap {
@@ -676,6 +680,7 @@ impl Memory {
             heap_blocks,
             objects: AtomicU64::new(0),
             object_limit,
+            hard_least_object,
             least_object,
             transitions_begun: AtomicU64::new(0),
             transitions_ended: AtomicU64::new(0),
@@ -910,8 +915,8 @@ impl Memory {
         let budgets = crate::device::heap_budgets(&self.instance, self.physical);
         let dedicated = takes_own_block(bytes, self.block_cap);
         let shader_addressable = pool.charged.shader_addressable();
-        // The least a new block of the allocation holds.
-        let least = bytes.max(self.least_object);
+        // The hard minimum a new block of the allocation must hold.
+        let least = bytes.max(self.hard_least_object);
         let charge = |candidate: &PoolType, room: u64| -> Result<Holding<'_>, ExecutionError> {
             let own = stores.pool(pool, candidate).own();
             match entry {
@@ -1127,7 +1132,7 @@ impl Memory {
             ExecutionError::AllocationFailed("Vulkan allocates no block with no kinds".to_owned())
         })?;
         let bytes = self.own_block_bytes(bytes)?;
-        let required = bytes.max(self.least_object);
+        let required = bytes.max(self.hard_least_object);
         let budgets = crate::device::heap_budgets(&self.instance, self.physical);
 
         for &kind in passable {
@@ -1491,11 +1496,25 @@ fn create_block(
     owner: Option<Weak<dyn Entry>>,
     mut holding: Holding<'_>,
 ) -> Result<(Arc<Block>, Option<Carved>), ExecutionError> {
-    // Every memory object holds at least the device's least
-    // (`Memory::least_object`), its free space a pool block's to use and
-    // a block of its own's to strand.
-    if let Some(short) = memory_owner.least_object.checked_sub(holding.bytes()).filter(|&short| short > 0) {
-        holding.grow(short)?;
+    // Every memory object holds at least the hardware/API minimum
+    // (`Memory::hard_least_object`) so `maxMemoryAllocationCount` is respected
+    // by construction. Growing further to the soft packing target
+    // (`Memory::least_object`) is best-effort: when the store's uncommitted
+    // room is tight, never refuse an already-admitted allocation solely for
+    // soft slack (matching `device_block_packing(Vulkan)`'s 1-byte granularity).
+    if let Some(hard_short) = memory_owner
+        .hard_least_object
+        .checked_sub(holding.bytes())
+        .filter(|&short| short > 0)
+    {
+        holding.grow(hard_short)?;
+    }
+    if let Some(soft_short) = memory_owner
+        .least_object
+        .checked_sub(holding.bytes())
+        .filter(|&short| short > 0)
+    {
+        let _ = holding.grow(soft_short);
     }
     let bytes = holding.bytes();
     let info = block_buffer_create_info(bytes, shader_addressable, memory_owner.families.as_slice());
