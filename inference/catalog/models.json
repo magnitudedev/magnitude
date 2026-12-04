@@ -92,7 +92,7 @@
   ],
   "families": [
     {
-      "name": "Qwen 3.5–3.8",
+      "name": "Qwen 3.5–4",
       "lab": "alibaba",
       "architectures": [
         "qwen35",
@@ -390,6 +390,88 @@
           "evidenceUrls": [
             "https://artificialanalysis.ai/models/qwen3-8-flash-next",
             "https://epoch.ai/benchmarks/eci"
+          ]
+        }
+      }
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "displayName": "Qwen4 35B-A3B",
+      "lab": "alibaba",
+      "description": "Multimodal MoE model with hyper-connections, block-pooled sparse attention, n-gram memory, and low active compute.",
+      "releaseDate": "2026-12-03",
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 35000000000,
+        "activeParameters": 3000000000
+      },
+      "sources": [
+        {
+          "repository": "unsloth/Qwen4-35B-A3B-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:q2",
+              "format": "UD-Q2_K_XL",
+              "variantLabel": "Q2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q3",
+              "format": "UD-Q3_K_XL",
+              "variantLabel": "Q3",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q6",
+              "format": "UD-Q6_K_XL",
+              "variantLabel": "Q6",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q8",
+              "format": "UD-Q8_K_XL",
+              "variantLabel": "Q8",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
+          "license": "apache-2.0"
+        },
+        {
+          "repository": "magnitudedev/Qwen4-35B-A3B-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:nvfp4",
+              "format": "NVFP4",
+              "path": "NVFP4/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf",
+              "variantLabel": "NVFP4",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
+          "license": "apache-2.0"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "dflash2",
+        "draft": {
+          "type": "file",
+          "repository": "magnitudedev/Qwen4-35B-A3B-GGUF",
+          "path": "Qwen4-35B-A3B-DFlash2-BF16.gguf"
+        }
+      },
+      "intelligence": {
+        "eci": 152.0,
+        "percent": 48,
+        "provenance": {
+          "kind": "bridged",
+          "method": "Provisional pre-Epoch estimate from Qwen4 35B-A3B release card pending Epoch ECI publication.",
+          "evidenceUrls": [
+            "https://huggingface.co/Qwen/Qwen4-35B-A3B"
           ]
         }
       }
