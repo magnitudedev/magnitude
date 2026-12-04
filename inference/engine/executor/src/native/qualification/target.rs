@@ -1,6 +1,6 @@
 use super::super::*;
 use super::*;
-use crate::{ReadoutHead, RecurrentForm};
+use crate::{FeaturesBinding, ReadoutBinding, ReadoutHead, RecurrentForm};
 use crate::operators::routed::fused_graph::{TILE_ROWS, grouped_blocks};
 use crate::planning::RecordTensors;
 use magnitude_family_contracts::ProgressivePlane;
@@ -301,168 +301,205 @@ impl<'a> QualificationView<'a> {
     /// final row under the exit norm, or the exit site's partials,
     /// unnormalized.
     fn qualify_exit(&self, charges: &seismic::Charges, fixture: &TargetFixture) -> Result<(), CatalogFailure> {
-        let hidden = fixture.hidden;
         let exit = crate::operators::InputForm::exit(self.geometry);
-        let exit_rows = semantic_ones(
-            charges,
-            Element::f32(),
-            &[1, exit.parts * hidden],
-            "target_readout",
-            "exit rows",
-        )?;
-        self.qualify_readout(charges, exit, &exit_rows, fixture)?;
-
-        if let (Some(binding), Some(kernel)) = (
+        let features = match (
             self.plan.target().features(),
             self.programs.target.features.as_ref(),
         ) {
-            let label = format!("{binding:?}");
-            let norm = semantic_ones(
-                charges,
-                binding.norm,
-                &[exit.norm_extent(hidden)],
-                "target_features",
-                &label,
-            )?;
-            let parts = readout_parts(
-                &exit_rows,
-                kernel.specialization().statics(),
-                "readout_features_rows",
-                &label,
-            )?;
-            let result = kernel
-                .call(charges, readout_features_rows::Args {
-                    hidden: &parts,
-                    norm: &norm,
-                    out_rows: &fixture.out_rows,
-                    epsilon: 1.0e-5,
-                })
-                .map_err(|error| qualification_dynamic("readout_features_rows", &label, error))?
-                .value;
-            require_finite_nonzero(&result, "readout_features_rows", &label)?;
-        }
-        Ok(())
+            (Some(binding), Some(kernel)) => Some((binding, kernel)),
+            _ => None,
+        };
+        qualify_exit_kernels(
+            charges,
+            exit,
+            self.plan.target().readout(),
+            &self.programs.target.readout,
+            features,
+            self.geometry.active_vocabulary(),
+            fixture,
+        )
     }
+}
 
-    /// The readout's features and head over `exit_rows`, the exit's rows.
-    fn qualify_readout(
-        &self,
-        charges: &seismic::Charges,
-        exit: crate::operators::InputForm,
-        exit_rows: &Tensor,
-        fixture: &TargetFixture,
-    ) -> Result<(), CatalogFailure> {
-        let (hidden, out_rows) = (fixture.hidden, &fixture.out_rows);
-        let binding = self.plan.target().readout();
+/// Qualifies the target decoder's exit readout and optional feature readout
+/// over `exit`'s input form (`[1, exit.parts * hidden]`).
+fn qualify_exit_kernels(
+    charges: &seismic::Charges,
+    exit: crate::operators::InputForm,
+    readout_binding: ReadoutBinding,
+    readout_kernels: &ReadoutKernels,
+    features: Option<(FeaturesBinding, &NativeKernel<readout_features_rows::Entry>)>,
+    vocabulary: u64,
+    fixture: &TargetFixture,
+) -> Result<(), CatalogFailure> {
+    let hidden = fixture.hidden;
+    let exit_rows = semantic_ones(
+        charges,
+        Element::f32(),
+        &[1, exit.parts * hidden],
+        "target_readout",
+        "exit rows",
+    )?;
+    qualify_readout_kernels(
+        charges,
+        exit,
+        &exit_rows,
+        readout_binding,
+        readout_kernels,
+        vocabulary,
+        fixture,
+    )?;
+
+    if let Some((binding, kernel)) = features {
         let label = format!("{binding:?}");
         let norm = semantic_ones(
             charges,
             binding.norm,
             &[exit.norm_extent(hidden)],
-            "target_readout",
+            "target_features",
             &label,
         )?;
-        let kernel = &self.programs.target.readout.features;
         let parts = readout_parts(
-            exit_rows,
-            kernel.specialization().statics(),
+            &exit_rows,
+            exit,
+            hidden,
             "readout_features_rows",
             &label,
         )?;
-        let features = kernel
+        let result = kernel
             .call(charges, readout_features_rows::Args {
                 hidden: &parts,
                 norm: &norm,
-                out_rows,
+                out_rows: &fixture.out_rows,
                 epsilon: 1.0e-5,
             })
             .map_err(|error| qualification_dynamic("readout_features_rows", &label, error))?
             .value;
-        require_finite_nonzero(&features, "readout_features_rows", &label)?;
-        let vocabulary = self.geometry.active_vocabulary();
-        let readout = match &self.programs.target.readout.head {
-            ReadoutHeadKernels::Qualified {
-                packed,
+        require_finite_nonzero(&result, "readout_features_rows", &label)?;
+    }
+    Ok(())
+}
+
+/// The readout's features and head over `exit_rows`, the exit's rows.
+fn qualify_readout_kernels(
+    charges: &seismic::Charges,
+    exit: crate::operators::InputForm,
+    exit_rows: &Tensor,
+    binding: ReadoutBinding,
+    kernels: &ReadoutKernels,
+    vocabulary: u64,
+    fixture: &TargetFixture,
+) -> Result<(), CatalogFailure> {
+    let (hidden, out_rows) = (fixture.hidden, &fixture.out_rows);
+    let label = format!("{binding:?}");
+    let norm = semantic_ones(
+        charges,
+        binding.norm,
+        &[exit.norm_extent(hidden)],
+        "target_readout",
+        &label,
+    )?;
+    let kernel = &kernels.features;
+    let parts = readout_parts(
+        exit_rows,
+        exit,
+        hidden,
+        "readout_features_rows",
+        &label,
+    )?;
+    let features = kernel
+        .call(charges, readout_features_rows::Args {
+            hidden: &parts,
+            norm: &norm,
+            out_rows,
+            epsilon: 1.0e-5,
+        })
+        .map_err(|error| qualification_dynamic("readout_features_rows", &label, error))?
+        .value;
+    require_finite_nonzero(&features, "readout_features_rows", &label)?;
+    let readout = match &kernels.head {
+        ReadoutHeadKernels::Qualified {
+            packed,
+            progressive,
+            ..
+        } => {
+            qualify_progressive(
+                charges,
                 progressive,
-                ..
-            } => {
-                qualify_progressive(
-                    charges,
-                    progressive,
-                    exit_rows,
-                    &norm,
-                    out_rows,
-                    (vocabulary, hidden),
-                    "target_readout",
-                    &label,
-                )?;
-                packed.as_ref()
-            }
-            readout => readout,
-        };
-        match (readout, binding.head) {
-            (
-                ReadoutHeadKernels::Packed { head, selected },
-                ReadoutHead::Packed {
-                    weight: element,
-                    weight_scale,
-                }
-                | ReadoutHead::Qualified {
-                    weight: element,
-                    weight_scale,
-                },
-            ) => {
-                let weight = semantic_zeros(
-                    charges,
-                    element,
-                    &[vocabulary, hidden],
-                    "target_readout",
-                    &label,
-                )?;
-                let logits = head
-                    .first()
-                    .call(charges, readout_head_rows::Args {
-                        hidden: exit_rows,
-                        norm: &norm,
-                        weight: &weight,
-                        out_rows,
-                        epsilon: 1.0e-5,
-                        softcap: 0.0,
-                        weight_scale: &semantic_ones(
-                            charges,
-                            Element::f32(),
-                            &[weight_scale],
-                            "target_readout",
-                            &label,
-                        )?,
-                    })
-                    .map_err(|error| qualification_dynamic("readout_head_rows", &label, error))?
-                    .value;
-                require_zero_result(&logits, "readout_head_rows", &label)?;
-                let rows = semantic_i32(charges, &[1], &[0], "readout_selected_rows", &label)?;
-                let selected_result = selected
-                    .first()
-                    .call(charges, readout_selected_rows::Args {
-                        hidden: exit_rows,
-                        norm: &norm,
-                        weight: &weight,
-                        out_rows,
-                        selected: &rows,
-                        epsilon: 1.0e-5,
-                        softcap: 0.0,
-                    })
-                    .map_err(|error| {
-                        qualification_dynamic("readout_selected_rows", &label, error)
-                    })?
-                    .value;
-                require_zero_result(&selected_result, "readout_selected_rows", &label)
-            }
-            _ => Err(qualification_dynamic(
+                exit,
+                exit_rows,
+                &norm,
+                out_rows,
+                (vocabulary, hidden),
                 "target_readout",
                 &label,
-                "the prepared head differs from the planned head",
-            )),
+            )?;
+            packed.as_ref()
         }
+        readout => readout,
+    };
+    match (readout, binding.head) {
+        (
+            ReadoutHeadKernels::Packed { head, selected },
+            ReadoutHead::Packed {
+                weight: element,
+                weight_scale,
+            }
+            | ReadoutHead::Qualified {
+                weight: element,
+                weight_scale,
+            },
+        ) => {
+            let weight = semantic_zeros(
+                charges,
+                element,
+                &[vocabulary, hidden],
+                "target_readout",
+                &label,
+            )?;
+            let logits = head
+                .first()
+                .call(charges, readout_head_rows::Args {
+                    hidden: exit_rows,
+                    norm: &norm,
+                    weight: &weight,
+                    out_rows,
+                    epsilon: 1.0e-5,
+                    softcap: 0.0,
+                    weight_scale: &semantic_ones(
+                        charges,
+                        Element::f32(),
+                        &[weight_scale],
+                        "target_readout",
+                        &label,
+                    )?,
+                })
+                .map_err(|error| qualification_dynamic("readout_head_rows", &label, error))?
+                .value;
+            require_zero_result(&logits, "readout_head_rows", &label)?;
+            let rows = semantic_i32(charges, &[1], &[0], "readout_selected_rows", &label)?;
+            let selected_result = selected
+                .first()
+                .call(charges, readout_selected_rows::Args {
+                    hidden: exit_rows,
+                    norm: &norm,
+                    weight: &weight,
+                    out_rows,
+                    selected: &rows,
+                    epsilon: 1.0e-5,
+                    softcap: 0.0,
+                })
+                .map_err(|error| {
+                    qualification_dynamic("readout_selected_rows", &label, error)
+                })?
+                .value;
+            require_zero_result(&selected_result, "readout_selected_rows", &label)
+        }
+        _ => Err(qualification_dynamic(
+            "target_readout",
+            &label,
+            "the prepared head differs from the planned head",
+        )),
     }
 }
 
@@ -2095,6 +2132,7 @@ impl QualificationView<'_> {
 pub(super) fn qualify_progressive(
     charges: &seismic::Charges,
     kernels: &ProgressiveReadoutKernels,
+    form: crate::operators::InputForm,
     hidden_residual: &Tensor,
     norm: &Tensor,
     out_rows: &Tensor,
@@ -2105,22 +2143,13 @@ pub(super) fn qualify_progressive(
     let label = label.to_owned();
     let partials = readout_parts(
         hidden_residual,
-        kernels.top.specialization().statics(),
+        form,
+        hidden,
         "readout_top_rows",
         &label,
     )?;
     let hidden_residual = &partials;
-    let depth = match kernels.top.specialization().statics().get("P") {
-        Some(1) => magnitude_family_contracts::ProgressiveCodeDepth::Four,
-        Some(3) => magnitude_family_contracts::ProgressiveCodeDepth::Eight,
-        _ => {
-            return Err(CatalogFailure::Preparation {
-                entry: context,
-                bindings: label.clone(),
-                outcome: "progressive code depth is absent".into(),
-            });
-        }
-    };
+    let depth = kernels.depth;
     let plane = |plane: ProgressivePlane| {
         semantic_zeros(
             charges,
@@ -3001,5 +3030,127 @@ mod tests {
             "pass_experts_shared_multi_window_opposing_order_parity: CUDA exercised on {:?} ({ROWS}x{HIDDEN}, 3 windows including empty middle window, [2^24, 1, -2^24] == 0.0, nonzero == 1792.0)",
             device.backend(),
         );
+    }
+
+    /// Regression test for #359: on CPU, `readout_features_rows` declares no
+    /// `PT` static, so `qualify_exit` and `qualify_readout` must reshape by
+    /// `InputForm` for multi-stream hyper-connection exits (`parts = 4`,
+    /// `NM = 0`) as well as single-stream normed exits.
+    #[test]
+    fn cpu_multi_stream_exit_and_readout_qualify() {
+        let _placement = crate::test_support::process_placement();
+        let device = crate::test_support::open_backend(
+            &seismic::Devices::discover(&[]).unwrap(),
+            BackendName::Cpu,
+        )
+        .unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let bf16 = Element::bf16();
+        const HIDDEN: u64 = 256;
+        const VOCABULARY: u64 = 256;
+
+        let features_kernel = prepare(
+            &device,
+            readout_features_rows::native_entry_with(readout_features_rows::Elements {
+                NW: bf16,
+                A: bf16,
+            }),
+            &[],
+            &[],
+        );
+        assert!(
+            features_kernel.specialization().statics().is_empty(),
+            "CPU readout_features_rows must remain shape-polymorphic (no PT static)"
+        );
+        let head_kernel = every_row(prepare(
+            &device,
+            readout_head_rows::native_entry_with(readout_head_rows::Elements {
+                NW: bf16,
+                OW: bf16,
+                A: bf16,
+            }),
+            &[("WS", 0)],
+            &[],
+        ));
+        let selected_kernel = every_row(prepare(
+            &device,
+            readout_selected_rows::native_entry_with(readout_selected_rows::Elements {
+                NW: bf16,
+                OW: bf16,
+                A: bf16,
+            }),
+            &[],
+            &[],
+        ));
+
+        let readout_kernels = ReadoutKernels {
+            features: features_kernel.clone(),
+            head: ReadoutHeadKernels::Packed {
+                head: head_kernel,
+                selected: selected_kernel,
+            },
+        };
+        let readout_binding = ReadoutBinding {
+            norm: bf16,
+            head: ReadoutHead::Packed {
+                weight: bf16,
+                weight_scale: 0,
+            },
+            activation: bf16,
+        };
+        let features_binding = FeaturesBinding {
+            norm: bf16,
+            activation: bf16,
+        };
+        let fixture = TargetFixture::new(&charges, HIDDEN).unwrap();
+
+        for exit in [
+            crate::operators::InputForm {
+                parts: 4,
+                normalized: false,
+            },
+            crate::operators::InputForm::SINGLE,
+        ] {
+            qualify_exit_kernels(
+                &charges,
+                exit,
+                readout_binding,
+                &readout_kernels,
+                Some((features_binding, &features_kernel)),
+                VOCABULARY,
+                &fixture,
+            )
+            .unwrap_or_else(|error| panic!("qualify_exit failed for {exit:?}: {error:?}"));
+
+            // Confirm the reshaped features output matches `[1, HIDDEN]` rather
+            // than `[1, exit.parts * HIDDEN]`.
+            let exit_rows = semantic_ones(
+                &charges,
+                Element::f32(),
+                &[1, exit.parts * HIDDEN],
+                "test",
+                "exit_rows",
+            )
+            .unwrap();
+            let norm = semantic_ones(
+                &charges,
+                bf16,
+                &[exit.norm_extent(HIDDEN)],
+                "test",
+                "norm",
+            )
+            .unwrap();
+            let parts = readout_parts(&exit_rows, exit, HIDDEN, "test", "parts").unwrap();
+            let features = features_kernel
+                .call(&charges, readout_features_rows::Args {
+                    hidden: &parts,
+                    norm: &norm,
+                    out_rows: &fixture.out_rows,
+                    epsilon: 1.0e-5,
+                })
+                .unwrap()
+                .value;
+            assert_eq!(features.extents(), &[1, HIDDEN]);
+        }
     }
 }

@@ -469,6 +469,7 @@ pub enum ReadoutHeadKernels {
 /// A progressive head's certified levels and its full exact pass.
 #[derive(Clone, Debug)]
 pub struct ProgressiveReadoutKernels {
+    pub depth: magnitude_family_contracts::ProgressiveCodeDepth,
     pub top: NativeKernel<readout_top_rows::Entry>,
     pub refine: NativeKernel<readout_refine_rows::Entry>,
     pub exact: NativeKernel<readout_exact_rows::Entry>,

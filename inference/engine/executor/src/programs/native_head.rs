@@ -1161,11 +1161,11 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
             entries.features,
             "out_rows",
             &[
-                ("M", entry_rows.clone()),
-                ("O", slots.clone()),
-                ("D", hidden.clone()),
-                ("PT", Dim::from(1)),
-                ("NM", hidden.clone()),
+                ("M", *entry_rows),
+                ("O", *slots),
+                ("D", *hidden),
+                ("PT", Dim::from(form.parts)),
+                ("NM", form.norm_extent(*hidden)),
             ],
         )?)
     };
