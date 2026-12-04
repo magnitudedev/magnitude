@@ -1438,8 +1438,15 @@ native routed_experts for cpu from "cpu/routed_experts.rs":
     scratch product_arrivals bytes (B * T * 4)
     scratch expand_grid bytes (12)
     scratch down_grid bytes (12)
+    scratch pack_grid bytes (12)
+    scratch expand_a_tiles bytes (INT8 * BF16_TILES * min(1, T / 8) * B * ceil_div(T, 16) * 16 * ceil_div(H, 32) * 64)
+    scratch down_a_tiles bytes (INT8 * BF16_TILES * min(1, T / 8) * B * ceil_div(T, 16) * 16 * ceil_div(F, 32) * 64)
     launch routed_experts_grids:
         threadgroups (1, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+    launch routed_experts_pack_expand:
+        threadgroups (B, 1, 1)
+        grid (pack_grid)
         threads_per_threadgroup (1, 1, 1)
     launch routed_experts_expand:
         threadgroups (ceil_div(F, ROWS), B, 1)

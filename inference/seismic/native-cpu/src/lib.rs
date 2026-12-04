@@ -29,6 +29,7 @@
 )]
 
 pub mod abi;
+pub mod amx;
 pub(crate) mod components;
 pub mod element;
 pub mod gemm;
@@ -338,6 +339,31 @@ impl<'a> Weights<'a> {
                 &self.geometry,
                 self.k,
                 out,
+            )
+        }
+    }
+
+    /// Decodes `cols` (`<= 16`) rows from `first` directly into an AMX-INT8 B-panel
+    /// (`b_panel`: `[k.div_ceil(64) * 16][16]` dwords = `[step][col 0..16][4 i8 codes]`)
+    /// and per-256-value-group `f32` scales (`b_scales`: `[k.div_ceil(256)][16]`).
+    #[inline(always)]
+    pub fn decode_b_panel_i8_256(
+        &self,
+        first: usize,
+        cols: usize,
+        b_panel: &mut [[u32; 16]],
+        b_scales: &mut [[f32; 16]],
+    ) {
+        assert!(cols <= 16 && first + cols <= self.rows, "rows {first}..{} of {}", first + cols, self.rows);
+        // SAFETY: the rows lie inside the operand (`from_raw`).
+        unsafe {
+            self.kernels.decode_b_panel_i8_256(
+                self.base.add(first * self.geometry.stride),
+                &self.geometry,
+                cols,
+                self.k,
+                b_panel,
+                b_scales,
             )
         }
     }

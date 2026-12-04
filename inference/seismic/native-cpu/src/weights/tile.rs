@@ -421,6 +421,230 @@ impl<C: Codes, K: Coefficients, V: Vectors> Spans<C, K, V> {
     /// The x86 operand of each raw code: its value, less [`least`].
     #[cfg(target_arch = "x86_64")]
     const OPERANDS: CodeValues = Self::PANEL.values.less(least::<C, K, V>());
+
+    /// Eight rows' signed `i8` values of one 4-column `step`, without the VNNI
+    /// unsigned shift (`Self::PANEL.values` directly).
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn x86_signed(self, step: usize) -> std::arch::x86_64::__m256i {
+        use std::arch::x86_64::*;
+        let panel = Self::PANEL;
+        unsafe {
+            let mut raw = packed_x86::panel_step(self.low, step, panel.low);
+            if panel.high > 0 {
+                let high = packed_x86::panel_step(self.high, step, panel.high);
+                raw = _mm256_or_si256(raw, _mm256_sll_epi16(high, _mm_cvtsi32_si128(panel.low as i32)));
+            }
+            panel.values.x86(raw)
+        }
+    }
+}
+
+/// Decodes up to 16 `rows8` rows from `first` directly into an AMX-INT8 B-panel
+/// (`b_panel`: `[k / 4][16]` dwords = `[step][col 0..16][4 i8 codes]`) and
+/// per-256-column-block `f32` scales (`b_scales`: `[k / 256][16]`), with zero
+/// intermediate `f32`/`i8` row buffers and zero transpose.
+///
+/// Returns `false` if any 8-row half is not a `rows8` panel tile (caller falls back).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(super) unsafe fn decode_b_panel_i8_256_rows8<C: Codes, K: Coefficients, const STORAGE: usize, V: Vectors>(
+    first: *const u8,
+    geometry: &RowGeometry,
+    cols: usize,
+    k: usize,
+    b_panel: &mut [[u32; 16]],
+    b_scales: &mut [[f32; 16]],
+) -> bool {
+    use std::arch::x86_64::*;
+    debug_assert!(cols <= 16 && k % Q8_BLOCK == 0);
+    let blocks = k / Q8_BLOCK;
+    let units = Q8_BLOCK / K::UNIT;
+    let steps_per_unit = K::UNIT / 4;
+
+    // Verify every active 8-row half is a `rows8` panel tile before writing.
+    let half0_live = cols.min(8);
+    let mut rows0 = geometry.rows::<8>(first);
+    if !Row::panel_tile(&rows0, half0_live) {
+        return false;
+    }
+    for r in half0_live..8 {
+        rows0[r] = rows0[0];
+    }
+    let half1_live = cols.saturating_sub(8);
+    let rows1 = if half1_live > 0 {
+        let mut rows = geometry.rows::<8>(first.wrapping_add(8 * geometry.stride));
+        if !Row::panel_tile(&rows, half1_live) {
+            return false;
+        }
+        for r in half1_live..8 {
+            rows[r] = rows[0];
+        }
+        Some(rows)
+    } else {
+        None
+    };
+
+    let mut side = Side {
+        widen: [[1; 8]; UNITS],
+        minimums: [[0; 8]; UNITS],
+        factors: [[0.0; 8]; 2],
+        scales: [[0.0; 8]; UNITS],
+        biases: [[0.0; 8]; UNITS],
+        pairs: [[[0; 8]; Q8_BLOCK / PACKET]; 2],
+    };
+
+    // SAFETY: caller guarantees `V::TIER.vector_bytes() == 64` (AVX-512F + AVX2).
+    let expand4 = unsafe {
+        _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3)
+    };
+
+    for s in &mut b_scales[..blocks] {
+        *s = [0.0; 16];
+    }
+
+    let halves: [(usize, usize, &[Row; 8]); 2] = match &rows1 {
+        Some(r1) => [(0, half0_live, &rows0), (1, half1_live, r1)],
+        None => [(0, half0_live, &rows0), (1, 0, &rows0)],
+    };
+
+    for &(half, live, rows) in &halves {
+        if live == 0 {
+            for step in &mut b_panel[..blocks * STEPS] {
+                step[8..16].fill(0);
+            }
+            continue;
+        }
+        let col_off = half * 8;
+        for b in 0..blocks {
+            if b + 1 < blocks {
+                let next = At::group(&rows[0], (b + 1) * (Q8_BLOCK / STORAGE));
+                next.prefetch_codes();
+                let sc_ptr = next.plane(RowPlaneRole::Scales);
+                if !sc_ptr.is_null() {
+                    unsafe { _mm_prefetch::<_MM_HINT_T0>(sc_ptr.cast()) };
+                }
+            }
+            unsafe { K::tile_side::<STORAGE, V>(rows, b, Q8_BLOCK / PACKET, true, &mut side) };
+            let mut u_scales = [[0.0f32; 8]; UNITS];
+            let mut u_biases = [[0.0f32; 8]; UNITS];
+            for u in 0..units {
+                if K::INTEGER_UNITS {
+                    for r in 0..live {
+                        u_scales[u][r] = side.factors[0][r] * (side.widen[u][r] as f32);
+                        if K::BIASED {
+                            let bias = side.factors[1][r] * (side.minimums[u][r] as f32);
+                            u_biases[u][r] = if K::SUBTRACT_BIAS { -bias } else { bias };
+                        }
+                    }
+                } else {
+                    for r in 0..live {
+                        u_scales[u][r] = side.scales[u][r];
+                        if K::BIASED {
+                            u_biases[u][r] = side.biases[u][r];
+                        }
+                    }
+                }
+            }
+
+            let at = At::group(&rows[0], b * (Q8_BLOCK / STORAGE));
+            let spans = Spans::<C, K, V> {
+                low: at.plane(RowPlaneRole::Codes),
+                high: at.plane(RowPlaneRole::High),
+                codes: PhantomData,
+            };
+
+            let mut raw_steps = [unsafe { _mm256_setzero_si256() }; STEPS];
+            let mut gmax = [0.0f32; 8];
+            let mut nonfinite = [false; 8];
+            for u in 0..units {
+                let mut vmin = unsafe { _mm256_set1_epi8(127) };
+                let mut vmax = unsafe { _mm256_set1_epi8(-128) };
+                let s0 = u * steps_per_unit;
+                for s in 0..steps_per_unit {
+                    let v = unsafe { spans.x86_signed(s0 + s) };
+                    raw_steps[s0 + s] = v;
+                    vmin = unsafe { _mm256_min_epi8(vmin, v) };
+                    vmax = unsafe { _mm256_max_epi8(vmax, v) };
+                }
+                // Reduce each 4-byte lane (one row's 4 K-columns) into byte 0 of each u32.
+                let vmin = unsafe {
+                    let t = _mm256_min_epi8(vmin, _mm256_srli_epi32::<16>(vmin));
+                    _mm256_min_epi8(t, _mm256_srli_epi16::<8>(t))
+                };
+                let vmax = unsafe {
+                    let t = _mm256_max_epi8(vmax, _mm256_srli_epi32::<16>(vmax));
+                    _mm256_max_epi8(t, _mm256_srli_epi16::<8>(t))
+                };
+                let mut min_words = [0u32; 8];
+                let mut max_words = [0u32; 8];
+                unsafe {
+                    _mm256_storeu_si256(min_words.as_mut_ptr().cast(), vmin);
+                    _mm256_storeu_si256(max_words.as_mut_ptr().cast(), vmax);
+                }
+                for r in 0..live {
+                    let sc = u_scales[u][r];
+                    let bi = u_biases[u][r];
+                    if !sc.is_finite() || !bi.is_finite() {
+                        nonfinite[r] = true;
+                        continue;
+                    }
+                    let lo_v = sc.mul_add((min_words[r] as i8) as f32, bi).abs();
+                    let hi_v = sc.mul_add((max_words[r] as i8) as f32, bi).abs();
+                    gmax[r] = gmax[r].max(lo_v).max(hi_v);
+                }
+            }
+
+            let mut inv = [0.0f32; 8];
+            for r in 0..live {
+                if nonfinite[r] {
+                    b_scales[b][col_off + r] = f32::NAN;
+                    inv[r] = 0.0;
+                } else if gmax[r] == 0.0 {
+                    b_scales[b][col_off + r] = 0.0;
+                    inv[r] = 0.0;
+                } else {
+                    b_scales[b][col_off + r] = gmax[r] / 127.0;
+                    inv[r] = 127.0 / gmax[r];
+                }
+            }
+
+            let step_base = b * STEPS;
+            for u in 0..units {
+                let mut qs = [0.0f32; 8];
+                let mut qb = [0.0f32; 8];
+                for r in 0..live {
+                    if inv[r] != 0.0 {
+                        qs[r] = u_scales[u][r] * inv[r];
+                        qb[r] = u_biases[u][r] * inv[r];
+                    }
+                }
+                unsafe {
+                    let qs_lo = _mm512_permutexvar_ps(expand4, _mm512_castps128_ps512(_mm_loadu_ps(qs.as_ptr())));
+                    let qs_hi = _mm512_permutexvar_ps(expand4, _mm512_castps128_ps512(_mm_loadu_ps(qs.as_ptr().add(4))));
+                    let qb_lo = _mm512_permutexvar_ps(expand4, _mm512_castps128_ps512(_mm_loadu_ps(qb.as_ptr())));
+                    let qb_hi = _mm512_permutexvar_ps(expand4, _mm512_castps128_ps512(_mm_loadu_ps(qb.as_ptr().add(4))));
+                    let s0 = u * steps_per_unit;
+                    for s in 0..steps_per_unit {
+                        let v = raw_steps[s0 + s];
+                        let lo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(v)));
+                        let hi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256::<1>(v)));
+                        let flo = if K::BIASED { _mm512_fmadd_ps(qs_lo, lo, qb_lo) } else { _mm512_mul_ps(qs_lo, lo) };
+                        let fhi = if K::BIASED { _mm512_fmadd_ps(qs_hi, hi, qb_hi) } else { _mm512_mul_ps(qs_hi, hi) };
+                        let qlo = _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(flo));
+                        let qhi = _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(fhi));
+                        let dst = b_panel[step_base + s0 + s].as_mut_ptr().add(col_off).cast::<u8>();
+                        _mm_storeu_si128(dst.cast::<__m128i>(), qlo);
+                        _mm_storeu_si128(dst.add(16).cast::<__m128i>(), qhi);
+                        if live < 8 {
+                            b_panel[step_base + s0 + s][col_off + live..col_off + 8].fill(0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 impl<C: Codes, K: Coefficients, V: Vectors> Source for Spans<C, K, V> {

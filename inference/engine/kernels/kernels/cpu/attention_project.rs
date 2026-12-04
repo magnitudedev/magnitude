@@ -25,7 +25,8 @@ fn attention_project_rows<L: Isa, E: Elements>(
         cx.dim_iq() as usize,
         cx.dim_ik() as usize,
     ];
-    let (segment, rows) = projection::segment_rows(group[0], cx.param_rows(), &segments);
+    let step = (cx.param_rows() * (1 + cx.param_bf16_tiles())).min(projection::MAX_ROWS as u64);
+    let (segment, rows) = projection::segment_rows(group[0], step, &segments);
     let weights = [
         cx.arg_query_weight(),
         cx.arg_gate_weight(),

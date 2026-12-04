@@ -78,6 +78,10 @@ impl seismic_lang::device::cpu::Queries for Pool {
     fn worker_cores(&self) -> Option<u64> {
         Some(self.participants as u64)
     }
+
+    fn bf16_tiles(&self) -> Option<bool> {
+        Some(seismic_lang::cpu::host_bf16_tiles())
+    }
 }
 
 impl Executor {

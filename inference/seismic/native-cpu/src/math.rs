@@ -347,6 +347,181 @@ unsafe fn silu_inplace_avx2(values: &mut [f32]) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn sigmoid_mul_slice_avx512(
+    values: &[f32],
+    inv_denom: f32,
+    gates: &[f32],
+    dst: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let v_inv = _mm512_set1_ps(inv_denom);
+    let v_one = _mm512_set1_ps(1.0);
+    let v_zero = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        // SAFETY: caller verified equal lengths and `i + 16 <= n`.
+        unsafe {
+            let v = _mm512_mul_ps(_mm512_loadu_ps(values.as_ptr().add(i)), v_inv);
+            let g = _mm512_loadu_ps(gates.as_ptr().add(i));
+            let exp_neg_g = exp_avx512(_mm512_sub_ps(v_zero, g));
+            _mm512_storeu_ps(dst.as_mut_ptr().add(i), _mm512_div_ps(v, _mm512_add_ps(v_one, exp_neg_g)));
+        }
+        i += 16;
+    }
+    while i < n {
+        dst[i] = (values[i] * inv_denom) / (1.0 + fast_exp(-gates[i]));
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn sigmoid_mul_slice_avx2(
+    values: &[f32],
+    inv_denom: f32,
+    gates: &[f32],
+    dst: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let v_inv = _mm256_set1_ps(inv_denom);
+    let v_one = _mm256_set1_ps(1.0);
+    let v_zero = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        // SAFETY: caller verified equal lengths and `i + 8 <= n`.
+        unsafe {
+            let v = _mm256_mul_ps(_mm256_loadu_ps(values.as_ptr().add(i)), v_inv);
+            let g = _mm256_loadu_ps(gates.as_ptr().add(i));
+            let exp_neg_g = exp_avx2(_mm256_sub_ps(v_zero, g));
+            _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_div_ps(v, _mm256_add_ps(v_one, exp_neg_g)));
+        }
+        i += 8;
+    }
+    while i < n {
+        dst[i] = (values[i] * inv_denom) / (1.0 + fast_exp(-gates[i]));
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn exp_sub_max_inplace_avx512(values: &mut [f32], max_val: f32) -> f32 {
+    use std::arch::x86_64::*;
+    let n = values.len();
+    let v_max = _mm512_set1_ps(max_val);
+    let mut v_sum = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        // SAFETY: `i + 16 <= n`.
+        unsafe {
+            let ptr = values.as_mut_ptr().add(i);
+            let e = exp_avx512(_mm512_sub_ps(_mm512_loadu_ps(ptr), v_max));
+            _mm512_storeu_ps(ptr, e);
+            v_sum = _mm512_add_ps(v_sum, e);
+        }
+        i += 16;
+    }
+    let mut sum = _mm512_reduce_add_ps(v_sum);
+    while i < n {
+        let e = fast_exp(values[i] - max_val);
+        values[i] = e;
+        sum += e;
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn exp_sub_max_inplace_avx2(values: &mut [f32], max_val: f32) -> f32 {
+    use std::arch::x86_64::*;
+    let n = values.len();
+    let v_max = _mm256_set1_ps(max_val);
+    let mut v_sum = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`.
+        unsafe {
+            let ptr = values.as_mut_ptr().add(i);
+            let e = exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(ptr), v_max));
+            _mm256_storeu_ps(ptr, e);
+            v_sum = _mm256_add_ps(v_sum, e);
+        }
+        i += 8;
+    }
+    let lo = _mm256_castps256_ps128(v_sum);
+    let hi = _mm256_extractf128_ps::<1>(v_sum);
+    let s = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(s);
+    let s = _mm_add_ps(s, shuf);
+    let shuf = _mm_movehl_ps(s, s);
+    let mut sum = _mm_cvtss_f32(_mm_add_ss(s, shuf));
+    while i < n {
+        let e = fast_exp(values[i] - max_val);
+        values[i] = e;
+        sum += e;
+        i += 1;
+    }
+    sum
+}
+
+/// Evaluates `values[i] = exp(values[i] - max_val)` in place and returns the
+/// sum of the exponentiated weights, using AVX-512 (16-wide) or AVX2+FMA (8-wide).
+#[inline]
+pub fn exp_sub_max_inplace(values: &mut [f32], max_val: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F detected at runtime.
+            return unsafe { exp_sub_max_inplace_avx512(values, max_val) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2+FMA detected at runtime.
+            return unsafe { exp_sub_max_inplace_avx2(values, max_val) };
+        }
+    }
+    let mut sum = 0.0f32;
+    for v in values.iter_mut() {
+        let e = fast_exp(*v - max_val);
+        *v = e;
+        sum += e;
+    }
+    sum
+}
+
+/// Evaluates `dst[i] = (values[i] * inv_denom) / (1 + exp(-gates[i]))` across
+/// contiguous F32 slices using AVX-512 (16-wide) or AVX2+FMA (8-wide) when
+/// available. Panics if slice lengths differ.
+#[inline]
+pub fn sigmoid_mul_slice(values: &[f32], inv_denom: f32, gates: &[f32], dst: &mut [f32]) {
+    assert_eq!(values.len(), dst.len(), "values slice length must match dst");
+    assert_eq!(gates.len(), dst.len(), "gates slice length must match dst");
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F detected and equal slice lengths asserted above.
+            unsafe { sigmoid_mul_slice_avx512(values, inv_denom, gates, dst) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2+FMA detected and equal slice lengths asserted above.
+            unsafe { sigmoid_mul_slice_avx2(values, inv_denom, gates, dst) };
+            return;
+        }
+    }
+    for ((d, &v), &g) in dst.iter_mut().zip(values).zip(gates) {
+        *d = (v * inv_denom) / (1.0 + fast_exp(-g));
+    }
+}
+
 /// Evaluates `values[i] = silu(values[i])` in place across an F32 slice using
 /// AVX-512 (16-wide) or AVX2+FMA (8-wide) when available, with scalar
 /// [`fast_exp`] fallback.
@@ -566,6 +741,51 @@ mod tests {
                     got[i]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sigmoid_mul_slice_matches_scalar_across_widths() {
+        for &n in &[0usize, 1, 7, 8, 15, 16, 17, 33, 64, 256] {
+            let values: Vec<f32> = (0..n).map(|i| (i as f32 - (n as f32 * 0.5)) * 0.23).collect();
+            let gates: Vec<f32> = (0..n).map(|i| (i as f32 - (n as f32 * 0.5)) * 0.37).collect();
+            let mut got = vec![0.0f32; n];
+            sigmoid_mul_slice(&values, 0.25, &gates, &mut got);
+            for i in 0..n {
+                let expected = (values[i] * 0.25) / (1.0 + (-gates[i]).exp());
+                let tol = 1e-5 * expected.abs().max(1.0);
+                assert!(
+                    (got[i] - expected).abs() <= tol,
+                    "sigmoid_mul_slice n={n} i={i}: got={} expected={expected}",
+                    got[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exp_sub_max_inplace_matches_scalar_across_widths() {
+        for &n in &[0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 64, 128] {
+            let mut vals: Vec<f32> = (0..n).map(|i| (i as f32 - (n as f32 * 0.7)) * 0.31).collect();
+            let orig = vals.clone();
+            let max = orig.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum = exp_sub_max_inplace(&mut vals, max);
+            let mut ref_sum = 0.0f32;
+            for i in 0..n {
+                let expected = fast_exp(orig[i] - max);
+                ref_sum += expected;
+                let tol = 1e-6 * expected.abs().max(1.0);
+                assert!(
+                    (vals[i] - expected).abs() <= tol,
+                    "exp_sub_max_inplace n={n} i={i}: got={} expected={expected}",
+                    vals[i]
+                );
+            }
+            let sum_tol = 1e-5 * ref_sum.abs().max(1.0);
+            assert!(
+                (sum - ref_sum).abs() <= sum_tol,
+                "exp_sub_max_inplace sum n={n}: got={sum} expected={ref_sum}"
+            );
         }
     }
 

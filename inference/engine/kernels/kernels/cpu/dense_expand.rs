@@ -20,7 +20,8 @@ fn dense_expand_rows<L: Isa, E: Elements>(
         cx.dim_h() as usize,
         cx.dim_f() as usize,
     );
-    let rows = projection::item_rows(group[0], cx.param_rows(), f);
+    let step = (cx.param_rows() + (cx.param_rows() / 2) * cx.param_bf16_tiles()).min(projection::MAX_ROWS as u64);
+    let rows = projection::item_rows(group[0], step, f);
     let (gate_weight, up_weight, result) =
         (cx.arg_gate_weight(), cx.arg_up_weight(), cx.result_0());
     let (function, limit) = (cx.arg_activation(), functions::glu_limit(cx.dim_lb()));

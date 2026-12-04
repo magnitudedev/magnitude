@@ -757,10 +757,12 @@ properties! {
     cpu;
     queries {
         worker_cores: Count,
+        bf16_tiles: Support,
     }
     probes {}
     properties {
         units: Count = query(worker_cores);
+        bf16_tiles: Support = query(bf16_tiles);
     }
 }
 
@@ -803,6 +805,7 @@ impl DeviceValues for BackendFloor {
             (BackendName::Vulkan, "max_grid_x" | "max_grid_y" | "max_grid_z") => 65_535,
             (BackendName::Vulkan, _) => 0,
             (BackendName::Cpu, "units") => 1,
+            (BackendName::Cpu, "bf16_tiles") => 0,
             (backend, other) => {
                 panic!("unknown device property `{other}` for backend `{}`", backend.as_str())
             }

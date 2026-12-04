@@ -5124,3 +5124,103 @@ fn gemma4_history_only_decode_and_prefill_match_host_model() {
         }
     }
 }
+
+#[test]
+fn cpu_prefill_k8v4_causal_nan_isolation_and_bf16_precision() {
+    let device = seismic_native_tests::every_device()
+        .into_iter()
+        .find(|d| d.backend() == BackendName::Cpu)
+        .expect("CPU device");
+    // g = 8 (>= 8 grouped heads), w = 2*p + s = 128 (multiple of GROUP = 32)
+    // with history + causal fresh tail so AMX-BF16 `take_bf16_masked` runs on Intel AMX.
+    let geometry = Geometry { kv: 1, g: 8, p: 32, s: 64 };
+    let m = 12usize;
+    let hist = 16usize;
+    let rows = (0..m as i32)
+        .map(|row| Row {
+            spans: vec![(0, hist as i32)],
+            fresh: (0, row + 1),
+            destination: hist as i32 + row,
+            position: hist as i32 + row,
+        })
+        .collect::<Vec<_>>();
+    let case = Case::new(geometry, hist + m, 1, &rows, 101);
+    let encoded = Encoded::new(case.clone());
+    let expected = encoded.expected();
+
+    let mut poisoned_case = case;
+    let w = geometry.w();
+    let last_start = (m - 1) * geometry.kv * w;
+    for i in 0..(geometry.kv * w) {
+        poisoned_case.value[last_start + i] = if i % 2 == 0 { f32::NAN } else { f32::INFINITY };
+    }
+    let poisoned_encoded = Encoded::new(poisoned_case);
+
+    for config in prefill_configs(BackendName::Cpu, geometry) {
+        let kernel = prefill_kernel(&device, geometry, &config);
+        let mut bound = Bound::new(&device, &encoded);
+        let clean = kernel
+            .call(&bound.charges, prefill_args!(bound, encoded.case))
+            .unwrap()
+            .value;
+        check(
+            &format!("cpu bf16 grouped-8 prefill {config:?}"),
+            &encoded,
+            &clean,
+            &bound,
+            &expected,
+        );
+
+        let mut p_bound = Bound::new(&device, &poisoned_encoded);
+        let poisoned = kernel
+            .call(&p_bound.charges, prefill_args!(p_bound, poisoned_encoded.case))
+            .unwrap()
+            .value;
+        let clean_vals = bf16_values(&clean);
+        let poisoned_vals = bf16_values(&poisoned);
+        let prefix_elems = (m - 1) * geometry.kv * geometry.g * w;
+        for i in 0..prefix_elems {
+            assert_eq!(
+                poisoned_vals[i].to_bits(),
+                clean_vals[i].to_bits(),
+                "causal NaN/Inf in future row contaminated prefix output at index {i} ({config:?})"
+            );
+        }
+    }
+
+    // Witness cached-causal layout (`visible = [(0, hist + row)], fresh = (row, row + 1)`,
+    // `destination = hist + row`), matching `target.rs` cached causal prefill:
+    // folding contiguous trailing history spans into `fresh` must produce
+    // bit-for-bit identical output to the equivalent `visible = [(0, hist)], fresh = (0, row + 1)` call.
+    let cached_rows = (0..m as i32)
+        .map(|row| Row {
+            spans: vec![(0, hist as i32 + row)],
+            fresh: (row, row + 1),
+            destination: hist as i32 + row,
+            position: hist as i32 + row,
+        })
+        .collect::<Vec<_>>();
+    let cached_case = Case::new(geometry, hist + m, 1, &cached_rows, 101);
+    let cached_encoded = Encoded::new(cached_case);
+    let kernel = prefill_kernel(&device, geometry, &[("ROWS", 32)]);
+    let mut ref_bound = Bound::new(&device, &encoded);
+    let ref_out = kernel
+        .call(&ref_bound.charges, prefill_args!(ref_bound, encoded.case))
+        .unwrap()
+        .value;
+    let mut c_bound = Bound::new(&device, &cached_encoded);
+    let c_out = kernel
+        .call(&c_bound.charges, prefill_args!(c_bound, cached_encoded.case))
+        .unwrap()
+        .value;
+    let ref_vals = bf16_values(&ref_out);
+    let c_vals = bf16_values(&c_out);
+    assert_eq!(ref_vals.len(), c_vals.len());
+    for (idx, (r, c)) in ref_vals.iter().zip(&c_vals).enumerate() {
+        assert_eq!(
+            r.to_bits(),
+            c.to_bits(),
+            "cached-causal folded prefill diverged from fresh prefill at {idx}: got={c} ref={r}"
+        );
+    }
+}

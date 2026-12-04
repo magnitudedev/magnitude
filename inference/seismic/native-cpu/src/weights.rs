@@ -678,6 +678,24 @@ pub trait Format: Copy + Send + Sync + 'static {
     /// `row` is a row of at least `32 * p + 1` values.
     unsafe fn decode<V: Vectors>(row: &Row, p: usize, k: usize, out: &mut [f32; PACKET]);
 
+    /// Decodes `cols` (`<= 16`) rows from `first` directly into an AMX-INT8 B-panel
+    /// (`b_panel`: `[k_tiles * 16][16]` dwords = `[step][col 0..16][4 i8 codes]`)
+    /// and per-256-value-group `f32` scales (`b_scales`: `[ceil(k/256)][16]`).
+    ///
+    /// # Safety
+    /// `first` addresses `cols` rows of `Self` with `geometry` and `k` values.
+    #[inline(always)]
+    unsafe fn decode_b_panel_i8_256<V: Vectors>(
+        first: *const u8,
+        geometry: &RowGeometry,
+        cols: usize,
+        k: usize,
+        b_panel: &mut [[u32; 16]],
+        b_scales: &mut [[f32; 16]],
+    ) {
+        unsafe { decode_b_panel_i8_256_fallback::<Self, V>(first, geometry, cols, k, b_panel, b_scales) }
+    }
+
     /// `lanes` plus the products of whole packet `p` of `row` and `x`, value
     /// `i` fused into lane `i % LANES` in index order ([`accumulate`]):
     /// its decode into `packet`, then the products; an element whose values
@@ -2789,6 +2807,9 @@ pub trait Coefficients: Copy + Send + Sync + 'static {
     /// `scale * value`.
     const BIASED: bool;
 
+    /// Whether the bias term from [`tile::Side::minimums`] is subtracted.
+    const SUBTRACT_BIAS: bool = false;
+
     /// The (scale, bias) of values `0..16` and `16..32` of packet `at` of
     /// rows of `STORAGE`-value storage groups.
     ///
@@ -4891,6 +4912,7 @@ impl<F: Scale, const EXPONENT: i32, const CODE_EXPONENT: i32, L: Locals, const G
     Coefficients for Hier<F, EXPONENT, CODE_EXPONENT, L, GROUP>
 {
     const BIASED: bool = L::BIAS.is_some();
+    const SUBTRACT_BIAS: bool = Self::SUBTRACT;
     const UNIT: usize = if GROUP < PACKET { GROUP } else { PACKET };
     const INTEGER_UNITS: bool = true;
     const MAGNITUDE: i32 = L::MAGNITUDE;
@@ -5063,6 +5085,36 @@ pub struct PackedRows<C, K, const STORAGE: usize>(PhantomData<(C, K)>);
 
 impl<C: Codes, K: Coefficients, const STORAGE: usize> Format for PackedRows<C, K, STORAGE> {
     #[inline(always)]
+    unsafe fn decode_b_panel_i8_256<V: Vectors>(
+        first: *const u8,
+        geometry: &RowGeometry,
+        cols: usize,
+        k: usize,
+        b_panel: &mut [[u32; 16]],
+        b_scales: &mut [[f32; 16]],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if V::TIER.vector_bytes() == 64
+            && const {
+                C::PANEL.is_some()
+                    && C::LEAST >= i8::MIN as i32
+                    && C::GREATEST <= i8::MAX as i32
+                    && Q8_BLOCK % K::UNIT == 0
+                    && K::UNIT % 4 == 0
+            }
+            && k % Q8_BLOCK == 0
+            && unsafe {
+                tile::decode_b_panel_i8_256_rows8::<C, K, STORAGE, V>(
+                    first, geometry, cols, k, b_panel, b_scales,
+                )
+            }
+        {
+            return;
+        }
+        unsafe { decode_b_panel_i8_256_fallback::<Self, V>(first, geometry, cols, k, b_panel, b_scales) }
+    }
+
+    #[inline(always)]
     unsafe fn decode<V: Vectors>(row: &Row, p: usize, _k: usize, out: &mut [f32; PACKET]) {
         const { assert!(STORAGE % PACKET == 0, "storage groups of whole packets") };
         let at = At::of::<STORAGE>(row, p);
@@ -5079,6 +5131,33 @@ impl<C: Codes, K: Coefficients, const STORAGE: usize> Format for PackedRows<C, K
                     packed_neon::scaled_store(values[half], scale, out);
                 }
             }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if V::TIER.vector_bytes() == 64 {
+            use std::arch::x86_64::*;
+            // SAFETY: `V::TIER.vector_bytes() == 64` guarantees AVX-512F + FMA.
+            unsafe {
+                let codes = C::x86(at);
+                let lo = _mm256_castsi256_si128(codes);
+                let hi = _mm256_extracti128_si256::<1>(codes);
+                let v0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo));
+                let v1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi));
+                let (s0, b0) = coefficients[0];
+                let (s1, b1) = coefficients[1];
+                let r0 = if K::BIASED {
+                    _mm512_fmadd_ps(_mm512_set1_ps(s0), v0, _mm512_set1_ps(b0))
+                } else {
+                    _mm512_mul_ps(_mm512_set1_ps(s0), v0)
+                };
+                let r1 = if K::BIASED {
+                    _mm512_fmadd_ps(_mm512_set1_ps(s1), v1, _mm512_set1_ps(b1))
+                } else {
+                    _mm512_mul_ps(_mm512_set1_ps(s1), v1)
+                };
+                _mm512_storeu_ps(out.as_mut_ptr(), r0);
+                _mm512_storeu_ps(out.as_mut_ptr().add(16), r1);
+            }
+            return;
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -6552,6 +6631,132 @@ pub unsafe fn decode_row<W: Format, V: Vectors>(
     for (p, chunk) in out.chunks_mut(PACKET).enumerate() {
         unsafe { W::decode::<V>(&row, p, k, packet) };
         chunk.copy_from_slice(&packet[..chunk.len()]);
+    }
+}
+
+/// Fallback panel decode for non-`rows8` formats or `k % 256 != 0`: decodes
+/// one 256-value group at a time into a 4 KiB L1-resident stack buffer and
+/// writes the transposed AMX-INT8 B-panel directly (`[step][col 0..16][4 i8]`).
+///
+/// # Safety
+/// `first` addresses `cols` (`<= 16`) rows of `W` with `geometry` and `k` values;
+/// `b_panel.len() >= k.div_ceil(64) * 16` and `b_scales.len() >= k.div_ceil(256)`.
+#[inline(always)]
+pub unsafe fn decode_b_panel_i8_256_fallback<W: Format, V: Vectors>(
+    first: *const u8,
+    geometry: &RowGeometry,
+    cols: usize,
+    k: usize,
+    b_panel: &mut [[u32; 16]],
+    b_scales: &mut [[f32; 16]],
+) {
+    const GROUP: usize = 256;
+    const PACKETS_PER_GROUP: usize = GROUP / PACKET;
+    #[repr(C, align(64))]
+    struct GroupBuf([f32; GROUP]);
+
+    debug_assert!(cols <= 16);
+    let n_groups = k.div_ceil(GROUP);
+    let total_steps = k.div_ceil(64) * 16;
+    let mut buf = GroupBuf([0.0f32; GROUP]);
+    let mut group_words = [[0u32; 64]; 16];
+
+    for s in &mut b_scales[..n_groups] {
+        *s = [0.0; 16];
+    }
+
+    for g in 0..n_groups {
+        let g_start = g * GROUP;
+        let g_end = (g_start + GROUP).min(k);
+        let g_len = g_end - g_start;
+        let step_start = g * 64;
+        let step_count = (total_steps - step_start).min(64);
+        let g_pad_len = step_count * 4;
+        let p_base = g * PACKETS_PER_GROUP;
+        let p_count = g_len.div_ceil(PACKET);
+
+        for r in 0..cols {
+            let row = geometry.row(unsafe { first.add(r * geometry.stride) });
+            for p in 0..p_count {
+                let slot = unsafe {
+                    &mut *buf.0.as_mut_ptr().add(p * PACKET).cast::<[f32; PACKET]>()
+                };
+                unsafe { W::decode::<V>(&row, p_base + p, k, slot) };
+            }
+            let dst = group_words[r].as_mut_ptr().cast::<u8>();
+
+            #[cfg(target_arch = "x86_64")]
+            if V::TIER.vector_bytes() == 64 && g_len == GROUP {
+                use std::arch::x86_64::*;
+                // SAFETY: `V::TIER.vector_bytes() == 64` guarantees AVX-512F.
+                unsafe {
+                    let abs_mask = _mm512_set1_epi32(0x7fff_ffffu32 as i32);
+                    let vinf = _mm512_set1_ps(f32::INFINITY);
+                    let mut vs = [_mm512_setzero_ps(); 16];
+                    let mut vmax0 = _mm512_setzero_ps();
+                    let mut vmax1 = _mm512_setzero_ps();
+                    let mut nonfinite: u16 = 0;
+                    for i in 0..8 {
+                        let a = _mm512_load_ps(buf.0.as_ptr().add(i * 32));
+                        let b = _mm512_load_ps(buf.0.as_ptr().add(i * 32 + 16));
+                        vs[i * 2] = a;
+                        vs[i * 2 + 1] = b;
+                        let aa = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(a), abs_mask));
+                        let ab = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(b), abs_mask));
+                        nonfinite |= _mm512_cmp_ps_mask::<_CMP_NLT_UQ>(aa, vinf);
+                        nonfinite |= _mm512_cmp_ps_mask::<_CMP_NLT_UQ>(ab, vinf);
+                        vmax0 = _mm512_max_ps(vmax0, aa);
+                        vmax1 = _mm512_max_ps(vmax1, ab);
+                    }
+                    let gmax = _mm512_reduce_max_ps(_mm512_max_ps(vmax0, vmax1));
+                    if nonfinite != 0 || gmax == 0.0 {
+                        b_scales[g][r] = if nonfinite != 0 { f32::NAN } else { 0.0 };
+                        std::ptr::write_bytes(dst, 0, g_pad_len);
+                        continue;
+                    }
+                    b_scales[g][r] = gmax / 127.0;
+                    let vinv = _mm512_set1_ps(127.0 / gmax);
+                    for (i, &v) in vs.iter().enumerate() {
+                        let vi = _mm512_cvtps_epi32(_mm512_mul_ps(v, vinv));
+                        let vb = _mm512_cvtsepi32_epi8(vi);
+                        _mm_storeu_si128(dst.add(i * 16).cast::<__m128i>(), vb);
+                    }
+                }
+                continue;
+            }
+
+            let mut gmax = 0.0f32;
+            let mut has_nonfinite = false;
+            for &v in &buf.0[..g_len] {
+                if !v.is_finite() {
+                    has_nonfinite = true;
+                }
+                gmax = gmax.max(v.abs());
+            }
+            if has_nonfinite || gmax == 0.0 {
+                b_scales[g][r] = if has_nonfinite { f32::NAN } else { 0.0 };
+                unsafe { std::ptr::write_bytes(dst, 0, g_pad_len) };
+                continue;
+            }
+            b_scales[g][r] = gmax / 127.0;
+            let inv = 127.0 / gmax;
+            for i in 0..g_len {
+                let q = (buf.0[i] * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
+                unsafe { *dst.add(i) = q as u8 };
+            }
+            if g_len < g_pad_len {
+                unsafe { std::ptr::write_bytes(dst.add(g_len), 0, g_pad_len - g_len) };
+            }
+        }
+        for r in cols..16 {
+            group_words[r][..step_count].fill(0);
+        }
+        for s in 0..step_count {
+            let out = &mut b_panel[step_start + s];
+            for r in 0..16 {
+                out[r] = group_words[r][s];
+            }
+        }
     }
 }
 

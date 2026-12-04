@@ -923,10 +923,9 @@ projection quantized for cpu:
     let SHARED = sum(W, 1 - OWN) for tiled | rows
     let TOTAL_RECIPE = sum(W, (1 - OWN) * operands(W)) for tiled | rows
     let MAX_RECIPE = most(W, (1 - OWN) * operands(W)) for tiled | rows
-    params (ROWS in [8, 16, 4, 2, 1] default 8, arithmetic form INT8 in [0, 1] default greatest where INT8 == 0 or any(W, form(W, INT8) == 1) reference 0 for tiled | rows)
-    where (INT8 == 0 or any(W, form(W, INT8) == 1)) for tiled | rows
-    where (ROWS < 16 or (INT8 == 1 and any(W, form(W, INT8_AMX) == 1))) for tiled | rows
-    scratch quantized bytes (G * ceil_div(M, Q8_ROWS) * Q8_ROWS * ceil_div(K, Q8_VALUES) * Q8_BYTES) operand when (G * M == 1) formed (INT8 == 1) for tiled
+    params (ROWS in [128, 64, 32, 16, 8, 4, 2, 1] default greatest where ROWS == 8 or (ROWS == 64 and device.bf16_tiles == 1) for tiled, ROWS in [32, 16, 8, 4, 2, 1] default 8 for rows, arithmetic form INT8 in [0, 1] default greatest where INT8 == 0 or any(W, form(W, INT8) == 1) reference 0 for tiled | rows, arithmetic BF16_TILES in [0, 1] default greatest where BF16_TILES == device.bf16_tiles for tiled | rows)
+    where (INT8 == 0 or any(W, form(W, INT8) == 1)) and BF16_TILES == device.bf16_tiles and (ROWS <= 32 or BF16_TILES == 1) for tiled | rows
+    scratch quantized bytes (G * ((1 - BF16_TILES * min(1, M / 16)) * ceil_div(M, Q8_ROWS) * Q8_ROWS * Q8_BYTES + BF16_TILES * min(1, M / 16) * ceil_div(M, 16) * 16 * 512) * ceil_div(K, Q8_VALUES)) operand when (G * M == 1) formed (INT8 == 1) for tiled
     scratch quantized bytes (M * ceil_div(K, Q8_VALUES) * Q8_BYTES) operand formed (INT8 == 1) for rows
     scratch rows bytes (G * M * K * 4 * (1 + min(1, min(TOTAL_RECIPE, SHARED * MAX_RECIPE - TOTAL_RECIPE)))) operand rows when (TOTAL_RECIPE == SHARED * MAX_RECIPE) recipe (MAX_RECIPE * (1 - min(1, SHARED * MAX_RECIPE - TOTAL_RECIPE))) for tiled | rows
     scratch quantized bytes (M * ceil_div(K, Q8_VALUES) * Q8_BYTES) operand for emits

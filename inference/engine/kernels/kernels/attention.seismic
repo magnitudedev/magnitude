@@ -359,7 +359,7 @@ native attention_project for cpu from "cpu/attention_project.rs":
     where D > 0
     project quantized tiled (QW, GW, KW, VW, IQW, IKW) over (M, D) operand (hidden normed (input_norm, epsilon))
     launch attention_project_rows:
-        threadgroups (ceil_div(Q, ROWS) + ceil_div(GR, ROWS) + ceil_div(K, ROWS) + ceil_div(V, ROWS) + ceil_div(IQ, ROWS) + ceil_div(IK, ROWS), 1, 1)
+        threadgroups (ceil_div(Q, min(128, ROWS * (1 + BF16_TILES))) + ceil_div(GR, min(128, ROWS * (1 + BF16_TILES))) + ceil_div(K, min(128, ROWS * (1 + BF16_TILES))) + ceil_div(V, min(128, ROWS * (1 + BF16_TILES))) + ceil_div(IQ, min(128, ROWS * (1 + BF16_TILES))) + ceil_div(IK, min(128, ROWS * (1 + BF16_TILES))), 1, 1)
         threads_per_threadgroup (1, 1, 1)
 
 # A row as the model holds it in its activation element A: each value
@@ -1973,15 +1973,21 @@ native attention_prefill_k8v4 for vulkan from "vulkan/attention_prefill_k8v4.com
 # and values (F32) as it absorbs them. W is whole affine groups.
 native attention_prefill_k8v4 for cpu from "cpu/attention_prefill_k8v4.rs":
     static (P, S, I, U, F, NQ, N, NV, KC, KP, VC, VP, SK, RA, RT, RO, VK)
-    params (ROWS in [16, 8, 32, 4] default 16)
-    where NQ <= 1 and RA <= 1 and RT <= 1 and RO <= 1 and (RO == 0 or (P > 0 and I == 0 and U == 0)) and VK == 0 and SK <= 1 and 32 * KC == AFFINE_KEY_BITS * (2 * P + S) and 32 * VC == AFFINE_VALUE_BITS * (2 * P + S) and AFFINE_GROUP * KP == 2 * (2 * P + S) and KP == VP and (I == 0 or I == 2 * P + S) and (U == 0 or U == 1 or U == 2 * P + S) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and (2 * P + S) % AFFINE_GROUP == 0
+    params (ROWS in [32, 16, 8, 4] default 32, arithmetic BF16_TILES in [0, 1] default greatest where BF16_TILES == device.bf16_tiles)
+    where BF16_TILES == device.bf16_tiles and NQ <= 1 and RA <= 1 and RT <= 1 and RO <= 1 and (RO == 0 or (P > 0 and I == 0 and U == 0)) and VK == 0 and SK <= 1 and 32 * KC == AFFINE_KEY_BITS * (2 * P + S) and 32 * VC == AFFINE_VALUE_BITS * (2 * P + S) and AFFINE_GROUP * KP == 2 * (2 * P + S) and KP == VP and (I == 0 or I == 2 * P + S) and (U == 0 or U == 1 or U == 2 * P + S) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and (2 * P + S) % AFFINE_GROUP == 0
     scratch queries bytes (M * KV * G * (2 * P + S) * 4)
     scratch keys bytes (M * KV * (2 * P + S) * 4)
     scratch values bytes (M * KV * (2 * P + S) * 4)
+    scratch k_panels bytes (KV * ceil_div(M, 128) * 256 * (2 * P + S)) when F == 1 and BF16_TILES == 1 and dense_bytes(A) == 2
+    scratch v_panels bytes (KV * ceil_div(M, 128) * 256 * (2 * P + S)) when F == 1 and BF16_TILES == 1 and dense_bytes(A) == 2
+    scratch kv_meta bytes (KV * ceil_div(M, 128) + 8) when F == 1 and BF16_TILES == 1 and dense_bytes(A) == 2
     launch attention_prefill_k8v4_prepare:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (1, 1, 1)
         shared_bytes (P * 8)
+    launch attention_prefill_k8v4_pack_kv when F == 1 and BF16_TILES == 1 and dense_bytes(A) == 2:
+        threadgroups (ceil_div(M, 128), KV, 1)
+        threads_per_threadgroup (1, 1, 1)
     launch attention_prefill_k8v4_attend:
         threadgroups (ceil_div(M, max(1, min(ROWS, M / ceil_div(device.units, KV)))), KV, 1)
         threads_per_threadgroup (1, 1, 1)
