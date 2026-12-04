@@ -2495,7 +2495,7 @@ fn worker_device_bytes_price_the_context_and_kernels() {
         BackendName::Vulkan,
         BackendName::Cuda,
     ] {
-        let costs = DeviceProcessCosts::of(backend);
+        let costs = DeviceProcessCosts::of(backend, None);
         let device = DeviceProcessBytes::derive(backend, 40, [], None).unwrap();
         assert_eq!(
             device,
@@ -2514,14 +2514,94 @@ fn worker_device_bytes_price_the_context_and_kernels() {
         let device = DeviceProcessBytes::derive(unified, 40, [], None).unwrap();
         assert_eq!(device.bytes().unwrap(), 0);
     }
-    // A CUDA context is outside the usable capacity, and its blocks'
-    // free space beyond the weights' stranded tails is taken from room
-    // no charge needs.
+    // A CUDA context is outside the usable capacity, and both CUDA and Vulkan
+    // bound shared blocks to unused room via `charge_block_for` + replay so
+    // empty allocations carry zero flat slack.
     let cuda = DeviceProcessBytes::derive(BackendName::Cuda, 40, [], None).unwrap();
     assert_eq!(cuda.bytes().unwrap(), 0);
-    let vulkan = DeviceProcessBytes::derive(BackendName::Vulkan, 40, [], None).unwrap();
-    assert!(vulkan.context > 0 && vulkan.programs > 0 && vulkan.slack > 0);
+    let vulkan_default = DeviceProcessBytes::derive(BackendName::Vulkan, 40, [], None).unwrap();
+    assert!(vulkan_default.context > 0 && vulkan_default.programs > 0 && vulkan_default.slack == 0);
+    let vulkan_radv = DeviceProcessBytes::derive_for_driver(
+        BackendName::Vulkan,
+        Some("vulkan driver 3 version 25.0.7"),
+        40,
+        [],
+        None,
+    )
+    .unwrap();
+    assert!(vulkan_radv.programs < vulkan_default.programs && vulkan_radv.slack == 0);
+    let vulkan_nvidia = DeviceProcessBytes::derive_for_driver(
+        BackendName::Vulkan,
+        Some("vulkan driver 4 version 580.178"),
+        40,
+        [],
+        None,
+    )
+    .unwrap();
+    assert!(
+        vulkan_nvidia.context < vulkan_radv.context
+            && vulkan_nvidia.programs < vulkan_radv.programs
+            && vulkan_nvidia.slack == 0
+    );
     assert!(DeviceProcessBytes::derive(BackendName::Vulkan, u64::MAX, [], None).is_err());
+}
+
+/// On a non-ReBAR discrete Vulkan GPU whose `Contract::Upload` lands in host RAM
+/// (a small PCIe BAR window `<= WINDOW_BYTES`), `recorded_graph_upload_bytes`
+/// (argument chunks allocated from `pools.upload()`) is placed in host RAM
+/// rather than device VRAM, matching `ResourcePlan::recorded_graph_demand`.
+/// On a ReBAR discrete Vulkan GPU (`rtx3090`), it remains in device VRAM.
+#[test]
+fn recorded_graph_upload_bytes_follow_contract_upload_on_split_vulkan() {
+    let rtx3090 = recorded::rtx3090();
+    let rtx_vulkan = executor(&rtx3090, BackendName::Vulkan);
+
+    // Non-ReBAR discrete Vulkan (246 MiB BAR -> `Contract::Upload` lands in host RAM).
+    let mut non_rebar_reports = seismic::fixtures::rtx3090_host();
+    non_rebar_reports.vulkan.push(seismic::fixtures::vulkan(
+        seismic::fixtures::rtx3090_uuid(),
+        "NVIDIA GeForce GTX 1060 6GB",
+        "vulkan driver 4 version 580.178",
+        false,
+        &[(6 << 30, true), (18 << 30, false), (246 << 20, true)],
+        &[&["DL"], &["HV|HC", "HV|HC|C"], &["DL|HV|HC"]],
+        4 << 30,
+        None,
+    ));
+    let non_rebar = seismic::fixtures::topology(&non_rebar_reports);
+    let non_rebar_vulkan = executor(&non_rebar, BackendName::Vulkan);
+
+    let device_weights = 16 << 20;
+    let host_tables = 2 << 20;
+    let recorded_upload = 519 << 20;
+    let mut charge = fixture_charge(
+        device_weights + AttestedPrograms::DEVICE_BYTES + recorded_upload,
+        0,
+    );
+    charge.weight_demand = ClaimDemand {
+        device: device_weights,
+        ..Default::default()
+    };
+    charge.bounds.recorded_graph_bytes = recorded_upload;
+    charge.bounds.recorded_graph_upload_bytes = recorded_upload;
+    charge.host_table_bytes = host_tables;
+
+    // ReBAR Vulkan: `Contract::Upload` lands in VRAM.
+    assert_eq!(
+        charge.store_demands(&rtx3090, rtx_vulkan).unwrap(),
+        crate::StoreDemands::Split {
+            device: device_weights + AttestedPrograms::DEVICE_BYTES + recorded_upload,
+            host: host_tables,
+        }
+    );
+    // Non-ReBAR Vulkan: `Contract::Upload` lands in host RAM.
+    assert_eq!(
+        charge.store_demands(&non_rebar, non_rebar_vulkan).unwrap(),
+        crate::StoreDemands::Split {
+            device: device_weights + AttestedPrograms::DEVICE_BYTES,
+            host: host_tables + recorded_upload,
+        }
+    );
 }
 
 /// Regression test for tight-store CUDA block-allocator packing on binding

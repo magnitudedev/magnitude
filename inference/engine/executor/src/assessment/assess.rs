@@ -1177,12 +1177,14 @@ impl StructuralCharge {
             .map_err(AssessmentError::Plan)
     }
 
-    /// Single-owner derivation of `DeviceProcessBytes` from a backend, kernel
-    /// count, certified graph binding constants, device allocations, per-component
-    /// weight/state demand, and optional budget spare room.
+    /// Single-owner derivation of `DeviceProcessBytes` from a backend, driver
+    /// identity, kernel count, certified graph binding constants, device
+    /// allocations, per-component weight/state demand, and optional budget
+    /// spare room.
     #[allow(clippy::too_many_arguments)]
     fn derive_device_process(
         backend: seismic::BackendName,
+        driver: Option<&str>,
         kernels: u64,
         graph: &AssessmentGraphResourceBounds,
         allocations: impl IntoIterator<Item = (usize, u64)>,
@@ -1202,8 +1204,9 @@ impl StructuralCharge {
                 .saturating_add(startup_state_bytes);
             budget.device_spare_budget(committed)
         });
-        DeviceProcessBytes::derive(
+        DeviceProcessBytes::derive_for_driver(
             backend,
+            driver,
             kernels,
             allocations
                 .into_iter()
@@ -1230,6 +1233,7 @@ impl StructuralCharge {
         budget: Option<&crate::planning::MemoryBudget>,
     ) -> Result<(HostProcessBytes, DeviceProcessBytes), AssessmentError> {
         let backend = draft.device().backend();
+        let driver = draft.device().executor().driver();
         let load = draft.load();
         let host_process =
             HostProcessBytes::from_graph_bounds(definition, draft.programs(), graph, backend)
@@ -1242,6 +1246,7 @@ impl StructuralCharge {
             .map_err(AssessmentError::Memory)?;
         let device_process = Self::derive_device_process(
             backend,
+            Some(driver),
             host_process.kernels,
             graph,
             allocations,
@@ -1568,6 +1573,7 @@ impl StructuralCharge {
                 .map_err(AssessmentError::Memory)?;
             let device_process = Self::derive_device_process(
                 draft.device().backend(),
+                Some(draft.device().executor().driver()),
                 self.host_process.kernels,
                 &self.graph,
                 allocations,
@@ -1644,16 +1650,25 @@ impl StructuralCharge {
         let allocations = model
             .device_allocations_for_bank(&sized_bank)
             .map_err(AssessmentError::Memory)?;
-        let device_process = Self::derive_device_process(
-            model.backend,
-            self.host_process.kernels,
-            &self.graph,
-            allocations,
-            components,
-            deferred_bank_bytes,
-            state_bytes.1,
-            Some(budget),
-        )?;
+        let target_binding_constants = self
+            .graph
+            .binding_constant_allocations
+            .iter()
+            .filter(|&&(owner, _)| owner == 3)
+            .fold(0u64, |acc, &(_, bytes)| acc.saturating_add(bytes));
+        let committed = components
+            .peak_committed_device_bytes(deferred_bank_bytes, target_binding_constants)
+            .saturating_add(state_bytes.1);
+        let device_process = self
+            .device_process
+            .with_replayed_slack(
+                model.backend,
+                allocations
+                    .into_iter()
+                    .chain(self.graph.binding_constant_allocations.iter().copied()),
+                Some(budget.device_spare_budget(committed)),
+            )
+            .map_err(AssessmentError::Memory)?;
         let load_largest_allocation = model
             .largest_single_device_allocation(&sized_bank)
             .map_err(AssessmentError::Memory)?;

@@ -5407,6 +5407,7 @@ impl ExecutorCosts {
         let (backings, kernels) = Self::backings(topology, executor)?;
         let process = crate::planning::measurement_process_bytes(
             executor.backend(),
+            Some(executor.driver()),
             kernels,
             topology.shared_ranges_lie_in_device_memory(executor),
         )

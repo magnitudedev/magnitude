@@ -338,7 +338,8 @@ struct DeviceProcessCosts {
 impl DeviceProcessCosts {
     /// Measured by the rig's memory procedure at `--backend cuda|vulkan`
     /// (`inference/evaluation/rig`, `host/memory.py`) on an A10G, an L40S
-    /// and an A10 (CUDA) and a Radeon PRO V710 (Vulkan, Linux and Windows).
+    /// and an A10 (CUDA), a Radeon PRO V710 (Vulkan, Linux RADV and Windows
+    /// AMDVLK), and a GTX 1060 6 GB (Vulkan, Linux NVIDIA proprietary).
     ///
     /// CUDA: what the device lost beyond what the engine holds (`held`) is
     /// the process's context (within 20 MB), and the usable capacity
@@ -348,71 +349,95 @@ impl DeviceProcessCosts {
     /// showed no device cost. Their stack is the driver's per-thread stack
     /// reservation, which every context makes when it is retained
     /// (`seismic_cuda`'s reserved stack), so the capacity excludes it too.
-    /// Vulkan: the device's creation (67–74 MB)
-    /// takes from the heap or budget that is the capacity, and the driver
-    /// objects beyond the charge grow with the kernels (at most 7.5 MB each
-    /// on Windows, 3.5 MB on Linux).
+    ///
+    /// Vulkan: the device's creation takes from the heap or budget that is
+    /// the capacity, and the driver objects beyond the charge grow with the
+    /// prepared kernels, varying by Vulkan driver implementation
+    /// (`VkDriverId` encoded in `seismic::Identity::driver` as
+    /// `"vulkan driver <id> version ..."`):
+    /// - `VK_DRIVER_ID_NVIDIA_PROPRIETARY` (4): measured 6.5 MB context and
+    ///   0.33 MB/kernel on Linux GTX 1060, and 13.7 MB context and
+    ///   0.70 MB/kernel on Linux GTX 1650 (driver 615.71.09); budgeted at
+    ///   16 MB + 1.0 MB/kernel.
+    /// - `VK_DRIVER_ID_MESA_RADV` (3): measured 67 MB context and 3.5 MB/kernel
+    ///   on Linux Radeon PRO V710.
+    /// - `VK_DRIVER_ID_AMD_PROPRIETARY` (1) and any unmeasured driver: measured
+    ///   74 MB context and 7.5 MB/kernel on Windows Radeon PRO V710.
     ///
     /// The block allocator holds free space beside the charge; it depends on
-    /// the order of allocations, not on a count the plan fixes. On CUDA every
-    /// block is sized within the room the device account has left, less the
-    /// free space the blocks already hold (`seismic_cuda`'s
-    /// `allocate_within`), and a doubled block that does not fit it holds
-    /// only its allocation, so a shared block's free space is taken only
-    /// from room no charge needs, and the next allocation that fits it goes
-    /// there. The 0.28–1.04 GB measured on roomy devices was such free
-    /// space, not demand: an A10-8Q serving MiniCPM5 2B Q8 at 32K held
-    /// 3.6 GiB at load and 4.5 GiB after a 31K-token request, its context
-    /// and the desktop included, against 5.1 GiB charged with one block cap
-    /// of it. What no allocation can use is the tail of a block an
-    /// allocation holds as its own (`takes_own_block`), which the weights'
-    /// replay gives (`DeviceProcessBytes::derive`), so CUDA's measured cost
-    /// is none. On Vulkan, whose upload storage has blocks the room does not
-    /// bound, it reached 1.151 GB on both systems, the most measured. Metal
-    /// and the CPU are unified: their kernels and runtime are measured in
-    /// the worker's host bytes.
-    fn of(backend: BackendName) -> Self {
+    /// the order of allocations, not on a count the plan fixes. Both CUDA and
+    /// Vulkan size every block within the room the store's own account and
+    /// live heap budget have left (`charge_block_for` + `Entry::remaining_claim_bytes`
+    /// and `trim_for_room`), stepping down or holding only its allocation when
+    /// tight, so a shared block's free space is taken only from room no charge
+    /// needs and the next allocation that fits goes there. What no allocation
+    /// can reuse is the tail of a block an allocation holds as its own
+    /// (`takes_own_block`) or clamped shared-block granularity slack, which
+    /// the weights' replay gives (`DeviceProcessBytes::derive_for_driver`), so
+    /// both CUDA and Vulkan have zero flat block slack. Metal and the CPU are
+    /// unified: their kernels and runtime are measured in the worker's host bytes.
+    fn of(backend: BackendName, driver: Option<&str>) -> Self {
         match backend {
-            BackendName::Metal | BackendName::Cpu => Self {
+            BackendName::Metal | BackendName::Cpu | BackendName::Cuda => Self {
                 context: 0,
                 per_kernel: 0,
                 slack: 0,
             },
-            BackendName::Cuda => Self {
-                context: 0,
-                per_kernel: 0,
-                slack: 0,
-            },
-            BackendName::Vulkan => Self {
-                context: VULKAN_CONTEXT,
-                per_kernel: VULKAN_PER_KERNEL,
-                slack: VULKAN_BLOCK_SLACK,
-            },
+            BackendName::Vulkan => {
+                let (context, per_kernel) = match vulkan_driver_id(driver) {
+                    Some(VK_DRIVER_ID_NVIDIA_PROPRIETARY) => {
+                        (VULKAN_NVIDIA_CONTEXT, VULKAN_NVIDIA_PER_KERNEL)
+                    }
+                    Some(VK_DRIVER_ID_MESA_RADV) => (VULKAN_RADV_CONTEXT, VULKAN_RADV_PER_KERNEL),
+                    _ => (VULKAN_DEFAULT_CONTEXT, VULKAN_DEFAULT_PER_KERNEL),
+                };
+                Self {
+                    context,
+                    per_kernel,
+                    slack: 0,
+                }
+            }
         }
     }
 }
 
-const VULKAN_CONTEXT: u64 = 74_000_000;
-const VULKAN_PER_KERNEL: u64 = 7_500_000;
-const VULKAN_BLOCK_SLACK: u64 = 1_151_000_000;
+/// Khronos `VkDriverId` values encoded by `seismic-vulkan` in
+/// `seismic::Identity::driver` (`"vulkan driver <id> version ..."`).
+const VK_DRIVER_ID_MESA_RADV: i32 = 3;
+const VK_DRIVER_ID_NVIDIA_PROPRIETARY: i32 = 4;
+
+fn vulkan_driver_id(driver: Option<&str>) -> Option<i32> {
+    driver?
+        .strip_prefix("vulkan driver ")?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+const VULKAN_DEFAULT_CONTEXT: u64 = 74_000_000;
+const VULKAN_DEFAULT_PER_KERNEL: u64 = 7_500_000;
+const VULKAN_RADV_CONTEXT: u64 = 67_000_000;
+const VULKAN_RADV_PER_KERNEL: u64 = 3_500_000;
+const VULKAN_NVIDIA_CONTEXT: u64 = 16_000_000;
+const VULKAN_NVIDIA_PER_KERNEL: u64 = 1_000_000;
 
 impl DeviceProcessBytes {
-    /// The device bytes of a load on `backend` that prepares `kernels`
-    /// native kernels (`HostProcessBytes::kernels`) and whose weights
-    /// allocate `allocations` of the device's memory in order
+    /// The device bytes of a load on `backend` (with optional topology driver
+    /// string) that prepares `kernels` native kernels (`HostProcessBytes::kernels`)
+    /// and whose weights allocate `allocations` of the device's memory in order
     /// (`ModelLoadPlan::device_allocations`). The blocks' free space is the
     /// measured allowance, or what those allocations strand when replayed
-    /// through the backend's own block rule
-    /// (`seismic::device_block_packing`), whichever is more: the tails of
-    /// the blocks an allocation holds as its own, which no later allocation
-    /// can use.
-    pub fn derive(
+    /// through the backend's own block rule (`seismic::device_block_packing`),
+    /// whichever is more.
+    pub fn derive_for_driver(
         backend: BackendName,
+        driver: Option<&str>,
         kernels: u64,
         allocations: impl IntoIterator<Item = (usize, u64)>,
         spare_budget: Option<u64>,
     ) -> Result<Self, String> {
-        let costs = DeviceProcessCosts::of(backend);
+        let costs = DeviceProcessCosts::of(backend, driver);
         let stranded = replayed_stranded_bytes(backend, allocations, spare_budget)?;
         Ok(Self {
             context: costs.context,
@@ -421,6 +446,33 @@ impl DeviceProcessBytes {
                 .checked_mul(kernels)
                 .ok_or("prepared program device bytes overflow")?,
             slack: costs.slack.max(stranded),
+        })
+    }
+
+    /// Convenience wrapper over [`Self::derive_for_driver`] using conservative
+    /// backend-default driver costs (`driver = None`).
+    pub fn derive(
+        backend: BackendName,
+        kernels: u64,
+        allocations: impl IntoIterator<Item = (usize, u64)>,
+        spare_budget: Option<u64>,
+    ) -> Result<Self, String> {
+        Self::derive_for_driver(backend, None, kernels, allocations, spare_budget)
+    }
+
+    /// Re-evaluate block-packing `slack` for updated `allocations` and
+    /// `spare_budget`, preserving this device's already-derived `context` and
+    /// `programs` bytes.
+    pub fn with_replayed_slack(
+        self,
+        backend: BackendName,
+        allocations: impl IntoIterator<Item = (usize, u64)>,
+        spare_budget: Option<u64>,
+    ) -> Result<Self, String> {
+        let stranded = replayed_stranded_bytes(backend, allocations, spare_budget)?;
+        Ok(Self {
+            slack: stranded,
+            ..self
         })
     }
 
@@ -672,8 +724,13 @@ impl HostProcessCosts {
 /// storage: its device bytes for `kernels` programs (`DeviceProcessBytes`), and where that
 /// storage is host RAM (`host`, a unified device), its runtime and programs' host bytes
 /// (`HostProcessCosts`), which a load's worker is charged for the same.
-pub fn measurement_process_bytes(backend: BackendName, kernels: u64, host: bool) -> Result<u64, String> {
-    let device = DeviceProcessBytes::derive(backend, kernels, [], None)?.bytes()?;
+pub fn measurement_process_bytes(
+    backend: BackendName,
+    driver: Option<&str>,
+    kernels: u64,
+    host: bool,
+) -> Result<u64, String> {
+    let device = DeviceProcessBytes::derive_for_driver(backend, driver, kernels, [], None)?.bytes()?;
     if !host {
         return Ok(device);
     }
@@ -2715,9 +2772,8 @@ impl AssessmentMemoryCharge {
             .device_allocations()?
             .into_iter()
             .chain(self.binding_constant_allocations.iter().copied());
-        let device_process = DeviceProcessBytes::derive(
+        let device_process = self.bounds.device_process.with_replayed_slack(
             backend,
-            self.bounds.host_process.kernels,
             allocations,
             Some(budget.device_spare_budget(committed)),
         )?;
@@ -2803,36 +2859,60 @@ impl AssessmentMemoryCharge {
             .unwrap_or(0))
     }
 
-    /// Decompose `bounds.graph_upload_bytes` on a split topology through the
-    /// single runtime footprint authority (`seismic::UploadRegionFootprint`) and
-    /// `StoreDemands::from_claim_demand`, returning
+    /// Decompose `bounds.graph_upload_bytes` (startup graph upload regions) and
+    /// `bounds.recorded_graph_upload_bytes` (recorded-graph argument chunks on
+    /// `Contract::Upload`, matching `ResourcePlan::recorded_graph_demand`) on a
+    /// split topology through `StoreDemands::from_claim_demand`, returning
     /// `(device_reduction_from_single_count, host_addition)`.
     fn split_graph_upload_adjustment(
         &self,
         topology: &DeviceTopology,
         executor: &Executor,
     ) -> Result<(u64, u64), String> {
-        if self.bounds.graph_upload_bytes == 0 {
-            return Ok((0, 0));
+        let mut device_reduction = 0u64;
+        let mut host_addition = 0u64;
+        if self.bounds.graph_upload_bytes > 0 {
+            let mirrors = seismic::mirrors_upload_to_device(topology, executor);
+            let footprint = seismic::UploadRegionFootprint::of(&[self.bounds.graph_upload_bytes], mirrors)
+                .ok_or_else(|| "graph upload footprint overflows".to_owned())?;
+            let placed = StoreDemands::from_claim_demand(
+                topology,
+                executor,
+                ClaimDemand {
+                    device: footprint.device,
+                    upload: footprint.upload,
+                    ..Default::default()
+                },
+            )?;
+            device_reduction = self
+                .bounds
+                .graph_upload_bytes
+                .checked_sub(placed.device_bytes())
+                .ok_or_else(|| "device graph upload exceeds planned graph upload".to_owned())?;
+            host_addition = placed.host_store_bytes().unwrap_or(0);
         }
-        let mirrors = seismic::mirrors_upload_to_device(topology, executor);
-        let footprint = seismic::UploadRegionFootprint::of(&[self.bounds.graph_upload_bytes], mirrors)
-            .ok_or_else(|| "graph upload footprint overflows".to_owned())?;
-        let placed = StoreDemands::from_claim_demand(
-            topology,
-            executor,
-            ClaimDemand {
-                device: footprint.device,
-                upload: footprint.upload,
-                ..Default::default()
-            },
-        )?;
-        let device_reduction = self
-            .bounds
-            .graph_upload_bytes
-            .checked_sub(placed.device_bytes())
-            .ok_or_else(|| "device graph upload exceeds planned graph upload".to_owned())?;
-        Ok((device_reduction, placed.host_store_bytes().unwrap_or(0)))
+        if self.bounds.recorded_graph_upload_bytes > 0 {
+            let placed = StoreDemands::from_claim_demand(
+                topology,
+                executor,
+                ClaimDemand {
+                    upload: self.bounds.recorded_graph_upload_bytes,
+                    ..Default::default()
+                },
+            )?;
+            let recorded_reduction = self
+                .bounds
+                .recorded_graph_upload_bytes
+                .checked_sub(placed.device_bytes())
+                .ok_or_else(|| "device recorded graph upload exceeds planned recorded graph upload".to_owned())?;
+            device_reduction = device_reduction
+                .checked_add(recorded_reduction)
+                .ok_or_else(|| "graph upload device reduction overflows".to_owned())?;
+            host_addition = host_addition
+                .checked_add(placed.host_store_bytes().unwrap_or(0))
+                .ok_or_else(|| "graph upload host addition overflows".to_owned())?;
+        }
+        Ok((device_reduction, host_addition))
     }
 
     /// Per-store memory demand decomposed once from [`Self::weight_demand`] and
