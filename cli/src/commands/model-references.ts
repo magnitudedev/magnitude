@@ -4,6 +4,7 @@ import {
   ExploreGroupIdSchema,
   HuggingFaceRepositoryIdSchema,
   ModelIdSchema,
+  type ContextChoice,
   type DrafterReference,
   type ExploreGroupId,
   type HuggingFaceRepositoryId,
@@ -173,4 +174,21 @@ export const drafterReferenceArgument = (reference: DrafterReference): string =>
     case "HuggingFace": return `${reference.repository}/${reference.path}`
     case "Local": return reference.path
   }
+}
+
+export const MINIMUM_CONTEXT_TOKENS = 4_096
+
+/** Parses `auto`, `<n>k` (e.g. `24k`, `64k`), `<n>m` (e.g. `1m`), or an exact positive token count. */
+export const parseContextArgument = (input: string): Effect.Effect<ContextChoice, ModelCommandError> => {
+  const value = input.trim().toLowerCase()
+  if (value === "auto") return Effect.succeed({ _tag: "Auto" })
+  const invalid = "Context must be auto, a size like 24k, 64k, or 1m, or a token count of at least 4096"
+  const match = /^(\d+)(k|m)?$/.exec(value)
+  if (match === null) return fail(invalid)
+  const amount = Number(match[1])
+  const unit = match[2]
+  const multiplier = unit === "m" ? 1_048_576 : unit === "k" ? 1_024 : 1
+  const tokens = amount * multiplier
+  if (!Number.isSafeInteger(tokens) || tokens < MINIMUM_CONTEXT_TOKENS) return fail(invalid)
+  return Effect.succeed({ _tag: "Fixed", tokens })
 }

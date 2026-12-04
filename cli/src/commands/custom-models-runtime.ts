@@ -1,21 +1,34 @@
 import {
   AutomaticModelLocationKindSchema,
+  comparisonTokensPerSecond,
+  ContextCandidatesResponseSchema,
+  ContextChoiceSchema,
   ModelIdSchema,
   ModelLocationSchema,
   Models,
   type AutomaticModelLocationKind,
+  type ContextCandidatesResponse,
+  type ContextChoice,
+  type ContextRungPreview,
   type ModelId,
   type ModelLocation,
   type ModelLocationKind,
   type ModelLocationState,
 } from "@magnitudedev/sdk"
-import { shownModelLocationPaths, unreadableModelLocationMessage } from "@magnitudedev/client-common"
+import {
+  formatMemorySize,
+  formatSpeculativeMethod,
+  shownModelLocationPaths,
+  unreadableModelLocationMessage,
+} from "@magnitudedev/client-common"
 import { Effect, Option, Schema } from "effect"
 import { resolveDrafterChoice } from "./hugging-face-runtime"
-import { withClient, withResolvedModelId, type CliModelsClient } from "./inference-client"
+import { addressableModels, readCatalog, withClient, withResolvedModelId, type CliModelsClient } from "./inference-client"
+import { formatContext } from "./inference-format"
 import {
   absolutePath,
   ModelCommandError,
+  parseContextArgument,
   parseDrafterArgument,
   type DrafterArgument,
 } from "./model-references"
@@ -62,6 +75,128 @@ export const setModelDrafter = (modelInput: string, drafterInput: string, option
   render: ({ result, requested }) => renderSetDrafter(result, requested),
   json: asJson(options, jsonDocument(SetDrafterResultSchema, ({ result }: { readonly result: SetDrafterResult }) => result)),
 })
+
+export const SetContextResultSchema = Schema.Struct({
+  modelId: ModelIdSchema,
+  context: ContextChoiceSchema,
+})
+export type SetContextResult = typeof SetContextResultSchema.Type
+
+export const ContextRungsViewSchema = Schema.extend(
+  Schema.Struct({
+    modelId: ModelIdSchema,
+    current: ContextChoiceSchema,
+  }),
+  ContextCandidatesResponseSchema,
+)
+export type ContextRungsView = typeof ContextRungsViewSchema.Type
+
+const rungPlacementLabel = (rung: ContextRungPreview): string => Option.match(rung.residency, {
+  onNone: () => "—",
+  onSome: (residency) => {
+    if (residency._tag === "Resident") return "All in memory"
+    const pct = Math.round((residency.bank.slots / residency.bank.experts) * 100)
+    return `Streamed (${pct}% in memory)`
+  },
+})
+
+const rungSpeedLabel = (rung: ContextRungPreview): string => Option.match(rung.residency, {
+  onNone: () => "—",
+  onSome: (residency) => {
+    if (residency.performance._tag === "Pending") return "Measuring…"
+    return Option.match(comparisonTokensPerSecond(residency.performance, rung.tokens), {
+      onNone: () => "—",
+      onSome: (tps) => `~${Math.round(tps)} tok/s`,
+    })
+  },
+})
+
+const rungNotesLabel = (rung: ContextRungPreview, autoRung: Option.Option<number>): string => {
+  const notes: string[] = []
+  if (Option.contains(autoRung, rung.tokens)) notes.push("Auto")
+  if (rung.isNative) notes.push("Native max")
+  if (Option.isSome(rung.drafterEffect)) {
+    const method = formatSpeculativeMethod(rung.drafterEffect.value.method)
+    notes.push(rung.drafterEffect.value._tag === "Unlocks" ? `Unlocks ${method}` : `Without ${method}`)
+  }
+  return notes.length > 0 ? notes.join(" · ") : "—"
+}
+
+export const renderContextRungs = (view: ContextRungsView): string => {
+  const currentLabel = view.current._tag === "Auto"
+    ? Option.match(view.autoRung, {
+        onNone: () => "Automatic (needs smaller context)",
+        onSome: (tokens) => `Automatic (${formatContext(tokens)})`,
+      })
+    : `${formatContext(view.current.tokens)} (custom)`
+  const activeTokens = view.current._tag === "Fixed"
+    ? Option.some(view.current.tokens)
+    : view.autoRung
+  const exampleRung = view.rungs.find((rung) => rung.fits)?.tokens
+  return ensureTrailingNewline([
+    `Context options for ${view.modelId}`,
+    `Current: ${currentLabel} · Native max: ${formatContext(view.nativeLimit)}`,
+    "",
+    renderTable(view.rungs, [
+      {
+        heading: "CONTEXT",
+        value: (rung) => `${formatContext(rung.tokens)}${Option.contains(activeTokens, rung.tokens) ? " *" : ""}`,
+      },
+      {
+        heading: "FIT",
+        value: (rung) => rung.fits
+          ? "Fits"
+          : `Needs ${formatMemorySize(Option.getOrElse(rung.shortfallBytes, () => 0), { rounding: "up" })} more`,
+      },
+      { heading: "MEMORY", value: (rung) => formatMemorySize(rung.memoryBytes) },
+      { heading: "PLACEMENT", value: rungPlacementLabel },
+      { heading: "SPEED", value: rungSpeedLabel },
+      { heading: "NOTES", value: (rung) => rungNotesLabel(rung, view.autoRung) },
+    ]).trimEnd(),
+    "",
+    `Change: magnitude models context ${view.modelId} <auto${exampleRung !== undefined ? ` | ${formatContext(exampleRung).toLowerCase()}` : ""}>`,
+  ].join("\n"))
+}
+
+export const renderSetContext = (result: SetContextResult): string =>
+  result.context._tag === "Auto"
+    ? `Context for ${result.modelId} set to automatic.\n`
+    : `Context for ${result.modelId} set to ${formatContext(result.context.tokens)}.\n`
+
+export const manageModelContext = (
+  modelInput: string,
+  contextInput: string | undefined,
+  options: JsonOption = {},
+) => {
+  if (contextInput === undefined) {
+    return commandEffect({
+      effect: withResolvedModelId(modelInput, (client, modelId) => Effect.gen(function* () {
+        const [catalog, response] = yield* Effect.all([
+          readCatalog(client),
+          client.models.listContextRungs({ target: { _tag: "Model", modelId } }),
+        ])
+        const model = catalog._tag === "Initializing"
+          ? undefined
+          : addressableModels(catalog).find((candidate) => candidate.modelId === modelId)
+        const current: ContextChoice = model?.contextChoice ?? { _tag: "Auto" }
+        return { modelId, current, ...response } satisfies ContextRungsView
+      })),
+      render: renderContextRungs,
+      json: asJson(options, jsonDocument(ContextRungsViewSchema, (view: ContextRungsView) => view)),
+    })
+  }
+  return commandEffect({
+    effect: Effect.gen(function* () {
+      const choice = yield* parseContextArgument(contextInput)
+      return yield* withResolvedModelId(modelInput, (client, modelId) =>
+        client.models.setModelContext({ modelId, context: choice }).pipe(
+          Effect.map(({ context }): SetContextResult => ({ modelId, context })),
+        ))
+    }),
+    render: renderSetContext,
+    json: asJson(options, jsonDocument(SetContextResultSchema, (result: SetContextResult) => result)),
+  })
+}
 
 const ModelIdJsonSchema = Schema.Struct({ modelId: ModelIdSchema })
 const modelIdJson = jsonDocument(ModelIdJsonSchema, (modelId: ModelId) => ({ modelId }))

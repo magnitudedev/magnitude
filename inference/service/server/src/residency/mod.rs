@@ -299,6 +299,10 @@ enum ResidencyCommand<R> {
         instance_id: ModelInstanceId,
         reply: tokio::sync::oneshot::Sender<Result<(), InventoryError>>,
     },
+    ReleaseIdleModel {
+        model_id: ModelId,
+        reply: tokio::sync::oneshot::Sender<Result<(), InventoryError>>,
+    },
     Snapshot {
         reply: tokio::sync::oneshot::Sender<ModelInstancesSnapshot>,
     },
@@ -454,6 +458,16 @@ impl<R: Send + 'static> ResidencyClient<R> {
         let (reply, response) = tokio::sync::oneshot::channel();
         self.commands
             .send(ResidencyCommand::Stop { instance_id, reply })
+            .map_err(|_| owner_stopped())?;
+        response.await.map_err(|_| owner_stopped())?
+    }
+
+    /// Unload `model_id` immediately if it is currently resident and idle (no active leases and no
+    /// queued waiters). If it is actively serving a request or not loaded, this is a no-op.
+    pub async fn release_idle_model(&self, model_id: ModelId) -> Result<(), InventoryError> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(ResidencyCommand::ReleaseIdleModel { model_id, reply })
             .map_err(|_| owner_stopped())?;
         response.await.map_err(|_| owner_stopped())?
     }
@@ -797,6 +811,9 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                 let _ = reply.send(result);
             }
             ResidencyCommand::Stop { instance_id, reply } => self.stop(instance_id, reply),
+            ResidencyCommand::ReleaseIdleModel { model_id, reply } => {
+                self.release_idle_model(model_id, reply);
+            }
             ResidencyCommand::Snapshot { reply } => {
                 let _ = reply.send(self.snapshot());
             }
@@ -1244,6 +1261,22 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             _ => {
                 let _ = reply.send(Ok(()));
             }
+        }
+    }
+
+    fn release_idle_model(
+        &mut self,
+        model_id: ModelId,
+        reply: tokio::sync::oneshot::Sender<Result<(), InventoryError>>,
+    ) {
+        if let ResidencyState::Ready(ready) = &self.state
+            && ready.instance.model_id == model_id
+            && ready.resources.leases.is_empty()
+            && self.queue.is_empty()
+        {
+            self.begin_ready_release(ModelReleaseReason::Replacement, vec![reply]);
+        } else {
+            let _ = reply.send(Ok(()));
         }
     }
 

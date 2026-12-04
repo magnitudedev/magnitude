@@ -22,11 +22,15 @@ const config = {
     'hf:owner/repository/model.gguf': '/Users/x/drafter.gguf',
     'hf:owner/repository/other.gguf': 'builtin',
   },
+  contexts: {
+    [added]: 24576,
+    [local]: 65536,
+  },
 }
 
 describe('custom models configuration', () => {
   it('materializes an empty configuration', () => {
-    expect(EMPTY_CUSTOM_MODELS_CONFIG).toEqual({ locations: {}, paths: [], added: {}, hidden: [], drafters: {} })
+    expect(EMPTY_CUSTOM_MODELS_CONFIG).toEqual({ locations: {}, paths: [], added: {}, hidden: [], drafters: {}, contexts: {} })
   })
 
   it('decodes the plain strings users write into choices and round-trips them', () => {
@@ -44,6 +48,7 @@ describe('custom models configuration', () => {
       { _tag: 'Local', path: '/Users/x/drafter.gguf' },
       { _tag: 'BuiltIn' },
     ])
+    expect(decoded.contexts).toEqual({ [added]: 24576, [local]: 65536 })
     expect(Schema.encodeSync(CustomModelsConfigSchema)(decoded)).toEqual(config)
   })
 
@@ -65,6 +70,13 @@ describe('custom models configuration', () => {
         [local]: 'hf:z-lab/Qwen3-8B-DFlash/model.gguf@',
         [added]: '   ',
       },
+      contexts: {
+        [added]: 24576,
+        [local]: 2048,
+        [finetune]: -1,
+        '': 16384,
+        'hf:owner/repo/bad.gguf': 16384.5,
+      },
     }), String)
     expect(decoded).toEqual({
       locations: { ollama: false },
@@ -74,6 +86,9 @@ describe('custom models configuration', () => {
       drafters: {
         [finetune]: { _tag: 'None' },
         'qwen3.5-4b:gguf:q4': { _tag: 'None' },
+      },
+      contexts: {
+        [added]: 24576,
       },
     })
   })

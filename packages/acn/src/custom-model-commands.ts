@@ -3,6 +3,7 @@ import { Context, Effect, Either, Layer, Option, Schema, Stream } from "effect"
 import { dirname, basename, isAbsolute, normalize } from "node:path"
 import {
   CandidateInspectionSchema,
+  ContextCandidatesResponseSchema,
   canonicalLocalModelId,
   DirectoryAccessDenied,
   DirectoryNotFound,
@@ -29,6 +30,9 @@ import {
   type CandidateInspection,
   type CandidateInspectionProgress,
   type CandidateInspectionUpdate,
+  type ContextCandidatesResponse,
+  type ContextChoice,
+  type ContextTarget,
   type CustomModelMutationError,
   type DrafterCandidate,
   type DrafterChoice,
@@ -66,6 +70,7 @@ import {
   drafterSettingReference,
   isHidden,
   withCanonicalReferences,
+  withContextChoice,
   withDrafterChoice,
   withLocationEnabled,
 } from "./custom-models"
@@ -86,7 +91,7 @@ import {
   productDrafterReference,
 } from "./drafter-references"
 import { LocalModelSources } from "./local-model-sources"
-import { LocalModels, projectAssessment } from "./local-models"
+import { LocalModels, projectAssessment, projectFitResidency } from "./local-models"
 import { ModelLocations } from "./model-locations"
 import { drafterInput, parseModelReference, repositoryDisplayName } from "./model-references"
 import { HuggingFaceAccount } from "./hugging-face-account"
@@ -135,17 +140,25 @@ export interface CustomModelCommandsApi {
     target: DrafterTarget,
     other: Option.Option<string>,
   ) => Effect.Effect<DrafterChoices, ModelCandidateError>
+  readonly listContextRungs: (
+    target: ContextTarget,
+  ) => Effect.Effect<ContextCandidatesResponse, ModelCandidateError>
   readonly addHuggingFaceModel: (request: {
     readonly repository: HuggingFaceRepositoryId
     readonly revision: Option.Option<string>
     readonly version: Option.Option<string>
     readonly drafter: DrafterChoice
+    readonly context?: Option.Option<ContextChoice>
     readonly force: boolean
   }) => Effect.Effect<AddedModel, CustomModelMutationError>
   readonly setModelDrafter: (
     modelId: ModelId,
     drafter: DrafterChoice,
   ) => Effect.Effect<ChosenDrafter, CustomModelMutationError>
+  readonly setModelContext: (
+    modelId: ModelId,
+    context: ContextChoice,
+  ) => Effect.Effect<{ readonly context: ContextChoice }, CustomModelMutationError>
   readonly hide: (modelId: ModelId) => Effect.Effect<void, LocalModelMutationFailed>
   readonly unhide: (modelId: ModelId) => Effect.Effect<void, LocalModelMutationFailed>
   readonly addFolder: (path: string) => Effect.Effect<void, ModelLocationError>
@@ -156,7 +169,10 @@ export interface CustomModelCommandsApi {
   ) => Effect.Effect<void, LocalModelMutationFailed>
   readonly listLocations: Effect.Effect<readonly ModelLocation[]>
   readonly remove: (modelId: ModelId) => Effect.Effect<{}, LocalInferenceError>
-  readonly sync: (modelId: ModelId) => Effect.Effect<{ readonly outcome: LocalModelSyncOutcome }, LocalInferenceError | ModelVersionNotRunnable>
+  readonly sync: (
+    modelId: ModelId,
+    context?: Option.Option<ContextChoice>,
+  ) => Effect.Effect<{ readonly outcome: LocalModelSyncOutcome }, LocalInferenceError | ModelVersionNotRunnable>
   readonly downloadPart: (modelId: ModelId, part: LocalModelPart) => Effect.Effect<{ readonly started: boolean }, LocalInferenceError>
   readonly cancelSync: (modelId: ModelId) => Effect.Effect<{}, LocalInferenceError>
   readonly acknowledgeSyncFailure: (modelId: ModelId) => Effect.Effect<{}, LocalInferenceError>
@@ -427,6 +443,7 @@ export const CustomModelCommandsLive: Layer.Layer<
         target: [...target.files],
         projector: Option.none(),
         drafter: Option.none(),
+        context: Option.none(),
       }
       return {
         request: (other: Option.Option<string>) =>
@@ -442,6 +459,7 @@ export const CustomModelCommandsLive: Layer.Layer<
         target: local.source.files.map(({ path }) => path),
         projector: Option.none(),
         drafter: Option.none(),
+        context: Option.none(),
       }
       return {
         request: (other: Option.Option<string>) =>
@@ -460,6 +478,7 @@ export const CustomModelCommandsLive: Layer.Layer<
             target: local!.source.files.map(({ path }) => basename(path)),
             projector: Option.none(),
             drafter: Option.none(),
+            context: Option.none(),
           }),
     }
   })
@@ -510,6 +529,68 @@ export const CustomModelCommandsLive: Layer.Layer<
     if (target._tag !== "Model" || Option.isSome(other)) return listed
     return { candidates: yield* withPinnedDrafter(target.modelId, target, listed.candidates), entered: Option.none() }
   })
+
+  const listContextRungs = (target: ContextTarget): Effect.Effect<ContextCandidatesResponse, ModelCandidateError> =>
+    Effect.gen(function* () {
+      const label = target._tag === "Model" ? target.modelId : target.files[0]
+      let request: Native.ContextCandidatesRequest
+      if (target._tag === "Candidate") {
+        request = {
+          _tag: "Candidate",
+          candidate: {
+            source: target.source as Native.CandidateSource,
+            target: [...target.files],
+            projector: Option.none(),
+            drafter: Option.none(),
+            context: Option.none(),
+          },
+        } as unknown as Native.ContextCandidatesRequest
+      } else {
+        const sourceState = yield* sources.state
+        const local = sourceState.localModels.find(({ id }) => id === target.modelId)
+        if (local?.source.state._tag === "NotInstalled" && local.source.origin._tag === "Added") {
+          request = {
+            _tag: "Candidate",
+            candidate: {
+              source: {
+                _tag: "HuggingFace",
+                repository: local.source.origin.repository,
+                commit: local.source.origin.commit,
+              } as Native.CandidateSource,
+              target: local.source.files.map(({ path }) => path),
+              projector: Option.none(),
+              drafter: Option.none(),
+              context: Option.none(),
+            },
+          } as unknown as Native.ContextCandidatesRequest
+        } else {
+          request = { _tag: "Model", modelId: target.modelId } as unknown as Native.ContextCandidatesRequest
+        }
+      }
+      const [native, snapshot] = yield* Effect.all([
+        icn.contexts(request).pipe(Effect.catchAll(candidateFailed(label))),
+        assessmentsSnapshot,
+      ])
+      return yield* Schema.decodeUnknown(ContextCandidatesResponseSchema)({
+        nativeLimit: native.nativeLimit,
+        ...presentField("autoRung", native.autoRung),
+        ...presentField("autoShortfallBytes", native.autoShortfallBytes),
+        rungs: native.rungs.map((rung) => ({
+          tokens: rung.tokens,
+          isNative: rung.isNative,
+          fits: rung.fits,
+          ...presentField("shortfallBytes", rung.shortfallBytes),
+          memoryBytes: rung.memoryBytes,
+          ...presentField("placement", rung.placement),
+          ...presentField("residency", Option.map(rung.residency, (residency) => projectFitResidency(residency, snapshot.measurement))),
+          ...presentField("drafterEffect", rung.drafterEffect),
+        })),
+      }).pipe(Effect.mapError(() => new ModelSourceUnavailable({
+        reason: "Unreadable",
+        message: "The inference service described this model's context options in a form Magnitude doesn't understand.",
+        retryable: false,
+      })))
+    })
 
   const chooseDrafter = (target: DrafterTarget, choice: DrafterChoice) => Effect.gen(function* () {
     if (choice._tag === "None") return Option.none<DrafterCandidate>()
@@ -591,19 +672,27 @@ export const CustomModelCommandsLive: Layer.Layer<
     if (changed) yield* settle
   })
 
-  const persistDrafter = (
+  const persistModelChoices = (
     modelId: ModelId,
     choice: DrafterChoice,
+    context: Option.Option<ContextChoice>,
     added: Option.Option<readonly [HuggingFaceFormModelId, AddedModelSetting]>,
   ) =>
-    customModels.modify((config) => Effect.succeed([undefined, {
-      ...withDrafterChoice(config, modelId, choice),
-      added: Option.match(added, {
-        onNone: () => config.added,
-        onSome: ([id, setting]) => ({ ...config.added, [id]: setting }),
-      }),
-      hidden: config.hidden.filter((hidden) => !sameModelId(hidden, modelId)),
-    } satisfies CustomModelsConfig] as const))
+    customModels.modify((config) => {
+      const withDrafter = withDrafterChoice(config, modelId, choice)
+      const withContext = Option.match(context, {
+        onNone: () => withDrafter,
+        onSome: (value) => withContextChoice(withDrafter, modelId, value),
+      })
+      return Effect.succeed([undefined, {
+        ...withContext,
+        added: Option.match(added, {
+          onNone: () => config.added,
+          onSome: ([id, setting]) => ({ ...config.added, [id]: setting }),
+        }),
+        hidden: config.hidden.filter((hidden) => !sameModelId(hidden, modelId)),
+      } satisfies CustomModelsConfig] as const)
+    })
 
   const settle = reconciler.push.pipe(Effect.catchAll((error) => Effect.logWarning(error.message)))
 
@@ -662,7 +751,7 @@ export const CustomModelCommandsLive: Layer.Layer<
       Effect.mapError(commandFailed("remove")),
     )
     yield* customModels.modify((current) => Effect.succeed([undefined, {
-      ...withDrafterChoice(current, modelId, { _tag: "Auto" }),
+      ...withContextChoice(withDrafterChoice(current, modelId, { _tag: "Auto" }), modelId, { _tag: "Auto" }),
       added: Option.match(addedId, {
         onNone: () => current.added,
         onSome: (id) => withoutKey(current.added, id),
@@ -758,7 +847,9 @@ export const CustomModelCommandsLive: Layer.Layer<
 
     listDrafterCandidates,
 
-    addHuggingFaceModel: ({ repository, revision, version, drafter, force }) => Effect.gen(function* () {
+    listContextRungs,
+
+    addHuggingFaceModel: ({ repository, revision, version, drafter, context = Option.none(), force }) => Effect.gen(function* () {
       const reference = Option.match(version, { onNone: () => repository, onSome: (quant) => `${repository}:${quant}` })
       const native = yield* icn.inspect({ _tag: "HuggingFace", repository, revision: Option.getOrElse(revision, () => "main") })
         .pipe(Effect.catchAll(candidateFailed(reference)))
@@ -774,19 +865,47 @@ export const CustomModelCommandsLive: Layer.Layer<
       if (selected === undefined) {
         return yield* new InvalidModelReference({ reference, message: "Name a version: owner/repository:QUANT." })
       }
+      const source = inspection.source
+      if (source._tag !== "HuggingFace") return yield* new InvalidModelReference({ reference, message: "Not a Hugging Face repository." })
       const assessment = Option.getOrUndefined(selected.assessment)
       if (assessment?._tag === "Unsupported") {
         return yield* new ModelVersionNotRunnable({
           reference, version: selected.label, verdict: { _tag: "Unsupported", reasons: assessment.reasons },
         })
       }
-      if (assessment?._tag === "DoesNotFit" && !force) {
+      const requestedContext = Option.getOrElse(context, (): ContextChoice => ({ _tag: "Auto" }))
+      if (requestedContext._tag === "Fixed") {
+        const rungsResponse = yield* listContextRungs({ _tag: "Candidate", source, files: selected.files })
+        const matched = rungsResponse.rungs.find((rung) => rung.tokens === requestedContext.tokens)
+        if (matched === undefined) {
+          return yield* new LocalModelMutationFailed({
+            code: "invalid_context_rung",
+            message: "Choose one of the available context sizes for this model.",
+            retryable: false,
+          })
+        }
+        if (!matched.fits && !force) {
+          return yield* new ModelVersionNotRunnable({
+            reference,
+            version: selected.label,
+            verdict: {
+              _tag: "DoesNotFit",
+              deficitBytes: Option.getOrElse(matched.shortfallBytes, () => 0),
+              tightFitContextTokens: Option.fromNullable(rungsResponse.rungs.find((rung) => rung.fits)?.tokens),
+            },
+          })
+        }
+      } else if (assessment?._tag === "DoesNotFit" && !force) {
         return yield* new ModelVersionNotRunnable({
-          reference, version: selected.label, verdict: { _tag: "DoesNotFit", deficitBytes: assessment.deficitBytes },
+          reference,
+          version: selected.label,
+          verdict: {
+            _tag: "DoesNotFit",
+            deficitBytes: assessment.deficitBytes,
+            tightFitContextTokens: Option.map(assessment.tightFitContext, ({ tokens }) => tokens),
+          },
         })
       }
-      const source = inspection.source
-      if (source._tag !== "HuggingFace") return yield* new InvalidModelReference({ reference, message: "Not a Hugging Face repository." })
       const existing = Option.flatMap(selected.onThisComputer, Schema.decodeUnknownOption(ModelIdSchema))
       const modelId = Option.getOrElse(existing, () => selected.modelId)
       const hfId = Option.orElse(
@@ -806,7 +925,7 @@ export const CustomModelCommandsLive: Layer.Layer<
             revision: source.commit,
             projector: Option.map(inspection.projector, ({ path }) => path),
           } satisfies AddedModelSetting] as const)
-      yield* persistDrafter(modelId, persistedChoice(drafter, chosen, Option.none()), added)
+      yield* persistModelChoices(modelId, persistedChoice(drafter, chosen, Option.none()), context, added)
       yield* settle
       const drafterDownloadStarted = Option.isSome(added)
         ? yield* downloads.start(modelId, Option.none()).pipe(Effect.as(false))
@@ -835,6 +954,35 @@ export const CustomModelCommandsLive: Layer.Layer<
         onSome: (value) => startDrafterOnly(modelId, value),
       })
       return { drafter: chosen, drafterDownloadStarted }
+    }).pipe(Effect.catchAll(toMutation)),
+
+    /** Unified: sets or resets a model's context window (Auto or Fixed rung in tokens). */
+    setModelContext: (requested, context) => Effect.gen(function* () {
+      const row = yield* rowFor(requested)
+      if (Option.isNone(row)) return yield* notFound(requested)
+      const modelId = row.value.modelId
+      if (context._tag === "Fixed") {
+        const rungsResponse = yield* listContextRungs({ _tag: "Model", modelId })
+        const matched = rungsResponse.rungs.find((rung) => rung.tokens === context.tokens)
+        if (matched === undefined) {
+          return yield* new LocalModelMutationFailed({
+            code: "invalid_context_rung",
+            message: "Choose one of the available context sizes for this model.",
+            retryable: false,
+          })
+        }
+        if (!matched.fits) {
+          return yield* new LocalModelMutationFailed({
+            code: "context_does_not_fit",
+            message: "That context size needs more memory than this computer can provide.",
+            retryable: false,
+          })
+        }
+      }
+      yield* customModels.modify((config) => Effect.succeed([undefined,
+        withContextChoice(config, modelId, context)] as const))
+      yield* settle
+      return { context }
     }).pipe(Effect.catchAll(toMutation)),
 
     hide: (requested) => Effect.gen(function* () {
@@ -902,32 +1050,67 @@ export const CustomModelCommandsLive: Layer.Layer<
     }),
 
     /** Unified sync: installs uninstalled Explore models, resumes/retries added models, fetches updates or missing drafters. */
-    sync: (modelId) => Effect.gen(function* () {
+    sync: (modelId, context = Option.none()) => Effect.gen(function* () {
       const row = yield* rowFor(modelId)
       const { config, related } = yield* modelAcquisition(modelId)
       const added = Option.isSome(addedModel(config, modelId))
       const sourceState = yield* sources.state
       const exploreEntry = sourceState.exploreModels.find(({ id }) => id === modelId)
 
-      // Uninstalled Explore model: refuse if assessed DoesNotFit, otherwise add to config.added & start unified download.
+      // Uninstalled Explore model: validate optional context override or refuse if Auto DoesNotFit,
+      // then atomically persist added + context choice & start unified download.
       if (!added && Option.isSome(row) && Option.isNone(row.value.origin) && exploreEntry !== undefined) {
-        const serving = row.value.servingState
-        if (serving._tag === "Assessed" && serving.assessment._tag === "DoesNotFit") {
-          return yield* new ModelVersionNotRunnable({
-            reference: modelId,
-            version: row.value.presentation.variantLabel,
-            verdict: { _tag: "DoesNotFit", deficitBytes: serving.assessment.deficitBytes },
-          })
+        const requestedContext = Option.getOrElse(context, (): ContextChoice => ({ _tag: "Auto" }))
+        if (requestedContext._tag === "Fixed") {
+          const rungsResponse = yield* listContextRungs({ _tag: "Model", modelId })
+          const matched = rungsResponse.rungs.find((rung) => rung.tokens === requestedContext.tokens)
+          if (matched === undefined) {
+            return yield* new LocalModelMutationFailed({
+              code: "invalid_context_rung",
+              message: "Choose one of the available context sizes for this model.",
+              retryable: false,
+            })
+          }
+          if (!matched.fits) {
+            return yield* new ModelVersionNotRunnable({
+              reference: modelId,
+              version: row.value.presentation.variantLabel,
+              verdict: {
+                _tag: "DoesNotFit",
+                deficitBytes: Option.getOrElse(matched.shortfallBytes, () => 0),
+                tightFitContextTokens: Option.fromNullable(rungsResponse.rungs.find((rung) => rung.fits)?.tokens),
+              },
+            })
+          }
+        } else {
+          const serving = row.value.servingState
+          if (serving._tag === "Assessed" && serving.assessment._tag === "DoesNotFit") {
+            return yield* new ModelVersionNotRunnable({
+              reference: modelId,
+              version: row.value.presentation.variantLabel,
+              verdict: {
+                _tag: "DoesNotFit",
+                deficitBytes: serving.assessment.deficitBytes,
+                tightFitContextTokens: Option.map(serving.assessment.tightFitContext, ({ tokens }) => tokens),
+              },
+            })
+          }
         }
         const setting: AddedModelSetting = {
           revision: exploreEntry.source.quant.revision,
           projector: Option.map(exploreEntry.source.quant.projector, ({ path }) => path),
         }
-        yield* customModels.modify((current) => Effect.succeed([undefined, {
-          ...current,
-          added: { ...current.added, [exploreEntry.id]: setting },
-          hidden: current.hidden.filter((hidden) => !sameModelId(hidden, modelId)),
-        }] as const))
+        yield* customModels.modify((current) => {
+          const updated = Option.match(context, {
+            onNone: () => current,
+            onSome: (value) => withContextChoice(current, exploreEntry.id, value),
+          })
+          return Effect.succeed([undefined, {
+            ...updated,
+            added: { ...updated.added, [exploreEntry.id]: setting },
+            hidden: updated.hidden.filter((hidden) => !sameModelId(hidden, modelId)),
+          }] as const)
+        })
         yield* settle
         const started = yield* downloads.start(modelId, Option.none())
         return Option.isSome(started)

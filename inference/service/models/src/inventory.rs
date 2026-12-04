@@ -1412,6 +1412,16 @@ fn validate_local_models(configuration: &LocalModelsConfiguration) -> Result<(),
             )));
         }
     }
+    for attachment in &configuration.contexts {
+        if let magnitude_service_contracts::models::ContextChoice::Fixed { tokens: 0 } =
+            attachment.context
+        {
+            return Err(InventoryError::InvalidRequest(format!(
+                "context length for {} must be positive",
+                attachment.model_id
+            )));
+        }
+    }
     Ok(())
 }
 

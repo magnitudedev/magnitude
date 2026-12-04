@@ -3,6 +3,8 @@ import type {
   CandidateInspection,
   CandidateInspectionEvent,
   CandidateInspectionRequest,
+  ContextCandidatesRequest,
+  ContextCandidatesResponse,
   DrafterCandidatesRequest,
   DrafterCandidatesResponse,
   HuggingFaceModelSearchRequest,
@@ -26,12 +28,13 @@ export type CandidateInspectionStreamError = Effect.Effect.Error<
   ReturnType<IcnClientService["candidates"]["streamModelCandidateInspection"]>
 >
 export type DrafterCandidatesError = Failure<"candidates", "listDrafterCandidates">
+export type ContextCandidatesError = Failure<"candidates", "listContextCandidates">
 export type CandidateAssessmentError = Failure<"models", "assessModelCandidate">
 
 /**
  * Files not yet added: Hugging Face search, a listed repository's check on this machine, repository resolution (a revision pinned to its commit),
  * inspection (alone, or as its progress then itself), drafters in ICN's category order (with the listed one a
- * different drafter resolves to), and assessment.
+ * different drafter resolves to), context rungs, and assessment.
  */
 export interface IcnCandidatesService {
   readonly search: (request: HuggingFaceModelSearchRequest) => Effect.Effect<HuggingFaceModelSearchResults, HuggingFaceSearchError>
@@ -45,6 +48,7 @@ export interface IcnCandidatesService {
     request: CandidateInspectionRequest,
   ) => Stream.Stream<CandidateInspectionEvent, CandidateInspectionStreamError>
   readonly drafters: (request: DrafterCandidatesRequest) => Effect.Effect<DrafterCandidatesResponse, DrafterCandidatesError>
+  readonly contexts: (request: ContextCandidatesRequest) => Effect.Effect<ContextCandidatesResponse, ContextCandidatesError>
   readonly assess: (candidate: ModelCandidate) => Effect.Effect<ModelAssessment, CandidateAssessmentError>
 }
 export class IcnCandidates extends Context.Tag("@magnitudedev/icn/IcnCandidates")<IcnCandidates, IcnCandidatesService>() {}
@@ -62,6 +66,7 @@ export const IcnCandidatesLive: Layer.Layer<IcnCandidates, never, IcnClient> = L
       (response) => response.events,
     )),
     drafters: (request) => client.candidates.listDrafterCandidates({ payload: request }),
+    contexts: (request) => client.candidates.listContextCandidates({ payload: request }),
     assess: (candidate) => client.models.assessModelCandidate({ payload: candidate }),
   })),
 )

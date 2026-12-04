@@ -199,6 +199,12 @@ const ListDrafterCandidates = query(
   { staleTime: "1 minute" }
 );
 
+const ListContextRungs = query(
+  Rpcs.listContextRungs,
+  (client) => client.models.listContextRungs,
+  { staleTime: "1 minute" }
+);
+
 const ListModelLocations = query(
   Rpcs.listModelLocations,
   (client) => client.models.listModelLocations,
@@ -219,6 +225,15 @@ const AddHuggingFaceModel = mutation(
 const SetModelDrafter = mutation(
   Rpcs.setModelDrafter,
   (client) => client.models.setModelDrafter,
+  {
+    scope: ({ modelId }) => Mutation.MutationScope(`local-model:${modelId}`),
+    synchronize: () => synchronizeCatalog,
+  }
+);
+
+const SetModelContext = mutation(
+  Rpcs.setModelContext,
+  (client) => client.models.setModelContext,
   {
     scope: ({ modelId }) => Mutation.MutationScope(`local-model:${modelId}`),
     synchronize: () => synchronizeCatalog,
@@ -278,6 +293,7 @@ export const Models = Group.make({
   StreamModelCandidateInspection,
   InspectModelCandidate,
   ListDrafterCandidates,
+  ListContextRungs,
   ListModelLocations,
   RefreshCatalog,
   AssignSlot,
@@ -295,6 +311,7 @@ export const Models = Group.make({
   StopSlot,
   AddHuggingFaceModel,
   SetModelDrafter,
+  SetModelContext,
   HideModel,
   UnhideModel,
   AddModelFolder,

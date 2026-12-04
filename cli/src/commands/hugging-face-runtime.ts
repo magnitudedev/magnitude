@@ -30,6 +30,7 @@ import {
   ModelVersionNotRunnable,
   type CandidateInspection,
   type CandidateVersion,
+  type ContextChoice,
   type DrafterCandidate,
   type DrafterChoice,
   type DrafterTarget,
@@ -47,10 +48,12 @@ import { Effect, Option, Schema, Stream } from "effect"
 import { renderDrafterChoices } from "./drafter-output"
 import { catalogProducts, knowsModel, readCatalog, readHardware, resolveExploreGroupModelId, resolveModelId, withClient, type CliModelsClient } from "./inference-client"
 import { CandidateInspectionJsonSchema, HuggingFaceSearchResponseJsonSchema } from "./json-schemas"
+import { formatContext } from "./inference-format"
 import {
   absolutePath,
   huggingFaceFileOfModelId,
   ModelCommandError,
+  parseContextArgument,
   parseDrafterArgument,
   parseHuggingFaceReference,
   parsePullReference,
@@ -260,7 +263,10 @@ export const versionVerdict = (version: CandidateVersion, selected: boolean): st
     onSome: (assessment) => {
       switch (assessment._tag) {
         case "Fits": return "Fits"
-        case "DoesNotFit": return "Too large"
+        case "DoesNotFit": return Option.match(assessment.tightFitContext, {
+          onNone: () => "Too large",
+          onSome: ({ tokens }) => `Fits at ${formatContext(tokens)}`,
+        })
         case "Unsupported": return `Unsupported: ${[...new Set(unsupportedReasonGroups(assessment.reasons).map(shortUnsupportedReason))].join(", ")}`
       }
     },
@@ -323,8 +329,18 @@ const selectedVersionVerdict = (inspection: CandidateInspection, version: Candid
       switch (assessment._tag) {
         case "Fits": return ""
         case "DoesNotFit": {
-          const refusal = modelVersionNotRunnableMessage({ version: version.label, verdict: { _tag: "DoesNotFit", deficitBytes: assessment.deficitBytes } })
-          return `${refusal} Download it anyway with: ${acquireCommand(inspectedRepository(inspection), version, true)}`
+          const refusal = modelVersionNotRunnableMessage({
+            version: version.label,
+            verdict: {
+              _tag: "DoesNotFit",
+              deficitBytes: assessment.deficitBytes,
+              tightFitContextTokens: Option.map(assessment.tightFitContext, ({ tokens }) => tokens),
+            },
+          })
+          return Option.match(assessment.tightFitContext, {
+            onNone: () => `${refusal} Download it anyway with: ${acquireCommand(inspectedRepository(inspection), version, true)}`,
+            onSome: ({ tokens }) => `${refusal} Fits at ${formatContext(tokens)} context: magnitude models pull ${inspectedRepository(inspection)}:${version.label} --context ${formatContext(tokens).toLowerCase()}`,
+          })
         }
         case "Unsupported":
           return modelVersionNotRunnableMessage({ version: version.label, verdict: { _tag: "Unsupported", reasons: assessment.reasons } })
@@ -590,10 +606,13 @@ export const renderPull = (result: PullResult): string => {
 
 export const pullJson = jsonDocument(PullResultSchema, (result: PullResult) => result)
 
-/** A refused version in the CLI's words; one that only lacks memory can be forced. */
+/** A refused version in the CLI's words; one that fits at a smaller context suggests `--context`, otherwise `--force`. */
 const versionRefusal = (error: ModelVersionNotRunnable): ModelCommandError => new ModelCommandError({
   message: error.verdict._tag === "DoesNotFit"
-    ? `${modelVersionNotRunnableMessage(error)} Download it anyway with: magnitude models pull ${error.reference} --force`
+    ? Option.match(error.verdict.tightFitContextTokens, {
+        onNone: () => `${modelVersionNotRunnableMessage(error)} Download it anyway with: magnitude models pull ${error.reference} --force`,
+        onSome: (tokens) => `${modelVersionNotRunnableMessage(error)} Fits at ${formatContext(tokens)} context: magnitude models pull ${error.reference} --context ${formatContext(tokens).toLowerCase()}`,
+      })
     : modelVersionNotRunnableMessage(error),
 })
 
@@ -602,6 +621,7 @@ const addHuggingFaceModel = (
   input: string,
   reference: HuggingFaceReference,
   drafter: DrafterArgument,
+  context: Option.Option<ContextChoice>,
   force: boolean,
 ): Effect.Effect<PullResult, unknown> => Effect.gen(function* () {
   const versionRequested = Option.isSome(reference.version) || Option.isSome(reference.file)
@@ -611,6 +631,7 @@ const addHuggingFaceModel = (
       revision: reference.revision,
       version: reference.version,
       drafter: drafterChoice(drafter),
+      context,
       force,
     })
     return { _tag: "HuggingFace" as const, repository: reference.repository, versionRequested, added }
@@ -630,6 +651,7 @@ const addHuggingFaceModel = (
     revision: Option.some(inspection.source.commit),
     version: Option.some(version.label),
     drafter: yield* resolveDrafterChoice(client, candidateDrafterTarget(inspection, version), drafter),
+    context,
     force,
   })
   return { _tag: "HuggingFace" as const, repository: inspection.source.repository, versionRequested, added }
@@ -644,15 +666,16 @@ export const pull = (
   reference: PullReference,
   drafter: DrafterArgument,
   force = false,
+  context: Option.Option<ContextChoice> = Option.none(),
 ): Effect.Effect<PullResult, unknown> => {
   switch (reference._tag) {
     case "Legacy":
       return resolveModelId(client, reference.alias).pipe(
-        Effect.flatMap((modelId) => pull(client, input, { _tag: "Model", modelId }, drafter, force)),
+        Effect.flatMap((modelId) => pull(client, input, { _tag: "Model", modelId }, drafter, force, context)),
       )
     case "ExploreGroup":
       return resolveExploreGroupModelId(client, reference.groupId).pipe(
-        Effect.flatMap((modelId) => pull(client, input, { _tag: "Model", modelId }, drafter, force)),
+        Effect.flatMap((modelId) => pull(client, input, { _tag: "Model", modelId }, drafter, force, context)),
       )
     case "Model": {
       const { modelId } = reference
@@ -663,14 +686,18 @@ export const pull = (
           const [owner, repository, ...path] = hubFile.value.split("/")
           return yield* Option.match(parseHuggingFaceReference(`${owner}/${repository}`), {
             onNone: () => Effect.fail(new ModelCommandError({ message: `Expected a model ID, a Hugging Face link, or owner/repo[:QUANT]: ${input}` })),
-            onSome: (hub) => addHuggingFaceModel(client, hubFile.value, { ...hub, file: Option.some(path.join("/")) }, drafter, force),
+            onSome: (hub) => addHuggingFaceModel(client, hubFile.value, { ...hub, file: Option.some(path.join("/")) }, drafter, context, force),
           })
         }
-        const { outcome } = yield* client.models.syncLocalModel({ modelId })
+        const { outcome } = yield* client.models.syncLocalModel({ modelId, context }).pipe(Effect.catchIf(
+          (error): error is ModelVersionNotRunnable =>
+            error instanceof ModelVersionNotRunnable && error.verdict._tag === "DoesNotFit" && Option.isSome(error.verdict.tightFitContextTokens),
+          (error) => Effect.fail(versionRefusal(error)),
+        ))
         return { _tag: "Model" as const, modelId, outcome }
       })
     }
-    case "HuggingFace": return addHuggingFaceModel(client, input, reference.reference, drafter, force)
+    case "HuggingFace": return addHuggingFaceModel(client, input, reference.reference, drafter, context, force)
   }
 }
 
@@ -693,14 +720,14 @@ export const pullPart = (
 
 export const pullModel = (
   modelInput: string,
-  options: JsonOption & { readonly drafter?: string; readonly force?: boolean; readonly only?: string } = {},
+  options: JsonOption & { readonly drafter?: string; readonly context?: string; readonly force?: boolean; readonly only?: string } = {},
 ) => commandEffect({
   effect: Effect.gen(function* () {
     const reference = yield* parsePullReference(modelInput.trim())
     if (options.only !== undefined) {
       const part = yield* parseModelPart(options.only)
-      if (reference._tag === "HuggingFace" || options.drafter !== undefined || options.force === true) {
-        return yield* new ModelCommandError({ message: "--only applies only to a model ID, without --drafter or --force." })
+      if (reference._tag === "HuggingFace" || options.drafter !== undefined || options.context !== undefined || options.force === true) {
+        return yield* new ModelCommandError({ message: "--only applies only to a model ID, without --drafter, --context, or --force." })
       }
       return yield* withClient((client) => (
         reference._tag === "ExploreGroup"
@@ -719,10 +746,13 @@ export const pullModel = (
       })
     }
     const drafter = yield* parseDrafterArgument(options.drafter ?? "auto")
+    const context = options.context === undefined
+      ? Option.none<ContextChoice>()
+      : Option.some(yield* parseContextArgument(options.context))
     if (reference._tag !== "HuggingFace" && options.force === true) {
       return yield* new ModelCommandError({ message: "--force applies only to models from Hugging Face." })
     }
-    return yield* withClient((client) => pull(client, modelInput.trim(), reference, drafter, options.force === true))
+    return yield* withClient((client) => pull(client, modelInput.trim(), reference, drafter, options.force === true, context))
   }),
   render: renderPull,
   json: asJson(options, pullJson),

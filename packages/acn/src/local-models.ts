@@ -19,6 +19,7 @@ import {
   parseModelId,
   projectInferenceResidency,
   type AttachedDrafter,
+  type ContextChoice,
   type DrafterChoice,
   type DrafterVerdict,
   type ExploreModelData,
@@ -59,7 +60,7 @@ import {
   type LocalModelSource,
   type LocalModelSourcesState,
 } from "./local-model-sources"
-import { configuredDrafterChoice, CustomModels } from "./custom-models"
+import { configuredContextChoice, configuredDrafterChoice, CustomModels } from "./custom-models"
 import {
   drafterReferenceKey,
   drafterReferenceNaming,
@@ -181,7 +182,7 @@ const projectPerformance = <Performance extends ModelPerformance>(
     ? { _tag: "Pending" as const, measurement: encodeMeasurement(measurement) }
     : performance as Exclude<Performance, { readonly _tag: "Pending" }>
 
-const projectFitResidency = (residency: NativeModelResidency, measurement: MeasurementState) =>
+export const projectFitResidency = (residency: NativeModelResidency, measurement: MeasurementState) =>
   residency._tag === "Streamed"
     ? {
         _tag: "Streamed" as const,
@@ -220,6 +221,18 @@ export const projectAssessment = (
       memoryDomains: assessment.memory,
       totalRequiredBytes: assessment.memory.reduce((total, item) => total + item.requiredBytes, 0),
       deficitBytes: assessment.deficitBytes, limitingResource: assessment.limitingResource,
+      ...Option.match(assessment.tightFitContext, {
+        onNone: () => ({}),
+        onSome: (tightFit) => ({
+          tightFitContext: {
+            tokens: tightFit.tokens,
+            ...Option.match(tightFit.estimatedTokensPerSecond, {
+              onNone: () => ({}),
+              onSome: (estimatedTokensPerSecond) => ({ estimatedTokensPerSecond }),
+            }),
+          },
+        }),
+      }),
     })
   }
   return decodeLocalModelAssessment({
@@ -330,6 +343,7 @@ export interface LocalModelInputs {
   readonly instances: readonly ModelInstance[]
   readonly related: readonly RelatedDownload[]
   readonly drafterChoice: DrafterChoice
+  readonly contextChoice?: ContextChoice
 }
 
 export const attachedDrafter = (inputs: LocalModelInputs): Option.Option<AttachedDrafter> => {
@@ -526,6 +540,7 @@ export const projectPresentLocalModel = (inputs: LocalModelInputs): Option.Optio
       && (Option.getOrElse(entry.source.drafterWithheld, () => false)
         || (visible?._tag === "Assessed" && visible.drafterWithheld)),
     drafterChoice: inputs.drafterChoice,
+    contextChoice: inputs.contextChoice ?? { _tag: "Auto" },
     recommendedDrafter: Option.flatMap(entry.source.recommendedDrafter, (candidate) =>
       productDrafterCandidate(candidate, allExplore)),
     missingProjectorBytes,
@@ -543,6 +558,7 @@ const projectUninstalledExploreModel = (
   assessment: CoordinatedLocalModelAssessment | undefined,
   related: readonly RelatedDownload[],
   drafterChoice: DrafterChoice,
+  contextChoice: ContextChoice,
 ): Option.Option<LocalModel> => {
   if (assessment?._tag === "Dropped") return Option.none()
   const exploreData = projectExploreData(entry)
@@ -588,6 +604,7 @@ const projectUninstalledExploreModel = (
     drafterPending: false,
     drafterWithheld: assessment?._tag === "Assessed" ? assessment.drafterWithheld : false,
     drafterChoice,
+    contextChoice,
     recommendedDrafter: Option.none(),
     missingProjectorBytes: Option.none(),
     acquisitionState,
@@ -689,6 +706,7 @@ export const projectLocalModels = (inputs: LocalModelsInputs): LocalModelsState 
     instances: runtime,
     related: modelDownloadsFor(entry.id, downloads),
     drafterChoice: configuredDrafterChoice(config, entry.id),
+    contextChoice: configuredContextChoice(config, entry.id),
   })
 
   const exploreRows: LocalModel[] = []
@@ -704,6 +722,7 @@ export const projectLocalModels = (inputs: LocalModelsInputs): LocalModelsState 
         coordinatedAssessment(assessment, exploreEntry.id),
         modelDownloadsFor(exploreEntry.id, downloads),
         configuredDrafterChoice(config, exploreEntry.id),
+        configuredContextChoice(config, exploreEntry.id),
       )
       if (Option.isSome(row)) exploreRows.push(row.value)
     }

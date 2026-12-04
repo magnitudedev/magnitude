@@ -1,7 +1,7 @@
 {
   "generator": "@magnitudedev/openapi-effect",
   "generatorVersion": "0.0.1",
-  "protocolHash": "32e749430f36980128866f7406b078844b3f0bb69ad67ee63528728160dfd76e",
+  "protocolHash": "47908107b46ef57b9d07aadea7f9342e782820fcf92652c315e1c6e7448f07b2",
   "configHash": "35eaa09ad05c284228c67845b4e6f4db4aa545ca4a74ee0d812d04c6af53ee75",
   "files": [
     "api.ts",
@@ -34,6 +34,7 @@
     "getModelStore",
     "health",
     "inspectModelCandidate",
+    "listContextCandidates",
     "listDrafterCandidates",
     "listLocalModels",
     "listModelDownloads",

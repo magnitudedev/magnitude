@@ -960,6 +960,16 @@ export const LocalModelFitsAssessmentSchema = Schema.TaggedStruct("Fits", {
 })
 export type LocalModelFitsAssessment = typeof LocalModelFitsAssessmentSchema.Type
 
+/** The highest context rung below 32K at which an otherwise DoesNotFit model still fits. */
+export const TightFitContextSchema = Schema.Struct({
+  tokens: PositiveSafeInteger,
+  estimatedTokensPerSecond: Schema.optionalWith(Schema.Number.pipe(Schema.finite(), Schema.positive()), {
+    as: "Option",
+    exact: true,
+  }),
+})
+export type TightFitContext = typeof TightFitContextSchema.Type
+
 /** A model that fits at no context tier: `deficitBytes` is its shortfall at the smallest, `shortfall`. */
 export const LocalModelDoesNotFitAssessmentSchema = Schema.TaggedStruct("DoesNotFit", {
   assessmentId: ModelAssessmentIdSchema,
@@ -970,6 +980,7 @@ export const LocalModelDoesNotFitAssessmentSchema = Schema.TaggedStruct("DoesNot
   totalRequiredBytes: NonNegativeSafeInteger,
   deficitBytes: NonNegativeSafeInteger,
   limitingResource: NonEmptyString,
+  tightFitContext: Schema.optionalWith(TightFitContextSchema, { as: "Option", exact: true }),
 }).pipe(Schema.filter((assessment) => assessment.totalRequiredBytes === assessment.memoryDomains
   .reduce((total, domain) => total + domain.requiredBytes, 0),
 { message: () => "non-fitting assessment memory total must match its domain evidence" }))
@@ -1227,6 +1238,42 @@ export const DrafterChoiceSchema = Schema.Union(
 )
 export type DrafterChoice = typeof DrafterChoiceSchema.Type
 
+/** A requested context window: automatic (largest fitting rung >= 32K) or a pinned rung in tokens. */
+export const ContextChoiceSchema = Schema.Union(
+  Schema.TaggedStruct("Auto", {}),
+  Schema.TaggedStruct("Fixed", { tokens: PositiveSafeInteger }),
+)
+export type ContextChoice = typeof ContextChoiceSchema.Type
+
+/** How choosing a context rung changes the model's automatic drafter eligibility. */
+export const ContextDrafterEffectSchema = Schema.Union(
+  Schema.TaggedStruct("Unlocks", { method: SpeculativeMethodSchema }),
+  Schema.TaggedStruct("Withholds", { method: SpeculativeMethodSchema }),
+)
+export type ContextDrafterEffect = typeof ContextDrafterEffectSchema.Type
+
+/** Engine assessment preview of one selectable context rung on this machine. */
+export const ContextRungPreviewSchema = Schema.Struct({
+  tokens: PositiveSafeInteger,
+  isNative: Schema.Boolean,
+  fits: Schema.Boolean,
+  shortfallBytes: Schema.optionalWith(NonNegativeSafeInteger, { as: "Option", exact: true }),
+  memoryBytes: NonNegativeSafeInteger,
+  placement: Schema.optionalWith(LocalModelPlacementSchema, { as: "Option", exact: true }),
+  residency: Schema.optionalWith(LocalModelFitResidencySchema, { as: "Option", exact: true }),
+  drafterEffect: Schema.optionalWith(ContextDrafterEffectSchema, { as: "Option", exact: true }),
+})
+export type ContextRungPreview = typeof ContextRungPreviewSchema.Type
+
+/** All assessed context rungs for a model or candidate on this machine. */
+export const ContextCandidatesResponseSchema = Schema.Struct({
+  nativeLimit: PositiveSafeInteger,
+  autoRung: Schema.optionalWith(PositiveSafeInteger, { as: "Option", exact: true }),
+  autoShortfallBytes: Schema.optionalWith(NonNegativeSafeInteger, { as: "Option", exact: true }),
+  rungs: Schema.Array(ContextRungPreviewSchema),
+})
+export type ContextCandidatesResponse = typeof ContextCandidatesResponseSchema.Type
+
 /** Whether an attached drafter's files are here; a drafter-only download reports its own progress. */
 export const AttachedDrafterAvailabilitySchema = Schema.Union(
   Schema.TaggedStruct("Present", {}),
@@ -1271,6 +1318,7 @@ export const LocalModelSchema = Schema.Struct({
   drafterPending: Schema.Boolean,
   drafterWithheld: Schema.Boolean,
   drafterChoice: DrafterChoiceSchema,
+  contextChoice: Schema.optionalWith(ContextChoiceSchema, { default: () => ({ _tag: "Auto" as const }) }),
   recommendedDrafter: Schema.optionalWith(DrafterCandidateSchema, { as: "Option", exact: true }),
   missingProjectorBytes: Schema.optionalWith(NonNegativeSafeInteger, { as: "Option", exact: true }),
   acquisitionState: LocalModelAcquisitionStateSchema,
@@ -1499,6 +1547,10 @@ export const DrafterTargetSchema = Schema.Union(
   }),
 )
 export type DrafterTarget = typeof DrafterTargetSchema.Type
+
+/** What a context-rung list is for: an existing model, or a candidate's chosen files. */
+export const ContextTargetSchema = DrafterTargetSchema
+export type ContextTarget = DrafterTarget
 
 export const LocalProviderOfferingSchema = Schema.Struct({
   providerModelId: ModelIdSchema,

@@ -55,6 +55,7 @@ import {
   withResolvedModelId,
   type CliModelsClient,
 } from "./inference-client"
+import { formatContext } from "./inference-format"
 import { LocalModelJsonSchema } from "./json-schemas"
 import {
   ensureTrailingNewline,
@@ -505,6 +506,16 @@ export const renderModelDetail = (view: ModelDetailView): string => {
       ...localModelExpertFacts(model, Option.some(view.hardware)),
       ...memoryBreakdownFields(model),
       ...(modelContext(model) === "—" ? [] : [["Context", modelContext(model)]] as const),
+      ...Option.match(
+        Option.flatMap(modelAssessment(model), (assessment) => assessment._tag === "DoesNotFit" ? assessment.tightFitContext : Option.none()),
+        {
+          onNone: () => [],
+          onSome: ({ tokens }) => [[
+            "Context",
+            `Fits at ${formatContext(tokens)} - magnitude models context ${model.modelId} ${formatContext(tokens).toLowerCase()}`,
+          ]] as const,
+        },
+      ),
       ...(isRecommended ? [["Acceleration", accelerationLabel(model)]] as const : []),
     ]),
     ...fitDetailSections(modelAssessment(model), memory),

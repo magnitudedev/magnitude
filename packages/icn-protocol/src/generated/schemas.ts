@@ -758,6 +758,90 @@ export const ContentIdentity = S.Union(
 export type ContentIdentity = S.Schema.Type<typeof ContentIdentity>
 export type ContentIdentityEncoded = S.Schema.Encoded<typeof ContentIdentity>
 
+export const ContextAttachment = S.Struct({
+  context: S.suspend((): S.Schema<ContextChoice, ContextChoiceEncoded> => ContextChoice),
+  modelId: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
+})
+export type ContextAttachment = S.Schema.Type<typeof ContextAttachment>
+export type ContextAttachmentEncoded = S.Schema.Encoded<typeof ContextAttachment>
+
+export const ContextCandidatesRequest = S.Union(
+  S.extend(
+    S.TaggedStruct("Candidate", {
+      candidate: S.suspend((): S.Schema<ModelCandidate, ModelCandidateEncoded> => ModelCandidate),
+    }),
+    S.Record({ key: S.String, value: JsonValue }),
+  ),
+  S.extend(
+    S.TaggedStruct("Model", {
+      modelId: S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId),
+    }),
+    S.Record({ key: S.String, value: JsonValue }),
+  ),
+)
+export type ContextCandidatesRequest = S.Schema.Type<typeof ContextCandidatesRequest>
+export type ContextCandidatesRequestEncoded = S.Schema.Encoded<typeof ContextCandidatesRequest>
+
+export const ContextCandidatesResponse = S.Struct({
+  autoRung: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
+  autoShortfallBytes: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
+  nativeLimit: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+  rungs: S.Array(S.suspend((): S.Schema<ContextRungPreview, ContextRungPreviewEncoded> => ContextRungPreview)),
+})
+export type ContextCandidatesResponse = S.Schema.Type<typeof ContextCandidatesResponse>
+export type ContextCandidatesResponseEncoded = S.Schema.Encoded<typeof ContextCandidatesResponse>
+
+export const ContextChoice = S.Union(
+  S.extend(S.TaggedStruct("Auto", {}), S.Record({ key: S.String, value: JsonValue })),
+  S.extend(
+    S.TaggedStruct("Fixed", {
+      tokens: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+    }),
+    S.Record({ key: S.String, value: JsonValue }),
+  ),
+)
+export type ContextChoice = S.Schema.Type<typeof ContextChoice>
+export type ContextChoiceEncoded = S.Schema.Encoded<typeof ContextChoice>
+
+export const ContextDrafterEffect = S.Union(
+  S.extend(
+    S.TaggedStruct("Unlocks", {
+      method: S.suspend((): S.Schema<SpeculativeMethod, SpeculativeMethodEncoded> => SpeculativeMethod),
+    }),
+    S.Record({ key: S.String, value: JsonValue }),
+  ),
+  S.extend(
+    S.TaggedStruct("Withholds", {
+      method: S.suspend((): S.Schema<SpeculativeMethod, SpeculativeMethodEncoded> => SpeculativeMethod),
+    }),
+    S.Record({ key: S.String, value: JsonValue }),
+  ),
+)
+export type ContextDrafterEffect = S.Schema.Type<typeof ContextDrafterEffect>
+export type ContextDrafterEffectEncoded = S.Schema.Encoded<typeof ContextDrafterEffect>
+
+export const ContextRungPreview = S.Struct({
+  drafterEffect: S.optionalWith(
+    S.suspend((): S.Schema<ContextDrafterEffect, ContextDrafterEffectEncoded> => ContextDrafterEffect),
+    { exact: true, as: "Option" },
+  ),
+  fits: S.Boolean,
+  isNative: S.Boolean,
+  memoryBytes: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+  placement: S.optionalWith(
+    S.suspend((): S.Schema<ModelPlacement, ModelPlacementEncoded> => ModelPlacement),
+    { exact: true, as: "Option" },
+  ),
+  residency: S.optionalWith(
+    S.suspend((): S.Schema<ModelResidency, ModelResidencyEncoded> => ModelResidency),
+    { exact: true, as: "Option" },
+  ),
+  shortfallBytes: S.optionalWith(S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)), { exact: true, as: "Option" }),
+  tokens: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+})
+export type ContextRungPreview = S.Schema.Type<typeof ContextRungPreview>
+export type ContextRungPreviewEncoded = S.Schema.Encoded<typeof ContextRungPreview>
+
 export const CountTokensRequest = S.Struct({
   messages: S.Array(S.suspend((): S.Schema<Message, MessageEncoded> => Message)),
   model: S.String,
@@ -1851,6 +1935,10 @@ export type LabId = S.Schema.Type<typeof LabId>
 export type LabIdEncoded = S.Schema.Encoded<typeof LabId>
 
 export const LocalModel = S.Struct({
+  contextChoice: S.optionalWith(
+    S.suspend((): S.Schema<ContextChoice, ContextChoiceEncoded> => ContextChoice),
+    { exact: true, as: "Option" },
+  ),
   developer: S.optionalWith(
     S.suspend((): S.Schema<ModelDeveloper, ModelDeveloperEncoded> => ModelDeveloper),
     { exact: true, as: "Option" },
@@ -1929,6 +2017,10 @@ export type LocalModelRemovalEncoded = S.Schema.Encoded<typeof LocalModelRemoval
 
 export const LocalModelsConfiguration = S.Struct({
   added: S.Array(S.suspend((): S.Schema<AddedModel, AddedModelEncoded> => AddedModel)),
+  contexts: S.optionalWith(
+    S.Array(S.suspend((): S.Schema<ContextAttachment, ContextAttachmentEncoded> => ContextAttachment)),
+    { exact: true, as: "Option" },
+  ),
   drafters: S.Array(S.suspend((): S.Schema<DrafterAttachment, DrafterAttachmentEncoded> => DrafterAttachment)),
   hidden: S.Array(S.suspend((): S.Schema<ModelId, ModelIdEncoded> => ModelId)),
   roots: S.Array(S.suspend((): S.Schema<ModelRoot, ModelRootEncoded> => ModelRoot)),
@@ -2143,6 +2235,10 @@ export const ModelAssessment = S.Union(
       profile: S.suspend((): S.Schema<ServingProfile, ServingProfileEncoded> => ServingProfile),
       projector: S.suspend((): S.Schema<ProjectorVerdict, ProjectorVerdictEncoded> => ProjectorVerdict),
       shortfall: S.suspend((): S.Schema<ServingProfile, ServingProfileEncoded> => ServingProfile),
+      tightFitContext: S.optionalWith(
+        S.suspend((): S.Schema<TightFitContext, TightFitContextEncoded> => TightFitContext),
+        { exact: true, as: "Option" },
+      ),
     }),
     S.Record({ key: S.String, value: JsonValue }),
   ),
@@ -2195,6 +2291,10 @@ export const ModelAssessmentEntryState = S.Union(
   S.extend(
     S.TaggedStruct("Assessed", {
       capabilities: S.suspend((): S.Schema<ModelCapabilities, ModelCapabilitiesEncoded> => ModelCapabilities),
+      contextChoice: S.optionalWith(
+        S.suspend((): S.Schema<ContextChoice, ContextChoiceEncoded> => ContextChoice),
+        { exact: true, as: "Option" },
+      ),
       drafterWithheld: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
       fingerprint: S.optionalWith(
         S.suspend((): S.Schema<ModelFingerprint, ModelFingerprintEncoded> => ModelFingerprint),
@@ -2234,6 +2334,10 @@ export type ModelAssessmentSubject = S.Schema.Type<typeof ModelAssessmentSubject
 export type ModelAssessmentSubjectEncoded = S.Schema.Encoded<typeof ModelAssessmentSubject>
 
 export const ModelCandidate = S.Struct({
+  context: S.optionalWith(
+    S.suspend((): S.Schema<ContextChoice, ContextChoiceEncoded> => ContextChoice),
+    { exact: true, as: "Option" },
+  ),
   drafter: S.optionalWith(
     S.suspend((): S.Schema<CandidateDrafter, CandidateDrafterEncoded> => CandidateDrafter),
     { exact: true, as: "Option" },
@@ -3791,6 +3895,13 @@ export const Thinking = S.Union(
 )
 export type Thinking = S.Schema.Type<typeof Thinking>
 export type ThinkingEncoded = S.Schema.Encoded<typeof Thinking>
+
+export const TightFitContext = S.Struct({
+  estimatedTokensPerSecond: S.optionalWith(S.Number, { exact: true, as: "Option" }),
+  tokens: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
+})
+export type TightFitContext = S.Schema.Type<typeof TightFitContext>
+export type TightFitContextEncoded = S.Schema.Encoded<typeof TightFitContext>
 
 export const Timings = S.Struct({
   cache_n: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),

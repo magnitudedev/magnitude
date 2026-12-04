@@ -31,10 +31,13 @@ function DetailItems({ items }: { items: readonly (ReactNode | null | false | un
 }
 
 /** A model that opens in place to its quant ladder and how the chosen quant runs here. */
-export function ExpandingModel({ model, note, featured = false, expanded, onToggle, quantChoice, onQuantChoice, owned, drafter, footer }: {
+export function ExpandingModel({ model, note, featured = false, expanded, onToggle, quantChoice, onQuantChoice, owned, notice, drafter, context, footer }: {
   model: OfferedModel; note?: string | undefined; featured?: boolean; expanded: boolean; onToggle: () => void
   quantChoice: string | null; onQuantChoice: (key: string) => void; owned: ReadonlySet<string>
-  drafter?: ((quant: QuantView) => ReactNode) | undefined; footer?: (quant: QuantView) => ReactNode
+  notice?: ((quant: QuantView) => ReactNode) | undefined
+  drafter?: ((quant: QuantView) => ReactNode) | undefined
+  context?: ((quant: QuantView) => ReactNode) | undefined
+  footer?: (quant: QuantView) => ReactNode
 }) {
   const current = model.quants.find(quant => quant.key === quantChoice) ?? model.quants.find(quant => quant.key === model.recommended) ?? model.quants[0]
   if (!current) return null
@@ -86,11 +89,13 @@ export function ExpandingModel({ model, note, featured = false, expanded, onTogg
         ? <QuantLadder quants={model.quants} selected={current.key} recommended={model.recommended} owned={owned} limit={model.contextLimit} onSelect={onQuantChoice} />
         : <QuantList quants={model.quants} selected={current.key} recommended={model.recommended} owned={owned} onSelect={onQuantChoice} />}
       {model.checking && <p role="status" className="mt-2 flex items-center gap-1.5 text-xs text-slate-500"><CircleNotchIcon aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />Checking this repository's other quants…</p>}
+      {notice && <div className="mt-3 empty:hidden">{notice(current)}</div>}
       {current.fits && <div className="mt-4"><PlacementBar quant={current} /></div>}
-      {/* Each slot under its own key: a drafter and a download both keyed by their quant would otherwise collide. */}
-      {(drafter || footer) && <div className="mt-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
-        <Fragment key="drafter">{drafter?.(current) ?? <span />}</Fragment>
-        <Fragment key="footer">{footer?.(current)}</Fragment>
+      {/* Each slot under its own key: a drafter, context, and download all keyed by their quant would otherwise collide. */}
+      {(drafter || context || footer) && <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-3">
+        <Fragment key="drafter">{drafter?.(current)}</Fragment>
+        <Fragment key="context">{context?.(current)}</Fragment>
+        {footer && <div key="footer" className="ml-auto">{footer(current)}</div>}
       </div>}
     </div>}
   </ModelCardShell>

@@ -16,12 +16,14 @@ import {
 } from "@magnitudedev/storage"
 import { ModelIdSchema } from "@magnitudedev/acn-protocol"
 import {
+  configuredContextChoice,
   configuredDrafterChoice,
   CustomModels,
   CustomModelsLive,
   isHidden,
   localModelsConfiguration,
   withCanonicalReferences,
+  withContextChoice,
   withDrafterChoice,
   withLocationEnabled,
 } from "./custom-models"
@@ -104,6 +106,27 @@ describe("local-models configuration snapshot", () => {
 
   it("sends hidden models to ICN, which lists them apart without assessing them", () => {
     expect(localModelsConfiguration(sampleConfig(), []).hidden).toEqual(["hf:owner/hidden/model.gguf"])
+  })
+
+  it("reads, writes, canonicalizes, and forwards per-model context choices", () => {
+    const id = ModelIdSchema.make("hf:owner/repo-GGUF/model-Q4_K_M.gguf")
+    const localId = ModelIdSchema.make(local)
+    const relabeled = ModelIdSchema.make("local:my-finetune-v2-q4_k_m:9f2c1a7b3e04")
+    const base = sampleConfig()
+    expect(configuredContextChoice(base, id)).toEqual({ _tag: "Auto" })
+    const pinned = withContextChoice(withContextChoice(base, id, { _tag: "Fixed", tokens: 24_576 }), localId, { _tag: "Fixed", tokens: 65_536 })
+    expect(configuredContextChoice(pinned, id)).toEqual({ _tag: "Fixed", tokens: 24_576 })
+    expect(configuredContextChoice(pinned, relabeled)).toEqual({ _tag: "Fixed", tokens: 65_536 })
+    expect(localModelsConfiguration(pinned, []).contexts).toEqual(Option.some([
+      { modelId: id, context: { _tag: "Fixed", tokens: 24_576 } },
+      { modelId: local, context: { _tag: "Fixed", tokens: 65_536 } },
+    ]))
+    const reset = withContextChoice(pinned, relabeled, { _tag: "Auto" })
+    expect(configuredContextChoice(reset, relabeled)).toEqual({ _tag: "Auto" })
+    expect(Object.keys(reset.contexts)).toEqual([id])
+    const renamed = withCanonicalReferences(pinned, (modelId) =>
+      Option.some(modelId.endsWith(":9f2c1a7b3e04") ? relabeled : ModelIdSchema.make(modelId)))
+    expect(renamed.contexts[relabeled]).toBe(65_536)
   })
 })
 

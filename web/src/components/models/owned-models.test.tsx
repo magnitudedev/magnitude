@@ -184,6 +184,7 @@ describe("the user's models", () => {
       drafterPending: false,
       drafterWithheld: false,
       drafterChoice: { _tag: "Auto" },
+      contextChoice: { _tag: "Auto" },
       recommendedDrafter: Option.none(),
       missingProjectorBytes: Option.none(),
       acquisitionState: baseModel.acquisitionState as never,
@@ -237,6 +238,7 @@ describe("the user's models", () => {
       drafterPending: false,
       drafterWithheld: false,
       drafterChoice: { _tag: "Auto" },
+      contextChoice: { _tag: "Auto" },
       recommendedDrafter: Option.none(),
       missingProjectorBytes: Option.none(),
       acquisitionState: {

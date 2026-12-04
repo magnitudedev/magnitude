@@ -67,21 +67,28 @@ export const residencyState = (model: LocalModel) => Option.getOrUndefined(local
 /** Why this computer serves a model at no context: what it lacks at the smallest one. */
 export const doesNotFitLabel = (model: LocalModel): Option.Option<string> => {
   const serving = Option.getOrUndefined(localModelServingState(model))
-  return serving?._tag === "Assessed" && serving.assessment._tag === "DoesNotFit"
-    ? Option.some(`Doesn't fit - needs ${formatMemorySize(serving.assessment.deficitBytes, { rounding: "up" })} more, even at ${formatContext(serving.assessment.shortfall.contextLength)}`)
-    : Option.none()
+  if (serving?._tag !== "Assessed" || serving.assessment._tag !== "DoesNotFit") return Option.none()
+  const base = `Doesn't fit - needs ${formatMemorySize(serving.assessment.deficitBytes, { rounding: "up" })} more, even at ${formatContext(serving.assessment.shortfall.contextLength)}`
+  return Option.some(Option.match(serving.assessment.tightFitContext, {
+    onNone: () => base,
+    onSome: ({ tokens }) => `${base} (fits at ${formatContext(tokens)})`,
+  }))
 }
 
 /** The context a model is served at, with its own when this computer serves it at less. */
-export const modelContext = (model: LocalModel): string => Option.isSome(doesNotFitLabel(model)) ? "—" : Option.match(localModelServingProfile(model), {
-  onNone: () => "—",
-  onSome: ({ contextLength }) => Option.match(localModelContextLimit(model), {
-    onNone: () => formatContext(contextLength),
-    onSome: (limit) => limit.contextLength > contextLength
-      ? `${formatContext(contextLength)} of ${formatContext(limit.contextLength)}`
-      : formatContext(contextLength),
-  }),
-})
+export const modelContext = (model: LocalModel): string => {
+  if (Option.isSome(doesNotFitLabel(model))) return "—"
+  const custom = model.contextChoice._tag === "Fixed" ? " (custom)" : ""
+  return Option.match(localModelServingProfile(model), {
+    onNone: () => "—",
+    onSome: ({ contextLength }) => Option.match(localModelContextLimit(model), {
+      onNone: () => `${formatContext(contextLength)}${custom}`,
+      onSome: (limit) => limit.contextLength > contextLength
+        ? `${formatContext(contextLength)} of ${formatContext(limit.contextLength)}${custom}`
+        : `${formatContext(contextLength)}${custom}`,
+    }),
+  })
+}
 
 export const modelMemoryBytes = (model: LocalModel): number | undefined => {
   const serving = Option.getOrUndefined(localModelServingState(model))

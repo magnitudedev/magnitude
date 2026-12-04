@@ -42,7 +42,7 @@ describe("connection model choices", () => {
     const tooLarge = makeFoundModel({ servingState: { ...serving, assessment: {
       _tag: "DoesNotFit", profile: { contextLength: 32_768 }, shortfall: { contextLength: 32_768 }, memoryDomains: [],
       assessmentId: assessment.assessmentId, environmentId: assessment.environmentId,
-      totalRequiredBytes: 0, limitingResource: "memory", deficitBytes: 1,
+      totalRequiredBytes: 0, limitingResource: "memory", deficitBytes: 1, tightFitContext: Option.none(),
     } } })
     expect(localModelConnectionOptions([makeSetupModel(false), unavailable, assessing, unsupported, tooLarge])).toEqual([])
     expect(localModelConnectionOptions([found])).toEqual([{ id: found.modelId, label: "Setup Model Uncensored (Q4_K_P)" }])

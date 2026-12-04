@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use futures_util::{StreamExt, future::BoxFuture, stream::BoxStream};
 use magnitude_service_contracts::InventoryError;
 use magnitude_service_contracts::models::{
-    AssessmentEnvironmentId, ExploreCatalog, ExploreModel, LocalModel, LocalModelState,
-    LocalModels, MeasurementState, ModelAssessment, ModelAssessmentDomainSnapshot,
+    AssessmentEnvironmentId, ContextChoice, ExploreCatalog, ExploreModel, LocalModel,
+    LocalModelState, LocalModels, MeasurementState, ModelAssessment, ModelAssessmentDomainSnapshot,
     ModelAssessmentEntry, ModelAssessmentEntryState, ModelAssessmentSubject, ModelAssessments,
     ModelAssessmentsInvalidation, ModelAssessmentsSnapshot, ModelFailure as DomainModelFailure,
     ModelId, ServingProfile,
@@ -146,6 +146,7 @@ struct AssessmentTarget {
     key: AssessmentWorkKey,
     work: Option<AssessmentWork>,
     drafter_withheld: bool,
+    context_choice: ContextChoice,
 }
 
 /// Every model to assess: all ready local models plus all not-yet-installed Explore models.
@@ -187,6 +188,7 @@ struct AssessmentPoolCurrent {
     snapshot: ModelAssessmentsSnapshot,
     entry_keys: std::collections::BTreeMap<ModelAssessmentSubject, AssessmentWorkKey>,
     entry_withheld: std::collections::BTreeMap<ModelAssessmentSubject, bool>,
+    entry_context_choices: std::collections::BTreeMap<ModelAssessmentSubject, ContextChoice>,
     /// The work of every key an entry references, with its preparation: a new environment
     /// finishes each assessed model again from it.
     works: std::collections::BTreeMap<AssessmentWorkKey, AssessmentWork>,
@@ -198,12 +200,14 @@ struct AssessmentPoolCurrent {
 fn assessed_state(
     assessment: &CachedModelAssessment,
     drafter_withheld: bool,
+    context_choice: ContextChoice,
 ) -> ModelAssessmentEntryState {
     ModelAssessmentEntryState::Assessed {
         capabilities: assessment.capabilities.clone(),
         template_fingerprint: assessment.template_fingerprint.clone(),
         fingerprint: assessment.fingerprint.clone(),
         drafter_withheld,
+        context_choice,
         profiles: vec![assessment.profile.clone()],
     }
 }
@@ -250,6 +254,10 @@ impl AssessmentPoolCurrent {
             .iter()
             .map(|target| (target.entry.subject.clone(), target.drafter_withheld))
             .collect::<std::collections::BTreeMap<_, _>>();
+        let context_choices_by_entry = targets
+            .iter()
+            .map(|target| (target.entry.subject.clone(), target.context_choice))
+            .collect::<std::collections::BTreeMap<_, _>>();
         let previous_results = assessment_domain_entries(&self.snapshot.models)
             .iter()
             .filter(|entry| matches!(entry.state, ModelAssessmentEntryState::Assessed { .. }))
@@ -278,11 +286,13 @@ impl AssessmentPoolCurrent {
         if self.snapshot.models == next
             && self.entry_keys == work_by_entry
             && self.entry_withheld == withheld_by_entry
+            && self.entry_context_choices == context_choices_by_entry
         {
             return false;
         }
         self.entry_keys = work_by_entry;
         self.entry_withheld = withheld_by_entry;
+        self.entry_context_choices = context_choices_by_entry;
         self.revalidating = revalidating;
         for target in targets {
             if let Some(work) = &target.work {
@@ -368,7 +378,12 @@ impl AssessmentPoolCurrent {
                         .get(&entry.subject)
                         .copied()
                         .unwrap_or(false);
-                    apply_entry_outcome(entry, outcome, withheld, &mut applied);
+                    let context_choice = self
+                        .entry_context_choices
+                        .get(&entry.subject)
+                        .copied()
+                        .unwrap_or(ContextChoice::Auto);
+                    apply_entry_outcome(entry, outcome, withheld, context_choice, &mut applied);
                 }
             }
         }
@@ -386,6 +401,7 @@ impl AssessmentPoolCurrent {
         }
         self.entry_keys.clear();
         self.entry_withheld.clear();
+        self.entry_context_choices.clear();
         self.revalidating.clear();
         self.retain_referenced_works();
         self.snapshot.models = next;
@@ -464,7 +480,12 @@ impl AssessmentPoolCurrent {
                         .get(&entry.subject)
                         .copied()
                         .unwrap_or(false);
-                    apply_entry_outcome(entry, outcome, withheld, &mut applied);
+                    let context_choice = self
+                        .entry_context_choices
+                        .get(&entry.subject)
+                        .copied()
+                        .unwrap_or(ContextChoice::Auto);
+                    apply_entry_outcome(entry, outcome, withheld, context_choice, &mut applied);
                 }
             }
         }
@@ -476,11 +497,12 @@ fn apply_entry_outcome(
     entry: &mut ModelAssessmentEntry,
     outcome: &AssessmentOutcome,
     drafter_withheld: bool,
+    context_choice: ContextChoice,
     applied: &mut AppliedAssessmentOutcome,
 ) {
     match &outcome.result {
         Ok(assessment) => {
-            entry.state = assessed_state(assessment, drafter_withheld);
+            entry.state = assessed_state(assessment, drafter_withheld, context_choice);
         }
         Err(failure) => {
             entry.state = ModelAssessmentEntryState::Dropped;
@@ -654,6 +676,7 @@ impl ManagedModelAssessments {
                 },
                 entry_keys: std::collections::BTreeMap::new(),
                 entry_withheld: std::collections::BTreeMap::new(),
+                entry_context_choices: std::collections::BTreeMap::new(),
                 works: std::collections::BTreeMap::new(),
                 revalidating: std::collections::BTreeSet::new(),
                 read_failed: false,
@@ -712,6 +735,7 @@ impl ManagedModelAssessments {
         dropped: &std::collections::BTreeMap<ModelAssessmentSubject, AssessmentWorkKey>,
     ) -> AssessmentTarget {
         let drafter_withheld = self.assessor.model_drafter_withheld(subject.model_id());
+        let context_choice = self.assessor.model_context_choice(subject.model_id());
         let unresolved_key = AssessmentWorkKey(
             serde_json::to_string(&(&subject, &profile, "unresolved"))
                 .expect("assessment target identity is serializable"),
@@ -725,6 +749,7 @@ impl ManagedModelAssessments {
                 key: unresolved_key,
                 work: None,
                 drafter_withheld,
+                context_choice,
             };
         }
         if self.assessor.awaits_explore_drafter_fit(&subject) {
@@ -739,12 +764,14 @@ impl ManagedModelAssessments {
                 },
                 work: None,
                 drafter_withheld,
+                context_choice,
             };
         }
         let environment = self.assessor.environment();
         match self.assessor.configuration_for(&subject) {
             Ok(configuration) => {
-                let work = ModelAssessor::work_for(&environment, configuration, profile);
+                let work =
+                    ModelAssessor::work_for(&environment, configuration, profile, context_choice);
                 AssessmentTarget {
                     entry: ModelAssessmentEntry {
                         subject,
@@ -753,6 +780,7 @@ impl ManagedModelAssessments {
                     key: work.key.clone(),
                     work: Some(work),
                     drafter_withheld,
+                    context_choice,
                 }
             }
             Err(InventoryError::ModelUnsupported { message, reasons }) => AssessmentTarget {
@@ -762,10 +790,15 @@ impl ManagedModelAssessments {
                 ),
                 entry: ModelAssessmentEntry {
                     subject,
-                    state: assessed_state(&assessor::refused_assessment(reasons, message), false),
+                    state: assessed_state(
+                        &assessor::refused_assessment(reasons, message),
+                        false,
+                        context_choice,
+                    ),
                 },
                 work: None,
                 drafter_withheld: false,
+                context_choice,
             },
             Err(error) => {
                 let failure = inventory_model_failure(error);
@@ -783,6 +816,7 @@ impl ManagedModelAssessments {
                     key: unresolved_key,
                     work: None,
                     drafter_withheld,
+                    context_choice,
                 }
             }
         }
@@ -937,6 +971,7 @@ impl ManagedModelAssessments {
                         &environment,
                         work.configuration.clone(),
                         work.profile.profile.clone(),
+                        work.profile.context_choice,
                     );
                     (key.clone(), next)
                 })
@@ -1200,6 +1235,7 @@ mod tests {
             key: AssessmentWorkKey(key.to_owned()),
             work: None,
             drafter_withheld: false,
+            context_choice: ContextChoice::Auto,
         }
     }
 
@@ -1263,6 +1299,7 @@ mod tests {
             },
             entry_keys: std::collections::BTreeMap::new(),
             entry_withheld: std::collections::BTreeMap::new(),
+            entry_context_choices: std::collections::BTreeMap::new(),
             works: std::collections::BTreeMap::new(),
             revalidating: std::collections::BTreeSet::new(),
             read_failed: false,
@@ -1424,7 +1461,12 @@ mod tests {
         );
         let configuration = test_configuration(subject.model_id().as_str());
         let profile = configuration.profile.clone();
-        let work = ModelAssessor::work_for(&environment, configuration, profile);
+        let work = ModelAssessor::work_for(
+            &environment,
+            configuration,
+            profile,
+            magnitude_service_contracts::models::ContextChoice::Auto,
+        );
         let measured = work.key.clone();
         let pending = AssessmentWorkKey("pending".to_owned());
         let assessed = current.assessed_keys();
@@ -1666,6 +1708,7 @@ mod tests {
                 key: key.clone(),
                 work: None,
                 drafter_withheld: false,
+                context_choice: ContextChoice::Auto,
             }],
         ));
         assert!(!current.read_failed);
@@ -1680,6 +1723,7 @@ mod tests {
                 key,
                 work: None,
                 drafter_withheld: false,
+                context_choice: ContextChoice::Auto,
             }],
         ));
     }

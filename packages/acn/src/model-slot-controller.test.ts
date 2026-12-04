@@ -43,6 +43,7 @@ describe("model slot reconciliation", () => {
         drafterPending: false,
         drafterWithheld: false,
         drafterChoice: { _tag: "Auto" },
+        contextChoice: { _tag: "Auto" },
         recommendedDrafter: Option.none(),
         missingProjectorBytes: Option.none(),
         acquisitionState: {

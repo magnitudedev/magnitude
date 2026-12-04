@@ -11,38 +11,59 @@
 //! prepared the model the job ends; a load whose Prepare did not finish leaves the job waiting.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use futures_util::StreamExt as _;
 use magnitude_engine::worker::{
     Preparation as WorkerPreparation, PricedError, PricedFailure, run_priced,
 };
 use magnitude_engine::worker::protocol::LoadProgress;
 use magnitude_service_contracts::models::{
-    ModelId, ModelLoadDevice, ModelOptimizationProgress, ModelOptimizationStage,
+    ModelAssessments, ModelId, ModelLoadDevice, ModelOptimizationProgress, ModelOptimizationStage,
 };
 use magnitude_service_models::{ServableModelBundleKey, servable_model_bundle_key_for_bundle};
 use tokio::sync::watch;
 
-use super::controller::{ResidencyEnvironment, load_plan, preview, request_prices, settle_prices};
+use super::controller::{
+    ASSESSMENT_WAIT, ResidencyEnvironment, ServedProfile, load_plan, preview, request_prices,
+    served_profile, settle_prices,
+};
 use super::worker::EngineWorker;
 use super::{ModelOperationFailure, ResidencyWorker as _};
 use crate::device_lock::{DeviceHold, DeviceJob, DeviceLock};
 
 type Report = Arc<dyn Fn(ModelOptimizationProgress) + Send + Sync>;
 
-/// The preparation jobs, one per bundle, running or waiting for the device, and the loads of
-/// each bundle requested and not yet ended.
+/// The identity of a preparation job or load: its bundle and the served context length it tunes for.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PreparationKey {
+    pub(crate) bundle: ServableModelBundleKey,
+    pub(crate) context_length: u32,
+}
+
+impl PreparationKey {
+    pub(crate) fn new(bundle: ServableModelBundleKey, context_length: u32) -> Self {
+        Self {
+            bundle,
+            context_length,
+        }
+    }
+}
+
+/// The preparation jobs, one per `(bundle, context_length)`, running or waiting for the device,
+/// and the loads of each key requested and not yet ended.
 #[derive(Clone, Default)]
 pub(crate) struct PreparationJobs(Arc<Mutex<Preparations>>);
 
 #[derive(Default)]
 struct Preparations {
-    jobs: HashMap<ServableModelBundleKey, PreparationJob>,
-    loads: HashMap<ServableModelBundleKey, usize>,
+    jobs: HashMap<PreparationKey, PreparationJob>,
+    loads: HashMap<PreparationKey, usize>,
 }
 
-/// A job's progress report, its worker while one runs, and what loads of its bundle did:
-/// whether one's Prepare reports for the waiting job, and whether one prepared the bundle.
+/// A job's progress report, its worker while one runs, and what loads of its key did:
+/// whether one's Prepare reports for the waiting job, whether one prepared the key, and whether
+/// the job was cancelled by a configuration change.
 struct PreparationJob {
     report: Report,
     device: Option<ModelLoadDevice>,
@@ -50,28 +71,29 @@ struct PreparationJob {
     running: bool,
     load_reporting: bool,
     prepared: bool,
+    cancelled: bool,
     changed: watch::Sender<()>,
 }
 
 /// A registered job; dropping it unregisters the job.
 struct PreparationGuard {
     jobs: PreparationJobs,
-    key: ServableModelBundleKey,
+    key: PreparationKey,
     changed: watch::Receiver<()>,
 }
 
-/// A requested load of a bundle, until the request ends: a job of that bundle leaves the device
+/// A requested load of a key, until the request ends: a job of that key leaves the device
 /// to it meanwhile.
 pub(crate) struct LoadRequest {
     jobs: PreparationJobs,
-    key: ServableModelBundleKey,
+    key: PreparationKey,
 }
 
-/// A load's Prepare sequence for a bundle, reported as its job's progress while the job waits.
+/// A load's Prepare sequence for a key, reported as its job's progress while the job waits.
 /// Dropped without [`LoadPreparation::prepared`], the job waits again.
 pub(crate) struct LoadPreparation {
     jobs: PreparationJobs,
-    key: ServableModelBundleKey,
+    key: PreparationKey,
     progression: OptimizationProgression,
     prepared: bool,
 }
@@ -79,7 +101,7 @@ pub(crate) struct LoadPreparation {
 impl PreparationJobs {
     /// Register a job for `key`, reporting through `report`, unless one already runs or waits
     /// for it.
-    fn register(&self, key: ServableModelBundleKey, report: Report) -> Option<PreparationGuard> {
+    fn register(&self, key: PreparationKey, report: Report) -> Option<PreparationGuard> {
         let mut preparations = self.0.lock().expect("preparation job lock");
         if preparations.jobs.contains_key(&key) {
             return None;
@@ -94,6 +116,7 @@ impl PreparationJobs {
                 running: false,
                 load_reporting: false,
                 prepared: false,
+                cancelled: false,
                 changed,
             },
         );
@@ -104,10 +127,44 @@ impl PreparationJobs {
         })
     }
 
-    /// A load of `key` was requested: a job of that bundle leaves the device to it until the
+    /// Cancel any running or waiting optimization jobs for `bundle` (for example when its serving
+    /// context changed), terminating their worker processes if active.
+    pub(crate) fn cancel_bundle(&self, bundle: &ServableModelBundleKey) {
+        let workers = {
+            let mut preparations = self.0.lock().expect("preparation job lock");
+            let mut workers = Vec::new();
+            for (key, job) in &mut preparations.jobs {
+                if &key.bundle == bundle {
+                    job.cancelled = true;
+                    job.changed.send_replace(());
+                    if let Some(worker) = job.worker.take() {
+                        workers.push(worker);
+                    }
+                }
+            }
+            workers
+        };
+        for worker in workers {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                drop(magnitude_service_utils::blocking::run(move || {
+                    worker.end(
+                        "preparation_cancelled",
+                        "the model's serving configuration changed",
+                    );
+                }));
+            } else {
+                worker.end(
+                    "preparation_cancelled",
+                    "the model's serving configuration changed",
+                );
+            }
+        }
+    }
+
+    /// A load of `key` was requested: a job of that key leaves the device to it until the
     /// request ends. Taken before the residency releases another model, whose release frees the
     /// device.
-    pub(crate) fn request(&self, key: ServableModelBundleKey) -> LoadRequest {
+    pub(crate) fn request(&self, key: PreparationKey) -> LoadRequest {
         let mut preparations = self.0.lock().expect("preparation job lock");
         *preparations.loads.entry(key.clone()).or_default() += 1;
         if let Some(job) = preparations.jobs.get(&key) {
@@ -120,7 +177,7 @@ impl PreparationJobs {
     }
 
     /// A load of `key` on `device` starts its Prepare sequence.
-    pub(crate) fn load(&self, key: ServableModelBundleKey, device: ModelLoadDevice) -> LoadPreparation {
+    pub(crate) fn load(&self, key: PreparationKey, device: ModelLoadDevice) -> LoadPreparation {
         LoadPreparation {
             jobs: self.clone(),
             key,
@@ -132,7 +189,7 @@ impl PreparationJobs {
     /// `f` on `key`'s job, if one is registered, with whether a load of `key` is requested.
     fn with_job<T>(
         &self,
-        key: &ServableModelBundleKey,
+        key: &PreparationKey,
         f: impl FnOnce(&mut PreparationJob, bool) -> T,
     ) -> Option<T> {
         let mut preparations = self.0.lock().expect("preparation job lock");
@@ -195,6 +252,7 @@ enum Admission {
     Run(DeviceJob),
     Wait { loading: bool },
     Prepared,
+    Cancelled,
 }
 
 impl PreparationGuard {
@@ -202,6 +260,10 @@ impl PreparationGuard {
         self.jobs
             .with_job(&self.key, f)
             .expect("a guarded job is registered")
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.job(|job, _| job.cancelled)
     }
 
     /// The device a load of the job's model selects, once previewed.
@@ -219,10 +281,13 @@ impl PreparationGuard {
         self.job(|job, _| job.worker = Some(worker));
     }
 
-    /// The device for the job, `taken` or from `device`, unless a load of its bundle has
-    /// prepared it or wants the device.
+    /// The device for the job, `taken` or from `device`, unless a load of its key has
+    /// prepared it, cancelled it, or wants the device.
     fn admit(&self, device: &DeviceLock, taken: Option<DeviceJob>) -> Admission {
         self.job(|job, loading| {
+            if job.cancelled {
+                return Admission::Cancelled;
+            }
             if job.prepared {
                 return Admission::Prepared;
             }
@@ -281,11 +346,12 @@ impl Drop for PreparationGuard {
 /// model installed; one that did not finish is logged and left to the next load.
 pub(crate) async fn optimize(
     environment: &ResidencyEnvironment,
+    assessments: &OnceLock<Arc<dyn ModelAssessments>>,
     jobs: &PreparationJobs,
     model_id: &ModelId,
     progress: Report,
 ) {
-    let outcome = prepare(environment, jobs, model_id, progress).await;
+    let outcome = prepare(environment, assessments, jobs, model_id, progress).await;
     match outcome {
         Ok(Preparation::Prepared) => tracing::info!(%model_id, "installed model optimized"),
         Ok(Preparation::Skipped(reason)) => {
@@ -307,12 +373,43 @@ enum Preparation {
 
 async fn prepare(
     environment: &ResidencyEnvironment,
+    assessments: &OnceLock<Arc<dyn ModelAssessments>>,
     jobs: &PreparationJobs,
     model_id: &ModelId,
     progress: Report,
 ) -> Result<Preparation, ModelOperationFailure> {
-    let configuration = environment.model_variants.serving_configuration(model_id)?;
-    let key = servable_model_bundle_key_for_bundle(&configuration.bundle);
+    let mut configuration = environment.model_variants.serving_configuration(model_id)?;
+    if let Some(assessments) = assessments.get() {
+        let expected_choice = environment.model_variants.model_context_choice(model_id);
+        let mut changes = assessments.watch();
+        let deadline = tokio::time::Instant::now() + ASSESSMENT_WAIT;
+        loop {
+            let snapshot = assessments.snapshot().await?;
+            match served_profile(&snapshot, model_id, &configuration.profile, expected_choice) {
+                ServedProfile::Served(profile) => {
+                    configuration.profile = profile;
+                    break;
+                }
+                ServedProfile::Refused(_) => {
+                    return Ok(Preparation::Skipped(
+                        "the model does not fit or is unsupported",
+                    ));
+                }
+                ServedProfile::Unassessed => break,
+                ServedProfile::Assessing => {}
+            }
+            match tokio::time::timeout_at(deadline, changes.next()).await {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    return Ok(Preparation::Skipped("assessment timed out"));
+                }
+            }
+        }
+    }
+    let key = PreparationKey::new(
+        servable_model_bundle_key_for_bundle(&configuration.bundle),
+        configuration.profile.context_length,
+    );
     let Some(job) = jobs.register(key, Arc::clone(&progress)) else {
         return Ok(Preparation::Skipped("the bundle is already being prepared"));
     };
@@ -340,10 +437,18 @@ async fn prepare(
                 let device = device.map_err(PricedFailure::Host)?;
                 loop {
                     job.select(device.clone());
-                    let Some(hold) = take_device(&environment.device, &mut job).await else {
-                        return Ok(Preparation::Skipped(
-                            "its model was loaded, and the load prepared it",
-                        ));
+                    let hold = match take_device(&environment.device, &mut job).await {
+                        TakeDevice::Hold(hold) => hold,
+                        TakeDevice::Prepared => {
+                            return Ok(Preparation::Skipped(
+                                "its model was loaded, and the load prepared it",
+                            ));
+                        }
+                        TakeDevice::Cancelled => {
+                            return Ok(Preparation::Skipped(
+                                "the model's serving configuration changed",
+                            ));
+                        }
                     };
                     job.report(ModelOptimizationProgress::preparing(Some(device.clone())));
                     let mut preemption = hold.preemption();
@@ -361,6 +466,19 @@ async fn prepare(
                     })?;
                     let worker = Arc::clone(&spawned.worker);
                     job.attach(Arc::clone(&worker));
+                    if job.is_cancelled() {
+                        let worker = Arc::clone(&worker);
+                        magnitude_service_utils::blocking::run(move || {
+                            worker.end(
+                                "preparation_cancelled",
+                                "the model's serving configuration changed",
+                            );
+                        })
+                        .await;
+                        return Ok(Preparation::Skipped(
+                            "the model's serving configuration changed",
+                        ));
+                    }
                     let preparing = magnitude_service_utils::blocking::run({
                         let manifest = manifest.clone();
                         let progress = Arc::clone(&progress);
@@ -391,6 +509,11 @@ async fn prepare(
                             (preparing.as_mut().await, true)
                         }
                     };
+                    if job.is_cancelled() {
+                        return Ok(Preparation::Skipped(
+                            "the model's serving configuration changed",
+                        ));
+                    }
                     match prepared {
                         Ok(WorkerPreparation::Prepared | WorkerPreparation::Unneeded) => {
                             return Ok(Preparation::Prepared);
@@ -430,23 +553,29 @@ async fn prepare(
     }
 }
 
+enum TakeDevice {
+    Hold(DeviceJob),
+    Prepared,
+    Cancelled,
+}
+
 /// The device to itself for `job`, at once or once nothing else holds it and no load of its
-/// bundle is requested. While it waits the job reports `Waiting`, or a load's Prepare of its
-/// bundle reports for it, and it tries again after each release of the device and each change
-/// to its bundle's loads, as the measurement job does. `None` once a load of its bundle has
-/// prepared it.
-async fn take_device(device: &DeviceLock, job: &mut PreparationGuard) -> Option<DeviceJob> {
+/// key is requested. While it waits the job reports `Waiting`, or a load's Prepare of its
+/// key reports for it, and it tries again after each release of the device and each change
+/// to its key's loads, as the measurement job does.
+async fn take_device(device: &DeviceLock, job: &mut PreparationGuard) -> TakeDevice {
     let mut taken = None;
     loop {
         // A change after this is seen by `changed` below; the device's releases are counted.
         job.changed.borrow_and_update();
         let loading = match job.admit(device, taken.take()) {
-            Admission::Run(hold) => return Some(hold),
-            Admission::Prepared => return None,
+            Admission::Run(hold) => return TakeDevice::Hold(hold),
+            Admission::Prepared => return TakeDevice::Prepared,
+            Admission::Cancelled => return TakeDevice::Cancelled,
             Admission::Wait { loading } => loading,
         };
         job.wait();
-        // While a load of its bundle is requested the job does not contend for the device.
+        // While a load of its key is requested the job does not contend for the device.
         taken = tokio::select! {
             hold = device.job(), if !loading => Some(hold),
             _ = job.changed.changed() => None,
@@ -507,8 +636,8 @@ mod tests {
     use super::*;
     use magnitude_service_contracts::{ExecutionBackend, HardwareDeviceId};
 
-    fn bundle(name: &str) -> ServableModelBundleKey {
-        ServableModelBundleKey(name.to_owned())
+    fn bundle(name: &str) -> PreparationKey {
+        PreparationKey::new(ServableModelBundleKey(name.to_owned()), 32_768)
     }
 
     fn metal() -> ModelLoadDevice {
@@ -565,7 +694,12 @@ mod tests {
         let resident = device.try_share().unwrap();
         let taking = tokio::spawn({
             let device = device.clone();
-            async move { take_device(&device, &mut job).await.map(|hold| (hold, job)) }
+            async move {
+                match take_device(&device, &mut job).await {
+                    TakeDevice::Hold(hold) => Some((hold, job)),
+                    _ => None,
+                }
+            }
         });
         settle().await;
         assert!(!taking.is_finished(), "the job waits while a model is resident");
@@ -589,7 +723,7 @@ mod tests {
         let request = jobs.request(bundle("downloaded"));
         let taking = tokio::spawn({
             let device = device.clone();
-            async move { take_device(&device, &mut job).await.is_some() }
+            async move { matches!(take_device(&device, &mut job).await, TakeDevice::Hold(_)) }
         });
         settle().await;
         assert!(!taking.is_finished(), "the job leaves a free device to the requested load");
@@ -628,7 +762,12 @@ mod tests {
         let share = device.try_share().unwrap();
         let taking = tokio::spawn({
             let device = device.clone();
-            async move { take_device(&device, &mut job).await.map(|hold| (hold, job)) }
+            async move {
+                match take_device(&device, &mut job).await {
+                    TakeDevice::Hold(hold) => Some((hold, job)),
+                    _ => None,
+                }
+            }
         });
         settle().await;
         let mut load = jobs.load(bundle("downloaded"), metal());
@@ -650,7 +789,7 @@ mod tests {
         let reports = Reports::default();
         let mut job = register(&jobs, &reports);
         let hold = take_device(&device, &mut job).await;
-        assert!(hold.is_some());
+        assert!(matches!(hold, TakeDevice::Hold(_)));
         assert_eq!(reports.last(), None);
     }
 
