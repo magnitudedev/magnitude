@@ -96,7 +96,11 @@ constexpr int QT = ROWS / G;
 #define ATTENTION_SPLIT_SCORES 0
 #endif
 constexpr bool SPLIT_SCORES = ATTENTION_SPLIT_SCORES != 0 && COLUMNS >= 2 && W > 256;
+#ifdef ATTENTION_KEYS
+constexpr int KEYS = ATTENTION_KEYS;
+#else
 constexpr int KEYS = W > 256 ? 16 : 32;
+#endif
 constexpr int WINDOW = W > 256 * COLUMNS ? 256 * COLUMNS : W;
 constexpr int WINDOWS = W / WINDOW;
 constexpr int PIECE = W > 256 && !SPLIT_SCORES ? 256 : W;

@@ -661,7 +661,7 @@ struct PartPartial {
 };
 
 // One segment's GEMV warp group over its weight's window of the part, from
-// the part's `shared_row` at one row, else from its rows `rows`.
+// the part's `shared_row` at one row, else from its staged rows `rows`.
 template <int I, class Shape, u64 GRID, int RESIDENCY, class Row, class Rows, class Segments, class Shared>
 __device__ __forceinline__ void gemv_part_of(Shared &shared, const Row &row, const Rows &rows, u32 M, u64 kblocks,
                                              u64 group, u64 window, const PartPartial &partial, const Segments &s) {
@@ -710,47 +710,67 @@ __device__ __forceinline__ void store_part_sum_dispatch(const Segments &s, int s
     }
 }
 
-// The parts GEMV over NB column blocks of 8 rows. `row(part, first)` is part
-// `part`'s one row as a GEMV ready callback giving its `shared_row` (`first`:
-// the part's first block, which publishes what the part's prologue
-// publishes), `rows(part)` its rows past one row as one giving the rows of
-// prologue type Part.
-template <int NB, int KSPLIT, int PARTS, u64 PART_K, class Part, u64 GRID = 0, int RESIDENCY = 1, class Row,
-          class Rows, class Segments>
-__device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, float *partials, unsigned *arrivals,
-                                           u32 M, const Segments &s) {
+// The parts GEMV over NB column blocks of 8 rows, optionally sub-split along K
+// (`subparts = gridDim.x / (PARTS * blocks_per_part)`) to saturate wide GPUs
+// while preserving canonical part summation order and per-tile parallel
+// reduction when `Shape::GROUPS == 1`.
+template <int NB, int KSPLIT, int PARTS, u64 PART_K, class Part, u64 GRID = 0, int RESIDENCY = 1, class Row, class Rows,
+          class Segments>
+__device__ __forceinline__ void gemv_parts(const Row &row, const Rows &rows, float *partials, unsigned *arrivals, u32 M,
+                                           const Segments &s) {
     using Shape = GemvShape<8, 1, KSPLIT, NB>;
     __shared__ GemvShared<Shape, typename GemvSource<Part>::type> shared;
-    constexpr u64 kblocks = PART_K / 64;
     u64 extents[Segments::COUNT], groups[Segments::COUNT], firsts[Segments::COUNT];
-    u64 outputs = 0, per = 0;
+    u64 outputs = 0, blocks_per_part = 0;
 #pragma unroll
     for (int i = 0; i < Segments::COUNT; ++i) {
         extents[i] = s.rows[i];
         groups[i] = gemv_segment_groups<Shape>(s.rows[i]);
         firsts[i] = outputs;
         outputs += s.rows[i];
-        per += groups[i];
+        blocks_per_part += (groups[i] + Shape::GROUPS - 1) / Shape::GROUPS;
     }
-    const u64 tile_group = Shape::tile_group();
-    const unsigned part = (unsigned)(tile_group / per);
-    u64 group = tile_group % per;
-    const bool first = group < Shape::GROUPS;
+    const unsigned subparts = (unsigned)((u64)gridDim.x / ((u64)PARTS * blocks_per_part));
+    const unsigned total_parts = (unsigned)PARTS * subparts;
+    const u64 kblocks = (PART_K / (u64)subparts) / 64;
+    const u64 block_in_part = (u64)blockIdx.x % blocks_per_part;
+    const unsigned part = (unsigned)((u64)blockIdx.x / blocks_per_part);
+    u64 group = block_in_part * Shape::GROUPS + Shape::group();
+    const unsigned stream = part / subparts;
+    const unsigned sub = part % subparts;
+    const bool first = (sub == 0u) && (block_in_part == 0ull);
     const int segment = locate_segment(group, groups);
-    const auto x = row(part, first);
-    const auto xs = rows(part);
-    const u64 window = part * (kblocks / 4);
+    const auto x = row(stream, first);
+    const auto xs = rows(stream, sub, subparts);
+    const u64 window = (u64)part * (kblocks / 4);
     gemv_parts_dispatch<0, Shape, GRID, RESIDENCY>(shared, x, xs, M, kblocks, group, window, segment, partials,
-                                                   PARTS * outputs, part * outputs, firsts, s);
+                                                   (u64)total_parts * outputs, (u64)part * outputs, firsts, s);
     __shared__ unsigned last;
+    if constexpr (Shape::GROUPS == 1) {
+        if (!arrive::last(arrivals + block_in_part, total_parts, &last))
+            return;
+        const u64 n0 = group * 16ull;
+        const u64 n_end = min(extents[segment], n0 + 16ull);
+        const u64 cols = n_end - n0;
+        const u64 seg_base = firsts[segment];
+        for (u64 item = threadIdx.x; item < (u64)M * cols; item += blockDim.x) {
+            const unsigned m = (unsigned)(item / cols);
+            const u64 n = n0 + (item % cols);
+            float sum = 0.0f;
+            for (unsigned p = 0; p < total_parts; ++p)
+                sum += __ldcg(partials + ((u64)m * total_parts + p) * outputs + seg_base + n);
+            store_part_sum_dispatch<0>(s, segment, m, n, sum);
+        }
+        return;
+    }
     if (!arrive::last(arrivals, gridDim.x, &last))
         return;
     for (u64 item = threadIdx.x; item < M * outputs; item += blockDim.x) {
         const unsigned m = (unsigned)(item / outputs);
         u64 n = item % outputs;
         float sum = 0.0f;
-        for (unsigned p = 0; p < PARTS; ++p)
-            sum += __ldcg(partials + (m * PARTS + p) * outputs + n);
+        for (unsigned p = 0; p < total_parts; ++p)
+            sum += __ldcg(partials + (m * total_parts + p) * outputs + n);
         store_part_sum_dispatch<0>(s, locate_segment(n, extents), m, n, sum);
     }
 }
@@ -898,18 +918,20 @@ namespace projection {
 namespace op {
 
 // Weight rows an ordered GEMV block owns (`OTILE` in `dense.seismic`): the
-// largest power of two in 1..=32 at most `ordered_rows / device.units`.
+// smallest power of two in 1..=32 at least `ceil(ordered_rows / device.units)`,
+// so ordered router tiles fit in one GPU wave instead of spilling a second wave
+// behind `arrive::last`.
 __host__ __device__ constexpr u32 ordered_tile_const(u64 ordered_rows) {
-    const u64 x = ordered_rows / (u64)SEISMIC_DEVICE_UNITS;
-    if (x >= 32ull)
+    const u64 x = (ordered_rows + (u64)SEISMIC_DEVICE_UNITS - 1ull) / (u64)SEISMIC_DEVICE_UNITS;
+    if (x > 16ull)
         return 32u;
-    if (x >= 16ull)
+    if (x > 8ull)
         return 16u;
-    if (x >= 8ull)
+    if (x > 4ull)
         return 8u;
-    if (x >= 4ull)
+    if (x > 2ull)
         return 4u;
-    if (x >= 2ull)
+    if (x > 1ull)
         return 2u;
     return 1u;
 }
@@ -1368,6 +1390,10 @@ __device__ __forceinline__ void ordered_gemv_segment_of(u8 *shared_raw, const Pr
             gemv_segment_ready<Shape1>(*reinterpret_cast<Shared1 *>(&gemv_shared),
                                        [&] { return shared_row(unord_pro, K); }, 1u, K / 64, group,
                                        s.rows[I], weight_of<A>(s), weight_of<A + 1>(s), out_of<I>(s));
+        else if (M <= 8)
+            gemv_segment_ready<Shape1>(*reinterpret_cast<Shared1 *>(&gemv_shared),
+                                       [&] { return GemvSource<UnordPro>::make(unord_pro, K, staged); }, M, K / 64,
+                                       group, s.rows[I], weight_of<A>(s), weight_of<A + 1>(s), out_of<I>(s));
         else
             gemv_segment_ready<Shape>(gemv_shared, [&] { return GemvSource<UnordPro>::make(unord_pro, K, staged); },
                                       M, K / 64, group, s.rows[I], weight_of<A>(s), weight_of<A + 1>(s),

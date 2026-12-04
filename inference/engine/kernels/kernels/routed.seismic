@@ -526,7 +526,7 @@ projection routed for cuda:
         form GATHERED in [0, 1] default 1 for choice,
         arithmetic INT8 in [0, 1] default greatest where INT8 == 0 or (dense_bytes(A) == 2 and each(W, form(W, INT8) == 1)) reference 0 for grouped,
         arithmetic K64 in [0, 1] default greatest where K64 == 0 or (INT8 == 1 and ((STACKED == 1 and each(W, axis(W, COEFF_GROUP) >= 64)) or (STACKED == 0 and any(W, axis(W, COEFF_GROUP) >= 64 or form(W, INT8_LOCAL) == 1)))) reference 0 for grouped,
-        arithmetic OPERAND in [0, 1] default 0 for grouped,
+        arithmetic OPERAND in [0, 1] default greatest where OPERAND == 0 or (OPERAND == 1 and NVFP4_DOWN_ACTIVE == 1) for grouped,
         BM in [64, 128, 32] default greatest where (STACKED == 1 and (BM == 32 or BM == 64 or (BM == 128 and MXFP8_EXPAND == 1 and device.units > 64 and EXPAND_SHARED_128 <= device.shared_bytes_per_group))) or (STACKED == 0 and ((BM == 32 and ceil_div(WIDTH, 128) * 8 < device.units) or (BM == 64 and ceil_div(WIDTH, 128) * 8 >= device.units))) for grouped,
         DOWN_BM in [64, 128, 32] default greatest where DOWN_BM == BM or (STACKED == 1 and BM == 64 and DOWN_BM == 128 and NVFP4_DOWN_ACTIVE == 1 and DOWN_SHARED_128 + 1024 <= HALF_SM_SHARED) for grouped,
         arithmetic SPLIT in [1, 2, 4] default least where (STACKED == 1 and SPLIT == 1) or (STACKED == 0 and ((SPLIT == 1 and (WIDTH < 512 or ceil_div(N, 128) * 8 >= device.units)) or (SPLIT == 2 and (WIDTH < 2048 or ceil_div(N, 128) * 8 * 2 >= device.units)) or SPLIT == 4)) for grouped)

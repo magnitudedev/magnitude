@@ -148,85 +148,87 @@ __device__ __forceinline__ void own_row(float (&x)[E], const float *u, u64 u_str
 
 } // namespace pooled
 
-extern "C" __global__ void pool_rows_append(SEISMIC_KERNEL_PARAMS) {
+static __device__ __forceinline__ void pool_rows_append_row(
+    pooled::u64 row, pooled::u32 lane, const int *window_destinations, pooled::u64 window_dest_stride_0,
+    pooled::u64 slab_rows, element::SlabOut<element::F32> window_rows, const float *u_base, pooled::u64 u_stride_0,
+    pooled::u64 u_stride_1, const float *norm, pooled::u64 norm_stride_1, const float *bias, pooled::u64 bias_stride_1,
+    float epsilon, const float *g_base, pooled::u64 g_stride_0, pooled::u64 g_stride_1, const int *coordinates,
+    pooled::u64 coord_stride_0, pooled::u64 coord_stride_1, const pooled::u32 *window_coordinates) {
     using namespace pooled;
-    const u64 row = blockIdx.x;
-    const u32 lane = threadIdx.x;
-    const int destination = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_WINDOW_DESTINATIONS))
-        [row * SEISMIC_WINDOW_DESTINATIONS_STRIDE_0];
+    const int destination = window_destinations[row * window_dest_stride_0];
     if (destination < 0) return;
-    const u64 slab_rows = SEISMIC_PARAM_WINDOW_SLAB_ROWS;
-    const element::Out<element::F32> target =
-        SEISMIC_OUT_WINDOW_ROWS.row(static_cast<u64>(destination), slab_rows, WIDTH);
+    const element::Out<element::F32> target = window_rows.row(static_cast<u64>(destination), slab_rows, WIDTH);
     const u32 lane_base = lane * static_cast<u32>(E);
     float x[E];
-    own_row(x, reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_U)) + row * SEISMIC_U_STRIDE_0,
-            SEISMIC_U_STRIDE_1, reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_NORM)),
-            SEISMIC_NORM_STRIDE_1, reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_BIAS)),
-            SEISMIC_BIAS_STRIDE_1, element::word_f32(SEISMIC_PARAM_EPSILON), lane);
+    own_row(x, u_base + row * u_stride_0, u_stride_1, norm, norm_stride_1, bias, bias_stride_1, epsilon, lane);
     store_f32_lane(target, lane_base, 1, x);
     if constexpr (GATED) {
-        const float *g_row = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_G)) + row * SEISMIC_G_STRIDE_0;
+        const float *g_row = g_base + row * g_stride_0;
         float g_vals[E];
-        load_f32_lane(g_vals, g_row, SEISMIC_G_STRIDE_1, lane_base);
+        load_f32_lane(g_vals, g_row, g_stride_1, lane_base);
         store_f32_lane(target, static_cast<u32>(W) + lane_base, 1, g_vals);
     }
     if (lane < 4u) {
-        const int *coordinates = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_COORDINATES));
-        reinterpret_cast<int *>(slab::row(reinterpret_cast<const u32 *>(SEISMIC_PTR(SEISMIC_BUFFER_WINDOW_COORDINATES)),
-                                          static_cast<u64>(destination), slab_rows, 4 * sizeof(int)))[lane] =
-            coordinates[row * SEISMIC_COORDINATES_STRIDE_0 + static_cast<u64>(lane) * SEISMIC_COORDINATES_STRIDE_1];
+        reinterpret_cast<int *>(slab::row(window_coordinates, static_cast<u64>(destination), slab_rows,
+                                          4 * sizeof(int)))[lane] =
+            coordinates[row * coord_stride_0 + static_cast<u64>(lane) * coord_stride_1];
     }
 }
 
-extern "C" __global__ void pool_rows_complete(SEISMIC_KERNEL_PARAMS) {
+#define CALL_POOL_ROWS_APPEND(ROW, LANE)                                                                               \
+    pool_rows_append_row(                                                                                              \
+        (ROW), (LANE), reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_WINDOW_DESTINATIONS)),                 \
+        SEISMIC_WINDOW_DESTINATIONS_STRIDE_0, SEISMIC_PARAM_WINDOW_SLAB_ROWS, SEISMIC_OUT_WINDOW_ROWS,                 \
+        reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_U)), SEISMIC_U_STRIDE_0, SEISMIC_U_STRIDE_1,        \
+        reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_NORM)), SEISMIC_NORM_STRIDE_1,                      \
+        reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_BIAS)), SEISMIC_BIAS_STRIDE_1,                      \
+        element::word_f32(SEISMIC_PARAM_EPSILON), reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_G)),      \
+        SEISMIC_G_STRIDE_0, SEISMIC_G_STRIDE_1, reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_COORDINATES)),\
+        SEISMIC_COORDINATES_STRIDE_0, SEISMIC_COORDINATES_STRIDE_1,                                                    \
+        reinterpret_cast<const pooled::u32 *>(SEISMIC_PTR(SEISMIC_BUFFER_WINDOW_COORDINATES)))
+
+static __device__ __forceinline__ void pool_rows_complete_row(
+    pooled::u64 row, pooled::u32 lane, float *exchange, const int *block_destinations,
+    pooled::u64 block_dest_stride_0, element::Out<element::F32> result_0_out, pooled::u64 result_0_stride_0,
+    pooled::u64 result_0_stride_1, int *latent_rows, pooled::u64 result_1_stride_0, int *latent_coordinates_base,
+    pooled::u64 result_2_stride_0, pooled::u64 result_2_stride_1, pooled::u64 window_slab_rows,
+    element::SlabOut<element::F32> window_rows, pooled::u32 spans, const int *window_visible,
+    pooled::u64 visible_stride_0, pooled::u64 visible_stride_1, pooled::u64 visible_stride_2, const float *u_base,
+    pooled::u64 u_stride_0, pooled::u64 u_stride_1, const float *g_base, pooled::u64 g_stride_0, pooled::u64 g_stride_1,
+    const float *position, pooled::u64 position_stride_0, pooled::u64 position_stride_1, const float *norm,
+    pooled::u64 norm_stride_1, const float *bias, pooled::u64 bias_stride_1, float epsilon, int param_block,
+    int param_element, int param_scale, float param_amax_floor, const pooled::u32 *window_coordinates,
+    const int *rotary_components, pooled::u64 rotary_components_stride_0, const float *rotary_frequencies,
+    pooled::u64 rotary_frequencies_stride_0, const float *rotary_amplitudes, pooled::u64 rotary_amplitudes_stride_0,
+    element::SlabOut<pooled::Row> block_rows, pooled::u64 block_slab_rows) {
     using namespace pooled;
-    extern __shared__ float exchange[];  // [W]: the rotation's partner exchange
-    const u64 row = blockIdx.x;
-    const u32 lane = threadIdx.x;
     const u32 lane_base = lane * static_cast<u32>(E);
-    const int destination = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_BLOCK_DESTINATIONS))
-        [row * SEISMIC_BLOCK_DESTINATIONS_STRIDE_0];
-    const element::Out<element::F32> published = SEISMIC_RESULT_0_OUT.offset(row * SEISMIC_RESULT_0_STRIDE_0);
-    int *latent_rows = reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_RESULT_1_BUFFER));
-    int *latent_coordinates =
-        reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_RESULT_2_BUFFER)) + row * SEISMIC_RESULT_2_STRIDE_0;
+    const int destination = block_destinations[row * block_dest_stride_0];
+    const element::Out<element::F32> published = result_0_out.offset(row * result_0_stride_0);
+    int *latent_coordinates = latent_coordinates_base + row * result_2_stride_0;
     if (destination < 0) {
         float zeros[E];
 #pragma unroll
         for (int i = 0; i < E; ++i) zeros[i] = 0.0f;
-        store_f32_lane(published, lane_base, SEISMIC_RESULT_0_STRIDE_1, zeros);
-        if (lane == 0u) latent_rows[row * SEISMIC_RESULT_1_STRIDE_0] = -1;
-        if (lane < 4u) latent_coordinates[static_cast<u64>(lane) * SEISMIC_RESULT_2_STRIDE_1] = 0;
+        store_f32_lane(published, lane_base, result_0_stride_1, zeros);
+        if (lane == 0u) latent_rows[row * result_1_stride_0] = -1;
+        if (lane < 4u) latent_coordinates[static_cast<u64>(lane) * result_2_stride_1] = 0;
         return;
     }
-    const u64 window_slab_rows = SEISMIC_PARAM_WINDOW_SLAB_ROWS;
-    const element::SlabOut<element::F32> window_rows = SEISMIC_OUT_WINDOW_ROWS;
-    // The group's earlier tokens: the last RATE - 1 rows of the window spans,
-    // located cooperatively across the warp.
-    const u32 spans = static_cast<u32>(SEISMIC_DIM_R);
-    const int *row_spans =
-        reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_WINDOW_VISIBLE)) + row * SEISMIC_WINDOW_VISIBLE_STRIDE_0;
-    const u64 span_stride = SEISMIC_WINDOW_VISIBLE_STRIDE_1;
-    const u64 bound_stride = SEISMIC_WINDOW_VISIBLE_STRIDE_2;
+    const int *row_spans = window_visible + row * visible_stride_0;
+    const u64 span_stride = visible_stride_1;
+    const u64 bound_stride = visible_stride_2;
     auto span_len = [&](u64 s) {
         return indexer::span_length(row_spans[s * span_stride], row_spans[s * span_stride + bound_stride]);
     };
     const u32 earlier = static_cast<u32>(reduce::span_total(spans, span_len, static_cast<int>(lane)));
-    // A completing row's window spans hold its group's earlier tokens.
     if (earlier < static_cast<u32>(RATE - 1)) __trap();
     const u32 first_member = earlier - static_cast<u32>(RATE - 1);
     const reduce::Located start =
         reduce::span_locate(spans, static_cast<long long>(first_member), span_len, static_cast<int>(lane));
-    // Member m's u, and (gated) its gate scores: a window row's follow its u
-    // (normed when TN = 1), the row's own are g; its own u is normed here.
-    const float *g_row = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_G)) + row * SEISMIC_G_STRIDE_0;
-    const float *position = reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_POSITION));
+    const float *g_row = g_base + row * g_stride_0;
     float own[E];
-    own_row(own, reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_U)) + row * SEISMIC_U_STRIDE_0,
-            SEISMIC_U_STRIDE_1, reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_NORM)),
-            SEISMIC_NORM_STRIDE_1, reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_BIAS)),
-            SEISMIC_BIAS_STRIDE_1, element::word_f32(SEISMIC_PARAM_EPSILON), lane);
+    own_row(own, u_base + row * u_stride_0, u_stride_1, norm, norm_stride_1, bias, bias_stride_1, epsilon, lane);
     const float *members[RATE];
     int first_row = 0;
     u64 span = start.span;
@@ -259,12 +261,12 @@ extern "C" __global__ void pool_rows_complete(SEISMIC_KERNEL_PARAMS) {
             if (member + 1 < RATE) {
                 load_f32_lane(scores[member], members[member] + static_cast<u32>(W), 1, lane_base);
             } else {
-                load_f32_lane(scores[member], g_row, SEISMIC_G_STRIDE_1, lane_base);
+                load_f32_lane(scores[member], g_row, g_stride_1, lane_base);
             }
             if (member < PLACES) {
                 float place[E];
-                load_f32_lane(place, position + static_cast<u64>(member) * SEISMIC_POSITION_STRIDE_0,
-                              SEISMIC_POSITION_STRIDE_1, lane_base);
+                load_f32_lane(place, position + static_cast<u64>(member) * position_stride_0, position_stride_1,
+                              lane_base);
 #pragma unroll
                 for (int i = 0; i < E; ++i) scores[member][i] += place[i];
             }
@@ -310,32 +312,30 @@ extern "C" __global__ void pool_rows_complete(SEISMIC_KERNEL_PARAMS) {
 #pragma unroll
         for (int i = 0; i < E; ++i) x[i] /= static_cast<float>(RATE);
     }
-    // A rounded row is rounded from values held in A: the pooled row, the
-    // latent and the rotated row (`pooled.seismic`).
-    const rounding::Rounding trained = rounding::of(SEISMIC_PARAM_BLOCK, SEISMIC_PARAM_ELEMENT, SEISMIC_PARAM_SCALE,
-                                                   SEISMIC_PARAM_AMAX_FLOOR);
+    const rounding::Rounding trained = rounding::of(param_block, param_element, param_scale, param_amax_floor);
     rounding::hold_lanes<Act>(x, trained);
-    // The latent: RMS-normed with `norm` (TN = 0); a token-normed row's is the
-    // pooled row.
     if constexpr (!TOKEN_NORM) {
-        head::rms_norm(x, reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_NORM)), SEISMIC_NORM_STRIDE_1,
-                       element::word_f32(SEISMIC_PARAM_EPSILON), static_cast<int>(lane));
+        head::rms_norm(x, norm, norm_stride_1, epsilon, static_cast<int>(lane));
         rounding::hold_lanes<Act>(x, trained);
     }
-    store_f32_lane(published, lane_base, SEISMIC_RESULT_0_STRIDE_1, x);
-    if (lane == 0u) latent_rows[row * SEISMIC_RESULT_1_STRIDE_0] = destination;
-    // Rotated at the group's first token, rounded, stored.
-    const int *origin = reinterpret_cast<const int *>(
-        slab::row(reinterpret_cast<const u32 *>(SEISMIC_PTR(SEISMIC_BUFFER_WINDOW_COORDINATES)),
-                  static_cast<u64>(first_row), window_slab_rows, 4 * sizeof(int)));
-    if (lane < 4u) latent_coordinates[static_cast<u64>(lane) * SEISMIC_RESULT_2_STRIDE_1] = origin[lane];
-    const rotary::table table = ROTARY_ENTRY_TABLE(origin, 1);
+    store_f32_lane(published, lane_base, result_0_stride_1, x);
+    if (lane == 0u) latent_rows[row * result_1_stride_0] = destination;
+    const int *origin =
+        reinterpret_cast<const int *>(slab::row(window_coordinates, static_cast<u64>(first_row), window_slab_rows,
+                                                4 * sizeof(int)));
+    if (lane < 4u) latent_coordinates[static_cast<u64>(lane) * result_2_stride_1] = origin[lane];
+    const rotary::table table{origin,
+                              1,
+                              rotary_components,
+                              rotary_components_stride_0,
+                              rotary_frequencies,
+                              rotary_frequencies_stride_0,
+                              rotary_amplitudes,
+                              rotary_amplitudes_stride_0};
     row_layout::rotate(x, table, exchange, static_cast<int>(lane));
     rounding::hold_lanes<Act>(x, trained);
     rounding::round_lanes<E>(x, trained);
-    // Stored in the row element Y (A holds every rounded value; F32 keys hold every value).
-    const element::Out<Row> target =
-        SEISMIC_OUT_BLOCK_ROWS.row(static_cast<u64>(destination), SEISMIC_PARAM_BLOCK_SLAB_ROWS, W);
+    const element::Out<Row> target = block_rows.row(static_cast<u64>(destination), block_slab_rows, W);
     if constexpr (E % 4 == 0) {
         if (Row::bytes == 2 || (reinterpret_cast<u64>(target.stored(lane_base)) & 15u) == 0u) {
             target.put_span<E>(lane_base, x);
@@ -344,4 +344,48 @@ extern "C" __global__ void pool_rows_complete(SEISMIC_KERNEL_PARAMS) {
     }
 #pragma unroll
     for (int i = 0; i < E; ++i) target.put(lane_base + static_cast<u32>(i), x[i]);
+}
+
+#define CALL_POOL_ROWS_COMPLETE(ROW, LANE, EXCHANGE)                                                                   \
+    pool_rows_complete_row(                                                                                            \
+        (ROW), (LANE), (EXCHANGE), reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_BLOCK_DESTINATIONS)),      \
+        SEISMIC_BLOCK_DESTINATIONS_STRIDE_0, SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0,                          \
+        SEISMIC_RESULT_0_STRIDE_1, reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_RESULT_1_BUFFER)),                      \
+        SEISMIC_RESULT_1_STRIDE_0, reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_RESULT_2_BUFFER)),                      \
+        SEISMIC_RESULT_2_STRIDE_0, SEISMIC_RESULT_2_STRIDE_1, SEISMIC_PARAM_WINDOW_SLAB_ROWS, SEISMIC_OUT_WINDOW_ROWS, \
+        static_cast<pooled::u32>(SEISMIC_DIM_R),                                                                       \
+        reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_WINDOW_VISIBLE)), SEISMIC_WINDOW_VISIBLE_STRIDE_0,    \
+        SEISMIC_WINDOW_VISIBLE_STRIDE_1, SEISMIC_WINDOW_VISIBLE_STRIDE_2,                                              \
+        reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_U)), SEISMIC_U_STRIDE_0, SEISMIC_U_STRIDE_1,        \
+        reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_G)), SEISMIC_G_STRIDE_0, SEISMIC_G_STRIDE_1,        \
+        reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_POSITION)), SEISMIC_POSITION_STRIDE_0,              \
+        SEISMIC_POSITION_STRIDE_1, reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_NORM)),                  \
+        SEISMIC_NORM_STRIDE_1, reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_BIAS)),                      \
+        SEISMIC_BIAS_STRIDE_1, element::word_f32(SEISMIC_PARAM_EPSILON), SEISMIC_PARAM_BLOCK, SEISMIC_PARAM_ELEMENT,   \
+        SEISMIC_PARAM_SCALE, element::word_f32(SEISMIC_PARAM_AMAX_FLOOR),                                              \
+        reinterpret_cast<const pooled::u32 *>(SEISMIC_PTR(SEISMIC_BUFFER_WINDOW_COORDINATES)),                         \
+        reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ROTARY_COMPONENTS)),                                  \
+        SEISMIC_ROTARY_COMPONENTS_STRIDE_0,                                                                            \
+        reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_ROTARY_FREQUENCIES)),                               \
+        SEISMIC_ROTARY_FREQUENCIES_STRIDE_0,                                                                           \
+        reinterpret_cast<const float *>(SEISMIC_PTR(SEISMIC_BUFFER_ROTARY_AMPLITUDES)),                                \
+        SEISMIC_ROTARY_AMPLITUDES_STRIDE_0, SEISMIC_OUT_BLOCK_ROWS, SEISMIC_PARAM_BLOCK_SLAB_ROWS)
+
+extern "C" __global__ void pool_rows_fused(SEISMIC_KERNEL_PARAMS) {
+    extern __shared__ float exchange[];  // [M * W]: per-warp rotation exchange
+    const pooled::u64 row = threadIdx.x >> 5;
+    const pooled::u32 lane = threadIdx.x & 31u;
+    CALL_POOL_ROWS_APPEND(row, lane);
+    __threadfence_block();
+    __syncthreads();
+    CALL_POOL_ROWS_COMPLETE(row, lane, exchange + row * pooled::W);
+}
+
+extern "C" __global__ void pool_rows_append(SEISMIC_KERNEL_PARAMS) {
+    CALL_POOL_ROWS_APPEND(blockIdx.x, threadIdx.x);
+}
+
+extern "C" __global__ void pool_rows_complete(SEISMIC_KERNEL_PARAMS) {
+    extern __shared__ float exchange[];  // [W]: the rotation's partner exchange
+    CALL_POOL_ROWS_COMPLETE(blockIdx.x, threadIdx.x, exchange);
 }

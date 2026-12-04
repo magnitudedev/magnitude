@@ -587,6 +587,14 @@ fn mean_rows_at_qwen4_shape() {
 }
 
 #[test]
+fn large_width_m8_falls_back_from_fused_pool_rows_when_shared_exceeds_capacity() {
+    // M = 8, W = 4096 requires 128 KiB fused shared memory (> 96-100 KiB SMEM
+    // on CUDA GPUs) and must fall back cleanly to the 16 KiB two-launch path.
+    const WIDE: (usize, usize, bool, bool) = (0, 4096, false, false);
+    check(&Case::new(Element::f32(), WIDE, false, 4, NONE, 42, 8, 12), "wide m8 fallback");
+}
+
+#[test]
 fn groups_straddle_launches() {
     // A group's tokens over three launches: the first two rows only append,
     // then one row completes the group from three pending tokens.

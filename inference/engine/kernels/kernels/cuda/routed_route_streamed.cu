@@ -10,6 +10,7 @@
 #include "lib/routed/route.cuh"
 #include "lib/streaming/control.cuh"
 #include "../streaming/hint.hpp"
+#define STREAMING_ROUTES_GROUPED
 #include "../streaming/resolve.hpp"
 #include "../streaming/site.hpp"
 #include "lib/routed/resolve.cuh"
@@ -47,23 +48,61 @@ constexpr unsigned long long LOGITS_STRIDE = (SEISMIC_DIM_E + 4ull) & ~3ull;
          SharedEpi{SEISMIC_RESULT_2_OUT, SEISMIC_RESULT_2_STRIDE_0}}                                          \
     }
 
+struct PublishedAct {
+    const projection::u8 *ptr;
+    projection::u64 stride0;
+    projection::u64 stride1;
+    using Act = ELEMENT_OF(SEISMIC_ELEMENT_A);
+    __device__ __forceinline__ void ordered_inverses(projection::u32, float *, projection::u32 = 0u,
+                                                     float * = nullptr) const {}
+    __device__ __forceinline__ bool can_vec4(projection::u32 m) const {
+        return stride1 == 1ull &&
+               (reinterpret_cast<projection::u64>(ptr + (projection::u64)m * stride0 * Act::bytes) &
+                (4u * Act::bytes - 1u)) == 0ull;
+    }
+    __device__ __forceinline__ void ordered_at4(projection::u32 m, projection::u64 c, float, float (&out)[4]) const {
+        element::span<Act, 4, true>(ptr + (projection::u64)m * stride0 * Act::bytes, c, out);
+    }
+    __device__ __forceinline__ float ordered_at(projection::u32 m, projection::u64 c, float) const {
+        return element::at<Act>(ptr + (projection::u64)m * stride0 * Act::bytes, c * stride1);
+    }
+};
+
 extern "C" __global__ void routed_route_streamed_ordered_stage(SEISMIC_KERNEL_PARAMS) {
     seismic_dependency_start();
-    const UnordPro unord_pro{MAKE_RAW};
+    const Raw raw = MAKE_RAW;
+    const UnordPro unord_pro{raw};
     projection::form_row(unord_pro, blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED));
+    // Publish `RESULT_0` (`normalized`) once per row here (`M > 1`) so all
+    // ordered router CTAs in `routed_route_streamed_ordered_gemv` read compact
+    // `Act` rows instead of re-reading `PT` residual parts / recomputing RMSNorm.
+    __shared__ float s_inv;
+    __shared__ float4 s_sram4[128];
+    raw.ordered_inverses(1u, &s_inv, blockIdx.x, reinterpret_cast<float *>(s_sram4));
+    projection::ordered_stage_store_row(raw, blockIdx.x, SEISMIC_DIM_H, s_inv, SEISMIC_RESULT_0_OUT,
+                                        SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1);
 }
 
-extern "C" __global__ void routed_route_streamed_ordered_gemv(SEISMIC_KERNEL_PARAMS) {
+extern "C" __launch_bounds__(256, 2) __global__ void routed_route_streamed_ordered_gemv(SEISMIC_KERNEL_PARAMS) {
     extern __shared__ uint4 dynamic_shared[];
     const Raw raw = MAKE_RAW;
     const UnordPro unord_pro{raw};
     const element::Out<element::F32> logits_out = element::out_over_scratch<element::F32>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS));
     const Segments segs = MAKE_SEGMENTS(logits_out);
     const unsigned ordered_tiles = static_cast<unsigned>(
-        projection::op::ordered_gemv_segmented<true, SEISMIC_DIM_H, SEISMIC_DIM_E + 1, SEISMIC_TUNE_TPW, SEISMIC_TUNE_KSPLIT>(
-            reinterpret_cast<projection::u8 *>(dynamic_shared), raw, unord_pro,
-            SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED), SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0,
-            SEISMIC_RESULT_0_STRIDE_1, static_cast<unsigned>(SEISMIC_DIM_M), segs, 0u));
+        SEISMIC_DIM_M > 1
+            ? projection::op::ordered_gemv_segmented<false, SEISMIC_DIM_H, SEISMIC_DIM_E + 1, SEISMIC_TUNE_TPW,
+                                                     SEISMIC_TUNE_KSPLIT>(
+                  reinterpret_cast<projection::u8 *>(dynamic_shared),
+                  PublishedAct{reinterpret_cast<const projection::u8 *>(SEISMIC_RESULT_0_OUT.stored()),
+                               SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1},
+                  unord_pro, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED), SEISMIC_RESULT_0_OUT,
+                  SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, static_cast<unsigned>(SEISMIC_DIM_M), segs, 0u)
+            : projection::op::ordered_gemv_segmented<true, SEISMIC_DIM_H, SEISMIC_DIM_E + 1, SEISMIC_TUNE_TPW,
+                                                     SEISMIC_TUNE_KSPLIT>(
+                  reinterpret_cast<projection::u8 *>(dynamic_shared), raw, unord_pro,
+                  SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED), SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0,
+                  SEISMIC_RESULT_0_STRIDE_1, static_cast<unsigned>(SEISMIC_DIM_M), segs, 0u));
     if (blockIdx.x >= ordered_tiles)
         return;
     __shared__ unsigned last;
@@ -73,17 +112,30 @@ extern "C" __global__ void routed_route_streamed_ordered_gemv(SEISMIC_KERNEL_PAR
     float *logits = reinterpret_cast<float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS));
     const route::Selection sel = ROUTE_SELECTION;
     const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32, warps = blockDim.x / 32;
+    int *words = reinterpret_cast<int *>(dynamic_shared);
     // Stage each row's ranked keys in place in device scratch `logits[row, 0..E)`
     // (dead once `rank_row` loads it) so zero pinned-host PCIe writes sit in
-    // the write buffer when `routed_resolve` executes `fence.acq_rel.sys`.
-    for (unsigned row = warp; row < static_cast<unsigned>(SEISMIC_DIM_M); row += warps) {
-        float *row_logits = logits + static_cast<unsigned long long>(row) * LOGITS_STRIDE;
-        route::select_row([&](unsigned long long e) { return __ldcg(row_logits + e); }, sel, row, lane,
-                          seismic_words_value, [&](unsigned e, float key) { row_logits[e] = key; });
-    }
-    int *words = reinterpret_cast<int *>(dynamic_shared);
+    // the write buffer when `routed_resolve` executes `fence.acq_rel.sys`, and
+    // mirror chosen experts directly into `words` (`STREAMING_ROUTES_GROUPED`)
+    // to eliminate `__threadfence()` + global `routes` reload in `routed_resolve`.
     const ResolvePorts bank =
         ROUTED_RESOLVE_PORTS(SEISMIC_OUT_SCORES.stored(), SEISMIC_SCORES_STRIDE_0, SEISMIC_SCORES_STRIDE_1);
+    const unsigned class_rows = static_cast<unsigned>(SEISMIC_DIM_M);
+    const int raw_rows = streaming_device_load(STREAMING_AT(bank.step, SEISMIC_CONST_STEP_ROWS * SEISMIC_STEP_STRIDE_0));
+    const unsigned active_rows =
+        (raw_rows > 0 && static_cast<unsigned>(raw_rows) < class_rows) ? static_cast<unsigned>(raw_rows) : class_rows;
+    for (unsigned row = warp; row < class_rows; row += warps) {
+        float *row_logits = logits + static_cast<unsigned long long>(row) * LOGITS_STRIDE;
+        route::select_row([&](unsigned long long e) { return __ldcg(row_logits + e); }, sel, row, lane,
+                          seismic_words_value, [&](unsigned e, float key) { row_logits[e] = key; },
+                          [&](unsigned slot, int expert) {
+                              if (row < active_rows) {
+                                  words[STREAMING_RESOLVE_EXPERT(row * static_cast<unsigned>(SEISMIC_DIM_K) + slot)] =
+                                      expert;
+                              }
+                          });
+    }
+    __syncthreads();
     routed_resolve(bank, false, words, seismic_words_value);
     if (SEISMIC_DIM_SF > 0 && SEISMIC_PARAM_SITED != 0) {
         __syncthreads();

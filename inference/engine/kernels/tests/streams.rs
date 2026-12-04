@@ -1949,3 +1949,43 @@ fn cuda_stream_mix_down_mixed_f16_bf16_inject_preserves_bf16_range() {
         );
     }
 }
+
+/// CUDA `gemv_parts` derives `part`, `block_in_part`, and `first` uniformly per
+/// CTA so odd-tile-count segments (`ceil_div(N, 16) % GROUPS != 0`) with
+/// `KSPLIT < 8` (`GROUPS > 1`) and `PART_SUB > 1` (`KSPLIT = 4` and `KSPLIT = 8`)
+/// match the host replica without OOB part indexing or split CTAs.
+#[test]
+fn cuda_stream_mix_down_gemv_parts_odd_segments_and_subparts() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == seismic::BackendName::Cuda)
+    else {
+        return;
+    };
+    let cases = [
+        ((256, 3, 35), 1, 1, 4u64),
+        ((256, 3, 35), 1, 2, 4u64),
+        ((512, 4, 35), 1, 2, 4u64),
+        ((1024, 4, 35), 1, 2, 8u64),
+    ];
+    for (geometry, c, rows, ksplit) in cases {
+        let case = Case::new(geometry, c, rows);
+        let expected = case.host();
+        let bounds = case.inject_bounds();
+        let [low, inject, inverse] = case.mixed(&device, |spec| {
+            without_f16_operand(spec).with_param("KSPLIT", ksplit)
+        });
+        let (h, s, r) = geometry;
+        let label = format!("cuda H {h} S {s} R {r} C {c} M {rows} KSPLIT {ksplit}");
+        assert_close(&format!("{label} low"), &low, &expected[0], 1e-4, 1e-2);
+        assert_within_bounds(
+            &format!("{label} inject"),
+            &inject,
+            &expected[1],
+            1e-6,
+            0.0,
+            Some(&bounds),
+        );
+        assert_close(&format!("{label} inverse"), &inverse, &expected[2], 0.0, 1e-5);
+    }
+}

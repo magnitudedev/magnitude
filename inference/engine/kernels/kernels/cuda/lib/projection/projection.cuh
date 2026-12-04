@@ -1145,6 +1145,58 @@ template <class W> struct GemvKblockFetch {
 // segment (tile0 >= tiles) owns no superblocks, so it loads and multiplies
 // nothing and its epilogue stores nothing. `reduce` is the group's reduction
 // area, `barrier` its named barrier.
+// Single-owner superblock/k-block stage layouts, double-buffer register
+// budgets, and staging-mode decision shared by `gemv_mma_group` and
+// `routed::decode_min_blocks_tpw`:
+// - Residency-2 budget is 128 regs/thread; reserving ~40 regs for accumulators,
+//   activations, and addresses leaves 88 regs (44 regs/buffer double-buffered = 176 B).
+// - Paired streams (`PAIR == true`) hold twice the accumulators and unpacked
+//   block scales, so when `can_kblock_pipe` holds for both weights AND
+//   `sizeof(GemvKStage) <= 96 B` (24 regs), switch paired stages in `(96 B, 176 B]`
+//   to double-buffered `KBlockPipe` (~20 regs total instead of ~72 regs) so they
+//   fit 4 blocks/SM (<=128 regs/thread). Pairs that cannot use `KBlockPipe` or
+//   whose `GemvKStage` exceeds 96 B preserve `DoubleSuper` whenever `Stage <= 176 B`.
+static constexpr u64 GEMV_DOUBLE_STAGE_LIMIT = 44ull * 4ull;
+static constexpr u64 GEMV_PAIRED_KBLOCK_LIMIT = 24ull * 4ull;
+
+enum class GemvStageMode { KBlockPipe, DoubleSuper, SingleSuper };
+
+template <class WA, class WB, int TPW, bool S8 = false> struct GemvStage {
+    typedef typename element::Select<S8, typename S8Superblock<WA>::type, typename WA::Super>::type SuperA;
+    typedef typename element::Select<S8, typename S8Superblock<WB>::type, typename WB::Super>::type SuperB;
+    SuperA ra[TPW];
+    SuperB rb[TPW];
+    typename BlockPipe<WA>::SuperBlock ba[TPW];
+    typename BlockPipe<WB>::SuperBlock bb[TPW];
+};
+
+template <class WA, class WB, int TPW> struct GemvKStage {
+    typename WA::Raw ra[TPW];
+    typename WB::Raw rb[TPW];
+};
+
+template <class WA, class WB, int TPW, bool S8 = false, int NB = 1>
+__host__ __device__ constexpr GemvStageMode gemv_stage_mode() {
+    constexpr bool PAIR = !Same<WB, NoWeight>::value;
+    using Stage = GemvStage<WA, WB, TPW, S8>;
+    using KStage = GemvKStage<WA, WB, TPW>;
+    constexpr bool CAN_KBLOCK =
+        (!S8 || (Same<typename Stage::SuperA, typename WA::Super>::value &&
+                 Same<typename Stage::SuperB, typename WB::Super>::value)) &&
+        can_kblock_pipe<WA> && can_kblock_pipe<WB>;
+    constexpr bool WIDE_KBLOCK = CAN_KBLOCK && sizeof(Stage) > GEMV_DOUBLE_STAGE_LIMIT;
+    constexpr bool NARROW_PAIRED_KBLOCK = (NB == 1) && PAIR && CAN_KBLOCK &&
+                                          sizeof(Stage) > GEMV_PAIRED_KBLOCK_LIMIT &&
+                                          sizeof(Stage) <= GEMV_DOUBLE_STAGE_LIMIT &&
+                                          sizeof(KStage) <= GEMV_PAIRED_KBLOCK_LIMIT;
+    if constexpr (WIDE_KBLOCK || NARROW_PAIRED_KBLOCK)
+        return GemvStageMode::KBlockPipe;
+    else if constexpr (sizeof(Stage) <= GEMV_DOUBLE_STAGE_LIMIT)
+        return GemvStageMode::DoubleSuper;
+    else
+        return GemvStageMode::SingleSuper;
+}
+
 template <int TPW, int KSPLIT, int NB, class Src, class Ready, class WA, class WB, class Epi, class Barrier>
 __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kblocks, u64 tile0, u64 tiles,
                                                u64 rows, const WA &wa, const WB &wb, const Epi &epi, float *reduce,
@@ -1181,32 +1233,19 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
     constexpr bool S8_ONE = IsS8Rows<decltype(ready())>::ONE;
     // Codes and packed coefficients of one superblock of the group's tiles:
     // under S8 only what each lane multiplies (`S8Superblock`).
-    typedef typename element::Select<S8, typename S8Superblock<WA>::type, typename WA::Super>::type SuperA;
-    typedef typename element::Select<S8, typename S8Superblock<WB>::type, typename WB::Super>::type SuperB;
-    struct Stage {
-        SuperA ra[TPW];
-        SuperB rb[TPW];
-        typename BlockPipe<WA>::SuperBlock ba[TPW];
-        typename BlockPipe<WB>::SuperBlock bb[TPW];
-    };
-    // Residency-2 budget is 128 regs/thread; reserving ~40 regs for accumulators,
-    // activations, and addresses leaves 88 regs (44 regs/buffer double-buffered).
-    static constexpr u64 DOUBLE_STAGE_LIMIT = 44 * 4;
-    static constexpr bool KBLOCK_PIPE =
-        sizeof(Stage) > DOUBLE_STAGE_LIMIT &&
-        (!S8 || (Same<SuperA, typename WA::Super>::value && Same<SuperB, typename WB::Super>::value)) &&
-        can_kblock_pipe<WA> && can_kblock_pipe<WB>;
-    static constexpr bool DOUBLE_SUPER = sizeof(Stage) <= DOUBLE_STAGE_LIMIT;
-    struct KStage {
-        typename WA::Raw ra[TPW];
-        typename WB::Raw rb[TPW];
-    };
+    typedef GemvStage<WA, WB, TPW, S8> Stage;
+    typedef typename Stage::SuperA SuperA;
+    typedef typename Stage::SuperB SuperB;
+    static constexpr GemvStageMode STAGE_MODE = gemv_stage_mode<WA, WB, TPW, S8, NB>();
+    static constexpr bool KBLOCK_PIPE = STAGE_MODE == GemvStageMode::KBlockPipe;
+    static constexpr bool DOUBLE_SUPER = STAGE_MODE == GemvStageMode::DoubleSuper;
+    typedef GemvKStage<WA, WB, TPW> KStage;
     struct BlockStage {
         typename BlockPipe<WA>::SuperBlock ba[TPW];
         typename BlockPipe<WB>::SuperBlock bb[TPW];
     };
     struct EmptyStage {};
-    static constexpr bool DOUBLE_KBLOCK = sizeof(KStage) <= DOUBLE_STAGE_LIMIT;
+    static constexpr bool DOUBLE_KBLOCK = sizeof(KStage) <= GEMV_DOUBLE_STAGE_LIMIT;
     auto load = [&](Stage &stage, u64 sb) {
 #pragma unroll
         for (int i = 0; i < TPW; ++i) {

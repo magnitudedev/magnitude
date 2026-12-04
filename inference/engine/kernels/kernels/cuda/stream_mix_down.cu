@@ -48,29 +48,31 @@ using Segments = projection::op::SegmentSet<0, projection::op::Types<packets::W0
                                SEISMIC_RESULT_1_STRIDE_0, (float)SEISMIC_DIM_S}}                          \
     }
 
-// The parts GEMV over NB column blocks of 8 rows: stream `part`'s rows, staged
-// past one row, else the block's `shared_row` (block-collective), the
-// stream's first block publishing its inverse.
+// The parts GEMV over NB column blocks of 8 rows: stream `stream`'s rows,
+// `shared_row` at one row (its first block publishes its inverse), else staged
+// (`M > 1`, optionally K-subparted across `subparts` to saturate wide GPUs).
 template <int NB, int KSPLIT, projection::u64 GRID = 0, int RESIDENCY = 1>
 __device__ __forceinline__ void mix_gemv(const Stream streams, const projection::u8 *staged,
-                                         element::Out<element::F32> inverse, unsigned long long inverse_stride,
+                                         element::Out<element::F32> inverse, unsigned long long inverse_col_stride,
                                          float *partials, unsigned *arrivals, unsigned M, const Segments &segments) {
-    const auto row = [=](unsigned part, bool first) {
-        const unsigned long long offset = (unsigned long long)part * SEISMIC_DIM_H;
+    const auto row = [=](unsigned stream, bool first) {
+        const unsigned long long offset = (unsigned long long)stream * SEISMIC_DIM_H;
         Stream pro = streams;
         pro.x += offset;
         pro.norm += offset * Norm::bytes;
         return [=] {
             seismic_dependency_start();
-            const element::Out<element::F32> part_inverse = inverse.offset(part * inverse_stride);
+            const element::Out<element::F32> part_inverse = inverse.offset(stream * inverse_col_stride);
             return projection::shared_row(pro, SEISMIC_DIM_H, first ? &part_inverse : nullptr);
         };
     };
-    const auto rows = [=](unsigned part) {
+    const auto rows = [=](unsigned stream, unsigned sub, unsigned subparts) {
+        const unsigned long long offset =
+            (unsigned long long)stream * SEISMIC_DIM_H + (unsigned long long)sub * (SEISMIC_DIM_H / subparts);
         return [=] {
             seismic_dependency_start();
             return projection::Plain<activation::Act, projection::AllRows>{
-                staged + (unsigned long long)part * SEISMIC_DIM_H * activation::Act::bytes, WIDTH, projection::AllRows{}};
+                staged + offset * activation::Act::bytes, WIDTH, projection::AllRows{}};
         };
     };
     projection::op::gemv_parts<NB, KSPLIT, SEISMIC_DIM_S, SEISMIC_DIM_H, Stream, GRID, RESIDENCY>(
@@ -130,6 +132,7 @@ __device__ __forceinline__ void mix_gemm(const projection::u8 *staged, float *pa
 template <unsigned INT8, unsigned K64, unsigned OPERAND>
 __global__ void stream_mix_down_stage(SEISMIC_KERNEL_PARAMS) {
     seismic_dependency_start();
+    seismic_dependents_launch();
     const unsigned m = blockIdx.x / static_cast<unsigned>(SEISMIC_DIM_S);
     const unsigned s = blockIdx.x % static_cast<unsigned>(SEISMIC_DIM_S);
     const unsigned long long offset = static_cast<unsigned long long>(s) * SEISMIC_DIM_H;

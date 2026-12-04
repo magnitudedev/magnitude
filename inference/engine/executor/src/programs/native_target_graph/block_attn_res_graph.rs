@@ -189,40 +189,7 @@ impl BarFamilyCache {
     }
 }
 
-/// RAII guard for a reserved CUDA 3-tier unified decode flight: cancels the
-/// flight in `DecodeReactor` on drop unless explicitly committed after GPU
-/// submission succeeds.
-pub(crate) struct ReservedUnifiedFlight {
-    bank: Arc<crate::experts::ExpertBank>,
-    gen: u64,
-    committed: bool,
-}
-
-impl ReservedUnifiedFlight {
-    fn new(bank: Arc<crate::experts::ExpertBank>, gen: u64) -> Self {
-        Self {
-            bank,
-            gen,
-            committed: false,
-        }
-    }
-
-    /// Commit the flight after its GPU command buffer has been flushed,
-    /// returning `(bank, gen)` for `StepSubmitter::track_decode_reactor`.
-    pub(crate) fn commit(mut self) -> (Arc<crate::experts::ExpertBank>, u64) {
-        self.committed = true;
-        self.bank.commit_unified_decode_flight(self.gen);
-        (self.bank.clone(), self.gen)
-    }
-}
-
-impl Drop for ReservedUnifiedFlight {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.bank.cancel_unified_decode_flight(self.gen);
-        }
-    }
-}
+pub(crate) use crate::programs::native_target::ReservedUnifiedFlight;
 
 /// Admitted visible-span bound for `BlockAttnRes` control upload sizing,
 /// shared by certification (`certify.rs`), preparation (`prepared.rs`), and

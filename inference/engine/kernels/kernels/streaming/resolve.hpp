@@ -392,6 +392,7 @@ STREAMING_FN void streaming_resolve(STREAMING_DEVICE_READ routes, u64 routes0, u
     // STREAMING_RESOLVE_SITE are unused until the broadcast pass below and
     // temporarily hold each choice's first index and (q < until) flag.
     bool loaded = false;
+    bool any_staged = false;
     for (u32 c = tid; c < active_choices; c += threads) {
         const u32 first = streaming_first_choice(c, streaming_group);
         STREAMING_GROUP(STREAMING_RESOLVE_ROWS(active_choices, c)) = int(first);
@@ -405,15 +406,27 @@ STREAMING_FN void streaming_resolve(STREAMING_DEVICE_READ routes, u64 routes0, u
         loaded = true;
         int fallback = -1;
         const u32 slot = staged & 0xFFFFu;
-        if (slot != 0u && (staged >> 16) == u32(q & 0xFFFFu))
+        if (slot != 0u && (staged >> 16) == u32(q & 0xFFFFu)) {
             fallback = int(slot - 1u);
-        else if (tiered != 0 && tier_held >= 0)
+            any_staged = true;
+        } else if (tiered != 0 && tier_held >= 0)
             fallback = -2 - tier_held;
         STREAMING_GROUP(STREAMING_RESOLVE_SOURCE(active_choices, c)) = fallback;
         STREAMING_GROUP(STREAMING_RESOLVE_SITE(active_choices, c)) = q < until ? 1 : 0;
     }
+#if defined(__CUDA_ARCH__)
+    // On discrete CUDA (`tiered != 0`), `DeviceTableMirror` holds `policy`,
+    // `tier`, and `map` words `0..5` in device VRAM synced before step launch.
+    // The only concurrent writer during a step is `LinkMover`'s Copy-Engine
+    // `MAP_STAGE` signal (word 5), so a system-scope acquire fence is needed
+    // only when a matching `MAP_STAGE` hit was observed (or on unified memory
+    // `tiered == 0`, where the host mutates `map` concurrently).
+    if (loaded && (tiered == 0 || any_staged))
+        streaming_acquire_fence();
+#else
     if (loaded)
         streaming_acquire_fence();
+#endif
     for (u32 c = tid; c < active_choices; c += threads) {
         if (u32(STREAMING_GROUP(STREAMING_RESOLVE_ROWS(active_choices, c))) != c)
             continue;
@@ -490,8 +503,15 @@ STREAMING_FN void streaming_resolve(STREAMING_DEVICE_READ routes, u64 routes0, u
             streaming_device_store(STREAMING_AT(sources, SEISMIC_CONST_SOURCE_SITE * sources0 + at), -1);
         }
     }
-    // Every thread's stores (routing, sources, file entries), published before the request.
-    streaming_publish_barrier();
+    // Every thread's stores (routing, sources, file entries), published before
+    // the file request when absent choices exist. When `missing == 0`, no host
+    // file request is posted and `sources` is device-local (`front_sources_dev`
+    // in the same queue), so a full system-scope PCIe fence is unnecessary
+    // (`streaming_publish_front` issues its own barrier when `front_rows != 0`).
+    if (missing != 0)
+        streaming_publish_barrier();
+    else
+        streaming_barrier();
     if (tid == 0) {
         streaming_land_grid(land_grid, land_grid0, missing != 0 ? land_groups : 0);
         if (missing != 0) {

@@ -500,6 +500,8 @@ projection dense for cuda:
     let GEMV_ROWS = 16
     let ORDERED_ANY = min(1, sum(W, ORDERED))
     let ORDERED_ALL = sum(W, ORDERED) / WEIGHTS
+    let PART_SUB_CAP = 1 + PARTED * min(1, M - 1) * min(1, (K / P) / 512) * (1 - min(1, (K / P) % 512))
+    let PART_SUB = 1 + (PART_SUB_CAP - 1) * (1 - min(1, P * tiles(W, ceil_div(N, 16)) / device.units))
     let GEMM_TILES = tiles(W, ceil_div(ceil_div(N, 16), 8))
     let ZSPLIT = 1 for paired
     let ZSPLIT = 1 + (SPLIT - 1) * min(1, 512 / M) for single
@@ -507,8 +509,8 @@ projection dense for cuda:
     let OPERANDS = min(1, sum(W, operands(W)))
     let HALF_SM_SHARED = device.shared_bytes_per_unit / 2
     let ORDERED_ROWS = tiles(W, ORDERED * N)
-    let ORDERED_RATIO = ORDERED_ROWS / device.units
-    let OTILE = 1 + min(1, ORDERED_RATIO / 2) + 2 * min(1, ORDERED_RATIO / 4) + 4 * min(1, ORDERED_RATIO / 8) + 8 * min(1, ORDERED_RATIO / 16) + 16 * min(1, ORDERED_RATIO / 32)
+    let ORDERED_RATIO = ceil_div(ORDERED_ROWS, device.units)
+    let OTILE = 1 + min(1, ORDERED_RATIO / 2) + 2 * min(1, (ORDERED_RATIO + 1) / 4) + 4 * min(1, (ORDERED_RATIO + 3) / 8) + 8 * min(1, (ORDERED_RATIO + 7) / 16) + 16 * min(1, (ORDERED_RATIO + 15) / 32)
     # The ordered GEMV block's dynamic shared memory: 256 bytes of row
     # inverses, then a compile-time power-of-two chunk width (<= 1024) of
     # F32 activations and OTILE weight rows (padded by 8 columns), capped at
@@ -551,7 +553,7 @@ projection dense for cuda:
         arithmetic GEMM_SPLIT in [1, 2, 4, 8] default least where (PARTED == 0 and GEMM_SPLIT == 1) or (PARTED == 1 and (GEMM_TILES * 2 * GEMM_SPLIT >= device.units or GEMM_SPLIT * 512 > K or GEMM_SPLIT == 8)) for segmented,
         TPW in [1, 2] default 1 for ordered,
         form STAGING in [0, 1] default 0 for single | segmented, form STAGING in [0] default 0 for paired,
-        arithmetic KSPLIT in [4, 2, 8, 1] default least where (ORDERED_ALL == 1 and KSPLIT == 1) or (ORDERED_ALL == 0 and (K / P <= 256 or P * G * tiles(W, ceil_div(N, 16)) / 8 >= 3 * device.units) and KSPLIT == 1) or (ORDERED_ALL == 0 and K / P > 256 and KSPLIT != 1 and (P * G * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)) >= 3 * device.units or K / P < KSPLIT * 512 or KSPLIT == (8 - 4 * ORDERED_ANY))))
+        arithmetic KSPLIT in [4, 2, 8, 1] default least where (ORDERED_ALL == 1 and KSPLIT == 1) or (ORDERED_ALL == 0 and (K / P <= 256 or P * G * tiles(W, ceil_div(N, 16)) / 8 >= 3 * device.units) and KSPLIT == 1) or (ORDERED_ALL == 0 and K / P > 256 and KSPLIT != 1 and (P * G * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)) >= 3 * device.units or K / P < KSPLIT * (512 - 256 * PARTED) or KSPLIT == (8 - 4 * ORDERED_ANY))))
     where dense_bytes(A) == 2
     where (GEMM_SPLIT == 1 or (PARTED == 1 and K >= GEMM_SPLIT * 256)) for segmented
     where (ORDERED_ANY == 1 or K / P <= 256 or P * G * tiles(W, ceil_div(N, 16)) / 8 >= 3 * device.units or KSPLIT != 1)
@@ -580,8 +582,8 @@ projection dense for cuda:
     scratch staged bytes (M * K * max(1, max(2 * OPERANDS, 3 * INT8 * SEG_MIXED_INT8))) when ORDERED_ANY == 0 and ((M > 1 and OPERANDS == 1) or (M > GEMV_ROWS and INT8 == 1)) for plain
     scratch groups bytes (M * K / 4) when ORDERED_ANY == 0 and INT8 == 1 and M > GEMV_ROWS and PLANES == 0
     scratch partials bytes (SPLIT * G * M * N * 4) when ORDERED_ANY == 0 and M > GEMV_ROWS and M <= 512 and SPLIT > 1 and PLANES == 0 for single
-    scratch partials bytes (M * (P * (1 - min(1, M / (GEMV_ROWS + 1))) + GEMM_SPLIT * min(1, M / (GEMV_ROWS + 1))) * sum(W, N) * 4) when ORDERED_ANY == 0 and PARTED == 1 and (M <= GEMV_ROWS or GEMM_SPLIT > 1) for segmented
-    scratch arrivals bytes (4) sync when ORDERED_ANY == 0 and M <= GEMV_ROWS and PARTED == 1 for segmented
+    scratch partials bytes (M * (P * PART_SUB_CAP * (1 - min(1, M / (GEMV_ROWS + 1))) + GEMM_SPLIT * min(1, M / (GEMV_ROWS + 1))) * sum(W, N) * 4) when ORDERED_ANY == 0 and PARTED == 1 and (M <= GEMV_ROWS or GEMM_SPLIT > 1) for segmented
+    scratch arrivals bytes (tiles(W, ceil_div(N, 16)) * 4) sync when ORDERED_ANY == 0 and M <= GEMV_ROWS and PARTED == 1 for segmented
     launch ordered_stage for rms when ORDERED_ALL == 1 and M > VERIFY_ROWS:
         staging
         threadgroups (M, 1, 1)
@@ -623,13 +625,13 @@ projection dense for cuda:
     launch gemv when ORDERED_ANY == 0 and M <= 8 and PLANES == 0:
         params (RESIDENCY in [0, 1, 2] default greatest where RESIDENCY == 1 or (RESIDENCY == 2 and each(W, form(W, GEMV_RECORDS) == 0)))
         reads (INT8, STAGING)
-        threadgroups (P * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)), 1, G)
+        threadgroups (P * PART_SUB * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)), 1, G)
         threads_per_threadgroup (256, 1, 1)
         shared_bytes ((1 - min(1, M - 1)) * (K / P) * SHARED_ROW_PAIR_BYTES / 2)
     launch gemv16 when ORDERED_ANY == 0 and M > 8 and M <= GEMV_ROWS and PLANES == 0:
         reads (INT8, STAGING)
         alike (gemv)
-        threadgroups (P * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)), 1, G)
+        threadgroups (P * PART_SUB * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)), 1, G)
         threads_per_threadgroup (256, 1, 1)
     launch gemm_small when ORDERED_ANY == 0 and M > GEMV_ROWS and M <= 64 and PLANES == 0:
         reads (INT8, K64, OPERAND)

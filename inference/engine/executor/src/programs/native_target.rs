@@ -272,10 +272,20 @@ impl Drop for TrackedPrefillPass {
     }
 }
 
-struct ReservedUnifiedFlight {
+pub(crate) struct ReservedUnifiedFlight {
     bank: Arc<crate::experts::ExpertBank>,
     gen: u64,
     committed: bool,
+}
+
+impl ReservedUnifiedFlight {
+    pub(crate) fn new(bank: Arc<crate::experts::ExpertBank>, gen: u64) -> Self {
+        Self {
+            bank,
+            gen,
+            committed: false,
+        }
+    }
 }
 
 impl Drop for ReservedUnifiedFlight {
@@ -2951,23 +2961,12 @@ impl NativeTargetProgram {
                             flight,
                             ready,
                             register,
-                        } => {
-                            let mut reg_err: Option<String> = None;
-                            submitter
-                                .queue(ready, |outputs| {
-                                    if let Err(err) = register(outputs) {
-                                        reg_err = Some(err);
-                                    }
-                                })
-                                .map_err(|e| e.to_string())?;
-                            if let Some(err) = reg_err {
-                                return Err(err);
-                            }
-                            submitter.flush().map_err(|e| e.to_string())?;
-                            let (bank, gen) = flight.commit();
-                            submitter.track_decode_reactor(bank, gen);
-                            Ok(())
-                        }
+                        } => submitter
+                            .queue_as_with_unified(ready, false, Some(flight), |outputs| {
+                                register(outputs).map_err(invalid)
+                            })
+                            .map(|_| ())
+                            .map_err(|e| e.to_string()),
                         BarComputeAction::FlushFront {
                             bank,
                             layer,
