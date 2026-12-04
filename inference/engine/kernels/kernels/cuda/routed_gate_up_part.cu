@@ -35,19 +35,12 @@ __device__ __forceinline__ int routed_gate_up_routing_source(const int *step, un
 // Whether flat choice `c` runs in this pass:
 // - `late == 0`: every choice (early pass before tier wait).
 // - `late == 1`: only choices the route left absent (`routing == -1`) that the wait has sourced.
-// - `late == 2`: only VRAM hits (`source.code >= 0`, `DecodeHits` pass reading `front_sources`).
-// - `late == 3`: only sourced misses (`!source.none()`, `DecodeBack` pass reading `back_sources` with hits masked `-1`).
-// - `late == 4`: only sourced non-hits (`!source.none()` and `routing < 0`, `DecodeBack` pass reading unmasked `back_sources`).
+// - `late == 2`: only VRAM hits (`source.code >= 0`, `DecodeHits` pass reading `front_sources_dev`).
+// - `late == 3`: only sourced misses (`!source.none()`, `DecodeBack` pass reading misses-only VRAM sources).
 #define ROUTED_GATE_UP_ACTIVE(c, source)                                                                              \
     ((int)SEISMIC_PARAM_LATE == 0 ||                                                                                  \
      ((int)SEISMIC_PARAM_LATE == 2 && (source).code >= 0) ||                                                          \
      ((int)SEISMIC_PARAM_LATE == 3 && !(source).none()) ||                                                            \
-     ((int)SEISMIC_PARAM_LATE == 4 && !(source).none() &&                                                             \
-      routed_gate_up_routing_source(reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_STEP)),                  \
-                                    SEISMIC_STEP_STRIDE_0,                                                            \
-                                    reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ROUTING)),               \
-                                    SEISMIC_ROUTING_STRIDE_0, SEISMIC_ROUTING_STRIDE_1, SEISMIC_DIM_FLIGHT,           \
-                                    SEISMIC_DIM_P, (c)) < 0) ||                                                       \
      ((int)SEISMIC_PARAM_LATE == 1 && !(source).none() &&                                                             \
       routed_gate_up_routing_source(reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_STEP)),                  \
                                     SEISMIC_STEP_STRIDE_0,                                                            \

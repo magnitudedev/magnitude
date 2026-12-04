@@ -7,6 +7,27 @@
 // This file is independent of any entry ABI. Addresses are bytes; strides are
 // in F32 elements.
 
+// A routed sublayer's column n of row m joining the residual (`routed_output`,
+// `routed_output_sited`, `routed_combine`): residual + selected + expert, in
+// that order (`expert` the shared expert's weighted output), or with an inject
+// (`inject_extent` != 0) for each of the `streams` streams of `width` columns
+// residual[s] + (selected + expert) * inject[s].
+void projection_routed_join(Out y, uint64_t y0, uint64_t y1, uint64_t residual, uint64_t residual0,
+    uint64_t residual1, uint64_t inject, uint64_t inject0, const uint inject_extent, const uint streams, uint width,
+    uint64_t m, uint64_t n, float selected, float expert) {
+    if (inject_extent == 0u) {
+        out_put(y, m * y0 + n * y1,
+            element_f32_at(residual + (m * residual0 + n * residual1) * 4ul) + selected + expert);
+        return;
+    }
+    for (uint s = 0u; s < streams; ++s) {
+        const uint64_t column = uint64_t(s * width) + n;
+        out_put(y, m * y0 + column * y1,
+            element_f32_at(residual + (m * residual0 + column * residual1) * 4ul)
+                + (selected + expert) * element_f32_at(inject + (m * inject0 + s) * 4ul));
+    }
+}
+
 // Column n of one row's `streams` streams of `width` columns: each target
 // stream d of `result` (columns `result_stride` apart) the residual stream d of
 // `residual` (columns `residual_stride` apart) plus y inject[d], or, `combed`,

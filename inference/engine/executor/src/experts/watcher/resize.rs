@@ -399,6 +399,23 @@ pub(super) struct Owed {
 }
 
 impl Owed {
+    /// Take this `Owed`'s settlement state for [`Held::drop`]. When
+    /// `take_deferred_records` is `false` (deferred/no-alloc threads such as
+    /// `decode-dma-reactor`), displaced `source::Records` stay inside
+    /// `Residency` until a subsequent allocation-capable guard drops them,
+    /// avoiding synchronous `Allocation::drop` behind `active_host_gated > 0`.
+    pub(super) fn take_for_drop(&mut self, take_deferred_records: bool) -> Self {
+        Self {
+            answer: self.answer.take(),
+            joined: std::mem::take(&mut self.joined),
+            deferred_records: if take_deferred_records {
+                std::mem::take(&mut self.deferred_records)
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
     /// Answer what waits, what each layer holds published and deferred views
     /// dropped outside `residency`.
     pub(super) fn settle(mut self, shared: &Shared) {

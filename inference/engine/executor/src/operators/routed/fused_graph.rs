@@ -830,6 +830,7 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
                                     shape.selected.clone(),
                                 ];
                                 let mut front_sources = graph.port(Element::i32(), &source_dims)?;
+                                let mut front_sources_host = graph.port(Element::i32(), &source_dims)?;
                                 let mut back_sources = graph.port(Element::i32(), &source_dims)?;
                                 let mut file_sources = graph.port(Element::i32(), &source_dims)?;
                                 let mut ready_slot = graph.port(
@@ -881,11 +882,15 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
                                 let back_view = back_sources
                                     .tensor()
                                     .slice_leading(0, magnitude_kernels::constants::SOURCE_ROWS);
+                                let file_view = file_sources
+                                    .tensor()
+                                    .slice_leading(0, magnitude_kernels::constants::SOURCE_ROWS);
                                 let front_reads = layer.reads_for_sources(graph, &ports, front_view, constants)?;
                                 let back_reads = layer.reads_for_sources(graph, &ports, back_view, constants)?;
+                                let file_reads = layer.reads_for_sources(graph, &ports, file_view, constants)?;
                                 let experts = bank.records.clone();
                                 let front_dims = gate_up_dimensions(&front_reads, &bank.stage_base);
-                                let back_dims = gate_up_dimensions(&back_reads, &experts);
+                                let back_dims = gate_up_dimensions(&file_reads, &experts);
                                 let (expert_gate, expert_up) =
                                     (gate_records.tensor().clone(), up_records.tensor().clone());
                                 let expert_gate_hits =
@@ -893,19 +898,26 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
                                 let expert_up_hits =
                                     up_records.tensor().slice_leading(0, &bank.stage_base);
                                 let front_gate_tier = tier_gate(&front_reads)?;
-                                let back_gate_tier = tier_gate(&back_reads)?;
+                                let file_gate_tier = tier_gate(&file_reads)?;
                                 // True parallel fork after `route_streamed` (disjoint slab slices):
                                 // 1. `routed_stage_host` (4 CTAs x 256 threads) launches FIRST in
                                 //    topological order so its 4 CTAs claim SMs immediately, waking
                                 //    `DecodeReactor` in <2 us or SM-staging into `[stage_base..records)`.
-                                // 2. `DecodeHits` (`late == 2`) reads `[0..stage_base)` concurrently
-                                //    on all remaining SMs with zero RAW/WAR edge from `routed_stage_host`.
-                                // 3. `WAIT_VALUE_32(land_gate >= g_L)` joins both branches before `DecodeBack`.
+                                // 2. `DecodeHits` (`late == 3`) reads VRAM hits `[0..stage_base)`
+                                //    AND direct zero-copy host-RAM misses (`src <= -2`, `tier_*`)
+                                //    concurrently with zero RAW/WAR edge from `routed_stage_host`.
+                                // 3. `WAIT_VALUE_32(land_gate >= g_L)` joins both branches before
+                                //    `DecodeBack` (which only runs landed NVMe misses).
+                                let direct_tier = matches!(
+                                    layer.site_combine(),
+                                    Some((BankCombineEntry::FusedInline(_), _))
+                                );
                                 layer.enqueue_stage_host(
                                     graph,
                                     &ports,
                                     rows,
                                     front_sources.tensor(),
+                                    front_sources_host.tensor_mut(),
                                     back_sources.tensor_mut(),
                                     file_sources.tensor_mut(),
                                     ready_slot.tensor_mut(),
@@ -914,8 +926,10 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
                                         up: &mut up_records,
                                         down: &mut down_records,
                                     },
+                                    direct_tier,
                                     constants,
                                 )?;
+                                let hits_late = if direct_tier { 3 } else { 2 };
                                 let product = layer.gate_up_part_mode(
                                     graph,
                                     choices_args(
@@ -931,29 +945,45 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
                                     rows,
                                     ports.step.tensor(),
                                     routing.tensor(),
-                                    2,
+                                    hits_late,
                                     None,
                                 )?;
+                                // Publish any inline CPU-site request written by
+                                // `routed_route_streamed` right at the `land_gate`
+                                // boundary when not whole (`POLICY_WHOLE == 0`) so
+                                // boundary-parked backends (Vulkan) coalesce
+                                // publication into `DecodeFront`'s single
+                                // submission (zero extra `vkQueueSubmit2` cut) and
+                                // release the request to the CPU site pool before
+                                // `routed_output_sited`'s `park_site`, while never
+                                // publishing on whole-layer steps (`POLICY_WHOLE == 1`).
+                                layer.publish_site_unless_whole(graph, &ports.policy)?;
                                 // Top-level BatchMemOp(WAIT_VALUE_32: land_gate >= g_L).
                                 let land_gate = graph.timeline(seismic::timeline::Wait);
                                 layer.record_unified_decode(
                                     front_sources,
+                                    front_sources_host,
                                     back_sources,
                                     file_sources,
                                     ready_slot,
                                     land_gate,
                                     None,
+                                    None,
                                     false,
+                                    direct_tier,
                                 );
-                                // DecodeBack: SM-staged + CE-DMA misses (`late == 4` reading `back_sources`,
-                                // early-returning on VRAM hits).
-                                let product = layer.gate_up_part_mode(
+                                // DecodeBack: on CUDA `direct_tier` (`FusedInline`), `DecodeHits`
+                                // (`late == 3`) already computed both VRAM hits and host-RAM misses,
+                                // so `DecodeBack` only executes landed NVMe file misses and is
+                                // omitted completely (`WhileClear(POLICY_RESOLVED)`) whenever the
+                                // layer is resolved (all experts in VRAM or host RAM).
+                                let product = layer.gate_up_part_mode_under(
                                     graph,
                                     choices_args(
                                         &routed.r0,
                                         routes.tensor(),
-                                        &back_reads,
-                                        back_gate_tier,
+                                        &file_reads,
+                                        file_gate_tier,
                                         [&expert_gate, &expert_up],
                                         [&gate_scale, &up_scale],
                                         &glu_limit,
@@ -962,8 +992,9 @@ pub(crate) fn routed<'a, G: GraphDraft + 'a>(
                                     rows,
                                     ports.step.tensor(),
                                     routing.tensor(),
-                                    4,
+                                    3,
                                     Some(product),
+                                    direct_tier.then_some(&ports.policy),
                                 )?;
                                 let sequence = ports.inputs.take();
                                 let sited = ports.site.map(|site| (site.into_combine(), Some(ports.policy), ports.step));

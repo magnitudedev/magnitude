@@ -2161,7 +2161,7 @@ impl Scratch {
             Some(index) => index,
             None => {
                 let steps = self.conveyor.serving.expect("the conveyor serves the group").group.steps();
-                let sets: Vec<PassSet> = if core.extents.windows > 1 || core.extents.tier_copy_dma {
+                let sets: Vec<PassSet> = if core.extents.windows > 1 {
                     let merged = shared.steps.merges_of(group, layer);
                     crate::programs::native_target_graph::Passes::with_launches(core.extents.pass_launches)
                         .sets(steps as usize, merged)

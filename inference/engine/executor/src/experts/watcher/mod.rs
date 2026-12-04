@@ -109,7 +109,7 @@ mod scratch;
 mod steps;
 mod telemetry;
 #[cfg(test)]
-mod tests;
+pub(in crate::experts) mod tests;
 
 pub(in crate::experts) use self::core::{
     At, Extents, Group, Layer, ListRecords, LoadWords, PlacedLayerWords, PlacedWords, Pool, StoredPart, StoredTensor,
@@ -247,6 +247,9 @@ pub(crate) struct Shared {
     /// write residency staged since ([`Self::stage_policy`]), written only
     /// while no step runs.
     policy: Mutex<Policy>,
+    /// Optional device-VRAM mirror for `policy`, `tier`, and `map` tables on
+    /// discrete CUDA, marked dirty on host-shadow policy updates.
+    pub(super) mirror: Option<Arc<crate::experts::mirror::DeviceTableMirror>>,
 }
 
 /// The policy words a run's encoding reads ([`Shared::stage_policy`]): the
@@ -284,6 +287,7 @@ impl Shared {
         parks: Arc<Parks>,
         transport: Arc<crate::experts::transport::ExpertTransport>,
         read_line: Option<magnitude_cost_model::ReadLine>,
+        mirror: Option<Arc<crate::experts::mirror::DeviceTableMirror>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             steps,
@@ -312,6 +316,7 @@ impl Shared {
             transport,
             read_line,
             policy: Mutex::default(),
+            mirror,
         })
     }
 
@@ -939,6 +944,7 @@ pub(super) struct WatcherParts {
     /// Optional non-spinning GPU prefill converter (`routed_round` on
     /// `NativeQueue::Fill`) for discrete CUDA `tier_copy_dma`.
     pub prefill_converter: Option<Arc<dyn crate::experts::gpu_convert::PrefillConverter>>,
+    pub mirror: Option<Arc<crate::experts::mirror::DeviceTableMirror>>,
 }
 
 impl Watcher {
@@ -958,7 +964,7 @@ impl Watcher {
         parts: WatcherParts,
         bounds: Option<Box<dyn Fn() -> crate::experts::exchange::Bounds + Send>>,
     ) -> Result<Self, String> {
-        let WatcherParts { layers, footprints, group_reads, groups, load, pools, extents, slots, target_vram_slots, host_slots, whole, staging, host, carrier, source, compute, copier, steps, spans, trip, line, transport, prefill_converter } = parts;
+        let WatcherParts { layers, footprints, group_reads, groups, load, pools, extents, slots, target_vram_slots, host_slots, whole, staging, host, carrier, source, compute, copier, steps, spans, trip, line, transport, prefill_converter, mirror } = parts;
         // The geometry every read lands by, checked once: each pool's
         // staging holds the staging records, and the conveyor lies in each
         // pool, at most a record of every expert of the widest layer.
@@ -1145,7 +1151,7 @@ impl Watcher {
         // The ledger's queue: told from any thread, drained by `Prefetch`.
         let (told, inbox) = std::sync::mpsc::channel();
         let time = core.directory.time().clone();
-        let shared = Shared::new(steps, time.clone(), telemetry, told, compute.handle(), parks, transport, line);
+        let shared = Shared::new(steps, time.clone(), telemetry, told, compute.handle(), parks, transport, line, mirror);
         crate::settle::owe_shared(Arc::downgrade(&shared));
         // The transfer queue the promotions queue on, whose completions its
         // watch announces.
@@ -1195,6 +1201,7 @@ impl Watcher {
             core,
             ledger,
             inbox,
+            pending_prompt_routes: residency::PromptRouteBacklog::new(),
             prefetch: Prefetch::new(staging, count, time, stack_visits),
             scratch: Scratch::new(
                 count,

@@ -1231,6 +1231,7 @@ impl Answer {
             let slot = self.pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1;
             if slot {
                 self.file.answer(sequence, 0, false);
+                self.transport.notify_decode_file_ready();
             }
             if slot || woke_decode {
                 self.steps.events().notify();

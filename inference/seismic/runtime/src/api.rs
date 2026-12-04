@@ -1196,6 +1196,10 @@ pub mod tensor {
             /// store's slot, and its granule where it is a pool's
             /// (`crate::pool::SlabHold`).
             hold: Option<Arc<SlabHold>>,
+            /// Paired host-addressed allocation when `allocation` is a
+            /// device-local VRAM mirror whose authoritative writer is the host
+            /// (`TensorInner::mirrored`, synced via `submit_fill_copies`).
+            host_mirror: Option<Arc<Allocation>>,
         },
         /// Shared input handed out by `NativeGraphFamilySlot::upload`:
         /// structurally immutable ("written once") across views, carrying the
@@ -1794,7 +1798,10 @@ pub mod tensor {
                 representation,
                 extents.to_vec(),
                 layout.strides,
-                TensorBacking::Plain { hold },
+                TensorBacking::Plain {
+                    hold,
+                    host_mirror: None,
+                },
             ))
         }
 
@@ -1848,17 +1855,22 @@ pub mod tensor {
         /// store's slot; none for any other view.
         pub(crate) fn slab_hold(&self) -> Option<&Arc<SlabHold>> {
             match &self.backing {
-                TensorBacking::Plain { hold } => hold.as_ref(),
+                TensorBacking::Plain { hold, .. } => hold.as_ref(),
                 TensorBacking::Upload { .. } | TensorBacking::Slabs { .. } => None,
             }
         }
 
         /// Storage the host reads launch conditions (`HostWord::Port`) from:
-        /// the paired pinned host allocation for a mirrored upload view,
-        /// otherwise `self.allocation`.
+        /// the paired host-addressed allocation for a mirrored view
+        /// (`TensorBacking::Upload` or `TensorBacking::Plain` with
+        /// `host_mirror`), otherwise `self.allocation`.
         pub(crate) fn condition_allocation(&self) -> &Arc<Allocation> {
             match &self.backing {
-                TensorBacking::Upload {
+                TensorBacking::Plain {
+                    host_mirror: Some(host),
+                    ..
+                }
+                | TensorBacking::Upload {
                     host_mirror: Some(host),
                 } => host,
                 _ => &self.allocation,
@@ -1869,7 +1881,10 @@ pub mod tensor {
         /// `carried_records`, `region_as`, `record_region`).
         fn derived_backing(&self) -> Result<TensorBacking, TensorError> {
             match &self.backing {
-                TensorBacking::Plain { hold } => Ok(TensorBacking::Plain { hold: hold.clone() }),
+                TensorBacking::Plain { hold, host_mirror } => Ok(TensorBacking::Plain {
+                    hold: hold.clone(),
+                    host_mirror: host_mirror.clone(),
+                }),
                 TensorBacking::Upload { host_mirror } => Ok(TensorBacking::Upload {
                     host_mirror: host_mirror.clone(),
                 }),
@@ -1878,11 +1893,38 @@ pub mod tensor {
         }
 
         /// Whether writes through this view are forbidden — either its
-        /// underlying storage is read-only or it is a `TensorBacking::Upload`
-        /// shared input view ("written once").
+        /// underlying storage is read-only, it is a `TensorBacking::Upload`
+        /// shared input view ("written once"), or it is a device-local mirror
+        /// paired with an authoritative host allocation (`TensorInner::mirrored`),
+        /// which may be updated only by syncing from its paired host mirror via
+        /// `Device::submit_fill_copies`.
         pub(crate) fn is_read_only(&self) -> bool {
             self.allocation.storage().read_only()
-                || matches!(&self.backing, TensorBacking::Upload { .. })
+                || matches!(
+                    &self.backing,
+                    TensorBacking::Upload { .. }
+                        | TensorBacking::Plain {
+                            host_mirror: Some(_),
+                            ..
+                        }
+                )
+        }
+
+        /// Whether `self` is a host-mirrored device tensor (`TensorInner::mirrored`)
+        /// whose paired authoritative host allocation is `source`'s allocation
+        /// (at identical `byte_offset == 0`). Used exclusively by
+        /// `submit_fill_copies` to sanction host→mirror sync while keeping
+        /// `self.is_read_only() == true` against every other host or device writer.
+        pub(crate) fn is_host_mirror_of(&self, source: &TensorInner) -> bool {
+            matches!(
+                &self.backing,
+                TensorBacking::Plain {
+                    host_mirror: Some(host),
+                    ..
+                } if Arc::ptr_eq(host, &source.allocation)
+                    && source.byte_offset == 0
+                    && self.byte_offset == 0
+            )
         }
 
         /// Wait for any pending slab-adoption copy (`Slots::adopt`) populating
@@ -2400,7 +2442,10 @@ pub mod tensor {
                 representation,
                 extents.to_vec(),
                 layout.strides,
-                TensorBacking::Plain { hold: None },
+                TensorBacking::Plain {
+                    hold: None,
+                    host_mirror: None,
+                },
             );
             inner.record_stride = Some(slot_bytes);
             Ok(inner)
@@ -2644,6 +2689,59 @@ pub mod tensor {
             Self::canonical_in(charges, representation, extents, Charges::allocate_zeroed)
         }
 
+        /// A zero-filled device-local mirror paired with an authoritative
+        /// host-addressed `host` tensor of identical layout. GPU kernels read
+        /// the fast device allocation while host-evaluated launch conditions
+        /// (`HostWord::Port`) read `host` (`condition_allocation()`). GPU
+        /// kernels and device transfers cannot write to the mirror; host
+        /// updates are synced into device storage via `Device::submit_fill_copies`.
+        pub fn mirrored(charges: &Charges, host: &TensorInner) -> Result<Self, TensorError> {
+            let device = charges.device();
+            if !Arc::ptr_eq(host.device(), device) {
+                return Err(TensorError::HostRegion(
+                    "mirrored host tensor belongs to another device".into(),
+                ));
+            }
+            if !matches!(
+                &host.backing,
+                TensorBacking::Plain {
+                    hold: None,
+                    host_mirror: None,
+                }
+            ) || host.record_stride.is_some()
+                || host.byte_offset != 0
+            {
+                return Err(TensorError::HostRegion(
+                    "mirrored host tensor must be a direct, unpooled, unoffset plain tensor".into(),
+                ));
+            }
+            if host.allocation().storage().host_address().is_none() {
+                return Err(TensorError::HostRegion(
+                    "mirrored host tensor is not host-addressed".into(),
+                ));
+            }
+            let layout = layout::canonical(host.representation, &host.extents)?;
+            if host.strides != layout.strides || host.byte_len != layout.byte_len {
+                return Err(TensorError::HostRegion(
+                    "mirrored host tensor must have canonical contiguous layout".into(),
+                ));
+            }
+            let allocation = charges.allocate_zeroed(layout.byte_len, layout.alignment)?;
+            Ok(Self::new_with_backing(
+                device.clone(),
+                allocation,
+                0,
+                layout.byte_len,
+                host.representation,
+                host.extents.clone(),
+                layout.strides,
+                TensorBacking::Plain {
+                    hold: None,
+                    host_mirror: Some(host.allocation.clone()),
+                },
+            ))
+        }
+
         /// A zero-filled tensor whose records' table is formed with it,
         /// through `charges`, and held with its storage: a record port then
         /// binds a view of a run of its records (a streamed table's landed
@@ -2758,7 +2856,10 @@ pub mod tensor {
                 representation,
                 extents,
                 strides,
-                TensorBacking::Plain { hold: None },
+                TensorBacking::Plain {
+                    hold: None,
+                    host_mirror: None,
+                },
             )
         }
 
@@ -2808,7 +2909,11 @@ pub mod tensor {
                 end <= allocation.bytes(),
                 "TensorInner view exceeds its physical allocation"
             );
-            if let TensorBacking::Upload {
+            if let TensorBacking::Plain {
+                host_mirror: Some(host),
+                ..
+            }
+            | TensorBacking::Upload {
                 host_mirror: Some(host),
             } = &backing
             {

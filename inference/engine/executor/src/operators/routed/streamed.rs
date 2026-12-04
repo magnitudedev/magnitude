@@ -192,12 +192,14 @@ impl<'a, G: GraphDraft + 'a> Clone for BankGraphEntries<'a, G> {
 
 /// Whether `backend`'s `routed_down_project` kernel implements masked-write
 /// skip semantics (`mode == 1` hit-only / `mode == 2` skip `code == -1`
-/// without overwriting `published`). Only CUDA implements skip semantics
-/// (`cuda/lib/routed/down.cuh`); Metal (`routed_down_project.metal:23`) and
-/// Vulkan (`routed_down_project.comp:11`) unconditionally overwrite every
-/// `(m, k)` cell and must NEVER seal or execute `RunStage::DecodeHits`.
+/// Whether `routed_down_project` supports masked skip semantics (`mode == 2`/`3`
+/// without overwriting `published`). Both CUDA (`cuda/lib/routed/down.cuh`) and
+/// Vulkan (`vulkan/routed_down_project.comp` + `vulkan/lib/routed/down.glsl`)
+/// implement skip semantics; Metal (`routed_down_project.metal:23`)
+/// unconditionally overwrites every `(m, k)` cell and must NEVER seal or execute
+/// `RunStage::DecodeHits`.
 pub(crate) fn routed_down_project_supports_masked_write(backend: seismic::BackendName) -> bool {
-    matches!(backend, seismic::BackendName::Cuda)
+    matches!(backend, seismic::BackendName::Cuda | seismic::BackendName::Vulkan)
 }
 
 impl<'a, G: GraphDraft + 'a> BankGraphEntries<'a, G> {
@@ -470,17 +472,26 @@ impl CheckedBankEntries {
 #[derive(Clone, Debug)]
 pub(crate) struct UnifiedDecodePorts {
     pub front_sources: NativePort,
+    pub front_sources_host: NativePort,
     pub back_sources: NativePort,
     pub file_sources: NativePort,
     pub ready_slot: NativePort,
     pub land_gate: NativeTimelinePort<seismic::timeline::Gate>,
-    /// Second-stage gate (`WAIT_VALUE_32`) for Phase-B NVMe misses when
-    /// `mask_hits_back` is true (`DecodeBack_Host` overlaps with Phase-B I/O).
+    /// GPU->Host completion signal (`WRITE_VALUE_32`) emitted immediately after
+    /// `DecodeBack_Host` (Wave 1) and before `file_gate` (Wave 2), proving all
+    /// Wave 1 VRAM demand slots are safe to reclaim and reuse for Wave 2.
+    pub host_done: Option<NativeTimelinePort<seismic::timeline::Reached>>,
+    /// Second-stage gate (`WAIT_VALUE_32`) for Phase-B NVMe misses and Wave 2
+    /// overflow misses when `mask_hits_back` is true.
     pub file_gate: Option<NativeTimelinePort<seismic::timeline::Gate>>,
     pub completed_gen: Option<NativeTimelinePort<seismic::timeline::Reached>>,
     /// `true` when `DecodeHits` runs before `land_gate` and `back_sources`
     /// masks VRAM hits to `-1` (general routed with `can_split_hits()`).
     pub mask_hits_back: bool,
+    /// `true` when `DecodeHits` (`late == 3`) directly reads host-RAM misses
+    /// alongside VRAM hits before `land_gate` (fused CUDA inline path) so
+    /// `DecodeBack` executes only Phase B NVMe misses.
+    pub direct_tier: bool,
 }
 
 impl UnifiedDecodePorts {
@@ -496,19 +507,26 @@ impl UnifiedDecodePorts {
     ) -> Result<(), seismic::WorkflowError> {
         let Self {
             front_sources,
+            front_sources_host,
             back_sources,
             file_sources,
             ready_slot,
             land_gate,
+            host_done,
             file_gate,
             completed_gen,
             mask_hits_back: _,
+            direct_tier: _,
         } = self;
         bindings.set(charges, front_sources, &flight.front_sources)?;
+        bindings.set(charges, front_sources_host, &flight.front_sources_host)?;
         bindings.set(charges, back_sources, &flight.back_sources)?;
         bindings.set(charges, file_sources, &flight.file_sources)?;
         bindings.set(charges, ready_slot, &flight.ready_slot)?;
         bindings.set_timeline(*land_gate, &flight.land_gate, flight.gen)?;
+        if let Some(host_done) = host_done {
+            bindings.set_timeline(*host_done, &flight.host_done, flight.gen)?;
+        }
         if let Some(file_gate) = file_gate {
             bindings.set_timeline(*file_gate, &flight.file_gate, flight.gen)?;
         }
@@ -914,23 +932,29 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
     pub(crate) fn record_unified_decode(
         &mut self,
         front_sources: NativePort,
+        front_sources_host: NativePort,
         back_sources: NativePort,
         file_sources: NativePort,
         ready_slot: NativePort,
         land_gate: NativeTimelinePort<seismic::timeline::Gate>,
+        host_done: Option<NativeTimelinePort<seismic::timeline::Reached>>,
         file_gate: Option<NativeTimelinePort<seismic::timeline::Gate>>,
         mask_hits_back: bool,
+        direct_tier: bool,
     ) {
         if let Some(slot) = &mut self.unified {
             **slot = Some(UnifiedDecodePorts {
                 front_sources,
+                front_sources_host,
                 back_sources,
                 file_sources,
                 ready_slot,
                 land_gate,
+                host_done,
                 file_gate,
                 completed_gen: None,
                 mask_hits_back,
+                direct_tier,
             });
         }
     }
@@ -938,8 +962,10 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
     /// Enqueue the unified 4-CTA x 256-thread `routed_stage_host` kernel that
     /// classifies `front_sources` into `VRAM_HIT` / `HOST_STAGE` / `HOST_WORK`,
     /// copies SM-staged host-tier experts into VRAM scratch `stage_base + s`,
-    /// populates `back_sources`, clears `file_sources`, and either self-gates
-    /// `land_gate` (+ `file_gate`) when `host_work == 0` or publishes `ready_slot`.
+    /// mirrors `front_sources` to `front_sources_host` when waking
+    /// `DecodeReactor`, populates `back_sources` and `file_sources`, and either
+    /// self-gates `land_gate` (+ `file_gate`) when `host_work == 0` or
+    /// publishes `ready_slot`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn enqueue_stage_host(
         &mut self,
@@ -947,10 +973,12 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         ports: &DecodePorts,
         rows: &Dim,
         front_sources: &WorkflowTensor,
+        front_sources_host: &mut WorkflowTensor,
         back_sources: &mut WorkflowTensor,
         file_sources: &mut WorkflowTensor,
         ready_slot: &mut WorkflowTensor,
         records: RecordTensors<&mut NativePort>,
+        direct_tier: bool,
         constants: &mut Vec<GraphConstant>,
     ) -> Result<(), GraphError> {
         let entry = self
@@ -964,15 +992,25 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         let numbers = self.numbers;
         let [f_dim, h_dim] = numbers.matrix.up.clone();
         // Bind `routed_stage_host` to the disjoint tail VRAM scratch slice
-        // `[stage_base .. records)` (`E = stage_slots`) so `DagOrder`
-        // sees zero RAW/WAR conflict with `DecodeHits` reading `[0 .. stage_base)`
-        // and forks them as parallel sibling branches before `WAIT_VALUE_32`.
+        // `[stage_base .. records)` (`E = stage_slots`) when staging, or to an
+        // empty 0-record slice (`E = 0`) under CUDA direct-tier so the kernel
+        // launches 1 CTA with zero extra PCIe `ready_slot` reads.
+        let stage_end = if direct_tier {
+            numbers.stage_base.clone()
+        } else {
+            numbers.records.clone()
+        };
+        let stage_count = if direct_tier {
+            Dim::from(0)
+        } else {
+            numbers.stage_slots.clone()
+        };
         let (tier_gate, mut expert_gate_view, gv, gd) = match (&tier.records.gate, records.gate) {
             (Some(tg), Some(eg)) => (
                 tg.tensor().clone(),
-                eg.tensor().slice_leading(&numbers.stage_base, &numbers.records),
+                eg.tensor().slice_leading(&numbers.stage_base, &stage_end),
                 numbers.tier.clone(),
-                numbers.stage_slots.clone(),
+                stage_count.clone(),
             ),
             _ => {
                 let empty_t = GraphConstant::empty_of(
@@ -994,18 +1032,18 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         let mut expert_up_view = records
             .up
             .tensor()
-            .slice_leading(&numbers.stage_base, &numbers.records);
+            .slice_leading(&numbers.stage_base, &stage_end);
         let mut expert_down_view = records
             .down
             .tensor()
-            .slice_leading(&numbers.stage_base, &numbers.records);
+            .slice_leading(&numbers.stage_base, &stage_end);
         let dims = [
             ("M", rows.clone()),
             ("K", numbers.selected.clone()),
             ("GV", gv),
             ("TR", numbers.tier.clone()),
             ("GD", gd),
-            ("E", numbers.stage_slots.clone()),
+            ("E", stage_count),
             ("F", f_dim),
             ("H", h_dim),
         ];
@@ -1014,6 +1052,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
             &dims,
             routed_stage_host::WorkflowArgs {
                 front_sources: front_sources.into(),
+                front_sources_host: front_sources_host.into(),
                 back_sources: back_sources.into(),
                 file_sources: file_sources.into(),
                 policy: ports.policy.tensor().into(),
@@ -1026,6 +1065,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
                 expert_gate: (&mut expert_gate_view).into(),
                 expert_up: (&mut expert_up_view).into(),
                 expert_down: (&mut expert_down_view).into(),
+                direct_tier: i32::from(direct_tier).into(),
             },
         )?;
         Ok(())
@@ -1077,11 +1117,12 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
     }
 
     /// Run `routed_gate_up_part` for a single decode pass (`late == 2` VRAM
-    /// hits reading `front_sources`, `late == 3` sourced misses reading masked
-    /// `back_sources`, or `late == 4` sourced non-hits reading unmasked
-    /// `back_sources`) into `product` (allocating a new local if `into` is `None`).
+    /// hits reading `front_sources`, or `late == 3` sourced misses reading
+    /// misses-only VRAM sources) into `product` (allocating a new local if
+    /// `into` is `None`).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn gate_up_part_mode<'x>(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gate_up_part_mode_under<'x>(
         &mut self,
         graph: &mut G,
         args: routed_gate_up::WorkflowArgs<'x>,
@@ -1091,6 +1132,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         routing: &WorkflowTensor,
         late: i32,
         into: Option<WorkflowTensor>,
+        unless_resolved: Option<&NativePort>,
     ) -> Result<WorkflowTensor, GraphError> {
         let entry = G::pick(
             self.entries
@@ -1126,28 +1168,54 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
             up_scale,
             glu_limit,
         } = args;
-        graph.enqueue(
-            entry,
-            &dimensions,
-            routed_gate_up_part::WorkflowArgs {
-                normalized,
-                routes,
-                sources,
-                expert_gate,
-                expert_up,
-                tier_gate,
-                tier_up,
-                activation,
-                gate_scale,
-                up_scale,
-                glu_limit,
-                routing: routing.into(),
-                step: step.into(),
-                late: late.into(),
-                product: product_ref.into(),
-            },
-        )?;
+        let part_args = routed_gate_up_part::WorkflowArgs {
+            normalized,
+            routes,
+            sources,
+            expert_gate,
+            expert_up,
+            tier_gate,
+            tier_up,
+            activation,
+            gate_scale,
+            up_scale,
+            glu_limit,
+            routing: routing.into(),
+            step: step.into(),
+            late: late.into(),
+            product: product_ref.into(),
+        };
+        match unless_resolved {
+            Some(policy) => {
+                graph.enqueue_under(
+                    entry,
+                    &dimensions,
+                    part_args,
+                    policy,
+                    magnitude_kernels::constants::POLICY_RESOLVED,
+                    seismic::LaunchEncoding::WhileClear,
+                )?;
+            }
+            None => {
+                graph.enqueue(entry, &dimensions, part_args)?;
+            }
+        }
         Ok(product_ref.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gate_up_part_mode<'x>(
+        &mut self,
+        graph: &mut G,
+        args: routed_gate_up::WorkflowArgs<'x>,
+        dimensions: &[(&str, Dim)],
+        rows: &Dim,
+        step: &WorkflowTensor,
+        routing: &WorkflowTensor,
+        late: i32,
+        into: Option<WorkflowTensor>,
+    ) -> Result<WorkflowTensor, GraphError> {
+        self.gate_up_part_mode_under(graph, args, dimensions, rows, step, routing, late, into, None)
     }
 
     fn reads_inner(
@@ -1298,6 +1366,29 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         self.land_inner(graph, step, policy, file, land_grid, sources, records, inline_site, shape, constants)
     }
 
+    fn publish_site_under(
+        &mut self,
+        graph: &mut G,
+        conditions: &[(&NativePort, u64, seismic::LaunchEncoding)],
+    ) -> Result<(), GraphError> {
+        if self.entries.site.is_some() {
+            self.publish_under(graph, conditions)?;
+        }
+        Ok(())
+    }
+
+    /// Publishes an inline site request right after `routed_route_streamed`
+    /// whenever the layer is not whole (`POLICY_WHOLE == 0`), regardless of
+    /// `POLICY_RESOLVED`. Used by the unified decode path, which has no
+    /// separate `routed_land` launch and waits for the CPU site pool at the
+    /// single `land_gate` / combine boundary whenever `POLICY_WHOLE == 0`.
+    pub(crate) fn publish_site_unless_whole(&mut self, graph: &mut G, policy: &NativePort) -> Result<(), GraphError> {
+        self.publish_site_under(
+            graph,
+            &[(policy, magnitude_kernels::constants::POLICY_WHOLE, seismic::LaunchEncoding::WhileClear)],
+        )
+    }
+
     /// Publishes an inline site request right after `routed_route_streamed`
     /// when the layer is not whole (`POLICY_WHOLE == 0`) and is resolved at
     /// route (`POLICY_RESOLVED == 1`, so `routed_land` is skipped and
@@ -1307,16 +1398,13 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
     /// `routed_output_project` on boundary-parked backends (Vulkan); a no-op
     /// on backends that park in kernels (CUDA, Metal) or unsited layers.
     pub(crate) fn publish_site_early(&mut self, graph: &mut G, policy: &NativePort) -> Result<(), GraphError> {
-        if self.entries.site.is_some() {
-            self.publish_under(
-                graph,
-                &[
-                    (policy, magnitude_kernels::constants::POLICY_WHOLE, seismic::LaunchEncoding::WhileClear),
-                    (policy, magnitude_kernels::constants::POLICY_RESOLVED, seismic::LaunchEncoding::WhileSet),
-                ],
-            )?;
-        }
-        Ok(())
+        self.publish_site_under(
+            graph,
+            &[
+                (policy, magnitude_kernels::constants::POLICY_WHOLE, seismic::LaunchEncoding::WhileClear),
+                (policy, magnitude_kernels::constants::POLICY_RESOLVED, seismic::LaunchEncoding::WhileSet),
+            ],
+        )
     }
 
     /// Publishes an inline site request right after `routed_land` when the
@@ -1328,16 +1416,13 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
     /// `POLICY_WHOLE == 1`. A no-op on backends that park in kernels (CUDA,
     /// Metal) or unsited layers.
     pub(crate) fn publish_site(&mut self, graph: &mut G, policy: &NativePort) -> Result<(), GraphError> {
-        if self.entries.site.is_some() {
-            self.publish_under(
-                graph,
-                &[
-                    (policy, magnitude_kernels::constants::POLICY_WHOLE, seismic::LaunchEncoding::WhileClear),
-                    (policy, magnitude_kernels::constants::POLICY_RESOLVED, seismic::LaunchEncoding::WhileClear),
-                ],
-            )?;
-        }
-        Ok(())
+        self.publish_site_under(
+            graph,
+            &[
+                (policy, magnitude_kernels::constants::POLICY_WHOLE, seismic::LaunchEncoding::WhileClear),
+                (policy, magnitude_kernels::constants::POLICY_RESOLVED, seismic::LaunchEncoding::WhileClear),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2431,11 +2516,12 @@ mod tests {
         .expect("prepare feature_copy");
         let mut graph = device.native_graph();
         let front_sources = graph.port(Element::f32(), &[1, 4]).unwrap();
+        let front_sources_host = graph.port(Element::f32(), &[1, 4]).unwrap();
         let back_sources = graph.port(Element::f32(), &[1, 4]).unwrap();
         let file_sources = graph.port(Element::f32(), &[1, 4]).unwrap();
         let ready_slot = graph.port(Element::f32(), &[1, 4]).unwrap();
         let mut dst = graph.port(Element::f32(), &[1, 4]).unwrap();
-        for src in [&front_sources, &back_sources, &file_sources, &ready_slot] {
+        for src in [&front_sources, &front_sources_host, &back_sources, &file_sources, &ready_slot] {
             graph
                 .enqueue(
                     &copy,
@@ -2447,17 +2533,21 @@ mod tests {
                 .unwrap();
         }
         let land_gate = graph.timeline(seismic::timeline::Wait);
+        let host_done = graph.timeline(seismic::timeline::Signal);
         let file_gate = graph.timeline(seismic::timeline::Wait);
         let completed_gen = graph.timeline(seismic::timeline::Signal);
         let ports = UnifiedDecodePorts {
             front_sources,
+            front_sources_host,
             back_sources,
             file_sources,
             ready_slot,
             land_gate,
+            host_done: Some(host_done),
             file_gate: Some(file_gate),
             completed_gen: Some(completed_gen),
             mask_hits_back: true,
+            direct_tier: false,
         };
         let plan = graph.seal().unwrap();
         let bound = plan.bind_static(&charges, &[]).unwrap();
@@ -2466,10 +2556,12 @@ mod tests {
         bindings.set(&charges, &dst, &dst_t).unwrap();
         let flight = UnifiedDecodeFlight {
             front_sources: Tensor::zeros(&charges, Element::f32(), &[1, 4]).unwrap(),
+            front_sources_host: Tensor::zeros(&charges, Element::f32(), &[1, 4]).unwrap(),
             back_sources: Tensor::zeros(&charges, Element::f32(), &[1, 4]).unwrap(),
             file_sources: Tensor::zeros(&charges, Element::f32(), &[1, 4]).unwrap(),
             ready_slot: Tensor::zeros(&charges, Element::f32(), &[1, 4]).unwrap(),
             land_gate: Timeline::new(&device).unwrap(),
+            host_done: Timeline::new(&device).unwrap(),
             file_gate: Timeline::new(&device).unwrap(),
             completed_gen: Timeline::new(&device).unwrap(),
             gen: 7,

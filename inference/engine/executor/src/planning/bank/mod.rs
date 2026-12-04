@@ -676,9 +676,10 @@ impl ExpertBankPlan {
 
     /// Whether a decode step runs the unified zero-switch 3-tier pipeline on
     /// this bank (`experts::decode_dma_enabled`): only a non-WDDM tier-placed
-    /// bank whose load-time import is streamed (`!self.resident`), invariant
-    /// across post-upload slot growth (`with_load_slots`). Disabled on Windows
-    /// WDDM (`self.wddm`) because WDDM VidSch starves `copy_stream` behind a
+    /// bank with an async side queue (`self.tier_copy_dma()`) whose load-time
+    /// import is streamed (`!self.resident`), invariant across post-upload slot
+    /// growth (`with_load_slots`). Disabled on Windows WDDM (`self.wddm`)
+    /// because WDDM VidSch starves `copy_stream` behind a
     /// `BatchMemOp(WAIT_VALUE_32)`-parked `compute_stream` CUDA graph. Single
     /// owner shared by graph sealing, tail-stage backing, `DecodeDmaState`, and
     /// `DecodeReactor`.
@@ -695,7 +696,7 @@ impl ExpertBankPlan {
     pub fn decode_dma(&self, backend: seismic::BackendName) -> bool {
         if self.wddm
             || !crate::experts::decode_dma_enabled(backend)
-            || self.placer() != Placer::Tier
+            || !self.tier_copy_dma()
             || self.resident
         {
             return false;

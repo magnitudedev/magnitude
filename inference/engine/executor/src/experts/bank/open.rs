@@ -435,6 +435,9 @@ impl ExpertBank {
                     .map_err(|error| format!("a layer's resident policy view failed: {error}"))
             })
             .collect::<Result<Vec<_>, String>>()?;
+        let mirror = (charges.device().backend() == seismic::BackendName::Cuda && plan.tiered())
+            .then(|| crate::experts::mirror::DeviceTableMirror::open(charges, plan, &layout))
+            .transpose()?;
         let floor = allocate_placed(charges, plan, std::num::NonZeroU64::MIN)
             .map_err(|error| crate::residency::WeightImportError::of_allocation(seismic::Contract::Words, error))?;
         // The slots the bank and its host tier commit, which the watcher's telemetry reads.
@@ -463,6 +466,7 @@ impl ExpertBank {
             cpu,
             slots.clone(),
             host_slots.clone(),
+            mirror.clone(),
         )?;
         let host_stores_direct = host_stores.clone();
         let host = host_stores
@@ -511,6 +515,7 @@ impl ExpertBank {
             cache: Arc::new(super::cache::BankCache::new(changes)),
             transport,
             decode_reactor,
+            mirror,
         };
         let bank = Arc::new(bank);
         if let Some(reactor) = &bank.decode_reactor {
@@ -561,6 +566,7 @@ fn watch(
     cpu: &crate::assessment::StoredCpuSite,
     slots: Arc<AtomicU64>,
     host_slots: Arc<AtomicU64>,
+    mirror: Option<Arc<crate::experts::mirror::DeviceTableMirror>>,
 ) -> Result<
     (
         Watcher,
@@ -650,13 +656,23 @@ fn watch(
         // store's host records through their landing map
         // (`experts::host_records`), each the one writer of its tier map.
         // Keyed by physical stack so visits sharing a stack share one map.
-        let map = StampedMap::new(words(&slot_maps[rep], 0)?);
+        let map = match &mirror {
+            Some(m) => StampedMap::new_mirrored(
+                words(&slot_maps[rep], 0)?,
+                crate::experts::mirror::MapMirror::new(m.clone(), group, plan.home(rep)),
+                rep,
+            ),
+            None => StampedMap::new(words(&slot_maps[rep], 0)?),
+        };
         let view = map.view().clone();
         let landing = match plan.placer() {
             Placer::Tier => {
                 bank_maps.push(map);
                 let tier = layout.layers[rep].tier.as_ref().ok_or("a layer beside a host tier has no tier map")?;
-                LandingMap::Tier(words(tier, -1)?)
+                match &mirror {
+                    Some(m) => LandingMap::tier_mirrored(words(tier, -1)?, m.clone(), rep),
+                    None => LandingMap::Tier(words(tier, -1)?),
+                }
             }
             Placer::Bank => LandingMap::Bank { map: Arc::new(map), steps: steps.clone() },
         };
@@ -943,6 +959,17 @@ fn watch(
         // CUDA's `cuLaunchHostFunc` queue.
         let source_slot_count =
             crate::experts::transport::decode_source_slots_for(watched.len(), plan.flights.groups());
+        let front_sources_dev_pool = Tensor::zeros(
+            charges,
+            seismic::Element::i32(),
+            &[(source_slot_count as u64) * words_count],
+        )
+        .map_err(|error| {
+            crate::residency::WeightImportError::of_allocation(
+                seismic::Contract::DeviceOnly,
+                crate::resources::AllocationError::Tensor(error),
+            )
+        })?;
         let back_sources_dev_pool = Tensor::zeros(
             charges,
             seismic::Element::i32(),
@@ -971,6 +998,9 @@ fn watch(
             let (back_sources, back_sources_words) = alloc_words(words_count)?;
             let (file_sources, file_sources_words) = alloc_words(words_count)?;
             let start = (slot_i as u64) * words_count;
+            let front_sources_dev = front_sources_dev_pool
+                .slice_leading(start, start + words_count)
+                .map_err(|error| format!("decode front_sources_dev slice failed: {error}"))?;
             let back_sources_dev = back_sources_dev_pool
                 .slice_leading(start, start + words_count)
                 .map_err(|error| format!("decode back_sources_dev slice failed: {error}"))?;
@@ -981,6 +1011,7 @@ fn watch(
             source_slots.push(crate::experts::transport::DecodeSourceSlot {
                 front_sources,
                 front_sources_words,
+                front_sources_dev: Some(front_sources_dev),
                 back_sources,
                 back_sources_words,
                 back_sources_dev: Some(back_sources_dev),
@@ -1194,6 +1225,9 @@ fn watch(
         };
     let compute = super::HostCompute::serving(site_layers, &threads)?;
     let tables = watched.iter().map(|layer| layer.scratch.clone()).collect();
+    if let Some(m) = &mirror {
+        m.sync_initial()?;
+    }
     Watcher::start(WatcherParts {
         layers: watched,
         footprints: plan.stack_record_bytes()?,
@@ -1232,6 +1266,7 @@ fn watch(
         line: plan.paths.line(),
         transport: transport.clone(),
         prefill_converter,
+        mirror,
     })
     .map(|watcher| (watcher, lines, tables, transport))
     .map_err(Into::into)

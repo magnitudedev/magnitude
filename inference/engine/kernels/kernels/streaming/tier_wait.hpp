@@ -29,6 +29,10 @@ STREAMING_FN void streaming_tier_wait(STREAMING_DEVICE_READ step, u64 step0, STR
     u32 tid, u32 threads STREAMING_WORDS_PARAM) {
     const u64 q = streaming_step(step, step0);
     STREAMING_SYSTEM_WORDS slot = STREAMING_AT(file, streaming_modulo(q, u64(SEISMIC_DIM_FLIGHT)) * file0);
+    // Ensure every thread has finished reading any prior shared-memory word at
+    // `STREAMING_GROUP(0)` (e.g. `streaming_land`'s `STREAMING_LAND_CLAIM` exit
+    // test) before thread 0 overwrites it.
+    streaming_barrier();
     if (tid == 0) {
         if (streaming_load_u64_acquire(STREAMING_AT(slot, SEISMIC_CONST_SLOT_REQUEST * file1)) != q) {
             streaming_store(STREAMING_AT(slot, SEISMIC_CONST_SLOT_VIOLATED * file1),

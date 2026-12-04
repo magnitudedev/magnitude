@@ -1365,12 +1365,12 @@ fn a_discrete_vulkan_conveyor_lies_in_its_host_tier() {
     );
 }
 
-/// Vulkan enables `tier_copy_dma` ONLY when the device is discrete (`HostTier::Linked`)
-/// AND exposes a distinct side queue (`has_side_queue == true`). Single-queue Vulkan
-/// devices and unified-memory Vulkan devices keep `tier_copy_dma == false`, and
-/// `decode_dma_enabled(Vulkan)` remains disabled (no blanket M7 enable).
+/// Vulkan enables `tier_copy_dma` and `decode_dma` ONLY when the device is
+/// discrete (`HostTier::Linked`) AND exposes a distinct side queue
+/// (`has_side_queue == true`). Single-queue Vulkan devices and unified-memory
+/// Vulkan devices keep both `tier_copy_dma == false` and `decode_dma == false`.
 #[test]
-fn vulkan_tier_copy_dma_requires_side_queue_and_tiered_host_and_keeps_decode_dma_off() {
+fn vulkan_tier_copy_dma_and_decode_dma_require_side_queue_and_tiered_host() {
     use crate::planning::fixtures::{qwen4exp_fixture_definition, streamed_experts_manifest};
     let definition = qwen4exp_fixture_definition();
     let manifest = streamed_experts_manifest(&definition);
@@ -1399,6 +1399,13 @@ fn vulkan_tier_copy_dma_requires_side_queue_and_tiered_host_and_keeps_decode_dma
         )
         .unwrap();
     assert!(with_side_linked.expert_bank().unwrap().tier_copy_dma());
+    assert!(
+        with_side_linked
+            .expert_bank()
+            .unwrap()
+            .decode_dma(seismic::BackendName::Vulkan),
+        "discrete Vulkan with a side queue must enable decode_dma"
+    );
 
     let single_queue_linked = resident
         .clone()
@@ -1417,6 +1424,13 @@ fn vulkan_tier_copy_dma_requires_side_queue_and_tiered_host_and_keeps_decode_dma
         !single_queue_linked.expert_bank().unwrap().tier_copy_dma(),
         "single-queue Vulkan device must not enable tier_copy_dma"
     );
+    assert!(
+        !single_queue_linked
+            .expert_bank()
+            .unwrap()
+            .decode_dma(seismic::BackendName::Vulkan),
+        "single-queue Vulkan device must not enable decode_dma"
+    );
 
     let unified_with_side = resident
         .with_expert_bank_at_floor(
@@ -1434,10 +1448,17 @@ fn vulkan_tier_copy_dma_requires_side_queue_and_tiered_host_and_keeps_decode_dma
         !unified_with_side.expert_bank().unwrap().tier_copy_dma(),
         "unified Vulkan device must not enable tier_copy_dma"
     );
+    assert!(
+        !unified_with_side
+            .expert_bank()
+            .unwrap()
+            .decode_dma(seismic::BackendName::Vulkan),
+        "unified Vulkan device must not enable decode_dma"
+    );
 
     assert!(
-        !crate::experts::decode_dma_enabled(seismic::BackendName::Vulkan),
-        "M7 decode DMA must stay gated off on Vulkan"
+        crate::experts::decode_dma_enabled(seismic::BackendName::Vulkan),
+        "decode_dma_enabled must be true for Vulkan"
     );
 
     // Boundary-parked Vulkan disables decode_dma only when the backed host

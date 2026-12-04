@@ -16,14 +16,23 @@
 #define KERNEL_W1 SEISMIC_EXPERT_UP
 #include "lib/core/activation.glsl"
 #include "lib/streaming/control.glsl"
-// Whether flat choice c runs in this pass: every choice in the early pass (`late` 0); in the late
-// pass, only a choice the route left absent (`streaming_left_absent`) that the wait has sourced.
+// Whether flat choice `c` runs in this pass:
+// - `late == 0`: every choice (early pass before tier wait).
+// - `late == 1`: only choices the route left absent (`routing == -1`) that the wait has sourced.
+// - `late == 2`: only VRAM hits (`source.code >= 0`, `DecodeHits` pass reading `front_sources_dev`).
+// - `late == 3`: only sourced misses (`!slab_source_none(source)`, `DecodeBack` pass reading misses-only VRAM sources).
+int routed_gate_up_routing_source(uint choice) {
+    const uint64_t q = streaming_step(SEISMIC_PTR(SEISMIC_BUFFER_STEP), SEISMIC_STEP_STRIDE_0);
+    const uint64_t at = streaming_modulo(q, uint64_t(SEISMIC_DIM_FLIGHT)) * SEISMIC_ROUTING_STRIDE_0
+        + uint64_t(SEISMIC_CONST_ROUTING_SOURCE(uint(SEISMIC_DIM_P), choice)) * SEISMIC_ROUTING_STRIDE_1;
+    return streaming_load(STREAMING_AT(SEISMIC_PTR(SEISMIC_BUFFER_ROUTING), at));
+}
+
 #define ROUTED_CHOICE_ACTIVE(c, source)                                                                         \
     (int(SEISMIC_PARAM_LATE) == 0                                                                               \
-        || (!slab_source_none(source)                                                                           \
-            && streaming_left_absent(SEISMIC_PTR(SEISMIC_BUFFER_STEP), SEISMIC_STEP_STRIDE_0,                   \
-                SEISMIC_PTR(SEISMIC_BUFFER_ROUTING), SEISMIC_ROUTING_STRIDE_0, SEISMIC_ROUTING_STRIDE_1,        \
-                uint(SEISMIC_DIM_FLIGHT), uint(SEISMIC_DIM_P), (c))))
+        || (int(SEISMIC_PARAM_LATE) == 2 && (source).code >= 0)                                                 \
+        || (int(SEISMIC_PARAM_LATE) == 3 && !slab_source_none(source))                                          \
+        || (int(SEISMIC_PARAM_LATE) == 1 && !slab_source_none(source) && routed_gate_up_routing_source(c) == -1))
 #include "lib/routed/routed.glsl"
 
 #define ROUTED_GATE_UP_PRODUCT SEISMIC_OUT_PRODUCT

@@ -6371,6 +6371,7 @@ pub(crate) enum BarComputeAction<'a> {
         layer: usize,
         set_start: usize,
         window: u64,
+        closes_generation: bool,
         sequences: Vec<u64>,
     },
     /// Flush the queued `Pass` runs for the active `BeginDmaPassSet` and track
@@ -6521,7 +6522,7 @@ fn queue_routed_decode_step(
                 .ok_or_else(|| format!("target block {b_idx} has no streamed routed layer"))?;
             let flight = br
                 .bank
-                .prepare_unified_decode_flight(layer, br.sequence, m, unified.mask_hits_back)?;
+                .prepare_unified_decode_flight(layer, br.sequence, m, unified.mask_hits_back, unified.direct_tier)?;
             let guard = ReservedUnifiedFlight::new(br.bank.clone(), flight.gen);
             unified
                 .bind_flight(charges, &flight, &mut bindings)
@@ -7107,12 +7108,14 @@ fn queue_sealed_chain_inner(
                                 .iter()
                                 .map(|s| s.bank_run.as_ref().unwrap().sequence)
                                 .collect();
+                            let shared_set_generation = windows == 1;
                             on_compute(BarComputeAction::BeginDmaPassSet {
                                 bank: bank_arc.clone(),
                                 group: group_id,
                                 layer: layer_idx,
-                                set_start: set.start,
+                                set_start: if shared_set_generation { 0 } else { set.start },
                                 window,
+                                closes_generation: !shared_set_generation || set.end == steps.len(),
                                 sequences,
                             })?;
                         }

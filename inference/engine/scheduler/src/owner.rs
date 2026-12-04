@@ -1466,6 +1466,12 @@ impl ReadingState {
     }
 }
 
+/// Maximum interval between synchronous OS/driver memory readings during
+/// steady-state decode when our own `holdings_generation()` has not moved
+/// (external pressure, completed resizes, owed readings, and holdings changes
+/// still trigger an immediate read).
+const STEADY_MEMORY_READ_INTERVAL: Duration = Duration::from_millis(250);
+
 /// What a loaded model's owner holds of its memory between flights
 /// ([`between_flights`]): the expert bank's running resizes, the load's
 /// newly stored measures, and whether new work waits on a real shortage.
@@ -1486,6 +1492,9 @@ pub struct BetweenFlights {
     /// reading: lets a pure speculative `Head` flight boundary skip redundant
     /// synchronous OS/driver reads when our own holdings did not change.
     last_read_holdings: Option<u64>,
+    /// Wall-clock time of the last completed memory reading, used to bound
+    /// external-pressure polling during steady-state decode.
+    last_read_at: Option<Instant>,
 }
 
 impl BetweenFlights {
@@ -1510,7 +1519,20 @@ impl BetweenFlights {
             admission_waits: false,
             reading: ReadingState::Owed,
             last_read_holdings: None,
+            last_read_at: None,
         }
+    }
+    /// Whether a flight boundary should perform a synchronous OS/driver memory
+    /// read: true whenever our own `holdings_generation()` moved since the last
+    /// completed reading, or (when `allow_steady`) once `STEADY_MEMORY_READ_INTERVAL`
+    /// has elapsed since the last reading. External pressure, completed resizes,
+    /// and owed readings still force a read inside `observe_memory`.
+    fn boundary_read_due(&self, holdings: u64, allow_steady: bool) -> bool {
+        let steady_due = allow_steady
+            && self
+                .last_read_at
+                .is_none_or(|at| at.elapsed() >= STEADY_MEMORY_READ_INTERVAL);
+        self.last_read_holdings != Some(holdings) || steady_due
     }
 }
 
@@ -2416,6 +2438,7 @@ trait MemoryStep: MemoryHost + Sized {
                         let holdings = self.domain().holdings_generation();
                         self.memory().reading.on_read();
                         self.memory().last_read_holdings = Some(holdings);
+                        self.memory().last_read_at = Some(Instant::now());
                         Some(read)
                     }
                     // A change off this thread stood beside the sample: its
@@ -2819,7 +2842,9 @@ impl<H: MemoryHost> MemoryStep for H {}
 /// that drives the domain below the scheduler at each of its own, each of
 /// which is a flight's boundary.
 pub fn between_flights<H: MemoryHost>(host: &mut H, bindings: Option<&mut StateBindings>) -> Result<bool, RequestError> {
-    host.observe(bindings, true).map(|observed| observed.unload)
+    let holdings = host.domain().holdings_generation();
+    let boundary = host.memory().boundary_read_due(holdings, true);
+    host.observe(bindings, boundary).map(|observed| observed.unload)
 }
 
 /// The one relief of a claim short of memory, for every host: from its
@@ -3733,7 +3758,7 @@ impl<F: ProgramFamily> Service<F> {
         // our holdings moved (pressure, completed resizes, and owed readings
         // still trigger a read inside `observe_memory`).
         let holdings = self.domain().holdings_generation();
-        let boundary = !is_head || self.memory().last_read_holdings != Some(holdings);
+        let boundary = self.memory().boundary_read_due(holdings, !is_head);
         let t_step = self.pre_submit.is_some().then(Instant::now);
         if let Err(error) = self.step(Some(&mut bindings), boundary) {
             return Err((Some(round.members), error));

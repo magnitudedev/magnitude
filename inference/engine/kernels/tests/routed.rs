@@ -19,7 +19,7 @@ use magnitude_kernels::{
     gated_delta_project, routed_experts, routed_experts_up, routed_gate_up, routed_gate_up_part, routed_group,
     routed_land, routed_list_grid, routed_output, routed_pass_map, routed_round,
     routed_route, routed_route_shared, routed_route_streamed, routed_scratch_grids, routed_scratch_request,
-    routed_seed_commit, routed_select, routed_select_streamed, routed_step, routed_up,
+    routed_seed_commit, routed_select, routed_select_streamed, routed_stage_host, routed_step, routed_up,
 };
 use seismic_lang::{
     checked::CheckedModule,
@@ -17202,3 +17202,389 @@ fn vulkan_routed_experts_filters_skipped_experts_and_subtiles() {
     }
 }
 
+
+#[test]
+fn streaming_stage_host_zero_e_respects_mask_hits() {
+    let Some(device) = streaming_device() else {
+        return;
+    };
+    if device.backend() != BackendName::Cuda {
+        return;
+    }
+    let charges = seismic::Charges::tally(&device);
+    let (m, k, f, h) = (1u64, 3u64, 64u64, 64u64);
+    let bf16 = seismic::Element::bf16();
+    let kernel = routed_stage_host::native_for_device_with(
+        &device,
+        routed_stage_host::Elements { UG: bf16, UU: bf16, UD: bf16 },
+        &specialization_on(&device, &[("K", k)], &[]),
+    )
+    .unwrap();
+
+    // Mixed sources: VRAM hit 1, host-RAM tier record 3 (-2 - 3 = -5), VRAM hit 2.
+    let front_records = [1i32, -5, 2];
+    let front_sources = decode_sources(&device, m, k, &front_records);
+    let land_grid = i32_tensor(&device, &[3], &[0, 0, 0]);
+    let mut policy_data = vec![0i32; constants::POLICY_WORDS as usize];
+    policy_data[constants::POLICY_CE_MIN_EXPERTS as usize] = 2;
+    let policy = i32_tensor(&device, &[constants::POLICY_WORDS], &policy_data);
+    let step = shared_i32(&device, &[constants::STEP_WORDS], &step_words(9));
+
+    let tier_gate = seismic::Tensor::zeros(&charges, bf16, &[1, f, h]).unwrap();
+    let tier_up = seismic::Tensor::zeros(&charges, bf16, &[1, f, h]).unwrap();
+    let tier_down = seismic::Tensor::zeros(&charges, bf16, &[1, h, f]).unwrap();
+    let mut expert_gate = seismic::Tensor::zeros(&charges, bf16, &[0, f, h]).unwrap();
+    let mut expert_up = seismic::Tensor::zeros(&charges, bf16, &[0, f, h]).unwrap();
+    let mut expert_down = seismic::Tensor::zeros(&charges, bf16, &[0, h, f]).unwrap();
+
+    let mut run_case = |direct_tier: i32, mask_hits: i32, gen: u64| {
+        let gate = seismic::Timeline::<seismic::timeline::Gate>::new(&device).unwrap();
+        let file_gate = seismic::Timeline::<seismic::timeline::Gate>::new(&device).unwrap();
+        let gate_addr = gate.device_address().expect("CUDA gate timeline has device address");
+        let file_gate_addr = file_gate.device_address().expect("CUDA file gate timeline has device address");
+        let mut ready_words = vec![0i32; constants::READY_RING_WORDS as usize];
+        ready_words[constants::READY_RING_GEN as usize] = gen as i32;
+        ready_words[constants::READY_RING_GEN as usize + 1] = (gen >> 32) as i32;
+        ready_words[constants::READY_RING_MASK_HITS as usize] = mask_hits;
+        ready_words[constants::READY_RING_STAGE_BASE as usize] = 4;
+        ready_words[constants::READY_RING_GATE_ADDR as usize] = gate_addr as i32;
+        ready_words[constants::READY_RING_GATE_ADDR as usize + 1] = (gate_addr >> 32) as i32;
+        ready_words[constants::READY_RING_FILE_GATE_ADDR as usize] = file_gate_addr as i32;
+        ready_words[constants::READY_RING_FILE_GATE_ADDR as usize + 1] = (file_gate_addr >> 32) as i32;
+        let mut ready_slot = shared_i32(&device, &[constants::READY_RING_WORDS], &ready_words);
+        let init_sentinel = vec![-99i32; (constants::SOURCE_ROWS * m * k) as usize];
+        let mut front_sources_host = shared_i32(&device, &[constants::SOURCE_ROWS, m, k], &init_sentinel);
+        let mut back_sources = i32_tensor(&device, &[constants::SOURCE_ROWS, m, k], &init_sentinel);
+        let mut file_sources = i32_tensor(&device, &[constants::SOURCE_ROWS, m, k], &init_sentinel);
+        kernel
+            .call(
+                &charges,
+                routed_stage_host::Args {
+                    front_sources: &front_sources,
+                    front_sources_host: &mut front_sources_host,
+                    back_sources: &mut back_sources,
+                    file_sources: &mut file_sources,
+                    policy: &policy,
+                    step: &step,
+                    land_grid: &land_grid,
+                    ready_slot: &mut ready_slot,
+                    tier_gate: &tier_gate,
+                    tier_up: &tier_up,
+                    tier_down: &tier_down,
+                    expert_gate: &mut expert_gate,
+                    expert_up: &mut expert_up,
+                    expert_down: &mut expert_down,
+                    direct_tier,
+                },
+            )
+            .unwrap();
+
+        // Run the exact same `E == 0` fixture through the portable Seismic reference.
+        let module = crate::common::kernels();
+        let bindings = ElementBindings::new()
+            .bind("UG", registry::dense(DType::BF16))
+            .bind("UU", registry::dense(DType::BF16))
+            .bind("UD", registry::dense(DType::BF16));
+        let entry = module.entry(module.entry_named("routed_stage_host").unwrap(), &bindings).unwrap();
+        let mut interp = Interpreter::new(&entry);
+        let mut front_ref_data = vec![0.0f64; (constants::SOURCE_ROWS * m * k) as usize];
+        for (i, &rec) in front_records.iter().enumerate() {
+            front_ref_data[i] = f64::from(rec);
+            front_ref_data[k as usize + i] = -1.0;
+        }
+        let sentinel_f64: Vec<f64> = init_sentinel.iter().map(|&v| f64::from(v)).collect();
+        let t_front = interp.add_tensor(TensorData::dense(
+            DType::I32,
+            vec![constants::SOURCE_ROWS as usize, m as usize, k as usize],
+            front_ref_data,
+        ));
+        let t_fhost = interp.add_tensor(TensorData::dense(
+            DType::I32,
+            vec![constants::SOURCE_ROWS as usize, m as usize, k as usize],
+            sentinel_f64.clone(),
+        ));
+        let t_back = interp.add_tensor(TensorData::dense(
+            DType::I32,
+            vec![constants::SOURCE_ROWS as usize, m as usize, k as usize],
+            sentinel_f64.clone(),
+        ));
+        let t_file = interp.add_tensor(TensorData::dense(
+            DType::I32,
+            vec![constants::SOURCE_ROWS as usize, m as usize, k as usize],
+            sentinel_f64,
+        ));
+        let t_pol = interp.add_tensor(TensorData::dense(
+            DType::I32,
+            vec![constants::POLICY_WORDS as usize],
+            policy_data.iter().map(|&v| f64::from(v)).collect(),
+        ));
+        let t_step = interp.add_tensor(TensorData::dense(
+            DType::I32,
+            vec![constants::STEP_WORDS as usize],
+            step_words(9).iter().map(|&v| f64::from(v)).collect(),
+        ));
+        let t_grid = interp.add_tensor(TensorData::dense(DType::I32, vec![3], vec![0.0, 0.0, 0.0]));
+        let t_ready = interp.add_tensor(TensorData::dense(
+            DType::I32,
+            vec![constants::READY_RING_WORDS as usize],
+            ready_words.iter().map(|&v| f64::from(v)).collect(),
+        ));
+        let t_tg = interp.add_tensor(TensorData::dense(DType::BF16, vec![1, f as usize, h as usize], vec![0.0; (f * h) as usize]));
+        let t_tu = interp.add_tensor(TensorData::dense(DType::BF16, vec![1, f as usize, h as usize], vec![0.0; (f * h) as usize]));
+        let t_td = interp.add_tensor(TensorData::dense(DType::BF16, vec![1, h as usize, f as usize], vec![0.0; (h * f) as usize]));
+        let t_eg = interp.add_tensor(TensorData::dense(DType::BF16, vec![0, f as usize, h as usize], vec![]));
+        let t_eu = interp.add_tensor(TensorData::dense(DType::BF16, vec![0, f as usize, h as usize], vec![]));
+        let t_ed = interp.add_tensor(TensorData::dense(DType::BF16, vec![0, h as usize, f as usize], vec![]));
+        let outcome = interp
+            .run(&[
+                Arg::Tensor(t_front),
+                Arg::Tensor(t_fhost),
+                Arg::Tensor(t_back),
+                Arg::Tensor(t_file),
+                Arg::Tensor(t_pol),
+                Arg::Tensor(t_step),
+                Arg::Tensor(t_grid),
+                Arg::Tensor(t_ready),
+                Arg::Tensor(t_tg),
+                Arg::Tensor(t_tu),
+                Arg::Tensor(t_td),
+                Arg::Tensor(t_eg),
+                Arg::Tensor(t_eu),
+                Arg::Tensor(t_ed),
+                Arg::Scalar(ReferenceScalar::I32(direct_tier)),
+            ])
+            .unwrap();
+        let ref_i32 = |ordinal: usize| -> Vec<i32> {
+            let input = outcome.inputs().find(|inp| inp.ordinal() == ordinal).unwrap();
+            let reader = input.tensor();
+            (0..reader.element_count()).map(|i| reader.read(i).unwrap() as i32).collect()
+        };
+        let back_vals = read_i32(&back_sources);
+        let file_vals = read_i32(&file_sources);
+        let host_vals = read_i32(&front_sources_host);
+        assert_eq!(back_vals, ref_i32(2), "CUDA back_sources must match portable reference (direct={direct_tier}, mask={mask_hits})");
+        assert_eq!(file_vals, ref_i32(3), "CUDA file_sources must match portable reference (direct={direct_tier}, mask={mask_hits})");
+        assert_eq!(host_vals, ref_i32(1), "CUDA front_sources_host must match portable reference (direct={direct_tier}, mask={mask_hits})");
+
+        let ready_out = read_i32(&ready_slot);
+        let ready_gen = (ready_out[constants::READY_RING_READY_GEN as usize] as u32 as u64)
+            | ((ready_out[constants::READY_RING_READY_GEN as usize + 1] as u32 as u64) << 32);
+        let flags = ready_out[constants::READY_RING_FLAGS as usize];
+        let gate_signalled = gate.signalled(gen).unwrap();
+        let file_gate_signalled = file_gate.signalled(gen).unwrap();
+        (
+            back_vals[..k as usize].to_vec(),
+            file_vals[..k as usize].to_vec(),
+            host_vals[..k as usize].to_vec(),
+            ready_gen,
+            flags,
+            gate_signalled,
+            file_gate_signalled,
+        )
+    };
+
+    // Case 1: explicit direct-tier (`direct_tier == 1, mask_hits == 0`) with `E == 0`.
+    let (back_d, file_d, host_d, ready_gen_d, flags_d, gate_d, file_gate_d) = run_case(1, 0, 7);
+    assert_eq!(back_d, vec![1, -5, 2], "direct-tier preserves VRAM hits and host-RAM in back_sources");
+    assert_eq!(file_d, vec![-1, -1, -1], "direct-tier leaves file_sources empty when no file miss");
+    assert_eq!(host_d, vec![-99, -99, -99], "direct-tier with no file/site work leaves front_sources_host untouched");
+    assert_eq!(ready_gen_d, 0, "direct-tier with no file/site work must not wake DecodeReactor");
+    assert_eq!(flags_d, 0);
+    assert!(gate_d, "direct-tier must self-signal land_gate");
+    assert!(file_gate_d, "direct-tier must self-signal file_gate");
+
+    // Case 2: non-direct (`direct_tier == 0, mask_hits == 1`) with `E == 0` (`stage_slots == 0`).
+    let (back_s, file_s, host_s, ready_gen_s, flags_s, gate_s, file_gate_s) = run_case(0, 1, 11);
+    assert_eq!(back_s, vec![-1, -5, -1], "non-direct E==0 must mask VRAM hits and keep host-RAM for CE DMA");
+    assert_eq!(file_s, vec![-1, -1, -1]);
+    assert_eq!(host_s, vec![1, -5, 2], "non-direct E==0 must publish front_sources_host for DecodeReactor");
+    assert_eq!(ready_gen_s, 11, "non-direct E==0 with host-RAM miss must wake DecodeReactor");
+    assert_eq!(flags_s, constants::READY_FLAG_CE_DMA as i32, "non-direct E==0 must set READY_FLAG_CE_DMA");
+    assert!(!gate_s, "non-direct E==0 must NOT self-signal land_gate");
+    assert!(!file_gate_s, "non-direct E==0 must NOT self-signal file_gate");
+}
+
+/// CUDA direct-tier `DecodeBack` (`routed_gate_up_part`, `late == 3`) gated on
+/// `WhileClear(POLICY_RESOLVED)`:
+/// - Replay 1 (`POLICY_RESOLVED == 1`): `DecodeBack` is omitted, leaving a
+///   poisoned `product` slice untouched for an absent file choice.
+/// - Replay 2 (`POLICY_RESOLVED == 0`, same graph family re-encoded after
+///   eviction): `DecodeBack` executes and overwrites the poisoned file choice
+///   bit-for-bit with the exact one-pass `routed_gate_up` product.
+#[test]
+fn streaming_direct_tier_decode_back_while_clear_policy_resolved_replay() {
+    let Some(device) = streaming_device() else {
+        return;
+    };
+    if device.backend() != BackendName::Cuda {
+        return;
+    }
+    let charges = seismic::Charges::tally(&device);
+    let bf16 = seismic::Element::bf16();
+    let kinds = StreamedKind::qwen35b(&device);
+    let (m, h, f, k, e) = (1u64, Qwen35b::HIDDEN as u64, Qwen35b::FEATURES as u64, Qwen35b::CHOICES as u64, 16u64);
+    let serving = TierServing::new(&device, &kinds, e);
+    let (gate, tier_gate) = serving.stores(0, Served::Bank);
+    let (up, tier_up) = serving.stores(1, Served::Bank);
+    let decode = decode_mappings(&device);
+    let mapping = &decode[0];
+    let one = routed_gate_up::native_for_device_with(
+        &device,
+        routed_gate_up::Elements { A: bf16, EGW: kinds[0].resident, EUW: kinds[1].resident },
+        &decode_specialization::<routed_gate_up::Entry>(&device, &[("H", h), ("K", k), ("F", f)], mapping),
+    )
+    .unwrap();
+    let part = routed_gate_up_part::native_for_device_with(
+        &device,
+        routed_gate_up_part::Elements { A: bf16, EGW: kinds[0].resident, EUW: kinds[1].resident },
+        &decode_specialization::<routed_gate_up_part::Entry>(&device, &[("H", h), ("K", k), ("F", f)], mapping),
+    )
+    .unwrap();
+
+    let routes_values = (0..k as i32).collect::<Vec<_>>();
+    let routes = i32_tensor(&device, &[m, k], &routes_values);
+    let normalized = bf16_tensor(&device, &[m, h], &pattern((m * h) as usize, 107, 0.75));
+    let (limit, gate_scale, up_scale) = (no_limit(&device), absent(&device), absent(&device));
+    let bank_records = routes_values
+        .iter()
+        .map(|&expert| serving.bank_record(expert as u64) as i32)
+        .collect::<Vec<_>>();
+    // Choice 0 is the file miss (landed into bank_records[0]); remaining choices are -1 in file_sources.
+    let mut file_records = vec![-1i32; k as usize];
+    file_records[0] = bank_records[0];
+    let file_sources = decode_sources(&device, m, k, &file_records);
+    let full_sources = decode_sources(&device, m, k, &bank_records);
+
+    let ref_product = read_bf16(
+        &one.call(
+            &charges,
+            routed_gate_up::Args {
+                normalized: &normalized,
+                routes: &routes,
+                sources: &full_sources,
+                expert_gate: gate,
+                expert_up: up,
+                tier_gate,
+                tier_up,
+                activation: 0,
+                glu_limit: &limit,
+                gate_scale: &gate_scale,
+                up_scale: &up_scale,
+            },
+        )
+        .unwrap()
+        .value,
+    );
+
+    let flight = 2u64;
+    let width = constants::ROUTING_WORDS(k) as usize;
+    let routing = shared_i32(&device, &[flight, width as u64], &vec![0i32; flight as usize * width]);
+    let step = shared_i32(&device, &[constants::STEP_WORDS], &step_words(5));
+    let policy_proto = shared_i32(&device, &[constants::POLICY_WORDS], &policy_words(1, 0, [0, 0, 0]));
+    let product_proto = bf16_tensor(&device, &[m, k, f], &vec![0.0f32; (m * k * f) as usize]);
+
+    let mut graph = device.native_graph();
+    let mut port = |tensor: &seismic::Tensor| graph.port(tensor.element(), &tensor.extents()).unwrap();
+    let norm_p = port(&normalized);
+    let routes_p = port(&routes);
+    let sources_p = port(&file_sources);
+    let gate_p = port(gate);
+    let up_p = port(up);
+    let tgate_p = port(tier_gate);
+    let tup_p = port(tier_up);
+    let limit_p = port(&limit);
+    let gscale_p = port(&gate_scale);
+    let uscale_p = port(&up_scale);
+    let routing_p = port(&routing);
+    let step_p = port(&step);
+    let policy_p = port(&policy_proto);
+    let mut product_p = port(&product_proto);
+
+    graph
+        .enqueue_under(
+            &part,
+            routed_gate_up_part::WorkflowArgs {
+                normalized: norm_p.tensor().into(),
+                routes: routes_p.tensor().into(),
+                sources: sources_p.tensor().into(),
+                expert_gate: gate_p.tensor().into(),
+                expert_up: up_p.tensor().into(),
+                tier_gate: tgate_p.tensor().into(),
+                tier_up: tup_p.tensor().into(),
+                activation: 0.into(),
+                glu_limit: limit_p.tensor().into(),
+                gate_scale: gscale_p.tensor().into(),
+                up_scale: uscale_p.tensor().into(),
+                routing: routing_p.tensor().into(),
+                step: step_p.tensor().into(),
+                late: 3.into(),
+                product: product_p.tensor_mut().into(),
+            },
+            &policy_p,
+            constants::POLICY_RESOLVED as u64,
+            seismic::LaunchEncoding::WhileClear,
+        )
+        .unwrap();
+
+    let plan = graph.seal().unwrap();
+    let family = seismic::NativeGraphFamily::new(std::slice::from_ref(&plan), 1).unwrap();
+    let arena = seismic::NativeExecutionArena::new(&charges, family.workspace_bytes()).unwrap();
+    let mut slot = family.new_slot_in(&charges, &arena, &[family.upload_bytes()]).unwrap();
+    family.record_decode().unwrap();
+
+    let run_replay = |slot: &mut seismic::NativeGraphFamilySlot, resolved: i32| -> Vec<u32> {
+        let policy = shared_i32(&device, &[constants::POLICY_WORDS], &policy_words(resolved, 0, [0, 0, 0]));
+        let product = bf16_tensor(&device, &[m, k, f], &vec![3.5f32; (m * k * f) as usize]);
+        let mut bindings = plan.bindings();
+        for (p, t) in [
+            (&norm_p, &normalized),
+            (&routes_p, &routes),
+            (&sources_p, &file_sources),
+            (&gate_p, gate),
+            (&up_p, up),
+            (&tgate_p, tier_gate),
+            (&tup_p, tier_up),
+            (&limit_p, &limit),
+            (&gscale_p, &gate_scale),
+            (&uscale_p, &up_scale),
+            (&routing_p, &routing),
+            (&step_p, &step),
+            (&policy_p, &policy),
+            (&product_p, &product),
+        ] {
+            bindings.set(&charges, p, t).unwrap();
+        }
+        let mut seq = device.native_sequence(seismic::NativeQueue::Compute);
+        let mut active = slot.activate(&plan).unwrap();
+        active
+            .attach(bindings, plan.new_outputs(&charges).unwrap())
+            .unwrap()
+            .queue(&mut seq)
+            .unwrap();
+        seq.submit().unwrap().wait().unwrap();
+        read_bf16(&product).into_iter().map(f32::to_bits).collect()
+    };
+
+    let poison_bits = 3.5f32.to_bits();
+    let fu = f as usize;
+
+    // Replay 1 (`POLICY_RESOLVED == 1`): DecodeBack is omitted; poisoned choice 0 remains untouched.
+    let out_resolved = run_replay(&mut slot, 1);
+    assert!(
+        out_resolved[..fu].iter().all(|&b| b == poison_bits),
+        "POLICY_RESOLVED=1 must omit DecodeBack and leave poisoned product untouched"
+    );
+
+    // Replay 2 (`POLICY_RESOLVED == 0`): DecodeBack executes and overwrites choice 0 bit-for-bit.
+    let out_unresolved = run_replay(&mut slot, 0);
+    let expected_c0 = ref_product[..fu].iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    assert_eq!(
+        &out_unresolved[..fu],
+        &expected_c0[..],
+        "POLICY_RESOLVED=0 replay must execute DecodeBack and overwrite poisoned file choice bit-for-bit"
+    );
+    assert!(
+        out_unresolved[fu..].iter().all(|&b| b == poison_bits),
+        "DecodeBack (late=3) must leave non-file (-1) choices untouched"
+    );
+}

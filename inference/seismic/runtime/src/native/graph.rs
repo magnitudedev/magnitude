@@ -10394,6 +10394,322 @@ mod upload_region_tests {
         assert!(!sequence.runs[0].encodes(1, 0), "host condition word [1, 0, 1] must gate off WhileClear");
     }
 
+    /// `TensorInner::mirrored` pairs device-local VRAM storage (`allocation()`)
+    /// with an authoritative host-addressed mirror (`condition_allocation()`):
+    /// - `bind_static` accepts it on conditioned read-only ports (both
+    ///   `WhileSet` on word 0 and `WhileClear` on word 1, matching
+    ///   `POLICY_WHOLE` and `POLICY_RESOLVED`).
+    /// - Host mutations to the authoritative host tensor immediately toggle
+    ///   launch conditions across runs while GPU kernels keep binding the
+    ///   device-local allocation.
+    /// - `submit_fill_copies` syncs host updates into the device mirror, while
+    ///   writable kernel ports and `TransferItem::Signal` are refused by
+    ///   construction.
+    #[test]
+    fn mirrored_tensor_evaluates_host_conditions_while_binding_device_vram_and_forbidding_kernel_writes() {
+        use seismic_lang::checked::{Encoded, NativeImplementation, SourceFile, SourceSet, check_source_with};
+        use seismic_lang::registry::BackendName;
+        use seismic_native_cpu::abi::CpuInvocation;
+        use seismic_native_cpu::Tier;
+
+        // Real CPU kernel that reads the bound `policy` device mirror (buffer 0)
+        // and publishes `[policy[0], policy[1], 100]` into `out` (buffer 1),
+        // proving BOTH host launch conditions AND the executed kernel observe
+        // the updated policy after sanctioned `submit_fill_copies` sync.
+        unsafe fn publish_policy(inv: &CpuInvocation<'_>, _: [u64; 3], _: &mut [u8]) {
+            let policy = unsafe { std::slice::from_raw_parts(inv.buffer(0).cast::<i32>(), 3) };
+            let out = unsafe { std::slice::from_raw_parts_mut(inv.buffer(1).cast::<i32>(), 3) };
+            out[0] = policy[0];
+            out[1] = policy[1];
+            out[2] = 100;
+        }
+        const fn all_tiers(function: unsafe fn(&CpuInvocation<'_>, [u64; 3], &mut [u8])) -> [crate::native::CpuVariant; Tier::EVERY.len()] {
+            let mut variants = [const {
+                crate::native::CpuVariant {
+                    tier: Tier::X86V2,
+                    elements: &[],
+                    function: {
+                        unsafe fn placeholder(_: &CpuInvocation<'_>, _: [u64; 3], _: &mut [u8]) {}
+                        placeholder
+                    },
+                }
+            }; Tier::EVERY.len()];
+            let mut i = 0;
+            while i < variants.len() {
+                variants[i].tier = Tier::EVERY[i];
+                variants[i].function = function;
+                i += 1;
+            }
+            variants
+        }
+        static PUBLISH_VARIANTS: [crate::native::CpuVariant; Tier::EVERY.len()] = all_tiers(publish_policy);
+        static PUBLISH_KERNELS: crate::native::CpuNativeKernels = crate::native::CpuNativeKernels {
+            digest: "mirrored-tensor-publish-policy",
+            elements: &[],
+            launches: &[crate::native::CpuLaunchVariants {
+                kernel: "publish_policy",
+                variants: &PUBLISH_VARIANTS,
+            }],
+        };
+        static WRITE_KERNELS: crate::native::CpuNativeKernels = crate::native::CpuNativeKernels {
+            digest: "mirrored-tensor-write-policy",
+            elements: &[],
+            launches: &[crate::native::CpuLaunchVariants {
+                kernel: "write_policy",
+                variants: &crate::native::cpu::UNRUN_VARIANTS,
+            }],
+        };
+
+        let device = crate::devices::Devices::discover(&[])
+            .unwrap()
+            .open_backend(BackendName::Cpu)
+            .unwrap();
+        let charges = crate::memory::Charges::tally(&device);
+        let module = check_source_with(
+            SourceSet::new(vec![SourceFile {
+                path: "mirrored_policy.seismic".into(),
+                text: "fn publish_policy(policy: &tensor[3] i32, out: &mut tensor[3] i32):\n    return\n\nnative publish_policy for cpu from \"publish_policy.rs\":\n    launch publish_policy:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n\nfn write_policy(policy: &mut tensor[3] i32, out: &mut tensor[3] i32):\n    return\n\nnative write_policy for cpu from \"write_policy.rs\":\n    launch write_policy:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n".into(),
+            }]),
+            &mut |_entry: &str, _native: &NativeImplementation| {
+                Ok::<_, std::convert::Infallible>(Some(std::borrow::Cow::Borrowed("")))
+            },
+        )
+        .expect("mirrored policy source checks");
+        let publish_kernel = Arc::new(NativePreparedAny {
+            inner: crate::native::NativePrepared::prepare(
+                &device,
+                &module,
+                module.entry_named("publish_policy").expect("publish_policy entry"),
+                seismic_lang::entry::ElementBindings::default(),
+                super::super::NativeSpecialization::new(),
+                Some(&PUBLISH_KERNELS),
+            )
+            .expect("publish_policy prepares"),
+        });
+        let w_kernel = Arc::new(NativePreparedAny {
+            inner: crate::native::NativePrepared::prepare(
+                &device,
+                &module,
+                module.entry_named("write_policy").expect("write_policy entry"),
+                seismic_lang::entry::ElementBindings::default(),
+                super::super::NativeSpecialization::new(),
+                Some(&WRITE_KERNELS),
+            )
+            .expect("write_policy prepares"),
+        });
+
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let mut draft = NativeGraphDraft::new(&device);
+        let policy_port = draft.port(i32s, &[3]).unwrap();
+        let out_whole_port = draft.port(i32s, &[3]).unwrap();
+        let out_unresolved_port = draft.port(i32s, &[3]).unwrap();
+        // Node 0: WhileSet on word 0 (POLICY_WHOLE).
+        let mut args0 = EncodedWorkflowArgs::new();
+        args0.push_result_tensor(policy_port.reference);
+        args0.push_result_tensor(out_whole_port.reference);
+        draft
+            .enqueue_under(
+                &publish_kernel,
+                args0,
+                NodeCondition {
+                    port: policy_port,
+                    index: 0,
+                    encoded: Encoded::WhileSet,
+                },
+            )
+            .unwrap();
+        // Node 1: WhileClear on word 1 (POLICY_RESOLVED).
+        let mut args1 = EncodedWorkflowArgs::new();
+        args1.push_result_tensor(policy_port.reference);
+        args1.push_result_tensor(out_unresolved_port.reference);
+        draft
+            .enqueue_under(
+                &publish_kernel,
+                args1,
+                NodeCondition {
+                    port: policy_port,
+                    index: 1,
+                    encoded: Encoded::WhileClear,
+                },
+            )
+            .unwrap();
+        let plan = Arc::new(draft.seal().expect("graph seals"));
+        let family = Arc::new(NativeGraphFamily::new(&[plan.clone()], 0).expect("family"));
+
+        let policy_host = Arc::new(TensorInner::words(&charges, i32s, &[3]).unwrap());
+        // Offset-zero slab-leased host-addressable views (`in_slab` with
+        // `Plain { hold: Some(..) }`) and already-mirrored views MUST be
+        // rejected by `TensorInner::mirrored` so a mirror cannot outlive a
+        // recycled slab lease or chain mirrors.
+        let slab_leased_host = TensorInner::in_slab(
+            &device,
+            policy_host.allocation().clone(),
+            0,
+            i32s,
+            &[3],
+            Some(crate::pool::SlabHold::new_for_test(1, 0)),
+        )
+        .unwrap();
+        assert_eq!(slab_leased_host.byte_offset(), 0);
+        assert!(slab_leased_host.allocation().storage().host_address().is_some());
+        assert!(
+            TensorInner::mirrored(&charges, &slab_leased_host).is_err(),
+            "offset-zero slab-leased tensor must be rejected by TensorInner::mirrored"
+        );
+        let policy_mirrored = Arc::new(TensorInner::mirrored(&charges, &policy_host).unwrap());
+        assert!(
+            TensorInner::mirrored(&charges, &policy_mirrored).is_err(),
+            "mirrored tensor must not be re-mirrored"
+        );
+        assert_ne!(
+            policy_mirrored.allocation().identity(),
+            policy_host.allocation().identity(),
+            "mirrored tensor must have its own device allocation"
+        );
+        assert_eq!(
+            policy_mirrored.condition_allocation().identity(),
+            policy_host.allocation().identity(),
+            "mirrored tensor must read launch conditions from its paired host allocation"
+        );
+        assert_eq!(
+            policy_mirrored.slice_leading(0, 3).unwrap().condition_allocation().identity(),
+            policy_host.allocation().identity(),
+            "derived slices must preserve the paired host condition allocation"
+        );
+        assert!(policy_mirrored.is_read_only(), "mirrored tensor must be read-only against ordinary writers");
+
+        // Ordinary host writes and unsanctioned fill copies MUST be rejected so
+        // device storage can never diverge from the paired host condition mirror.
+        let dummy_bytes = [7i32, 8, 9].iter().flat_map(|w| w.to_ne_bytes()).collect::<Vec<_>>();
+        assert!(
+            policy_mirrored.write_from_host(&dummy_bytes).is_err(),
+            "write_from_host must be rejected on a mirrored tensor"
+        );
+        assert!(
+            policy_mirrored.write_chunks(|write| write(0, &dummy_bytes)).is_err(),
+            "write_chunks must be rejected on a mirrored tensor"
+        );
+        let unrelated_host = Arc::new(TensorInner::words(&charges, i32s, &[3]).unwrap());
+        assert!(
+            super::super::submit_fill_copies(
+                &device,
+                &[super::super::FillCopyRun {
+                    source: &unrelated_host,
+                    source_offset: 0,
+                    destination: &policy_mirrored,
+                    destination_offset: 0,
+                    bytes: policy_mirrored.byte_len(),
+                }],
+            )
+            .is_err(),
+            "submit_fill_copies from an unrelated source must be rejected"
+        );
+        assert!(
+            super::super::submit_fill_copies(
+                &device,
+                &[super::super::FillCopyRun {
+                    source: &policy_host,
+                    source_offset: 4,
+                    destination: &policy_mirrored,
+                    destination_offset: 0,
+                    bytes: 4,
+                }],
+            )
+            .is_err(),
+            "submit_fill_copies with mismatched offsets must be rejected"
+        );
+
+        // Writable kernel port MUST reject a mirrored tensor by construction.
+        let mut write_draft = NativeGraphDraft::new(&device);
+        let wp = write_draft.port(i32s, &[3]).unwrap();
+        let wo = write_draft.port(i32s, &[3]).unwrap();
+        let mut w_args = EncodedWorkflowArgs::new();
+        w_args.push_result_tensor(wp.reference);
+        w_args.push_result_tensor(wo.reference);
+        write_draft.enqueue(&w_kernel, w_args).unwrap();
+        let write_plan = Arc::new(write_draft.seal().unwrap());
+        assert!(
+            matches!(
+                write_plan.bindings().set(&charges, wp, policy_mirrored.clone()),
+                Err(WorkflowError::NativePortBinding { .. })
+            ),
+            "mirrored tensor must be refused on writable kernel ports"
+        );
+
+        // Bind `policy_mirrored` statically on the conditioned read-only port
+        // (exact path `target_graph` takes for `BankPart::Policy`).
+        let bound_plan = plan
+            .bind_static(&charges, &[(policy_port, policy_mirrored.clone())])
+            .expect("bind_static must accept mirrored tensor on conditioned read-only port");
+
+        let read_i32s = |tensor: &TensorInner| -> [i32; 3] {
+            let bytes = tensor.read_to_host().unwrap();
+            [
+                i32::from_ne_bytes(bytes[0..4].try_into().unwrap()),
+                i32::from_ne_bytes(bytes[4..8].try_into().unwrap()),
+                i32::from_ne_bytes(bytes[8..12].try_into().unwrap()),
+            ]
+        };
+
+        let check_state = |words: [i32; 3], expect_node0: bool, expect_node1: bool| {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+            policy_host.write_from_host(&bytes).unwrap();
+            // Sanctioned host -> device mirror sync via `submit_fill_copies`.
+            let run = super::super::FillCopyRun {
+                source: &policy_host,
+                source_offset: 0,
+                destination: &policy_mirrored,
+                destination_offset: 0,
+                bytes: policy_host.byte_len(),
+            };
+            super::super::submit_fill_copies(&device, &[run])
+                .expect("submit_fill_copies from paired host mirror must succeed")
+                .wait()
+                .unwrap();
+            assert_eq!(policy_mirrored.read_to_host().unwrap(), bytes);
+
+            let out_whole = Arc::new(TensorInner::zeros(&charges, i32s, &[3]).unwrap());
+            let out_unresolved = Arc::new(TensorInner::zeros(&charges, i32s, &[3]).unwrap());
+            let mut slot = family.new_slot(&charges, &[]).unwrap();
+            let mut bindings = bound_plan.bindings();
+            bindings.set(&charges, out_whole_port, out_whole.clone()).unwrap();
+            bindings.set(&charges, out_unresolved_port, out_unresolved.clone()).unwrap();
+            let mut active = slot.activate(&plan).unwrap();
+            let ready = active.attach(bindings, plan.new_outputs(&charges).unwrap()).unwrap();
+            let mut sequence = NativeGraphSequence::new(&device, super::super::NativeQueue::Compute);
+            let _ = ready.queue(&mut sequence).unwrap();
+            let run = &sequence.runs[0];
+            assert_eq!(run.encodes(0, 0), expect_node0, "word 0 (POLICY_WHOLE) mismatch for {words:?}");
+            assert_eq!(run.encodes(1, 0), expect_node1, "word 1 (POLICY_RESOLVED) mismatch for {words:?}");
+            let mut buffers = Vec::new();
+            let _ = run.dispatch(0, &mut buffers);
+            assert_eq!(
+                buffers[0].0.identity(),
+                policy_mirrored.allocation().identity(),
+                "kernel must bind device mirror, not host allocation"
+            );
+            // Execute the graph and verify BOTH host launch conditions AND
+            // device kernel reads observed the updated policy words.
+            sequence.submit().unwrap().wait().unwrap();
+            let expected_whole = if expect_node0 { [words[0], words[1], 100] } else { [0, 0, 0] };
+            let expected_unresolved = if expect_node1 { [words[0], words[1], 100] } else { [0, 0, 0] };
+            assert_eq!(read_i32s(&out_whole), expected_whole, "executed whole kernel output mismatch for {words:?}");
+            assert_eq!(read_i32s(&out_unresolved), expected_unresolved, "executed unresolved kernel output mismatch for {words:?}");
+        };
+
+        // Transition across all 4 (POLICY_WHOLE, POLICY_RESOLVED) combinations
+        // with distinct non-zero values so the executed kernel's read-back
+        // proves it observed the exact synced policy words:
+        // (0, 0): non-whole, unresolved -> node 0 off, node 1 on
+        check_state([0, 0, 0], false, true);
+        // (0, 11): non-whole, resolved (slots=0 / host_slots>0!) -> node 0 off, node 1 off
+        check_state([0, 11, 0], false, false);
+        // (13, 17): whole, resolved -> node 0 on, node 1 off
+        check_state([13, 17, 0], true, false);
+        // (7, 0): whole, unresolved -> node 0 on, node 1 on
+        check_state([7, 0, 0], true, true);
+    }
+
     /// Enforces immutable-upload ownership ("written once") on `slot.upload`
     /// views (both mirrored discrete CUDA and unmirrored UMA): in-place host
     /// rewrites (`write_from_host`, `write_chunks`, `write_shared`), GPU write

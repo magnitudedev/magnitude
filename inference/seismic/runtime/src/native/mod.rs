@@ -3321,10 +3321,18 @@ impl NativePrepared {
             representations.push(representation_name(tensor.representation()));
         }
         // Each launch condition's word is one the host reads as the call is
-        // encoded: refused here unless the host addresses its storage.
-        if let Some(buffer) = self.conditioned().find(|&buffer| buffers[buffer].0.storage().host_address().is_none()) {
-            let parameter = abi::tensor_buffer_name(schema, buffer).to_owned();
-            return Err(CallError::Workflow(crate::api::WorkflowError::UnaddressedCondition { parameter }));
+        // encoded (through `condition_allocation()`, so mirrored device views
+        // read their paired host mirror): refused here unless the host
+        // addresses its storage.
+        let mut condition_buffers = Vec::new();
+        for buffer in self.conditioned() {
+            let tensor = tensors[buffer].1;
+            let alloc = tensor.condition_allocation().clone();
+            if alloc.storage().host_address().is_none() {
+                let parameter = abi::tensor_buffer_name(schema, buffer).to_owned();
+                return Err(CallError::Workflow(crate::api::WorkflowError::UnaddressedCondition { parameter }));
+            }
+            condition_buffers.push((buffer, alloc, tensor.byte_offset()));
         }
         for tensor in &results {
             access.extend(tensor.bound_allocations().map(|allocation| (allocation, true)));
@@ -3350,6 +3358,7 @@ impl NativePrepared {
         Ok(NativeBoundCall {
             results,
             buffers,
+            condition_buffers,
             slabs,
             records,
             representations: bound,
@@ -3540,6 +3549,9 @@ struct NativeBoundCall {
     /// Buffers in ABI order with their byte offsets and the bytes the call
     /// reaches there.
     buffers: Vec<(Arc<Allocation>, u64, u64)>,
+    /// Condition-reading allocations (from `condition_allocation()`) for ABI
+    /// buffers referenced by kernel launch conditions.
+    condition_buffers: Vec<(usize, Arc<Allocation>, u64)>,
     /// Each buffer bound to a slab view, by ABI ordinal, with what it
     /// reaches (the encodings order by it).
     slabs: Vec<(usize, Arc<crate::api::tensor::SlabReach>)>,
@@ -3566,7 +3578,11 @@ impl NativeBoundCall {
     /// ([`condition_holds`]).
     fn encodes(&self, kernel: &NativePrepared, ordinal: usize) -> bool {
         kernel.conditions(ordinal).iter().all(|&(buffer, index, encoded)| {
-            let (allocation, offset, _) = &self.buffers[buffer];
+            let (_, allocation, offset) = self
+                .condition_buffers
+                .iter()
+                .find(|(b, _, _)| *b == buffer)
+                .expect("every conditioned buffer was validated in prepare_call");
             condition_holds(allocation, offset + 4 * index, encoded)
         })
     }
@@ -4058,18 +4074,10 @@ fn submit_after_transfers_inner(
         #[cfg(target_os = "macos")]
         signal_metal: metal_signal_event.as_deref().map(|ev| (ev, 1u64)),
     };
-    let route = match encode(first, &work)
-        .map(RouteSubmission::Committed)
-        .or_else(EncodeFailure::completion)
-    {
-        Ok(route) => Arc::new(route),
-        Err(err) => {
-            if matches!(err, CallError::Unfenced { .. }) {
-                lease.quarantine();
-            }
-            return Err(err);
-        }
-    };
+    let (route, lease) = resolve_encoded_lease(
+        encode(first, &work),
+        lease,
+    )?;
     let route = issued.0.insert(route);
     // Fences are published before any trace allocation that could unwind:
     // later host access and the storage's release order after the work.
@@ -4137,6 +4145,64 @@ pub fn submit_fill_copies(
     device: &Arc<crate::api::device::DeviceInner>,
     runs: &[FillCopyRun<'_>],
 ) -> Result<graph::NativeGraphCompletion, CallError> {
+    submit_fill_copies_with(device, runs, |device, after, runs| match &device.kind {
+        OpenedKind::Cuda(opened) => cuda::encode_fill_copies(opened.service(), after, runs),
+        OpenedKind::Cpu(_) => {
+            let start = trace::host_seconds();
+            let mut steps = Vec::with_capacity(runs.len());
+            for run in runs {
+                if run.bytes == 0 {
+                    continue;
+                }
+                let src_base = typed_buffer::<seismic_cpu::Cpu, seismic_cpu::Executor>(run.source.allocation())
+                    .data_pointer()
+                    .cast_const();
+                let dst_base = run
+                    .destination
+                    .allocation()
+                    .storage()
+                    .host_address()
+                    .ok_or_else(|| {
+                        EncodeFailure::uncommitted(CallError::Execution(ExecutionError::SubmissionFailed(
+                            "a CPU fill copy destination has no host address".into(),
+                        )))
+                    })?;
+                let src_off = (run.source.byte_offset() + run.source_offset) as usize;
+                let dst_off = (run.destination.byte_offset() + run.destination_offset) as usize;
+                // SAFETY: bounds checked above.
+                steps.push((unsafe { src_base.add(src_off) }, unsafe { dst_base.as_ptr().add(dst_off) }, run.bytes as usize));
+            }
+            for (src, dst, len) in steps {
+                // SAFETY: live, bounds-checked views held by `access` permits.
+                unsafe { std::ptr::copy(src, dst, len) };
+            }
+            let end = trace::host_seconds();
+            Ok(Committed::Cpu { outcome: Ok(()), interval: (start, end), launches: None })
+        }
+        #[cfg(target_os = "macos")]
+        OpenedKind::Metal(_) => Err(EncodeFailure::uncommitted(CallError::Execution(
+            ExecutionError::SubmissionFailed("fill DMA copies are not supported on Metal".into()),
+        ))),
+        #[cfg(not(target_os = "macos"))]
+        OpenedKind::Vulkan(opened) => vulkan::encode_fill_copies(
+            opened.service(),
+            &device.native.vulkan_fill_queue,
+            device.device_id(),
+            after,
+            runs,
+        ),
+    })
+}
+
+fn submit_fill_copies_with(
+    device: &Arc<crate::api::device::DeviceInner>,
+    runs: &[FillCopyRun<'_>],
+    encode_runs: impl FnOnce(
+        &Arc<crate::api::device::DeviceInner>,
+        &[Arc<dyn DeviceCompletion>],
+        &[FillCopyRun<'_>],
+    ) -> Result<Committed, EncodeFailure>,
+) -> Result<graph::NativeGraphCompletion, CallError> {
     if runs.is_empty() {
         return Err(CallError::Workflow(crate::api::WorkflowError::Empty));
     }
@@ -4149,7 +4215,10 @@ pub fn submit_fill_copies(
         if run.source.is_slab_view() || run.destination.is_slab_view() {
             return Err(refused("a fill copy cannot transfer a slab view directly".into()));
         }
-        if run.destination.is_read_only() {
+        if run.destination.is_read_only()
+            && !(run.destination.is_host_mirror_of(run.source)
+                && run.source_offset == run.destination_offset)
+        {
             return Err(refused("a fill copy destination is read-only".into()));
         }
         let within = |tensor: &crate::api::tensor::TensorInner, offset: u64| {
@@ -4189,62 +4258,12 @@ pub fn submit_fill_copies(
         }
     }
     device.ran_work();
-    let encoded: Result<Committed, EncodeFailure> = match &device.kind {
-        OpenedKind::Cuda(opened) => cuda::encode_fill_copies(opened.service(), &after, runs),
-        OpenedKind::Cpu(_) => {
-            let start = trace::host_seconds();
-            let mut steps = Vec::with_capacity(runs.len());
-            for run in runs {
-                if run.bytes == 0 {
-                    continue;
-                }
-                let src_base = typed_buffer::<seismic_cpu::Cpu, seismic_cpu::Executor>(run.source.allocation())
-                    .data_pointer()
-                    .cast_const();
-                let dst_base = run
-                    .destination
-                    .allocation()
-                    .storage()
-                    .host_address()
-                    .ok_or_else(|| refused("a CPU fill copy destination has no host address".into()))?;
-                let src_off = (run.source.byte_offset() + run.source_offset) as usize;
-                let dst_off = (run.destination.byte_offset() + run.destination_offset) as usize;
-                // SAFETY: bounds checked above.
-                steps.push((unsafe { src_base.add(src_off) }, unsafe { dst_base.as_ptr().add(dst_off) }, run.bytes as usize));
-            }
-            for (src, dst, len) in steps {
-                // SAFETY: live, bounds-checked views held by `access` permits.
-                unsafe { std::ptr::copy(src, dst, len) };
-            }
-            let end = trace::host_seconds();
-            Ok(Committed::Cpu { outcome: Ok(()), interval: (start, end), launches: None })
-        }
-        #[cfg(target_os = "macos")]
-        OpenedKind::Metal(_) => Err(EncodeFailure::uncommitted(refused(
-            "fill DMA copies are not supported on Metal".into(),
-        ))),
-        #[cfg(not(target_os = "macos"))]
-        OpenedKind::Vulkan(opened) => vulkan::encode_fill_copies(
-            opened.service(),
-            &device.native.vulkan_fill_queue,
-            device.device_id(),
-            &after,
-            runs,
-        ),
-    };
+    let encoded = encode_runs(device, &after, runs);
     let mut lease = graph_replays::BindingLease::new();
     for (allocation, _) in &access {
         lease.push(allocation.clone());
     }
-    let route = match encoded.map(RouteSubmission::Committed).or_else(EncodeFailure::completion) {
-        Ok(route) => Arc::new(route),
-        Err(err) => {
-            if matches!(err, CallError::Unfenced { .. }) {
-                lease.quarantine();
-            }
-            return Err(err);
-        }
-    };
+    let (route, lease) = resolve_encoded_lease(encoded, lease)?;
     let route = issued.0.insert(route);
     let completion: Arc<dyn DeviceCompletion> = route.clone();
     for (allocation, write) in &access {
@@ -4257,6 +4276,21 @@ pub fn submit_fill_copies(
         barriers: Vec::new(),
         _lease: lease,
     }))
+}
+
+fn resolve_encoded_lease(
+    encoded: Result<Committed, EncodeFailure>,
+    lease: graph_replays::BindingLease,
+) -> Result<(Arc<RouteSubmission>, graph_replays::BindingLease), CallError> {
+    match encoded.map(RouteSubmission::Committed).or_else(EncodeFailure::completion) {
+        Ok(route) => Ok((Arc::new(route), lease)),
+        Err(err) => {
+            if matches!(err, CallError::Unfenced { .. }) {
+                lease.quarantine();
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Mirror `bytes` bytes from pinned host upload storage `host` into its paired
@@ -4308,6 +4342,21 @@ pub(super) fn submit_upload_mirror(
             }
             return Err(match failure.error {
                 CallError::Execution(error) => error,
+                CallError::Unfenced { issue, fence } => {
+                    let mut lease = graph_replays::BindingLease::new();
+                    for (allocation, _) in &access {
+                        lease.push(allocation.clone());
+                    }
+                    lease.quarantine();
+                    let issue = match *issue {
+                        CallError::Execution(exec) => exec,
+                        other => ExecutionError::SubmissionFailed(other.to_string()),
+                    };
+                    ExecutionError::IssueAndCompletionFailed {
+                        issue: Box::new(issue),
+                        completion: Box::new(fence),
+                    }
+                }
                 other => ExecutionError::SubmissionFailed(other.to_string()),
             });
         }
@@ -5592,5 +5641,91 @@ mod graph_segments_tests {
             graph,
         };
         assert_eq!(graph_segments(&list, Some(&[direct_run])), vec![(0..2, 2), (2..4, 4)]);
+    }
+
+    #[test]
+    fn cuda_fill_commit_issue_and_completion_failure_quarantines_source_and_destination_on_owner_drop() {
+        use super::*;
+        use seismic_lang::registry::BackendName;
+        let device = crate::devices::Devices::discover(&[])
+            .unwrap()
+            .open_backend(BackendName::Cpu)
+            .unwrap();
+        let make_tensor = |fill: u8| {
+            let repr = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+            crate::api::tensor::TensorInner::from_host(
+                &crate::memory::Charges::tally(&device),
+                repr,
+                &[4],
+                &[fill; 16],
+            )
+            .unwrap()
+        };
+
+        // Case 1: proven pre-issue `ExecutionError::SubmissionFailed` through `cuda::commit_batch_error`
+        // remains `CallError::Execution` (retryable) and drops source/destination cleanly on owner drop.
+        let src_ok = make_tensor(1);
+        let dst_ok = make_tensor(2);
+        let weak_src_ok = Arc::downgrade(src_ok.allocation());
+        let weak_dst_ok = Arc::downgrade(dst_ok.allocation());
+        let run_ok = FillCopyRun {
+            source: &src_ok,
+            source_offset: 0,
+            destination: &dst_ok,
+            destination_offset: 0,
+            bytes: 16,
+        };
+        let Err(err_ok) = submit_fill_copies_with(&device, &[run_ok], |_, _, _| {
+            Err(EncodeFailure::uncommitted(cuda::commit_batch_error(
+                ExecutionError::SubmissionFailed("synthetic proven pre-issue failure".into()),
+            )))
+        }) else {
+            panic!("proven pre-issue failure must return Err");
+        };
+        assert!(matches!(err_ok, CallError::Execution(ExecutionError::SubmissionFailed(_))));
+        drop(src_ok);
+        drop(dst_ok);
+        assert!(weak_src_ok.upgrade().is_none(), "proven pre-issue error must release source");
+        assert!(weak_dst_ok.upgrade().is_none(), "proven pre-issue error must release destination");
+
+        // Case 2: commit-time `ExecutionError::IssueAndCompletionFailed` through `cuda::commit_batch_error`
+        // surfaces as `CallError::Unfenced` and quarantines BOTH source and destination backings across
+        // owner drop via `submit_fill_copies_with`'s `BindingLease`.
+        let src_unfenced = make_tensor(3);
+        let dst_unfenced = make_tensor(4);
+        let weak_src_unfenced = Arc::downgrade(src_unfenced.allocation());
+        let weak_dst_unfenced = Arc::downgrade(dst_unfenced.allocation());
+        let run_unfenced = FillCopyRun {
+            source: &src_unfenced,
+            source_offset: 0,
+            destination: &dst_unfenced,
+            destination_offset: 0,
+            bytes: 16,
+        };
+        let Err(err_unfenced) = submit_fill_copies_with(&device, &[run_unfenced], |_, _, _| {
+            Err(EncodeFailure::uncommitted(cuda::commit_batch_error(
+                ExecutionError::IssueAndCompletionFailed {
+                    issue: Box::new(ExecutionError::SubmissionFailed(
+                        "synthetic end-event record failure".into(),
+                    )),
+                    completion: Box::new(ExecutionError::SynchronizationFailed(
+                        "synthetic stream synchronize failure".into(),
+                    )),
+                },
+            )))
+        }) else {
+            panic!("commit-time IssueAndCompletionFailed must return Err");
+        };
+        assert!(matches!(err_unfenced, CallError::Unfenced { .. }));
+        drop(src_unfenced);
+        drop(dst_unfenced);
+        assert!(
+            weak_src_unfenced.upgrade().is_some(),
+            "unfenced IssueAndCompletionFailed must quarantine source allocation across owner drop"
+        );
+        assert!(
+            weak_dst_unfenced.upgrade().is_some(),
+            "unfenced IssueAndCompletionFailed must quarantine destination allocation across owner drop"
+        );
     }
 }

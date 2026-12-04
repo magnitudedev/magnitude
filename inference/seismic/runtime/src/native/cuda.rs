@@ -92,6 +92,27 @@ impl super::graph_replays::RecordedGraph for DirectGraph {
     }
 }
 
+pub(super) fn commit_batch_error(error: ExecutionError) -> CallError {
+    match error {
+        // `DirectBatch::commit()` returns `IssueAndCompletionFailed` when
+        // issued work could not be fenced and fallback `stream.synchronize()`
+        // also failed; surface as `CallError::Unfenced` so callers quarantine
+        // `BindingLease` and mirrors poison their staging slots.
+        ExecutionError::IssueAndCompletionFailed { issue, completion } => CallError::Unfenced {
+            issue: Box::new(CallError::Execution(*issue)),
+            fence: *completion,
+        },
+        other => CallError::Execution(other),
+    }
+}
+
+fn commit_batch(batch: DirectBatch) -> Result<Committed, EncodeFailure> {
+    batch
+        .commit()
+        .map(Committed::Cuda)
+        .map_err(|error| EncodeFailure::uncommitted(commit_batch_error(error)))
+}
+
 /// Encode `work` on its queue's stream (the compute stream, or the fill
 /// stream beside it), after the work of the other stream it follows: a
 /// replay when the list is made of sealed plans and is not timed, else
@@ -145,10 +166,7 @@ pub(super) fn encode(
             .map_err(|error| EncodeFailure::uncommitted(CallError::Execution(error)))?;
     }
     match issue(&mut batch, device, replays, budget, work) {
-        Ok(()) => batch
-            .commit()
-            .map(Committed::Cuda)
-            .map_err(|error| EncodeFailure::uncommitted(CallError::Execution(error))),
+        Ok(()) => commit_batch(batch),
         Err(error) => Err(match batch.abandon() {
             Ok(fenced) => EncodeFailure {
                 error,
@@ -266,10 +284,7 @@ pub(super) fn encode_fill_copies(
             });
         }
     }
-    batch
-        .commit()
-        .map(Committed::Cuda)
-        .map_err(|error| EncodeFailure::uncommitted(CallError::Execution(error)))
+    commit_batch(batch)
 }
 
 /// Encode a single host-to-device upload mirror copy (`cuMemcpyHtoDAsync`) on
@@ -300,10 +315,7 @@ pub(super) fn encode_upload_mirror(
             Err(fence) => EncodeFailure::uncommitted(CallError::Unfenced { issue: Box::new(error), fence }),
         });
     }
-    batch
-        .commit()
-        .map(Committed::Cuda)
-        .map_err(|error| EncodeFailure::uncommitted(CallError::Execution(error)))
+    commit_batch(batch)
 }
 
 /// One segment of a sealed-plan submission: its work (if any) and the

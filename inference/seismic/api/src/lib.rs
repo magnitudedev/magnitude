@@ -2219,6 +2219,16 @@ impl Tensor {
             },
         )
     }
+    /// A zero-filled device-local mirror paired with an authoritative
+    /// host-addressed `host` tensor of identical layout. GPU kernels read the
+    /// device allocation while host-evaluated launch conditions read `host`.
+    pub fn mirrored(charges: &Charges, host: &Tensor) -> Result<Tensor, TensorError> {
+        seismic_runtime::api::tensor::TensorInner::mirrored(charges.inner(), &host.inner).map(
+            |inner| Tensor {
+                inner: Arc::new(inner),
+            },
+        )
+    }
     /// A zero-filled owned tensor whose records' address table, which a
     /// native record port binds them through, is formed with it through
     /// `charges` and held with its storage: a view of a run of its records

@@ -228,19 +228,26 @@ struct PendingPrefillDma {
 struct TrackedPrefillPass {
     bank: Arc<crate::experts::ExpertBank>,
     key: crate::experts::transport::PassKey,
+    closes_generation: bool,
     submitted: bool,
     finalized: bool,
 }
 
 impl TrackedPrefillPass {
-    fn new(bank: Arc<crate::experts::ExpertBank>, key: crate::experts::transport::PassKey) -> Self {
-        Self { bank, key, submitted: false, finalized: false }
+    fn new(
+        bank: Arc<crate::experts::ExpertBank>,
+        key: crate::experts::transport::PassKey,
+        closes_generation: bool,
+    ) -> Self {
+        Self { bank, key, closes_generation, submitted: false, finalized: false }
     }
 
     fn close_empty(&mut self) {
         if !self.finalized {
             self.finalized = true;
-            self.bank.transport().close_pass_readers(self.key);
+            if self.closes_generation {
+                self.bank.transport().close_pass_readers(self.key);
+            }
         }
     }
 
@@ -302,14 +309,14 @@ struct StepSubmitter<'p> {
     /// committed per bank, drained through that generation after GPU completion
     /// in `TargetOutput::complete` or fully in `StepSubmitter::abandon_unsubmitted`.
     decode_reactor_banks: Vec<(Arc<crate::experts::ExpertBank>, u64)>,
-    /// Reserved unified decode flights queued into `self.sequence` since the
-    /// last `flush()`: committed in `finish_flush()` once GPU submission
-    /// succeeds, or automatically cancelled via `Drop` if submission fails.
-    pending_unified: Vec<ReservedUnifiedFlight>,
-    /// Unified decode flights already committed to `DecodeReactor` on CUDA
-    /// since the last `flush()` (counted alongside `pending_unified.len()` so
-    /// the `DECODE_SOURCE_SLOTS / 2` flush bound still fires).
-    unflushed_unified: usize,
+    /// Reserved host-gated unified decode flight queued as the terminal graph
+    /// in `self.sequence`: flushed immediately in `queue_as_with_unified`,
+    /// committed to `DecodeReactor` right before `sequence.submit()` (so even a
+    /// synchronous backend `stream.synchronize()` fallback sees it awake),
+    /// cancelled via `Drop` if submission never runs, or failed/unblocked via
+    /// `fail_unified_decode_flights()` on submission error or partial issue
+    /// failure.
+    pending_unified: Option<ReservedUnifiedFlight>,
     /// Queued `OnceStage::Fill` launches whose host-tier -> scratch DMA will
     /// be coalesced and submitted right before their consuming `Pass` without
     /// draining `Compute` or calling `cuEventSynchronize`.
@@ -387,8 +394,7 @@ impl<'p> StepSubmitter<'p> {
             waited_epoch: 0,
             wait_failed: false,
             decode_reactor_banks: Vec::new(),
-            pending_unified: Vec::new(),
-            unflushed_unified: 0,
+            pending_unified: None,
             pending_prefill_dma: Vec::new(),
             prompt_routes: None,
             pending_reads: Vec::new(),
@@ -425,8 +431,8 @@ impl<'p> StepSubmitter<'p> {
     /// `ComputeUse` state, and abandon the stored-table steps of runs never
     /// submitted (whose landed reads drop unsubmitted).
     fn abandon_unsubmitted(self, drained: bool, error: &SubmitError) {
-        for (bank, _) in self.decode_reactor_banks {
-            let _ = bank.drain_decode_reactor();
+        for (bank, max_gen) in self.decode_reactor_banks {
+            let _ = bank.drain_decode_reactor_through(max_gen);
         }
         drop(self.pending_prefill_dma);
         for read in self.reads {
@@ -529,7 +535,10 @@ impl<'p> StepSubmitter<'p> {
         sampled: bool,
         register: impl FnOnce(&NativeGraphOutputs),
     ) -> Result<(NativeGraphOutputs, Option<seismic::NativeSpans>), SubmitError> {
-        self.queue_as_with_unified(ready, sampled, None, register)
+        self.queue_as_with_unified(ready, sampled, None, |outputs| {
+            register(outputs);
+            Ok(())
+        })
     }
 
     fn queue_as_with_unified(
@@ -537,31 +546,31 @@ impl<'p> StepSubmitter<'p> {
         ready: seismic::ReadyNativeGraphRun<'_>,
         sampled: bool,
         unified: Option<ReservedUnifiedFlight>,
-        register: impl FnOnce(&NativeGraphOutputs),
+        register: impl FnOnce(&NativeGraphOutputs) -> Result<(), SubmitError>,
     ) -> Result<(NativeGraphOutputs, Option<seismic::NativeSpans>), SubmitError> {
+        assert!(
+            self.pending_unified.is_none(),
+            "host-gated unified flight must flush immediately as the terminal graph of its sequence"
+        );
         let (outputs, spans) = match sampled {
             true => ready.queue_sampled(&mut self.sequence).map(|(outputs, spans)| (outputs, Some(spans))).map_err(device_call)?,
             false => (ready.queue(&mut self.sequence).map_err(device_call)?, None),
         };
-        if let Some(mut flight) = unified {
-            if self.device.backend() == seismic::BackendName::Cuda {
-                // CUDA's `ready.queue()` submits `WAIT_VALUE_32` directly onto
-                // the live compute stream and increments `active_host_gated`,
-                // so commit to `DecodeReactor` immediately instead of buffering
-                // until `finish_flush()` (which can AB-BA deadlock with
-                // `Context::changing_memory()` before flush).
-                flight.committed = true;
-                flight.bank.commit_unified_decode_flight(flight.gen);
-                self.track_decode_reactor(flight.bank.clone(), flight.gen);
-                self.unflushed_unified += 1;
-            } else {
-                self.pending_unified.push(flight);
-            }
+        register(&outputs)?;
+        if let Some(flight) = unified {
+            self.pending_unified = Some(flight);
         }
-        register(&outputs);
         (self.queued_reads, self.queued_landed) = (self.pending_reads.len(), self.pending_landed.len());
         self.queued += 1;
-        if self.queued == self.schedule.limit() {
+        if self.pending_unified.is_some() {
+            // Host-gated unified decode flights park the GPU compute stream on
+            // `WAIT_VALUE_32(land_gate >= gen)` until `finish_flush()` commits
+            // `gen` to `DecodeReactor`. Submit immediately so no subsequent
+            // graph (unified or non-unified) can follow it in the same
+            // sequence and block `cuGraphExec*SetParams` before `finish_flush()`
+            // wakes the reactor.
+            self.flush()?;
+        } else if self.queued == self.schedule.limit() {
             self.flush()?;
             self.schedule.advance();
         }
@@ -642,6 +651,8 @@ impl<'p> StepSubmitter<'p> {
         block: usize,
         set: &std::ops::Range<usize>,
         window: u64,
+        closes_generation: bool,
+        shared_set_generation: bool,
     ) -> Result<Option<TrackedPrefillPass>, SubmitError> {
         if self.pending_prefill_dma.is_empty() {
             return Ok(None);
@@ -705,9 +716,10 @@ impl<'p> StepSubmitter<'p> {
                             generation: ready.generation,
                             group,
                             layer,
-                            set_start: set.start,
+                            set_start: if shared_set_generation { 0 } else { set.start },
                             window,
                         },
+                        closes_generation,
                     ));
                 }
             }
@@ -716,6 +728,45 @@ impl<'p> StepSubmitter<'p> {
             }
         }
         Ok(tracked)
+    }
+
+    /// Commit any pending unified decode flight before `sequence.submit()` so
+    /// `DecodeReactor` is already awake to serve `WAIT_VALUE_32` if trailing
+    /// event recording fails and the backend falls back synchronously to
+    /// `stream.synchronize()`. Any submission failure or partial issue failure
+    /// immediately faults and unblocks `DecodeReactor` through `flight.gen` so
+    /// unissued GPU flights cannot wedge `drain_decode_reactor_through()`.
+    fn submit_sequence_with_unified(
+        &mut self,
+        sequence: NativeGraphSequence,
+        issue_failure_reason: &str,
+    ) -> Result<Option<NativeGraphCompletion>, SubmitError> {
+        if sequence.is_empty() {
+            return Ok(None);
+        }
+        let unified = self.pending_unified.take().map(|mut flight| {
+            let bank = flight.bank.clone();
+            let gen = flight.gen;
+            flight.committed = true;
+            bank.commit_unified_decode_flight(gen);
+            self.track_decode_reactor(bank.clone(), gen);
+            (bank, gen)
+        });
+        match sequence.submit() {
+            Ok(completion) if completion.has_issue_failure() => {
+                if let Some((bank, gen)) = unified {
+                    bank.fail_unified_decode_flights(gen, issue_failure_reason);
+                }
+                Ok(Some(completion))
+            }
+            Ok(completion) => Ok(Some(completion)),
+            Err(err) => {
+                if let Some((bank, gen)) = unified {
+                    bank.fail_unified_decode_flights(gen, "GPU compute sequence submission failed");
+                }
+                Err(device_call(err))
+            }
+        }
     }
 
     /// Submit the current compute sequence containing `Pass(L)` immediately
@@ -727,27 +778,30 @@ impl<'p> StepSubmitter<'p> {
     fn flush_tracked_pass(&mut self, mut tracked: TrackedPrefillPass) -> Result<(), SubmitError> {
         self.queued = 0;
         let sequence = std::mem::replace(&mut self.sequence, self.device.native_sequence(NativeQueue::Compute));
-        if !sequence.is_empty() {
-            match sequence.submit() {
-                Ok(completion) if completion.has_issue_failure() => {
-                    tracked.quarantine();
-                    self.wait_completion(Some(completion))?;
-                    unreachable!("a completion with an issue failure must return Err from wait()");
-                }
-                Ok(completion) => {
-                    tracked.submitted = true;
-                    tracked.bank.track_pass_completion(tracked.key, completion);
-                    tracked.finalized = true;
-                    self.finish_flush();
-                }
-                Err(err) => {
-                    tracked.quarantine();
-                    return Err(device(err));
-                }
+        match self.submit_sequence_with_unified(sequence, "tracked GPU pass issue failed partway") {
+            Ok(Some(completion)) if completion.has_issue_failure() => {
+                tracked.quarantine();
+                self.wait_completion(Some(completion))?;
+                unreachable!("a completion with an issue failure must return Err from wait()");
             }
-        } else {
-            tracked.close_empty();
-            (self.queued_reads, self.queued_landed) = (0, 0);
+            Ok(Some(completion)) => {
+                tracked.submitted = true;
+                if tracked.closes_generation {
+                    tracked.bank.track_pass_completion(tracked.key, completion);
+                } else {
+                    tracked.bank.register_pass_reader(tracked.key, completion);
+                }
+                tracked.finalized = true;
+                self.finish_flush();
+            }
+            Ok(None) => {
+                tracked.close_empty();
+                (self.queued_reads, self.queued_landed) = (0, 0);
+            }
+            Err(err) => {
+                tracked.quarantine();
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -758,34 +812,28 @@ impl<'p> StepSubmitter<'p> {
     fn flush(&mut self) -> Result<(), SubmitError> {
         let sequence = std::mem::replace(&mut self.sequence, self.device.native_sequence(NativeQueue::Compute));
         self.queued = 0;
-        if !sequence.is_empty() {
-            let completion = sequence.submit().map_err(device_call)?;
-            if completion.has_issue_failure() {
-                // Encoding failed partway through this sequence (so trailing
-                // graphs such as `Front`'s `routed_scratch_request` were never
-                // issued). Drain the committed prefix and propagate the error
-                // immediately instead of letting later passes block forever on
-                // unissued work.
+        match self.submit_sequence_with_unified(sequence, "GPU compute sequence issue failed partway")? {
+            Some(completion) if completion.has_issue_failure() => {
                 self.wait_completion(Some(completion))?;
                 unreachable!("a completion with an issue failure must return Err from wait()");
             }
-            self.flush_epoch += 1;
-            self.completions.push((self.flush_epoch, completion));
-            self.finish_flush();
-        } else {
-            (self.queued_reads, self.queued_landed) = (0, 0);
+            Some(completion) => {
+                self.flush_epoch += 1;
+                self.completions.push((self.flush_epoch, completion));
+                self.finish_flush();
+            }
+            None => {
+                (self.queued_reads, self.queued_landed) = (0, 0);
+            }
         }
         Ok(())
     }
 
     fn finish_flush(&mut self) {
-        self.unflushed_unified = 0;
-        let pending = std::mem::take(&mut self.pending_unified);
-        for mut flight in pending {
-            flight.committed = true;
-            flight.bank.commit_unified_decode_flight(flight.gen);
-            self.track_decode_reactor(flight.bank.clone(), flight.gen);
-        }
+        debug_assert!(
+            self.pending_unified.is_none(),
+            "pending_unified must be committed before finish_flush"
+        );
         self.reads.extend(self.pending_reads.drain(..self.queued_reads));
         self.landed
             .extend(self.pending_landed.drain(..self.queued_landed).map(SelectedRead::submitted));
@@ -812,7 +860,7 @@ impl<'p> StepSubmitter<'p> {
     /// CUDA, timeline semaphore wait on Vulkan) before running any work queued
     /// in the current compute sequence.
     fn follow_transfer(&mut self, sync: seismic::TransferSync) -> Result<(), SubmitError> {
-        self.sequence.follow_transfer(sync).map_err(device)
+        self.sequence.follow_transfer(sync).map_err(device_call)
     }
 
     /// Adaptive non-blocking poll budget derived from the most recently
@@ -849,7 +897,7 @@ impl<'p> StepSubmitter<'p> {
             }
             if let Err(err) = completion.wait() {
                 self.wait_failed = true;
-                return Err(device(err));
+                return Err(device_call(err));
             }
             self.last_wait = Some(started.elapsed());
             self.schedule = self.schedule.after_drain();
@@ -2946,6 +2994,7 @@ impl NativeTargetProgram {
                             layer,
                             set_start,
                             window,
+                            closes_generation,
                             sequences,
                         } => {
                             debug_assert!(
@@ -2975,6 +3024,7 @@ impl NativeTargetProgram {
                                                 set_start,
                                                 window,
                                             },
+                                            closes_generation,
                                         ));
                                     }
                                 }
@@ -3445,7 +3495,9 @@ impl NativeTargetProgram {
                             self.run_fill(run, at, w, !early && filled_idx + 1 < fills, submitter)?;
                         }
                     }
-                    self.run_pass(runs, at, set.clone(), w, reads, submitter)?;
+                    let shared_set_generation = block_windows == 1;
+                    let closes_generation = !shared_set_generation || set.end == count;
+                    self.run_pass(runs, at, set.clone(), w, closes_generation, shared_set_generation, reads, submitter)?;
                 }
             }
             // No pass of the block before follows in this call: its last
@@ -3558,19 +3610,28 @@ impl NativeTargetProgram {
     /// and never read), into the merged buffers its runs' backs combine
     /// from, and its reads into its group's `reads` record. It runs in that
     /// last run's workspace.
+    #[allow(clippy::too_many_arguments)]
     fn run_pass(
         &self,
         runs: &mut Branded<'_, TargetRun<'_>>,
         index: usize,
         set: std::ops::Range<usize>,
         window: u64,
+        closes_generation: bool,
+        shared_set_generation: bool,
         reads: Option<(&crate::experts::ExpertBank, usize)>,
         submitter: &mut StepSubmitter,
     ) -> Result<(), SubmitError> {
         // Attach cross-stream `cuStreamWaitEvent` on the `Copies` `PrefillFill`
         // completion signal for `(index, set, window)` before `Pass` runs on
         // `NativeQueue::Compute` (zero `routed_round`, zero `cuEventSynchronize`).
-        let tracked_pass = submitter.enqueue_prefill_dma(index, &set, window)?;
+        let tracked_pass = submitter.enqueue_prefill_dma(
+            index,
+            &set,
+            window,
+            closes_generation,
+            shared_set_generation,
+        )?;
         let launches = runs.len();
         let mut backs = runs
             .iter_mut()
@@ -3580,6 +3641,9 @@ impl NativeTargetProgram {
                 Some((run.region.start, class.rows, run))
             });
         let Some(head) = backs.next() else {
+            if let Some(mut tracked) = tracked_pass {
+                tracked.close_empty();
+            }
             return Ok(());
         };
         let first = head.0;
@@ -3735,7 +3799,7 @@ impl NativeTargetProgram {
             if let Some(unified) = &graph.unified_decode {
                 let bank = bank.ok_or_else(|| invalid("unified streamed decode graph without an expert bank"))?;
                 let flight = bank
-                    .prepare_unified_decode_flight(index, rows, unified.mask_hits_back)
+                    .prepare_unified_decode_flight(index, rows, unified.mask_hits_back, unified.direct_tier)
                     .map_err(invalid)?;
                 let guard = ReservedUnifiedFlight {
                     bank: bank.bank.clone(),
@@ -4071,25 +4135,15 @@ impl NativeTargetProgram {
                     bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(device)?;
                 }
             }
-            let mut registered = Ok(());
             // A sampled step times each block whose routed layer streams.
             let sampled = bank.is_some_and(|bank| bank.samples(graph));
             let mut reserved_unified = reserved_unified;
             let (next, spans) = rotation.run_free(&graph.plan, |outputs| {
                 let ready = active.attach(bindings, outputs).map_err(device)?;
                 submitter.queue_as_with_unified(ready, sampled, reserved_unified.take(), |outputs| {
-                    registered = bank.map_or(Ok(()), |bank| bank.register_parks(graph, index, outputs));
+                    bank.map_or(Ok(()), |bank| bank.register_parks(graph, index, outputs).map_err(invalid))
                 })
             })?;
-            registered.map_err(invalid)?;
-            // Keep GPU-CPU pipeline flush cadence at most 4 layers while never
-            // exceeding half the decode source-table ring.
-            let flush_bound = bank
-                .map(|bank| (bank.bank.transport().decode_source_slot_count() / 2).clamp(1, 4))
-                .unwrap_or(1);
-            if submitter.pending_unified.len() + submitter.unflushed_unified >= flush_bound {
-                submitter.flush()?;
-            }
             if let (Some(bank), Some(spans)) = (bank, spans) {
                 bank.block_sampled(graph, index, spans).map_err(invalid)?;
             }

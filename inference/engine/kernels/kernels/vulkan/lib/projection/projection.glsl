@@ -235,27 +235,6 @@ projection_epilogue projection_logits(Out y, uint64_t stride0, uint64_t stride1,
         1.0, 0ul, 0ul, 1u, 0u, 0ul);
 }
 
-// A routed sublayer's column n of row m joining the residual (`routed_output`,
-// `routed_combine`): residual + selected + expert, in that order (`expert` the
-// shared expert's weighted output), or with an inject (`inject_extent` != 0)
-// for each of the `streams` streams of `width` columns
-// residual[s] + (selected + expert) * inject[s].
-void projection_routed_join(Out y, uint64_t y0, uint64_t y1, uint64_t residual, uint64_t residual0,
-    uint64_t residual1, uint64_t inject, uint64_t inject0, const uint inject_extent, const uint streams, uint width,
-    uint64_t m, uint64_t n, float selected, float expert) {
-    if (inject_extent == 0u) {
-        out_put(y, m * y0 + n * y1,
-            element_f32_at(residual + (m * residual0 + n * residual1) * 4ul) + selected + expert);
-        return;
-    }
-    for (uint s = 0u; s < streams; ++s) {
-        const uint64_t column = uint64_t(s * width) + n;
-        out_put(y, m * y0 + column * y1,
-            element_f32_at(residual + (m * residual0 + column * residual1) * 4ul)
-                + (selected + expert) * element_f32_at(inject + (m * inject0 + s) * 4ul));
-    }
-}
-
 // Where row m's outputs start (element offset): m y0, or where the
 // epilogue's outputs are gathered (`projection_gathered`), outputs[m].
 uint64_t projection_out_row(projection_epilogue out_, uint m) {

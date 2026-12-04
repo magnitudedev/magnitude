@@ -30,10 +30,13 @@ extern "C" __global__ void routed_stage_host(SEISMIC_KERNEL_PARAMS) {
     __shared__ int s_flags;
     __shared__ int s_stage_base;
     __shared__ int s_mask_hits;
+    __shared__ int s_file_pending;
+    __shared__ unsigned s_any_sited;
 
     const unsigned K = static_cast<unsigned>(SEISMIC_DIM_K);
     const unsigned choices = static_cast<unsigned>(SEISMIC_DIM_M) * K;
     const int *front = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_FRONT_SOURCES));
+    int *front_host = reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_BUFFER_FRONT_SOURCES_HOST));
     int *back = reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_BUFFER_BACK_SOURCES));
     int *file_src = reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_BUFFER_FILE_SOURCES));
     const int *policy = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_POLICY));
@@ -41,11 +44,50 @@ extern "C" __global__ void routed_stage_host(SEISMIC_KERNEL_PARAMS) {
     const int *land_grid = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_LAND_GRID));
     int *ready = reinterpret_cast<int *>(SEISMIC_PTR(SEISMIC_BUFFER_READY_SLOT));
 
+    // Only thread 0 reads pinned-host `ready_slot` (avoiding warp-wide PCIe
+    // reads). Explicit `SEISMIC_PARAM_DIRECT_TIER` selects direct-tier
+    // ownership; `READY_RING_MASK_HITS` controls hit masking in `back_sources`;
+    // `SEISMIC_DIM_E` only bounds physical VRAM staging (`max_stage`).
+    const bool direct_tier = (SEISMIC_PARAM_DIRECT_TIER != 0);
     if (threadIdx.x == 0) {
+        s_mask_hits = streaming_load(ready + SEISMIC_CONST_READY_RING_MASK_HITS * SEISMIC_READY_SLOT_STRIDE_0);
+        s_file_pending = (land_grid[0] != 0) ? 1 : 0;
+        s_any_sited = 0u;
+    }
+    __syncthreads();
+
+    if (direct_tier) {
+        // Direct-tier (`mask_hits == 0`): host-RAM misses (`src <= -2`) are
+        // read directly from mapped `tier_*` by `DecodeHits (late == 3)` and
+        // `routed_output_streamed`, so 0 bytes are copied.
+        if (blockIdx.x != 0)
+            return;
+        bool local_sited = false;
+        for (unsigned c = threadIdx.x; c < choices; c += blockDim.x) {
+            const u64 f_at = u64(c / K) * SEISMIC_FRONT_SOURCES_STRIDE_1 + u64(c % K) * SEISMIC_FRONT_SOURCES_STRIDE_2;
+            const int site = front[SEISMIC_CONST_SOURCE_SITE * SEISMIC_FRONT_SOURCES_STRIDE_0 + f_at];
+            if (site >= 0) {
+                local_sited = true;
+                break;
+            }
+        }
+        if (__any_sync(0xffffffffu, local_sited) && (threadIdx.x & 31u) == 0u)
+            atomicOr(&s_any_sited, 1u);
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int flags = 0;
+            if (s_file_pending != 0)
+                flags |= SEISMIC_CONST_READY_FLAG_FILE_PENDING;
+            if (s_any_sited != 0u)
+                flags |= SEISMIC_CONST_READY_FLAG_CPU_SITED;
+            s_stage_count = 0u;
+            s_flags = flags;
+            s_stage_base = 0;
+        }
+    } else if (threadIdx.x == 0) {
         const int ce_min = streaming_load(policy + SEISMIC_CONST_POLICY_CE_MIN_EXPERTS * SEISMIC_POLICY_STRIDE_0);
         const int stage_base = streaming_load(ready + SEISMIC_CONST_READY_RING_STAGE_BASE * SEISMIC_READY_SLOT_STRIDE_0);
-        const int mask_hits = streaming_load(ready + SEISMIC_CONST_READY_RING_MASK_HITS * SEISMIC_READY_SLOT_STRIDE_0);
-        const bool file_pending = (land_grid[0] != 0);
+        const bool file_pending = (s_file_pending != 0);
         bool cpu_sited = false;
         unsigned unique_host_ram = 0u;
         for (unsigned c = 0; c < choices; ++c) {
@@ -77,17 +119,16 @@ extern "C" __global__ void routed_stage_host(SEISMIC_KERNEL_PARAMS) {
         }
         const unsigned max_stage = static_cast<unsigned>(
             (SEISMIC_DIM_E < SEISMIC_CONST_DECODE_STAGE_SLOTS) ? SEISMIC_DIM_E : SEISMIC_CONST_DECODE_STAGE_SLOTS);
-        // Only SM-stage on the compute stream when `file_pending == false` and
+        // SM-stage on the compute stream when `file_pending == false` and either
         // `cpu_sited == false` (so `s_flags == 0` and CTA 0 self-gates
-        // `land_gate` with zero host round-trip). Whenever `DecodeReactor` must
-        // already wake for an NVMe miss or CPU-sited expert, routing host-RAM
-        // misses to Phase A async CE DMA overlaps 100% with `DecodeHits +
-        // Shared Expert` and NVMe wait without stalling the compute stream or
-        // consuming `tail_stage_slots`.
-        const bool use_sm_stage = !file_pending && !cpu_sited &&
-                                  (unique_host_ram > 0u) && (stage_base >= 0) &&
-                                  (unique_host_ram <= max_stage) &&
-                                  (ce_min > 0) && (unique_host_ram < static_cast<unsigned>(ce_min));
+        // `land_gate` with zero host round-trip) or SM pull is at least as fast
+        // per byte as Copy-Engine DMA (`ce_min > max_stage`), where routing
+        // host-RAM misses to a slower CE would waste link bandwidth even when
+        // `DecodeReactor` still wakes the CPU site noticer.
+        const bool sm_beats_ce = (ce_min > 0) && (static_cast<unsigned>(ce_min) > max_stage);
+        const bool use_sm_stage = !file_pending && (!cpu_sited || sm_beats_ce) && (unique_host_ram > 0u) &&
+                                  (stage_base >= 0) && (unique_host_ram <= max_stage) && (ce_min > 0) &&
+                                  (unique_host_ram < static_cast<unsigned>(ce_min));
         const bool ce_dma = (unique_host_ram > 0u) && !use_sm_stage;
         int flags = 0;
         if (file_pending)
@@ -99,25 +140,35 @@ extern "C" __global__ void routed_stage_host(SEISMIC_KERNEL_PARAMS) {
         s_stage_count = use_sm_stage ? unique_host_ram : 0u;
         s_flags = flags;
         s_stage_base = stage_base;
-        s_mask_hits = mask_hits;
     }
     __syncthreads();
 
     const unsigned stage_count = s_stage_count;
     const int stage_base = s_stage_base;
 
-    // CTA 0 writes `back_sources` and either self-gates `land_gate` (host_work == 0)
-    // or publishes `ready_slot` (host_work > 0).
+    // Single shared publication tail on CTA 0: writes `back_sources`,
+    // `file_sources`, and (when waking `DecodeReactor`) `front_sources_host`,
+    // then either self-gates `land_gate` (`s_flags == 0`) or publishes
+    // `ready_slot` (`s_flags != 0`).
     if (blockIdx.x == 0) {
         const int mask_hits = s_mask_hits;
+        const bool publish_host = (s_flags != 0);
         for (unsigned c = threadIdx.x; c < choices; c += blockDim.x) {
             const u64 f_at = u64(c / K) * SEISMIC_FRONT_SOURCES_STRIDE_1 + u64(c % K) * SEISMIC_FRONT_SOURCES_STRIDE_2;
             const u64 b_at = u64(c / K) * SEISMIC_BACK_SOURCES_STRIDE_1 + u64(c % K) * SEISMIC_BACK_SOURCES_STRIDE_2;
             const int src = front[SEISMIC_CONST_SOURCE_RECORD * SEISMIC_FRONT_SOURCES_STRIDE_0 + f_at];
             const int site = front[SEISMIC_CONST_SOURCE_SITE * SEISMIC_FRONT_SOURCES_STRIDE_0 + f_at];
+            if (publish_host) {
+                const u64 fh_at = u64(c / K) * SEISMIC_FRONT_SOURCES_HOST_STRIDE_1 +
+                                  u64(c % K) * SEISMIC_FRONT_SOURCES_HOST_STRIDE_2;
+                streaming_store(
+                    front_host + SEISMIC_CONST_SOURCE_RECORD * SEISMIC_FRONT_SOURCES_HOST_STRIDE_0 + fh_at, src);
+                streaming_store(
+                    front_host + SEISMIC_CONST_SOURCE_SITE * SEISMIC_FRONT_SOURCES_HOST_STRIDE_0 + fh_at, site);
+            }
             int back_rec = -1;
             if (src >= 0) {
-                back_rec = (mask_hits != 0) ? -1 : src;
+                back_rec = (mask_hits == 0) ? src : -1;
             } else if (src <= -2) {
                 if (stage_count > 0u) {
                     const int tr = -2 - src;
@@ -128,19 +179,22 @@ extern "C" __global__ void routed_stage_host(SEISMIC_KERNEL_PARAMS) {
                         }
                     }
                 } else {
-                    // Residual CE_DMA miss: preserve `-2 - tier_record` for DecodeReactor.
+                    // Direct-tier or residual CE_DMA miss: preserve `-2 - tier_record`.
                     back_rec = src;
                 }
             }
             streaming_store(back + SEISMIC_CONST_SOURCE_RECORD * SEISMIC_BACK_SOURCES_STRIDE_0 + b_at, back_rec);
             streaming_store(back + SEISMIC_CONST_SOURCE_SITE * SEISMIC_BACK_SOURCES_STRIDE_0 + b_at, site);
             const u64 fi_at = u64(c / K) * SEISMIC_FILE_SOURCES_STRIDE_1 + u64(c % K) * SEISMIC_FILE_SOURCES_STRIDE_2;
-            streaming_store(file_src + SEISMIC_CONST_SOURCE_RECORD * SEISMIC_FILE_SOURCES_STRIDE_0 + fi_at, -1);
-            streaming_store(file_src + SEISMIC_CONST_SOURCE_SITE * SEISMIC_FILE_SOURCES_STRIDE_0 + fi_at, -1);
+            const int file_rec = (!direct_tier && mask_hits == 0 && src < 0) ? back_rec : -1;
+            const int file_site = (mask_hits == 0 && src < 0) ? site : -1;
+            streaming_store(file_src + SEISMIC_CONST_SOURCE_RECORD * SEISMIC_FILE_SOURCES_STRIDE_0 + fi_at, file_rec);
+            streaming_store(file_src + SEISMIC_CONST_SOURCE_SITE * SEISMIC_FILE_SOURCES_STRIDE_0 + fi_at, file_site);
         }
         __syncthreads();
         if (threadIdx.x == 0) {
-            __threadfence_system();
+            if (!direct_tier || s_flags != 0)
+                __threadfence_system();
             const u64 gen = streaming_load_u64(ready + SEISMIC_CONST_READY_RING_GEN * SEISMIC_READY_SLOT_STRIDE_0);
             if (s_flags == 0) {
                 const unsigned int g32 = static_cast<unsigned int>(gen);
