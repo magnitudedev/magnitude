@@ -15,6 +15,7 @@
 #define KERNEL_A SEISMIC_ELEMENT_A
 #define KERNEL_W0 SEISMIC_EXPERT_UP
 #define KERNEL_W1 SEISMIC_EXPERT_DOWN
+#include "lib/core/rht.cuh"
 #include "lib/routed/routed.cuh"
 #include "lib/streaming/control.cuh"
 
@@ -102,6 +103,16 @@ __device__ void routed_experts_up_stage_block(SEISMIC_KERNEL_PARAMS) {
 }
 #endif
 
+// Scratch product buffer for `rht256` + `INT8 == 1`: when `RHT == 1` and
+// `INT8 == 1`, `expand` writes activated BF16/F16 rows to `rht_product`,
+// `routed_experts_up_rht` rotates them in-place, and
+// `routed_experts_up_rht_quantize` quantizes them to `product_codes`/`product_groups`.
+#ifdef SEISMIC_BUFFER_SCRATCH_RHT_PRODUCT
+#define ROUTED_UP_RHT_PRODUCT_PTR SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_PRODUCT)
+#else
+#define ROUTED_UP_RHT_PRODUCT_PTR SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT)
+#endif
+
 // The expert of grouped block `block`.
 #define ROUTED_BLOCK_EXPERT(block) \
     (reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_BLOCKS))[(block) * SEISMIC_BLOCKS_STRIDE_0])
@@ -111,9 +122,10 @@ __device__ void routed_experts_up_stage_block(SEISMIC_KERNEL_PARAMS) {
 #define ROUTED_EXPERTS_UP_EXPAND_BODY(CHUNK)                                                               \
     do {                                                                                                   \
         constexpr bool S8 = GROUPED_S8;                                                                    \
+        constexpr bool FUSED_S8 = S8 && (SEISMIC_STATIC_RHT == 0);                                         \
         using Operands = projection::GemmOperandsOf<OPERAND, packets::W0>;                                 \
         using DownOperands = projection::GemmOperandsOf<OPERAND, packets::W1>;                             \
-        constexpr bool FUSED_NVFP4_QUANTIZE = !S8 && (OPERAND == 0u) && DownOperands::FP4;                 \
+        constexpr bool FUSED_NVFP4_QUANTIZE = !S8 && (OPERAND == 0u) && DownOperands::FP4 && (SEISMIC_STATIC_RHT == 0); \
         extern __shared__ uint4 dynamic_shared[];                                                          \
         const uint2 tile =                                                                                 \
             reinterpret_cast<const uint2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_TILES))[blockIdx.z];        \
@@ -129,7 +141,8 @@ __device__ void routed_experts_up_stage_block(SEISMIC_KERNEL_PARAMS) {
         const projection::u64 chunk_b = (SEISMIC_DIM_B + SEISMIC_STATIC_CD - 1) / SEISMIC_STATIC_CD;       \
         const projection::u64 b_start = (projection::u64)(CHUNK) * chunk_b;                                \
         const projection::u64 rows = (block - b_start) * SEISMIC_DIM_T;                                    \
-        projection::u8 *product_ptr = S8 ? nullptr : SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT);          \
+        projection::u8 *product_ptr =                                                                      \
+            FUSED_S8 ? nullptr : (S8 ? ROUTED_UP_RHT_PRODUCT_PTR : SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT)); \
         const auto epi = projection::scaling<(SEISMIC_DIM_US != 0)>::wrap(                                 \
             projection::Activated<typename Operands::Storage, Act>{                                        \
                 element::out_over_scratch<typename Operands::Storage>(product_ptr)                         \
@@ -138,7 +151,7 @@ __device__ void routed_experts_up_stage_block(SEISMIC_KERNEL_PARAMS) {
             projection::scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US,                 \
                                      SEISMIC_UP_SCALE_STRIDE_0, (projection::u64)expert),                  \
             1.0f);                                                                                         \
-        constexpr bool STAGED = S8 || (UP_RECIPE != 0);                                                      \
+        constexpr bool STAGED = S8 || (UP_RECIPE != 0);                                                    \
         const auto source = routed::grouped_rows(                                                          \
             projection::gemm_source<S8, UP_ENTRIES, UP_GROUP64>(                                           \
                 STAGED ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)                                        \
@@ -146,7 +159,7 @@ __device__ void routed_experts_up_stage_block(SEISMIC_KERNEL_PARAMS) {
                 STAGED ? SEISMIC_DIM_H : SEISMIC_NORMALIZED_STRIDE_0,                                      \
                 SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GROUPS), SEISMIC_DIM_H),                                \
             order, SEISMIC_ORDER_STRIDE_0, SEISMIC_ORDER_STRIDE_1, (projection::u32)SEISMIC_DIM_T);        \
-        if constexpr (S8) {                                                                                \
+        if constexpr (FUSED_S8) {                                                                                \
             const projection::FusedS8Epi<Act, DOWN_ENTRIES, DOWN_GROUP64, decltype(epi)> fused_epi{        \
                 epi, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_CODES),                                    \
                 reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_GROUPS)), rows,      \
@@ -249,8 +262,10 @@ __device__ void routed_experts_up_expand3_block(SEISMIC_KERNEL_PARAMS) {
                 EXPERT_SLOT(ROUTED_BLOCK_EXPERT(block)) == -1)                                             \
                 return;                                                                                    \
             projection::stage_row_s8_warp<DOWN_ENTRIES, DOWN_GROUP64>(                                     \
-                projection::Plain<Act, projection::AllRows>{SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT),   \
-                                                            SEISMIC_DIM_F, projection::AllRows{}},         \
+                projection::Plain<Act, projection::AllRows>{                                               \
+                    SEISMIC_STATIC_RHT != 0 ? ROUTED_UP_RHT_PRODUCT_PTR                                    \
+                                            : SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT),                 \
+                    SEISMIC_DIM_F, projection::AllRows{}},                                                 \
                 (projection::u32)local_row, SEISMIC_DIM_F,                                                 \
                 SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_CODES),                                         \
                 reinterpret_cast<float2 *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT_GROUPS)));           \
@@ -282,6 +297,90 @@ __device__ void routed_experts_up_expand3_block(SEISMIC_KERNEL_PARAMS) {
                 SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT), blockIdx.x);                                  \
         }                                                                                                  \
     } while (0)
+
+#define ROUTED_EXPERTS_UP_RHT_BODY(CHUNK)                                                                  \
+    do {                                                                                                   \
+        using ProductElem = typename projection::GemmOperandsOf<OPERAND, packets::W0>::Storage;            \
+        const projection::u64 chunk_b = (SEISMIC_DIM_B + SEISMIC_STATIC_CD - 1) / SEISMIC_STATIC_CD;       \
+        const projection::u64 b_start = static_cast<projection::u64>(CHUNK) * chunk_b;                     \
+        const projection::u64 b_end = b_start + chunk_b < SEISMIC_DIM_B ? b_start + chunk_b : SEISMIC_DIM_B; \
+        const int used_blocks = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_USED))[0];        \
+        const projection::u64 local_row = blockIdx.y;                                                      \
+        const projection::u64 block = b_start + local_row / SEISMIC_DIM_T;                                 \
+        if (used_blocks <= 0 || block >= b_end || block >= static_cast<projection::u64>(used_blocks))      \
+            return;                                                                                        \
+        const projection::u64 tile_row = local_row % SEISMIC_DIM_T;                                        \
+        if (ROUTED_BLOCK_ORDER(block)[tile_row * SEISMIC_ORDER_STRIDE_1] < 0 ||                            \
+            EXPERT_SLOT(ROUTED_BLOCK_EXPERT(block)) == -1)                                                 \
+            return;                                                                                        \
+        const projection::u64 f_block = blockIdx.x;                                                        \
+        const unsigned int lane = threadIdx.x;                                                             \
+        const projection::u64 col = f_block * 256ull + static_cast<projection::u64>(lane) * 8ull;          \
+        projection::u8 *base_product =                                                                     \
+            GROUPED_S8 ? ROUTED_UP_RHT_PRODUCT_PTR : SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT);          \
+        projection::u8 *row_ptr = base_product + local_row * SEISMIC_DIM_F * ProductElem::bytes;           \
+        float v[8], lo[4], hi[4];                                                                          \
+        element::span<ProductElem, 4, false>(row_ptr, col, lo);                                            \
+        element::span<ProductElem, 4, false>(row_ptr, col + 4ull, hi);                                     \
+        for (unsigned int j = 0u; j < 4u; ++j) { v[j] = lo[j]; v[j + 4u] = hi[j]; }                        \
+        rht::fwht_256_warp(v, static_cast<unsigned long long>(SEISMIC_PARAM_RHT_SEED),                     \
+                           static_cast<unsigned int>(SEISMIC_PARAM_RHT_LAYER), 1u,                         \
+                           static_cast<unsigned int>(f_block), lane);                                      \
+        for (unsigned int j = 0u; j < 4u; ++j) { lo[j] = v[j]; hi[j] = v[j + 4u]; }                        \
+        const auto out = element::out_over_scratch<ProductElem>(row_ptr);                                  \
+        out.template put_span<4>(col, lo);                                                                 \
+        out.template put_span<4>(col + 4ull, hi);                                                          \
+    } while (0)
+
+#ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_RHT
+template <unsigned INT8, unsigned OPERAND>
+__global__ void routed_experts_up_rht(SEISMIC_KERNEL_PARAMS) {
+    ROUTED_EXPERTS_UP_RHT_BODY(0);
+}
+#endif
+#ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_RHT1
+template <unsigned INT8, unsigned OPERAND>
+__global__ void routed_experts_up_rht1(SEISMIC_KERNEL_PARAMS) {
+    ROUTED_EXPERTS_UP_RHT_BODY(1);
+}
+#endif
+#ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_RHT2
+template <unsigned INT8, unsigned OPERAND>
+__global__ void routed_experts_up_rht2(SEISMIC_KERNEL_PARAMS) {
+    ROUTED_EXPERTS_UP_RHT_BODY(2);
+}
+#endif
+#ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_RHT3
+template <unsigned INT8, unsigned OPERAND>
+__global__ void routed_experts_up_rht3(SEISMIC_KERNEL_PARAMS) {
+    ROUTED_EXPERTS_UP_RHT_BODY(3);
+}
+#endif
+
+#ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_RHT_QUANTIZE
+template <unsigned INT8, unsigned K64, unsigned OPERAND>
+__device__ void routed_experts_up_rht_quantize_block(SEISMIC_KERNEL_PARAMS) {
+    ROUTED_EXPERTS_UP_QUANTIZE_BODY(0);
+}
+#endif
+#ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_RHT_QUANTIZE1
+template <unsigned INT8, unsigned K64, unsigned OPERAND>
+__device__ void routed_experts_up_rht_quantize1_block(SEISMIC_KERNEL_PARAMS) {
+    ROUTED_EXPERTS_UP_QUANTIZE_BODY(1);
+}
+#endif
+#ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_RHT_QUANTIZE2
+template <unsigned INT8, unsigned K64, unsigned OPERAND>
+__device__ void routed_experts_up_rht_quantize2_block(SEISMIC_KERNEL_PARAMS) {
+    ROUTED_EXPERTS_UP_QUANTIZE_BODY(2);
+}
+#endif
+#ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_RHT_QUANTIZE3
+template <unsigned INT8, unsigned K64, unsigned OPERAND>
+__device__ void routed_experts_up_rht_quantize3_block(SEISMIC_KERNEL_PARAMS) {
+    ROUTED_EXPERTS_UP_QUANTIZE_BODY(3);
+}
+#endif
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_QUANTIZE
 template <unsigned INT8, unsigned K64, unsigned OPERAND>

@@ -873,7 +873,8 @@ impl BlockSublayers<'_> {
                         let shape =
                             GeneralRoutedShape::of(hidden, operator).map_err(|error| error.to_string())?;
                         let post_norm = post_norm(sublayer.output, output_scales.feed_forward);
-                        let (topology, numbers) = general_split(load, scope, &shape, post_norm, bank)?;
+                        let (topology, numbers) =
+                            general_split(load, scope, &shape, operator.input_basis, post_norm, bank)?;
                         (FeedForwardTopology::GeneralRouted(topology), FeedForwardNumbers::GeneralRouted(numbers))
                     }
                     FeedForward::Parallel(branches) => {

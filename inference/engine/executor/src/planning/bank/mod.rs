@@ -116,6 +116,8 @@ pub struct BankLayer {
     /// `[E, H]` copy and per-flight-slot CPU site staging buffers (`down_out`,
     /// `norm_sum_sq`) when served by a CPU site.
     pub expert_output_norm: bool,
+    /// Per-layer `rht256` input-basis rotation `(seed, layer)`, when present.
+    pub input_basis: Option<(u64, u32)>,
 }
 
 /// One expert stack as its model file stores it: `experts` experts of one

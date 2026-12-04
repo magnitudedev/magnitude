@@ -503,13 +503,14 @@ fn prepare_non_streamed_routed_block(
     ffn_eps: f32,
     is_whole: bool,
     shape: &GeneralRoutedShape,
+    input_basis: Option<magnitude_family_contracts::RoutedInputBasis>,
     gr_entries: GeneralRoutedGraphEntries<'_, seismic::NativeGraph>,
     row_classes: &[u64],
 ) -> Result<PreparedStreamedRoutedBlock, GraphError> {
     let (topology, numbers) = {
         let bank: LayerBank<'_, '_, seismic::NativeGraph> =
             if is_whole { LayerBank::Home } else { LayerBank::Held };
-        let (top, nums) = general_split(load, ffn_scope, shape, None, &bank)?;
+        let (top, nums) = general_split(load, ffn_scope, shape, input_basis, None, &bank)?;
         (Numbers::map(top, &mut Argument::from), constant(nums))
     };
     let mut decode_map = BTreeMap::new();
@@ -768,6 +769,7 @@ fn prepare_streamed_routed_blocks(
                 ffn_eps,
                 false,
                 &shape,
+                routed.input_basis,
                 gr_entries,
                 row_classes,
             )?;
@@ -789,6 +791,7 @@ fn prepare_streamed_routed_blocks(
                 ffn_eps,
                 true,
                 &shape,
+                routed.input_basis,
                 gr_entries,
                 row_classes,
             )?
@@ -820,7 +823,8 @@ fn prepare_streamed_routed_blocks(
                 parks: &mut dummy_parks,
                 unified: None,
             });
-            let (top, nums) = general_split(load, ffn_scope, &shape, None, &bank)?;
+            let (top, nums) =
+                general_split(load, ffn_scope, &shape, routed.input_basis, None, &bank)?;
             (Numbers::map(top, &mut Argument::from), constant(nums))
         };
 
@@ -3210,6 +3214,7 @@ mod tests {
                 expert_down: ed,
                 expert_scale: None,
                 expert_output_norm: None,
+                input_basis: None,
                 latent: None,
                 shared: None,
             };

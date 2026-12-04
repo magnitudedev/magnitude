@@ -1341,6 +1341,7 @@ pub(crate) mod tests {
                 expert_down: w(&format!("{p}.exp_down"), &[experts, hidden, inter]),
                 expert_scale: None,
                 expert_output_norm: None,
+                input_basis: None,
                 latent: None,
                 shared: None,
             });

@@ -181,6 +181,11 @@ impl ModelLoadPlan {
                 resident,
                 shared_down,
                 expert_output_norm: routed.expert_output_norm.is_some(),
+                input_basis: routed.input_basis.map(|basis| match basis {
+                    magnitude_family_contracts::RoutedInputBasis::Rht256 { seed, layer } => {
+                        (seed, layer)
+                    }
+                }),
             });
         }
         let _ = target_shape.ok_or(PlanError::Unstreamed(UnstreamedExperts::Unrouted))?;

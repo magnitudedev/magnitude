@@ -1505,7 +1505,8 @@ impl<'d> DraftSplit<'d> {
                 operators::FeedForward::GeneralRouted(operator) => {
                     let shape = GeneralRoutedShape::of(decoder.hidden, operator)
                         .map_err(|error| error.to_string())?;
-                    let (topology, numbers) = general_split(load, scope, &shape, None, &layer_bank)?;
+                    let (topology, numbers) =
+                        general_split(load, scope, &shape, operator.input_basis, None, &layer_bank)?;
                     (
                         FeedForwardTopology::GeneralRouted(topology),
                         FeedForwardNumbers::GeneralRouted(numbers),
@@ -6513,6 +6514,7 @@ mod composition_tests {
                 ),
                 expert_scale: None,
                 expert_output_norm: None,
+                input_basis: None,
                 latent: None,
                 shared: Some(SharedExpert {
                     intermediate: inter,

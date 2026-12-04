@@ -35,11 +35,10 @@ use crate::programs::native_target_graph::{
 use crate::{GeneralRoutedBinding, GeneralRoutedShape, ModelLoadPlan, SublayerTail};
 use magnitude_family_contracts::{WeightKind, WeightRole, WeightScope};
 use magnitude_kernels::{
-    dense_expand, dense_output, dense_up, gated_post_norm_residual, post_norm_residual,
-    project_rows, routed_down, routed_down_norm_combine, routed_down_project, routed_down_sited,
-    routed_expert_norm,
-    routed_experts, routed_experts_up, routed_gate_up, routed_group, routed_scatter,
-    routed_select, routed_select_streamed, routed_up,
+    block_fwht_256, dense_expand, dense_output, dense_up, gated_post_norm_residual,
+    post_norm_residual, project_rows, routed_down, routed_down_norm_combine, routed_down_project,
+    routed_down_sited, routed_expert_norm, routed_experts, routed_experts_up, routed_gate_up,
+    routed_group, routed_scatter, routed_select, routed_select_streamed, routed_up,
 };
 use seismic::{Dim, Element, NativeGraph, NativePort, WorkflowTensor};
 
@@ -86,10 +85,16 @@ pub(crate) fn split<G: GraphDraft>(
     load: &ModelLoadPlan,
     scope: WeightScope,
     shape: &GeneralRoutedShape,
+    input_basis: Option<magnitude_family_contracts::RoutedInputBasis>,
     post_norm: Option<PostNorm<f64>>,
     bank: &LayerBank<'_, '_, G>,
 ) -> Result<(GeneralRoutedTopology<f64>, GeneralRoutedLayer<u64>), GraphError> {
-    let (form, numbers) = shape.split();
+    if shape.input_basis != input_basis.is_some() {
+        return Err(GraphError::from(
+            "general routed split input_basis disagrees with GeneralRoutedShape",
+        ));
+    }
+    let (form, numbers) = shape.split(input_basis);
     let (bank, bank_numbers) = super::streamed::split(load, scope, bank)?;
     Ok((
         GeneralRoutedTopology { form, post_norm, bank, chunk_div: load.pass_chunk_div() },
@@ -165,6 +170,7 @@ pub(crate) struct GeneralRoutedGraphEntries<'a, G: GraphDraft + 'a> {
         G::Ranged<'a, dense_output::Entry>,
     )>,
     pub expert_norm: Option<ExpertOutputNormEntries<'a, G>>,
+    pub rht: Option<G::Binding<'a, block_fwht_256::Entry>>,
     pub tail: Option<GeneralRoutedTailEntry<'a, G>>,
 }
 
@@ -219,6 +225,7 @@ impl<'a> From<&'a GeneralRoutedKernels> for GeneralRoutedGraphEntries<'a, Native
                     combine,
                 },
             ),
+            rht: kernels.rht.as_ref(),
             tail: kernels.tail.as_ref().map(|tail| match tail {
                 GeneralRoutedTailKernel::PostNorm(kernel) => GeneralRoutedTailEntry::PostNorm(kernel),
                 GeneralRoutedTailKernel::GatedPostNorm(kernel) => {
@@ -257,6 +264,7 @@ pub(crate) struct CheckedGeneralRoutedEntries {
         [(&'static str, Element); 2],
         [(&'static str, Element); 3],
     )>,
+    rht: Option<[(&'static str, Element); 1]>,
     tail: Option<CheckedGeneralRoutedTail>,
     binding: GeneralRoutedBinding,
 }
@@ -328,6 +336,7 @@ impl CheckedGeneralRoutedEntries {
                     [("A", a), ("NW", norm), ("R", sum_element(&binding))],
                 )
             }),
+            rht: binding.shape.input_basis.then_some([("A", a)]),
             tail: match binding.tail {
                 SublayerTail::Residual => None,
                 SublayerTail::PostNorm { norm, .. } => {
@@ -384,6 +393,7 @@ impl CheckedGeneralRoutedEntries {
                     combine: G::bind(&combine[..]),
                 }
             }),
+            rht: self.rht.as_ref().map(|rht| G::bind(&rht[..])),
             tail: self.tail.as_ref().map(|tail| match tail {
                 CheckedGeneralRoutedTail::PostNorm(norm) => {
                     GeneralRoutedTailEntry::PostNorm(G::bind(&norm[..]))
@@ -895,6 +905,73 @@ impl SumBase {
     }
 }
 
+/// Apply `block_fwht_256` to a 2D `[R, W]` tensor or view, returning a fresh
+/// rotated `[R, W]` tensor without mutating the canonical input.
+#[allow(clippy::too_many_arguments)]
+fn apply_rht_2d<'a, 't, G: GraphDraft + 'a>(
+    graph: &mut G,
+    entry: G::Binding<'a, block_fwht_256::Entry>,
+    input: impl Into<seismic::WorkflowTensorRef<'t>>,
+    rows: &Dim,
+    width: &Dim,
+    seed: Argument<u64>,
+    layer: Argument<u32>,
+    role: u32,
+) -> Result<WorkflowTensor, GraphError> {
+    let dims = [("R", rows.clone()), ("W", width.clone())];
+    let mut result = graph.local_for(entry, "result", &dims)?;
+    graph.enqueue(
+        entry,
+        &dims,
+        block_fwht_256::WorkflowArgs {
+            input: input.into(),
+            seed,
+            layer,
+            role: role.into(),
+            block_offset: 0u32.into(),
+            result: result.tensor_mut().into(),
+        },
+    )?;
+    Ok(result.tensor().clone())
+}
+
+/// Apply `block_fwht_256` to a 3D `[M, K, W]` tensor (viewed as `[M * K, W]`),
+/// returning a fresh rotated `[M, K, W]` view without mutating the input.
+#[allow(clippy::too_many_arguments)]
+fn apply_rht_3d<'a, G: GraphDraft + 'a>(
+    graph: &mut G,
+    entry: G::Binding<'a, block_fwht_256::Entry>,
+    input: &WorkflowTensor,
+    rows: &Dim,
+    choices: &Dim,
+    width: &Dim,
+    seed: Argument<u64>,
+    layer: Argument<u32>,
+    role: u32,
+) -> Result<seismic::WorkflowTensorView, GraphError> {
+    let total = rows * choices;
+    let flat_in = input.reshape(&[total.clone(), width.clone()]);
+    let flat_out = apply_rht_2d(graph, entry, &flat_in, &total, width, seed, layer, role)?;
+    Ok(flat_out.reshape(&[rows.clone(), choices.clone(), width.clone()]))
+}
+
+/// Resolve the optional `(entry, seed, layer)` triple for `rht256` input-basis rotation.
+fn rht_params<'a, G: GraphDraft + 'a>(
+    rht: Option<G::Binding<'a, block_fwht_256::Entry>>,
+    form: &GeneralRoutedForm,
+    shape: &GeneralRoutedNumbers,
+) -> Result<Option<(G::Binding<'a, block_fwht_256::Entry>, Argument<u64>, Argument<u32>)>, GraphError> {
+    match (rht, form.input_basis) {
+        (Some(entry), true) => {
+            let seed = scalar::<u64>(&shape.rht_seed, "rht256 seed")?;
+            let layer = scalar::<u32>(&shape.rht_layer, "rht256 layer")?;
+            Ok(Some((entry, seed, layer)))
+        }
+        (None, false) => Ok(None),
+        _ => Err("rht256 kernel entries disagree with input basis form".into()),
+    }
+}
+
 /// A general layer's experts (gated `routed_experts` or up-only
 /// `routed_experts_up`) over a grouping (`grouped`), with the `stacks`'
 /// scales.
@@ -903,6 +980,7 @@ fn expand<'a, G: GraphDraft + 'a>(
     graph: &mut G,
     entries: ExpertEntries<'a, G>,
     expert_norm: Option<G::Binding<'a, routed_expert_norm::Entry>>,
+    rht: Option<G::Binding<'a, block_fwht_256::Entry>>,
     stacks: &ExpertStacks,
     grouped: Grouped<'_, RecordTensors<WorkflowTensor>>,
     form: &GeneralRoutedForm,
@@ -967,14 +1045,41 @@ fn expand<'a, G: GraphDraft + 'a>(
                 .value
         }
         (ExpertEntries::Plain { grouped, .. }, None, None, None) => {
+            let (rotated_input, rht_enabled, rht_seed, rht_layer) =
+                match rht_params::<G>(rht, form, shape)? {
+                    Some((rht_entry, seed, layer)) => (
+                        Some(apply_rht_2d(
+                            graph,
+                            rht_entry,
+                            input,
+                            rows,
+                            &shape.expert_hidden,
+                            seed,
+                            layer,
+                            magnitude_kernels::constants::RHT_ROLE_UP as u32,
+                        )?),
+                        true,
+                        seed,
+                        layer,
+                    ),
+                    None => (None, false, 0u64.into(), 0u32.into()),
+                };
+            let normalized_for_up = rotated_input.as_ref().unwrap_or(input);
             graph
                 .enqueue(
                     G::pick(grouped, rows),
-                    &[dimensions.as_slice(), &[("US", stacks.up_scale.extent.clone())]].concat(),
+                    &[
+                        dimensions.as_slice(),
+                        &[
+                            ("US", stacks.up_scale.extent.clone()),
+                            ("RHT", Dim::from(u64::from(rht_enabled))),
+                        ],
+                    ]
+                    .concat(),
                     routed_experts_up::WorkflowArgs {
                         first: first.into(),
                         rows: rows_read.into(),
-                        normalized: input.into(),
+                        normalized: normalized_for_up.into(),
                         order: order.into(),
                         blocks: block_experts.into(),
                         used: used.into(),
@@ -987,6 +1092,9 @@ fn expand<'a, G: GraphDraft + 'a>(
                         up_scale: (&stacks.up_scale.tensor).into(),
                         activation,
                         chunk_div: (&crate::operators::chunk_div(first, chunk_div)).into(),
+                        rht: (&crate::operators::rht_flag(first, rht_enabled)).into(),
+                        rht_seed,
+                        rht_layer,
                     },
                 )?
                 .value
@@ -1084,7 +1192,7 @@ fn apply_expert_norm_decode<'a, G: GraphDraft + 'a>(
 /// Unsited decode down-projection + fused per-expert RMSNorm + weighted combine:
 /// `routed_down_project(mode=0)` -> `routed_down_norm_combine`.
 #[allow(clippy::too_many_arguments)]
-fn decode_down_norm_unsited<'a, G: GraphDraft + 'a>(
+fn decode_down_norm_unsited<'a, 't, G: GraphDraft + 'a>(
     graph: &mut G,
     project: G::Ranged<'a, routed_down_project::Entry>,
     combine: G::Binding<'a, routed_down_norm_combine::Entry>,
@@ -1093,7 +1201,7 @@ fn decode_down_norm_unsited<'a, G: GraphDraft + 'a>(
     choices: Dim,
     routing: &WorkflowTensor,
     step: &WorkflowTensor,
-    product: &WorkflowTensor,
+    product: impl Into<seismic::WorkflowTensorRef<'t>>,
     routes: &WorkflowTensor,
     sources: &seismic::WorkflowTensorView,
     expert_down: &WorkflowTensor,
@@ -1221,6 +1329,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
     latent_down: Option<G::Ranged<'a, project_rows::Entry>>,
     latent_up: Option<G::Ranged<'a, dense_output::Entry>>,
     expert_norm: Option<ExpertOutputNormEntries<'a, G>>,
+    rht: Option<G::Binding<'a, block_fwht_256::Entry>>,
     planned: &W,
     scope: WeightScope,
     part: WeightPart,
@@ -1382,6 +1491,20 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
     let mut expert_dims = shape.expert_dimensions(rows);
     expert_dims[2] = ("E", experts_read);
     let map_dimension = back_reads.dimensions();
+    let rht_cfg = rht_params::<G>(rht, form, shape)?;
+    let input_for_up = match rht_cfg {
+        Some((rht_entry, seed, layer)) => apply_rht_2d(
+            graph,
+            rht_entry,
+            &input,
+            rows,
+            &shape.expert_hidden,
+            seed,
+            layer,
+            magnitude_kernels::constants::RHT_ROLE_UP as u32,
+        )?,
+        None => input.clone(),
+    };
     let split_hits = layer.can_split_hits();
     if split_hits {
         let mut hits_expert_dims = expert_dims.clone();
@@ -1461,7 +1584,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                     layer.up_part_mode(
                         graph,
                         routed_up::WorkflowArgs {
-                            normalized: (&input).into(),
+                            normalized: (&input_for_up).into(),
                             routes: routes.tensor().into(),
                             sources: (&reads.sources).into(),
                             expert_up: expert_up_arg,
@@ -1481,6 +1604,24 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
             }
         };
         let hit_product = expand_part(graph, layer, &front_reads, &hits_expert_dims, true, 2)?;
+        let hit_product_rht = match rht_cfg {
+            Some((rht_entry, seed, layer)) => Some(apply_rht_3d(
+                graph,
+                rht_entry,
+                &hit_product,
+                rows,
+                &shape.selected,
+                &shape.intermediate,
+                seed,
+                layer,
+                magnitude_kernels::constants::RHT_ROLE_DOWN as u32,
+            )?),
+            None => None,
+        };
+        let hit_product_arg: seismic::WorkflowTensorRef<'_> = match &hit_product_rht {
+            Some(view) => view.into(),
+            None => (&hit_product).into(),
+        };
         let Some((BankCombineEntry::General { project, sited }, site_dimensions)) = layer.site_combine() else {
             return Err("unified split-hits decode requires general site_combine entries".into());
         };
@@ -1502,7 +1643,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
             project_entry,
             &hit_down_dimensions,
             routed_down_project::WorkflowArgs {
-                product: (&hit_product).into(),
+                product: hit_product_arg,
                 routes: routes.tensor().into(),
                 sources: (&front_reads.sources).into(),
                 expert_down: (&expert_down_hits).into(),
@@ -1520,11 +1661,29 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
         // DecodeBack_Host: Phase A HostTier misses only (`late == 3`, `mode == 2`,
         // early-return on `-1` for Hits & Phase B choices).
         let host_miss_product = expand_part(graph, layer, &back_reads, &expert_dims, false, 3)?;
+        let host_miss_rht = match rht_cfg {
+            Some((rht_entry, seed, layer)) => Some(apply_rht_3d(
+                graph,
+                rht_entry,
+                &host_miss_product,
+                rows,
+                &shape.selected,
+                &shape.intermediate,
+                seed,
+                layer,
+                magnitude_kernels::constants::RHT_ROLE_DOWN as u32,
+            )?),
+            None => None,
+        };
+        let host_miss_arg: seismic::WorkflowTensorRef<'_> = match &host_miss_rht {
+            Some(view) => view.into(),
+            None => (&host_miss_product).into(),
+        };
         graph.enqueue(
             project_entry,
             &down_dimensions,
             routed_down_project::WorkflowArgs {
-                product: (&host_miss_product).into(),
+                product: host_miss_arg,
                 routes: routes.tensor().into(),
                 sources: (&back_reads.sources).into(),
                 expert_down: stacks.down.tensor().into(),
@@ -1557,11 +1716,29 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
         // DecodeBack_File: Phase B NVMe misses only (`late == 3`, `mode == 2`,
         // early-return in <3 us when `!file_pending` and all entries are `-1`).
         let file_miss_product = expand_part(graph, layer, &file_reads, &expert_dims, false, 3)?;
+        let file_miss_rht = match rht_cfg {
+            Some((rht_entry, seed, layer)) => Some(apply_rht_3d(
+                graph,
+                rht_entry,
+                &file_miss_product,
+                rows,
+                &shape.selected,
+                &shape.intermediate,
+                seed,
+                layer,
+                magnitude_kernels::constants::RHT_ROLE_DOWN as u32,
+            )?),
+            None => None,
+        };
+        let file_miss_arg: seismic::WorkflowTensorRef<'_> = match &file_miss_rht {
+            Some(view) => view.into(),
+            None => (&file_miss_product).into(),
+        };
         graph.enqueue(
             project_entry,
             &down_dimensions,
             routed_down_project::WorkflowArgs {
-                product: (&file_miss_product).into(),
+                product: file_miss_arg,
                 routes: routes.tensor().into(),
                 sources: (&file_reads.sources).into(),
                 expert_down: stacks.down.tensor().into(),
@@ -1682,7 +1859,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                     G::pick(decode, rows),
                     &up_dims,
                     routed_up::WorkflowArgs {
-                        normalized: (&input).into(),
+                        normalized: (&input_for_up).into(),
                         routes: routes.tensor().into(),
                         sources: (&back_reads.sources).into(),
                         expert_up: stacks.up.tensor().into(),
@@ -1694,6 +1871,26 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                 .value
         }
         _ => return Err("general routed experts and their kernel entries disagree".into()),
+    };
+    let product_rht = match rht_cfg {
+        Some((rht_entry, seed, layer)) => Some(apply_rht_3d(
+            graph,
+            rht_entry,
+            &product,
+            rows,
+            &shape.selected,
+            &shape.intermediate,
+            seed,
+            layer,
+            magnitude_kernels::constants::RHT_ROLE_DOWN as u32,
+        )?),
+        None => None,
+    };
+    let product_arg = || -> seismic::WorkflowTensorRef<'_> {
+        match &product_rht {
+            Some(view) => view.into(),
+            None => (&product).into(),
+        }
     };
     let down_dimensions = [expert_dims.as_slice(), &map_dimension].concat();
     let policy_words = ports.policy.tensor().clone();
@@ -1717,7 +1914,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                 project_entry,
                 &project_dims,
                 routed_down_project::WorkflowArgs {
-                    product: (&product).into(),
+                    product: product_arg(),
                     routes: routes.tensor().into(),
                     sources: (&back_reads.sources).into(),
                     expert_down: stacks.down.tensor().into(),
@@ -1779,7 +1976,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                 layer.numbers().choices.clone(),
                 routing.tensor(),
                 ports.step.tensor(),
-                &product,
+                product_arg(),
                 routes.tensor(),
                 &back_reads.sources,
                 stacks.down.tensor(),
@@ -1805,7 +2002,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                 project_entry,
                 &project_dims,
                 routed_down_project::WorkflowArgs {
-                    product: (&product).into(),
+                    product: product_arg(),
                     routes: routes.tensor().into(),
                     sources: (&back_reads.sources).into(),
                     expert_down: stacks.down.tensor().into(),
@@ -1849,7 +2046,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                 &down_dimensions,
                 routed_down::WorkflowArgs {
                     base: (&base.onto).into(),
-                    product: (&product).into(),
+                    product: product_arg(),
                     routes: routes.tensor().into(),
                     sources: (&back_reads.sources).into(),
                     weights: route_weights.tensor().into(),
@@ -2123,6 +2320,7 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
         shared,
         latent,
         expert_norm,
+        rht,
         ..
     } = entries;
     let (latent_down, latent_up) = (latent.map(|(down, _)| down), latent.map(|(_, up)| up));
@@ -2175,7 +2373,7 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
         if let Some(layer) = streamed.as_mut().filter(|layer| layer.is_unified_decode()) {
             let residual = residual.ok_or("a routed unified decode layer reads no residual")?;
             return unified_decode_general(
-                graph, layer, select, experts, down, shared, latent_down, latent_up, expert_norm, planned, scope, part, weights,
+                graph, layer, select, experts, down, shared, latent_down, latent_up, expert_norm, rht, planned, scope, part, weights,
                 constants, residual, sum, rows, form, shape, epsilon, probe, probe_out,
             );
         }
@@ -2229,6 +2427,7 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
                     graph,
                     experts,
                     expert_norm.map(|e| e.norm),
+                    rht,
                     &stacks,
                     grouped,
                     form,
@@ -2416,7 +2615,7 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
     // down_project when split combine is available) in two passes around the
     // wait; its up-only experts' after it.
     let choices = StepChoices { routes: &routes_tensor, weights: &weights_tensor, input: &input, rows };
-    let (product, split_published) = match (experts, gate) {
+    let (product, product_rht, split_published) = match (experts, gate) {
         (ExpertEntries::Gated { decode, .. }, Some((expert_gate, gate_scale))) => {
             let glu_limit = crate::operators::GluLimitBinding::new(&routes_tensor, form.experts_expansion.limit);
             let dimensions = [
@@ -2458,20 +2657,35 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
                         form.expert_output_norm.is_some(),
                         constants,
                     )?;
-                    (product, Some(published))
+                    (Some(product), None, Some(published))
                 }
                 Some((layer, step)) => (
-                    layer.gate_up(graph, step, ResidentGateUp { args, dimensions: &dimensions }, stacks.records(), &choices, constants)?,
+                    Some(layer.gate_up(graph, step, ResidentGateUp { args, dimensions: &dimensions }, stacks.records(), &choices, constants)?),
+                    None,
                     None,
                 ),
-                None => (graph.enqueue(G::pick(decode, rows), &dimensions, args())?.value, None),
+                None => (Some(graph.enqueue(G::pick(decode, rows), &dimensions, args())?.value), None, None),
             }
         }
         (ExpertEntries::Plain { decode, .. }, None) => {
+            let rht_cfg = rht_params::<G>(rht, form, shape)?;
+            let input_for_up = match rht_cfg {
+                Some((rht_entry, seed, layer)) => apply_rht_2d(
+                    graph,
+                    rht_entry,
+                    &input,
+                    rows,
+                    &shape.expert_hidden,
+                    seed,
+                    layer,
+                    magnitude_kernels::constants::RHT_ROLE_UP as u32,
+                )?,
+                None => input.clone(),
+            };
             let up_dimensions =
                 [dimensions.as_slice(), &[("US", up_scale.extent.clone())], &map_dimension].concat();
             let args = || routed_up::WorkflowArgs {
-                normalized: (&input).into(),
+                normalized: (&input_for_up).into(),
                 routes: (&routes_tensor).into(),
                 sources: (&reads.sources).into(),
                 expert_up: (&expert_up).into(),
@@ -2479,9 +2693,9 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
                 up_scale: (&up_scale.tensor).into(),
                 activation,
             };
-            match &mut waiting {
+            let (product, product_rht, published) = match &mut waiting {
                 Some((layer, step)) if layer.general_combine().is_some() && layer.has_up_part() => {
-                    let (product, published) = layer.up_and_down_project(
+                    let (product_view, published) = layer.up_and_down_project(
                         graph,
                         step,
                         ResidentUp { args, dimensions: &up_dimensions },
@@ -2492,29 +2706,55 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
                         stacks.records(),
                         &choices,
                         form.expert_output_norm.is_some(),
+                        rht_cfg.map(|(entry, seed, layer)| {
+                            (entry, seed, layer, &shape.selected, &shape.intermediate)
+                        }),
                         constants,
                     )?;
-                    (product, Some(published))
+                    (None, Some(product_view), Some(published))
                 }
                 Some((layer, step)) if layer.has_up_part() => (
-                    layer.up(
+                    Some(layer.up(
                         graph,
                         step,
                         ResidentUp { args, dimensions: &up_dimensions },
                         stacks.records(),
                         &choices,
                         constants,
-                    )?,
+                    )?),
+                    None,
                     None,
                 ),
                 Some((layer, step)) => {
                     layer.settle(graph, step, stacks.records(), &choices, constants)?;
-                    (graph.enqueue(G::pick(decode, rows), &up_dimensions, args())?.value, None)
+                    (Some(graph.enqueue(G::pick(decode, rows), &up_dimensions, args())?.value), None, None)
                 }
-                None => (graph.enqueue(G::pick(decode, rows), &up_dimensions, args())?.value, None),
-            }
+                None => (Some(graph.enqueue(G::pick(decode, rows), &up_dimensions, args())?.value), None, None),
+            };
+            let product_rht = match (product.as_ref(), product_rht, rht_cfg) {
+                (Some(raw), None, Some((rht_entry, seed, layer))) => Some(apply_rht_3d(
+                    graph,
+                    rht_entry,
+                    raw,
+                    rows,
+                    &shape.selected,
+                    &shape.intermediate,
+                    seed,
+                    layer,
+                    magnitude_kernels::constants::RHT_ROLE_DOWN as u32,
+                )?),
+                (_, existing, _) => existing,
+            };
+            (product, product_rht, published)
         }
         _ => return Err("expert entries disagree with its weights".into()),
+    };
+    let product_arg = || -> seismic::WorkflowTensorRef<'_> {
+        match (&product_rht, &product) {
+            (Some(view), _) => view.into(),
+            (None, Some(tensor)) => tensor.into(),
+            (None, None) => unreachable!("product or product_rht is always present"),
+        }
     };
     let norm_info = match (expert_norm, &stacks.output_norm, form.expert_output_norm) {
         (Some(entries), Some(weight), Some(eps)) => Some((entries, weight, eps.f32())),
@@ -2537,7 +2777,7 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
     let resident_args = || {
         policy_words.as_ref().map(|policy_words| routed_down::WorkflowArgs {
             base: (&base.onto).into(),
-            product: (&product).into(),
+            product: product_arg(),
             routes: (&routes_tensor).into(),
             sources: (&reads.sources).into(),
             weights: (&weights_tensor).into(),
@@ -2591,7 +2831,7 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
                                     project_entry,
                                     &project_dims,
                                     routed_down_project::WorkflowArgs {
-                                        product: (&product).into(),
+                                        product: product_arg(),
                                         routes: (&routes_tensor).into(),
                                         sources: (&reads.sources).into(),
                                         expert_down: stacks.down.tensor().into(),
@@ -2653,7 +2893,7 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
                                     layer.numbers().choices.clone(),
                                     routing.tensor(),
                                     ports.step.tensor(),
-                                    &product,
+                                    product_arg(),
                                     &routes_tensor,
                                     &reads.sources,
                                     stacks.down.tensor(),
@@ -2694,7 +2934,7 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
                             Dim::from(0),
                             &empty_routing,
                             &step_tensor,
-                            &product,
+                            product_arg(),
                             &routes_tensor,
                             &reads.sources,
                             stacks.down.tensor(),
@@ -2748,7 +2988,7 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
                         project_entry,
                         &project_dims,
                         routed_down_project::WorkflowArgs {
-                            product: (&product).into(),
+                            product: product_arg(),
                             routes: (&routes_tensor).into(),
                             sources: (&reads.sources).into(),
                             expert_down: stacks.down.tensor().into(),
@@ -2852,6 +3092,7 @@ pub(crate) fn general_pass<'a, G: GraphDraft + 'a>(
                 graph,
                 entries.experts,
                 entries.expert_norm.map(|e| e.norm),
+                entries.rht,
                 &stacks,
                 grouped,
                 form,

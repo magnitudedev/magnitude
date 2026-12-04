@@ -859,7 +859,14 @@ impl<'h> HeadSplit<'h> {
                 };
                 let shape =
                     crate::GeneralRoutedShape::of(hidden, operator).map_err(|error| error.to_string())?;
-                let (topology, layer) = general_split::<NativeGraphMetadata>(load, feed_forward_scope, &shape, None, &layer_bank)?;
+                let (topology, layer) = general_split::<NativeGraphMetadata>(
+                    load,
+                    feed_forward_scope,
+                    &shape,
+                    operator.input_basis,
+                    None,
+                    &layer_bank,
+                )?;
                 (HeadFeedForward::GeneralRouted(topology), HeadFeedForwardNumbers::GeneralRouted(layer))
             }
             // `operators::admit` refuses a draft head's parallel form.

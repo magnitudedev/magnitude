@@ -471,6 +471,7 @@ fn bind_physical_layer(
         expert_down,
         expert_scale: None,
         expert_output_norm: None,
+        input_basis: None,
         latent: None,
         shared: None,
     });

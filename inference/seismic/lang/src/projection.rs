@@ -1758,7 +1758,7 @@ fn launches(
         }
         let target = launch.launch.kernel.name.as_str();
         for (ordinal, entry) in own.iter().enumerate() {
-            if entry.before.as_ref().is_some_and(|before| before.name == target) {
+            if !placed[ordinal] && entry.before.as_ref().is_some_and(|before| before.name == target) {
                 placed[ordinal] = true;
                 launches.push(NativeLaunchDecl {
                     before: None,

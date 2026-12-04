@@ -482,6 +482,7 @@ mod tests {
                     expert_down: tensor(name("ffn_down_exps"), vec![experts, width, features]),
                     expert_scale: None,
                     expert_output_norm: None,
+                    input_basis: None,
                     latent: latent.map(|width| LatentExperts {
                         width,
                         down: tensor(name("ffn_latent_down"), vec![width, HIDDEN]),

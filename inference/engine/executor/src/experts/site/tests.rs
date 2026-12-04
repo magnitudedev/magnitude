@@ -37,6 +37,7 @@ fn clamped_fixture(device: &seismic::Device, limit: Option<GluLimit>) -> (SiteLa
         function: functions::SILU,
         limit,
         expert_output_norm: None,
+        input_basis: None,
     };
     let pattern = |count: usize, seed: u32| {
         (0..count)
@@ -422,6 +423,7 @@ fn packed_shape(rows: usize, choices: usize, experts: usize, h: usize, f: usize)
         function: functions::SILU,
         limit: None,
         expert_output_norm: None,
+        input_basis: None,
     }
 }
 
@@ -788,6 +790,7 @@ fn per_expert_output_norm_matches_reference_across_workers_and_rows() {
         function: functions::SILU,
         limit: None,
         expert_output_norm: Some(epsilon.to_bits()),
+        input_basis: None,
     };
     let scale = expected.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     assert!(scale > 0.1, "non-trivial expected output scale {scale}");
@@ -875,6 +878,7 @@ fn per_expert_output_norm_mixed_host_device_routes_zero_unassigned_rows() {
         function: functions::SILU,
         limit: None,
         expert_output_norm: Some(epsilon.to_bits()),
+        input_basis: None,
     };
     let tensors = SiteTensors {
         gate: Some(make_records(&values[0], f, h)),
@@ -931,4 +935,93 @@ fn per_expert_output_norm_mixed_host_device_routes_zero_unassigned_rows() {
     layer.request(2, &[], &x);
     assert_eq!(answer(layer, 0, 2), 2);
     assert!(layer.output(0).iter().all(|&v| v == 0.0), "empty host request must zero all rows");
+}
+
+#[test]
+fn cpu_site_rht256_matches_canonical_reference() {
+    use magnitude_kernels::cpu_library::cpu::lib::core::rht;
+
+    let device = cpu();
+    let charges = seismic::Charges::tally(&device);
+    let (rows, choices, experts, h, f) = (2usize, 2usize, 3usize, 256usize, 256usize);
+    let epsilon = 1.0e-5f32;
+    let seed = 0x517C_C1B7_2722_0A95u64;
+    let layer_idx = 3u32;
+
+    let up_canon: Vec<f32> = (0..experts * f * h)
+        .map(|i| (((i * 29 + 7) % 131) as f32 / 131.0 - 0.5) * 0.2)
+        .collect();
+    let down_canon: Vec<f32> = (0..experts * h * f)
+        .map(|i| (((i * 43 + 11) % 137) as f32 / 137.0 - 0.5) * 0.2)
+        .collect();
+    let norm_weights: Arc<[f32]> = (0..experts * h)
+        .map(|i| 0.7 + ((i * 19) % 41) as f32 / 100.0)
+        .collect();
+
+    let mut up_rot = up_canon.clone();
+    for row in up_rot.chunks_exact_mut(h) {
+        rht::transform_row_f32(row, seed, layer_idx, rht::ROLE_UP, 0);
+    }
+    let mut down_rot = down_canon.clone();
+    for row in down_rot.chunks_exact_mut(f) {
+        rht::transform_row_f32(row, seed, layer_idx, rht::ROLE_DOWN, 0);
+    }
+
+    let make_records = |vals: &[f32], r: usize, c: usize| {
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tensor = Tensor::shared(&charges, seismic::Element::f32(), &[experts as u64, r as u64, c as u64]).unwrap();
+        let records = Records::rows(&tensor, (r * c * 4) as u64, experts as u64).unwrap();
+        for record in 0..experts {
+            let at = record * r * c * 4;
+            // SAFETY: no work uses the records yet.
+            unsafe { records.tensor(record as u64).write_shared(0, &bytes[at..at + r * c * 4]).unwrap() };
+        }
+        SiteRecords::new(records, r, c, seismic::Element::f32()).unwrap()
+    };
+
+    let run = |up_vals: &[f32], down_vals: &[f32], input_basis: Option<(u64, u32)>| {
+        let shape = SiteShape {
+            table: magnitude_kernels::SlotTable::site(2, (rows * choices) as u64),
+            rows,
+            choices,
+            experts,
+            hidden: h,
+            features: f,
+            function: 2, // ReLU^2
+            limit: None,
+            expert_output_norm: Some(epsilon.to_bits()),
+            input_basis,
+        };
+        let tensors = SiteTensors {
+            gate: None,
+            up: make_records(up_vals, f, h),
+            down: make_records(down_vals, h, f),
+        };
+        let scales = SiteScales {
+            gate: None,
+            up: None,
+            output_norm: Some(norm_weights.clone()),
+        };
+        let layer = SiteLayer::owned(&charges, tensors, scales, shape).unwrap();
+        let compute = HostCompute::start(vec![layer], &threads(2)).unwrap();
+        let handle = compute.handle();
+        let _flight = handle.flight().unwrap();
+        let layer = &handle.layers()[0];
+        let x: Vec<f32> = (0..rows * h)
+            .map(|i| (((i * 37 + 3) % 97) as f32 / 97.0 - 0.5) * 2.0)
+            .collect();
+        let host_entries = vec![(0, 0, 0.45f32, 0), (0, 2, 0.55, 2), (1, 1, 0.8, 1)];
+        layer.request(1, &host_entries, &x);
+        assert_eq!(answer(layer, 1, 1), 1);
+        layer.output(1)
+    };
+
+    let canon = run(&up_canon, &down_canon, None);
+    let rotated = run(&up_rot, &down_rot, Some((seed, layer_idx)));
+
+    let sq_err: f64 = rotated.iter().zip(&canon).map(|(&a, &b)| f64::from(a - b).powi(2)).sum();
+    let sq_ref: f64 = canon.iter().map(|&b| f64::from(b).powi(2)).sum();
+    let rel_l2 = (sq_err / sq_ref.max(1e-12)).sqrt();
+    // CPU site quantizes activations to Q8 blocks; canonical vs rotated Q8 noise is ~1%.
+    assert!(rel_l2 < 2.5e-2, "CPU site rht256 parity failed: rel_l2={rel_l2}");
 }

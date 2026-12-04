@@ -127,6 +127,7 @@ fn routed_block(
         expert_down: desc(unique, &name("down_exps"), &[experts, hidden, features]),
         expert_scale: None,
         expert_output_norm: None,
+        input_basis: None,
         latent: None,
         shared: None,
     };

@@ -2042,17 +2042,19 @@ fn decode_selected[M, K, KP, H, SF, RS](weights: &tensor[M, K] f32, published: &
 # Prefill, up-only experts: per used block, A(act(A(us * up))) then the down
 # projection (`routed_experts` is the gated form, and states the grids, the
 # weights' places and the scales; `us` the block's expert's `up_scale`).
-fn routed_experts_up[M, H, E, F, B, T, US, X, QS, R, CD](first: &tensor[1] i32, rows: &tensor[1] i32,
+fn routed_experts_up[M, H, E, F, B, T, US, X, QS, R, CD, RHT](first: &tensor[1] i32, rows: &tensor[1] i32,
     normalized: &tensor[M, H] A, order: &tensor[B, T] i32, blocks: &tensor[B] i32,
     used: &tensor[1] i32, expert_up: &tensor[E, F, H] EUW, expert_down: &tensor[E, H, F] EDW,
     map: &tensor[X, MAP_WORDS] i32, step: &tensor[QS] i32, records_up: &tensor[R, F, H] EUW,
     records_down: &tensor[R, H, F] EDW, up_scale: &tensor[US] f32, activation: i32,
-    chunk_div: &host tensor[0, CD] i32)
+    chunk_div: &host tensor[0, CD] i32, rht: &host tensor[0, RHT] i32,
+    rht_seed: u64, rht_layer: u32)
     -> tensor[B, T, H] A
-    where CD >= 1 and US >= 0 and E > 0 and X >= 0 and QS >= 0 and ((X == 0 and QS == 0) or (X >= E and QS == STEP_WORDS)):
+    where CD >= 1 and (RHT == 0 or (RHT == 1 and F >= 256 and F % 256 == 0)) and US >= 0 and E > 0 and X >= 0 and QS >= 0 and ((X == 0 and QS == 0) or (X >= E and QS == STEP_WORDS)):
     let mut output = tensor[B, T, H] A
     let mut up = tensor[1, F] A
     let mut activated = tensor[1, F] A
+    let mut rht_activated = tensor[1, F] A
     let mut up_rows = tensor[M, H] f32
     let mut down_row = tensor[F] f32
     operand_rows(normalized, operands(expert_up), up_rows)
@@ -2079,7 +2081,28 @@ fn routed_experts_up[M, H, E, F, B, T, US, X, QS, R, CD](first: &tensor[1] i32, 
                                 u = fma(up_rows[row, source], f32(expert_up[-2 - slot, feature, source]), u)
                         up[0, feature] = u * up_factor
                     activate(up, activated, activation)
-                    operand_row(activated[0], operands(expert_down), down_row)
+                    for feature in 0..F:
+                        rht_activated[0, feature] = activated[0, feature]
+                    if RHT != 0:
+                        let f_blocks = F / 256
+                        for fb in 0..f_blocks:
+                            let mut buf = tensor[256] f32
+                            for l in 0..256:
+                                buf[l] = f32(activated[0, fb * 256 + l]) * rht_sign(rht_seed, rht_layer, u32(RHT_ROLE_DOWN), u32(fb), u32(l))
+                            for stage in 0..8:
+                                let stride = 1 << stage
+                                for p in 0..128:
+                                    let low = p % stride
+                                    let base = (p - low) * 2 + low
+                                    let partner = base + stride
+                                    if base >= 0 and base < 256 and partner >= 0 and partner < 256:
+                                        let a = buf[base]
+                                        let b = buf[partner]
+                                        buf[base] = a + b
+                                        buf[partner] = a - b
+                            for l in 0..256:
+                                rht_activated[0, fb * 256 + l] = buf[l] * f32(0.0625)
+                    operand_row(rht_activated[0], operands(expert_down), down_row)
                     for column in 0..H:
                         let mut projected = f32(0.0)
                         for feature in 0..F:
@@ -2256,20 +2279,69 @@ native routed_down for cpu from "cpu/routed_down.rs":
 # weight (Metal TILE_M x TILE_N simdgroup-matrix tiles; CUDA 128 x 128
 # coalesced mma.sync tiles; Vulkan the Metal form; CPU ROWS features per work item).
 native routed_experts_up for metal from "metal/routed_experts_up.metal":
-    static (H, F, T, US)
+    static (H, F, T, US, RHT)
     records (expert_up, expert_down, records_up, records_down)
     project routed grouped (expert_up) down (expert_down)
+    launch routed_experts_up_rht before quantize when RHT == 1:
+        threadgroups (F / 256, B * T, 1)
+        threads_per_threadgroup (32, 1, 1)
 
 native routed_experts_up for cuda from "cuda/routed_experts_up.cu":
-    static (H, F, US, CD)
+    static (H, F, US, CD, RHT)
     records (expert_up, expert_down, records_up, records_down)
     project routed grouped (expert_up) down (expert_down)
+    scratch rht_product bytes (ceil_div(B, CD) * T * F * 2) when RHT == 1 and INT8 == 1
+    launch routed_experts_up_rht before quantize when RHT == 1:
+        reads (INT8, OPERAND)
+        threadgroups (F / 256, ceil_div(B, CD) * T, 1)
+        threads_per_threadgroup (32, 1, 1)
+    launch routed_experts_up_rht_quantize before down when RHT == 1 and INT8 == 1:
+        reads (INT8, K64, OPERAND)
+        threadgroups (ceil_div(ceil_div(B, CD) * T, 8), 1, 1)
+        grid (quantize_grid)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_experts_up_rht1 before quantize1 when RHT == 1 and CD >= 2:
+        reads (INT8, OPERAND)
+        alike (routed_experts_up_rht)
+        threadgroups (F / 256, ceil_div(B, CD) * T, 1)
+        threads_per_threadgroup (32, 1, 1)
+    launch routed_experts_up_rht_quantize1 before down1 when RHT == 1 and INT8 == 1 and CD >= 2:
+        reads (INT8, K64, OPERAND)
+        alike (routed_experts_up_rht_quantize)
+        threadgroups (ceil_div(ceil_div(B, CD) * T, 8), 1, 1)
+        grid (quantize_grid)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_experts_up_rht2 before quantize2 when RHT == 1 and CD >= 3:
+        reads (INT8, OPERAND)
+        alike (routed_experts_up_rht)
+        threadgroups (F / 256, ceil_div(B, CD) * T, 1)
+        threads_per_threadgroup (32, 1, 1)
+    launch routed_experts_up_rht_quantize2 before down2 when RHT == 1 and INT8 == 1 and CD >= 3:
+        reads (INT8, K64, OPERAND)
+        alike (routed_experts_up_rht_quantize)
+        threadgroups (ceil_div(ceil_div(B, CD) * T, 8), 1, 1)
+        grid (quantize_grid)
+        threads_per_threadgroup (256, 1, 1)
+    launch routed_experts_up_rht3 before quantize3 when RHT == 1 and CD >= 4:
+        reads (INT8, OPERAND)
+        alike (routed_experts_up_rht)
+        threadgroups (F / 256, ceil_div(B, CD) * T, 1)
+        threads_per_threadgroup (32, 1, 1)
+    launch routed_experts_up_rht_quantize3 before down3 when RHT == 1 and INT8 == 1 and CD >= 4:
+        reads (INT8, K64, OPERAND)
+        alike (routed_experts_up_rht_quantize)
+        threadgroups (ceil_div(ceil_div(B, CD) * T, 8), 1, 1)
+        grid (quantize_grid)
+        threads_per_threadgroup (256, 1, 1)
 
 native routed_experts_up for vulkan from "vulkan/routed_experts_up.comp":
-    static (H, F, US)
+    static (H, F, US, RHT)
     records (expert_up, expert_down, records_up, records_down)
     project routed grouped (expert_up) down (expert_down)
     restate TILE_M in [32, 64, 128] default 64
+    launch routed_experts_up_rht before quantize when RHT == 1:
+        threadgroups (ceil_div(F / 256, 2), B * T, 1)
+        threads_per_threadgroup (64, 1, 1)
 
 native routed_experts_up for cpu from "cpu/routed_experts_up.rs":
     records (expert_up, expert_down, records_up, records_down)
@@ -3770,4 +3842,78 @@ native routed_own_sources for vulkan from "vulkan/routed_own_sources.comp":
 native routed_own_sources for cpu from "cpu/routed_own_sources.rs":
     launch routed_own_sources:
         threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+
+
+const RHT_BLOCK_SIZE = 256
+const RHT_ROLE_UP = 0
+const RHT_ROLE_DOWN = 1
+
+fn rht_splitmix64(x: u64) -> u64:
+    let a = x + u64(0x9E3779B97F4A7C15)
+    let b = (a ^ (a >> u64(30))) * u64(0xBF58476D1CE4E5B9)
+    let c = (b ^ (b >> u64(27))) * u64(0x94D049BB133111EB)
+    return c ^ (c >> u64(31))
+
+fn rht_sign(seed: u64, layer: u32, role: u32, block_idx: u32, lane: u32) -> f32:
+    let h0 = rht_splitmix64(seed)
+    let w1 = u64(layer) | ((u64(role) & u64(0xFF)) << u64(32)) | ((u64(block_idx) & u64(0xFFFFFF)) << u64(40))
+    let h1 = rht_splitmix64(h0 ^ w1)
+    let w2 = ((u64(block_idx) >> u64(24)) & u64(0xFF)) | ((u64(lane) & u64(0xFF)) << u64(8))
+    let h2 = rht_splitmix64(h1 ^ w2)
+    let mut s = f32(-1.0)
+    if (h2 & u64(1)) == u64(0):
+        s = f32(1.0)
+    return s
+
+# Exact 256-lane block-diagonal randomized Walsh-Hadamard transform (`rht256`):
+#   x' = ((x * D) @ H_256) / 16
+# where H_256 = H_2^{\otimes 8} (Sylvester order) and D is generated by
+# SplitMix64 over canonical little-endian 18-byte tuples
+# `(seed: u64, layer: u32, role_id: u8, block_idx: u32, lane: u8)` with
+# `block_idx = block_offset + block`. Exact arithmetic order: widen input to
+# FP32 -> multiply by D -> 8-stage Sylvester butterfly in FP32 -> multiply by
+# 1/16 -> narrow to A.
+fn block_fwht_256[R, W](input: &tensor[R, W] A, seed: u64, layer: u32, role: u32,
+    block_offset: u32, result: &mut tensor[R, W] A)
+    where W >= 256 and W % 256 == 0:
+    let blocks = W / 256
+    for row in 0..R:
+        for block in 0..blocks:
+            let mut buf = tensor[256] f32
+            let block_idx = block_offset + u32(block)
+            for lane in 0..256:
+                buf[lane] = f32(input[row, block * 256 + lane]) * rht_sign(seed, layer, role, block_idx, u32(lane))
+            for stage in 0..8:
+                let stride = 1 << stage
+                for p in 0..128:
+                    let low = p % stride
+                    let base = (p - low) * 2 + low
+                    let partner = base + stride
+                    if base >= 0 and base < 256 and partner >= 0 and partner < 256:
+                        let a = buf[base]
+                        let b = buf[partner]
+                        buf[base] = a + b
+                        buf[partner] = a - b
+            for lane in 0..256:
+                result[row, block * 256 + lane] = buf[lane] * f32(0.0625)
+
+native block_fwht_256 for metal from "metal/block_fwht_256.metal":
+    launch block_fwht_256:
+        threadgroups (W / 256, R, 1)
+        threads_per_threadgroup (32, 1, 1)
+
+native block_fwht_256 for cuda from "cuda/block_fwht_256.cu":
+    launch block_fwht_256:
+        threadgroups (W / 256, R, 1)
+        threads_per_threadgroup (32, 1, 1)
+
+native block_fwht_256 for vulkan from "vulkan/block_fwht_256.comp":
+    launch block_fwht_256:
+        threadgroups (ceil_div(W / 256, 2), R, 1)
+        threads_per_threadgroup (64, 1, 1)
+
+native block_fwht_256 for cpu from "cpu/block_fwht_256.rs":
+    launch block_fwht_256:
+        threadgroups (W / 256, R, 1)
         threads_per_threadgroup (1, 1, 1)

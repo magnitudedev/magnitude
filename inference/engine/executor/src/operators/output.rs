@@ -598,6 +598,7 @@ mod tests {
             expert_down: WeightDescriptor::stored("exp_down", [experts, hidden, features]),
             expert_scale: None,
             expert_output_norm: Some(rms("exp_out_norm", &[experts, hidden])),
+            input_basis: None,
             latent: None,
             shared: Some(SharedExpert {
                 intermediate: features,

@@ -13,7 +13,7 @@
 // product, published in A. Blocks past `used` and padding rows carry no
 // contract and are left unwritten.
 
-use lib::core::{activation, functions};
+use lib::core::{activation, functions, rht};
 use lib::projection::projection;
 use lib::routed::routed;
 
@@ -70,7 +70,29 @@ fn routed_experts_up_expand<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, gro
         }
         // SAFETY: the grids launch cleared the row's counter; these
         // features are this item's, stored above.
-        unsafe { routed::product_arrival(products, down_q8, recipe, cx.scratch_product_arrivals(), f, row, rows.len()) };
+        if cx.dim_rht() != 0 {
+            let seed = cx.arg_rht_seed();
+            let layer = cx.arg_rht_layer();
+            unsafe {
+                projection::emit(
+                    products,
+                    down_q8,
+                    recipe,
+                    cx.scratch_product_arrivals(),
+                    f,
+                    row,
+                    rows.len(),
+                    |row_vals| {
+                        rht::transform_row_f32(row_vals, seed, layer, rht::ROLE_DOWN, 0);
+                        for v in row_vals.iter_mut() {
+                            *v = E::A::widen(E::A::narrow(*v));
+                        }
+                    },
+                );
+            }
+        } else {
+            unsafe { routed::product_arrival(products, down_q8, recipe, cx.scratch_product_arrivals(), f, row, rows.len()) };
+        }
     }
 }
 

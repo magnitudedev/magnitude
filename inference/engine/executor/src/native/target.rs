@@ -6,7 +6,8 @@ use crate::{
 };
 use magnitude_kernels::{
     attention_append_dense, attention_append_k8v4, attention_decode, attention_decode_k8v4,
-    attention_output, attention_prefill, attention_prefill_k8v4, attention_project, dense_expand,
+    attention_output, attention_prefill, attention_prefill_k8v4, attention_project, block_fwht_256,
+    dense_expand,
     dense_output, embedding_rows, gated_delta_chunk, gated_delta_project,
     gated_delta_project_convolved, gated_delta_step, gated_delta_step_convolved,
     gated_post_norm_residual, kimi_delta_chunk, kimi_delta_step,
@@ -234,6 +235,10 @@ pub struct SiteForm {
     /// Per-expert output RMSNorm epsilon as F32 bits, when present.
     #[serde(default)]
     pub expert_output_norm: Option<u32>,
+    /// Whether routed expert weights are stored in the `rht256` rotated input
+    /// basis.
+    #[serde(default)]
+    pub input_basis: bool,
 }
 
 impl SiteForm {
@@ -247,6 +252,7 @@ impl SiteForm {
                 // The fused form's experts are unclamped (`is_fused`).
                 limit: None,
                 expert_output_norm: None,
+                input_basis: false,
             },
             BankedFeedForward::GeneralRouted(binding)
             | BankedFeedForward::Parallel(crate::ParallelBinding { routed: binding, .. }) => Self {
@@ -254,6 +260,7 @@ impl SiteForm {
                 function: binding.shape.experts_expansion.activation,
                 limit: binding.shape.experts_expansion.limit,
                 expert_output_norm: binding.shape.expert_output_norm_epsilon,
+                input_basis: binding.shape.input_basis,
             },
         }
     }
@@ -883,6 +890,9 @@ pub struct GeneralRoutedKernels {
     /// with the resident split-down kernels (`routed_down_project` +
     /// `routed_down_sited` at `FLIGHT = 0`) used on decode rows.
     pub expert_norm: Option<ExpertOutputNormKernels>,
+    /// Online `rht256` input-basis rotation kernel (`block_fwht_256`), present
+    /// when `GeneralRoutedShape::input_basis` is `Some`.
+    pub rht: Option<NativeKernel<block_fwht_256::Entry>>,
     /// Sublayer post-norm or gated post-norm tail over the branch sum.
     pub tail: Option<GeneralRoutedTailKernel>,
 }

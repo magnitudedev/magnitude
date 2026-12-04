@@ -4161,6 +4161,7 @@ fn a_streamed_load_searches_every_streamed_case_on_the_device() {
                 expert_down: descriptor(&name("ffn_down_exps"), &[experts, hidden, features]),
                 expert_scale: None,
                 expert_output_norm: None,
+                input_basis: None,
                 latent: None,
                 shared: shared.then(|| SharedExpert {
                     intermediate: features,
@@ -5518,6 +5519,9 @@ fn expert_owned_routed_kernels_separate_global_and_local_experts() {
             bias: false,
             expert_scale: false,
             router_norm: false,
+            shared_output_norm_epsilon: None,
+            expert_output_norm_epsilon: None,
+            input_basis: false,
         },
         norm: bf16,
         router_norm: bf16,
@@ -5527,6 +5531,9 @@ fn expert_owned_routed_kernels_separate_global_and_local_experts() {
         expert_down: bf16,
         latent: None,
         shared: None,
+        shared_output_norm: None,
+        expert_output_norm: None,
+        tail: crate::SublayerTail::Residual,
         activation: bf16,
         scales: GeneralRoutedScales::default(),
     };

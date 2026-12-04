@@ -29,7 +29,7 @@ pub(crate) fn measure_cpu_site(charges: &seismic::Charges, form: &crate::assessm
         SiteRecords::new(views, rows, columns, record.resident)
     };
     let tensors = SiteTensors { gate: form.record.gate.map(records).transpose()?, up: records(form.record.up)?, down: records(form.record.down)? };
-    let shape = super::SiteShape::of(form)?;
+    let shape = super::SiteShape::of(form, form.input_basis.then_some((0, 0)))?;
     let output_norm = shape
         .expert_output_norm
         .map(|_| vec![1.0f32; shape.experts * shape.hidden].into());

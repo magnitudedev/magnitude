@@ -226,6 +226,11 @@ pub struct GeneralRoutedShape {
     pub shared_output_norm_epsilon: Option<u32>,
     /// Per-expert output RMSNorm epsilon as F32 bits, when present.
     pub expert_output_norm_epsilon: Option<u32>,
+    /// Whether routed expert weights are stored in the `rht256` rotated input
+    /// basis. The per-layer `(seed, layer)` parameters are runtime arguments
+    /// supplied at graph-build / site-open time so all layers with the same
+    /// shape share one binding, tuning, and qualification key.
+    pub input_basis: bool,
 }
 
 impl GeneralRoutedShape {
@@ -272,17 +277,27 @@ impl GeneralRoutedShape {
                 .expert_output_norm
                 .as_ref()
                 .map(|norm| (norm.epsilon as f32).to_bits()),
+            input_basis: routed.input_basis.is_some(),
         })
     }
 
     /// The operator's numbers as constant dimensions.
     fn numbers(&self) -> GeneralRoutedNumbers {
-        crate::programs::graph::facts::constant(self.split().1)
+        crate::programs::graph::facts::constant(self.split(None).1)
     }
 
     /// The operator's topology and its numbers: every static axis apart
     /// from its form.
-    pub(crate) fn split(&self) -> (GeneralRoutedForm<f64>, GeneralRoutedNumbers<u64>) {
+    pub(crate) fn split(
+        &self,
+        input_basis: Option<magnitude_family_contracts::RoutedInputBasis>,
+    ) -> (GeneralRoutedForm<f64>, GeneralRoutedNumbers<u64>) {
+        let (rht_seed, rht_layer) = match input_basis {
+            Some(magnitude_family_contracts::RoutedInputBasis::Rht256 { seed, layer }) => {
+                (seed, u64::from(layer))
+            }
+            None => (0, 0),
+        };
         (
             GeneralRoutedForm {
                 latent: self.latent,
@@ -299,6 +314,7 @@ impl GeneralRoutedShape {
                 expert_output_norm: self
                     .expert_output_norm_epsilon
                     .map(|bits| f64::from(f32::from_bits(bits))),
+                input_basis: self.input_basis,
             },
             GeneralRoutedNumbers {
                 hidden: self.hidden,
@@ -309,6 +325,8 @@ impl GeneralRoutedShape {
                 activation: self.experts_expansion.activation_number(),
                 score: crate::operators::code(self.score),
                 normalization: crate::operators::code(self.normalization),
+                rht_seed,
+                rht_layer,
                 shared: self.shared.map(|(features, expansion)| SharedExpertNumbers {
                     features,
                     activation: expansion.activation_number(),
@@ -319,7 +337,7 @@ impl GeneralRoutedShape {
 
     /// [`GeneralRoutedNumbers::expert_scale_extent`] of the operator.
     pub fn expert_scale_extent(&self, down: u64) -> u64 {
-        let (form, numbers) = (self.split().0, self.numbers());
+        let (form, numbers) = (self.split(None).0, self.numbers());
         numbers.expert_scale_extent(&form, Dim::from(down)).fixed()
     }
 
@@ -353,6 +371,8 @@ pub(crate) struct GeneralRoutedForm<R = Argument<f64>> {
     pub shared_output_norm: Option<R>,
     /// Per-expert output RMSNorm epsilon, when present.
     pub expert_output_norm: Option<R>,
+    /// Whether online `rht256` input-basis rotation is active on routed experts.
+    pub input_basis: bool,
 }
 
 impl<R> Numbers<R> for GeneralRoutedForm<R> {
@@ -369,6 +389,7 @@ impl<R> Numbers<R> for GeneralRoutedForm<R> {
             router_norm: self.router_norm,
             shared_output_norm: self.shared_output_norm.map(&mut *f),
             expert_output_norm: self.expert_output_norm.map(f),
+            input_basis: self.input_basis,
         }
     }
 }
@@ -388,6 +409,8 @@ pub(crate) struct GeneralRoutedNumbers<D = Dim> {
     pub activation: D,
     pub score: D,
     pub normalization: D,
+    pub rht_seed: D,
+    pub rht_layer: D,
     pub shared: Option<SharedExpertNumbers<D>>,
 }
 
@@ -411,6 +434,8 @@ impl<D> Numbers<D> for GeneralRoutedNumbers<D> {
             activation: f(self.activation),
             score: f(self.score),
             normalization: f(self.normalization),
+            rht_seed: f(self.rht_seed),
+            rht_layer: f(self.rht_layer),
             shared: self.shared.map(|shared| SharedExpertNumbers {
                 features: f(shared.features),
                 activation: f(shared.activation),
@@ -844,6 +869,7 @@ mod tests {
             expert_down: descriptor("ffn_down_exps", &[EXPERTS, HIDDEN, FEATURES]),
             expert_scale: None,
             expert_output_norm: None,
+            input_basis: None,
             latent: None,
             shared: Some(SharedExpert {
                 intermediate: FEATURES,
@@ -909,6 +935,7 @@ mod tests {
                 router_norm: false,
                 shared_output_norm_epsilon: None,
                 expert_output_norm_epsilon: None,
+                input_basis: false,
             }
         );
     }

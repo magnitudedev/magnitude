@@ -521,6 +521,7 @@ mod tests {
                     expert_down: tensor(name("ffn_down_exps"), vec![experts, HIDDEN, features]),
                     expert_scale: None,
                     expert_output_norm: None,
+                    input_basis: None,
                     latent: None,
                     shared: None,
                 })),

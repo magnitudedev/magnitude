@@ -2068,6 +2068,9 @@ pub struct CpuForm {
     /// Per-expert output RMSNorm epsilon as F32 bits, when present.
     #[serde(default)]
     pub(crate) expert_output_norm: Option<u32>,
+    /// Whether online `rht256` input-basis rotation is active.
+    #[serde(default)]
+    pub(crate) input_basis: bool,
     /// The site table's slots, and the choices of the decode form's widest
     /// launch it holds.
     pub(crate) flight: u64,
@@ -2102,6 +2105,7 @@ impl CpuForm {
             function: crate::operators::routed::FUSED_ACTIVATION,
             limit: None,
             expert_output_norm: None,
+            input_basis: false,
             flight: crate::planning::FlightDepth::PIPELINED.steps(1),
             widest: CHOICES * magnitude_kernels::constants::VERIFY_ROWS,
         }))
@@ -2135,6 +2139,7 @@ impl CpuForm {
             function: form.function,
             limit: form.limit,
             expert_output_norm: form.expert_output_norm,
+            input_basis: form.input_basis,
             flight: binding.words.site().slots(),
             widest: binding.words.choices,
         }
@@ -2161,6 +2166,9 @@ impl CpuForm {
         }
         if let Some(eps) = self.expert_output_norm {
             configuration.insert("expert_output_norm".to_owned(), u64::from(eps));
+        }
+        if self.input_basis {
+            configuration.insert("input_basis".to_owned(), 1);
         }
         for (name, tensor) in self.record.iter() {
             configuration.insert(format!("{name:?}_{}_n", tensor.resident.name()), tensor.matrix[0]);
@@ -2598,6 +2606,7 @@ mod tests {
             function: 0,
             limit: None,
             expert_output_norm: None,
+            input_basis: false,
             flight: 4,
             widest: 4 * magnitude_kernels::constants::VERIFY_ROWS,
         };

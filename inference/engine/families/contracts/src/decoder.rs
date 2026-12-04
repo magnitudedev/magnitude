@@ -1651,6 +1651,18 @@ pub struct SharedExpert {
     pub output_norm: Option<RmsNorm>,
 }
 
+/// Online input-basis rotation applied to activations entering rotated routed weights.
+///
+/// Row-vector convention: `R = (1/16) * D * H_256`, where `H_256 = H_2^{\otimes 8}`
+/// in Sylvester order and `D` is generated deterministically via SplitMix64 over
+/// `<QIBIB (seed: u64, layer: u32, role_id: u8, block_idx: u32, lane: u8)` with
+/// `ROLE_UP = 0` and `ROLE_DOWN = 1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RoutedInputBasis {
+    /// Block-256 randomized Walsh-Hadamard transform (`rht256`, version 1).
+    Rht256 { seed: u64, layer: u32 },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RoutedFfn {
     pub experts: u64,
@@ -1668,6 +1680,9 @@ pub struct RoutedFfn {
     /// before routing-weight accumulation (`weight` shape `[experts, expert_hidden]`).
     #[serde(default)]
     pub expert_output_norm: Option<RmsNorm>,
+    /// Optional online input-basis rotation for rotated routed expert weights.
+    #[serde(default)]
+    pub input_basis: Option<RoutedInputBasis>,
     pub latent: Option<LatentExperts>,
     pub shared: Option<SharedExpert>,
 }
@@ -3444,6 +3459,19 @@ fn validate_routed(routed: &RoutedFfn, hidden: u64) -> Result<(), DefinitionErro
             &[routed.experts, expert_hidden],
             "routed expert output norm",
         )?;
+    }
+    if let Some(RoutedInputBasis::Rht256 { .. }) = routed.input_basis {
+        if !expert_hidden.is_multiple_of(256) || !routed.intermediate.is_multiple_of(256) {
+            return Err(DefinitionError::new(format!(
+                "rht256 input basis requires expert hidden ({expert_hidden}) and intermediate ({}) to be divisible by 256",
+                routed.intermediate
+            )));
+        }
+        if routed.expert_up.gate().is_some() {
+            return Err(DefinitionError::new(
+                "rht256 input basis requires plain (up-only) routed experts",
+            ));
+        }
     }
     if let Some(latent) = &routed.latent {
         if latent.width == 0 {

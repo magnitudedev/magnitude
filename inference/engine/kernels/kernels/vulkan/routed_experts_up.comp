@@ -19,6 +19,7 @@
 #define KERNEL_W0 SEISMIC_EXPERT_UP
 #define KERNEL_W1 SEISMIC_EXPERT_DOWN
 #include "lib/core/activation.glsl"
+#include "lib/core/rht.glsl"
 #include "lib/streaming/control.glsl"
 #include "lib/routed/routed.glsl"
 
@@ -74,6 +75,52 @@ void routed_experts_up_stage() {
         SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H), 0ul),
         PROJECTION_OPERANDS_NVFP4), uint(element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_FIRST))) + gl_WorkGroupID.x,
         SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED), uint(SEISMIC_DIM_H));
+}
+
+void routed_experts_up_rht() {
+    const uint thread = SEISMIC_THREAD;
+    const uint half_id = thread >> 5u;
+    const uint lane = thread & 31u;
+    const uint f_block = gl_WorkGroupID.x * 2u + half_id;
+    const uint n_f_blocks = uint(SEISMIC_DIM_F) >> 8u;
+    const bool live = f_block < n_f_blocks;
+    const uint item_u = gl_WorkGroupID.y;
+    const uint tile_u = uint(SEISMIC_DIM_T);
+    const uint block_u = item_u / tile_u;
+    const uint tile_row_u = item_u % tile_u;
+    const uint64_t item = uint64_t(item_u);
+    const uint64_t block = uint64_t(block_u);
+    const uint64_t tile_row = uint64_t(tile_row_u);
+    const int used_blocks = element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_USED));
+    if (used_blocks <= 0 || block >= uint64_t(used_blocks))
+        return;
+    const uint64_t order_addr = SEISMIC_PTR(SEISMIC_BUFFER_ORDER)
+        + (block * SEISMIC_ORDER_STRIDE_0 + tile_row * SEISMIC_ORDER_STRIDE_1) * 4ul;
+    if (element_i32_at(order_addr) < 0)
+        return;
+    const int expert = element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_BLOCKS) + block * SEISMIC_BLOCKS_STRIDE_0 * 4ul);
+    if (EXPERTS_SLOT(expert) == -1)
+        return;
+    const uint64_t col = uint64_t(f_block) * 256ul + uint64_t(lane) * 8ul;
+    const uint64_t row_base = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT)
+        + item * SEISMIC_DIM_F * uint64_t(ELEMENT_BYTES(ROUTED_ACT));
+    float v[8];
+    if (live) {
+        vec4 even, odd;
+        element_load8(ROUTED_ACT, row_base, col, even, odd);
+        v[0] = even.x; v[1] = odd.x; v[2] = even.y; v[3] = odd.y;
+        v[4] = even.z; v[5] = odd.z; v[6] = even.w; v[7] = odd.w;
+    } else {
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            v[j] = 0.0;
+        }
+    }
+    rht_fwht_256_warp(v, SEISMIC_PARAM_RHT_SEED, uint(SEISMIC_PARAM_RHT_LAYER), 1u, f_block, lane);
+    if (live) {
+        const Out out_ = out_offset(out_over_scratch(ROUTED_ACT, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PRODUCT)),
+            item * SEISMIC_DIM_F);
+        out_put8(out_, col, vec4(v[0], v[2], v[4], v[6]), vec4(v[1], v[3], v[5], v[7]));
+    }
 }
 
 void routed_experts_up_quantize() {

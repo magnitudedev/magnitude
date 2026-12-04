@@ -1665,6 +1665,8 @@ mod tests {
             },
             expert_down: w("blk.0.ffn_down_exps.weight", vec![experts, hidden, expert_inter]),
             expert_scale: None,
+            expert_output_norm: None,
+            input_basis: None,
             latent: None,
             shared: Some(SharedExpert {
                 intermediate: shared_inter,
@@ -1676,6 +1678,7 @@ mod tests {
                 },
                 down: w("blk.0.ffn_down_shexp.weight", vec![hidden, shared_inter]),
                 gate: SharedExpertGate::Sigmoid(w("blk.0.ffn_gate_inp_shexp.weight", vec![hidden])),
+                output_norm: None,
             }),
         };
         let attn = Attention {

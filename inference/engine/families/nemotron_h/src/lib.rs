@@ -449,6 +449,7 @@ impl Geometry {
             )?,
             expert_scale: None,
             expert_output_norm: None,
+            input_basis: None,
             latent,
             shared,
         })))

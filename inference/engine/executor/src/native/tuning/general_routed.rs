@@ -955,6 +955,9 @@ pub(crate) struct RoutedExpertTilesCase {
     glu_limit: Tensor,
     /// Chunk divisor host port `[0, CD]`.
     chunk_div: Tensor,
+    rht: Tensor,
+    rht_seed: u64,
+    rht_layer: u32,
 }
 
 impl RoutedExpertTilesTuning {
@@ -991,6 +994,9 @@ impl RoutedExpertTilesTuning {
                     activation: shape.experts_expansion.activation,
                     glu_limit: inputs.i32s(&[0, crate::operators::glu_limit_word(shape.experts_expansion.limit)], &[])?,
                     chunk_div: inputs.i32s(&[0, self.chunk_div.max(1)], &[])?,
+                    rht: inputs.i32s(&[0, u64::from(self.binding.shape.input_basis)], &[])?,
+                    rht_seed: 0,
+                    rht_layer: 0,
                 })
             })
             .collect()
@@ -1140,7 +1146,9 @@ impl EntryTuning for RoutedUpTilesTuning {
     }
 
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
-        self.0.statics(inputs)
+        let mut statics = self.0.statics(inputs)?;
+        statics.push(("RHT", u64::from(self.0.binding.shape.input_basis)));
+        Ok(statics)
     }
 
     fn routed_work(&self) -> Option<RoutedWork> {
@@ -1188,6 +1196,9 @@ impl EntryTuning for RoutedUpTilesTuning {
             up_scale: &case.scales.up,
             activation: case.activation,
             chunk_div: &case.chunk_div,
+            rht: &case.rht,
+            rht_seed: case.rht_seed,
+            rht_layer: case.rht_layer,
         }
     }
 

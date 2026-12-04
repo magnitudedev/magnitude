@@ -89,7 +89,10 @@ fn site_layer(
         up: scales(&scales_layer.expert_scales.up)?,
         output_norm,
     };
-    let shape = super::SiteShape::of(&crate::assessment::CpuForm::of(&plan.binding(index)?, form))?;
+    let shape = super::SiteShape::of(
+        &crate::assessment::CpuForm::of(&plan.binding(index)?, form),
+        plan.layers()[index].input_basis,
+    )?;
     let storage = SiteStorage {
         table: sited.table.clone(),
         rows: sited.rows.clone(),

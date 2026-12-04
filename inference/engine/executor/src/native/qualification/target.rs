@@ -1837,6 +1837,15 @@ pub(super) fn qualify_general_routed(
                 }
                 ExpertKernels::Plain { grouped, .. } => {
                     let grouped = grouped.for_rows(&at);
+                    let rht_enabled = shape.input_basis;
+                    let rht_marker = seismic::Tensor::from_host(
+                        charges,
+                        seismic::Element::i32(),
+                        &[0, u64::from(rht_enabled)],
+                        &[],
+                    )
+                    .map_err(failed!("routed_experts_up rht marker"))?;
+                    let (rht_seed, rht_layer) = (0u64, 0u32);
                     grouped
                         .call(charges, routed_experts_up::Args {
                             first: &from_row,
@@ -1854,6 +1863,9 @@ pub(super) fn qualify_general_routed(
                             up_scale: &unit_scale(charges, grouped, "US", "routed_experts_up", &label)?,
                             activation: shape.experts_expansion.activation,
                             chunk_div: &chunk_div(charges, grouped, "routed_experts_up", &label)?,
+                            rht: &rht_marker,
+                            rht_seed,
+                            rht_layer,
                         })
                         .map_err(failed!("routed_experts_up"))?
                         .value
@@ -2603,6 +2615,7 @@ mod tests {
                 router_norm: false,
                 shared_output_norm_epsilon: None,
                 expert_output_norm_epsilon: None,
+                input_basis: false,
             },
             norm: bf16,
             router_norm: bf16,
@@ -2640,6 +2653,7 @@ mod tests {
             shared: None,
             latent: None,
             expert_norm: None,
+            rht: None,
             tail: None,
         };
         let reads = ExpertReads::general(&charges, general_binding).unwrap();
@@ -2773,6 +2787,7 @@ mod tests {
                 router_norm: false,
                 shared_output_norm_epsilon: None,
                 expert_output_norm_epsilon: None,
+                input_basis: false,
             },
             norm: bf16,
             router_norm: bf16,
@@ -2861,6 +2876,7 @@ mod tests {
             )),
             latent: None,
             expert_norm: None,
+            rht: None,
             tail: None,
         };
         let reads = ExpertReads::general(&charges, binding).unwrap();

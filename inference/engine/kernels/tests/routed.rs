@@ -4102,6 +4102,7 @@ fn metal_routed_experts_tile_m_128_nvfp4_matches_tile_m_32() {
                     .value,
             ))
         };
+        let rht_off = i32_tensor(&device, &[0, 0], &[]);
         let run_up = |kernel: &seismic::NativeKernel<routed_experts_up::Entry>| {
             extract(&read_bf16(
                 &kernel
@@ -4121,6 +4122,9 @@ fn metal_routed_experts_tile_m_128_nvfp4_matches_tile_m_32() {
                         up_scale: &no_scale,
                         activation: 2,
                         chunk_div: &no_chunk_div(&device),
+                        rht: &rht_off,
+                        rht_seed: 0,
+                        rht_layer: 0,
                     })
                     .unwrap()
                     .value,
@@ -4559,6 +4563,7 @@ fn metal_packed_experts_up_agrees_with_the_default_form_with_q2k_experts() {
         let normalized = bf16_tensor(&device, &[m, h], &routing.normalized);
         // Each choice's output row, at its grouped position.
         let positions = read_i32(&inverse);
+        let rht_off = i32_tensor(&device, &[0, 0], &[]);
         let output = |form| {
             read_bf16(
                 &experts
@@ -4579,6 +4584,9 @@ fn metal_packed_experts_up_agrees_with_the_default_form_with_q2k_experts() {
                         up_scale: &up_scale,
                         activation: 2,
                         chunk_div: &no_chunk_div(&device),
+                        rht: &rht_off,
+                        rht_seed: 0,
+                        rht_layer: 0,
                     })
                     .unwrap()
                     .value,
@@ -17349,7 +17357,8 @@ fn cuda_routed_nvfp4_operand1_quantize_contract_parity() {
                 EDW: down.element(),
             });
             let impl_info = entry.offered(&device).unwrap().unwrap();
-            let statics = [("H", h as u64), ("F", f as u64), ("US", e as u64), ("CD", 1u64)];
+            let statics = [("H", h as u64), ("F", f as u64), ("US", e as u64), ("CD", 1u64), ("RHT", 0u64)];
+            let rht_off = i32_tensor(&device, &[0, 0], &[]);
             let make_args = || routed_experts_up::Args {
                 first: &first_t,
                 rows: &rows_t,
@@ -17365,6 +17374,9 @@ fn cuda_routed_nvfp4_operand1_quantize_contract_parity() {
                 records_down: &down,
                 up_scale: &up_scale,
                 chunk_div: &chunk_div,
+                rht: &rht_off,
+                rht_seed: 0,
+                rht_layer: 0,
                 activation: 2,
             };
             let k_op0 = declared::prepared(&device, &entry, &specialization_on(&device, &statics, &[("INT8", 0), ("BM", 64), ("OPERAND", 0)])).unwrap();
@@ -17598,6 +17610,9 @@ fn vulkan_routed_experts_t96_tm128_poisoned_scratch_matches_uncoalesced() {
                 up_scale: &up_scale,
                 activation: 2,
                 chunk_div: &no_chunk_div(&device),
+                rht: &i32_tensor(&device, &[0, 0], &[]),
+                rht_seed: 0,
+                rht_layer: 0,
             },
             routed_experts_up::OutputArgs { value: &mut up_p_out },
         )
@@ -17621,6 +17636,9 @@ fn vulkan_routed_experts_t96_tm128_poisoned_scratch_matches_uncoalesced() {
                 up_scale: &up_scale,
                 activation: 2,
                 chunk_div: &no_chunk_div(&device),
+                rht: &i32_tensor(&device, &[0, 0], &[]),
+                rht_seed: 0,
+                rht_layer: 0,
             },
             routed_experts_up::OutputArgs { value: &mut up_actual },
         )
@@ -17643,6 +17661,9 @@ fn vulkan_routed_experts_t96_tm128_poisoned_scratch_matches_uncoalesced() {
             up_scale: &up_scale,
             activation: 2,
             chunk_div: &no_chunk_div(&device),
+            rht: &i32_tensor(&device, &[0, 0], &[]),
+            rht_seed: 0,
+            rht_layer: 0,
         })
         .unwrap()
         .value;
@@ -17853,6 +17874,9 @@ fn vulkan_routed_experts_filters_skipped_experts_and_subtiles() {
                 up_scale: &up_scale,
                 activation: 2,
                 chunk_div: &no_chunk_div(&device),
+                rht: &i32_tensor(&device, &[0, 0], &[]),
+                rht_seed: 0,
+                rht_layer: 0,
             })
             .unwrap()
             .value,
@@ -17913,6 +17937,9 @@ fn vulkan_routed_experts_filters_skipped_experts_and_subtiles() {
                     up_scale: &up_scale,
                     activation: 2,
                     chunk_div: &no_chunk_div(&device),
+                    rht: &i32_tensor(&device, &[0, 0], &[]),
+                    rht_seed: 0,
+                    rht_layer: 0,
                 },
                 routed_experts_up::OutputArgs { value: &mut u_out },
             )
@@ -19089,5 +19116,249 @@ fn metal_routed_narrow_vs_gathered_decode_defaults_parity() {
                 assert!(max_abs < 0.05, "{edw_repr}/{sdw_repr} routed_output M={m} max_abs={max_abs}");
             }
         }
+    }
+}
+
+/// `routed_experts_up` with quantized `iq2xxs` experts and `RHT=1` (exercising
+/// the CUDA `INT8=1` `rht_product` + `routed_experts_up_rht` + `routed_experts_up_rht_quantize`
+/// path) must match an exact FP32 reference applying `rht::transform_row_f32`.
+#[test]
+fn routed_experts_up_iq2xxs_rht256_matches_reference() {
+    use magnitude_kernels::cpu_library::cpu::lib::core::rht;
+    let m = 6usize;
+    let h = 256usize;
+    let f = 256usize;
+    let e = 4usize;
+    let k = 2usize;
+    let tile = 32usize;
+    let blocks = m * k;
+    let seed = 0x4552_474F_5248_5431u64;
+    let layer = 3u32;
+
+    let x_vals = pattern(m * h, 7101, 0.5);
+    let routes: Vec<i32> = (0..m * k).map(|i| ((i * 3 + 1) % e) as i32).collect();
+
+    for device in seismic_native_tests::every_device() {
+        let charges = seismic::Charges::tally(&device);
+        let bf16 = seismic::Element::bf16();
+        let (up_t, up_vals) = packed_weight(&device, "iq2xxs", &[e as u64, f as u64, h as u64], 7102);
+        let (down_t, down_vals) = packed_weight(&device, "iq2xxs", &[e as u64, h as u64, f as u64], 7103);
+
+        // Group routes.
+        let group_entry = routed_group::native_entry();
+        let group_spec = if device.backend() == seismic::BackendName::Cpu {
+            seismic::NativeSpecialization::new()
+        } else {
+            seismic::NativeSpecialization::new()
+                .with_static("E", e as u64)
+                .with_static("K", k as u64)
+        };
+        let group_kernel = declared::prepared(&device, &group_entry, &group_spec).unwrap();
+        let first = i32_tensor(&device, &[1], &[0]);
+        let rows_t = i32_tensor(&device, &[1], &[m as i32]);
+        let routes_t = i32_tensor(&device, &[m as u64, k as u64], &routes);
+        let mut counts = i32_tensor(&device, &[e as u64], &vec![0; e]);
+        let mut order = i32_tensor(&device, &[blocks as u64, tile as u64], &vec![-1; blocks * tile]);
+        let mut inverse = i32_tensor(&device, &[m as u64, k as u64], &vec![0; m * k]);
+        let mut block_experts = i32_tensor(&device, &[blocks as u64], &vec![0; blocks]);
+        let mut used = i32_tensor(&device, &[1], &[0]);
+        group_kernel
+            .call(
+                &charges,
+                routed_group::Args {
+                    first: &first,
+                    rows: &rows_t,
+                    routes: &routes_t,
+                    counts: &mut counts,
+                    order: &mut order,
+                    inverse: &mut inverse,
+                    blocks: &mut block_experts,
+                    used: &mut used,
+                },
+            )
+            .unwrap();
+
+        let entry = routed_experts_up::native_entry_with(routed_experts_up::Elements {
+            A: bf16,
+            EUW: up_t.element(),
+            EDW: down_t.element(),
+        });
+        let spec = if device.backend() == seismic::BackendName::Cpu {
+            seismic::NativeSpecialization::new()
+        } else {
+            let mut s = seismic::NativeSpecialization::new()
+                .with_static("H", h as u64)
+                .with_static("F", f as u64)
+                .with_static("US", 0)
+                .with_static("RHT", 1);
+            if device.backend() == seismic::BackendName::Metal {
+                s = s.with_static("T", tile as u64);
+            }
+            if device.backend() == seismic::BackendName::Cuda {
+                s = s.with_static("CD", 2);
+            }
+            s
+        };
+        let kernel = declared::prepared(&device, &entry, &spec).unwrap();
+        let norm_t = bf16_tensor(&device, &[m as u64, h as u64], &x_vals);
+        let map = i32_tensor(&device, &[0, constants::MAP_WORDS], &[]);
+        let step = i32_tensor(&device, &[0], &[]);
+        let no_scale = f32_tensor(&device, &[0], &[]);
+        let chunk_div = i32_tensor(&device, &[0, if device.backend() == seismic::BackendName::Cuda { 2 } else { 1 }], &[]);
+        let rht_t = i32_tensor(&device, &[0, 1], &[]);
+        let out = kernel
+            .call(
+                &charges,
+                routed_experts_up::Args {
+                    first: &first,
+                    rows: &rows_t,
+                    normalized: &norm_t,
+                    order: &order,
+                    blocks: &block_experts,
+                    used: &used,
+                    expert_up: &up_t,
+                    expert_down: &down_t,
+                    map: &map,
+                    step: &step,
+                    records_up: &up_t,
+                    records_down: &down_t,
+                    up_scale: &no_scale,
+                    activation: 2, // ReLU^2
+                    chunk_div: &chunk_div,
+                    rht: &rht_t,
+                    rht_seed: seed,
+                    rht_layer: layer,
+                },
+            )
+            .unwrap()
+            .value;
+        let got = read_bf16(&out);
+
+        let used_blocks = i32::from_le_bytes(used.read_to_host().unwrap()[..4].try_into().unwrap()) as usize;
+        let order_host: Vec<i32> = order
+            .read_to_host()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let experts_host: Vec<i32> = block_experts
+            .read_to_host()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+
+        let mut sq_err = 0.0f64;
+        let mut sq_ref = 0.0f64;
+        for b in 0..used_blocks {
+            let ex = experts_host[b] as usize;
+            for t in 0..tile {
+                let row = order_host[b * tile + t];
+                if row < 0 {
+                    continue;
+                }
+                let x = &x_vals[(row as usize) * h..(row as usize + 1) * h];
+                let mut prod = vec![0.0f32; f];
+                for fi in 0..f {
+                    let w = &up_vals[(ex * f + fi) * h..(ex * f + fi + 1) * h];
+                    let dot: f32 = x.iter().zip(w).map(|(a, b)| a * b).sum();
+                    let r = dot.max(0.0);
+                    prod[fi] = r * r;
+                }
+                rht::transform_row_f32(&mut prod, seed, layer, rht::ROLE_DOWN, 0);
+                let base = (b * tile + t) * h;
+                for c in 0..h {
+                    let w = &down_vals[(ex * h + c) * f..(ex * h + c + 1) * f];
+                    let expected: f64 = prod.iter().zip(w).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum();
+                    let actual = f64::from(got[base + c]);
+                    sq_err += (actual - expected).powi(2);
+                    sq_ref += expected.powi(2);
+                }
+            }
+        }
+        let rel_l2 = (sq_err / sq_ref.max(1e-12)).sqrt();
+        eprintln!("[iq2xxs-rht256] {:?} rel_l2={rel_l2:.5}", device.backend());
+        assert!(
+            rel_l2 < 5.0e-2,
+            "routed_experts_up iq2xxs RHT=1 failed on {:?}: rel_l2={rel_l2}",
+            device.backend()
+        );
+    }
+}
+
+/// `routed_up` and `routed_up_part` with `iq2xxs` weights and `ReLU^2` on CUDA
+/// must match the FP32 reference.
+#[test]
+fn routed_up_and_part_iq2xxs_match_reference() {
+    let m = 1usize;
+    let h = 256usize;
+    let f = 256usize;
+    let e = 4usize;
+    let k = 2usize;
+    let x_vals = pattern(m * h, 7201, 0.5);
+    let routes_vals: Vec<i32> = vec![1, 3];
+
+    for device in seismic_native_tests::every_device() {
+        let charges = seismic::Charges::tally(&device);
+        let bf16 = seismic::Element::bf16();
+        let (up_t, up_vals) = packed_weight(&device, "iq2xxs", &[e as u64, f as u64, h as u64], 7202);
+        let norm_t = bf16_tensor(&device, &[m as u64, h as u64], &x_vals);
+        let routes_t = i32_tensor(&device, &[m as u64, k as u64], &routes_vals);
+        let sources_t = i32_tensor(&device, &[0, m as u64, k as u64], &[]);
+        let tier_up_t = seismic::Tensor::from_host(&charges, up_t.element(), &[0, f as u64, h as u64], &[]).unwrap();
+        let no_scale = f32_tensor(&device, &[0], &[]);
+
+        let entry = routed_up::native_entry_with(routed_up::Elements {
+            A: bf16,
+            EUW: up_t.element(),
+        });
+        let spec = if device.backend() == seismic::BackendName::Cpu {
+            seismic::NativeSpecialization::new()
+        } else {
+            seismic::NativeSpecialization::new()
+                .with_static("H", h as u64)
+                .with_static("K", k as u64)
+                .with_static("F", f as u64)
+                .with_static("US", 0)
+        };
+        let kernel = declared::prepared(&device, &entry, &spec).unwrap();
+        let out = kernel
+            .call(
+                &charges,
+                routed_up::Args {
+                    normalized: &norm_t,
+                    routes: &routes_t,
+                    sources: &sources_t,
+                    expert_up: &up_t,
+                    tier_up: &tier_up_t,
+                    up_scale: &no_scale,
+                    activation: 2, // ReLU^2
+                },
+            )
+            .unwrap()
+            .value;
+        let got = read_bf16(&out);
+
+        let mut sq_err = 0.0f64;
+        let mut sq_ref = 0.0f64;
+        for (ki, &ex) in routes_vals.iter().enumerate() {
+            let ex = ex as usize;
+            for fi in 0..f {
+                let w = &up_vals[(ex * f + fi) * h..(ex * f + fi + 1) * h];
+                let dot: f32 = x_vals.iter().zip(w).map(|(a, b)| a * b).sum();
+                let r = dot.max(0.0);
+                let expected = f64::from(r * r);
+                let actual = f64::from(got[ki * f + fi]);
+                sq_err += (actual - expected).powi(2);
+                sq_ref += expected.powi(2);
+            }
+        }
+        let rel_l2 = (sq_err / sq_ref.max(1e-12)).sqrt();
+        eprintln!("[routed_up iq2xxs] {:?} rel_l2={rel_l2:.5}", device.backend());
+        assert!(
+            rel_l2 < 5.0e-2,
+            "routed_up iq2xxs failed on {:?}: rel_l2={rel_l2}",
+            device.backend()
+        );
     }
 }

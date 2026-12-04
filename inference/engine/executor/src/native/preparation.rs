@@ -55,7 +55,7 @@ use magnitude_family_contracts::{
     ModelDefinition, SublayerIndex, WeightKind, WeightScope,
 };
 use magnitude_kernels::{
-    attention_append_dense, attention_rel_bias, candidate_blocks, candidate_rows,
+    attention_append_dense, attention_rel_bias, block_fwht_256, candidate_blocks, candidate_rows,
     cluster_token_rows,
     conditioning_overlay, corrector_attention,
     corrector_factors, corrector_features, corrector_nodes, corrector_path, corrector_rows,
@@ -3851,6 +3851,16 @@ impl<'a> Preparation<'a> {
             }
             None => None,
         };
+        let rht = if binding.shape.input_basis {
+            Some(fixed!(
+                self.spec,
+                block_fwht_256,
+                format!("A={}", activation.name()),
+                block_fwht_256::Elements { A: activation }
+            ))
+        } else {
+            None
+        };
         let tail = match binding.tail {
             SublayerTail::Residual => None,
             SublayerTail::PostNorm { norm, .. } => Some(
@@ -3890,6 +3900,11 @@ impl<'a> Preparation<'a> {
                     Some(None) => return Ok(None),
                     None => None,
                 };
+                let rht = match rht {
+                    Some(Some(rht)) => Some(rht),
+                    Some(None) => return Ok(None),
+                    None => None,
+                };
                 let tail = match tail {
                     Some(Some(tail)) => Some(tail),
                     Some(None) => return Ok(None),
@@ -3904,6 +3919,7 @@ impl<'a> Preparation<'a> {
                     shared,
                     latent,
                     expert_norm,
+                    rht,
                     tail,
                 })
             }

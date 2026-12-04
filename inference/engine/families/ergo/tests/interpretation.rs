@@ -7,8 +7,8 @@ use magnitude_family_contracts::{
     ActivationDType, ActivationFunction, EmbeddingScale, ExitNorm, ExpertSelection, FamilyId,
     FeedForwardUp, HeadNorm, HistoryRows, ImportTransform, InputNorm, ModelFamily, Operator,
     OutputForm, QueryProjection, ResidualForm, Rotary, RotaryLayout, RouteNormalization,
-    RouterInput, RowProducer, ScaleCodes, ScaledActivations, ScoreFunction, SharedExpertGate,
-    TokenDomain, ValueSource,
+    RoutedInputBasis, RouterInput, RowProducer, ScaleCodes, ScaledActivations, ScoreFunction,
+    SharedExpertGate, TokenDomain, ValueSource,
 };
 use magnitude_family_ergo::{ErgoFamily, inspect_components};
 
@@ -687,4 +687,162 @@ fn accepts_squeezed_unit_axis_post_norm_and_residual_scale_vectors() {
         }
         other => panic!("expected GatedPostNorm, got {other:?}"),
     }
+}
+
+fn build_rht256_ergo_directory(seed: u64) -> Directory {
+    let spec = SyntheticErgo {
+        hidden: 256,
+        moe_ffn: 256,
+        shared_ffn: 256,
+        dense_ffn: 256,
+        ..SyntheticErgo::default()
+    };
+    let mut dir = build_ergo_directory(&spec);
+    dir.metadata.push(kv_u32("magnitude.input_basis.version", 1));
+    dir.metadata.push(kv_str("magnitude.input_basis.kind", "rht256"));
+    dir.metadata.push(kv_u32("magnitude.input_basis.seed", seed));
+    for t in &mut dir.tensors {
+        if let Some(stem) = t.name.strip_suffix("ffn_up_exps.weight") {
+            t.name = format!("{stem}ffn_up_exps.rht256.weight");
+        } else if let Some(stem) = t.name.strip_suffix("ffn_down_exps.weight") {
+            t.name = format!("{stem}ffn_down_exps.rht256.weight");
+        }
+    }
+    dir
+}
+
+#[test]
+fn interprets_rht256_ergo_model() {
+    let seed = 0x517C_C1B7_2722_0A95u64;
+    let dir = build_rht256_ergo_directory(seed);
+    let def = inspect_components(&dir, None, identity()).expect("valid rht256 Ergo definition");
+    def.validate().expect("rht256 definition validates");
+
+    // Dense blk.0 remains canonical.
+    assert!(matches!(def.decoder.blocks[0].sublayers[1].op, Operator::DenseFfn(_)));
+
+    // MoE layers 1..4 carry Rht256 basis and bind .rht256.weight; router & shared stay canonical.
+    for layer in 1..4u32 {
+        let Operator::RoutedFfn(moe) = &def.decoder.blocks[layer as usize].sublayers[1].op else {
+            panic!("expected RoutedFfn at layer {layer}");
+        };
+        assert_eq!(moe.input_basis, Some(RoutedInputBasis::Rht256 { seed, layer }));
+        assert_eq!(moe.router.weight.name, format!("blk.{layer}.ffn_gate_inp.weight"));
+        let FeedForwardUp::Plain { up, .. } = &moe.expert_up else {
+            panic!("expected plain expert_up");
+        };
+        assert_eq!(up.name, format!("blk.{layer}.ffn_up_exps.rht256.weight"));
+        assert_eq!(
+            moe.expert_down.name,
+            format!("blk.{layer}.ffn_down_exps.rht256.weight")
+        );
+        let shared = moe.shared.as_ref().expect("shared expert");
+        let FeedForwardUp::Plain { up: shared_up, .. } = &shared.up else {
+            panic!("expected plain shared up");
+        };
+        assert_eq!(shared_up.name, format!("blk.{layer}.ffn_up_shexp.weight"));
+        assert_eq!(shared.down.name, format!("blk.{layer}.ffn_down_shexp.weight"));
+    }
+}
+
+#[test]
+fn rejects_rht256_contract_violations() {
+    let seed = 0x517C_C1B7_2722_0A95u64;
+
+    // 1. Mixed canonical + rht256 aliases on the same layer.
+    let mut mixed = build_rht256_ergo_directory(seed);
+    mixed.tensors.push(tensor(
+        "blk.1.ffn_up_exps.weight",
+        vec![8, 256, 256],
+        Encoding::Mxfp4,
+    ));
+    let err = inspect_components(&mixed, None, identity()).unwrap_err();
+    assert!(
+        err.detail.contains("cannot coexist"),
+        "expected coexistence error, got: {err}"
+    );
+
+    // 2. Missing pair (drop blk.1 down .rht256.weight).
+    let mut missing_pair = build_rht256_ergo_directory(seed);
+    missing_pair
+        .tensors
+        .retain(|t| t.name != "blk.1.ffn_down_exps.rht256.weight");
+    assert!(inspect_components(&missing_pair, None, identity()).is_err());
+
+    // 3. Rotated weights without magnitude.input_basis metadata.
+    let mut no_meta = build_rht256_ergo_directory(seed);
+    no_meta
+        .metadata
+        .retain(|m| !m.name.starts_with("magnitude.input_basis."));
+    let err = inspect_components(&no_meta, None, identity()).unwrap_err();
+    assert!(
+        err.detail.contains("without magnitude.input_basis metadata"),
+        "expected missing metadata error, got: {err}"
+    );
+
+    // 4. Unsupported version.
+    let mut bad_ver = build_rht256_ergo_directory(seed);
+    for entry in &mut bad_ver.metadata {
+        if entry.name == "magnitude.input_basis.version" {
+            entry.value = Value::Scalar(Scalar::Unsigned(2));
+        }
+    }
+    let err = inspect_components(&bad_ver, None, identity()).unwrap_err();
+    assert!(
+        err.detail.contains("magnitude.input_basis.version"),
+        "expected version error, got: {err}"
+    );
+
+    // 5. Unsupported kind.
+    let mut bad_kind = build_rht256_ergo_directory(seed);
+    for entry in &mut bad_kind.metadata {
+        if entry.name == "magnitude.input_basis.kind" {
+            entry.value = Value::Scalar(Scalar::String("rht128".into()));
+        }
+    }
+    let err = inspect_components(&bad_kind, None, identity()).unwrap_err();
+    assert!(
+        err.detail.contains("magnitude.input_basis.kind"),
+        "expected kind error, got: {err}"
+    );
+
+    // 6. Missing seed key.
+    let mut no_seed = build_rht256_ergo_directory(seed);
+    no_seed
+        .metadata
+        .retain(|m| m.name != "magnitude.input_basis.seed");
+    assert!(inspect_components(&no_seed, None, identity()).is_err());
+
+    // 7. Unknown key under magnitude.input_basis.*.
+    let mut unknown_key = build_rht256_ergo_directory(seed);
+    unknown_key
+        .metadata
+        .push(kv_u32("magnitude.input_basis.extra", 1));
+    assert!(inspect_components(&unknown_key, None, identity()).is_err());
+
+    // 8. Duplicate tensor name.
+    let mut dup = build_rht256_ergo_directory(seed);
+    let clone = dup.tensors[0].clone();
+    dup.tensors.push(clone);
+    let err = inspect_components(&dup, None, identity()).unwrap_err();
+    assert!(
+        err.detail.contains("duplicate tensor name"),
+        "expected duplicate tensor error, got: {err}"
+    );
+
+    // 9. H or F not divisible by 256.
+    let bad_dims_spec = SyntheticErgo {
+        hidden: 128,
+        moe_ffn: 256,
+        ..SyntheticErgo::default()
+    };
+    let mut bad_dims = build_ergo_directory(&bad_dims_spec);
+    bad_dims.metadata.push(kv_u32("magnitude.input_basis.version", 1));
+    bad_dims.metadata.push(kv_str("magnitude.input_basis.kind", "rht256"));
+    bad_dims.metadata.push(kv_u32("magnitude.input_basis.seed", seed));
+    let err = inspect_components(&bad_dims, None, identity()).unwrap_err();
+    assert!(
+        err.detail.contains("divisible by 256"),
+        "expected divisibility error, got: {err}"
+    );
 }

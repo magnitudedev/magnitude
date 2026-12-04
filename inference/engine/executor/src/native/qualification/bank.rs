@@ -2025,6 +2025,7 @@ mod tests {
                 router_norm: false,
                 shared_output_norm_epsilon: None,
                 expert_output_norm_epsilon: None,
+                input_basis: false,
             },
             norm: bf16,
             router_norm: bf16,
@@ -2068,6 +2069,7 @@ mod tests {
             shared: None,
             latent: None,
             expert_norm: None,
+            rht: None,
             tail: None,
         };
         let select = prepare(&device, routed_select_streamed::native_entry_with(routed_select_streamed::Elements {
@@ -2083,6 +2085,7 @@ mod tests {
                 function: binding.shape.experts_expansion.activation,
                 limit: binding.shape.experts_expansion.limit,
                 expert_output_norm: binding.shape.expert_output_norm_epsilon,
+                input_basis: binding.shape.input_basis,
             };
             kernels.site = Some(BankSite {
                 request: prepare(&device, routed_site_request::native_entry_with(routed_site_request::Elements { A: bf16 }), &statics),

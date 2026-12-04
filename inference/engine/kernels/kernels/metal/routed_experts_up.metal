@@ -17,6 +17,7 @@
 #define KERNEL_A SEISMIC_ELEMENT_A
 #define KERNEL_W0 SEISMIC_EXPERT_UP
 #define KERNEL_W1 SEISMIC_EXPERT_DOWN
+#include "lib/core/rht.h"
 #include "lib/routed/routed.h"
 #include "lib/projection/packing.h"
 #include "lib/projection/operator.h"
@@ -407,6 +408,35 @@ kernel void routed_experts_up_unpacked(EXPERTS_UP_ARGUMENTS, PROJECTION_TILE_ARG
     const auto out = routed::positioned(EXPERTS_UP_PRODUCTS(block), first_row);
     projection::gemm_halves<packets::W0>(in, out, up, first_row + EXPERTS_UP_LIVE(block), uint(SEISMIC_DIM_F),
         uint(SEISMIC_DIM_H), tile.y, tile.x, shared, sg, lane);
+}
+#endif
+
+#ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_RHT
+kernel void routed_experts_up_rht(EXPERTS_UP_ARGUMENTS,
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const ulong item = ulong(group.y);
+    const ulong block = item / SEISMIC_DIM_T;
+    const int used_blocks = used[0];
+    if (used_blocks <= 0 || block >= ulong(used_blocks))
+        return;
+    const ulong tile_row = item % SEISMIC_DIM_T;
+    if (order[block * SEISMIC_ORDER_STRIDE_0 + tile_row * SEISMIC_ORDER_STRIDE_1] < 0)
+        return;
+    if (routed_expert_slot(map, step, blocks[block * SEISMIC_BLOCKS_STRIDE_0], seismic_words) == -1)
+        return;
+    const ulong f_block = ulong(group.x);
+    const ulong col = f_block * 256ul + ulong(lane) * 8ul;
+    device routed::Act::storage *row_ptr =
+        reinterpret_cast<device routed::Act::storage *>(product) + item * SEISMIC_DIM_F + col;
+    const float4 lo = routed::Act::load4(row_ptr);
+    const float4 hi = routed::Act::load4(row_ptr + 4ul);
+    float v[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    rht::fwht_256_simdgroup(v, SEISMIC_PARAM_RHT_SEED, uint(SEISMIC_PARAM_RHT_LAYER), 1u, uint(f_block), lane);
+    const element::Out<routed::Act> out =
+        element::out_over_scratch<routed::Act>(product).offset(item * SEISMIC_DIM_F);
+    out.put4(col, float4(v[0], v[1], v[2], v[3]));
+    out.put4(col + 4ul, float4(v[4], v[5], v[6], v[7]));
 }
 #endif
 

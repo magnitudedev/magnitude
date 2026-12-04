@@ -547,6 +547,7 @@ pub fn sinkhorn_fixture_definition_over(
                 expert_down: descriptor(&name("ffn_down_exps"), &[EXPERTS, hidden, FEATURES]),
                 expert_scale: None,
                 expert_output_norm: None,
+                input_basis: None,
                 latent: None,
                 shared: None,
             }));
@@ -760,6 +761,7 @@ pub fn glm_slice_b_fixture() -> (ModelDefinition, PackageManifest) {
         expert_down: fp8("ffn_down_exps", &[EXPERTS, hidden, FEATURES]),
         expert_scale: None,
         expert_output_norm: None,
+        input_basis: None,
         latent: None,
         shared: Some(SharedExpert {
             intermediate: FEATURES,
@@ -1008,6 +1010,7 @@ pub fn qwen4exp_fixture_definition_of(attention_blocks: u64, experts: u64) -> Mo
             expert_down: descriptor(&name("ffn_down_exps"), &[experts, hidden, FEATURES]),
             expert_scale: None,
             expert_output_norm: None,
+            input_basis: None,
             latent: None,
             shared: Some(SharedExpert {
                 intermediate: FEATURES,
@@ -1311,6 +1314,7 @@ pub fn routed_fixture_definition(shape: RoutedShape) -> ModelDefinition {
             expert_down: descriptor(&name("ffn_down_exps"), &[experts, hidden, intermediate]),
             expert_scale: None,
             expert_output_norm: None,
+            input_basis: None,
             latent: None,
             shared: None,
         };

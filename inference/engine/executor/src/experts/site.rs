@@ -67,7 +67,7 @@ pub(in crate::experts) use super::exchange::FAILED;
 use super::source::Records;
 use magnitude_family_contracts::GluLimit;
 use magnitude_kernels::constants;
-use magnitude_kernels::cpu_library::cpu::lib::core::functions;
+use magnitude_kernels::cpu_library::cpu::lib::core::{functions, rht};
 use magnitude_kernels::cpu_library::cpu::lib::projection::projection;
 use seismic::cpu::quant::{self, Q8Block, Q8Tile};
 use seismic::cpu::{F32, Weights};
@@ -218,11 +218,20 @@ pub(crate) struct SiteShape {
     pub limit: Option<GluLimit>,
     /// Per-expert output RMSNorm epsilon as F32 bits, when present.
     pub expert_output_norm: Option<u32>,
+    /// Online `rht256` input-basis rotation `(seed, layer)`, when present.
+    pub input_basis: Option<(u64, u32)>,
 }
 
 impl SiteShape {
-    /// The extents of a site of form `form`.
-    pub(crate) fn of(form: &crate::assessment::CpuForm) -> Result<Self, String> {
+    /// The extents of a site of form `form`, with per-layer `input_basis`
+    /// `(seed, layer)` parameters matching `form.input_basis`.
+    pub(crate) fn of(
+        form: &crate::assessment::CpuForm,
+        input_basis: Option<(u64, u32)>,
+    ) -> Result<Self, String> {
+        if form.input_basis != input_basis.is_some() {
+            return Err("site form input_basis disagrees with layer input_basis".to_owned());
+        }
         let to = |value: u64| usize::try_from(value).map_err(|_| "site extents exceed the host".to_owned());
         Ok(Self {
             table: magnitude_kernels::SlotTable::site(form.flight, form.widest),
@@ -234,6 +243,7 @@ impl SiteShape {
             function: form.function,
             limit: form.limit,
             expert_output_norm: form.expert_output_norm,
+            input_basis,
         })
     }
 
@@ -1156,7 +1166,7 @@ impl Work {
         let hidden_blocks = quant::blocks(shape.hidden);
         let feat_blocks = quant::blocks(shape.features);
         let total_groups = self.experts.len() * shape.features.div_ceil(quant::Q8_GROUP);
-        self.no_k_split = total_groups >= 2 * self.workers;
+        self.no_k_split = self.shape.input_basis.is_none() && total_groups >= 2 * self.workers;
 
         let x_len = rows * shape.hidden;
         if self.x.len() < x_len {
@@ -1329,6 +1339,9 @@ impl Work {
         // SAFETY: this row's activations are this unit's alone.
         let x = unsafe { writable(&self.x[named * hidden..][..hidden]) };
         x.copy_from_slice(input);
+        if let Some((seed, layer)) = self.shape.input_basis {
+            rht::transform_row_f32(x, seed, layer, rht::ROLE_UP, 0);
+        }
         let expert = &self.experts[self.entry_experts[named]];
         if let Some(tiles_at) = expert.x_tiles_at {
             let local = named - expert.at;
@@ -1633,6 +1646,12 @@ impl Work {
                     }
                     self.activate(expert, out, &up[..width]);
                 }
+            }
+            if let Some((seed, layer)) = self.shape.input_basis {
+                let block_slice: &mut [f32; rht::BLOCK_SIZE] = products
+                    .try_into()
+                    .expect("rht256 requires complete 256-element blocks");
+                rht::transform_block_f32(block_slice, seed, layer, rht::ROLE_DOWN, block as u32);
             }
             if let Some(tiles_at) = expert.down_tiles_at {
                 let mut q = Q8Block::ZERO;

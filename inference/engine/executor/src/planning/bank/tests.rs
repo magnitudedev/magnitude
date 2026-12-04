@@ -264,6 +264,7 @@ fn bank_of(groups: &[usize], slots: u64, experts: impl Fn(usize) -> u64, form: R
                     resident: form.each(|_| Ok::<_, ()>(resident())).unwrap(),
                     shared_down: None,
                     expert_output_norm: false,
+                    input_basis: None,
                 });
             }
             BankGroup {
@@ -3791,6 +3792,7 @@ fn floor_with_paths_uses_per_group_tier_reserve_on_multi_group_unified_bank() {
         host: HostTier::Unified(Parking::InKernels),
         has_side_queue: false,
         wddm: false,
+        site_workers: 1,
     };
     let load = base
         .with_whole_expert_bank(&definition, None, 1, FlightDepth::PIPELINED, substrate)

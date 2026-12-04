@@ -288,10 +288,18 @@ enum FeedForwardShapeKey {
         shared_intermediate: Option<u64>,
         normalization: RouteNormalization,
     },
-    GeneralRouted(GeneralRoutedShape),
+    GeneralRouted {
+        shape: GeneralRoutedShape,
+        /// Per-layer `rht256` `(seed, layer)` is baked into the sealed block
+        /// graph (`block_fwht_256` / `routed_experts_up`), so blocks with
+        /// distinct layers must not share a sealed graph even though they
+        /// share one `GeneralRoutedShape` / `GeneralRoutedBinding`.
+        input_basis: Option<magnitude_family_contracts::RoutedInputBasis>,
+    },
     Parallel {
         dense: DenseShapeKey,
         routed: GeneralRoutedShape,
+        input_basis: Option<magnitude_family_contracts::RoutedInputBasis>,
     },
 }
 
@@ -1011,13 +1019,15 @@ fn block_geometry_shape<'a>(
                     shared_intermediate: operator.shared.as_ref().map(|shared| shared.intermediate),
                     normalization: operator.router.normalization,
                 },
-                FeedForward::GeneralRouted(routed) => FeedForwardShapeKey::GeneralRouted(
-                    GeneralRoutedShape::of(0, routed).map_err(|error| error.to_string())?,
-                ),
+                FeedForward::GeneralRouted(routed) => FeedForwardShapeKey::GeneralRouted {
+                    shape: GeneralRoutedShape::of(0, routed).map_err(|error| error.to_string())?,
+                    input_basis: routed.input_basis,
+                },
                 FeedForward::Parallel(branches) => FeedForwardShapeKey::Parallel {
                     dense: dense_shape_key(branches.dense),
                     routed: GeneralRoutedShape::of(0, branches.routed)
                         .map_err(|error| error.to_string())?,
+                    input_basis: branches.routed.input_basis,
                 },
             };
             Ok((op, post_norm_epsilon(feed_forward.output).map(f64::to_bits)))

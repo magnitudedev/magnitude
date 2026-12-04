@@ -311,6 +311,7 @@ fn synthetic_routed_definition(
         },
         down: w("blk.0.ffn_down_shexp.weight", vec![hidden, s]),
         gate: SharedExpertGate::Sigmoid(w("blk.0.ffn_gate_inp_shexp.weight", vec![hidden])),
+        output_norm: None,
     });
     let routed = RoutedFfn {
         experts,
@@ -333,6 +334,8 @@ fn synthetic_routed_definition(
         },
         expert_down: w("blk.0.ffn_down_exps.weight", vec![experts, hidden, expert_inter]),
         expert_scale: None,
+        expert_output_norm: None,
+        input_basis: None,
         latent: None,
         shared,
     };

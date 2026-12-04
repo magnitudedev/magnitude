@@ -269,6 +269,15 @@ pub(crate) fn chunk_div(
     table.slice_leading(0, 0).reshape(&[0, div.max(1)])
 }
 
+/// A zero-row host marker carrying `RHT` (`0` or `1`) as its trailing static
+/// dimension for `routed_experts_up`.
+pub(crate) fn rht_flag(
+    table: &seismic::WorkflowTensor,
+    enabled: bool,
+) -> seismic::WorkflowTensorView {
+    table.slice_leading(0, 0).reshape(&[0, u64::from(enabled)])
+}
+
 /// How a sublayer's consumer entry forms its input row (`form_input`):
 /// the sum of `parts` partial rows, normalized by the sublayer's input norm
 /// when `normalized`.

@@ -6273,6 +6273,7 @@ impl ShardedRank {
                                         &self.load_plan,
                                         ffn_scope,
                                         &gen_shape,
+                                        routed_op.input_basis,
                                         None,
                                         &dummy_bank,
                                     )
@@ -6769,6 +6770,7 @@ impl ShardedRank {
                                 &self.load_plan,
                                 ffn_scope,
                                 &gen_shape,
+                                routed_op.input_basis,
                                 None,
                                 &bank,
                             )
@@ -20271,6 +20273,7 @@ mod tests {
                 } else {
                     SharedExpertGate::None
                 },
+                output_norm: None,
             });
         }
         def.validate().expect("test routed MoE definition valid");
@@ -21062,6 +21065,7 @@ mod tests {
                         load_plan,
                         ffn_scope,
                         &gen_shape,
+                        routed_op.input_basis,
                         None,
                         &LayerBank::<NativeGraph>::Held,
                     )
@@ -21867,6 +21871,7 @@ mod tests {
                             load_plan,
                             ffn_scope,
                             &gen_shape,
+                            routed_op.input_basis,
                             None,
                             &LayerBank::<NativeGraph>::Held,
                         )

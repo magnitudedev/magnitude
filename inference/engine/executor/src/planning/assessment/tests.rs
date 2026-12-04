@@ -509,6 +509,7 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
         expert_down: descriptor("expert_down", &[4, hidden, 64]),
         expert_scale: None,
         expert_output_norm: None,
+        input_basis: None,
         latent: None,
         shared: Some(SharedExpert {
             intermediate: 64,

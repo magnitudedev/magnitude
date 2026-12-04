@@ -168,6 +168,7 @@ pub fn routed(weight: &mut BindWeight, form: RoutedForm) -> Result<RoutedFfn, Fa
         expert_down: weight("ffn_down_exps.weight", &[experts, hidden, intermediate])?,
         expert_scale: None,
         expert_output_norm: None,
+        input_basis: None,
         latent: None,
         shared,
     })

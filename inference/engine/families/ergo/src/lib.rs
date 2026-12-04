@@ -28,10 +28,11 @@ use magnitude_family_contracts::{
     FamilyId, FeedForwardUp, HeadNorm, HistoryRows, HistorySource, ImportTransform, InputNorm,
     InputSemantics, MediaRowAttention, ModelDefinition, Operator, OutputForm, OutputProjection,
     ProjectedRows, QueryKeys, QueryProjection, ResidualForm, RmsNorm, Rotary, RouteNormalization,
-    RoutedFfn, Router, RouterInput, RowProducer, RowRounding, ScoreFunction, SharedExpert,
-    SharedExpertGate, Sublayer, TokenDomain, ValueNorm, ValueSource, WeightDescriptor,
-    checked_product,
+    RoutedFfn, RoutedInputBasis, Router, RouterInput, RowProducer, RowRounding, ScoreFunction,
+    SharedExpert, SharedExpertGate, Sublayer, TokenDomain, ValueNorm, ValueSource,
+    WeightDescriptor, checked_product,
 };
+use std::collections::HashSet;
 
 /// The GGUF architecture and family identity.
 pub const ARCHITECTURE: &str = "ergo";
@@ -51,6 +52,139 @@ pub fn recognize(directory: &Directory) -> Result<(), FamilyError> {
 
 fn product(dimensions: &[u64]) -> Result<u64, FamilyError> {
     checked_product(dimensions).map_err(|error| FamilyError::invalid(error.to_string()))
+}
+
+const INPUT_BASIS_PREFIX: &str = "magnitude.input_basis.";
+const INPUT_BASIS_VERSION_KEY: &str = "magnitude.input_basis.version";
+const INPUT_BASIS_KIND_KEY: &str = "magnitude.input_basis.kind";
+const INPUT_BASIS_SEED_KEY: &str = "magnitude.input_basis.seed";
+const INPUT_BASIS_VERSION_V1: u64 = 1;
+const INPUT_BASIS_KIND_RHT256: &str = "rht256";
+const RHT256_BLOCK_SIZE: u64 = 256;
+
+/// Parse and strictly validate optional `magnitude.input_basis.*` metadata.
+///
+/// Returns `Ok(Some(seed))` for a valid v1 `rht256` declaration, `Ok(None)`
+/// when no `magnitude.input_basis.*` keys exist, and `Err` on any partial,
+/// duplicate, unknown, or unsupported declaration.
+fn parse_input_basis_seed(directory: &Directory) -> Result<Option<u64>, FamilyError> {
+    let mut version: Option<&Value> = None;
+    let mut kind: Option<&Value> = None;
+    let mut seed: Option<&Value> = None;
+
+    for entry in &directory.metadata {
+        if !entry.name.starts_with(INPUT_BASIS_PREFIX) {
+            continue;
+        }
+        match entry.name.as_str() {
+            INPUT_BASIS_VERSION_KEY => {
+                if version.replace(&entry.value).is_some() {
+                    return Err(FamilyError::metadata(
+                        INPUT_BASIS_VERSION_KEY,
+                        "duplicate metadata key",
+                    ));
+                }
+            }
+            INPUT_BASIS_KIND_KEY => {
+                if kind.replace(&entry.value).is_some() {
+                    return Err(FamilyError::metadata(
+                        INPUT_BASIS_KIND_KEY,
+                        "duplicate metadata key",
+                    ));
+                }
+            }
+            INPUT_BASIS_SEED_KEY => {
+                if seed.replace(&entry.value).is_some() {
+                    return Err(FamilyError::metadata(
+                        INPUT_BASIS_SEED_KEY,
+                        "duplicate metadata key",
+                    ));
+                }
+            }
+            unknown => {
+                return Err(FamilyError::metadata(
+                    unknown,
+                    format!("unsupported input_basis metadata key {unknown}"),
+                ));
+            }
+        }
+    }
+
+    if version.is_none() && kind.is_none() && seed.is_none() {
+        return Ok(None);
+    }
+
+    let version_val = version
+        .ok_or_else(|| {
+            FamilyError::missing_metadata(
+                INPUT_BASIS_VERSION_KEY,
+                "missing magnitude.input_basis.version",
+            )
+        })?
+        .unsigned()
+        .ok_or_else(|| {
+            FamilyError::metadata(
+                INPUT_BASIS_VERSION_KEY,
+                "magnitude.input_basis.version must be an unsigned integer",
+            )
+        })?;
+    if version_val != INPUT_BASIS_VERSION_V1 {
+        return Err(FamilyError::metadata(
+            INPUT_BASIS_VERSION_KEY,
+            format!("unsupported magnitude.input_basis.version {version_val} (expected {INPUT_BASIS_VERSION_V1})"),
+        ));
+    }
+
+    let kind_val = kind
+        .ok_or_else(|| {
+            FamilyError::missing_metadata(
+                INPUT_BASIS_KIND_KEY,
+                "missing magnitude.input_basis.kind",
+            )
+        })?
+        .string()
+        .ok_or_else(|| {
+            FamilyError::metadata(
+                INPUT_BASIS_KIND_KEY,
+                "magnitude.input_basis.kind must be a string",
+            )
+        })?;
+    if kind_val != INPUT_BASIS_KIND_RHT256 {
+        return Err(FamilyError::metadata(
+            INPUT_BASIS_KIND_KEY,
+            format!("unsupported magnitude.input_basis.kind {kind_val:?} (expected {INPUT_BASIS_KIND_RHT256:?})"),
+        ));
+    }
+
+    let seed_val = seed
+        .ok_or_else(|| {
+            FamilyError::missing_metadata(
+                INPUT_BASIS_SEED_KEY,
+                "missing magnitude.input_basis.seed",
+            )
+        })?
+        .unsigned()
+        .ok_or_else(|| {
+            FamilyError::metadata(
+                INPUT_BASIS_SEED_KEY,
+                "magnitude.input_basis.seed must be an unsigned integer (u64)",
+            )
+        })?;
+
+    Ok(Some(seed_val))
+}
+
+fn reject_duplicate_tensor_names(directory: &Directory) -> Result<(), FamilyError> {
+    let mut seen = HashSet::with_capacity(directory.tensors.len());
+    for tensor in &directory.tensors {
+        if !seen.insert(tensor.name.as_str()) {
+            return Err(FamilyError::invalid(format!(
+                "duplicate tensor name {:?}",
+                tensor.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 struct Experts {
@@ -75,6 +209,7 @@ struct Geometry {
     half_split: ImportTransform,
     dense_ffn: Option<u64>,
     experts: Option<Experts>,
+    rht256_seed: Option<u64>,
 }
 
 impl Geometry {
@@ -204,14 +339,42 @@ impl Geometry {
             })?;
             let router_w = tensors.bind(&format!("{p}ffn_gate_inp.weight"), &[e.count, hidden])?;
             let router_bias = tensors.bind(&format!("{p}exp_probs_b.bias"), &[e.count])?;
-            let exp_up = tensors.bind(
-                &format!("{p}ffn_up_exps.weight"),
-                &[e.count, e.intermediate, hidden],
-            )?;
-            let exp_down = tensors.bind(
-                &format!("{p}ffn_down_exps.weight"),
-                &[e.count, hidden, e.intermediate],
-            )?;
+            let canon_up = format!("{p}ffn_up_exps.weight");
+            let canon_down = format!("{p}ffn_down_exps.weight");
+            let rot_up = format!("{p}ffn_up_exps.rht256.weight");
+            let rot_down = format!("{p}ffn_down_exps.rht256.weight");
+            let (exp_up, exp_down, input_basis) = match self.rht256_seed {
+                Some(seed) => {
+                    if tensors.contains(&canon_up) || tensors.contains(&canon_down) {
+                        return Err(FamilyError::invalid(format!(
+                            "Ergo layer {layer}: canonical and rht256 routed expert weights cannot coexist"
+                        )));
+                    }
+                    let exp_up = tensors.bind(&rot_up, &[e.count, e.intermediate, hidden])?;
+                    let exp_down = tensors.bind(&rot_down, &[e.count, hidden, e.intermediate])?;
+                    let layer_u32 = u32::try_from(layer).map_err(|_| {
+                        FamilyError::invalid(format!("Ergo layer index {layer} exceeds u32"))
+                    })?;
+                    (
+                        exp_up,
+                        exp_down,
+                        Some(RoutedInputBasis::Rht256 {
+                            seed,
+                            layer: layer_u32,
+                        }),
+                    )
+                }
+                None => {
+                    if tensors.contains(&rot_up) || tensors.contains(&rot_down) {
+                        return Err(FamilyError::invalid(format!(
+                            "Ergo layer {layer}: found rht256 routed expert weight without magnitude.input_basis metadata"
+                        )));
+                    }
+                    let exp_up = tensors.bind(&canon_up, &[e.count, e.intermediate, hidden])?;
+                    let exp_down = tensors.bind(&canon_down, &[e.count, hidden, e.intermediate])?;
+                    (exp_up, exp_down, None)
+                }
+            };
             let exp_out_norm = self.rms(tensors.bind(
                 &format!("{p}ffn_exp_out_norm.weight"),
                 &[e.count, hidden],
@@ -249,6 +412,7 @@ impl Geometry {
                 expert_down: exp_down,
                 expert_scale: None,
                 expert_output_norm: Some(exp_out_norm),
+                input_basis,
                 latent: None,
                 shared: Some(SharedExpert {
                     intermediate: e.shared_intermediate,
@@ -330,6 +494,8 @@ pub fn inspect_components(
     if projector.is_some() {
         return Err(FamilyError::mismatch("Ergo has no vision projector"));
     }
+    reject_duplicate_tensor_names(directory)?;
+    let rht256_seed = parse_input_basis_seed(directory)?;
 
     let m = Metadata::new(directory, ARCHITECTURE);
     let block_count = m.bounded_block_count("block_count")?;
@@ -401,6 +567,27 @@ pub fn inspect_components(
         }
     };
 
+    if rht256_seed.is_some() {
+        let Some(ref e) = experts else {
+            return Err(FamilyError::invalid(
+                "Ergo: magnitude.input_basis requires MoE layers",
+            ));
+        };
+        if !layer_is_moe.iter().any(|&moe| moe) {
+            return Err(FamilyError::invalid(
+                "Ergo: magnitude.input_basis requires at least one MoE layer",
+            ));
+        }
+        if !hidden.is_multiple_of(RHT256_BLOCK_SIZE)
+            || !e.intermediate.is_multiple_of(RHT256_BLOCK_SIZE)
+        {
+            return Err(FamilyError::invalid(format!(
+                "Ergo: rht256 input basis requires embedding_length ({hidden}) and expert_feed_forward_length ({}) to be divisible by {RHT256_BLOCK_SIZE}",
+                e.intermediate
+            )));
+        }
+    }
+
     let geometry = Geometry {
         hidden,
         heads,
@@ -415,6 +602,7 @@ pub fn inspect_components(
         half_split,
         dense_ffn,
         experts,
+        rht256_seed,
     };
 
     let mut tensors = Tensors::new(&m)?;
