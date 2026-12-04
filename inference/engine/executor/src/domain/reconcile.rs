@@ -93,6 +93,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         "invariant violated: an encoded image's features are already installed"
                     );
                 }
+                // Once all images of every resident request are encoded,
+                // transition `vision_component` immediately to evictable
+                // `CacheKind::Vision` so subsequent prefill, drafter restore,
+                // or bank growth can reclaim its VRAM without waiting for the
+                // request to close.
+                self.idle_optional();
                 Ok(())
             }
             PendingPayload::Target {

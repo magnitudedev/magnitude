@@ -195,6 +195,7 @@ fn main_charge(base: &AssessmentMemoryCharge, backend: BackendName) -> Assessmen
             .target_upload_peak_bytes
             .max(bounds.head_upload_peak_bytes)
             .max(bounds.component_upload_bytes),
+        components: None,
         ..base.clone()
     }
 }

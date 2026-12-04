@@ -161,12 +161,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.requests.is_empty()
     }
 
-    /// Whether no open request carries images: vision weights are only needed
-    /// to encode image inputs, so text-only requests leave an imported vision
+    /// Whether no resident request still has unencoded images ahead of its
+    /// current position: vision weights are only needed to run
+    /// `Operation::Encode`, so text-only requests and requests whose images
+    /// have already been encoded into `image_features` leave an imported vision
     /// encoder idle as evictable `CacheKind::Vision` instead of pinning it in
-    /// VRAM while long-context text prefills or drafter imports need the room.
+    /// VRAM while target prefill, drafter decode, or expert bank growth need
+    /// the room.
     pub(super) fn vision_idle(&self) -> bool {
-        self.requests.values().all(|entry| entry.images.is_empty())
+        !self.requests.values().any(super::RequestEntry::has_pending_encodes)
     }
 
     /// Value each resident request's reservation by what its replay costs
@@ -564,14 +567,28 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     fn grow_vision(
         &mut self,
         demand: crate::memory::ClaimDemand,
-        grow: impl FnOnce(&mut crate::VisionGraphPool, &seismic::Device, crate::memory::ledger::Held) -> Result<(), crate::resources::VisionGrowth>,
+        mut grow: impl FnMut(&mut crate::VisionGraphPool, &seismic::Device, crate::memory::ledger::Held) -> Result<(), crate::resources::VisionGrowth>,
     ) -> Result<(), DomainError> {
         let ledgers = self.resources.ledgers();
         let split_host = ledgers.has_separate_host();
         let (on_device, on_host) = ledgers.placed(self.domain.device(), demand);
         let changes = ledgers.changes().clone();
         let grown = changes.change(|keeping| {
-            let held = self.claim_growth(&keeping.claims(), crate::memory::ledger::CommittedKind::Component, demand)?;
+            let claiming = &keeping.claims();
+            let held = match self.claim_growth(claiming, crate::memory::ledger::CommittedKind::Component, demand) {
+                Ok(held) => held,
+                Err(DomainError::Capacity(capacity))
+                    if capacity.resource == ResourceKind::DeviceMemory
+                        && self.evict_optional_component(
+                            claiming,
+                            super::OptionalComponent::Drafter,
+                            super::ParkPolicy::PreferPark,
+                        )? =>
+                {
+                    self.claim_growth(claiming, crate::memory::ledger::CommittedKind::Component, demand)?
+                }
+                Err(error) => return Err(error),
+            };
             Ok::<_, DomainError>(grow(
                 self.resources
                     .vision_graph_mut()
@@ -1151,6 +1168,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(unit) = std::num::NonZeroU64::new(own_bytes) else {
             return Ok(false);
         };
+        if self.vision_component.is_parked()
+            && self.resources.ledgers().host().estimate().free() < own_bytes
+        {
+            self.vision_component.unload();
+        }
         let (host_claim, units) = self.resources.ledgers().host().claim_units(
             claiming,
             crate::memory::ledger::CommittedKind::Component,
@@ -1204,6 +1226,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let split_host = self.resources.ledgers().has_separate_host();
         let mut reclaimed_device_on_capacity = false;
         let mut reclaimed_host_on_capacity = false;
+        let mut evicted_vision = false;
         let mut parked_drafter = false;
         let mut places = chunks;
         let mut last_refused: (ResourceKind, u64) = (ResourceKind::DeviceMemory, 0);
@@ -1253,6 +1276,22 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 }
                 if !yielded {
                     drop(claims);
+                    if device_refused
+                        && !evicted_vision
+                        && self.vision_component.is_bound_or_idle()
+                        && self.vision_idle()
+                    {
+                        evicted_vision = true;
+                        match self.evict_optional_component(
+                            claiming,
+                            super::OptionalComponent::Vision,
+                            super::ParkPolicy::ParkIfFreeHost,
+                        ) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(error) => break 'try_places Err(error),
+                        }
+                    }
                     if device_refused && allow_park_drafter && !parked_drafter {
                         parked_drafter = true;
                         match self.park_drafter_for_prefill(claiming) {

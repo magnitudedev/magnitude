@@ -32,6 +32,11 @@ impl TokenHistory {
         Ok(())
     }
 
+    /// The tokens fed so far.
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
     /// The tokens before `position`.
     pub(super) fn before(&self, position: usize) -> Result<&[crate::TokenId], String> {
         self.0.get(..position).ok_or_else(|| {

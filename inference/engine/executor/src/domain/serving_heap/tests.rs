@@ -1644,3 +1644,350 @@ fn discrete_gpu_parks_taken_idle_drafter_to_host_and_falls_back_cleanly() {
     drop(domain);
     let _ = std::fs::remove_dir_all(directory);
 }
+
+/// `vision_idle()` must track pending image encodings rather than whether any
+/// resident request carried images in its prompt:
+/// - While an image has not yet reconciled into `image_features`, `vision_idle()`
+///   is `false` and `vision_component` stays `Bound`.
+/// - Once all images of every resident request have been encoded and installed
+///   into `image_features`, `reconcile(PendingPayload::Encode)` immediately
+///   transitions `vision_component` to evictable `CacheKind::Vision` and
+///   `vision_idle()` returns `true` even while the multimodal request remains
+///   resident for text prefill and decode.
+#[test]
+fn vision_idle_releases_after_encode_reconciles_while_request_remains_resident() {
+    use crate::domain::{
+        FeatureRef, Outcome, PendingOperationOutcome, PendingPayload, PhysicalDecision,
+        ProgramFamily as _, ReservationLane, Timed, WorkKind,
+    };
+    use crate::memory::ledger::CacheKind;
+    use crate::Operation;
+    use magnitude_artifacts::{
+        BoundaryRule, InputLayout, InputSpan,
+        media::{DType, PreparedTensor},
+    };
+    use magnitude_family_contracts::{
+        PreparedModelInput, PreparedVisionInput, TokenId, TokenPlan, VisionPositionBlend,
+        VisionSpatialControls,
+    };
+
+    let (directory, definition, mut domain, mut bindings) =
+        crate::domain::fixtures::loaded::drafted_with_vision("vision-idle-after-encode");
+    let device_ledger = domain.resources.ledgers().device().clone();
+
+    let make_image = || {
+        let pixels = PreparedTensor::new(
+            "pixel_values".into(),
+            DType::F32,
+            vec![4, 24],
+            vec![0; 4 * 24 * 4],
+        )
+        .unwrap();
+        let spatial = VisionSpatialControls::new(
+            (0..4).collect(),
+            vec![[0, 0]; 4],
+            Some(VisionPositionBlend {
+                indices: std::array::from_fn(|_| vec![0; 4]),
+                coefficients: std::array::from_fn(|_| vec![0.25; 4]),
+            }),
+            Vec::new(),
+        )
+        .unwrap();
+        PreparedVisionInput::new(&definition, [1, 2, 2], pixels, spatial).unwrap()
+    };
+    let placements = [(1usize, "img-a"), (3usize, "img-b")];
+    let count = 5usize;
+    let mut tokens = vec![TokenId(1); count];
+    let spans = placements
+        .iter()
+        .map(|&(start, identity)| {
+            tokens[start] = TokenId(2);
+            InputSpan {
+                start,
+                end: start + 1,
+                identity: identity.into(),
+                boundaries: BoundaryRule::Causal,
+                language_history: false,
+            }
+        })
+        .collect();
+    let input = PreparedModelInput::new(
+        &definition,
+        TokenPlan::new(tokens, InputLayout::new(count, spans).unwrap()).unwrap(),
+        (0..count as i32).map(|position| [position; 3]).collect(),
+        count,
+        (0..=count).collect(),
+        placements
+            .iter()
+            .map(|&(_, identity)| (identity.to_owned(), make_image()))
+            .collect(),
+    )
+    .unwrap();
+
+    let req = crate::RequestId(1);
+    domain.install_input(req, input).unwrap();
+    let encodes = domain.open_served(&mut bindings, req, None).unwrap();
+    assert_eq!(encodes.len(), 2, "2-image prompt opens 2 Encode operations");
+
+    domain.bind_component(ReservationLane::Vision).unwrap();
+    assert!(domain.family.vision_is_bound());
+    assert!(!domain.vision_idle(), "2 unencoded images keep vision_idle() false");
+    domain.idle_optional();
+    assert!(
+        domain.vision_component.idle_cache().is_none(),
+        "pending image encodes prevent idling vision_component"
+    );
+
+    let encode_images: Vec<_> = encodes
+        .into_iter()
+        .map(|op| match op {
+            Operation::Encode { image, .. } => image,
+            other => panic!("expected Encode operation, got {other:?}"),
+        })
+        .collect();
+
+    let resource_id = domain.resource_identity().clone();
+    let make_outcome = |image: crate::ImageRef| PendingOperationOutcome {
+        request: req,
+        outcome: Outcome::Encode {
+            features: FeatureRef::logical(
+                resource_id.clone(),
+                1,
+                definition.decoder.hidden as usize,
+            )
+            .unwrap(),
+        },
+        payload: PendingPayload::Encode { image },
+        rows: 0,
+        committed_rows: 0,
+        kind: WorkKind::Prefill,
+        physical_duration: Duration::ZERO,
+        timed: Timed::Settled,
+    };
+
+    // After reconciling the first image, one image still awaits encoding.
+    domain
+        .reconcile(make_outcome(encode_images[0].clone()), PhysicalDecision::rows(0))
+        .unwrap();
+    assert!(!domain.vision_idle(), "1 remaining unencoded image keeps vision_idle() false");
+    assert!(domain.vision_component.idle_cache().is_none());
+
+    // After reconciling the second image, `vision_idle()` immediately becomes
+    // true and `vision_component` transitions to evictable `CacheKind::Vision`
+    // while the multimodal request remains resident for text prefill & decode.
+    domain
+        .reconcile(make_outcome(encode_images[1].clone()), PhysicalDecision::rows(0))
+        .unwrap();
+    assert!(domain.resident(req).is_some(), "request remains resident after vision encode");
+    assert!(!domain.optional_idle(), "resident request keeps optional_idle() false");
+    assert!(
+        domain.vision_idle(),
+        "once all images are installed in image_features, vision_idle() must be true"
+    );
+    assert!(
+        domain.vision_component.idle_cache().is_some(),
+        "reconcile(Encode) must immediately idle vision_component once vision_idle() is true"
+    );
+    assert!(
+        device_ledger.estimate().cache_of(CacheKind::Vision) > 0,
+        "idled vision_component must be reclaimable as CacheKind::Vision during text prefill/decode"
+    );
+
+    domain.close(req).unwrap();
+    drop(domain);
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+/// Demand-triggered `Head` XOR `Vision` residency under tight device VRAM:
+/// - On a discrete GPU (`host.store() != device.store()`), when device VRAM
+///   holds `Head` OR `Vision` individually but not both simultaneously,
+///   `bind_component(Vision)` reversibly parks `Head` into host RAM (holding a
+///   host claim and releasing device VRAM), and once `vision_idle()` is true
+///   `bind_component(Head)` parks `Vision` (if host RAM has room; otherwise
+///   unloads `Vision`) and restores `Head` from host RAM, and vice versa.
+/// - On unified memory (`host.store() == device.store()`), neither component
+///   parks to host RAM; each demand-unloads the opposing component cleanly and
+///   re-imports on demand.
+#[test]
+fn head_and_vision_mutually_exclude_via_host_park_on_discrete_and_unload_on_unified() {
+    use crate::domain::{ProgramFamily as _, ReservationLane};
+    use crate::memory::ledger::CommittedKind;
+
+    let (directory, _, mut domain, _bindings) =
+        crate::domain::fixtures::loaded::drafted_with_vision("head-xor-vision");
+
+    let unified_ledgers = domain.resources.ledgers().clone();
+    let device_ledger = unified_ledgers.device().clone();
+
+    // Probe real resident weight bytes of each component by binding once on
+    // ample memory, then unloading both before shaping the tight VRAM ceiling.
+    domain.bind_component(ReservationLane::Head).unwrap();
+    let head_own = domain.head_component.own_bytes().unwrap();
+    domain.bind_component(ReservationLane::Vision).unwrap();
+    let vision_own = domain.vision_component.own_bytes().unwrap();
+    assert!(head_own > 0, "fixture MTP head has non-zero resident weight bytes");
+    assert!(vision_own > 0, "fixture vision projector has non-zero resident weight bytes");
+    domain.unload_component(crate::domain::OptionalComponent::Drafter, ());
+    domain.unload_component(crate::domain::OptionalComponent::Vision, ());
+
+    // Exact per-component peak needed to bind each component alone (weights +
+    // upload peak + binding constants), plus a small margin strictly smaller
+    // than `min(head_own, vision_own)` so both cannot coexist simultaneously.
+    let head_consts = domain
+        .head_component
+        .loader()
+        .unwrap()
+        .binding_constant_allocations()
+        .unwrap()
+        .into_iter()
+        .sum::<u64>();
+    let vision_consts = domain
+        .vision_component
+        .loader()
+        .unwrap()
+        .binding_constant_allocations()
+        .unwrap()
+        .into_iter()
+        .sum::<u64>();
+    let margin = head_own.min(vision_own) / 2;
+    let head_peak = domain.execution.resources().bytes().head_weights
+        + domain.execution.load().head_upload_peak_bytes()
+        + head_consts;
+    let vision_peak = domain.execution.resources().bytes().vision_weights
+        + domain.execution.load().vision_upload_peak_bytes()
+        + vision_consts;
+
+    // Helper: claim a temporary filler on `device_ledger` leaving only
+    // `keep_free` bytes free so the target component cannot fit beside the
+    // currently bound opposing component, but DOES fit once it is evicted.
+    let fill_device_to_leave = |keep_free: u64| {
+        let free_now = device_ledger.estimate().free();
+        let take = free_now.saturating_sub(keep_free);
+        assert!(take > 0, "test machine must have enough free memory to shape tight VRAM budget");
+        device_ledger
+            .change(|keeping| {
+                device_ledger.claim_at(&keeping.claims(), None, CommittedKind::Scratch, take)
+            })
+            .expect("filler claim fits")
+    };
+
+    // 1. Discrete GPU (`host.store() != device.store()`):
+    //    Bind `Head` first, then constrain VRAM so `Vision` cannot fit beside
+    //    `Head` (`free < vision_peak`), while `free + head_own >= vision_peak`.
+    let (split_ledgers, host_ledger) = unified_ledgers.with_split_host_store(1 << 30, 1 << 30);
+    domain.resources.set_test_ledgers(split_ledgers.clone());
+
+    domain.bind_component(ReservationLane::Head).unwrap();
+    assert!(domain.family.head_is_bound());
+    assert!(!domain.family.vision_is_bound());
+
+    let filler_for_vision =
+        fill_device_to_leave((vision_peak + margin).saturating_sub(head_own).min(vision_peak - 1));
+    assert!(
+        device_ledger.estimate().free() < vision_peak,
+        "sanity: Vision cannot fit alongside bound Head"
+    );
+
+    // `bind_component(Vision)` must park `Head` to host RAM and bind `Vision`.
+    domain.bind_component(ReservationLane::Vision).unwrap();
+    drop(filler_for_vision);
+    assert!(domain.family.vision_is_bound(), "Vision bound after parking Head");
+    assert!(domain.vision_component.imported());
+    assert!(!domain.family.head_is_bound(), "Head unbound while Vision is bound");
+    assert!(domain.head_component.is_parked(), "discrete GPU parks Head to host RAM");
+    assert!(!domain.head_component.imported(), "parked Head releases device weights");
+    assert!(
+        host_ledger.estimate().committed() >= head_own,
+        "host ledger holds parked Head ({} >= {head_own})",
+        host_ledger.estimate().committed()
+    );
+
+    // With `vision_idle() == true`, shape VRAM so restoring `Head` (`head_own +
+    // head_consts`) cannot fit beside `Vision`, forcing `Vision` to park to
+    // host RAM (since host has ample free RAM) while restoring `Head`.
+    assert!(domain.vision_idle());
+    let head_restore_peak = head_own + head_consts;
+    let filler_for_head = fill_device_to_leave(
+        (head_restore_peak + margin)
+            .saturating_sub(vision_own)
+            .min(head_restore_peak - 1),
+    );
+    domain.bind_component(ReservationLane::Head).unwrap();
+    drop(filler_for_head);
+    assert!(domain.family.head_is_bound(), "Head restored from host RAM");
+    assert!(domain.head_component.imported());
+    assert!(!domain.head_component.is_parked());
+    assert!(!domain.family.vision_is_bound(), "Vision evicted when Head restored");
+    assert!(domain.vision_component.is_parked(), "Vision parked to host RAM when host RAM is free");
+    assert!(!domain.vision_component.imported());
+    assert!(
+        host_ledger.estimate().committed() >= vision_own,
+        "host ledger holds parked Vision ({} >= {vision_own})",
+        host_ledger.estimate().committed()
+    );
+
+    // Switching back to `Vision` restores `Vision` from parked host RAM and
+    // parks `Head` back to host RAM.
+    let vision_restore_peak = vision_own + vision_consts;
+    let filler_for_vision_restore = fill_device_to_leave(
+        (vision_restore_peak + margin)
+            .saturating_sub(head_own)
+            .min(vision_restore_peak - 1),
+    );
+    domain.bind_component(ReservationLane::Vision).unwrap();
+    drop(filler_for_vision_restore);
+    assert!(domain.family.vision_is_bound(), "Vision restored from parked host RAM");
+    assert!(!domain.vision_component.is_parked());
+    assert!(domain.head_component.is_parked(), "Head parked back to host RAM");
+    assert!(host_ledger.estimate().committed() >= head_own);
+
+    // Tight host RAM (`free = 0`): `bind_component(Head)` falls back cleanly to
+    // unloading `Vision` (instead of parking it) while still restoring `Head`.
+    let (tight_host_ledgers, tight_host) = unified_ledgers.with_split_host_store(1 << 30, 0);
+    domain.resources.set_test_ledgers(tight_host_ledgers);
+    let filler_tight_host = fill_device_to_leave(
+        (head_restore_peak + margin)
+            .saturating_sub(vision_own)
+            .min(head_restore_peak - 1),
+    );
+    domain.bind_component(ReservationLane::Head).unwrap();
+    drop(filler_tight_host);
+    assert!(domain.family.head_is_bound());
+    assert!(!domain.head_component.is_parked());
+    assert!(!domain.family.vision_is_bound());
+    assert!(
+        !domain.vision_component.is_parked() && !domain.vision_component.imported(),
+        "tight host RAM falls back to unloading Vision instead of parking"
+    );
+    assert_eq!(tight_host.estimate().committed(), 0);
+    assert_eq!(host_ledger.estimate().committed(), 0, "restoring Head released its prior host claim");
+
+    // 2. Unified memory (`host.store() == device.store()`):
+    //    `bind_component(Vision)` unloads `Head` cleanly (never parks), and
+    //    `bind_component(Head)` unloads `Vision` cleanly (never parks).
+    domain.resources.set_test_ledgers(unified_ledgers);
+    let filler_uma_vision =
+        fill_device_to_leave((vision_peak + margin).saturating_sub(head_own).min(vision_peak - 1));
+    domain.bind_component(ReservationLane::Vision).unwrap();
+    drop(filler_uma_vision);
+    assert!(domain.family.vision_is_bound());
+    assert!(!domain.family.head_is_bound());
+    assert!(
+        !domain.head_component.is_parked() && !domain.head_component.imported(),
+        "unified memory unloads Head instead of parking"
+    );
+
+    let filler_uma_head =
+        fill_device_to_leave((head_peak + margin).saturating_sub(vision_own).min(head_peak - 1));
+    domain.bind_component(ReservationLane::Head).unwrap();
+    drop(filler_uma_head);
+    assert!(domain.family.head_is_bound());
+    assert!(!domain.family.vision_is_bound());
+    assert!(
+        !domain.vision_component.is_parked() && !domain.vision_component.imported(),
+        "unified memory unloads Vision instead of parking"
+    );
+
+    drop(domain);
+    let _ = std::fs::remove_dir_all(directory);
+}

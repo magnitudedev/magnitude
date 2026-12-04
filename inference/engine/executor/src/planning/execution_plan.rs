@@ -1714,10 +1714,17 @@ impl ExecutionPlanDraft {
             let serving_room = free.saturating_add(slack);
             // On split discrete devices (`HostTier::Linked`), post-open
             // driver/module overhead absorbs transient startup upload
-            // `slack`, so `free` matches actual runtime `dev_free` at
-            // `open_group`; on unified memory (`host == None`),
+            // `slack`, whereas lazy unloaded `B2-Vision` excess is physically
+            // free at `open_group`; on unified memory (`host == None`),
             // `serving_room` applies.
-            let pass_room = if linked_host { free } else { serving_room };
+            let vision_slack = charge
+                .vision_only_slack(candidate.device.topology(), candidate.device.executor())
+                .map_err(PlanError::ResourcePlanning)?;
+            let pass_room = if linked_host {
+                free.saturating_add(vision_slack)
+            } else {
+                serving_room
+            };
             // Prefill-phase hard safety invariant: opening a `pass`-place
             // prompt group claims `idle_class` additional allocation-store
             // bytes (and `idle_host` host upload/shared bytes on split devices)

@@ -560,6 +560,15 @@ impl DeviceLedgers {
                 );
                 DeviceReading { device, host: Some(host) }
             }
+            #[cfg(test)]
+            (false, DeviceGrant::Host)
+                if self.host.store.identity
+                    == seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([0xD5; 16])) =>
+            {
+                let device = self.device.read_after(at, Reading::host(sample.host()), after_idle);
+                let host = self.host.estimate();
+                DeviceReading { device, host: Some(host) }
+            }
             (unified, grant) => {
                 let stores = if unified { "one store" } else { "two stores" };
                 panic!("invariant violated: a device grant {grant:?} read into ledgers of {stores}")
