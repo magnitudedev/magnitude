@@ -939,6 +939,7 @@ impl PreparedRnnDraft {
             markov_chain_graphs: Mutex::new(HashMap::new()),
             inject_graphs: Mutex::new(HashMap::new()),
             block_graphs: Mutex::new(HashMap::new()),
+            kernels: DraftKernels::default(),
             empty_f32,
             projects,
             mask_emb,
@@ -989,6 +990,42 @@ struct MarkovWeights {
     gate_kernel: Option<NativeKernel<rnn_markov_gate::Entry>>,
 }
 
+/// The kernels the inject and block graphs launch, each prepared once per draft. Their statics
+/// are the model's dimensions, never a graph key's rows or spans, so a graph for a new key
+/// (`spans` grows with the context) launches kernels already prepared instead of decoding and
+/// specializing every kernel of every layer again on the request's path.
+#[derive(Default)]
+struct DraftKernels {
+    prepared: Mutex<HashMap<DraftKernelKey, Box<dyn std::any::Any + Send + Sync>>>,
+}
+
+/// A prepared kernel's identity: its entry, its element bindings and its statics.
+type DraftKernelKey = (&'static str, Vec<(&'static str, Element)>, Vec<(&'static str, u64)>);
+
+impl DraftKernels {
+    fn prepare<E: seismic::Entry + 'static>(
+        &self,
+        device: &Device,
+        entry: seismic::BoundEntry<E>,
+        statics: &[(&'static str, u64)],
+    ) -> Result<NativeKernel<E>, String>
+    where
+        NativeKernel<E>: Send + Sync,
+    {
+        let key = (E::NAME, entry.elements().to_vec(), statics.to_vec());
+        let mut prepared = self.prepared.lock().expect("draft kernels lock");
+        if let Some(kernel) = prepared.get(&key) {
+            let kernel = kernel
+                .downcast_ref::<NativeKernel<E>>()
+                .expect("a draft kernel key names its entry");
+            return Ok(kernel.clone());
+        }
+        let kernel = prepare_kernel(device, entry, statics)?;
+        prepared.insert(key, Box::new(kernel.clone()));
+        Ok(kernel)
+    }
+}
+
 pub(crate) struct BoundRnnDraft {
     prepared: PreparedRnnDraft,
     weights: HashMap<WeightRole, BoundWeight>,
@@ -1004,6 +1041,7 @@ pub(crate) struct BoundRnnDraft {
     markov_chain_graphs: Mutex<HashMap<(u64, u64), BoundMarkovChainGraph>>,
     inject_graphs: Mutex<HashMap<(u64, Element), BoundInjectGraph>>,
     block_graphs: Mutex<HashMap<(u64, u64, Element), BoundBlockGraph>>,
+    kernels: DraftKernels,
     empty_f32: Tensor,
     projects: HashMap<ProjectKey, NativeKernel<project_rows::Entry>>,
     mask_emb: Vec<f32>,
@@ -2531,7 +2569,7 @@ impl BoundRnnDraft {
                     empty_f32_p.clone()
                 };
 
-                let pk_k = prepare_kernel(
+                let pk_k = self.kernels.prepare(
                     &self.prepared.device,
                     project_rows::native_entry_with(project_rows::Elements {
                         A: kv_elem,
@@ -2547,7 +2585,7 @@ impl BoundRnnDraft {
                     ],
                 )
                 .map_err(device_err)?;
-                let pv_k = prepare_kernel(
+                let pv_k = self.kernels.prepare(
                     &self.prepared.device,
                     project_rows::native_entry_with(project_rows::Elements {
                         A: kv_elem,
@@ -2610,7 +2648,7 @@ impl BoundRnnDraft {
                 static_binds.push((ra_p.clone(), ra_t.clone()));
                 owned.extend([kn_t, vn_t, rc_t, rf_t, ra_t]);
 
-                let append_k = prepare_kernel(
+                let append_k = self.kernels.prepare(
                     &self.prepared.device,
                     attention_append_dense::native_entry_with(attention_append_dense::Elements {
                         A: kv_elem,
@@ -2878,7 +2916,7 @@ impl BoundRnnDraft {
                 static_binds.push((an_p.clone(), an_reshaped.clone()));
                 owned.push(an_reshaped);
 
-                let vnorm_k = prepare_kernel(
+                let vnorm_k = self.kernels.prepare(
                     &self.prepared.device,
                     vision_norm::native_entry_with(vision_norm::Elements {
                         NWE: attn_norm_w.element(),
@@ -2926,7 +2964,7 @@ impl BoundRnnDraft {
                     } else {
                         empty_f32_p.clone()
                     };
-                    let pk = prepare_kernel(
+                    let pk = self.kernels.prepare(
                         &self.prepared.device,
                         project_rows::native_entry_with(project_rows::Elements {
                             A: kv_elem,
@@ -3000,7 +3038,7 @@ impl BoundRnnDraft {
                 static_binds.push((ra_p.clone(), ra_t.clone()));
                 owned.extend([qn_t, kn_t, vn_t, sinks_t, gate_t, sel_slab_t, rc_t, rf_t, ra_t]);
 
-                let dec_k = prepare_kernel(
+                let dec_k = self.kernels.prepare(
                     &self.prepared.device,
                     attention_decode::native_entry_with(attention_decode::Elements { A: kv_elem }),
                     &[
@@ -3089,7 +3127,7 @@ impl BoundRnnDraft {
                 } else {
                     empty_f32_p.clone()
                 };
-                let ao_k = prepare_kernel(
+                let ao_k = self.kernels.prepare(
                     &self.prepared.device,
                     attention_output::native_entry_with(attention_output::Elements {
                         A: kv_elem,
@@ -3188,7 +3226,7 @@ impl BoundRnnDraft {
                     empty_f32_p.clone()
                 };
 
-                let exp_k = prepare_kernel(
+                let exp_k = self.kernels.prepare(
                     &self.prepared.device,
                     dense_expand::native_entry_with(dense_expand::Elements {
                         NW: ffn_norm_w.element(),
@@ -3234,7 +3272,7 @@ impl BoundRnnDraft {
                     .map_err(device_err)?
                     .value;
 
-                let out_k = prepare_kernel(
+                let out_k = self.kernels.prepare(
                     &self.prepared.device,
                     dense_output::native_entry_with(dense_output::Elements {
                         A: kv_elem,
@@ -3277,7 +3315,7 @@ impl BoundRnnDraft {
             static_binds.push((on_p.clone(), on_reshaped.clone()));
             owned.push(on_reshaped);
 
-            let out_vnorm_k = prepare_kernel(
+            let out_vnorm_k = self.kernels.prepare(
                 &self.prepared.device,
                 vision_norm::native_entry_with(vision_norm::Elements {
                     NWE: out_norm_w.element(),
@@ -4469,6 +4507,7 @@ mod tests {
             markov_chain_graphs: Mutex::new(HashMap::new()),
             inject_graphs: Mutex::new(HashMap::new()),
             block_graphs: Mutex::new(HashMap::new()),
+            kernels: DraftKernels::default(),
             empty_f32: f32_tensor(&charges, &[0], &[]).unwrap(),
             projects,
             mask_emb: Vec::new(),
