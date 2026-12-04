@@ -3250,7 +3250,7 @@ impl BoundRnnDraft {
                     ],
                 )
                 .map_err(device_err)?;
-                let inject = x.slice_leading(0, 0).reshape(&[1, 0]);
+                let inject = x.slice_leading(0, 0).reshape(&[m, 0]);
                 x = graph
                     .enqueue(
                         &out_k,
