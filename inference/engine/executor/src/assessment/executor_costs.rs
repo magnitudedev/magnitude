@@ -5426,7 +5426,10 @@ impl ExecutorCosts {
         let chain = chain_element(backend).ok_or_else(|| {
             ExecutorCostsError(format!("{CHAIN_FORMAT:?} has no resident form on {}", backend.as_str()))
         })?;
-        let converts = ConvertForm::reference(backend)?.into_iter().collect::<Vec<_>>();
+        let converts = match topology.shared_ranges_lie_in_device_memory(executor) {
+            true => ConvertForm::reference(backend)?.into_iter().collect::<Vec<_>>(),
+            false => Vec::new(),
+        };
         let programs = ProgramSet::new(
             backend,
             executor.forms_tensor_operations(),
