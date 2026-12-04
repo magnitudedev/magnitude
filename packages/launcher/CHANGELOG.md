@@ -1,5 +1,17 @@
 # @magnitudedev/cli
 
+## 0.3.16
+
+### Patch Changes
+
+- [`ee4ea8a`](https://github.com/magnitudedev/magnitude/commit/ee4ea8a2842048abecb9e3e0fab2a50b91ddf852) Thanks [@anerli](https://github.com/anerli)! - Add full Qwen4 support and register Qwen4 35B-A3B (`qwen4-35b-a3b`) in the release model catalog with calibrated NVFP4 weights, DFlash2 speculative decoding, BF16 vision projector, and Unsloth GGUF quants (Q2/Q3/Q6/Q8). Generalize dense FFN over hyper-connection streams across Metal, CUDA, Vulkan, and CPU; extend `qwen4exp` for dense variants, optional PLE n-gram tables, merged shared-input GGUF tensors, and QSA-selected MTP blocks; and add the `qwen4` tokenizer pre-type and compact `<think>` / tool role chat parsing.
+
+- [`c33f6e8`](https://github.com/magnitudedev/magnitude/commit/c33f6e8ed167e5c4361bed157136c55f00cf564e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix CPU kernel qualification for multi-stream hyper-connection models (including Qwen3.8 Flash Next with MTP drafter) by deriving readout partial counts and progressive code depth from the authoritative domain `InputForm` and `ProgressiveReadoutKernels` instead of backend specialization statics ([#359](https://github.com/magnitudedev/magnitude/issues/359)). Also fix Desktop Usage viewer compositor/DOM spikes and blank-window persistence: consolidate Usage loading skeletons to a single animated layer and replace 368 per-cell tooltip roots with a single shared tooltip on an LTR CSS grid, add React error boundaries at the app root and Settings modal, route Electron renderer console/preload/GPU/unresponsive events into `desktop.log`, and immediately recreate wedged or GPU-lost desktop windows on tray reopen ([#357](https://github.com/magnitudedev/magnitude/issues/357)).
+
+- [`a9cf3c2`](https://github.com/magnitudedev/magnitude/commit/a9cf3c29262ce8b10f6c633c2e1c5737b61c954f) Thanks [@anerli](https://github.com/anerli)! - Fix decode speed estimates across quantizations in Explore: stop applying the multi-row `DecodeLine` floor (measured at 4–8 rows) to single-row decode and `composition()`, restoring per-quant memory-bandwidth scaling, and compose a repository's preselected drafter consistently across all fitting quants instead of only the single recommended version.
+
+- [`0644a6c`](https://github.com/magnitudedev/magnitude/commit/0644a6c33df98bcca7d3171d4a621e9c36e24f20) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix four inference engine, Vulkan memory, and Windows NVMe I/O issues: prune dead split-K scratch partials on wide vocabulary projections across Vulkan, Metal, and CUDA while enforcing `max_allocation_bytes` across planning and DFlash drafting step-down ([#355](https://github.com/magnitudedev/magnitude/issues/355)); bound Vulkan allocator `least_object` when drivers report `u32::MAX` (`maxMemoryAllocationCount`), align `BlockSize::absent`, remove double-counted `driver_bound` from shared-heap reserves, skip full passable heaps on dual-heap UMA, and surface refusal reasons ([#347](https://github.com/magnitudedev/magnitude/issues/347)); open Windows `seismic-io` file handles with `FILE_FLAG_OVERLAPPED` and thread-local manual-reset events for true concurrent multi-QD NVMe reads ([#334](https://github.com/magnitudedev/magnitude/issues/334)); and isolate unprobed storage volume shapes from other requests' adopted curves while prioritizing `decode` probes ahead of `loads` ([#333](https://github.com/magnitudedev/magnitude/issues/333)).
+
 ## 0.3.15
 
 ### Patch Changes
