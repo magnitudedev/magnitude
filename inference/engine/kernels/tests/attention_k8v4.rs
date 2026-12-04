@@ -4992,3 +4992,135 @@ fn vulkan_wide_prefill_k8v4_large_context_completes_accurately() {
         "vulkan_wide_prefill_k8v4_large_context_completes_accurately: M={m} context={context} W={w} finished in {elapsed:?}"
     );
 }
+
+/// Regression test for Gemma 4 12B's history-only (`F = 0, NV = 0, I = 0`)
+/// attention geometry (`KV = 8, G = 2, P = 128, S = 0`). Exercises every
+/// backend's canonical default for `attention_decode_k8v4` and
+/// `attention_prefill_k8v4`, plus Vulkan's non-keywise (`KEYWISE = 0`) and
+/// matrix (`MATRIX = 1`, when admitted) decode forms, verifying numerical
+/// parity against the host model and that history planes remain untouched.
+#[test]
+fn gemma4_history_only_decode_and_prefill_match_host_model() {
+    let geometry = Geometry {
+        kv: 8,
+        g: 2,
+        p: 128,
+        s: 0,
+    };
+    let w = geometry.w();
+    let rows = [
+        Row {
+            spans: vec![(3, 71), (85, 163)],
+            fresh: (0, 0),
+            destination: -1,
+            position: 163,
+        },
+        Row {
+            spans: vec![(0, 129)],
+            fresh: (0, 0),
+            destination: -1,
+            position: 129,
+        },
+    ];
+    let mut case = Case::new(geometry, 176, 2, &rows, 97);
+    let m = case.rows;
+    let heads = geometry.kv * geometry.g;
+    // Zero the interleaved gate half so sigmoid(0) == 0.5 exactly; the ungated
+    // (`I = 0`) reference output is then exactly `2.0 * expected.0`.
+    let mut ungated_query = Vec::with_capacity(m * heads * w);
+    for chunk in case.query_gate.chunks_exact_mut(2 * w) {
+        ungated_query.extend_from_slice(&chunk[..w]);
+        chunk[w..].fill(0.0);
+    }
+    let encoded = Encoded::new(case);
+    let (gated_expected, expected_planes) = encoded.expected();
+    let ungated_expected = (
+        gated_expected.into_iter().map(|v| v * 2.0).collect::<Vec<_>>(),
+        expected_planes,
+    );
+
+    let decode_entry = attention_decode_k8v4::native_entry_with(attention_decode_k8v4::Elements {
+        A: Element::bf16(),
+    });
+    let prefill_entry = attention_prefill_k8v4::native_entry_with(attention_prefill_k8v4::Elements {
+        A: Element::bf16(),
+    });
+
+    for device in devices() {
+        let base_spec = specialization_on(&device, geometry, &[])
+            .with_static("F", 0)
+            .with_static("I", 0)
+            .with_static("NV", 0);
+        let make_bound = || {
+            let mut bound = Bound::new(&device, &encoded);
+            bound.query = bf16_tensor(&device, &[m, heads, w], &ungated_query);
+            bound.key = bf16_tensor(&device, &[0, m, geometry.kv * w], &[]);
+            bound.value = bf16_tensor(&device, &[0, m, geometry.kv * w], &[]);
+            bound
+        };
+
+        let mut decode_specs: Vec<(String, NativeSpecialization)> = Vec::new();
+        if let Some(default_decode) = decode_entry
+            .default_specialization(&device, &base_spec)
+            .unwrap()
+        {
+            decode_specs.push(("default".into(), default_decode));
+        }
+        if device.backend() == BackendName::Vulkan {
+            let vector = [
+                ("PARTS", 16),
+                ("SPAN", 32),
+                ("SIMDS", 4),
+                ("SLICES", 1),
+                ("MATRIX", 0),
+                ("KEYWISE", 0),
+            ]
+            .into_iter()
+            .fold(base_spec.clone(), |s, (k, v)| s.with_param(k, v));
+            decode_specs.push(("vulkan-vector".into(), vector));
+        }
+        assert!(
+            !decode_specs.is_empty(),
+            "{:?}: expected at least one admitted F=0 decode specialization",
+            device.backend()
+        );
+        for (label, spec) in decode_specs {
+            let kernel = declared::prepared(&device, &decode_entry, &spec).unwrap();
+            let mut bound = make_bound();
+            let output = kernel
+                .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
+                .unwrap()
+                .value;
+            check(
+                &format!("gemma4 F=0 decode ({label}, {:?})", device.backend()),
+                &encoded,
+                &output,
+                &bound,
+                &ungated_expected,
+            );
+        }
+
+        let prefill_base = prefill_specialization(&device, geometry, &[])
+            .with_static("F", 0)
+            .with_static("I", 0)
+            .with_static("NV", 0);
+        if let Some(default_prefill) = prefill_entry
+            .default_specialization(&device, &prefill_base)
+            .unwrap()
+        {
+            let kernel = declared::prepared(&device, &prefill_entry, &default_prefill).unwrap();
+            let mut bound = make_bound();
+            let output = kernel
+                .call(&bound.charges, prefill_args!(bound, encoded.case))
+                .unwrap()
+                .value;
+            check(
+                &format!("gemma4 F=0 prefill ({:?})", device.backend()),
+                &encoded,
+                &output,
+                &bound,
+                &ungated_expected,
+            );
+        }
+    }
+}

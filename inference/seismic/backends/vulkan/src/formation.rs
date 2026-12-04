@@ -1115,13 +1115,14 @@ fn by_value(
 /// workarounds on the generator), then validated as formation validates.
 /// Where `merges_returns` (the module declares `MaximallyReconvergesKHR` and
 /// the environment enables `merge_maximal_reconvergence_returns`), early
-/// returns are merged into one return block per function in a single optimizer
-/// pass (`DeadBranchElim`, which the pass requires, then `MergeReturn`):
-/// `vk::DriverId::AMD_PROPRIETARY` (observed on Windows `amdvlk64.dll`
-/// 32.0.31019.6049 / driver `26.10.19.06 (LLPC)`) segfaults (`0xC0000005`) in
-/// `vkCreateComputePipelines` on `spirv-val`-valid modules declaring
-/// `MaximallyReconvergesKHR` with early returns. A module without joins or
-/// merged returns is shipped as it is.
+/// returns are merged into one return block per function and dead branches and
+/// unreachable helper functions are pruned in a single optimizer pass
+/// (`DeadBranchElim`, `MergeReturn`, `EliminateDeadFunctions`,
+/// `AggressiveDCE`): `vk::DriverId::AMD_PROPRIETARY` (observed on Windows
+/// `amdvlk64.dll` 32.0.31019.6049 / driver `26.10.19.06 (LLPC)`) segfaults
+/// (`0xC0000005`) in `vkCreateComputePipelines` on `spirv-val`-valid modules
+/// declaring `MaximallyReconvergesKHR` with early returns or dead branches. A
+/// module without joins or merged returns is shipped as it is.
 fn shipped(
     module: Vec<u32>,
     joins: &[uniformity::HardwareJoin],
@@ -1234,6 +1235,8 @@ fn shipped(
             &[
                 spirv_tools::opt::Passes::DeadBranchElim,
                 spirv_tools::opt::Passes::MergeReturn,
+                spirv_tools::opt::Passes::EliminateDeadFunctions,
+                spirv_tools::opt::Passes::AggressiveDCE,
             ],
         )?;
     } else if inline_calls {
@@ -2242,6 +2245,65 @@ mod tests {
         assert!(
             calls(&plain) > 0,
             "expected helper calls preserved when inline_calls is false"
+        );
+    }
+
+    /// Under `merge_maximal_reconvergence_returns` (`vk::DriverId::AMD_PROPRIETARY`),
+    /// statically-false branches (such as `if (ATTENTION_FRESH)` when `F == 0`)
+    /// are pruned along with any barriers inside them and any helper functions
+    /// reachable only through them.
+    #[test]
+    fn a_module_with_merge_returns_prunes_dead_branch_and_dead_helpers() {
+        const OP_FUNCTION: u32 = 54;
+        const OP_CONTROL_BARRIER: u32 = 224;
+        let count_op = |module: &[u32], opcode: u32| {
+            seal::instructions(module)
+                .expect("valid module")
+                .into_iter()
+                .filter(|instruction| instruction.opcode == opcode)
+                .count()
+        };
+        let helper = "void dead_fresh(uint x) { data.x[x] = 42ul; }";
+        let body = format!(
+            "if (uint64_t(0ul) != 0ul) {{ subgroupBarrier(); dead_fresh(gl_WorkGroupID.x); }} {}",
+            strided(true)
+        );
+        let glsl = source(helper, &body);
+        let merged_env = seal::Environment {
+            maximal_reconvergence: true,
+            merge_maximal_reconvergence_returns: true,
+            ..ENVIRONMENT
+        };
+        let merged = compile(&glsl, "probe", merged_env).expect("compiles");
+        let unmerged_env = seal::Environment {
+            maximal_reconvergence: true,
+            merge_maximal_reconvergence_returns: false,
+            ..ENVIRONMENT
+        };
+        let unmerged = compile(&glsl, "probe", unmerged_env).expect("compiles");
+        assert_eq!(
+            count_op(&merged, OP_CONTROL_BARRIER),
+            0,
+            "dead branch subgroupBarrier() should be pruned when merge_maximal_reconvergence_returns is true"
+        );
+        assert_eq!(
+            count_op(&unmerged, OP_CONTROL_BARRIER),
+            1,
+            "dead branch subgroupBarrier() should remain untouched when merge_maximal_reconvergence_returns is false"
+        );
+        // `source()` defines `main` calling `probe`, plus `dead_fresh` (3 total);
+        // `dead_fresh` must be eliminated under `merge_maximal_reconvergence_returns`.
+        assert_eq!(count_op(&unmerged, OP_FUNCTION), 3);
+        assert_eq!(
+            count_op(&merged, OP_FUNCTION),
+            2,
+            "helper reachable only from dead branch should be eliminated when merge_maximal_reconvergence_returns is true"
+        );
+        let cleaned = cleaned(&glsl, "probe").expect("cleaned");
+        let sealed = seal::seal(&cleaned, unmerged_env, false, true).expect("sealed");
+        assert_eq!(
+            unmerged, sealed,
+            "expected bit-for-bit identical SPIR-V when merge_maximal_reconvergence_returns is false"
         );
     }
 }
